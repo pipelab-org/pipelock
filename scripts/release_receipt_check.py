@@ -123,7 +123,7 @@ def check(args):
     try:
         code = proc.wait(timeout=HARNESS_SECONDS)
     except subprocess.TimeoutExpired:
-        proc.terminate()
+        os.killpg(proc.pid, signal.SIGTERM)
         try:
             proc.wait(timeout=TIMEOUT_GRACE_SECONDS)
         except subprocess.TimeoutExpired:

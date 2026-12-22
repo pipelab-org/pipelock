@@ -1234,6 +1234,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
           FROZEN: ${{ runner.temp }}/frozen
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.release-receipt-check.outputs.archive_sha256 }}
         run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
 
       - name: Promote verified image manifests
@@ -1549,7 +1550,7 @@ jobs:
   # and needs no environment approval: it runs only after the approved
   # release-promote job succeeded.
   release-publish:
-    needs: [release-promote, release-attest-chart, release-publish-chart, release-freeze]
+    needs: [release-promote, release-attest-chart, release-publish-chart, release-freeze, release-receipt-check]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1594,6 +1595,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
           FROZEN: ${{ runner.temp }}/frozen
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.release-receipt-check.outputs.archive_sha256 }}
         run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
 
       - name: Publish Homebrew formula
@@ -1659,6 +1661,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
           FROZEN: ${{ runner.temp }}/frozen
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.release-receipt-check.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
           verify_dir="$RUNNER_TEMP/release-manifest-verify"

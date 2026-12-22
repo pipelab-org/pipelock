@@ -33,6 +33,10 @@ on:
         description: Artifact holding the packaged linux/amd64 archive and checksums.txt
         required: true
         type: string
+    outputs:
+      archive_sha256:
+        description: SHA-256 of the archive that passed
+        value: ${{ jobs.check.outputs.archive_sha256 }}
 
 permissions:
   contents: read
@@ -43,6 +47,8 @@ jobs:
     timeout-minutes: 35
     permissions:
       contents: read
+    outputs:
+      archive_sha256: ${{ steps.check.outputs.archive_sha256 }}
     steps:
       # An empty ID would make the download step fetch every artifact.
       - name: Require exact artifact IDs
@@ -89,6 +95,7 @@ jobs:
         run: go build -trimpath -o "$RUNNER_TEMP/receipt-load" ./scripts/receipt-load
 
       - name: Check receipts from the packaged executable
+        id: check
         env:
           VERSION: ${{ inputs.version }}
           FREEZE_ATTEMPT: ${{ inputs.freeze_attempt }}
@@ -100,6 +107,8 @@ jobs:
             --evidence "$RUNNER_TEMP/receipt-check.json" \
             --version "$VERSION" --commit "$GITHUB_SHA" --tree "$(git rev-parse 'HEAD^{tree}')" \
             --run-id "$GITHUB_RUN_ID" --freeze-attempt "$FREEZE_ATTEMPT"
+          archive_sha256="$(jq -er .archive_sha256 "$RUNNER_TEMP/receipt-check.json")"
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
           { echo '### Receipt check of the packaged linux/amd64 archive'; echo '```json'; cat "$RUNNER_TEMP/receipt-check.json"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

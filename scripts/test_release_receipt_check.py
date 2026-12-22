@@ -175,20 +175,25 @@ class Check(unittest.TestCase):
     def test_timeout_signals_harness_and_kills_child_process_group(self):
         child_pid_file = self.tmp / "child.pid"
         got_term_file = self.tmp / "got.term"
+        child_term_file = self.tmp / "child.term"
+        child = (f"import signal, sys, time\n"
+                 f"signal.signal(signal.SIGTERM, lambda *_: open({str(child_term_file)!r}, 'w').write('term'))\n"
+                 f"time.sleep(30)\n")
         self.harness.write_text(
             f"#!{sys.executable}\n"
             f"import signal, subprocess, sys, time\n"
             f"signal.signal(signal.SIGTERM, lambda *_: open({str(got_term_file)!r}, 'w').write('term'))\n"
-            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"child = subprocess.Popen([sys.executable, '-c', {child!r}])\n"
             f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
             f"time.sleep(30)\n"
         )
-        with mock.patch.object(rc, "HARNESS_SECONDS", 0.5), mock.patch.object(rc, "TIMEOUT_GRACE_SECONDS", 0.2):
+        with mock.patch.object(rc, "HARNESS_SECONDS", 2), mock.patch.object(rc, "TIMEOUT_GRACE_SECONDS", 1):
             started = time.monotonic()
             self.refused("did not finish", started=True)
         # The child sleeps 30 seconds; waiting it out is not a cleanup.
         self.assertLess(time.monotonic() - started, 15)
         self.assertTrue(got_term_file.exists(), "harness did not receive SIGTERM before SIGKILL")
+        self.assertTrue(child_term_file.exists(), "the harness's child was killed without being asked to stop")
         child_pid = int(child_pid_file.read_text())
         # Reap delay for kernel cleanup after SIGKILL to process group.
         deadline = time.monotonic() + 2.0
@@ -293,6 +298,9 @@ class Wiring(unittest.TestCase):
         self.assertTrue(all(s["with"]["digest-mismatch"] == "error" for s in downloads))
         guard = job["steps"][0]
         self.assertEqual(guard["name"], "Require exact artifact IDs")
+        self.assertEqual(self.shared.get("on", self.shared.get(True))["workflow_call"]["outputs"]["archive_sha256"]["value"],
+                         "${{ jobs.check.outputs.archive_sha256 }}")
+        self.assertEqual(job["outputs"], {"archive_sha256": "${{ steps.check.outputs.archive_sha256 }}"})
         self.assertEqual(guard["env"], {
             "FROZEN_ID": "${{ inputs.frozen_artifact_id }}",
             "ARCHIVE_ID": "${{ inputs.archive_artifact_id }}",

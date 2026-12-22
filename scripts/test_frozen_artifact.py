@@ -322,6 +322,8 @@ class Bind(unittest.TestCase):
             (stub / f).chmod(0o755)
         env = dict(os.environ, PATH=f"{stub}:{os.environ['PATH']}", ASSETS=str(assets), RUNNER_TEMP=str(self.tmp),
                    TAG_COMMIT=COMMIT)
+        checked = hashlib.sha256(next(assets.glob("pipelock_*_linux_amd64.tar.gz")).read_bytes()).hexdigest()
+        env["RECEIPT_ARCHIVE_SHA256"] = checked
         def run():
             return subprocess.run(["bash", str(ROOT / "scripts" / "release-bind-draft.sh"), "v9.9.9", str(self.frozen)],
                                   cwd=ROOT, env=env, capture_output=True, text=True)
@@ -329,6 +331,16 @@ class Bind(unittest.TestCase):
         ok = run()
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertIn("--verify --manifest", (self.tmp / "go-calls").read_text())
+        # Same frozen executable, but not the archive file that passed the receipt check.
+        for digest, reason in (("a" * 64, f"is {checked}, not the archive the receipt check passed"),
+                               ("", "no digest of a receipt-checked archive"), ("A" * 64, "no digest of a receipt-checked archive")):
+            env["RECEIPT_ARCHIVE_SHA256"] = digest
+            refused = run()
+            self.assertNotEqual(refused.returncode, 0, digest)
+            self.assertIn(reason, refused.stderr)
+        del env["RECEIPT_ARCHIVE_SHA256"]
+        self.assertNotEqual(run().returncode, 0)
+        env["RECEIPT_ARCHIVE_SHA256"] = checked
         manifest("v9.9.8", signed)
         self.assertIn("is for v9.9.8, not v9.9.9", run().stderr)
         manifest("v9.9.9", "0" * 64)
