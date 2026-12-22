@@ -367,11 +367,17 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// would produce a response blackhole. Rejecting here also closes the
 	// verdict.Method gap where per-call checks (DoW, chain, A2A) were
 	// silently skipped because the aggregated verdict had no Method. The
-	// message format is not evidence about the session, so the refusal adds
-	// no score.
+	// message format is not evidence about the session, so only a finding in
+	// its content adds score.
 	if trimmed := bytes.TrimSpace(msg); len(trimmed) > 0 && trimmed[0] == '[' {
 		denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPProtocol, mcpBatchReason, audit.BlockClassProtective)
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked batch request (not supported by MCP)\n")
+		if rec != nil && adaptiveCfg != nil && adaptiveCfg.Enabled && sc != nil && inputCfg != nil && inputCfg.Enabled {
+			if found, scored := refusedBatchFinding(opts, transportMCPHTTP, msg, sc, inputCfg.Action, inputCfg.OnParseError, redactionCfg.Matcher != nil); scored {
+				_, _ = fmt.Fprintf(logW, "pipelock: input: refused batch contained %s\n", joinInputVerdictReasons(found))
+				recordAdaptiveSignal(session.SignalBlock)
+			}
+		}
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{
 			ID:           frame.ID,

@@ -41,6 +41,11 @@ func TestNeutralRefusalBesideOtherGates(t *testing.T) {
 					if got := e.neutralInputRefusal(c.verdict, config.ActionBlock, baseline); got != want {
 						t.Errorf("neutral = %t, want %t", got, want)
 					}
+					// An escalated session raised the warning itself, so the
+					// refusal keeps interrupting the clean-request streak.
+					if e.neutralInputRefusal(c.verdict, config.ActionWarn, baseline) {
+						t.Error("upgraded warning beside another gate was neutral")
+					}
 				})
 			}
 		}

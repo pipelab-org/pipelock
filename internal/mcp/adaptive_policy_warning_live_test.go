@@ -316,6 +316,24 @@ func TestMCPBatchRefusalsPreserveAdaptiveLevel(t *testing.T) {
 			if !send(recoveryToolCall(20, "lookup", "observation-marker")) {
 				t.Error("warned call after refused batches was blocked")
 			}
+			// Content counts as it would in a single call: a warned match adds
+			// nothing, and a credential scores even beside a malformed element.
+			if send("[" + recoveryToolCall(21, "lookup", "observation-marker") + "]") {
+				t.Fatal("batch with a warned match was delivered")
+			}
+			if rec.ThreatScore() != 0 {
+				t.Errorf("batch with a warned match scored %v", rec.ThreatScore())
+			}
+			credential := "AKIA" + strings.Repeat("F", 16)
+			if send("[" + recoveryToolCall(22, "lookup", credential) + ",7]") {
+				t.Fatal("batch with a credential was delivered")
+			}
+			if score := rec.ThreatScore(); score != session.SignalPoints[session.SignalBlock] {
+				t.Errorf("batch with a credential scored %v", score)
+			}
+			if strings.Contains(log.String(), credential) {
+				t.Error("credential was written to the log")
+			}
 		})
 	}
 }

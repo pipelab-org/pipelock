@@ -222,6 +222,31 @@ func preRedactionBlock(verdict InputVerdict, configuredAction string) bool {
 	return inputVerdictEffectiveAction(reduced, configuredAction) == config.ActionBlock
 }
 
+// refusedBatchFinding scans a JSON-RPC batch that is refused for its format and
+// reports whether its content alone would have been a scored block. The refusal
+// does not depend on it: a secret in the batch must still count, and the
+// format, wording or entropy on its own must not.
+func refusedBatchFinding(opts MCPProxyOpts, transport string, line []byte, sc *scanner.Scanner, action, onParseError string, redacting bool) (InputVerdict, bool) {
+	ctx := opts.warnContext()
+	wc := scanner.DLPWarnContextFromCtx(ctx)
+	if wc.Transport == "" {
+		wc.Transport = transport
+	}
+	v := scanRequestForAgent(scanner.WithDLPWarnContext(ctx, wc), line, sc, action, onParseError, opts.addressProtectionAgent())
+	// An unreadable element is part of the unsupported format, not a finding.
+	v.Error = ""
+	if len(v.Matches) == 0 && len(v.Inject) == 0 && len(v.URLFindings) == 0 && len(v.AddressFindings) == 0 {
+		return v, false
+	}
+	if v.IsWordingOnly() || v.IsEntropyOnly() || v.IsInformationalCardRuns() {
+		return v, false
+	}
+	if redacting && !preRedactionBlock(v, action) {
+		return v, false
+	}
+	return v, auditContentAction(opts.auditMode(), v, action) == config.ActionBlock
+}
+
 func inputVerdictEffectiveAction(verdict InputVerdict, configuredAction string) string {
 	if verdict.Error != "" {
 		return config.ActionBlock

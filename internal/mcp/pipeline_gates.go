@@ -234,6 +234,13 @@ func (e MCPInputEvaluation) neutralInputRefusal(content InputVerdict, scoringAct
 		(e.A2AEffectiveAction != "" && !e.A2AResult.IsWordingOnly()) {
 		return false
 	}
+	// An observation only leaves an enforced wording refusal alone. When the
+	// refusal is a warning raised by an escalated session, the observation is
+	// part of that warning and must still interrupt the clean-request streak.
+	if scoringAction == config.ActionWarn &&
+		(e.BindingAction != "" || e.ChainAction != "" || baselineAction != "" || (!e.DoWAllowed && e.DoWAction != "")) {
+		return false
+	}
 	if !e.PolicyVerdict.Matched {
 		return true
 	}
