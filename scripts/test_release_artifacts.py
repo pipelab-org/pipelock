@@ -13,6 +13,7 @@ that introduced the drift.
 from __future__ import annotations
 
 import copy
+import json
 import os
 import re
 import subprocess
@@ -1173,7 +1174,6 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertLess(bundle, promotion)
         self.assertIn('crane copy --no-clobber "${repository}@${index_digest}"', self.workflow)
         self.assertIn('crane copy --no-clobber "${repository}@${digest}" "$target"', self.workflow)
-        self.assertIn("grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+$'", self.workflow)
         runs = self._job_runs("release-promote")
         image_promotion = dict(runs)["Promote verified image manifests"]
         publish_job_runs = self._job_runs("release-publish")
@@ -1289,8 +1289,49 @@ class TestReleaseArtifacts(unittest.TestCase):
                     self.assertIn("release-receipt-check", job["needs"])
         self.assertEqual(sites, 2)
 
+    @staticmethod
+    def _stub_releases(work: Path, public) -> str:
+        """Install the real newest-release script beside a listing of public releases; return a gh stub case for it.
+        None makes the listing fail, and a string is served as it is."""
+        import shutil
+        (work / "scripts").mkdir(exist_ok=True)
+        shutil.copy(ROOT / "scripts/release-is-newest.sh", work / "scripts")
+        pages = public if isinstance(public, str) else "".join(
+            json.dumps([{"tag_name": t, "draft": False, "prerelease": "-" in t}]) for t in public or ()) or "[]"
+        (work / "releases.json").write_text(pages)
+        fail = "exit 1" if public is None else f"cat '{work}/releases.json'"
+        return f'"api --paginate repos/o/r/releases?per_page=100") {fail};;'
+
+    def test_newest_release_is_judged_by_public_stable_releases(self) -> None:
+        import tempfile
+
+        def newest(tag, listing):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                case = self._stub_releases(work, listing)
+                (work / "gh").write_text(f'#!/bin/bash\ncase "$*" in {case} *) exit 3;; esac\n')
+                (work / "gh").chmod(0o755)
+                env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r")
+                res = subprocess.run(["bash", str(work / "scripts/release-is-newest.sh"), tag], env=env, capture_output=True, text=True)
+                return res.returncode, res.stdout.strip()
+
+        draft = json.dumps([{"tag_name": "v3.10.0", "draft": True, "prerelease": False}, {"tag_name": "v3.11.0", "draft": False, "prerelease": True}])
+        for tag, listing, want in (
+            ("v3.9.1", ("v3.9.0", "v3.8.0"), "true"), ("v3.9.0", ("v3.9.0",), "true"), ("v3.10.0", ("v3.9.9",), "true"),
+            ("v3.9.1", ("v3.10.0", "v3.9.0"), "false"), ("v3.9.1", ("v3.9.0", "v4.0.0"), "false"),
+            ("v3.9.1", (), "true"),                    # the first release
+            ("v3.9.1", draft, "true"),                 # a newer release that never went public
+            ("v3.9.1", ("v4.0.0-rc.1", "verifier-v9.0.0", "v3"), "true"),
+            ("v4.0.0-rc.1", ("v3.9.0",), "false"), ("v3", (), "false"), ("main", (), "false"),
+        ):
+            self.assertEqual(newest(tag, listing), (0, want), (tag, listing))
+        for listing in (None, "", "not json", '{"message": "Bad credentials"}', "[{}]{}"):
+            code, out = newest("v3.9.1", listing)
+            self.assertNotEqual(code, 0, listing)
+            self.assertEqual(out, "", listing)
+
     def test_container_latest_moves_last_and_only_to_a_public_newest_release(self) -> None:
-        """Run the real step against stub gh, git and crane."""
+        """Run the real step against stub gh and crane."""
         import tempfile
         job = load_workflow(WORKFLOW)["jobs"]["release-point-latest"]
         self.assertEqual(job["needs"], ["release-build", "release-publish"])
@@ -1313,10 +1354,8 @@ class TestReleaseArtifacts(unittest.TestCase):
                     if init is not None:
                         (work / f"{name}:latest").write_text(init)
                     (work / f"{name}@{d}").write_text(d)
-                listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in tags)
                 stubs = {
-                    "gh": f'case "$*" in "api repos/o/r/releases/tags/{tag} "*) [ {public} = missing ] && exit 1; echo {public};; *) exit 3;; esac',
-                    "git": f"cat <<'EOF'\n{listing}\nEOF",
+                    "gh": f'case "$*" in {self._stub_releases(work, tags)} "api repos/o/r/releases/tags/{tag} "*) [ {public} = missing ] && exit 1; echo {public};; *) exit 3;; esac',
                     "crane": 'f() { echo "$WORK/${1#ghcr.io/x/}"; }\ncase "$1" in digest) cat "$(f "$2")";; copy) echo "copy $2 $3" >> "$WORK/copies"; cp "$(f "$2")" "$(f "$3")";; esac',
                 }
                 (work / "bin").mkdir()
@@ -1343,20 +1382,18 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual((code, latest, len(copies)), (0, list(digest.values()), 2))
         self.assertEqual(move(tags=("v9.9.9", "v9.10.0"))[:2], (0, old))   # an older patch
         self.assertEqual(move(tag="v9.9.9-rc.1")[:2], (0, old))
-        for kw in ({"public": "false"}, {"public": "missing"}, {"tags": ("junk",)}, {"version_ok": False},
+        for kw in ({"public": "false"}, {"public": "missing"}, {"tags": None}, {"version_ok": False},
                    {"image_namespace": ""}, {"image_namespace": "ghcr.io/Bad/Path"}, {"pipelock_digest": ""}):
             code, latest, _, output = move(**kw)
             self.assertNotEqual(code, 0, kw)
             self.assertEqual(latest, old, kw)
-            if kw == {"tags": ("junk",)}:
-                self.assertIn("could not determine newest stable release tag", output)
             if kw == {"pipelock_digest": ""}:
                 self.assertIn("invalid index digest", output)
             if "image_namespace" in kw:
                 self.assertIn("IMAGE_NAMESPACE is not a registry namespace", output)
 
     def test_homebrew_step_handles_prereleases_first_release_and_reruns(self) -> None:
-        """Run the real Publish Homebrew formula step against stub git and gh."""
+        """Run the real Publish Homebrew formula step against a stub gh."""
         import base64
         import tempfile
         script = dict(self._job_runs("release-publish"))["Publish Homebrew formula"]
@@ -1373,10 +1410,10 @@ class TestReleaseArtifacts(unittest.TestCase):
                 (work / "existing.json").write_text(
                     '{"sha":"deadbeef","content":"' + existing_b64 + '\\n"}\n'
                 )
-                listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in tags)
                 gh_stub = f"""#!/bin/bash
-echo "gh $*" >> "$WORK/log"
+[ "$2" = --paginate ] || echo "gh $*" >> "$WORK/log"
 case "$*" in
+  {self._stub_releases(work, tags)}
   "api repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb?ref=main")
     case "{tap_state}" in
       404) echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
@@ -1391,12 +1428,10 @@ case "$*" in
 esac
 """
                 (work / "bin").mkdir()
-                (work / "bin/git").write_text(f"#!/bin/bash\ncat <<'EOF'\n{listing}\nEOF\n")
-                (work / "bin/git").chmod(0o755)
                 (work / "bin/gh").write_text(gh_stub)
                 (work / "bin/gh").chmod(0o755)
                 env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work),
-                           RUNNER_TEMP=str(work), TAG_NAME=tag)
+                           RUNNER_TEMP=str(work), TAG_NAME=tag, GITHUB_REPOSITORY="o/r", RELEASE_READ_TOKEN="x")
                 res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
                 log = (work / "log").read_text() if (work / "log").exists() else ""
                 return res.returncode, log, res.stdout + res.stderr
@@ -1407,11 +1442,10 @@ esac
         # Older patch: succeeds cleanly without touching Homebrew.
         code, log, _ = run_brew(tag="v9.9.8", tags=("v9.9.8", "v9.9.9"))
         self.assertEqual((code, log), (0, ""))
-        # Unparseable/empty stable tags on a stable release: fails closed with diagnostic.
-        code, log, output = run_brew(tag="v9.9.9", tags=("junk",))
+        # An unreadable release listing: fails closed.
+        code, log, _ = run_brew(tag="v9.9.9", tags=None)
         self.assertNotEqual(code, 0)
         self.assertEqual(log, "")
-        self.assertIn("could not determine newest stable release tag", output)
         # First stable release (tap formula missing / 404): creates Formula/pipelock.rb.
         code, log, _ = run_brew(tap_state="404")
         self.assertEqual(code, 0)
@@ -1450,16 +1484,13 @@ case "$*" in
 esac
 """
         def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false", draft_before="true",
-                         tag="v9.9.9", remote_tags=("v9.9.8", "v9.9.9", "v10.0.0-rc.1")):
+                         tag="v9.9.9", public=("v9.9.8", "v10.0.0-rc.1")):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
             (work / "bin").mkdir()
             (work / "scripts").mkdir()
-            (work / "bin" / "gh").write_text(stub.replace("v9.9.9", tag))
+            (work / "bin" / "gh").write_text(stub.replace("v9.9.9", tag).replace('case "$*" in\n', 'case "$*" in\n' + self._stub_releases(work, public) + "\n", 1))
             (work / "bin" / "gh").chmod(0o755)
-            listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in remote_tags or ())
-            (work / "bin" / "git").write_text(f"#!/bin/bash\n[ {len(remote_tags or ())} -gt 0 ] || exit 128\ncat <<'EOF'\n{listing}\nEOF\n")
-            (work / "bin" / "git").chmod(0o755)
             (work / "scripts" / "release-bind-draft.sh").write_text("#!/bin/bash\n")
             (work / "scripts" / "release-bind-draft.sh").chmod(0o755)
             (work / "state").mkdir()
@@ -1482,17 +1513,15 @@ esac
         code, log = run_fragment("101")
         self.assertEqual(code, 0, log)
         self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false -f make_latest=true", log)
-        # Only the newest stable tag becomes the latest release.
-        for tag, tags in (("v9.8.5", ("v9.8.5", "v9.9.9")), ("v10.0.0-rc.1", ("v9.9.9", "v10.0.0-rc.1")),
-                          ("v0.1.0-rc.1", ("v0.1.0-rc.1",))):
-            code, log = run_fragment("101", tag_of_id=tag, tag_after=tag, tag=tag, remote_tags=tags)
+        # Only the newest stable version becomes the latest release.
+        for tag, public in (("v9.8.5", ("v9.9.9",)), ("v10.0.0-rc.1", ("v9.9.9",)), ("v0.1.0-rc.1", ())):
+            code, log = run_fragment("101", tag_of_id=tag, tag_after=tag, tag=tag, public=public)
             self.assertEqual(code, 0, log)
             self.assertIn("-F draft=false -f make_latest=false", log, tag)
-        # Unreadable or stable-less tags on a stable release publish nothing.
-        for bad_tags in (None, ("junk",)):
-            code, log = run_fragment("101", remote_tags=bad_tags)
-            self.assertNotEqual(code, 0, bad_tags)
-            self.assertNotIn("draft=false", log, bad_tags)
+        # An unreadable release listing publishes nothing.
+        code, log = run_fragment("101", public=None)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("draft=false", log)
         self.assertNotIn("release edit", log)
         self.assertEqual(log.count("gh release view"), 1)
         self.assertNotIn("draft=true", log)
@@ -1856,10 +1885,8 @@ esac
         )
         self.assertIn('test "$chart_app_version" = "$app_version"', self.workflow)
         homebrew = dict(publish_runs)["Publish Homebrew formula"]
-        self.assertIn("git ls-remote --tags --refs origin 'refs/tags/v*'", homebrew)
-        self.assertIn('if [[ "$version" != "$newest_stable" ]]; then', homebrew)
         self.assertLess(
-            homebrew.index('if [[ "$version" != "$newest_stable" ]]; then'),
+            homebrew.index('newest="$(GH_TOKEN="$RELEASE_READ_TOKEN" scripts/release-is-newest.sh "$TAG_NAME")"'),
             homebrew.index("gh api --method PUT"),
         )
         digest_vars = {

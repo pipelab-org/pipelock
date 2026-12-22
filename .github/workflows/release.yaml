@@ -1253,7 +1253,7 @@ jobs:
           set -euo pipefail
           promote_image() {
             local repository="$1" index_digest="$2" version="${TAG#v}"
-            local tags existing latest_digest
+            local tags existing
             tags="$(crane ls "$repository")" || { echo "::error::could not list tags for ${repository}"; exit 1; }
             if grep -Fxq "$version" <<<"$tags"; then
               existing="$(crane digest "${repository}:${version}")"
@@ -1532,8 +1532,8 @@ jobs:
             echo "If this creates the GHCR chart package, make it public under Package settings before sharing the install command."
           } >>"$GITHUB_STEP_SUMMARY"
 
-  # The consumer-facing publishes: the Homebrew formula, the GitHub Release
-  # leaving draft (which is what `pipelock update` reads), and the floating
+  # The consumer-facing publishes: the GitHub Release leaving draft (which is
+  # what `pipelock update` reads), then the Homebrew formula and the floating
   # major tag. They wait for chart attestation and publication so either
   # failure stops the release while it is still a draft. The job holds no signing permissions
   # and needs no environment approval: it runs only after the approved
@@ -1687,20 +1687,10 @@ jobs:
           }
           jq -c '.[1]' <<< "$bound" > "$verify_dir/assets.json"
           # GitHub marks a newly published release as the latest one unless told
-          # otherwise, and installed copies update to the latest release. Only
-          # the newest stable tag may take it: not a prerelease, and not a patch
-          # for an older line.
-          version="${GITHUB_REF_NAME#v}"
-          if [[ "$version" == *-* ]]; then
-            newest_stable=""
-            make_latest=false
-          else
-            remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-            newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
-            test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
-            if [ "$version" = "$newest_stable" ]; then make_latest=true; else make_latest=false; fi
-          fi
-          echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest} (newest stable tag: ${newest_stable:-none})"
+          # otherwise, and installed copies update to the latest release. A
+          # prerelease or a patch for an older line must not take it.
+          make_latest="$(scripts/release-is-newest.sh "$GITHUB_REF_NAME")"
+          echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest}"
           # The downloaded bytes must hash to these GitHub-computed digests, so
           # what is checked is what this snapshot, and the one after
           # publication, names.
@@ -1747,18 +1737,13 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAG_NAME: ${{ github.ref_name }}
+          # The tap credential is only for the tap; releases are read with this one.
+          RELEASE_READ_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          version="${TAG_NAME#v}"
-          if [[ "$version" == *-* ]]; then
-            echo "Not updating Homebrew for prerelease ${TAG_NAME}"
-            exit 0
-          fi
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
-          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
-          if [[ "$version" != "$newest_stable" ]]; then
-            echo "Not updating Homebrew for ${TAG_NAME}; newest stable release is v${newest_stable}"
+          newest="$(GH_TOKEN="$RELEASE_READ_TOKEN" scripts/release-is-newest.sh "$TAG_NAME")"
+          if [ "$newest" != true ]; then
+            echo "Not updating Homebrew: ${TAG_NAME} is not the newest stable release"
             exit 0
           fi
           formula="dist/homebrew/Formula/pipelock.rb"
@@ -1837,7 +1822,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
-          fetch-depth: 0
+          persist-credentials: false
 
       - name: Install verified crane
         env:
@@ -1875,19 +1860,13 @@ jobs:
         run: |
           set -euo pipefail
           version="${TAG#v}"
-          if [[ "$version" == *-* ]]; then
-            echo "Not moving :latest: ${TAG} is a prerelease"
+          newest="$(scripts/release-is-newest.sh "$TAG")"
+          if [ "$newest" != true ]; then
+            echo "Not moving :latest: ${TAG} is not the newest stable release"
             exit 0
           fi
           public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.draft == false and .prerelease == false')" || public=unknown
           test "$public" = true || { echo "::error::${TAG} is not a public release (${public}); leaving :latest alone"; exit 1; }
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
-          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
-          if [[ "$version" != "$newest_stable" ]]; then
-            echo "Not moving :latest: ${TAG} is not the newest stable release"
-            exit 0
-          fi
           [[ "$IMAGE_NAMESPACE" =~ ^ghcr\.io/[a-z0-9-]+$ ]] || { echo "::error::IMAGE_NAMESPACE is not a registry namespace: '${IMAGE_NAMESPACE}'"; exit 1; }
           point_latest() {
             local repository="$1" index_digest="$2"
