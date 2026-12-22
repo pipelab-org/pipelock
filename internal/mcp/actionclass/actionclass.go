@@ -225,13 +225,32 @@ func NameHasWord(name string, words ...string) bool {
 	return false
 }
 
+// runRecordWords may follow a run noun in a name that only reads run records.
+// Any other word there could name an action (get_run_restart), so it keeps the
+// name as exec evidence. A missing word costs a refusal, never a protection.
+var runRecordWords = map[string]struct{}{
+	"annotation": {}, "annotations": {}, "artifact": {}, "artifacts": {},
+	"attempt": {}, "attempts": {}, "conclusion": {}, "count": {}, "data": {},
+	"detail": {}, "details": {}, "duration": {}, "error": {}, "errors": {},
+	"event": {}, "events": {}, "group": {}, "groups": {}, "history": {},
+	"id": {}, "ids": {}, "info": {}, "job": {}, "jobs": {}, "label": {},
+	"labels": {}, "log": {}, "logs": {}, "metadata": {}, "metric": {},
+	"metrics": {}, "name": {}, "names": {}, "output": {}, "outputs": {},
+	"report": {}, "reports": {}, "result": {}, "results": {}, "state": {},
+	"status": {}, "statuses": {}, "step": {}, "steps": {}, "summary": {},
+	"tag": {}, "tags": {}, "timing": {}, "usage": {}, "version": {},
+	// Filters: list_runs_for_workflow, get_run_by_id.
+	"by": {}, "for": {}, "in": {}, "of": {}, "branch": {}, "commit": {},
+	"pipeline": {}, "project": {}, "repo": {}, "repository": {}, "user": {},
+	"workflow": {},
+}
+
 // ReadsRunRecords reports whether "run" in name is a noun, as in
 // get_run_status or list_pipeline_runs, so it is not evidence that the tool
 // executes something. The operation must lead with a read verb, use only the
-// listed run nouns, and contain no joining word that could introduce a second
-// operation (get_and_run). A run word in the server prefix isn't explained by
-// the operation. Callers must still check every other kind of execution
-// evidence.
+// listed run nouns, follow them only with record words, and contain no exec
+// word or joining word (get_and_run). A run word in the server prefix isn't
+// explained by the operation. Callers must still check the arguments.
 func ReadsRunRecords(name string) bool {
 	operation := OperationName(name)
 	if NameHasWord(strings.TrimSuffix(name, operation), "run") {
@@ -265,12 +284,20 @@ func ReadsRunRecords(name string) bool {
 		switch span.word {
 		case "run", "runs", "runner", "runners", "runtime", "runtimes", "runbook", "runbooks":
 			found = true
-		case "and", "then", "or", "to":
+			continue
+		case "and", "then", "or", "to",
+			// Tool-chain exec and persist words. That matcher splits names on
+			// punctuation only, so it misses them in camelCase (getCmdRun).
+			"bash", "cmd", "command", "eval", "exec", "execute", "powershell",
+			"sh", "shell", "spawn", "terminal", "zsh",
+			"autostart", "cron", "crontab", "launchctl", "launchd", "systemctl", "systemd":
 			return false
-		default:
-			if NameHasWord(span.word, "run") {
-				return false
-			}
+		}
+		if NameHasWord(span.word, "run") {
+			return false
+		}
+		if _, known := runRecordWords[span.word]; found && !known {
+			return false
 		}
 	}
 	return found

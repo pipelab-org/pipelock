@@ -7,8 +7,10 @@
 package chains
 
 import (
+	"encoding/json"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -50,6 +52,13 @@ var toolNameDelimiters = "_-.:"
 //  3. Match segments against keyword table (first match by priority wins)
 //  4. No match -> "unknown"
 func classifyTool(toolName string, cfg *config.ToolChainDetection) string {
+	return classifyToolCall(toolName, "", cfg)
+}
+
+// classifyToolCall is classifyTool for a call whose arguments are known. A name
+// that only reads run records (get_run_status) still counts as exec when the
+// arguments carry a command or a persistence change, or can't be parsed.
+func classifyToolCall(toolName, argHint string, cfg *config.ToolChainDetection) string {
 	if toolName == "" {
 		return categoryUnknown
 	}
@@ -64,7 +73,8 @@ func classifyTool(toolName string, cfg *config.ToolChainDetection) string {
 	segments := splitToolName(toolName)
 
 	// Match segments against keyword table using priority order.
-	return matchByPriority(segments, actionclass.ReadsRunRecords(toolName))
+	readsRunRecords := actionclass.ReadsRunRecords(toolName) && !hasExecArguments(argHint)
+	return matchByPriority(segments, readsRunRecords)
 }
 
 // classifyByOverride checks config-defined tool category overrides.
@@ -175,7 +185,39 @@ func ClassifyTool(toolName, argHint string, cfg *config.ToolChainDetection) stri
 	if cfg == nil {
 		cfg = &config.ToolChainDetection{}
 	}
-	return reclassifyByArgs(classifyTool(toolName, cfg), argHint)
+	return reclassifyByArgs(classifyToolCall(toolName, argHint, cfg), argHint)
+}
+
+// hasExecArguments reports whether arguments, or the whole JSON-RPC message
+// that carries them, hold an execution key or a persistence command. Arguments
+// that can't be parsed can't rule either out.
+func hasExecArguments(argHint string) bool {
+	if argHint == "" {
+		return false
+	}
+	var decoded any
+	if err := json.Unmarshal([]byte(argHint), &decoded); err != nil {
+		return true
+	}
+	return persistArgPattern.MatchString(argHint) || hasExecKey(decoded)
+}
+
+func hasExecKey(value any) bool {
+	switch typed := value.(type) {
+	case map[string]any:
+		for key, child := range typed {
+			switch strings.ToLower(key) {
+			case "command", "cmd", "script", "shell", "program", "argv":
+				return true
+			}
+			if hasExecKey(child) {
+				return true
+			}
+		}
+	case []any:
+		return slices.ContainsFunc(typed, hasExecKey)
+	}
+	return false
 }
 
 // persistArgPattern matches persistence commands in tool arguments.

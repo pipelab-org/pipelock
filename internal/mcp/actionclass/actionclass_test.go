@@ -169,8 +169,20 @@ func TestReadsRunRecords(t *testing.T) {
 		// An acronym split must not hide a joined spelling.
 		{"get_run_RUNscript", false},
 		{"getRunRUNscript", false},
+		{"getRUNscriptRun", false},
 		// An interior coincidence is not a run word.
-		{"get_run_prune_history", true},
+		{"get_prune_run_history", true},
+		{"list_runs_for_workflow", true},
+		{"listWorkflowRunArtifacts", true},
+		// An unknown word after "run" could be an action.
+		{"get_run_restart", false},
+		{"get_run_script", false},
+		{"get_run_prune_history", false},
+		// Exec and persist words count in camelCase too.
+		{"getRunEval", false},
+		{"getCmdRun", false},
+		{"listSpawnRuns", false},
+		{"getCrontabRuns", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

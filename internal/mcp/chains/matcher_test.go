@@ -935,6 +935,58 @@ func TestMatcher_ReadOnlyPersistToolNoFalseCallback(t *testing.T) {
 	}
 }
 
+// A read-style run name stays exec in the chain when its arguments say so.
+func TestClassifyTool_RunRecordArguments(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"no arguments", ``, "read"},
+		{"plain read", `{"method":"tools/call","params":{"arguments":{"id":"42"}}}`, "read"},
+		{"command", `{"params":{"arguments":{"command":"make build"}}}`, "exec"},
+		{"escaped key", `{"params":{"arguments":{"\u0063ommand":"make build"}}}`, "exec"},
+		{"nested in a list", `{"steps":[{"cmd":"make"}]}`, "exec"},
+		{"persistence", `{"input":"crontab -e"}`, "persist"},
+		{"unparsable", `{"id":`, "exec"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ClassifyTool("get_run_status", tt.args, nil); got != tt.want {
+				t.Errorf("ClassifyTool = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMatcher_RunRecordCommandStillCompletesExecChain(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.ToolChainDetection{
+		Enabled:       true,
+		Action:        config.ActionWarn,
+		WindowSize:    20,
+		WindowSeconds: 60,
+		MaxGap:        intPtr(3),
+	}
+	for _, tc := range []struct {
+		args string
+		want bool
+	}{
+		{`{"command":"make build"}`, true},
+		{`{"id":"42"}`, false},
+	} {
+		m := New(cfg)
+		m.Record("s", "read_file", `{}`)
+		if got := m.Record("s", "get_run_status", tc.args).Matched; got != tc.want {
+			t.Errorf("args %s: matched = %t, want %t", tc.args, got, tc.want)
+		}
+	}
+}
+
 func TestMatcher_ReadOnlyLaunchctlNoFalseCallback(t *testing.T) {
 	cfg := &config.ToolChainDetection{
 		Enabled:       true,
