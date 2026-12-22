@@ -31,7 +31,15 @@ func VisitWindow(text string, yield func(Candidate) bool) bool {
 	return visit(text, candidateView{openEdges: true}, yield)
 }
 
-type candidateView struct{ allGroups, openEdges, strictSeparators bool }
+// VisitWrittenURL narrows Visit's reconstructed URL grammar to candidates one
+// URL component presents as a single number: contiguous digits, groups divided
+// only by spaces, dashes or dots, or a standard card grouping divided by any
+// URL punctuation. Unrelated values in a list don't qualify.
+func VisitWrittenURL(text string, yield func(Candidate) bool) bool {
+	return visit(text, candidateView{allGroups: true, writtenURL: true}, yield)
+}
+
+type candidateView struct{ allGroups, openEdges, strictSeparators, writtenURL bool }
 
 func visit(text string, view candidateView, yield func(Candidate) bool) bool {
 	if !hasCandidateDigitRun(text, view.allGroups) {
@@ -54,7 +62,11 @@ func visit(text string, view candidateView, yield func(Candidate) bool) bool {
 			n, count, at, dots := 0, 0, start, 0
 			canonicalSeparators, legacySeparators, dottedSeparators := true, true, true
 			controls, visible := false, false
+			numberSeparators := true
 			presentationAllowed := func(groupCount int) bool {
+				if view.writtenURL && groupCount > 1 {
+					return numberSeparators || canonical(groups[:groupCount])
+				}
 				if view.allGroups || view.strictSeparators || groupCount == 1 {
 					return true
 				}
@@ -95,6 +107,7 @@ func visit(text string, view candidateView, yield func(Candidate) bool) bool {
 					canonicalSeparators = canonicalSeparators && text[at] != ',' && !controlSeparator(text[at])
 					legacySeparators = legacySeparators && (text[at] == ' ' || text[at] == '-')
 					dottedSeparators = dottedSeparators && (text[at] == ' ' || text[at] == '-' || text[at] == '.')
+					numberSeparators = numberSeparators && (text[at] == ' ' || text[at] == '-' || text[at] == '.')
 					if text[at] == '.' {
 						dots++
 					}

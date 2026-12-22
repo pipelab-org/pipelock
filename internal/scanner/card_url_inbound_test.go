@@ -1,0 +1,77 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"encoding/base64"
+	"net/url"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/cardtest"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+// A received URL carries many unrelated identifiers. Joining two of them can
+// pass the issuer and checksum tests by chance, so a join alone is evidence to
+// record, not a card. Outbound text keeps blocking the same joins because an
+// agent can choose the split.
+func TestCardURLInboundJoins(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	pan := cardtest.Issuer("4019", 16)
+	a, b := pan[:8], pan[8:]
+	const base = "https://ads.vendor.example/request?"
+	for _, tc := range []struct {
+		name, text string
+		block      bool
+	}{
+		{"escaped identifier list", base + "ids=" + a + "%2C" + b + "&format=html", false},
+		{"raw identifier list", base + "ids=" + a + "," + b + "&format=html", false},
+		{"list in a longer list", base + "ids=" + a + "%2C" + b + "%2C31780001", false},
+		{"semicolon list", base + "ids=" + a + "%3B" + b, false},
+		{"pipe list", base + "ids=" + a + "%7C" + b, false},
+		{"separate parameters", base + "slot=" + a + "&unit=" + b, false},
+		{"uneven parameters", base + "slot=" + pan[:10] + "&unit=" + pan[10:], false},
+		{"path and query", "https://ads.vendor.example/" + a + "?unit=" + b, false},
+		{"path segments", "https://ads.vendor.example/" + a + "/" + b, false},
+		{"malformed URL", "https://ads.vendor.example/%ZZ?slot=" + a + "&unit=" + b, false},
+		{"country code is not a card key", base + "cc=DE&ids=" + a + "%2C" + b, false},
+		{"nested encoded URL", base + "u=" + url.QueryEscape(base+"ids="+a+"%2C"+b), false},
+
+		{"contiguous value", base + "n=" + pan, true},
+		{"contiguous beside a list", base + "ids=" + a + "%2C" + b + "&n=" + pan, true},
+		{"contiguous list item", base + "ids=31780001%2C" + pan, true},
+		{"escaped digit", base + "n=%34" + pan[1:], true},
+		{"contiguous path", "https://ads.vendor.example/" + pan, true},
+		{"fragment", "https://ads.vendor.example/#" + pan, true},
+		{"base64 value", base + "n=" + base64.StdEncoding.EncodeToString([]byte(pan)), true},
+		{"dashed value", base + "n=" + cardtest.Grouped(pan, "-"), true},
+		{"dashed pair", base + "n=" + a + "-" + b, true},
+		{"dotted pair", base + "n=" + a + "." + b, true},
+		{"line break inside a value", base + "n=" + a + "%0A" + b, true},
+		{"standard groups in a list", base + "n=" + cardtest.Grouped(pan, "%2C"), true},
+		{"standard groups in parameters", base + "a=" + pan[:4] + "&b=" + pan[4:8] + "&c=" + pan[8:12] + "&d=" + pan[12:], true},
+		{"payment key list", base + "card=" + a + "%2C" + b, true},
+		{"payment key parameters", base + "cc_number=" + a + "&rest=" + b, true},
+		{"payment word before the URL", "credit card " + base + "a=" + a + "&b=" + b, true},
+		{"payment word in the path", "https://pay.vendor.example/credit-card?a=" + a + "&b=" + b, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			text := "1. [GET] " + tc.text + " => [200]"
+			in := s.ScanTextForDLPInbound(t.Context(), text)
+			if in.Incomplete || in.Clean == tc.block {
+				t.Fatalf("inbound block=%v, want %v: %+v", !in.Clean, tc.block, in)
+			}
+			if !tc.block && len(in.InformationalMatches) == 0 {
+				t.Error("inbound join left no record")
+			}
+			if out := s.ScanTextForDLP(t.Context(), text); out.Clean {
+				t.Error("outbound join stopped blocking")
+			}
+		})
+	}
+}
