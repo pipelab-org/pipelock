@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -301,6 +302,37 @@ func TestTaintOrdinaryReadMCPHTTPEndpointToolCalls(t *testing.T) {
 	}
 }
 
+// An endpoint whose own path is protected keeps the publish hold for calls the
+// classifier recognizes. Reads and protocol messages to it stay available.
+func TestTaintOrdinaryReadProtectedMCPHTTPEndpoint(t *testing.T) {
+	const endpoint = "https://mcp.vendor.example/protected/mcp"
+	cfg := config.Defaults()
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	cfg.Taint.MCPHTTPEndpoints = []string{endpoint}
+	cfg.Taint.ProtectedPaths = []string{"*/protected/*"}
+	for name, tc := range map[string]struct {
+		body string
+		want session.PolicyDecision
+	}{
+		"publish":    {`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"create_item","arguments":{"title":"x"}}}`, session.PolicyAsk},
+		"unknown":    {`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":{"id":"1"}}}`, session.PolicyAsk},
+		"read":       {`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_items","arguments":{}}}`, session.PolicyAllow},
+		"initialize": {`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`, session.PolicyAllow},
+	} {
+		t.Run(name, func(t *testing.T) {
+			rec := &SessionState{}
+			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+				URL: "https://untrusted.example/page", Kind: "http_response", Level: session.TaintExternalUntrusted,
+			}})
+			got := evaluateHTTPRequestTaint(cfg, rec, newMCPHTTPTestRequest(t, endpoint, tc.body), []byte(tc.body), &forwardTaskAction{subject: "forward:test"}, false)
+			if got.Result.Decision != tc.want {
+				t.Fatalf("class=%s sensitivity=%s decision=%s (%s), want %s", got.ActionClass, got.Sensitivity, got.Result.Decision, got.Result.Reason, tc.want)
+			}
+		})
+	}
+}
+
 // The same two calls through the real forward proxy to a configured endpoint.
 func TestTaintOrdinaryReadMCPHTTPEndpointForward(t *testing.T) {
 	var upstreamCalls atomic.Int32
@@ -434,6 +466,64 @@ func TestReverseTaintRecheckedBeforeSendAndRecorded(t *testing.T) {
 			}
 			t.Fatal("no reverse allow receipt records the ordinary exposure")
 		})
+	}
+}
+
+// Exposure recorded while the required allow receipt is written still stops the
+// send, and the admitted action closes with a refused outcome.
+func TestReverseTaintRecheckedAfterRequiredReceipt(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.SessionProfiling.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	var hits atomic.Int32
+	rp, p, _ := newReverseParityHarness(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+	observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+	receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	intents := 0
+	receipts.emitter = receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: receipts.rec, PrivKey: receipts.priv,
+		OnReceipt: func(r *receipt.Receipt) {
+			if r.ActionRecord.DecisionPhase != receipt.DecisionPhaseIntent || r.ActionRecord.Verdict != config.ActionAllow {
+				return
+			}
+			intents++
+			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+				URL: "https://untrusted.vendor.example/other", Kind: "forward_response", Level: session.TaintExternalHostile,
+			}, PromptHit: true})
+		},
+	})
+	var emitter atomic.Pointer[receipt.Emitter]
+	emitter.Store(receipts.emitter)
+	rp.SetReceiptEmitter(&emitter)
+
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://api.vendor.example"+ordinaryRecordPath, strings.NewReader(ordinaryPutBody))
+	req.RemoteAddr = testRemoteAddrReverse
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if intents != 1 || w.Code != http.StatusForbidden || hits.Load() != 0 {
+		t.Fatalf("intents=%d status=%d hits=%d body=%s, want one intent and a refusal before send", intents, w.Code, hits.Load(), w.Body)
+	}
+	var admitted string
+	settled, refused := false, false
+	for _, r := range receipts.findReceipts(t) {
+		a := r.ActionRecord
+		switch {
+		case a.DecisionPhase == receipt.DecisionPhaseIntent && a.Verdict == config.ActionAllow:
+			admitted = a.ActionID
+		case a.DecisionPhase == receipt.DecisionPhaseOutcome && a.ActionID == admitted:
+			settled = strings.Contains(a.Pattern, "status=403") && strings.Contains(a.Pattern, "refused_before_send")
+		case a.Verdict == config.ActionBlock && a.Layer == "taint_policy":
+			refused = true
+		}
+	}
+	if admitted == "" || !settled || !refused {
+		t.Fatalf("admitted=%q settled=%v refused=%v, want the intent closed and a taint refusal recorded", admitted, settled, refused)
 	}
 }
 

@@ -431,16 +431,38 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassWrite, Sensitivity: pathClass.Sensitivity, ActionRef: pathClass.ActionRef, OverrideRefs: pathClass.OverrideRefs, Confident: false}
 	}
 
+	// Exec arguments outrank every publish result below, because a publish is
+	// held less often than an exec. A local write keeps its own class.
+	execArguments := func() ActionClassification {
+		sensitivity := SensitivityProtected
+		if command := firstMutatingMCPCommand(argsJSON); command != "" {
+			sensitivity = classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns)
+		}
+		return ActionClassification{Class: ActionClassExec, Sensitivity: sensitivity, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+	}
+	// References stay URL-only so existing overrides match as before; only the
+	// sensitivity carries a protected target.
+	genericPublish := ActionClassification{
+		Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity),
+		ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true,
+	}
+
 	// Explicit network mutation intent must retain publication protection even
 	// when the tool name or other arguments also describe a generic write.
 	if hasMutatingNetworkMethod(argsJSON) {
-		return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+		if hasExecIntent(argsJSON) {
+			return execArguments()
+		}
+		return genericPublish
 	}
 
 	if looksLikeWriteTool(name) || category == "write" || hasWriteIntent(argsJSON) {
 		// Layer 2: mutating writes sent to an external/remote MCP server are
 		// outbound state changes, not local workspace edits.
 		if opts.ExternalMCPServer {
+			if hasExecIntent(argsJSON) {
+				return execArguments()
+			}
 			return ActionClassification{
 				Class:        ActionClassPublish,
 				Sensitivity:  max(SensitivityElevated, pathClass.Sensitivity),
@@ -452,15 +474,12 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassWrite, Sensitivity: pathClass.Sensitivity, ActionRef: pathClass.ActionRef, OverrideRefs: pathClass.OverrideRefs, Confident: pathClass.Confident}
 	}
 
-	if looksLikePublishTool(toolName, argsJSON) || hasMutatingNetworkIntent(argsJSON) {
-		return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+	if hasExecIntent(argsJSON) {
+		return execArguments()
 	}
 
-	if hasExecIntent(argsJSON) {
-		if command := firstMutatingMCPCommand(argsJSON); command != "" {
-			return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
-		}
-		return ActionClassification{Class: ActionClassExec, Sensitivity: SensitivityProtected, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
+	if looksLikePublishTool(toolName, argsJSON) || hasMutatingNetworkIntent(argsJSON) {
+		return genericPublish
 	}
 
 	// Consider read and browse evidence after the effect checks, including
@@ -493,7 +512,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 	}
 	if browse {
 		if hasMutatingNetworkIntent(argsJSON) {
-			return ActionClassification{Class: ActionClassPublish, Sensitivity: SensitivityElevated, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
+			return genericPublish
 		}
 		return ActionClassification{Class: ActionClassBrowse, Sensitivity: SensitivityNormal, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
 	}

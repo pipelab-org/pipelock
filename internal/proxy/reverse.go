@@ -2001,6 +2001,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			_ = httpstream.Abort(r.Context(), flushErr)
 		}()
+		// Writing the required receipt can wait on storage. Check once more so
+		// exposure or airlock state that arrived meanwhile still stops the send,
+		// and close the admitted action with a refused outcome.
+		if denyReverseAirlock() || (denyReverseTaint != nil && denyReverseTaint()) {
+			outcomeTracker.Record(http.StatusForbidden, 0, "refused_before_send")
+			return
+		}
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
 	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {

@@ -498,6 +498,12 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	if mcpClassified {
 		decision.ActionClass = mcpClass.Class
 		decision.Sensitivity = mcpClass.Sensitivity
+		if mcpClass.Class == session.ActionClassPublish {
+			// The endpoint's own path can be protected too. Reads and protocol
+			// messages to it stay available.
+			endpoint := session.ClassifyPathSensitivityWithConfidence(parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{})
+			decision.Sensitivity = max(decision.Sensitivity, endpoint.Sensitivity)
+		}
 		decision.ActionRef = mcpClass.ActionRef
 		legacyRef = mcpClass.ActionRef
 		decision.LegacyActionRef = legacyRef
