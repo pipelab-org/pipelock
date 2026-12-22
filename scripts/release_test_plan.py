@@ -23,7 +23,8 @@ The earlier run counts only if all of this holds:
 Anything else, including any API or parse error, runs every shard. The reason
 goes to stderr. release.yaml asks again with --confirm just before it promotes
 anything, on every attempt, so a run of this commit that was retried, started or
-failed since then stops the release.
+failed since then stops the release. Promotion is the last decision: the jobs
+after it finish a release whose images are already out, and don't ask again.
 
 The record is GitHub's run history. A deleted run can't be seen, and deleting
 one takes write access to this repository. A pull request that edits this workflow runs the short set,
@@ -78,6 +79,11 @@ def job_name(suite: str, go: str, shard: str) -> str:
     return f"release-tests ({suite}, go{go}, {shard})"
 
 
+def workflow_file(run: dict) -> str:
+    """The run's workflow file. GitHub documents that its path can end in @<ref>."""
+    return run["path"].split("@", 1)[0]
+
+
 def listing(api: Api, path: str, key: str) -> list[dict]:
     """Every entry of a paged listing, or a refusal if it is incomplete or shifted."""
     entries: list[dict] = []
@@ -118,7 +124,7 @@ def proof(repo: str, sha: str, api: Api) -> int:
     on_commit = listing(api, f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
     runs = [
         run for run in on_commit
-        if run["path"] == WORKFLOW and run["event"] in PROOF_EVENTS and run["head_sha"] == sha
+        if workflow_file(run) == WORKFLOW and run["event"] in PROOF_EVENTS and run["head_sha"] == sha
         and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo
     ]
     if not runs:
@@ -140,7 +146,7 @@ def proof(repo: str, sha: str, api: Api) -> int:
     if complete is None:
         raise Refusal("no earlier run on this commit tested every shard")
     for run in on_commit:
-        if run["path"] != RELEASE_WORKFLOW:
+        if workflow_file(run) != RELEASE_WORKFLOW:
             continue
         for job in listing(api, f"repos/{repo}/actions/runs/{run['id']}/jobs?filter=all", "jobs"):
             # In a called workflow the name is "release-tests / release-tests (...)". Unfinished and never-started jobs say nothing yet.
@@ -188,7 +194,8 @@ def main(argv: list[str] | None = None, api: Api | None = None) -> int:
         found, reason = find_proof(args.repo, args.sha, api or gh_api)
         print(reason if found else f"::error::the test run this release reused no longer counts: {reason}. "
               "If GitHub could not be read, re-run the failed jobs. Otherwise delete this tag's draft release, "
-              "which a new build does not replace, and re-run all jobs, which tests every shard.", file=sys.stderr)
+              "which a new build does not replace, and re-run all jobs, which tests every shard. If images with this version "
+              "are already promoted, they can't be replaced: release a new version instead.", file=sys.stderr)
         return 0 if found else 1
     if args.event is None or args.ref is None:
         parser.error("--event and --ref are required without --confirm")

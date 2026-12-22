@@ -57,6 +57,7 @@ class Plan(unittest.TestCase):
     def test_a_clean_complete_run_on_the_same_commit_leaves_the_short_set(self):
         self.assertEqual(shards(), rp.SHORT)
         self.assertEqual(shards(get=api([dict(RUN, event="workflow_dispatch")])), rp.SHORT)
+        self.assertEqual(shards(get=api([dict(RUN, path=rp.WORKFLOW + "@refs/heads/main")])), rp.SHORT)
         self.assertIn("/actions/runs/7 already tested", rp.plan("push", TAG, SHA, REPO, api())[1])
 
     def test_only_a_tag_looks_for_proof(self):
@@ -69,7 +70,7 @@ class Plan(unittest.TestCase):
         self.assertEqual(len(looked), 1)
 
     def test_any_other_run_tests_every_shard(self):
-        changes = [{"path": ".github/workflows/ci.yaml"}, {"path": ".github/workflows/release.yaml"}, {"event": "pull_request"}, {"event": "schedule"},
+        changes = [{"path": ".github/workflows/ci.yaml"}, {"path": ".github/workflows/ci.yaml@refs/heads/main"}, {"path": "x" + rp.WORKFLOW}, {"path": ".github/workflows/release.yaml"}, {"event": "pull_request"}, {"event": "schedule"},
                    {"head_sha": "d" * 40}, {"repository": {"full_name": "x/pipelock"}}, {"head_repository": {"full_name": "x/pipelock"}},
                    {"conclusion": "failure"}, {"conclusion": "cancelled"}, {"conclusion": "timed_out"}, {"conclusion": "skipped"},
                    {"status": "in_progress", "conclusion": None}, {"run_attempt": 2}]
@@ -81,7 +82,7 @@ class Plan(unittest.TestCase):
     def test_a_failure_on_the_commit_is_not_hidden_by_another_green_run(self):
         for other in ({"conclusion": "failure"}, {"conclusion": "cancelled"}, {"run_attempt": 2}, {"status": "queued", "conclusion": None}):
             bad = dict(RUN, id=8, event="workflow_dispatch", **other)
-            for order in ([RUN, bad], [bad, RUN]):
+            for order in ([RUN, bad], [bad, RUN], [RUN, dict(bad, path=rp.WORKFLOW + "@refs/heads/main")]):
                 self.assertEqual(shards(get=api(order)), rp.SHARDS, other)
 
     def test_a_release_run_of_the_commit_that_failed_a_test_is_not_hidden(self):
@@ -93,6 +94,10 @@ class Plan(unittest.TestCase):
         for conclusion in ("failure", "cancelled", "timed_out", "startup_failure", "action_required"):
             for runs in ([release, RUN], [RUN, release]):
                 self.assertEqual(shards(get=api(runs, jobs_by_run={9: [job(conclusion)]})), rp.SHARDS, conclusion)
+        # GitHub documents run paths that end in the ref.
+        suffixed = dict(release, path=rp.RELEASE_WORKFLOW + "@" + TAG)
+        self.assertEqual(shards(get=api([RUN, suffixed], jobs_by_run={9: [job("failure")]})), rp.SHARDS)
+        self.assertEqual(shards(get=api([RUN, suffixed], jobs_by_run={9: [job("success")]})), rp.SHORT)
         # An earlier attempt counts although a later one passed.
         self.assertEqual(shards(get=api([RUN, release], jobs_by_run={9: [job("failure"), dict(job("success", attempt=2), id=2)]})), rp.SHARDS)
         # Other jobs, and tests that passed or have not run, change nothing.
@@ -210,7 +215,7 @@ class Plan(unittest.TestCase):
             code, said = confirm(api([*runs, release], jobs_by_run={9: own}))
             self.assertEqual(code, 1, runs)
             self.assertIn("::error::", said)
-            self.assertRegex(said, "delete this tag's draft release, .*re-run all jobs")
+            self.assertRegex(said, "delete this tag's draft release, .*re-run all jobs.*already promoted, .*release a new version")
         self.assertEqual(confirm(offline)[0], 1)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             rp.main(["--sha", SHA, "--repo", REPO], api())
