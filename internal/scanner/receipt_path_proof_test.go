@@ -238,6 +238,23 @@ func TestPathProofJoinsRunesAcrossEmptyPieces(t *testing.T) {
 	}
 }
 
+// Raw decoders skip line breaks, but the leading-run proof stops at one. With
+// known values loaded, a view that holds a line break is left to the scan.
+func TestPathProofLeavesLineBreaksToScan(t *testing.T) {
+	for _, secret := range []bool{false, true} {
+		s := inertTestScanner(t, secret)
+		for _, lineBreak := range []string{"%0A", "%0D%0A", "=0A", "=0D=0A"} {
+			for _, pair := range [][2]string{{"green beans", "sweet peas"}, {"note", " two"}, {"garden/", "notes!"}, {"https://garden.example/notes?q=a", "b"}} {
+				p := newPathProof(t.Context(), s.newInertVerdicts("", true, nil))
+				if got := p.proves(piecePath{p.piece(pair[0] + lineBreak), p.piece(pair[1])}); got == secret {
+					t.Errorf("known values %v, %q broken by %q: proved = %v", secret, pair, lineBreak, got)
+				}
+				p.release()
+			}
+		}
+	}
+}
+
 // TestPathViewsMatchWholeText compares every view derived piece by piece with
 // the transform of the whole text, wherever the pieces were cut.
 func TestPathViewsMatchWholeText(t *testing.T) {

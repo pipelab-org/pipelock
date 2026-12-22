@@ -431,6 +431,10 @@ func (p *pathProof) provesView(path piecePath, add func(piecePath) bool) bool {
 			}
 		}
 	}
+	// Raw base64 recovery skips line breaks, unlike leadingRunsInert.
+	if !matched && c.hasSecrets && strings.ContainsAny(text, "\r\n") {
+		return false
+	}
 	if c.hasSecrets {
 		if _, ok := p.secrets.run(p, path); !ok {
 			return false
@@ -1005,7 +1009,7 @@ func (p *pathProof) stepLeading(st pathLeadingState, piece string) (pathLeadingS
 		return st, true
 	}
 	for i := range len(piece) {
-		if b := piece[i]; !isBase64DataByte(b) && b != '\r' && b != '\n' {
+		if !isBase64DataByte(piece[i]) {
 			lead := st.text + piece[:i+1]
 			return pathLeadingState{done: true}, len(lead) <= inertViewMaxBytes &&
 				p.screen.leadingRunsInert(lead, inertTriggers{plusSlash: true, dashUnder: true})
