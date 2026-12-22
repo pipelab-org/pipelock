@@ -111,20 +111,23 @@ func TestLockExcludesUntilRelease(t *testing.T) {
 }
 
 func TestExecuteRefusesUnusableArguments(t *testing.T) {
-	out := filepath.Join(t.TempDir(), "out")
-	two := []string{"-binary", "a=/none", "-binary", "b=/none", "-out", out}
-	for name, args := range map[string][]string{
-		"one binary":        {"-binary", "a=/none", "-out", out},
-		"repeated label":    {"-binary", "a=/none", "-binary", "a=/none", "-out", out},
-		"bad label":         {"-binary", "a/b=/none", "-out", out},
-		"unknown flag":      append([]string{"-unknown"}, two...),
-		"unknown transport": append([]string{"-transports", "carrier"}, two...),
-		"unknown receipts":  append([]string{"-receipts", "some"}, two...),
-		"missing binary":    two,
+	pair := []string{"-binary", "a=/none", "-binary", "b=/none"}
+	for name, tc := range map[string]struct {
+		args []string
+		want string
+	}{
+		"one binary":        {pair[:2], "invalid arguments"},
+		"repeated label":    {[]string{"-binary", "a=/none", "-binary", "a=/none"}, "duplicate label"},
+		"bad label":         {[]string{"-binary", "a/b=/none"}, "expected label=path"},
+		"unknown flag":      {append([]string{"-unknown"}, pair...), "not defined: -unknown"},
+		"unknown transport": {append([]string{"-transports", "carrier"}, pair...), `unknown transport "carrier"`},
+		"unknown receipts":  {append([]string{"-receipts", "some"}, pair...), "unknown receipt mode"},
+		"missing binary":    {pair, "open /none"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			if err := execute(args); err == nil {
-				t.Fatal("accepted")
+			err := execute(append([]string{"-out", filepath.Join(t.TempDir(), "out")}, tc.args...))
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("error %v, want %q", err, tc.want)
 			}
 		})
 	}
