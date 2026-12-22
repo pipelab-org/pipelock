@@ -469,14 +469,14 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		e.mu.Unlock()
 		waitErr := ticket.Wait()
 		e.mu.Lock()
+		// The ticket alone settles this decision: it cannot confirm unless
+		// every earlier entry did, and a later write that failed meanwhile
+		// must not turn a confirmed receipt into a refusal.
 		if waitErr != nil {
 			if e.healthErr == nil {
 				e.healthErr = waitErr
 			}
 			return fmt.Errorf("record proxy_decision receipt: %w", waitErr)
-		}
-		if e.healthErr != nil {
-			return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, e.healthErr)
 		}
 	}
 	return nil
