@@ -222,7 +222,8 @@ class WorkflowGoPinTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             workflow_dir = pathlib.Path(directory)
             (workflow_dir / "release.yaml").write_text(
-                "jobs:\n  call-tests:\n    uses: './.github/workflows/called.yaml' # inline comment\n",
+                "jobs:\n  call-tests:\n    uses: './.github/workflows/called.yaml' # inline comment\n"
+                "  build:\n    steps:\n      - uses: actions/setup-go@pinned\n        with:\n          cache: false\n",
                 encoding="utf-8",
             )
             # A nested call, and one back to the start, so depth and cycles are both covered.
@@ -241,6 +242,7 @@ class WorkflowGoPinTest(unittest.TestCase):
                 policy.run(result)
             self.assertEqual(result.errors, [])
             self.assertEqual(len(result.failures), 1)
+            self.assertIn("nested.yaml job 'test' must explicitly disable", result.failures[0][1])
 
     def test_script_pins_match_the_workflow_each_script_names(self) -> None:
         workflow_names = {p.name for p in WORKFLOW_DIR.glob("*.y*ml")}

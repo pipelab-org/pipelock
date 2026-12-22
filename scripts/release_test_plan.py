@@ -17,7 +17,8 @@ The earlier run counts only if all of this holds:
   ended any other way, so a rerun never hides a failure;
 * every suite, Go version and shard has its own successful job in it;
 * no release run of this commit, this one's earlier attempts included, had one
-  of these test jobs end any other way.
+  of these test jobs end any other way. A release that failed elsewhere, such as
+  in packaging, says nothing about the tests.
 
 Anything else, including any API or parse error, runs every shard. The reason
 goes to stderr. A pull request that edits this workflow runs the short set,
@@ -33,6 +34,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 from typing import Callable
 
@@ -49,6 +51,10 @@ GO_VERSIONS = ("1.26.12", "1.27.5")
 SHORT = ("mcpsub-1",)
 PROOF_EVENTS = ("push", "workflow_dispatch")
 PAGE = 50
+# Slow answers must leave the plan job time to choose every shard instead: the
+# whole lookup and its last request together stay well inside its five minutes.
+LOOKUP_SECONDS = 120
+REQUEST_SECONDS = 30
 
 Api = Callable[[str], object]
 
@@ -58,7 +64,7 @@ class Refusal(Exception):
 
 
 def gh_api(path: str) -> object:
-    completed = subprocess.run(["gh", "api", "-X", "GET", path], check=True, capture_output=True, timeout=60)
+    completed = subprocess.run(["gh", "api", "-X", "GET", path], check=True, capture_output=True, timeout=REQUEST_SECONDS)
     return json.loads(completed.stdout)
 
 
@@ -143,8 +149,14 @@ def plan(event: str, ref: str, sha: str, repo: str, api: Api = gh_api) -> tuple[
         return SHORT, "a pull request checks this workflow with the short set"
     if event != "push" or not ref.startswith("refs/tags/"):
         return SHARDS, "testing every shard of this commit"
+    deadline = time.monotonic() + LOOKUP_SECONDS
+
+    def timed(path: str) -> object:
+        if time.monotonic() > deadline:
+            raise Refusal(f"GitHub took longer than {LOOKUP_SECONDS} seconds to answer")
+        return api(path)
     try:
-        run = proof(repo, sha, api)
+        run = proof(repo, sha, timed)
     except Refusal as refusal:
         return SHARDS, f"testing every shard: {refusal}"
     except Exception as error:  # noqa: BLE001 - any lookup failure means run everything

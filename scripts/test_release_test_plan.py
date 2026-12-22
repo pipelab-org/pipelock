@@ -165,6 +165,20 @@ class Plan(unittest.TestCase):
             raise OSError("offline")
         self.assertEqual(shards(get=broken), rp.SHARDS)
 
+    def test_a_slow_lookup_tests_every_shard_in_time(self):
+        clock = [0.0]
+
+        def slow(path):
+            clock[0] += rp.REQUEST_SECONDS
+            return api()(path)
+        with mock.patch.object(rp.time, "monotonic", lambda: clock[0]), mock.patch.object(rp, "LOOKUP_SECONDS", 45):
+            chosen, reason = rp.plan("push", TAG, SHA, REPO, slow)
+        self.assertEqual(chosen, rp.SHARDS)
+        self.assertIn("longer than", reason)
+        self.assertLessEqual(clock[0], 45 + rp.REQUEST_SECONDS)
+        # The real limits fit in the plan job with time left for its other steps.
+        self.assertLessEqual(rp.LOOKUP_SECONDS + rp.REQUEST_SECONDS, 60 * Wiring.load("release-tests.yaml")["jobs"]["plan"]["timeout-minutes"] / 2)
+
     def test_output_is_one_json_line(self):
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(rp, "gh_api", side_effect=OSError):
@@ -174,10 +188,13 @@ class Plan(unittest.TestCase):
 
 
 class Wiring(unittest.TestCase):
-    def setUp(self):
+    @staticmethod
+    def load(name):
         import yaml
-        load = lambda name: yaml.load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"), Loader=WorkflowLoader)  # noqa: E731
-        self.tests, self.release = load("release-tests.yaml"), load("release.yaml")["jobs"]
+        return yaml.load((ROOT / ".github/workflows" / name).read_text(encoding="utf-8"), Loader=WorkflowLoader)
+
+    def setUp(self):
+        self.tests, self.release = self.load("release-tests.yaml"), self.load("release.yaml")["jobs"]
         self.job = self.tests["jobs"]["release-tests"]
 
     def test_the_matrix_and_job_names_are_the_ones_proof_looks_for(self):
