@@ -511,6 +511,19 @@ func TestIsNewer(t *testing.T) {
 		{"0.0.0-dev.unknown-date.g680cd0614d2e", "v2.8.0", true},
 		{"0.0.0-dev.20260721.g680cd0614d2e", "v2.8.0", true},
 		{"0.0.0-dev.20260721.g680cd0614d2e.dirty", "v2.8.0", true},
+		{"3.9.1-preview.1", "v3.9.1", true}, // a prerelease is older than its release
+		{"3.9.1-preview.202612221704.g490ee1703e", "v3.9.1", true},
+		{"3.9.1-rc.2", "v3.9.1", true},
+		{"3.9.1-rc.2.dirty", "v3.9.1", true},
+		{"3.9.1-rc.2", "v3.9.1-rc.10", true},
+		{"3.9.1-rc.10", "v3.9.1-rc.2", false},
+		{"v3.9.1", "v3.9.1-rc.2", false}, // never back to a prerelease
+		{"3.9.1-preview.1", "v3.9.0", false},
+		{"v3.9.1+build.5", "v3.9.1", false},
+		{"v3.9.0-5-gabc1234", "v3.9.0", false}, // a source build after 3.9.0
+		{"v3.9.0-5-gabc1234-dirty", "v3.9.0", false},
+		{"v3.9.0-dirty", "v3.9.0", false},
+		{"v3.9.0-5-gabc1234", "v3.9.1", true},
 		{"unknown", "v2.8.0", true},  // unparseable current -> newer
 		{"v2.7.0", "garbage", false}, // unparseable latest -> not newer
 	}

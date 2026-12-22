@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
+	"github.com/luckyPipewrench/pipelock/internal/rules"
 )
 
 // firstVersionWithUpdate is the earliest release that ships the "update"
@@ -61,7 +62,9 @@ func parseSemver(v string) (major, minor, patch int, ok bool) {
 
 // isNewer reports whether latest is a newer release than current. If current is
 // not parseable semver (dev build), ANY parseable latest counts as newer so a
-// dev build can always move to a real release.
+// dev build can always move to a real release. Within one X.Y.Z a prerelease is
+// older than its release, so 3.9.1-preview.1 moves to 3.9.1. A source build of
+// that X.Y.Z has no place in that order and stays where it is.
 func isNewer(current, latest string) bool {
 	cMaj, cMin, cPatch, cOK := parseSemver(current)
 	lMaj, lMin, lPatch, lOK := parseSemver(latest)
@@ -76,8 +79,11 @@ func isNewer(current, latest string) bool {
 		return lMaj > cMaj
 	case lMin != cMin:
 		return lMin > cMin
-	default:
+	case lPatch != cPatch:
 		return lPatch > cPatch
+	default:
+		order, ok := rules.CompareReleaseVersions(current, latest)
+		return ok && order < 0
 	}
 }
 
@@ -85,7 +91,8 @@ func isNewer(current, latest string) bool {
 // "update" subcommand. When true, "pipelock update --rollback" will not be
 // available from the downgraded binary.
 func lacksUpdateCommand(version string) bool {
-	return isNewer(version, firstVersionWithUpdate)
+	// Compare X.Y.Z only: a prerelease of the first such release has the command.
+	return isNewer(bareVersion(version), firstVersionWithUpdate)
 }
 
 // Check resolves the latest (or pinned) release and reports status WITHOUT

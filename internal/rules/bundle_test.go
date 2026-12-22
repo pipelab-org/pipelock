@@ -838,6 +838,29 @@ func TestCheckMinPipelock(t *testing.T) {
 	}
 }
 
+func TestCompareReleaseVersions(t *testing.T) {
+	for _, tc := range []struct {
+		a, b  string
+		order int
+		ok    bool
+	}{
+		{"3.9.1-preview.1", "v3.9.1", -1, true},
+		{"v3.9.1", "3.9.1-rc.1", 1, true},
+		{"v3.9.1", "3.9.1", 0, true},
+		{"3.9.1-rc.2-dirty", "3.9.1-rc.2", 0, true},
+		{"v3.9.0-5-gabc1234", "v3.9.0", 0, false},
+		{"v3.9.0", "v3.9.0-5-gabc1234", 0, false},
+		{"0.0.0-dev.unknown", "v3.9.0", 0, false},
+		{"", "v3.9.0", 0, false},
+		{"v3.9", "v3.9.0", 0, false},
+	} {
+		order, ok := CompareReleaseVersions(tc.a, tc.b)
+		if order != tc.order || ok != tc.ok {
+			t.Errorf("CompareReleaseVersions(%q, %q) = %d, %v, want %d, %v", tc.a, tc.b, order, ok, tc.order, tc.ok)
+		}
+	}
+}
+
 func TestCheckMinPipelock_InvalidVersions(t *testing.T) {
 	t.Parallel()
 
