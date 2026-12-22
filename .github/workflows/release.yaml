@@ -1691,9 +1691,15 @@ jobs:
           # the newest stable tag may take it: not a prerelease, and not a patch
           # for an older line.
           version="${GITHUB_REF_NAME#v}"
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
-          if [ "$version" = "$newest_stable" ]; then make_latest=true; else make_latest=false; fi
+          if [[ "$version" == *-* ]]; then
+            newest_stable=""
+            make_latest=false
+          else
+            remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
+            newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+            test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
+            if [ "$version" = "$newest_stable" ]; then make_latest=true; else make_latest=false; fi
+          fi
           echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest} (newest stable tag: ${newest_stable:-none})"
           # The downloaded bytes must hash to these GitHub-computed digests, so
           # what is checked is what this snapshot, and the one after
@@ -1744,8 +1750,12 @@ jobs:
         run: |
           set -euo pipefail
           version="${TAG_NAME#v}"
+          if [[ "$version" == *-* ]]; then
+            echo "Not updating Homebrew for prerelease ${TAG_NAME}"
+            exit 0
+          fi
           remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
           test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
           if [[ "$version" != "$newest_stable" ]]; then
             echo "Not updating Homebrew for ${TAG_NAME}; newest stable release is v${newest_stable}"
@@ -1872,14 +1882,16 @@ jobs:
           public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.draft == false and .prerelease == false')" || public=unknown
           test "$public" = true || { echo "::error::${TAG} is not a public release (${public}); leaving :latest alone"; exit 1; }
           remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
           test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
           if [[ "$version" != "$newest_stable" ]]; then
             echo "Not moving :latest: ${TAG} is not the newest stable release"
             exit 0
           fi
+          [[ "$IMAGE_NAMESPACE" =~ ^ghcr\.io/[a-z0-9-]+$ ]] || { echo "::error::IMAGE_NAMESPACE is not a registry namespace: '${IMAGE_NAMESPACE}'"; exit 1; }
           point_latest() {
             local repository="$1" index_digest="$2"
+            [[ "$index_digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::invalid index digest for ${repository}: '${index_digest}'"; exit 1; }
             test "$(crane digest "${repository}:${version}")" = "$index_digest"
             if [[ "$(crane digest "${repository}:latest" 2>/dev/null || true)" != "$index_digest" ]]; then
               crane copy "${repository}@${index_digest}" "${repository}:latest"

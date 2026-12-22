@@ -460,6 +460,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             "release-build": "needs.release-preflight.outputs.image_namespace",
             "release-promote": "needs.release-build.outputs.image_namespace",
             "release-publish-chart": "needs.release-promote.outputs.image_namespace",
+            "release-point-latest": "needs.release-build.outputs.image_namespace",
         }
         for job_name, source in sources.items():
             job = jobs[job_name]
@@ -570,6 +571,31 @@ class TestReleaseArtifacts(unittest.TestCase):
                 "go-containerregistry_Linux_x86_64.tar.gz",
                 'got="$($tool_dir/crane version)',
             ),
+        )
+        parsed = load_workflow(WORKFLOW)
+        crane_install_jobs = []
+        for job_name, job in parsed["jobs"].items():
+            for step in job.get("steps", []):
+                if not isinstance(step, dict):
+                    continue
+                env = step.get("env") or {}
+                run = str(step.get("run", ""))
+                if "CRANE_VERSION" in env or "google/go-containerregistry" in run:
+                    crane_install_jobs.append(job_name)
+                    self.assertEqual(env.get("CRANE_VERSION"), CRANE_VERSION, job_name)
+                    self.assertEqual(
+                        env.get("CRANE_LINUX_AMD64_SHA256"),
+                        CRANE_LINUX_AMD64_SHA256,
+                        job_name,
+                    )
+                    self.assertIn("--repo google/go-containerregistry", run, job_name)
+                    self.assertIn("go-containerregistry_Linux_x86_64.tar.gz", run, job_name)
+                    self.assertIn("sha256sum --check", run, job_name)
+                    self.assertRegex(run, r'"?\$tool_dir/crane"? version', job_name)
+                    self.assertIn('test ', run, job_name)
+        self.assertEqual(
+            crane_install_jobs,
+            ["release-build", "release-promote", "release-publish-chart", "release-point-latest"],
         )
         for prefix, version, digest, repository, asset, version_check in expected_tools:
             start = self.workflow.index(f"{prefix}_VERSION: {version}")
@@ -1152,10 +1178,12 @@ class TestReleaseArtifacts(unittest.TestCase):
         image_promotion = dict(runs)["Promote verified image manifests"]
         publish_job_runs = self._job_runs("release-publish")
         # Promotion runs while the release is still a draft, so it never touches :latest.
-        self.assertNotIn(":latest\"", image_promotion)
+        self.assertFalse(
+            any(":latest" in line for line in self._executable_lines(image_promotion))
+        )
         for job_name in load_workflow(WORKFLOW)["jobs"]:
             for _, script in self._job_runs(job_name):
-                if ':latest"' in script:
+                if any(":latest" in line for line in self._executable_lines(script)):
                     self.assertEqual(job_name, "release-point-latest")
         self.assertNotIn("printf '%s\\n%s\\n' \"$tags\" \"$version\"", image_promotion)
         floating_steps = [
@@ -1268,40 +1296,139 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(job["needs"], ["release-build", "release-publish"])
         self.assertNotIn("if", job)
         self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+        login_steps = [s for s in job["steps"] if str(s.get("uses", "")).startswith("docker/login-action@")]
+        self.assertEqual(len(login_steps), 1)
+        self._assert_action_pin(login_steps[0], "docker/login-action")
+        self.assertEqual(login_steps[0]["with"]["registry"], "ghcr.io")
         script = dict(self._job_runs("release-point-latest"))["Move container latest tags"]
         digest = {"pipelock": "sha256:" + "1" * 64, "pipelock-init": "sha256:" + "2" * 64, "pipelock-license-service": "sha256:" + "3" * 64}
 
-        def move(tag="v9.9.9", public="true", tags=("v9.9.8", "v9.9.9"), version_ok=True):
+        def move(tag="v9.9.9", public="true", tags=("v9.9.8", "v9.9.9"), version_ok=True,
+                 initial_latest=None, image_namespace="ghcr.io/x", pipelock_digest=None):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 for name, d in digest.items():
                     (work / f"{name}:{tag[1:]}").write_text(d if version_ok else "sha256:other")
-                    (work / f"{name}:latest").write_text("sha256:old")
+                    init = "sha256:old" if initial_latest is None else initial_latest.get(name)
+                    if init is not None:
+                        (work / f"{name}:latest").write_text(init)
                     (work / f"{name}@{d}").write_text(d)
                 listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in tags)
                 stubs = {
                     "gh": f'case "$*" in "api repos/o/r/releases/tags/{tag} "*) [ {public} = missing ] && exit 1; echo {public};; *) exit 3;; esac',
                     "git": f"cat <<'EOF'\n{listing}\nEOF",
-                    "crane": 'f() { echo "$WORK/${1#ghcr.io/x/}"; }\ncase "$1" in digest) cat "$(f "$2")";; copy) cp "$(f "$2")" "$(f "$3")";; esac',
+                    "crane": 'f() { echo "$WORK/${1#ghcr.io/x/}"; }\ncase "$1" in digest) cat "$(f "$2")";; copy) echo "copy $2 $3" >> "$WORK/copies"; cp "$(f "$2")" "$(f "$3")";; esac',
                 }
                 (work / "bin").mkdir()
                 for name, body in stubs.items():
                     (work / "bin" / name).write_text("#!/bin/bash\n" + body + "\n")
                     (work / "bin" / name).chmod(0o755)
                 env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work), TAG=tag, GITHUB_REPOSITORY="o/r",
-                           IMAGE_NAMESPACE="ghcr.io/x", PIPELOCK_INDEX_DIGEST=digest["pipelock"],
+                           IMAGE_NAMESPACE=image_namespace,
+                           PIPELOCK_INDEX_DIGEST=digest["pipelock"] if pipelock_digest is None else pipelock_digest,
                            PIPELOCK_INIT_INDEX_DIGEST=digest["pipelock-init"], LICENSE_SERVICE_INDEX_DIGEST=digest["pipelock-license-service"])
-                code = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True).returncode
-                return code, [(work / f"{name}:latest").read_text() for name in digest]
+                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                latest = [(work / f"{name}:latest").read_text() if (work / f"{name}:latest").exists() else None for name in digest]
+                copies = (work / "copies").read_text().splitlines() if (work / "copies").exists() else []
+                return res.returncode, latest, copies, res.stdout + res.stderr
 
         old = ["sha256:old"] * 3
-        self.assertEqual(move(), (0, list(digest.values())))
-        self.assertEqual(move(tags=("v9.9.9", "v9.10.0")), (0, old))   # an older patch
-        self.assertEqual(move(tag="v9.9.9-rc.1"), (0, old))
-        for kw in ({"public": "false"}, {"public": "missing"}, {"tags": ("junk",)}, {"version_ok": False}):
-            code, latest = move(**kw)
+        self.assertEqual(move()[:2], (0, list(digest.values())))
+        # First release in a repository: :latest does not exist yet.
+        self.assertEqual(move(initial_latest={})[:2], (0, list(digest.values())))
+        # Idempotent rerun: :latest already matches all digests, so crane copy is skipped.
+        self.assertEqual(move(initial_latest=digest)[:3], (0, list(digest.values()), []))
+        # Partial-failure rerun: first image already moved, remaining two finish.
+        code, latest, copies, _ = move(initial_latest={"pipelock": digest["pipelock"], "pipelock-init": "sha256:old", "pipelock-license-service": "sha256:old"})
+        self.assertEqual((code, latest, len(copies)), (0, list(digest.values()), 2))
+        self.assertEqual(move(tags=("v9.9.9", "v9.10.0"))[:2], (0, old))   # an older patch
+        self.assertEqual(move(tag="v9.9.9-rc.1")[:2], (0, old))
+        for kw in ({"public": "false"}, {"public": "missing"}, {"tags": ("junk",)}, {"version_ok": False},
+                   {"image_namespace": ""}, {"image_namespace": "ghcr.io/Bad/Path"}, {"pipelock_digest": ""}):
+            code, latest, _, output = move(**kw)
             self.assertNotEqual(code, 0, kw)
             self.assertEqual(latest, old, kw)
+            if kw == {"tags": ("junk",)}:
+                self.assertIn("could not determine newest stable release tag", output)
+            if kw == {"pipelock_digest": ""}:
+                self.assertIn("invalid index digest", output)
+            if "image_namespace" in kw:
+                self.assertIn("IMAGE_NAMESPACE is not a registry namespace", output)
+
+    def test_homebrew_step_handles_prereleases_first_release_and_reruns(self) -> None:
+        """Run the real Publish Homebrew formula step against stub git and gh."""
+        import base64
+        import tempfile
+        script = dict(self._job_runs("release-publish"))["Publish Homebrew formula"]
+
+        def run_brew(tag="v9.9.9", tags=("v9.9.8", "v9.9.9"), tap_state="existing_old"):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                (work / "dist/homebrew/Formula").mkdir(parents=True)
+                formula_text = f'class Pipelock < Formula\n  version "{tag[1:]}"\nend\n'
+                (work / "dist/homebrew/Formula/pipelock.rb").write_text(formula_text)
+                existing_b64 = base64.b64encode(
+                    (formula_text if tap_state == "matching" else "old formula\n").encode()
+                ).decode()
+                (work / "existing.json").write_text(
+                    '{"sha":"deadbeef","content":"' + existing_b64 + '\\n"}\n'
+                )
+                listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in tags)
+                gh_stub = f"""#!/bin/bash
+echo "gh $*" >> "$WORK/log"
+case "$*" in
+  "api repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb?ref=main")
+    case "{tap_state}" in
+      404) echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
+      500) echo "gh: Server Error (HTTP 500)" >&2; exit 1;;
+      *) cat "$WORK/existing.json";;
+    esac
+    ;;
+  "api --method PUT repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb"*)
+    echo "{{}}"
+    ;;
+  *) exit 3;;
+esac
+"""
+                (work / "bin").mkdir()
+                (work / "bin/git").write_text(f"#!/bin/bash\ncat <<'EOF'\n{listing}\nEOF\n")
+                (work / "bin/git").chmod(0o755)
+                (work / "bin/gh").write_text(gh_stub)
+                (work / "bin/gh").chmod(0o755)
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work),
+                           RUNNER_TEMP=str(work), TAG_NAME=tag)
+                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                log = (work / "log").read_text() if (work / "log").exists() else ""
+                return res.returncode, log, res.stdout + res.stderr
+
+        # First release in a repository when it is a prerelease: succeeds cleanly without touching Homebrew.
+        code, log, _ = run_brew(tag="v0.1.0-rc.1", tags=("v0.1.0-rc.1",))
+        self.assertEqual((code, log), (0, ""))
+        # Older patch: succeeds cleanly without touching Homebrew.
+        code, log, _ = run_brew(tag="v9.9.8", tags=("v9.9.8", "v9.9.9"))
+        self.assertEqual((code, log), (0, ""))
+        # Unparseable/empty stable tags on a stable release: fails closed with diagnostic.
+        code, log, output = run_brew(tag="v9.9.9", tags=("junk",))
+        self.assertNotEqual(code, 0)
+        self.assertEqual(log, "")
+        self.assertIn("could not determine newest stable release tag", output)
+        # First stable release (tap formula missing / 404): creates Formula/pipelock.rb.
+        code, log, _ = run_brew(tap_state="404")
+        self.assertEqual(code, 0)
+        self.assertIn("message=Add Pipelock v9.9.9", log)
+        # Normal update: PUTs with existing sha.
+        code, log, _ = run_brew(tap_state="existing_old")
+        self.assertEqual(code, 0)
+        self.assertIn("message=Update Pipelock to v9.9.9", log)
+        self.assertIn("sha=deadbeef", log)
+        # Rerun when formula already matches: idempotent no-op.
+        code, log, _ = run_brew(tap_state="matching")
+        self.assertEqual(code, 0)
+        self.assertNotIn("--method PUT", log)
+        # Non-404 API failure: fails closed without PUT.
+        code, log, _ = run_brew(tap_state="500")
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("--method PUT", log)
 
     def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
         """Review R19-F1/F2: run the real publish fragment against a stub gh."""
@@ -1356,14 +1483,16 @@ esac
         self.assertEqual(code, 0, log)
         self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false -f make_latest=true", log)
         # Only the newest stable tag becomes the latest release.
-        for tag, tags in (("v9.8.5", ("v9.8.5", "v9.9.9")), ("v10.0.0-rc.1", ("v9.9.9", "v10.0.0-rc.1"))):
+        for tag, tags in (("v9.8.5", ("v9.8.5", "v9.9.9")), ("v10.0.0-rc.1", ("v9.9.9", "v10.0.0-rc.1")),
+                          ("v0.1.0-rc.1", ("v0.1.0-rc.1",))):
             code, log = run_fragment("101", tag_of_id=tag, tag_after=tag, tag=tag, remote_tags=tags)
             self.assertEqual(code, 0, log)
             self.assertIn("-F draft=false -f make_latest=false", log, tag)
-        # Unreadable tags publish nothing.
-        code, log = run_fragment("101", remote_tags=None)
-        self.assertNotEqual(code, 0)
-        self.assertNotIn("draft=false", log)
+        # Unreadable or stable-less tags on a stable release publish nothing.
+        for bad_tags in (None, ("junk",)):
+            code, log = run_fragment("101", remote_tags=bad_tags)
+            self.assertNotEqual(code, 0, bad_tags)
+            self.assertNotIn("draft=false", log, bad_tags)
         self.assertNotIn("release edit", log)
         self.assertEqual(log.count("gh release view"), 1)
         self.assertNotIn("draft=true", log)

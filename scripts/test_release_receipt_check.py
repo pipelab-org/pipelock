@@ -366,7 +366,9 @@ class Wiring(unittest.TestCase):
         for name, job in self.release.items():
             if name in ("release-publish", "release-publish-chart", "release-attest-chart"):
                 self.assertIn("release-promote", job["needs"])
-            if name in ("release-promote", "release-publish"):
+            if name == "release-point-latest":
+                self.assertIn("release-publish", job["needs"])
+            if name in ("release-promote", "release-publish", "release-point-latest"):
                 self.assertNotIn("if", job)
 
     def test_the_rehearsal_fails_unless_the_check_and_its_refusals_pass(self):
