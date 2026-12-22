@@ -7,7 +7,8 @@
 # scripts/ci_go_toolchain.py); test-replay-go127 runs on every pull request.
 # Pushes to main and the release workflow are the only two places every
 # supported Go minor is still exercised together, and AGENTS.md promises
-# "CI tests Go 1.26 and 1.27". This asserts release.yaml's release-tests matrix is a superset of
+# "CI tests Go 1.26 and 1.27". This asserts release-tests.yaml's matrix
+# (which release.yaml calls for every tag) is a superset of
 # the Go minors ci.yaml's producer jobs actually install, so trimming a
 # version from one workflow without the other fails here.
 #
@@ -26,7 +27,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CI_WORKFLOW="$ROOT/.github/workflows/ci.yaml"
-RELEASE_WORKFLOW="$ROOT/.github/workflows/release.yaml"
+RELEASE_WORKFLOW="$ROOT/.github/workflows/release-tests.yaml"
 
 for f in "$CI_WORKFLOW" "$RELEASE_WORKFLOW"; do
 	if [[ ! -f "$f" ]]; then
@@ -158,7 +159,7 @@ if untracked_producers:
 	print(
 		f"check-go-matrix: {ci_path} defines producer job(s) this guard does not "
 		f"track: {', '.join(untracked_producers)}; add them to EXPECTED_CI_JOBS "
-		"above so their Go minor is actually checked against release.yaml",
+		"above so their Go minor is actually checked against release-tests.yaml",
 		file=sys.stderr,
 	)
 	sys.exit(2)
@@ -189,12 +190,12 @@ if not release_minors:
 	sys.exit(2)
 
 print(f"ci.yaml producer-job Go minors: {' '.join(sorted(ci_minors))}")
-print(f"release.yaml release-tests Go minors: {' '.join(sorted(release_minors))}")
+print(f"release-tests.yaml release-tests Go minors: {' '.join(sorted(release_minors))}")
 
 missing = sorted(ci_minors - release_minors)
 if missing:
 	print(
-		"check-go-matrix: release.yaml is missing Go minor(s) that ci.yaml's "
+		"check-go-matrix: release-tests.yaml is missing Go minor(s) that ci.yaml's "
 		f"producer jobs install: {' '.join(missing)}",
 		file=sys.stderr,
 	)
@@ -205,5 +206,5 @@ if missing:
 	)
 	sys.exit(1)
 
-print("check-go-matrix: release.yaml covers every Go minor ci.yaml's producer jobs install.")
+print("check-go-matrix: release-tests.yaml covers every Go minor ci.yaml's producer jobs install.")
 PYEOF
