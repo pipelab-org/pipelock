@@ -1323,7 +1323,7 @@ esac
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
         promote = parsed["jobs"]["release-promote"]
-        self.assertEqual(promote["needs"], ["release-build", "release-freeze"])
+        self.assertEqual(promote["needs"], ["release-build", "release-freeze", "release-receipt-check"])
         self.assertEqual(promote["environment"], "release-promotion")
         self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write"})
 
@@ -1464,6 +1464,7 @@ esac
             build["outputs"],
             {
                 "image_namespace": "${{ needs.release-preflight.outputs.image_namespace }}",
+                "receipt_archive_id": "${{ steps.receipt-archive.outputs.artifact-id }}",
                 **{
                     output: f"${{{{ steps.platform-digests.outputs.{step_output} }}}}"
                     for output, step_output in expected_outputs.items()

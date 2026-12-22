@@ -260,6 +260,7 @@ jobs:
       IMAGE_NAMESPACE: ${{ needs.release-preflight.outputs.image_namespace }}
     outputs:
       image_namespace: ${{ needs.release-preflight.outputs.image_namespace }}
+      receipt_archive_id: ${{ steps.receipt-archive.outputs.artifact-id }}
       pipelock_index: ${{ steps.platform-digests.outputs.pipelock_index }}
       pipelock_init_index: ${{ steps.platform-digests.outputs.pipelock_init_index }}
       license_service_index: ${{ steps.platform-digests.outputs.license_service_index }}
@@ -502,6 +503,18 @@ jobs:
             -tag "$GITHUB_REF_NAME" \
             -commit "$release_commit"
           gh release upload "$GITHUB_REF_NAME" dist/release.json --clobber
+
+      # The exact archive and checksums file release-receipt-check runs from.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: receipt-archive
+        with:
+          name: packaged-linux-amd64-release-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/pipelock_${{ needs.release-preflight.outputs.version }}_linux_amd64.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 30
 
       - name: Generate SBOM
         env:
@@ -1028,8 +1041,23 @@ jobs:
             dist-chart/pipelock-*.tgz
             dist/release-images.json
 
+  # The packaged linux/amd64 archive's own executable serves ordinary synthetic
+  # traffic and every request must have valid signed receipts. Read-only, and
+  # nothing is promoted or published unless it passes.
+  release-receipt-check:
+    needs: [release-preflight, release-freeze, release-build]
+    permissions:
+      contents: read
+    uses: ./.github/workflows/receipt-check.yaml
+    with:
+      version: ${{ needs.release-preflight.outputs.version }}
+      label: release
+      frozen_artifact_id: ${{ needs.release-freeze.outputs.artifact_id }}
+      freeze_attempt: ${{ needs.release-freeze.outputs.attempt }}
+      archive_artifact_id: ${{ needs.release-build.outputs.receipt_archive_id }}
+
   release-promote:
-    needs: [release-build, release-freeze]
+    needs: [release-build, release-freeze, release-receipt-check]
     runs-on: ubuntu-latest
     # Approval wait does not count against this; it bounds the promotion itself
     # so a hung registry call cannot hold the release-publication concurrency

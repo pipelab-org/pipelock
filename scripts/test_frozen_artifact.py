@@ -854,15 +854,15 @@ class ReleaseBinding(unittest.TestCase):
         run = next(st["run"] for st in steps if st.get("name", "").startswith("Report the rehearsal clock"))
         script = run.split("<<'PY'", 1)[1].split("\n", 1)[1].split("\nPY\n", 1)[0]
 
-        def clock(started):
+        def clock(started, receipts="success"):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, work)
-            names = ["frozen / freeze", "package"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
+            names = ["frozen / freeze", "package", "receipts / check"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
             jobs = [{"name": n, "conclusion": "success", "started_at": started,
                      "completed_at": started.replace(":00Z", ":30Z")} for n in names]
             (work / "jobs.json").write_text(json.dumps({"jobs": jobs}))
             (work / "run.json").write_text(json.dumps({"run_started_at": "2026-12-20T12:00:00Z"}))
-            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success")
+            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success", RECEIPTS_RESULT=receipts)
             return subprocess.run([sys.executable, "-c", script], cwd=work, env=env,
                                   capture_output=True, text=True, check=True).stdout
 
@@ -870,6 +870,8 @@ class ReleaseBinding(unittest.TestCase):
         fresh = clock("2026-12-20T12:05:00Z")
         self.assertNotIn("No complete clock", fresh)
         self.assertIn("| frozen artifact ready | 330 |", fresh)
+        self.assertIn("| receipts checked from the packaged archive | 330 |", fresh)
+        self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", receipts="failure"))
 
     def test_rehearsal_packages_through_the_same_adoption(self):
         steps = self.rehearsal["jobs"]["package"]["steps"]
@@ -946,7 +948,7 @@ class ReleaseBinding(unittest.TestCase):
         # Review R1-F4.
         report = next(st for st in self.rehearsal["jobs"]["timing"]["steps"] if st.get("name", "").startswith("Report"))["run"]
         self.assertIn("No complete clock", report)
-        self.assertIn('t(j["started_at"]) >= start for j in freeze + smoke + package', report)
+        self.assertIn('t(j["started_at"]) >= start for j in freeze + smoke + package + receipts', report)
         self.assertIn("len(smoke) == 6", report)
 
     def test_rehearsal_never_publishes_or_holds_secrets(self):
