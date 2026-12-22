@@ -7,6 +7,7 @@ package testreceipt
 
 import (
 	"io"
+	"maps"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -250,5 +251,47 @@ func TestAccessLocationFlagProbe(t *testing.T) {
 	got := accessFlagProbes(cmd, nil, []ReceiptProbe{{Args: []string{"--dir", "$dir"}, Directory: true}})
 	if len(got) != 1 || !slices.Equal(got[0].Args, []string{"--dir", "$tmp", "--location", "evidence"}) {
 		t.Fatalf("probes: %+v", got)
+	}
+}
+
+// Two walks that split the commands must run each one once, even when an
+// exclusion applies to only one of them.
+func TestObservedOracleSelectSplitsWalk(t *testing.T) {
+	root := &cobra.Command{Use: "example"}
+	for _, name := range []string{"a", "b", "c", "d", "e"} {
+		root.AddCommand(&cobra.Command{Use: name, Run: func(*cobra.Command, []string) {}})
+	}
+	excludeB := map[string]AccessOracleExclusion{
+		"b": {Reason: "covered", Package: "internal/testreceipt", Test: "TestObservedSuccessRules"},
+	}
+	for _, tc := range []struct {
+		name      string
+		even, odd map[string]AccessOracleExclusion
+		want      map[string]int
+	}{
+		{"none", nil, nil, map[string]int{"a": 1, "b": 1, "c": 1, "d": 1, "e": 1}},
+		{"even walk only", excludeB, nil, map[string]int{"a": 1, "b": 1, "c": 1, "d": 1, "e": 1}},
+		{"odd walk only", nil, excludeB, map[string]int{"a": 1, "c": 1, "d": 1, "e": 1}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ran := map[string]int{}
+			for half, exclusions := range []map[string]AccessOracleExclusion{tc.even, tc.odd} {
+				inputs := map[string][]string{}
+				for _, cmd := range root.Commands() {
+					inputs[cmd.Name()] = []string{cmd.Name()}
+				}
+				RunObservedAccessOracle(t, AccessOracle{
+					Root: root, Inputs: inputs, Exclusions: exclusions,
+					Select: func(index int) bool { return index%2 == half },
+					Invoke: func(_ *testing.T, args []string, _ io.Writer, _ string, _ bool) int {
+						ran[args[len(args)-1]]++
+						return 1
+					},
+				})
+			}
+			if !maps.Equal(ran, tc.want) {
+				t.Errorf("commands ran %v, want %v", ran, tc.want)
+			}
+		})
 	}
 }

@@ -433,8 +433,20 @@ func firstClause(errText string) string {
 	return errText
 }
 
-func TestWholeRecorderStreamingMatchesInMemoryUnderMutation(t *testing.T) {
+// The mutation matrix is split between two top-level tests to stay under CI's
+// time limit for one test. Together they run every mutation once.
+func TestWholeRecorderStreamingMatchesInMemoryUnderMutationEven(t *testing.T) {
 	t.Parallel()
+	checkWholeRecorderMutationParity(t, 0)
+}
+
+func TestWholeRecorderStreamingMatchesInMemoryUnderMutationOdd(t *testing.T) {
+	t.Parallel()
+	checkWholeRecorderMutationParity(t, 1)
+}
+
+func checkWholeRecorderMutationParity(t *testing.T, half int) {
+	t.Helper()
 	sources := emitterRecorderSources(t)
 	// Two corpus recorders carry both receipt chains, decisions, a signed
 	// checkpoint and a seal; mutate those as well.
@@ -444,7 +456,7 @@ func TestWholeRecorderStreamingMatchesInMemoryUnderMutation(t *testing.T) {
 		}
 	}
 	failures := map[string]int{}
-	runs := 0
+	runs, mutation := 0, 0
 	for _, src := range sources {
 		shards, err := filepath.Glob(filepath.Join(src.dir, "evidence-*.jsonl"))
 		if err != nil {
@@ -455,6 +467,10 @@ func TestWholeRecorderStreamingMatchesInMemoryUnderMutation(t *testing.T) {
 			lines := readLines(t, shard)
 			for i := range lines {
 				for _, op := range lineMutations(i) {
+					mutation++
+					if mutation%2 != half {
+						continue
+					}
 					mutated := op.apply(lines)
 					if op.rehash {
 						mutated = relinkLines(mutated)

@@ -138,7 +138,9 @@ type AccessOracle struct {
 	MustOpen   []string
 	Runtimes   []string
 	Exclusions map[string]AccessOracleExclusion
-	Invoke     func(t *testing.T, args []string, out io.Writer, dir string, existingProbe bool) int
+	// Select picks commands by their position in the walk; nil runs all.
+	Select func(index int) bool
+	Invoke func(t *testing.T, args []string, out io.Writer, dir string, existingProbe bool) int
 }
 
 // ExecuteAccessBinary runs an isolated CLI probe without inheriting credentials
@@ -247,15 +249,22 @@ func RunObservedAccessOracle(t *testing.T, suite AccessOracle) {
 		t.Fatal(err)
 	}
 	var touched []string
-	var tested, excluded, cases int
+	var index, tested, excluded, cases int
 	seen := make(map[string]bool)
 	ran := make(map[string]bool)
 	visitRunnable(suite.Root, func(cmd *cobra.Command) {
 		name := strings.TrimPrefix(cmd.CommandPath(), suite.Root.Name()+" ")
 		seen[name] = true
+		// Number commands before exclusions, which depend on the host and can
+		// change between tests that each run part of the walk.
+		selected := suite.Select == nil || suite.Select(index)
+		index++
 		if skip, ok := suite.Exclusions[name]; ok {
 			excluded++
 			requireExclusionTest(t, name, skip)
+			return
+		}
+		if !selected {
 			return
 		}
 		tested++
