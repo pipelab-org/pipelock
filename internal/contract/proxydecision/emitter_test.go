@@ -1278,7 +1278,7 @@ func TestConfirmedDecisionSurvivesLaterFailure(t *testing.T) {
 		t.Fatal("a health check waits for an unconfirmed append")
 	}
 	em.mu.Lock()
-	em.healthErr = errTestRecorder
+	em.latchLocked(errTestRecorder)
 	em.mu.Unlock()
 	release()
 	if err := <-earlier; err != nil {
@@ -1343,6 +1343,16 @@ func TestMaintenanceFailureStaysWithItsDecision(t *testing.T) {
 			}
 			go func() { results[0] <- em.EmitDurable(validDecision()) }()
 			<-syncing
+			health := make(chan error, 1)
+			go func() { health <- em.HealthError() }()
+			select {
+			case err := <-health:
+				if err != nil {
+					t.Fatalf("health before any failure = %v", err)
+				}
+			case <-time.After(testwait.Deadline(3 * time.Second)):
+				t.Fatal("a health check waits for storage")
+			}
 			go func() { results[1] <- em.EmitDurable(validDecision()) }()
 			// The second decision has to wait while the first one's own
 			// maintenance is due. Give it the time to append if it does not.

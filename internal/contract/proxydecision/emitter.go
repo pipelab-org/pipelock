@@ -175,7 +175,11 @@ type Emitter struct {
 	mu            sync.Mutex
 	chainSeq      uint64
 	chainPrevHash string
-	healthErr     error
+
+	// The first failure is latched under mu. It has its own lock so a health
+	// check never waits for storage while an append holds mu.
+	healthMu  sync.RWMutex
+	healthErr error
 }
 
 // NewEmitter returns nil when recorder or signer is missing, matching the
@@ -242,14 +246,24 @@ func (e *Emitter) ChainState() (seq uint64, prevHash string) {
 
 // HealthError reports an uncertain write. A new emitter must not
 // resume from this chain head without reconciling the recorder's on-disk log.
-// It does not wait for unconfirmed appends, whose own callers get their result.
+// It never waits for storage: the caller of an unconfirmed append gets that
+// append's result itself.
 func (e *Emitter) HealthError() error {
 	if e == nil {
 		return nil
 	}
-	e.mu.Lock()
-	defer e.mu.Unlock()
+	e.healthMu.RLock()
+	defer e.healthMu.RUnlock()
 	return e.healthErr
+}
+
+// latchLocked records the first health failure. Callers hold mu.
+func (e *Emitter) latchLocked(err error) {
+	e.healthMu.Lock()
+	defer e.healthMu.Unlock()
+	if e.healthErr == nil {
+		e.healthErr = err
+	}
 }
 
 // ErrEmitterRetired marks an emitter whose chain head was handed to a successor.
@@ -285,10 +299,10 @@ func (e *Emitter) Retire() (seq uint64, prevHash string, err error) {
 	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.healthErr != nil {
-		return 0, "", e.healthErr
+	if healthErr := e.HealthError(); healthErr != nil {
+		return 0, "", healthErr
 	}
-	e.healthErr = ErrEmitterRetired
+	e.latchLocked(ErrEmitterRetired)
 	return e.chainSeq, e.chainPrevHash, nil
 }
 
@@ -399,8 +413,8 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.healthErr != nil {
-		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, e.healthErr)
+	if healthErr := e.HealthError(); healthErr != nil {
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, healthErr)
 	}
 	if prescanErr != nil {
 		// A content rejection is deterministic for its input and consumes no
@@ -458,7 +472,7 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		// Durability and other write failures remain sticky because their
 		// on-disk outcome can be uncertain.
 		if !errors.Is(err, recorder.ErrSerializedEntryTooLarge) && !errors.Is(err, receiptcontent.ErrRejected) {
-			e.healthErr = err
+			e.latchLocked(err)
 		}
 		return fmt.Errorf("record proxy_decision receipt: %w", err)
 	}
@@ -481,9 +495,7 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 		e.mu.Lock()
 	}
 	if waitErr != nil {
-		if e.healthErr == nil {
-			e.healthErr = waitErr
-		}
+		e.latchLocked(waitErr)
 		return fmt.Errorf("record proxy_decision receipt: %w", waitErr)
 	}
 	return nil
