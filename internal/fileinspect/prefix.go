@@ -44,9 +44,31 @@ var signatures = [...]struct {
 	{"LZ4", "\x04\x22\x4d\x18", 0, 0, prefixOnly},
 }
 
+// prefixFirstBytes holds the first byte of every wrapper that PrefixKind can
+// identify in fewer than tarBlockSize bytes.
+var prefixFirstBytes = func() (first [256]bool) {
+	for _, sig := range signatures {
+		switch {
+		case sig.offset == 0:
+			first[sig.magic[0]] = true
+		case sig.kind == kindBzip2:
+			first['B'] = true
+		}
+	}
+	for b := 0x08; b <= 0x78; b += 0x10 { // zlib CMF: CM 8, CINFO 0 to 7
+		first[b] = true
+	}
+	return first
+}()
+
 // PrefixKind identifies a wrapper at the start of a decoded view. A zlib
 // match is a candidate until InspectPrefix confirms it with a bounded read.
 func PrefixKind(data []byte) string {
+	// Most callers pass text or noise. Every signature below tarBlockSize
+	// starts at offset 0 with one of a few bytes.
+	if len(data) == 0 || !prefixFirstBytes[data[0]] && len(data) < tarBlockSize {
+		return ""
+	}
 	for _, sig := range signatures {
 		if len(data) < sig.minSize || !bytes.HasPrefix(data[sig.offset:], []byte(sig.magic)) {
 			continue
@@ -56,11 +78,46 @@ func PrefixKind(data []byte) string {
 		}
 		return sig.kind
 	}
-	// RFC 1950: DEFLATE, CINFO <= 7, FDICT clear, and a valid FCHECK.
-	if len(data) >= 2 && data[0]&15 == 8 && data[0]>>4 <= 7 && data[1]&0x20 == 0 && (int(data[0])*256+int(data[1]))%31 == 0 {
+	if zlibHeader(data) {
 		return kindZlib
 	}
 	return ""
+}
+
+// leadingPairs marks the first two bytes that every signature at offset zero,
+// or every zlib header, can start with. bzip2's own leading magic is "BZ".
+var leadingPairs = func() [1 << 16 / 64]uint64 {
+	var pairs [1 << 16 / 64]uint64
+	mark := func(first, second byte) {
+		pair := uint(first)<<8 | uint(second)
+		pairs[pair/64] |= 1 << (pair % 64)
+	}
+	mark('B', 'Z')
+	for _, sig := range signatures {
+		if sig.offset == 0 {
+			mark(sig.magic[0], sig.magic[1])
+		}
+	}
+	for pair := range 1 << 16 {
+		header := []byte{byte(pair >> 8), byte(pair & 0xff)}
+		if zlibHeader(header) {
+			mark(header[0], header[1])
+		}
+	}
+	return pairs
+}()
+
+// PrefixPossible reports whether PrefixKind can name a kind for some data
+// that starts with these two bytes and is shorter than a tar record. False
+// proves it returns "" for all such data.
+func PrefixPossible(first, second byte) bool {
+	pair := uint(first)<<8 | uint(second)
+	return leadingPairs[pair/64]&(1<<(pair%64)) != 0
+}
+
+// RFC 1950: DEFLATE, CINFO <= 7, FDICT clear, and a valid FCHECK.
+func zlibHeader(data []byte) bool {
+	return len(data) >= 2 && data[0]&15 == 8 && data[0]>>4 <= 7 && data[1]&0x20 == 0 && (int(data[0])*256+int(data[1]))%31 == 0
 }
 
 // Kind additionally searches for ZIP, 7z and RAR self-extractors. APPNOTE

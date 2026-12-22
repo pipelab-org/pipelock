@@ -219,13 +219,17 @@ func ClassifyPathSensitivity(targetPath string, protectedPatterns, elevatedPatte
 func ClassifyPathSensitivityWithConfidence(targetPath string, protectedPatterns, elevatedPatterns []string, opts ClassificationOptions) ActionClassification {
 	normalized := toSlash(targetPath)
 	confident := strings.TrimSpace(normalized) != ""
+	var candidates pathCandidates
+	if len(protectedPatterns) != 0 || len(elevatedPatterns) != 0 {
+		candidates = preparePathCandidates(normalized)
+	}
 	for _, pattern := range protectedPatterns {
-		if matchPathPattern(normalized, pattern) {
+		if candidates.matches(pattern) {
 			return ActionClassification{Sensitivity: SensitivityProtected, Confident: true}
 		}
 	}
 	for _, pattern := range elevatedPatterns {
-		if matchPathPattern(normalized, pattern) {
+		if candidates.matches(pattern) {
 			return ActionClassification{Sensitivity: SensitivityElevated, Confident: true}
 		}
 	}
@@ -1042,12 +1046,12 @@ func isTrustedLocalhost(host string) bool {
 	return ip != nil && ip.IsLoopback()
 }
 
-func matchPathPattern(target, pattern string) bool {
-	if target == "" || pattern == "" {
-		return false
+type pathCandidates []string
+
+func preparePathCandidates(target string) pathCandidates {
+	if target == "" {
+		return nil
 	}
-	target = toSlash(target)
-	pattern = toSlash(pattern)
 	// Match the raw spelling and path.Clean of it. A dot segment, a repeated
 	// separator, or ".." is the same file the write opens, whatever the glob.
 	targets := []string{target}
@@ -1067,6 +1071,33 @@ func matchPathPattern(target, pattern string) bool {
 			}
 		}
 	}
+	return candidates
+}
+
+func (candidates pathCandidates) matches(pattern string) bool {
+	if len(candidates) == 0 || pattern == "" {
+		return false
+	}
+	pattern = toSlash(pattern)
+	// In a leading "*/" glob, the literal bytes before the next metacharacter
+	// must appear in every successful match, including the literal-suffix
+	// fallback. Stop at a slash too: the matcher can add a leading slash,
+	// but it cannot add non-slash bytes. Check all raw and cleaned candidates.
+	if rest, ok := strings.CutPrefix(pattern, "*/"); ok {
+		literal := rest
+		if end := strings.IndexAny(rest, "/*?["); end >= 0 {
+			literal = rest[:end]
+		}
+		if literal != "" && !slices.ContainsFunc(candidates, func(candidate string) bool {
+			return strings.Contains(candidate, literal)
+		}) {
+			return false
+		}
+	}
+	return matchPreparedPathPattern(candidates, pattern)
+}
+
+func matchPreparedPathPattern(candidates []string, pattern string) bool {
 	patterns := []string{pattern}
 	if trimmedPattern := strings.TrimPrefix(pattern, "*/"); trimmedPattern != pattern {
 		patterns = append(patterns, trimmedPattern)

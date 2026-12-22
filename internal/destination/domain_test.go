@@ -303,3 +303,28 @@ func TestMatchDomainRequestIsolation(t *testing.T) {
 		})
 	}
 }
+
+// TestNetIPTextualAgreesWithParseIP is the differential for skipping
+// net.ParseIP. netIPTextual must accept exactly the hosts ParseIP accepts,
+// including Unicode that is not an address, boundary lengths, and spellings
+// inside the hex alphabet that still fail ParseIP.
+func TestNetIPTextualAgreesWithParseIP(t *testing.T) {
+	hosts := []string{
+		"", ".", "..", "example.com", "EXAMPLE.COM", "api.example.com.",
+		"192.0.2.1", "192.0.2.1.", "192.0.2", "127.1", "0x7f000001",
+		"2001:db8::1", "2001:DB8::1", "::1", "::ffff:192.0.2.1", "fe80::1%eth0",
+		"gggg::1", "example", "a", strings.Repeat("a", 253),
+		strings.Repeat("a.", 80) + "example",
+		"bücher.example", "１２７.０.０.１", "vendor。example",
+		"cafe\u0301.example", "bad\u200d.example", "api.\xff.example",
+		"192.0.2.1\n", "192.0.2.1 ", " 192.0.2.1",
+		"::", ":", "....", "192.168.001.1",
+	}
+	for _, host := range hosts {
+		got := netIPTextual(host)
+		want := net.ParseIP(host) != nil
+		if got != want {
+			t.Errorf("netIPTextual(%q) = %v, ParseIP non-nil %v", host, got, want)
+		}
+	}
+}

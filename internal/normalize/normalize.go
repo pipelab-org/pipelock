@@ -488,33 +488,16 @@ func ZalgoSuspicious(s string) bool {
 //
 //pipelock:provenance-transform leetspeak
 func Leetspeak(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case '0':
-			return 'o'
-		case '1':
-			return 'i'
-		case '3':
-			return 'e'
-		case '4':
-			return 'a'
-		case '5':
-			return 's'
-		case '7':
-			return 't'
-		case '@':
-			return 'a'
-		case '$':
-			return 's'
-		}
-		return r
-	}, s)
+	return leetspeakBytes.apply(s)
 }
 
 // mapInvisible maps non-whitespace control characters and Unicode invisible
 // characters to the given replacement rune. Pass -1 to strip, ' ' to replace
 // with space. Whitespace controls (\t, \n, \r) are always preserved.
 func mapInvisible(s string, replacement rune) string {
+	if isMatchingASCII(s) {
+		return s
+	}
 	return strings.Map(func(r rune) rune {
 		if r <= 0x1F && r != '\t' && r != '\n' && r != '\r' {
 			return replacement
@@ -718,15 +701,6 @@ func dlpNormalizeFull(s string, stripFolded bool) string {
 	return s
 }
 
-func isPrintableASCII(s string) bool {
-	for i := 0; i < len(s); i++ {
-		if s[i] < ' ' || s[i] > '~' {
-			return false
-		}
-	}
-	return true
-}
-
 // ForMatching applies the standard normalization pipeline for response/injection
 // scanning: strip invisible chars (preserve whitespace), NFKC, confusable mapping,
 // combining mark removal, whitespace normalization.
@@ -742,9 +716,10 @@ func ForMatching(s string) string {
 // this function; the fragment buffer's concatenation invariant depends on
 // ForDLP staying in NFD.
 func matchingNormalize(s string, recompose bool) string {
-	// Printable ASCII survives every matching transform unchanged. Whitespace
-	// only maps Unicode characters, so both versioned profiles can use it.
-	if isPrintableASCII(s) {
+	// Printable ASCII and its ordinary whitespace survive every matching
+	// transform unchanged. Whitespace normalization only maps Unicode
+	// characters, so both versioned profiles can use it.
+	if isMatchingASCII(s) {
 		return s
 	}
 	if recompose {
@@ -768,7 +743,7 @@ func matchingNormalizeFull(s string, recompose bool) string {
 // keeps a word boundary ("ignore\u200ball" → "ignore all"), so response and
 // seed scanning match both views.
 func ForMatchingSpaced(s string) string {
-	if isPrintableASCII(s) {
+	if isMatchingASCII(s) {
 		return s
 	}
 	return ForMatching(ReplaceInvisibleWithSpace(norm.NFKC.String(ReplaceInvisibleWithSpace(s))))
@@ -975,15 +950,7 @@ func ForPolicy(s string) string {
 //
 //pipelock:provenance-transform vowel_fold
 func FoldVowels(s string) string {
-	return strings.Map(func(r rune) rune {
-		switch r {
-		case 'a', 'e', 'i', 'o', 'u':
-			return 'a'
-		case 'A', 'E', 'I', 'O', 'U':
-			return 'A'
-		}
-		return r
-	}, s)
+	return foldVowelBytes.apply(s)
 }
 
 // ForToolText applies normalization for MCP tool description scanning. Strips ALL
