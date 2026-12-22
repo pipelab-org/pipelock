@@ -258,6 +258,7 @@ class Wiring(unittest.TestCase):
         plan = next(step for step in self.tests["jobs"]["plan"]["steps"] if step.get("id") == "plan")
         self.assertEqual(plan["env"], {"GH_TOKEN": "${{ github.ref_type == 'tag' && github.token || '' }}"})
 
+    @unittest.skipIf(os.name == "nt", "workflow plan step requires bash")
     def test_plan_step_surfaces_reason_and_crash_stderr_without_partial_output(self):
         script = next(step for step in self.tests["jobs"]["plan"]["steps"] if step.get("id") == "plan")["run"]
         with tempfile.TemporaryDirectory() as directory:
