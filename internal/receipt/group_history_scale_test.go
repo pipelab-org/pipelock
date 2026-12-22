@@ -118,10 +118,11 @@ func (f *groupScaleFixture) assertValid(t *testing.T, groupID, when string) {
 	}
 }
 
-// TestReceiptGroupLifecycleIgnoresUnrelatedEvidence is the reproduction of
-// unrelated files breaking a group: 260 empty files used to fail the close,
-// turn a closed GROUP_VALID group into GROUP_INVALID and refuse a successor.
-func TestReceiptGroupLifecycleIgnoresUnrelatedEvidence(t *testing.T) {
+// closeGroupBesideUnrelatedEvidence closes a group beside unrelated files, then
+// adds enough unrelated evidence to pass the display budget. It returns the
+// closed group's ID.
+func closeGroupBesideUnrelatedEvidence(t *testing.T) (*groupScaleFixture, string) {
+	t.Helper()
 	f := newGroupScaleFixture(t)
 	addEmptyFiles(t, f.dir, "a", 260)
 	first := f.run(t, 0, "", 2, 0)
@@ -132,18 +133,41 @@ func TestReceiptGroupLifecycleIgnoresUnrelatedEvidence(t *testing.T) {
 	if _, err := recorder.ListSessions(f.dir); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
 		t.Fatalf("display control: ListSessions err = %v, want the display budget refusal", err)
 	}
-	f.assertValid(t, first, "closed group after more unrelated files and 300 unrelated sessions")
+	return f, first
+}
 
+// The TestReceiptGroup...UnrelatedEvidence tests reproduce unrelated files
+// breaking a group: 260 empty files used to fail the close, turn a closed
+// GROUP_VALID group into GROUP_INVALID and refuse a successor. Each check walks
+// all of the evidence, so they are separate tests to stay under CI's time limit
+// for one test.
+func TestReceiptGroupCloseIgnoresUnrelatedEvidence(t *testing.T) {
+	f, first := closeGroupBesideUnrelatedEvidence(t)
+	f.assertValid(t, first, "closed group after more unrelated files and 300 unrelated sessions")
+}
+
+func TestReceiptGroupSuccessorIgnoresUnrelatedEvidence(t *testing.T) {
+	f, first := closeGroupBesideUnrelatedEvidence(t)
 	second := f.run(t, 1, first, 2, 0)
 	f.assertValid(t, first, "predecessor after successor")
 	f.assertValid(t, second, "successor")
+}
+
+func TestReceiptGroupInventoryIgnoresUnrelatedEvidence(t *testing.T) {
+	f, first := closeGroupBesideUnrelatedEvidence(t)
+	second := f.run(t, 1, first, 2, 0)
+	valid := map[string]bool{}
 	if _, err := VerifyReceiptGroups(f.dir, f.trusted, func(r ReceiptGroupResult) error {
 		if r.Verdict != GroupValid {
 			return fmt.Errorf("group %s verdict %s", r.GroupID, r.Verdict)
 		}
+		valid[r.GroupID] = true
 		return nil
 	}); err != nil {
 		t.Fatalf("group inventory beside unrelated files: %v", err)
+	}
+	if len(valid) != 2 || !valid[first] || !valid[second] {
+		t.Fatalf("group inventory reported %v, want %s and %s", valid, first, second)
 	}
 }
 
