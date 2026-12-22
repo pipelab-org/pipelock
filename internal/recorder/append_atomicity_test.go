@@ -229,7 +229,7 @@ func TestWriteEntryBoundedMatchesReaderLineLimit(t *testing.T) {
 		t.Fatalf("New: %v", err)
 	}
 	maxEntry := makeEntry(t, MaxEntryLineBytes)
-	if err := r.writeEntryBounded(maxEntry, false); err != nil {
+	if err := r.writeEntryBounded(maxEntry, false, nil); err != nil {
 		t.Fatalf("write maximum reader-compatible entry: %v", err)
 	}
 	if err := r.file.Close(); err != nil {
@@ -248,7 +248,7 @@ func TestWriteEntryBoundedMatchesReaderLineLimit(t *testing.T) {
 	if err != nil {
 		t.Fatalf("New oversized recorder: %v", err)
 	}
-	err = over.writeEntryBounded(makeEntry(t, MaxEntryLineBytes+1), false)
+	err = over.writeEntryBounded(makeEntry(t, MaxEntryLineBytes+1), false, nil)
 	if !errors.Is(err, ErrEvidenceReadLimitExceeded) {
 		t.Fatalf("write oversized entry error = %v, want ErrEvidenceReadLimitExceeded", err)
 	}

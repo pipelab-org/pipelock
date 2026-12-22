@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const testSpanDigest = "sha256:" +
@@ -924,19 +927,25 @@ func TestEmitRecorderRejectsOversizedLineBeforeV2Advance(t *testing.T) {
 		Recorder: rec, Signer: NewKeyedSigner(key), Session: session,
 		Principal: "local", Actor: "pipelock",
 	})
+	if err := em.EmitDurable(validDecision()); err != nil {
+		t.Fatal(err)
+	}
 	tooLarge := validDecision()
 	tooLarge.Target = "opaque-" + strings.Repeat("x", recorder.MaxEntryLineBytes)
-	if err := em.Emit(tooLarge); !errors.Is(err, recorder.ErrSerializedEntryTooLarge) {
+	if err := em.EmitDurable(tooLarge); !errors.Is(err, recorder.ErrSerializedEntryTooLarge) {
 		t.Fatalf("oversized live recorder entry = %v", err)
 	}
 	if err := em.HealthError(); err != nil {
 		t.Fatalf("oversized entry poisoned v2 emitter: %v", err)
 	}
-	if seq, _ := em.ChainState(); seq != 0 {
+	if seq, _ := em.ChainState(); seq != 1 {
 		t.Fatalf("oversized entry advanced v2 chain to %d", seq)
 	}
-	if err := em.Emit(validDecision()); err != nil {
+	if err := em.EmitDurable(validDecision()); err != nil {
 		t.Fatalf("valid v2 receipt after size rejection: %v", err)
+	}
+	if seq, _ := em.ChainState(); seq != 2 {
+		t.Fatalf("next sequence = %d", seq)
 	}
 }
 
@@ -1107,5 +1116,128 @@ func TestEmitterRecordsWithRetainedIdentity(t *testing.T) {
 	}
 	if (&Emitter{}).contentStamper() != evidenceStamper {
 		t.Fatal("an emitter without a derived stamper must fall back to the package stamper")
+	}
+}
+
+func TestConcurrentDurableDecisions(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{true: "failure", false: "success"}[fail], func(t *testing.T) {
+			_, key, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := recorder.Config{Enabled: true, Dir: t.TempDir(), SignCheckpoints: true}
+			rec, err := recorder.New(cfg, nil, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rec.Close() }()
+			session, err := recorder.AcquireRunSession(rec, "proxy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			em := NewEmitter(EmitterConfig{Recorder: rec, Signer: NewKeyedSigner(key), Session: session, Principal: "local", Actor: "pipelock"})
+			const n = 8
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			var calls atomic.Int32
+			rec.SetSyncForTest(func(f *os.File) error {
+				calls.Add(1)
+				<-gate
+				if fail {
+					return errTestRecorder
+				}
+				return f.Sync()
+			})
+			results := make(chan error, n)
+			for range n {
+				go func() { results <- em.EmitDurable(validDecision()) }()
+			}
+			deadline := time.After(testwait.Deadline(3 * time.Second))
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case err := <-results:
+					t.Fatalf("returned before sync: %v", err)
+				case <-deadline:
+					t.Fatal("concurrent appends blocked behind sync")
+				case <-tick.C:
+				}
+				if em.mu.TryLock() {
+					seq := em.chainSeq
+					em.mu.Unlock()
+					if seq == n {
+						break
+					}
+				}
+			}
+			retired := make(chan error, 1)
+			go func() { _, _, err := em.Retire(); retired <- err }()
+			release()
+			for range n {
+				err := <-results
+				if fail && !errors.Is(err, errTestRecorder) || !fail && err != nil {
+					t.Fatalf("emit: %v", err)
+				}
+			}
+			err = <-retired
+			if fail {
+				if !errors.Is(err, errTestRecorder) || !errors.Is(em.EmitDurable(validDecision()), errTestRecorder) {
+					t.Fatalf("lost sync failure: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() >= n {
+				t.Fatalf("syncs = %d", calls.Load())
+			}
+			// Reopen a snapshot taken before Close can write a final checkpoint.
+			snapshot := t.TempDir()
+			if err := os.CopyFS(snapshot, os.DirFS(cfg.Dir)); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Dir = snapshot
+			reopened, err := recorder.New(cfg, nil, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reopened.Close() }()
+			if err := reopened.AcquireSession(session); err != nil {
+				t.Fatal(err)
+			}
+			next := NewEmitter(EmitterConfig{Recorder: reopened, Signer: NewKeyedSigner(key), Session: session, Principal: "local", Actor: "pipelock"})
+			next.ResumeAt(em.ChainState())
+			if err := next.EmitDurable(validDecision()); err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var seq uint64
+			prev := recorder.GenesisHash
+			err = recorder.WalkSessionHistory(cfg.Dir, session, func(entry recorder.Entry) error {
+				if entry.Type != contractreceipt.EvidenceEntryType {
+					return nil
+				}
+				var rcpt contractreceipt.EvidenceReceipt
+				if err := json.Unmarshal(entry.RawDetail, &rcpt); err != nil {
+					return err
+				}
+				if rcpt.ChainSeq != seq || rcpt.ChainPrevHash != prev {
+					t.Fatalf("broken link at %d", seq)
+				}
+				seq++
+				var hashErr error
+				prev, hashErr = contractreceipt.ReceiptHash(rcpt)
+				return hashErr
+			})
+			if err != nil || seq != n+1 {
+				t.Fatalf("history: %d entries, %v", seq, err)
+			}
+		})
 	}
 }

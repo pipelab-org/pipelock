@@ -169,6 +169,9 @@ type Emitter struct {
 	eventID func() (string, error)
 	session string
 
+	// Durable appends share the gate until confirmation. Handoff, snapshots
+	// and synchronous writes need the confirmed prefix and take it exclusively.
+	gate          sync.RWMutex
 	mu            sync.Mutex
 	chainSeq      uint64
 	chainPrevHash string
@@ -230,6 +233,8 @@ func (e *Emitter) ChainState() (seq uint64, prevHash string) {
 	if e == nil {
 		return 0, recorder.GenesisHash
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.chainSeq, e.chainPrevHash
@@ -241,6 +246,8 @@ func (e *Emitter) HealthError() error {
 	if e == nil {
 		return nil
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.healthErr
@@ -275,6 +282,8 @@ func (e *Emitter) Retire() (seq uint64, prevHash string, err error) {
 	if e == nil {
 		return 0, recorder.GenesisHash, nil
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.healthErr != nil {
@@ -290,6 +299,8 @@ func (e *Emitter) ResumeAt(seq uint64, prevHash string) {
 	if e == nil {
 		return
 	}
+	e.gate.Lock()
+	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	e.chainSeq = seq
@@ -297,10 +308,9 @@ func (e *Emitter) ResumeAt(seq uint64, prevHash string) {
 }
 
 // Emit builds, signs, and records one v2 proxy_decision receipt. It is a no-op
-// on a nil receiver. The mutex spans the whole build→sign→hash→persist→advance
-// sequence so concurrent calls produce a well-ordered chain; chain state is
-// advanced only after a successful record, so a failed write leaves the chain
-// at its previous position. The v1 emitter advances before persistence.
+// on a nil receiver. The chain lock orders appends.
+// Only accepted appends advance the chain. A failed confirmation makes
+// the appended head unusable for handoff.
 func (e *Emitter) Emit(d Decision) error {
 	return e.emit(d, false)
 }
@@ -381,6 +391,13 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	}
 	prescan, prescanErr := e.contentStamper().Prescan(context.Background(), e.recorder, template)
 
+	if durable {
+		e.gate.RLock()
+		defer e.gate.RUnlock()
+	} else {
+		e.gate.Lock()
+		defer e.gate.Unlock()
+	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	if e.healthErr != nil {
@@ -430,7 +447,7 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	if err != nil {
 		return fmt.Errorf("hash proxy_decision receipt: %w", err)
 	}
-	recordErr := e.contentStamper().RecordPrescanned(context.Background(), e.recorder, e.session, rcpt, durable, prescan)
+	ticket, recordErr := e.contentStamper().AppendPrescanned(context.Background(), e.recorder, e.session, rcpt, durable, prescan)
 	if errors.Is(recordErr, contractreceipt.ErrNoDurableRecorder) {
 		return errors.New("proxy_decision recorder does not support durable writes")
 	}
@@ -448,6 +465,20 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	}
 	e.chainPrevHash = rcptHash
 	e.chainSeq++
+	if ticket != nil {
+		e.mu.Unlock()
+		waitErr := ticket.Wait()
+		e.mu.Lock()
+		if waitErr != nil {
+			if e.healthErr == nil {
+				e.healthErr = waitErr
+			}
+			return fmt.Errorf("record proxy_decision receipt: %w", waitErr)
+		}
+		if e.healthErr != nil {
+			return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, e.healthErr)
+		}
+	}
 	return nil
 }
 

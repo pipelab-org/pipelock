@@ -4,6 +4,7 @@
 package recorder
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -18,10 +19,14 @@ import (
 // manufacture one; BindReceiptContent turns it into a ReceiptScan for the
 // exact final detail bytes.
 type ContentScan struct {
-	recorder *Recorder
-	kind     string
-	digest   [32]byte
-	off      bool
+	producer  *receiptcontent.Producer
+	detail    []byte
+	mirror    receiptcontent.Outer
+	hasMirror bool
+	recorder  *Recorder
+	kind      string
+	digest    [32]byte
+	off       bool
 }
 
 // ReceiptDetector returns the detector this recorder applies to receipt
@@ -115,7 +120,11 @@ func (r *Recorder) ScanReceiptContent(ctx context.Context, p *receiptcontent.Pro
 	if err != nil || !rep.Clean() {
 		return rep, nil, err
 	}
-	return rep, &ContentScan{recorder: r, kind: p.Kind(), digest: proj.Digest()}, nil
+	mirror, ok := proj.Mirror()
+	return rep, &ContentScan{
+		recorder: r, kind: p.Kind(), digest: proj.Digest(),
+		producer: p, detail: bytes.Clone(detail), mirror: mirror, hasMirror: ok,
+	}, nil
 }
 
 // recorderSessionProducer classifies a recorder session handle on its own.
@@ -157,7 +166,7 @@ func (r *Recorder) checkSessionContent(session string) error {
 var ErrContentChanged = errors.New("receipt content changed after scan")
 
 // BindReceiptContent binds a clean ContentScan to the exact final detail
-// bytes. It recomputes the content projection from those bytes and refuses a
+// bytes. When bytes or producer differ it reprojects and refuses a
 // different digest, so generated fields stamped under a chain lock need no
 // rescan while any content change does. The result is the ReceiptScan the
 // write boundary checks byte for byte.
@@ -165,7 +174,19 @@ func (r *Recorder) BindReceiptContent(cs *ContentScan, p *receiptcontent.Produce
 	if cs == nil || cs.recorder != r || p == nil || cs.kind != p.Kind() {
 		return ReceiptScan{}, errors.New("recorder: receipt content scan attestation is invalid")
 	}
-	if !cs.off {
+	// A scan owns its bytes. Producer identity matters because fixed-value
+	// classifications can differ even for the same registered kind.
+	if cs.producer == p && cs.hasMirror && bytes.Equal(cs.detail, detail) {
+		mirror := cs.mirror
+		return ReceiptScan{recorder: r, detail: cs.detail, outer: &mirror}, nil
+	}
+	var outer receiptcontent.Outer
+	var ok bool
+	if cs.off {
+		var err error
+		outer, err = p.Outer(detail)
+		ok = err == nil
+	} else {
 		proj, err := p.Project(detail)
 		if err != nil {
 			return ReceiptScan{}, err
@@ -173,12 +194,10 @@ func (r *Recorder) BindReceiptContent(cs *ContentScan, p *receiptcontent.Produce
 		if proj.Digest() != cs.digest {
 			return ReceiptScan{}, fmt.Errorf("recorder: %s: %w", p.Kind(), ErrContentChanged)
 		}
+		outer, ok = proj.Mirror()
 	}
-	// The mirror is derived from the exact bytes; the write boundary refuses
-	// an entry whose unencrypted mirror differs from it.
-	outer, err := p.Outer(detail)
-	if err != nil {
+	if !ok {
 		return ReceiptScan{}, &receiptcontent.RejectionError{Kind: p.Kind(), View: receiptcontent.ViewMalformed, Reason: "outer fields cannot be derived"}
 	}
-	return ReceiptScan{recorder: r, detail: append([]byte(nil), detail...), outer: &outer}, nil
+	return ReceiptScan{recorder: r, detail: bytes.Clone(detail), outer: &outer}, nil
 }

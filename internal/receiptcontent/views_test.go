@@ -582,7 +582,7 @@ func TestIncompleteDetectorReturnsScanError(t *testing.T) {
 		}
 	}
 	det := func(context.Context, string) scanner.TextDLPResult { return scanner.TextDLPResult{Incomplete: true} }
-	f, err := bridgeFragmentsWithSkip(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2, bridgeCoverage{})
+	f, err := bridgeFragmentsWithSkip(t.Context(), det, []fragmentPiece{{text: "first", pos: 0}}, []fragmentPiece{{text: "second", pos: 1}}, 2, bridgeCoverage{}, bridgeCoverage{})
 	if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 		t.Fatalf("bridged fragments: finding=%+v error=%v", f, err)
 	}
@@ -633,7 +633,7 @@ func TestBridgeCoverageSkipCancellation(t *testing.T) {
 	t.Run("canceled at entry", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered)
+		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered, bridgeCoverage{})
 		if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 			t.Fatalf("entry cancel: finding=%+v error=%v, want nil, ErrTextDLPIncomplete", f, err)
 		}
@@ -641,7 +641,7 @@ func TestBridgeCoverageSkipCancellation(t *testing.T) {
 
 	t.Run("canceled at exit", func(t *testing.T) {
 		ctx := &cancelOnNthErrCtx{Context: t.Context(), failOn: 2}
-		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered)
+		f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, 2, covered, bridgeCoverage{})
 		if f != nil || !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 			t.Fatalf("exit cancel: finding=%+v error=%v, want nil, ErrTextDLPIncomplete", f, err)
 		}
@@ -651,7 +651,7 @@ func TestBridgeCoverageSkipCancellation(t *testing.T) {
 	})
 
 	t.Run("uncanceled control", func(t *testing.T) {
-		f, err := bridgeFragmentsWithSkip(t.Context(), det, cands, bridges, 2, covered)
+		f, err := bridgeFragmentsWithSkip(t.Context(), det, cands, bridges, 2, covered, bridgeCoverage{})
 		if f != nil || err != nil {
 			t.Fatalf("uncanceled control: finding=%+v error=%v, want nil, nil", f, err)
 		}

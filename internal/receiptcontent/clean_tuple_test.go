@@ -122,7 +122,7 @@ func TestCleanTupleSkipCancellationBoundaries(t *testing.T) {
 				t.Fatal("covered combinations must not invoke the detector")
 				return scanner.TextDLPResult{}
 			}
-			_, err := combineFragmentsWithSkip(ctx, det, []string{"a", "b"}, nil, nil, 2, []bool{true, true})
+			_, err := combineFragmentsWithSkip(ctx, det, []string{"a", "b"}, nil, nil, 2, []bool{true, true}, nil)
 			if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 				t.Fatalf("got %v, want incomplete", err)
 			}

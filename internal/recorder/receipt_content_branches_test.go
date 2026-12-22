@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
@@ -89,5 +90,49 @@ func TestLifecycleOuterDerivations(t *testing.T) {
 	o, err := decisionRecordOuter([]byte(`{"verdict":"block"}`))
 	if err != nil || o.Summary != "block: unknown" {
 		t.Fatalf("decision outer = %+v, %v", o, err)
+	}
+}
+
+// The producer derives its mirror from content only. Counting derivations
+// distinguishes exact reuse from re-projecting a generated-field change.
+var mirrorCalls atomic.Int32
+
+var countedProducer = receiptcontent.Register(receiptcontent.Schema{
+	Kind:   "recorder.test.counted_mirror",
+	Fields: map[string]receiptcontent.Class{"note": receiptcontent.Content, "sig": receiptcontent.Generated},
+	Outer: func([]byte) (receiptcontent.Outer, error) {
+		mirrorCalls.Add(1)
+		return receiptcontent.Outer{Type: "test"}, nil
+	},
+})
+
+func TestBindReusesOnlyExactProjection(t *testing.T) {
+	rec, _ := contentTestRecorder(t, "branchfixture")
+	detail := []byte(`{"sig":"x","note":"ok"}`)
+	before := mirrorCalls.Load()
+	_, cs, err := rec.ScanReceiptContent(t.Context(), countedProducer, detail)
+	if err != nil || cs == nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if _, err := rec.BindReceiptContent(cs, countedProducer, detail); err != nil {
+		t.Fatal(err)
+	}
+	if got := mirrorCalls.Load() - before; got != 1 {
+		t.Fatalf("same bytes derived mirror %d times", got)
+	}
+	detail[8] = 'y'
+	if _, err := rec.BindReceiptContent(cs, countedProducer, detail); err != nil {
+		t.Fatal(err)
+	}
+	if got := mirrorCalls.Load() - before; got != 2 {
+		t.Fatalf("generated change: %d derivations", got)
+	}
+	detail[len(detail)-3] = 'z'
+	if _, err := rec.BindReceiptContent(cs, countedProducer, detail); !errors.Is(err, ErrContentChanged) {
+		t.Fatalf("mutated content: %v", err)
+	}
+	narrowed := countedProducer.WithFixedValues(map[string][]string{"note": {"ok"}})
+	if _, err := rec.BindReceiptContent(cs, narrowed, []byte(`{"sig":"x","note":"ok"}`)); !errors.Is(err, ErrContentChanged) {
+		t.Fatalf("changed classification: %v", err)
 	}
 }

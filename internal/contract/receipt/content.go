@@ -289,12 +289,23 @@ func (s *Stamper) Prescan(ctx context.Context, rec EntryRecorder, rcpt EvidenceR
 // do not, the final bytes are scanned again here, so a stale scan is never
 // trusted. A nil prescan scans in place, as Record does.
 func (s *Stamper) RecordPrescanned(ctx context.Context, rec EntryRecorder, session string, rcpt EvidenceReceipt, durable bool, pre *Prescan) error {
+	ticket, err := s.AppendPrescanned(ctx, rec, session, rcpt, durable, pre)
+	if err != nil {
+		return err
+	}
+	return ticket.Wait()
+}
+
+// AppendPrescanned binds and appends like RecordPrescanned. Callers must
+// wait on the returned ticket after releasing their chain lock. A nil
+// ticket means the recorder completed the write synchronously.
+func (s *Stamper) AppendPrescanned(ctx context.Context, rec EntryRecorder, session string, rcpt EvidenceReceipt, durable bool, pre *Prescan) (*recorder.DurableTicket, error) {
 	if s == nil || s.name == "" {
-		return ErrNoStamper
+		return nil, ErrNoStamper
 	}
 	rcptJSON, err := json.Marshal(rcpt)
 	if err != nil {
-		return fmt.Errorf("marshal evidence receipt: %w", err)
+		return nil, fmt.Errorf("marshal evidence receipt: %w", err)
 	}
 	var cs *recorder.ContentScan
 	if pre != nil {
@@ -304,7 +315,11 @@ func (s *Stamper) RecordPrescanned(ctx context.Context, rec EntryRecorder, sessi
 }
 
 func recordEvidence(ctx context.Context, rec EntryRecorder, session string, rcptJSON []byte, durable bool) error {
-	return recordEvidenceAs(ctx, evidenceReceiptProducer, rec, evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable})
+	ticket, err := recordEvidenceAs(ctx, evidenceReceiptProducer, rec, evidenceWrite{session: session, rcptJSON: rcptJSON, durable: durable})
+	if err != nil {
+		return err
+	}
+	return ticket.Wait()
 }
 
 // evidenceWrite is one serialized v2 receipt and how to persist it.
@@ -315,11 +330,11 @@ type evidenceWrite struct {
 	pre      *recorder.ContentScan
 }
 
-func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, rec EntryRecorder, w evidenceWrite) error {
+func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, rec EntryRecorder, w evidenceWrite) (*recorder.DurableTicket, error) {
 	session, rcptJSON, durable, pre := w.session, w.rcptJSON, w.durable, w.pre
 	outer, err := evidenceReceiptOuter(rcptJSON)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	entry := recorder.Entry{
 		SessionID: session,
@@ -332,22 +347,25 @@ func recordEvidenceAs(ctx context.Context, producer *receiptcontent.Producer, re
 	cr, ok := rec.(contentRecorder)
 	if !ok {
 		if !durable {
-			return rec.Record(entry)
+			return nil, rec.Record(entry)
 		}
 		dr, ok := rec.(interface{ RecordDurable(recorder.Entry) error })
 		if !ok {
-			return ErrNoDurableRecorder
+			return nil, ErrNoDurableRecorder
 		}
-		return dr.RecordDurable(entry)
+		return nil, dr.RecordDurable(entry)
 	}
 	scan, err := bindEvidenceContent(ctx, cr, producer, rcptJSON, pre)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	if durable {
-		return cr.RecordDurableWithReceiptScan(entry, &scan)
+		if r, ok := rec.(*recorder.Recorder); ok {
+			return r.AppendDurableWithReceiptScanPreAdvance(entry, &scan, nil)
+		}
+		return nil, cr.RecordDurableWithReceiptScan(entry, &scan)
 	}
-	return cr.RecordWithReceiptScan(entry, &scan)
+	return nil, cr.RecordWithReceiptScan(entry, &scan)
 }
 
 // bindEvidenceContent binds pre to rcptJSON, or scans rcptJSON when there is

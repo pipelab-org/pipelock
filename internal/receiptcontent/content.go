@@ -301,6 +301,7 @@ type Atom struct {
 
 // Projection is the content-only view of one detail. It is immutable.
 type Projection struct {
+	outer      *Outer
 	kind       string
 	atoms      []Atom
 	structured []byte
@@ -331,7 +332,21 @@ func (p *Producer) Project(detail []byte) (*Projection, error) {
 		}
 		outer = &o
 	}
-	return project(p, detail, outer)
+	proj, err := project(p, detail, outer)
+	if err != nil {
+		return nil, err
+	}
+	proj.outer = outer
+	return proj, nil
+}
+
+// Mirror returns a copy of the registered mirror included in this projection.
+// Unproven projections and producers without a derivation have no such mirror.
+func (p *Projection) Mirror() (Outer, bool) {
+	if p.outer == nil {
+		return Outer{}, false
+	}
+	return *p.outer, true
 }
 
 // ProjectUnproven builds the projection for a detail whose producer is not

@@ -1078,17 +1078,12 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 		}
 	}
 
-	receiptHash, err := ReceiptHash(rcpt)
+	receiptJSON, receiptHash, err := marshalAndHash(rcpt)
 	if err != nil {
 		e.recordFailure(FailReasonHash)
 		return fmt.Errorf("hashing receipt: %w", err)
 	}
 
-	receiptJSON, err := Marshal(rcpt)
-	if err != nil {
-		e.recordFailure(FailReasonMarshal)
-		return fmt.Errorf("marshaling receipt: %w", err)
-	}
 	if lifecycle {
 		// Lifecycle controls are validate-or-fail: never redacted, and a
 		// refusal reports no success.
