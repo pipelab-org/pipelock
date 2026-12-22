@@ -399,7 +399,9 @@ jobs:
           print()
           # A rerun lists jobs reused from an earlier attempt too; they started
           # before this attempt did, so they never count toward its clock.
-          ok = (os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
+          same_archive = (bool(os.environ["RECEIPT_ARCHIVE_SHA256"])
+                          and os.environ["RECEIPT_ARCHIVE_SHA256"] == os.environ["PACKAGED_ARCHIVE_SHA256"])
+          ok = (same_archive and os.environ["FROZEN_RESULT"] == "success" and os.environ["PACKAGE_RESULT"] == "success"
                 and os.environ["RECEIPTS_RESULT"] == "success" and os.environ["REFUSALS_RESULT"] == "success"
                 and len(freeze) == 1 and len(smoke) == 6 and len(package) == 1 and len(receipts) == 1
                 and all(j["conclusion"] == "success" and j.get("started_at")
@@ -410,7 +412,8 @@ jobs:
               fresh = [j for j in freeze + smoke + package + receipts
                        if j.get("started_at") and t(j["started_at"]) >= start]
               print(f"No complete clock: frozen {os.environ['FROZEN_RESULT']}, package {os.environ['PACKAGE_RESULT']}, "
-                    f"receipts {os.environ['RECEIPTS_RESULT']}, refusals {os.environ['REFUSALS_RESULT']}; "
+                    f"receipts {os.environ['RECEIPTS_RESULT']}, refusals {os.environ['REFUSALS_RESULT']}, "
+                    f"checked archive is {'' if same_archive else 'not '}the packaged one; "
                     f"{len(freeze)} freeze, {len(smoke)} smoke, {len(package)} package and {len(receipts)} receipt jobs listed, "
                     f"{len(fresh)} of them started in this attempt.")
           else:

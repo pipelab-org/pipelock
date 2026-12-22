@@ -69,5 +69,6 @@ archive="pipelock_$(jq -er .version "$frozen/manifest.json")_linux_amd64.tar.gz"
 archive_sha256="$(sha256sum "$work/$archive" | cut -d' ' -f1)"
 if [ "$archive_sha256" != "$RECEIPT_ARCHIVE_SHA256" ]; then
 	echo "release-bind-draft: ${archive} is ${archive_sha256}, not the archive the receipt check passed (${RECEIPT_ARCHIVE_SHA256})" >&2
+	echo "release-bind-draft: if ${tag} is already public, withdraw it with: gh release edit ${tag} --draft" >&2
 	exit 1
 fi

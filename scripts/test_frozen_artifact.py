@@ -341,6 +341,8 @@ class Bind(unittest.TestCase):
             refused = run()
             self.assertNotEqual(refused.returncode, 0, digest)
             self.assertIn(reason, refused.stderr)
+        env["RECEIPT_ARCHIVE_SHA256"] = "a" * 64
+        self.assertIn("withdraw it with: gh release edit v9.9.9 --draft", run().stderr)
         del env["RECEIPT_ARCHIVE_SHA256"]
         self.assertNotEqual(run().returncode, 0)
         env["RECEIPT_ARCHIVE_SHA256"] = checked
@@ -869,7 +871,7 @@ class ReleaseBinding(unittest.TestCase):
         run = next(st["run"] for st in steps if st.get("name", "").startswith("Report the rehearsal clock"))
         script = run.split("<<'PY'", 1)[1].split("\n", 1)[1].split("\nPY\n", 1)[0]
 
-        def clock(started, receipts="success", refusals="success"):
+        def clock(started, receipts="success", refusals="success", checked="a" * 64):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, work)
             names = ["frozen / freeze", "package", "receipts / check"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
@@ -878,7 +880,8 @@ class ReleaseBinding(unittest.TestCase):
             (work / "jobs.json").write_text(json.dumps({"jobs": jobs}))
             (work / "run.json").write_text(json.dumps({"run_started_at": "2026-12-20T12:00:00Z"}))
             env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success",
-                       RECEIPTS_RESULT=receipts, REFUSALS_RESULT=refusals)
+                       RECEIPTS_RESULT=receipts, REFUSALS_RESULT=refusals,
+                       RECEIPT_ARCHIVE_SHA256=checked, PACKAGED_ARCHIVE_SHA256="a" * 64)
             return subprocess.run([sys.executable, "-c", script], cwd=work, env=env,
                                   capture_output=True, text=True, check=True).stdout
 
@@ -889,6 +892,8 @@ class ReleaseBinding(unittest.TestCase):
         self.assertIn("| receipts checked from the packaged archive | 330 |", fresh)
         self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", receipts="failure"))
         self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", refusals="failure"))
+        for other in ("b" * 64, ""):
+            self.assertIn("checked archive is not the packaged one", clock("2026-12-20T12:05:00Z", checked=other))
 
     def test_rehearsal_packages_through_the_same_adoption(self):
         steps = self.rehearsal["jobs"]["package"]["steps"]
