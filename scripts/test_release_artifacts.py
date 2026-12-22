@@ -1496,6 +1496,9 @@ esac
                 subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
                 subprocess.run(["git", "init", str(work)], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+                # A developer's signing setup stays out of these throwaway objects.
+                for key in ("commit.gpgSign", "tag.gpgSign"):
+                    subprocess.run(["git", "-C", str(work), "config", key, "false"], check=True, capture_output=True)
                 (work / "f").write_text("old\n")
                 subprocess.run(["git", "-C", str(work), "add", "f"], check=True, capture_output=True)
                 subprocess.run(["git", "-C", str(work), "commit", "-m", "old"], check=True, env=git_env, capture_output=True)
