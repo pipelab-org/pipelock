@@ -18,10 +18,10 @@ func TestGenericPublishProtectedPathSurvivesNarrowOverride(t *testing.T) {
 	t.Parallel()
 	const (
 		pageURL = "https://api.vendor.example/pages/7"
-		secret  = "/repo/auth/policy.json"
+		guarded = "/repo/auth/policy.json"
 	)
-	both := `{"path":"` + secret + `","url":"` + pageURL + `","method":"DELETE"}`
-	pathOnly := `{"path":"` + secret + `","method":"DELETE"}`
+	both := `{"path":"` + guarded + `","url":"` + pageURL + `","method":"DELETE"}`
+	pathOnly := `{"path":"` + guarded + `","method":"DELETE"}`
 	urlOnly := `{"url":"` + pageURL + `","method":"DELETE"}`
 
 	urlOverride := []config.TaintTrustOverride{{
