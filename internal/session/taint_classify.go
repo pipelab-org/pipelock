@@ -440,11 +440,18 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		}
 		return ActionClassification{Class: ActionClassExec, Sensitivity: sensitivity, ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 	}
-	// References stay URL-only so existing overrides match as before; only the
-	// sensitivity carries a protected target.
+	// URL-only refs keep an existing override for an ordinary publish. A
+	// protected target is part of the action, so the ref and override list
+	// name it too; an override for the URL or the bare tool does not clear it.
+	actionRef := targetURL
+	overrideRefs := targets.urls
+	if pathClass.Sensitivity == SensitivityProtected {
+		actionRef = firstNonEmptyRef(targetURL, pathClass.ActionRef)
+		overrideRefs = combineRefs(targets.urls, pathClass.OverrideRefs)
+	}
 	genericPublish := ActionClassification{
 		Class: ActionClassPublish, Sensitivity: max(SensitivityElevated, pathClass.Sensitivity),
-		ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true,
+		ActionRef: actionRef, OverrideRefs: overrideRefs, Confident: true,
 	}
 
 	// Explicit network mutation intent must retain publication protection even
