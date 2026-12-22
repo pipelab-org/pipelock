@@ -951,6 +951,9 @@ func TestClassifyTool_RunRecordArguments(t *testing.T) {
 		{"nested in a list", `{"steps":[{"cmd":"make"}]}`, "exec"},
 		{"command vector", `{"args":["make","build"]}`, "exec"},
 		{"code", `{"code":"print(1)"}`, "exec"},
+		{"write", `{"path":"notes.txt","content":"x"}`, "exec"},
+		{"changing method", `{"method":"tools/call","params":{"arguments":{"method":"DELETE"}}}`, "exec"},
+		{"outbound payload", `{"payload":"x"}`, "exec"},
 		{"persistence", `{"input":"crontab -e"}`, "persist"},
 		{"unparsable", `{"id":`, "exec"},
 		{"large number", `{"id":1e400}`, "read"},
@@ -965,7 +968,7 @@ func TestClassifyTool_RunRecordArguments(t *testing.T) {
 	}
 }
 
-func TestMatcher_RunRecordCommandStillCompletesExecChain(t *testing.T) {
+func TestMatcher_RunRecordEffectStillCompletesExecChain(t *testing.T) {
 	t.Parallel()
 
 	cfg := &config.ToolChainDetection{
@@ -980,6 +983,7 @@ func TestMatcher_RunRecordCommandStillCompletesExecChain(t *testing.T) {
 		want bool
 	}{
 		{`{"command":"make build"}`, true},
+		{`{"method":"DELETE"}`, true},
 		{`{"id":"42"}`, false},
 	} {
 		m := New(cfg)

@@ -9,11 +9,9 @@ package chains
 import (
 	"path/filepath"
 	"regexp"
-	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
 )
 
@@ -57,7 +55,7 @@ func classifyTool(toolName string, cfg *config.ToolChainDetection) string {
 
 // classifyToolCall is classifyTool for a call whose arguments are known. A name
 // that only reads run records (get_run_status) still counts as exec when the
-// arguments carry a command or a persistence change, or can't be parsed.
+// arguments show an effect or a persistence change, or can't be parsed.
 func classifyToolCall(toolName, argHint string, cfg *config.ToolChainDetection) string {
 	if toolName == "" {
 		return categoryUnknown
@@ -73,7 +71,7 @@ func classifyToolCall(toolName, argHint string, cfg *config.ToolChainDetection) 
 	segments := splitToolName(toolName)
 
 	// Match segments against keyword table using priority order.
-	readsRunRecords := actionclass.ReadsRunRecords(toolName) && !HasExecArguments(argHint)
+	readsRunRecords := actionclass.ReadsRunRecords(toolName) && !HasRunEffect(argHint)
 	return matchByPriority(segments, readsRunRecords)
 }
 
@@ -188,38 +186,10 @@ func ClassifyTool(toolName, argHint string, cfg *config.ToolChainDetection) stri
 	return reclassifyByArgs(classifyToolCall(toolName, argHint, cfg), argHint)
 }
 
-// HasExecArguments reports whether arguments, or the whole JSON-RPC message
-// that carries them, hold an execution key, code, a command vector or a
-// persistence command. Arguments that can't be parsed can't rule any of them
-// out. It is broader than a general exec check because it decides only whether
-// a tool with "run" in its name may stop counting as exec.
-func HasExecArguments(argHint string) bool {
-	if argHint == "" {
-		return false
-	}
-	var decoded any
-	if err := extract.DecodeJSON([]byte(argHint), &decoded); err != nil {
-		return true
-	}
-	return persistArgPattern.MatchString(argHint) || hasExecKey(decoded)
-}
-
-func hasExecKey(value any) bool {
-	switch typed := value.(type) {
-	case map[string]any:
-		for key, child := range typed {
-			switch strings.ToLower(key) {
-			case "command", "cmd", "script", "shell", "program", "argv", "args", "code":
-				return true
-			}
-			if hasExecKey(child) {
-				return true
-			}
-		}
-	case []any:
-		return slices.ContainsFunc(typed, hasExecKey)
-	}
-	return false
+// HasRunEffect reports whether the arguments of a tool with "run" in its name
+// show an effect or a persistence command, so the name still counts as exec.
+func HasRunEffect(argHint string) bool {
+	return actionclass.HasEffectArguments(argHint) || persistArgPattern.MatchString(argHint)
 }
 
 // persistArgPattern matches persistence commands in tool arguments.
