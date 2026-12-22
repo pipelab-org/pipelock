@@ -155,10 +155,10 @@ func TestCardURLInboundKeepsOperatorRules(t *testing.T) {
 			s := MustNew(cfg)
 			t.Cleanup(s.Close)
 			text := "1. [GET] https://ads.vendor.example/request?" + tc.query + " => [200]"
-			if out := s.ScanTextForDLP(t.Context(), text); out.Incomplete || !slices.Contains(matchNamesOf(out.Matches), tc.pattern.Name) {
+			if out := s.ScanTextForDLP(t.Context(), text); out.Clean || out.Incomplete || !slices.Contains(matchNamesOf(out.Matches), tc.pattern.Name) {
 				t.Fatalf("fixture doesn't match outbound: %+v", out)
 			}
-			if in := s.ScanTextForDLPInbound(t.Context(), text); in.Incomplete || !slices.Contains(matchNamesOf(in.Matches), tc.pattern.Name) {
+			if in := s.ScanTextForDLPInbound(t.Context(), text); in.Clean || in.Incomplete || !slices.Contains(matchNamesOf(in.Matches), tc.pattern.Name) {
 				t.Fatalf("operator rule stopped blocking inbound: %+v", in)
 			}
 		})
