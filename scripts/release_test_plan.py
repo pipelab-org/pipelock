@@ -117,16 +117,25 @@ def listing(api: Api, path: str, key: str) -> list[dict]:
     raise Refusal(f"the {key} listing is incomplete")
 
 
+def test_runs(repo: str, sha: str, on_commit: list[dict]) -> list[dict]:
+    """The runs of WORKFLOW that tested this commit in this repository."""
+    return [
+        run for run in on_commit
+        if workflow_file(run) == WORKFLOW and run["event"] in PROOF_EVENTS and run["head_sha"] == sha
+        and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo
+    ]
+
+
+def states(runs: list[dict]) -> set[tuple]:
+    return {(run["id"], run["status"], run["conclusion"], run["run_attempt"]) for run in runs}
+
+
 def proof(repo: str, sha: str, api: Api) -> int:
     """The run that already tested this commit completely, or a refusal."""
     if not re.fullmatch(r"[0-9a-f]{40}", sha):
         raise Refusal("the commit is malformed")
     on_commit = listing(api, f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
-    runs = [
-        run for run in on_commit
-        if workflow_file(run) == WORKFLOW and run["event"] in PROOF_EVENTS and run["head_sha"] == sha
-        and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo
-    ]
+    runs = test_runs(repo, sha, on_commit)
     if not runs:
         raise Refusal("no earlier release test run on this commit")
     for run in runs:
@@ -152,6 +161,9 @@ def proof(repo: str, sha: str, api: Api) -> int:
             # In a called workflow the name is "release-tests / release-tests (...)". Unfinished and never-started jobs say nothing yet.
             if "release-tests (" in job["name"] and job["conclusion"] not in ("success", "skipped", None):
                 raise Refusal(f"job {job['name']!r} in release run {run['id']} is {job['conclusion']}, attempt {job['run_attempt']}")
+    # A run can start or be retried while its jobs are being read.
+    if states(test_runs(repo, sha, listing(api, f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs"))) != states(runs):
+        raise Refusal("a test run on this commit changed during the lookup")
     return complete
 
 
@@ -193,8 +205,8 @@ def main(argv: list[str] | None = None, api: Api | None = None) -> int:
     if args.confirm:
         found, reason = find_proof(args.repo, args.sha, api or gh_api)
         print(reason if found else f"::error::the test run this release reused no longer counts: {reason}. "
-              "If GitHub could not be read, re-run the failed jobs. Otherwise delete this tag's draft release, "
-              "which a new build does not replace, and re-run all jobs, which tests every shard. If images with this version "
+              "If GitHub could not be read, or once a test run that is still going has passed, re-run the failed jobs. "
+              "Otherwise delete this tag's draft release, which a new build does not replace, and re-run all jobs. If images with this version "
               "are already promoted, they can't be replaced: release a new version instead.", file=sys.stderr)
         return 0 if found else 1
     if args.event is None or args.ref is None:

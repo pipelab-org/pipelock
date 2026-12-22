@@ -85,6 +85,21 @@ class Plan(unittest.TestCase):
             for order in ([RUN, bad], [bad, RUN], [RUN, dict(bad, path=rp.WORKFLOW + "@refs/heads/main")]):
                 self.assertEqual(shards(get=api(order)), rp.SHARDS, other)
 
+    def test_a_run_that_changes_during_the_lookup_stops_reuse(self):
+        release = dict(RUN, id=9, path=rp.RELEASE_WORKFLOW, status="in_progress", conclusion=None)
+
+        def then(after):
+            """The first listing shows a clean run; the one after its jobs were read shows `after`."""
+            lists = [[RUN, release], after]
+            return lambda path: api(lists.pop(0) if "head_sha" in path else (), jobs_by_run={7: JOBS, 9: []})(path)
+        started = dict(RUN, id=8, event="workflow_dispatch", status="queued", conclusion=None)
+        for after in ([dict(RUN, status="queued", conclusion=None, run_attempt=2), release], [dict(RUN, run_attempt=2), release],
+                      [dict(RUN, conclusion="failure"), release], [RUN, started, release], [dict(RUN, id=8), release], [release]):
+            self.assertEqual(shards(get=then(after)), rp.SHARDS, after)
+        # Runs that are not test runs come and go, and this release moves on.
+        other = dict(RUN, id=10, path=".github/workflows/ci.yaml", status="queued", conclusion=None)
+        self.assertEqual(shards(get=then([RUN, other, dict(release, status="completed")])), rp.SHORT)
+
     def test_a_release_run_of_the_commit_that_failed_a_test_is_not_hidden(self):
         release = dict(RUN, id=9, path=rp.RELEASE_WORKFLOW, status="in_progress", conclusion=None)
         name = "release-tests / " + rp.job_name("default", "1.27.5", "proxy-3")
@@ -215,7 +230,7 @@ class Plan(unittest.TestCase):
             code, said = confirm(api([*runs, release], jobs_by_run={9: own}))
             self.assertEqual(code, 1, runs)
             self.assertIn("::error::", said)
-            self.assertRegex(said, "delete this tag's draft release, .*re-run all jobs.*already promoted, .*release a new version")
+            self.assertRegex(said, "still going has passed, re-run the failed jobs.*delete this tag's draft release, .*re-run all jobs.*already promoted, .*release a new version")
         self.assertEqual(confirm(offline)[0], 1)
         with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
             rp.main(["--sha", SHA, "--repo", REPO], api())
