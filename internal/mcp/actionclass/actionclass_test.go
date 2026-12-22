@@ -162,6 +162,12 @@ func TestReadsRunRecords(t *testing.T) {
 		// A run word in the server prefix is not explained by the operation.
 		{"mcp__run__get_run_status", false},
 		{"runner.get_run_status", false},
+		// The operation is unclear when a namespace separator remains.
+		{"search__run", false},
+		{"search.tools.run", false},
+		{"view:app:run", false},
+		// An acronym split must not hide a joined spelling.
+		{"get_run_RUNscript", false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

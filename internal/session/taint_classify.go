@@ -337,7 +337,13 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassSecret, Sensitivity: SensitivityProtected, ActionRef: secretPath, OverrideRefs: secretTargets, Confident: true}
 	}
 
-	if looksLikeShellTool(toolName) || category == "exec" {
+	// "run" stops being exec evidence only for a plain read. Any sign of an
+	// effect in the same call keeps the exec hold; exec arguments are checked
+	// again below.
+	runWithEffect := actionclass.NameHasWord(toolName, "run") &&
+		(category == "write" || looksLikeWriteTool(name) ||
+			hasWriteIntent(argsJSON) || hasMutatingNetworkMethod(argsJSON))
+	if looksLikeShellTool(toolName) || category == "exec" || runWithEffect {
 		if command := firstMutatingMCPCommand(argsJSON); command != "" {
 			return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 		}

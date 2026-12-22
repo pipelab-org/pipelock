@@ -237,6 +237,11 @@ func ReadsRunRecords(name string) bool {
 	if NameHasWord(strings.TrimSuffix(name, operation), "run") {
 		return false
 	}
+	// A remaining namespace separator means the real operation is unknown:
+	// search.tools.run is a tool called run, not a search.
+	if strings.Contains(operation, "__") || strings.ContainsAny(operation, ".:/") {
+		return false
+	}
 	spans := toolNameWordSpans(operation)
 	if len(spans) == 0 {
 		return false
@@ -245,6 +250,16 @@ func ReadsRunRecords(name string) bool {
 	case "get", "list", "read", "show", "view", "describe", "search", "find":
 	default:
 		return false
+	}
+	// An acronym split can hide a joined spelling such as RUNscript, so the
+	// unsplit tokens must not start or end with a run word the spans miss.
+	for token := range strings.FieldsFuncSeq(operation, isToolNameSeparator) {
+		if NameHasWord(strings.ToLower(token), "run") &&
+			!slices.ContainsFunc(toolNameWordSpans(token), func(span toolNameWordSpan) bool {
+				return NameHasWord(span.word, "run")
+			}) {
+			return false
+		}
 	}
 	found := false
 	for _, span := range spans[1:] {
