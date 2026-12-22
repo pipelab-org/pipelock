@@ -12,6 +12,8 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const testSpanDigest = "sha256:" +
@@ -924,19 +927,25 @@ func TestEmitRecorderRejectsOversizedLineBeforeV2Advance(t *testing.T) {
 		Recorder: rec, Signer: NewKeyedSigner(key), Session: session,
 		Principal: "local", Actor: "pipelock",
 	})
+	if err := em.EmitDurable(validDecision()); err != nil {
+		t.Fatal(err)
+	}
 	tooLarge := validDecision()
 	tooLarge.Target = "opaque-" + strings.Repeat("x", recorder.MaxEntryLineBytes)
-	if err := em.Emit(tooLarge); !errors.Is(err, recorder.ErrSerializedEntryTooLarge) {
+	if err := em.EmitDurable(tooLarge); !errors.Is(err, recorder.ErrSerializedEntryTooLarge) {
 		t.Fatalf("oversized live recorder entry = %v", err)
 	}
 	if err := em.HealthError(); err != nil {
 		t.Fatalf("oversized entry poisoned v2 emitter: %v", err)
 	}
-	if seq, _ := em.ChainState(); seq != 0 {
+	if seq, _ := em.ChainState(); seq != 1 {
 		t.Fatalf("oversized entry advanced v2 chain to %d", seq)
 	}
-	if err := em.Emit(validDecision()); err != nil {
+	if err := em.EmitDurable(validDecision()); err != nil {
 		t.Fatalf("valid v2 receipt after size rejection: %v", err)
+	}
+	if seq, _ := em.ChainState(); seq != 2 {
+		t.Fatalf("next sequence = %d", seq)
 	}
 }
 
@@ -1107,5 +1116,326 @@ func TestEmitterRecordsWithRetainedIdentity(t *testing.T) {
 	}
 	if (&Emitter{}).contentStamper() != evidenceStamper {
 		t.Fatal("an emitter without a derived stamper must fall back to the package stamper")
+	}
+}
+
+func TestConcurrentDurableDecisions(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(map[bool]string{true: "failure", false: "success"}[fail], func(t *testing.T) {
+			_, key, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := recorder.Config{Enabled: true, Dir: t.TempDir(), SignCheckpoints: true}
+			rec, err := recorder.New(cfg, nil, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rec.Close() }()
+			session, err := recorder.AcquireRunSession(rec, "proxy")
+			if err != nil {
+				t.Fatal(err)
+			}
+			em := NewEmitter(EmitterConfig{Recorder: rec, Signer: NewKeyedSigner(key), Session: session, Principal: "local", Actor: "pipelock"})
+			const n = 8
+			gate := make(chan struct{})
+			release := sync.OnceFunc(func() { close(gate) })
+			defer release()
+			var calls atomic.Int32
+			rec.SetSyncForTest(func(f *os.File) error {
+				calls.Add(1)
+				<-gate
+				if fail {
+					return errTestRecorder
+				}
+				return f.Sync()
+			})
+			results := make(chan error, n)
+			for range n {
+				go func() { results <- em.EmitDurable(validDecision()) }()
+			}
+			deadline := time.After(testwait.Deadline(3 * time.Second))
+			tick := time.NewTicker(time.Millisecond)
+			defer tick.Stop()
+			for {
+				select {
+				case err := <-results:
+					t.Fatalf("returned before sync: %v", err)
+				case <-deadline:
+					t.Fatal("concurrent appends blocked behind sync")
+				case <-tick.C:
+				}
+				if em.mu.TryLock() {
+					seq := em.chainSeq
+					em.mu.Unlock()
+					if seq == n {
+						break
+					}
+				}
+			}
+			retired := make(chan error, 1)
+			go func() { _, _, err := em.Retire(); retired <- err }()
+			testwait.For(t, 5*time.Second, func() bool {
+				if em.gate.TryRLock() {
+					em.gate.RUnlock()
+					return false
+				}
+				return true
+			}, "Retire waiting for the unconfirmed appends")
+			select {
+			case err := <-retired:
+				t.Fatalf("Retire returned before the appends were confirmed: %v", err)
+			default:
+			}
+			release()
+			for range n {
+				err := <-results
+				if fail && !errors.Is(err, errTestRecorder) || !fail && err != nil {
+					t.Fatalf("emit: %v", err)
+				}
+			}
+			err = <-retired
+			if fail {
+				if !errors.Is(err, errTestRecorder) || !errors.Is(em.EmitDurable(validDecision()), errTestRecorder) {
+					t.Fatalf("lost sync failure: %v", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if calls.Load() >= n {
+				t.Fatalf("syncs = %d", calls.Load())
+			}
+			// Reopen a snapshot taken before Close can write a final checkpoint.
+			snapshot := t.TempDir()
+			if err := os.CopyFS(snapshot, os.DirFS(cfg.Dir)); err != nil {
+				t.Fatal(err)
+			}
+			cfg.Dir = snapshot
+			reopened, err := recorder.New(cfg, nil, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = reopened.Close() }()
+			if err := reopened.AcquireSession(session); err != nil {
+				t.Fatal(err)
+			}
+			next := NewEmitter(EmitterConfig{Recorder: reopened, Signer: NewKeyedSigner(key), Session: session, Principal: "local", Actor: "pipelock"})
+			next.ResumeAt(em.ChainState())
+			if err := next.EmitDurable(validDecision()); err != nil {
+				t.Fatal(err)
+			}
+			if err := reopened.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var seq uint64
+			prev := recorder.GenesisHash
+			err = recorder.WalkSessionHistory(cfg.Dir, session, func(entry recorder.Entry) error {
+				if entry.Type != contractreceipt.EvidenceEntryType {
+					return nil
+				}
+				var rcpt contractreceipt.EvidenceReceipt
+				if err := json.Unmarshal(entry.RawDetail, &rcpt); err != nil {
+					return err
+				}
+				if rcpt.ChainSeq != seq || rcpt.ChainPrevHash != prev {
+					t.Fatalf("broken link at %d", seq)
+				}
+				seq++
+				var hashErr error
+				prev, hashErr = contractreceipt.ReceiptHash(rcpt)
+				return hashErr
+			})
+			if err != nil || seq != n+1 {
+				t.Fatalf("history: %d entries, %v", seq, err)
+			}
+		})
+	}
+}
+
+// A later write can fail and latch the emitter while an earlier decision waits
+// for its own confirmation. The earlier receipt is durable, so its caller must
+// be told so; only later decisions are refused. Health checks do not wait.
+func TestConfirmedDecisionSurvivesLaterFailure(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1000}, nil, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	syncing, confirm := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(confirm) })
+	defer release()
+	rec.SetSyncForTest(func(f *os.File) error {
+		close(syncing)
+		<-confirm
+		return f.Sync()
+	})
+	earlier := make(chan error, 1)
+	go func() { earlier <- em.EmitDurable(validDecision()) }()
+	<-syncing
+	health := make(chan error, 1)
+	go func() { health <- em.HealthError() }()
+	select {
+	case err := <-health:
+		if err != nil {
+			t.Fatalf("health before any failure = %v", err)
+		}
+	case <-time.After(testwait.Deadline(3 * time.Second)):
+		t.Fatal("a health check waits for an unconfirmed append")
+	}
+	em.mu.Lock()
+	em.latchLocked(errTestRecorder)
+	em.mu.Unlock()
+	release()
+	if err := <-earlier; err != nil {
+		t.Fatalf("confirmed decision was refused: %v", err)
+	}
+	if err := em.EmitDurable(validDecision()); !errors.Is(err, ErrEmitterUnhealthy) || !errors.Is(err, errTestRecorder) {
+		t.Fatalf("later decision = %v, want a refusal", err)
+	}
+}
+
+// checkpointObserver samples the chain lock while a checkpoint is written.
+type checkpointObserver struct {
+	em   *Emitter
+	seen atomic.Int32
+	open atomic.Bool
+}
+
+func (o *checkpointObserver) ObserveRecorderEntry(entry recorder.Entry) {
+	if entry.Type != "checkpoint" {
+		return
+	}
+	o.seen.Add(1)
+	if o.em.mu.TryLock() {
+		o.em.mu.Unlock()
+		o.open.Store(true)
+	}
+}
+
+// A decision that makes a checkpoint due keeps the chain closed until the
+// checkpoint is written, so no later decision can come between them.
+func TestDueCheckpointKeepsChainClosed(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: t.TempDir(), CheckpointInterval: 1}, nil, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	em, _, _ := newTestEmitter(t, rec, nil)
+	observer := checkpointObserver{em: em}
+	rec.SetObserver(&observer)
+	if err := em.EmitDurable(validDecision()); err != nil {
+		t.Fatal(err)
+	}
+	if observer.seen.Load() != 1 || observer.open.Load() {
+		t.Fatalf("checkpoints = %d, chain open = %v", observer.seen.Load(), observer.open.Load())
+	}
+}
+
+// Checkpoints and rotations belong to the append that made them due. A later
+// decision's storage failure must not reach an earlier confirmed one through
+// them, and an append's own failed maintenance must still refuse it.
+func TestMaintenanceFailureStaysWithItsDecision(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		cfg        recorder.Config
+		failedSync int32 // the sync call that fails
+		lostFile   int32 // the sync call after which the file is gone
+		refused    [2]bool
+	}{
+		{"later sync fails", recorder.Config{CheckpointInterval: 1}, 2, 0, [2]bool{false, true}},
+		{"later checkpoint fails", recorder.Config{CheckpointInterval: 2}, 0, 2, [2]bool{false, true}},
+		{"later rotation fails", recorder.Config{CheckpointInterval: 1000, MaxEntriesPerFile: 2}, 0, 2, [2]bool{false, true}},
+		{"own checkpoint fails", recorder.Config{CheckpointInterval: 1}, 0, 1, [2]bool{true, true}},
+		{"own rotation fails", recorder.Config{CheckpointInterval: 1000, MaxEntriesPerFile: 1}, 0, 1, [2]bool{true, true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			_, key, err := ed25519.GenerateKey(rand.Reader)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.cfg.Enabled, tc.cfg.Dir = true, t.TempDir()
+			rec, err := recorder.New(tc.cfg, nil, key)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+			em, _, _ := newTestEmitter(t, rec, nil)
+			syncing, confirm := make(chan struct{}), make(chan struct{})
+			release := sync.OnceFunc(func() { close(confirm) })
+			defer release()
+			var calls atomic.Int32
+			rec.SetSyncForTest(func(f *os.File) error {
+				call := calls.Add(1)
+				if call == 1 {
+					close(syncing)
+					<-confirm
+				}
+				if call == tc.failedSync {
+					return errTestRecorder
+				}
+				err := f.Sync()
+				if call == tc.lostFile {
+					err = errors.Join(err, f.Close())
+				}
+				return err
+			})
+			var results [2]chan error
+			for i := range results {
+				results[i] = make(chan error, 1)
+			}
+			go func() { results[0] <- em.EmitDurable(validDecision()) }()
+			<-syncing
+			health := make(chan error, 1)
+			go func() { health <- em.HealthError() }()
+			select {
+			case err := <-health:
+				if err != nil {
+					t.Fatalf("health before any failure = %v", err)
+				}
+			case <-time.After(testwait.Deadline(3 * time.Second)):
+				t.Fatal("a health check waits for storage")
+			}
+			go func() { results[1] <- em.EmitDurable(validDecision()) }()
+			// Unless the first one has maintenance due, let the second append.
+			if tc.cfg.CheckpointInterval != 1 && tc.cfg.MaxEntriesPerFile != 1 {
+				testwait.For(t, 5*time.Second, func() bool {
+					lines := 0
+					files, _ := filepath.Glob(filepath.Join(tc.cfg.Dir, "evidence-*.jsonl"))
+					for _, file := range files {
+						data, _ := os.ReadFile(filepath.Clean(file))
+						lines += strings.Count(string(data), "\n")
+					}
+					return lines == 2
+				}, "second append")
+			}
+			release()
+			for i, result := range results {
+				select {
+				case err := <-result:
+					if refused := err != nil; refused != tc.refused[i] {
+						t.Errorf("decision %d: %v, want refused %v", i, err, tc.refused[i])
+					}
+				case <-time.After(testwait.Deadline(10 * time.Second)):
+					t.Fatalf("decision %d never returned", i)
+				}
+			}
+			if em.HealthError() == nil {
+				t.Error("the storage failure left the emitter healthy")
+			}
+			if err := em.EmitDurable(validDecision()); !errors.Is(err, ErrEmitterUnhealthy) {
+				t.Errorf("next decision = %v, want a refusal", err)
+			}
+		})
 	}
 }

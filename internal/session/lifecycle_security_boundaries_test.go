@@ -209,13 +209,13 @@ func TestIntentHelpersHandleMalformedAndNestedValues(t *testing.T) {
 	if firstURLLikeValue([]string{"plain", "/tmp/file"}) != "" {
 		t.Fatal("non-URL values produced a URL")
 	}
-	if matchPathPattern("", "*/secret") || matchPathPattern("/tmp/secret", "") {
+	if preparePathCandidates("").matches("*/secret") || preparePathCandidates("/tmp/secret").matches("") {
 		t.Fatal("empty target or pattern matched")
 	}
-	if !matchPathPattern("repo/config/app.yaml", "/repo/config/*.yaml") {
+	if !preparePathCandidates("repo/config/app.yaml").matches("/repo/config/*.yaml") {
 		t.Fatal("root-relative pattern did not match relative path")
 	}
-	if !matchPathPattern("/workspace/repo/.env", "*/.env") {
+	if !preparePathCandidates("/workspace/repo/.env").matches("*/.env") {
 		t.Fatal("suffix pattern did not match nested path")
 	}
 

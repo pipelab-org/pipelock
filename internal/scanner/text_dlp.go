@@ -755,14 +755,14 @@ func (s *Scanner) ScanTextForDLPInboundWithCardView(ctx context.Context, text, c
 // ScanTextForDLPWithTypedCardView accepts only extractor-produced card joins.
 // Raw content must use WithCardView: control bytes in input are not type evidence.
 func (s *Scanner) ScanTextForDLPWithTypedCardView(ctx context.Context, text, cardView string) TextDLPResult {
-	return s.scanTextDLPViews(ctx, text, cardView, textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
+	return s.scanTypedField(ctx, text, cardView, textDLPOptions{emitWarns: true, scanSecretLeak: true, typedCardView: true})
 }
 
 // ScanTextForDLPWithProtocolSuffix checks a synthetic field pair for split
 // credentials. Fixed protocol metadata cannot extend a URL in the first field.
 func (s *Scanner) ScanTextForDLPWithProtocolSuffix(ctx context.Context, field, suffix string) TextDLPResult {
 	pair := field + suffix
-	return s.scanTextDLPViews(ctx, pair, "", textDLPOptions{
+	return s.scanTypedField(ctx, pair, "", textDLPOptions{
 		emitWarns: true, scanSecretLeak: true, typedCardView: true,
 		protocolPair: pair, protocolSuffix: suffix,
 	})
@@ -770,7 +770,7 @@ func (s *Scanner) ScanTextForDLPWithProtocolSuffix(ctx context.Context, field, s
 
 // ScanTextForDLPInboundWithTypedCardView preserves inbound known-value semantics.
 func (s *Scanner) ScanTextForDLPInboundWithTypedCardView(ctx context.Context, text, cardView string) TextDLPResult {
-	return s.scanTextDLPViews(ctx, text, cardView, textDLPOptions{emitWarns: true, typedCardView: true})
+	return s.scanTypedField(ctx, text, cardView, textDLPOptions{emitWarns: true, typedCardView: true})
 }
 
 // ScanTextForDLPQuietWithTypedCardView compares extractor-produced joins quietly.
@@ -895,11 +895,21 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	if opts.receiptCards {
 		shared = nil
 	}
+	terminalInbound := !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
+	var inert *inertVerdicts
+	if httpUploadCompressionFrom(ctx) == nil {
+		inert = s.newInertVerdicts(text, opts.receiptCards, borrowed)
+	}
+	// A protocol pair can trim its suffix before the hostname check, and
+	// a partially spent allowance can stop even a short walk. Neither is
+	// represented by the field proof.
+	if allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() && inert.cleanField(ctx, text, cardView, cleanTextPolicy{receipt: opts.receiptCards, inbound: terminalInbound}) {
+		return TextDLPResult{Clean: true}
+	}
 	arenaHeld := shared.tryAcquireArena()
 	if arenaHeld {
 		defer shared.arenaMu.Unlock()
 	}
-	terminalInbound := !opts.receiptCards && (!opts.scanSecretLeak || inboundDirection(ctx))
 	kindInsensitive := s.reassemblyPlan != nil && s.reassemblyPlan.kindInsensitive
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 	originalDecodes.arenaAllowed = arenaHeld
@@ -910,6 +920,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	originalDecodes.scanCtx = ctx
 	originalDecodes.compressionSource = &compressionSourceRef{text: text}
 	originalDecodes.scanStop = !originalDecodes.terminalCanceled()
+	originalDecodes.inert, originalDecodes.inertTextLen = inert, len(text)
 	if !s.hasGenericCardPatterns() {
 		emit := opts.emitWarns
 		opts.emitWarns = false
@@ -1451,6 +1462,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		seedClean := decodes.seedCleanStore()
 		seedVisit := func(seg string, _ int) bool {
 			if len(seg) < 20 { // seed phrases are long; skip short segments
+				return true
+			}
+			if decodes != nil && len(seg) < decodes.inertTextLen && decodes.inert.inert(ctx, seg) {
 				return true
 			}
 			if seedClean != nil && !normalize.ContainsTags(seg) && seedClean.hasSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum) {
@@ -2447,6 +2461,9 @@ func (s *Scanner) checkSecretsInRoots(secrets []string, roots knownSecretRoots, 
 		}
 
 		hits := newKnownValueWindowHits(texts)
+		if phase == 0 && len(secrets) >= 16 && len(s.knownSecretEncodings) != 0 {
+			hits.projection = newKnownTextProjection(texts, lowerTexts)
+		}
 		for _, secret := range secrets {
 			if decodes.stopRequested() {
 				return nil
@@ -3135,4 +3152,51 @@ func dropInvalidPercent(text string, extra int) string {
 
 func isHexByte(c byte) bool {
 	return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+// scanTypedField reuses only complete, finding-free scans with a fresh
+// assembly allowance. The two views and suffix are length-framed separately:
+// neither a different join nor a different protocol boundary inherits proof.
+// Both the leak policy and the context direction affect the walk. Untyped
+// fields use separate variants in ScanRequestFieldForDLP.
+func (s *Scanner) scanTypedField(ctx context.Context, text, cards string, opts textDLPOptions) TextDLPResult {
+	scope, ok := cleanScanContext(ctx)
+	if !ok || scope.body != nil { // only a bound requester's results outlive a scan
+		return s.scanTextDLPViews(ctx, text, cards, opts)
+	}
+	variant := byte(0x80)
+	if opts.scanSecretLeak {
+		variant |= 1
+	}
+	if inboundDirection(ctx) {
+		variant |= 2
+	}
+	key := s.cleanFieldDLP.key(variant, scope.requester, text, cards, opts.protocolPair, opts.protocolSuffix)
+	if flags, hit := s.cleanFieldDLP.lookup(key); hit && ctx.Err() == nil {
+		r := TextDLPResult{Clean: true}
+		if flags&cleanScanNilMatches == 0 {
+			r.Matches = []TextDLPMatch{}
+		}
+		if flags&cleanScanNilSecondary == 0 {
+			r.InformationalMatches = []TextDLPMatch{}
+		}
+		return r
+	}
+	scanCtx, touched := withCleanScanCompressionObserver(ctx)
+	r := s.scanTextDLPViews(scanCtx, text, cards, opts)
+	if touched.Load() {
+		markCleanScanCompressionTouched(ctx)
+		return r
+	}
+	if r.Clean && !r.Incomplete && len(r.Matches) == 0 && len(r.InformationalMatches) == 0 && ctx.Err() == nil {
+		var flags uint8
+		if r.Matches == nil {
+			flags |= cleanScanNilMatches
+		}
+		if r.InformationalMatches == nil {
+			flags |= cleanScanNilSecondary
+		}
+		s.cleanFieldDLP.remember(key, flags)
+	}
+	return r
 }

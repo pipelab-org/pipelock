@@ -18,9 +18,10 @@ import (
 // suffix. Positive or inconclusive results fall back to the original FindAll on
 // the full input, so only the original matcher produces findings and spans.
 type responseSuffixProof struct {
-	anchors    []string       // simple-folded required starts in the proof's direction
-	head       *regexp.Regexp // ^(?:R), for a candidate at offset 0
-	mid        *regexp.Regexp // ^(?s:.)(?:R), consumes the real preceding rune
+	anchors    []string               // simple-folded required starts in the proof's direction
+	probes     []responseLiteralProbe // the anchors as the unreversed folded text spells them
+	head       *regexp.Regexp         // ^(?:R), for a candidate at offset 0
+	mid        *regexp.Regexp         // ^(?s:.)(?:R), consumes the real preceding rune
 	tree       *syntax.Regexp
 	expression string
 	once       sync.Once
@@ -35,7 +36,13 @@ func newResponseSuffixProof(re *regexp.Regexp) *responseSuffixProof {
 	if tree == nil {
 		return nil
 	}
-	return newResponseAnchoredProof(tree)
+	proof := newResponseAnchoredProof(tree)
+	if proof != nil {
+		for i, anchor := range proof.anchors {
+			proof.probes[i] = newResponseLiteralProbe(reverseResponseText(anchor))
+		}
+	}
+	return proof
 }
 
 // newResponsePrefixProof constructs a forward negative proof beginning at a
@@ -115,6 +122,7 @@ func newResponseAnchoredProof(tree *syntax.Regexp) *responseSuffixProof {
 		if _, ok := seen[folded]; !ok {
 			seen[folded] = struct{}{}
 			proof.anchors = append(proof.anchors, folded)
+			proof.probes = append(proof.probes, newResponseLiteralProbe(folded))
 		}
 	}
 	return proof
@@ -150,6 +158,10 @@ type responseFoldView struct {
 	literals        responseLiteralMemo
 	candidates      map[string][]int
 	candidateCount  int
+	// index filters the unreversed folded text. Folding emits valid UTF-8, so
+	// a reversed anchor occurs in the reversed text exactly when the anchor
+	// occurs in the unreversed one.
+	index *responsePairIndex
 }
 
 // folded must be responseSimpleFold(content). Folding picks the lowest code
@@ -230,12 +242,16 @@ func (p *responseSuffixProof) provesEmpty(v *responseFoldView) bool {
 	content := v.content
 	limit := min(len(content)/responseSuffixProofMaxCandidateRatio+1, responseSuffixProofMaxCandidates)
 	var cands []int
-	for _, anchor := range p.anchors {
+	for i, anchor := range p.anchors {
 		key := responseLiteralKey{text: anchor, fold: true}
 		if present, known := v.literals[key]; known && !present {
 			continue
 		}
-		positions, complete := v.anchorCandidates(anchor, limit)
+		var positions []int
+		complete := true
+		if i >= len(p.probes) || v.index.mayContainFolded(p.probes[i]) {
+			positions, complete = v.anchorCandidates(anchor, limit)
+		}
 		if !complete || len(cands)+len(positions) > limit {
 			return false
 		}

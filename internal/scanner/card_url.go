@@ -70,6 +70,9 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 			urlDecodes.receiptCards = decodes.receiptCards
 			urlDecodes.receiptDecodes = decodes.receiptDecodes
 			urlDecodes.minimumDecodedBytes = carddlp.MinDigits
+			// URL targets are longer than one segment, so only whole URLs use
+			// the screen; inertTextLen stays zero and decode never consults it.
+			urlDecodes.inert = decodes.inert
 			decodes.urlCardDecodes = urlDecodes
 		}
 		return s.textURLCardMatchesForTokens(ctx, text, locs, decodes.urlCardDecodes)
@@ -85,6 +88,9 @@ func (s *Scanner) textURLCardMatchesForTokens(ctx context.Context, text string, 
 	for _, loc := range locs {
 		if ctx.Err() != nil {
 			break
+		}
+		if decodes != nil && decodes.cardText && decodes.inert.cardCleanURL(ctx, text[loc.start:loc.end], decodes) {
+			continue
 		}
 		matches = append(matches, s.textURLCardTokenMatches(ctx, text[loc.start:loc.end], decodes, &cleanTargets, dedupClean)...)
 	}

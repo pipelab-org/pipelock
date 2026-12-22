@@ -215,7 +215,7 @@ func makeKnownSecretRoots(original, text string) knownSecretRoots {
 // plaintext and partial-secret matching remain; re-encoding every secret for
 // every decoded view repeats work without adding a security view.
 func matchDecodedKnownSecret(secret string, windows knownValueWindowIndex, views []spanTextView, hits *knownValueWindowHits) (knownSecretMatch, int, int, string, bool) {
-	if start, end, label, ok := indexAnyView(secret, views); ok {
+	if start, end, label, ok := hits.indexWhole(secret, windows, views); ok {
 		return knownSecretMatch{encoding: strings.TrimPrefix(label, ViewDLPNormalized+":")}, start, end, label, true
 	}
 	if start, end, length, label, ok := indexKnownValueSubstringWithHits(secret, windows, views, hits); ok {

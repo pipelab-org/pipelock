@@ -259,6 +259,19 @@ func SSEStreamLayer(opts SSEDispatchOptions) string {
 	return LayerSSEStream
 }
 
+// containStreamScan runs one stream's scan on a goroutine that no HTTP server
+// recovers. A failure in it ends that stream as an incomplete scan, with the
+// evidence of one, and leaves the process and every other connection alone.
+// The panic value is dropped because it may contain response content.
+func containStreamScan(scan func() error) (err error) {
+	defer func() {
+		if recover() != nil {
+			err = fmt.Errorf("%w: scanner stopped unexpectedly", mcp.ErrSSEStreamScanError)
+		}
+	}()
+	return scan()
+}
+
 // HijackResponseForSSE rewrites resp.Body to a streaming scanner that
 // runs in a background goroutine. Used by reverse.go where there is no
 // directly accessible http.ResponseWriter; httputil.ReverseProxy detects
@@ -315,7 +328,9 @@ func HijackResponseForSSE(
 		// nil flusher: httputil.ReverseProxy detects text/event-stream and
 		// flushes per write to the client, so the per-event flush behavior
 		// happens downstream of this pipe write.
-		scanErr := DispatchSSEScan(ctx, upstream, httpstream.Writer{Writer: pw}, nil, sc, opts)
+		scanErr := containStreamScan(func() error {
+			return DispatchSSEScan(ctx, upstream, httpstream.Writer{Writer: pw}, nil, sc, opts)
+		})
 		_ = upstream.Close()
 		// Reverse-proxy outcomes are emitted after the body copier observes
 		// the pipe close. Publish the final scan state first so an incomplete

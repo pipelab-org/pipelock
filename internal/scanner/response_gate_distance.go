@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"regexp/syntax"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -12,20 +13,48 @@ import (
 // A distance gate only rejects input when mandatory literal starts cannot be
 // close enough for the regex. It never restricts the input passed to the regex.
 type responseNearGate struct {
-	left, right []string
-	maxBytes    int
+	left, right             []string
+	leftProbes, rightProbes []responseLiteralProbe
+	maxBytes                int
+}
+
+func newResponseNearGate(left, right []string, maxBytes int) *responseNearGate {
+	g := &responseNearGate{left: left, right: right, maxBytes: maxBytes}
+	for _, literal := range left {
+		g.leftProbes = append(g.leftProbes, newResponseLiteralProbe(literal))
+	}
+	for _, literal := range right {
+		g.rightProbes = append(g.rightProbes, newResponseLiteralProbe(literal))
+	}
+	return g
 }
 
 func (g *responseNearGate) matches(folded string) bool {
+	var reads int
+	return g.matchesIndexed(folded, nil, &reads)
+}
+
+// matchesIndexed takes the filters of folded itself, or nil. Acceptance needs
+// one left and one right literal in the text, so filters that exclude every
+// literal of a side decide the gate without a search. It adds to reads each
+// search that reached the end of the text.
+func (g *responseNearGate) matchesIndexed(folded string, index *responsePairIndex, reads *int) bool {
 	const maxCandidates = 4096
 	candidates := 0
-	for _, right := range g.right {
+	if index != nil && !slices.ContainsFunc(g.leftProbes, index.mayContainFolded) {
+		return false
+	}
+	for i, right := range g.right {
+		if !index.mayContainFolded(g.rightProbes[i]) {
+			continue
+		}
 		for offset := 0; offset < len(folded); {
-			index := strings.Index(folded[offset:], right)
-			if index < 0 {
+			at := strings.Index(folded[offset:], right)
+			if at < 0 {
+				*reads++
 				break
 			}
-			start := offset + index
+			start := offset + at
 			candidates++
 			if candidates > maxCandidates {
 				return true // Dense input falls back to the original matcher.
@@ -71,9 +100,7 @@ func responseNearGates(re *syntax.Regexp) []*responseGate {
 				continue
 			}
 			if previous != nil && distance >= 0 {
-				gates = append(gates, &responseGate{near: &responseNearGate{
-					left: previous, right: folded, maxBytes: distance * utf8.UTFMax,
-				}})
+				gates = append(gates, &responseGate{near: newResponseNearGate(previous, folded, distance*utf8.UTFMax)})
 			}
 			previous = folded
 			distance = 0
@@ -144,6 +171,11 @@ func responseMaxRunes(re *syntax.Regexp) int {
 // gate. It makes arbitrary whitespace runs cost zero without bounding the
 // actual matcher or changing any of its input, spans, or findings.
 func responseDistanceText(value string) string {
+	// strings.Map repairs a malformed byte to U+FFFD. Valid text only loses its
+	// ASCII whitespace, whose bytes never occur inside a multibyte rune.
+	if asciiText(value) || utf8.ValidString(value) {
+		return withoutResponseDistanceWhitespace(value)
+	}
 	return strings.Map(func(r rune) rune {
 		if responseDistanceWhitespace(r) {
 			return -1

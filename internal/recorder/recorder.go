@@ -144,12 +144,7 @@ type durableBatch struct {
 	// inherited marks a batch failed because an earlier sync on its stream
 	// failed; it was never synced and is not a new storage failure.
 	inherited bool
-	entries   []durableBatchEntry
-}
-
-type durableBatchEntry struct {
-	seq    uint64
-	offset int64
+	sequences []uint64
 }
 
 type durableReservation struct {
@@ -683,7 +678,7 @@ func (r *Recorder) prepareDurableWriteLocked(e Entry, scan *ReceiptScan, advance
 	r.fileEntryCount++
 
 	generation := r.fileGeneration
-	reservation := r.enqueueDurabilityLocked(generation, written.Sequence, r.lastEntryOffsetLocked(written))
+	reservation := r.enqueueDurabilityLocked(generation, written.Sequence)
 	if reservation.leader {
 		go r.runDurabilitySync(reservation.batch)
 	}
@@ -700,12 +695,13 @@ func (r *Recorder) finishDurableWrite(ticket *DurableTicket) error {
 	r.notifyDurableTicketLocked(ticket)
 	// This ticket's own batch already passed File.Sync, and ticket.prev has
 	// already finished so observer order matches the chain. Only run
-	// post-record maintenance when this session still owns the stream and a
-	// checkpoint or rotation threshold is reached; a failure latched by a
-	// later sibling batch must not fail an already-confirmed below-threshold
-	// ticket or suppress its observer notification.
+	// post-record maintenance when this append reached a checkpoint or
+	// rotation threshold, this session still owns the stream and the work is
+	// still due; a failure latched by a later sibling batch must not fail an
+	// already-confirmed below-threshold ticket or suppress its observer
+	// notification.
 	var err error
-	if (written.SessionID == "" || r.sessionID == written.SessionID) &&
+	if ticket.maintenanceDue && (written.SessionID == "" || r.sessionID == written.SessionID) &&
 		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
 		err = r.runPostRecordMaintenanceLocked(written.SessionID)
 	}
@@ -937,26 +933,12 @@ func (r *Recorder) prepareAndWriteEntryWithScanAndAdvanceLocked(e Entry, notify 
 	}
 
 	e.Hash = ComputeHash(e)
-	if advance != nil {
-		if r.receiptAppendGuardForTest != nil {
-			if err := r.receiptAppendGuardForTest(e); err != nil {
-				return Entry{}, err
-			}
+	if advance != nil && r.receiptAppendGuardForTest != nil {
+		if err := r.receiptAppendGuardForTest(e); err != nil {
+			return Entry{}, err
 		}
-		// Match writeEntryBounded's exact json.Marshal payload before the
-		// signed receipt chain consumes its next position. The callback does
-		// not change e, so the subsequent write serializes the same entry.
-		data, err := json.Marshal(e)
-		if err != nil {
-			return Entry{}, fmt.Errorf("marshaling entry: %w", err)
-		}
-		if len(data) > MaxEntryLineBytes {
-			return Entry{}, fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
-		}
-		advance()
 	}
-
-	if err := r.writeEntryBounded(e, notify); err != nil {
+	if err := r.writeEntryBounded(e, notify, advance); err != nil {
 		return Entry{}, fmt.Errorf("writing entry: %w", err)
 	}
 	return e, nil
@@ -1093,7 +1075,7 @@ func (r *Recorder) runPostRecordMaintenanceLocked(sessionID string) error {
 	return nil
 }
 
-func (r *Recorder) enqueueDurabilityLocked(generation, seq uint64, offset int64) durableReservation {
+func (r *Recorder) enqueueDurabilityLocked(generation, seq uint64) durableReservation {
 	batch := r.durableBatch
 	if batch == nil || batch.syncing || batch.generation != generation {
 		batch = &durableBatch{
@@ -1109,7 +1091,7 @@ func (r *Recorder) enqueueDurabilityLocked(generation, seq uint64, offset int64)
 	// File.Sync, so a follower in this batch necessarily wrote before the
 	// leader could start syncing; once syncing is true, later entries must use
 	// a new batch.
-	batch.entries = append(batch.entries, durableBatchEntry{seq: seq, offset: offset})
+	batch.sequences = append(batch.sequences, seq)
 	r.durablePending[generation]++
 	if !batch.leaderAssigned {
 		batch.leaderAssigned = true
@@ -1135,7 +1117,7 @@ func (r *Recorder) runDurabilitySync(batch *durableBatch) {
 		if err != nil && !batch.inherited {
 			r.fsyncErrorsGated.Add(1)
 			if r.metrics != nil {
-				r.metrics.RecordFsyncError(true, len(batch.entries))
+				r.metrics.RecordFsyncError(true, len(batch.sequences))
 			}
 			r.setDurableFailureLocked(batch.owner, err)
 		}
@@ -1159,7 +1141,7 @@ func (r *Recorder) runDurabilitySync(batch *durableBatch) {
 		if batch.owner != nil && r.activeGroupState != batch.owner {
 			pending = batch.owner.durablePending
 		}
-		pending[batch.generation] -= len(batch.entries)
+		pending[batch.generation] -= len(batch.sequences)
 		if pending[batch.generation] <= 0 {
 			delete(pending, batch.generation)
 		}
@@ -1373,7 +1355,7 @@ func (r *Recorder) checkpointLocked() error {
 	sanitizeEntryText(&e)
 	e.Hash = ComputeHash(e)
 
-	if err := r.writeEntryBounded(e, true); err != nil {
+	if err := r.writeEntryBounded(e, true, nil); err != nil {
 		return err
 	}
 	r.fileEntryCount++
@@ -1831,13 +1813,18 @@ func (r *Recorder) ensureFile(sessionID string, seqStart uint64) error {
 // writeEntryBounded serializes and writes a single entry as a JSONL line,
 // rotating or rejecting before Pipelock can create a shard its bounded readers
 // refuse to resume, hash, or verify.
-func (r *Recorder) writeEntryBounded(e Entry, notify bool) error {
+func (r *Recorder) writeEntryBounded(e Entry, notify bool, advance func()) error {
 	data, err := json.Marshal(e)
 	if err != nil {
 		return fmt.Errorf("marshaling entry: %w", err)
 	}
 	if len(data) > MaxEntryLineBytes {
 		return fmt.Errorf("%w: %w: serialized evidence entry exceeds %d-byte recorder entry limit", ErrEvidenceReadLimitExceeded, ErrSerializedEntryTooLarge, MaxEntryLineBytes)
+	}
+	// Advance only after the exact bytes to be written pass the size check.
+	// A subsequent storage failure must leave a detectable chain gap.
+	if advance != nil {
+		advance()
 	}
 	lineBytes := int64(len(data)) + int64(len("\n"))
 	if err := r.ensureFile(e.SessionID, e.Sequence); err != nil {
@@ -1940,25 +1927,6 @@ func (r *Recorder) ensureEntryCapacityLocked(sessionID string, seq uint64, lineB
 		return fmt.Errorf("%w: evidence file %s would exceed %d bytes", ErrEvidenceReadLimitExceeded, filepath.Base(r.file.Name()), MaxEvidenceReadFileBytes)
 	}
 	return nil
-}
-
-func (r *Recorder) lastEntryOffsetLocked(e Entry) int64 {
-	if r.file == nil {
-		return 0
-	}
-	info, err := r.file.Stat()
-	if err != nil {
-		return 0
-	}
-	data, err := json.Marshal(e)
-	if err != nil {
-		return 0
-	}
-	offset := info.Size() - int64(len(data)+1)
-	if offset < 0 {
-		return 0
-	}
-	return offset
 }
 
 func (r *Recorder) notifyObserver(e Entry) {

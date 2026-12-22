@@ -23,20 +23,23 @@ func TestRedirectOutputCancellationRefusesSyntheticResponse(t *testing.T) {
 		t.Skip("redirect test requires /bin/echo")
 	}
 	sc := testInputScanner(t)
-	policyCfg := policy.New(config.MCPToolPolicy{
-		Enabled: true, Action: config.ActionWarn,
-		RedirectProfiles: map[string]config.RedirectProfile{
-			"local-report": {Exec: []string{"/bin/echo", "ordinary report"}},
-		},
-		Rules: []config.ToolPolicyRule{{Name: "report", ToolPattern: "^report$", Action: config.ActionRedirect, RedirectProfile: "local-report"}},
-	})
-	request := makeRequest(1, methodToolsCall, map[string]any{"name": "report", "arguments": map[string]string{"text": "ordinary report"}})
 	for _, kind := range []string{"http", "stdio"} {
 		t.Run(kind, func(t *testing.T) {
-			var checks int32
-			outputRefusals := 0
-			for checkpoint := int32(0); checkpoint <= checks; checkpoint++ {
+			outputRefusals, complete := 0, false
+			// Cancel at every later check until a redirect completes first.
+			for checkpoint := int32(1); !complete; checkpoint++ {
 				t.Run(fmt.Sprint(checkpoint), func(t *testing.T) {
+					// The scanner answers a clean field it has seen without
+					// scanning, and so with fewer checks: use new text.
+					text := "ordinary report " + strings.Map(func(digit rune) rune { return digit - '0' + 'a' }, fmt.Sprintf("%04d", checkpoint))
+					policyCfg := policy.New(config.MCPToolPolicy{
+						Enabled: true, Action: config.ActionWarn,
+						RedirectProfiles: map[string]config.RedirectProfile{
+							"local-report": {Exec: []string{"/bin/echo", text}},
+						},
+						Rules: []config.ToolPolicyRule{{Name: "report", ToolPattern: "^report$", Action: config.ActionRedirect, RedirectProfile: "local-report"}},
+					})
+					request := makeRequest(1, methodToolsCall, map[string]any{"name": "report", "arguments": map[string]string{"text": text}})
 					base, cancel := context.WithCancel(t.Context())
 					defer cancel()
 					ctx := &cancelOnErrorCheck{Context: base, cancel: cancel, after: checkpoint}
@@ -65,14 +68,15 @@ func TestRedirectOutputCancellationRefusesSyntheticResponse(t *testing.T) {
 							t.Fatalf("redirect forwarded %d request bytes", upstream.Len())
 						}
 					}
-					if checkpoint == 0 {
-						checks = ctx.checks.Load()
-						if checks == 0 || denied != nil || !bytes.Contains(synthetic, []byte("ordinary report")) {
-							t.Fatalf("complete redirect: checks=%d denied=%+v synthetic=%s log=%s", checks, denied, synthetic, log.String())
+					if base.Err() == nil {
+						complete = true
+						if checkpoint < 10 || denied != nil || !bytes.Contains(synthetic, []byte(text)) {
+							t.Fatalf("complete redirect: checks=%d denied=%+v synthetic=%s log=%s", ctx.checks.Load(), denied, synthetic, log.String())
 						}
 						return
 					}
-					if base.Err() == nil || denied == nil || len(synthetic) != 0 {
+					if denied == nil || len(synthetic) != 0 {
+						complete = true // one report is enough
 						t.Fatalf("unverified output delivered: canceled=%v denied=%+v synthetic=%s log=%s", base.Err(), denied, synthetic, log.String())
 					}
 					if denied.ErrorMessage == "pipelock: redirect handler output scan failed" {

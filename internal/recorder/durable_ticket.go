@@ -32,6 +32,11 @@ type DurableTicket struct {
 	next     *DurableTicket // guarded by r.mu; FIFO order of unnotified tickets
 	notified bool           // guarded by r.mu
 
+	// maintenanceDue is fixed at append. Only the append that reached a
+	// checkpoint or rotation threshold runs that maintenance and reports its
+	// failure, so it cannot fail an earlier confirmed entry.
+	maintenanceDue bool
+
 	once     sync.Once
 	finished chan struct{}
 	err      error
@@ -122,6 +127,7 @@ func (r *Recorder) appendDurableLocked(e Entry, scan *ReceiptScan, advance func(
 	ticket := &DurableTicket{
 		r: r, state: state, session: e.SessionID, pending: pending,
 		prev: r.lastDurableTicket, finished: make(chan struct{}),
+		maintenanceDue: r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile,
 	}
 	if r.lastDurableTicket != nil && !r.lastDurableTicket.notified {
 		r.lastDurableTicket.next = ticket
@@ -155,6 +161,10 @@ func (t *DurableTicket) Wait() error {
 // afterDurableConfirm is a test seam between a ticket's confirmation and its
 // post-record step. Production leaves it a no-op.
 var afterDurableConfirm = func() {}
+
+// MaintenanceDue reports that this append itself reached a checkpoint or
+// rotation threshold, so Wait's result includes that maintenance.
+func (t *DurableTicket) MaintenanceDue() bool { return t != nil && t.maintenanceDue }
 
 func (t *DurableTicket) complete() {
 	r := t.r

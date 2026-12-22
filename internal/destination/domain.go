@@ -104,7 +104,9 @@ func MatchDomain(hostname, pattern string) bool {
 		suffix := strings.TrimSuffix(pattern[1:], ".")
 		// A literal suffix of an identity-mapped hostname is itself
 		// identity-mapped. IP literals still never wildcard-expand.
-		if len(suffix) > 1 && strings.HasSuffix(host, suffix) && isDomainASCIIIdentity(hostname) && net.ParseIP(host) == nil {
+		// net.ParseIP is nil for any host outside its textual alphabet, so
+		// that call cannot change this condition. See netIPTextualAlphabet.
+		if len(suffix) > 1 && strings.HasSuffix(host, suffix) && isDomainASCIIIdentity(hostname) && !netIPTextual(host) {
 			return true
 		}
 	}
@@ -112,7 +114,7 @@ func MatchDomain(hostname, pattern string) bool {
 	// after conversion so its equivalent spellings have identical semantics.
 	hostname = strings.ToLower(strings.TrimSuffix(canonicalDomainForMatch(hostname), "."))
 	pattern = strings.ToLower(strings.TrimSuffix(canonicalDomainForMatch(pattern), "."))
-	if net.ParseIP(hostname) != nil {
+	if netIPTextual(hostname) {
 		return hostname == pattern
 	}
 
@@ -122,6 +124,34 @@ func MatchDomain(hostname, pattern string) bool {
 		return hostname == base || strings.HasSuffix(hostname, suffix)
 	}
 	return hostname == pattern
+}
+
+// netIPTextual reports whether net.ParseIP accepts host.
+//
+// net.ParseIP documents exactly two textual forms, dotted-decimal IPv4 and
+// IPv6 (https://pkg.go.dev/net#ParseIP). Both are drawn from digits, the hex
+// letters A-F, '.' and ':'. A byte outside that alphabet makes ParseIP return
+// nil, including a DNS letter such as 'g' and any non-ASCII byte. Fullwidth
+// digits are outside the alphabet until IDNA mapping rewrites them, so this
+// check runs on the same string the ParseIP call used to see. Hosts inside
+// the alphabet, including dotted decimals and IPv6, still go through ParseIP.
+func netIPTextual(host string) bool {
+	if !netIPTextualAlphabet(host) {
+		return false
+	}
+	return net.ParseIP(host) != nil
+}
+
+// netIPTextualAlphabet is the byte screen described on netIPTextual.
+func netIPTextualAlphabet(host string) bool {
+	for i := 0; i < len(host); i++ {
+		c := host[i]
+		if c >= '0' && c <= '9' || c == '.' || c == ':' || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 // MatchesDomainList reports whether a hostname matches any pattern in a list.

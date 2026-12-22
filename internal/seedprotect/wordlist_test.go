@@ -3,7 +3,10 @@
 
 package seedprotect
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 const (
 	testWordAbandon = "abandon"
@@ -67,5 +70,30 @@ func TestIsWordConsistency(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestIsWordPrefixMatchesWordlist(t *testing.T) {
+	starts := func(p string) bool {
+		for word := range wordIndex {
+			if strings.HasPrefix(word, p) {
+				return true
+			}
+		}
+		return false
+	}
+	for a := 'a'; a <= 'z'; a++ {
+		for b := 'a'; b <= 'z'; b++ {
+			for _, p := range []string{string(a), string([]rune{a, b}), "ab" + string([]rune{a, b})} {
+				if got, want := IsWordPrefix(p), starts(p); got != want {
+					t.Fatalf("IsWordPrefix(%q) = %v, want %v", p, got, want)
+				}
+			}
+		}
+	}
+	for word := range wordIndex {
+		if !IsWordPrefix(word) || IsWordPrefix(word+"~") || IsWordPrefix(strings.ToUpper(word)) {
+			t.Fatalf("prefix answer is wrong around %q", word)
+		}
 	}
 }

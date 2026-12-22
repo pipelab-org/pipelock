@@ -358,6 +358,8 @@ type Scanner struct {
 	dlpDelta                  *dlpDeltaPlan
 	receiptProofOnce          sync.Once
 	receiptProof              *receiptFragmentPlan
+	inertSegmentsOnce         sync.Once
+	inertSegments             *inertSegments
 	dlpMatchingLiterals       *matchingLiterals
 	dlpCardPatternIndices     []int
 	entropyThreshold          float64
@@ -1056,15 +1058,10 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	// Build response pre-filters for keyword-gated regex skipping.
 	// Each pattern set gets its own pre-filter because opt-space and
 	// vowel-fold transforms change which keywords appear in content.
-	if len(s.responsePatterns) > 0 {
-		s.responsePreFilter = reusableResponsePreFilter(s.responsePatterns, responseSyntaxPrimary)
-	}
-	if len(s.responseOptSpacePatterns) > 0 {
-		s.responseOptSpacePreFilter = reusableResponsePreFilter(s.responseOptSpacePatterns, responseSyntaxOptionalSpace)
-	}
-	if len(s.responseVowelFoldPatterns) > 0 {
-		s.responseVowelFoldPreFilter = reusableResponsePreFilter(s.responseVowelFoldPatterns, responseSyntaxVowelFold)
-	}
+	s.responsePreFilter, s.responseOptSpacePreFilter, s.responseVowelFoldPreFilter = buildResponseFilters(
+		s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns,
+		responseSyntaxPrimary, responseSyntaxOptionalSpace, responseSyntaxVowelFold,
+	)
 
 	s.responseMatchingLiterals = responseMatchingProgram(
 		s.core.responsePreFilter, s.core.responseOptSpacePreFilter, s.core.responseVowelFoldPreFilter,
@@ -1833,7 +1830,7 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		// secret was still refused, but the DLP finding never reached audit and the
 		// timeout is adaptive-neutral, so nothing was recorded. Content findings that
 		// need no network must be established before any check that can time out.
-		result = s.checkNestedURLs(ctx, parsed)
+		result = s.checkNestedURLsWithDecodes(ctx, parsed, &decodes)
 		decisions.record(urlNested, result)
 		if !result.Allowed {
 			return result
@@ -2292,10 +2289,23 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 // itself carries a nested URL is not expanded. Non-URL text, relative paths, and
 // non-http(s) schemes are ignored. All nested DNS lookups share one deadline.
 func (s *Scanner) checkNestedURLs(ctx context.Context, parsed *url.URL) Result {
+	return s.checkNestedURLsWithDecodes(ctx, parsed, nil)
+}
+
+func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.URL, prior *decodingMemo) Result {
 	if !s.scanNestedURLs || parsed == nil || parsed.RawQuery == "" {
 		return Result{Allowed: true}
 	}
 	decodes := decodingMemo{urlAccounting: true, inbound: inboundDirection(ctx), scanCtx: ctx}
+	// This is the last decode pass of the URL scan. Move the request-local
+	// store with its retention accounting, leaving the nested pass its own
+	// completion and compression state. Hits replay recordDecode just like
+	// fresh walks. Keyword decodes also carry source ancestry, so keep those
+	// separate.
+	if prior != nil && !prior.keywordMode {
+		decodes.views, decodes.normalized, decodes.retainedBytes = prior.views, prior.normalized, prior.retainedBytes
+		prior.views, prior.normalized, prior.retainedBytes = nil, nil, 0
+	}
 	if decodes.inbound {
 		defer s.emitInboundURLCompressionWarning(ctx, &decodes)
 	}
@@ -4857,6 +4867,9 @@ func (s *Scanner) querySubsequenceDLP(rawQuery, hostname, target string, memo *q
 		// fail closed on its own as well.
 		return querySubsequenceLimitResult(), nil
 	}
+	if s.queryProof(rawQuery, values, decodes, false) {
+		return Result{Allowed: true}, nil
+	}
 	var credentialAudienceAllows []CredentialAudienceAllow
 	defer func() {
 		result.CredentialAudienceAllows = deduplicateCredentialAudienceAllows(credentialAudienceAllows)
@@ -5886,12 +5899,13 @@ func indexKnownValueSubstring(value string, windows knownValueWindowIndex, views
 // each hit differs. Scanning the views once serves every value's partial
 // match instead of repeating the walk and its lookups per value.
 type knownValueWindowHits struct {
-	views    []spanTextView
-	windows  []knownValueWindowCandidate
-	prefixes *knownValueWindowPrefixes
-	built    bool
-	overflow bool
-	hits     []knownValueWindowHit
+	projection *knownTextProjection
+	views      []spanTextView
+	windows    []knownValueWindowCandidate
+	prefixes   *knownValueWindowPrefixes
+	built      bool
+	overflow   bool
+	hits       []knownValueWindowHit
 }
 
 // maxKnownValueWindowHits bounds the memo. Past it the memo is dropped and
@@ -5943,6 +5957,18 @@ func (h *knownValueWindowHits) forIndex(index knownValueWindowIndex, views []spa
 		}
 	}
 	return h.hits, true
+}
+
+// A whole match contains every indexed window of that secret. Once the
+// partial matcher has proved the shared index has no hit in these views,
+// another whole-value search for a secret with a window cannot succeed.
+func (h *knownValueWindowHits) indexWhole(secret string, index knownValueWindowIndex, views []spanTextView) (int, int, string, bool) {
+	if h != nil && h.built && len(h.hits) == 0 && index.len() > 0 {
+		if _, ok := h.forIndex(index, views); ok {
+			return 0, 0, "", false
+		}
+	}
+	return indexAnyView(secret, views)
 }
 
 func sameSpanTextViews(a, b []spanTextView) bool {
@@ -6139,7 +6165,7 @@ func matchSecretEncodingSpan(secret string, windows knownValueWindowIndex, encod
 // scans directly.
 func matchSecretEncodingSpanWithHits(secret string, windows knownValueWindowIndex, encodings *knownSecretEncodings, texts, lowerTexts []spanTextView, hits *knownValueWindowHits) (knownSecretMatch, int, int, string, bool) {
 	// Raw match.
-	if start, end, viewLabel, ok := indexAnyView(secret, texts); ok {
+	if start, end, viewLabel, ok := hits.indexWhole(secret, windows, texts); ok {
 		return knownSecretMatch{}, start, end, viewLabel, true
 	}
 	if start, end, length, viewLabel, ok := indexKnownValueSubstringWithHits(secret, windows, texts, hits); ok {
@@ -6157,6 +6183,10 @@ func matchSecretEncodingSpanWithHits(secret string, windows knownValueWindowInde
 	}
 	if encodings == nil {
 		encodings = newKnownSecretEncodings(secret)
+	}
+
+	if hits != nil && hits.projection != nil && !hits.projection.possible(encodings) {
+		return knownSecretMatch{}, 0, 0, "", false
 	}
 
 	// Base64 standard (padded + unpadded).
@@ -8473,4 +8503,21 @@ func urlDLPTargets(parsed *url.URL, decodes *decodingMemo) []dlpTarget {
 	targets = append(targets, dlpTarget{parsed.String(), dlpViewLabel("url"), ""})
 
 	return appendHostnameCardTargets(targets, parsed.Hostname())
+}
+
+// Each syntax group has its own cache lock. Build independent filters only
+// after compiling all expressions, and join before assembling shared plans.
+func buildResponseFilters(primary, optional, folded []*compiledPattern, primaryGroup, optionalGroup, foldedGroup responseSyntaxGroup) (base, spaces, vowels *responsePreFilter) {
+	var wg sync.WaitGroup
+	if len(optional) > 0 {
+		wg.Go(func() { spaces = reusableResponsePreFilter(optional, optionalGroup) })
+	}
+	if len(folded) > 0 {
+		wg.Go(func() { vowels = reusableResponsePreFilter(folded, foldedGroup) })
+	}
+	if len(primary) > 0 {
+		base = reusableResponsePreFilter(primary, primaryGroup)
+	}
+	wg.Wait()
+	return base, spaces, vowels
 }

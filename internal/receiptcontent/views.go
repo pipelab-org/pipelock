@@ -311,111 +311,129 @@ func scanFragmentsWithCache(ctx context.Context, det Detector, p *Projection, cl
 			return nil, err
 		}
 	}
-	var covered []bool
-	var plainCovWR bool
-	var bridgeCovered bridgeCoverage
-	var bridgeCovWR bool
+	var cover fragmentCoverage
 	if cleanCache != nil {
-		if n >= 2 {
-			covered, plainCovWR = cleanCache.matchCleanSubsequence(parts, maxSize)
+		cover = cleanCache.fragmentCoverage(parts, maxSize, cands, bridges, bridgeSize)
+	}
+	record := func(plainWR, bridgeWR bool) {
+		if noInfo != nil && !noInfo() {
+			return
 		}
-		if len(cands) > 0 {
-			bridgeCovered, bridgeCovWR = cleanCache.matchCleanBridgeSubsequence(cands, bridges, bridgeSize)
+		cleanCache.recordCleanTuple(parts, maxSize, maxSize <= 3 && plainWR)
+		if bridgeSize > 0 {
+			cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, bridgeSize <= 3 && bridgeWR)
 		}
 	}
-	plainAllCovered := n < 2 || (len(covered) == n && allTrue(covered))
-	bridgeAllCovered := len(cands) == 0 || (len(bridgeCovered.cands) == n && len(bridgeCovered.bridges) == len(bridges) && allTrue(bridgeCovered.cands) && allTrue(bridgeCovered.bridges))
-	if cleanCache != nil && plainAllCovered && bridgeAllCovered && (n >= 2 || len(cands) > 0) {
-		if ctx.Err() != nil {
-			return nil, scanner.ErrTextDLPIncomplete
-		}
-		if noInfo == nil || noInfo() {
-			cleanCache.recordCleanTuple(parts, maxSize, maxSize <= 3 && plainCovWR)
-			if bridgeSize > 0 {
-				cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, bridgeSize <= 3 && bridgeCovWR)
-			}
-		}
-		return nil, nil
-	}
-	if cleanCache != nil && cleanCache.fragmentProver != nil && ctx.Err() == nil && (n >= 2 || len(cands) > 0) {
-		var bridgeTexts []string
-		if len(cands) > 0 {
-			bridgeTexts = make([]string, len(bridges))
-			for i, br := range bridges {
-				bridgeTexts[i] = br.text
-			}
-		}
-		var effCovParts, effCovBridges []bool
-		anyCov := false
-		if n > 0 {
-			effCovParts = make([]bool, n)
-			for i := range n {
-				covPlain := n < 2 || (len(covered) == n && covered[i])
-				covBridge := len(cands) == 0 || (len(bridgeCovered.cands) == n && bridgeCovered.cands[i])
-				if covPlain && covBridge {
-					effCovParts[i] = true
-					anyCov = true
-				}
-			}
-		}
-		if len(cands) > 0 && len(bridgeCovered.bridges) == len(bridges) {
-			effCovBridges = bridgeCovered.bridges
-			for _, ok := range effCovBridges {
-				if ok {
-					anyCov = true
-					break
-				}
-			}
-		}
-		if !anyCov {
-			effCovParts = nil
-			effCovBridges = nil
-		}
-		if cleanCache.fragmentProver(ctx, scanner.ReceiptFragmentProofInput{
-			Parts:          parts,
-			MaxSize:        maxSize,
-			Bridges:        bridgeTexts,
-			BridgeSize:     bridgeSize,
-			CoveredParts:   effCovParts,
-			CoveredBridges: effCovBridges,
-		}) {
+	if cleanCache != nil && (n >= 2 || len(cands) > 0) {
+		if cover.complete(n, len(cands), len(bridges)) {
 			if ctx.Err() != nil {
 				return nil, scanner.ErrTextDLPIncomplete
 			}
-			if noInfo == nil || noInfo() {
+			record(cover.plainWR, cover.bridgeWR)
+			return nil, nil
+		}
+		if cleanCache.fragmentProver != nil && ctx.Err() == nil {
+			proof := scanner.ReceiptFragmentProofInput{Parts: parts, MaxSize: maxSize, BridgeSize: bridgeSize, PartPositions: positions, BridgePositions: []int{}}
+			if len(cands) > 0 {
+				proof.Bridges = make([]string, len(bridges))
+				proof.BridgePositions = make([]int, len(bridges))
+				for i, br := range bridges {
+					proof.Bridges[i], proof.BridgePositions[i] = br.text, br.pos
+				}
+			}
+			used := cover.applyTo(&proof, n, len(cands) > 0)
+			if cleanCache.fragmentProver(ctx, proof) {
+				if ctx.Err() != nil {
+					return nil, scanner.ErrTextDLPIncomplete
+				}
 				// A full-graph prover proof covers all combinations with
 				// replacement; an uncovered-graph proof preserves that closure
 				// inductively whenever every covered entry it relied on had it.
-				plainWR := maxSize <= 3 && (!anyCov || (n < 2 || plainCovWR))
-				bridgeWR := bridgeSize <= 3 && (!anyCov || (len(cands) == 0 || bridgeCovWR))
-				cleanCache.recordCleanTuple(parts, maxSize, plainWR)
-				if bridgeSize > 0 {
-					cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, bridgeWR)
-				}
+				record(!used || n < 2 || cover.plainWR, !used || len(cands) == 0 || cover.bridgeWR)
+				return nil, nil
 			}
-			return nil, nil
-		}
-		if ctx.Err() != nil {
-			return nil, scanner.ErrTextDLPIncomplete
+			if ctx.Err() != nil {
+				return nil, scanner.ErrTextDLPIncomplete
+			}
 		}
 	}
 	if n >= 2 {
-		if f, err := combineFragmentsWithSkip(ctx, det, parts, paths, fields, maxSize, covered); f != nil || err != nil {
+		if f, err := combineFragmentsWithSkip(ctx, det, parts, paths, fields, maxSize, cover.plain, cover.plainAlt); f != nil || err != nil {
 			return f, err
 		}
 	}
 	if len(cands) > 0 {
-		if f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, bridgeSize, bridgeCovered); f != nil || err != nil {
+		if f, err := bridgeFragmentsWithSkip(ctx, det, cands, bridges, bridgeSize, cover.bridge, cover.bridgeAlt); f != nil || err != nil {
 			return f, err
 		}
 	}
-	if cleanCache != nil && ctx.Err() == nil && (noInfo == nil || noInfo()) {
-		cleanCache.recordCleanTuple(parts, maxSize, false)
-		if bridgeSize > 0 {
-			cleanCache.recordCleanBridgeTuple(cands, bridges, bridgeSize, false)
-		}
+	if cleanCache != nil && ctx.Err() == nil {
+		record(false, false)
 	}
 	return nil, nil
+}
+
+// fragmentCoverage is what earlier clean proofs already cover of one search:
+// up to two for the plain combinations and up to two for the bridged ones.
+type fragmentCoverage struct {
+	plain, plainAlt   []bool
+	bridge, bridgeAlt bridgeCoverage
+	plainWR, bridgeWR bool
+}
+
+func (d *CachedDetector) fragmentCoverage(parts []string, maxSize int, cands, bridges []fragmentPiece, bridgeSize int) fragmentCoverage {
+	var c fragmentCoverage
+	if len(parts) >= 2 {
+		found := d.matchCleanSubsequence(parts, maxSize)
+		c.plain, c.plainAlt = coverageMask(found.primary, len(parts)), coverageMask(found.alt, len(parts))
+		c.plainWR = found.withReplacement
+	}
+	if len(cands) > 0 {
+		c.bridge, c.bridgeAlt, c.bridgeWR = d.matchCleanBridgeSubsequence(cands, bridges, bridgeSize)
+	}
+	return c
+}
+
+// complete reports whether one earlier proof covers the whole plain search and
+// one covers the whole bridged search.
+func (c *fragmentCoverage) complete(parts, cands, bridges int) bool {
+	return (parts < 2 || len(c.plain) == parts && allTrue(c.plain)) &&
+		(cands == 0 || len(c.bridge.cands) == cands && len(c.bridge.bridges) == bridges && allTrue(c.bridge.cands) && allTrue(c.bridge.bridges))
+}
+
+// applyTo restricts proof to uncovered combinations and reports whether it
+// relied on any coverage. The proof graph walks plain and bridged combinations
+// together, so a part counts as covered only when both searches cover it.
+func (c *fragmentCoverage) applyTo(proof *scanner.ReceiptFragmentProofInput, parts int, bridged bool) bool {
+	merge := func(plain []bool, bridge bridgeCoverage) (partMask, bridgeMask []bool, used bool) {
+		partMask = make([]bool, parts)
+		for i := range partMask {
+			partMask[i] = (parts < 2 || len(plain) == parts && plain[i]) &&
+				(!bridged || len(bridge.cands) == parts && bridge.cands[i])
+			used = used || partMask[i]
+		}
+		for _, ok := range bridge.bridges {
+			used = used || ok
+		}
+		if !used {
+			return nil, nil, false
+		}
+		return partMask, bridge.bridges, true
+	}
+	var used, usedAlt bool
+	proof.CoveredParts, proof.CoveredBridges, used = merge(c.plain, c.bridge)
+	// Where a search has no second proof, its first one still applies.
+	plainAlt, bridgeAlt := c.plainAlt, c.bridgeAlt
+	if plainAlt == nil {
+		plainAlt = c.plain
+	}
+	if bridgeAlt.cands == nil {
+		bridgeAlt = c.bridge
+	}
+	if c.plainAlt != nil || c.bridgeAlt.cands != nil {
+		proof.AltCoveredParts, proof.AltCoveredBridges, usedAlt = merge(plainAlt, bridgeAlt)
+	}
+	return used || usedAlt
 }
 
 // fragmentPiece is one fixed value standing in a bridged combination. pos is
@@ -480,7 +498,7 @@ func allTrue(mask []bool) bool {
 // own "local". Combinations of fixed values alone, or with two or more of
 // them, are not searched; they hold no client text or need a secret that
 // contains two separate constants. Callers must call admitBridges first.
-func bridgeFragmentsWithSkip(ctx context.Context, det Detector, cands, bridges []fragmentPiece, maxSize int, covered bridgeCoverage) (*Finding, error) {
+func bridgeFragmentsWithSkip(ctx context.Context, det Detector, cands, bridges []fragmentPiece, maxSize int, covered, alt bridgeCoverage) (*Finding, error) {
 	if ctx.Err() != nil {
 		return nil, scanner.ErrTextDLPIncomplete
 	}
@@ -497,9 +515,9 @@ func bridgeFragmentsWithSkip(ctx context.Context, det Detector, cands, bridges [
 			for _, i := range idx {
 				candidateBytes += len(cands[i].text)
 			}
-			skipCovered := coversCombination(covered.cands, idx)
+			skipCovered, skipAlt := coversCombination(covered.cands, idx), coversCombination(alt.cands, idx)
 			for brIdx, br := range bridges {
-				if skipCovered && covered.bridges[brIdx] {
+				if skipCovered && covered.bridges[brIdx] || skipAlt && alt.bridges[brIdx] {
 					continue
 				}
 				piece = piece[:0]
@@ -627,7 +645,7 @@ func bridgedWork(cands, bridges []fragmentPiece, maxSize int) (int64, bool) {
 // 2 and 3 fragments is tried, and both directions of 4. Projection order is
 // fixed by the schema's sorted keys, so a caller choosing which field holds
 // which fragment controls the order.
-func combineFragmentsWithSkip(ctx context.Context, det Detector, parts, paths, fields []string, maxSize int, covered []bool) (*Finding, error) {
+func combineFragmentsWithSkip(ctx context.Context, det Detector, parts, paths, fields []string, maxSize int, covered, alt []bool) (*Finding, error) {
 	if ctx.Err() != nil {
 		return nil, scanner.ErrTextDLPIncomplete
 	}
@@ -642,7 +660,7 @@ func combineFragmentsWithSkip(ctx context.Context, det Detector, parts, paths, f
 			idx[i] = i
 		}
 		for {
-			if len(covered) == n && coversCombination(covered, idx) {
+			if len(covered) == n && coversCombination(covered, idx) || len(alt) == n && coversCombination(alt, idx) {
 				if !scanner.NextSubsequence(idx, n) {
 					break
 				}

@@ -486,7 +486,7 @@ func scanResponseViewsWithCards(ctx context.Context, sc *scanner.Scanner, opts R
 		if view.structural {
 			dlpResult = sc.ScanTextForDLPInboundStructuralView(ctx, view.text, cardView)
 		} else {
-			dlpResult = sc.ScanTextForDLPInboundWithTypedCardView(ctx, view.text, cardView)
+			dlpResult = sc.ScanTextForDLPInboundWithTypedCardView(stdioFieldContext(ctx), view.text, cardView)
 		}
 		if err := dlpResult.Err(); err != nil {
 			return scanner.ResponseScanResult{ScanError: err.Error()}, nil, nil

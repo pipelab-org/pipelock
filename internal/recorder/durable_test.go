@@ -229,9 +229,7 @@ func TestRecordDurable_BatchSyncCoversJoinedFollowers(t *testing.T) {
 			hookErr = errors.New("sync hook ran without an active syncing batch")
 			return hookErr
 		}
-		for _, entry := range rec.durableBatch.entries {
-			syncSeqs = append(syncSeqs, entry.seq)
-		}
+		syncSeqs = append(syncSeqs, rec.durableBatch.sequences...)
 		entries, err := ReadEntries(f.Name())
 		if err != nil {
 			hookErr = fmt.Errorf("read entries during sync: %w", err)
@@ -559,5 +557,38 @@ func reserveDurableEntryForTest(t *testing.T, rec *Recorder, summary string) (du
 	rec.sinceCheckpoint++
 	rec.fileEntryCount++
 
-	return rec.enqueueDurabilityLocked(rec.fileGeneration, written.Sequence, rec.lastEntryOffsetLocked(written)), written
+	return rec.enqueueDurabilityLocked(rec.fileGeneration, written.Sequence), written
+}
+
+type countedDetail struct {
+	calls int
+	fail  bool
+}
+
+func (d *countedDetail) MarshalJSON() ([]byte, error) {
+	d.calls++
+	if d.fail {
+		return nil, errors.New("encoding failed")
+	}
+	return []byte(`{"value":"<escaped>"}`), nil
+}
+
+func TestDurableEntryUsesCheckedEncoding(t *testing.T) {
+	rec := newDurableTestRecorder(t, Config{})
+	defer func() { _ = rec.Close() }()
+	detail := &countedDetail{fail: true}
+	e := Entry{SessionID: "durable-session", Type: "request", Detail: detail}
+	advanced := 0
+	advance := func() { advanced++ }
+	if err := rec.RecordDurableWithReceiptScanPreAdvance(e, nil, advance); err == nil || advanced != 0 {
+		t.Fatalf("failed encoding: err=%v advances=%d", err, advanced)
+	}
+	*detail = countedDetail{}
+	if err := rec.RecordDurableWithReceiptScanPreAdvance(e, nil, advance); err != nil {
+		t.Fatal(err)
+	}
+	// One marshal for ComputeHash and one for the bounded JSONL line.
+	if advanced != 1 || detail.calls != 2 {
+		t.Fatalf("advances=%d encodings=%d", advanced, detail.calls)
+	}
 }

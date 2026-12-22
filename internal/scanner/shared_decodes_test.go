@@ -331,6 +331,8 @@ func TestRetainChargesEachKeyOnce(t *testing.T) {
 func TestSharedDecodesSeedCleanScope(t *testing.T) {
 	sc := MustNew(testConfig())
 	t.Cleanup(sc.Close)
+	// The clean-text proof settles this segment before the record is used.
+	sc.inertSegmentsOnce.Do(func() {})
 	const segment = "springgardenweatherreport"
 	ctx, release := WithSharedDecodes(t.Context())
 	store := sharedDecodesFrom(ctx)

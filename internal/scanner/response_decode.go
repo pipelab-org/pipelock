@@ -13,9 +13,24 @@ func (m *responseMatchMemo) decodeEvent() *ResponseEvent {
 }
 
 func (s *Scanner) decodeEventPass(content string, suppress coreResponseSuppressor, recoverQP, core bool, memo *responseMatchMemo) responseMatchSet {
+	if memo.decodesToNothing(content, recoverQP) {
+		return responseMatchSet{}
+	}
 	d := newResponseDecodeMemo(s, core, suppress)
 	d.event = memo.decodeEvent()
-	return markFragmentBoundaries(d.recursiveMode(content, 0, recoverQP), content)
+	set := d.recursiveMode(content, 0, recoverQP)
+	if d.decoded == 0 && memo != nil {
+		memo.undecodable = &responseDecodeVisit{content: content, recoverQP: recoverQP}
+	}
+	return markFragmentBoundaries(set, content)
+}
+
+// decodesToNothing reports that an earlier pass of this scan walked the same
+// text without producing one decoded view. The walk depends on the pass only
+// through the matches of the views it decodes, so without a view the core and
+// configured passes take the same steps and both find nothing.
+func (m *responseMatchMemo) decodesToNothing(content string, recoverQP bool) bool {
+	return m != nil && m.undecodable != nil && *m.undecodable == responseDecodeVisit{content: content, recoverQP: recoverQP}
 }
 
 // responseDecodeMemo belongs to one decoded matching pass. It preserves the
@@ -35,6 +50,7 @@ type responseDecodeMemo struct {
 	emptyNormalized map[string]struct{}
 	visitDecoded    func(string, string) bool
 	stopVisiting    bool
+	decoded         int // decoded views submitted for matching
 }
 
 type responseDecodeVisit struct {
@@ -58,6 +74,7 @@ func newResponseDecodeMemo(s *Scanner, core bool, suppress coreResponseSuppresso
 }
 
 func (m *responseDecodeMemo) normalized(content, label string) responseMatchSet {
+	m.decoded++
 	if _, ok := m.emptyNormalized[content]; ok {
 		return responseMatchSet{}
 	}

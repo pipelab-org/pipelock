@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"encoding/binary"
 	"math/bits"
 	"regexp/syntax"
 	"sort"
@@ -21,25 +22,57 @@ type responseGate struct {
 	// pairs lists the byte pairs of the compared literal (folded when
 	// hasFold). Nil skips the pair filter and always searches.
 	pairs []uint16
+	// grams hashes the 4-byte sequences of the compared literal.
+	grams []uint32
 	all   []*responseGate
 	any   []*responseGate
 	near  *responseNearGate
+	// need holds the byte and length floor of a pattern's root gate. Only
+	// newResponsePreFilter sets it.
+	need *responseGateNeed
 }
 
 // responseGatePairs holds the pair filters of one prefilter call's raw and
 // folded text. A nil *responseGatePairs searches every literal.
 type responseGatePairs struct {
 	raw, fold     bytePairFilter
+	rawGrams      responseGramFilter
+	foldGrams     responseGramFilter
 	positions     *matchingView
 	delta         *responseLiteralDelta
 	view          *responsePreFilterView
 	content       string
 	searches      int
 	distance      string
+	distanceIndex *responsePairIndex
+	distanceReads int // searches that read distance to its end
 	pairsReady    bool
 	densePairs    bool
 	distanceReady bool
 	legacyReady   bool
+	// recordAbsent keeps literals the filters exclude in the literal memo. Only
+	// a rolling scan reads them, to decide its next view from the edits.
+	recordAbsent bool
+}
+
+// findLiteral reports whether text holds literal. Only a rolling scan, which
+// also records absent literals, carries the last position to its next view.
+func (p *responseGatePairs) findLiteral(text, literal string) (bool, int) {
+	if !strings.Contains(text, literal) {
+		return false, -1
+	}
+	if p == nil || !p.recordAbsent {
+		return true, -1
+	}
+	return true, strings.LastIndex(text, literal)
+}
+
+// excludes reports that the filters prove a literal gate's text absent.
+func (p *responseGatePairs) excludes(g *responseGate) bool {
+	if g.hasFold {
+		return !p.fold.mayContain(g.pairs) || !p.foldGrams.mayContain(g.grams)
+	}
+	return !p.raw.mayContain(g.pairs) || !p.rawGrams.mayContain(g.grams)
 }
 
 func (p *responseGatePairs) contentIsASCII() bool {
@@ -90,12 +123,22 @@ func (p *responseGatePairs) ensureLegacy() {
 	// frequent hits. Keep the pair filter for those full-text fallbacks.
 	if p.view.index != nil {
 		p.raw, p.fold = p.view.index.raw, p.view.index.fold
+		p.rawGrams, p.foldGrams = p.view.index.rawGrams, p.view.index.foldGrams
 	} else {
 		p.raw.add(p.content)
 		p.fold.add(folded)
-		if p.view.literals != nil {
-			p.view.index = &responsePairIndex{raw: p.raw, fold: p.fold}
+		p.foldGrams.add(folded)
+		p.rawGrams = p.foldGrams
+		if folded != p.content {
+			p.rawGrams = responseGramFilter{}
+			p.rawGrams.add(p.content)
 		}
+		if p.view.literals != nil {
+			p.view.index = &responsePairIndex{raw: p.raw, fold: p.fold, rawGrams: p.rawGrams, foldGrams: p.foldGrams}
+		}
+	}
+	if p.positions != nil {
+		p.positions.responseFilters = p.view.index
 	}
 	p.pairsReady = true
 	p.densePairs = p.positions != nil && responseGatePairsDense(&p.fold)
@@ -110,6 +153,11 @@ func (p *responseGatePairs) usePositions(distinctPairs int) bool {
 	}
 	if distinctPairs < 2 {
 		return false
+	}
+	if p.foldGrams.table != nil {
+		// The 4-byte filter leaves mostly literals the text holds, and finding
+		// one stops early. Only repeated full-text misses pay for an index.
+		return p.searches > bits.UintSize/8
 	}
 	p.searches++
 	return p.densePairs || p.searches > bits.UintSize/8
@@ -157,11 +205,22 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 				pairs.distance = responseDistanceText(folded)
 				pairs.distanceReady = true
 			}
-			distanceText = pairs.distance
+			// Recording the filters costs about as much as a few searches that
+			// read to the end of the text.
+			if pairs.distanceIndex == nil && pairs.distanceReads > 3 && len(pairs.distance) >= responseMemoMinBytes {
+				pairs.distanceIndex = &responsePairIndex{}
+				pairs.distanceIndex.fold.add(pairs.distance)
+				pairs.distanceIndex.foldGrams.add(pairs.distance)
+			}
+			return g.near.matchesIndexed(pairs.distance, pairs.distanceIndex, &pairs.distanceReads)
 		}
 		return g.near.matches(distanceText)
 	}
 	if g.literal != "" {
+		// The filters answer sooner than the map of earlier results.
+		if pairs != nil && pairs.pairsReady && !pairs.recordAbsent && pairs.excludes(g) {
+			return false
+		}
 		literal := g.literal
 		if g.hasFold {
 			literal = g.folded
@@ -206,15 +265,11 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 		// Pair absence is already a constant-space proof. Record the negative
 		// in memo so the next rolling view's responseLiteralDelta can prove
 		// absence from tiny edit windows without folding or pair-scanning.
-		if pairs != nil && pairs.pairsReady {
-			filter := &pairs.raw
-			if g.hasFold {
-				filter = &pairs.fold
-			}
-			if !filter.mayContain(g.pairs) {
+		if pairs != nil && pairs.pairsReady && pairs.excludes(g) {
+			if pairs.recordAbsent {
 				recordMemo(false)
-				return false
 			}
+			return false
 		}
 		var found bool
 		foundAt := -1
@@ -228,13 +283,14 @@ func (g *responseGate) matchesWithPairs(content, folded, distanceText string, me
 						break
 					}
 				}
-			} else if strings.Contains(text, literal) {
-				found = true
-				foundAt = strings.LastIndex(text, literal)
+			} else {
+				found, foundAt = pairs.findLiteral(text, literal)
 			}
-		} else if strings.Contains(text, literal) {
-			found = true
-			foundAt = strings.LastIndex(text, literal)
+		} else {
+			found, foundAt = pairs.findLiteral(text, literal)
+		}
+		if !found && pairs != nil && pairs.foldGrams.table != nil {
+			pairs.searches++
 		}
 		recordMemo(found)
 		if found && foundAt >= 0 && pairs != nil && (!g.hasFold || (len(text) == len(content) && pairs.contentIsASCII())) {
@@ -429,22 +485,17 @@ func newResponseLiteralGate(literal string, fold bool) *responseGate {
 	// regexp decodes each malformed byte as U+FFFD, so a literal U+FFFD matches
 	// input that does not contain its bytes. Only the folded text carries it.
 	fold = fold || strings.ContainsRune(literal, utf8.RuneError)
-	gate.pairs = literalBytePairs(literal)
+	gate.pairs, gate.grams = literalBytePairs(literal), literalGrams(literal)
 	if fold {
 		gate.hasFold = true
 		gate.folded = responseSimpleFold(literal)
-		gate.pairs = literalBytePairs(gate.folded)
+		gate.pairs, gate.grams = literalBytePairs(gate.folded), literalGrams(gate.folded)
 	}
 	return gate
 }
 
 func isASCII(value string) bool {
-	for i := range len(value) {
-		if value[i] >= utf8.RuneSelf {
-			return false
-		}
-	}
-	return true
+	return asciiText(value)
 }
 
 func asciiUpperResponse(value string) string {
@@ -460,7 +511,12 @@ func asciiUpperResponse(value string) string {
 	}
 	buf := make([]byte, len(value))
 	copy(buf, value[:first])
-	for i := first; i < len(value); i++ {
+	i := first
+	for ; i+8 <= len(value); i += 8 {
+		word := loadWord(value, i)
+		binary.LittleEndian.PutUint64(buf[i:], word-asciiLowercaseMask(word)>>2)
+	}
+	for ; i < len(value); i++ {
 		c := value[i]
 		if c >= 'a' && c <= 'z' {
 			c -= 'a' - 'A'

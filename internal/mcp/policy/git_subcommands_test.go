@@ -396,3 +396,37 @@ func TestGitSubcommandRawSpelling(t *testing.T) {
 		}
 	}
 }
+
+func BenchmarkGitProofProse(b *testing.B) {
+	for _, n := range []int{256, 4096, 16384, 65536} {
+		b.Run(strconv.Itoa(n), func(b *testing.B) {
+			const note = "In the north plot the green beans are ready for picking. In the orchard the tomatoes are still flowering. "
+			args := []string{strings.Repeat(note, n/len(note)+1)[:n]}
+			b.SetBytes(int64(n))
+			for b.Loop() {
+				proveGitBuiltins(args, nil, false)
+			}
+		})
+	}
+}
+
+func TestGitWordReadings(t *testing.T) {
+	readings := make(gitWordReadings)
+	for _, word := range []string{"garden", "git", "GIT", "g\u200bit", "g\\it", "g\nit", "g", "it", "git.", "git", doublingBomb(), strings.Repeat("x", 65)} {
+		want := viewsReadGit(word)
+		for range 2 {
+			if got := readings.readGit(word); got != want {
+				t.Fatalf("word length %d: got %t, want %t", len(word), got, want)
+			}
+		}
+	}
+	for i := range maxGitWordReadings + 1 {
+		word := strconv.Itoa(i)
+		if readings.readGit(word) != viewsReadGit(word) {
+			t.Fatalf("reading differs at %d", i)
+		}
+	}
+	if len(readings) != maxGitWordReadings || !readings.readGit("/bin/git") {
+		t.Fatal("full cache must retain the bound and inspect new words")
+	}
+}

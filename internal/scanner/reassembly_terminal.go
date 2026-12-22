@@ -36,6 +36,8 @@ type assembledPlan struct {
 	active            []bool
 	decoderAllowed    []bool
 	raw               [5]literalAutomaton[reassemblyNeedle]
+	cues              []string // raw's literals that admit a view on their own
+	quiet, quietCards *laneScreen
 	verify            []*regexp.Regexp
 	literalBytes      []int
 	patternMaxBytes   []int
@@ -183,6 +185,9 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		for _, literal := range literals {
 			quoted = append(quoted, assembledLiteralExpr(tree, literal))
 			a.literalBytes[id] = max(a.literalBytes[id], len(literal)*utf8.UTFMax)
+			if kindForLiteral(kind, literal) == 0 {
+				a.cues = append(a.cues, literal)
+			}
 			for _, v := range reassemblyVariants(literal) {
 				for codec := range a.raw {
 					for pad := range 8 {
@@ -213,6 +218,7 @@ func compileAssembledPlan(p *reassemblyPlan) (*assembledPlan, error) {
 		a.raw[codec].build()
 	}
 	a.computeCueMargins()
+	a.quiet = newLaneScreen(a)
 	return a, nil
 }
 
@@ -622,7 +628,22 @@ func (s *assembledScan) produce(id int, view string, begin, finish int) bool {
 // admitsAssembledView runs the same context-independent admission grammar as
 // matching, without decoding lanes or spending their inspection allowance.
 func (p *reassemblyPlan) admitsAssembledView(text string) bool {
-	probe := assembledBudget{admissionOnly: true}
+	return p.admitsAssembledViewFor(text, textDLPAllPatterns)
+}
+
+func (a *assembledPlan) laneScreenFor(patterns textDLPPatternSet) *laneScreen {
+	if patterns == textDLPCardPatterns {
+		return a.quietCards
+	}
+	return a.quiet
+}
+
+// admitsAssembledViewFor is admitsAssembledView for one pattern partition.
+func (p *reassemblyPlan) admitsAssembledViewFor(text string, patterns textDLPPatternSet) bool {
+	if p.assembled.laneScreenFor(patterns).quiet(text) {
+		return p.assembled.nestedHex && assembledOuterAdmits(p, text)
+	}
+	probe := assembledBudget{admissionOnly: true, patterns: patterns}
 	assembledLayer(p, text, &probe, 0)
 	return probe.admitted || p.assembled.nestedHex && assembledOuterAdmits(p, text)
 }

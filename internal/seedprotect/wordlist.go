@@ -6,6 +6,7 @@ package seedprotect
 import (
 	_ "embed"
 	"strings"
+	"sync"
 )
 
 //go:embed english.txt
@@ -41,4 +42,20 @@ func IndexOf(w string) int {
 // WordCount returns the number of words in the embedded wordlist.
 func WordCount() int {
 	return len(wordIndex)
+}
+
+var wordPrefixes = sync.OnceValue(func() map[string]struct{} {
+	prefixes := make(map[string]struct{}, 4*len(wordIndex))
+	for word := range wordIndex {
+		for n := 1; n <= len(word); n++ {
+			prefixes[word[:n]] = struct{}{}
+		}
+	}
+	return prefixes
+})
+
+// IsWordPrefix reports whether some BIP-39 word starts with the lowercase p.
+func IsWordPrefix(p string) bool {
+	_, ok := wordPrefixes()[p]
+	return ok
 }

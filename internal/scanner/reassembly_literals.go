@@ -174,6 +174,7 @@ func newReassemblyPlan(patterns []*compiledPattern) (*reassemblyPlan, error) {
 	if err != nil {
 		return nil, fmt.Errorf("compile reassembly plan: %w", err)
 	}
+	p.assembled.quietCards = newCardLaneScreen(p, p.assembled)
 	p.kindInsensitive = !p.keywords
 	for id, active := range p.assembled.active {
 		if active && !p.assembled.decoderAllowed[id] {

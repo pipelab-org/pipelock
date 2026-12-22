@@ -397,12 +397,22 @@ func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scann
 }
 
 func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, action, onParseError, agentID string) (final InputVerdict) {
+	ctx = stdioFieldContext(ctx)
 	// Detect batch request (JSON array).
 	trimmed := bytes.TrimSpace(line)
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		ctx = withMCPRequestWarnContext(ctx, "batch")
 		return scanRequestBatch(ctx, trimmed, sc, action, onParseError, agentID)
 	}
+	// The field, joined, pairwise and raw scans overlap within this one
+	// message. Share exact decodes, leaving each scan its own allowance,
+	// finding order and warning context. Batch members enter separately.
+	ctx, release := scanner.WithSharedDecodes(ctx)
+	defer release()
+	return scanSingleInput(ctx, trimmed, sc, action, onParseError, agentID)
+}
+
+func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, action, onParseError, agentID string) (final InputVerdict) {
 	recoveredID := recoverTopLevelJSONRPCID(trimmed)
 
 	// Fail closed on duplicate envelope keys before json.Unmarshal would
@@ -472,7 +482,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
 
 		// Catch secrets split across multiple JSON fields.
-		dlpResult, partial, view, _ := scanInputSplit(ctx, trimmed, joined, extracted.Strings, len(extracted.Strings), sc, dlpResult, "")
+		dlpResult, partial, view, _ := scanInputSplit(ctx, sc, dlpResult, inputSplitViews{raw: trimmed, joined: joined, atoms: extracted.Atoms})
 		defer egressTracker(ctx).observeInput(&view, &final)
 		if partial {
 			defer func() { final.partialDLP = true }()
@@ -483,7 +493,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		// unit, so encoding checks only work on individual field values.
 		if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 			for i, s := range strs {
-				if r := sc.ScanTextForDLPWithCardView(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
+				if r := sc.ScanRequestFieldForDLP(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
 					dlpResult = mergeInputDLP(dlpResult, r)
 					if scanner.HasEnforcingMatch(r.Matches) {
 						break
@@ -500,23 +510,23 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 			if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
 				view = rawSite
 			}
-			dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, raw, jsonnumber.CardView(raw, extract.MaxExtractDepth)))
+			dlpResult = mergeInputDLP(dlpResult, sc.ScanRequestFieldForDLP(ctx, raw, jsonnumber.CardView(raw, extract.MaxExtractDepth)))
 		}
 		if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 			if unescaped := unescapeJSONUnicode(raw); unescaped != raw {
-				dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(raw, extract.MaxExtractDepth))))
+				dlpResult = mergeInputDLP(dlpResult, sc.ScanRequestFieldForDLP(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(raw, extract.MaxExtractDepth))))
 			}
 		}
 
 		// Run injection patterns on the full raw text (injection patterns
 		// match phrases, not encoded blobs -- full text is appropriate).
-		injResult := sc.ScanResponseOutbound(ctx, raw)
+		injResult := sc.ScanRequestFieldForInjection(ctx, raw)
 
 		// Also scan each extracted string individually for encoded injection
 		// (e.g. base64-encoded phrases) that don't decode in the full blob.
 		if injResult.Clean {
 			for _, s := range strs {
-				r := sc.ScanResponseOutbound(ctx, s)
+				r := sc.ScanRequestFieldForInjection(ctx, s)
 				assessment := mergeInputViewAssessment(injResult, s, r)
 				injResult.Assessment = assessment
 				if !r.Clean {
@@ -612,7 +622,10 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(atoms, " "))
 
 	// Catch secrets split across multiple JSON fields.
-	dlpResult, partial, view, allInArgs := scanInputSplit(ctx, trimmed, joined, strs, baseCount, sc, dlpResult, rpc.Method)
+	dlpResult, partial, view, allInArgs := scanInputSplit(ctx, sc, dlpResult, inputSplitViews{
+		raw: trimmed, joined: joined, atoms: extracted.Atoms,
+		method: rpc.Method, strs: strs, baseCount: baseCount,
+	})
 	defer egressTracker(ctx).observeInput(&view, &final)
 	if partial {
 		defer func() { final.partialDLP = true }()
@@ -624,7 +637,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 		hadFinding := len(dlpResult.Matches)+len(dlpResult.InformationalMatches) > 0
 		for i, s := range strs {
-			if r := sc.ScanTextForDLPWithCardView(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
+			if r := sc.ScanRequestFieldForDLP(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
 				dlpResult = mergeInputDLP(dlpResult, r)
 				if len(r.Findings()) > 0 {
 					inArgs := rpc.Method == methodToolsCall && i < len(allInArgs) && allInArgs[i]
@@ -643,7 +656,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		}
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
-		rawRes := sc.ScanTextForDLPWithCardView(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth))
+		rawRes := sc.ScanRequestFieldForDLP(ctx, string(trimmed), jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth))
 		if len(rawRes.Findings()) > 0 || (len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0) {
 			view = rawSite
 		}
@@ -651,7 +664,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 	}
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 		if unescaped := unescapeJSONUnicode(string(trimmed)); unescaped != string(trimmed) {
-			unescapedRes := sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
+			unescapedRes := sc.ScanRequestFieldForDLP(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(trimmed), extract.MaxExtractDepth)))
 			if len(unescapedRes.Findings()) > 0 {
 				view = rawSite
 			}
@@ -661,14 +674,14 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 
 	// Run injection patterns (reuses response scanning patterns).
 	// First scan joined text for injection phrases that span fields.
-	injResult := sc.ScanResponseOutbound(ctx, joined)
+	injResult := sc.ScanRequestFieldForInjection(ctx, joined)
 
 	// Also scan each extracted string individually for injection. Catches
 	// encoded injection (e.g. base64) in a single field that doesn't decode
 	// cleanly when concatenated with other fields.
 	if injResult.Clean {
 		for _, s := range strs {
-			r := sc.ScanResponseOutbound(ctx, s)
+			r := sc.ScanRequestFieldForInjection(ctx, s)
 			assessment := mergeInputViewAssessment(injResult, s, r)
 			injResult.Assessment = assessment
 			if !r.Clean {
@@ -749,7 +762,7 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	dlpResult := sc.ScanTextForDLPWithTypedCardView(ctx, joined, extract.JoinCardAtoms(extracted.Atoms, " "))
 
 	// Catch secrets split across multiple JSON fields.
-	dlpResult, partial, view, _ := scanInputSplit(ctx, raw, joined, extracted.Strings, len(extracted.Strings), sc, dlpResult, "")
+	dlpResult, partial, view, _ := scanInputSplit(ctx, sc, dlpResult, inputSplitViews{raw: raw, joined: joined, atoms: extracted.Atoms})
 	defer egressTracker(ctx).observeInput(&view, &final)
 	if partial {
 		defer func() { final.partialDLP = true }()
@@ -758,7 +771,7 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	// Scan each extracted string individually for encoded secrets.
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 		for i, s := range strs {
-			if r := sc.ScanTextForDLPWithCardView(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
+			if r := sc.ScanRequestFieldForDLP(ctx, s, cards[i]); r.Err() != nil || len(r.Findings()) > 0 {
 				dlpResult = mergeInputDLP(dlpResult, r)
 			}
 		}
@@ -769,23 +782,23 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 		if len(dlpResult.Matches) == 0 && len(dlpResult.InformationalMatches) == 0 {
 			view = rawSite
 		}
-		dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, text, jsonnumber.CardView(text, extract.MaxExtractDepth)))
+		dlpResult = mergeInputDLP(dlpResult, sc.ScanRequestFieldForDLP(ctx, text, jsonnumber.CardView(text, extract.MaxExtractDepth)))
 	}
 	// JSON unicode unescape: resolve \uXXXX sequences in raw text so DLP
 	// patterns match secrets encoded with JSON unicode escapes.
 	if dlpResult.Clean || scanner.OnlyInformational(dlpResult.Findings()) {
 		if unescaped := unescapeJSONUnicode(text); unescaped != text {
-			dlpResult = mergeInputDLP(dlpResult, sc.ScanTextForDLPWithCardView(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(raw), extract.MaxExtractDepth))))
+			dlpResult = mergeInputDLP(dlpResult, sc.ScanRequestFieldForDLP(ctx, unescaped, unescapeJSONUnicode(jsonnumber.CardView(string(raw), extract.MaxExtractDepth))))
 		}
 	}
 
-	injResult := sc.ScanResponseOutbound(ctx, text)
+	injResult := sc.ScanRequestFieldForInjection(ctx, text)
 
 	// JSON unicode unescape for injection scanning: same parser differential
 	// fix as DLP above. \u0069gnore → "ignore" must be caught.
 	if injResult.Clean {
 		if unescaped := unescapeJSONUnicode(text); unescaped != text {
-			r := sc.ScanResponseOutbound(ctx, unescaped)
+			r := sc.ScanRequestFieldForInjection(ctx, unescaped)
 			assessment := injResult.RecoveryAssessment().Merge(r.RecoveryAssessment())
 			injResult = r
 			injResult.Assessment = assessment
@@ -796,7 +809,7 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	// (e.g. base64-encoded phrases) that don't decode in the full blob.
 	if injResult.Clean {
 		for _, s := range strs {
-			r := sc.ScanResponseOutbound(ctx, s)
+			r := sc.ScanRequestFieldForInjection(ctx, s)
 			assessment := mergeInputViewAssessment(injResult, s, r)
 			injResult.Assessment = assessment
 			if !r.Clean {
@@ -969,11 +982,11 @@ func pairwiseSplitWorkExceeded(vals []string) bool {
 //
 // Enforcing findings stop this pass; informational warnings keep inspecting.
 func scanSplitSecret(ctx context.Context, raw json.RawMessage, joined string, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool) {
-	res, partial, _, _ := scanSplitSecretWithProvenance(ctx, raw, joined, sc, result)
+	res, partial, _, _ := scanSplitSecretWithProvenance(ctx, raw, joined, extract.AllStringsFromJSONResult(raw).Atoms, sc, result)
 	return res, partial
 }
 
-func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool, []int, int) {
+func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joined string, cardAtoms []extract.DLPAtom, sc *scanner.Scanner, result scanner.TextDLPResult) (scanner.TextDLPResult, bool, []int, int) {
 	if !result.Clean && !scanner.OnlyInformational(result.Matches) {
 		return result, false, nil, 0
 	}
@@ -989,7 +1002,6 @@ func scanSplitSecretWithProvenance(ctx context.Context, raw json.RawMessage, joi
 		}, found, nil, 0
 	}
 	vals := extracted.Strings
-	cardAtoms := extract.AllStringsFromJSONResult(raw).Atoms
 	if len(vals) <= 1 {
 		return result, false, nil, len(vals)
 	}
@@ -1090,4 +1102,14 @@ func mergeInputDLP(prior, next scanner.TextDLPResult) scanner.TextDLPResult {
 	prior.Incomplete = prior.Incomplete || next.Incomplete
 	prior.Clean = !prior.Incomplete && !scanner.HasEnforcingMatch(prior.Matches)
 	return prior
+}
+
+// A stdio connection has one caller. Keep its clean fields separate from
+// authenticated HTTP scopes, which always contain a NUL separator.
+func stdioFieldContext(ctx context.Context) context.Context {
+	wc := scanner.DLPWarnContextFromCtx(ctx)
+	if wc.Transport != transportMCPStdio || strings.ContainsRune(wc.Agent, 0) {
+		return ctx
+	}
+	return scanner.WithCleanScanScope(ctx, "stdio:"+wc.Agent)
 }

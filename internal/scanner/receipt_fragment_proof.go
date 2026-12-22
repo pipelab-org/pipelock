@@ -11,6 +11,7 @@ import (
 	"encoding/binary"
 	"encoding/hex"
 	"io"
+	"math"
 	"net/url"
 	"reflect"
 	"regexp"
@@ -23,6 +24,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/regexscreen"
@@ -34,7 +36,9 @@ import (
 // When CoveredParts or CoveredBridges are provided (matching len(Parts) and
 // len(Bridges) respectively), the prover restricts its graph to combinations
 // containing at least one uncovered piece, preserving exact equivalence with
-// clean-subsequence skipping.
+// clean-subsequence skipping. AltCoveredParts and AltCoveredBridges describe a
+// second earlier proof in the same way: a combination is left out when either
+// proof covers all of its pieces, never when only the two together do.
 type ReceiptFragmentProofInput struct {
 	Parts          []string
 	MaxSize        int
@@ -42,17 +46,29 @@ type ReceiptFragmentProofInput struct {
 	BridgeSize     int
 	CoveredParts   []bool
 	CoveredBridges []bool
+
+	AltCoveredParts   []bool
+	AltCoveredBridges []bool
+
+	// PartPositions and BridgePositions give each piece's place in projection
+	// order. Combinations of two and three pieces are searched in every order,
+	// but those of four only forward and in reverse. With positions the prover
+	// leaves the other orders of four out; without them it proves them too.
+	PartPositions   []int
+	BridgePositions []int
 }
 
 const (
 	receiptProofMaxUniqueAtoms     = 64
 	receiptProofMaxCombinedBytes   = assembledDeltaMinBytes - 1 // strictly < 4096
 	receiptProofMaxAlwaysDFAStates = 256
-	receiptProofMaxNodes           = 16
-	receiptProofMaxSegments        = 2048
+	receiptProofMaxNodes           = 32
+	receiptProofMaxSegments        = 8192
+	receiptProofMaxOpenSpans       = 1 << 16
 	receiptProofMaxFrozenInputs    = 4096
 	receiptProofMaxDecodedViews    = 256
 	receiptProofMaxURLStates       = 64
+	receiptProofMaxSeedStates      = 512
 )
 
 // receiptAlwaysDFA is an immutable ASCII DFA compiled once per scanner
@@ -60,15 +76,49 @@ const (
 // accepting (maybe); state 2 is the start state.
 type receiptAlwaysDFA struct {
 	name   string
+	card   bool         // a Luhn-validated card pattern, which needs MinDigits digits
 	prog   *syntax.Prog // fallback when states exceed receiptProofMaxAlwaysDFAStates
-	states [][129]uint16
+	states [][receiptDFAColumns]uint16
+}
+
+// receiptPatternProof compiles one prefixed pattern's automata on first use.
+type receiptPatternProof struct {
+	pattern *compiledPattern
+	once    sync.Once
+	dfas    []receiptAlwaysDFA // nil when the pattern cannot be compiled
+}
+
+func (p *receiptPatternProof) automata() []receiptAlwaysDFA {
+	p.once.Do(func() {
+		dfas := make([]receiptAlwaysDFA, 0, 2)
+		for _, re := range []*regexp.Regexp{p.pattern.re, p.pattern.withoutLeftBoundary} {
+			if re == nil {
+				continue
+			}
+			dfa, ok := compileReceiptAlwaysDFA(p.pattern.name, re.String())
+			if !ok {
+				return
+			}
+			dfas = append(dfas, dfa)
+		}
+		p.dfas = dfas
+	})
+	return p.dfas
+}
+
+// receiptPrefixProof lists the patterns behind one literal. A literal without
+// patterns marks text the proof does not model, and always declines.
+type receiptPrefixProof struct {
+	patterns []*receiptPatternProof
 }
 
 const (
 	receiptDFAUnknown uint16 = 0
 	receiptDFAMaybe   uint16 = 1
 	receiptDFAStart   uint16 = 2
-	receiptDFAEnd     int    = 128
+	receiptDFAEnd     int    = 128 // the end of the text
+	receiptDFAReplace int    = 129 // U+FFFD, which ForDLP writes for a malformed byte
+	receiptDFAColumns        = 130
 )
 
 type receiptSecretPhase0Plan struct {
@@ -93,16 +143,25 @@ type receiptFragmentPlan struct {
 	// official AWS example credentials.
 	prefixAC    literalAutomaton[int]
 	hasPrefixAC bool
+	// prefixProofs holds, per prefixAC output, the patterns that require the
+	// literal. A literal alone is ordinary text ("api" in a hostname), so a hit
+	// asks for proof that none of those patterns can match.
+	prefixProofs []receiptPrefixProof
 
 	// Individual immutable DFAs for core + configured alwaysRun regexes.
-	alwaysDFAs      []receiptAlwaysDFA
-	checkBitcoinWIF bool
-	checkIBAN       bool
+	alwaysDFAs  []receiptAlwaysDFA
+	wifPatterns []*compiledPattern // canonical Bitcoin WIF, checksum validated
+	checkIBAN   bool
 
 	// Exact lower bound on contiguous printable-ASCII bytes (0x20..0x7E) in
 	// normalize.ForDLP(decoded) needed for any core/configured pattern, card,
 	// seed, or known secret to match (0 if any pattern can match non-ASCII).
 	minNormalizedMatchLen int
+	// Shortest printable-ASCII run in normalize.ForDLP output that any pattern
+	// needs, counting prefixed patterns too. Shorter runs need no automaton.
+	minViewRun int
+	// Fewest characters any core or configured pattern matches.
+	minMatchRunes int
 
 	// Reassembly necessary-run monoid and kind==0 raw literal tables (all patterns
 	// and card-only partition for URL queryConcat / pathQueryConcat).
@@ -246,6 +305,17 @@ var (
 	}()
 )
 
+// bitcoinWIFMinLen is the shorter of the two WIF lengths.
+const bitcoinWIFMinLen = 51
+
+// receiptBase58Break marks the bytes that end a Base58 run.
+var receiptBase58Break = func() (breaks [256]bool) {
+	for i, member := range receiptBase58Byte {
+		breaks[i] = !member
+	}
+	return breaks
+}()
+
 func (s *Scanner) getReceiptFragmentPlan() *receiptFragmentPlan {
 	s.receiptProofOnce.Do(func() {
 		s.receiptProof = s.compileReceiptFragmentPlan()
@@ -255,7 +325,7 @@ func (s *Scanner) getReceiptFragmentPlan() *receiptFragmentPlan {
 
 func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	plan := &receiptFragmentPlan{}
-	if !textDLPSinglePass || s.hasDLPKeywords() || len(s.canaryTokens) > 0 || s.dlpDelta == nil {
+	if !textDLPSinglePass || s.hasDLPKeywords() || len(s.canaryTokens) > 0 || s.dlpDelta == nil || s.core == nil {
 		return plan
 	}
 	if s.reassemblyPlan == nil || s.reassemblyPlan.assembled == nil || len(s.reassemblyPlan.assembled.unscreened) > 0 {
@@ -273,27 +343,52 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	// 1. Build case-insensitive Aho-Corasick over all core + configured prefixes
 	// plus data:image/ and official AWS example credentials.
 	plan.prefixAC = newLiteralAutomaton[int](128)
-	addPrefix := func(lit string) {
+	patternProofs := make(map[*compiledPattern]*receiptPatternProof)
+	prefixIDs := make(map[string]int)
+	addPrefix := func(lit string, patterns []*compiledPattern, indices []int) bool {
 		if lit == "" {
-			return
+			return true
 		}
 		for i := range len(lit) {
 			if lit[i] >= utf8.RuneSelf {
-				return
+				return true
 			}
 		}
-		plan.prefixAC.add(lit, &receiptLowerASCIIValues, 1)
-		plan.hasPrefixAC = true
+		id, ok := prefixIDs[lit]
+		if !ok {
+			id = len(plan.prefixProofs)
+			prefixIDs[lit] = id
+			plan.prefixProofs = append(plan.prefixProofs, receiptPrefixProof{})
+			plan.prefixAC.add(lit, &receiptLowerASCIIValues, id)
+			plan.hasPrefixAC = true
+		}
+		for _, idx := range indices {
+			p := patterns[idx]
+			if p == nil || p.re == nil {
+				return false
+			}
+			proof := patternProofs[p]
+			if proof == nil {
+				proof = &receiptPatternProof{pattern: p}
+				patternProofs[p] = proof
+			}
+			plan.prefixProofs[id].patterns = append(plan.prefixProofs[id].patterns, proof)
+		}
+		return true
 	}
 	for _, pfx := range s.dlpDelta.core.prefixes {
-		addPrefix(pfx.text)
+		if !addPrefix(pfx.text, s.core.dlpPatterns, pfx.indices) {
+			return plan
+		}
 	}
 	for _, pfx := range s.dlpDelta.configured.prefixes {
-		addPrefix(pfx.text)
+		if !addPrefix(pfx.text, s.dlpPatterns, pfx.indices) {
+			return plan
+		}
 	}
-	addPrefix("data:image/")
-	addPrefix(officialAWSExampleKey)
-	addPrefix(officialAWSExampleSecret)
+	for _, lit := range []string{"data:image/", officialAWSExampleKey, officialAWSExampleSecret} {
+		addPrefix(lit, nil, nil)
+	}
 	if plan.hasPrefixAC {
 		plan.prefixAC.build()
 	}
@@ -311,7 +406,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			}
 			if p.name == "Bitcoin WIF Private Key" && p.re.String() == canonicalBitcoinWIF && p.withoutLeftBoundary == nil &&
 				p.wifOverlapRetry && p.validate != nil && reflect.ValueOf(p.validate).Pointer() == wifPtr {
-				plan.checkBitcoinWIF = true
+				plan.wifPatterns = append(plan.wifPatterns, p)
 				continue
 			}
 			if p.name == "IBAN" && p.re.String() == canonicalIBAN && p.withoutLeftBoundary == nil &&
@@ -323,12 +418,14 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			if !ok {
 				return false
 			}
+			dfa.card = p.genericCard && p.cardPrefixRetry && p.validate != nil
 			plan.alwaysDFAs = append(plan.alwaysDFAs, dfa)
 			if p.withoutLeftBoundary != nil {
 				bodyDFA, ok := compileReceiptAlwaysDFA(p.name+"(body)", p.withoutLeftBoundary.String())
 				if !ok {
 					return false
 				}
+				bodyDFA.card = dfa.card
 				plan.alwaysDFAs = append(plan.alwaysDFAs, bodyDFA)
 			}
 		}
@@ -378,6 +475,38 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	checkMinIndices(s.core.dlpPatterns, s.dlpDelta.core.alwaysRun)
 	checkMinIndices(s.dlpPatterns, s.dlpDelta.configured.alwaysRun)
 	plan.minNormalizedMatchLen = minLen
+	plan.minViewRun = minLen
+	plan.minMatchRunes = carddlp.MinDigits
+	for _, patterns := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
+		for _, p := range patterns {
+			if p == nil {
+				continue
+			}
+			for _, re := range []*regexp.Regexp{p.re, p.withoutLeftBoundary} {
+				if re == nil {
+					continue
+				}
+				tree, err := syntax.Parse(re.String(), syntax.Perl)
+				if err != nil {
+					plan.minMatchRunes = 0
+				} else {
+					plan.minMatchRunes = min(plan.minMatchRunes, shapeMinLen(tree))
+				}
+			}
+		}
+	}
+	for lit, id := range prefixIDs {
+		patterns := plan.prefixProofs[id].patterns
+		if len(patterns) == 0 {
+			plan.minViewRun = min(plan.minViewRun, len(lit))
+		}
+		for _, proof := range patterns {
+			plan.minViewRun = min(plan.minViewRun, max(len(lit), printableRunFloor(proof.pattern.re.String())))
+			if body := proof.pattern.withoutLeftBoundary; body != nil {
+				plan.minViewRun = min(plan.minViewRun, max(len(lit), printableRunFloor(body.String())))
+			}
+		}
+	}
 
 	// 3. Precompute terminal reassembly kind==0 raw flags, per-pattern raw
 	// minimum run lengths, and 8-bit necessary-run class bitmask.
@@ -557,7 +686,7 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 	intern := map[key]uint16{startKey: receiptDFAStart}
 	nodes := make([]node, receiptDFAStart+1)
 	nodes[receiptDFAStart] = node{prev: -1}
-	states := make([][129]uint16, receiptDFAStart+1)
+	states := make([][receiptDFAColumns]uint16, receiptDFAStart+1)
 
 	overflow := false
 	for id := int(receiptDFAStart); id < len(nodes); id++ {
@@ -568,14 +697,21 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 		} else {
 			states[id][receiptDFAEnd] = receiptDFAStart
 		}
-		// Printable ASCII transitions (0x20..0x7E)
-		for c := byte(0x20); c <= 0x7e; c++ {
-			nextPCs, poss := w.Move(st.pcs, st.prev, rune(c))
+		// Printable ASCII transitions (0x20..0x7E) and U+FFFD
+		for c := 0x20; c < receiptDFAColumns; c++ {
+			if c > 0x7e && c != receiptDFAReplace {
+				continue
+			}
+			r := rune(c)
+			if c == receiptDFAReplace {
+				r = utf8.RuneError
+			}
+			nextPCs, poss := w.Move(st.pcs, st.prev, r)
 			if poss {
 				states[id][c] = receiptDFAMaybe
 				continue
 			}
-			nPrev := regexscreen.PreviousClass(rune(c))
+			nPrev := regexscreen.PreviousClass(r)
 			k := key{prev: nPrev, pcs: encodePCs(nextPCs)}
 			nid, ok := intern[k]
 			if !ok {
@@ -586,7 +722,7 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 				nid = uint16(len(nodes) & 0xffff)
 				intern[k] = nid
 				nodes = append(nodes, node{prev: nPrev, pcs: append([]uint32(nil), nextPCs...)})
-				states = append(states, [129]uint16{})
+				states = append(states, [receiptDFAColumns]uint16{})
 			}
 			states[id][c] = nid
 		}
@@ -779,9 +915,169 @@ type receiptProofGraph struct {
 	hasSlash  bool
 	hasURLSep bool
 	hasURLB64 bool // any chunk has '+', '/', '-', or '_' (base64 vs base64url diff)
+
+	// positions lists where each chunk occurs in projection order, ascending,
+	// or is nil when the caller gave no positions.
+	positions [][]int
+}
+
+// visitSpans lists every maximal span without a break byte that some
+// combination spells, given the graph's chunks after one projection. Spans
+// inside one chunk are listed once per chunk. One that crosses a junction starts
+// at a combination's first byte or after a chunk's last break and runs through
+// whole chunks until the next break or the end. It returns false when add does
+// or when too many spans stay open.
+func (g *receiptProofGraph) visitSpans(chunks []string, breaks *[256]bool, add func(string) bool) bool {
+	type cut struct{ first, last int } // of the chunk's breaks; first < 0 for none
+	cuts := make([]cut, len(chunks))
+	for id, ch := range chunks {
+		cuts[id] = cut{first: -1}
+		for i := range len(ch) {
+			if !breaks[ch[i]] {
+				continue
+			}
+			if c := &cuts[id]; c.first < 0 {
+				c.first = i
+			} else if i > c.last+1 && !add(ch[c.last+1:i]) {
+				return false
+			}
+			cuts[id].last = i
+		}
+	}
+	type openSpan struct {
+		node uint8
+		text string
+	}
+	visited := make(map[openSpan]struct{}, 256)
+	steps := 0
+	path := make([]uint16, 0, receiptProofOrderedPieces)
+	var extend func(node uint8, text string) bool
+	extend = func(node uint8, text string) bool {
+		if steps++; steps > receiptProofMaxOpenSpans {
+			return false
+		}
+		if g.positions == nil {
+			// What follows depends on the path only through its order, which
+			// only a positioned graph tracks.
+			at := openSpan{node, text}
+			if _, done := visited[at]; done {
+				return true
+			}
+			visited[at] = struct{}{}
+		}
+		if g.final[node] && !add(text) {
+			return false
+		}
+		for _, e := range g.edges[node] {
+			path = append(path, e.chunk)
+			ok := true
+			if g.searches(path) {
+				if c := cuts[e.chunk]; c.first >= 0 {
+					ok = add(text + chunks[e.chunk][:c.first])
+				} else {
+					ok = extend(e.to, text+chunks[e.chunk])
+				}
+			}
+			path = path[:len(path)-1]
+			if !ok {
+				return false
+			}
+		}
+		return true
+	}
+	if !extend(0, "") {
+		return false
+	}
+	for node := range g.nodeCount {
+		for _, e := range g.edges[node] {
+			if c := cuts[e.chunk]; c.first >= 0 {
+				path = append(path[:0], e.chunk)
+				if !extend(e.to, chunks[e.chunk][c.last+1:]) {
+					return false
+				}
+				path = path[:0]
+			}
+		}
+	}
+	return true
+}
+
+// receiptProofOrderedPieces is the combination size that is searched only
+// forward and in reverse (receiptcontent.fragmentOrders).
+const receiptProofOrderedPieces = 4
+
+// searches reports whether the search builds this sequence of chunks. The graph
+// itself does not track order, so walks that visit whole combinations ask.
+func (g *receiptProofGraph) searches(path []uint16) bool {
+	if g.positions == nil || len(path) != receiptProofOrderedPieces {
+		return true
+	}
+	at := -1
+	forward := true
+	for _, chunk := range path {
+		i, _ := slices.BinarySearch(g.positions[chunk], at+1)
+		if i == len(g.positions[chunk]) {
+			forward = false
+			break
+		}
+		at = g.positions[chunk][i]
+	}
+	if forward {
+		return true
+	}
+	at = math.MaxInt
+	for _, chunk := range path {
+		i, _ := slices.BinarySearch(g.positions[chunk], at)
+		if i == 0 {
+			return false
+		}
+		at = g.positions[chunk][i-1]
+	}
+	return true
 }
 
 func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bool) {
+	g, ok := buildReceiptPieceGraph(in)
+	return g, ok && g.screenChunks()
+}
+
+// screenChunks notes the syntax the chunks hold and reports whether the graph
+// stages model all of it.
+func (g *receiptProofGraph) screenChunks() bool {
+	// Screen every chunk for printable ASCII + forbidden syntax triggers.
+	for _, ch := range g.chunks {
+		for i := range len(ch) {
+			b := ch[i]
+			if b < 0x20 || b > 0x7e {
+				return false
+			}
+			switch b {
+			case '%', '\\', '#', '@', '+', '{', '}', '[', ']', '"', '\'', '<', '>', ';':
+				return false
+			case '.':
+				g.hasDot = true
+			case ' ':
+				g.hasSpace = true
+			case '&':
+				g.hasAmp = true
+			case ':':
+				g.hasColon = true
+			case '/':
+				g.hasSlash = true
+				g.hasURLB64 = true
+			case '-', '_':
+				g.hasURLB64 = true
+			}
+		}
+		if strings.Contains(ch, textURLTokenSeparator) {
+			g.hasURLSep = true
+		}
+	}
+	return true
+}
+
+// buildReceiptPieceGraph builds the graph of every combination in the search.
+func buildReceiptPieceGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bool) {
 	var g receiptProofGraph
 	if in.MaxSize < 0 || in.MaxSize > 4 || in.BridgeSize < 0 || in.BridgeSize > 4 {
 		return g, false
@@ -790,6 +1086,15 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		return g, false
 	}
 	if in.CoveredBridges != nil && len(in.CoveredBridges) != len(in.Bridges) {
+		return g, false
+	}
+	if in.PartPositions != nil && len(in.PartPositions) != len(in.Parts) || in.BridgePositions != nil && len(in.BridgePositions) != len(in.Bridges) {
+		return g, false
+	}
+	if in.AltCoveredParts != nil && len(in.AltCoveredParts) != len(in.Parts) {
+		return g, false
+	}
+	if in.AltCoveredBridges != nil && len(in.AltCoveredBridges) != len(in.Bridges) {
 		return g, false
 	}
 	wantPlain := len(in.Parts) >= 2 && in.MaxSize >= 2
@@ -812,89 +1117,67 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		return id, true
 	}
 
-	hasCov := len(in.CoveredParts) > 0 || len(in.CoveredBridges) > 0
-	pIDs := make([]uint16, 0, len(in.Parts))
-	var covPIDs, uncPIDs []uint16
-	seenP := make(map[uint16]struct{}, len(in.Parts))
-	seenCovP := make(map[uint16]struct{}, len(in.Parts))
-	seenUncP := make(map[uint16]struct{}, len(in.Parts))
-	for i, p := range in.Parts {
-		id, ok := addChunk(p)
-		if !ok {
+	// Each piece carries one bit per earlier proof that covers it. A
+	// combination is covered when some bit is set in all of its pieces, so the
+	// graph tracks the intersection of those bits along each path.
+	coverBits := func(primary, alt []bool, i int) uint8 {
+		var bits uint8
+		if len(primary) > 0 && primary[i] {
+			bits |= 1
+		}
+		if len(alt) > 0 && alt[i] {
+			bits |= 2
+		}
+		return bits
+	}
+	var allBits uint8
+	internPieces := func(texts []string, primary, alt []bool) (ids []uint16, byBits [4][]uint16, ok bool) {
+		seen := make(map[uint16]uint8, len(texts)) // bit k: already listed under cover k
+		for i, text := range texts {
+			id, added := addChunk(text)
+			if !added {
+				return nil, byBits, false
+			}
+			listed, dup := seen[id]
+			if !dup {
+				ids = append(ids, id)
+			}
+			// Equal text covered once and uncovered once is listed under both.
+			bits := coverBits(primary, alt, i)
+			allBits |= bits
+			if listed&(1<<bits) == 0 {
+				seen[id] = listed | 1<<bits
+				byBits[bits] = append(byBits[bits], id)
+			}
+		}
+		return ids, byBits, true
+	}
+	pIDs, partsBy, ok := internPieces(in.Parts, in.CoveredParts, in.AltCoveredParts)
+	if !ok {
+		return g, false
+	}
+	var bIDs []uint16
+	var bridgesBy [4][]uint16
+	if wantBridge {
+		if bIDs, bridgesBy, ok = internPieces(in.Bridges, in.CoveredBridges, in.AltCoveredBridges); !ok {
 			return g, false
 		}
-		if _, dup := seenP[id]; !dup {
-			seenP[id] = struct{}{}
-			pIDs = append(pIDs, id)
-		}
-		if hasCov {
-			if len(in.CoveredParts) > 0 && in.CoveredParts[i] {
-				if _, dup := seenCovP[id]; !dup {
-					seenCovP[id] = struct{}{}
-					covPIDs = append(covPIDs, id)
-				}
-			} else if _, dup := seenUncP[id]; !dup {
-				seenUncP[id] = struct{}{}
-				uncPIDs = append(uncPIDs, id)
-			}
-		}
 	}
-	bIDs := make([]uint16, 0, len(in.Bridges))
-	var covBIDs, uncBIDs []uint16
-	if wantBridge {
-		seenB := make(map[uint16]struct{}, len(in.Bridges))
-		seenCovB := make(map[uint16]struct{}, len(in.Bridges))
-		seenUncB := make(map[uint16]struct{}, len(in.Bridges))
-		for i, br := range in.Bridges {
-			id, ok := addChunk(br)
-			if !ok {
-				return g, false
-			}
-			if _, dup := seenB[id]; !dup {
-				seenB[id] = struct{}{}
-				bIDs = append(bIDs, id)
-			}
-			if hasCov {
-				if len(in.CoveredBridges) > 0 && in.CoveredBridges[i] {
-					if _, dup := seenCovB[id]; !dup {
-						seenCovB[id] = struct{}{}
-						covBIDs = append(covBIDs, id)
-					}
-				} else if _, dup := seenUncB[id]; !dup {
-					seenUncB[id] = struct{}{}
-					uncBIDs = append(uncBIDs, id)
+	if in.PartPositions != nil && in.BridgePositions != nil && max(in.MaxSize, in.BridgeSize) >= receiptProofOrderedPieces {
+		g.positions = make([][]int, len(g.chunks))
+		place := func(texts []string, positions []int) {
+			for i, text := range texts {
+				if id, known := intern[text]; known {
+					g.positions[id] = append(g.positions[id], positions[i])
 				}
 			}
 		}
-	}
-
-	// Screen every chunk for printable ASCII + forbidden syntax triggers.
-	for _, ch := range g.chunks {
-		for i := range len(ch) {
-			b := ch[i]
-			if b < 0x20 || b > 0x7e {
-				return g, false
-			}
-			switch b {
-			case '%', '\\', '#', '@', '+', '{', '}', '[', ']', '"', '\'', '<', '>', ';':
-				return g, false
-			case '.':
-				g.hasDot = true
-			case ' ':
-				g.hasSpace = true
-			case '&':
-				g.hasAmp = true
-			case ':':
-				g.hasColon = true
-			case '/':
-				g.hasSlash = true
-				g.hasURLB64 = true
-			case '-', '_':
-				g.hasURLB64 = true
-			}
+		place(in.Parts, in.PartPositions)
+		if wantBridge {
+			place(in.Bridges, in.BridgePositions)
 		}
-		if strings.Contains(ch, textURLTokenSeparator) {
-			g.hasURLSep = true
+		for _, at := range g.positions {
+			slices.Sort(at)
 		}
 	}
 
@@ -906,12 +1189,11 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		maxD = max(maxD, in.BridgeSize)
 	}
 
-	if hasCov && (len(covPIDs) > 0 || len(covBIDs) > 0) {
-		if len(uncPIDs) == 0 && len(uncBIDs) == 0 {
-			return receiptProofGraph{}, true
-		}
-		isFinalState := func(d, br, unc int) bool {
-			if unc == 0 {
+	if allBits != 0 {
+		// bits is the set of earlier proofs that cover every piece so far. A
+		// path must end with none left.
+		isFinalState := func(d, br int, bits uint8) bool {
+			if bits != 0 {
 				return false
 			}
 			if br == 0 {
@@ -928,47 +1210,36 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		canTakeBridge := func(d, br int) bool {
 			return br == 0 && wantBridge && d+1 <= in.BridgeSize
 		}
-		var reach [5][2][2]bool
+		var reach [5][2][4]bool
 		for d := maxD; d >= 0; d-- {
 			for br := range 2 {
-				for unc := range 2 {
-					ok := isFinalState(d, br, unc)
+				for bits := range uint8(4) {
+					ok := isFinalState(d, br, bits)
 					if d < maxD {
-						if canTakePart(d, br) {
-							if len(covPIDs) > 0 && reach[d+1][br][unc] {
-								ok = true
-							}
-							if len(uncPIDs) > 0 && reach[d+1][br][1] {
-								ok = true
-							}
-						}
-						if canTakeBridge(d, br) {
-							if len(covBIDs) > 0 && reach[d+1][1][unc] {
-								ok = true
-							}
-							if len(uncBIDs) > 0 && reach[d+1][1][1] {
-								ok = true
-							}
+						for piece := range uint8(4) {
+							ok = ok || canTakePart(d, br) && len(partsBy[piece]) > 0 && reach[d+1][br][bits&piece]
+							ok = ok || canTakeBridge(d, br) && len(bridgesBy[piece]) > 0 && reach[d+1][1][bits&piece]
 						}
 					}
-					reach[d][br][unc] = ok
+					reach[d][br][bits] = ok
 				}
 			}
 		}
-		if !reach[0][0][0] {
+		if !reach[0][0][allBits] {
 			return receiptProofGraph{}, true
 		}
-		var nodeID [5][2][2]int
-		for d := range 5 {
-			for br := range 2 {
-				nodeID[d][br][0] = -1
-				nodeID[d][br][1] = -1
+		var nodeID [5][2][4]int
+		for d := range nodeID {
+			for br := range nodeID[d] {
+				for bits := range nodeID[d][br] {
+					nodeID[d][br][bits] = -1
+				}
 			}
 		}
-		nodeID[0][0][0] = 0
+		nodeID[0][0][allBits] = 0
 		g.nodeCount = 1
 		sinkID := -1
-		allocNode := func(d, br, unc int) uint8 {
+		allocNode := func(d, br int, bits uint8) uint8 {
 			if d == maxD {
 				if sinkID < 0 {
 					sinkID = g.nodeCount
@@ -976,11 +1247,11 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 				}
 				return uint8(sinkID & 0xff)
 			}
-			if nodeID[d][br][unc] < 0 {
-				nodeID[d][br][unc] = g.nodeCount
+			if nodeID[d][br][bits] < 0 {
+				nodeID[d][br][bits] = g.nodeCount
 				g.nodeCount++
 			}
-			return uint8(nodeID[d][br][unc] & 0xff)
+			return uint8(nodeID[d][br][bits] & 0xff)
 		}
 		addEdges := func(u int, v uint8, cids []uint16) {
 			for _, cid := range cids {
@@ -992,25 +1263,17 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 				break
 			}
 			for br := range 2 {
-				for unc := range 2 {
-					u := nodeID[d][br][unc]
+				for bits := range uint8(4) {
+					u := nodeID[d][br][bits]
 					if u < 0 {
 						continue
 					}
-					if canTakePart(d, br) {
-						if len(covPIDs) > 0 && nextReach[br][unc] {
-							addEdges(u, allocNode(d+1, br, unc), covPIDs)
+					for piece := range uint8(4) {
+						if canTakePart(d, br) && len(partsBy[piece]) > 0 && nextReach[br][bits&piece] {
+							addEdges(u, allocNode(d+1, br, bits&piece), partsBy[piece])
 						}
-						if len(uncPIDs) > 0 && nextReach[br][1] {
-							addEdges(u, allocNode(d+1, br, 1), uncPIDs)
-						}
-					}
-					if canTakeBridge(d, br) {
-						if len(covBIDs) > 0 && nextReach[1][unc] {
-							addEdges(u, allocNode(d+1, 1, unc), covBIDs)
-						}
-						if len(uncBIDs) > 0 && nextReach[1][1] {
-							addEdges(u, allocNode(d+1, 1, 1), uncBIDs)
+						if canTakeBridge(d, br) && len(bridgesBy[piece]) > 0 && nextReach[1][bits&piece] {
+							addEdges(u, allocNode(d+1, 1, bits&piece), bridgesBy[piece])
 						}
 					}
 				}
@@ -1018,7 +1281,7 @@ func buildReceiptProofGraph(in ReceiptFragmentProofInput) (receiptProofGraph, bo
 		}
 		for d := 2; d < maxD; d++ {
 			for br := range 2 {
-				if id := nodeID[d][br][1]; id >= 0 && isFinalState(d, br, 1) {
+				if id := nodeID[d][br][0]; id >= 0 && isFinalState(d, br, 0) {
 					g.final[id] = true
 				}
 			}
@@ -1124,31 +1387,32 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 		return false
 	}
 	g, ok := buildReceiptProofGraph(in)
-	if !ok {
-		return false
-	}
-	if g.nodeCount <= 1 {
+	if ok && g.nodeCount <= 1 {
 		return ctx.Err() == nil
 	}
+	return ok && s.proveFragmentGraph(ctx, plan, &g) || ctx.Err() == nil && s.provePaths(ctx, in)
+}
 
+// proveFragmentGraph proves the whole graph in stages.
+func (s *Scanner) proveFragmentGraph(ctx context.Context, plan *receiptFragmentPlan, g *receiptProofGraph) bool {
 	// Stage 0: Verify textual encoding triggers (HTML entities, quoted-printable,
 	// character-code lists) are absent across all paths in g.
-	if !proveTextEncodingsAbsent(&g) {
+	if !proveTextEncodingsAbsent(g) {
 		return false
 	}
 
 	// Stage 1: Plaintext, dotless, and whitespace-compacted regex + card monoid.
-	if !s.proveRegexAndCardViews(plan, &g) {
+	if !s.proveRegexAndCardViews(plan, g) {
 		return false
 	}
 
 	// Stage 2: Phase-0 known secrets (when envSecrets or fileSecrets exist).
-	if plan.secretPlan != nil && !plan.secretPlan.proveGraphClean(&g) {
+	if plan.secretPlan != nil && !plan.secretPlan.proveGraphClean(g) {
 		return false
 	}
 
 	// Stage 3: Embedded URL hostnames, userinfo, and URL card targets.
-	urlDecodeRoots, ok := s.proveURLViews(&g)
+	urlDecodeRoots, ok := s.proveURLViews(g)
 	if !ok {
 		return false
 	}
@@ -1156,19 +1420,19 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 	// Stage 4: Streaming segments, split-hex, per-codec whole-string & card-only
 	// URL-target decodes (including queryConcat/pathQueryConcat card reassembly),
 	// known-secret phase-1, and decoded seed/card/pattern/reassembly verification.
-	decodeWorkBytes, decodeWorkCands, decodeAssembledBytes, ok := s.proveSegmentsAndDecodes(ctx, plan, &g, urlDecodeRoots)
+	decodeWorkBytes, decodeWorkCands, decodeAssembledBytes, ok := s.proveSegmentsAndDecodes(ctx, plan, g, urlDecodeRoots)
 	if !ok {
 		return false
 	}
 
 	// Stage 5: Plaintext BIP-39 seed word-run check.
-	if s.seedEnabled && !provePlaintextSeedAbsent(&g, s.seedMinWords) {
+	if s.seedEnabled && !provePlaintextSeedAbsent(g, s.seedMinWords) {
 		return false
 	}
 
 	// Stage 6: Terminal reassembly necessary-run monoid, kind==0 raw AC, nested
 	// hex exclusion/inner proof, and conservative budget upper bound.
-	if !s.proveTerminalReassemblyAndBudgets(plan, &g, decodeWorkBytes, decodeWorkCands, decodeAssembledBytes) {
+	if !s.proveTerminalReassemblyAndBudgets(plan, g, decodeWorkBytes, decodeWorkCands, decodeAssembledBytes) {
 		return false
 	}
 
@@ -1514,15 +1778,30 @@ func (s *Scanner) proveRegexAndCardViews(p *receiptFragmentPlan, g *receiptProof
 
 func (p *receiptFragmentPlan) proveRegexOnChunks(g *receiptProofGraph, chunks []string) bool {
 	// A. Case-insensitive Aho-Corasick over all core + configured prefixes +
-	// data:image/ + official AWS example credentials.
-	if p.hasPrefixAC {
-		if !proveACGraphClean(&p.prefixAC, &receiptLowerASCIIValues, g, chunks) {
-			return false
-		}
+	// data:image/ + official AWS example credentials, then the automata of any
+	// pattern whose literal occurs.
+	if !p.provePrefixedPatterns(g, chunks) {
+		return false
 	}
-	// B. Bitcoin WIF canonical Base58 max-run bound (< 51).
-	if p.checkBitcoinWIF {
-		if !proveBase58RunBelow(g, chunks, 51) {
+	// B. Bitcoin WIF: a key is 51 or 52 Base58 characters with a checksum. No
+	// run reaches 51 in most graphs. Hex digests can, so then check the runs
+	// themselves with the pattern and its checksum.
+	if len(p.wifPatterns) > 0 && !proveBase58RunBelow(g, chunks, bitcoinWIFMinLen) {
+		spans := 0
+		if !g.visitSpans(chunks, &receiptBase58Break, func(span string) bool {
+			if len(span) < bitcoinWIFMinLen {
+				return true
+			}
+			if spans++; spans > receiptProofMaxSegments {
+				return false
+			}
+			for _, pattern := range p.wifPatterns {
+				if _, _, found := pattern.matchSpan(span); found {
+					return false
+				}
+			}
+			return true
+		}) {
 			return false
 		}
 	}
@@ -1541,7 +1820,48 @@ func (p *receiptFragmentPlan) proveRegexOnChunks(g *receiptProofGraph, chunks []
 	return true
 }
 
+// provePrefixedPatterns proves that no pattern with a required literal matches
+// on any path. Patterns whose literal never occurs need no further work.
+func (p *receiptFragmentPlan) provePrefixedPatterns(g *receiptProofGraph, chunks []string) bool {
+	if !p.hasPrefixAC {
+		return true
+	}
+	hits := make(map[int]struct{})
+	if !walkACGraph(&p.prefixAC, &receiptLowerASCIIValues, g, chunks, func(id int) bool {
+		hits[id] = struct{}{}
+		return len(p.prefixProofs[id].patterns) > 0
+	}) {
+		return false
+	}
+	proven := make(map[*receiptPatternProof]struct{})
+	for id := range hits {
+		for _, pattern := range p.prefixProofs[id].patterns {
+			if _, done := proven[pattern]; done {
+				continue
+			}
+			proven[pattern] = struct{}{}
+			dfas := pattern.automata()
+			if len(dfas) == 0 {
+				return false
+			}
+			for i := range dfas {
+				if !proveAlwaysDFAGraphClean(&dfas[i], g, chunks) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
 func proveACGraphClean(ac *literalAutomaton[int], values *[256]int16, g *receiptProofGraph, chunks []string) bool {
+	return walkACGraph(ac, values, g, chunks, func(int) bool { return false })
+}
+
+// walkACGraph runs ac over every path and reports each output it reaches to
+// hit, which returns false to stop. It returns false when stopped or when the
+// graph reaches more states than it tracks.
+func walkACGraph(ac *literalAutomaton[int], values *[256]int16, g *receiptProofGraph, chunks []string, hit func(id int) bool) bool {
 	type memoKey struct {
 		st    uint32
 		chunk uint16
@@ -1569,7 +1889,11 @@ func proveACGraphClean(ac *literalAutomaton[int], values *[256]int16, g *receipt
 						}
 						cur = ac.step(cur, v)
 						if cur&literalAutomatonOutBit != 0 {
-							return false
+							for _, id := range ac.out[cur&literalAutomatonStateMask] {
+								if !hit(id) {
+									return false
+								}
+							}
 						}
 					}
 					stepMemo[mk] = cur
@@ -1851,6 +2175,90 @@ func minPrintableASCIIBytes(expr string) (int, bool) {
 		}
 	}
 	return walk(re.Simplify())
+}
+
+// printableRunFloor returns a lower bound on the longest contiguous
+// printable-ASCII run in any match of expr against ForDLP output, or zero.
+// ForDLP folds the two runes outside ASCII that (?i) adds to 's' and 'k'.
+func printableRunFloor(expr string) int {
+	re, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return 0
+	}
+	// A piece's best run, the runs that touch its ends, and whether it is
+	// printable throughout, so that runs join across it.
+	type piece struct {
+		best, head, tail int
+		solid            bool
+	}
+	join := func(a, b piece) piece {
+		out := piece{best: max(a.best, b.best, a.tail+b.head), head: a.head, tail: b.tail, solid: a.solid && b.solid}
+		if a.solid {
+			out.head = a.head + b.head
+		}
+		if b.solid {
+			out.tail = b.tail + a.tail
+		}
+		return out
+	}
+	solid := func(n int) piece { return piece{best: n, head: n, tail: n, solid: true} }
+	var walk func(r *syntax.Regexp) piece
+	repeat := func(sub piece, times int, more bool) piece {
+		out := solid(0)
+		for range times {
+			out = join(out, sub)
+		}
+		if more && !sub.solid {
+			out = join(out, piece{}) // what follows may not touch
+		}
+		return out
+	}
+	walk = func(r *syntax.Regexp) piece {
+		switch r.Op {
+		case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
+			syntax.OpWordBoundary, syntax.OpNoWordBoundary:
+			return solid(0)
+		case syntax.OpLiteral:
+			for _, c := range r.Rune {
+				if c < 0x20 || c > 0x7e {
+					return piece{}
+				}
+			}
+			return solid(len(r.Rune))
+		case syntax.OpCharClass:
+			for i := 0; i < len(r.Rune); i += 2 {
+				lo, hi := r.Rune[i], r.Rune[i+1]
+				if (lo < 0x20 || hi > 0x7e) && (lo != hi || lo != 0x017f && lo != 0x212a) {
+					return piece{}
+				}
+			}
+			return solid(1)
+		case syntax.OpCapture:
+			return walk(r.Sub[0])
+		case syntax.OpStar, syntax.OpQuest:
+			return repeat(walk(r.Sub[0]), 0, true)
+		case syntax.OpPlus:
+			return repeat(walk(r.Sub[0]), 1, true)
+		case syntax.OpRepeat:
+			return repeat(walk(r.Sub[0]), r.Min, r.Max != r.Min)
+		case syntax.OpConcat:
+			out := solid(0)
+			for _, sub := range r.Sub {
+				out = join(out, walk(sub))
+			}
+			return out
+		case syntax.OpAlternate:
+			out := walk(r.Sub[0])
+			for _, sub := range r.Sub[1:] {
+				p := walk(sub)
+				out = piece{best: min(out.best, p.best), head: min(out.head, p.head), tail: min(out.tail, p.tail), solid: out.solid && p.solid}
+			}
+			return out
+		default:
+			return piece{}
+		}
+	}
+	return walk(re.Simplify()).best
 }
 
 // minRawMaskBytes returns a provable lower bound on the longest contiguous run
@@ -2303,6 +2711,64 @@ func proveProjectedACGraphClean(ac *literalAutomaton[int], keep *[256]bool, hexL
 // targets), and URL card targets (path, query, keys, values, noise-stripped,
 // queryConcat, pathQueryConcat, alnumConcat) across every path in g.
 // Returns concrete URL-target decode roots that Stage 4 must also verify.
+// receiptProofMaxExtendedHosts bounds the hostnames extendedHostnames lists.
+const receiptProofMaxExtendedHosts = 2048
+
+// extendedHostnames lists the hostnames that a URL ending inside its authority
+// can take when other chunks follow it: the text up to the next authority
+// delimiter or space, or to the end of a combination. A URL token can also end
+// earlier, at a byte no hostname holds or by dropping trailing dots, so every
+// such shorter form is listed too. Hostnames url.Parse would refuse are kept;
+// checking more names than the scanner sees is safe.
+func extendedHostnames(g *receiptProofGraph, open map[uint16]string) (map[string]struct{}, bool) {
+	hosts := make(map[string]struct{}, 64)
+	add := func(host string) bool {
+		for i := range len(host) {
+			if b := host[i]; !isASCIIAlphanumeric(b) && b != '.' && b != '-' && b != '_' {
+				hosts[strings.TrimRight(host[:i], ".")] = struct{}{}
+			}
+		}
+		hosts[host] = struct{}{}
+		hosts[strings.TrimRight(host, ".")] = struct{}{}
+		return len(hosts) <= receiptProofMaxExtendedHosts
+	}
+	type at struct {
+		node uint8
+		host string
+	}
+	visited := make(map[at]struct{}, 64)
+	var walk func(node uint8, host string) bool
+	walk = func(node uint8, host string) bool {
+		if _, done := visited[at{node, host}]; done {
+			return true
+		}
+		visited[at{node, host}] = struct{}{}
+		if g.final[node] && !add(host) {
+			return false
+		}
+		for _, e := range g.edges[node] {
+			ch := g.chunks[e.chunk]
+			if end := strings.IndexAny(ch, "/?:# "); end >= 0 {
+				if !add(host + ch[:end]) {
+					return false
+				}
+			} else if !walk(e.to, host+ch) {
+				return false
+			}
+		}
+		return true
+	}
+	for node := range g.nodeCount {
+		for _, e := range g.edges[node] {
+			if host, ok := open[e.chunk]; ok && !walk(e.to, host) {
+				return nil, false
+			}
+		}
+	}
+	delete(hosts, "")
+	return hosts, true
+}
+
 func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 	if !g.hasColon && !g.hasSlash {
 		return nil, true
@@ -2371,7 +2837,30 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 	}
 	urlInfo := make([]chunkURLInfo, len(g.chunks))
 	checkedHosts := make(map[string]struct{}, 4)
+	openHosts := make(map[uint16]string)
 	var hostnameDecodeRoots []string
+	checkHost := func(host string) bool {
+		if _, done := checkedHosts[host]; done {
+			return true
+		}
+		checkedHosts[host] = struct{}{}
+		if !s.checkSubdomainEntropy(host).Allowed {
+			return false
+		}
+		// Check hostname card targets & hostname prefix decodes once.
+		for _, ht := range appendHostnameCardTargets(nil, host) {
+			if hasMinimumASCIIDigits(ht.text, carddlp.MinDigits) {
+				return false
+			}
+		}
+		if prefix, ok := hostnameEncodedPrefix(host); ok {
+			hostnameDecodeRoots = append(hostnameDecodeRoots, removeHostnameDots(prefix))
+		}
+		if strings.Contains(host, ".") {
+			hostnameDecodeRoots = append(hostnameDecodeRoots, host)
+		}
+		return true
+	}
 	for i, ch := range g.chunks {
 		idx := strings.Index(ch, textURLTokenSeparator)
 		if idx < 0 {
@@ -2392,20 +2881,27 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 			return nil, false
 		}
 		term := strings.IndexAny(rest, "/?")
-		hasPortOnly := false
+		hasPortOnly, explicitPort := false, false
 		if term <= 0 {
-			// Allow authority-only URLs with an explicit numeric ":port"
-			// (e.g. "http://r000015.load.example:33127" or "http://127.0.0.1:42965"):
+			// Allow authority-only URLs. With an explicit numeric ":port"
+			// (e.g. "http://r000015.load.example:33127" or "http://127.0.0.1:42965"),
 			// ':' terminates the hostname, so appending any subsequent chunk
 			// either keeps parsed.Hostname() unchanged or makes url.Parse fail.
+			// Without one, following chunks extend the hostname, and
+			// extendedHostnames lists every result below.
 			colon := strings.IndexByte(rest, ':')
-			if term == 0 || colon <= 0 || colon+1 >= len(rest) {
+			if term == 0 || rest == "" || colon == 0 || colon > 0 && colon+1 >= len(rest) {
 				return nil, false
 			}
-			for j := colon + 1; j < len(rest); j++ {
-				if rest[j] < '0' || rest[j] > '9' {
-					return nil, false
+			if colon > 0 {
+				for j := colon + 1; j < len(rest); j++ {
+					if rest[j] < '0' || rest[j] > '9' {
+						return nil, false
+					}
 				}
+				explicitPort = true
+			} else {
+				openHosts[uint16(i&0xffff)] = rest
 			}
 			hasPortOnly = true
 		}
@@ -2413,7 +2909,7 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 		if err != nil || parsed.User != nil || parsed.Hostname() == "" {
 			return nil, false
 		}
-		if hasPortOnly && parsed.Port() == "" {
+		if explicitPort && parsed.Port() == "" {
 			return nil, false
 		}
 		// Verify parsed.String() identity (no hidden escaping differences).
@@ -2421,23 +2917,8 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 			return nil, false
 		}
 		host := parsed.Hostname()
-		if _, done := checkedHosts[host]; !done {
-			checkedHosts[host] = struct{}{}
-			if !s.checkSubdomainEntropy(host).Allowed {
-				return nil, false
-			}
-			// Check hostname card targets & hostname prefix decodes once.
-			for _, ht := range appendHostnameCardTargets(nil, host) {
-				if hasMinimumASCIIDigits(ht.text, carddlp.MinDigits) {
-					return nil, false
-				}
-			}
-			if prefix, ok := hostnameEncodedPrefix(host); ok {
-				hostnameDecodeRoots = append(hostnameDecodeRoots, removeHostnameDots(prefix))
-			}
-			if strings.Contains(host, ".") {
-				hostnameDecodeRoots = append(hostnameDecodeRoots, host)
-			}
+		if !checkHost(host) {
+			return nil, false
 		}
 		qIdx := strings.IndexByte(ch, '?')
 		urlInfo[i] = chunkURLInfo{
@@ -2453,6 +2934,18 @@ func (s *Scanner) proveURLViews(g *receiptProofGraph) ([]string, bool) {
 		for _, seg := range urlPathDecodeSegments(parsed.Path, parsed.EscapedPath()) {
 			if len(seg) >= 10 {
 				hostnameDecodeRoots = append(hostnameDecodeRoots, seg)
+			}
+		}
+	}
+
+	if len(openHosts) > 0 {
+		hosts, ok := extendedHostnames(g, openHosts)
+		if !ok {
+			return nil, false
+		}
+		for host := range hosts {
+			if !checkHost(host) {
+				return nil, false
 			}
 		}
 	}
@@ -2695,84 +3188,9 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 		return true
 	}
 
-	// Helper: stream encodingDelimiters segments across g on a chunk slice.
+	// Helper: collect encodingDelimiters segments across g on a chunk slice.
 	collectDelimSegments := func(chunks []string) bool {
-		var pending [receiptProofMaxNodes][]string
-		var pendingSeen [receiptProofMaxNodes]map[string]struct{}
-		pending[0] = []string{""}
-		for u := range g.nodeCount {
-			if g.final[u] {
-				for _, p := range pending[u] {
-					if !addSeg(p) {
-						return false
-					}
-				}
-			}
-			for _, e := range g.edges[u] {
-				ch := chunks[e.chunk]
-				firstEnd := -1
-				lastStart := 0
-				for i := range len(ch) {
-					if encodingDelimiters[ch[i]] {
-						if firstEnd < 0 {
-							firstEnd = i
-						} else if i > lastStart {
-							if !addSeg(ch[lastStart:i]) {
-								return false
-							}
-						}
-						lastStart = i + 1
-					}
-				}
-				if firstEnd < 0 {
-					isLeaf := len(g.edges[e.to]) == 0
-					for _, p := range pending[u] {
-						np := p + ch
-						if isLeaf {
-							if g.final[e.to] && !addSeg(np) {
-								return false
-							}
-							continue
-						}
-						if pendingSeen[e.to] == nil {
-							pendingSeen[e.to] = make(map[string]struct{}, 32)
-						}
-						if _, ok := pendingSeen[e.to][np]; !ok {
-							if len(pending[e.to]) >= 512 {
-								return false
-							}
-							pendingSeen[e.to][np] = struct{}{}
-							pending[e.to] = append(pending[e.to], np)
-						}
-					}
-				} else {
-					first := ch[:firstEnd]
-					last := ch[lastStart:]
-					for _, p := range pending[u] {
-						if !addSeg(p + first) {
-							return false
-						}
-					}
-					if len(g.edges[e.to]) == 0 {
-						if g.final[e.to] && !addSeg(last) {
-							return false
-						}
-						continue
-					}
-					if pendingSeen[e.to] == nil {
-						pendingSeen[e.to] = make(map[string]struct{}, 32)
-					}
-					if _, ok := pendingSeen[e.to][last]; !ok {
-						if len(pending[e.to]) >= 512 {
-							return false
-						}
-						pendingSeen[e.to][last] = struct{}{}
-						pending[e.to] = append(pending[e.to], last)
-					}
-				}
-			}
-		}
-		return true
+		return g.visitSpans(chunks, &encodingDelimiters, addSeg)
 	}
 
 	if !collectDelimSegments(g.chunks) {
@@ -2814,6 +3232,7 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 	// Tier 4A: Verify every unique segment once (with generation-local digest cache).
 	segMaxBytes, segMaxCands, segMaxAssembled := 0, 0, 0
 	segCosts := make(map[string]receiptDecodeCacheEntry, len(segments))
+	segScreen := s.newInertViewScan(plan, hasSecrets, knownMin, s.seedEnabled)
 	for seg := range segments {
 		if ctx.Err() != nil {
 			return 0, 0, 0, false
@@ -2827,9 +3246,14 @@ func (s *Scanner) proveSegmentsAndDecodes(ctx context.Context, plan *receiptFrag
 			segMaxAssembled = max(segMaxAssembled, cached.assembled)
 			continue
 		}
-		b, c, asm, ok := s.verifyConcreteDecodeCandidateClean(ctx, plan, seg, hasSecrets, knownMin, checkSeed)
-		if !ok {
-			return 0, 0, 0, false
+		var b, c, asm int
+		if segScreen.provesCarrier(seg) {
+			b, c = segScreen.bytes, segScreen.pending
+		} else {
+			var ok bool
+			if b, c, asm, ok = s.verifyConcreteDecodeCandidateClean(ctx, plan, seg, hasSecrets, knownMin, checkSeed); !ok {
+				return 0, 0, 0, false
+			}
 		}
 		entry := receiptDecodeCacheEntry{bytes: b, cands: c, assembled: asm}
 		if ctx.Err() == nil {
@@ -3333,48 +3757,22 @@ func freezeCodecOnSmallGraph(
 
 func projectTokenChunks(chunks []string, kind int) []string {
 	proj := make([]string, len(chunks))
-	var b strings.Builder
 	for i, ch := range chunks {
-		b.Reset()
-		b.Grow(len(ch))
-		for j := range len(ch) {
-			step := tokenSteps[ch[j]][kind]
-			if step.inc != 0 {
-				b.WriteByte(step.value)
-			}
-		}
-		proj[i] = b.String()
+		proj[i] = projectToken(ch, encodedTokenKind(kind))
 	}
 	return proj
 }
 
-func proveNormalizeHexDisqualified(g *receiptProofGraph) bool {
-	hasDisq := make([]bool, len(g.chunks))
-	for i, ch := range g.chunks {
-		for j := range len(ch) {
-			c := ch[j]
-			if (c >= 'g' && c <= 'z' && c != 'x') || (c >= 'G' && c <= 'Z' && c != 'X') {
-				hasDisq[i] = true
-				break
-			}
+// projectToken keeps the bytes of text that belong to one token alphabet.
+func projectToken(text string, kind encodedTokenKind) string {
+	var b strings.Builder
+	b.Grow(len(text))
+	for i := range len(text) {
+		if step := tokenSteps[text[i]][kind]; step.inc != 0 {
+			b.WriteByte(step.value)
 		}
 	}
-	var canAvoid [receiptProofMaxNodes]bool
-	canAvoid[0] = true
-	for u := range g.nodeCount {
-		if !canAvoid[u] {
-			continue
-		}
-		if g.final[u] {
-			return false
-		}
-		for _, e := range g.edges[u] {
-			if !hasDisq[e.chunk] {
-				canAvoid[e.to] = true
-			}
-		}
-	}
-	return true
+	return b.String()
 }
 
 // proveWholeStringBinaryDecodes verifies every binary codec view that
@@ -3382,16 +3780,11 @@ func proveNormalizeHexDisqualified(g *receiptProofGraph) bool {
 // prefix ONLY with its own codec and skipping impossible frozen prefixes when
 // !hasSecrets.
 func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *receiptFragmentPlan, g *receiptProofGraph, hasSecrets bool, knownMin int) (int, int, int, bool) {
-	if !proveNormalizeHexDisqualified(g) {
-		return 0, 0, 0, false
-	}
 	sg := graphAsSmall(g)
 	dropInvalid := !hasSecrets
-	dropB64Pad := !hasSecrets
 
 	seenViews := make(map[string]struct{}, 64)
 	totalBytes, totalCands, totalAssembled := 0, 0, 0
-	useGlobalCache := true
 
 	verifyView := func(encTag byte, encName, decoded string) bool {
 		if decoded == "" {
@@ -3405,21 +3798,18 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 		if ctx.Err() != nil {
 			return false
 		}
-		var ck [16]byte
-		if useGlobalCache {
-			ck = plan.decodeCache.digest(encTag, decoded, s.seedEnabled)
-			if cached, ok := plan.decodeCache.lookup(ck); ok {
-				totalBytes = max(totalBytes, cached.bytes)
-				totalCands = max(totalCands, cached.cands)
-				totalAssembled = max(totalAssembled, cached.assembled)
-				return true
-			}
+		ck := plan.decodeCache.digest(encTag, decoded, s.seedEnabled)
+		if cached, ok := plan.decodeCache.lookup(ck); ok {
+			totalBytes = max(totalBytes, cached.bytes)
+			totalCands = max(totalCands, cached.cands)
+			totalAssembled = max(totalAssembled, cached.assembled)
+			return true
 		}
 		b, c, asm, ok := s.verifySingleDecodedViewClean(ctx, plan, decoded, encName, hasSecrets, knownMin, s.seedEnabled)
 		if !ok {
 			return false
 		}
-		if useGlobalCache && ctx.Err() == nil {
+		if ctx.Err() == nil {
 			plan.decodeCache.put(ck, receiptDecodeCacheEntry{bytes: b, cands: c, assembled: asm})
 		}
 		totalBytes = max(totalBytes, b)
@@ -3533,163 +3923,108 @@ func (s *Scanner) proveWholeStringBinaryDecodes(ctx context.Context, plan *recei
 		return 0, 0, 0, false
 	}
 
-	// 2. Raw Base64 & Raw Base32: when !hasSecrets (minPrefix == 0), any
-	// complete raw Base64/Base32 string has zero invalid bytes so its stripped
-	// projection is identical to itself and is already covered below. Only run
-	// separate raw prefix walks when hasSecrets (prefix recovery before an
-	// invalid byte can differ from stripped).
-	if hasSecrets {
-		if !freezeCodecOnSmallGraph(&sg, sg.chunks, func(b byte) int8 {
-			if b == '=' {
-				return 0
-			}
-			if encodedTokenBytes[encodedTokenBase64Std][b] {
-				return 1
-			}
-			return -1
-		}, dropInvalid, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
-			return checkB64(prefix, kind, base64.StdEncoding, base64.RawStdEncoding)
-		}) {
-			return 0, 0, 0, false
+	// 2. Base64 (std, url, mixed) and Base32 (std, which decoding also reads as
+	// hex, and hex). The screen proves almost every token from its symbols. The
+	// rest go through the real codecs, raw and separator-stripped.
+	raw := func(path []uint16) string {
+		var b strings.Builder
+		for _, id := range path {
+			b.WriteString(g.chunks[id])
 		}
-		if sg.hasURLB64 {
-			if !freezeCodecOnSmallGraph(&sg, sg.chunks, func(b byte) int8 {
-				if b == '=' {
-					return 0
-				}
-				if encodedTokenBytes[encodedTokenBase64URL][b] {
-					return 1
-				}
+		return b.String()
+	}
+	classify := func(kind encodedTokenKind) func(byte) int8 {
+		return func(b byte) int8 {
+			switch {
+			case b == '=':
+				return 0
+			case encodedTokenBytes[kind][b]:
+				return 1
+			default:
 				return -1
-			}, dropInvalid, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
-				return checkB64(prefix, kind, base64.URLEncoding, base64.RawURLEncoding)
-			}) {
-				return 0, 0, 0, false
-			}
-			// Mirror appendMixedBase64 raw prefix recovery (text_encodings.go:118-130)
-			// when both '/' (note '+' is excluded by Stage 0) and '-'/'_' can occur.
-			if g.hasSlash {
-				mixedChunks := make([]string, len(sg.chunks))
-				for i, ch := range sg.chunks {
-					mixedChunks[i] = mixedBase64Symbols.Replace(ch)
-				}
-				if !freezeCodecOnSmallGraph(&sg, mixedChunks, func(b byte) int8 {
-					if b == '=' {
-						return 0
-					}
-					if encodedTokenBytes[encodedTokenBase64Std][b] {
-						return 1
-					}
-					return -1
-				}, dropInvalid, dropB64Pad, func(prefix string, kind frozenPrefixKind) bool {
-					return checkB64(prefix, kind, base64.StdEncoding, base64.RawStdEncoding)
-				}) {
-					return 0, 0, 0, false
-				}
 			}
 		}
-		if !freezeCodecOnSmallGraph(&sg, sg.chunks, func(b byte) int8 {
-			u := asciiUpperByte(b)
-			if u == '=' {
+	}
+	base64Token := func(carrier, stripped string, kind encodedTokenKind, padded, unpadded *base64.Encoding) bool {
+		if hasSecrets {
+			prefix, frozen := freezePrefix(carrier, classify(kind))
+			if !checkB64(prefix, frozen, padded, unpadded) {
+				return false
+			}
+		}
+		prefix, frozen := freezePrefix(stripped, classify(kind))
+		return len(prefix) < 4 || checkB64(prefix, frozen, padded, unpadded)
+	}
+	base32Token := func(carrier, stripped string, hexAlphabet bool, rawAlphabets, alphabets []base32Alphabet) bool {
+		folded := func(b byte) int8 {
+			switch u := asciiUpperByte(b); {
+			case u == '=':
 				return 0
-			}
-			if base32AlphabetByte(u, false) {
+			case base32AlphabetByte(u, hexAlphabet):
 				return 1
+			default:
+				return -1
 			}
-			return -1
-		}, dropInvalid, false, func(prefix string, kind frozenPrefixKind) bool {
-			return checkB32(prefix, kind, base32Alphabets[:1])
-		}) {
-			return 0, 0, 0, false
 		}
-		if !freezeCodecOnSmallGraph(&sg, sg.chunks, func(b byte) int8 {
-			u := asciiUpperByte(b)
-			if u == '=' {
-				return 0
+		if hasSecrets {
+			prefix, frozen := freezePrefix(carrier, folded)
+			if !checkB32(prefix, frozen, rawAlphabets) {
+				return false
 			}
-			if base32AlphabetByte(u, true) {
-				return 1
-			}
-			return -1
-		}, dropInvalid, false, func(prefix string, kind frozenPrefixKind) bool {
-			return checkB32(prefix, kind, base32HexAlphabet)
-		}) {
-			return 0, 0, 0, false
 		}
+		prefix, frozen := freezePrefix(stripped, folded)
+		return len(prefix) < 4 || checkB32(prefix, frozen, alphabets)
 	}
-
-	// 4. Stripped Base64 (std, mixed, url) & Stripped Base32 (std -> both std+hex, hex -> hex).
-	// Collect all stripped prefixes first so over-cap graphs decline immediately
-	// without spending CPU decoding earlier codecs.
-	classifyStripped := func(b byte) int8 {
-		if b == '=' {
-			return 0
+	screen := s.newInertViewScan(plan, hasSecrets, knownMin, s.seedEnabled)
+	if !g.visitHexTokens(func(token []byte) bool {
+		if screen.proves(token) {
+			totalBytes, totalCands = max(totalBytes, screen.bytes), max(totalCands, screen.pending)
+			return true
 		}
-		return 1
-	}
-	b64StdOut, ok := freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase64Std)), classifyStripped, false, dropB64Pad)
-	if !ok {
+		return verifyView(3, encodingHex, string(token))
+	}) {
 		return 0, 0, 0, false
 	}
-	var b64URLOut, b64MixedOut []frozenPrefixItem
-	if sg.hasURLB64 {
-		b64URLOut, ok = freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase64URL)), classifyStripped, false, dropB64Pad)
-		if !ok {
+	// Each codec contributes one token per combination, and its walk already
+	// counts every pending view of that token.
+	screenedBytes, screenedCands := 0, 0
+	for codec := inertBase64Std; codec <= inertBase32Hex; codec++ {
+		if !g.hasURLB64 && (codec == inertBase64URL || codec == inertBase64Mixed) {
+			continue // identical to the standard token without '/', '-' or '_'
+		}
+		codec := codec
+		walk := wholeTokenWalk{ctx: ctx, g: g, codec: codec, chunks: projectWholeTokenChunks(g.chunks, codec), screen: screen}
+		walk.refuted = func(path []uint16) bool {
+			carrier := raw(path)
+			switch codec {
+			case inertBase64Std:
+				return base64Token(carrier, projectToken(carrier, encodedTokenBase64Std), encodedTokenBase64Std, base64.StdEncoding, base64.RawStdEncoding)
+			case inertBase64URL:
+				return base64Token(carrier, projectToken(carrier, encodedTokenBase64URL), encodedTokenBase64URL, base64.URLEncoding, base64.RawURLEncoding)
+			case inertBase64Mixed:
+				return base64Token(mixedBase64Symbols.Replace(carrier), projectToken(carrier, mixedToken), encodedTokenBase64Std, base64.StdEncoding, base64.RawStdEncoding)
+			case inertBase32Std:
+				return base32Token(carrier, projectToken(carrier, encodedTokenBase32), false, base32Alphabets[:1], base32Alphabets)
+			default:
+				return base32Token(carrier, projectToken(carrier, encodedTokenBase32Hex), true, base32HexAlphabet, base32HexAlphabet)
+			}
+		}
+		if !walk.visit(0, wholeTokenState{}) || ctx.Err() != nil {
 			return 0, 0, 0, false
 		}
-		b64MixedOut, ok = freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(mixedToken)), classifyStripped, false, dropB64Pad)
-		if !ok {
-			return 0, 0, 0, false
-		}
-	}
-	b32StdOut, ok := freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase32)), classifyStripped, false, false)
-	if !ok {
-		return 0, 0, 0, false
-	}
-	b32HexOut, ok := freezeCodecCollectOnSmallGraph(&sg, projectTokenChunks(sg.chunks, int(encodedTokenBase32Hex)), classifyStripped, false, false)
-	if !ok {
-		return 0, 0, 0, false
-	}
-	// Large one-off uncovered graphs (e.g. per-request destinations) rarely
-	// repeat whole-string combinations across requests; skip global SHA-256
-	// cache hashing and rely on seenViews deduplication within this projection.
-	useGlobalCache = len(b64StdOut) <= 64
-	for _, item := range b64StdOut {
-		if len(item.prefix) >= 4 && !checkB64(item.prefix, item.kind, base64.StdEncoding, base64.RawStdEncoding) {
-			return 0, 0, 0, false
-		}
-	}
-	for _, item := range b64URLOut {
-		if len(item.prefix) >= 4 && !checkB64(item.prefix, item.kind, base64.URLEncoding, base64.RawURLEncoding) {
-			return 0, 0, 0, false
-		}
-	}
-	for _, item := range b64MixedOut {
-		if len(item.prefix) >= 4 && !checkB64(item.prefix, item.kind, base64.StdEncoding, base64.RawStdEncoding) {
-			return 0, 0, 0, false
-		}
-	}
-	for _, item := range b32StdOut {
-		// appendBase32 runs both std and hex alphabets on the std32-stripped token.
-		if len(item.prefix) >= 4 && !checkB32(item.prefix, item.kind, base32Alphabets) {
-			return 0, 0, 0, false
-		}
-	}
-	for _, item := range b32HexOut {
-		if len(item.prefix) >= 4 && !checkB32(item.prefix, item.kind, base32HexAlphabet) {
-			return 0, 0, 0, false
-		}
+		screenedBytes += walk.bytes
+		screenedCands += walk.pending
 	}
 
 	// Whole-string decoding runs at most once per combination (up to 16 views across codecs).
-	return 16 * totalBytes, 16 * (totalCands + 1), 16 * totalAssembled, true
+	return 16*totalBytes + screenedBytes, 16*(totalCands+1) + screenedCands, 16 * totalAssembled, true
 }
 
 // verifySingleDecodedViewClean proves one already-decoded view (and all of its
 // recursive children) clean for all patterns, cards, seeds, known secrets, and
 // terminal reassembly.
 func (s *Scanner) verifySingleDecodedViewClean(ctx context.Context, plan *receiptFragmentPlan, decoded, encoding string, hasSecrets bool, knownMin int, checkSeed bool) (int, int, int, bool) {
-	if fileinspect.PrefixKind([]byte(decoded)) != "" {
+	if decodedViewIsWrapper([]byte(decoded)) {
 		return 0, 0, 0, false
 	}
 	memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
@@ -3740,7 +4075,7 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 			return 0, 0, 0, false
 		}
 		totalBytes += len(d.text)
-		if d.encoding == encodingCompressed || fileinspect.PrefixKind([]byte(d.text)) != "" {
+		if d.encoding == encodingCompressed || decodedViewIsWrapper([]byte(d.text)) {
 			return 0, 0, 0, false
 		}
 		if normalize.ContainsTags(d.text) || strings.Contains(d.text, textURLTokenSeparator) {
@@ -3771,15 +4106,8 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 		// dashes, U+2022, U+00B7, Unicode spaces), so run it BEFORE the
 		// contiguous printable-ASCII-run screen below. DetectSpans already
 		// fast-rejects views with too few raw fields before word normalization.
-		if checkSeed && len(d.text) >= 12 {
-			if len(seedprotect.DetectSpans(normalize.ForMatching(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
-				return 0, 0, 0, false
-			}
-			if normalize.ContainsInvisible(d.text) {
-				if len(seedprotect.DetectSpans(normalize.ForMatchingSpaced(d.text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
-					return 0, 0, 0, false
-				}
-			}
+		if checkSeed && s.decodedViewHasSeed(d.text) {
+			return 0, 0, 0, false
 		}
 		// Fast single-ForDLP screen: check prefixAC (covers every core +
 		// configured prefixed pattern plus data:image/ and AWS example creds)
@@ -3879,12 +4207,67 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 	return totalBytes, len(allViews), memo.assembledAllowance.used, true
 }
 
+// decodedViewIsWrapper reports whether a view starts a file format the decoder
+// would open. Two bytes can pass for a zlib header by coincidence, so zlib gets
+// the decoder's own confirmation read, as in zlibStreamPastSizeLimit: a header
+// with no stream behind it records no inspection limit. Bytes recovered before
+// such a read fails are scanned as a view, so more than one of them declines;
+// a single byte can neither match a pattern nor decode again.
+func decodedViewIsWrapper(view []byte) bool {
+	switch kind := fileinspect.PrefixKind(view); kind {
+	case "":
+		return false
+	case "zlib":
+		result := fileinspect.InspectPrefix(context.Background(), view, fileinspect.Limits{MaxBytes: zlibConfirmBytes, MaxDepth: 1}, 0, extract.MaxExtractDepth)
+		if result.Recognized {
+			return true
+		}
+		for _, text := range result.Texts {
+			if len(text) > 1 && text != string(view) {
+				return true
+			}
+		}
+		return false
+	default:
+		return true
+	}
+}
+
+// decodedViewHasSeed reports whether one decoded view holds a seed phrase, with
+// invisible characters read both as removed and as spaces.
+func (s *Scanner) decodedViewHasSeed(text string) bool {
+	if len(text) < 12 {
+		return false
+	}
+	if len(seedprotect.DetectSpans(text, s.seedMinWords, s.seedVerifyChecksum)) > 0 ||
+		len(seedprotect.DetectSpans(normalize.ForMatching(text), s.seedMinWords, s.seedVerifyChecksum)) > 0 {
+		return true
+	}
+	return normalize.ContainsInvisible(text) &&
+		len(seedprotect.DetectSpans(normalize.ForMatchingSpaced(text), s.seedMinWords, s.seedVerifyChecksum)) > 0
+}
+
+// textRunsHaveSeed also looks at each run of text on its own, as the scan does
+// for quoted-printable text: a stray byte beside a phrase otherwise attaches to
+// its first or last word.
+func (s *Scanner) textRunsHaveSeed(text string) bool {
+	if s.decodedViewHasSeed(text) {
+		return true
+	}
+	for run := range strings.FieldsFuncSeq(text, func(r rune) bool { return !isPrintableResponseRune(r, 1) }) {
+		if len(run) != len(text) && s.decodedViewHasSeed(run) {
+			return true
+		}
+	}
+	return false
+}
+
 // verifyConcreteDecodeCandidateClean decodes one concrete candidate string using
 // the real scanner decoding pipeline (ordinary + known-prefix if secrets active)
 // and proves every decoded view produces zero findings, zero informational
 // matches, zero known-secret hits, zero seed hits, and bounded decode work.
 func (s *Scanner) verifyConcreteDecodeCandidateClean(ctx context.Context, plan *receiptFragmentPlan, cand string, hasSecrets bool, knownMin int, checkSeed bool) (int, int, int, bool) {
-	if fileinspect.PrefixKind([]byte(cand)) != "" {
+	if decodedViewIsWrapper([]byte(cand)) {
 		return 0, 0, 0, false
 	}
 	memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
@@ -3920,6 +4303,12 @@ func (s *Scanner) verifyConcreteDecodeCandidateClean(ctx context.Context, plan *
 	}
 	return s.verifyDecodedViewSliceClean(ctx, plan, memo, allViews, hasSecrets, checkSeed)
 }
+
+// urlPathBreaks and urlKeyBreaks end a path segment and a query key.
+var (
+	urlPathBreaks = [256]bool{'/': true, '?': true, ' ': true}
+	urlKeyBreaks  = [256]bool{'&': true, '=': true, ' ': true}
+)
 
 // proveURLTargetCardDecodes proves all URL-card targets produced by
 // textURLCardMatches / urlDLPTargets clean under urlCardDecodes
@@ -4065,15 +4454,10 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 		hasPath     bool
 		hasQuery    bool
 		valOpen     bool // currently inside an open query value in valB
-		openKey     string
-		openPathS   string // open '/' path segment when in mPath
 	}
 	stateNodeKey := func(gNode uint8, mode uint8, tag uint8) uint32 {
 		return uint32(gNode)<<8 | uint32(mode)<<4 | uint32(tag)
 	}
-
-	longKeys := make(map[string]struct{}, 4)
-	extPathSegs := make(map[string]struct{}, 4)
 
 	var reached [receiptProofMaxNodes][]urlStreamState
 	var seen [receiptProofMaxNodes]map[urlStreamState]struct{}
@@ -4081,16 +4465,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 
 	var valChunk, concatChunk, pqChunk strings.Builder
 	for u := range g.nodeCount {
-		if g.final[u] {
-			for _, st := range reached[u] {
-				if len(st.openKey) >= 19 {
-					longKeys[st.openKey] = struct{}{}
-				}
-				if len(st.openPathS) >= 10 && cardDecodeMayFit(st.openPathS, carddlp.MinDigits) {
-					extPathSegs[st.openPathS] = struct{}{}
-				}
-			}
-		}
 		for _, e := range g.edges[u] {
 			ch := g.chunks[e.chunk]
 			mi := meta[e.chunk]
@@ -4142,8 +4516,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 						cur.hasQuery = true
 						cur.hasAmp = false
 						cur.valOpen = false
-						cur.openKey = ""
-						cur.openPathS = ""
 						concatSrc = 0
 						if mi.pathNoise != "" {
 							cur.hasPath = true
@@ -4160,8 +4532,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 						cur.hasAmp = false
 						cur.hasPath = false
 						cur.valOpen = false
-						cur.openKey = ""
-						cur.openPathS = ""
 						i = len(ch)
 					} else {
 						cur.mode = mPath
@@ -4169,13 +4539,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 						cur.hasQuery = false
 						cur.hasAmp = false
 						cur.valOpen = false
-						cur.openKey = ""
-						// Trailing path segment after last '/' in ch
-						if slash := strings.LastIndexByte(ch, '/'); slash >= 0 {
-							cur.openPathS = ch[slash+1:]
-						} else {
-							cur.openPathS = ""
-						}
 						if mi.pathNoise != "" {
 							cur.hasPath = true
 							pqSrc = 0
@@ -4210,12 +4573,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 								return 0, false
 							}
 						}
-						if len(cur.openKey) >= 19 {
-							longKeys[cur.openKey] = struct{}{}
-						}
-						if len(cur.openPathS) >= 10 && cardDecodeMayFit(cur.openPathS, carddlp.MinDigits) {
-							extPathSegs[cur.openPathS] = struct{}{}
-						}
 						valChunk.Reset()
 						concatChunk.Reset()
 						pqChunk.Reset()
@@ -4234,30 +4591,15 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 							concatChunk.Reset()
 						case '/':
 							cur.mode = mPath
-							cur.openPathS = ""
 						}
 					case mPath:
 						if b == '?' {
-							if len(cur.openPathS) >= 10 && cardDecodeMayFit(cur.openPathS, carddlp.MinDigits) {
-								extPathSegs[cur.openPathS] = struct{}{}
-							}
-							cur.openPathS = ""
 							cur.mode = mKey
 							cur.hasQuery = true
 							cur.hasAmp = false
 							concatSrc = 0
 							concatChunk.Reset()
 						} else {
-							if b == '/' {
-								if len(cur.openPathS) >= 10 && cardDecodeMayFit(cur.openPathS, carddlp.MinDigits) {
-									extPathSegs[cur.openPathS] = struct{}{}
-								}
-								cur.openPathS = ""
-							} else if len(cur.openPathS) < 256 {
-								cur.openPathS += string(b)
-							} else {
-								return 0, false
-							}
 							if stripped := stripURLNoise(string(b)); stripped != "" {
 								if !cur.hasPath {
 									cur.hasPath = true
@@ -4267,25 +4609,14 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 							}
 						}
 					case mKey:
-						if b == '=' {
-							if len(cur.openKey) >= 19 {
-								longKeys[cur.openKey] = struct{}{}
-							}
-							cur.openKey = ""
+						switch b {
+						case '=':
 							cur.mode = mVal
 							cur.valOpen = true
 							valSrc = 0
 							valChunk.Reset()
-						} else if b == '&' {
-							if len(cur.openKey) >= 19 {
-								longKeys[cur.openKey] = struct{}{}
-							}
-							cur.openKey = ""
+						case '&':
 							cur.hasAmp = true
-						} else if len(cur.openKey) < 64 {
-							cur.openKey += string(b)
-						} else {
-							return 0, false
 						}
 					case mVal:
 						if b == '&' {
@@ -4299,7 +4630,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 							cur.valOpen = false
 							cur.mode = mKey
 							cur.hasAmp = true
-							cur.openKey = ""
 						} else {
 							valChunk.WriteByte(b)
 							concatChunk.WriteByte(b)
@@ -4339,14 +4669,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 					cur.prevWord = (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z') || (last >= '0' && last <= '9') || last == '_'
 				}
 				if len(g.edges[e.to]) == 0 {
-					if dstFinal {
-						if len(cur.openKey) >= 19 {
-							longKeys[cur.openKey] = struct{}{}
-						}
-						if len(cur.openPathS) >= 10 && cardDecodeMayFit(cur.openPathS, carddlp.MinDigits) {
-							extPathSegs[cur.openPathS] = struct{}{}
-						}
-					}
 					continue
 				}
 				if seen[e.to] == nil {
@@ -4363,20 +4685,37 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 		}
 	}
 
-	// Verify any rare long query keys or extended path segments.
-	for k := range longKeys {
-		asm, ok := s.verifyConcreteURLCardCandidateClean(ctx, k)
-		if !ok {
-			return 0, false
+	// Query keys and path segments are decoded on their own. List every span
+	// that could be one, inside a URL or not. A key runs from '?' or '&' to '='
+	// or '&' and may hold further question marks.
+	screen := s.newInertViewScan(plan, false, 0, false)
+	screen.cardsOnly = true
+	checked := make(map[string]struct{}, 64)
+	addSource := func(source string) bool {
+		if len(source) < 10 || !cardDecodeMayFit(source, carddlp.MinDigits) {
+			return true
 		}
+		if _, done := checked[source]; done {
+			return true
+		}
+		if len(checked) >= receiptProofMaxSegments || ctx.Err() != nil {
+			return false
+		}
+		checked[source] = struct{}{}
+		// Stage 0 ruled out every textual escape in the graph.
+		if cardFreeDigits(source) && screen.provesWhole(source) && !screen.admits(source) {
+			return true
+		}
+		asm, ok := s.verifyConcreteURLCardCandidateClean(ctx, source)
 		assembledTotal += asm
+		return ok
 	}
-	for p := range extPathSegs {
-		asm, ok := s.verifyConcreteURLCardCandidateClean(ctx, p)
-		if !ok {
-			return 0, false
-		}
-		assembledTotal += asm
+	hasQuery := slices.ContainsFunc(g.chunks, func(chunk string) bool { return strings.IndexByte(chunk, '?') >= 0 })
+	if !g.visitSpans(g.chunks, &urlPathBreaks, addSource) || hasQuery && !g.visitSpans(g.chunks, &urlKeyBreaks, func(span string) bool {
+		_, query, found := strings.Cut(span, "?")
+		return addSource(span) && (!found || addSource(query))
+	}) {
+		return 0, false
 	}
 
 	// Topologically order each URL target graph (moving sinkNode and any
@@ -4737,7 +5076,7 @@ func (s *Scanner) verifyCardDecodedViewFast(ctx context.Context, plan *receiptFr
 // verifyConcreteURLCardCandidateClean verifies one concrete URL-card target
 // string using a real card-only urlCardDecodes memo.
 func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand string) (int, bool) {
-	if fileinspect.PrefixKind([]byte(cand)) != "" {
+	if decodedViewIsWrapper([]byte(cand)) {
 		return 0, false
 	}
 	memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
@@ -4782,7 +5121,7 @@ func (s *Scanner) verifyConcreteURLCardCandidateClean(ctx context.Context, cand 
 		return 0, false
 	}
 	for _, d := range views {
-		if d.encoding == encodingCompressed || fileinspect.PrefixKind([]byte(d.text)) != "" {
+		if d.encoding == encodingCompressed || decodedViewIsWrapper([]byte(d.text)) {
 			return 0, false
 		}
 		if normalize.ContainsTags(d.text) || strings.Contains(d.text, textURLTokenSeparator) {
@@ -4809,9 +5148,11 @@ func provePlaintextSeedAbsent(g *receiptProofGraph, minWords int) bool {
 	if minWords <= 1 {
 		return false
 	}
+	// word holds a run of letters only while some seed word starts with it, so
+	// distinct ordinary words share one state.
 	type seedSt struct {
 		word [8]byte
-		size uint8 // 0..8; 9 means >8 or non-alpha-bad word
+		size uint8 // 0..8; 9 means the run is not a seed word
 		run  uint8
 	}
 	flushWord := func(st *seedSt) bool {
@@ -4826,7 +5167,7 @@ func provePlaintextSeedAbsent(g *receiptProofGraph, minWords int) bool {
 		} else {
 			st.run = 0
 		}
-		st.size = 0
+		st.word, st.size = [8]byte{}, 0
 		return true
 	}
 	var reached [receiptProofMaxNodes][]seedSt
@@ -4854,8 +5195,14 @@ func provePlaintextSeedAbsent(g *receiptProofGraph, minWords int) bool {
 						if cur.size < 8 {
 							cur.word[cur.size] = b
 							cur.size++
+							if !seedprotect.IsWordPrefix(string(cur.word[:cur.size])) {
+								cur.size = 9
+							}
 						} else {
 							cur.size = 9
+						}
+						if cur.size == 9 {
+							cur.word, cur.run = [8]byte{}, 0
 						}
 					} else {
 						if !flushWord(&cur) {
@@ -4867,7 +5214,7 @@ func provePlaintextSeedAbsent(g *receiptProofGraph, minWords int) bool {
 					seen[e.to] = make(map[seedSt]struct{}, 16)
 				}
 				if _, ok := seen[e.to][cur]; !ok {
-					if len(reached[e.to]) >= 128 {
+					if len(reached[e.to]) >= receiptProofMaxSeedStates {
 						return false
 					}
 					seen[e.to][cur] = struct{}{}

@@ -45,6 +45,7 @@ type responseChainStage struct {
 	width                 responseChainBound
 	beforeWord, afterWord bool
 	key                   string
+	probes                []responseLiteralProbe // each literal's simple fold
 }
 
 type responseChainLiteral struct {
@@ -206,6 +207,9 @@ func responseChainPath(path []responseChainPart) responseChainBranch {
 			afterWord:  i+1 < len(path) && path[i+1].word,
 		}
 		stage.key = stage.hitKey()
+		for _, literal := range stage.literals {
+			stage.probes = append(stage.probes, newResponseLiteralProbe(responseSimpleFold(literal.text)))
+		}
 		branch.stages = append(branch.stages, stage)
 		prefix = prefix.plus(part.width)
 		gap = responseChainBound{}
@@ -521,8 +525,17 @@ func (s responseChainStage) mayHaveHits(view *matchingView) bool {
 	if result, ok := view.responseChainHits[s.key]; ok {
 		return result.incomplete || len(result.lists) != 0
 	}
-	for _, literal := range s.literals {
+	filters := view.responseFilters
+	if !view.isASCII() || len(s.probes) != len(s.literals) {
+		filters = nil
+	}
+	for i, literal := range s.literals {
 		if view.isASCII() && !isASCIIString(literal.text) {
+			continue
+		}
+		// On ASCII text a hit is a place where the folded text holds the folded
+		// literal, so a filter miss proves the hit list empty.
+		if filters != nil && !filters.mayContainFolded(s.probes[i]) {
 			continue
 		}
 		hits, ok := view.positions(literal.text)

@@ -1636,8 +1636,9 @@ func TestOrdinaryRecordMaintenanceDrainsBeforeCloseAndNeverSignsAfterClose(t *te
 		t.Cleanup(releaseAppend)
 
 		unblockSync()
-		if err := pending.Wait(); !errors.Is(err, ErrAppendLockTimeout) {
-			t.Fatalf("pending.Wait err = %v, want ErrAppendLockTimeout", err)
+		// Entry three made the checkpoint due, so its failure is three's.
+		if err := pending.Wait(); err != nil {
+			t.Fatalf("pending.Wait err = %v, want nil for a confirmed entry with nothing due", err)
 		}
 
 		closeDone := make(chan error, 1)

@@ -12,6 +12,7 @@ import (
 	"encoding/hex"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -446,13 +447,50 @@ func TestProveReceiptFragmentsClean_MustDeclineSplitFindings(t *testing.T) {
 		},
 	}
 
+	clean := 0
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			if sc.ProveReceiptFragmentsClean(t.Context(), tc.in) {
-				t.Fatalf("prover unexpectedly returned true for %s", tc.name)
+				requireSearchScansClean(t, tc.in)
+				clean++
 			}
 		})
 	}
+	// The rest hold a finding or something no proof follows.
+	if want := 8; clean != want {
+		t.Errorf("proved %d of the cases, want the %d that hold no finding", clean, want)
+	}
+}
+
+// requireSearchScansClean scans every combination of a proved search with a
+// scanner that has no proofs.
+func requireSearchScansClean(t *testing.T, in ReceiptFragmentProofInput) {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	plain := MustNew(cfg)
+	t.Cleanup(plain.Close)
+	plain.inertSegmentsOnce.Do(func() {}) // leaves the proofs unset
+	pieces := append(slices.Clone(in.Parts), in.Bridges...)
+	var walk func(text string, used, size int, bridged bool)
+	walk = func(text string, used, size int, bridged bool) {
+		limit := in.MaxSize
+		if bridged {
+			limit = in.BridgeSize
+		}
+		if size > limit {
+			return
+		}
+		if size > 0 && !plain.scansClean(t.Context(), text) {
+			t.Fatalf("proved the search clean, but the scan flags %q", text)
+		}
+		for i, piece := range pieces {
+			if used>>i&1 == 0 {
+				walk(text+piece, used|1<<i, size+1, bridged || i >= len(in.Parts))
+			}
+		}
+	}
+	walk("", 0, 0, false)
 }
 
 func TestProveReceiptFragmentsClean_CanceledContext(t *testing.T) {
@@ -489,8 +527,8 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 		}
 		t.Cleanup(sc.Close)
 		plan := sc.getReceiptFragmentPlan()
-		if plan.checkBitcoinWIF {
-			t.Fatal("checkBitcoinWIF must remain false when canonical ValidatorWIF is absent")
+		if len(plan.wifPatterns) != 0 {
+			t.Fatal("the WIF patterns must stay empty when canonical ValidatorWIF is absent")
 		}
 		fakeMatch := "k" + strings.Repeat("a", 25) + "l" + strings.Repeat("b", 25)
 		in := ReceiptFragmentProofInput{
@@ -768,7 +806,7 @@ func TestProveReceiptFragmentsClean_WIFValidatorProvenanceAndSecretPlanCap(t *te
 			t.Fatal("proveURLTargetCardDecodes must decline ambiguous consecutive URL starts outside mOut")
 		}
 		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
-			t.Fatal("prover must decline ambiguous consecutive URL starts without delimiter")
+			requireSearchScansClean(t, in) // proved one combination at a time
 		}
 	})
 
@@ -860,6 +898,24 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 				},
 			},
 			{
+				name: "short AltCoveredParts",
+				in: ReceiptFragmentProofInput{
+					Parts:           []string{"alpha", "beta"},
+					MaxSize:         2,
+					AltCoveredParts: []bool{true},
+				},
+			},
+			{
+				name: "short AltCoveredBridges",
+				in: ReceiptFragmentProofInput{
+					Parts:             []string{"alpha", "beta"},
+					MaxSize:           2,
+					Bridges:           []string{"allow", "GET"},
+					BridgeSize:        3,
+					AltCoveredBridges: []bool{true},
+				},
+			},
+			{
 				name: "non-nil empty CoveredBridges",
 				in: ReceiptFragmentProofInput{
 					Parts:          []string{"alpha", "beta"},
@@ -919,18 +975,16 @@ func TestReceiptFragmentProof_UncoveredAndFallbackHardening(t *testing.T) {
 		// Real Luhn-valid Visa-prefixed 16-digit sequence strictly flanked by letters must fail closed.
 		realCard := "4532" + "0151" + "1283" + "0366"
 		dirtyInterior := []string{"local", "tag-a" + realCard + "z-m000042"}
-		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
-			Parts: dirtyInterior, MaxSize: 3, Bridges: bridges, BridgeSize: 3,
-		}) {
-			t.Fatal("prover must decline strictly-interior real Luhn card digits")
+		in := ReceiptFragmentProofInput{Parts: dirtyInterior, MaxSize: 3, Bridges: bridges, BridgeSize: 3}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			requireSearchScansClean(t, in) // no word boundary, so no card
 		}
 
 		// Cross-chunk card digits (not strictly interior) must fail closed.
 		splitCard := []string{"prefix" + realCard[:8], realCard[8:] + "suffix"}
-		if sc.ProveReceiptFragmentsClean(t.Context(), ReceiptFragmentProofInput{
-			Parts: splitCard, MaxSize: 2,
-		}) {
-			t.Fatal("prover must decline cross-chunk card digits")
+		in = ReceiptFragmentProofInput{Parts: splitCard, MaxSize: 2}
+		if sc.ProveReceiptFragmentsClean(t.Context(), in) {
+			requireSearchScansClean(t, in) // joined, the digits touch letters
 		}
 	})
 

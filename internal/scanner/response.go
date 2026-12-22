@@ -1693,35 +1693,32 @@ func extractEncodedRunSpans(content string, minLen int) []encodedRunSpan {
 }
 
 func visitEncodedRunSpans(content string, minLen int, yield func(encodedRunSpan) bool) {
-	start := -1
-	for i := 0; i < len(content); i++ {
-		c := content[i]
-		if isBase64DataByte(c) {
-			if start < 0 {
-				start = i
-			}
-		} else {
-			if start >= 0 {
-				end := i
-				// Re-attach up to 2 trailing '=' for base64 padding.
-				end = attachBase64Padding(content, end)
-				if end-start >= minLen {
-					if !yield(encodedRunSpan{text: content[start:end], start: start, end: end}) {
-						return
-					}
-				}
-			}
-			start = -1
+	const maxPadding = 2
+	// A run of minLen bytes holds at least this many data bytes, because its
+	// end attaches at most maxPadding '='.
+	minData := max(1, minLen-maxPadding)
+	for start := 0; start+minData <= len(content); {
+		// Scan the shortest useful run backwards. The last other byte rules out
+		// every start up to and including it.
+		at := start + minData - 1
+		for at >= start && isBase64DataByte(content[at]) {
+			at--
 		}
-	}
-	// Flush trailing run at end of content.
-	if start >= 0 {
-		end := len(content)
-		if end-start >= minLen {
-			if !yield(encodedRunSpan{text: content[start:end], start: start, end: end}) {
-				return
-			}
+		if at >= start {
+			start = at + 1
+			continue
 		}
+		end := start + minData
+		for end < len(content) && isBase64DataByte(content[end]) {
+			end++
+		}
+		// Re-attach up to 2 trailing '=' for base64 padding.
+		next := end
+		end = attachBase64Padding(content, end)
+		if end-start >= minLen && !yield(encodedRunSpan{text: content[start:end], start: start, end: end}) {
+			return
+		}
+		start = next
 	}
 }
 
@@ -1758,6 +1755,12 @@ func isPrintableText(data []byte) bool {
 	total := 0
 	printable := 0
 	for i := 0; i < len(data); {
+		if b := data[i]; b < utf8.RuneSelf {
+			total++
+			printable += int(printableResponseASCII[b])
+			i++
+			continue
+		}
 		r, size := utf8.DecodeRune(data[i:])
 		total++
 		if isPrintableResponseRune(r, size) {
@@ -1789,6 +1792,12 @@ func isTextualResponseBody(ctx context.Context, data []byte) (bool, error) {
 				}
 			}
 			nextContextCheck = i + responseBodyContextCheckBytes
+		}
+		if b := data[i]; b < utf8.RuneSelf {
+			total++
+			printable += uint64(printableResponseASCII[b])
+			i++
+			continue
 		}
 		r, size := utf8.DecodeRune(data[i:])
 		total++
@@ -1970,6 +1979,18 @@ func decodeOpaqueResponseFragment(fragment string) ([]byte, bool) {
 	}
 	return nil, false
 }
+
+// printableResponseASCII is 1 for each ASCII byte isPrintableResponseRune
+// accepts.
+var printableResponseASCII = func() [utf8.RuneSelf]uint8 {
+	var table [utf8.RuneSelf]uint8
+	for b := range table {
+		if isPrintableResponseRune(rune(b), 1) {
+			table[b] = 1
+		}
+	}
+	return table
+}()
 
 func isPrintableResponseRune(r rune, size int) bool {
 	// Unicode format characters include Tags and zero-width separators. Keep

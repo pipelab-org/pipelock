@@ -4,8 +4,10 @@
 package receipt
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -67,6 +69,28 @@ func buildChain(t *testing.T, priv ed25519.PrivateKey, n int) []Receipt {
 		prevHash = h
 	}
 	return chain
+}
+
+func TestMarshalAndHashUsesRecordedBytes(t *testing.T) {
+	_, priv := generateTestKey(t)
+	r := signChainReceipt(t, priv, 0, GenesisHash, time.Now().UTC())
+	r.Ext = json.RawMessage(`{"note":"<tag>","nested":[1,2]}`)
+	want, err := Marshal(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data, hash, err := marshalAndHash(r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sum := sha256.Sum256(want)
+	if !bytes.Equal(data, want) || hash != hex.EncodeToString(sum[:]) {
+		t.Fatal("chain link and recorded receipt differ")
+	}
+	r.Ext = json.RawMessage(`{`)
+	if data, hash, err := marshalAndHash(r); err == nil || data != nil || hash != "" {
+		t.Fatal("malformed extension produced a receipt or chain link")
+	}
 }
 
 func TestReceiptHash_Deterministic(t *testing.T) {

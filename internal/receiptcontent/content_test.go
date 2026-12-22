@@ -180,8 +180,17 @@ func TestProjectOuterDerivationFailureRejects(t *testing.T) {
 	if !errors.Is(err, ErrRejected) {
 		t.Fatalf("err = %v, want rejection when outer fields cannot be derived", err)
 	}
-	if _, err := testProducer.Outer([]byte(`{"verdict":"block"}`)); err != nil {
+	detail := []byte(`{"verdict":"block"}`)
+	want, err := testProducer.Outer(detail)
+	if err != nil {
 		t.Fatal(err)
+	}
+	proj, err := testProducer.Project(detail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := proj.Mirror(); !ok || got != want {
+		t.Fatalf("Mirror = %+v, %v, want %+v", got, ok, want)
 	}
 	// An unregistered producer: registering here would panic on a rerun in
 	// the same process, and this case needs no registry entry.
@@ -189,8 +198,11 @@ func TestProjectOuterDerivationFailureRejects(t *testing.T) {
 	if _, err := bare.Outer(nil); err == nil {
 		t.Fatal("missing outer derivation must error")
 	}
-	if _, err := bare.Project([]byte(`{"a":"b"}`)); err != nil {
+	if proj, err = bare.Project([]byte(`{"a":"b"}`)); err != nil {
 		t.Fatal(err)
+	}
+	if _, ok := proj.Mirror(); ok {
+		t.Fatal("a producer without a derivation has a mirror")
 	}
 }
 

@@ -2449,10 +2449,10 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	combinedCards := jsonnumber.StructuredCardView(string(cardTail)+string(cardMsg), extract.MaxExtractDepth)
 	prevCards := combinedCards[:len(cardTail)]
 	if slot != "" {
-		scanner.SyncStreamWindow(ctx, r.scanner, slot, combinedStr, "")
+		scanner.SyncAppendedStreamWindow(ctx, r.scanner, slot, combinedStr, len(tail))
 		scanner.RegisterStreamSubWindow(ctx, r.scanner, slot, tailStr)
 		if combinedCards != combinedStr {
-			scanner.SyncStreamWindow(ctx, r.scanner, slot+":card", combinedCards, "")
+			scanner.SyncAppendedStreamWindow(ctx, r.scanner, slot+":card", combinedCards, len(cardTail))
 			scanner.RegisterStreamSubWindow(ctx, r.scanner, slot+":card", prevCards)
 		}
 	}
@@ -3737,9 +3737,9 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 				scanStr := string(scanInput)
 				cardStr := string(cardInput)
 				if len(scanStr) > 0 {
-					scanner.SyncStreamWindow(textCtx, r.scanner, "ws:fixed", scanStr, "")
+					scanner.SyncAppendedStreamWindow(textCtx, r.scanner, "ws:fixed", scanStr, len(scanStr)-len(scanMessage))
 					if cardStr != scanStr {
-						scanner.SyncStreamWindow(textCtx, r.scanner, "ws:fixed:card", cardStr, "")
+						scanner.SyncAppendedStreamWindow(textCtx, r.scanner, "ws:fixed:card", cardStr, len(cardStr)-len(cardMsg))
 					}
 				}
 				resultCheck := r.egressMetrics().BeginEgressCheck()

@@ -204,7 +204,48 @@ func (m *cleanScanStore[V]) storeLocked(key cleanScanDigest, value V) {
 
 type cleanScanScopeKey struct{}
 
-type cleanScanScope struct{ requester string }
+type cleanScanScope struct {
+	requester string
+	body      *bodyFieldMemo
+}
+
+const (
+	bodyFieldLimit = 128
+	bodyFieldBytes = 64
+)
+
+// One JSON body repeats short names and values such as "role" and "tool".
+// The keys borrow strings already live in the body walk. On 64-bit systems
+// the two maps hold at most 128*(40+1+16+48) bytes of key/value data plus
+// map overhead. Nothing goes into the Scanner's cross-request stores.
+type bodyFieldMemo struct {
+	owner     *Scanner
+	mu        sync.Mutex
+	dlp       map[bodyDLPKey]uint8
+	injection map[string]cleanInjectionField
+}
+
+type bodyDLPKey struct {
+	text, card string
+	variant    byte
+}
+
+// WithBodyFieldMemo gives one unbound body its own clean field results.
+// Preserve bound requester reuse. Even a parent body must not supply hits
+// to a new one. The same allowance, compression and completeness checks
+// guard both stores: an identical field with an empty complete result
+// cannot add findings. Raw documents and joins never use these lookups.
+func (s *Scanner) WithBodyFieldMemo(ctx context.Context) context.Context {
+	if scope, ok := cleanScanContext(ctx); ok && scope.body == nil {
+		return ctx
+	}
+	body := &bodyFieldMemo{
+		owner:     s,
+		dlp:       make(map[bodyDLPKey]uint8),
+		injection: make(map[string]cleanInjectionField),
+	}
+	return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{body: body})
+}
 
 type cleanScanCompressionObserverKey struct{}
 
@@ -261,9 +302,9 @@ func (m *cleanScanMemo[V]) size() int {
 // trigger compression inspection or carrier-boundary checks are never stored
 // in the memo, so cached entries are independent of those values.
 // TestCleanScanMemo_ContextReaders pins which functions read each value.
-func cleanScanContext(ctx context.Context) (string, bool) {
+func cleanScanContext(ctx context.Context) (cleanScanScope, bool) {
 	if ctx == nil || ctx.Err() != nil {
-		return "", false
+		return cleanScanScope{}, false
 	}
 	if ctx.Value(oauthAuthorizationAllowanceKey{}) != nil ||
 		ctx.Value(issuerHostAllowanceContextKey{}) != nil ||
@@ -273,10 +314,10 @@ func cleanScanContext(ctx context.Context) (string, bool) {
 		ctx.Value(issuerPathAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerSegmentAllowanceContextKey{}) != nil ||
 		ctx.Value(issuerNumericCardJoinAllowanceContextKey{}) != nil {
-		return "", false
+		return cleanScanScope{}, false
 	}
 	scope, ok := ctx.Value(cleanScanScopeKey{}).(cleanScanScope)
-	return scope.requester, ok
+	return scope, ok
 }
 
 // ScanRequestFieldForDLP scans one extracted request field with the same
@@ -285,15 +326,24 @@ func cleanScanContext(ctx context.Context) (string, bool) {
 // answered without rescanning.
 func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView string) TextDLPResult {
 	scope, ok := cleanScanContext(ctx)
-	if !ok {
+	if !ok || (scope.body != nil && (scope.body.owner != s || len(text) > bodyFieldBytes || len(cardView) > bodyFieldBytes)) {
 		return s.ScanTextForDLPWithCardView(ctx, text, cardView)
 	}
 	variant := cleanScanFieldDLP
 	if inboundDirection(ctx) {
 		variant = cleanScanFieldDLPInbound
 	}
-	key := s.cleanFieldDLP.key(variant, scope, text, cardView)
-	if nilSlices, ok := s.cleanFieldDLP.lookup(key); ok && ctx.Err() == nil {
+	var key cleanScanKey
+	var nilSlices uint8
+	if body := scope.body; body != nil {
+		body.mu.Lock()
+		nilSlices, ok = body.dlp[bodyDLPKey{text, cardView, variant}]
+		body.mu.Unlock()
+	} else {
+		key = s.cleanFieldDLP.key(variant, scope.requester, text, cardView)
+		nilSlices, ok = s.cleanFieldDLP.lookup(key)
+	}
+	if ok && ctx.Err() == nil {
 		result := TextDLPResult{Clean: true}
 		if nilSlices&cleanScanNilMatches == 0 {
 			result.Matches = []TextDLPMatch{}
@@ -313,7 +363,15 @@ func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView str
 		if result.InformationalMatches == nil {
 			nilSlices |= cleanScanNilSecondary
 		}
-		s.cleanFieldDLP.remember(key, nilSlices)
+		if body := scope.body; body != nil {
+			body.mu.Lock()
+			if len(body.dlp) < bodyFieldLimit {
+				body.dlp[bodyDLPKey{text, cardView, variant}] = nilSlices
+			}
+			body.mu.Unlock()
+		} else {
+			s.cleanFieldDLP.remember(key, nilSlices)
+		}
 	}
 	return result
 }
@@ -333,11 +391,20 @@ type cleanInjectionField struct {
 // answered without rescanning.
 func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string) ResponseScanResult {
 	scope, ok := cleanScanContext(ctx)
-	if !ok {
+	if !ok || (scope.body != nil && (scope.body.owner != s || len(text) > bodyFieldBytes)) {
 		return s.ScanResponseOutbound(ctx, text)
 	}
-	key := s.cleanFieldInjection.key(cleanScanFieldInjection, scope, text)
-	if field, ok := s.cleanFieldInjection.lookup(key); ok && ctx.Err() == nil {
+	var key cleanScanKey
+	var field cleanInjectionField
+	if body := scope.body; body != nil {
+		body.mu.Lock()
+		field, ok = body.injection[text]
+		body.mu.Unlock()
+	} else {
+		key = s.cleanFieldInjection.key(cleanScanFieldInjection, scope.requester, text)
+		field, ok = s.cleanFieldInjection.lookup(key)
+	}
+	if ok && ctx.Err() == nil {
 		result := ResponseScanResult{
 			Clean:         true,
 			Assessment:    field.assessment,
@@ -380,7 +447,15 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 		if result.ObservedCoreMatches == nil {
 			field.nilSlices |= cleanScanNilObserved
 		}
-		s.cleanFieldInjection.remember(key, field)
+		if body := scope.body; body != nil {
+			body.mu.Lock()
+			if len(body.injection) < bodyFieldLimit {
+				body.injection[text] = field
+			}
+			body.mu.Unlock()
+		} else {
+			s.cleanFieldInjection.remember(key, field)
+		}
 	}
 	return result
 }

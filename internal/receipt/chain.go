@@ -41,12 +41,18 @@ type TranscriptRoot struct {
 
 // ReceiptHash computes the SHA-256 hex digest of a receipt's canonical JSON.
 func ReceiptHash(r Receipt) (string, error) {
+	_, hash, err := marshalAndHash(r)
+	return hash, err
+}
+
+// marshalAndHash binds the chain link to the same bytes sent to the recorder.
+func marshalAndHash(r Receipt) ([]byte, string, error) {
 	data, err := Marshal(r)
 	if err != nil {
-		return "", fmt.Errorf("marshal receipt: %w", err)
+		return nil, "", fmt.Errorf("marshal receipt: %w", err)
 	}
 	sum := sha256.Sum256(data)
-	return hex.EncodeToString(sum[:]), nil
+	return data, hex.EncodeToString(sum[:]), nil
 }
 
 // ChainResult describes the outcome of chain verification.
