@@ -7,10 +7,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
-### Changed
-
-- **Balanced taint allows an ordinary publish.** After an ordinary untrusted read, `balanced` no longer holds a publish that is not protected. That includes `POST` (with or without a body), `PUT`, `PATCH`, `DELETE`, `QUERY`, and a configured MCP HTTP call classified as an ordinary `publish`. Protected targets, unreadable MCP bodies, redirects, secret and exec calls, `fail_safe_classification`, hostile exposure, and `strict` still refuse. An allowed publish records `external_publish_observed_after_untrusted_exposure`. [Session taint](docs/configuration.md#taint-aware-policy-escalation-v21).
-
 ## [3.9.0] - 2026-12-21
 
 ### Breaking Changes / Upgrade Notes
