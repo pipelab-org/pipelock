@@ -655,6 +655,9 @@ func (t *reverseEgressTracker) trackForward(r *http.Request) (*http.Request, fun
 		}
 	}}
 	return r.WithContext(httptrace.WithClientTrace(r.Context(), trace)), func() {
+		if len(t.pending) == 0 {
+			return // A refusal before the send already settled them as unreleased.
+		}
 		t.finishForwarded(r.Context(), written.Load())
 	}
 }

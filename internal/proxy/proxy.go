@@ -233,6 +233,10 @@ type blockedRequestError struct {
 	hint   string
 	// receiptPattern retains the decisive pattern when reason includes diagnostics.
 	receiptPattern string
+	// code and receiptID are set when a reverse request is refused between its
+	// admitted receipt and the upstream send.
+	code      blockreason.Reason
+	receiptID string
 }
 
 func (e *blockedRequestError) decisivePattern() string {

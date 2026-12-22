@@ -130,9 +130,19 @@ func TestExternalMCPServerPromotesWritesNotReadsOrLocalEdits(t *testing.T) {
 			if got.Class != session.ActionClassPublish {
 				t.Fatalf("external %s class = %s, want publish", tc.name, got.Class)
 			}
-			decision := (session.PolicyMatrix{Profile: "balanced"}).Evaluate(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUnknown)
+			decision := (session.PolicyMatrix{Profile: "strict"}).Evaluate(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUnknown)
 			if decision.Decision != session.PolicyAsk {
-				t.Fatalf("external %s balanced decision = %v (%s), want ask", tc.name, decision.Decision, decision.Reason)
+				t.Fatalf("external %s strict decision = %v (%s), want ask", tc.name, decision.Decision, decision.Reason)
+			}
+			balanced := (session.PolicyMatrix{Profile: "balanced"}).Evaluate(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUnknown)
+			wantBalanced, wantReason := session.PolicyAllow, session.TaintPublishObservedReason
+			if got.Sensitivity >= session.SensitivityProtected {
+				// Unparseable arguments are treated as a protected target,
+				// which keeps its hold under balanced.
+				wantBalanced, wantReason = session.PolicyAsk, session.TaintExternalPublishAfterUntrustedReason
+			}
+			if balanced.Decision != wantBalanced || balanced.Reason != wantReason {
+				t.Fatalf("external %s balanced decision = %v (%s), want %v (%s)", tc.name, balanced.Decision, balanced.Reason, wantBalanced, wantReason)
 			}
 		})
 	}
@@ -243,9 +253,13 @@ func TestOperatorMCPToolClassesPrecedence(t *testing.T) {
 func TestPublicationCommentAfterUntrusted(t *testing.T) {
 	t.Parallel()
 	class, sensitivity, _ := session.ClassifyMCPToolCall("add_issue_comment", `{"owner":"o","repo":"r","body":"x"}`, nil, nil)
-	got := (session.PolicyMatrix{Profile: "balanced"}).Evaluate(session.TaintExternalUntrusted, class, sensitivity, session.AuthorityUnknown)
+	got := (session.PolicyMatrix{Profile: "strict"}).Evaluate(session.TaintExternalUntrusted, class, sensitivity, session.AuthorityUnknown)
 	if got.Decision != session.PolicyAsk {
-		t.Errorf("decision = %v (%s), want ask", got.Decision, got.Reason)
+		t.Errorf("strict decision = %v (%s), want ask", got.Decision, got.Reason)
+	}
+	balanced := (session.PolicyMatrix{Profile: "balanced"}).Evaluate(session.TaintExternalUntrusted, class, sensitivity, session.AuthorityUnknown)
+	if balanced.Decision != session.PolicyAllow || balanced.Reason != session.TaintPublishObservedReason {
+		t.Errorf("balanced decision = %v (%s), want allow (%s)", balanced.Decision, balanced.Reason, session.TaintPublishObservedReason)
 	}
 }
 

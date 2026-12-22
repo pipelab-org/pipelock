@@ -181,10 +181,27 @@ type reverseReceiptEffect struct {
 	delivery *v3DeliveryWriter
 }
 
+// reverseSendRecheckKey carries a func() *blockedRequestError from ServeHTTP to
+// the transport. It is the last taint and airlock check before a reverse send
+// in every receipt mode: receipt storage and a signed body read can both
+// outlast the handler's own checks.
+type reverseSendRecheckKey struct{}
+
+func reverseSendRefusal(ctx context.Context) *blockedRequestError {
+	recheck, ok := ctx.Value(reverseSendRecheckKey{}).(func() *blockedRequestError)
+	if !ok {
+		return nil
+	}
+	return recheck()
+}
+
 func roundTripReceiptEffect(base http.RoundTripper, req *http.Request) (*http.Response, error) {
 	ctx := req.Context()
 	effect, ok := ctx.Value(reverseReceiptEffectKey{}).(reverseReceiptEffect)
 	if !ok || effect.owner == nil || !effect.owner.receiptEffects.enabled {
+		if refusal := reverseSendRefusal(ctx); refusal != nil {
+			return nil, refusal
+		}
 		return base.RoundTrip(req)
 	}
 	token, err := effect.owner.admitEffect(ctx, effect.cfg, effect.options, boundaryUpstreamSend)
@@ -195,6 +212,10 @@ func roundTripReceiptEffect(base http.RoundTripper, req *http.Request) (*http.Re
 		effect.delivery.admissionID = effect.owner.v3AdmissionReceiptID(token, effect.options.ActionID)
 	}
 	defer effect.owner.settleEffect(ctx, effect.options, token)
+	if refusal := reverseSendRefusal(ctx); refusal != nil {
+		refusal.receiptID = effect.owner.refuseAdmittedEffect(ctx, effect.options, token)
+		return nil, refusal
+	}
 	resp, err := base.RoundTrip(req)
 	effect.owner.confirmObservedEffect(ctx, effect.options, token, resp != nil)
 	return resp, err

@@ -2706,7 +2706,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		switch taskTaint.Result.Decision {
 		case session.PolicyAllow, session.PolicyWarn:
 			if forwardTaintDeferred || forwardDeferredBodyOverride || taskTaint.Result.Reason == "taint_trust_override" ||
-				taskTaint.Result.Reason == session.TaintHTTPEffectUnknownReason {
+				taskTaint.Result.Reason == session.TaintHTTPEffectUnknownReason ||
+				taskTaint.Result.Reason == session.TaintPublishObservedReason {
 				forwardTaint = taskTaint
 			}
 		case session.PolicyBlock:
