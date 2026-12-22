@@ -98,20 +98,23 @@ func writeJSON(path string, v any) error {
 	return os.WriteFile(path, b, 0o600)
 }
 
-func execute() (err error) {
+func execute(args []string) (err error) {
 	var bins binaries
-	flag.Var(&bins, "binary", "label=path (repeat)")
-	out := flag.String("out", "", "new output directory")
-	rounds := flag.Int("rounds", 4, "paired rounds")
-	n := flag.Int("requests", 64, "requests per warm condition")
-	seed := flag.Uint64("seed", 42, "plan seed")
-	repeat := flag.Int("repeat", 70, "percent using shared host")
-	targets := flag.String("targets", "plain", "request paths: plain, or mixed for queries, escapes and identifiers")
-	delay := flag.Duration("upstream-delay", 0, "delay before response")
-	trans := flag.String("transports", "get,post,sse,fetch,connect,mcp", "comma-separated transports")
-	modes := flag.String("receipts", "off,required", "comma-separated receipt modes")
-	lockPath := flag.String("lock", "", "advisory lock file, acquired for each binary, transport and receipt mode")
-	flag.Parse()
+	flags := flag.NewFlagSet("request-bench", flag.ContinueOnError)
+	flags.Var(&bins, "binary", "label=path (repeat)")
+	out := flags.String("out", "", "new output directory")
+	rounds := flags.Int("rounds", 4, "paired rounds")
+	n := flags.Int("requests", 64, "requests per warm condition")
+	seed := flags.Uint64("seed", 42, "plan seed")
+	repeat := flags.Int("repeat", 70, "percent using shared host")
+	targets := flags.String("targets", "plain", "request paths: plain, or mixed for queries, escapes and identifiers")
+	delay := flags.Duration("upstream-delay", 0, "delay before response")
+	trans := flags.String("transports", "get,post,sse,fetch,connect,mcp", "comma-separated transports")
+	modes := flags.String("receipts", "off,required", "comma-separated receipt modes")
+	lockPath := flags.String("lock", "", "advisory lock file, acquired for each binary, transport and receipt mode")
+	if err = flags.Parse(args); err != nil {
+		return err
+	}
 	for _, m := range strings.Split(*modes, ",") {
 		if m != "off" && m != "required" {
 			return errors.New("unknown receipt mode")
@@ -318,7 +321,10 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "serve-mcp" {
 		err = serveMCP(os.Args[2:])
 	} else {
-		err = execute()
+		err = execute(os.Args[1:])
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		return
 	}
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, err)

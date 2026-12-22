@@ -31,6 +31,9 @@ func TestPrefixKindFirstByteScreen(t *testing.T) {
 	check := func(data []byte) string {
 		t.Helper()
 		got, want := PrefixKind(data), prefixKindUnscreened(data)
+		if want != "" && len(data) >= 2 && len(data) < tarBlockSize && !PrefixPossible(data[0], data[1]) {
+			t.Fatalf("PrefixPossible rejects %x, which starts a %s", data[:2], want)
+		}
 		if got != want {
 			t.Fatalf("PrefixKind(%d bytes starting %x) = %q, want %q", len(data), data[:min(len(data), 8)], got, want)
 		}
@@ -61,6 +64,9 @@ func TestPrefixKindFirstByteScreen(t *testing.T) {
 	}
 	if !kinds[kindZlib] {
 		t.Fatal("no zlib header identified")
+	}
+	if PrefixPossible('a', 'b') {
+		t.Fatal("ordinary text can start a signature")
 	}
 	rng := testrand.New(1, 2)
 	for range 20000 {

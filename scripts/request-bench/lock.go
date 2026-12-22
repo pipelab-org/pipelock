@@ -3,10 +3,7 @@
 
 package main
 
-import (
-	"context"
-	"time"
-)
+import "context"
 
 // lockedSequence holds the lock for one cold, restart and warm sequence.
 // Waiting for another job is untimed.
@@ -19,7 +16,5 @@ func lockedSequence(ctx context.Context, path string, run func(context.Context) 
 		return nil, err
 	}
 	defer release()
-	bounded, cancel := context.WithTimeout(ctx, 265*time.Second)
-	defer cancel()
-	return run(bounded)
+	return run(ctx)
 }

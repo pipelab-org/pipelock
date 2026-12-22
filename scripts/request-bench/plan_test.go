@@ -4,6 +4,10 @@
 package main
 
 import (
+	"bufio"
+	"context"
+	"errors"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -12,6 +16,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestPlan(t *testing.T) {
@@ -112,5 +119,61 @@ func TestMixedTargetsAreUnique(t *testing.T) {
 			t.Fatalf("target %q repeated=%v error=%v", row.Target, seen[row.Target], err)
 		}
 		seen[row.Target] = true
+	}
+}
+
+func TestReplyReaderReportsItsLimit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		size int
+		want error
+	}{
+		{"large inventory", 2 << 20, nil},
+		{"over the proxy limit", transport.MaxLineSize, bufio.ErrTooLong},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, w := io.Pipe()
+			requests, in := io.Pipe()
+			m := &mcpClient{in: in, out: make(chan struct{})}
+			go m.receive(r)
+			go func() {
+				_, _ = bufio.NewReader(requests).ReadString('\n')
+				_, err := io.WriteString(w, "{\"id\":1,\"result\":\""+strings.Repeat("x", tc.size)+"\"}\n")
+				_ = w.CloseWithError(err)
+			}()
+			b, err := m.call(t.Context(), rpcRequest{ID: 1})
+			_ = r.Close()
+			if !errors.Is(err, tc.want) || tc.want == nil && len(b) < tc.size {
+				t.Fatalf("%d bytes, error %v, want %v", len(b), err, tc.want)
+			}
+		})
+	}
+}
+
+func TestDeadlineEndsBlockedWrites(t *testing.T) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = r.Close() }() // never read
+	m := &mcpClient{in: w, out: make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 50*time.Millisecond)
+	defer cancel()
+	results := make(chan error, 3)
+	for id := range cap(results) {
+		go func() {
+			_, err := m.call(ctx, rpcRequest{ID: id + 1, Params: strings.Repeat("x", 1<<20)})
+			results <- err
+		}()
+	}
+	for range cap(results) {
+		select {
+		case err := <-results:
+			if !errors.Is(err, context.DeadlineExceeded) {
+				t.Fatalf("blocked write ended with %v", err)
+			}
+		case <-time.After(testwait.Deadline(10 * time.Second)):
+			t.Fatal("a caller is still blocked after its deadline")
+		}
 	}
 }

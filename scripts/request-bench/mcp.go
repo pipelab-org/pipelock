@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"sync"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 )
 
 type rpcRequest struct {
@@ -130,7 +132,8 @@ func serveMCP(args []string) error {
 type mcpClient struct {
 	in      io.WriteCloser
 	times   *os.File
-	out     chan struct{}
+	out     chan struct{} // closed when replies end
+	failed  error         // why they ended; read after out closes
 	waiting sync.Map
 	write   sync.Mutex
 }
@@ -138,17 +141,21 @@ type mcpClient struct {
 func (m *mcpClient) receive(r io.Reader) {
 	defer close(m.out)
 	sc := bufio.NewScanner(r)
-	sc.Buffer(nil, 1<<20)
+	sc.Buffer(nil, transport.MaxLineSize)
 	for sc.Scan() {
 		var resp struct{ ID int }
-		if json.Unmarshal(sc.Bytes(), &resp) != nil {
+		if m.failed = json.Unmarshal(sc.Bytes(), &resp); m.failed != nil {
 			return
 		}
 		ch, ok := m.waiting.Load(resp.ID)
 		if !ok {
+			m.failed = fmt.Errorf("unexpected reply ID %d", resp.ID)
 			return
 		}
 		ch.(chan []byte) <- append([]byte(nil), sc.Bytes()...)
+	}
+	if m.failed = sc.Err(); m.failed == nil {
+		m.failed = io.ErrUnexpectedEOF
 	}
 }
 
@@ -161,10 +168,14 @@ func (m *mcpClient) call(ctx context.Context, req rpcRequest) ([]byte, error) {
 	m.waiting.Store(req.ID, ch)
 	defer m.waiting.Delete(req.ID)
 	m.write.Lock()
+	// A proxy that stops reading fills the pipe. Closing it ends this write
+	// at the deadline and fails the callers queued behind it.
+	stop := context.AfterFunc(ctx, func() { _ = m.in.Close() })
 	_, err = m.in.Write(append(wire, '\n'))
+	stop()
 	m.write.Unlock()
 	if err != nil {
-		return nil, err
+		return nil, errors.Join(err, ctx.Err())
 	}
 	if req.ID == 0 {
 		return nil, nil
@@ -175,7 +186,7 @@ func (m *mcpClient) call(ctx context.Context, req rpcRequest) ([]byte, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	case <-m.out:
-		return nil, io.ErrUnexpectedEOF
+		return nil, m.failed
 	}
 }
 

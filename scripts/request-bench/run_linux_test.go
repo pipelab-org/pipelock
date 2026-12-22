@@ -1,0 +1,134 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+//go:build linux
+
+package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+// The MCP transport starts this executable again as its tool server.
+func TestMain(m *testing.M) {
+	if len(os.Args) > 1 && os.Args[1] == "serve-mcp" {
+		if err := serveMCP(os.Args[2:]); err != nil {
+			_, _ = fmt.Fprintln(os.Stderr, err)
+			os.Exit(1)
+		}
+		return
+	}
+	os.Exit(m.Run())
+}
+
+// One round over every transport against the real binary: each response, each
+// signed receipt pair and the sealed chain are checked by the harness itself.
+func TestRunMeasuresEveryTransport(t *testing.T) {
+	if testing.Short() {
+		t.Skip("builds and starts the real binary")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "pipelock")
+	build := exec.CommandContext(t.Context(), "go", "build")
+	build.Args = append(build.Args, "-o", bin, "./cmd/pipelock")
+	build.Dir = filepath.Join("..", "..")
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("build: %v: %s", err, out)
+	}
+	for _, transport := range []string{"get", "post", "sse", "fetch", "connect", "mcp"} {
+		t.Run(transport, func(t *testing.T) {
+			t.Parallel()
+			measureTransport(t, bin, transport)
+		})
+	}
+}
+
+func measureTransport(t *testing.T, bin, transport string) {
+	t.Helper()
+	dir := t.TempDir()
+	root := filepath.Join(dir, "out")
+	err := execute([]string{
+		"-binary", "before=" + bin, "-binary", "after=" + bin, "-out", root,
+		"-rounds", "1", "-requests", "2", "-receipts", "required", "-targets", "mixed",
+		"-transports", transport, "-upstream-delay", "1ms", "-lock", filepath.Join(dir, "lock"),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(root, "results.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var r report
+	if err = json.Unmarshal(raw, &r); err != nil {
+		t.Fatal(err)
+	}
+	// Two binaries, each with a cold, a restart and three warm cells.
+	if len(r.Cells) != 10 || r.Failure != "" {
+		t.Fatalf("%d cells, failure %q", len(r.Cells), r.Failure)
+	}
+	for _, c := range r.Cells {
+		if c.Errors != 0 || c.IntentCount != c.Count || c.OutcomeCount != c.Count || c.WarmupPairs != c.WarmupCount || c.LatencyMS.P50 <= 0 || c.ResponseSHA == "" {
+			t.Errorf("incomplete cell %+v", c)
+		}
+	}
+	summary, err := os.ReadFile(filepath.Clean(filepath.Join(root, "summary.md")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(string(summary), "| after | "); got != 5 {
+		t.Fatalf("summary has %d comparisons, want 5", got)
+	}
+}
+
+func TestLockWaitsForRelease(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "lock")
+	release, err := holdLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan error, 1)
+	go func() {
+		next, err := holdLock(path)
+		if err == nil {
+			next()
+		}
+		second <- err
+	}()
+	select {
+	case err = <-second:
+		t.Fatalf("lock was granted twice: %v", err)
+	case <-time.After(50 * time.Millisecond):
+	}
+	release()
+	if err = <-second; err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestExecuteRefusesUnusableArguments(t *testing.T) {
+	out := filepath.Join(t.TempDir(), "out")
+	two := []string{"-binary", "a=/none", "-binary", "b=/none", "-out", out}
+	for name, args := range map[string][]string{
+		"one binary":        {"-binary", "a=/none", "-out", out},
+		"repeated label":    {"-binary", "a=/none", "-binary", "a=/none", "-out", out},
+		"bad label":         {"-binary", "a/b=/none", "-out", out},
+		"unknown flag":      append([]string{"-unknown"}, two...),
+		"unknown transport": append([]string{"-transports", "carrier"}, two...),
+		"unknown receipts":  append([]string{"-receipts", "some"}, two...),
+		"missing binary":    two,
+	} {
+		t.Run(name, func(t *testing.T) {
+			if err := execute(args); err == nil {
+				t.Fatal("accepted")
+			}
+		})
+	}
+}
