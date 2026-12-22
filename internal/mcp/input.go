@@ -503,12 +503,12 @@ func ForwardScannedInput(
 		// use batch messages, and the response path already drops batch
 		// arrays. Forwarding would produce a response blackhole and
 		// bypass per-call checks (DoW, chain) due to the aggregated
-		// verdict having no Method field.
+		// verdict having no Method field. The message format is not
+		// evidence about the session, so the refusal adds no score.
 		trimmedLine := bytes.TrimSpace(line)
 		if len(trimmedLine) > 0 && trimmedLine[0] == '[' {
 			denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPProtocol, mcpBatchReason, audit.BlockClassProtective)
 			_, _ = fmt.Fprintf(logW, "pipelock: input line %d: blocked batch request (not supported by MCP)\n", lineNum)
-			recordAdaptiveSignal(session.SignalBlock)
 			sendInputDenial(opts, denialAudit, BlockedRequest{
 				ID:           frame.ID,
 				ErrorCode:    -32600,
