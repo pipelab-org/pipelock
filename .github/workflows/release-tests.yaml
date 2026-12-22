@@ -1,0 +1,184 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# The race suites a release needs: every shard, in the default and enterprise
+# builds, on both supported Go versions. release.yaml calls it for the tag. It
+# also runs on the main commit that prepares a release (the only kind that
+# changes the chart metadata), so the tag of that same commit can use the result
+# instead of repeating it. scripts/release_test_plan.py decides, and runs
+# everything whenever that proof is missing, incomplete or not a clean first
+# pass. No secrets and no write token here.
+name: Release tests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - charts/pipelock/Chart.yaml
+  workflow_dispatch:
+  # Checks this workflow itself with a short set, never accepted as proof.
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/release-tests.yaml
+      - scripts/release_test_plan.py
+  workflow_call:
+    outputs:
+      reused:
+        description: Whether an earlier run stands in for the shards that did not run.
+        value: ${{ jobs.plan.outputs.reused }}
+
+permissions:
+  contents: read
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+      reused: ${{ steps.plan.outputs.reused }}
+      attempt: ${{ github.run_attempt }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Choose the shards to run
+        id: plan
+        env:
+          # Only a tag looks up earlier runs.
+          GH_TOKEN: ${{ github.ref_type == 'tag' && github.token || '' }}
+        run: |
+          set -euo pipefail
+          status=0
+          python3 scripts/release_test_plan.py --event "$GITHUB_EVENT_NAME" --ref "$GITHUB_REF" \
+            --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY" > "$RUNNER_TEMP/out" 2> "$RUNNER_TEMP/reason" || status=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < "$RUNNER_TEMP/reason" >&2
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          tee -a "$GITHUB_OUTPUT" < "$RUNNER_TEMP/out"
+
+  release-tests:
+    needs: [plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    permissions:
+      contents: read
+    # Both Go versions pipelock supports (see AGENTS.md: "CI tests Go 1.26 and
+    # 1.27") are proven here before a tag, even though pull-request CI now
+    # runs only the 1.26 floor. A tagged release must not ship having been
+    # verified on just one of the two versions we claim to support.
+    name: release-tests (${{ matrix.suite.name }}, go${{ matrix.go.version }}, ${{ matrix.shard }})
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - name: default
+            tags: ''
+          - name: enterprise
+            tags: enterprise
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+        # 1.26.12 is the floor and mirrors the pin already verified in ci.yaml's
+        # govulncheck job. It includes the mime/multipart and net/http fixes for
+        # GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051, and
+        # GO-2026-7052. Keep this pin in lockstep with that job. The matrix
+        # guard checks only supported Go minors, not these exact patch versions.
+        go:
+          - version: '1.26.12'
+            expected: go1.26.12
+          - version: '1.27.5'
+            expected: go1.27.5
+    steps:
+      # "Re-run failed jobs" keeps the earlier plan. After a failure that plan no
+      # longer holds, so the retry must plan again and test every shard.
+      - name: Refuse to retry a test that relied on an earlier run
+        env:
+          REUSED: ${{ needs.plan.outputs.reused }}
+          PLANNED_IN: ${{ needs.plan.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [ "$REUSED" != false ] && [ "$PLANNED_IN" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "::error::a test failed after this run reused an earlier one. Use 'Re-run all jobs', which tests every shard."
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: ${{ matrix.go.version }}
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: |
+          got="$(go env GOVERSION)"
+          echo "GOVERSION=$got"
+          test "$got" = "${{ matrix.go.expected }}"
+
+      - name: Verify dependencies
+        run: bash scripts/ci-retry.sh go mod verify
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
+      - name: Verify shard coverage
+        env:
+          GO_TEST_TAGS: ${{ matrix.suite.tags }}
+          TEST_SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+
+          python3 -m unittest scripts.test_ci_test_packages scripts.test_race_test_shape
+
+          tmpdir="$(mktemp -d)"
+          trap 'rm -rf "$tmpdir"' EXIT
+
+          if [ -n "$GO_TEST_TAGS" ]; then
+            go list -tags "$GO_TEST_TAGS" ./... | sort > "$tmpdir/all.txt"
+          else
+            go list ./... | sort > "$tmpdir/all.txt"
+          fi
+
+          # Sub-shards of one package tree (proxy-N, scanner-N) share its
+          # package list, so the first stands for all of them here; the
+          # partition check below proves they divide its tests exactly.
+          : > "$tmpdir/shards.txt"
+          for shard in proxy-0 scanner-0 mcp-0 mcpsub-0 runtime-0 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7; do
+            if [ -n "$GO_TEST_TAGS" ]; then
+              python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$shard"
+            else
+              python3 scripts/ci_test_packages.py --shard "$shard"
+            fi | tr ' ' '\n' >> "$tmpdir/shards.txt"
+          done
+          sort "$tmpdir/shards.txt" > "$tmpdir/shards.sorted.txt"
+
+          diff -u "$tmpdir/all.txt" "$tmpdir/shards.sorted.txt"
+
+          # Every test go test -list reports for this job's package tree must
+          # be selected by exactly one of the tree's sub-shards. The check
+          # covers every sub-shard of the tree, so its first sub-shard runs it
+          # once instead of compiling the test list in each.
+          if [[ "$TEST_SHARD" == *-0 ]]; then
+            python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$TEST_SHARD" --check-partition
+          fi
+
+      - name: Run tests
+        env:
+          GO_TEST_TAGS: ${{ matrix.suite.tags }}
+          TEST_SHARD: ${{ matrix.shard }}
+        run: |
+          set -euo pipefail
+
+          race_args=("--shard" "$TEST_SHARD")
+          if [ -n "$GO_TEST_TAGS" ]; then
+            race_args=("--tags" "$GO_TEST_TAGS" "${race_args[@]}")
+          fi
+          scripts/run-race-test.sh "${race_args[@]}"

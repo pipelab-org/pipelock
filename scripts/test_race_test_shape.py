@@ -285,7 +285,7 @@ class TestRaceTestShape(unittest.TestCase):
 
     def test_local_and_release_targets_delegate_to_the_runner(self) -> None:
         makefile = (ROOT / "Makefile").read_text(encoding="utf-8")
-        release = (ROOT / ".github/workflows/release.yaml").read_text(encoding="utf-8")
+        release = (ROOT / ".github/workflows/release-tests.yaml").read_text(encoding="utf-8")
 
         test_target = make_target_block(makefile, "test")
         self.assertEqual(test_target.count("$(MAKE) --no-print-directory test-sharded"), 1)

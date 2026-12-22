@@ -77,118 +77,21 @@ jobs:
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
         run: scripts/check-release-ready.sh "$GITHUB_REF_NAME"
 
+  # Both supported Go versions, both builds, every race shard. If the same
+  # workflow already passed cleanly on this exact commit, it runs a short set
+  # and links that run instead of repeating it (scripts/release_test_plan.py).
   release-tests:
     needs: [release-preflight]
-    runs-on: ubuntu-latest
-    timeout-minutes: 40
     permissions:
       contents: read
-    # Both Go versions pipelock supports (see AGENTS.md: "CI tests Go 1.26 and
-    # 1.27") are proven here before a tag, even though pull-request CI now
-    # runs only the 1.26 floor. A tagged release must not ship having been
-    # verified on just one of the two versions we claim to support.
-    name: release-tests (${{ matrix.suite.name }}, go${{ matrix.go.version }}, ${{ matrix.shard }})
-    strategy:
-      fail-fast: false
-      matrix:
-        suite:
-          - name: default
-            tags: ''
-          - name: enterprise
-            tags: enterprise
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
-        # 1.26.12 is the floor and mirrors the pin already verified in ci.yaml's
-        # govulncheck job. It includes the mime/multipart and net/http fixes for
-        # GO-2026-7037, GO-2026-7039, GO-2026-7049, GO-2026-7051, and
-        # GO-2026-7052. Keep this pin in lockstep with that job. The matrix
-        # guard checks only supported Go minors, not these exact patch versions.
-        go:
-          - version: '1.26.12'
-            expected: go1.26.12
-          - version: '1.27.5'
-            expected: go1.27.5
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
-        with:
-          persist-credentials: false
-
-      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
-        with:
-          go-version: ${{ matrix.go.version }}
-          check-latest: true
-          cache: false
-
-      - name: Verify Go version
-        run: |
-          got="$(go env GOVERSION)"
-          echo "GOVERSION=$got"
-          test "$got" = "${{ matrix.go.expected }}"
-
-      - name: Verify dependencies
-        run: bash scripts/ci-retry.sh go mod verify
-
-      - name: Download dependencies
-        run: bash scripts/ci-retry.sh go mod download
-
-      - name: Verify shard coverage
-        env:
-          GO_TEST_TAGS: ${{ matrix.suite.tags }}
-          TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-
-          python3 -m unittest scripts.test_ci_test_packages scripts.test_race_test_shape
-
-          tmpdir="$(mktemp -d)"
-          trap 'rm -rf "$tmpdir"' EXIT
-
-          if [ -n "$GO_TEST_TAGS" ]; then
-            go list -tags "$GO_TEST_TAGS" ./... | sort > "$tmpdir/all.txt"
-          else
-            go list ./... | sort > "$tmpdir/all.txt"
-          fi
-
-          # Sub-shards of one package tree (proxy-N, scanner-N) share its
-          # package list, so the first stands for all of them here; the
-          # partition check below proves they divide its tests exactly.
-          : > "$tmpdir/shards.txt"
-          for shard in proxy-0 scanner-0 mcp-0 mcpsub-0 runtime-0 rest-0 rest-1 rest-2 rest-3 rest-4 rest-5 rest-6 rest-7; do
-            if [ -n "$GO_TEST_TAGS" ]; then
-              python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$shard"
-            else
-              python3 scripts/ci_test_packages.py --shard "$shard"
-            fi | tr ' ' '\n' >> "$tmpdir/shards.txt"
-          done
-          sort "$tmpdir/shards.txt" > "$tmpdir/shards.sorted.txt"
-
-          diff -u "$tmpdir/all.txt" "$tmpdir/shards.sorted.txt"
-
-          # Every test go test -list reports for this job's package tree must
-          # be selected by exactly one of the tree's sub-shards. The check
-          # covers every sub-shard of the tree, so its first sub-shard runs it
-          # once instead of compiling the test list in each.
-          if [[ "$TEST_SHARD" == *-0 ]]; then
-            python3 scripts/ci_test_packages.py --tags "$GO_TEST_TAGS" --shard "$TEST_SHARD" --check-partition
-          fi
-
-      - name: Run tests
-        env:
-          GO_TEST_TAGS: ${{ matrix.suite.tags }}
-          TEST_SHARD: ${{ matrix.shard }}
-        run: |
-          set -euo pipefail
-
-          race_args=("--shard" "$TEST_SHARD")
-          if [ -n "$GO_TEST_TAGS" ]; then
-            race_args=("--tags" "$GO_TEST_TAGS" "${race_args[@]}")
-          fi
-          scripts/run-race-test.sh "${race_args[@]}"
+      actions: read
+    uses: ./.github/workflows/release-tests.yaml
 
   # Source-tree conformance proves the implementations agree. This gate proves
   # the packages customers can install accept a receipt from this candidate
-  # and reject a changed copy.
+  # and reject a changed copy. It runs beside release-tests; release-build needs both.
   release-verifier-install:
-    needs: [release-tests]
+    needs: [release-preflight]
     runs-on: ubuntu-latest
     timeout-minutes: 25
     permissions:
@@ -1057,7 +960,7 @@ jobs:
       archive_artifact_id: ${{ needs.release-build.outputs.receipt_archive_id }}
 
   release-promote:
-    needs: [release-build, release-freeze, release-receipt-check]
+    needs: [release-tests, release-build, release-freeze, release-receipt-check]
     runs-on: ubuntu-latest
     # Approval wait does not count against this; it bounds the promotion itself
     # so a hung registry call cannot hold the release-publication concurrency
@@ -1067,6 +970,7 @@ jobs:
     permissions:
       contents: write
       packages: write
+      actions: read
     env:
       IMAGE_NAMESPACE: ${{ needs.release-build.outputs.image_namespace }}
     outputs:
@@ -1077,6 +981,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      # The release is still a private draft. The tests ran before the approval
+      # wait and before any retry, so ask again whether the reused run still counts.
+      - name: Confirm the reused test run still counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSED: ${{ needs.release-tests.outputs.reused }}
+        run: |
+          set -euo pipefail
+          if [ "$REUSED" = false ]; then
+            echo "This release ran every test itself."
+            exit 0
+          fi
+          python3 scripts/release_test_plan.py --confirm --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:

@@ -184,22 +184,16 @@ class TestPackageSharding(unittest.TestCase):
                 "Cosign v3 requires bundle output; legacy .sig/.pem flags fail during release",
             )
 
-    def test_release_workflow_uses_every_supported_shard(self) -> None:
-        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release.yaml").read_text(
+    def test_release_workflow_checks_every_package_shard(self) -> None:
+        # scripts/test_release_test_plan.py covers the shard matrix itself.
+        workflow = (Path(__file__).resolve().parents[1] / ".github/workflows/release-tests.yaml").read_text(
             encoding="utf-8",
-        )
-
-        matrix_match = re.search(r"^\s*shard:\s*\[([^\]]+)\]\s*$", workflow, re.MULTILINE)
-        self.assertIsNotNone(matrix_match, "release workflow shard matrix not found")
-        matrix_shards = tuple(
-            value.strip().strip("'\"") for value in matrix_match.group(1).split(",")
         )
 
         loop_match = re.search(r"^\s*for shard in ([^;]+); do\s*$", workflow, re.MULTILINE)
         self.assertIsNotNone(loop_match, "release workflow coverage loop not found")
         loop_shards = tuple(loop_match.group(1).split())
 
-        self.assertEqual(matrix_shards, SHARDS)
         self.assertEqual(loop_shards, PACKAGE_SHARDS)
 
     def test_pr_ci_runs_all_script_unittests(self) -> None:

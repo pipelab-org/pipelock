@@ -1710,7 +1710,7 @@ class ShardCountAndReleasePartitionTests(unittest.TestCase):
         from scripts.ci_test_packages import HEAVY_TREES
         self.assertEqual(len(SHARDS), 32)
         self.assertEqual(len(UNIT_SHARDS), 13)
-        release = (ROOT / ".github/workflows/release.yaml").read_text()
+        release = (ROOT / ".github/workflows/release-tests.yaml").read_text()
         loop = re.search(r"for shard in ([^;]+); do", release)
         self.assertIsNotNone(loop)
         self.assertTrue({f"{tree}-0" for tree in HEAVY_TREES}.issubset(set(loop.group(1).split())))
