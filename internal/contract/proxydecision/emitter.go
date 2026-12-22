@@ -464,19 +464,27 @@ func (e *Emitter) emit(d Decision, durable bool) error {
 	}
 	e.chainPrevHash = rcptHash
 	e.chainSeq++
-	if ticket != nil {
+	if ticket == nil {
+		return nil
+	}
+	// An append that makes a checkpoint or rotation due keeps the chain lock,
+	// so that work never covers a later decision. Others wait unlocked. Either
+	// way the ticket alone settles this decision: it cannot confirm unless
+	// every earlier entry did, and a later write that failed meanwhile must
+	// not turn a confirmed receipt into a refusal.
+	due := ticket.MaintenanceDue()
+	if !due {
 		e.mu.Unlock()
-		waitErr := ticket.Wait()
+	}
+	waitErr := ticket.Wait()
+	if !due {
 		e.mu.Lock()
-		// The ticket alone settles this decision: it cannot confirm unless
-		// every earlier entry did, and a later write that failed meanwhile
-		// must not turn a confirmed receipt into a refusal.
-		if waitErr != nil {
-			if e.healthErr == nil {
-				e.healthErr = waitErr
-			}
-			return fmt.Errorf("record proxy_decision receipt: %w", waitErr)
+	}
+	if waitErr != nil {
+		if e.healthErr == nil {
+			e.healthErr = waitErr
 		}
+		return fmt.Errorf("record proxy_decision receipt: %w", waitErr)
 	}
 	return nil
 }

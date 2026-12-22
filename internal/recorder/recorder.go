@@ -695,12 +695,13 @@ func (r *Recorder) finishDurableWrite(ticket *DurableTicket) error {
 	r.notifyDurableTicketLocked(ticket)
 	// This ticket's own batch already passed File.Sync, and ticket.prev has
 	// already finished so observer order matches the chain. Only run
-	// post-record maintenance when this session still owns the stream and a
-	// checkpoint or rotation threshold is reached; a failure latched by a
-	// later sibling batch must not fail an already-confirmed below-threshold
-	// ticket or suppress its observer notification.
+	// post-record maintenance when this append reached a checkpoint or
+	// rotation threshold, this session still owns the stream and the work is
+	// still due; a failure latched by a later sibling batch must not fail an
+	// already-confirmed below-threshold ticket or suppress its observer
+	// notification.
 	var err error
-	if (written.SessionID == "" || r.sessionID == written.SessionID) &&
+	if ticket.maintenanceDue && (written.SessionID == "" || r.sessionID == written.SessionID) &&
 		(r.sinceCheckpoint >= r.checkpointThreshold || r.fileEntryCount >= r.cfg.MaxEntriesPerFile) {
 		err = r.runPostRecordMaintenanceLocked(written.SessionID)
 	}
