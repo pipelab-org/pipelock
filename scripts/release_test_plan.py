@@ -143,7 +143,7 @@ def proof(repo: str, sha: str, api: Api) -> int:
     return complete
 
 
-def plan(event: str, ref: str, sha: str, repo: str, api: Api = gh_api) -> tuple[tuple[str, ...], str]:
+def plan(event: str, ref: str, sha: str, repo: str, api: Api) -> tuple[tuple[str, ...], str]:
     """The shards to run and why."""
     if event == "pull_request":
         return SHORT, "a pull request checks this workflow with the short set"
@@ -164,14 +164,16 @@ def plan(event: str, ref: str, sha: str, repo: str, api: Api = gh_api) -> tuple[
     return SHORT, f"https://github.com/{repo}/actions/runs/{run} already tested every shard of {sha}"
 
 
-def main(argv: list[str] | None = None, api: Api = gh_api) -> int:
+def main(argv: list[str] | None = None, api: Api | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     for name in ("event", "ref", "sha", "repo"):
         parser.add_argument(f"--{name}", required=True)
     args = parser.parse_args(argv)
-    shards, reason = plan(args.event, args.ref, args.sha, args.repo, api)
+    shards, reason = plan(args.event, args.ref, args.sha, args.repo, api or gh_api)
     print(reason, file=sys.stderr)
     print("shards=" + json.dumps(shards))
+    # On a tag, the short set stands for an earlier run's proof.
+    print("reused=" + json.dumps(shards == SHORT and args.event != "pull_request"))
     return 0
 
 

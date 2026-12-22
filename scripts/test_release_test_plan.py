@@ -179,12 +179,15 @@ class Plan(unittest.TestCase):
         # The real limits fit in the plan job with time left for its other steps.
         self.assertLessEqual(rp.LOOKUP_SECONDS + rp.REQUEST_SECONDS, 60 * Wiring.load("release-tests.yaml")["jobs"]["plan"]["timeout-minutes"] / 2)
 
-    def test_output_is_one_json_line(self):
-        out = io.StringIO()
-        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(rp, "gh_api", side_effect=OSError):
-            self.assertEqual(rp.main(["--event", "push", "--ref", TAG, "--sha", SHA, "--repo", REPO]), 0)
-        self.assertEqual(json.loads(out.getvalue().removeprefix("shards=")), list(rp.SHARDS))
-        self.assertEqual(out.getvalue().count("\n"), 1)
+    def test_output_names_the_shards_and_whether_a_run_was_reused(self):
+        def offline(_):
+            raise OSError("offline")
+        for event, ref, get, want, reused in (("push", TAG, api(), rp.SHORT, "true"), ("push", TAG, offline, rp.SHARDS, "false"),
+                                              ("push", "refs/heads/main", offline, rp.SHARDS, "false"), ("pull_request", "refs/pull/1/merge", offline, rp.SHORT, "false")):
+            out = io.StringIO()
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(io.StringIO()), mock.patch.object(rp, "gh_api", get):
+                self.assertEqual(rp.main(["--event", event, "--ref", ref, "--sha", SHA, "--repo", REPO]), 0)
+            self.assertEqual(out.getvalue(), f"shards={json.dumps(want)}\nreused={reused}\n", (event, ref))
 
 
 class Wiring(unittest.TestCase):
@@ -240,6 +243,21 @@ class Wiring(unittest.TestCase):
         self.assertIn("scripts.test_release_test_plan", preflight)
 
     @unittest.skipIf(os.name == "nt", "workflow plan step requires bash")
+    def test_a_failed_test_after_reuse_cannot_be_retried_alone(self):
+        self.assertEqual(self.tests["jobs"]["plan"]["outputs"], {
+            "shards": "${{ steps.plan.outputs.shards }}", "reused": "${{ steps.plan.outputs.reused }}", "attempt": "${{ github.run_attempt }}"})
+        step = self.job["steps"][0]
+        self.assertEqual(step["env"], {"REUSED": "${{ needs.plan.outputs.reused }}", "PLANNED_IN": "${{ needs.plan.outputs.attempt }}"})
+        for reused, planned, attempt, allowed in (("true", "1", "1", True), ("true", "2", "2", True), ("true", "1", "2", False), ("false", "1", "2", True),
+                                                  ("false", "1", "1", True), ("", "1", "2", False), ("true", "", "1", False)):
+            env = {"PATH": os.environ["PATH"], "REUSED": reused, "PLANNED_IN": planned, "GITHUB_RUN_ATTEMPT": attempt}
+            code = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, timeout=15).returncode
+            self.assertEqual(code == 0, allowed, (reused, planned, attempt))
+
+    def test_only_a_tag_lookup_gets_a_token(self):
+        plan = next(step for step in self.tests["jobs"]["plan"]["steps"] if step.get("id") == "plan")
+        self.assertEqual(plan["env"], {"GH_TOKEN": "${{ github.ref_type == 'tag' && github.token || '' }}"})
+
     def test_plan_step_surfaces_reason_and_crash_stderr_without_partial_output(self):
         script = next(step for step in self.tests["jobs"]["plan"]["steps"] if step.get("id") == "plan")["run"]
         with tempfile.TemporaryDirectory() as directory:
@@ -250,7 +268,7 @@ class Wiring(unittest.TestCase):
                    "GITHUB_EVENT_NAME": "push", "GITHUB_REF": "refs/heads/main", "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": REPO}
             ok = subprocess.run(["bash", "-c", script], cwd=ROOT, env=env, capture_output=True, text=True, timeout=15)
             self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertEqual(json.loads(output.read_text(encoding="utf-8").strip().removeprefix("shards=")), list(rp.SHARDS))
+            self.assertEqual(output.read_text(encoding="utf-8"), f"shards={json.dumps(rp.SHARDS)}\nreused=false\n")
             self.assertIn("testing every shard", summary.read_text(encoding="utf-8"))
             self.assertIn("testing every shard", ok.stderr)
 

@@ -36,6 +36,8 @@ jobs:
       actions: read
     outputs:
       shards: ${{ steps.plan.outputs.shards }}
+      reused: ${{ steps.plan.outputs.reused }}
+      attempt: ${{ github.run_attempt }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -44,7 +46,8 @@ jobs:
       - name: Choose the shards to run
         id: plan
         env:
-          GH_TOKEN: ${{ github.token }}
+          # Only a tag looks up earlier runs.
+          GH_TOKEN: ${{ github.ref_type == 'tag' && github.token || '' }}
         run: |
           set -euo pipefail
           status=0
@@ -87,6 +90,19 @@ jobs:
           - version: '1.27.5'
             expected: go1.27.5
     steps:
+      # "Re-run failed jobs" keeps the earlier plan. After a failure that plan no
+      # longer holds, so the retry must plan again and test every shard.
+      - name: Refuse to retry a test that relied on an earlier run
+        env:
+          REUSED: ${{ needs.plan.outputs.reused }}
+          PLANNED_IN: ${{ needs.plan.outputs.attempt }}
+        run: |
+          set -euo pipefail
+          if [ "$REUSED" != false ] && [ "$PLANNED_IN" != "$GITHUB_RUN_ATTEMPT" ]; then
+            echo "::error::a test failed after this run reused an earlier one. Use 'Re-run all jobs', which tests every shard."
+            exit 1
+          fi
+
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false

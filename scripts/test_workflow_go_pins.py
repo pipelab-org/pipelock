@@ -228,7 +228,8 @@ class WorkflowGoPinTest(unittest.TestCase):
             )
             # A nested call, and one back to the start, so depth and cycles are both covered.
             (workflow_dir / "called.yaml").write_text(
-                "jobs:\n  deeper:\n    uses: ./.github/workflows/nested.yaml\n", encoding="utf-8",
+                "jobs:\n  deeper:\n    uses: ./.github/workflows/nested.yaml\n  fine:\n    steps:\n"
+                "      - uses: actions/setup-go@pinned\n        with:\n          cache: false\n", encoding="utf-8",
             )
             (workflow_dir / "nested.yaml").write_text(
                 "jobs:\n  back:\n    uses: ./.github/workflows/release.yaml\n  test:\n    steps:\n"
