@@ -1326,7 +1326,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(newest("v3.9.1", ("v3.9.0", "v4.0.0", "v30.0.0"), "--same-major"), (0, "true"))
         self.assertEqual(newest("v3.9.1", ("v3.10.0", "v4.0.0"), "--same-major"), (0, "false"))
         self.assertNotEqual(newest("v3.9.1", (), "--other")[0], 0)
-        for listing in (None, "", "not json", '{"message": "Bad credentials"}', '{"error": {"message": "unavailable"}}', "[{}]{}"):
+        for listing in (None, "", "not json", '{"message": "Bad credentials"}', '{"error": {"message": "unavailable"}}', "[{}]{}", '[{"tag_name": "v3.10.0"}]',
+                        '[{"tag_name": "v3.10.0", "draft": null, "prerelease": false}]', '[{"tag_name": "v3.10.0", "draft": false, "prerelease": "no"}]'):
             code, out = newest("v3.9.1", listing)
             self.assertNotEqual(code, 0, listing)
             self.assertEqual(out, "", listing)
@@ -1336,7 +1337,17 @@ class TestReleaseArtifacts(unittest.TestCase):
         import tempfile
         job = load_workflow(WORKFLOW)["jobs"]["release-point-latest"]
         self.assertEqual(job["needs"], ["release-build", "release-publish"])
-        self.assertNotIn("if", job)
+        # Only the verified publish step's own output starts it, whatever happened to the other pointers.
+        self.assertEqual(job["if"], "${{ !cancelled() && needs.release-publish.outputs.published == 'true' }}")
+        publish = load_workflow(WORKFLOW)["jobs"]["release-publish"]
+        self.assertEqual(publish["outputs"], {"published": "${{ steps.publish.outputs.published }}"})
+        steps = {s["name"]: s for s in publish["steps"] if "name" in s}
+        self.assertEqual(steps["Reverify the release manifest signature and publish"]["id"], "publish")
+        self.assertEqual([s["name"] for s in publish["steps"] if s.get("id") == "publish"], ["Reverify the release manifest signature and publish"])
+        self.assertEqual(steps["Update floating major tag for GitHub Action"]["if"],
+                         "${{ !cancelled() && steps.publish.outputs.published == 'true' }}")
+        self.assertEqual([s["name"] for s in publish["steps"] if "if" in s], ["Update floating major tag for GitHub Action"])
+        self.assertFalse(any("continue-on-error" in s for s in publish["steps"]))
         self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
         login_steps = [s for s in job["steps"] if str(s.get("uses", "")).startswith("docker/login-action@")]
         self.assertEqual(len(login_steps), 1)
@@ -1571,9 +1582,12 @@ esac
             (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
             env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
                        STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, DRAFT_BEFORE=draft_before, GITHUB_REF_NAME=tag,
-                       GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
+                       GITHUB_REPOSITORY="o/r", FROZEN="/frozen", GITHUB_OUTPUT=str(work / "output"))
             result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
             log = (work / "log").read_text() if (work / "log").exists() else ""
+            # The pointers wait for this output, so it exists exactly when the step succeeded.
+            output = (work / "output").read_text() if (work / "output").exists() else ""
+            self.assertEqual(output, "published=true\n" if result.returncode == 0 else "")
             return result.returncode, log
 
         # A malformed ID, or an ID whose release is another tag's, stops the step

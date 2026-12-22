@@ -1544,6 +1544,8 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+    outputs:
+      published: ${{ steps.publish.outputs.published }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -1596,6 +1598,7 @@ jobs:
       # the digests that were verified are recorded in the job log as the record
       # of what the decision was made against.
       - name: Reverify the release manifest signature and publish
+        id: publish
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
@@ -1730,6 +1733,9 @@ jobs:
             echo "::error::${GITHUB_REF_NAME} is not public after the publish edit (draft again); nothing after this step runs"
             exit 1
           fi
+          # From here each customer pointer moves on its own: one that fails
+          # still fails the run, but does not hold back the others.
+          echo "published=true" >> "$GITHUB_OUTPUT"
 
       # Homebrew points at this release's public download URLs, so it moves only
       # once they answer. A failure here leaves brew on the previous release.
@@ -1775,6 +1781,7 @@ jobs:
       # older patch still publishes its immutable version, but cannot move a
       # consumer-facing pointer backward.
       - name: Update floating major tag for GitHub Action
+        if: ${{ !cancelled() && steps.publish.outputs.published == 'true' }}
         env:
           GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
@@ -1808,6 +1815,9 @@ jobs:
   # on the previous release, and rerunning this job finishes it.
   release-point-latest:
     needs: [release-build, release-publish]
+    # Needs a published release, not a finished release-publish job: a failed
+    # Homebrew or floating tag update there does not keep :latest back.
+    if: ${{ !cancelled() && needs.release-publish.outputs.published == 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     permissions:

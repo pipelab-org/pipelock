@@ -32,6 +32,7 @@ case "${2:-}" in
 esac
 releases="$(gh api --paginate "repos/${GITHUB_REPOSITORY:?}/releases?per_page=100")"
 public="$(jq -rs 'if all(.[]; type == "array") and length > 0 then add[] else error("not a release listing") end
+	| if [.draft, .prerelease] | all(type == "boolean") then . else error("a release without its draft or prerelease state") end
 	| select(.draft == false and .prerelease == false) | .tag_name' <<<"$releases")"
 newest="$(printf '%s\n' "$public" "$tag" | grep -E "$line" | sort -V | tail -n 1)"
 if [ "$newest" = "$tag" ]; then echo true; else echo false; fi

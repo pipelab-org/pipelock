@@ -369,7 +369,9 @@ class Wiring(unittest.TestCase):
             if name == "release-point-latest":
                 self.assertIn("release-publish", job["needs"])
             if name in ("release-promote", "release-publish", "release-point-latest"):
-                self.assertNotIn("if", job)
+                # :latest may outlive a failed sibling pointer, but never an unpublished release.
+                self.assertEqual(job.get("if"), "${{ !cancelled() && needs.release-publish.outputs.published == 'true' }}"
+                                 if name == "release-point-latest" else None)
 
     def test_the_rehearsal_fails_unless_the_check_and_its_refusals_pass(self):
         timing = self.rehearsal["jobs"]["timing"]
