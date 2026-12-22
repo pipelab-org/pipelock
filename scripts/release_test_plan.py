@@ -21,10 +21,16 @@ The earlier run counts only if all of this holds:
   in packaging, says nothing about the tests.
 
 Anything else, including any API or parse error, runs every shard. The reason
-goes to stderr. A pull request that edits this workflow runs the short set,
+goes to stderr. release.yaml asks again with --confirm just before it promotes
+anything, on every attempt, so a run of this commit that was retried, started or
+failed since then stops the release.
+
+The record is GitHub's run history. A deleted run can't be seen, and deleting
+one takes write access to this repository. A pull request that edits this workflow runs the short set,
 which is never accepted as proof.
 
   release_test_plan.py --event NAME --ref REF --sha SHA --repo OWNER/NAME
+  release_test_plan.py --confirm --sha SHA --repo OWNER/NAME
 """
 
 from __future__ import annotations
@@ -143,12 +149,8 @@ def proof(repo: str, sha: str, api: Api) -> int:
     return complete
 
 
-def plan(event: str, ref: str, sha: str, repo: str, api: Api) -> tuple[tuple[str, ...], str]:
-    """The shards to run and why."""
-    if event == "pull_request":
-        return SHORT, "a pull request checks this workflow with the short set"
-    if event != "push" or not ref.startswith("refs/tags/"):
-        return SHARDS, "testing every shard of this commit"
+def find_proof(repo: str, sha: str, api: Api) -> tuple[bool, str]:
+    """Whether an earlier run tested this commit completely, and which one or why not."""
     deadline = time.monotonic() + LOOKUP_SECONDS
 
     def timed(path: str) -> object:
@@ -158,17 +160,38 @@ def plan(event: str, ref: str, sha: str, repo: str, api: Api) -> tuple[tuple[str
     try:
         run = proof(repo, sha, timed)
     except Refusal as refusal:
-        return SHARDS, f"testing every shard: {refusal}"
-    except Exception as error:  # noqa: BLE001 - any lookup failure means run everything
-        return SHARDS, f"testing every shard: the lookup failed ({type(error).__name__})"
-    return SHORT, f"https://github.com/{repo}/actions/runs/{run} already tested every shard of {sha}"
+        return False, str(refusal)
+    except Exception as error:  # noqa: BLE001 - any lookup failure means there is no proof
+        return False, f"the lookup failed ({type(error).__name__})"
+    return True, f"https://github.com/{repo}/actions/runs/{run} already tested every shard of {sha}"
+
+
+def plan(event: str, ref: str, sha: str, repo: str, api: Api) -> tuple[tuple[str, ...], str]:
+    """The shards to run and why."""
+    if event == "pull_request":
+        return SHORT, "a pull request checks this workflow with the short set"
+    if event != "push" or not ref.startswith("refs/tags/"):
+        return SHARDS, "testing every shard of this commit"
+    found, reason = find_proof(repo, sha, api)
+    return (SHORT, reason) if found else (SHARDS, f"testing every shard: {reason}")
 
 
 def main(argv: list[str] | None = None, api: Api | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    for name in ("event", "ref", "sha", "repo"):
+    for name in ("sha", "repo"):
         parser.add_argument(f"--{name}", required=True)
+    for name in ("event", "ref"):
+        parser.add_argument(f"--{name}")
+    parser.add_argument("--confirm", action="store_true", help="fail unless an earlier run still proves this commit")
     args = parser.parse_args(argv)
+    if args.confirm:
+        found, reason = find_proof(args.repo, args.sha, api or gh_api)
+        print(reason if found else f"::error::the test run this release reused no longer counts: {reason}. "
+              "If GitHub could not be read, re-run the failed jobs. Otherwise delete this tag's draft release, "
+              "which a new build does not replace, and re-run all jobs, which tests every shard.", file=sys.stderr)
+        return 0 if found else 1
+    if args.event is None or args.ref is None:
+        parser.error("--event and --ref are required without --confirm")
     shards, reason = plan(args.event, args.ref, args.sha, args.repo, api or gh_api)
     print(reason, file=sys.stderr)
     print("shards=" + json.dumps(shards))

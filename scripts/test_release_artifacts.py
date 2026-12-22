@@ -1330,9 +1330,9 @@ esac
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
         promote = parsed["jobs"]["release-promote"]
-        self.assertEqual(promote["needs"], ["release-build", "release-freeze", "release-receipt-check"])
+        self.assertEqual(promote["needs"], ["release-tests", "release-build", "release-freeze", "release-receipt-check"])
         self.assertEqual(promote["environment"], "release-promotion")
-        self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write"})
+        self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write", "actions": "read"})
 
         build_runs = self._job_runs("release-build")
         promote_runs = self._job_runs("release-promote")

@@ -23,6 +23,10 @@ on:
       - .github/workflows/release-tests.yaml
       - scripts/release_test_plan.py
   workflow_call:
+    outputs:
+      reused:
+        description: Whether an earlier run stands in for the shards that did not run.
+        value: ${{ jobs.plan.outputs.reused }}
 
 permissions:
   contents: read

@@ -960,7 +960,7 @@ jobs:
       archive_artifact_id: ${{ needs.release-build.outputs.receipt_archive_id }}
 
   release-promote:
-    needs: [release-build, release-freeze, release-receipt-check]
+    needs: [release-tests, release-build, release-freeze, release-receipt-check]
     runs-on: ubuntu-latest
     # Approval wait does not count against this; it bounds the promotion itself
     # so a hung registry call cannot hold the release-publication concurrency
@@ -970,6 +970,7 @@ jobs:
     permissions:
       contents: write
       packages: write
+      actions: read
     env:
       IMAGE_NAMESPACE: ${{ needs.release-build.outputs.image_namespace }}
     outputs:
@@ -980,6 +981,20 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+
+      # The release is still a private draft. The tests ran before the approval
+      # wait and before any retry, so ask again whether the reused run still counts.
+      - name: Confirm the reused test run still counts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REUSED: ${{ needs.release-tests.outputs.reused }}
+        run: |
+          set -euo pipefail
+          if [ "$REUSED" = false ]; then
+            echo "This release ran every test itself."
+            exit 0
+          fi
+          python3 scripts/release_test_plan.py --confirm --sha "$GITHUB_SHA" --repo "$GITHUB_REPOSITORY"
 
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
         with:

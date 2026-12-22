@@ -96,7 +96,7 @@ class Plan(unittest.TestCase):
         # An earlier attempt counts although a later one passed.
         self.assertEqual(shards(get=api([RUN, release], jobs_by_run={9: [job("failure"), dict(job("success", attempt=2), id=2)]})), rp.SHARDS)
         # Other jobs, and tests that passed or have not run, change nothing.
-        for fine in ([], [job("success")], [job(None)], [job("skipped", "release-tests / release-tests")], [job("failure", "release-build")]):
+        for fine in ([], [job("success")], [job(None)], [job("skipped", "release-tests / release-tests (${{ matrix.suite.name }})")], [job("failure", "release-build")]):
             self.assertEqual(shards(get=api([RUN, release], jobs_by_run={9: fine})), rp.SHORT, fine)
 
     def test_every_job_must_have_passed_on_this_commit(self):
@@ -189,6 +189,32 @@ class Plan(unittest.TestCase):
                 self.assertEqual(rp.main(["--event", event, "--ref", ref, "--sha", SHA, "--repo", REPO]), 0)
             self.assertEqual(out.getvalue(), f"shards={json.dumps(want)}\nreused={reused}\n", (event, ref))
 
+    def test_confirming_fails_once_the_reused_run_no_longer_counts(self):
+        def confirm(get):
+            err = io.StringIO()
+            with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(err):
+                code = rp.main(["--confirm", "--sha", SHA, "--repo", REPO], get)
+            self.assertEqual(out.getvalue(), "")
+            return code, err.getvalue()
+
+        def offline(_):
+            raise OSError("offline")
+        # The release itself is still running, and its own tests passed.
+        release = dict(RUN, id=9, path=rp.RELEASE_WORKFLOW, status="in_progress", conclusion=None)
+        own = [{"id": 1, "name": "release-tests / " + rp.job_name("default", "1.27.5", "mcpsub-1"), "conclusion": "success", "run_attempt": 1},
+               {"id": 2, "name": "release-promote", "conclusion": None, "run_attempt": 1}]
+        self.assertEqual(confirm(api([RUN, release], jobs_by_run={9: own}))[0], 0)
+        later = dict(RUN, id=8, event="workflow_dispatch")
+        for runs in ([dict(RUN, status="in_progress", conclusion=None, run_attempt=2)], [dict(RUN, run_attempt=2)], [], [RUN, dict(later, conclusion="failure")],
+                     [RUN, dict(later, status="queued", conclusion=None)]):
+            code, said = confirm(api([*runs, release], jobs_by_run={9: own}))
+            self.assertEqual(code, 1, runs)
+            self.assertIn("::error::", said)
+            self.assertRegex(said, "delete this tag's draft release, .*re-run all jobs")
+        self.assertEqual(confirm(offline)[0], 1)
+        with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+            rp.main(["--sha", SHA, "--repo", REPO], api())
+
 
 class Wiring(unittest.TestCase):
     @staticmethod
@@ -253,6 +279,26 @@ class Wiring(unittest.TestCase):
             env = {"PATH": os.environ["PATH"], "REUSED": reused, "PLANNED_IN": planned, "GITHUB_RUN_ATTEMPT": attempt}
             code = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, timeout=15).returncode
             self.assertEqual(code == 0, allowed, (reused, planned, attempt))
+
+    @unittest.skipIf(os.name == "nt", "workflow step requires bash")
+    def test_nothing_is_promoted_on_a_reused_run_that_no_longer_counts(self):
+        self.assertEqual(self.tests["on"]["workflow_call"]["outputs"]["reused"]["value"], "${{ jobs.plan.outputs.reused }}")
+        promote = self.release["release-promote"]
+        self.assertIn("release-tests", promote["needs"])
+        self.assertEqual(promote["permissions"]["actions"], "read")
+        checkout, step = promote["steps"][:2]
+        self.assertTrue(checkout["uses"].startswith("actions/checkout@"))
+        self.assertEqual(step["env"], {"GH_TOKEN": "${{ github.token }}", "REUSED": "${{ needs.release-tests.outputs.reused }}"})
+        self.assertFalse({"if", "continue-on-error"} & set(step))
+        with tempfile.TemporaryDirectory() as directory:
+            fake = Path(directory, "python3")
+            fake.write_text('#!/bin/bash\necho "$*"\nexit "$PROOF"\n', encoding="utf-8")
+            fake.chmod(0o700)
+            for reused, proof, allowed, asked in (("false", "1", True, False), ("true", "0", True, True), ("true", "1", False, True), ("", "1", False, True)):
+                env = {"PATH": f"{directory}:{os.environ['PATH']}", "REUSED": reused, "PROOF": proof, "GITHUB_SHA": SHA, "GITHUB_REPOSITORY": REPO}
+                ran = subprocess.run(["bash", "-c", step["run"]], env=env, capture_output=True, text=True, timeout=15)
+                self.assertEqual(ran.returncode == 0, allowed, (reused, proof))
+                self.assertEqual(f"scripts/release_test_plan.py --confirm --sha {SHA} --repo {REPO}" in ran.stdout, asked, (reused, proof))
 
     def test_only_a_tag_lookup_gets_a_token(self):
         plan = next(step for step in self.tests["jobs"]["plan"]["steps"] if step.get("id") == "plan")
