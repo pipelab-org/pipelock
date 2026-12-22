@@ -179,6 +179,9 @@ type reverseReceiptEffect struct {
 	cfg      *config.Config
 	options  receipt.EmitOpts
 	delivery *v3DeliveryWriter
+	// recheck returns a refusal when taint or airlock state changed while the
+	// admission waited on storage.
+	recheck func() *blockedRequestError
 }
 
 func roundTripReceiptEffect(base http.RoundTripper, req *http.Request) (*http.Response, error) {
@@ -195,6 +198,12 @@ func roundTripReceiptEffect(base http.RoundTripper, req *http.Request) (*http.Re
 		effect.delivery.admissionID = effect.owner.v3AdmissionReceiptID(token, effect.options.ActionID)
 	}
 	defer effect.owner.settleEffect(ctx, effect.options, token)
+	if effect.recheck != nil {
+		if refusal := effect.recheck(); refusal != nil {
+			refusal.receiptID = effect.owner.refuseAdmittedEffect(ctx, effect.options, token)
+			return nil, refusal
+		}
+	}
 	resp, err := base.RoundTrip(req)
 	effect.owner.confirmObservedEffect(ctx, effect.options, token, resp != nil)
 	return resp, err

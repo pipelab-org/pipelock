@@ -8,13 +8,17 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	v3 "github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -525,6 +529,128 @@ func TestReverseTaintRecheckedAfterRequiredReceipt(t *testing.T) {
 	if admitted == "" || !settled || !refused {
 		t.Fatalf("admitted=%q settled=%v refused=%v, want the intent closed and a taint refusal recorded", admitted, settled, refused)
 	}
+}
+
+// The v3 receipt path admits inside the transport, so it needs its own check
+// between the durable intent and the upstream send.
+func TestV3ReverseRecheckedAfterReceiptAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name, layer string
+		change      func(*SessionState)
+		code        blockreason.Reason
+	}{
+		{name: "unchanged"},
+		{name: "turns_hostile", layer: "taint_policy", code: blockreason.AuthorityMismatch, change: func(rec *SessionState) {
+			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+				URL: "https://untrusted.vendor.example/other", Kind: "forward_response", Level: session.TaintExternalHostile,
+			}, PromptHit: true})
+		}},
+		{name: "airlocked", layer: "airlock", code: blockreason.AirlockActive, change: func(rec *SessionState) {
+			rec.AirlockForScope(adaptiveScopeForHost("127.0.0.1")).ForceSetTier(config.AirlockTierHard)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var rec *SessionState
+			opened, written := false, false
+			createTemp := func(dir, pattern string) (v3.StreamFile, error) {
+				file, err := os.CreateTemp(dir, pattern)
+				if err != nil || opened {
+					return file, err
+				}
+				opened = true
+				// Write 1 opens the stream; write 2 is the upstream intent.
+				return &hookedStreamFile{File: file, at: 2, hook: func() {
+					written = true
+					if tc.change != nil {
+						tc.change(rec)
+					}
+				}}, nil
+			}
+			p, writer, dir, keys := newTestV3HTTPProxy(t, TransportReverse, true, createTemp, func(cfg *config.Config) {
+				cfg.SessionProfiling.Enabled = true
+				cfg.Airlock.Enabled = true
+				cfg.Taint.Enabled = true
+				cfg.Taint.Policy = config.ModeBalanced
+				cfg.DefaultAgentIdentity = ""
+				cfg.BindDefaultAgentIdentity = false
+			})
+			cfg := p.CurrentConfig()
+			var hits atomic.Int32
+			backend := newIPv4Server(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			}))
+			t.Cleanup(backend.Close)
+			target, err := url.Parse(backend.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			rp := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), audit.NewNop(), p.metrics, nil, nil, nil)
+			rp.SetOwnerProxy(p)
+			rec = p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+			observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://api.vendor.example"+ordinaryRecordPath, strings.NewReader(ordinaryPutBody))
+			req.RemoteAddr = testRemoteAddrReverse
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			if !written {
+				t.Fatal("fixture never reached the receipt write")
+			}
+			if tc.change == nil {
+				if w.Code != http.StatusOK || hits.Load() != 1 {
+					t.Fatalf("status=%d hits=%d body=%s, want allowed", w.Code, hits.Load(), w.Body)
+				}
+				return
+			}
+			if w.Code != http.StatusForbidden || hits.Load() != 0 {
+				t.Fatalf("status=%d hits=%d body=%s, want refusal before send", w.Code, hits.Load(), w.Body)
+			}
+			if got := w.Header().Get(blockreason.HeaderReason); got != string(tc.code) {
+				t.Fatalf("block reason=%q, want %q", got, tc.code)
+			}
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+			result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+			if err != nil || result.Verdict != "VALID" {
+				t.Fatalf("verification: %+v (%v)", result, err)
+			}
+			intent, refused := "", false
+			for _, a := range readV3TransportActions(t, dir) {
+				if a.EffectBoundary != boundaryUpstreamSend {
+					continue
+				}
+				switch a.Phase {
+				case "intent":
+					intent = a.ActionID
+				case "outcome":
+					refused = a.ActionID == intent && a.OutcomeClass == "not_released" && a.Verdict == config.ActionBlock
+				}
+			}
+			if intent == "" || !refused {
+				t.Fatalf("intent=%q refused=%v, want the admitted send closed as refused", intent, refused)
+			}
+			if got := w.Header().Get(blockreason.HeaderRecordedReceipt); got != intent {
+				t.Fatalf("recorded receipt=%q, want the refused action %q", got, intent)
+			}
+		})
+	}
+}
+
+type hookedStreamFile struct {
+	*os.File
+	writes, at int
+	hook       func()
+}
+
+func (f *hookedStreamFile) Write(data []byte) (int, error) {
+	f.writes++
+	n, err := f.File.Write(data)
+	if f.writes == f.at {
+		f.hook()
+	}
+	return n, err
 }
 
 const testRemoteAddrReverse = "192.0.2.1:1234"
