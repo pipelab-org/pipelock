@@ -171,10 +171,16 @@ func TestReadsRunRecords(t *testing.T) {
 		{"getRunRUNscript", false},
 		{"getRUNscriptRun", false},
 		// An interior coincidence is not a run word.
-		{"get_prune_run_history", true},
+		{"list_check_runs", true},
+		{"get_latest_build_run", true},
 		{"list_runs_for_workflow", true},
 		{"listWorkflowRunArtifacts", true},
-		// An unknown word after "run" could be an action.
+		// An unknown word on either side of "run" could be an action.
+		{"get_restart_run", false},
+		{"list_trigger_run", false},
+		{"read_script_run", false},
+		{"get_code_run", false},
+		{"get_prune_run_history", false},
 		{"get_run_restart", false},
 		{"get_run_script", false},
 		{"get_run_prune_history", false},

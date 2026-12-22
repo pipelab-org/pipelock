@@ -339,9 +339,9 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 
 	// "run" stops being exec evidence only for a plain read. Any sign of an
 	// effect in the same call, or arguments that can't be read, keeps the exec
-	// hold; exec arguments are checked again below.
+	// hold.
 	runWithEffect := actionclass.NameHasWord(toolName, "run") &&
-		((!parsed && argsJSON != "") || category == "write" || looksLikeWriteTool(name) ||
+		(chains.HasExecArguments(argsJSON) || category == "write" || looksLikeWriteTool(name) ||
 			hasWriteIntent(argsJSON) || hasMutatingNetworkIntent(argsJSON))
 	if looksLikeShellTool(toolName) || category == "exec" || runWithEffect {
 		if command := firstMutatingMCPCommand(argsJSON); command != "" {

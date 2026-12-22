@@ -225,32 +225,41 @@ func NameHasWord(name string, words ...string) bool {
 	return false
 }
 
-// runRecordWords may follow a run noun in a name that only reads run records.
-// Any other word there could name an action (get_run_restart), so it keeps the
-// name as exec evidence. A missing word costs a refusal, never a protection.
+// runNouns are the "run" words that name a record or a machine, not an action.
+var runNouns = []string{"run", "runs", "runner", "runners", "runtime", "runtimes", "runbook", "runbooks"}
+
+// runRecordWords are the only words allowed beside the leading read verb in a
+// name that reads run records. Any other word could name an action
+// (get_run_restart, get_restart_run) or be a joined spelling (runscript), so it
+// keeps the name as exec evidence. A missing word costs a refusal, never a
+// protection.
 var runRecordWords = map[string]struct{}{
-	"annotation": {}, "annotations": {}, "artifact": {}, "artifacts": {},
-	"attempt": {}, "attempts": {}, "conclusion": {}, "count": {}, "data": {},
-	"detail": {}, "details": {}, "duration": {}, "error": {}, "errors": {},
-	"event": {}, "events": {}, "group": {}, "groups": {}, "history": {},
-	"id": {}, "ids": {}, "info": {}, "job": {}, "jobs": {}, "label": {},
-	"labels": {}, "log": {}, "logs": {}, "metadata": {}, "metric": {},
-	"metrics": {}, "name": {}, "names": {}, "output": {}, "outputs": {},
-	"report": {}, "reports": {}, "result": {}, "results": {}, "state": {},
-	"status": {}, "statuses": {}, "step": {}, "steps": {}, "summary": {},
-	"tag": {}, "tags": {}, "timing": {}, "usage": {}, "version": {},
-	// Filters: list_runs_for_workflow, get_run_by_id.
-	"by": {}, "for": {}, "in": {}, "of": {}, "branch": {}, "commit": {},
-	"pipeline": {}, "project": {}, "repo": {}, "repository": {}, "user": {},
-	"workflow": {},
+	"actions": {}, "active": {}, "all": {}, "annotation": {}, "annotations": {},
+	"artifact": {}, "artifacts": {}, "attempt": {}, "attempts": {},
+	"branch": {}, "build": {}, "builds": {}, "by": {}, "check": {}, "ci": {},
+	"commit": {}, "completed": {}, "conclusion": {}, "count": {}, "current": {},
+	"data": {}, "detail": {}, "details": {}, "duration": {}, "error": {},
+	"errors": {}, "event": {}, "events": {}, "failed": {}, "for": {},
+	"group": {}, "groups": {}, "history": {}, "id": {}, "ids": {}, "in": {},
+	"info": {}, "job": {}, "jobs": {}, "label": {}, "labels": {}, "last": {},
+	"latest": {}, "log": {}, "logs": {}, "metadata": {}, "metric": {},
+	"metrics": {}, "name": {}, "names": {}, "nightly": {}, "of": {},
+	"output": {}, "outputs": {}, "pipeline": {}, "pipelines": {},
+	"previous": {}, "project": {}, "queued": {}, "recent": {}, "repo": {},
+	"report": {}, "reports": {}, "repository": {}, "result": {}, "results": {},
+	"run": {}, "runbook": {}, "runbooks": {}, "runner": {}, "runners": {},
+	"runs": {}, "runtime": {}, "runtimes": {}, "scheduled": {}, "state": {},
+	"status": {}, "statuses": {}, "step": {}, "steps": {}, "suite": {},
+	"summary": {}, "tag": {}, "tags": {}, "task": {}, "tasks": {}, "test": {},
+	"tests": {}, "timing": {}, "usage": {}, "user": {}, "version": {},
+	"workflow": {}, "workflows": {},
 }
 
 // ReadsRunRecords reports whether "run" in name is a noun, as in
 // get_run_status or list_pipeline_runs, so it is not evidence that the tool
-// executes something. The operation must lead with a read verb, use only the
-// listed run nouns, follow them only with record words, and contain no exec
-// word or joining word (get_and_run). A run word in the server prefix isn't
-// explained by the operation. Callers must still check the arguments.
+// executes something. The operation must lead with a read verb and use only
+// known record words after it. A run word in the server prefix isn't explained
+// by the operation. Callers must still check the arguments.
 func ReadsRunRecords(name string) bool {
 	operation := OperationName(name)
 	if NameHasWord(strings.TrimSuffix(name, operation), "run") {
@@ -270,35 +279,12 @@ func ReadsRunRecords(name string) bool {
 	default:
 		return false
 	}
-	// An acronym split can break a joined spelling such as RUNscript in two, so
-	// every "run" in the name must sit inside one word.
-	inWords := 0
-	for _, span := range spans {
-		inWords += strings.Count(span.word, "run")
-	}
-	if inWords != strings.Count(strings.ToLower(operation), "run") {
-		return false
-	}
 	found := false
 	for _, span := range spans[1:] {
-		switch span.word {
-		case "run", "runs", "runner", "runners", "runtime", "runtimes", "runbook", "runbooks":
-			found = true
-			continue
-		case "and", "then", "or", "to",
-			// Tool-chain exec and persist words. That matcher splits names on
-			// punctuation only, so it misses them in camelCase (getCmdRun).
-			"bash", "cmd", "command", "eval", "exec", "execute", "powershell",
-			"sh", "shell", "spawn", "terminal", "zsh",
-			"autostart", "cron", "crontab", "launchctl", "launchd", "systemctl", "systemd":
+		if _, known := runRecordWords[span.word]; !known {
 			return false
 		}
-		if NameHasWord(span.word, "run") {
-			return false
-		}
-		if _, known := runRecordWords[span.word]; found && !known {
-			return false
-		}
+		found = found || slices.Contains(runNouns, span.word)
 	}
 	return found
 }

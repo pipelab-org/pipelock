@@ -949,8 +949,11 @@ func TestClassifyTool_RunRecordArguments(t *testing.T) {
 		{"command", `{"params":{"arguments":{"command":"make build"}}}`, "exec"},
 		{"escaped key", `{"params":{"arguments":{"\u0063ommand":"make build"}}}`, "exec"},
 		{"nested in a list", `{"steps":[{"cmd":"make"}]}`, "exec"},
+		{"command vector", `{"args":["make","build"]}`, "exec"},
+		{"code", `{"code":"print(1)"}`, "exec"},
 		{"persistence", `{"input":"crontab -e"}`, "persist"},
 		{"unparsable", `{"id":`, "exec"},
+		{"large number", `{"id":1e400}`, "read"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
