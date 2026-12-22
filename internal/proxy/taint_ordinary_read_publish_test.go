@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -633,6 +634,59 @@ func TestV3ReverseRecheckedAfterReceiptAdmission(t *testing.T) {
 			}
 			if got := w.Header().Get(blockreason.HeaderRecordedReceipt); got != intent {
 				t.Fatalf("recorded receipt=%q, want the refused action %q", got, intent)
+			}
+		})
+	}
+}
+
+// Issuer history holds what the upstream receives, so a send refused after its
+// receipt was admitted must not be recorded, and a real send is recorded first.
+func TestV3ReverseRefusedSendLeavesNoIssuerHistory(t *testing.T) {
+	for _, refuse := range []bool{true, false} {
+		t.Run(map[bool]string{true: "refused", false: "sent"}[refuse], func(t *testing.T) {
+			p, _, _, _ := newTestV3HTTPProxy(t, TransportReverse, true, nil)
+			store := newIssuerQueryStore()
+			p.issuerCookieRuntime.Store(&issuerCookieRuntime{query: store})
+			target, err := url.Parse("https://api.vendor.example/")
+			if err != nil {
+				t.Fatal(err)
+			}
+			rp := NewReverseProxy(target, p.ConfigPtr(), p.ScannerPtr(), audit.NewNop(), p.metrics, nil, nil, nil)
+			rp.SetOwnerProxy(p)
+			entries := func() int {
+				store.mu.Lock()
+				defer store.mu.Unlock()
+				return store.sentEntries
+			}
+			sends, atSend := 0, 0
+			transport := &reverseSigningRoundTripper{rp: rp, base: roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+				sends, atSend = sends+1, entries()
+				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: http.NoBody, Request: req}, nil
+			})}
+			ctx := context.WithValue(t.Context(), ctxKeyReverseIssuerSend, reverseIssuerSend{cfg: p.CurrentConfig(), agent: "agent-one", clientIP: "192.0.2.1", actorAuth: envelope.ActorAuthBound})
+			ctx = context.WithValue(ctx, reverseReceiptEffectKey{}, reverseReceiptEffect{
+				owner: p, cfg: p.CurrentConfig(),
+				options: receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: TransportReverse, Method: http.MethodGet, Target: "https://api.vendor.example/"},
+				recheck: func() *blockedRequestError {
+					if refuse {
+						return &blockedRequestError{layer: "taint_policy", reason: "refused", code: blockreason.AuthorityMismatch}
+					}
+					return nil
+				},
+			})
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://api.vendor.example/items?seed=483920175566", nil)
+			resp, err := transport.RoundTrip(req)
+			if resp != nil {
+				_ = resp.Body.Close()
+			}
+			if refuse {
+				if err == nil || sends != 0 || entries() != 0 {
+					t.Fatalf("err=%v sends=%d history=%d, want a refusal with no history", err, sends, entries())
+				}
+				return
+			}
+			if err != nil || sends != 1 || atSend == 0 {
+				t.Fatalf("err=%v sends=%d history at send=%d, want history recorded before the send", err, sends, atSend)
 			}
 		})
 	}

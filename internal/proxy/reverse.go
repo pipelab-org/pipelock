@@ -2431,8 +2431,7 @@ func (t *reverseSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	if em == nil {
 		// No emitter was live at admission time - signing was off
 		// for this request. Forward unsigned.
-		t.recordIssuerSend(req)
-		return roundTripReceiptEffect(t.base, req)
+		return roundTripReceiptEffect(issuerSendTransport{t}, req)
 	}
 	opts, ok := req.Context().Value(ctxKeyReverseEnvelopeOpts).(envelope.BuildOpts)
 	if !ok {
@@ -2445,8 +2444,16 @@ func (t *reverseSigningRoundTripper) RoundTrip(req *http.Request) (*http.Respons
 	if err := em.InjectAndSign(req, body, opts); err != nil {
 		return nil, newEnvelopeBlockedRequest(err)
 	}
-	t.recordIssuerSend(req)
-	return roundTripReceiptEffect(t.base, req)
+	return roundTripReceiptEffect(issuerSendTransport{t}, req)
+}
+
+// issuerSendTransport records issuer history immediately before the send, so a
+// request refused during receipt admission or its recheck leaves none.
+type issuerSendTransport struct{ t *reverseSigningRoundTripper }
+
+func (s issuerSendTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	s.t.recordIssuerSend(req)
+	return s.t.base.RoundTrip(req)
 }
 
 // scanRequest reads and scans the request body for DLP patterns.
