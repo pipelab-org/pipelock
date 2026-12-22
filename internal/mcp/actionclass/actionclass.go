@@ -233,6 +233,7 @@ var runNouns = []string{"run", "runs", "runner", "runners", "runtime", "runtimes
 // (get_run_restart, get_restart_run) or be a joined spelling (runscript), so it
 // keeps the name as exec evidence. A missing word costs a refusal, never a
 // protection.
+// "output" is left out because it is publish evidence ("put"), a weaker hold.
 var runRecordWords = map[string]struct{}{
 	"actions": {}, "active": {}, "all": {}, "annotation": {}, "annotations": {},
 	"artifact": {}, "artifacts": {}, "attempt": {}, "attempts": {},
@@ -244,7 +245,7 @@ var runRecordWords = map[string]struct{}{
 	"info": {}, "job": {}, "jobs": {}, "label": {}, "labels": {}, "last": {},
 	"latest": {}, "log": {}, "logs": {}, "metadata": {}, "metric": {},
 	"metrics": {}, "name": {}, "names": {}, "nightly": {}, "of": {},
-	"output": {}, "outputs": {}, "pipeline": {}, "pipelines": {},
+	"pipeline": {}, "pipelines": {},
 	"previous": {}, "project": {}, "queued": {}, "recent": {}, "repo": {},
 	"report": {}, "reports": {}, "repository": {}, "result": {}, "results": {},
 	"run": {}, "runbook": {}, "runbooks": {}, "runner": {}, "runners": {},

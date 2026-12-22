@@ -18,7 +18,10 @@ func TestHasEffectArguments(t *testing.T) {
 		`{"id":1e400}`:                  false,
 		`{"path":"logs/1.txt"}`:         false,
 		`{"content":"x"}`:               false,
-		`{"method":"GET"}`:              false,
+		`{"owner":"a","repo":"b","run_id":7,"per_page":30,"status":"failed","description":"x"}`: false,
+		`{"httpMethod":"DELETE"}`:           true,
+		`{"filePath":"a","newContent":"b"}`: true,
+		`{"method":"GET"}`:                  false,
 		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"x","arguments":{"id":"42"}}}`: false,
 		`{"id":`:                           true,
 		`{"path":"a","content":"b"}`:       true,
@@ -27,7 +30,11 @@ func TestHasEffectArguments(t *testing.T) {
 		`{"steps":[{"CMD":"make"}]}`:       true,
 		`{"\u0063ode":"print(1)"}`:         true,
 	}
-	for _, keys := range [][]string{ExecArgumentKeys, OutboundArgumentKeys, codeArgumentKeys} {
+	spellings := []string{
+		"shellCommand", "command_line", "commandLine", "commandline", "commands", "bash_cmd", "script_path",
+		"kwargs", "sourceCode", "webhook_url", "formData", "requestBody", "upload-url",
+	}
+	for _, keys := range [][]string{ExecArgumentKeys, OutboundArgumentKeys, runEffectKeyWords, spellings} {
 		for _, key := range keys {
 			tests[fmt.Sprintf(`{"params":{"arguments":{%q:"x"}}}`, key)] = true
 		}

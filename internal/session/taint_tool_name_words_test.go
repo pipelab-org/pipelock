@@ -107,6 +107,8 @@ func TestReadNamedRunToolsAreNotExec(t *testing.T) {
 		{name: "camel case cmd word with read pin", tool: "getCmdRun", args: emptyArgs, pin: "read", want: session.ActionClassExec},
 		{name: "action before run", tool: "get_restart_run", args: emptyArgs, want: session.ActionClassExec},
 		{name: "persistence command", tool: "list_runners", args: `{"q":"crontab -e"}`, want: session.ActionClassExec},
+		{name: "output is not a record word", tool: "get_run_output", args: emptyArgs, want: session.ActionClassExec},
+		{name: "command key spelling", tool: "get_run_status", args: `{"shellCommand":"make build"}`, pin: "read", want: session.ActionClassExec},
 		{name: "command vector", tool: "listRunners", args: `{"args":["make","build"]}`, want: session.ActionClassExec},
 		{name: "code argument with read pin", tool: "list_runners", args: `{"code":"print(1)"}`, pin: "read", want: session.ActionClassExec},
 		{name: "action after run", tool: "get_run_restart", args: emptyArgs, want: session.ActionClassExec},

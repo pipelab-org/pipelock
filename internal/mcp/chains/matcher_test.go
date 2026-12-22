@@ -949,6 +949,7 @@ func TestClassifyTool_RunRecordArguments(t *testing.T) {
 		{"command", `{"params":{"arguments":{"command":"make build"}}}`, "exec"},
 		{"escaped key", `{"params":{"arguments":{"\u0063ommand":"make build"}}}`, "exec"},
 		{"nested in a list", `{"steps":[{"cmd":"make"}]}`, "exec"},
+		{"command key spelling", `{"command_line":"make build"}`, "exec"},
 		{"command vector", `{"args":["make","build"]}`, "exec"},
 		{"code", `{"code":"print(1)"}`, "exec"},
 		{"write", `{"path":"notes.txt","content":"x"}`, "exec"},

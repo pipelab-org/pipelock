@@ -19,9 +19,13 @@ var (
 	OutboundArgumentKeys = []string{"webhook", "endpoint", "payload", "request_body", "form_data", "upload"}
 )
 
-// codeArgumentKeys carry code or a command vector on run tools. They are too
-// common elsewhere to count as execution for every tool.
-var codeArgumentKeys = []string{"args", "code"}
+// runEffectKeyWords mark an argument key as carrying a command, code or
+// outbound data on a tool with "run" in its name. They match by word, so
+// shellCommand, command_line and webhook_url count too.
+var runEffectKeyWords = slices.Concat(ExecArgumentKeys, []string{
+	"args", "bash", "code", "exec",
+	"body", "endpoint", "payload", "upload", "webhook",
+})
 
 // IsMutatingMethod reports whether an HTTP method argument changes something.
 func IsMutatingMethod(method string) bool {
@@ -36,8 +40,8 @@ func IsMutatingMethod(method string) bool {
 // that carries them, show anything beyond a plain read: a command, code, a
 // write, a changing request method or outbound data. Arguments that can't be
 // parsed can't rule any of them out. It decides only whether a tool with "run"
-// in its name may stop counting as exec, so it is broader than the per-class
-// checks.
+// in its name may stop counting as exec, so it matches keys by word and is
+// broader than the per-class checks. A false match costs a refusal.
 func HasEffectArguments(raw string) bool {
 	if raw == "" {
 		return false
@@ -52,14 +56,13 @@ func HasEffectArguments(raw string) bool {
 		switch typed := value.(type) {
 		case map[string]any:
 			for key, child := range typed {
-				key = strings.ToLower(key)
 				method, isString := child.(string)
 				effect = effect ||
-					slices.Contains(ExecArgumentKeys, key) || slices.Contains(codeArgumentKeys, key) ||
-					slices.Contains(OutboundArgumentKeys, key) ||
-					(key == "method" && isString && IsMutatingMethod(method))
-				writePath = writePath || slices.Contains(WritePathKeys, key)
-				writeContent = writeContent || slices.Contains(WriteContentKeys, key)
+					NameHasWord(key, runEffectKeyWords...) ||
+					slices.Contains(OutboundArgumentKeys, strings.Join(SplitWords(key), "_")) ||
+					(NameHasWord(key, "method") && isString && IsMutatingMethod(method))
+				writePath = writePath || NameHasWord(key, WritePathKeys...)
+				writeContent = writeContent || NameHasWord(key, WriteContentKeys...)
 				walk(child)
 			}
 		case []any:
