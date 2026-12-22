@@ -82,6 +82,9 @@ jobs:
           digest-mismatch: error
           path: ${{ runner.temp }}/archive
 
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
       - name: Build the receipt harness
         run: go build -trimpath -o "$RUNNER_TEMP/receipt-load" ./scripts/receipt-load
 

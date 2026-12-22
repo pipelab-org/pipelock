@@ -184,7 +184,10 @@ class Check(unittest.TestCase):
             f"time.sleep(30)\n"
         )
         with mock.patch.object(rc, "HARNESS_SECONDS", 0.5), mock.patch.object(rc, "TIMEOUT_GRACE_SECONDS", 0.2):
+            started = time.monotonic()
             self.refused("did not finish", started=True)
+        # The child sleeps 30 seconds; waiting it out is not a cleanup.
+        self.assertLess(time.monotonic() - started, 15)
         self.assertTrue(got_term_file.exists(), "harness did not receive SIGTERM before SIGKILL")
         child_pid = int(child_pid_file.read_text())
         # Reap delay for kernel cleanup after SIGKILL to process group.
@@ -269,6 +272,9 @@ class Wiring(unittest.TestCase):
             "${{ runner.temp }}/receipt-check/run/*/result.json",
             "${{ runner.temp }}/receipt-check/run/*/proxy.log",
         ])
+        runs = [s.get("run", "") for s in job["steps"]]
+        self.assertLess(runs.index("bash scripts/ci-retry.sh go mod download"),
+                        next(i for i, run in enumerate(runs) if run.startswith("go build")))
         setup_go = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/setup-go@")]
         self.assertEqual(len(setup_go), 1)
         self.assertIs(setup_go[0]["with"]["cache"], False)
