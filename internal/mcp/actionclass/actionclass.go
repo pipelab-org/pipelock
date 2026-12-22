@@ -251,15 +251,14 @@ func ReadsRunRecords(name string) bool {
 	default:
 		return false
 	}
-	// An acronym split can hide a joined spelling such as RUNscript, so the
-	// unsplit tokens must not start or end with a run word the spans miss.
-	for token := range strings.FieldsFuncSeq(operation, isToolNameSeparator) {
-		if NameHasWord(strings.ToLower(token), "run") &&
-			!slices.ContainsFunc(toolNameWordSpans(token), func(span toolNameWordSpan) bool {
-				return NameHasWord(span.word, "run")
-			}) {
-			return false
-		}
+	// An acronym split can break a joined spelling such as RUNscript in two, so
+	// every "run" in the name must sit inside one word.
+	inWords := 0
+	for _, span := range spans {
+		inWords += strings.Count(span.word, "run")
+	}
+	if inWords != strings.Count(strings.ToLower(operation), "run") {
+		return false
 	}
 	found := false
 	for _, span := range spans[1:] {

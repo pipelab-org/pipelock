@@ -342,7 +342,7 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 	// again below.
 	runWithEffect := actionclass.NameHasWord(toolName, "run") &&
 		(category == "write" || looksLikeWriteTool(name) ||
-			hasWriteIntent(argsJSON) || hasMutatingNetworkMethod(argsJSON))
+			hasWriteIntent(argsJSON) || hasMutatingNetworkIntent(argsJSON))
 	if looksLikeShellTool(toolName) || category == "exec" || runWithEffect {
 		if command := firstMutatingMCPCommand(argsJSON); command != "" {
 			return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}

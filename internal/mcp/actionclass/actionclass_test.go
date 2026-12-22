@@ -168,6 +168,9 @@ func TestReadsRunRecords(t *testing.T) {
 		{"view:app:run", false},
 		// An acronym split must not hide a joined spelling.
 		{"get_run_RUNscript", false},
+		{"getRunRUNscript", false},
+		// An interior coincidence is not a run word.
+		{"get_run_prune_history", true},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {

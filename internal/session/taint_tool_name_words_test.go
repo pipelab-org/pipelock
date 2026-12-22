@@ -109,6 +109,8 @@ func TestReadNamedRunToolsAreNotExec(t *testing.T) {
 		{name: "persist pin", tool: "get_run_status", args: emptyArgs, pin: "persist", want: session.ActionClassExec},
 		{name: "secret path", tool: "get_run_status", args: `{"path":"/home/user/.ssh/id_rsa"}`, want: session.ActionClassSecret},
 		{name: "mutating method", tool: "get_run_status", args: `{"method":"DELETE"}`, want: session.ActionClassExec},
+		{name: "outbound payload", tool: "get_run_status", args: `{"payload":"x"}`, want: session.ActionClassExec},
+		{name: "outbound payload with read pin", tool: "get_run_status", args: `{"payload":"x"}`, pin: "read", want: session.ActionClassExec},
 		{name: "write word", tool: "get_run_update", args: emptyArgs, want: session.ActionClassExec},
 		{name: "write word with read pin", tool: "get_run_update", args: emptyArgs, pin: "read", want: session.ActionClassExec},
 		{name: "write arguments", tool: "get_run_status", args: `{"path":"notes.txt","content":"x"}`, want: session.ActionClassExec},
