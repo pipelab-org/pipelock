@@ -112,12 +112,18 @@ func TestObservedAccessExclusionsForHost(t *testing.T) {
 	}
 }
 
-func TestObservedV3Access(t *testing.T) {
+// The command walk is split in half to stay under CI's time limit for one test.
+func TestObservedV3AccessEven(t *testing.T) { checkObservedV3Access(t, 0) }
+func TestObservedV3AccessOdd(t *testing.T)  { checkObservedV3Access(t, 1) }
+
+func checkObservedV3Access(t *testing.T, half int) {
+	t.Helper()
 	root := cli.ExportRootCmd()
 	_, _, enterpriseErr := root.Find([]string{"dashboard", "serve"})
 	binary := buildAccessBinary(t, "pipelock", enterpriseErr == nil)
 	testreceipt.RunObservedAccessOracle(t, testreceipt.AccessOracle{
 		Root:     root,
+		Half:     &half,
 		MustOpen: []string{"posture emit", "verify-receipt", "mcp proxy", "run", "learn observe"},
 		Runtimes: []string{"mcp proxy", "run", "learn observe"},
 		Probes:   receiptCommandProbes(t, root),
