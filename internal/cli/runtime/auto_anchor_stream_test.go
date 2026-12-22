@@ -136,7 +136,7 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 		emitAutoAnchorReceipt(t, rig.emitter, target)
 	}
 	productionWalk := rig.monitor.walkFn
-	measure := func(walk func(string, string, recorder.SessionHistoryPrefix, func(receipt.Receipt) error) error, prefix uint64) uint64 {
+	measure := func(walk func(string, string, recorder.SessionHistoryPrefix, func(receipt.Receipt) error) error, prefix uint64) (overBefore, overAfter uint64) {
 		// The first GC moves pooled buffers into the sync.Pool victim cache.
 		// Drop them before the baseline so their later release cannot offset
 		// the live bytes retained by the walk.
@@ -144,7 +144,7 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 		runtime.GC()
 		var base runtime.MemStats
 		runtime.ReadMemStats(&base)
-		var peak uint64
+		var top uint64
 		count := 0
 		rig.monitor.walkFn = func(dir, sessionID string, bound recorder.SessionHistoryPrefix, consume func(receipt.Receipt) error) error {
 			return walk(dir, sessionID, bound, func(r receipt.Receipt) error {
@@ -153,9 +153,7 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 					runtime.GC()
 					var sample runtime.MemStats
 					runtime.ReadMemStats(&sample)
-					if sample.HeapAlloc > base.HeapAlloc {
-						peak = max(peak, sample.HeapAlloc-base.HeapAlloc)
-					}
+					top = max(top, sample.HeapAlloc)
 				}
 				return consume(r)
 			})
@@ -167,11 +165,18 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 		if count != size+1 || checkpoint.ReceiptCount != size+1 {
 			t.Fatalf("walked %d receipts, checkpoint count %d", count, checkpoint.ReceiptCount)
 		}
-		return peak
+		runtime.GC()
+		var after runtime.MemStats
+		runtime.ReadMemStats(&after)
+		over := func(baseline uint64) uint64 { return max(top, baseline) - baseline }
+		return over(base.HeapAlloc), over(after.HeapAlloc)
 	}
-	oldPeak := measure(materializedAutoAnchorTestWalk, 0)
-	newPeak := measure(productionWalk, 0)
-	seedPeak := measure(productionWalk, size/2)
+	// Work left by earlier tests can free its memory during a walk and hide
+	// what the control retains, so also compare it with the heap afterwards.
+	oldPeak, oldRetained := measure(materializedAutoAnchorTestWalk, 0)
+	oldPeak = max(oldPeak, oldRetained)
+	newPeak, _ := measure(productionWalk, 0)
+	seedPeak, _ := measure(productionWalk, size/2)
 	t.Logf("receipts=%d materialized_peak=%d streaming_peak=%d seed_peak=%d limit=%d bytes", size+1, oldPeak, newPeak, seedPeak, liveHeapLimit)
 	if oldPeak <= liveHeapLimit {
 		t.Fatal("measurement failed to detect materialized chain")
