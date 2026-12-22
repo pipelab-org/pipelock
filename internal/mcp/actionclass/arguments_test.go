@@ -42,10 +42,12 @@ func TestHasEffectArguments(t *testing.T) {
 	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "QUERY"} {
 		tests[fmt.Sprintf(`{"method":%q}`, method)] = true
 	}
+	isMarker := func(text string) bool { return text == "marker" }
+	tests[`{"input":["\u006darker"]}`] = true
 	for args, want := range tests {
 		t.Run(args, func(t *testing.T) {
 			t.Parallel()
-			if got := HasEffectArguments(args); got != want {
+			if got := HasEffectArguments(args, isMarker); got != want {
 				t.Fatalf("HasEffectArguments(%s) = %t, want %t", args, got, want)
 			}
 		})

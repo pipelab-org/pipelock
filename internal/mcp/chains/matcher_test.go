@@ -956,6 +956,7 @@ func TestClassifyTool_RunRecordArguments(t *testing.T) {
 		{"changing method", `{"method":"tools/call","params":{"arguments":{"method":"DELETE"}}}`, "exec"},
 		{"outbound payload", `{"payload":"x"}`, "exec"},
 		{"persistence", `{"input":"crontab -e"}`, "persist"},
+		{"escaped persistence", `{"input":"\u0063rontab -e"}`, "exec"},
 		{"unparsable", `{"id":`, "exec"},
 		{"large number", `{"id":1e400}`, "read"},
 	}

@@ -41,8 +41,9 @@ func IsMutatingMethod(method string) bool {
 // write, a changing request method or outbound data. Arguments that can't be
 // parsed can't rule any of them out. It decides only whether a tool with "run"
 // in its name may stop counting as exec, so it matches keys by word and is
-// broader than the per-class checks. A false match costs a refusal.
-func HasEffectArguments(raw string) bool {
+// broader than the per-class checks. A false match costs a refusal. textEffect
+// sees each decoded string, so a JSON escape can't hide text it looks for.
+func HasEffectArguments(raw string, textEffect func(string) bool) bool {
 	if raw == "" {
 		return false
 	}
@@ -54,6 +55,8 @@ func HasEffectArguments(raw string) bool {
 	var walk func(any)
 	walk = func(value any) {
 		switch typed := value.(type) {
+		case string:
+			effect = effect || textEffect(typed)
 		case map[string]any:
 			for key, child := range typed {
 				method, isString := child.(string)

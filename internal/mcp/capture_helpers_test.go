@@ -26,6 +26,13 @@ func TestCaptureMCPFrameActionClass_UsesToolArguments(t *testing.T) {
 	if got := captureMCPFrameActionClass("edit_file", methodToolsCall, `{"path":"/tmp/file","content":"x"}`); got != testActionWrite {
 		t.Fatalf("edit_file action_class = %q, want write", got)
 	}
+	// Capture follows the call's own arguments for a tool that reads run records.
+	if got := captureMCPFrameActionClass("get_run_status", methodToolsCall, `{"id":"42"}`); got != testActionRead {
+		t.Errorf("plain run read captured as %q, want read", got)
+	}
+	if got := captureMCPFrameActionClass("get_run_status", methodToolsCall, `{"command":"make build"}`); got != "delegate" {
+		t.Errorf("run command captured as %q, want delegate", got)
+	}
 }
 
 func TestCaptureMCPFrameActionClass_SecretFallsBackToToolVerb(t *testing.T) {
