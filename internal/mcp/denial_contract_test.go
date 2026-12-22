@@ -374,18 +374,21 @@ func loadDenialSource(t *testing.T, tags, platform string) denialSourcePackage {
 	return denialSourcePackage{files: files, info: info, fset: fset}
 }
 
-func TestMCPDenialSourceContract(t *testing.T) {
-	for _, platform := range []string{"linux", "darwin", "windows"} {
-		for _, tags := range []string{"", "enterprise"} {
-			t.Run(platform+"/tags="+tags, func(t *testing.T) {
-				pkg := loadDenialSource(t, tags, platform)
-				for _, file := range pkg.files {
-					for _, violation := range denialSourceViolations(file, pkg.info, pkg.fset) {
-						t.Error(violation)
-					}
+func TestMCPDenialSourceContractLinux(t *testing.T)   { checkDenialSourceContract(t, "linux") }
+func TestMCPDenialSourceContractDarwin(t *testing.T)  { checkDenialSourceContract(t, "darwin") }
+func TestMCPDenialSourceContractWindows(t *testing.T) { checkDenialSourceContract(t, "windows") }
+
+func checkDenialSourceContract(t *testing.T, platform string) {
+	t.Helper()
+	for _, tags := range []string{"", "enterprise"} {
+		t.Run("tags="+tags, func(t *testing.T) {
+			pkg := loadDenialSource(t, tags, platform)
+			for _, file := range pkg.files {
+				for _, violation := range denialSourceViolations(file, pkg.info, pkg.fset) {
+					t.Error(violation)
 				}
-			})
-		}
+			}
+		})
 	}
 }
 

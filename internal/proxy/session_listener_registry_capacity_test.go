@@ -107,31 +107,36 @@ func (l *capacityListener) sendBody(sessionID, body string) (int, string) {
 
 // Exercise the default unauthenticated partition as well as the authenticated
 // partition. Routing IDs cannot multiply a verified principal's state.
-func TestSessionEnforcementListenerRegistryFlood(t *testing.T) {
-	for _, principal := range []bool{false, true} {
-		t.Run(fmt.Sprintf("principal=%t", principal), func(t *testing.T) {
-			l, sm := startCapacityListener(t, config.Defaults().SessionProfiling.MaxSessions, principal, nil)
-			if status, body := l.send("victim", "read_file"); status != http.StatusOK || strings.Contains(body, `"error"`) {
-				t.Fatalf("positive control: %d %s", status, body)
-			}
-			if _, body := l.send("victim", "exec"); !strings.Contains(body, `"error"`) {
-				t.Fatal("tainted victim was not denied before flood")
-			}
-			// Rotate past the registry bound, as in the supplied listener reproduction.
-			for i := range 4100 {
-				status, body := l.sendBody(fmt.Sprintf("flood-%d", i), `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
-				if status != http.StatusOK {
-					t.Fatalf("notification %d: %d %s", i, status, body)
-				}
-			}
-			before := l.hits.Load()
-			if status, body := l.send("victim", "exec"); !strings.Contains(body, `"error"`) || l.hits.Load() != before {
-				t.Fatalf("victim lost enforcement after registry flood: %d upstream=%d %s", status, l.hits.Load()-before, body)
-			}
-			if principal && sm.Len() != 1 {
-				t.Fatalf("routing IDs multiplied authenticated state: %d", sm.Len())
-			}
-		})
+func TestSessionEnforcementListenerRegistryFloodAnonymous(t *testing.T) {
+	checkListenerRegistryFlood(t, false)
+}
+
+func TestSessionEnforcementListenerRegistryFloodPrincipal(t *testing.T) {
+	checkListenerRegistryFlood(t, true)
+}
+
+func checkListenerRegistryFlood(t *testing.T, principal bool) {
+	t.Helper()
+	l, sm := startCapacityListener(t, config.Defaults().SessionProfiling.MaxSessions, principal, nil)
+	if status, body := l.send("victim", "read_file"); status != http.StatusOK || strings.Contains(body, `"error"`) {
+		t.Fatalf("positive control: %d %s", status, body)
+	}
+	if _, body := l.send("victim", "exec"); !strings.Contains(body, `"error"`) {
+		t.Fatal("tainted victim was not denied before flood")
+	}
+	// Rotate past the registry bound, as in the supplied listener reproduction.
+	for i := range 4100 {
+		status, body := l.sendBody(fmt.Sprintf("flood-%d", i), `{"jsonrpc":"2.0","method":"notifications/initialized"}`)
+		if status != http.StatusOK {
+			t.Fatalf("notification %d: %d %s", i, status, body)
+		}
+	}
+	before := l.hits.Load()
+	if status, body := l.send("victim", "exec"); !strings.Contains(body, `"error"`) || l.hits.Load() != before {
+		t.Fatalf("victim lost enforcement after registry flood: %d upstream=%d %s", status, l.hits.Load()-before, body)
+	}
+	if principal && sm.Len() != 1 {
+		t.Fatalf("routing IDs multiplied authenticated state: %d", sm.Len())
 	}
 }
 
@@ -157,10 +162,32 @@ func TestSessionEnforcementListenerRegistryProtectedCapacity(t *testing.T) {
 			return nil
 		}
 	})
-	for i := range listenerRegistryCapacity {
-		if status, body := l.send(fmt.Sprintf("protected-%d", i), "read_file"); status != http.StatusOK || strings.Contains(body, `"error"`) {
-			t.Fatalf("protected client %d: %d %s", i, status, body)
+	admit := func(client capacityListener, i int) {
+		client.t.Helper()
+		if status, body := client.send(fmt.Sprintf("protected-%d", i), "read_file"); status != http.StatusOK || strings.Contains(body, `"error"`) {
+			client.t.Fatalf("protected client %d: %d %s", i, status, body)
 		}
+	}
+	// The first client must be the oldest. The rest fill in parallel, because
+	// thousands of requests in sequence are slow under the race detector.
+	admit(*l, 0)
+	const workers = 4
+	if !t.Run("fill", func(t *testing.T) {
+		for worker := range workers {
+			t.Run(fmt.Sprint(worker), func(t *testing.T) {
+				t.Parallel()
+				client := *l
+				client.t = t
+				for i := worker + 1; i < listenerRegistryCapacity; i += workers {
+					admit(client, i)
+				}
+			})
+		}
+	}) {
+		return
+	}
+	if got := sm.Len(); got != listenerRegistryCapacity {
+		t.Fatalf("filled %d protected clients, want %d", got, listenerRegistryCapacity)
 	}
 	before := l.hits.Load()
 	record.Store(true)
