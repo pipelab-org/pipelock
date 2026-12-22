@@ -3,6 +3,8 @@
 
 package scanner
 
+import "encoding/binary"
+
 // bytePairFilter records which adjacent byte pairs occur in one text, hashed
 // into 4096 bits. A literal of two or more bytes occurs in the text only if
 // every one of its adjacent pairs does, so a literal with an unrecorded pair is
@@ -17,9 +19,32 @@ func bytePairIndex(a, b byte) uint16 {
 }
 
 func (f *bytePairFilter) add(text string) {
+	if len(text) >= bytePairTableMinText {
+		f.addTable(text)
+		return
+	}
 	for i := 1; i < len(text); i++ {
 		idx := bytePairIndex(text[i-1], text[i])
 		f[idx>>6] |= 1 << (idx & 63)
+	}
+}
+
+// Below this length, setting bits directly costs less than folding a table.
+const bytePairTableMinText = 2048
+
+// addTable records the same pairs as add. Each pair stores one byte instead of
+// updating a shared word, so a store never waits for the previous one.
+func (f *bytePairFilter) addTable(text string) {
+	var seen [len(f) * 64]byte
+	pair := uint(text[0] & 63)
+	for i := 1; i < len(text); i++ {
+		pair = (pair<<6 | uint(text[i]&63)) & uint(len(seen)-1)
+		seen[pair] = 1
+	}
+	// The multiplier gathers eight 0-or-1 bytes into the top byte, in order.
+	for i := 0; i < len(seen); i += 8 {
+		marks := binary.LittleEndian.Uint64(seen[i:]) * 0x0102040810204080 >> 56
+		f[i>>6] |= marks << (i & 63)
 	}
 }
 

@@ -15,6 +15,7 @@ import (
 	"fmt"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -484,5 +485,36 @@ func TestDLPCompressedGzipMultiMemberBoundaryParity(t *testing.T) {
 				t.Fatalf("inbound DLP missed %s gzip phrase: %+v", tc.name, in)
 			}
 		})
+	}
+}
+
+func TestCompressionWalkKeepsParentsOnBothSidesOfTheShortBound(t *testing.T) {
+	w := &compressionWalk{ctx: t.Context()}
+	for _, size := range []int{0, 1, 32, compressionShortView - 1, compressionShortView, compressionShortView + 1, 4 * compressionShortView} {
+		text := strings.Repeat("\x01", size)
+		if got := w.parent(text); got != (compressionParent{}) {
+			t.Fatalf("size %d: unseen view has parent %+v", size, got)
+		}
+		w.remember(text, compressionParent{depth: 2, synthetic: true})
+		w.remember(text, compressionParent{depth: 1, raw: true})
+		if got, want := w.parent(text), (compressionParent{depth: 2, raw: true}); got != want {
+			t.Fatalf("size %d: parent %+v, want %+v", size, got, want)
+		}
+	}
+}
+
+func TestCompressionWalkBoundsShortParents(t *testing.T) {
+	w := &compressionWalk{ctx: t.Context()}
+	for i := range maxDecodeCandidates + 10 {
+		w.remember(strconv.Itoa(i), compressionParent{depth: i + 1})
+	}
+	if len(w.shortParents) != maxDecodeCandidates || len(w.parents) != 10 {
+		t.Fatalf("held %d texts and %d digests", len(w.shortParents), len(w.parents))
+	}
+	for _, i := range []int{0, maxDecodeCandidates - 1, maxDecodeCandidates, maxDecodeCandidates + 9} {
+		w.remember(strconv.Itoa(i), compressionParent{raw: true})
+		if got, want := w.parent(strconv.Itoa(i)), (compressionParent{depth: i + 1, raw: true}); got != want {
+			t.Fatalf("view %d: parent %+v, want %+v", i, got, want)
+		}
 	}
 }

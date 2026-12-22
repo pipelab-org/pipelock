@@ -120,6 +120,7 @@ type matchingView struct {
 	responseChainWidths             map[*syntax.Regexp]responseChainMeasuredWidth
 	responseChainRuns               *responseDeltaView
 	responseBuffers                 *responseViewBuffers
+	responseFilters                 *responsePairIndex
 	ready                           bool
 	windowMu                        sync.Mutex
 	windows                         map[windowMatchKey][][2]int

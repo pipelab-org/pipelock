@@ -241,7 +241,7 @@ func testBundledArenaLimits(t *testing.T) {
 		defer release()
 		shared := contextDecodes(ctx, false)
 		shared.arenaMu.Lock()
-		shared.syncArenaWindowHeld(sc, "joined", "short", "")
+		shared.syncArenaWindowHeld(sc, "joined", "short", "", 0)
 		shared.syncMatchingArenaHeld(sc, "aux", 1, text)
 		shared.syncMatchingArenaHeld(sc, "aux", 1, strings.Repeat("z", 300))
 		shared.arenaMu.Unlock()

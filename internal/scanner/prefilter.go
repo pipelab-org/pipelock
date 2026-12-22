@@ -317,12 +317,7 @@ func allNonEmptyStrings(values []string) []string {
 }
 
 func isASCIIString(value string) bool {
-	for i := range len(value) {
-		if value[i] >= 0x80 {
-			return false
-		}
-	}
-	return true
+	return asciiText(value)
 }
 
 // Generic credential-field words are common in benign URLs. They are safe as

@@ -47,6 +47,8 @@ type responseMatchMemo struct {
 	poolUsed    [matchingVowel + 1]bool
 	curKind     matchingTransform
 	curKindSet  bool
+	// undecodable is the last text a decode pass found no view in.
+	undecodable *responseDecodeVisit
 }
 
 func (m *responseMatchMemo) outboundError() error {
@@ -351,6 +353,7 @@ func (m *responseMatchMemo) matchPositioned(pf *responsePreFilter, patterns []*c
 	view.delta = delta
 	view.buffers = m.buffers
 	view.minBytes = m.memoMinBytes()
+	view.recordAbsent = m.literalPool != nil
 	result := matchPatternsPreFilteredWithMemo(remainingFilter, remaining, content, view)
 	view.outboundErr = nil
 	view.positions = nil

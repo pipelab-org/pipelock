@@ -65,10 +65,16 @@ type compressionWalk struct {
 	boundaryScans   int
 	issue           compressionIssue
 	// Only compressed paths and lossless binary transforms need state in the
-	// text graph. Digests keep metadata from pinning materialized or rejected views.
-	parents   map[[32]byte]compressionParent
-	attempted map[[32]byte]struct{}
+	// text graph. Digests keep metadata from pinning materialized or rejected
+	// views. The first maxDecodeCandidates short views are their own keys:
+	// hashing each twice cost more than decoding it.
+	parents      map[[32]byte]compressionParent
+	shortParents map[string]compressionParent // of at most compressionShortView bytes
+	attempted    map[[32]byte]struct{}
 }
+
+// compressionShortView bounds what one key of shortParents can pin.
+const compressionShortView = 1 << 10
 
 func (w *compressionWalk) candidatesExhausted() bool {
 	return w != nil && (len(w.attempted) >= maxDecodeCandidates || w.boundaryScans >= maxDecodeCandidates) && w.issue.limited
@@ -85,6 +91,11 @@ type compressionParent struct {
 }
 
 func (w *compressionWalk) parent(text string) compressionParent {
+	if len(text) <= compressionShortView {
+		if parent, ok := w.shortParents[text]; ok {
+			return parent
+		}
+	}
 	if len(w.parents) == 0 {
 		return compressionParent{}
 	}
@@ -92,16 +103,28 @@ func (w *compressionWalk) parent(text string) compressionParent {
 }
 
 func (w *compressionWalk) remember(text string, p compressionParent) {
+	if len(text) <= compressionShortView {
+		if _, ok := w.shortParents[text]; ok || len(w.shortParents) < maxDecodeCandidates {
+			if w.shortParents == nil {
+				w.shortParents = make(map[string]compressionParent)
+			}
+			rememberCompressionParent(w.shortParents, text, p)
+			return
+		}
+	}
 	if w.parents == nil {
 		w.parents = make(map[[32]byte]compressionParent)
 	}
-	key := sum256String(text)
-	if previous, ok := w.parents[key]; ok {
+	rememberCompressionParent(w.parents, sum256String(text), p)
+}
+
+func rememberCompressionParent[K comparable](parents map[K]compressionParent, key K, p compressionParent) {
+	if previous, ok := parents[key]; ok {
 		p.depth = max(p.depth, previous.depth)
 		p.raw = p.raw || previous.raw
 		p.synthetic = p.synthetic && previous.synthetic
 	}
-	w.parents[key] = p
+	parents[key] = p
 }
 
 func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspect.Result {
@@ -265,7 +288,7 @@ const compressionHeaderBytes = 512 // POSIX ustar and GNU tar first logical reco
 // Probe both RFC 4648 base32 alphabets, then admit only a complete encoding
 // that round-trips. The general DLP decoder intentionally recovers more views.
 func decodeCompressionBase32(text string) []byte {
-	if len(text) < rawBase32Standard.EncodedLen(2) {
+	if len(text) < rawBase32Standard.EncodedLen(2) || !compressionBase32Possible(text) {
 		return nil
 	}
 	var prefix [compressionHeaderBytes + 3]byte // Whole base32 groups.
@@ -295,10 +318,98 @@ func decodeCompressionBase32(text string) []byte {
 	return nil
 }
 
+// Encoded text shorter than this decodes to fewer bytes than the tar record
+// whose signature lies past the first two bytes.
+const compressionScreenMaxText = compressionHeaderBytes
+
+// carrierSymbolUnknown marks a byte whose effect on the decoder depends on
+// what follows: line breaks are skipped and padding ends the data.
+const (
+	carrierSymbolUnknown = 0xfe
+	carrierSymbolInvalid = 0xff
+)
+
+// carrierSymbols holds each byte's value in one alphabet, or one of the marks.
+func carrierSymbols(alphabets ...string) *[256]uint8 {
+	var table [256]uint8
+	for b := range table {
+		table[b] = carrierSymbolInvalid
+		if b >= utf8.RuneSelf || b == '=' || b == '\r' || b == '\n' {
+			table[b] = carrierSymbolUnknown
+		}
+	}
+	for _, alphabet := range alphabets {
+		for value := range len(alphabet) {
+			table[alphabet[value]] = uint8(value & 0x3f)
+		}
+	}
+	return &table
+}
+
+var (
+	carrierHexSymbols = carrierSymbols("0123456789abcdef", "0123456789ABCDEF")
+	// The two base64 alphabets differ only in how they spell 62 and 63.
+	carrierBase64Symbols = carrierSymbols(
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/",
+		"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_")
+	carrierBase32Symbols = [...]*[256]uint8{
+		carrierSymbols("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567", "abcdefghijklmnopqrstuvwxyz234567"),
+		carrierSymbols("0123456789ABCDEFGHIJKLMNOPQRSTUV", "0123456789abcdefghijklmnopqrstuv"),
+	}
+)
+
+// compressionCarrierPossible decodes the first two bytes text spells in hex
+// and base64. decodeCompressionCarrier returns bytes only when PrefixKind names
+// the decoded prefix, so text whose leading bytes start no wrapper decodes to
+// nothing in either form. An undecided symbol leaves the decision to the full
+// decoder.
+func compressionCarrierPossible(text string) bool {
+	if len(text) >= compressionScreenMaxText {
+		return true
+	}
+	h := carrierHexSymbols
+	if h0, h1 := h[text[0]], h[text[1]]; h0 < carrierSymbolUnknown && h1 < carrierSymbolUnknown && len(text) > 3 {
+		h2, h3 := h[text[2]], h[text[3]]
+		if h2 < carrierSymbolUnknown && h3 < carrierSymbolUnknown && fileinspect.PrefixPossible(h0<<4|h1, h2<<4|h3) {
+			return true
+		}
+	}
+	s := carrierBase64Symbols
+	s0, s1, s2 := s[text[0]], s[text[1]], s[text[2]]
+	switch {
+	case s0 == carrierSymbolUnknown || s1 == carrierSymbolUnknown || s2 == carrierSymbolUnknown:
+		return true
+	case s0 == carrierSymbolInvalid || s1 == carrierSymbolInvalid || s2 == carrierSymbolInvalid:
+		return false
+	}
+	return fileinspect.PrefixPossible(s0<<2|s1>>4, s1<<4|s2>>2)
+}
+
+// compressionBase32Possible is the same screen for decodeCompressionBase32,
+// which folds ASCII letters before decoding.
+func compressionBase32Possible(text string) bool {
+	if len(text) >= compressionScreenMaxText {
+		return true
+	}
+	for _, s := range carrierBase32Symbols {
+		s0, s1, s2, s3 := s[text[0]], s[text[1]], s[text[2]], s[text[3]]
+		if s0 == carrierSymbolUnknown || s1 == carrierSymbolUnknown || s2 == carrierSymbolUnknown || s3 == carrierSymbolUnknown {
+			return true
+		}
+		if s0 == carrierSymbolInvalid || s1 == carrierSymbolInvalid || s2 == carrierSymbolInvalid || s3 == carrierSymbolInvalid {
+			continue
+		}
+		if fileinspect.PrefixPossible(s0<<3|s1>>2, s1<<6|s2<<1|s3>>4) {
+			return true
+		}
+	}
+	return false
+}
+
 // decodeCompressionCarrier only allocates a full decode when its bounded
 // prefix matches a wrapper. A tar signature needs its complete first record.
 func decodeCompressionCarrier(text string) []byte {
-	if len(text) < base64.RawStdEncoding.EncodedLen(2) {
+	if len(text) < base64.RawStdEncoding.EncodedLen(2) || !compressionCarrierPossible(text) {
 		return nil
 	}
 	const headerBytes = 512          // POSIX ustar/GNU tar first logical record.

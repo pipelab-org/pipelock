@@ -21,6 +21,17 @@ import (
 // corroboratedCardMatches only adds enforcing evidence. It preserves labels
 // omitted from typed card joins without admitting unlabelled number joins.
 func (s *Scanner) corroboratedCardMatches(text string) []TextDLPMatch {
+	// On unescaped ASCII the raw digit count bounds every candidate.
+	// ForCardText only removes controls, IntegralView never evaluates
+	// exponents, and each keyed run joins disjoint values. This pass
+	// consumes no decode or assembly allowance.
+	if !strings.Contains(text, "\\") && asciiText(text) && !hasMinimumASCIIDigits(text, carddlp.MinDigits) {
+		return nil
+	}
+	return s.scanAllCorroboratedCards(text)
+}
+
+func (s *Scanner) scanAllCorroboratedCards(text string) []TextDLPMatch {
 	matches := s.scanCorroboratedCardView(text, "")
 	if json.Valid([]byte(text)) {
 		atoms := extract.AllStringsFromJSONResult(json.RawMessage(text)).Atoms

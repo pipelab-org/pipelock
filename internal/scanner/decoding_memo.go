@@ -115,6 +115,11 @@ type decodingMemo struct {
 	reassemblyPlan          *reassemblyPlan
 	reassemblySeen          map[string]int
 	reassemblyFindings      []TextDLPMatch
+	// inert, when set, lets decode return no views for a segment whose
+	// decoded views cannot match anything. It is unset for keyword scans, whose
+	// matches depend on which transforms ran.
+	inert        *inertVerdicts
+	inertTextLen int // length of the scanned text, which is never a segment
 
 	keywordPresence map[keywordPresenceKey]bool
 	keywordMode     bool
@@ -435,6 +440,7 @@ type sharedDecodes struct {
 	nonCardCleanSecret   bool
 	nonCardCleanSkipUser bool
 	nonCardCleanAssemB   int
+	inertVerdicts        *inertVerdicts // this message's, never another borrower's
 	work                 *sharedDLPWork // set only on non-pooled stores used by tests
 	beforePublish        func()         // test hook run before cache publication
 }
@@ -601,6 +607,7 @@ func (s *sharedDecodes) clearAllLocked() {
 	clear(s.laneViews)
 	s.nonCardCleanScanner = nil
 	s.nonCardCleanText = ""
+	s.inertVerdicts = nil
 }
 
 func (s *sharedDecodes) clearArenasLocked() {
@@ -1113,15 +1120,15 @@ func contextDecodes(ctx context.Context, pin bool) *sharedDecodes {
 	return s
 }
 
-func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix string) {
+func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix string, retained int) {
 	if !s.arenaMu.TryLock() {
 		return
 	}
 	defer s.arenaMu.Unlock()
-	s.syncArenaWindowHeld(sc, slot, joined, fixedSuffix)
+	s.syncArenaWindowHeld(sc, slot, joined, fixedSuffix, retained)
 }
 
-func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuffix string) {
+func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuffix string, retained int) {
 	if sc == nil || sc.reassemblyPlan == nil || len(joined) < 256 || len(joined) > maxAssembledPredecodeBytes {
 		return
 	}
@@ -1150,7 +1157,7 @@ func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuff
 		}
 		s.arenas[slot] = arena
 	}
-	rawL, rawR, ok := arena.SyncTail(joined)
+	rawL, rawR, ok := arena.syncTail(joined, retained)
 	if !ok {
 		return
 	}
@@ -1931,6 +1938,9 @@ func (m *decodingMemo) decodeRun(text string, includeURL bool, minPrefix, credit
 }
 
 func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefix, credit int, run, base *decodedRun) []decodedResult {
+	if m != nil && m.inert != nil && !m.keywordMode && len(text) < m.inertTextLen && m.scanCtx != nil && m.inert.inert(m.scanCtx, text) {
+		return nil
+	}
 	// A prior run is consumed once; record replaces it with this call's run.
 	prior := decodedRun{}
 	if run != nil {

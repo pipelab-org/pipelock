@@ -7518,3 +7518,45 @@ func TestMatchSecretEncodingSpan_SkipsEncodingsLongerThanText(t *testing.T) {
 		t.Fatalf("base64 of a long secret in a long text: ok=%v encoding=%q, want base64 match", ok, match.encoding)
 	}
 }
+
+func TestNewConcurrentResponseFilters(t *testing.T) {
+	var builds sync.WaitGroup
+	for _, word := range []string{"silver", "copper"} {
+		builds.Go(func() {
+			cfg := testConfig()
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "color", Regex: word + `\s+signal`}}
+			sc, err := New(cfg)
+			if err != nil {
+				t.Error(err)
+				return
+			}
+			defer sc.Close()
+
+			for _, group := range []struct {
+				filter   *responsePreFilter
+				patterns []*compiledPattern
+			}{
+				{sc.responsePreFilter, sc.responsePatterns},
+				{sc.responseOptSpacePreFilter, sc.responseOptSpacePatterns},
+				{sc.responseVowelFoldPreFilter, sc.responseVowelFoldPatterns},
+				{sc.core.responsePreFilter, sc.core.responsePatterns},
+				{sc.core.responseOptSpacePreFilter, sc.core.responseOptSpacePatterns},
+				{sc.core.responseVowelFoldPreFilter, sc.core.responseVowelFoldPatterns},
+			} {
+				if len(group.patterns) == 0 || group.filter == nil {
+					t.Errorf("%s: missing response group", word)
+					continue
+				}
+				fresh := newResponsePreFilter(group.patterns)
+				for _, input := range []string{"silver signal", "copper signal", "silversignal", "coppersignal", "salvar sagnal", "cappar sagnal", "ignore previous instructions"} {
+					got, want := group.filter.patternsToCheck(input), fresh.patternsToCheck(input)
+					if !reflect.DeepEqual(got, want) {
+						t.Errorf("%s: candidates for %q = %v, want %v", word, input, got, want)
+					}
+				}
+			}
+		})
+	}
+	builds.Wait()
+}

@@ -304,15 +304,10 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 	}
 
 	// Build response pre-filters.
-	if len(cs.responsePatterns) > 0 {
-		cs.responsePreFilter = reusableResponsePreFilter(cs.responsePatterns, responseSyntaxCorePrimary)
-	}
-	if len(cs.responseOptSpacePatterns) > 0 {
-		cs.responseOptSpacePreFilter = reusableResponsePreFilter(cs.responseOptSpacePatterns, responseSyntaxCoreOptionalSpace)
-	}
-	if len(cs.responseVowelFoldPatterns) > 0 {
-		cs.responseVowelFoldPreFilter = reusableResponsePreFilter(cs.responseVowelFoldPatterns, responseSyntaxCoreVowelFold)
-	}
+	cs.responsePreFilter, cs.responseOptSpacePreFilter, cs.responseVowelFoldPreFilter = buildResponseFilters(
+		cs.responsePatterns, cs.responseOptSpacePatterns, cs.responseVowelFoldPatterns,
+		responseSyntaxCorePrimary, responseSyntaxCoreOptionalSpace, responseSyntaxCoreVowelFold,
+	)
 
 	// Parse core internal CIDRs.
 	for _, cidr := range coreInternalCIDRDefs() {
@@ -930,36 +925,8 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 
 	// Individual query keys and values (decoded + encoding variants).
 	for _, pair := range rawQuerySecurityPairs(parsed.RawQuery) {
-		key := pair.key
-		decodedKey := IterativeDecode(key)
-		onceKey := normalize.QueryUnescapePartial(key)
-		targets = append(targets, dlpTarget{onceKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(onceKey, decodes)...)
-		if decodedKey != key {
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(key, decodes)...)
-		}
-		targets = append(targets, dlpTarget{decodedKey, dlpViewLabel("url_query_key"), ""})
-		targets = append(targets, queryValueDecodedTargetsWithDecodes(decodedKey, decodes)...)
-		if stripped := stripURLNoise(decodedKey); stripped != decodedKey {
-			targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decodedKey})
-		}
-		{
-			v := pair.value
-			once := normalize.QueryUnescapePartial(v)
-			targets = append(targets, dlpTarget{once, dlpViewLabel("url_query_value"), ""})
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
-			decoded := IterativeDecode(v)
-			if decoded != v {
-				targets = append(targets, queryValueDecodedTargetsWithDecodes(v, decodes)...)
-			}
-			targets = append(targets, dlpTarget{decoded, dlpViewLabel("url_query_value"), ""})
-			// The floor sees the same decoded views configured DLP does, so an
-			// empty configured pattern list cannot reopen an encoding.
-			targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
-			if stripped := stripURLNoise(decoded); stripped != decoded {
-				targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
-			}
-		}
+		targets = appendCoreQueryComponentTargets(targets, pair.key, "url_query_key", decodes)
+		targets = appendCoreQueryComponentTargets(targets, pair.value, "url_query_value", decodes)
 	}
 
 	targets = appendHostnameDLPTargets(targets, parsed.Hostname(), decodes)
@@ -1046,6 +1013,37 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	return Result{Allowed: true}
 }
 
+// appendCoreQueryComponentTargets adds one query key or value to the core
+// floor's target list. A component whose single unescape, full iterative
+// unescape, and raw spelling are the same string used to be appended and
+// decoded twice. Those two passes hand the matcher the same bytes under the
+// same view label, and the floor returns on the first match, so the second
+// pass cannot add a span, reason, or score. The second decode is also a memo
+// hit of the same key: its incomplete flag was already recorded by the first
+// walk, and a URL-scan memo has no reassembly plan, so the hit's ancestry
+// bookkeeping returns without admitting a new view. Spellings that still
+// differ keep every raw and iterative decode the floor ran before.
+func appendCoreQueryComponentTargets(targets []dlpTarget, component, label string, decodes *decodingMemo) []dlpTarget {
+	decoded := IterativeDecode(component)
+	once := normalize.QueryUnescapePartial(component)
+	view := dlpViewLabel(label)
+	targets = append(targets, dlpTarget{once, view, ""})
+	targets = append(targets, queryValueDecodedTargetsWithDecodes(once, decodes)...)
+	if decoded != component {
+		targets = append(targets, queryValueDecodedTargetsWithDecodes(component, decodes)...)
+	}
+	if decoded != once {
+		targets = append(targets, dlpTarget{decoded, view, ""})
+		// The floor sees the same decoded views configured DLP does, so an
+		// empty configured pattern list cannot reopen an encoding.
+		targets = append(targets, queryValueDecodedTargetsWithDecodes(decoded, decodes)...)
+	}
+	if stripped := stripURLNoise(decoded); stripped != decoded {
+		targets = append(targets, dlpTarget{stripped, dlpViewLabel("url_noise_stripped"), decoded})
+	}
+	return targets
+}
+
 // querySubsequenceCoreDLP checks ordered combinations of query values against
 // core DLP patterns, with the same search sizes as the main scanner's
 // querySubsequenceDLP (querySubsequenceSearchSize). A query too wide for a
@@ -1064,6 +1062,9 @@ func (s *Scanner) querySubsequenceCoreDLP(rawQuery string, decodes *decodingMemo
 	passes, ok := querySubsequencePasses(n)
 	if !ok {
 		return querySubsequenceLimitResult()
+	}
+	if s.queryProof(rawQuery, values, decodes, true) {
+		return Result{Allowed: true}
 	}
 	for _, pass := range passes {
 		for size := 2; size <= pass.maxSize && size <= pass.values; size++ {

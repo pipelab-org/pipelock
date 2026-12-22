@@ -700,6 +700,23 @@ func TestScanRequestField_CompressionContextAndCarriers(t *testing.T) {
 		}
 	})
 
+	t.Run("body_local_unreadable_upload", func(t *testing.T) {
+		s := cleanMemoScanner(t, nil)
+		corrupt := base64.StdEncoding.EncodeToString(gzipBytes("ordinary payload")[:12])
+		body := s.WithBodyFieldMemo(t.Context())
+		for range 2 {
+			ctx, reason := WithHTTPUploadCompression(body, 64<<10)
+			s.ScanRequestFieldForDLP(ctx, corrupt, corrupt)
+			s.ScanRequestFieldForInjection(ctx, corrupt)
+			if reason() == "" {
+				t.Fatal("missing unreadable upload")
+			}
+		}
+		scope, _ := cleanScanContext(body)
+		if len(scope.body.dlp)+len(scope.body.injection) != 0 {
+			t.Fatal("retained compression work")
+		}
+	})
 	t.Run("unreadable_upload_never_cached_and_records_reason_on_repeat", func(t *testing.T) {
 		s := cleanMemoScanner(t, nil)
 		corrupt := base64.StdEncoding.EncodeToString(gzipBytes("ordinary payload")[:12])
@@ -793,4 +810,71 @@ func TestScanRequestField_CompressionContextAndCarriers(t *testing.T) {
 			t.Fatalf("standalone injection scan missed uninspectable previously masked carrier: %+v", res)
 		}
 	})
+}
+
+func TestBodyFieldMemo(t *testing.T) {
+	s := cleanMemoScanner(t, nil)
+	other := cleanMemoScanner(t, nil)
+	ctx := s.WithBodyFieldMemo(t.Context())
+	scope, ok := cleanScanContext(ctx)
+	if !ok || scope.body == nil {
+		t.Fatal("missing body memo")
+	}
+	for _, text := range append(cleanMemoTexts(), "Résumé 世界", strings.Repeat("a", 63), strings.Repeat("b", 64), strings.Repeat("c", 65), base64.StdEncoding.EncodeToString([]byte(cleanMemoCredential()))) {
+		for _, card := range []string{"", text} {
+			want := other.ScanTextForDLPWithCardView(t.Context(), text, card)
+			for range 2 {
+				if got := s.ScanRequestFieldForDLP(ctx, text, card); !reflect.DeepEqual(got, want) {
+					t.Fatalf("DLP mismatch for %q", text)
+				}
+			}
+		}
+		want := other.ScanResponseOutbound(t.Context(), text)
+		for range 2 {
+			if got := s.ScanRequestFieldForInjection(ctx, text); !reflect.DeepEqual(got, want) {
+				t.Fatalf("injection mismatch for %q", text)
+			}
+		}
+	}
+	if s.CleanRequestFields() != 0 || len(scope.body.dlp) == 0 || len(scope.body.injection) == 0 {
+		t.Fatal("wrong cache scope")
+	}
+	if _, ok := scope.body.dlp[bodyDLPKey{cleanMemoProse, "", cleanScanFieldDLP}]; !ok {
+		t.Fatal("ordinary field not stored")
+	}
+	if _, ok := scope.body.injection[cleanMemoWording]; ok {
+		t.Fatal("warning retained")
+	}
+	if _, ok := scope.body.dlp[bodyDLPKey{cleanMemoCardFinding, cleanMemoCardFinding, cleanScanFieldDLP}]; ok {
+		t.Fatal("card finding retained")
+	}
+	other.ScanRequestFieldForDLP(ctx, "other scanner", "")
+	other.ScanRequestFieldForInjection(ctx, "other scanner")
+	if _, ok := scope.body.dlp[bodyDLPKey{"other scanner", "", cleanScanFieldDLP}]; ok {
+		t.Fatal("cross scanner DLP write")
+	}
+	if _, ok := scope.body.injection["other scanner"]; ok {
+		t.Fatal("cross scanner injection write")
+	}
+	next, _ := cleanScanContext(s.WithBodyFieldMemo(ctx))
+	if next.body == scope.body {
+		t.Fatal("reused a previous request")
+	}
+	bound := cleanMemoContext()
+	if s.WithBodyFieldMemo(bound) != bound {
+		t.Fatal("replaced bound scope")
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if got := s.ScanRequestFieldForDLP(canceled, cleanMemoProse, ""); !got.Incomplete || got.Clean {
+		t.Fatal("canceled scan served from memo")
+	}
+	for i := range 2 * bodyFieldLimit {
+		text := fmt.Sprintf("ordinary word %d", i)
+		s.ScanRequestFieldForDLP(ctx, text, "")
+		s.ScanRequestFieldForInjection(ctx, text)
+	}
+	if len(scope.body.dlp) != bodyFieldLimit || len(scope.body.injection) != bodyFieldLimit {
+		t.Fatal("body memo bound")
+	}
 }

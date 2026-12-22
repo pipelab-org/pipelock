@@ -86,6 +86,7 @@ func TestKnownValueWindowHitsMatchDirectScan(t *testing.T) {
 				lower[i] = spanTextView{text: strings.ToLower(view.text), viewLabel: lowerViewLabel(view.viewLabel)}
 			}
 			memo := newKnownValueWindowHits(views)
+			memo.projection = newKnownTextProjection(views, lower)
 			for _, secret := range s.fileSecrets {
 				windows := s.knownSecretWindows[secret]
 				ws, we, wl, wv, wok := indexKnownValueSubstring(secret, windows, views)
@@ -215,6 +216,9 @@ func TestKnownValueWindowHitsBoundedFallsBackToDirectScan(t *testing.T) {
 	}
 	if _, ok := memo.forIndex(s.knownSecretWindows[secret], views); ok {
 		t.Fatal("overflowed memo must keep refusing")
+	}
+	if start, end, _, ok := memo.indexWhole(secret, s.knownSecretWindows[secret], views); !ok || text[start:end] != secret {
+		t.Fatal("overflow must preserve the whole match")
 	}
 	ws, we, wl, wv, wok := indexKnownValueSubstring(secret, s.knownSecretWindows[secret], views)
 	gs, ge, gl, gv, gok := indexKnownValueSubstringWithHits(secret, s.knownSecretWindows[secret], views, memo)

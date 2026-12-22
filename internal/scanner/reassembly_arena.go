@@ -411,7 +411,7 @@ type codecArena struct {
 	lanes     [8]physDecodedLane
 	tracks    []shapeRunTrack
 	shapeList []*assembledShape
-	shapeOpen []uint8 // bit phys set iff tracks[sIdx*quantum+phys].open
+	shapeOpen []uint64 // byte phys is 0xff iff tracks[sIdx*quantum+phys].open
 
 	// Canonical ordered shape list per (patternSet, decoderOnly).
 	shapeRefs [textDLPCardPatterns + 1][2][]codecShapeRef
@@ -614,6 +614,10 @@ func (a *StreamPhaseArena) CanExtendTail(joined string) bool {
 // In steady-state streaming, this appends only the newly arrived bytes (O(|delta|)),
 // rebuilding cleanly once every ~110 KiB of appends (~1x per 1,100 events).
 func (a *StreamPhaseArena) SyncTail(joined string) (rawStart, rawEnd int, ok bool) {
+	return a.syncTail(joined, 0)
+}
+
+func (a *StreamPhaseArena) syncTail(joined string, retained int) (rawStart, rawEnd int, ok bool) {
 	if a == nil || a.failed || len(joined) > maxAssembledPredecodeBytes {
 		return 0, 0, false
 	}
@@ -627,6 +631,13 @@ func (a *StreamPhaseArena) SyncTail(joined string) (rawStart, rawEnd int, ok boo
 		if len(joined) >= len(cur) && string(cur) == joined[:len(cur)] {
 			overlapStart = a.head
 			overlapLen = len(cur)
+		} else if retained > 0 && retained <= len(cur) && retained <= len(joined) &&
+			string(cur[len(cur)-retained:]) == joined[:retained] {
+			// The caller's split is only a hint. Exact byte equality proves
+			// the active suffix supplies this prefix even when the retained
+			// part is shorter than the rolling search probe.
+			overlapStart = a.end - retained
+			overlapLen = retained
 		} else {
 			probeLen := min(len(joined), max(64, min(len(cur), len(joined)/2)))
 			minOff := max(0, len(cur)-len(joined))
@@ -1023,30 +1034,22 @@ func (a *StreamPhaseArena) ingestFrom(startRaw int) bool {
 			vi := int(v)
 			for sIdx, sh := range ca.shapeList {
 				mask := sh.masks[codec][posModQ][vi]
-				openMask := ca.shapeOpen[sIdx]
-				if mask == 0 && openMask == 0 {
-					continue
-				}
-				base := sIdx * c.quantum
-				for phys := range c.quantum {
-					bit := uint8(1) << uint(phys)
-					compat := (mask & (uint64(0xff) << uint(phys*8))) != 0
-					if !compat && openMask&bit == 0 {
-						continue
-					}
-					tr := &ca.tracks[base+phys]
-					tr.stepSymbol(symIdx, compat)
-					if tr.open {
-						openMask |= bit
-					} else {
-						openMask &^= bit
-						if len(tr.runs) >= phaseArenaMaxCuesPerLane {
-							a.failed = true
-							return false
-						}
+				// Each mask byte is 0xff for a compatible phase or zero.
+				// stepSymbol changes a track only when compatibility differs
+				// from its open state. Unchanged open tracks keep their start
+				// offset; unchanged closed tracks cannot finish a run.
+				changed := (ca.shapeOpen[sIdx] ^ mask) & shapeOnes
+				for changed != 0 {
+					phys := bits.TrailingZeros64(changed) / 8
+					changed &= changed - 1
+					tr := &ca.tracks[sIdx*c.quantum+phys]
+					tr.stepSymbol(symIdx, mask&(uint64(1)<<uint(phys*8)) != 0)
+					if !tr.open && len(tr.runs) >= phaseArenaMaxCuesPerLane {
+						a.failed = true
+						return false
 					}
 				}
-				ca.shapeOpen[sIdx] = openMask
+				ca.shapeOpen[sIdx] = mask
 			}
 		}
 		for (a.end >> 6) >= len(a.rawToSym64[codec]) {
@@ -1939,6 +1942,20 @@ func (w arenaWindowBinding) live() bool {
 // with joined (and optionally its trailing fixedSuffix) and registers both
 // views on the stream's sharedDecodes for the current event.
 func SyncStreamWindow(ctx context.Context, sc *Scanner, slot, joined, fixedSuffix string) {
+	syncStreamWindow(ctx, sc, slot, joined, fixedSuffix, 0)
+}
+
+// SyncAppendedStreamWindow registers a joined view and its new suffix.
+// The arena verifies the retained bytes against the previous window before
+// reusing its indexing work. All views still receive their ordinary scans.
+func SyncAppendedStreamWindow(ctx context.Context, sc *Scanner, slot, joined string, retained int) {
+	if retained < 0 || retained > len(joined) {
+		return
+	}
+	syncStreamWindow(ctx, sc, slot, joined, joined[retained:], retained)
+}
+
+func syncStreamWindow(ctx context.Context, sc *Scanner, slot, joined, fixedSuffix string, retained int) {
 	if sc == nil || sc.reassemblyPlan == nil || len(joined) < 256 || len(joined) > maxAssembledPredecodeBytes {
 		return
 	}
@@ -1947,5 +1964,5 @@ func SyncStreamWindow(ctx context.Context, sc *Scanner, slot, joined, fixedSuffi
 		return
 	}
 	defer shared.endScan()
-	shared.syncArenaWindow(sc, slot, joined, fixedSuffix)
+	shared.syncArenaWindow(sc, slot, joined, fixedSuffix, retained)
 }

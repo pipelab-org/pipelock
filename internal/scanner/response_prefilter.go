@@ -55,6 +55,7 @@ type responsePreFilterView struct {
 	minBytes          int
 	maxWindowRun      int
 	windowRunReady    bool
+	recordAbsent      bool
 }
 
 // newResponsePreFilter builds a pre-filter from response patterns.
@@ -111,6 +112,9 @@ func newResponsePreFilter(patterns []*compiledPattern) *responsePreFilter {
 		}
 		if pf.gates[i] == nil {
 			pf.alwaysRun = append(pf.alwaysRun, i)
+		} else {
+			need := pf.gates[i].floor()
+			pf.gates[i].need = &need
 		}
 		if key, eligible := responseNegativePatternKey(p); eligible {
 			if pf.allNegativeKeys == nil {
@@ -152,6 +156,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 	var view *responseFoldView
 	var forward *responseFoldView
 	hits := make([]int, 0, len(pf.gates))
+	have := newResponseGateHave(content)
 	for i, gate := range pf.gates {
 		if identical && cached.delta.isKnown(patterns[i]) {
 			continue
@@ -164,6 +169,9 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 				continue
 			}
 		}
+		if gate != nil && have.excludes(gate.need) {
+			continue
+		}
 		if !gateReady {
 			pairs = cached.prepareLegacy(content)
 			gateReady = true
@@ -175,6 +183,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 			if forward == nil {
 				forward = newResponseFoldView(content, pairs.ensureFolded())
 				forward.literals = cached.ensureMutableLiterals()
+				forward.index = cached.index
 			}
 			if pf.prefixes[i].provesEmpty(forward) {
 				continue
@@ -184,6 +193,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 			if forward == nil {
 				forward = newResponseFoldView(content, pairs.ensureFolded())
 				forward.literals = cached.ensureMutableLiterals()
+				forward.index = cached.index
 			}
 			allEmpty := true
 			for _, proof := range pf.companionProofs[i] {
@@ -204,6 +214,7 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 				// reversed fold equals the fold of the reversed text.
 				folded := pairs.ensureFolded()
 				view = newResponseFoldView(reverseResponseText(content), reverseResponseText(folded))
+				view.index = cached.index
 			}
 			if pf.proofs[i].provesEmpty(view) {
 				continue
@@ -214,7 +225,16 @@ func (pf *responsePreFilter) patternsToCheckWithMemo(content string, cached *res
 	return hits
 }
 
-type responsePairIndex struct{ raw, fold bytePairFilter }
+type responsePairIndex struct {
+	raw, fold           bytePairFilter
+	rawGrams, foldGrams responseGramFilter
+}
+
+// mayContainFolded reports whether the folded text may hold the probed
+// literal. A nil index proves nothing.
+func (x *responsePairIndex) mayContainFolded(probe responseLiteralProbe) bool {
+	return x == nil || x.fold.mayContain(probe.pairs) && x.foldGrams.mayContain(probe.grams)
+}
 
 func (view *responsePreFilterView) ensureMutableLiterals() responseLiteralMemo {
 	if view == nil {
@@ -259,6 +279,8 @@ func (view *responsePreFilterView) prepareLegacy(content string) responseGatePai
 		delta:   newResponseLiteralDelta(view.delta, content),
 		view:    view,
 		content: content,
+
+		recordAbsent: view.recordAbsent,
 	}
 	if view.literals == nil && len(content) >= minBytes && len(content) <= responseMemoMaxBytes {
 		hint := 0
