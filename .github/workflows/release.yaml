@@ -1612,7 +1612,9 @@ jobs:
           # otherwise, and installed copies update to the latest release. A
           # prerelease or a patch for an older line must not take it.
           make_latest="$(scripts/release-is-newest.sh "$GITHUB_REF_NAME")"
-          echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest}"
+          # A tag with a suffix, such as v1.2.3-beta.1, is labelled a prerelease.
+          case "$GITHUB_REF_NAME" in *-*) prerelease=true ;; *) prerelease=false ;; esac
+          echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest} prerelease=${prerelease}"
           # The downloaded bytes must hash to these GitHub-computed digests, so
           # what is checked is what this snapshot, and the one after
           # publication, names.
@@ -1620,7 +1622,7 @@ jobs:
           # A failed edit may still have published (a lost response), so any
           # failure is treated as unknown: the step tries to return the release
           # to draft and fails.
-          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false -f make_latest="$make_latest" > /dev/null; then
+          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest" > /dev/null; then
             state="$(withdraw)"
             echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
             exit 1

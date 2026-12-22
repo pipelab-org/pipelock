@@ -1603,12 +1603,12 @@ esac
         # Publication edits release 101 by ID and never by tag.
         code, log = run_fragment("101")
         self.assertEqual(code, 0, log)
-        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false -f make_latest=true", log)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false -F prerelease=false -f make_latest=true", log)
         # Only the newest stable version becomes the latest release.
-        for tag, public in (("v9.8.5", ("v9.9.9",)), ("v10.0.0-rc.1", ("v9.9.9",)), ("v0.1.0-rc.1", ())):
+        for tag, public, label in (("v9.8.5", ("v9.9.9",), "false"), ("v10.0.0-rc.1", ("v9.9.9",), "true"), ("v0.1.0-preview.1", (), "true")):
             code, log = run_fragment("101", tag_of_id=tag, tag_after=tag, tag=tag, public=public)
             self.assertEqual(code, 0, log)
-            self.assertIn("-F draft=false -f make_latest=false", log, tag)
+            self.assertIn(f"-F draft=false -F prerelease={label} -f make_latest=false", log, tag)
         # An unreadable release listing publishes nothing.
         code, log = run_fragment("101", public=None)
         self.assertNotEqual(code, 0)
@@ -1795,7 +1795,7 @@ esac
             self.assertIn(digest_name, input_checks)
         self.assertIn("^sha256:[a-f0-9]{64}$", input_checks)
 
-        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false -f make_latest="$make_latest" > /dev/null'
+        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false -F prerelease="$prerelease" -f make_latest="$make_latest" > /dev/null'
         verify_cmd = "go run ./cmd/pipelock-release-manifest --verify --manifest"
         promotion_steps = [
             script
