@@ -161,7 +161,7 @@ func TestServer_KillSwitch_RejectsSessionStartedDuringKill(t *testing.T) {
 	errC := make(chan error, 1)
 	go func() {
 		body, _ := json.Marshal(createReq{Code: "good"})
-		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(10*time.Second))
 		defer cancel()
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, ts.URL+RouteSession, bytes.NewReader(body))
 		if err != nil {
