@@ -255,6 +255,74 @@ func TestPathProofLeavesLineBreaksToScan(t *testing.T) {
 	}
 }
 
+// The checks remember automaton states by number. After an automaton started
+// over, a combination that shares a piece with an earlier one must not use them.
+func TestPathProofDropsStatesOfRestartedAutomaton(t *testing.T) {
+	s := inertTestScanner(t, false)
+	p := newPathProof(t.Context(), s.newInertVerdicts("", true, nil))
+	defer p.release()
+	shared := p.piece("https://garden.example/v1/notes/")
+	if !p.proves(piecePath{shared, p.piece("3f2a9c1d-77aa-4bcd-a123-0123456789ab")}) {
+		t.Fatal("the first combination is not proved")
+	}
+	if len(p.lazy.byProg) == 0 {
+		t.Fatal("no automaton was used")
+	}
+	for _, d := range p.lazy.byProg {
+		d.reset()
+		p.lazy.resets++
+	}
+	if !p.proves(piecePath{shared, p.piece("8b1e44d2-10ff-4aaa-a999-ba9876543210")}) {
+		t.Fatal("the search did not resume after a restart")
+	}
+}
+
+// A pattern whose automaton is full starts it over in the middle of a search.
+// The search must go on, and what it proves must still scan clean.
+func TestPathProofContinuesAfterFullAutomaton(t *testing.T) {
+	plain, screened := inertTestScanner(t, false), inertTestScanner(t, false)
+	plain.inertSegmentsOnce.Do(func() {}) // leaves the proofs unset
+	rng := testrand.New(7, 19)
+	resets, resumed, declined := 0, 0, 0
+	for range 40 {
+		pieces, parts := pathProofPieces(rng)
+		p := newPathProof(t.Context(), screened.newInertVerdicts("", true, nil))
+		reset := false
+		for i := range 60 {
+			if i%10 == 9 {
+				for _, d := range p.lazy.byProg { // the next new state overflows
+					if spare := lazyDFAMaxStates - len(d.nodes); spare > 0 {
+						d.nodes = append(d.nodes, make([]lazyDFANode, spare)...)
+						d.states = append(d.states, make([][receiptDFAColumns]uint16, spare)...)
+					}
+				}
+			}
+			path := piecePath{p.piece(pieces[rng.IntN(len(pieces))]), p.piece(pieces[rng.IntN(len(pieces))])}
+			if parts[1] != "" && i%4 == 0 {
+				path = piecePath{p.piece(parts[0]), p.piece(parts[1]), p.piece(parts[2] + "x")}
+			}
+			before := p.lazy.resets
+			clean := p.proves(path)
+			if p.lazy.resets != before {
+				resets, reset = resets+1, true
+			} else if clean && reset {
+				resumed++
+			}
+			if clean && !plain.scansClean(t.Context(), p.text(path)) {
+				t.Fatalf("proved %q clean after a restart, but the scan flags it", p.text(path))
+			}
+			if !clean {
+				declined++
+			}
+		}
+		p.release()
+	}
+	t.Logf("resets=%d resumed=%d declined=%d", resets, resumed, declined)
+	if resets < 5 || resumed < 100 {
+		t.Fatalf("vacuous corpus: resets=%d resumed=%d", resets, resumed)
+	}
+}
+
 // TestPathViewsMatchWholeText compares every view derived piece by piece with
 // the transform of the whole text, wherever the pieces were cut.
 func TestPathViewsMatchWholeText(t *testing.T) {

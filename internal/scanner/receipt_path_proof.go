@@ -215,10 +215,7 @@ func newPathProof(ctx context.Context, v *inertVerdicts) *pathProof {
 	if p.lazy, _ = c.lazy.Get().(*lazyDFAs); p.lazy == nil {
 		p.lazy = &lazyDFAs{}
 	}
-	p.resets = p.lazy.resets
-	p.patterns.step = p.stepPatterns
-	p.dotless.step = p.stepPatterns
-	p.compact.step = p.stepPatterns
+	p.restartPatterns()
 	p.cards.step = stepCardDigits
 	p.secrets.step = p.stepSecrets
 	p.seeds.step = p.stepSeeds
@@ -231,6 +228,15 @@ func newPathProof(ctx context.Context, v *inertVerdicts) *pathProof {
 		p.lanes[codec].step = p.laneStep(codec)
 	}
 	return p
+}
+
+// restartPatterns drops the memoized checks that hold automaton states. Those
+// numbers mean nothing once an automaton has filled up and started over.
+func (p *pathProof) restartPatterns() {
+	p.resets = p.lazy.resets
+	for _, check := range []*pathCheck[pathPatternState]{&p.patterns, &p.dotless, &p.compact} {
+		*check = pathCheck[pathPatternState]{step: p.stepPatterns}
+	}
 }
 
 func (p *pathProof) release() {
@@ -341,6 +347,9 @@ func (p *pathProof) text(path piecePath) string {
 func (p *pathProof) proves(path piecePath) bool {
 	if len(p.pieces) > 1<<15 {
 		return false
+	}
+	if p.lazy.resets != p.resets {
+		p.restartPatterns()
 	}
 	var stored [cleanTextMaxViews]piecePath
 	views := append(stored[:0], path)
@@ -719,6 +728,9 @@ func (p *pathProof) noteHits(state *pathPatternState) bool {
 }
 
 func (p *pathProof) cleanPatterns(check *pathCheck[pathPatternState], path piecePath) bool {
+	if p.lazy.resets != p.resets {
+		return false // an earlier check of this text started an automaton over
+	}
 	state, ok := check.run(p, path)
 	if !ok {
 		return false
