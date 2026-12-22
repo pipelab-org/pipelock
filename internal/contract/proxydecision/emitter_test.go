@@ -1244,7 +1244,7 @@ func TestConcurrentDurableDecisions(t *testing.T) {
 
 // A later write can fail and latch the emitter while an earlier decision waits
 // for its own confirmation. The earlier receipt is durable, so its caller must
-// be told so; only later decisions are refused.
+// be told so; only later decisions are refused. Health checks do not wait.
 func TestConfirmedDecisionSurvivesLaterFailure(t *testing.T) {
 	_, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
@@ -1257,6 +1257,8 @@ func TestConfirmedDecisionSurvivesLaterFailure(t *testing.T) {
 	t.Cleanup(func() { _ = rec.Close() })
 	em, _, _ := newTestEmitter(t, rec, nil)
 	syncing, confirm := make(chan struct{}), make(chan struct{})
+	release := sync.OnceFunc(func() { close(confirm) })
+	defer release()
 	rec.SetSyncForTest(func(f *os.File) error {
 		close(syncing)
 		<-confirm
@@ -1265,10 +1267,20 @@ func TestConfirmedDecisionSurvivesLaterFailure(t *testing.T) {
 	earlier := make(chan error, 1)
 	go func() { earlier <- em.EmitDurable(validDecision()) }()
 	<-syncing
+	health := make(chan error, 1)
+	go func() { health <- em.HealthError() }()
+	select {
+	case err := <-health:
+		if err != nil {
+			t.Fatalf("health before any failure = %v", err)
+		}
+	case <-time.After(testwait.Deadline(3 * time.Second)):
+		t.Fatal("a health check waits for an unconfirmed append")
+	}
 	em.mu.Lock()
 	em.healthErr = errTestRecorder
 	em.mu.Unlock()
-	close(confirm)
+	release()
 	if err := <-earlier; err != nil {
 		t.Fatalf("confirmed decision was refused: %v", err)
 	}

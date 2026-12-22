@@ -169,7 +169,7 @@ type Emitter struct {
 	eventID func() (string, error)
 	session string
 
-	// Durable appends share the gate until confirmation. Handoff, snapshots
+	// Durable appends share the gate until confirmation. Handoff, chain state
 	// and synchronous writes need the confirmed prefix and take it exclusively.
 	gate          sync.RWMutex
 	mu            sync.Mutex
@@ -242,12 +242,11 @@ func (e *Emitter) ChainState() (seq uint64, prevHash string) {
 
 // HealthError reports an uncertain write. A new emitter must not
 // resume from this chain head without reconciling the recorder's on-disk log.
+// It does not wait for unconfirmed appends, whose own callers get their result.
 func (e *Emitter) HealthError() error {
 	if e == nil {
 		return nil
 	}
-	e.gate.Lock()
-	defer e.gate.Unlock()
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.healthErr
