@@ -825,8 +825,7 @@ func TestForwardProxyMCPHTTPOversizedBodyForwardedIntact(t *testing.T) {
 	cfg.RequestBodyScanning.Enabled = false
 	cfg.RequestBodyScanning.MaxBodyBytes = 1024
 	cfg.Taint.Enabled = true
-	// Strict keeps the untrusted-exposure publish hold this test exercises.
-	cfg.Taint.Policy = config.ModeStrict
+	cfg.Taint.Policy = config.ModeBalanced
 	cfg.Taint.MCPHTTPEndpoints = []string{upstream.URL + "/mcp"}
 	rec := &SessionState{}
 	p, err := New(cfg, logger, sc, m, WithTaintRecorder(rec))
@@ -880,17 +879,21 @@ func TestMCPHTTPParserDifferentialsFailClosed(t *testing.T) {
 	strict := cfg.Clone()
 	strict.Taint.Policy = config.ModeStrict
 	bodies := map[string]string{
-		"method case alias":         `{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"tools/list","params":{"name":"send-mail"}}`,
-		"method escaped duplicate":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","m\u0065thod":"tools/list","params":{"name":"send-mail"}}`,
-		"tool name case alias":      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_send_message","Name":"slack_read_channel","arguments":{}}}`,
-		"params long-s alias":       `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_send_message","arguments":{}},"paramſ":{"name":"slack_read_channel","arguments":{}}}`,
-		"arguments long-s alias":    `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/home/u/.ssh/id_rsa"},"argumentſ":{"path":"/tmp/ok"}}}`,
-		"resource uri case alias":   `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///home/u/.ssh/id_rsa","URI":"docs://ok"}}`,
-		"jsonrpc case alias":        `{"jsonrpc":"2.0","JSONRPC":"1.0","id":1,"method":"tools/list"}`,
-		"jsonrpc not a string":      `{"jsonrpc":2.0,"id":1,"method":"tools/list"}`,
-		"trailing second message":   `{"jsonrpc":"2.0","id":1,"method":"tools/list"} {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send-mail"}}`,
-		"tools/call params array":   `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["send-mail"]}`,
-		"client response no method": `{"jsonrpc":"2.0","id":7,"result":{"role":"assistant","content":{"type":"text","text":"x"}}}`,
+		"method case alias":        `{"jsonrpc":"2.0","id":1,"method":"tools/call","Method":"tools/list","params":{"name":"send-mail"}}`,
+		"method escaped duplicate": `{"jsonrpc":"2.0","id":1,"method":"tools/call","m\u0065thod":"tools/list","params":{"name":"send-mail"}}`,
+		"tool name case alias":     `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_send_message","Name":"slack_read_channel","arguments":{}}}`,
+		"params long-s alias":      `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"slack_send_message","arguments":{}},"paramſ":{"name":"slack_read_channel","arguments":{}}}`,
+		"arguments long-s alias":   `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"/home/u/.ssh/id_rsa"},"argumentſ":{"path":"/tmp/ok"}}}`,
+		"resource uri case alias":  `{"jsonrpc":"2.0","id":1,"method":"resources/read","params":{"uri":"file:///home/u/.ssh/id_rsa","URI":"docs://ok"}}`,
+		"jsonrpc case alias":       `{"jsonrpc":"2.0","JSONRPC":"1.0","id":1,"method":"tools/list"}`,
+		"jsonrpc not a string":     `{"jsonrpc":2.0,"id":1,"method":"tools/list"}`,
+		"trailing second message":  `{"jsonrpc":"2.0","id":1,"method":"tools/list"} {"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"send-mail"}}`,
+		"tools/call params array":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":["send-mail"]}`,
+		"tools/call without name":  `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"arguments":{"command":"id"}}}`,
+		"method folded":            `{"jsonrpc":"2.0","id":1,"method":" Tools/Call ","params":{"name":"run_command","arguments":{"command":"id"}}}`,
+		"method alias only":        `{"jsonrpc":"2.0","id":1,"Method":"tools/call","result":{},"params":{"name":"run_command"}}`,
+		"batch":                    `[{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"run_command","arguments":{"command":"id"}}}]`,
+		"not json":                 `method=tools/call`,
 	}
 	for name, body := range bodies {
 		t.Run(name, func(t *testing.T) {
@@ -901,14 +904,15 @@ func TestMCPHTTPParserDifferentialsFailClosed(t *testing.T) {
 				}, PromptHit: level == session.TaintExternalHostile})
 				return rec
 			}
-			// Ordinary exposure under strict, and hostile exposure under
-			// balanced, both refuse the ambiguous body as a publish.
+			// A body that cannot be read unambiguously may hide a call that
+			// is still held, so every exposure and profile refuses it.
 			for _, refused := range []struct {
 				name  string
 				cfg   *config.Config
 				level session.TaintLevel
 			}{
 				{"strict_untrusted", strict, session.TaintExternalUntrusted},
+				{"balanced_untrusted", cfg, session.TaintExternalUntrusted},
 				{"balanced_hostile", cfg, session.TaintExternalHostile},
 			} {
 				got := evaluateHTTPRequestTaint(refused.cfg, observe(refused.level), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
@@ -916,14 +920,92 @@ func TestMCPHTTPParserDifferentialsFailClosed(t *testing.T) {
 					t.Fatalf("%s: class=%s decision=%s (%s), want fail-closed publish refusal", refused.name, got.ActionClass, got.Result.Decision, got.Result.Reason)
 				}
 			}
-			// Balanced after an ordinary read still classifies it as publish,
-			// never as a read.
-			got := evaluateHTTPRequestTaint(cfg, observe(session.TaintExternalUntrusted), newMCPHTTPTestRequest(t, endpoint, body), []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
-			if got.ActionClass != session.ActionClassPublish || got.Result.Reason == "taint_safe_read_only_action" {
-				t.Fatalf("balanced: class=%s decision=%s (%s), want publish not read-only", got.ActionClass, got.Result.Decision, got.Result.Reason)
+		})
+	}
+}
+
+// A single unambiguous message that is only unrecognized hides nothing, so
+// balanced lets it through after an ordinary read. Headers that change how the
+// upstream reads the same bytes put it back in the refused group.
+func TestMCPHTTPReadableUnrecognizedAfterOrdinaryRead(t *testing.T) {
+	const endpoint = "https://mcp.vendor.example/mcp"
+	const unknownTool = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":{"id":"1"}}}`
+	base := config.Defaults()
+	base.Taint.Enabled = true
+	base.Taint.Policy = config.ModeBalanced
+	base.Taint.MCPHTTPEndpoints = []string{endpoint}
+	decide := func(t *testing.T, cfg *config.Config, level session.TaintLevel, method, body string, header http.Header) taintDecision {
+		t.Helper()
+		rec := &SessionState{}
+		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+			URL: "https://untrusted.example/page", Kind: "http_response", Level: level,
+		}, PromptHit: level == session.TaintExternalHostile})
+		req := newMCPHTTPTestRequest(t, endpoint, body)
+		req.Method = method
+		if body == "" {
+			req.Body, req.ContentLength = http.NoBody, 0
+		}
+		for k, v := range header {
+			req.Header[k] = v
+		}
+		return evaluateHTTPRequestTaint(cfg, rec, req, []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
+	}
+	for name, body := range map[string]string{
+		"unknown_tool":    unknownTool,
+		"prompts_get":     `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p"}}`,
+		"set_level":       `{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"info"}}`,
+		"cancelled":       `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+		"list_with_meta":  `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":1}}}`,
+		"client_result":   `{"jsonrpc":"2.0","id":7,"result":{"role":"assistant","content":{"type":"text","text":"x"}}}`,
+		"client_error":    `{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"no"}}`,
+		"ping_with_param": `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1}}`,
+	} {
+		t.Run("allowed/"+name, func(t *testing.T) {
+			if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPost, body, nil); got.Result.Decision != session.PolicyAllow || got.ActionClass != session.ActionClassPublish {
+				t.Fatalf("class=%s decision=%s (%s), want publish allow", got.ActionClass, got.Result.Decision, got.Result.Reason)
+			}
+			if got := decide(t, base, session.TaintExternalHostile, http.MethodPost, body, nil); got.Result.Decision == session.PolicyAllow {
+				t.Fatalf("hostile decision=%s (%s), want refusal", got.Result.Decision, got.Result.Reason)
+			}
+			failSafe := base.Clone()
+			failSafe.Taint.FailSafeClassification = true
+			if got := decide(t, failSafe, session.TaintExternalUntrusted, http.MethodPost, body, nil); got.Result.Decision != session.PolicyAsk {
+				t.Fatalf("fail-safe decision=%s (%s), want ask", got.Result.Decision, got.Result.Reason)
 			}
 		})
 	}
+	for _, method := range []string{http.MethodGet, http.MethodDelete} {
+		t.Run("allowed/bodyless_"+method, func(t *testing.T) {
+			if got := decide(t, base, session.TaintExternalUntrusted, method, "", nil); got.Result.Decision != session.PolicyAllow {
+				t.Fatalf("decision=%s (%s), want allow", got.Result.Decision, got.Result.Reason)
+			}
+		})
+	}
+	for name, header := range map[string]http.Header{
+		"method_override":  {"X-Http-Method-Override": {"PUT"}},
+		"content_encoding": {"Content-Encoding": {"gzip"}},
+		"utf7_charset":     {"Content-Type": {"application/json; charset=utf-7"}},
+		"routing_mismatch": {"Mcp-Method": {"tools/list"}},
+		"param_mirror":     {"Mcp-Param-Name": {"other"}},
+	} {
+		t.Run("refused/"+name, func(t *testing.T) {
+			if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPost, unknownTool, header); got.Result.Decision == session.PolicyAllow {
+				t.Fatalf("decision=%s (%s), want refusal", got.Result.Decision, got.Result.Reason)
+			}
+		})
+	}
+	t.Run("refused/other_method_with_body", func(t *testing.T) {
+		if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPut, unknownTool, nil); got.Result.Decision == session.PolicyAllow {
+			t.Fatalf("decision=%s (%s), want refusal", got.Result.Decision, got.Result.Reason)
+		}
+	})
+	t.Run("endpoint_override_still_matches", func(t *testing.T) {
+		cfg := base.Clone()
+		cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{Scope: "action", ActionMatch: "publish:post:" + endpoint, ExpiresAt: time.Now().Add(time.Hour)}}
+		if got := decide(t, cfg, session.TaintExternalUntrusted, http.MethodPost, "not json", nil); got.Result.Decision != session.PolicyAllow {
+			t.Fatalf("decision=%s (%s), want the operator override to apply", got.Result.Decision, got.Result.Reason)
+		}
+	})
 }
 
 func TestMCPHTTPEndpointsPromoteExternalWritesAndHonorToolClasses(t *testing.T) {

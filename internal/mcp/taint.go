@@ -294,6 +294,11 @@ func (d *taintDecision) recordTaskReleaseRefusal(refusal string) string {
 }
 
 func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDecision, redirected bool) string {
+	// A redirect replaces the action that was admitted, so a publish allowed
+	// only as an observed one after ordinary exposure does not carry over.
+	if redirected && admitted.Result.Reason == session.TaintPublishObservedReason {
+		return session.TaintExternalPublishAfterUntrustedReason + " (a tool-policy redirect changes the destination)"
+	}
 	if admitted.taskAction.Digest == "" && !admitted.AfterHostileOverride {
 		state, ok := opts.Rec.(session.RiskState)
 		if !ok || state.RiskSnapshot().Level < session.TaintExternalHostile {

@@ -1542,6 +1542,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 		return false
 	}
+	var (
+		reverseTaint     taintDecision
+		denyReverseTaint func() bool
+	)
 	if rp.owner != nil {
 		actorAuth := resolvedIdentity.Auth
 		upstreamHost := rp.upstream.Hostname()
@@ -1640,8 +1644,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			reverseTaintRec = sess
 			retainedAirlockSessions = retainAirlockSessions(retainedAirlockSessions, sess)
 		}
-		if parsedTarget, perr := url.Parse(targetURL); perr == nil {
-			reverseTaint := evaluateHTTPTaint(cfg, reverseTaintRec, r.Method, parsedTarget, requestHasBody(r))
+		reverseTaintBody := requestHasBody(r)
+		denyReverseTaint = func() bool {
+			parsedTarget, perr := url.Parse(targetURL)
+			if perr != nil {
+				return false
+			}
+			reverseTaint = evaluateHTTPTaint(cfg, reverseTaintRec, r.Method, parsedTarget, reverseTaintBody)
 			if reverseTaint.Result.Decision == session.PolicyAsk || reverseTaint.Result.Decision == session.PolicyBlock {
 				rp.logger.LogTaintDecision(
 					newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}),
@@ -1687,13 +1696,17 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			switch reverseTaint.Result.Decision {
 			case session.PolicyBlock:
 				emitReverseTaintBlock(reverseTaint.Result.Reason)
-				return
+				return true
 			case session.PolicyAsk:
 				blockReason := taintAskRefusalReason(reverseTaint.Result.Reason)
 				setTaintUnavailableHintFor(w, blockReason, reverseTaint.ActionClass, session.TaintRemedyUnsupportedSurface)
 				emitReverseTaintBlock(blockReason)
-				return
+				return true
 			}
+			return false
+		}
+		if denyReverseTaint() {
+			return
 		}
 
 		// (3) Cross-request entropy: feed this request's outbound payloads and
@@ -1917,13 +1930,14 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		return
 	}
 
-	// Policy evaluation and CEE may change security state after the initial
-	// check. Reuse admission immediately before authorizing upstream delivery.
-	if denyReverseAirlock() {
+	// Policy evaluation, CEE and concurrent responses may change security state
+	// after the initial check. Reuse admission immediately before authorizing
+	// upstream delivery.
+	if denyReverseAirlock() || (denyReverseTaint != nil && denyReverseTaint()) {
 		return
 	}
 	reverseActionID := receipt.NewActionID()
-	reverseAllowReceipt := withReceiptShard(withReverseContractReceipt(receipt.EmitOpts{
+	reverseAllowOpts := receipt.EmitOpts{
 		ActionID:  reverseActionID,
 		Verdict:   config.ActionAllow,
 		Transport: TransportReverse,
@@ -1931,7 +1945,19 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		Target:    targetURL,
 		RequestID: requestID,
 		Agent:     agent,
-	}), selectedReceiptShard)
+	}
+	if denyReverseTaint != nil {
+		reverseAllowOpts.SessionTaintLevel = reverseTaint.Risk.Level.String()
+		reverseAllowOpts.SessionContaminated = reverseTaint.Risk.Contaminated
+		reverseAllowOpts.RecentTaintSources = reverseTaint.Risk.Sources
+		reverseAllowOpts.SessionTaskID = reverseTaint.Task.CurrentTaskID
+		reverseAllowOpts.SessionTaskLabel = reverseTaint.Task.CurrentTaskLabel
+		reverseAllowOpts.AuthorityKind = reverseTaint.Authority.String()
+		reverseAllowOpts.TaintDecision = reverseTaint.Result.Decision.String()
+		reverseAllowOpts.TaintDecisionReason = reverseTaint.Result.Reason
+		reverseAllowOpts.TaskOverrideApplied = reverseTaint.TaskOverrideApplied
+	}
+	reverseAllowReceipt := withReceiptShard(withReverseContractReceipt(reverseAllowOpts), selectedReceiptShard)
 	if rp.legacyReceiptsRequired(cfg) {
 		// Pin the v2 proxy_decision policy hash to the admission snapshot
 		// (cfg == snap.cfg), not a possibly-reloaded rp.cfgPtr. The v2

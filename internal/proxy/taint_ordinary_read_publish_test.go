@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -360,6 +361,10 @@ func TestTaintOrdinaryReadMCPHTTPEndpointForward(t *testing.T) {
 	if got := rec.RiskSnapshot().Level; got != session.TaintExternalUntrusted {
 		t.Fatalf("recorded taint level=%s, want %s", got, session.TaintExternalUntrusted)
 	}
+	// The same session cannot hide an exec call in a duplicate-key body.
+	if status, upstreamN := send(`{"jsonrpc":"2.0","id":3,"method":"tools/list","method":"tools/call","params":{"name":"run_command","arguments":{"command":"id"}}}`); status != http.StatusForbidden || upstreamN != 0 {
+		t.Fatalf("ambiguous body: status=%d upstream=%d, want 403/0", status, upstreamN)
+	}
 	rec.ObserveRisk(session.ClassifyMCPResponseFindings("fixture-evidence", true,
 		[]session.HostileFindingKind{session.FindingInspectionIncomplete}).WithContentFindingsAsWarnings())
 	for _, body := range calls {
@@ -368,3 +373,84 @@ func TestTaintOrdinaryReadMCPHTTPEndpointForward(t *testing.T) {
 		}
 	}
 }
+
+// Exposure that turns hostile after the first check must still stop a reverse
+// request, and an allowed one must record the exposure it was released under.
+func TestReverseTaintRecheckedBeforeSendAndRecorded(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		hostile bool
+	}{{"stays_ordinary", false}, {"turns_hostile", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			cfg.SessionProfiling.Enabled = true
+			cfg.RequestBodyScanning.Enabled = false
+			// Reverse writes an allow receipt only when receipts are required.
+			cfg.FlightRecorder.RequireReceipts = true
+			cfg.CrossRequestDetection.Enabled = true
+			cfg.CrossRequestDetection.EntropyBudget.Enabled = true
+			cfg.CrossRequestDetection.EntropyBudget.BitsPerWindow = 1 << 20
+			cfg.CrossRequestDetection.EntropyBudget.WindowMinutes = 5
+			cfg.CrossRequestDetection.EntropyBudget.Action = config.ActionBlock
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = config.ModeBalanced
+			var hits atomic.Int32
+			rp, p, _, dir, closeRecorder, _ := newReverseParityHarnessWithReceipts(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+			observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+			// The body is first read after the initial taint check.
+			body := &onReadBody{Reader: strings.NewReader(ordinaryPutBody), onRead: func() {
+				if tc.hostile {
+					rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+						URL: "https://untrusted.vendor.example/other", Kind: "forward_response", Level: session.TaintExternalHostile,
+					}, PromptHit: true})
+				}
+			}}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://api.vendor.example"+ordinaryRecordPath, body)
+			req.ContentLength = int64(len(ordinaryPutBody))
+			req.RemoteAddr = testRemoteAddrReverse
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			if !body.read {
+				t.Fatal("fixture body was never read")
+			}
+			closeRecorder()
+			if tc.hostile {
+				if w.Code != http.StatusForbidden || hits.Load() != 0 {
+					t.Fatalf("status=%d hits=%d body=%s, want refusal before send", w.Code, hits.Load(), w.Body)
+				}
+				return
+			}
+			if w.Code != http.StatusOK || hits.Load() != 1 {
+				t.Fatalf("status=%d hits=%d body=%s, want allowed", w.Code, hits.Load(), w.Body)
+			}
+			for _, r := range extractReceiptsFromDir(t, dir) {
+				if a := r.ActionRecord; a.Verdict == config.ActionAllow && a.SessionTaintLevel == session.TaintExternalUntrusted.String() && a.TaintDecisionReason == session.TaintPublishObservedReason {
+					return
+				}
+			}
+			t.Fatal("no reverse allow receipt records the ordinary exposure")
+		})
+	}
+}
+
+const testRemoteAddrReverse = "192.0.2.1:1234"
+
+type onReadBody struct {
+	io.Reader
+	onRead func()
+	read   bool
+}
+
+func (b *onReadBody) Read(p []byte) (int, error) {
+	if !b.read {
+		b.read = true
+		b.onRead()
+	}
+	return b.Reader.Read(p)
+}
+
+func (b *onReadBody) Close() error { return nil }

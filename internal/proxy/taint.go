@@ -517,17 +517,27 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 			HasUserinfo: parsedURL.User != nil,
 		})
 		decision.ActionClass = classified.Class
+		decision.Sensitivity = classified.Sensitivity
+		classifiedConfident = classified.Confident
 		if cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) {
 			decision.ActionClass = session.ActionClassPublish
+			if body {
+				// The call was not classified. If the message could not be read
+				// unambiguously either, it may hide an exec, secret or protected
+				// call, so treat its target as protected, as unparsed tool
+				// arguments are elsewhere.
+				classifiedConfident = false
+				if !mcpClass.Readable {
+					decision.Sensitivity = session.SensitivityProtected
+				}
+			}
 		}
-		decision.Sensitivity = classified.Sensitivity
 		decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
 		legacyRef = decision.ActionRef
 		if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
 			legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
 		}
 		decision.LegacyActionRef = legacyRef
-		classifiedConfident = classified.Confident
 	}
 	decision.Result = session.PolicyMatrix{Profile: cfg.Taint.Policy}.EvaluateWithOptions(
 		decision.Risk.Level, decision.ActionClass, decision.Sensitivity, decision.Authority,
