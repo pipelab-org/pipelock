@@ -73,3 +73,55 @@ func TestToolNameWordsNotSubstrings(t *testing.T) {
 		})
 	}
 }
+
+// "run" is a noun in names that read run records. Such a name must classify
+// like any other read-named tool, while every other kind of execution evidence
+// still wins.
+func TestReadNamedRunToolsAreNotExec(t *testing.T) {
+	t.Parallel()
+
+	const emptyArgs = `{}`
+	cases := []struct {
+		name string
+		tool string
+		args string
+		pin  string
+		want session.ActionClass
+	}{
+		{name: "status", tool: "get_run_status", args: `{"id":"42"}`, want: session.ActionClassRead},
+		{name: "camel case", tool: "getRunStatus", args: emptyArgs, want: session.ActionClassRead},
+		{name: "plural", tool: "list_pipeline_runs", args: emptyArgs, want: session.ActionClassRead},
+		{name: "namespaced", tool: "mcp__ci__get_workflow_run", args: emptyArgs, want: session.ActionClassRead},
+		{name: "runners", tool: "list_runners", args: emptyArgs, want: session.ActionClassRead},
+		{name: "read pin", tool: "get_run_status", args: emptyArgs, pin: "read", want: session.ActionClassRead},
+
+		{name: "run verb", tool: "run_report", args: emptyArgs, want: session.ActionClassExec},
+		{name: "run verb with read pin", tool: "run_report", args: emptyArgs, pin: "read", want: session.ActionClassExec},
+		{name: "second operation", tool: "get_and_run", args: emptyArgs, want: session.ActionClassExec},
+		{name: "server prefix", tool: "mcp__run__get_run_status", args: emptyArgs, want: session.ActionClassExec},
+		{name: "shell word", tool: "get_run_shell", args: emptyArgs, want: session.ActionClassExec},
+		{name: "command word", tool: "get_run_command", args: emptyArgs, want: session.ActionClassExec},
+		{name: "execute word", tool: "get_run_execute", args: emptyArgs, want: session.ActionClassExec},
+		{name: "spawn word", tool: "list_runs_spawn", args: emptyArgs, want: session.ActionClassExec},
+		{name: "command argument", tool: "get_run_status", args: `{"command":"make build"}`, want: session.ActionClassExec},
+		{name: "command argument with read pin", tool: "get_run_status", args: `{"command":"make build"}`, pin: "read", want: session.ActionClassExec},
+		{name: "exec pin", tool: "get_run_status", args: emptyArgs, pin: "exec", want: session.ActionClassExec},
+		{name: "persist pin", tool: "get_run_status", args: emptyArgs, pin: "persist", want: session.ActionClassExec},
+		{name: "secret path", tool: "get_run_status", args: `{"path":"/home/user/.ssh/id_rsa"}`, want: session.ActionClassSecret},
+		{name: "mutating method", tool: "get_run_status", args: `{"method":"DELETE"}`, want: session.ActionClassPublish},
+		{name: "write word", tool: "get_run_update", args: emptyArgs, want: session.ActionClassWrite},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			opts := session.ClassificationOptions{}
+			if tc.pin != "" {
+				opts.MCPToolClasses = map[string]string{tc.tool: tc.pin}
+			}
+			got := session.ClassifyMCPToolCallWithOptions(tc.tool, tc.args, nil, nil, opts)
+			if got.Class != tc.want {
+				t.Fatalf("class = %s, want %s", got.Class, tc.want)
+			}
+		})
+	}
+}

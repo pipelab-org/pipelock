@@ -1190,8 +1190,10 @@ func firstSecretPath(values []string) string {
 
 func looksLikeShellTool(name string) bool {
 	// Whole words only. "run" inside "prune" is not a shell tool, and a read
-	// pin still cannot hide a real shell word such as run_shell.
-	return actionclass.NameHasWord(name, "bash", "shell", "exec", "command", "terminal", "run")
+	// pin still cannot hide a real shell word such as run_shell. "run" alone is
+	// not evidence when it names the records being read, as in get_run_status.
+	return actionclass.NameHasWord(name, "bash", "shell", "exec", "command", "terminal") ||
+		(actionclass.NameHasWord(name, "run") && !actionclass.ReadsRunRecords(name))
 }
 
 func looksLikeWriteTool(name string) bool {

@@ -225,6 +225,43 @@ func NameHasWord(name string, words ...string) bool {
 	return false
 }
 
+// ReadsRunRecords reports whether "run" in name is a noun, as in
+// get_run_status or list_pipeline_runs, so it is not evidence that the tool
+// executes something. The operation must lead with a read verb, use only the
+// listed run nouns, and contain no joining word that could introduce a second
+// operation (get_and_run). A run word in the server prefix isn't explained by
+// the operation. Callers must still check every other kind of execution
+// evidence.
+func ReadsRunRecords(name string) bool {
+	operation := OperationName(name)
+	if NameHasWord(strings.TrimSuffix(name, operation), "run") {
+		return false
+	}
+	spans := toolNameWordSpans(operation)
+	if len(spans) == 0 {
+		return false
+	}
+	switch spans[0].word {
+	case "get", "list", "read", "show", "view", "describe", "search", "find":
+	default:
+		return false
+	}
+	found := false
+	for _, span := range spans[1:] {
+		switch span.word {
+		case "run", "runs", "runner", "runners", "runtime", "runtimes", "runbook", "runbooks":
+			found = true
+		case "and", "then", "or", "to":
+			return false
+		default:
+			if NameHasWord(span.word, "run") {
+				return false
+			}
+		}
+	}
+	return found
+}
+
 func isToolNameSeparator(r rune) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }

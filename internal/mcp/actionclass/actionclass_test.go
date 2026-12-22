@@ -123,3 +123,52 @@ func TestHasPublishNameEvidenceAndFallbackAtLeastWrite(t *testing.T) {
 		})
 	}
 }
+
+func TestReadsRunRecords(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		want bool
+	}{
+		{"get_run_status", true},
+		{"getRunStatus", true},
+		{"list-pipeline-runs", true},
+		{"mcp__ci__get_workflow_run", true},
+		{"ci.search_runs", true},
+		{"list_runners", true},
+		{"get_runtime_info", true},
+		{"describe_runbook", true},
+		// No run word, so there is nothing to explain.
+		{"", false},
+		{"get_status", false},
+		// The operation does not lead with a read verb.
+		{"run", false},
+		{"run_report", false},
+		{"runGetStatus", false},
+		{"workflow_run", false},
+		{"run_and_get_status", false},
+		// A joining word can introduce a second operation.
+		{"get_and_run", false},
+		{"get_script_then_run", false},
+		{"read_or_run", false},
+		{"find_to_run", false},
+		{"get_run_and_rerun", false},
+		// Joined spellings are not one of the known nouns.
+		{"get_runcommand", false},
+		{"get_rerun", false},
+		{"get_run_and_runscript", false},
+		{"list_runs_runscript", false},
+		// A run word in the server prefix is not explained by the operation.
+		{"mcp__run__get_run_status", false},
+		{"runner.get_run_status", false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ReadsRunRecords(tc.name); got != tc.want {
+				t.Fatalf("ReadsRunRecords(%q) = %t, want %t", tc.name, got, tc.want)
+			}
+		})
+	}
+}

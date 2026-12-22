@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
 )
 
 // categoryKeywords maps tool categories to keywords that appear in tool names.
@@ -63,7 +64,7 @@ func classifyTool(toolName string, cfg *config.ToolChainDetection) string {
 	segments := splitToolName(toolName)
 
 	// Match segments against keyword table using priority order.
-	return matchByPriority(segments)
+	return matchByPriority(segments, actionclass.ReadsRunRecords(toolName))
 }
 
 // classifyByOverride checks config-defined tool category overrides.
@@ -144,7 +145,10 @@ func hasReadIndicator(segments []string) bool {
 // read-indicator segment (status, list, get, etc.), the persist classification
 // is skipped. This prevents read-only tools like "systemd_status" or
 // "launchctl_list" from being classified as persistence operations.
-func matchByPriority(segments []string) string {
+//
+// readsRunRecords means "run" in the name is a noun (get_run_status), so that
+// one keyword is not exec evidence. Every other exec keyword still is.
+func matchByPriority(segments []string, readsRunRecords bool) string {
 	for _, category := range categoryPriority {
 		keywords := categoryKeywords[category]
 		for _, seg := range segments {
@@ -153,6 +157,9 @@ func matchByPriority(segments []string) string {
 				if lower == kw {
 					if category == categoryPersist && hasReadIndicator(segments) {
 						break // skip persist, try lower-priority categories
+					}
+					if kw == "run" && readsRunRecords {
+						break // a noun here; keep checking the other segments
 					}
 					return category
 				}

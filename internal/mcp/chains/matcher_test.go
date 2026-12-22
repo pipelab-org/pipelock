@@ -729,6 +729,13 @@ func TestClassifyTool_PersistCategory(t *testing.T) {
 		{"systemctl_show", "unknown"},
 		{"cron_get_jobs", "read"},
 		{"launchctl_info", "unknown"},
+		// "run" as a noun under a read verb is not exec evidence.
+		{"get_run_status", "read"},
+		{"list_pipeline_runs", "list"},
+		{"list_run_steps", "list"},
+		{"run_report", "exec"},
+		{"get_and_run", "exec"},
+		{"get_run_shell", "exec"},
 		// Should NOT be persist (other categories):
 		{"read_file", "read"},
 		{"bash_exec", "exec"},
