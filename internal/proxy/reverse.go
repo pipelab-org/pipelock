@@ -1536,6 +1536,13 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	reverseAirlockDetail := func(sess *SessionState, tier, reason string) string {
 		return reason + "; " + airlockBlockDetail(adaptiveAudit{rp.logger, clientIP, requestID}, sess, cfg, adaptiveScopeForHost(rp.upstream.Hostname()), tier)
 	}
+	emitReverseAirlockReceipt := func(reason string) {
+		emitReverseReceipt(receipt.EmitOpts{
+			ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,
+			Layer: "airlock", Pattern: reason, Transport: TransportReverse,
+			Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent,
+		})
+	}
 	denyReverseAirlock := func() bool {
 		airlockSess, tier, reason := reverseAirlockRefusal()
 		if airlockSess == nil {
@@ -1543,11 +1550,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "airlock")
-		emitReverseReceipt(receipt.EmitOpts{
-			ActionID: receipt.NewActionID(), Verdict: config.ActionBlock,
-			Layer: "airlock", Pattern: reason, Transport: TransportReverse,
-			Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent,
-		})
+		emitReverseAirlockReceipt(reason)
 		writeReverseProxyBlock(w, http.StatusForbidden,
 			blockInfoFor(blockreason.AirlockActive, "").WithRequestID(requestID), reverseAirlockDetail(airlockSess, tier, reason))
 		return true
@@ -1555,7 +1558,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	var (
 		reverseTaint         taintDecision
 		evaluateReverseTaint func()
-		denyReverseTaint     func() bool
+		// emitReverseTaintReceipt records a refusal under the latest evaluation.
+		emitReverseTaintReceipt func(reason string)
+		denyReverseTaint        func() bool
 	)
 	if rp.owner != nil {
 		actorAuth := resolvedIdentity.Auth
@@ -1678,31 +1683,34 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				)
 			}
 		}
+		emitReverseTaintReceipt = func(reason string) {
+			emitReverseReceipt(receipt.EmitOpts{
+				ActionID:            receipt.NewActionID(),
+				Verdict:             config.ActionBlock,
+				Layer:               "taint_policy",
+				Pattern:             reason,
+				Transport:           TransportReverse,
+				Method:              r.Method,
+				Target:              targetURL,
+				RequestID:           requestID,
+				Agent:               agent,
+				SessionTaintLevel:   reverseTaint.Risk.Level.String(),
+				SessionContaminated: reverseTaint.Risk.Contaminated,
+				RecentTaintSources:  reverseTaint.Risk.Sources,
+				SessionTaskID:       reverseTaint.Task.CurrentTaskID,
+				SessionTaskLabel:    reverseTaint.Task.CurrentTaskLabel,
+				AuthorityKind:       reverseTaint.Authority.String(),
+				TaintDecision:       reverseTaint.Result.Decision.String(),
+				TaintDecisionReason: reverseTaint.Result.Reason,
+				TaskOverrideApplied: reverseTaint.TaskOverrideApplied,
+			})
+		}
 		denyReverseTaint = func() bool {
 			evaluateReverseTaint()
 			emitReverseTaintBlock := func(reason string) {
 				rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 				rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "taint_policy")
-				emitReverseReceipt(receipt.EmitOpts{
-					ActionID:            receipt.NewActionID(),
-					Verdict:             config.ActionBlock,
-					Layer:               "taint_policy",
-					Pattern:             reason,
-					Transport:           TransportReverse,
-					Method:              r.Method,
-					Target:              targetURL,
-					RequestID:           requestID,
-					Agent:               agent,
-					SessionTaintLevel:   reverseTaint.Risk.Level.String(),
-					SessionContaminated: reverseTaint.Risk.Contaminated,
-					RecentTaintSources:  reverseTaint.Risk.Sources,
-					SessionTaskID:       reverseTaint.Task.CurrentTaskID,
-					SessionTaskLabel:    reverseTaint.Task.CurrentTaskLabel,
-					AuthorityKind:       reverseTaint.Authority.String(),
-					TaintDecision:       reverseTaint.Result.Decision.String(),
-					TaintDecisionReason: reverseTaint.Result.Reason,
-					TaskOverrideApplied: reverseTaint.TaskOverrideApplied,
-				})
+				emitReverseTaintReceipt(reason)
 				writeReverseProxyBlock(w, http.StatusForbidden,
 					blockInfoFor(blockreason.AuthorityMismatch, "taint_policy").WithRequestID(requestID),
 					reason)
@@ -2015,13 +2023,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			}
 			_ = httpstream.Abort(r.Context(), flushErr)
 		}()
-		// Writing the required receipt can wait on storage. Check once more so
-		// exposure or airlock state that arrived meanwhile still stops the send,
-		// and close the admitted action with a refused outcome.
-		if denyReverseAirlock() || (denyReverseTaint != nil && denyReverseTaint()) {
-			outcomeTracker.Record(http.StatusForbidden, 0, "refused_before_send")
-			return
-		}
 	}
 	ctx = context.WithValue(r.Context(), ctxKeyReverseActionID, reverseActionID)
 	if !rp.legacyReceiptsRequired(cfg) && !rp.owner.v3ReceiptsEnabled() {
@@ -2094,29 +2095,37 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			outcomeTracker.Record(status, written, httpstream.Reason(r.Context(), err))
 		},
 	}
+	if rp.owner != nil {
+		// With v3 effects the refusal settles the admitted action; otherwise it
+		// needs its own receipt.
+		ownReceipt := !rp.owner.receiptEffects.enabled
+		r = r.WithContext(context.WithValue(r.Context(), reverseSendRecheckKey{}, func() *blockedRequestError {
+			if airlockSess, tier, reason := reverseAirlockRefusal(); airlockSess != nil {
+				if ownReceipt {
+					emitReverseAirlockReceipt(reason)
+				}
+				return &blockedRequestError{layer: "airlock", reason: reverseAirlockDetail(airlockSess, tier, reason), detail: reason, code: blockreason.AirlockActive}
+			}
+			evaluateReverseTaint()
+			reason := reverseTaint.Result.Reason
+			switch reverseTaint.Result.Decision {
+			case session.PolicyAsk:
+				reason = taintAskRefusalReason(reason)
+			case session.PolicyBlock:
+			default:
+				return nil
+			}
+			if ownReceipt {
+				emitReverseTaintReceipt(reason)
+			}
+			refused := reverseTaint
+			return &blockedRequestError{layer: "taint_policy", reason: reason, detail: reason, taint: &refused, code: blockreason.AuthorityMismatch}
+		}))
+	}
 	if rp.owner != nil && rp.owner.receiptEffects.enabled {
 		delivery, _ := w.(*v3DeliveryWriter)
 		r = r.WithContext(context.WithValue(r.Context(), reverseReceiptEffectKey{}, reverseReceiptEffect{
 			owner: rp.owner, cfg: cfg, options: reverseAllowReceipt, delivery: delivery,
-			recheck: func() *blockedRequestError {
-				if airlockSess, tier, reason := reverseAirlockRefusal(); airlockSess != nil {
-					return &blockedRequestError{layer: "airlock", reason: reverseAirlockDetail(airlockSess, tier, reason), detail: reason, code: blockreason.AirlockActive}
-				}
-				if evaluateReverseTaint == nil {
-					return nil
-				}
-				evaluateReverseTaint()
-				reason := reverseTaint.Result.Reason
-				switch reverseTaint.Result.Decision {
-				case session.PolicyAsk:
-					reason = taintAskRefusalReason(reason)
-				case session.PolicyBlock:
-				default:
-					return nil
-				}
-				refused := reverseTaint
-				return &blockedRequestError{layer: "taint_policy", reason: reason, detail: reason, taint: &refused, code: blockreason.AuthorityMismatch}
-			},
 		}))
 	}
 	r, finishForward := egressTracker.trackForward(r)
@@ -4358,7 +4367,9 @@ func (rp *ReverseProxyHandler) errorHandler(w http.ResponseWriter, r *http.Reque
 			if blockedErr.taint != nil {
 				setTaintUnavailableHintFor(w, blockedErr.reason, blockedErr.taint.ActionClass, session.TaintRemedyUnsupportedSurface)
 			}
-			blockreason.SetRecordedReceipt(w.Header(), blockedErr.receiptID)
+			if blockedErr.receiptID != "" {
+				blockreason.SetRecordedReceipt(w.Header(), blockedErr.receiptID)
+			}
 		}
 		written := writeReverseProxyBlock(w, http.StatusForbidden,
 			blockInfoFor(reason, blockedErr.layer).WithRequestID(requestID),

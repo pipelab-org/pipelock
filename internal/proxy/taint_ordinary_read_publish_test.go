@@ -5,6 +5,8 @@ package proxy
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -522,7 +524,7 @@ func TestReverseTaintRecheckedAfterRequiredReceipt(t *testing.T) {
 		case a.DecisionPhase == receipt.DecisionPhaseIntent && a.Verdict == config.ActionAllow:
 			admitted = a.ActionID
 		case a.DecisionPhase == receipt.DecisionPhaseOutcome && a.ActionID == admitted:
-			settled = strings.Contains(a.Pattern, "status=403") && strings.Contains(a.Pattern, "refused_before_send")
+			settled = strings.Contains(a.Pattern, "status=403") && strings.Contains(a.Pattern, "reason=taint_policy")
 		case a.Verdict == config.ActionBlock && a.Layer == "taint_policy":
 			refused = true
 		}
@@ -639,6 +641,60 @@ func TestV3ReverseRecheckedAfterReceiptAdmission(t *testing.T) {
 	}
 }
 
+// With body scanning off, signing reads the rest of a large body after the
+// handler's checks, so a slow upload can outlast them. The last check has to run
+// at the send in every receipt mode.
+func TestReverseRecheckedAfterSigningReadsBody(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(map[bool]string{false: "best_effort", true: "required"}[required], func(t *testing.T) {
+			cfg := reverseParityBaseConfig(t)
+			cfg.SessionProfiling.Enabled = true
+			cfg.RequestBodyScanning.Enabled = false
+			cfg.CrossRequestDetection.Enabled = false
+			cfg.FlightRecorder.RequireReceipts = required
+			cfg.Taint.Enabled = true
+			cfg.Taint.Policy = config.ModeBalanced
+			var hits atomic.Int32
+			rp, p, _, dir, closeRecorder, _ := newReverseParityHarnessWithReceipts(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+				hits.Add(1)
+				w.WriteHeader(http.StatusOK)
+			})
+			var emitter atomic.Pointer[envelope.Emitter]
+			emitter.Store(newReverseSigningTestEmitter(t))
+			rp.SetEnvelopeEmitter(&emitter)
+			rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+			observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+			tail := &onReadBody{Reader: strings.NewReader("tail"), onRead: func() {
+				rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+					URL: "https://untrusted.vendor.example/other", Kind: "forward_response", Level: session.TaintExternalHostile,
+				}, PromptHit: true})
+			}}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://api.vendor.example"+ordinaryRecordPath,
+				io.NopCloser(io.MultiReader(strings.NewReader(strings.Repeat("a", maxCEEBodyRead)), tail)))
+			req.ContentLength = int64(maxCEEBodyRead + len("tail"))
+			req.RemoteAddr = testRemoteAddrReverse
+			w := httptest.NewRecorder()
+			rp.ServeHTTP(w, req)
+			if !tail.read {
+				t.Fatal("fixture body was never read")
+			}
+			if w.Code != http.StatusForbidden || hits.Load() != 0 {
+				t.Fatalf("status=%d hits=%d body=%s, want refusal before send", w.Code, hits.Load(), w.Body)
+			}
+			if got := w.Header().Get(blockreason.HeaderReason); got != string(blockreason.AuthorityMismatch) {
+				t.Fatalf("block reason=%q, want %q", got, blockreason.AuthorityMismatch)
+			}
+			closeRecorder()
+			for _, r := range extractReceiptsFromDir(t, dir) {
+				if a := r.ActionRecord; a.Verdict == config.ActionBlock && a.Layer == "taint_policy" && a.SessionTaintLevel == session.TaintExternalHostile.String() {
+					return
+				}
+			}
+			t.Fatal("no block receipt records the hostile exposure")
+		})
+	}
+}
+
 // Issuer history holds what the upstream receives, so a send refused after its
 // receipt was admitted must not be recorded, and a real send is recorded first.
 func TestV3ReverseRefusedSendLeavesNoIssuerHistory(t *testing.T) {
@@ -667,12 +723,12 @@ func TestV3ReverseRefusedSendLeavesNoIssuerHistory(t *testing.T) {
 			ctx = context.WithValue(ctx, reverseReceiptEffectKey{}, reverseReceiptEffect{
 				owner: p, cfg: p.CurrentConfig(),
 				options: receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: TransportReverse, Method: http.MethodGet, Target: "https://api.vendor.example/"},
-				recheck: func() *blockedRequestError {
-					if refuse {
-						return &blockedRequestError{layer: "taint_policy", reason: "refused", code: blockreason.AuthorityMismatch}
-					}
-					return nil
-				},
+			})
+			ctx = context.WithValue(ctx, reverseSendRecheckKey{}, func() *blockedRequestError {
+				if refuse {
+					return &blockedRequestError{layer: "taint_policy", reason: "refused", code: blockreason.AuthorityMismatch}
+				}
+				return nil
 			})
 			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "https://api.vendor.example/items?seed=483920175566", nil)
 			resp, err := transport.RoundTrip(req)
@@ -724,3 +780,20 @@ func (b *onReadBody) Read(p []byte) (int, error) {
 }
 
 func (b *onReadBody) Close() error { return nil }
+
+func newReverseSigningTestEmitter(t *testing.T) *envelope.Emitter {
+	t.Helper()
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	signer, err := envelope.NewSigner(envelope.SignerConfig{
+		PrivKey: priv, KeyID: config.DefaultEnvelopeSignKeyID,
+		SignedComponents: config.DefaultEnvelopeSignedComponents(),
+		MaxBodyBytes:     config.DefaultEnvelopeSignMaxBodyBytes,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return envelope.NewEmitter(envelope.EmitterConfig{ConfigHash: testEnvelopeConfigHash, Signer: signer})
+}
