@@ -1175,6 +1175,18 @@ func TestConcurrentDurableDecisions(t *testing.T) {
 			}
 			retired := make(chan error, 1)
 			go func() { _, _, err := em.Retire(); retired <- err }()
+			testwait.For(t, 5*time.Second, func() bool {
+				if em.gate.TryRLock() {
+					em.gate.RUnlock()
+					return false
+				}
+				return true
+			}, "Retire waiting for the unconfirmed appends")
+			select {
+			case err := <-retired:
+				t.Fatalf("Retire returned before the appends were confirmed: %v", err)
+			default:
+			}
 			release()
 			for range n {
 				err := <-results
