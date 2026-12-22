@@ -172,11 +172,18 @@ func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
 		return over(base.HeapAlloc), over(after.HeapAlloc)
 	}
 	// Work left by earlier tests can free its memory during a walk and hide
-	// what the control retains, so also compare it with the heap afterwards.
+	// growth against the baseline. Compare the sample with the heap after the
+	// walk as well, for the control and for both streaming walks. The sample
+	// is taken while the walk still holds its receipts, and the later read is
+	// after that walk has returned. Using the later read only on the control
+	// lets a streaming walk that holds the chain until it returns report a
+	// peak of 0 while the control still passes.
 	oldPeak, oldRetained := measure(materializedAutoAnchorTestWalk, 0)
 	oldPeak = max(oldPeak, oldRetained)
-	newPeak, _ := measure(productionWalk, 0)
-	seedPeak, _ := measure(productionWalk, size/2)
+	newPeak, newRetained := measure(productionWalk, 0)
+	newPeak = max(newPeak, newRetained)
+	seedPeak, seedRetained := measure(productionWalk, size/2)
+	seedPeak = max(seedPeak, seedRetained)
 	t.Logf("receipts=%d materialized_peak=%d streaming_peak=%d seed_peak=%d limit=%d bytes", size+1, oldPeak, newPeak, seedPeak, liveHeapLimit)
 	if oldPeak <= liveHeapLimit {
 		t.Fatal("measurement failed to detect materialized chain")
