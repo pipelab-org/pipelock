@@ -964,9 +964,6 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 	}
 	s.killswitch.Reload(newCfg)
 
-	if needsHITLApprover(newCfg) && !s.hasApprover {
-		_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reloaded to HITL ask mode but approver was not initialized at startup; detections will be blocked")
-	}
 	var oldNotices []string
 	if oldCfg != nil {
 		oldNotices = config.FormatApprovalReachabilityNotices(oldCfg.AssessApprovalReachability(s.approvalReachabilityContext(oldCfg)))
@@ -1112,7 +1109,10 @@ func implausibleReloadTeardownReasons(oldCfg, newCfg *config.Config) []string {
 		reasons = append(reasons, "dlp.patterns emptied")
 	}
 	if oldCfg.BehavioralBaseline.Enabled && newCfg.BehavioralBaseline.Enabled &&
-		config.ActionDowngraded(oldCfg.BehavioralBaseline.DeviationAction, newCfg.BehavioralBaseline.DeviationAction) {
+		config.ActionDowngraded(
+			config.NormalizeLegacyAskAction(oldCfg.BehavioralBaseline.DeviationAction),
+			config.NormalizeLegacyAskAction(newCfg.BehavioralBaseline.DeviationAction),
+		) {
 		reasons = append(reasons, "behavioral_baseline.deviation_action downgraded")
 	}
 
@@ -1605,10 +1605,6 @@ func (s *Server) cleanup() {
 	if s.captureWriter != nil {
 		_ = s.captureWriter.Close()
 		s.captureWriter = nil
-	}
-	if s.approver != nil {
-		s.approver.Close()
-		s.approver = nil
 	}
 	liveScanner := s.scanner
 	if s.proxy != nil {

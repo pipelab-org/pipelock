@@ -288,6 +288,17 @@ func TestClassifyHTTPAction_ProtectedURLPathKeepsWriteDecision(t *testing.T) {
 		if protC.Class != session.ActionClassPublish || protC.Sensitivity != session.SensitivityProtected {
 			t.Fatalf("POST /v2/auth/token = %v/%v, want publish/protected", protC.Class, protC.Sensitivity)
 		}
+		if level == session.TaintExternalUntrusted {
+			// An ordinary untrusted read no longer holds a plain publish, but a
+			// protected target keeps its hold.
+			if prot.Decision != session.PolicyAsk || prot.Reason != session.TaintExternalPublishAfterUntrustedReason {
+				t.Fatalf("taint %v: protected path decision %v/%s, want ask/%s", level, prot.Decision, prot.Reason, session.TaintExternalPublishAfterUntrustedReason)
+			}
+			if plain.Decision != session.PolicyAllow || plain.Reason != session.TaintPublishObservedReason {
+				t.Fatalf("taint %v: ordinary path decision %v/%s, want allow/%s", level, plain.Decision, plain.Reason, session.TaintPublishObservedReason)
+			}
+			continue
+		}
 		if prot.Decision != plain.Decision || prot.Reason != plain.Reason {
 			t.Fatalf("taint %v: protected path decision %v/%s, ordinary path %v/%s", level, prot.Decision, prot.Reason, plain.Decision, plain.Reason)
 		}
@@ -366,7 +377,7 @@ func TestClassifyHTTPActionWithOptions_BodiedExtensionMethodIsPublish(t *testing
 		for _, profile := range []string{"balanced", "strict"} {
 			untrusted := (session.PolicyMatrix{Profile: profile}).EvaluateWithOptions(
 				session.TaintExternalUntrusted, bodied.Class, bodied.Sensitivity, session.AuthorityUserBroad,
-				session.PolicyEvaluateOptions{ClassificationConfident: bodied.Confident},
+				session.PolicyEvaluateOptions{FailSafeClassification: true, ClassificationConfident: bodied.Confident},
 			)
 			if untrusted.Decision != session.PolicyAsk {
 				t.Fatalf("%s (%s) untrusted decision = %+v, want ask", method, profile, untrusted)

@@ -258,7 +258,7 @@ func TestEvaluateMCPInputGatesStdio_TaintAskDeniedWithoutApprover(t *testing.T) 
 	}
 }
 
-func TestEvaluateMCPInputGatesStdio_TaintAskApproved(t *testing.T) {
+func TestEvaluateMCPInputGatesStdio_TaintAskDeterministicBlock(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
@@ -285,21 +285,17 @@ func TestEvaluateMCPInputGatesStdio_TaintAskApproved(t *testing.T) {
 			Scanner:   sc,
 			Rec:       rec,
 			TaintCfg:  &cfg.Taint,
-			Approver:  testApproverForMCP(t, "y\n"),
 			Transport: "mcp_stdio",
 		},
 		config.ActionWarn,
 		config.ActionBlock,
 	)
 
-	if eval.BlockingGate != "" {
-		t.Errorf("BlockingGate = %q, want empty after approval", eval.BlockingGate)
+	if eval.BlockingGate != blockingGateTaintAskDenied {
+		t.Errorf("BlockingGate = %q, want %s", eval.BlockingGate, blockingGateTaintAskDenied)
 	}
-	if !eval.TaintApproved {
-		t.Error("TaintApproved = false, want true")
-	}
-	if !eval.TaintAuditDecisionSet {
-		t.Error("TaintAuditDecisionSet = false, want true (snapshot captured pre-approval)")
+	if !eval.TaintDecision.approvalUnavailable {
+		t.Error("approvalUnavailable = false, want true")
 	}
 }
 

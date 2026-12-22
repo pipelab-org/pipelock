@@ -271,8 +271,8 @@ func TestStreamPhaseArena_DifferentialDecodeWalk(t *testing.T) {
 						reportWorkLimits: inbound,
 						knownMinimum:     knownMin,
 					}
-					wantBase := evaluateDecode(baseKey)
-					gotBase := evaluateDecodeWithArena(baseKey, win, nil)
+					wantBase := evaluateDecode(t.Context(), baseKey)
+					gotBase := evaluateDecodeWithArena(t.Context(), baseKey, win, nil)
 					if !reflect.DeepEqual(gotBase, wantBase) {
 						t.Fatalf("base mismatch sample=%d crop=%d inbound=%v knownMin=%d:\n got=%+v\nwant=%+v",
 							idx, crop, inbound, knownMin, gotBase, wantBase)
@@ -291,8 +291,8 @@ func TestStreamPhaseArena_DifferentialDecodeWalk(t *testing.T) {
 							reportWorkLimits: inbound,
 						}
 						baseRun := &decodedRun{key: baseKey, memoDecode: wantBase, set: true}
-						wantKnown := evaluateDecodeAfterBase(knownKey, baseRun)
-						gotKnown := evaluateDecodeAfterBaseWithArena(knownKey, baseRun, win, nil)
+						wantKnown := evaluateDecodeAfterBase(t.Context(), knownKey, baseRun)
+						gotKnown := evaluateDecodeAfterBaseWithArena(t.Context(), knownKey, baseRun, win, nil)
 						if !reflect.DeepEqual(gotKnown, wantKnown) {
 							t.Fatalf("known mismatch sample=%d crop=%d inbound=%v:\n got=%+v\nwant=%+v",
 								idx, crop, inbound, gotKnown, wantKnown)
@@ -334,8 +334,8 @@ func TestStreamPhaseArena_BinaryChildAndLongSegments(t *testing.T) {
 		for _, inbound := range []bool{false, true} {
 			for _, knownMin := range []uint8{0, 12} {
 				key := decodingMemoKey{text: sub, includeURL: true, inbound: inbound, reportWorkLimits: inbound, knownMinimum: knownMin}
-				want := evaluateDecode(key)
-				got := evaluateDecodeWithArena(key, w, nil)
+				want := evaluateDecode(t.Context(), key)
+				got := evaluateDecodeWithArena(t.Context(), key, w, nil)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("binary decode mismatch crop=%d inbound=%v knownMin=%d:\n got=%+v\nwant=%+v", crop, inbound, knownMin, got, want)
 				}

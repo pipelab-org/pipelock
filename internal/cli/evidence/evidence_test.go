@@ -276,6 +276,14 @@ func TestViewCmd_SingleSession_RendersHTML(t *testing.T) {
 	}
 
 	html := stdout.String()
+	for _, want := range []string{
+		"<th>Overall verdict</th>", "<td>https://api.vendor.example</td>",
+		`href="#decision-1"`, `id="decision-1"`, "Overall verdict: block", "Action ID",
+	} {
+		if !strings.Contains(html, want) {
+			t.Errorf("missing receipt lookup text %q", want)
+		}
+	}
 	// Must contain the four bounded scorecard line labels.
 	for _, label := range []string{"Authentic", "Untampered", "Anchored", "Completeness"} {
 		if !strings.Contains(html, label) {

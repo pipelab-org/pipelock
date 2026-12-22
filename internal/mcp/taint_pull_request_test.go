@@ -27,6 +27,9 @@ func TestPullRequestReadTaintConsumers(t *testing.T) {
 		} {
 			t.Run(transport+"/"+tc.tool+"/"+tc.args, func(t *testing.T) {
 				cfg := config.Defaults()
+				// Strict keeps the hold on a publish after an ordinary read; the
+				// balanced result is covered by TestPullRequestReadTaintBalancedPublish.
+				cfg.Taint.Policy = config.ModeStrict
 				rec := &taintRecorder{}
 				opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionWarn), Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true, Transport: transport}
 				observeMCPResponseTaint(opts, false)
@@ -86,8 +89,31 @@ func TestPullRequestReadTaintConsumers(t *testing.T) {
 	}
 }
 
+func TestPullRequestReadTaintBalancedPublish(t *testing.T) {
+	for _, tc := range []struct{ tool, args string }{
+		{"pull_request_read", `{"method":"DELETE"}`},
+		{"request_copilot_review", `{}`},
+	} {
+		t.Run(tc.tool, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Taint.Policy = config.ModeBalanced
+			opts := MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionWarn), Rec: &taintRecorder{}, TaintCfg: &cfg.Taint, TaintExternalSource: true, Transport: transportMCPStdio}
+			observeMCPResponseTaint(opts, false)
+			decision := evaluateMCPTaint(opts, tc.tool, tc.args)
+			if decision.ActionClass != session.ActionClassPublish || decision.Result.Decision != session.PolicyAllow || decision.Result.Reason != session.TaintPublishObservedReason {
+				t.Fatalf("balanced decision = %+v, want publish allow %s", decision.Result, session.TaintPublishObservedReason)
+			}
+			if decision.Risk.Level != session.TaintExternalUntrusted {
+				t.Fatalf("risk level = %s, want external_untrusted", decision.Risk.Level)
+			}
+		})
+	}
+}
+
 func TestPullRequestReadTaintOverrides(t *testing.T) {
 	cfg := config.Defaults()
+	// Strict keeps the publish hold the override checks below depend on.
+	cfg.Taint.Policy = config.ModeStrict
 	rec := &taintRecorder{}
 	opts := MCPProxyOpts{Rec: rec, TaintCfg: &cfg.Taint, TaintExternalSource: true}
 	observeMCPResponseTaint(opts, false)

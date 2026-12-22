@@ -49,7 +49,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 | **Ed25519 signing** | Yes | No | No | No |
 | **WebSocket proxy** | Yes (frame scanning + fragment reassembly) | No | No | No |
 | **MCP scanning** | Yes (bidirectional + tool poisoning) | Yes (native proxy) | No | No |
-| **HITL approvals** | Yes (terminal y/N/s) | Yes (OS dialogs) | No | No |
+| **Operator approval / overrides** | Operator API task grants + opt-in MCP `defer` (inline terminal prompts retired) | Yes (OS dialogs) | No | No |
 | **Entropy analysis** | Shannon entropy on URLs | No | No | No |
 | **Rate limiting** | Per-domain sliding window | No | No | No |
 | **Audit logging** | Structured JSON (zerolog) | JSONL | Session logs | No |
@@ -87,7 +87,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 - You want **workspace integrity monitoring** to detect file tampering
 
 ### Use AIP when:
-- You prefer **native OS dialog HITL** (Pipelock uses terminal prompts, AIP uses OS-level dialogs)
+- You prefer **native OS dialog HITL** (Pipelock returns deterministic proxy decisions without inline user prompts; AIP uses OS-level dialogs)
 - You're focused specifically on **MCP server security** (AIP is an MCP-native proxy)
 - You want **per-argument regex validation** on MCP tool calls (AIP validates argument schemas; Pipelock scans argument content for DLP/injection patterns)
 

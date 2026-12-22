@@ -102,6 +102,9 @@ Exit codes:
 			if err != nil {
 				return cliutil.ExitCodeError(2, err)
 			}
+			for _, w := range cfg.LegacyAskWarnings() {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: warning: %s: %s\n", w.Field, w.Message)
+			}
 
 			// Disable SSRF so mock upstream at 127.0.0.1 is reachable.
 			cfg.Internal = nil

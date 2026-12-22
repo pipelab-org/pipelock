@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -23,7 +24,10 @@ func (s *Scanner) ScanResponseOutbound(ctx context.Context, content string) Resp
 	return s.ScanResponse(context.WithValue(ctx, outboundInjectionContextKey{}, true), content)
 }
 
-const injectionDecodeLimitReason = "injection inspection incomplete: decoding limit reached"
+const (
+	injectionInspectionPrefix  = "injection inspection incomplete: "
+	injectionDecodeLimitReason = injectionInspectionPrefix + "decoding limit reached"
+)
 
 // Shared lines reduce retained bytes, not the amount of logical text passed
 // through decoders and matchers. Bound those deeper views independently.
@@ -104,11 +108,25 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	alternateDeltaIndex := -1
 	var deltaParent *responseDeltaParent
 	deltaHead := -1
-	incomplete := false
+	var walk injectionWalk
 	defer func() {
 		// A cancellation or other scan error already decides the result; a
 		// decode limit reached before it must not replace that reason.
-		if !incomplete || out.ScanError != "" {
+		if out.ScanError != "" {
+			return
+		}
+		issue := walk.compression.issue
+		if issue.kind != "" && (!outbound || issue.refuses(ctx)) {
+			out.InspectionIncomplete = true
+			if outbound {
+				out.Clean = false
+				out.ScanError = injectionInspectionPrefix + issue.reason()
+			} else {
+				s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch(issue)})
+			}
+			return
+		}
+		if !walk.incomplete {
 			return
 		}
 		// A content finding already decides the verdict. The limit is partial
@@ -129,7 +147,12 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		}
 	}()
 	var err error
-	incomplete, err = visitAdditionalInjectionViews(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+	walk, err = runInjectionWalk(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+		// A previous warning must not end outbound inspection before the
+		// walk discovers a wrapper that cannot be read.
+		if outbound && len(result.Matches)+len(result.WarnedMatches) > 0 {
+			return true
+		}
 		memo := newResponseMatchMemo(len(view.text))
 		if memo != nil {
 			memo.chainWindows = chainWindows
@@ -179,6 +202,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		// strip caller must not rewrite the original using these offsets.
 		for i := range checked.Matches {
 			checked.Matches[i].span.ViewLabel = spanViewLabel(checked.Matches[i].span.ViewLabel, view.label)
+			checked.Matches[i].hasDecodedSource = false
 		}
 		checked.SuppressedMatches = append(result.SuppressedMatches, checked.SuppressedMatches...)
 		checked.ObservedCoreMatches = append(result.ObservedCoreMatches, checked.ObservedCoreMatches...)
@@ -186,7 +210,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		checked.StegoDetected = result.StegoDetected
 		checked.StegoDensity = result.StegoDensity
 		result = checked
-		if !result.Clean || result.Failed() || len(result.WarnedMatches) > 0 {
+		if result.Failed() || !outbound && (!result.Clean || len(result.WarnedMatches) > 0) {
 			return false
 		}
 		return true
@@ -211,11 +235,6 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 // retained-byte allowance and shares every other limit. Because the first
 // phase is unchanged and finishes first, every view it inspects is still
 // inspected, and a walk the first phase completes is the whole walk.
-func visitAdditionalInjectionViews(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) (bool, error) {
-	w, err := runInjectionWalk(ctx, content, options, visit)
-	return w.incomplete, err
-}
-
 func runInjectionWalk(ctx context.Context, content string, options injectionWalkOptions, visit func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool) (injectionWalk, error) {
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
 	queue := newInjectionDecodeQueue(content, outbound)
@@ -223,6 +242,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 	queue.onNestingDerive = options.onNestingDerive
 	w := injectionWalk{
 		queue:                &queue,
+		compression:          compressionWalk{ctx: ctx, source: &compressionSourceRef{text: content}},
 		outbound:             outbound,
 		workLimit:            options.outboundWorkLimit,
 		nestingWorkLimit:     options.nestingWorkLimit,
@@ -241,7 +261,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 			w.incomplete = true
 			return w, err
 		}
-		if stopped, restPending := w.expandParent(d.head, true); stopped {
+		if stopped, restPending := w.expandParent(ctx, d.head, true); stopped {
 			w.incomplete = w.incomplete || restPending
 			for _, rest := range deferred[i+1:] {
 				w.incomplete = w.incomplete || rest.pending
@@ -256,6 +276,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 }
 
 type injectionWalk struct {
+	compression          compressionWalk
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -312,7 +333,7 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 		if err := ctx.Err(); err != nil {
 			return false, err
 		}
-		if stopped, remainingPending := w.expandParent(head, extended); stopped {
+		if stopped, remainingPending := w.expandParent(ctx, head, extended); stopped {
 			if extended {
 				w.incomplete = w.incomplete || remainingPending
 			}
@@ -391,8 +412,9 @@ func (w *injectionWalk) reclaimNestingCache(needed int) {
 // expandParent decodes one parent head once and admits each produced child.
 // When the visitor stops early, remainingPending reports whether any later
 // non-duplicate child would have counted as incomplete.
-func (w *injectionWalk) expandParent(head int, extended bool) (stopped, remainingPending bool) {
+func (w *injectionWalk) expandParent(ctx context.Context, head int, extended bool) (stopped, remainingPending bool) {
 	parent := w.queue.decodeView(head)
+	w.compression.ctx = ctx
 	if len(parent.text) > maxDecodeTotalBytes {
 		// The caller already scanned this text. A larger plain payload is
 		// not a decoding limit; only a transform we will not open is.
@@ -407,9 +429,11 @@ func (w *injectionWalk) expandParent(head int, extended bool) (stopped, remainin
 	// Defer span generation to budgeted child nesting derivation so duplicate
 	// or over-budget children do no uncharged span work and multi-pass decoders
 	// charge every round against the walk's nesting-work cap.
-	// The walk owns cancellation checks at its existing queue boundaries.
+	// The queue owns ordinary cancellation checkpoints. Only the wrapper
+	// reader gets the live context during expansion.
 	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true,
+		compression: &w.compression, workSpent: w.expanded, usedSlots: len(w.queue.views),
 	})
 	w.incomplete = w.incomplete || outcome.Truncated
 	var parentNest injectionParentNesting
@@ -536,7 +560,10 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		}
 	}
 	if level > responseDecodeMaxDepth {
-		w.drop(head, true, reported)
+		if view.label == encodingCompressed {
+			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true})
+		}
+		w.drop(head, view.label != encodingCompressed, reported)
 		return true
 	}
 	remaining := maxDecodeTotalBytes
@@ -566,7 +593,10 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		}
 	}
 	if cost > budget {
-		w.drop(head, true, reported)
+		if view.label == encodingCompressed {
+			w.compression.issue.record(compressionIssue{kind: encodingCompressed, limited: true})
+		}
+		w.drop(head, view.label != encodingCompressed, reported)
 		return true
 	}
 	if w.extended && charge && cost > remaining {
@@ -622,6 +652,11 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 // non-empty provenance label; if not, mark the walk incomplete so no caller
 // can silently drop an uninspected view.
 func (w *injectionWalk) deliver(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+	if w.compression.parent(view.text).raw {
+		if kind := fileinspect.PrefixKind([]byte(view.text)); kind != "" && kind != "zlib" {
+			return true // The next expansion opens the nested binary view.
+		}
+	}
 	if !w.includeLegacyCovered {
 		if view.coveredByLegacyPass() {
 			return true

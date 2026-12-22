@@ -70,7 +70,7 @@ request_body_scanning:
   content_entropy_exclusions: []
   max_body_bytes: 5242880
   scan_headers: true
-  header_mode: all  # scans all headers except ignore list; sensitive_headers unused in all mode
+  header_mode: all  # full DLP on forwarded headers except ignore_headers, which still get core DLP; sensitive_headers unused in all mode
   sensitive_headers:
     - Authorization
     - Cookie

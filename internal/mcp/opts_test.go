@@ -8,7 +8,6 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -39,10 +38,6 @@ func buildTestOpts(sc *scanner.Scanner, fns ...testOptsFunc) MCPProxyOpts {
 		fn(&o)
 	}
 	return o
-}
-
-func withApprover(a *hitl.Approver) testOptsFunc {
-	return func(o *MCPProxyOpts) { o.Approver = a }
 }
 
 func withToolCfg(tc *tools.ToolScanConfig) testOptsFunc {

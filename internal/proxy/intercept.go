@@ -137,7 +137,6 @@ type InterceptContext struct {
 	taintIngress         httpTaintIngress
 	taint                taintDecision
 	taintTask            forwardTaskAction
-	taintRequiresReauth  bool
 	slackStartup         slackIdentityStartup
 	KillSwitch           *killswitch.Controller
 	strictKillSwitch     bool
@@ -2089,7 +2088,7 @@ func newInterceptHandler(
 						RequestID:  ic.RequestID,
 					})
 				}
-				ic.Logger.LogHeaderDLP(actx, headerResult.HeaderName, action, dlpMatchNames(headerResult.DLPMatches), dlpBundleRules(headerResult.DLPMatches), headerResult.CredentialAudienceMismatches...)
+				ic.Logger.LogHeaderDLPMatches(actx, headerResult.HeaderName, action, headerResult.DLPMatches, dlpBundleRules(headerResult.DLPMatches), headerResult.CredentialAudienceMismatches...)
 				receiptPattern := "request header contains secret"
 				if escalatedBlock && !ic.Config.EnforceEnabled() {
 					receiptPattern += " (escalated)"
@@ -2456,18 +2455,17 @@ func newInterceptHandler(
 			ic.taintTask.snapshotPreSendHeader(r)
 			policyHash := envelope.PolicyHashFromHex(ic.Config.CanonicalPolicyHash())
 			if envErr := envEmitter.InjectAndSign(r, interceptBodyBytes, envelope.BuildOpts{
-				ActionID:       actionID,
-				Action:         string(receipt.ClassifyHTTP(r.Method)),
-				Verdict:        config.ActionAllow,
-				SideEffect:     string(receipt.SideEffectFromMethod(r.Method)),
-				Actor:          ic.Agent,
-				ActorAuth:      ic.ActorAuth,
-				PolicyHash:     policyHash,
-				SessionTaint:   ic.taint.Risk.Level.String(),
-				TaskID:         ic.taint.Task.CurrentTaskID,
-				AuthorityKind:  ic.taint.Authority.String(),
-				AuthorityRef:   ic.taint.ActionRef,
-				RequiresReauth: ic.taintRequiresReauth,
+				ActionID:      actionID,
+				Action:        string(receipt.ClassifyHTTP(r.Method)),
+				Verdict:       config.ActionAllow,
+				SideEffect:    string(receipt.SideEffectFromMethod(r.Method)),
+				Actor:         ic.Agent,
+				ActorAuth:     ic.ActorAuth,
+				PolicyHash:    policyHash,
+				SessionTaint:  ic.taint.Risk.Level.String(),
+				TaskID:        ic.taint.Task.CurrentTaskID,
+				AuthorityKind: ic.taint.Authority.String(),
+				AuthorityRef:  ic.taint.ActionRef,
 			}); envErr != nil {
 				blockedErr := newEnvelopeBlockedRequest(envErr)
 				ic.Logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
@@ -3471,11 +3469,12 @@ func newInterceptHandler(
 							RequestID:      ic.RequestID,
 							Agent:          ic.Agent,
 						})
-						if !a2aResponseDecisionBlocks(ic.Config, a2aRespResult, true) && interceptConfirmResponseOrBlock(ic, w, signatureReceipt, r.Context()) {
+						_, a2aRespBlocks := a2aResponseDecisionBlocks(ic.Config, a2aRespResult)
+						if !a2aRespBlocks && interceptConfirmResponseOrBlock(ic, w, signatureReceipt, r.Context()) {
 							emitBlockedPostRoundTripOutcome(http.StatusForbidden, receiptEmissionFailedLayer)
 							return
 						}
-						if !ic.Config.FlightRecorder.RequireReceipts || a2aResponseDecisionBlocks(ic.Config, a2aRespResult, true) {
+						if !ic.Config.FlightRecorder.RequireReceipts || a2aRespBlocks {
 							_ = interceptEmitResponseReceipt(ic, signatureReceipt)
 						}
 					}
@@ -3505,19 +3504,12 @@ func newInterceptHandler(
 				if !a2aRespResult.IsInfrastructureError() {
 					hasFinding = true
 				}
-				action := a2aRespResult.Action
-				if action == "" {
-					action = ic.Config.A2AScanning.Action
-				}
-				if ic.Config.ResponseScanning.Enabled {
-					action = config.StricterAction(ic.Config.ResponseScanning.Action, action)
-				}
+				action, a2aBlocked := a2aResponseDecisionBlocks(ic.Config, a2aRespResult)
 				reason := a2aRespResult.Reason
 				if reason == "" {
 					reason = "a2a: response body finding"
 				}
-				// ActionAsk: no HITL terminal in intercepted tunnels, fail closed.
-				if action == config.ActionAsk || a2aResultBlocks(ic.Config, action, a2aRespResult) {
+				if a2aBlocked {
 					switch {
 					case a2aRespResult.IsAdaptiveNeutral():
 						// Score-neutral: see header-scan path above.

@@ -28,7 +28,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -141,8 +140,6 @@ type Server struct {
 	runtimeMode        config.RuntimeMode
 	hasMCPListen       bool
 	apiOnSeparatePort  bool
-	hasApprover        bool
-	approverIsTerminal bool
 	containmentManaged bool
 	metricsDisabled    bool
 	// containmentMetricsDenied is set when a containment reload presents an
@@ -243,8 +240,6 @@ type Server struct {
 	// Conductor stays down until process restart, matching the restart-only
 	// conductor invariant (a reload cannot re-activate it).
 	conductorDown atomic.Bool
-
-	approver *hitl.Approver
 
 	// lastReloadHash / lastReloadAt dedup fsnotify + SIGHUP stacking
 	// inside Reload. Two stacked Changes() events with the same hash
@@ -561,13 +556,6 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	}
 
 	var proxyOpts []proxy.Option
-	s.hasApprover = needsHITLApprover(cfg)
-	if s.hasApprover {
-		approver := newRuntimeApprover(cfg)
-		s.approver = approver
-		s.approverIsTerminal = approverIsTerminal(approver)
-		proxyOpts = append(proxyOpts, proxy.WithApprover(approver))
-	}
 	proxyOpts = append(proxyOpts, proxy.WithKillSwitch(ks))
 
 	s.apiOnSeparatePort = cfg.KillSwitch.APIListen != ""

@@ -213,7 +213,7 @@ const (
 	mcpInputDLPOperatorKnob                = "Remove the matched sensitive value from the MCP request. For a non-core false positive, inspect the exact `dlp.patterns` rule; `mcp_input_scanning.action` controls non-core input findings. Core credentials still hard-block unless redaction fully removes them; URL `exempt_domains` does not apply to MCP arguments."
 	mcpInputInjectionOperatorKnob          = "Correct the MCP tool arguments carrying the instruction. `mcp_input_scanning.action` controls this input scan; URL and response suppressions do not apply to MCP arguments."
 	mcpInputInspectionOperatorKnob         = "Correct the malformed or uninspectable MCP request and retry. `mcp_input_scanning.on_parse_error` covers only configurable protocol parse errors; malformed JSON, invalid UTF-8, duplicate keys and noncanonical protocol aliases always block."
-	mcpHeaderDLPOperatorKnob               = "Remove the matched credential from the MCP listener request header. Header values are checked by text DLP, including Authorization by default and Last-Event-ID, Mcp-Param-*, and Mcp-Session-Id regardless of generic header selection. `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and `ignore_headers` select other headers; `mcp_input_scanning.action` and URL DLP `exempt_domains` do not govern this gate. Supply upstream credentials with the operator's `--header` option instead of client headers."
+	mcpHeaderDLPOperatorKnob               = "Remove the matched credential from the MCP listener request header. Header values are checked by text DLP, including Authorization by default and Last-Event-ID, Mcp-Param-*, and Mcp-Session-Id regardless of generic header selection. `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and `ignore_headers` select full DLP on other headers, while forwarded listener headers retain the immutable core DLP floor when header scanning is enabled; `mcp_input_scanning.action` and URL DLP `exempt_domains` do not govern this gate. Supply upstream credentials with the operator's `--header` option instead of client headers."
 	mcpHeaderInjectionOperatorKnob         = "Correct the instruction in the decoded Mcp-Param-* listener request header. Only those decoded parameter values receive response injection scanning; `request_body_scanning` header selection does not disable it. Investigate the matched pattern before changing response scanning globally."
 	mcpHeaderInspectionOperatorKnob        = "The decoded MCP parameter header could not be scanned. Correct its encoding or restore scanner health and retry; suppression cannot make it scannable."
 	mcpResponseInspectionOperatorKnob      = "The MCP response could not be inspected safely. Correct the malformed upstream response or restore scanner health and retry; no pattern suppression repairs a failed inspection."
@@ -599,6 +599,7 @@ func isQueryEntropyReason(reason string) bool {
 // GuidanceForResultWithPatterns uses exact structured finding names when the
 // caller has them, without interpreting display text as a pattern identifier.
 func GuidanceForResultWithPatterns(label, reason string, patterns []string) (RemediationGuidance, bool) {
+	stripped := stripNestedURLReasonPrefix(reason)
 	structured := false
 	for _, pattern := range patterns {
 		if strings.TrimSpace(pattern) == "" {
@@ -606,13 +607,16 @@ func GuidanceForResultWithPatterns(label, reason string, patterns []string) (Rem
 		}
 		structured = true
 		if pattern == UninspectableEncodedContentPattern {
-			if _, combined := findingBeforeUnread(stripNestedURLReasonPrefix(reason)); combined {
+			if guidance, ok := compressionInspectionGuidance(stripped); ok {
+				return guidance, true
+			}
+			if _, combined := findingBeforeUnread(stripped); combined {
 				return decodeLimitBeforeUnread().guidance(), true
 			}
 			return decodeInspectionLimitGuidance(), true
 		}
 		if (TextDLPMatch{PatternName: pattern}).IsInspectionLimit() {
-			if _, combined := findingBeforeUnread(stripNestedURLReasonPrefix(reason)); combined {
+			if _, combined := findingBeforeUnread(stripped); combined {
 				return inspectionLimitBeforeUnread().guidance(), true
 			}
 			return jsonInspectionLimitGuidance(), true
@@ -632,6 +636,46 @@ func queryValueLimitGuidance() RemediationGuidance {
 		Immutable:    true,
 		AgentReason:  "Request blocked: the URL has more query values than Pipelock can fully inspect.",
 	}
+}
+
+func compressionInspectionGuidance(reason string) (RemediationGuidance, bool) {
+	// Compression details are complete clauses written by the scanner. Do not
+	// route a rule name or request-derived URL component based on a substring.
+	for line := range strings.SplitSeq(reason, "\n") {
+		for clause := range strings.SplitSeq(line, "; ") {
+			clause = strings.TrimPrefix(clause, "request body scan failed: ")
+			clause = strings.TrimPrefix(clause, "response scan incomplete: ")
+			clause = strings.TrimPrefix(clause, injectionInspectionPrefix)
+			if clause == compressionLimitReason {
+				if _, combined := findingBeforeUnread(reason); combined {
+					return RemediationGuidance{}, false
+				}
+				if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
+					return incompleteFileHoldGuidance(), true
+				}
+				return RemediationGuidance{
+					OperatorKnob: "Reduce the total expanded size, split the content into smaller requests, or unpack nested archives before sending.",
+					AgentReason:  "Request blocked: compressed content exceeds the inspection limit.",
+					Immutable:    true,
+				}, true
+			}
+			if !strings.HasPrefix(clause, "compressed content (") || !strings.HasSuffix(clause, ") cannot be inspected") {
+				continue
+			}
+			if _, combined := findingBeforeUnread(reason); combined {
+				return RemediationGuidance{}, false
+			}
+			if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
+				return incompleteFileHoldGuidance(), true
+			}
+			return RemediationGuidance{
+				OperatorKnob: "Unpack the content at its source and send readable text or an unencrypted archive in a supported format.",
+				AgentReason:  "Request blocked: the compressed content could not be inspected. Send it in a readable format.",
+				Immutable:    true,
+			}, true
+		}
+	}
+	return RemediationGuidance{}, false
 }
 
 // decodeInspectionLimitGuidance covers outbound content and URLs refused
@@ -768,12 +812,38 @@ func requestBodyInspectionLimitGuidance(names string) (RemediationGuidance, bool
 	}
 }
 
+func isCompressionReasonEnvelope(reason string) bool {
+	for _, prefix := range []string{
+		RequestBodyInspectionLimitPrefix,
+		urlInspectionLimitReason + "; ",
+		"fragment reassembly DLP match: " + UninspectableEncodedContentPattern + "; ",
+		"cross-request fragment refused: " + UninspectableEncodedContentPattern + "; ",
+		UninspectableEncodedContentPattern,
+		"DLP match: " + UninspectableEncodedContentPattern,
+		"request body scan failed: ",
+		"response scan incomplete: ",
+		injectionInspectionPrefix,
+		compressionLimitReason,
+		"compressed content (",
+	} {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix)
+}
+
 func GuidanceForResult(label, reason string) (RemediationGuidance, bool) {
 	// Generic events retain only the emitted reason. Strip client-chosen query
 	// keys before recognizing the closed set of inspection-refusal formats.
 	// A reason that also names an unread upload is routed by
 	// findingBeforeUnread, whatever order its pattern names take.
 	stripped := stripNestedURLReasonPrefix(reason)
+	if isCompressionReasonEnvelope(stripped) {
+		if guidance, ok := compressionInspectionGuidance(stripped); ok {
+			return guidance, true
+		}
+	}
 	if _, combined := findingBeforeUnread(stripped); !combined {
 		switch label {
 		case ScannerBodyDLP, ScannerDLP, ScannerContext:

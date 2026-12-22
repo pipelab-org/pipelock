@@ -1141,7 +1141,7 @@ func ForwardScannedInput(
 			recordDoWMetric(m, config.ActionWarn, opts)
 			recordAdaptiveFinding(session.SignalWarning, scanner.ScannerDenialOfWallet, eval.DoWReason)
 		}
-		if eval.TaintApproved || eval.TaintDecision.Result.Reason == session.TaintTrustOverrideAfterHostile {
+		if eval.TaintDecision.Result.Reason == session.TaintTrustOverrideAfterHostile {
 			logTaintDecision()
 		}
 
@@ -2369,6 +2369,9 @@ func inputVerdictReasons(verdict InputVerdict) []string {
 	reasons := make([]string, 0, len(verdict.Matches)+len(verdict.Inject)+len(verdict.URLFindings)+len(verdict.AddressFindings)+1)
 	for _, m := range verdict.Matches {
 		reasons = append(reasons, m.PatternName)
+	}
+	if detail := scanner.WithCompressionInspectionDetail("", verdict.Matches); detail != "" {
+		reasons = append(reasons, detail)
 	}
 	for _, m := range verdict.Inject {
 		reasons = append(reasons, m.PatternName)

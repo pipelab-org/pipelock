@@ -183,6 +183,7 @@ func coreInternalCIDRDefs() []string {
 type compiledCoreScanner struct {
 	dlpPatterns                []*compiledPattern
 	dlpPreFilter               *dlpPreFilter
+	reassemblyPlan             *reassemblyPlan
 	responsePatterns           []*compiledPattern
 	responsePreFilter          *responsePreFilter
 	responseOptSpacePatterns   []*compiledPattern
@@ -236,6 +237,11 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 		pattern.prepareASCIIFoldedRegexp()
 	}
 	cs.dlpPreFilter = newDLPPreFilter(cs.dlpPatterns)
+	var err error
+	cs.reassemblyPlan, err = newReassemblyPlan(cs.dlpPatterns)
+	if err != nil {
+		panic(fmt.Sprintf("BUG: core DLP reassembly plan failed to compile: %v", err))
+	}
 
 	// Compile core response patterns with all variant passes.
 	for _, p := range coreResponsePatternDefs() {
@@ -485,6 +491,34 @@ func (s *Scanner) matchDecodedCoreNormalized(decoded, decodedViewLabel string, s
 		optionalSpace: responseMatchingPass{s.core.responseOptSpacePreFilter, s.core.responseOptSpacePatterns},
 		vowelFold:     responseMatchingPass{s.core.responseVowelFoldPreFilter, s.core.responseVowelFoldPatterns},
 	})
+}
+
+// ScanTextForCoreDLP checks only immutable core credential patterns. Configuration
+// exclusions do not affect this floor. An interrupted scan retains any findings
+// but cannot establish that the text is clean.
+func (s *Scanner) ScanTextForCoreDLP(ctx context.Context, text string) TextDLPResult {
+	var plan *reassemblyPlan
+	if s.core != nil {
+		plan = s.core.reassemblyPlan
+	}
+	memo := &decodingMemo{
+		scanCtx:                   ctx,
+		scanStop:                  ctx.Err() == nil,
+		reassemblyPlan:            plan,
+		reassemblyDeferred:        true,
+		reassemblyPatterns:        textDLPAllPatterns,
+		reassemblyPatternSelected: true,
+	}
+	matches := s.scanCoreDLPWithDecodes(text, memo)
+	incomplete := ctx.Err() != nil
+	res := finishAssembled(TextDLPResult{
+		Clean:      len(matches) == 0 && !incomplete,
+		Matches:    matches,
+		Incomplete: incomplete,
+	}, memo)
+	res.Incomplete = res.Incomplete || ctx.Err() != nil
+	res.Clean = !res.Incomplete && len(res.Matches) == 0
+	return res
 }
 
 // scanCoreDLP runs core DLP patterns against text. Returns matches found by
@@ -1006,7 +1040,7 @@ func (s *Scanner) checkCoreDLPWithUserinfoValues(parsed *url.URL, values []dlpTa
 	// Content findings above take precedence. A URL whose decoding stopped at
 	// a work bound was not fully inspected, and the floor refuses it.
 	if decodes.inspectionIncomplete() || !urlPercentDecodeConverges(parsed) {
-		return urlInspectionLimitResult()
+		return urlInspectionLimitResult(decodes.compressionIssue)
 	}
 
 	return Result{Allowed: true}

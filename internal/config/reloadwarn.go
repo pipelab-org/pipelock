@@ -1152,7 +1152,7 @@ func appendActionDowngradeWarnings(warnings *[]ReloadWarning, old, updated *Conf
 	appendActionDowngradeWarning(warnings, "request_policy.on_opaque_operation", old.RequestPolicy.OnOpaqueOperation, updated.RequestPolicy.OnOpaqueOperation)
 	appendActionDowngradeWarning(warnings, "request_policy.on_undecodable_encoding", old.RequestPolicy.OnUndecodableEncoding, updated.RequestPolicy.OnUndecodableEncoding)
 	if old.ResponseScanning.Enabled && updated.ResponseScanning.Enabled {
-		appendActionDowngradeWarning(warnings, "response_scanning.action", old.ResponseScanning.Action, updated.ResponseScanning.Action)
+		appendLegacyAskNormalizedActionDowngradeWarning(warnings, "response_scanning.action", old.ResponseScanning.Action, updated.ResponseScanning.Action)
 	}
 	if old.ResponseScanning.SSEStreaming.Enabled && updated.ResponseScanning.SSEStreaming.Enabled {
 		appendActionDowngradeWarning(warnings, "response_scanning.sse_streaming.action", old.ResponseScanning.SSEStreaming.Action, updated.ResponseScanning.SSEStreaming.Action)
@@ -1293,6 +1293,26 @@ func appendActionDowngradeWarning(warnings *[]ReloadWarning, field, oldAction, n
 	})
 }
 
+// NormalizeLegacyAskAction maps retired traffic "ask" to its effective
+// deterministic runtime action ("block") for reload-downgrade comparisons on
+// response_scanning.action and behavioral_baseline.deviation_action.
+func NormalizeLegacyAskAction(action string) string {
+	if strings.TrimSpace(action) == ActionAsk {
+		return ActionBlock
+	}
+	return action
+}
+
+func appendLegacyAskNormalizedActionDowngradeWarning(warnings *[]ReloadWarning, field, oldAction, newAction string) {
+	if !actionDowngraded(NormalizeLegacyAskAction(oldAction), NormalizeLegacyAskAction(newAction)) {
+		return
+	}
+	*warnings = append(*warnings, ReloadWarning{
+		Field:   field,
+		Message: fmt.Sprintf("action downgraded from %s to %s", oldAction, newAction),
+	})
+}
+
 func appendToolPolicyRuleActionDowngrades(warnings *[]ReloadWarning, oldPolicy, updatedPolicy MCPToolPolicy) {
 	oldByName := make(map[string]ToolPolicyRule, len(oldPolicy.Rules))
 	for _, rule := range oldPolicy.Rules {
@@ -1369,8 +1389,8 @@ func ActionDowngraded(oldAction, newAction string) bool {
 
 // reloadActionStrength ranks terminal enforcement outcomes for reload-downgrade
 // detection. Block is strongest because it denies the risky operation outright.
-// Defer and ask both stop automatic forwarding, but defer is stronger because it
-// requires a resolver policy path while ask is direct HITL. Redirect contains the
+// Defer and legacy ask both stop automatic forwarding; defer uses an explicit
+// resolver policy path while legacy ask fails closed deterministically. Redirect contains the
 // action by replacing the destination/tool, strip mutates and forwards sanitized
 // content, warn observes only, and allow/forward are weakest because they proceed.
 func reloadActionStrength(action string) (int, bool) {

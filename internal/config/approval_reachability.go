@@ -13,19 +13,16 @@ import (
 type ApprovalAnswerability string
 
 const (
-	// ApprovalAnswerabilityInteractiveTTY means os.Stdin is a live terminal
-	// wired to hitl.Approver on this surface.
-	ApprovalAnswerabilityInteractiveTTY ApprovalAnswerability = "interactive_tty"
-	// ApprovalAnswerabilityOperatorAPIGrant means inline terminal prompting is
-	// unavailable, but an authenticated operator admin API can grant exact
-	// actions for verified subjects or resolve held MCP actions.
+	// ApprovalAnswerabilityOperatorAPIGrant means an authenticated operator
+	// admin API can grant exact actions for verified subjects or resolve held
+	// MCP actions without interactive terminal prompts.
 	ApprovalAnswerabilityOperatorAPIGrant ApprovalAnswerability = "operator_api_grantable"
 	// ApprovalAnswerabilityDeferResolverOnly means an MCP defer rule has a
 	// configured resolver profile, without an authenticated deferred admin API.
 	ApprovalAnswerabilityDeferResolverOnly ApprovalAnswerability = "defer_resolver_only"
-	// ApprovalAnswerabilityUnreachableClosed means no interactive terminal or
-	// runtime operator path can answer prompts on this surface; every triggered
-	// ask fails closed.
+	// ApprovalAnswerabilityUnreachableClosed means no non-interactive runtime
+	// operator path can resolve prompts on this surface; every triggered ask
+	// fails closed.
 	ApprovalAnswerabilityUnreachableClosed ApprovalAnswerability = "unreachable_fail_closed"
 	// ApprovalAnswerabilityUnsupportedOpaque means the surface is opaque to
 	// action-level inspection or lacks a resume/approval contract altogether.
@@ -35,7 +32,6 @@ const (
 // ApprovalReachabilityContext supplies runtime environment facts that static
 // YAML alone cannot establish.
 type ApprovalReachabilityContext struct {
-	StdinIsTerminal bool
 	// RuntimeSurface narrows reporting for single-surface processes such as
 	// standalone `pipelock mcp proxy` ("mcp_stdio", "mcp_http_upstream",
 	// "mcp_http_listener", "mcp_ws"). Empty evaluates all configured surfaces
@@ -70,6 +66,7 @@ type ApprovalSurfaceAssessment struct {
 	Configured      bool                  `json:"configured"`
 	Answerability   ApprovalAnswerability `json:"answerability"`
 	ExplicitAskWarn bool                  `json:"explicit_ask_warn"`
+	AuditObserved   bool                  `json:"audit_observed,omitempty"`
 	Detail          string                `json:"detail"`
 	Next            string                `json:"next,omitempty"`
 }
@@ -112,7 +109,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	// 1. Plain HTTP forward proxy.
 	if include("forward_http") && c.ForwardProxy.Enabled {
 		if taintAsks {
-			out = append(out, assessHTTPTaintSurface("forward_http", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents, c.SessionProfiling.Enabled, hasAPIToken))
+			out = append(out, assessHTTPTaintSurface("forward_http", proxyAdminAPI, hasBoundAgents, c.SessionProfiling.Enabled, hasAPIToken))
 		}
 		if responseAsk {
 			out = append(out, ApprovalSurfaceAssessment{
@@ -152,7 +149,7 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	// 2. HTTPS TLS interception.
 	if include("tls_intercept") && c.ForwardProxy.Enabled && c.TLSInterception.Enabled {
 		if taintAsks {
-			out = append(out, assessHTTPTaintSurface("tls_intercept", ctx.StdinIsTerminal, proxyAdminAPI, hasBoundAgents, c.SessionProfiling.Enabled, hasAPIToken))
+			out = append(out, assessHTTPTaintSurface("tls_intercept", proxyAdminAPI, hasBoundAgents, c.SessionProfiling.Enabled, hasAPIToken))
 		}
 		if responseAsk {
 			out = append(out, ApprovalSurfaceAssessment{
@@ -195,47 +192,27 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 
 	// 4. /fetch endpoint.
 	if include("fetch") && responseAsk {
-		if ctx.StdinIsTerminal {
-			out = append(out, ApprovalSurfaceAssessment{
-				Surface:       "fetch",
-				Producer:      "response_scanning",
-				Configured:    true,
-				Answerability: ApprovalAnswerabilityInteractiveTTY,
-				Detail:        "answerability=interactive_tty: /fetch response_scanning.action=ask can prompt on the attached terminal",
-			})
-		} else {
-			out = append(out, ApprovalSurfaceAssessment{
-				Surface:         "fetch",
-				Producer:        "response_scanning",
-				Configured:      true,
-				Answerability:   ApprovalAnswerabilityUnreachableClosed,
-				ExplicitAskWarn: true,
-				Detail:          "answerability=unreachable_fail_closed: /fetch response_scanning.action=ask has non-terminal stdin and will fail closed to 403 block",
-				Next:            "Run with an interactive terminal or set response_scanning.action to block, strip, or warn.",
-			})
-		}
+		out = append(out, ApprovalSurfaceAssessment{
+			Surface:         "fetch",
+			Producer:        "response_scanning",
+			Configured:      true,
+			Answerability:   ApprovalAnswerabilityUnreachableClosed,
+			ExplicitAskWarn: true,
+			Detail:          "answerability=unreachable_fail_closed: /fetch response_scanning.action=ask is deprecated (interactive traffic approval is retired) and always fails closed to 403 block",
+			Next:            "Set response_scanning.action to block, strip, or warn.",
+		})
 	}
 
 	// 5. Reverse HTTP proxy.
 	if include("reverse_http") && c.ReverseProxy.Enabled {
 		if taintAsks {
-			if ctx.StdinIsTerminal {
-				out = append(out, ApprovalSurfaceAssessment{
-					Surface:       "reverse_http",
-					Producer:      "taint",
-					Configured:    true,
-					Answerability: ApprovalAnswerabilityInteractiveTTY,
-					Detail:        "answerability=interactive_tty: reverse HTTP taint asks can prompt on the attached terminal; no /api/v1/sessions/{key}/task runtime grant path exists on reverse proxy",
-				})
-			} else {
-				out = append(out, ApprovalSurfaceAssessment{
-					Surface:       "reverse_http",
-					Producer:      "taint",
-					Configured:    true,
-					Answerability: ApprovalAnswerabilityUnreachableClosed,
-					Detail:        "answerability=unreachable_fail_closed: reverse HTTP taint asks have non-terminal stdin and no runtime task-grant API, so asks fail closed",
-				})
-			}
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:       "reverse_http",
+				Producer:      "taint",
+				Configured:    true,
+				Answerability: ApprovalAnswerabilityUnreachableClosed,
+				Detail:        "answerability=unreachable_fail_closed: interactive traffic approval is retired and reverse HTTP has no runtime task-grant API, so unresolved taint asks fail closed",
+			})
 		}
 		if responseAsk {
 			out = append(out, ApprovalSurfaceAssessment{
@@ -308,13 +285,19 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			})
 		}
 		if mcpInputAsk || baselineAsk {
+			auditObserved := baselineAsk && !mcpInputAsk && !c.EnforceEnabled()
+			detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s input/baseline ask actions fail closed without prompting when enforcing", surface)
+			if auditObserved {
+				detail = fmt.Sprintf("answerability=unreachable_fail_closed: %s behavioral_baseline.deviation_action=ask cannot prompt; completed deviations are observed as warn while enforce=false (failed checks still block)", surface)
+			}
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         surface,
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == surface,
-				Detail:          fmt.Sprintf("answerability=unreachable_fail_closed: %s input/baseline ask actions always fail closed without prompting", surface),
+				AuditObserved:   auditObserved,
+				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
@@ -327,24 +310,16 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 	if include("mcp_http_listener") {
 		if taintAsks {
 			switch {
-			case ctx.StdinIsTerminal:
-				out = append(out, ApprovalSurfaceAssessment{
-					Surface:       "mcp_http_listener",
-					Producer:      "taint",
-					Configured:    true,
-					Answerability: ApprovalAnswerabilityInteractiveTTY,
-					Detail:        "answerability=interactive_tty: MCP HTTP listener taint asks can prompt only on the proxy process terminal; anonymous stateless callers have no cross-request taint or runtime task grant",
-				})
 			case mcpTaskAPI && mcpListenerAuth:
 				out = append(out, ApprovalSurfaceAssessment{
 					Surface:       "mcp_http_listener",
 					Producer:      "taint",
 					Configured:    true,
 					Answerability: ApprovalAnswerabilityOperatorAPIGrant,
-					Detail:        "answerability=operator_api_grantable: MCP HTTP listener stdin is non-terminal; authenticated caller sessions (mcp_door or --listener-auth-token-file) can receive exact /api/v1/sessions/{key}/task grants, while anonymous stateless callers cannot",
+					Detail:        "answerability=operator_api_grantable: interactive traffic approval is retired; authenticated caller sessions (mcp_door or --listener-auth-token-file) can receive exact /api/v1/sessions/{key}/task grants, while anonymous stateless callers cannot",
 				})
 			default:
-				detail := "answerability=unreachable_fail_closed: MCP HTTP listener stdin is non-terminal and "
+				detail := "answerability=unreachable_fail_closed: interactive traffic approval is retired and "
 				switch {
 				case !mcpTaskAPI && !mcpListenerAuth:
 					detail += "no authenticated MCP task API (requires session_profiling.enabled, kill_switch.api_listen, and API token) or listener caller authentication (mcp_door with enrollments, or --listener-auth-token-file) is configured, so taint asks fail closed"
@@ -364,34 +339,30 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			}
 		}
 		if responseAsk {
-			if ctx.StdinIsTerminal {
-				out = append(out, ApprovalSurfaceAssessment{
-					Surface:       "mcp_http_listener",
-					Producer:      "response_scanning",
-					Configured:    true,
-					Answerability: ApprovalAnswerabilityInteractiveTTY,
-					Detail:        "answerability=interactive_tty: MCP HTTP listener response_scanning.action=ask can prompt on the attached proxy process terminal",
-				})
-			} else {
-				out = append(out, ApprovalSurfaceAssessment{
-					Surface:         "mcp_http_listener",
-					Producer:        "response_scanning",
-					Configured:      true,
-					Answerability:   ApprovalAnswerabilityUnreachableClosed,
-					ExplicitAskWarn: ctx.RuntimeSurface == "mcp_http_listener",
-					Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask has non-terminal stdin and fails closed",
-					Next:            "Run on an interactive terminal or set response_scanning.action to block, strip, or warn.",
-				})
-			}
+			out = append(out, ApprovalSurfaceAssessment{
+				Surface:         "mcp_http_listener",
+				Producer:        "response_scanning",
+				Configured:      true,
+				Answerability:   ApprovalAnswerabilityUnreachableClosed,
+				ExplicitAskWarn: ctx.RuntimeSurface == "mcp_http_listener",
+				Detail:          "answerability=unreachable_fail_closed: MCP HTTP listener response_scanning.action=ask is deprecated (interactive traffic approval is retired) and fails closed",
+				Next:            "Set response_scanning.action to block, strip, or warn.",
+			})
 		}
 		if mcpInputAsk || baselineAsk {
+			auditObserved := baselineAsk && !mcpInputAsk && !c.EnforceEnabled()
+			detail := "answerability=unreachable_fail_closed: mcp_http_listener input/baseline ask actions fail closed without prompting when enforcing"
+			if auditObserved {
+				detail = "answerability=unreachable_fail_closed: mcp_http_listener behavioral_baseline.deviation_action=ask cannot prompt; completed deviations are observed as warn while enforce=false (failed checks still block)"
+			}
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         "mcp_http_listener",
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_http_listener",
-				Detail:          "answerability=unreachable_fail_closed: mcp_http_listener input/baseline ask actions always fail closed without prompting",
+				AuditObserved:   auditObserved,
+				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
@@ -442,13 +413,19 @@ func (c *Config) AssessApprovalReachability(ctx ApprovalReachabilityContext) []A
 			})
 		}
 		if mcpInputAsk || baselineAsk {
+			auditObserved := baselineAsk && !mcpInputAsk && !c.EnforceEnabled()
+			detail := "answerability=unreachable_fail_closed: mcp_ws input/baseline ask actions fail closed without prompting when enforcing"
+			if auditObserved {
+				detail = "answerability=unreachable_fail_closed: mcp_ws behavioral_baseline.deviation_action=ask cannot prompt; completed deviations are observed as warn while enforce=false (failed checks still block)"
+			}
 			out = append(out, ApprovalSurfaceAssessment{
 				Surface:         "mcp_ws",
 				Producer:        "mcp_input_or_baseline",
 				Configured:      true,
 				Answerability:   ApprovalAnswerabilityUnreachableClosed,
 				ExplicitAskWarn: mcpInputAsk || ctx.RuntimeSurface == "mcp_ws",
-				Detail:          "answerability=unreachable_fail_closed: mcp_ws input/baseline ask actions always fail closed without prompting",
+				AuditObserved:   auditObserved,
+				Detail:          detail,
 				Next:            "Use block or warn for mcp_input_scanning and behavioral_baseline actions.",
 			})
 		}
@@ -503,26 +480,18 @@ func (c *Config) hasInfrastructureBoundAgent() bool {
 	return false
 }
 
-func assessHTTPTaintSurface(surface string, stdinIsTerminal, adminAPI, hasBoundAgents, sessionProfilingEnabled, hasAPIToken bool) ApprovalSurfaceAssessment {
+func assessHTTPTaintSurface(surface string, adminAPI, hasBoundAgents, sessionProfilingEnabled, hasAPIToken bool) ApprovalSurfaceAssessment {
 	switch {
-	case stdinIsTerminal:
-		return ApprovalSurfaceAssessment{
-			Surface:       surface,
-			Producer:      "taint",
-			Configured:    true,
-			Answerability: ApprovalAnswerabilityInteractiveTTY,
-			Detail:        fmt.Sprintf("answerability=interactive_tty: %s taint asks can prompt on the attached terminal; anonymous local sessions still cannot receive /api/v1/sessions/{key}/task grants", surface),
-		}
 	case adminAPI && hasBoundAgents:
 		return ApprovalSurfaceAssessment{
 			Surface:       surface,
 			Producer:      "taint",
 			Configured:    true,
 			Answerability: ApprovalAnswerabilityOperatorAPIGrant,
-			Detail:        fmt.Sprintf("answerability=operator_api_grantable: %s stdin is non-terminal; listener- or source_cidrs-bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while non-hostile untrusted asks on identity sessions can use /api/v1/sessions/{key}/trust", surface),
+			Detail:        fmt.Sprintf("answerability=operator_api_grantable: interactive traffic approval is retired on %s; listener- or source_cidrs-bound agent sessions can receive exact /api/v1/sessions/{key}/task grants, while non-hostile untrusted asks on identity sessions can use /api/v1/sessions/{key}/trust", surface),
 		}
 	default:
-		detail := fmt.Sprintf("answerability=unreachable_fail_closed: %s stdin is non-terminal and ", surface)
+		detail := fmt.Sprintf("answerability=unreachable_fail_closed: interactive traffic approval is retired on %s and ", surface)
 		switch {
 		case !adminAPI && !hasBoundAgents && sessionProfilingEnabled && hasAPIToken:
 			detail += "an API token is configured, but the session API is not mounted (restart required) and no listener/source_cidrs-bound agent identities are configured, so taint asks fail closed"

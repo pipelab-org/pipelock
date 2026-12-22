@@ -33,8 +33,6 @@ func TestApprovalReloadTokenRemovalReportsUnreachable(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.cleanup)
-	// Pin headless approval so the test does not depend on ambient stdin.
-	s.approverIsTerminal = false
 
 	// Before reload: source_cidrs-bound agent + profiling + token is grantable,
 	// so forward_http/taint has no unreachable notice and unrelated MCP surfaces
@@ -105,7 +103,6 @@ func TestApprovalReloadFirstTokenReportsRestartRequired(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.cleanup)
-	s.approverIsTerminal = false
 
 	// Adding the first API token on reload cannot mount the session API until
 	// restart, so the reload notice should explain that a restart is required
@@ -133,7 +130,6 @@ func TestApprovalReachabilityContextMCPListenerTaskGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(s.cleanup)
-	s.approverIsTerminal = false
 	s.hasMCPListen = true
 
 	findMCPTaint := func(list []config.ApprovalSurfaceAssessment) config.ApprovalSurfaceAssessment {
@@ -231,7 +227,6 @@ logging:
 			o.MCPUpstream = upstream.URL
 			o.MCPAuthTokenFile = tokenPath
 		})
-		s.approverIsTerminal = false
 
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()

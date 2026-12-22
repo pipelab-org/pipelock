@@ -480,7 +480,9 @@ const (
 	// the canonical policy view, so ph moves.
 	// Re-bumped when Instruction Downgrade left the default response patterns.
 	// Bumped for the two Microsoft Graph drive ID slots.
-	goldenHashDefaults = "817e610891cda51c1a96e6337b5fc78811ceb34e0cdf75a6ed1f6d85bd6ccd3d"
+	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
+	// carriers now receive full inspection in all mode.
+	goldenHashDefaults = "1b104ff4861c9f184e1831b2ff1ea148dda2588e59a94d59d3766ffeb7f9a41c"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -737,7 +739,8 @@ const (
 	// patterns left the default corpus. The rich fixture inherits that corpus.
 	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
 	// default response patterns. The rich fixture inherits that set.
-	goldenHashRichConfig = "d3cea3e1db9b6a8c3c62966ee74be02f851110193ab96acc7ccaf3b2d8f3bdda"
+	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
+	goldenHashRichConfig = "264948309bf4bfcc1f7724559ab40bc9c166088327f30d683c29eebdb0a274e1"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1323,8 +1326,8 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Rebaselined when the memory-persistence response patterns left the
 		// default corpus. These fixtures inherit that corpus.
 		// Re-bumped when Instruction Downgrade left the default response patterns.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "fe850201b501ed15218f9ebe3506d20a003e627f09671dd3d422ba760cfc6643"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "7204b74433844390a923a885681ff88a9871c2fe580f778ccff14a7ba1cc07f8"},
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "6d4ae8d080f504b4579acb9fe8c57c9fe7d9a2f2520425023acacbaae360d7ee"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "53832c0fec2548820e738ed01791f0b0ac2e35158909cb3e0aaa0646113f8b51"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

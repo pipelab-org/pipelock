@@ -168,33 +168,13 @@ func admitInterceptTaint(ic *InterceptContext, w http.ResponseWriter, body *[]by
 	}
 	reason := decision.Result.Reason
 	if decision.Result.Decision == session.PolicyAsk {
-		ic.taintRequiresReauth = true
 		if reason == session.TaskPermissionRequired {
 			var detail string
-			reason, detail = p.resolveForwardTaskApproval(ic.taintRecorder, ic.taintTask, &ic.taint, ic.Agent)
-			if reason == "" {
-				return true
-			}
+			reason, detail = p.resolveForwardTaskApproval(ic.taintTask)
 			ic.taint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 			reason += " (" + detail + ")"
 		} else {
-			var approved bool
-			approved, reason = p.resolveTaintAsk(ic.Agent, r.URL.String(), r.Method, reason)
-			if approved {
-				// Exposure may change while the operator decides. Only a result
-				// no stricter than the approved ask may proceed.
-				after := ic.evaluateInterceptRequestTaintWithBody(r, bodyCtx)
-				switch {
-				case after.Result.Decision == session.PolicyBlock:
-					reason = after.Result.Reason
-				case after.Result.Reason == session.TaskPermissionRequired || after.Task.CurrentTaskID != decision.Task.CurrentTaskID:
-					reason = session.TaskApprovalStale
-				default:
-					ic.taint.Authority = session.AuthorityOperatorOverride
-					return true
-				}
-				ic.taint.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
-			}
+			reason = taintAskRefusalReason(reason)
 		}
 	}
 	remedy := p.nonTaskTaintRefusalRemedy()
@@ -227,12 +207,10 @@ func refuseInterceptTaint(ic *InterceptContext, w http.ResponseWriter, reason st
 }
 
 func interceptTaskAdmissionCurrent(ic *InterceptContext) bool {
-	switch ic.taint.Result.Reason {
-	case session.TaskPermissionGranted, session.TaskApprovalGranted:
+	if ic.taint.Result.Reason == session.TaskPermissionGranted {
 		return forwardTaskAdmissionCurrent(ic.taintRecorder, ic.taintTask, ic.taint)
-	default:
-		return true
 	}
+	return true
 }
 
 // recheckInterceptTaint refuses stricter decisions after signing and durable
@@ -255,7 +233,7 @@ func recheckInterceptTaint(ic *InterceptContext, r *http.Request, body []byte) s
 	// Only admissions bound to a task (an approved ask or an exact grant) go
 	// stale on rotation; a fresh allow stands on the new task's own state. A
 	// stored grant must still match now, as on the forward path.
-	reason := taskTaintRecheckReason(ic.taint, after, ic.taintRequiresReauth)
+	reason := taskTaintRecheckReason(ic.taint, after)
 	if !ic.Proxy.afterHostileOverrideCurrent(after) ||
 		(after.Result.Decision != session.PolicyBlock && !interceptTaskAdmissionCurrent(ic)) {
 		reason = session.TaskApprovalStale

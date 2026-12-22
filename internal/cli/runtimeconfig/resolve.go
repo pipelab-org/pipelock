@@ -23,6 +23,11 @@ func ResolveAndReportConfig(cfg *config.Config, opts config.RuntimeResolveOpts, 
 		}
 	}
 	resolved, info := cfg.ResolveRuntime(opts)
+	if w != nil {
+		for _, warning := range resolved.LegacyAskWarnings() {
+			_, _ = fmt.Fprintf(w, "pipelock: warning: %s: %s\n", warning.Field, warning.Message)
+		}
+	}
 	EmitResolveInfoLogs(w, info, modeLabel)
 	return resolved, info
 }

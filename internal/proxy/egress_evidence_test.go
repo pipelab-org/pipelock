@@ -29,12 +29,14 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool) (
@@ -503,6 +505,46 @@ func TestReverseProxyEgressEvidenceInterruptedForward(t *testing.T) {
 		return nil
 	}); err != nil || !unknown {
 		t.Fatalf("expected unknown release after abort, read error %v", err)
+	}
+}
+
+// The last taint check refuses inside the transport, before anything is written,
+// so the evidence says nothing was released instead of not knowing.
+func TestReverseProxyEgressEvidenceRefusedBeforeSendIsUnreleased(t *testing.T) {
+	rp, run, dir := newTestReverseEgressSetup(t, config.ActionWarn, false)
+	cfg := rp.cfgPtr.Load()
+	p, err := New(cfg, audit.NewNop(), rp.scPtr.Load(), metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	rp.SetOwnerProxy(p)
+	rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+	send := rp.proxy.Transport
+	sends := 0
+	rp.proxy.Transport = roundTripperFunc(func(req *http.Request) (*http.Response, error) {
+		sends++
+		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+			URL: "https://untrusted.vendor.example/other", Kind: "forward_response", Level: session.TaintExternalHostile,
+		}, PromptHit: true})
+		return send.RoundTrip(req)
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(`{"note":"BENIGN_EGRESS_MARKER"}`))
+	req.RemoteAddr = "192.0.2.1:1234"
+	req.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden || sends != 1 {
+		t.Fatalf("status=%d transport calls=%d body=%s, want a refusal in the transport", w.Code, sends, w.Body)
+	}
+	run.Seal()
+	var none, unknown bool
+	if err := recorder.WalkSessionHistory(dir, run.Session(), func(e recorder.Entry) error {
+		none = none || strings.Contains(string(e.RawDetail), `"release":"none"`)
+		unknown = unknown || strings.Contains(string(e.RawDetail), `"release":"unknown"`)
+		return nil
+	}); err != nil || !none || unknown {
+		t.Fatalf("release none=%v unknown=%v err=%v, want only none", none, unknown, err)
 	}
 }
 

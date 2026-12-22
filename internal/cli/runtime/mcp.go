@@ -39,7 +39,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -839,7 +838,7 @@ bidirectional scanning:
   - Responses (server->client) are scanned for prompt injection before forwarding.
   - Requests (client->server) are scanned for DLP leaks and injection in tool arguments.
 
-Response action is controlled by response_scanning.action (warn/block/strip/ask).
+Response action is controlled by response_scanning.action (warn/block/strip; legacy ask is deprecated and fails closed as block).
 Request action is controlled by mcp_input_scanning.action (warn/block).
 
 Input scanning is auto-enabled unless explicitly configured in your config file.
@@ -1189,12 +1188,6 @@ Key-free evidence capture:
 			)
 
 			ks := killswitch.New(cfg)
-
-			var approver *hitl.Approver
-			if needsHITLApprover(cfg) {
-				approver = newRuntimeApprover(cfg)
-				defer approver.Close()
-			}
 
 			inputCfg := &mcp.InputScanConfig{
 				Enabled:                cfg.MCPInputScanning.Enabled,
@@ -1812,7 +1805,7 @@ Key-free evidence capture:
 							return cfg.MCPSessionBinding.ListenerRequireStateToken
 						},
 						UpstreamHeaders: extraHeaders,
-						Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 						AuditLogger: auditLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
 						InputCfg: inputCfg, RequestBodyCfg: &cfg.RequestBodyScanning,
 						ToolCfg: toolCfg, PolicyCfg: policyCfg,
@@ -1853,7 +1846,6 @@ Key-free evidence capture:
 						listenAddr, RedactEndpoint(upstreamURL), formatMCPResponseLogFields(listenerOpts), inputAction, toolAction, policyAction)
 					listenerAuthConfigured := (doorVerifier != nil && len(cfg.MCPDoor.Enrollments) > 0) || listenerAuthToken != ""
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:           approverIsTerminal(approver),
 						RuntimeSurface:            "mcp_http_listener",
 						MCPTaskAPIConfigured:      &taskOperatorAPI,
 						MCPDeferAPIConfigured:     &deferOperatorAPI,
@@ -1882,7 +1874,7 @@ Key-free evidence capture:
 					}
 					wsOpts := mcp.MCPProxyOpts{
 						TaskOperatorAPI: taskOperatorAPI,
-						Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 						AuditLogger: auditLogger,
 						InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -1916,7 +1908,6 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying WS upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
 						RedactEndpoint(upstreamURL), formatMCPResponseLogFields(wsOpts), inputAction, toolAction, policyAction)
 					emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-						StdinIsTerminal:       false,
 						RuntimeSurface:        "mcp_ws",
 						MCPTaskAPIConfigured:  &taskOperatorAPI,
 						MCPDeferAPIConfigured: &deferOperatorAPI,
@@ -1942,7 +1933,7 @@ Key-free evidence capture:
 				}
 				httpOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
-					Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 					AuditLogger: auditLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -1976,7 +1967,6 @@ Key-free evidence capture:
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying upstream %s (%s, input=%s, tools=%s, policy=%s)\n",
 					RedactEndpoint(upstreamURL), formatMCPResponseLogFields(httpOpts), inputAction, toolAction, policyAction)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-					StdinIsTerminal:       false,
 					RuntimeSurface:        "mcp_http_upstream",
 					MCPTaskAPIConfigured:  &taskOperatorAPI,
 					MCPDeferAPIConfigured: &deferOperatorAPI,
@@ -2108,7 +2098,7 @@ Key-free evidence capture:
 
 				proxyOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
-					Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 					AuditLogger: auditLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -2184,7 +2174,6 @@ Key-free evidence capture:
 					"pipelock: proxying MCP server %v [SANDBOXED] (%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",
 					serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction, workspace)
 				emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-					StdinIsTerminal:       false,
 					RuntimeSurface:        "mcp_stdio",
 					MCPTaskAPIConfigured:  &taskOperatorAPI,
 					MCPDeferAPIConfigured: &deferOperatorAPI,
@@ -2306,7 +2295,7 @@ Key-free evidence capture:
 
 			proxyOpts := mcp.MCPProxyOpts{
 				TaskOperatorAPI: taskOperatorAPI,
-				Scanner:         sc, Approver: approver, AuditMode: !cfg.EnforceEnabled(),
+				Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
 				AuditLogger: auditLogger,
 				InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 				KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -2380,7 +2369,6 @@ Key-free evidence capture:
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: proxying MCP server %v (%s, input=%s, tools=%s, policy=%s)\n",
 				serverCmd, formatMCPResponseLogFields(proxyOpts), inputAction, toolAction, policyAction)
 			emitApprovalReachabilityNotices(cmd.ErrOrStderr(), "pipelock: approvals: ", cfg, config.ApprovalReachabilityContext{
-				StdinIsTerminal:       false,
 				RuntimeSurface:        "mcp_stdio",
 				MCPTaskAPIConfigured:  &taskOperatorAPI,
 				MCPDeferAPIConfigured: &deferOperatorAPI,

@@ -17,7 +17,6 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -238,26 +237,8 @@ func mcpTaskAction(opts MCPProxyOpts, frame MCPFrame) session.TaskAction {
 	}
 }
 
-func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name string) bool {
-	outcome := hitl.OutcomeUnavailable
-	if opts.Approver != nil && decision.taskAction.Digest != "" {
-		req := buildHITLRequestForTaint(name, taintApprovalReason(*decision),
-			fmt.Sprintf("%s %s (HMAC-SHA-256 %s)", decision.ActionRef, decision.taskAction.Destination, decision.taskAction.Digest))
-		req.Confirmation = session.TaskApprovalConfirmation()
-		req.Reason += " (HMAC-SHA-256 " + decision.taskAction.Digest + ")"
-		outcome = opts.Approver.AskOutcome(req)
-	}
-	if outcome == hitl.OutcomeAllow {
-		if tp, ok := opts.Rec.(session.TaskContextProvider); ok && tp.TaskSnapshot().CurrentTaskID != decision.Task.CurrentTaskID {
-			decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: session.TaskApprovalStale}
-			decision.taskRefusal = "the task changed while approval was pending"
-			return false
-		}
-		approveTaintDecision(decision)
-		decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskApprovalGranted}
-		return true
-	}
-	reason, detail := session.TaskApprovalRefusal(outcome)
+func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision) {
+	reason, detail := session.TaskApprovalRefusal()
 	decision.Result = session.PolicyDecisionResult{Decision: session.PolicyBlock, Reason: reason}
 	decision.taskRefusal = detail
 	decision.approvalUnavailable = reason == "task_approval_unavailable"
@@ -279,7 +260,6 @@ func resolveMCPTaskApproval(opts MCPProxyOpts, decision *taintDecision, name str
 	default:
 		decision.refusalRemedy = session.TaintRemedyConfigScope
 	}
-	return false
 }
 
 func (d taintDecision) refusalMessage() string {
@@ -314,6 +294,11 @@ func (d *taintDecision) recordTaskReleaseRefusal(refusal string) string {
 }
 
 func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDecision, redirected bool) string {
+	// A redirect replaces the action that was admitted, so a publish allowed
+	// only as an observed one after ordinary exposure does not carry over.
+	if redirected && admitted.Result.Reason == session.TaintPublishObservedReason {
+		return session.TaintExternalPublishAfterUntrustedReason + " (a tool-policy redirect changes the destination)"
+	}
 	if admitted.taskAction.Digest == "" && !admitted.AfterHostileOverride {
 		state, ok := opts.Rec.(session.RiskState)
 		if !ok || state.RiskSnapshot().Level < session.TaintExternalHostile {
@@ -369,34 +354,6 @@ func mcpTaskReleaseRefusal(opts MCPProxyOpts, frame MCPFrame, admitted taintDeci
 		return session.TaskApprovalStale + " (the after_hostile override expired or was removed before release)"
 	}
 	return session.TaskPermissionRequired + " (the action needs a current task permission or approval before release)"
-}
-
-func taintDecisionRequiresApproval(opts MCPProxyOpts, toolName, reason, preview string) (bool, bool) {
-	if opts.Approver == nil {
-		return false, false
-	}
-	outcome := opts.Approver.AskOutcome(buildHITLRequestForTaint(toolName, reason, preview))
-	return outcome == hitl.OutcomeAllow, outcome != hitl.OutcomeUnavailable && outcome != hitl.OutcomeNonTerminal
-}
-
-func approveTaintDecision(decision *taintDecision) {
-	if decision == nil {
-		return
-	}
-	decision.Authority = session.AuthorityOperatorOverride
-	decision.RequiresReauth = true
-}
-
-func buildHITLRequestForTaint(toolName, reason, preview string) *hitl.Request {
-	target := toolName
-	if target == "" {
-		target = "mcp-tools-call"
-	}
-	return &hitl.Request{
-		URL:     target,
-		Reason:  reason,
-		Preview: preview,
-	}
 }
 
 func mcpExactOverrideRef(cfg *config.TaintConfig, toolName, argsJSON string) string {
@@ -559,10 +516,6 @@ func taintWildcardMatch(value, pattern string) bool {
 		return false
 	}
 	return true
-}
-
-func taintApprovalReason(decision taintDecision) string {
-	return fmt.Sprintf("%s after %s", decision.ActionClass.String(), decision.Result.Reason)
 }
 
 type mcpToolReceiptOpts struct {

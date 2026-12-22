@@ -81,7 +81,7 @@ Suppression here means the `agent.threat.detection.*` attribute set is not appen
 
 MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes. HTTP and forward-proxy blocks retain their existing convention projection, including rate-limit, budget, DNS, and allowlist blocks classified as protective or operational. The native HTTP record includes `block_class` when the refusal carries a class.
 
-`ask` is defined as the enforcement decision at detection time. The downstream human approval (yes/no) resolving to allow/block is a separate event with its own ActionID. The convention is intentionally silent on the chain.
+`ask` is retained in the convention mapping for historical records and opt-in deferred approval channels (such as MCP `defer` with an external resolver) where a separate resolution event carries its own ActionID. Retired inline traffic `ask` settings terminate deterministically as `block`, so operators should not expect a subsequent human approval resolution event. The convention is intentionally silent on resolution chains.
 
 ## Transport parity
 

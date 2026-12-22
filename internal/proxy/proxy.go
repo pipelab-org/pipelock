@@ -49,7 +49,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/health"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 	"github.com/luckyPipewrench/pipelock/internal/identitykey"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -234,6 +233,10 @@ type blockedRequestError struct {
 	hint   string
 	// receiptPattern retains the decisive pattern when reason includes diagnostics.
 	receiptPattern string
+	// code and receiptID are set when a reverse request is refused between its
+	// admitted receipt and the upstream send.
+	code      blockreason.Reason
+	receiptID string
 }
 
 func (e *blockedRequestError) decisivePattern() string {
@@ -695,12 +698,11 @@ type Proxy struct {
 	agentServers         []httpstream.GatedServer // per-agent listeners (managed by CLI)
 	shutdownGrace        time.Duration            // graceful shutdown bound; zero means defaultShutdownGrace
 	startTime            time.Time
-	reloadSerialMu       sync.Mutex   // serializes staging by concurrent Reload calls
-	reloadMu             sync.RWMutex // serializes publication and coherent request-time runtime snapshots
-	ceeAdmissionLocked   func()       // test hook: called while a CEE admission owns reloadMu.RLock
-	connectCEEReady      func()       // test hook: between CONNECT's CEE snapshot and signal recording
-	reloadLocked         func()       // test hook: called after Reload owns reloadMu.Lock
-	approver             *hitl.Approver
+	reloadSerialMu       sync.Mutex        // serializes staging by concurrent Reload calls
+	reloadMu             sync.RWMutex      // serializes publication and coherent request-time runtime snapshots
+	ceeAdmissionLocked   func()            // test hook: called while a CEE admission owns reloadMu.RLock
+	connectCEEReady      func()            // test hook: between CONNECT's CEE snapshot and signal recording
+	reloadLocked         func()            // test hook: called after Reload owns reloadMu.Lock
 	a2aCardBaseline      *mcp.CardBaseline // Agent Card drift detection across requests
 	captureObs           capture.CaptureObserver
 	sizeExemptScanBudget sizeExemptScanBudget
@@ -746,11 +748,6 @@ func WithEventLookupHints(enabled bool) Option {
 		p.omitEventLookupHints = !enabled
 		p.eventLookupHintsSet = true
 	}
-}
-
-// WithApprover sets a HITL approver for response-scan and taint "ask" decisions.
-func WithApprover(a *hitl.Approver) Option {
-	return func(p *Proxy) { p.approver = a }
 }
 
 // WithKillSwitch sets the emergency deny-all kill switch controller.
@@ -1335,10 +1332,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				}
 				return newRedirectTaintBlockedRequest(redirectTaint, redirectTaint.Result.Reason)
 			case session.PolicyAsk:
-				approved, blockReason := p.resolveTaintAsk(agentName, redirectURL, req.Method, redirectTaint.Result.Reason)
-				if !approved {
-					return newRedirectTaintBlockedRequest(redirectTaint, blockReason)
-				}
+				return newRedirectTaintBlockedRequest(redirectTaint, taintAskRefusalReason(redirectTaint.Result.Reason))
 			}
 			// Airlock admission on a redirect hop reads the RAW adaptive
 			// session (the airlock writer's key), NOT redirectRec above:
@@ -4013,11 +4007,9 @@ func (p *Proxy) recordSessionActivityWithUserAgent(opts sessionActivityOptions) 
 		switch baselineResult.Action {
 		case config.ActionWarn:
 			// Observe and allow.
-		case config.ActionAsk:
-			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
-		case config.ActionBlock:
-			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
 		default:
+			// ActionBlock, legacy ActionAsk (retired interactive approval), and
+			// any unrecognized action deterministically fail closed.
 			return SessionResult{recorder: sess, Blocked: true, Detail: detail, Level: level, AutoRecoverAt: autoRecoverAt, RecoverHint: recoverHint}
 		}
 	}
@@ -7818,81 +7810,25 @@ func (p *Proxy) filterAndActOnResponseScan(in responseScanContext) (blocked bool
 			FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
 		return true, "", true, ""
 	case config.ActionAsk:
-		if p.approver == nil {
-			recordResponseSignal(session.SignalBlock)
-			reason := fmt.Sprintf("response contains prompt injection: %s (no HITL approver)", strings.Join(patternNames, ", "))
-			log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
-			emitResponseReceipt(receipt.EmitOpts{
-				ActionID:  actionID,
-				Verdict:   config.ActionBlock,
-				Layer:     responseScanLayer,
-				Pattern:   reason,
-				Transport: "fetch",
-				Method:    http.MethodGet,
-				Target:    displayURL,
-				RequestID: requestID,
-				Agent:     agent,
-			})
-			writeBlockedJSON(w,
-				blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
-				http.StatusForbidden,
-				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
-			return true, "", true, ""
-		}
-		preview := content
-		if len(preview) > 200 {
-			preview = preview[:200]
-		}
-		d := p.approver.Ask(&hitl.Request{
-			Agent:    agent,
-			URL:      displayURL,
-			Reason:   fmt.Sprintf("prompt injection detected: %s", strings.Join(patternNames, ", ")),
-			Patterns: patternNames,
-			Preview:  preview,
+		recordResponseSignal(session.SignalBlock)
+		reason := fmt.Sprintf("response contains prompt injection: %s (legacy ask action retired; blocked)", strings.Join(patternNames, ", "))
+		log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
+		emitResponseReceipt(receipt.EmitOpts{
+			ActionID:  actionID,
+			Verdict:   config.ActionBlock,
+			Layer:     responseScanLayer,
+			Pattern:   reason,
+			Transport: "fetch",
+			Method:    http.MethodGet,
+			Target:    displayURL,
+			RequestID: requestID,
+			Agent:     agent,
 		})
-		switch d {
-		case hitl.DecisionAllow:
-			action = config.ActionAllow
-			log.LogResponseScan(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "ask:allow", len(result.Matches), patternNames, bundleRules)
-		case hitl.DecisionStrip:
-			if result.TransformedContent == "" {
-				recordResponseSignal(session.SignalBlock)
-				reason := fmt.Sprintf("response contains prompt injection: %s (strip failed)", strings.Join(patternNames, ", "))
-				log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
-				emitResponseReceipt(receipt.EmitOpts{
-					ActionID: actionID, Verdict: config.ActionBlock, Layer: responseScanLayer, Pattern: reason,
-					Transport: "fetch", Method: http.MethodGet, Target: displayURL, RequestID: requestID, Agent: agent,
-				})
-				writeBlockedJSON(w,
-					blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
-					http.StatusForbidden,
-					FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
-				return true, "", true, ""
-			}
-			out = result.TransformedContent
-			action = config.ActionStrip
-			log.LogResponseScan(newHTTPAuditContext(reqCtx, log, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "ask:strip", len(result.Matches), patternNames, bundleRules)
-		default:
-			recordResponseSignal(session.SignalBlock)
-			reason := fmt.Sprintf("response blocked by operator: %s", strings.Join(patternNames, ", "))
-			log.LogBlocked(newHTTPAuditContext(reqCtx, p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: displayURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), responseScanLayer, reason)
-			emitResponseReceipt(receipt.EmitOpts{
-				ActionID:  actionID,
-				Verdict:   config.ActionBlock,
-				Layer:     responseScanLayer,
-				Pattern:   reason,
-				Transport: "fetch",
-				Method:    http.MethodGet,
-				Target:    displayURL,
-				RequestID: requestID,
-				Agent:     agent,
-			})
-			writeBlockedJSON(w,
-				blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
-				http.StatusForbidden,
-				FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
-			return true, "", true, ""
-		}
+		writeBlockedJSON(w,
+			blockInfoFor(blockreason.PromptInjection, responseScanLayer).WithRequestID(requestID),
+			http.StatusForbidden,
+			FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: reason})
+		return true, "", true, ""
 	case config.ActionStrip:
 		recordResponseSignal(session.SignalStrip)
 		out = result.TransformedContent

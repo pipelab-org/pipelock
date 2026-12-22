@@ -4,8 +4,10 @@
 package scanner
 
 import (
+	"context"
 	"encoding/base64"
 	"reflect"
+	"slices"
 	"testing"
 )
 
@@ -25,5 +27,19 @@ func TestDecodedTextDLPViewsParity(t *testing.T) {
 				t.Fatalf("decoded view admission differs: got %q want %q", got, texts)
 			}
 		})
+	}
+}
+
+func TestDecodedTextUploadViewsSkipsCompressionAndRespectsCancel(t *testing.T) {
+	const note = "The blue notebook is on the shelf."
+	wire := compressedScannerText(t, note)
+	views := DecodedTextUploadViews(t.Context(), wire)
+	if slices.Contains(views, note) {
+		t.Fatal("DecodedTextUploadViews unexpectedly decompressed gzip content")
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if got := DecodedTextUploadViews(ctx, wire); len(got) != 0 {
+		t.Fatalf("canceled DecodedTextUploadViews returned %d views", len(got))
 	}
 }

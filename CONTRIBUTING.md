@@ -231,7 +231,6 @@ internal/
   emit/                Event emission (webhook + syslog + OTLP sinks)
   metrics/             Prometheus metrics + JSON stats endpoint
   normalize/           Unicode normalization (NFKC, confusables, combining marks)
-  hitl/                Human-in-the-loop terminal approval
   integrity/           File integrity monitoring (SHA256 manifests)
   signing/             Ed25519 key management, file signing, signature verification
   gitprotect/          Git diff scanning for secrets

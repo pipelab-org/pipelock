@@ -182,6 +182,14 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 			Detail:  warning.Message,
 		})
 	}
+	for _, warning := range cfg.LegacyAskWarnings() {
+		report.Checks = append(report.Checks, doctorReportCheck{
+			Name:    warning.Field + "_deprecated",
+			Surface: doctorSurfaceConfig,
+			Status:  doctorStatusWarn,
+			Detail:  cfgLabel + ": " + warning.Message,
+		})
+	}
 	// Informational: this config blocks more than its mode name suggests, which
 	// is the fail-closed direction, so it does not raise doctor's warning exit.
 	for _, warning := range cfg.ModeAuditEnforcedWarnings() {

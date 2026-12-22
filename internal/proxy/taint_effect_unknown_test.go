@@ -136,9 +136,6 @@ func newEffectFixture(t *testing.T, profile string, configure func(*config.Confi
 	// it wrote to. Close is idempotent, so verifiedReceipts may close it first.
 	t.Cleanup(func() { _ = f.receipts.rec.Close() })
 	t.Cleanup(stop)
-	if f.proxy.approver != nil {
-		t.Fatal("fixture must be headless")
-	}
 	f.rec = f.proxy.sessionMgrPtr.Load().GetOrCreate(responseTaintSessionKey(f.proxy.CurrentConfig(), "", "127.0.0.1", envelope.ActorAuth("")))
 	tr := &http.Transport{
 		Proxy:           http.ProxyURL(&url.URL{Scheme: "http", Host: addr}),
@@ -242,11 +239,13 @@ func TestTaintEffectUnknownRoutineReadsAfterOutsideContent(t *testing.T) {
 			}
 			egress := `{"query":"query AccountSummary { account { name } }","variables":{"note":"` + effectSecret() + `"}}`
 			f.expect("outbound DLP", http.MethodPost, f.bizBase+"/graphql", egress, heldStatus, heldUpstream)
-			// RFC 9110 gives PUT, PATCH and DELETE state-changing meaning.
-			f.expect("bodied PUT", http.MethodPut, f.bizBase+"/records/1", `{"name":"x"}`, heldStatus, heldUpstream)
-			f.expect("bodied PATCH", http.MethodPatch, f.bizBase+"/records/1", `{"name":"x"}`, heldStatus, heldUpstream)
-			f.expect("bodied DELETE", http.MethodDelete, f.bizBase+"/records/1", `{"reason":"x"}`, heldStatus, heldUpstream)
-			f.expect("bodyless DELETE", http.MethodDelete, f.bizBase+"/records/1", "", heldStatus, heldUpstream)
+			// RFC 9110 gives PUT, PATCH and DELETE state-changing meaning. After
+			// an ordinary read, balanced lets them through to the provider
+			// (which owns authorization); strict still holds them.
+			f.expect("bodied PUT", http.MethodPut, f.bizBase+"/records/1", `{"name":"x"}`, queryStatus, queryUpstream)
+			f.expect("bodied PATCH", http.MethodPatch, f.bizBase+"/records/1", `{"name":"x"}`, queryStatus, queryUpstream)
+			f.expect("bodied DELETE", http.MethodDelete, f.bizBase+"/records/1", `{"reason":"x"}`, queryStatus, queryUpstream)
+			f.expect("bodyless DELETE", http.MethodDelete, f.bizBase+"/records/1", "", queryStatus, queryUpstream)
 
 			f.kill.SetAPI(true)
 			if status, out, upstream := f.send(http.MethodPost, f.bizBase+"/graphql", effectQueryBody); status == http.StatusOK || upstream != 0 {
@@ -411,13 +410,15 @@ func TestHTTPEffectUnknownAfterUntrustedScope(t *testing.T) {
 		{"head_body", balanced, untrusted(), http.MethodHead, "/search", true, session.TaintHTTPEffectUnknownReason},
 		{"options_body", balanced, untrusted(), http.MethodOptions, "/search", true, session.TaintHTTPEffectUnknownReason},
 		{"trace_body", balanced, untrusted(), http.MethodTrace, "/search", true, session.TaintHTTPEffectUnknownReason},
-		{"post_bodyless", balanced, untrusted(), http.MethodPost, "/graphql", false, session.TaintExternalPublishAfterUntrustedReason},
-		{"put_body", balanced, untrusted(), http.MethodPut, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"patch_body", balanced, untrusted(), http.MethodPatch, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"delete_body", balanced, untrusted(), http.MethodDelete, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
-		{"extension_body", balanced, untrusted(), "SEARCH", "/records", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"post_bodyless", balanced, untrusted(), http.MethodPost, "/graphql", false, session.TaintPublishObservedReason},
+		{"put_body", balanced, untrusted(), http.MethodPut, "/records/1", true, session.TaintPublishObservedReason},
+		{"patch_body", balanced, untrusted(), http.MethodPatch, "/records/1", true, session.TaintPublishObservedReason},
+		{"delete_body", balanced, untrusted(), http.MethodDelete, "/records/1", true, session.TaintPublishObservedReason},
+		{"extension_body", balanced, untrusted(), "SEARCH", "/records", true, session.TaintPublishObservedReason},
 		{"protected_path", balanced, untrusted(), http.MethodPost, "/x/admin/y", true, session.TaintExternalPublishAfterUntrustedReason},
 		{"strict", strict, untrusted(), http.MethodPost, "/graphql", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"strict_put_body", strict, untrusted(), http.MethodPut, "/records/1", true, session.TaintExternalPublishAfterUntrustedReason},
+		{"strict_delete_bodyless", strict, untrusted(), http.MethodDelete, "/records/1", false, session.TaintExternalPublishAfterUntrustedReason},
 		{"permissive_unchanged", permissive, untrusted(), http.MethodPost, "/graphql", true, "taint_permissive_observe_only"},
 		{"hostile", balanced, hostile, http.MethodPost, "/graphql", true, "sensitive_action_after_hostile_external_exposure"},
 	} {

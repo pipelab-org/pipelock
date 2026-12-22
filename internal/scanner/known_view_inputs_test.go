@@ -274,7 +274,7 @@ func TestKnownSecretBaseWalkProbesEachBase32Alphabet(t *testing.T) {
 func TestKnownSecretBaseWalkProbesGrowingShortView(t *testing.T) {
 	// Each three-byte exponent decodes to a four-byte Unicode scalar.
 	carrier := strings.TrimSuffix(strings.Repeat("1e5,", minDecimalCodeRun), ",")
-	result := evaluateDecode(decodingMemoKey{text: carrier, includeURL: true, knownMinimum: 4 * minDecimalCodeRun})
+	result := evaluateDecode(t.Context(), decodingMemoKey{text: carrier, includeURL: true, knownMinimum: 4 * minDecimalCodeRun})
 	if !result.complete || !result.knownOnlyBranch {
 		t.Fatal("the walk did not account for expansion from an otherwise filtered parent")
 	}

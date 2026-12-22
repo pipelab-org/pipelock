@@ -232,12 +232,12 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			score += 1
 		}
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
-			score += 3 // blocking or HITL on injection
+			score += 3 // blocking on injection (legacy ask fails closed as block)
 		} else {
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "Response Scanning",
-				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' or 'ask' for enforcement", cfg.ResponseScanning.Action),
+				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
 			})
 		}
 	} else {

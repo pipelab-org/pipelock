@@ -285,11 +285,11 @@ Canonical comparison hub: [AI runtime security comparison](https://pipelab.org/c
 | ASI02 Tool Misuse | **Partial:** proxy as controlled tool, MCP scanning |
 | ASI03 Identity & Privilege Abuse | **Strong:** capability separation + SSRF protection; configured MCP upstreams allow local/private servers but still block cloud metadata endpoints |
 | ASI04 Supply Chain Vulnerabilities | **Partial:** integrity monitoring + MCP scanning |
-| ASI05 Unexpected Code Execution | **Moderate:** HITL approval, fail-closed defaults |
+| ASI05 Unexpected Code Execution | **Moderate:** tool policy, sandbox containment, fail-closed defaults |
 | ASI06 Memory & Context Poisoning | **Moderate:** injection detection + session taint propagation |
 | ASI07 Insecure Inter-Agent Communication | **Partial:** MCP/A2A scanning, agent ID, integrity, signing |
 | ASI08 Cascading Failures | **Moderate:** fail-closed architecture, rate limiting |
-| ASI09 Human-Agent Trust Exploitation | **Partial:** HITL modes, audit logging |
+| ASI09 Human-Agent Trust Exploitation | **Partial:** kill switch, operator task grants, opt-in MCP defer, audit logging |
 | ASI10 Rogue Agents | **Strong:** domain allowlist + rate limiting + capability separation |
 
 Details, config examples, and gap analysis: [docs/owasp-mapping.md](docs/owasp-mapping.md)
@@ -306,7 +306,7 @@ Pipelock is an [AI egress proxy](https://pipelab.org/learn/ai-egress-proxy/) and
 
 - **Ordered URL scanner pipeline:** URL length and parsing checks, scheme validation, CRLF and path-traversal detection, allowlist and blocklist policy, immutable literal-IP SSRF and core-DLP floors, configured DLP, path, query and subdomain entropy analysis, nested URL destinations in query parameters, DNS SSRF and rebinding protection, per-domain rate limits, data budgets, and final context checks. DLP runs before DNS resolution, so secrets are caught before a DNS query leaves the proxy. See [docs/bypass-resistance.md](docs/bypass-resistance.md).
 - **DLP:** 74 built-in patterns for API keys, tokens, credentials, cryptocurrency keys, environment secrets, and financial identifiers with checksum validation. BIP-39 seed phrase detection uses dictionary lookup, sliding windows, and SHA-256 checksum validation.
-- **Response scanning:** 32 built-in prompt-injection and state/control poisoning patterns, plus 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, `warn`, or `ask`.
+- **Response scanning:** 32 built-in prompt-injection and state/control poisoning patterns, plus 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`).
 - **Wording policy:** `prompt_injection_detection` controls supported regex wording checks separately from DLP and independent security controls. Omitted configuration retains existing behavior; off and warn-only reduce coverage as described in the [configuration contract](docs/configuration.md#prompt-injection-wording-detection).
 - **Large JSON responses:** forward HTTP, intercepted HTTPS and reverse proxy paths can inspect oversized complete JSON within bounded memory budgets. This is explicitly partial field and adjacent-pair inspection, with its limits recorded in evidence. See [response scanning](docs/configuration.md#response-scanning).
 - **Streaming SSE:** `text/event-stream` responses from LLM gateways and MCP HTTP/SSE flow token by token with per-event and rolling cross-event DLP and injection scanning. A detection terminates the stream fail-closed. See [SSE streaming guide](docs/guides/sse-streaming.md).

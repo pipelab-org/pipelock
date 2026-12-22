@@ -849,7 +849,7 @@ func (t *httpEgressTracker) a2a(site httpEgressSite, r mcp.A2AScanResult, cfg *c
 	if action == "" {
 		action = cfg.A2AScanning.Action
 	}
-	blocked := !r.Clean && (a2aResultBlocks(cfg, action, r) || action == config.ActionAsk && (site == httpA2ABody || t.transport == ev.TransportIntercept))
+	blocked := !r.Clean && (action == config.ActionAsk || a2aResultBlocks(cfg, action, r))
 	class, rule := representativeDLPClassAndRule(r.DLPFindings)
 	if class != ev.PatternCoreFloor && a2aCoreFloor(r) {
 		class = ev.PatternCoreFloor

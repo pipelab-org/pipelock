@@ -1292,7 +1292,7 @@ func collectActiveSegs(src string, minLen int, decodes *decodingMemo) ([]dlpDelt
 			cloned := strings.Clone(seg)
 			idxBySeg[cloned] = len(out)
 			var savedViews []decodedResult
-			comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete && len(views) <= 16
+			comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.inspectionIncomplete() && len(views) <= 16
 			if comp && len(views) > 0 {
 				savedViews = append([]decodedResult(nil), views...)
 			}
@@ -1343,7 +1343,7 @@ func replayAndVerifySegments(
 	// Step 1: carry forward surviving interior active segments (O(len(parentActive))).
 	kindSensitive := decodes != nil && !decodes.reassemblyKindInsensitive
 	canSkipEmpty := replayDecode && decodes != nil && decodes.reassemblyPlan != nil &&
-		!decodes.keywordMode && !decodes.incomplete && !decodes.reassemblyIncomplete
+		!decodes.keywordMode && !decodes.inspectionIncomplete() && !decodes.reassemblyIncomplete
 	pendingSlack := 0
 	if canSkipEmpty {
 		pendingSlack = maxDecodeCandidates - 64 - len(decodes.reassemblyPending)
@@ -1497,7 +1497,7 @@ func replayAndVerifySegments(
 					ok = false
 					return false
 				}
-				comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.incomplete && len(views) <= 16
+				comp := baseRun.complete && !baseRun.knownOnlyBranch && !decodes.inspectionIncomplete() && len(views) <= 16
 				if !updateNext(seg, absStart, views, comp) {
 					ok = false
 					return false
@@ -1651,7 +1651,8 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 	if decodes == nil || decodes.shared == nil || !decodes.shared.streamScoped || s.dlpDelta == nil {
 		return TextDLPResult{}, false
 	}
-	if opts.receiptCards || opts.fullDecode || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
+	if opts.receiptCards || opts.fullDecode || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 ||
+		httpUploadCompressionFrom(ctx) != nil || compressionSourceFrom(ctx) != nil {
 		return TextDLPResult{}, false
 	}
 	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes || decodes.terminalCanceled() || ctx.Err() != nil {
@@ -2094,7 +2095,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 					}
 				}
 			}
-			return !decodes.incomplete && !decodes.reassemblyIncomplete
+			return !decodes.inspectionIncomplete() && !decodes.reassemblyIncomplete
 		}
 	}
 
@@ -2187,7 +2188,7 @@ func (s *Scanner) tryDLPDeltaClean(ctx context.Context, text string, opts textDL
 		}
 	}
 
-	if decodes.incomplete || decodes.reassemblyIncomplete || decodes.terminalCanceled() || ctx.Err() != nil {
+	if decodes.inspectionIncomplete() || decodes.reassemblyIncomplete || decodes.terminalCanceled() || ctx.Err() != nil {
 		return TextDLPResult{}, false
 	}
 
@@ -2230,13 +2231,14 @@ func (s *Scanner) recordDLPDeltaParent(
 	if decodes == nil || decodes.shared == nil || !decodes.shared.streamScoped || s.dlpDelta == nil {
 		return
 	}
-	if opts.receiptCards || opts.fullDecode || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 {
+	if opts.receiptCards || opts.fullDecode || s.hasDLPKeywords() || decodes.keywordMode || opts.protocolSuffix != "" || len(s.canaryTokens) > 0 ||
+		httpUploadCompressionFrom(ctx) != nil || compressionSourceFrom(ctx) != nil {
 		return
 	}
 	if len(text) < dlpDeltaMinBytes || len(text) > dlpDeltaMaxBytes {
 		return
 	}
-	if decodes.incomplete || decodes.reassemblyIncomplete || decodes.terminalCanceled() || ctx.Err() != nil {
+	if decodes.inspectionIncomplete() || decodes.reassemblyIncomplete || decodes.terminalCanceled() || ctx.Err() != nil {
 		return
 	}
 	if text != imageSource || text != beforeRedaction || htmlDecoded != cleaned {

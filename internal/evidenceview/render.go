@@ -50,3 +50,14 @@ func RenderSingleAgentHTML(w io.Writer, ev SessionEvidence, exp []DecisionExplan
 	}
 	return singleAgentTemplate.Execute(w, data)
 }
+
+// TimelineExplanations uses the same receipt window and order as the timeline.
+// Sequence numbers alone need not be unique in a damaged recording.
+func (ev SessionEvidence) TimelineExplanations() []DecisionExplanation {
+	rows, _, _, _ := selectTimelineReceipts(ev.Receipts, ev.ReadLimited, ev.TimelineLimit)
+	explanations := make([]DecisionExplanation, len(rows))
+	for i, r := range rows {
+		explanations[i] = ExplainReceipt(r)
+	}
+	return explanations
+}

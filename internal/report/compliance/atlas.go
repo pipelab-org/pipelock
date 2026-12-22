@@ -10,7 +10,7 @@ func MITREATLAS() Framework {
 		ID:             frameworkMITREATLAS,
 		Name:           "MITRE ATLAS",
 		Version:        "2025-2026",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://atlas.mitre.org/",
 		Controls: []ControlMapping{
 			{
@@ -112,8 +112,8 @@ func MITREATLAS() Framework {
 				ID:         "ATLAS14",
 				Name:       "Agent Backdoor Persistence",
 				Status:     StatusPartial,
-				Features:   []string{featureFlightRecorder, featureAttestation, featureHITL},
-				Evidence:   "Replay and human review help surface persistence, but long-lived agent control is external.",
+				Features:   []string{featureFlightRecorder, featureAttestation, featureKillSwitch},
+				Evidence:   "Replay, signed evidence, and kill-switch containment help surface and halt persistence, but long-lived agent control is external.",
 				Limitation: "Persistent agent state and scheduler control are not fully governed by the proxy.",
 			},
 		},

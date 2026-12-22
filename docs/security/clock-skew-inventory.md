@@ -31,7 +31,7 @@ time and another host validates it with its own clock. The rule used here:
 | Mediation-envelope signature created/expires | `internal/envelope/verify.go:validateSignatureTiming`; `internal/envelope/replay.go` | Yes | Already has bounded created-time skew (`created_skew_seconds`) and strict effective expiry/replay retention. |
 | SVID / trust-bundle action-time validation | `internal/svid/svid.go:ValidateSVID`; `internal/svidsidecar/svidsidecar.go` | Yes | Strict by design. The verifier validates at the claimed action time; allowing skew would weaken point-in-time proof. |
 | Receipt chain timestamps | `internal/receipt/chain.go` | No for authorization | Informational ordering/reporting. Signature and hash-chain checks are the security boundary, not wall-clock acceptance. |
-| HITL / defer / airlock timeouts | `internal/hitl`, `internal/mcp/defer_resolver.go`, `internal/cli/runtime` | No | Local fail-closed timers; no remote-stamped validity. |
+| Defer / airlock timeouts | `internal/mcp/defer_resolver.go`, `internal/cli/runtime` | No | Local fail-closed timers; no remote-stamped validity. |
 | Rate limits / adaptive windows / session TTLs | `internal/scanner`, `internal/decide`, `internal/session`, `internal/mcp/chains` | No | Local accounting windows. Skew relaxation is not applicable. |
 | License-service webhook timestamp tolerance | `enterprise/licenseservice/polar.go` | Yes, third-party webhook | Already has explicit bounded tolerance; outside tolerance fails closed. |
 

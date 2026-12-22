@@ -169,22 +169,38 @@ func TestForwardTaintBodiedGETAsksLikePost(t *testing.T) {
 
 func TestInterceptTaintBodiedExtensionMethodsAndTrailers(t *testing.T) {
 	t.Run("bodied_extension_methods", func(t *testing.T) {
-		for _, method := range []string{"SEARCH", "PROPFIND", "CUSTOM"} {
-			t.Run(method, func(t *testing.T) {
-				p, _, rec, target, ic := newTaintInterceptFixture(t, nil)
-				observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
-				var upstreamCalls int
-				handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-					upstreamCalls++
-					return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
-				}))
-				req := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader("exfiltrated payload"))
-				w := httptest.NewRecorder()
-				handler.ServeHTTP(w, req)
-				if w.Code != http.StatusForbidden || upstreamCalls != 0 {
-					t.Fatalf("bodied %s status=%d calls=%d body=%s, want forbidden without upstream", method, w.Code, upstreamCalls, w.Body)
-				}
-			})
+		// An unrecognised bodied method is a low-confidence publish. Strict and
+		// balanced with fail-safe classification hold it after an ordinary
+		// read; plain balanced lets it through to the provider.
+		for _, variant := range []struct {
+			name      string
+			configure func(*config.Config)
+			wantHeld  bool
+		}{
+			{"strict", strictTaintPolicy, true},
+			{"balanced_fail_safe", func(cfg *config.Config) { cfg.Taint.FailSafeClassification = true }, true},
+			{"balanced", nil, false},
+		} {
+			for _, method := range []string{"SEARCH", "PROPFIND", "CUSTOM"} {
+				t.Run(variant.name+"/"+method, func(t *testing.T) {
+					p, _, rec, target, ic := newTaintInterceptFixture(t, variant.configure)
+					observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
+					var upstreamCalls int
+					handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						upstreamCalls++
+						return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("ok")), Request: r}, nil
+					}))
+					req := httptest.NewRequestWithContext(t.Context(), method, target, strings.NewReader("exfiltrated payload"))
+					w := httptest.NewRecorder()
+					handler.ServeHTTP(w, req)
+					if variant.wantHeld && (w.Code != http.StatusForbidden || upstreamCalls != 0) {
+						t.Fatalf("bodied %s status=%d calls=%d body=%s, want forbidden without upstream", method, w.Code, upstreamCalls, w.Body)
+					}
+					if !variant.wantHeld && (w.Code != http.StatusOK || upstreamCalls != 1) {
+						t.Fatalf("bodied %s status=%d calls=%d body=%s, want upstream reached", method, w.Code, upstreamCalls, w.Body)
+					}
+				})
+			}
 		}
 	})
 
@@ -457,7 +473,7 @@ func TestReverseTaintBodiedReadAndExtensionMethodsBlocked(t *testing.T) {
 
 			// Strict blocks bodied GET and bodied extension method SEARCH by
 			// taint. Balanced lets the bodied GET through with an unknown
-			// effect and still blocks SEARCH.
+			// effect and SEARCH through as an observed publish.
 			for _, method := range []string{http.MethodGet, "SEARCH"} {
 				t.Run("bodied_"+method, func(t *testing.T) {
 					before := upstreamHits.Load()
@@ -472,6 +488,17 @@ func TestReverseTaintBodiedReadAndExtensionMethodsBlocked(t *testing.T) {
 						}
 						if decision.Decision != session.PolicyAllow || decision.Reason != session.TaintHTTPEffectUnknownReason {
 							t.Fatalf("bodied GET decision=%+v, want allow %s", decision, session.TaintHTTPEffectUnknownReason)
+						}
+						return
+					}
+					if policy == config.ModeBalanced {
+						// An extension method is a publish, which an ordinary
+						// read no longer holds under balanced.
+						if rw.Code != http.StatusOK || upstreamHits.Load() != before+1 {
+							t.Fatalf("bodied reverse %s status=%d hits=%d (before=%d) body=%s, want allowed", method, rw.Code, upstreamHits.Load(), before, rw.Body)
+						}
+						if decision.Decision != session.PolicyAllow || decision.Reason != session.TaintPublishObservedReason {
+							t.Fatalf("bodied %s decision=%+v, want allow %s", method, decision, session.TaintPublishObservedReason)
 						}
 						return
 					}
@@ -564,26 +591,22 @@ func TestForwardTaintRechecksExposureAfterRequiredReceipt(t *testing.T) {
 func TestTaskTaintRecheckReason(t *testing.T) {
 	required := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired}}
 	granted := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskPermissionGranted}}
-	approved := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskApprovalGranted}}
 	allowed := taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAllow}}
 	for _, tc := range []struct {
-		name         string
-		admitted     taintDecision
-		after        taintDecision
-		reauthorized bool
-		want         string
+		name     string
+		admitted taintDecision
+		after    taintDecision
+		want     string
 	}{
 		{name: "expired_stored_grant", admitted: granted, after: required, want: session.TaskApprovalStale},
-		{name: "expired_grant_after_broad_approval", admitted: granted, after: required, reauthorized: true, want: session.TaskApprovalStale},
-		{name: "one_time_exact_approval_still_covers", admitted: approved, after: required, reauthorized: true, want: ""},
 		{name: "new_requirement_after_clean_admission", admitted: allowed, after: required, want: session.TaskApprovalStale},
 		{name: "grant_still_matches", admitted: granted, after: granted, want: ""},
-		{name: "task_changed_after_approval", admitted: taintDecision{Result: approved.Result, Task: session.TaskContext{CurrentTaskID: "t1"}}, after: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t2"}}, reauthorized: true, want: session.TaskApprovalStale},
+		{name: "task_changed_after_grant", admitted: taintDecision{Result: granted.Result, Task: session.TaskContext{CurrentTaskID: "t1"}}, after: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t2"}}, want: session.TaskApprovalStale},
 		{name: "new_ask_after_clean_admission", admitted: allowed, after: taintDecision{Result: session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: "external_publish_after_untrusted_external_exposure"}}, want: "external_publish_after_untrusted_external_exposure"},
 		{name: "fresh_allow_survives_rotation", admitted: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t1"}}, after: taintDecision{Result: allowed.Result, Task: session.TaskContext{CurrentTaskID: "t2"}}, want: ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := taskTaintRecheckReason(tc.admitted, tc.after, tc.reauthorized); got != tc.want {
+			if got := taskTaintRecheckReason(tc.admitted, tc.after); got != tc.want {
 				t.Fatalf("reason=%q want %q", got, tc.want)
 			}
 		})

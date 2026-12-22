@@ -4,13 +4,9 @@
 package session
 
 import (
-	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
-	"strings"
 	"time"
-
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 )
 
 const (
@@ -58,27 +54,8 @@ func BindTaskSubject(rec Recorder, subject string) {
 	}
 }
 
-// TaskApprovalConfirmation identifies a single input prompt independently
-// from the action digest, including on retries of the exact same action.
-func TaskApprovalConfirmation() string {
-	return strings.ToLower(rand.Text())
-}
-
-// TaskApprovalRefusal returns a machine reason and the detail visible to the
-// caller. Only an actual answer on an active channel can report denial.
-func TaskApprovalRefusal(outcome hitl.Outcome) (reason, detail string) {
-	switch outcome {
-	case hitl.OutcomeDeclined, hitl.OutcomeStrip:
-		return "task_approval_denied", "the operator did not approve this action"
-	case hitl.OutcomeTimeout:
-		return "task_approval_timeout", "the approval prompt timed out"
-	case hitl.OutcomeInputLost:
-		return "task_approval_input_lost", "the approval terminal lost input"
-	case hitl.OutcomeUnconfirmed:
-		return "task_approval_unconfirmed", "the response did not confirm this one-time prompt"
-	case hitl.OutcomeNonTerminal:
-		return "task_approval_unavailable", "this action is outside the granted task and approval input is not a terminal"
-	default:
-		return "task_approval_unavailable", "this action is outside the granted task and no approval channel is available"
-	}
+// TaskApprovalRefusal returns the deterministic machine reason and detail
+// visible to the caller when an action outside the granted task is refused.
+func TaskApprovalRefusal() (reason, detail string) {
+	return "task_approval_unavailable", "this action is outside the granted task and interactive traffic approval is retired"
 }

@@ -2015,7 +2015,7 @@ func buildA2AReason(result A2AScanResult) string {
 		for _, m := range result.DLPFindings {
 			names = append(names, m.PatternName)
 		}
-		parts = append(parts, "DLP: "+strings.Join(names, ", "))
+		parts = append(parts, scanner.WithCompressionInspectionDetail("DLP: "+strings.Join(names, ", "), result.DLPFindings))
 	}
 	if result.EntropyFinding != nil {
 		parts = append(parts, contententropy.Reason(result.EntropyFinding))

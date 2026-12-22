@@ -6,6 +6,7 @@ package audit
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -19,6 +20,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	scannerpkg "github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -6298,5 +6300,45 @@ func TestAfterHostileAuditRemediation(t *testing.T) {
 		} else if !strings.Contains(hint, "POST /api/v1/sessions/{key}/task") || !strings.Contains(hint, "after_hostile: true") {
 			t.Fatalf("incorrect remediation for %q: %q", tc.reason, hint)
 		}
+	}
+}
+
+// TestLogHeaderDLPMatches_CompressionHint checks that a header refused for an
+// unsupported compressed format gets advice about readable formats, not the
+// generic stacked-encoding or smaller-request advice chosen from the name.
+func TestLogHeaderDLPMatches_CompressionHint(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scannerpkg.MustNew(cfg)
+	defer sc.Close()
+	// Base64 of a zstd frame magic: recognized, but not a readable format.
+	result := sc.ScanTextForDLP(t.Context(), base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd")))
+	if !scannerpkg.HasInspectionLimit(result.Matches) {
+		t.Fatalf("fixture did not produce an inspection limit: %+v", result.Matches)
+	}
+
+	path := filepath.Join(t.TempDir(), "test.log")
+	logger, err := New("json", "file", path, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogHeaderDLPMatches(LogContext{method: testMethodGet, url: "https://api.example.com"}, "X-Note", testActionWarn, result.Matches, nil)
+	logger.Close()
+
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var entry map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
+		t.Fatalf("expected valid JSON: %v", err)
+	}
+	hint, _ := entry["remediation_hint"].(string)
+	if !strings.Contains(hint, "Unpack the content") || strings.Contains(hint, "stacked encoding") {
+		t.Fatalf("remediation_hint = %q", hint)
+	}
+	patterns, _ := entry["patterns"].([]any)
+	if len(patterns) != 1 || patterns[0] != scannerpkg.UninspectableEncodedContentPattern {
+		t.Fatalf("patterns = %v; pattern identity must stay stable", patterns)
 	}
 }

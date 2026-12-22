@@ -34,6 +34,7 @@ type statusReport struct {
 	Scanners            []statusScanner        `json:"scanners"`
 	License             statusLicense          `json:"license"`
 	KillSwitch          statusKillSwitchReport `json:"kill_switch"`
+	Warnings            []string               `json:"warnings,omitempty"`
 }
 
 type statusListener struct {
@@ -125,6 +126,10 @@ other fields describe the local configuration, not loaded runtime state.`,
 func buildStatusReport(cfg *config.Config, cfgLabel string) statusReport {
 	ks := killswitch.New(cfg)
 	sources := ks.Sources()
+	var warnings []string
+	for _, w := range cfg.LegacyAskWarnings() {
+		warnings = append(warnings, w.Field+": "+w.Message)
+	}
 	return statusReport{
 		ConfigFile: cfgLabel,
 		Version:    cliutil.Version,
@@ -138,6 +143,7 @@ func buildStatusReport(cfg *config.Config, cfgLabel string) statusReport {
 			Sources: sources,
 			Detail:  killSwitchDetail(cfg),
 		},
+		Warnings: warnings,
 	}
 }
 
@@ -289,6 +295,13 @@ func printStatusReport(w io.Writer, report statusReport) {
 	_, _ = fmt.Fprintln(w)
 	for _, name := range sortedSourceNames(report.KillSwitch.Sources) {
 		_, _ = fmt.Fprintf(w, "  %-18s %t\n", terminalDisplay(name), report.KillSwitch.Sources[name])
+	}
+	if len(report.Warnings) > 0 {
+		_, _ = fmt.Fprintln(w)
+		_, _ = fmt.Fprintln(w, "Warnings:")
+		for _, warning := range report.Warnings {
+			_, _ = fmt.Fprintf(w, "  - %s\n", terminalDisplay(warning))
+		}
 	}
 }
 

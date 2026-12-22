@@ -540,7 +540,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             gate_block,
         )
         self.assertIn(
-            "needs: [release-preflight, release-tests, release-verifier-install]",
+            "needs: [release-preflight, release-tests, release-verifier-install, release-freeze]",
             self.workflow[release_build:],
         )
 
@@ -588,7 +588,10 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertIn("Resolve release image platform digests", self.workflow)
         self.assertIn('for arch in amd64 arm64; do', self.workflow)
         self.assertIn('staging_tag="${TAG#v}-staging"', self.workflow)
-        self.assertIn('"$tool_dir/crane" manifest "${repository}:${staging_tag}"', self.workflow)
+        # The children come from the index digest that is attested and promoted,
+        # never a second read of the mutable staging tag.
+        self.assertIn('"$tool_dir/crane" manifest "${repository}@${index_digest}"', self.workflow)
+        self.assertNotIn('"$tool_dir/crane" manifest "${repository}:${staging_tag}"', self.workflow)
         self.assertIn('"$tool_dir/crane" digest "${repository}:${staging_tag}-${arch}"', self.workflow)
         self.assertIn('is not the index child', self.workflow)
         for name, repository_name in PLATFORM_ARTIFACTS.items():
@@ -1211,7 +1214,8 @@ class TestReleaseArtifacts(unittest.TestCase):
         command, and it cannot tell which step a command belongs to.
         """
         parsed = load_workflow(WORKFLOW)
-        steps = parsed["jobs"][job_name]["steps"]
+        # A job that calls a reusable workflow has no steps of its own.
+        steps = parsed["jobs"][job_name].get("steps", [])
         return [
             (step.get("name", ""), step["run"])
             for step in steps
@@ -1233,11 +1237,93 @@ class TestReleaseArtifacts(unittest.TestCase):
             lines.append(line)
         return lines
 
+    def test_every_draft_binding_has_the_release_keyring(self) -> None:
+        # release-bind-draft.sh verifies the signed release.json, and the
+        # verifier refuses an empty keyring, so every call site needs it.
+        parsed = load_workflow(WORKFLOW)
+        sites = 0
+        for job in parsed["jobs"].values():
+            for step in job.get("steps", []):
+                if "release-bind-draft.sh" in str(step.get("run", "")):
+                    sites += 1
+                    self.assertEqual(
+                        (step.get("env") or {}).get("RELEASE_KEYRING_HEX"),
+                        "${{ secrets.RELEASE_KEYRING_HEX }}",
+                        step.get("name"),
+                    )
+        self.assertEqual(sites, 3)
+
+    def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
+        """Review R19-F1/F2: run the real publish fragment against a stub gh."""
+        import tempfile
+        parsed = load_workflow(WORKFLOW)
+        run = next(script for name, script in self._job_runs("release-publish")
+                   if name == "Reverify the release manifest signature and publish")
+        fragment = run[run.index("# Every read and edit below acts on one release"):]
+        stub = r"""#!/bin/bash
+echo "gh $*" >> "$LOG"
+case "$*" in
+  "release view v9.9.9 --json databaseId --jq .databaseId") cat "$STATE/id";;
+  *"--jq .tag_name") echo "$TAG_OF_ID";;
+  *"--jq .draft") echo true;;
+  *"--jq [.tag_name"*) tag=v9.9.9; draft="$DRAFT_BEFORE"; [ -f "$STATE/published" ] && tag="$TAG_AFTER" && draft="$DRAFT_AFTER"; echo "[\"$tag\",$draft,[[\"a.zip\",1,1,\"sha256:00\"]]]";;
+  *"-F draft=false"*) touch "$STATE/published";;
+  *"-X PATCH"*) :;;
+  *) exit 3;;
+esac
+"""
+        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false", draft_before="true"):
+            work = Path(tempfile.mkdtemp())
+            self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
+            (work / "bin").mkdir()
+            (work / "scripts").mkdir()
+            (work / "bin" / "gh").write_text(stub)
+            (work / "bin" / "gh").chmod(0o755)
+            (work / "scripts" / "release-bind-draft.sh").write_text("#!/bin/bash\n")
+            (work / "scripts" / "release-bind-draft.sh").chmod(0o755)
+            (work / "state").mkdir()
+            (work / "state" / "id").write_text(release_id + "\n")
+            (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
+            env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, DRAFT_BEFORE=draft_before, GITHUB_REF_NAME="v9.9.9",
+                       GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
+            result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
+            log = (work / "log").read_text() if (work / "log").exists() else ""
+            return result.returncode, log
+
+        # A malformed ID, or an ID whose release is another tag's, stops the step
+        # before anything is published.
+        for release_id, tag in (("abc", "v9.9.9"), ("", "v9.9.9"), ("101", "v9.9.8")):
+            code, log = run_fragment(release_id, tag)
+            self.assertNotEqual(code, 0, (release_id, tag))
+            self.assertNotIn("draft=false", log, (release_id, tag))
+        # Publication edits release 101 by ID and never by tag.
+        code, log = run_fragment("101")
+        self.assertEqual(code, 0, log)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false", log)
+        self.assertNotIn("release edit", log)
+        self.assertEqual(log.count("gh release view"), 1)
+        self.assertNotIn("draft=true", log)
+        # Review R20-F1: the same release retagged after publication changes the
+        # snapshot, so the step fails and withdraws it by ID.
+        code, log = run_fragment("101", tag_after="v9.9.8")
+        self.assertNotEqual(code, 0)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=true", log)
+        # Review R21-F1: tag and assets unchanged but the release is a draft
+        # again after the publish edit; the step must not report success.
+        code, log = run_fragment("101", draft_after="true")
+        self.assertNotEqual(code, 0)
+        # Review R22-F1: a rerun that reads the release as already public
+        # never sends a publish edit, and still passes the after checks.
+        code, log = run_fragment("101", draft_before="false")
+        self.assertEqual(code, 0, log)
+        self.assertNotIn("draft=false", log)
+
     def test_promotion_is_separate_protected_and_signature_gated(self) -> None:  # noqa: PLR0915
         parsed = load_workflow(WORKFLOW)
         build = parsed["jobs"]["release-build"]
         promote = parsed["jobs"]["release-promote"]
-        self.assertEqual(promote["needs"], ["release-build"])
+        self.assertEqual(promote["needs"], ["release-build", "release-freeze"])
         self.assertEqual(promote["environment"], "release-promotion")
         self.assertEqual(promote["permissions"], {"contents": "write", "packages": "write"})
 
@@ -1247,7 +1333,9 @@ class TestReleaseArtifacts(unittest.TestCase):
         publish_runs = self._job_runs("release-publish")
         # Consumer-facing publishes wait for promotion, attestation, and the
         # digest-verified chart publication; any failure leaves a draft.
-        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart"])
+        # release-freeze supplies the frozen manifest the publishing step re-binds
+        # the draft assets to before leaving draft.
+        self.assertEqual(publish["needs"], ["release-promote", "release-attest-chart", "release-publish-chart", "release-freeze"])
         self.assertNotIn("if", publish, "publish must require both successful dependencies")
         self.assertEqual(publish["permissions"], {"contents": "write"})
         self.assertNotIn("environment", publish)
@@ -1276,6 +1364,8 @@ class TestReleaseArtifacts(unittest.TestCase):
             [
                 "Verify Go version",
                 "Preflight Homebrew tap credential",
+                # The draft must carry the frozen, smoke-tested bytes before Homebrew.
+                "Bind the draft release to the frozen bytes before the Homebrew update",
                 "Publish Homebrew formula",
                 "Reverify the release manifest signature and publish",
                 "Update floating major tag for GitHub Action",
@@ -1393,7 +1483,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             self.assertIn(digest_name, input_checks)
         self.assertIn("^sha256:[a-f0-9]{64}$", input_checks)
 
-        undraft_cmd = 'gh release edit "$GITHUB_REF_NAME" --draft=false'
+        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false > /dev/null'
         verify_cmd = "go run ./cmd/pipelock-release-manifest --verify --manifest"
         promotion_steps = [
             script
@@ -1410,7 +1500,7 @@ class TestReleaseArtifacts(unittest.TestCase):
             (job_name, name)
             for job_name in parsed["jobs"]
             for name, script in self._job_runs(job_name)
-            if any(undraft_cmd in line for line in self._executable_lines(script))
+            if any("draft=false" in line for line in self._executable_lines(script))
         ]
         self.assertEqual(
             undrafting_steps,
@@ -1428,16 +1518,92 @@ class TestReleaseArtifacts(unittest.TestCase):
         undraft_at = [i for i, line in enumerate(promotion_lines) if undraft_cmd in line]
         self.assertEqual(len(verify_at), 1, "promotion step must run the verifier exactly once")
         self.assertEqual(len(undraft_at), 1, "promotion step must undraft exactly once")
-        for i in verify_at + undraft_at:
+        for i in verify_at:
             self.assertNotRegex(
                 promotion_lines[i],
                 r"(\|\||&&|;|\||>|<|\btrue\b)",
                 f"release-gating command must fail closed, found: {promotion_lines[i]}",
             )
         self.assertEqual(promotion_lines[verify_at[0]], canonical_verify)
-        self.assertEqual(promotion_lines[undraft_at[0]], undraft_cmd)
+        # Undraft runs inside `if !`: a failed edit may still have published (a
+        # lost response), so its failure branch fails the step rather than exiting
+        # before any reconciliation, and tries to return the release to draft.
+        # Only a release this attempt found in draft is published (review
+        # R22-F1): a public rerun sends no publish edit at all.
+        self.assertEqual(promotion_lines[undraft_at[0]], f'if [ "$was_draft" = true ] && ! {undraft_cmd}; then')
+        # The same reporting withdrawal as the post-publication branches, so a
+        # failed restore says the release may still be public.
+        self.assertEqual(promotion_lines[undraft_at[0] + 1], 'state="$(withdraw)"')
+        self.assertIn("${state}", promotion_lines[undraft_at[0] + 2])
+        self.assertEqual(promotion_lines[undraft_at[0] + 3], "exit 1")
+        # The draft state comes from the same read as the bound snapshot.
+        was_draft_at = [i for i, text in enumerate(promotion_lines)
+                        if text == 'was_draft="$(jq -r \'.[1]\' <<< "$state_before")"']
+        self.assertEqual(len(was_draft_at), 1)
+        self.assertLess(was_draft_at[0], undraft_at[0])
         self.assertLess(verify_at[0], undraft_at[0])
         self.assertNotIn("- name: Publish GitHub release", self.workflow)
+
+        # Draft assets can change after the binding read them. The asset
+        # identities read before the binding must be the ones attached after
+        # publication, or the step fails and tries to return the release to draft.
+        def index_of(line):
+            found = [i for i, text in enumerate(promotion_lines) if text == line]
+            self.assertEqual(len(found), 1, line)
+            return found[0]
+
+        state_before_at = index_of('state_before="$(release_state)"')
+        bound_at = index_of('bound="$(jq -c \'del(.[1])\' <<< "$state_before")"')
+        self.assertLess(state_before_at, bound_at)
+        # The checked downloads must hash to this snapshot's GitHub digests
+        # (review R4-F1: identities alone cannot bind the bytes checked).
+        snapshot_at = index_of("jq -c '.[1]' <<< \"$bound\" > \"$verify_dir/assets.json\"")
+        bind_at = index_of('scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"')
+        self.assertLess(snapshot_at, bind_at)
+        # The re-read runs inside `if`, so a failed read cannot exit before the
+        # step tries to return the release to draft.
+        published_at = index_of('if state_after="$(release_state)" && published="$(jq -c \'del(.[1])\' <<< "$state_after")"; then')
+        unreadable_at = index_of('if [ -z "$published" ]; then')
+        compare_at = index_of('if [ "$published" != "$bound" ]; then')
+        # An unreadable listing is unknown, and a changed one is a swap: both
+        # fail and try to return the release to draft (review R6-F1), whatever
+        # was_draft says. A failed withdrawal is reported, not silent.
+        # The withdrawal acts on the release ID read before publishing, so it
+        # cannot reach a different release later created under the same tag,
+        # and its API output is discarded so it cannot become part of the
+        # captured state in the error annotation (review R9-F1).
+        release_id_at = index_of('release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"')
+        release_api_at = index_of('release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"')
+        self.assertLess(release_id_at, release_api_at)
+        # Review R19-F1: reads, publication and withdrawal all address the same
+        # release ID; only the ID itself is looked up by tag.
+        tag_lookups = [text for text in promotion_lines
+                       if "gh release view" in text or "gh release edit" in text]
+        self.assertEqual(tag_lookups, ['release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"'])
+        withdraw_at = index_of('if gh api -X PATCH "$release_api" -F draft=true > /dev/null; then')
+        self.assertEqual(promotion_lines[withdraw_at - 1], "withdraw() {")
+        self.assertIn("may still be public", promotion_lines[withdraw_at + 3])
+        self.assertLess(release_id_at, withdraw_at)
+        self.assertLess(withdraw_at, undraft_at[0])
+        self.assertNotIn("--draft=true", "\n".join(promotion_lines))
+        withdraw_calls = [i for i, text in enumerate(promotion_lines) if text == 'state="$(withdraw)"']
+        self.assertEqual(len(withdraw_calls), 3)
+        withdraw_calls = withdraw_calls[1:]
+        self.assertLess(bound_at, bind_at)
+        self.assertLess(bind_at, undraft_at[0])
+        self.assertLess(undraft_at[0], published_at)
+        self.assertLess(published_at, unreadable_at)
+        self.assertEqual(withdraw_calls[0], unreadable_at + 1)
+        self.assertEqual(promotion_lines[unreadable_at + 4], "exit 1")
+        self.assertLess(withdraw_calls[0], compare_at)
+        self.assertEqual(withdraw_calls[1], compare_at + 1)
+        self.assertEqual(promotion_lines[compare_at + 5], "exit 1")
+        self.assertNotIn("was_draft", "\n".join(promotion_lines[unreadable_at:compare_at + 6]))
+        self.assertNotIn('published="$(assets)"', promotion_lines)
+        self.assertIn("[.tag_name, .draft, ([.assets[] | [.name, .id, .size, .digest]] | sort)]", promotion_steps[0])
+        public_at = index_of('if [ "$(jq -r \'.[1]\' <<< "$state_after")" != false ]; then')
+        self.assertLess(compare_at, public_at)
+        self.assertEqual(promotion_lines[public_at + 2], "exit 1")
 
         # The same fail-closed treatment for the PRE-promotion gate. Only the
         # publish step was checked this way, so `--verify ... || true` in the

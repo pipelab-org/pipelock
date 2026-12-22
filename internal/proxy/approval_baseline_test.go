@@ -14,7 +14,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -45,9 +44,6 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			cfg.RequestBodyScanning.Enabled = false
 		})
 		defer stop()
-		approver := hitl.New(1, hitl.WithTerminal(false))
-		t.Cleanup(approver.Close)
-		p.approver = approver
 		installForwardTestDialer(p, backend.Listener.Addr().String())
 
 		// Clean POST before untrusted exposure still works with zero prompts.
@@ -111,9 +107,6 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			cfg.RequestBodyScanning.Enabled = false
 		})
 		defer stop()
-		approver := hitl.New(1, hitl.WithTerminal(false))
-		t.Cleanup(approver.Close)
-		p.approver = approver
 		installForwardTestDialer(p, backend.Listener.Addr().String())
 
 		getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/feed", nil)
@@ -174,9 +167,6 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 					}
 				})
 				defer stop()
-				approver := hitl.New(1, hitl.WithTerminal(false))
-				t.Cleanup(approver.Close)
-				p.approver = approver
 				installForwardTestDialer(p, backend.Listener.Addr().String())
 
 				ctx := edition.WithAgentOverride(t.Context(), actor)
@@ -227,9 +217,6 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			_, _ = w.Write([]byte("upstream data"))
 		})
 		defer closeRecorder()
-		approver := hitl.New(1, hitl.WithTerminal(false))
-		t.Cleanup(approver.Close)
-		p.approver = approver
 
 		const clientHost = "192.0.2.10"
 		idReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.vendor.example/items", nil)
@@ -267,9 +254,6 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 			cfg.ResponseScanning.AskTimeoutSeconds = 1
 		})
 		defer stop()
-		approver := hitl.New(1, hitl.WithTerminal(false))
-		t.Cleanup(approver.Close)
-		p.approver = approver
 		installForwardTestDialer(p, backend.Listener.Addr().String())
 
 		req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url=http://api.example.com/page", nil)
@@ -298,7 +282,7 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 		cfg.ForwardProxy.Enabled = true
 		cfg.TLSInterception.Enabled = false
 		cfg.WebSocketProxy.Enabled = true
-		assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{StdinIsTerminal: false})
+		assessments := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{})
 		seen := map[string]config.ApprovalAnswerability{}
 		for _, a := range assessments {
 			seen[a.Surface+"/"+a.Producer] = a.Answerability
@@ -336,9 +320,6 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 				cfg.RequestBodyScanning.Enabled = false
 			})
 			defer stop()
-			approver := hitl.New(1, hitl.WithTerminal(false))
-			t.Cleanup(approver.Close)
-			p.approver = approver
 			installForwardTestDialer(p, backend.Listener.Addr().String())
 
 			getReq := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "http://api.example.com/audit-src", nil)
@@ -394,7 +375,6 @@ func TestTaintRefusalHintOmitsTaskPostWhenProfilingDisabled(t *testing.T) {
 		cfg.KillSwitch.APIToken = "synthetic-operator-token"
 	})
 	defer stop()
-	proxy.approver = nil
 	installForwardTestDialer(proxy, backend.Listener.Addr().String())
 
 	ctx := edition.WithAgentOverride(t.Context(), actor)
@@ -451,7 +431,6 @@ func TestTaintRefusalHintNamesTaskPostWhenProfilingEnabled(t *testing.T) {
 		cfg.KillSwitch.APIToken = "synthetic-operator-token"
 	})
 	defer stop()
-	proxy.approver = nil
 	installForwardTestDialer(proxy, backend.Listener.Addr().String())
 
 	ctx := edition.WithAgentOverride(t.Context(), actor)
@@ -543,7 +522,6 @@ func TestApprovalReachabilityMatchesRuntimeForIdentityGrades(t *testing.T) {
 				tc.setup(cfg)
 			})
 			defer stop()
-			proxy.approver = nil
 			installForwardTestDialer(proxy, backend.Listener.Addr().String())
 
 			req := tc.request(t)

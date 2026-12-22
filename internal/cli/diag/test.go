@@ -111,6 +111,9 @@ Examples:
 			if err != nil {
 				return cliutil.ExitCodeError(2, err)
 			}
+			for _, w := range cfg.LegacyAskWarnings() {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: warning: %s: %s\n", w.Field, w.Message)
+			}
 
 			// Disable SSRF and env scanning for self-test.
 			cfg.Internal = nil

@@ -9,7 +9,9 @@ import (
 	"encoding/hex"
 	"slices"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -33,6 +35,15 @@ type responseCarrierTextGate struct {
 var printableResponseCarrierText = responseCarrierTextGate{
 	bytes: isPrintableText,
 	text:  func(text string) bool { return isPrintableText([]byte(text)) },
+}
+
+// Only the bounded walk can route nonprintable wrappers to a reader. The
+// legacy pass continues to accept printable embedded runs only.
+var boundedInjectionCarrierText = responseCarrierTextGate{
+	bytes: func(data []byte) bool { return fileinspect.PrefixKind(data) != "" || isPrintableText(data) },
+	text: func(text string) bool {
+		return fileinspect.PrefixKind([]byte(text)) != "" || isPrintableText([]byte(text))
+	},
 }
 
 func (d *responseCarrierDecoder) decode(content string, encoding *base64.Encoding, accept responseCarrierTextGate) (string, bool) {
@@ -161,6 +172,9 @@ func responseDecodeQuotedPrintableSource(text string) (string, bool) {
 }
 
 type responseDecodeStepOptions struct {
+	compression            *compressionWalk
+	workSpent              int
+	usedSlots              int
 	applied                string
 	additionalInjection    bool
 	includeMatchingUnicode bool
@@ -207,7 +221,62 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		views = append(views, view)
 	}
 	var decoder responseCarrierDecoder
-	outcome.Malformed = decoder.visitBase64HexCarriers(text, printableResponseCarrierText, func() bool { return !legacyTruncated }, func(carrier responseDecodedCarrier) bool {
+	gate := printableResponseCarrierText
+	if options.compression != nil {
+		gate = boundedInjectionCarrierText
+	}
+	var parent compressionParent
+	if options.compression != nil {
+		parent = options.compression.parent(text)
+		parent.synthetic = parent.synthetic || !parent.raw && !utf8.ValidString(text)
+	}
+	var paddedCarriers []int
+	addCompressed := func(carrier responseDecodedCarrier) bool {
+		w := options.compression
+		room := maxDecodeCandidates - options.usedSlots - len(views)
+		result := w.inspect([]byte(carrier.text), parent.depth, options.workSpent, room)
+		if result.Recognized && strings.HasSuffix(carrier.source.text, "=") {
+			paddedCarriers = append(paddedCarriers, carrier.source.end-1)
+		}
+		for _, decoded := range result.Texts {
+			if _, duplicate := seen[decoded]; decoded == "" || duplicate {
+				continue
+			}
+			if room <= 0 {
+				w.issue.record(compressionIssue{kind: result.Type, limited: true})
+				break
+			}
+			seen[decoded] = struct{}{}
+			w.remember(decoded, compressionParent{depth: parent.depth + 1, raw: true})
+			views = append(views, injectionDecodeView{
+				text: decoded, label: encodingCompressed, stepKind: injectionStepExtract,
+				sourceStart: carrier.source.start, sourceEnd: carrier.source.end,
+			})
+			room--
+		}
+		return result.Recognized
+	}
+	if !parent.synthetic && parent.raw && fileinspect.PrefixKind([]byte(text)) != "" {
+		addCompressed(responseDecodedCarrier{text: text, source: encodedRunSpan{end: len(text)}})
+	}
+	outcome.Malformed = decoder.visitBase64HexCarriers(text, gate, func() bool { return !legacyTruncated }, func(carrier responseDecodedCarrier) bool {
+		if options.compression != nil {
+			if kind := fileinspect.PrefixKind([]byte(carrier.text)); kind != "" {
+				recognized := false
+				if !parent.synthetic && !options.compression.candidatesExhausted() {
+					trimmed := strings.TrimSpace(carrier.source.text)
+					if raw := decodeCompressionCarrier(trimmed); raw != nil && string(raw) == carrier.text && options.compression.atCarrierBoundary(trimmed, kind) {
+						recognized = addCompressed(carrier)
+					}
+				}
+				// Confirmed wrappers are inspected via their decompressed views, and
+				// non-printable bytes never enter text matchers. Printable text that
+				// only matched a weak zlib prefix keeps ordinary text inspection.
+				if recognized || !isPrintableText([]byte(carrier.text)) {
+					return true
+				}
+			}
+		}
 		add(injectionDecodeView{
 			text:        carrier.text,
 			stepKind:    injectionStepExtract,
@@ -216,10 +285,30 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		})
 		return true
 	})
+	if options.compression != nil {
+		// Strong four-byte frames can be shorter than the legacy text-run floor.
+		visitEncodedRunSpans(text, base64.RawStdEncoding.EncodedLen(4), func(run encodedRunSpan) bool {
+			if scanContextDone(options.compression.ctx) || options.compression.candidatesExhausted() {
+				return false
+			}
+			if !parent.synthetic && len(run.text) < minSegmentDecodeLen && run.text != text {
+				if raw := decodeCompressionCarrier(run.text); raw != nil && options.compression.atCarrierBoundary(run.text, fileinspect.PrefixKind(raw)) {
+					addCompressed(responseDecodedCarrier{text: string(raw), source: run})
+				}
+			}
+			return true
+		})
+	}
 	for _, view := range textEncodingViewsMode(text, options.recoverQP) {
 		stepKind := injectionStepExtract
-		if view.encoding == encodingQuotedPrintable && view.sourceRange.start == 0 && view.sourceRange.end == len(text) {
-			stepKind = injectionStepQuotedPrintable
+		if view.encoding == encodingQuotedPrintable {
+			if view.sourceRange.start == 0 && view.sourceRange.end == len(text) {
+				stepKind = injectionStepQuotedPrintable
+			}
+			if options.compression != nil && (!validCompressionQP(text[view.sourceRange.start:view.sourceRange.end]) ||
+				slices.ContainsFunc(paddedCarriers, func(at int) bool { return at >= view.sourceRange.start && at < view.sourceRange.end })) {
+				options.compression.remember(view.text, compressionParent{depth: parent.depth, synthetic: true})
+			}
 		}
 		add(injectionDecodeView{
 			text:        view.text,
@@ -254,6 +343,18 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		if normalize.ContainsTags(text) {
 			if stripped, ok := responseDecodeQuotedPrintableSource(text); ok && stripped != text {
 				views = append(views, injectionDecodeView{text: stripped})
+			}
+		}
+	}
+	if options.compression != nil {
+		for _, view := range views {
+			if view.label == encodingCompressed {
+				continue
+			}
+			raw := view.stepKind != injectionStepExtract && fileinspect.PrefixKind([]byte(view.text)) != ""
+			if raw || parent.depth > 0 || parent.synthetic {
+				previous := options.compression.parent(view.text)
+				options.compression.remember(view.text, compressionParent{depth: parent.depth, raw: raw, synthetic: parent.synthetic || previous.synthetic})
 			}
 		}
 	}

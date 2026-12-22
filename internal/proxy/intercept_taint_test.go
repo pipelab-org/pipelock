@@ -24,7 +24,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -32,6 +31,10 @@ import (
 )
 
 const interceptTaintHost = "reference.vendor.example"
+
+// strictTaintPolicy runs a fixture under the strict taint profile, which still
+// holds every publish-class action after an ordinary untrusted read.
+func strictTaintPolicy(cfg *config.Config) { cfg.Taint.Policy = config.ModeStrict }
 
 func newTaintInterceptFixture(t *testing.T, configure func(*config.Config)) (*Proxy, http.Handler, *SessionState, string, *InterceptContext) {
 	t.Helper()
@@ -80,7 +83,7 @@ func newTaintInterceptFixture(t *testing.T, configure func(*config.Config)) (*Pr
 }
 
 func TestInterceptTaintSharedRecorder(t *testing.T) {
-	p, handler, ordinaryRec, target, _ := newTaintInterceptFixture(t, nil)
+	p, handler, ordinaryRec, target, _ := newTaintInterceptFixture(t, strictTaintPolicy)
 	shared := &SessionState{}
 	WithTaintRecorder(shared)(p)
 	if w := interceptTaintRequest(t, handler, http.MethodGet, target); w.Code != http.StatusOK {
@@ -144,7 +147,7 @@ func TestInterceptTaintResponseExposure(t *testing.T) {
 func TestInterceptTaintPublishParity(t *testing.T) {
 	for _, method := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete, "QUERY"} {
 		t.Run(method, func(t *testing.T) {
-			p, handler, rec, target, _ := newTaintInterceptFixture(t, nil)
+			p, handler, rec, target, _ := newTaintInterceptFixture(t, strictTaintPolicy)
 			observeHTTPResponseTaint(rec, p.CurrentConfig(), target, "text/plain", "forward_response", false)
 			u, err := url.Parse(target)
 			if err != nil {
@@ -169,7 +172,7 @@ func TestInterceptTaintGETThenPublish(t *testing.T) {
 		wantStatus            int
 		wantLevel             session.TaintLevel
 	}{
-		{name: "balanced", policy: config.ModeBalanced, wantStatus: http.StatusForbidden, wantLevel: session.TaintExternalUntrusted},
+		{name: "balanced", policy: config.ModeBalanced, wantStatus: http.StatusOK, wantLevel: session.TaintExternalUntrusted},
 		{name: "strict", policy: config.ModeStrict, wantStatus: http.StatusForbidden, wantLevel: session.TaintExternalUntrusted},
 		{name: "permissive", policy: config.ModePermissive, wantStatus: http.StatusOK, wantLevel: session.TaintExternalUntrusted},
 		{name: "allowlisted", policy: config.ModeBalanced, allowlisted: true, wantStatus: http.StatusOK, wantLevel: session.TaintAllowlistedReference},
@@ -237,7 +240,7 @@ func TestInterceptTaintReloadPreservesExposure(t *testing.T) {
 // A client cancelling mid-response must not mark the session hostile and gate
 // every later POST behind task approval.
 func TestInterceptTaintScanFailureIsNotExposure(t *testing.T) {
-	p, handler, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+	_, handler, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionWarn
 	})
@@ -255,7 +258,6 @@ func TestInterceptTaintScanFailureIsNotExposure(t *testing.T) {
 	if got := rec.RiskSnapshot(); got.Level >= session.TaintExternalHostile || len(got.FindingKinds) != 0 {
 		t.Fatalf("blocked scan failure tainted session: %+v", got)
 	}
-	p.approver = nil
 	if w := interceptTaintRequest(t, handler, http.MethodPost, target); strings.Contains(w.Body.String(), "task_approval") {
 		t.Fatalf("POST after blocked scan failure hit the task gate: status=%d body=%s", w.Code, w.Body)
 	}
@@ -264,7 +266,7 @@ func TestInterceptTaintScanFailureIsNotExposure(t *testing.T) {
 func TestInterceptTaintHostileResponseFindings(t *testing.T) {
 	for _, policy := range []string{config.ModeStrict, config.ModeBalanced} {
 		t.Run(policy, func(t *testing.T) {
-			p, handler, rec, target, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+			_, handler, rec, target, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
 				cfg.Taint.Policy = policy
 				cfg.ResponseScanning.Action = config.ActionWarn
 				cfg.A2AScanning.Enabled = true
@@ -288,7 +290,6 @@ func TestInterceptTaintHostileResponseFindings(t *testing.T) {
 			if got.Level != session.TaintExternalHostile {
 				t.Fatalf("intercept response findings=%+v", got)
 			}
-			p.approver = nil
 			w := interceptTaintRequest(t, handler, http.MethodPost, target)
 			hint := session.TaintApprovalUnavailableHintFor(session.ActionClassPublish, session.TaintRemedyUnsupportedSurface)
 			if w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") || w.Header().Get("X-Pipelock-Hint") != hint || !strings.Contains(w.Body.String(), hint) {
@@ -358,32 +359,19 @@ func TestInterceptTaintTaskPermissionAndReceipts(t *testing.T) {
 	}
 }
 
-func TestInterceptTaintTerminalApproval(t *testing.T) {
+func TestInterceptTaintBlocksDeterministicallyWithoutInteractivePrompt(t *testing.T) {
 	for _, hostile := range []bool{false, true} {
 		t.Run(map[bool]string{false: "untrusted", true: "hostile"}[hostile], func(t *testing.T) {
-			p, handler, rec, target, _ := newTaintInterceptFixture(t, nil)
+			_, handler, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.Taint.Policy = config.ModeStrict
+			})
 			var kinds []session.HostileFindingKind
 			if hostile {
 				kinds = []session.HostileFindingKind{session.FindingInspectionIncomplete}
 			}
-			observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", kinds)
-			r, w := io.Pipe()
-			t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
-			output := taskPromptWriter(func(prompt []byte) (int, error) {
-				answer := "y\n"
-				if _, text, found := strings.Cut(string(prompt), "enter y "); found {
-					challenge, _, _ := strings.Cut(text, ".")
-					answer = "y " + challenge + "\n"
-				} else if !strings.Contains(string(prompt), "Allow (y)") {
-					return len(prompt), nil
-				}
-				_, err := io.WriteString(w, answer)
-				return len(prompt), err
-			})
-			p.approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(r), hitl.WithOutput(output))
-			t.Cleanup(p.approver.Close)
-			if response := interceptTaintRequest(t, handler, http.MethodPost, target); response.Code != http.StatusOK {
-				t.Fatalf("approved POST status=%d body=%s", response.Code, response.Body)
+			observeHTTPResponseFindings(rec, ic.Config, target, "text/plain", "forward_response", kinds)
+			if response := interceptTaintRequest(t, handler, http.MethodPost, target); response.Code != http.StatusForbidden {
+				t.Fatalf("tainted POST status=%d want 403 body=%s", response.Code, response.Body)
 			}
 		})
 	}
@@ -396,13 +384,12 @@ func TestInterceptTaintBodyBufferingWhenBodyScanningDisabled(t *testing.T) {
 		body         string
 		maxBodyBytes int
 		grant        bool
-		terminal     bool
 		wantStatus   int
 		wantSubstr   string
 	}{
 		{name: "exact_grant", body: payload, maxBodyBytes: 1024, grant: true, wantStatus: http.StatusOK},
-		{name: "terminal_approval", body: payload, maxBodyBytes: 1024, terminal: true, wantStatus: http.StatusOK},
-		{name: "oversized_refused", body: strings.Repeat("a", 64), maxBodyBytes: 16, terminal: true, wantStatus: http.StatusForbidden, wantSubstr: "task_action_unavailable"},
+		{name: "no_grant_fails_closed", body: payload, maxBodyBytes: 1024, grant: false, wantStatus: http.StatusForbidden, wantSubstr: "task_approval_unavailable"},
+		{name: "oversized_refused", body: strings.Repeat("a", 64), maxBodyBytes: 16, grant: false, wantStatus: http.StatusForbidden, wantSubstr: "task_action_unavailable"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
@@ -428,20 +415,6 @@ func TestInterceptTaintBodyBufferingWhenBodyScanningDisabled(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if tc.terminal {
-				rPipe, wPipe := io.Pipe()
-				t.Cleanup(func() { _ = rPipe.Close(); _ = wPipe.Close() })
-				output := taskPromptWriter(func(prompt []byte) (int, error) {
-					if _, text, found := strings.Cut(string(prompt), "enter y "); found {
-						challenge, _, _ := strings.Cut(text, ".")
-						_, err := io.WriteString(wPipe, "y "+challenge+"\n")
-						return len(prompt), err
-					}
-					return len(prompt), nil
-				})
-				p.approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(rPipe), hitl.WithOutput(output))
-				t.Cleanup(p.approver.Close)
-			}
 			w := httptest.NewRecorder()
 			handler.ServeHTTP(w, req)
 			if w.Code != tc.wantStatus {
@@ -458,6 +431,7 @@ func TestInterceptTaintMixedPlaintextAndHTTPSParity(t *testing.T) {
 	for _, direction := range []string{"plaintext_to_https", "https_to_plaintext"} {
 		t.Run(direction, func(t *testing.T) {
 			p, interceptHandler, _, httpsTarget, _ := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				strictTaintPolicy(cfg)
 				cfg.ForwardProxy.Enabled = true
 				cfg.DNS.HostOverrides = map[string][]string{interceptTaintHost: {"127.0.0.1"}}
 				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
@@ -510,7 +484,7 @@ func TestInterceptTaintMixedPlaintextAndHTTPSParity(t *testing.T) {
 }
 
 func TestInterceptTaintReceiptsVerifyChain(t *testing.T) {
-	p, handler, _, target, _ := newTaintInterceptFixture(t, nil)
+	p, handler, _, target, _ := newTaintInterceptFixture(t, strictTaintPolicy)
 	receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
 	receipts.emitSessionOpen(t)
 	p.receiptEmitterPtr.Store(receipts.emitter)
@@ -592,37 +566,25 @@ func TestInterceptTaintSharedRecorderDoesNotHijackTaskSubject(t *testing.T) {
 }
 
 func TestInterceptTaintTaskBodyReadError(t *testing.T) {
-	for _, terminal := range []bool{false, true} {
-		t.Run(map[bool]string{false: "no_approver", true: "terminal_approver"}[terminal], func(t *testing.T) {
-			p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
-				cfg.RequestBodyScanning.Enabled = false
-				cfg.RequestBodyScanning.MaxBodyBytes = 1024
-			})
-			observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
-			var prompted bool
-			if terminal {
-				p.approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(strings.NewReader("y\n")), hitl.WithOutput(taskPromptWriter(func(prompt []byte) (int, error) {
-					prompted = true
-					return len(prompt), nil
-				})))
-				t.Cleanup(p.approver.Close)
-			}
-			var upstreamCalls int
-			handler := newInterceptHandler(ic, forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
-				upstreamCalls++
-				return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
-			}))
-			body := io.MultiReader(strings.NewReader("partial request"), iotest.ErrReader(errors.New("fixture body read failed")))
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, body)
-			response := httptest.NewRecorder()
-			handler.ServeHTTP(response, req)
-			if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "task_action_unavailable") {
-				t.Fatalf("partial body status=%d body=%s", response.Code, response.Body.String())
-			}
-			if upstreamCalls != 0 || prompted {
-				t.Fatalf("incomplete action reached upstream=%d prompted=%t", upstreamCalls, prompted)
-			}
-		})
+	p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = false
+		cfg.RequestBodyScanning.MaxBodyBytes = 1024
+	})
+	observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
+	var upstreamCalls int
+	handler := newInterceptHandler(ic, forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		upstreamCalls++
+		return &http.Response{StatusCode: http.StatusOK, Header: make(http.Header), Body: http.NoBody, Request: r}, nil
+	}))
+	body := io.MultiReader(strings.NewReader("partial request"), iotest.ErrReader(errors.New("fixture body read failed")))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, body)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, req)
+	if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), "task_action_unavailable") {
+		t.Fatalf("partial body status=%d body=%s", response.Code, response.Body.String())
+	}
+	if upstreamCalls != 0 {
+		t.Fatalf("incomplete action reached upstream=%d", upstreamCalls)
 	}
 }
 
@@ -707,80 +669,42 @@ func TestInterceptTaintSharedRecorderUsesInvocationSubject(t *testing.T) {
 	}
 }
 
-func TestInterceptTaintApprovalWaitRechecksExposure(t *testing.T) {
-	for _, escalate := range []bool{false, true} {
-		t.Run(map[bool]string{false: "unchanged", true: "hostile_during_prompt"}[escalate], func(t *testing.T) {
-			p, handler, rec, target, _ := newTaintInterceptFixture(t, nil)
-			observeHTTPResponseFindings(rec, p.CurrentConfig(), target, "text/plain", "forward_response", nil)
-			r, w := io.Pipe()
-			t.Cleanup(func() { _ = r.Close(); _ = w.Close() })
-			var once sync.Once
-			output := taskPromptWriter(func(prompt []byte) (int, error) {
-				if !strings.Contains(string(prompt), "Allow (y)") {
-					return len(prompt), nil
-				}
-				if escalate {
-					once.Do(func() {
-						observeHTTPResponseFindings(rec, p.CurrentConfig(), "https://other.example/x", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
-					})
-				}
-				_, err := io.WriteString(w, "y\n")
-				return len(prompt), err
-			})
-			p.approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(r), hitl.WithOutput(output))
-			t.Cleanup(p.approver.Close)
-			response := interceptTaintRequest(t, handler, http.MethodPost, target)
-			if !escalate {
-				if response.Code != http.StatusOK {
-					t.Fatalf("approved POST status=%d body=%s, want 200", response.Code, response.Body)
-				}
-				return
-			}
-			if response.Code != http.StatusForbidden || !strings.Contains(response.Body.String(), session.TaskApprovalStale) {
-				t.Fatalf("POST after exposure changed during approval status=%d body=%s, want forbidden %s", response.Code, response.Body, session.TaskApprovalStale)
-			}
-		})
-	}
-}
-
 func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 	for _, tc := range []struct {
-		name     string
-		expose   bool
-		hostile  bool
-		approved bool
-		granted  bool
-		rotate   bool
-		method   string
+		name    string
+		expose  bool
+		hostile bool
+		granted bool
+		rotate  bool
+		method  string
+		strict  bool
 	}{
 		{name: "unchanged"},
-		{name: "approved_unchanged", approved: true},
 		{name: "granted_unchanged", granted: true},
 		// A fresh allow stands on the new task; only task-bound admissions go stale.
 		{name: "allowed_post_task_rotated_during_intent", rotate: true},
 		{name: "allowed_get_task_rotated_during_intent", rotate: true, method: http.MethodGet},
 		{name: "allowed_head_task_rotated_during_intent", rotate: true, method: http.MethodHead},
-		{name: "approved_task_rotated_during_intent", approved: true, rotate: true},
 		{name: "granted_task_rotated_during_intent", granted: true, rotate: true},
-		{name: "untrusted_during_intent", expose: true},
+		// An ordinary read during intent is rechecked and still held under
+		// strict; balanced now lets the request through.
+		{name: "untrusted_during_intent", expose: true, strict: true},
+		{name: "untrusted_during_intent_balanced", expose: true},
 		{name: "hostile_during_intent", expose: true, hostile: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			p, _, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
 				cfg.FlightRecorder.RequireReceipts = true
+				if tc.strict {
+					strictTaintPolicy(cfg)
+				}
 			})
 			shared := &SessionState{}
 			shared.BeginNewTask("invocation")
 			shared.BindTaskSubject("invocation")
 			WithTaintRecorder(shared)(p)
-			if tc.approved || tc.granted {
-				var kinds []session.HostileFindingKind
-				if tc.granted {
-					kinds = []session.HostileFindingKind{session.FindingInspectionIncomplete}
-				}
-				observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", kinds)
-			}
 			if tc.granted {
+				observeHTTPResponseFindings(shared, ic.Config, target, "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 				responseencoding.RequestIdentity(req.Header)
 				applyFullResponsePolicy(req.Header, nil)
@@ -789,7 +713,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 				}
 			}
 			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
-			intents, upstreamCalls, prompts := 0, 0, 0
+			intents, upstreamCalls := 0, 0
 			receipts.emitter = receipt.NewEmitter(receipt.EmitterConfig{
 				Recorder: receipts.rec, PrivKey: receipts.priv,
 				OnReceipt: func(rcpt *receipt.Receipt) {
@@ -810,13 +734,6 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 				},
 			})
 			p.receiptEmitterPtr.Store(receipts.emitter)
-			p.approver = hitl.New(1, hitl.WithTerminal(true), hitl.WithInput(strings.NewReader("y\n")), hitl.WithOutput(taskPromptWriter(func(b []byte) (int, error) {
-				if strings.Contains(string(b), "Allow (y)") {
-					prompts++
-				}
-				return len(b), nil
-			})))
-			t.Cleanup(p.approver.Close)
 			handler := newInterceptHandler(ic, roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 				upstreamCalls++
 				return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/plain"}}, Body: io.NopCloser(strings.NewReader("reference material")), Request: r}, nil
@@ -825,18 +742,14 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 			if method == "" {
 				method = http.MethodPost
 			}
-			refused := tc.expose || (tc.rotate && (tc.approved || tc.granted))
+			refused := (tc.expose && (tc.hostile || tc.strict)) || (tc.rotate && tc.granted)
 			w := interceptTaintRequest(t, handler, method, target)
 			wantStatus, wantCalls := http.StatusOK, 1
 			if refused {
 				wantStatus, wantCalls = http.StatusForbidden, 0
 			}
-			wantPrompts := 0
-			if tc.approved {
-				wantPrompts = 1
-			}
-			if w.Code != wantStatus || upstreamCalls != wantCalls || intents != 1 || prompts != wantPrompts {
-				t.Fatalf("status=%d calls=%d intents=%d prompts=%d body=%s", w.Code, upstreamCalls, intents, prompts, w.Body)
+			if w.Code != wantStatus || upstreamCalls != wantCalls || intents != 1 {
+				t.Fatalf("status=%d calls=%d intents=%d body=%s", w.Code, upstreamCalls, intents, w.Body)
 			}
 			chain := receipts.findReceipts(t)
 			if len(chain) != 2 {
@@ -854,7 +767,7 @@ func TestInterceptTaintPreSendRechecksRequiredIntent(t *testing.T) {
 					t.Fatalf("hostile refusal lacks stale approval: %s", w.Body)
 				}
 			}
-			t.Logf("status=%d upstream_calls=%d required_intents=%d paired_outcomes=1 prompts=%d", w.Code, upstreamCalls, intents, prompts)
+			t.Logf("status=%d upstream_calls=%d required_intents=%d paired_outcomes=1", w.Code, upstreamCalls, intents)
 		})
 	}
 }
@@ -934,7 +847,6 @@ func TestAfterHostileIntercept(t *testing.T) {
 				Scope: "action", AfterHostile: tc.afterHostile, ActionMatch: "publish:post:" + target, ExpiresAt: time.Now().Add(time.Hour),
 			}}
 			p.cfgPtr.Store(cfg)
-			p.approver = nil
 			observeHTTPResponseFindings(rec, cfg, "https://docs.vendor.example/page", "text/plain", "forward_response", []session.HostileFindingKind{session.FindingInspectionIncomplete})
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, nil)
 			d := evaluateHTTPTaskTaint(cfg, rec, req.Method, req.URL, false, &forwardTaskAction{})

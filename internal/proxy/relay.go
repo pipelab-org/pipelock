@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -36,21 +37,30 @@ var hopByHopHeaders = []string{
 func removeHopByHopHeaders(h http.Header) {
 	// Parse Connection header for additional hop-by-hop names.
 	// e.g., "Connection: X-Foo, close" means X-Foo is also hop-by-hop.
-	if connValues := h.Values("Connection"); len(connValues) > 0 {
-		for _, v := range connValues {
-			for _, name := range strings.Split(v, ",") {
-				name = strings.TrimSpace(name)
-				if name != "" {
-					h.Del(name)
-				}
-			}
-		}
+	for _, name := range connectionNominations(h) {
+		h.Del(name)
 	}
 
 	// Remove the standard hop-by-hop headers.
 	for _, header := range hopByHopHeaders {
 		h.Del(header)
 	}
+}
+
+// connectionNominations returns the header names listed in Connection.
+// Names are trimmed of ASCII white space only, exactly as net/http/httputil
+// does before deleting them. Header DLP skips these names as stripped, so a
+// wider trim here would skip a name the reverse proxy still forwards.
+func connectionNominations(h http.Header) []string {
+	var names []string
+	for _, v := range h.Values("Connection") {
+		for name := range strings.SplitSeq(v, ",") {
+			if name = textproto.TrimString(name); name != "" {
+				names = append(names, name)
+			}
+		}
+	}
+	return names
 }
 
 // tunnelBufSize is the buffer size for tunnel relay reads.

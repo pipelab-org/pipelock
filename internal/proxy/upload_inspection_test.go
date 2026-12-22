@@ -756,9 +756,9 @@ func TestUploadInspectionMultipartBoundaries(t *testing.T) {
 	if !metadataFound {
 		t.Fatal("decoded filename signature is absent from metadata views")
 	}
-	_, incomplete := inspectUploadTextViews(t.Context(), buf.Bytes(), BodyScanRequest{ContentType: w.FormDataContentType(), MaxBytes: 4096}, texts)
-	if incomplete != "" {
-		t.Fatalf("multipart metadata interpreted as file bytes: %s", incomplete)
+	inspection := inspectUploadTextViews(t.Context(), buf.Bytes(), BodyScanRequest{ContentType: w.FormDataContentType(), MaxBytes: 4096}, texts)
+	if inspection.unread != "" {
+		t.Fatalf("multipart metadata interpreted as file bytes: %s", inspection.unread)
 	}
 }
 

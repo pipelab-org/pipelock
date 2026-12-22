@@ -5,6 +5,7 @@ package mcp
 
 import (
 	"bytes"
+	"encoding/base64"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -168,5 +169,68 @@ func TestCeeRecordMCP_DecodeLimitAuditKeepsDecoderGuidance(t *testing.T) {
 	}
 	if bytes.Contains(auditRaw, []byte("typed JSON number")) {
 		t.Fatalf("decode-limit audit names JSON number guidance: %s", auditRaw)
+	}
+}
+
+func TestMCPDecodeLimitCompressionAuditAndDefaultCatalogReason(t *testing.T) {
+	fb := scanner.NewFragmentBuffer(65536, 1000, testMCPWindowSecs)
+	t.Cleanup(fb.Close)
+	sc := testMCPScanner()
+	t.Cleanup(sc.Close)
+	cee := &CEEDeps{
+		Buffer: fb,
+		Config: &config.CrossRequestDetection{
+			FragmentReassembly: config.CrossRequestFragments{
+				Enabled:        true,
+				MaxBufferBytes: 65536,
+				WindowMinutes:  testMCPWindowSecs / 60,
+			},
+			Action: config.ActionWarn,
+		},
+	}
+
+	var logBuf bytes.Buffer
+	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := audit.New("json", "file", auditPath, false, true)
+	if err != nil {
+		t.Fatalf("create audit logger: %v", err)
+	}
+	// Split a base64-encoded zstd magic payload across two fragments.
+	encoded := base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd\x00\x00\x00\x00"))
+	first, second := []byte(encoded[:len(encoded)/2]), []byte(encoded[len(encoded)/2:])
+	if r := ceeRecordMCP(ceeRecordMCPOptions{
+		sessionKey: testMCPSessionKey, entropyPayload: first, fragmentPayloads: map[string][]byte{"": first}, cee: cee, sc: sc, logW: &logBuf, logger: logger,
+	}); r != "" {
+		t.Fatalf("first half refused: %q", r)
+	}
+	var descriptor mcpDenialAudit
+	reason := ceeRecordMCP(ceeRecordMCPOptions{
+		denialAudit: &descriptor,
+		sessionKey:  testMCPSessionKey, entropyPayload: second, fragmentPayloads: map[string][]byte{"": second}, cee: cee, sc: sc, logW: &logBuf, logger: logger,
+	})
+	if !strings.Contains(reason, "compressed content (zstd) cannot be inspected") {
+		t.Fatalf("compression fragment reason = %q, want zstd detail", reason)
+	}
+	if descriptor.kind != "cee_fragment_decode_limit" {
+		t.Fatalf("denial kind = %q, want cee_fragment_decode_limit", descriptor.kind)
+	}
+	dropMCPDenial(MCPProxyOpts{AuditLogger: logger}, descriptor, "input")
+	// Calling the catalog descriptor without a pattern keeps its fixed default reason.
+	dropMCPDenial(MCPProxyOpts{AuditLogger: logger}, mcpDenialAudit{kind: "cee_fragment_decode_limit"}, "input")
+	logger.Close()
+
+	auditRaw, err := os.ReadFile(auditPath) // #nosec G304 -- auditPath is inside t.TempDir.
+	if err != nil {
+		t.Fatalf("read audit: %v", err)
+	}
+	lines := strings.Split(strings.TrimSpace(string(auditRaw)), "\n")
+	if len(lines) != 2 {
+		t.Fatalf("expected 2 audit lines, got %d: %s", len(lines), auditRaw)
+	}
+	if !strings.Contains(lines[0], "Unpack the content") || strings.Contains(lines[0], "cross_request_detection.action") {
+		t.Fatalf("compression CEE audit gave wrong remediation: %s", lines[0])
+	}
+	if !strings.Contains(lines[1], scanner.DecodeFragmentLimitOperatorReason) || !strings.Contains(lines[1], "fewer stacked encoding layers") {
+		t.Fatalf("default cee_fragment_decode_limit audit lost catalog reason: %s", lines[1])
 	}
 }

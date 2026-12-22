@@ -37,6 +37,10 @@ type mcpHTTPClassification struct {
 	ActionRef            string
 	OverrideRefs         []string
 	ExactAfterHostileRef string
+	// Readable is set when ok is false but the body was one unambiguous
+	// JSON-RPC 2.0 message, so an unrecognized operation is known not to hide
+	// a tools/call or resources/read this classifier would have held.
+	Readable bool
 }
 
 // shouldBufferBodyForMCPHTTPTaint reports whether req targets a configured
@@ -209,7 +213,8 @@ func hasAmbiguousCharsetParam(raw string) bool {
 
 // classifyMCPHTTPRequest classifies a buffered POST JSON-RPC 2.0 body sent to a
 // configured remote HTTP MCP endpoint. Any wire, JSON-RPC, or unknown-method
-// failure returns ok=false so callers fail closed to ActionClassPublish.
+// failure returns ok=false so callers fail closed to ActionClassPublish. When
+// the message itself was unambiguous, Readable is set on that result.
 func classifyMCPHTTPRequest(
 	cfg *config.Config,
 	req *http.Request,
@@ -224,7 +229,7 @@ func classifyMCPHTTPRequest(
 		return mcpHTTPClassification{}, false
 	}
 	frame := mcp.ParseMCPFrame(body)
-	if frame.ParseErr != nil || frame.KeyValidationErr != nil || frame.IsBatch || frame.Method == "" ||
+	if frame.ParseErr != nil || frame.KeyValidationErr != nil || frame.IsBatch ||
 		!frame.MatchesHTTPRoutingHeaders(req.Header) {
 		return mcpHTTPClassification{}, false
 	}
@@ -238,6 +243,9 @@ func classifyMCPHTTPRequest(
 	var version string
 	if len(env.JSONRPC) == 0 || json.Unmarshal(env.JSONRPC, &version) != nil || version != "2.0" {
 		return mcpHTTPClassification{}, false
+	}
+	if frame.Method == "" {
+		return mcpHTTPClassification{Readable: isMCPClientResponse(body)}, false
 	}
 
 	switch frame.Method {
@@ -253,7 +261,7 @@ func classifyMCPHTTPRequest(
 
 	case mcpHTTPMethodNotificationsInitialized, mcpHTTPMethodPing:
 		if !hasEmptyOrAbsentMCPParams(env.Params) {
-			return mcpHTTPClassification{}, false
+			return mcpHTTPClassification{Readable: true}, false
 		}
 		ref := "mcp:" + frame.Method
 		return mcpHTTPClassification{
@@ -266,7 +274,7 @@ func classifyMCPHTTPRequest(
 
 	case mcpHTTPMethodToolsList, mcpHTTPMethodResourcesList, mcpHTTPMethodResourcesTemplatesList, mcpHTTPMethodPromptsList:
 		if !hasCursorOnlyMCPParams(env.Params) {
-			return mcpHTTPClassification{}, false
+			return mcpHTTPClassification{Readable: true}, false
 		}
 		ref := "mcp:" + frame.Method
 		return mcpHTTPClassification{
@@ -320,22 +328,23 @@ func classifyMCPHTTPRequest(
 		if len(frame.Args) > 0 {
 			argsJSON = string(frame.Args)
 		}
+		opts := session.ClassificationOptions{
+			FailSafe:          cfg.Taint.FailSafeClassification,
+			HostileMCP:        risk.Level >= session.TaintExternalHostile,
+			ExternalMCPServer: true,
+			MCPToolClasses:    cfg.Taint.MCPToolClasses,
+		}
 		classified := session.ClassifyMCPToolCallWithOptions(
-			frame.ToolCallName,
-			argsJSON,
-			cfg.Taint.ProtectedPaths,
-			cfg.Taint.ElevatedPaths,
-			session.ClassificationOptions{
-				FailSafe:          cfg.Taint.FailSafeClassification,
-				HostileMCP:        risk.Level >= session.TaintExternalHostile,
-				ExternalMCPServer: true,
-				MCPToolClasses:    cfg.Taint.MCPToolClasses,
-			},
+			frame.ToolCallName, argsJSON, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, opts,
 		)
-		// The HTTP/intercept proxy has no MCP tool-inventory baseline, so an
-		// unrecognized tool name must not relax an HTTP POST below publish.
+		// An unknown tool keeps the HTTP publish fallback and its HTTP
+		// references. Apply the shared publish target checks to that fallback.
 		if classified.Class == session.ActionClassUnknown {
-			return mcpHTTPClassification{}, false
+			opts.MCPToolClasses = map[string]string{frame.ToolCallName: session.ActionClassPublish.String()}
+			target := session.ClassifyMCPToolCallWithOptions(
+				frame.ToolCallName, argsJSON, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, opts,
+			)
+			return mcpHTTPClassification{Readable: true, Sensitivity: target.Sensitivity}, false
 		}
 		primaryRef := mcpHTTPActionRef(frame.ToolCallName, classified.ActionRef)
 		overrideRefs := mcpHTTPOverrideRefs(frame.ToolCallName, classified.OverrideRefs, primaryRef)
@@ -362,8 +371,32 @@ func classifyMCPHTTPRequest(
 		}, true
 
 	default:
-		return mcpHTTPClassification{}, false
+		// A server that folds case or trims the method would run this as a
+		// call the exact match above did not inspect.
+		folded := strings.ToLower(strings.TrimSpace(frame.Method))
+		hidden := folded == mcpHTTPMethodToolsCall || folded == mcpHTTPMethodResourcesRead
+		return mcpHTTPClassification{Readable: !hidden}, false
 	}
+}
+
+// isMCPClientResponse reports whether body is a JSON-RPC response to a server
+// request (sampling, elicitation, roots). Only the exact response members are
+// accepted, so an aliased or misspelled method cannot pass as a response.
+func isMCPClientResponse(body []byte) bool {
+	var members map[string]json.RawMessage
+	if json.Unmarshal(body, &members) != nil {
+		return false
+	}
+	_, hasResult := members["result"]
+	_, hasError := members["error"]
+	for name := range members {
+		switch name {
+		case "jsonrpc", "id", "result", "error":
+		default:
+			return false
+		}
+	}
+	return hasResult != hasError
 }
 
 func hasEmptyOrAbsentMCPParams(raw json.RawMessage) bool {

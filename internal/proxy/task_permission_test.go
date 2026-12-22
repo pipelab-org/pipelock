@@ -30,7 +30,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
@@ -55,7 +54,6 @@ func TestForwardTaskPermissionChecksEffectiveRequestAfterHostileExposure(t *test
 		cfg.Agents = map[string]config.AgentProfile{actor: {}}
 	})
 	defer stop()
-	p.approver = nil
 	installForwardTestDialer(p, upstream.Listener.Addr().String())
 	const target = "http://peer.vendor.example/update"
 	request := func(method, destination, body string) *http.Request {
@@ -393,10 +391,6 @@ func TestTaskPermissionCapacityAllowsReplacementAndPrunesExpiry(t *testing.T) {
 	}
 }
 
-type taskPromptWriter func([]byte) (int, error)
-
-func (w taskPromptWriter) Write(p []byte) (int, error) { return w(p) }
-
 type taskRequestReader func([]byte) (int, error)
 
 func (r taskRequestReader) Read(p []byte) (int, error) { return r(p) }
@@ -407,20 +401,10 @@ func TestForwardTaskPermissionApprovalOutcomes(t *testing.T) {
 	const target = "http://peer.vendor.example/update"
 	const payload = "ready"
 	for _, tc := range []struct {
-		name, answer, reason string
-		noChannel, nonTTY    bool
-		timeout, rotate      bool
-		badBody, trailer     bool
-		wantCalls            int32
+		name, reason     string
+		badBody, trailer bool
 	}{
-		{name: "unavailable", noChannel: true, reason: "task_approval_unavailable"},
-		{name: "non_terminal", nonTTY: true, reason: "task_approval_unavailable"},
-		{name: "declined", answer: "n\n", reason: "task_approval_denied"},
-		{name: "timed_out", timeout: true, reason: "task_approval_timeout"},
-		{name: "input_lost", reason: "task_approval_input_lost"},
-		{name: "unconfirmed", answer: "y\n", reason: "task_approval_unconfirmed"},
-		{name: "confirmed", wantCalls: 1},
-		{name: "rotated_during_confirmation", rotate: true, reason: session.TaskApprovalStale},
+		{name: "unavailable", reason: "task_approval_unavailable"},
 		{name: "unreadable_body", badBody: true, reason: "task_action_unavailable"},
 		{name: "unbound_trailer", trailer: true, reason: "task_action_unavailable"},
 	} {
@@ -458,50 +442,17 @@ func TestForwardTaskPermissionApprovalOutcomes(t *testing.T) {
 				req.Trailer = http.Header{"X-Summary": {"ready"}}
 			}
 
-			p.approver = nil
-			if !tc.noChannel {
-				var input io.Reader = strings.NewReader(tc.answer)
-				output := io.Discard
-				if tc.timeout || tc.rotate || tc.wantCalls == 1 {
-					r, w := io.Pipe()
-					t.Cleanup(func() {
-						_ = w.Close()
-						_ = r.Close()
-					})
-					input = r
-					if !tc.timeout {
-						output = taskPromptWriter(func(p []byte) (int, error) {
-							if _, text, found := strings.Cut(string(p), "enter y "); found {
-								challenge, _, _ := strings.Cut(text, ".")
-								if tc.rotate {
-									rec.BeginNewTask("rotated during approval")
-								}
-								_, err := io.WriteString(w, "y "+challenge+"\n")
-								return len(p), err
-							}
-							return len(p), nil
-						})
-					}
-				}
-				p.approver = hitl.New(1, hitl.WithTerminal(!tc.nonTTY), hitl.WithInput(input), hitl.WithOutput(output))
-				t.Cleanup(p.approver.Close)
-			}
-
 			var receipts *receiptProxyHelper
-			if tc.name == "declined" {
+			if tc.name == "unavailable" {
 				receipts = newReceiptProxyHelper(t)
 				t.Cleanup(func() { _ = receipts.rec.Close() })
 				p.receiptEmitterPtr.Store(receipts.emitter)
 			}
 			w := httptest.NewRecorder()
 			p.handleForwardHTTP(w, req)
-			wantStatus := http.StatusForbidden
-			if tc.wantCalls == 1 {
-				wantStatus = http.StatusNoContent
-			}
-			if w.Code != wantStatus || calls.Load() != tc.wantCalls || !strings.Contains(w.Body.String(), tc.reason) {
-				t.Fatalf("status=%d upstream calls=%d body=%q, want status=%d calls=%d reason=%q",
-					w.Code, calls.Load(), w.Body, wantStatus, tc.wantCalls, tc.reason)
+			if w.Code != http.StatusForbidden || calls.Load() != 0 || !strings.Contains(w.Body.String(), tc.reason) {
+				t.Fatalf("status=%d upstream calls=%d body=%q, want status=403 calls=0 reason=%q",
+					w.Code, calls.Load(), w.Body, tc.reason)
 			}
 			if receipts != nil {
 				if !strings.Contains(w.Body.String(), "an operator can grant this action") {
@@ -571,7 +522,6 @@ func TestForwardTaskPermissionAtReceiptConfirmation(t *testing.T) {
 				cfg.Agents = map[string]config.AgentProfile{actor: {}}
 			})
 			t.Cleanup(stop)
-			p.approver = nil
 			installForwardTestDialer(p, upstream.Listener.Addr().String())
 			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
 			t.Cleanup(func() { _ = receipts.rec.Close() })
@@ -922,7 +872,6 @@ func TestAfterHostileForward(t *testing.T) {
 				}
 			})
 			t.Cleanup(stop)
-			p.approver = nil
 			installForwardTestDialer(p, upstream.Listener.Addr().String())
 			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
 			p.receiptEmitterPtr.Store(receipts.emitter)
@@ -1044,7 +993,6 @@ func TestAfterHostileForwardRedirects(t *testing.T) {
 				}
 			})
 			t.Cleanup(stop)
-			p.approver = nil
 			installForwardTestDialer(p, upstream.Listener.Addr().String())
 			cfg := p.CurrentConfig()
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, root+"/start", nil)

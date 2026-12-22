@@ -464,6 +464,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 			return InputVerdict{ID: rpc.ID, Method: rpc.Method, Clean: false, Action: config.ActionBlock, Error: uninspectableJSONDepthReason}
 		}
 		strs := extracted.Strings
+		ctx = scanner.WithStructuredCompressionSources(ctx, strs)
 		cards := extracted.CardStrings
 		joined := joinStrings(strs)
 
@@ -577,6 +578,7 @@ func scanRequestForAgent(ctx context.Context, line []byte, sc *scanner.Scanner, 
 		return InputVerdict{ID: rpc.ID, Method: rpc.Method, Clean: false, Action: config.ActionBlock, Error: uninspectableJSONDepthReason}
 	}
 	strs := extracted.Strings
+	ctx = scanner.WithStructuredCompressionSources(ctx, strs)
 	cards := extracted.CardStrings
 	atoms := extracted.Atoms
 	if len(strs) == 0 {
@@ -738,6 +740,9 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 		return InputVerdict{ID: recoveredID, Clean: false, Action: config.ActionBlock, Error: uninspectableJSONDepthReason}
 	}
 	strs := extracted.Strings
+	// Keep field boundaries for compressed-carrier checks, as the parsed
+	// request paths do: joined and split-secret views are not wire carriers.
+	ctx = scanner.WithStructuredCompressionSources(ctx, strs)
 	cards := extracted.CardStrings
 	joined := joinStrings(strs)
 

@@ -47,6 +47,6 @@ annotations:
     - kind: changed
       description: Default proxy memory raised to a 160Mi request and 256Mi limit; incremental stream scanning and reduced scanner CPU and allocation overhead.
     - kind: security
-      description: Scan gzip and deflate request bodies; enforce request-body and trailer taint checks across read and extension HTTP methods.
+      description: Inspect decoded gzip, zlib, bzip2, ZIP, and tar text within bounded limits; enforce core DLP floor on forwarded request headers; scan gzip and deflate request bodies; enforce request-body and trailer taint checks across read and extension HTTP methods.
     - kind: fixed
       description: TLS interception in sandbox and guard, session task rotation exposure preservation, MCP stdio and HTTP receipt settlement, and cross-request and encoded DLP coverage.

@@ -43,7 +43,6 @@ const (
 	featureFlightRecorder        = "flight_recorder"
 	featureForwardProxy          = "forward_proxy"
 	featureHealth                = "health"
-	featureHITL                  = "hitl"
 	featureKillSwitch            = "kill_switch"
 	featureLearnLock             = "learn_lock"
 	featureLicense               = "license"

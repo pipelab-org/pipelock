@@ -179,9 +179,11 @@ protective, configuration, and inspection refusals. HTTP `blocked` events carry 
 Listener header DLP scans selected request header names and values as text.
 Decoded `Mcp-Param-*` values receive response injection scanning too.
 `Last-Event-ID`, `Mcp-Param-*`, and `Mcp-Session-Id` are always selected;
-`Authorization` is selected by default. The other selections follow
+`Authorization` is selected by default. Full DLP on other headers follows
 `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and
-`ignore_headers`. A tools/list capacity refusal under `tool_scanning` and
+`ignore_headers`, while forwarded listener headers retain the immutable core
+DLP floor whenever `request_body_scanning.enabled` and `scan_headers` are on.
+A tools/list capacity refusal under `tool_scanning` and
 an uninspectable response under `mcp_response_inspection` use
 `block_class: infrastructure_error`, carry no MITRE technique, and omit
 agent-threat attributes. MCP operational blocks retain their native OTLP

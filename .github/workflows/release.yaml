@@ -39,6 +39,7 @@ jobs:
       contents: read
     outputs:
       image_namespace: ${{ steps.release-identity.outputs.image_namespace }}
+      version: ${{ steps.release-identity.outputs.version }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -55,6 +56,8 @@ jobs:
           set -euo pipefail
           namespace="$(scripts/release-image-namespace.sh "$REPOSITORY")"
           echo "image_namespace=${namespace}" >> "$GITHUB_OUTPUT"
+          # GoReleaser's {{ .Version }} for this tag: the tag without its leading v.
+          echo "version=${GITHUB_REF_NAME#v}" >> "$GITHUB_OUTPUT"
       # The readiness gate's release-surface registry derives public figures
       # from the runtime stats test (go test), so the preflight needs the same
       # pinned toolchain as the other release jobs rather than whatever Go the
@@ -230,8 +233,28 @@ jobs:
       - name: Install and verify customer receipt verifiers
         run: scripts/release-verifier-install-gate.sh --tag "$GITHUB_REF_NAME"
 
+  # The tag's public targets, built once at the tag's own version and smoke-run
+  # natively on every platform, with no signing and no write token. release-build
+  # packages these binaries (the GoReleaser adopt hook) and checks the packaged
+  # archives and the pipelock and pipelock-init images against them
+  # (scripts/frozen_artifact.py bind and bind-image) before attestation or promotion.
+  release-freeze:
+    needs: [release-preflight]
+    # The workflow default is no permissions, and a called workflow cannot
+    # raise its caller's ceiling; the shared build needs to read the tagged tree.
+    permissions:
+      contents: read
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: ${{ needs.release-preflight.outputs.version }}
+      label: release
+    secrets:
+      LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+      RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+      RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+
   release-build:
-    needs: [release-preflight, release-tests, release-verifier-install]
+    needs: [release-preflight, release-tests, release-verifier-install, release-freeze]
     runs-on: ubuntu-latest
     env:
       IMAGE_NAMESPACE: ${{ needs.release-preflight.outputs.image_namespace }}
@@ -433,6 +456,18 @@ jobs:
           echo "GoReleaser version: $got"
           echo "$tool_dir" >> "$GITHUB_PATH"
 
+      # The frozen, smoke-tested binaries. GoReleaser's post-build hook
+      # (scripts/frozen_artifact.py adopt) packages these exact bytes instead
+      # of its own rebuild, so the pipelock and pipelock-verifier executables in
+      # the archives and the pipelock images never depend on a second build
+      # reproducing the first. license-service is still built here.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
       # Keep the GitHub Release private while the artifact set is assembled and
       # checked. GoReleaser publishes only staging image tags; the consumer
       # version and latest manifests are promoted after attestation completes.
@@ -445,6 +480,16 @@ jobs:
           LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
           RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
+
+      # The draft is still private. Each pipelock and pipelock-verifier archive
+      # GoReleaser just packaged must carry exactly the frozen, smoke-tested
+      # executable, and checksums.txt must name its real digest; a difference stops the
+      # release here, before the self-update manifest, attestation or promotion.
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
 
       - name: Generate and upload self-update release manifest
         env:
@@ -530,7 +575,9 @@ jobs:
             index_digest="$("$tool_dir/crane" digest "${repository}:${staging_tag}")"
             printf '%s_index=%s\n' "$name" "$index_digest" >> "$GITHUB_OUTPUT"
             for arch in amd64 arm64; do
-              child_digest="$("$tool_dir/crane" manifest "${repository}:${staging_tag}" | jq -er --arg arch "$arch" '
+              # Read the children from the index digest captured above, never the
+              # tag again: the index attested and promoted later is this one.
+              child_digest="$("$tool_dir/crane" manifest "${repository}@${index_digest}" | jq -er --arg arch "$arch" '
                 [.manifests[] | select(
                   .platform.os == "linux" and
                   .platform.architecture == $arch
@@ -548,6 +595,30 @@ jobs:
           resolve_image pipelock "${IMAGE_NAMESPACE}/pipelock"
           resolve_image pipelock_init "${IMAGE_NAMESPACE}/pipelock-init"
           resolve_image license_service "${IMAGE_NAMESPACE}/pipelock-license-service"
+
+      # The pipelock and pipelock-init images (each copies the linux pipelock to
+      # /pipelock) must carry exactly the frozen, smoke-tested binary for their
+      # architecture. These digests are the ones attested and promoted later.
+      # license-service is not a public release target and is not frozen.
+      - name: Bind the release images to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+          PIPELOCK_AMD64: ${{ steps.platform-digests.outputs.pipelock_amd64 }}
+          PIPELOCK_ARM64: ${{ steps.platform-digests.outputs.pipelock_arm64 }}
+          PIPELOCK_INIT_AMD64: ${{ steps.platform-digests.outputs.pipelock_init_amd64 }}
+          PIPELOCK_INIT_ARM64: ${{ steps.platform-digests.outputs.pipelock_init_arm64 }}
+        run: |
+          set -euo pipefail
+          bind() {
+            local repository="$1" arch="$2" digest="$3"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no ${repository} ${arch} digest"; exit 1; }
+            crane export "${IMAGE_NAMESPACE}/${repository}@${digest}" - \
+              | python3 scripts/frozen_artifact.py bind-image "$FROZEN" "$arch"
+          }
+          bind pipelock amd64 "$PIPELOCK_AMD64"
+          bind pipelock arm64 "$PIPELOCK_ARM64"
+          bind pipelock-init amd64 "$PIPELOCK_INIT_AMD64"
+          bind pipelock-init arm64 "$PIPELOCK_INIT_ARM64"
 
       # Attach a CycloneDX SBOM for every platform-specific image, not a source
       # dependency list that says nothing about the image base or architecture.
@@ -958,7 +1029,7 @@ jobs:
             dist/release-images.json
 
   release-promote:
-    needs: [release-build]
+    needs: [release-build, release-freeze]
     runs-on: ubuntu-latest
     # Approval wait does not count against this; it bounds the promotion itself
     # so a hung registry call cannot hold the release-publication concurrency
@@ -1116,6 +1187,26 @@ jobs:
               if assets.get(name) != digest:
                   raise SystemExit(f"Homebrew checksum for {name} does not match signed release.json")
           PY
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # Before this job promotes images (and before the chart), the draft's
+      # signed manifest must verify for this tag and commit, its checksums.txt
+      # must be the one that manifest names, its pipelock and pipelock-verifier
+      # archives must carry the frozen, smoke-tested executables, and it must
+      # hold no other .tar.gz, .tgz or .zip archive. SBOMs and other assets are
+      # not checked here.
+      - name: Bind the draft release to the frozen bytes before promotion
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          FROZEN: ${{ runner.temp }}/frozen
+        run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
 
       - name: Promote verified image manifests
         env:
@@ -1430,7 +1521,7 @@ jobs:
   # and needs no environment approval: it runs only after the approved
   # release-promote job succeeded.
   release-publish:
-    needs: [release-promote, release-attest-chart, release-publish-chart]
+    needs: [release-promote, release-attest-chart, release-publish-chart, release-freeze]
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -1458,6 +1549,24 @@ jobs:
         env:
           HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
         run: scripts/homebrew-tap-preflight.sh
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.release-freeze.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # Before this job updates Homebrew, the draft's archives must carry the
+      # frozen, smoke-tested executables and its checksums.txt must be the
+      # signed one. The publishing step checks again, immediately before
+      # leaving draft.
+      - name: Bind the draft release to the frozen bytes before the Homebrew update
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          FROZEN: ${{ runner.temp }}/frozen
+        run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
 
       - name: Publish Homebrew formula
         env:
@@ -1521,6 +1630,7 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+          FROZEN: ${{ runner.temp }}/frozen
         run: |
           set -euo pipefail
           verify_dir="$RUNNER_TEMP/release-manifest-verify"
@@ -1545,7 +1655,106 @@ jobs:
           }
           echo "verified asset digests:"
           sha256sum "$verify_dir/release.json" "$verify_dir/release.json.sig"
-          gh release edit "$GITHUB_REF_NAME" --draft=false
+          # Draft assets stay mutable until publication. Re-read every .tar.gz,
+          # .tgz and .zip archive, checksums.txt and the signed manifest attached to the draft
+          # and require the frozen, smoke-tested executables and the signed
+          # checksums.txt digest, in this same step as publication.
+          # GitHub cannot publish only if the assets are unchanged, and an asset
+          # cannot be rewritten in place: replacing one gives it a new ID. So the
+          # asset identities read before the binding must still be the ones
+          # attached after publication; otherwise the job fails and tries to
+          # return the release to draft. If the published assets cannot be read
+          # at all, the result is unknown and the same happens. This detects a
+          # swap after publication; it cannot recall a download made in between,
+          # and the return to draft can itself fail, in which case the error says
+          # the release may still be public. A withdrawal trades availability
+          # (Homebrew and direct downloads stop until an operator checks the
+          # assets and republishes) for not leaving unverified bytes public.
+          # Every read and edit below acts on one release, found by tag once and
+          # then addressed by its ID, so a different release later created under
+          # the same tag can be neither published nor withdrawn by this step, and
+          # the snapshots compared before and after publication include the
+          # release's tag, so retagging it is detected like an asset change.
+          # These checks catch accidental or concurrent edits to the draft. They
+          # cannot stop someone with release write access, who could publish any
+          # bytes without this workflow at all.
+          release_id="$(gh release view "$GITHUB_REF_NAME" --json databaseId --jq .databaseId)"
+          [[ "$release_id" =~ ^[0-9]+$ ]] || { echo "::error::could not read ${GITHUB_REF_NAME}'s release ID"; exit 1; }
+          release_api="repos/${GITHUB_REPOSITORY}/releases/${release_id}"
+          test "$(gh api "$release_api" --jq .tag_name)" = "$GITHUB_REF_NAME" || {
+            echo "::error::release ${release_id} is not ${GITHUB_REF_NAME}'s release"
+            exit 1
+          }
+          # One read gives the tag, the draft state and the assets together.
+          # The snapshots compare tag and assets; the draft state after
+          # publication must say the release is public.
+          release_state() {
+            gh api "$release_api" --jq '[.tag_name, .draft, ([.assets[] | [.name, .id, .size, .digest]] | sort)]'
+          }
+          assets() {
+            release_state | jq -c 'del(.[1])'
+          }
+          # The withdrawal itself can fail (for example during an API outage);
+          # the error then says the release may still be public, and the step
+          # still fails.
+          withdraw() {
+            if gh api -X PATCH "$release_api" -F draft=true > /dev/null; then
+              echo "it is back in draft"
+            else
+              echo "returning it to draft also failed, so it may still be public"
+            fi
+          }
+          # The draft state comes from the same read as the bound snapshot. A
+          # rerun (for example to finish the floating tag update) that finds the
+          # release already public does not edit it at all; the checks after
+          # publication still apply.
+          state_before="$(release_state)"
+          was_draft="$(jq -r '.[1]' <<< "$state_before")"
+          bound="$(jq -c 'del(.[1])' <<< "$state_before")"
+          test "$(jq -r '.[0]' <<< "$bound")" = "$GITHUB_REF_NAME" || {
+            echo "::error::release ${release_id} is no longer ${GITHUB_REF_NAME}'s release"
+            exit 1
+          }
+          jq -c '.[1]' <<< "$bound" > "$verify_dir/assets.json"
+          # The downloaded bytes must hash to these GitHub-computed digests, so
+          # what is checked is what this snapshot, and the one after
+          # publication, names.
+          scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN" "$verify_dir/assets.json"
+          # A failed edit may still have published (a lost response), so any
+          # failure is treated as unknown: the step tries to return the release
+          # to draft and fails.
+          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false > /dev/null; then
+            state="$(withdraw)"
+            echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
+            exit 1
+          fi
+          published=""
+          for attempt in 1 2 3; do
+            if state_after="$(release_state)" && published="$(jq -c 'del(.[1])' <<< "$state_after")"; then
+              break
+            fi
+            published=""
+            sleep $((attempt * 5))
+          done
+          if [ -z "$published" ]; then
+            state="$(withdraw)"
+            echo "::error::could not read ${GITHUB_REF_NAME}'s assets after publication; ${state}. Compare gh api ${release_api} with the bound listing below, then rerun this job to republish"
+            echo "bound listing: $bound"
+            exit 1
+          fi
+          if [ "$published" != "$bound" ]; then
+            state="$(withdraw)"
+            echo "::error::release tag or assets changed between the frozen-bytes binding and publication; ${GITHUB_REF_NAME}: ${state}"
+            echo "bound listing: $bound"
+            echo "published listing: $published"
+            exit 1
+          fi
+          # A concurrent edit can return the release to draft with tag and
+          # assets unchanged; publication succeeded only if the release is public.
+          if [ "$(jq -r '.[1]' <<< "$state_after")" != false ]; then
+            echo "::error::${GITHUB_REF_NAME} is not public after the publish edit (draft again); nothing after this step runs"
+            exit 1
+          fi
 
       # Move the floating major tag for this tag's major line, and only when
       # this tag is the newest stable release in that line. A prerelease or an

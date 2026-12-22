@@ -10,6 +10,7 @@ import (
 	"encoding/binary"
 	"hash"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -205,6 +206,22 @@ type cleanScanScopeKey struct{}
 
 type cleanScanScope struct{ requester string }
 
+type cleanScanCompressionObserverKey struct{}
+
+func withCleanScanCompressionObserver(ctx context.Context) (context.Context, *atomic.Bool) {
+	var touched atomic.Bool
+	return context.WithValue(ctx, cleanScanCompressionObserverKey{}, &touched), &touched
+}
+
+func markCleanScanCompressionTouched(ctx context.Context) {
+	if ctx == nil {
+		return
+	}
+	if touched, _ := ctx.Value(cleanScanCompressionObserverKey{}).(*atomic.Bool); touched != nil {
+		touched.Store(true)
+	}
+}
+
 // WithCleanScanScope lets request field scans made with the returned context
 // reuse clean results recorded for the same requester, named by whatever
 // identity the caller attributes the request to. Requests the caller cannot
@@ -239,8 +256,10 @@ func (m *cleanScanMemo[V]) size() int {
 // A context holding a per-request allowance is refused even though only the
 // URL pipeline reads allowances today: a field scan that started to honor one
 // would otherwise be answered from a result recorded without it. The request
-// method and the OAuth endpoint policy are not allowances. Every proxied
-// request carries them, and the URL pipeline alone turns them into one.
+// method, the OAuth endpoint policy, upload-compression state, and structured
+// compression sources are carried on every proxied HTTP request; fields that
+// trigger compression inspection or carrier-boundary checks are never stored
+// in the memo, so cached entries are independent of those values.
 // TestCleanScanMemo_ContextReaders pins which functions read each value.
 func cleanScanContext(ctx context.Context) (string, bool) {
 	if ctx == nil || ctx.Err() != nil {
@@ -284,8 +303,9 @@ func (s *Scanner) ScanRequestFieldForDLP(ctx context.Context, text, cardView str
 		}
 		return result
 	}
-	result := s.ScanTextForDLPWithCardView(ctx, text, cardView)
-	if result.Clean && !result.Incomplete && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && ctx.Err() == nil {
+	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
+	result := s.ScanTextForDLPWithCardView(scanCtx, text, cardView)
+	if result.Clean && !result.Incomplete && !compressionTouched.Load() && len(result.Matches) == 0 && len(result.InformationalMatches) == 0 && ctx.Err() == nil {
 		var nilSlices uint8
 		if result.Matches == nil {
 			nilSlices |= cleanScanNilMatches
@@ -338,8 +358,9 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 		}
 		return result
 	}
-	result := s.ScanResponseOutbound(ctx, text)
-	if result.Clean && !result.Failed() && !result.InspectionIncomplete && result.TransformedContent == "" &&
+	scanCtx, compressionTouched := withCleanScanCompressionObserver(ctx)
+	result := s.ScanResponseOutbound(scanCtx, text)
+	if result.Clean && !result.Failed() && !result.InspectionIncomplete && !compressionTouched.Load() && result.TransformedContent == "" &&
 		len(result.Matches) == 0 && len(result.WarnedMatches) == 0 &&
 		len(result.SuppressedMatches) == 0 && len(result.ObservedCoreMatches) == 0 && ctx.Err() == nil {
 		field := cleanInjectionField{

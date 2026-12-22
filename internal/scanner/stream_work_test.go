@@ -123,7 +123,7 @@ func TestStreamAdditionalViewPreparation(t *testing.T) {
 		t.Fatal("ordinary rolling response changed")
 	}
 	seen := 0
-	_, err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{}, func(_ int, _, v injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+	err := visitAdditionalInjectionViews(t.Context(), text, injectionWalkOptions{}, func(_ int, _, v injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
 		if len(v.text) >= 256 && len(v.text) < responseMemoMinBytes {
 			seen++
 			m := event.views[v.text]

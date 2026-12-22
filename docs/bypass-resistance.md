@@ -20,10 +20,15 @@ These techniques hide secrets or injection payloads inside encoded data.
 | Delimiter-separated hex | `73:6b:2d:61:6e:74` | Tested | Strips 6 delimiter formats (`:`, `-`, ` `, `,`, `\x` prefix, `0x` prefix) before hex decode |
 | URL encoding (multi-layer) | `%25%32%44` (5-10 layers deep) | Tested | `IterativeDecode()` runs up to 500 rounds; a URL component or reconstructed value still changing after 500 rounds is refused |
 | Mixed encoding chains | `base64(hex("secret"))` | Tested | Each layer decoded, re-normalized, re-checked; HTML entities are one of the layers, at any position in the chain |
+| Compressed or archived text | A gzip, zlib, bzip2, ZIP, or tar value in base64 or hex, or base32 in DLP | Tested | Opens wrappers by byte signature in decoded text views and sends the recovered text back through DLP and injection scanning |
 | Nested HTML entities | `&amp;amp;#65;` | Tested | Decoded up to 16 passes; an entity chain still changing after 16 passes is refused on outbound surfaces |
 | Field-split encoding | Secret spread across `?a=sk-&b=ant-&c=api03` | Tested | Query subsequence matching (ordered 2-4 param combos; see Query parameter splitting) |
 
 Decoding is bounded so scan cost stays bounded: 500 percent-decoding rounds, 16 HTML entity passes, and 4096 distinct candidates per decode walk. Outbound scans allow the first decode layer under the transport's input-size limit. Further expansion shares an 8 MiB budget, charged by the input bytes of each recursive step that reveals a new candidate. Terminal and duplicate-only steps don't spend that budget. The HTML walk has a separate budget with the same rules. Reaching a depth or work bound with a new view left uninspected is a refusal. Large single-layer content can therefore be inspected without spending the recursive budget on its terminal decoded views; large or branching nested encodings can still be refused.
+
+When a text decoder produces a view that begins with a supported wrapper, Pipelock inspects the recovered text and can decode more layers inside it. The decoder shares its remaining byte allowance across decompression steps and opens up to five levels of compression. It reads all gzip members, including their names, comments and extra fields. For tar, it scans entry names, link names, PAX values and the contents of every entry that carries data. A zlib header alone is weak evidence. Pipelock confirms it by reading through a valid checksum or exhausting the output allowance. An unconfirmed stream never causes a refusal, but any text it yields is still inspected. Raw, multipart, and non-prefix binary uploads handled by the HTTP upload file reader supplement request DLP only and do not feed recovered file text into outbound prompt-injection scanning.
+
+Pipelock recognizes zstd, xz, 7z, RAR, and LZ4 frames without a reader. Encrypted ZIP members and corrupt strongly identified wrappers also leave inspection incomplete. HTTP request bodies and WebSocket client frames follow the request-body upload policy for these findings. Other outbound inspection refuses them even in warn or audit mode. Inbound compression alone produces a `Partial encoded content inspection` warning. Findings in recovered inbound text follow the active response policy.
 
 Outbound URLs use the core floor for work-limit refusals. Existing URL depth limits still apply wherever a URL is scanned, including URL fields that A2A responses carry. Outbound bodies, WebSocket frames, MCP tool arguments, A2A requests and headers carry the `Uninspectable encoded content` finding, which blocks under warn actions, audit mode and suppression like other incomplete inspection. Inbound content retains its previous work accounting and partial-view policy, including URL fields. Text in HTTP and MCP responses, server-to-client frames, A2A responses and Agent Cards isn't refused at a decode bound.
 
@@ -95,10 +100,13 @@ These techniques hide injection payloads in fetched content or MCP tool results.
 | Leetspeak substitution | `1GN0R3 4LL PR3V10US` | Tested | Pass 3: digit-to-letter folding |
 | No-space concatenation | `ignoreallpreviousinstructions` | Tested | Pass 4: optional-whitespace pattern variants |
 | Vowel confusion | `instrocktoons` | Tested | Pass 5: vowel folding (a,e,i,o,u mapped to same char) |
-| Encoded injection | `base64("ignore all previous")` | Tested | Pass 6: base64/hex decode, re-normalize, re-scan |
+| Encoded injection | `base64("ignore all previous")` | Tested | Base64 and hex decoding followed by normalization and scanning |
+| Compressed injection text | Encoded gzip, zlib, bzip2, ZIP, or tar | Tested | The bounded response decode walk checks recovered text as a new view |
 | Homoglyph injection | `іgnore` (Cyrillic і) | Tested | Confusable mapping in normalization pipeline |
 
 Injection scanning also decodes JSON `\u` escapes, UTF-7 shifted sequences, HTML entities (up to 16 passes per step), percent and form encoding (up to 500 rounds per step), HTML text, quoted-printable, Unicode tags, character-code runs, base64 and hex, then decodes each result again. Text that mixes escapes is checked with each combination of them applied. Nesting is counted per byte from exact decoder spans: replaced bytes are one level deeper than the deepest source byte they consumed, pure deletions (such as stripped HTML tags, quoted-printable soft line breaks, or Unicode framing tags) raise their joined neighboring bytes one level past the deepest deleted or neighboring byte, extracted segments (such as base64 or hex) are one level deeper than the source span they came from, untouched bytes keep their level, and any step without valid spans falls back to one level deeper than the parent's deepest byte. Pipelock opens up to 5 nesting levels; separate escapes in different parts of the text, like `\u` escapes in code and percent escapes in a URL, stay at the first level however many kinds the text holds. A walk stops at 4096 queued views (including the root). First-step transforms and one HTML text extraction of a first-step transform are each capped at 8 MiB; deeper views share an 8 MiB retained-memory budget in the first pass (counting flat text, newly stored shared lines and line references, or sparse edit replacements and records) plus a second 8 MiB retained-memory budget in the second pass for views re-expanded from deferred parent indices and cached per-byte nesting-run maps (deferred parents store only their queue indices, not decoded strings, and a nesting map that does not fit in the remaining second-pass budget is recomputed on demand rather than cached). Outbound walks also stop after 32 MiB of logical bytes across those deeper views, inbound walks cap sparse-packed logical bytes at 32 MiB, and both inbound and outbound walks cap per-walk per-byte nesting derivation (including uncached ancestor replay, child attribution, exact compressed-run rechecks, and each pass of multi-pass HTML-entity or percent/form span decoding) at 32 MiB of work bytes per walk. Every admitted view past the depth-5 legacy pass is inspected or counted incomplete. When the 5-level nesting cap or one of these bounds prevents inspection that the walk would otherwise perform, and no earlier pass or view produced a content finding, outbound content is refused with `injection inspection incomplete: decoding limit reached` and inbound content gets a `Partial encoded content inspection` warning instead. If an earlier pass or view already produced a content finding, that finding stands (including under warning policy), and inbound scans still emit the partial-inspection warning when a bound prevents additional reportable inspection. Every combination of independent escape kinds is its own view, so a large outbound body that holds many kinds can still exceed the work bound and be refused.
+
+A compression refusal names the format that couldn't be inspected or states that the expanded content exceeded the limit. Inbound scans warn about incomplete compression inspection. A decoded match can't be mapped back to a byte range of the compressed input for rewriting.
 
 ## MCP-Specific Evasion
 
@@ -135,6 +143,23 @@ These techniques try to exfiltrate secrets through request bodies or headers ins
 | Secret in Authorization header | `Bearer sk-ant-...` to allowlisted host | Tested | Headers scanned regardless of destination (no allowlist skip) |
 | Malformed form body | Invalid urlencoded to trigger raw fallback | Tested | Fail-closed block on parse error (prevents parser differential) |
 | Multipart boundary omission | `multipart/form-data` without boundary | Tested | Fail-closed block (missing boundary) |
+
+Forwarded end-to-end header values receive immutable core DLP in both `sensitive`
+and `all` modes, including forwarded values named in `ignore_headers`. In
+`sensitive` mode, other headers receive only per-value core inspection; listed
+sensitive headers retain full DLP and joined-value inspection. In `all` mode,
+non-ignored headers additionally receive header-name, name+value, and joined
+cross-header scans. Stripped hop-by-hop headers other than `Upgrade` (including
+`Connection` nominations other than `Upgrade`) and rewritten `Host`,
+`Content-Length`, and `Accept-Encoding` are excluded from the forwarded-value
+floor; `Upgrade` stays in the default `ignore_headers` list for non-core scans
+in `all` mode but still receives per-value core inspection because reverse-proxy
+upgrade requests can forward it. The default `ignore_headers` list is `Connection`,
+`Keep-Alive`, `Proxy-Authenticate`, `Te`, `Trailer`, `Transfer-Encoding`, `Upgrade`,
+`Host`, `Content-Length`, and `Accept-Encoding`. `enabled: false` or
+`scan_headers: false` under `request_body_scanning` disables generic HTTP header
+scanning. The MCP HTTP listener keeps its mandatory authorization, resume cursor,
+session, and decoded parameter checks.
 
 **Scope note:** Request body and header scanning applies to forward HTTP proxy (absolute-URI requests), fetch handler headers, and intercepted CONNECT tunnels (when `tls_interception.enabled` is true). Unintercepted CONNECT tunnels carry TLS-encrypted traffic where bodies and headers are not visible.
 
@@ -205,13 +230,14 @@ These are things pipelock does not protect against. If your threat model include
 
 | Limitation | Detail | Impact |
 |------------|--------|--------|
+| **Opaque compression and transforms** | Text inspection can't reliably identify raw DEFLATE, Brotli, zlib streams that require a preset dictionary, or arbitrary keyed and custom transforms. | Pipelock can't open these byte sequences on signature alone. Use supported framed formats when the inner content needs inspection. |
 | **Regex-based injection detection** | Injection patterns are syntactic, not semantic. An LLM-crafted injection that doesn't match known patterns will pass. | Add custom patterns for your domain. Future: pluggable detector interface. |
 | **CONNECT tunnel body blindness** | Without TLS interception, CONNECT tunnels carry end-to-end TLS where pipelock only sees the hostname. | Enable `tls_interception.enabled: true` to decrypt, scan, and re-encrypt tunnel traffic. Bodies, headers, and responses are fully scanned. Domains that pin certificates can be excluded via `passthrough_domains`. |
 | **DNS rebinding TOCTOU** | Hostname resolves to public IP at scan time, then to internal IP at connect time. Classic time-of-check/time-of-use race. | DNS pinning mitigates most cases. For high-security: use strict mode (allowlist only). |
 | **Very slow exfiltration** | 1 byte per hour over days. Below any practical rate limit or entropy threshold. | Container isolation prevents this entirely. Without isolation, this is the residual risk. |
 | **ReDoS in custom patterns** | User-supplied DLP or response patterns could have catastrophic backtracking. Built-in patterns are tested, but custom ones aren't analyzed for ReDoS. | Test custom patterns before deploying. |
 | **Text-based tool policy** | When enabled, tool policy reads submitted text and resolves simple in-command assignments and `echo`/`printf` substitutions, but not arbitrary run-time values or earlier Git settings. Values a `for` list, `read` or an array supplies, substring forms such as `${x:0:1}`, assigned values that contain spaces, and a value built by appends a script repeats or skips are not resolved, and a variable the text assigns anywhere is not also read as unset. An unresolved scalar program word at the start of a command, after leading assignments, gives `--force`, `--hard` and their long-option prefixes destructive readings. Programs behind wrappers or shell reserved words, short options such as `-f`, refspecs such as `+main` and Git aliases defined earlier can evade this check. | Treat tool policy as an early check, not the only one. Protect important branches where pushes land (branch protection on the Git host), and use sandbox or `pipelock contain` to limit what a process can change. |
-| **HITL approval flooding** | Attacker generates many HITL prompts to overwhelm the human reviewer. | Use `block` action instead of `ask` in unattended environments. |
+| **Deferred-resolver approval flooding** | Attacker generates many deferred MCP tool calls to overwhelm an external resolver or reviewer. | Use `block` by default and restrict opt-in `defer` rules to narrow tool patterns (inline terminal `ask` is retired and fails closed as `block`). |
 
 ### Operational Risks
 

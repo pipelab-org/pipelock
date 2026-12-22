@@ -23,7 +23,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -84,23 +83,10 @@ func responseTaintSessionKey(cfg *config.Config, agent, clientIP string, auth en
 	return ceeSessionKey(cfg, agent, clientIP, auth)
 }
 
-func (p *Proxy) resolveTaintAsk(agent, target, method, reason string) (bool, string) {
-	switch {
-	case p.approver == nil:
-		return false, reason + " (no HITL approver)"
-	case !p.approver.IsTerminal():
-		return false, reason + " (HITL stdin is not a terminal)"
-	}
-	outcome := p.approver.AskOutcome(&hitl.Request{
-		Agent:   agent,
-		URL:     target,
-		Reason:  reason,
-		Preview: fmt.Sprintf("%s %s", method, target),
-	})
-	if outcome == hitl.OutcomeUnavailable {
-		return false, reason + " (no HITL approver)"
-	}
-	return outcome == hitl.OutcomeAllow, reason
+const taintInteractiveApprovalRetiredSuffix = " (interactive approval retired)"
+
+func taintAskRefusalReason(reason string) string {
+	return reason + taintInteractiveApprovalRetiredSuffix
 }
 
 func observeHTTPResponseTaint(rec session.Recorder, cfg *config.Config, rawURL, contentType, kind string, promptHit bool) {
@@ -512,6 +498,12 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	if mcpClassified {
 		decision.ActionClass = mcpClass.Class
 		decision.Sensitivity = mcpClass.Sensitivity
+		if mcpClass.Class == session.ActionClassPublish {
+			// The endpoint's own path can be protected too. Reads and protocol
+			// messages to it stay available.
+			endpoint := session.ClassifyPathSensitivityWithConfidence(parsedURL.Path, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, session.ClassificationOptions{})
+			decision.Sensitivity = max(decision.Sensitivity, endpoint.Sensitivity)
+		}
 		decision.ActionRef = mcpClass.ActionRef
 		legacyRef = mcpClass.ActionRef
 		decision.LegacyActionRef = legacyRef
@@ -531,17 +523,29 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 			HasUserinfo: parsedURL.User != nil,
 		})
 		decision.ActionClass = classified.Class
+		decision.Sensitivity = classified.Sensitivity
+		classifiedConfident = classified.Confident
 		if cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) {
 			decision.ActionClass = session.ActionClassPublish
+			if body {
+				// The call was not classified. If the message could not be read
+				// unambiguously either, it may hide an exec, secret or protected
+				// call, so treat its target as protected, as unparsed tool
+				// arguments are elsewhere.
+				classifiedConfident = false
+				if !mcpClass.Readable {
+					decision.Sensitivity = session.SensitivityProtected
+				} else {
+					decision.Sensitivity = max(decision.Sensitivity, mcpClass.Sensitivity)
+				}
+			}
 		}
-		decision.Sensitivity = classified.Sensitivity
 		decision.ActionRef = httpActionRef(decision.ActionClass, method, parsedURL)
 		legacyRef = decision.ActionRef
 		if host := strings.ToLower(parsedURL.Host); host != canonicalActionRefHost(strings.ToLower(parsedURL.Scheme), parsedURL) {
 			legacyRef = formatHTTPActionRef(decision.ActionClass, method, parsedURL, host)
 		}
 		decision.LegacyActionRef = legacyRef
-		classifiedConfident = classified.Confident
 	}
 	decision.Result = session.PolicyMatrix{Profile: cfg.Taint.Policy}.EvaluateWithOptions(
 		decision.Risk.Level, decision.ActionClass, decision.Sensitivity, decision.Authority,
@@ -550,6 +554,7 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 			ClassificationConfident: classifiedConfident,
 			CheckTaskPermission:     task != nil,
 			TaskPermissionMatched:   matched,
+			AutomaticRedirect:       opts.automaticRedirect,
 		},
 	)
 	afterHostileEligible := !opts.automaticRedirect && parsedURL.User == nil
@@ -609,7 +614,7 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 		decision.AfterHostileOverride = true
 		decision.AfterHostileRef = afterHostileRef
 	}
-	if httpEffectUnknownAfterUntrusted(cfg, method, body, mcpClassified, parsedURL, opts, decision) {
+	if httpEffectUnknownAfterUntrusted(cfg, method, body, mcpClassified, parsedURL, decision) {
 		// The request carries bytes to the provider; what the provider does with
 		// them is not something Pipelock can see. Keep the publish-derived
 		// references so explicit overrides and the hostile task check match as
@@ -620,22 +625,17 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 	return decision
 }
 
-// httpEffectUnknownAfterUntrusted reports whether a balanced-profile publish
-// hold rests only on request shape. RFC 9110 leaves a POST's effect to the
-// target resource and defines GET, HEAD, OPTIONS and TRACE as safe; the IETF
-// QUERY method draft (draft-ietf-httpbis-safe-method-w-body) defines QUERY as
-// safe. A body on those methods does not establish a write. PUT, PATCH and DELETE keep
-// their defined state-changing meaning and stay held, as do configured
-// protected or elevated paths, MCP endpoints and classified MCP calls,
-// automatic redirects, and every decision other than the ordinary
-// untrusted-exposure publish hold. Hostile exposure is governed separately.
-func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mcpClassified bool, parsedURL *url.URL, opts httpTaintEvalOptions, decision taintDecision) bool {
-	if !body || mcpClassified || opts.automaticRedirect || !cfg.Taint.BalancedTaintPolicy() ||
-		cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) ||
-		decision.ActionClass != session.ActionClassPublish ||
-		decision.Sensitivity != session.SensitivityNormal ||
-		decision.Risk.Level != session.TaintExternalUntrusted ||
-		decision.Result.Reason != session.TaintExternalPublishAfterUntrustedReason {
+// httpEffectUnknownAfterUntrusted reports whether an allowed balanced-profile
+// publish rests only on request shape, so the receipt must not claim a write.
+// RFC 9110 leaves a POST's effect to the target resource and defines GET, HEAD,
+// OPTIONS and TRACE as safe; the IETF QUERY method draft
+// (draft-ietf-httpbis-safe-method-w-body) defines QUERY as safe. PUT, PATCH and
+// DELETE have a defined state-changing meaning, so they and MCP calls keep the
+// publish class in the record. This only labels a decision the policy matrix
+// already allowed.
+func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mcpClassified bool, parsedURL *url.URL, decision taintDecision) bool {
+	if !body || mcpClassified || cfg.Taint.MatchesMCPHTTPEndpoint(parsedURL) ||
+		decision.Result.Reason != session.TaintPublishObservedReason {
 		return false
 	}
 	switch strings.ToUpper(method) {
@@ -648,11 +648,12 @@ func httpEffectUnknownAfterUntrusted(cfg *config.Config, method string, body, mc
 
 // bodyOverrideMayDecide reports whether a body-constrained trust override
 // could still change this decision once the body is read: an ordinary ask, or
-// a balanced effect-unknown allow that a matching operator override should
-// decide and record instead.
+// a balanced allow after ordinary exposure that a matching operator override
+// should decide and record instead.
 func bodyOverrideMayDecide(decision taintDecision) bool {
 	return (decision.Result.Decision == session.PolicyAsk && decision.Result.Reason != session.TaskPermissionRequired) ||
-		decision.Result.Reason == session.TaintHTTPEffectUnknownReason
+		decision.Result.Reason == session.TaintHTTPEffectUnknownReason ||
+		decision.Result.Reason == session.TaintPublishObservedReason
 }
 
 // forwardRequestTaskAction binds the emitted URL, end-to-end headers, and
@@ -670,35 +671,17 @@ func forwardRequestTaskAction(req *http.Request, body []byte) session.TaskAction
 	return session.TaskAction{Method: req.Method, Destination: req.URL.String(), Digest: hex.EncodeToString(h.Sum(nil))}
 }
 
-func (p *Proxy) resolveForwardTaskApproval(rec session.Recorder, task forwardTaskAction, decision *taintDecision, agent string) (string, string) {
-	outcome := hitl.OutcomeUnavailable
+func (p *Proxy) resolveForwardTaskApproval(task forwardTaskAction) (string, string) {
 	if !task.action.Valid() {
-		return "task_action_unavailable", "the complete outbound request could not be bound for approval"
+		return "task_action_unavailable", "the complete outbound request could not be bound for task permission"
 	}
-	if p.approver != nil {
-		outcome = p.approver.AskOutcome(&hitl.Request{
-			Agent:        agent,
-			URL:          task.action.Destination,
-			Reason:       session.TaskPermissionRequired + " (SHA-256 " + task.action.Digest + ")",
-			Preview:      task.action.Method + " " + task.action.Destination,
-			Confirmation: session.TaskApprovalConfirmation(),
-		})
+	reason, detail := session.TaskApprovalRefusal()
+	// Name the task POST only when that route can actually install a grant.
+	// A token alone still returns 503 while session profiling is off.
+	if p.taintRefusalRemedy(task) == session.TaintRemedyOperatorGrant {
+		detail += "; an operator can grant this action using POST /api/v1/sessions/{key}/task; digest " + task.action.Digest
 	}
-	if outcome != hitl.OutcomeAllow {
-		reason, detail := session.TaskApprovalRefusal(outcome)
-		// Name the task POST only when that route can actually install a grant.
-		// A token alone still returns 503 while session profiling is off.
-		if p.taintRefusalRemedy(task) == session.TaintRemedyOperatorGrant {
-			detail += "; an operator can grant this action using POST /api/v1/sessions/{key}/task; digest " + task.action.Digest
-		}
-		return reason, detail
-	}
-	if tp, ok := rec.(session.TaskContextProvider); ok && tp.TaskSnapshot().CurrentTaskID != decision.Task.CurrentTaskID {
-		return session.TaskApprovalStale, "the task changed while approval was pending"
-	}
-	decision.Authority = session.AuthorityOperatorOverride
-	decision.Result = session.PolicyDecisionResult{Decision: session.PolicyAllow, Reason: session.TaskApprovalGranted}
-	return "", ""
+	return reason, detail
 }
 
 func forwardTaskAdmissionCurrent(rec session.Recorder, task forwardTaskAction, decision taintDecision) bool {
@@ -1019,11 +1002,9 @@ func wildcardMatch(value, pattern string) bool {
 	return true
 }
 
-// taintAdmission is the decision a request was admitted under and whether
-// that admission relied on operator reauthorization.
+// taintAdmission is the decision a request was admitted under.
 type taintAdmission struct {
 	decision           taintDecision
-	reauthorized       bool
 	ingress            httpTaintIngress
 	ingressHasTrailers bool
 }
@@ -1031,10 +1012,9 @@ type taintAdmission struct {
 // forwardPreSendTaintRecheck re-evaluates taint for a forward request whose
 // admission was decided before a required receipt wait. It returns the live
 // decision and a refusal reason when that decision is stricter than the
-// admitted one: a block; a new ask on a request admitted without approval; a
-// task-permission requirement no current exact grant satisfies (a one-time
-// approval of this exact action still covers it); or a task change for an
-// admission bound to its task. Approval cannot be requested at this point.
+// admitted one: a block; a new ask on a request admitted clean; a
+// task-permission requirement no current exact grant satisfies; or a task
+// change for a task-bound grant.
 func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq *http.Request, body []byte, task *forwardTaskAction, admission taintAdmission) (taintDecision, string) {
 	bodyCtx := buildHTTPTaintBodyContextWithIngress(cfg, outReq, admission.ingress, body)
 	if bodyCtx != nil && admission.ingressHasTrailers {
@@ -1048,7 +1028,7 @@ func forwardPreSendTaintRecheck(cfg *config.Config, rec session.Recorder, outReq
 		task.action = task.lateRequestTaskAction(outReq, body, taskActionBodyLimit(cfg))
 		after = evaluateHTTPTaskTaintWithBody(cfg, rec, outReq.Method, outReq.URL, requestHasBody(outReq), task, bodyCtx)
 	}
-	return after, taskTaintRecheckReason(admission.decision, after, admission.reauthorized)
+	return after, taskTaintRecheckReason(admission.decision, after)
 }
 
 // taskActionBodyLimit is the largest body an exact task action binds, the
@@ -1063,13 +1043,12 @@ func taskActionBodyLimit(cfg *config.Config) int {
 // releaseTaintDecision is the taint evidence for a request a pre-send recheck
 // let through. Exposure and task always come from the live decision. The
 // decision itself comes from the live result when that result allows the
-// send, for example an exact grant that matched after late exposure, unless
-// a one-time approval of this exact action is what authorizes the release.
+// send, for example an exact grant that matched after late exposure.
 func releaseTaintDecision(admitted, after taintDecision) taintDecision {
 	released := admitted
 	released.Risk = after.Risk
 	released.Task = after.Task
-	if after.Result.Decision == session.PolicyAllow && admitted.Result.Reason != session.TaskApprovalGranted {
+	if after.Result.Decision == session.PolicyAllow {
 		released.Result = after.Result
 		released.Authority = after.Authority
 		released.ActionClass = after.ActionClass
@@ -1130,18 +1109,18 @@ func applyTaintEvidence(opts *receipt.EmitOpts, d taintDecision) {
 
 // taskTaintRecheckReason compares a live taint decision with the admitted one
 // and returns a refusal reason when the live result is stricter.
-func taskTaintRecheckReason(admitted, after taintDecision, reauthorized bool) string {
-	taskBound := reauthorized || admitted.Result.Reason == session.TaskPermissionGranted || admitted.Result.Reason == session.TaskApprovalGranted
+func taskTaintRecheckReason(admitted, after taintDecision) string {
+	taskBound := admitted.Result.Reason == session.TaskPermissionGranted
 	switch {
 	case after.Result.Decision == session.PolicyBlock:
 		return after.Result.Reason
 	case taskBound && after.Task.CurrentTaskID != admitted.Task.CurrentTaskID:
 		return session.TaskApprovalStale
-	case after.Result.Reason == session.TaskPermissionRequired && admitted.Result.Reason != session.TaskApprovalGranted:
-		// A stored grant must still match now; an earlier broad approval or
-		// an expired grant does not cover a new permission requirement.
+	case after.Result.Reason == session.TaskPermissionRequired:
+		// A stored grant must still match now; an expired grant does not
+		// cover a new permission requirement.
 		return session.TaskApprovalStale
-	case after.Result.Decision == session.PolicyAsk && admitted.Result.Decision == session.PolicyAllow && !reauthorized:
+	case after.Result.Decision == session.PolicyAsk && admitted.Result.Decision == session.PolicyAllow:
 		return after.Result.Reason
 	}
 	return ""
@@ -1177,7 +1156,7 @@ func (p *Proxy) nonTaskTaintRefusalRemedy() session.TaintRefusalRemedy {
 }
 
 func taintUnavailableHintFor(reason string, class session.ActionClass, remedy session.TaintRefusalRemedy) string {
-	if strings.HasSuffix(reason, " (no HITL approver)") || strings.HasSuffix(reason, " (HITL stdin is not a terminal)") || reason == "task_approval_unavailable" {
+	if strings.HasSuffix(reason, taintInteractiveApprovalRetiredSuffix) || reason == "task_approval_unavailable" {
 		return session.TaintApprovalUnavailableHintFor(class, remedy)
 	}
 	return ""

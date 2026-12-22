@@ -221,7 +221,7 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 		}
 	})
 
-	t.Run("operator allowed ask", func(t *testing.T) {
+	t.Run("legacy ask blocks deterministically", func(t *testing.T) {
 		sc := testScannerWithAction(t, config.ActionAsk)
 		adaptiveCfg := adaptiveCfgEnabled()
 		rec := &mockRecorder{}
@@ -231,13 +231,9 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 			transport.NewStdioWriter(&out), &logs, nil, MCPProxyOpts{
 				Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfg,
 				ResponseTrustClass: config.ResponseTrustReasoning,
-				Approver:           testApproverForMCP(t, "y\n"),
 			})
-		if err != nil || strings.TrimSpace(out.String()) != line || !strings.Contains(logs.String(), "action=allow") {
-			t.Fatalf("operator-allowed response not delivered: err=%v out=%s log=%s", err, &out, &logs)
-		}
-		if len(rec.signals) != 1 || rec.signals[0] != session.SignalWarning {
-			t.Fatalf("operator-allowed response recorded %v, want [SignalWarning]", rec.signals)
+		if err != nil || !strings.Contains(out.String(), `"error"`) || !strings.Contains(logs.String(), "legacy ask action retired") {
+			t.Fatalf("legacy ask should block deterministically: err=%v out=%s log=%s", err, &out, &logs)
 		}
 	})
 

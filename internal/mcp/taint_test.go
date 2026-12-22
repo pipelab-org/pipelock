@@ -291,7 +291,7 @@ func TestScanHTTPInput_TaintProtectedWriteRequiresApproval(t *testing.T) {
 	}
 }
 
-func TestScanHTTPInput_TaintApprovalIsOneShot(t *testing.T) {
+func TestScanHTTPInput_TaintAskBlocksDeterministically(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
@@ -306,35 +306,30 @@ func TestScanHTTPInput_TaintApprovalIsOneShot(t *testing.T) {
 	})
 	msg := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"write_file","arguments":{"path":"/repo/auth/middleware.go","content":"x"}}}`)
 
-	allowed := scanHTTPInput(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
+	blocked := scanHTTPInput(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
 		Scanner:   sc,
-		Approver:  testApproverForMCP(t, "y\n"),
 		Rec:       rec,
 		TaintCfg:  &cfg.Taint,
 		Transport: "mcp_http",
 	})
-	if allowed != nil {
-		t.Fatalf("expected approved request to pass, got block: %+v", allowed)
+	if blocked == nil {
+		t.Fatal("expected tainted protected write to block deterministically")
 	}
 	if !rec.RiskSnapshot().Contaminated {
-		t.Fatal("approval should not clear session contamination")
-	}
-
-	blocked := scanHTTPInput(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
-		Scanner:  sc,
-		Rec:      rec,
-		TaintCfg: &cfg.Taint,
-	})
-	if blocked == nil {
-		t.Fatal("expected second action to require approval again")
+		t.Fatal("refusal should preserve session contamination")
 	}
 }
 
-func TestScanHTTPInputDecision_ApprovedToolCarriesEnvelope(t *testing.T) {
+func TestScanHTTPInputDecision_TrustOverrideToolCarriesEnvelope(t *testing.T) {
 	t.Parallel()
 
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
+	cfg.Taint.TrustOverrides = []config.TaintTrustOverride{{
+		Scope:       "action",
+		ActionMatch: "mcp:write_file:/repo/auth/*",
+		ExpiresAt:   nowPlusHour(t),
+	}}
 	rec := &taintRecorder{}
 	rec.ObserveRisk(session.RiskObservation{
 		Source: session.TaintSourceRef{
@@ -347,14 +342,13 @@ func TestScanHTTPInputDecision_ApprovedToolCarriesEnvelope(t *testing.T) {
 
 	decision := scanHTTPInputDecision(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
 		Scanner:         sc,
-		Approver:        testApproverForMCP(t, "y\n"),
 		Rec:             rec,
 		TaintCfg:        &cfg.Taint,
 		Transport:       "mcp_http",
 		EnvelopeEmitter: envelope.NewEmitter(envelope.EmitterConfig{ConfigHash: "test"}),
 	})
 	if decision.Blocked != nil {
-		t.Fatalf("expected approved request to pass, got block: %+v", decision.Blocked)
+		t.Fatalf("expected trust-overridden request to pass, got block: %+v", decision.Blocked)
 	}
 
 	var rpc struct {
@@ -373,15 +367,12 @@ func TestScanHTTPInputDecision_ApprovedToolCarriesEnvelope(t *testing.T) {
 	if err := json.Unmarshal(envData, &meta); err != nil {
 		t.Fatalf("json.Unmarshal envelope error = %v", err)
 	}
-	if meta["auth"] != session.AuthorityOperatorOverride.String() {
-		t.Fatalf("auth = %v, want %q", meta["auth"], session.AuthorityOperatorOverride.String())
-	}
-	if meta["reauth"] != true {
-		t.Fatalf("reauth = %v, want true", meta["reauth"])
+	if meta["auth"] != session.AuthorityUserBroad.String() {
+		t.Fatalf("auth = %v, want %q", meta["auth"], session.AuthorityUserBroad.String())
 	}
 }
 
-func TestScanHTTPInputDecision_ApprovedTaintAskEmitsAudit(t *testing.T) {
+func TestScanHTTPInputDecision_DeniedTaintAskEmitsAudit(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionWarn)
 	cfg := config.Defaults()
 	rec := &taintRecorder{}
@@ -402,13 +393,12 @@ func TestScanHTTPInputDecision_ApprovedTaintAskEmitsAudit(t *testing.T) {
 
 	decision := scanHTTPInputDecision(msg, &bytes.Buffer{}, "sess", "sess", MCPProxyOpts{
 		Scanner:     sc,
-		Approver:    testApproverForMCP(t, "y\n"),
 		Rec:         rec,
 		TaintCfg:    &cfg.Taint,
 		AuditLogger: logger,
 	})
-	if decision.Blocked != nil {
-		t.Fatalf("expected approved request to pass, got block: %+v", decision.Blocked)
+	if decision.Blocked == nil {
+		t.Fatal("expected tainted protected write to block deterministically")
 	}
 
 	for _, ev := range sink.events {
@@ -430,7 +420,7 @@ func TestScanHTTPInputDecision_ApprovedTaintAskEmitsAudit(t *testing.T) {
 		}
 		return
 	}
-	t.Fatal("expected approved taint ask to emit taint_decision audit event")
+	t.Fatal("expected denied taint ask to emit taint_decision audit event")
 }
 
 func TestEvaluateMCPTaint_TrustOverrideHonorsScope(t *testing.T) {

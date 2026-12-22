@@ -197,6 +197,9 @@ th {
   letter-spacing: 0.06em;
   text-transform: uppercase;
 }
+td { overflow-wrap: anywhere; }
+a { color: var(--accent); }
+.explanation:target { outline: 2px solid var(--accent); }
 tbody tr:hover { background: rgba(255,255,255,0.025); }
 tr.unverifiable { background: rgba(245,158,11,0.10); }
 code {
@@ -307,15 +310,17 @@ code {
   <div class="section-head">
     <h2>Timeline ({{len .Evidence.Timeline}} entries{{if .Evidence.TimelineLimited}}, {{.Evidence.TimelineWindow}} window{{end}})</h2>
   </div>
+  <p class="section-body">Find a target or action ID with your browser. Select a sequence number for details. Each verdict applies to one record. Check the matching outcome. A later block stops the call even after an allow. An allow without a matching outcome does not confirm completion. An action ID alone cannot resolve an ambiguous match.{{if or .Evidence.ReadLimited .Evidence.TimelineLimited}} This view is limited and may omit the outcome.{{end}}</p>
   <div class="table-wrap">
     <table>
-    <thead><tr><th>Seq</th><th>Time</th><th>Verdict</th><th>Reason</th><th>Prev</th><th>Hash</th></tr></thead>
+    <thead><tr><th>Seq</th><th>Time</th><th>Overall verdict</th><th>Target</th><th>Reason</th><th>Prev</th><th>Hash</th></tr></thead>
     <tbody>
-    {{range .Evidence.Timeline}}
+    {{range $i, $row := .Evidence.Timeline}}
     <tr{{if .Unverifiable}} class="unverifiable"{{end}}>
-      <td class="mono">{{.Seq}}</td>
+      <td class="mono">{{if lt $i (len $.Explanations)}}<a href="#decision-{{$i}}">{{.Seq}}</a>{{else}}{{.Seq}}{{end}}</td>
       <td class="mono">{{.Time.Format "15:04:05"}}</td>
-      <td>{{.Verdict}}</td>
+      <td><strong>{{.Verdict}}</strong>{{if .Unverifiable}} (unverifiable){{end}}</td>
+      <td>{{.Destination}}</td>
       <td>{{.Reason}}</td>
       <td><code>{{.PrevShort}}</code></td>
       <td><code>{{.HashShort}}</code></td>
@@ -332,9 +337,11 @@ code {
     <h2>Decision Detail</h2>
   </div>
   <div class="section-body">
-    {{range .Explanations}}
-    <div class="explanation">
-      <h3>Seq {{.ChainSeq.Detail}} - {{.Verdict.Detail}}</h3>
+    {{range $i, $detail := .Explanations}}
+    <div class="explanation" id="decision-{{$i}}">
+      <h3>Seq {{.ChainSeq.Detail}} · Overall verdict: {{.Verdict.Detail}}{{if lt $i (len $.Evidence.Timeline)}}{{if (index $.Evidence.Timeline $i).Unverifiable}} · unverifiable{{end}}{{end}}</h3>
+      {{if .ActionID}}<div class="field"><span class="label">Action ID:</span> <code>{{.ActionID}}</code></div>{{end}}
+      {{if .DecisionPhase.Present}}<div class="field"><span class="label">{{.DecisionPhase.Label}}:</span> <span>{{.DecisionPhase.Detail}}</span></div>{{end}}
       {{range $f := .Fields}}
       <div class="field">
         <span class="label">{{$f.Label}}:</span>

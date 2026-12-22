@@ -14,7 +14,6 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/hitl"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -92,15 +91,12 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {
 				t.Parallel()
-				approver := hitl.New(1, hitl.WithTerminal(false))
-				t.Cleanup(approver.Close)
 
 				taintCfg := config.Defaults().Taint
 				taintCfg.Enabled = true
 				taintCfg.Policy = config.ModeBalanced
 
 				opts := MCPProxyOpts{
-					Approver:        approver,
 					TaintCfg:        &taintCfg,
 					TaskOperatorAPI: tc.taskOperatorAPI,
 					taskSubject:     tc.taskSubject,
@@ -115,11 +111,9 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 					taskAction:  mcpTaskAction(opts, frame),
 				}
 
-				if ok := resolveMCPTaskApproval(opts, &decision, "manage_event"); ok {
-					t.Fatal("headless non-terminal approval must fail closed")
-				}
+				resolveMCPTaskApproval(opts, &decision)
 				if !decision.approvalUnavailable {
-					t.Fatal("expected approvalUnavailable=true on non-terminal stdin")
+					t.Fatal("expected approvalUnavailable=true when interactive traffic approval is retired")
 				}
 				if decision.refusalRemedy != tc.wantRemedy {
 					t.Fatalf("refusalRemedy = %v, want %v", decision.refusalRemedy, tc.wantRemedy)
@@ -152,8 +146,6 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 
 		t.Run("hostile_multi_target_without_operator_api_unsupported_surface", func(t *testing.T) {
 			t.Parallel()
-			approver := hitl.New(1, hitl.WithTerminal(false))
-			t.Cleanup(approver.Close)
 
 			taintCfg := config.Defaults().Taint
 			taintCfg.Enabled = true
@@ -163,7 +155,6 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 			rec.ObserveRisk(session.ClassifyMCPResponseFindings(mcpTaintSourceKind, true, []session.HostileFindingKind{session.FindingDLP}))
 
 			opts := MCPProxyOpts{
-				Approver:        approver,
 				Rec:             rec,
 				TaintCfg:        &taintCfg,
 				TaskOperatorAPI: false,
@@ -181,9 +172,7 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 			if !decision.exactOverrideIneligible {
 				t.Fatal("expected exactOverrideIneligible=true for multi-target hostile call")
 			}
-			if resolveMCPTaskApproval(opts, &decision, "publish_doc") {
-				t.Fatal("headless non-terminal approval must fail closed")
-			}
+			resolveMCPTaskApproval(opts, &decision)
 			if decision.refusalRemedy != session.TaintRemedyUnsupportedSurface {
 				t.Fatalf("refusalRemedy = %v, want %v", decision.refusalRemedy, session.TaintRemedyUnsupportedSurface)
 			}
@@ -194,7 +183,9 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		t.Parallel()
 		taintCfg := config.Defaults().Taint
 		taintCfg.Enabled = true
-		taintCfg.Policy = config.ModeBalanced
+		// Strict keeps the refusal after an ordinary read that this hint
+		// coverage exercises; balanced no longer holds it.
+		taintCfg.Policy = config.ModeStrict
 		taintCfg.MCPToolClasses = map[string]string{"sync_item": "publish"}
 
 		rawReq := []byte(`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"sync_item","arguments":{"id":"42","note":"` + syntheticCanary + `"}}}`)
@@ -241,14 +232,11 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		taintCfg.Enabled = true
 		taintCfg.Policy = config.ModeBalanced
 
-		approver := hitl.New(1, hitl.WithTerminal(false))
-		t.Cleanup(approver.Close)
 		rawReq := []byte(`{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"create_ticket","arguments":{"body":"` + syntheticCanary + `"}}}`)
 		frame := ParseMCPFrame(rawReq)
 
 		// Anonymous/stateless listener request (empty taskSubject) reports unsupported_surface.
 		anonOpts := MCPProxyOpts{
-			Approver:        approver,
 			TaintCfg:        &taintCfg,
 			TaskOperatorAPI: true,
 			taskSubject:     "",
@@ -260,9 +248,7 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 			Result:      session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired},
 			taskAction:  mcpTaskAction(anonOpts, frame),
 		}
-		if resolveMCPTaskApproval(anonOpts, &anonDecision, "create_ticket") {
-			t.Fatal("anonymous HTTP listener task approval must fail closed")
-		}
+		resolveMCPTaskApproval(anonOpts, &anonDecision)
 		if anonDecision.refusalRemedy != session.TaintRemedyUnsupportedSurface {
 			t.Fatalf("anonymous HTTP listener remedy = %v, want unsupported_surface", anonDecision.refusalRemedy)
 		}
@@ -275,9 +261,7 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 			Result:      session.PolicyDecisionResult{Decision: session.PolicyAsk, Reason: session.TaskPermissionRequired},
 			taskAction:  mcpTaskAction(verifiedOpts, frame),
 		}
-		if resolveMCPTaskApproval(verifiedOpts, &verifiedDecision, "create_ticket") {
-			t.Fatal("headless verified HTTP listener task approval must fail closed")
-		}
+		resolveMCPTaskApproval(verifiedOpts, &verifiedDecision)
 		if verifiedDecision.refusalRemedy != session.TaintRemedyOperatorGrant {
 			t.Fatalf("verified HTTP listener remedy = %v, want operator_grant", verifiedDecision.refusalRemedy)
 		}
@@ -289,20 +273,20 @@ func TestApprovalBaseline_MCPTruthfulHints(t *testing.T) {
 		rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{Level: session.TaintExternalUntrusted}})
 
 		// Exercise the real request gate on the same tainted publish call under
-		// balanced enforcing config vs mode: audit (which resolves taint.policy
-		// to permissive).
+		// strict enforcing config vs mode: audit (which resolves taint.policy
+		// to permissive). Strict keeps the ordinary-exposure publish hold.
 		rawReq := []byte(`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"publish_post","arguments":{"body":"` + syntheticCanary + `"}}}`)
 		frame := ParseMCPFrame(rawReq)
 
-		balancedCfg := config.Defaults()
-		balancedCfg.Taint.Enabled = true
-		balancedCfg.Taint.Policy = config.ModeBalanced
+		enforcingCfg := config.Defaults()
+		enforcingCfg.Taint.Enabled = true
+		enforcingCfg.Taint.Policy = config.ModeStrict
 		enforcingEval := EvaluateMCPInputGates(context.Background(), frame, rawReq, "audit-ctrl", MCPProxyOpts{
 			Rec:      rec,
-			TaintCfg: &balancedCfg.Taint,
+			TaintCfg: &enforcingCfg.Taint,
 		}, "", "", false)
 		if enforcingEval.BlockingGate != blockingGateTaintAskDenied || !enforcingEval.TaintDecision.approvalUnavailable {
-			t.Fatalf("enforcing balanced MCP request gate = gate:%v approvalUnavailable:%v, want blocked+unavailable",
+			t.Fatalf("enforcing strict MCP request gate = gate:%v approvalUnavailable:%v, want blocked+unavailable",
 				enforcingEval.BlockingGate, enforcingEval.TaintDecision.approvalUnavailable)
 		}
 
@@ -434,12 +418,8 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 			rec := &httpTaskPermissionRecorder{}
 			rec.ObserveRisk(session.ClassifyMCPResponseFindings(mcpTaintSourceKind, true, []session.HostileFindingKind{session.FindingDLP}))
 
-			approver := hitl.New(1, hitl.WithTerminal(false))
-			t.Cleanup(approver.Close)
-
 			opts := MCPProxyOpts{
 				Scanner:         testScannerForHTTP(t),
-				Approver:        approver,
 				Store:           taskPermissionTestStore{rec: rec},
 				TaintCfg:        &cfg.Taint,
 				TaskOperatorAPI: true,
@@ -542,7 +522,6 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 
 			taskAPIReady := true
 			runtimeAssess := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-				StdinIsTerminal:           false,
 				RuntimeSurface:            "mcp_http_listener",
 				MCPTaskAPIConfigured:      &taskAPIReady,
 				MCPListenerAuthConfigured: tc.runtimeListenerAuth,
@@ -556,8 +535,7 @@ func TestApprovalBaseline_MCPHTTPListenerAuthParity(t *testing.T) {
 			}
 
 			staticAssess := cfg.AssessApprovalReachability(config.ApprovalReachabilityContext{
-				StdinIsTerminal: false,
-				RuntimeSurface:  "mcp_http_listener",
+				RuntimeSurface: "mcp_http_listener",
 			})
 			if len(staticAssess) != 1 || staticAssess[0].Producer != "taint" {
 				t.Fatalf("unexpected static assessment: %+v", staticAssess)

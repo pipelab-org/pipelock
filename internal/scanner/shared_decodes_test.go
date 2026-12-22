@@ -313,9 +313,9 @@ func TestRetainChargesEachKeyOnce(t *testing.T) {
 
 	viewKey := decodingMemoKey{text: "aGVsbG8="}
 	views := []decodedResult{{text: "hello"}}
-	m.retainDecode(viewKey, views, true)
+	m.retainDecodeResult(viewKey, memoDecode{views: views, complete: true})
 	charged = m.retainedBytes
-	m.retainDecode(viewKey, views, true)
+	m.retainDecodeResult(viewKey, memoDecode{views: views, complete: true})
 	if m.retainedBytes != charged || len(m.views) != 1 {
 		t.Fatalf("second retain of one view key charged %d bytes, first %d", m.retainedBytes, charged)
 	}

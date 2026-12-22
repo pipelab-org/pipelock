@@ -85,9 +85,16 @@ func TestMCPPullRequestReadConservativeBoundary(t *testing.T) {
 					t.Fatalf("failSafe=%v: got %+v, want %v", failSafe, got, tt.want)
 				}
 				if tt.want == session.ActionClassPublish {
-					d := (session.PolicyMatrix{}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, session.PolicyEvaluateOptions{FailSafeClassification: failSafe, ClassificationConfident: got.Confident})
+					opts := session.PolicyEvaluateOptions{FailSafeClassification: failSafe, ClassificationConfident: got.Confident}
+					d := (session.PolicyMatrix{Profile: "strict"}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, opts)
 					if d.Decision != session.PolicyAsk {
-						t.Fatalf("mutation allowed: %+v", d)
+						t.Fatalf("mutation allowed under strict: %+v", d)
+					}
+					// Balanced no longer holds an ordinary publish, so the
+					// boundary is that it is never taken for a read-only action.
+					b := (session.PolicyMatrix{}).EvaluateWithOptions(session.TaintExternalUntrusted, got.Class, got.Sensitivity, session.AuthorityUserBroad, opts)
+					if b.Reason == "taint_safe_read_only_action" {
+						t.Fatalf("mutation treated as read-only under balanced: %+v", b)
 					}
 				}
 			}
