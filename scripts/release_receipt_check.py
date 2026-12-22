@@ -25,6 +25,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import tarfile
@@ -42,6 +43,7 @@ HARNESS_ARGS = [
 ]
 # Longer than a healthy run on a shared runner, shorter than the job's own limit.
 HARNESS_SECONDS = 1200
+TIMEOUT_GRACE_SECONDS = 30
 RESULT = os.path.join(f"chains-{CHAINS}-required", "result.json")
 HEX64 = re.compile(r"[0-9a-f]{64}")
 
@@ -85,9 +87,11 @@ def judge(result, binary_sha256):
         ("schema_version",): 2, ("mode",): "required", ("receipt_format",): "legacy", ("receipt_chains",): CHAINS,
         ("requests",): REQUESTS, ("warmup_requests",): WARMUP, ("concurrency",): CONCURRENCY,
         ("inputs", "binary", "sha256"): binary_sha256,
-        ("performance", "verdict"): "measured", ("performance", "errors"): 0, ("performance", "unexpected"): 0,
-        ("performance", "not_run"): 0,
-        ("integrity", "verdict"): "pass", ("integrity", "receipt_missing"): 0,
+        ("inputs", "workload", "destinations"): "per-request",
+        ("performance", "verdict"): "measured", ("performance", "errors"): 0, ("performance", "body_read_errors"): 0,
+        ("performance", "unexpected"): 0, ("performance", "not_run"): 0,
+        ("integrity", "verdict"): "pass", ("integrity", "receipt_attribution"): "per_request_destination",
+        ("integrity", "receipt_missing"): 0,
         ("integrity", "receipt_header", "expected"): total, ("integrity", "receipt_header", "missing"): 0,
         ("integrity", "receipt_header", "mismatch"): 0, ("integrity", "sink", "status"): "ok",
         ("integrity", "verify", "ran"): True, ("integrity", "verify", "exit"): 0,
@@ -97,7 +101,8 @@ def judge(result, binary_sha256):
     }
     wrong = [f"{'.'.join(path)} is {at(*path)!r}, not {value!r}" for path, value in want.items()
              if at(*path) != value or type(at(*path)) is not type(value)]
-    if not HEX64.fullmatch(str(at("inputs", "harness", "source_sha256"))):
+    source_sha256 = at("inputs", "harness", "source_sha256")
+    if not isinstance(source_sha256, str) or not HEX64.fullmatch(source_sha256):
         wrong.append("the harness source digest is missing")
     return wrong
 
@@ -105,16 +110,29 @@ def judge(result, binary_sha256):
 def check(args):
     payload, identity = packaged_executable(args.dist, args.frozen, args.version, args.commit, args.tree,
                                             args.run_id, args.freeze_attempt)
+    if os.path.lexists(args.evidence):
+        raise fa.FrozenError(f"{args.evidence}: already exists")
     os.makedirs(args.work)
     binary = os.path.join(args.work, "pipelock")
     with open(binary, "wb") as handle:
         handle.write(payload)
     os.chmod(binary, 0o755)
     out = os.path.join(args.work, "run")
+    proc = subprocess.Popen([args.harness, "--binary", binary, "--out", out, *HARNESS_ARGS],
+                            start_new_session=True)
     try:
-        code = subprocess.run([args.harness, "--binary", binary, "--out", out, *HARNESS_ARGS],
-                              timeout=HARNESS_SECONDS, check=False).returncode
+        code = proc.wait(timeout=HARNESS_SECONDS)
     except subprocess.TimeoutExpired:
+        proc.terminate()
+        try:
+            proc.wait(timeout=TIMEOUT_GRACE_SECONDS)
+        except subprocess.TimeoutExpired:
+            pass
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.wait()
         raise fa.FrozenError(f"the receipt run did not finish in {HARNESS_SECONDS} seconds") from None
     if code != 0:
         raise fa.FrozenError(f"the receipt run failed with exit {code}")

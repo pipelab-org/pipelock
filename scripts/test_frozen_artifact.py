@@ -854,7 +854,7 @@ class ReleaseBinding(unittest.TestCase):
         run = next(st["run"] for st in steps if st.get("name", "").startswith("Report the rehearsal clock"))
         script = run.split("<<'PY'", 1)[1].split("\n", 1)[1].split("\nPY\n", 1)[0]
 
-        def clock(started, receipts="success"):
+        def clock(started, receipts="success", refusals="success"):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(shutil.rmtree, work)
             names = ["frozen / freeze", "package", "receipts / check"] + [f"frozen / artifact-smoke ({p})" for p in range(6)]
@@ -862,7 +862,8 @@ class ReleaseBinding(unittest.TestCase):
                      "completed_at": started.replace(":00Z", ":30Z")} for n in names]
             (work / "jobs.json").write_text(json.dumps({"jobs": jobs}))
             (work / "run.json").write_text(json.dumps({"run_started_at": "2026-12-20T12:00:00Z"}))
-            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success", RECEIPTS_RESULT=receipts)
+            env = dict(os.environ, FROZEN_RESULT="success", PACKAGE_RESULT="success",
+                       RECEIPTS_RESULT=receipts, REFUSALS_RESULT=refusals)
             return subprocess.run([sys.executable, "-c", script], cwd=work, env=env,
                                   capture_output=True, text=True, check=True).stdout
 
@@ -872,6 +873,7 @@ class ReleaseBinding(unittest.TestCase):
         self.assertIn("| frozen artifact ready | 330 |", fresh)
         self.assertIn("| receipts checked from the packaged archive | 330 |", fresh)
         self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", receipts="failure"))
+        self.assertIn("No complete clock", clock("2026-12-20T12:05:00Z", refusals="failure"))
 
     def test_rehearsal_packages_through_the_same_adoption(self):
         steps = self.rehearsal["jobs"]["package"]["steps"]

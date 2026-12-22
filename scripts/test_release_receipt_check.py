@@ -12,9 +12,12 @@ import io
 import json
 import os
 import shutil
+import signal
+import subprocess
 import sys
 import tarfile
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
@@ -33,6 +36,7 @@ ARCHIVE = f"pipelock_{VERSION}_linux_amd64.tar.gz"
 # Writes the result it is given, with the digest of the executable it was told to run.
 HARNESS = """#!{python}
 import hashlib, json, os, sys
+json.dump(sys.argv[1:], open({argv_log!r}, "w"))
 binary, out = sys.argv[sys.argv.index("--binary") + 1], sys.argv[sys.argv.index("--out") + 1]
 case = json.load(open({case!r}))
 result = case["result"]
@@ -46,9 +50,12 @@ sys.exit(case["exit"])
 GOOD = {
     "schema_version": 2, "mode": "required", "receipt_format": "legacy", "receipt_chains": 8,
     "requests": 2000, "warmup_requests": 200, "concurrency": 128,
-    "inputs": {"binary": {"sha256": "ACTUAL"}, "harness": {"source_sha256": "a" * 64}},
-    "performance": {"verdict": "measured", "errors": 0, "unexpected": 0, "not_run": 0, "seconds": 200.0, "requests_per_second": 10.0},
-    "integrity": {"verdict": "pass", "receipt_missing": 0, "receipt_header": {"expected": 2200, "missing": 0, "mismatch": 0},
+    "inputs": {"binary": {"sha256": "ACTUAL"}, "harness": {"source_sha256": "a" * 64},
+               "workload": {"destinations": "per-request"}},
+    "performance": {"verdict": "measured", "errors": 0, "body_read_errors": 0, "unexpected": 0, "not_run": 0,
+                    "seconds": 200.0, "requests_per_second": 10.0},
+    "integrity": {"verdict": "pass", "receipt_attribution": "per_request_destination", "receipt_missing": 0,
+                  "receipt_header": {"expected": 2200, "missing": 0, "mismatch": 0},
                   "sink": {"status": "ok"}, "verify": {"ran": True, "exit": 0}, "shutdown": {"clean": True}},
     "restart": {"after_requests": 1000, "ready": True, "shutdown": {"clean": True}, "verify_before_restart": {"ran": True, "exit": 0}},
 }
@@ -74,8 +81,9 @@ class Check(unittest.TestCase):
         self.dist = self.tmp / "archive"
         pack(self.dist, self.payload)
         self.case = self.tmp / "case.json"
+        self.argv_log = self.tmp / "argv.json"
         self.harness = self.tmp / "harness"
-        self.harness.write_text(HARNESS.format(python=sys.executable, case=str(self.case)))
+        self.harness.write_text(HARNESS.format(python=sys.executable, case=str(self.case), argv_log=str(self.argv_log)))
         self.harness.chmod(0o755)
         self.evidence = self.tmp / "evidence.json"
 
@@ -100,6 +108,12 @@ class Check(unittest.TestCase):
     def test_a_pass_names_the_archive_executable_manifest_commit_and_run(self):
         status, err = self.run_check()
         self.assertEqual((status, err), (0, ""))
+        self.assertEqual(json.loads(self.argv_log.read_text()),
+                         ["--binary", str(self.tmp / "work" / "pipelock"),
+                          "--out", str(self.tmp / "work" / "run"),
+                          "--modes", "required", "--requests", "2000", "--warmup", "200", "--concurrency", "128",
+                          "--chains", "8", "--destinations", "per-request", "--restart-after", "1000",
+                          "--ready-timeout", "120s", "--request-timeout", "300s", "--verify-timeout", "600s"])
         got = json.loads(self.evidence.read_text())
         binary = hashlib.sha256(self.payload).hexdigest()
         self.assertEqual((got["binary_sha256"], got["tested_sha256"]), (binary, binary))
@@ -153,15 +167,59 @@ class Check(unittest.TestCase):
         other = copy.deepcopy(GOOD)
         other["inputs"]["binary"]["sha256"] = "f" * 64
         self.refused("inputs.binary.sha256", started=True, result=other)
-        self.harness.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(30)\n")
-        with mock.patch.object(rc, "HARNESS_SECONDS", 0.5):
+        single = copy.deepcopy(GOOD)
+        single["inputs"]["workload"]["destinations"] = "single"
+        del single["integrity"]["receipt_attribution"]
+        self.refused("inputs.workload.destinations", started=True, result=single)
+
+    def test_timeout_signals_harness_and_kills_child_process_group(self):
+        child_pid_file = self.tmp / "child.pid"
+        got_term_file = self.tmp / "got.term"
+        self.harness.write_text(
+            f"#!{sys.executable}\n"
+            f"import signal, subprocess, sys, time\n"
+            f"signal.signal(signal.SIGTERM, lambda *_: open({str(got_term_file)!r}, 'w').write('term'))\n"
+            f"child = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(30)'])\n"
+            f"open({str(child_pid_file)!r}, 'w').write(str(child.pid))\n"
+            f"time.sleep(30)\n"
+        )
+        with mock.patch.object(rc, "HARNESS_SECONDS", 0.5), mock.patch.object(rc, "TIMEOUT_GRACE_SECONDS", 0.2):
             self.refused("did not finish", started=True)
+        self.assertTrue(got_term_file.exists(), "harness did not receive SIGTERM before SIGKILL")
+        child_pid = int(child_pid_file.read_text())
+        # Reap delay for kernel cleanup after SIGKILL to process group.
+        deadline = time.monotonic() + 2.0
+        alive = True
+        while time.monotonic() < deadline:
+            try:
+                os.kill(child_pid, 0)
+            except ProcessLookupError:
+                alive = False
+                break
+            time.sleep(0.05)
+        self.assertFalse(alive, f"child process {child_pid} was orphaned after timeout")
+
+    def test_existing_work_or_evidence_refuses_without_starting_harness(self):
+        (self.tmp / "work").mkdir()
+        status, err = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertRegex(err, "File exists")
+        self.assertFalse(self.argv_log.exists(), "harness started with pre-existing work dir")
+        shutil.rmtree(self.tmp / "work")
+
+        self.evidence.write_text("stale\n")
+        status, err = self.run_check()
+        self.assertEqual(status, 1)
+        self.assertRegex(err, "already exists")
+        self.assertFalse((self.tmp / "work").exists(), "work dir created with pre-existing evidence")
+        self.assertFalse(self.argv_log.exists(), "harness started with pre-existing evidence")
+        self.assertEqual(self.evidence.read_text(), "stale\n")
 
     def test_every_judged_field_is_required_exactly(self):
         paths = [("schema_version",), ("mode",), ("receipt_format",), ("receipt_chains",), ("requests",), ("warmup_requests",), ("concurrency",),
-                 ("inputs", "binary", "sha256"), ("inputs", "harness", "source_sha256"),
-                 ("performance", "verdict"), ("performance", "errors"), ("performance", "unexpected"), ("performance", "not_run"),
-                 ("integrity", "verdict"), ("integrity", "receipt_missing"), ("integrity", "receipt_header", "expected"),
+                 ("inputs", "binary", "sha256"), ("inputs", "harness", "source_sha256"), ("inputs", "workload", "destinations"),
+                 ("performance", "verdict"), ("performance", "errors"), ("performance", "body_read_errors"), ("performance", "unexpected"), ("performance", "not_run"),
+                 ("integrity", "verdict"), ("integrity", "receipt_attribution"), ("integrity", "receipt_missing"), ("integrity", "receipt_header", "expected"),
                  ("integrity", "receipt_header", "missing"), ("integrity", "receipt_header", "mismatch"), ("integrity", "sink", "status"),
                  ("integrity", "verify", "ran"), ("integrity", "verify", "exit"), ("integrity", "shutdown", "clean"),
                  ("restart", "after_requests"), ("restart", "ready"), ("restart", "shutdown", "clean"),
@@ -182,6 +240,9 @@ class Check(unittest.TestCase):
                 else:
                     target[path[-1]] = value
                 self.assertEqual(len(rc.judge(bad, "b" * 64)), 1, (path, value))
+        non_str_hash = copy.deepcopy(good)
+        non_str_hash["inputs"]["harness"]["source_sha256"] = 10**63
+        self.assertEqual(len(rc.judge(non_str_hash, "b" * 64)), 1)
         self.assertTrue(rc.judge({}, "b" * 64))
         self.assertTrue(rc.judge([], "b" * 64))
 
@@ -203,7 +264,20 @@ class Wiring(unittest.TestCase):
         self.assertNotIn("if", job)
         conditional = [s for s in job["steps"] if "if" in s]
         self.assertEqual([s["if"] for s in conditional], ["${{ failure() }}"])
-        self.assertNotIn("keys", conditional[0]["with"]["path"])
+        failure_paths = [line.strip() for line in conditional[0]["with"]["path"].splitlines() if line.strip()]
+        self.assertEqual(failure_paths, [
+            "${{ runner.temp }}/receipt-check/run/*/result.json",
+            "${{ runner.temp }}/receipt-check/run/*/proxy.log",
+        ])
+        setup_go = [s for s in job["steps"] if str(s.get("uses", "")).startswith("actions/setup-go@")]
+        self.assertEqual(len(setup_go), 1)
+        self.assertIs(setup_go[0]["with"]["cache"], False)
+        uploads = [s for s in job["steps"] if "upload-artifact" in s.get("uses", "")]
+        self.assertEqual(len(uploads), 2)
+        self.assertEqual(uploads[0]["with"]["path"], "${{ runner.temp }}/receipt-check.json")
+        self.assertEqual(uploads[0]["with"]["if-no-files-found"], "error")
+        self.assertIs(uploads[0]["with"]["overwrite"], True)
+        self.assertNotIn("if", uploads[0])
         self.assertLess(rc.HARNESS_SECONDS, job["timeout-minutes"] * 60)
         inputs = self.shared.get("on", self.shared.get(True))["workflow_call"]["inputs"]
         self.assertTrue(all(i["required"] for i in inputs.values()))
@@ -211,7 +285,20 @@ class Wiring(unittest.TestCase):
         self.assertEqual([s["with"]["artifact-ids"] for s in downloads],
                          ["${{ inputs.frozen_artifact_id }}", "${{ inputs.archive_artifact_id }}"])
         self.assertTrue(all(s["with"]["digest-mismatch"] == "error" for s in downloads))
-        self.assertEqual(job["steps"][0]["name"], "Require exact artifact IDs")
+        guard = job["steps"][0]
+        self.assertEqual(guard["name"], "Require exact artifact IDs")
+        self.assertEqual(guard["env"], {
+            "FROZEN_ID": "${{ inputs.frozen_artifact_id }}",
+            "ARCHIVE_ID": "${{ inputs.archive_artifact_id }}",
+        })
+        for frozen_id, archive_id, want_ok in (
+            ("123", "456", True), ("", "456", False), ("123", "", False),
+            ("123,456", "789", False), ("abc", "456", False), ("123 456", "789", False),
+        ):
+            res = subprocess.run(["bash", "-c", guard["run"]],
+                                 env={"FROZEN_ID": frozen_id, "ARCHIVE_ID": archive_id},
+                                 capture_output=True, text=True, timeout=5, check=False)
+            self.assertEqual(res.returncode == 0, want_ok, (frozen_id, archive_id, res.stdout, res.stderr))
 
     def test_both_callers_pass_the_frozen_and_packaged_artifacts(self):
         for jobs, check, build, freeze, version in (
