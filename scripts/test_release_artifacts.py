@@ -1326,7 +1326,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(newest("v3.9.1", ("v3.9.0", "v4.0.0", "v30.0.0"), "--same-major"), (0, "true"))
         self.assertEqual(newest("v3.9.1", ("v3.10.0", "v4.0.0"), "--same-major"), (0, "false"))
         self.assertNotEqual(newest("v3.9.1", (), "--other")[0], 0)
-        for listing in (None, "", "not json", '{"message": "Bad credentials"}', "[{}]{}"):
+        for listing in (None, "", "not json", '{"message": "Bad credentials"}', '{"error": {"message": "unavailable"}}', "[{}]{}"):
             code, out = newest("v3.9.1", listing)
             self.assertNotEqual(code, 0, listing)
             self.assertEqual(out, "", listing)
@@ -1342,7 +1342,9 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertEqual(len(login_steps), 1)
         self._assert_action_pin(login_steps[0], "docker/login-action")
         self.assertEqual(login_steps[0]["with"]["registry"], "ghcr.io")
-        script = dict(self._job_runs("release-point-latest"))["Move container latest tags"]
+        move_step = next(s for s in job["steps"] if s.get("name") == "Move container latest tags")
+        self.assertEqual((move_step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
+        script = move_step["run"]
         digest = {"pipelock": "sha256:" + "1" * 64, "pipelock-init": "sha256:" + "2" * 64, "pipelock-license-service": "sha256:" + "3" * 64}
 
         def move(tag="v9.9.9", public="true", tags=("v9.9.8", "v9.9.9"), version_ok=True,
@@ -1397,7 +1399,11 @@ class TestReleaseArtifacts(unittest.TestCase):
         """Run the real Publish Homebrew formula step against a stub gh."""
         import base64
         import tempfile
-        script = dict(self._job_runs("release-publish"))["Publish Homebrew formula"]
+        publish_steps = load_workflow(WORKFLOW)["jobs"]["release-publish"]["steps"]
+        brew_step = next(s for s in publish_steps if s.get("name") == "Publish Homebrew formula")
+        self.assertEqual((brew_step.get("env") or {}).get("GH_TOKEN"), "${{ secrets.HOMEBREW_TAP_TOKEN }}")
+        self.assertEqual((brew_step.get("env") or {}).get("RELEASE_READ_TOKEN"), "${{ github.token }}")
+        script = brew_step["run"]
 
         def run_brew(tag="v9.9.9", tags=("v9.9.8", "v9.9.9"), tap_state="existing_old"):
             with tempfile.TemporaryDirectory() as tmp:
@@ -1414,8 +1420,12 @@ class TestReleaseArtifacts(unittest.TestCase):
                 gh_stub = f"""#!/bin/bash
 [ "$2" = --paginate ] || echo "gh $*" >> "$WORK/log"
 case "$*" in
-  {self._stub_releases(work, tags)}
+  "api --paginate repos/o/r/releases?per_page=100")
+    [ "${{GH_TOKEN:-}}" = "release-token" ] || {{ echo "wrong token for releases: ${{GH_TOKEN:-}}" >&2; exit 4; }}
+    {"exit 1" if tags is None else f"cat '{work}/releases.json'"}
+    ;;
   "api repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb?ref=main")
+    [ "${{GH_TOKEN:-}}" = "tap-token" ] || {{ echo "wrong token for tap read: ${{GH_TOKEN:-}}" >&2; exit 4; }}
     case "{tap_state}" in
       404) echo "gh: Not Found (HTTP 404)" >&2; exit 1;;
       500) echo "gh: Server Error (HTTP 500)" >&2; exit 1;;
@@ -1423,16 +1433,19 @@ case "$*" in
     esac
     ;;
   "api --method PUT repos/luckyPipewrench/homebrew-tap/contents/Formula/pipelock.rb"*)
+    [ "${{GH_TOKEN:-}}" = "tap-token" ] || {{ echo "wrong token for tap write: ${{GH_TOKEN:-}}" >&2; exit 4; }}
     echo "{{}}"
     ;;
   *) exit 3;;
 esac
 """
+                self._stub_releases(work, tags)
                 (work / "bin").mkdir()
                 (work / "bin/gh").write_text(gh_stub)
                 (work / "bin/gh").chmod(0o755)
                 env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work),
-                           RUNNER_TEMP=str(work), TAG_NAME=tag, GITHUB_REPOSITORY="o/r", RELEASE_READ_TOKEN="x")
+                           RUNNER_TEMP=str(work), TAG_NAME=tag, GITHUB_REPOSITORY="o/r",
+                           GH_TOKEN="tap-token", RELEASE_READ_TOKEN="release-token")
                 res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
                 log = (work / "log").read_text() if (work / "log").exists() else ""
                 return res.returncode, log, res.stdout + res.stderr
@@ -1464,6 +1477,62 @@ esac
         code, log, _ = run_brew(tap_state="500")
         self.assertNotEqual(code, 0)
         self.assertNotIn("--method PUT", log)
+
+    def test_floating_major_tag_follows_public_releases_of_its_major_line(self) -> None:
+        """Run the real floating-major-tag step against a stub gh and local bare origin."""
+        import tempfile
+        publish_steps = load_workflow(WORKFLOW)["jobs"]["release-publish"]["steps"]
+        step = next(s for s in publish_steps if s.get("name") == "Update floating major tag for GitHub Action")
+        self.assertEqual((step.get("env") or {}).get("GH_TOKEN"), "${{ github.token }}")
+        script = step["run"]
+
+        def run_floating(tag, listing):
+            with tempfile.TemporaryDirectory() as tmp:
+                base = Path(tmp)
+                origin = base / "origin.git"
+                work = base / "work"
+                git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@e",
+                               GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@e")
+                subprocess.run(["git", "init", "--bare", str(origin)], check=True, capture_output=True)
+                subprocess.run(["git", "init", str(work)], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "remote", "add", "origin", str(origin)], check=True, capture_output=True)
+                (work / "f").write_text("old\n")
+                subprocess.run(["git", "-C", str(work), "add", "f"], check=True, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "commit", "-m", "old"], check=True, env=git_env, capture_output=True)
+                old_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+                subprocess.run(["git", "-C", str(work), "tag", "-a", "v3", "-m", "v3", old_commit], check=True, env=git_env, capture_output=True)
+                subprocess.run(["git", "-C", str(work), "push", "origin", "refs/tags/v3"], check=True, capture_output=True)
+                (work / "f").write_text("new\n")
+                subprocess.run(["git", "-C", str(work), "commit", "-am", "new"], check=True, env=git_env, capture_output=True)
+                new_commit = subprocess.check_output(["git", "-C", str(work), "rev-parse", "HEAD"], text=True).strip()
+                subprocess.run(["git", "-C", str(work), "tag", "-a", tag, "-m", tag, new_commit], check=True, env=git_env, capture_output=True)
+                case = self._stub_releases(work, listing)
+                (work / "bin").mkdir()
+                (work / "bin/gh").write_text(f'#!/bin/bash\ncase "$*" in {case} *) exit 3;; esac\n')
+                (work / "bin/gh").chmod(0o755)
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}",
+                           TAG_NAME=tag, GITHUB_REPOSITORY="o/r", GH_TOKEN="x")
+                res = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True)
+                v3_commit = subprocess.check_output(["git", "-C", str(origin), "rev-parse", "refs/tags/v3^{}"], text=True).strip()
+                return res.returncode, v3_commit, old_commit, new_commit
+
+        draft_newer = json.dumps([
+            {"tag_name": "v3.9.0", "draft": False, "prerelease": False},
+            {"tag_name": "v3.10.0", "draft": True, "prerelease": False},
+            {"tag_name": "v4.0.0", "draft": False, "prerelease": False},
+        ])
+        code, got, _, new = run_floating("v3.9.1", draft_newer)
+        self.assertEqual((code, got), (0, new))
+        # Older patch in same major line: succeeds cleanly and does not roll v3 backward.
+        code, got, old, _ = run_floating("v3.9.0", ("v3.9.1", "v4.0.0"))
+        self.assertEqual((code, got), (0, old))
+        # Prerelease: succeeds cleanly and leaves v3 alone.
+        code, got, old, _ = run_floating("v3.10.0-rc.1", ("v3.9.1",))
+        self.assertEqual((code, got), (0, old))
+        # Unreadable release listing: fails closed and leaves v3 alone.
+        code, got, old, _ = run_floating("v3.9.1", None)
+        self.assertNotEqual(code, 0)
+        self.assertEqual(got, old)
 
     def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
         """Review R19-F1/F2: run the real publish fragment against a stub gh."""
