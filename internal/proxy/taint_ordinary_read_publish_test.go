@@ -534,6 +534,47 @@ func TestReverseTaintRecheckedAfterRequiredReceipt(t *testing.T) {
 	}
 }
 
+// When the refusal's own receipt can't be recorded, the response must not point
+// at the earlier allow receipt.
+func TestReverseLateRefusalDropsAllowReceiptHeader(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.SessionProfiling.Enabled = true
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.Taint.Enabled = true
+	cfg.Taint.Policy = config.ModeBalanced
+	var hits atomic.Int32
+	rp, p, _ := newReverseParityHarness(t, cfg, func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.WriteHeader(http.StatusOK)
+	})
+	rec := p.SessionMgrPtr().Load().GetOrCreate(responseTaintSessionKey(cfg, "", "192.0.2.1", envelope.ActorAuthSelfDeclared))
+	observeHTTPResponseTaint(rec, cfg, "https://untrusted.vendor.example/page", "text/html", "forward_response", false)
+	receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+	var emitter atomic.Pointer[receipt.Emitter]
+	allowed := false
+	emitter.Store(receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: receipts.rec, PrivKey: receipts.priv,
+		OnReceipt: func(*receipt.Receipt) {
+			allowed = true
+			emitter.Store(nil)
+			rec.ObserveRisk(session.RiskObservation{Source: session.TaintSourceRef{
+				URL: "https://untrusted.vendor.example/other", Kind: "forward_response", Level: session.TaintExternalHostile,
+			}, PromptHit: true})
+		},
+	}))
+	rp.SetReceiptEmitter(&emitter)
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "http://api.vendor.example"+ordinaryRecordPath, strings.NewReader(ordinaryPutBody))
+	req.RemoteAddr = testRemoteAddrReverse
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if !allowed || w.Code != http.StatusForbidden || hits.Load() != 0 {
+		t.Fatalf("allow receipt=%v status=%d hits=%d body=%s, want a late refusal", allowed, w.Code, hits.Load(), w.Body)
+	}
+	if got := w.Header().Get(blockreason.HeaderRecordedReceipt); got != "" {
+		t.Fatalf("refusal points at receipt %q, want none", got)
+	}
+}
+
 // The v3 receipt path admits inside the transport, so it needs its own check
 // between the durable intent and the upstream send.
 func TestV3ReverseRecheckedAfterReceiptAdmission(t *testing.T) {

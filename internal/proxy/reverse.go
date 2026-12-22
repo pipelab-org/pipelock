@@ -2099,8 +2099,15 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		// With v3 effects the refusal settles the admitted action; otherwise it
 		// needs its own receipt.
 		ownReceipt := !rp.owner.receiptEffects.enabled
+		// Nothing has been written upstream when the check refuses, and the allow
+		// receipt already named in the response isn't the refusal's receipt.
+		settleUnsent := func() {
+			egressTracker.finishUnreleased(r.Context())
+			blockreason.StripRecordedReceipt(w.Header())
+		}
 		r = r.WithContext(context.WithValue(r.Context(), reverseSendRecheckKey{}, func() *blockedRequestError {
 			if airlockSess, tier, reason := reverseAirlockRefusal(); airlockSess != nil {
+				settleUnsent()
 				if ownReceipt {
 					emitReverseAirlockReceipt(reason)
 				}
@@ -2115,6 +2122,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			default:
 				return nil
 			}
+			settleUnsent()
 			if ownReceipt {
 				emitReverseTaintReceipt(reason)
 			}
