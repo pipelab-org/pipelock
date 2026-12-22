@@ -247,11 +247,25 @@ func (j *inboundURLCardJoins) resolve() {
 		values.WriteString(value)
 	}
 	record(values.String())
+	// The path/query concatenation used for matching deletes the seam. Keep a
+	// separator between the path and the values so a standard grouping that
+	// crosses that seam stays written, while two identifier halves do not.
+	if parsed, err := url.Parse(token); err == nil && parsed.Path != "" && parsed.Path != "/" && values.Len() > 0 {
+		record(IterativeDecode(parsed.Path) + values.String())
+	}
 }
 
 // joinedURLView reports views built by removing the boundaries between values.
+// A decoded spelling of the path/query concatenation is not one of those views:
+// the decoder wrote a number, and dropping it would let a split card through.
 func joinedURLView(label string) bool {
-	return strings.Contains(label, "query_concat") || strings.Contains(label, "noise_stripped") || strings.Contains(label, "subdomain_card")
+	if strings.Contains(label, "noise_stripped") || strings.Contains(label, "subdomain_card") {
+		return true
+	}
+	if strings.Contains(label, "path_query_concat_") {
+		return false
+	}
+	return strings.Contains(label, "query_concat")
 }
 
 func cardDigits(candidate string) string {

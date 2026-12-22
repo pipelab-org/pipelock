@@ -5,7 +5,9 @@ package scanner
 
 import (
 	"encoding/base64"
+	"encoding/hex"
 	"net/url"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/cardtest"
@@ -23,6 +25,7 @@ func TestCardURLInboundJoins(t *testing.T) {
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)
 	pan := cardtest.Issuer("4019", 16)
+	amex := cardtest.Issuer("3719", 15)
 	a, b := pan[:8], pan[8:]
 	const base = "https://ads.vendor.example/request?"
 	for _, tc := range []struct {
@@ -59,6 +62,12 @@ func TestCardURLInboundJoins(t *testing.T) {
 		{"payment key parameters", base + "cc_number=" + a + "&rest=" + b, true},
 		{"payment word before the URL", "credit card " + base + "a=" + a + "&b=" + b, true},
 		{"payment word in the path", "https://pay.vendor.example/credit-card?a=" + a + "&b=" + b, true},
+		{"standard groups across path and query", "https://ads.vendor.example/" + pan[:4] + "?a=" + pan[4:8] + "&b=" + pan[8:12] + "&c=" + pan[12:], true},
+		{"amex groups across path and query", "https://ads.vendor.example/" + amex[:4] + "?a=" + amex[4:10] + "&b=" + amex[10:], true},
+		{"dashed groups across path and one value", "https://ads.vendor.example/" + pan[:4] + "?n=" + pan[4:8] + "-" + pan[8:12] + "-" + pan[12:], true},
+		{"hex card split across path and query", "https://ads.vendor.example/" + hex.EncodeToString([]byte(pan))[:8] + "?n=" + hex.EncodeToString([]byte(pan))[8:], true},
+		{"payment word after the URL", base + "a=" + a + "&b=" + b + " " + strings.Repeat("x", 80) + " card number", true},
+		{"payment word outside the window", base + "a=" + a + "&b=" + b + " " + strings.Repeat("x", 120) + " card number", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			text := "1. [GET] " + tc.text + " => [200]"
@@ -73,5 +82,38 @@ func TestCardURLInboundJoins(t *testing.T) {
 				t.Error("outbound join stopped blocking")
 			}
 		})
+	}
+}
+
+// MCP response scanning calls ScanTextForDLP with the inbound direction, not
+// ScanTextForDLPInbound. Both have to apply the same join rule.
+func TestCardURLInboundDirectionUsesTheSameJoinRule(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	pan := cardtest.Issuer("4019", 16)
+	list := "1. [GET] https://ads.vendor.example/request?ids=" + pan[:8] + "%2C" + pan[8:] + " => [200]"
+	card := "1. [GET] https://ads.vendor.example/" + pan[:4] + "?a=" + pan[4:8] + "&b=" + pan[8:12] + "&c=" + pan[12:] + " => [200]"
+	if got := s.ScanTextForDLP(WithInboundDirection(t.Context()), list); got.Incomplete || !got.Clean || len(got.InformationalMatches) == 0 {
+		t.Fatalf("identifier list: %+v", got)
+	}
+	if got := s.ScanTextForDLP(WithInboundDirection(t.Context()), card); got.Incomplete || got.Clean {
+		t.Fatalf("path query card: %+v", got)
+	}
+}
+
+// Receipts keep every joined card. The inbound relief must not apply there.
+func TestCardURLReceiptKeepsJoinedCards(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	pan := cardtest.Issuer("4019", 16)
+	text := "https://ads.vendor.example/request?ids=" + pan[:8] + "," + pan[8:]
+	if got := s.ScanTextForReceiptDLP(t.Context(), text); got.Incomplete || got.Clean {
+		t.Fatalf("receipt forwarded a joined card: %+v", got)
 	}
 }
