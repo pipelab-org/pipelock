@@ -117,3 +117,49 @@ func TestCardURLReceiptKeepsJoinedCards(t *testing.T) {
 		t.Fatalf("receipt forwarded a joined card: %+v", got)
 	}
 }
+
+// The join rule belongs to the built-in card detector. An operator's own Luhn
+// rule can match text the card grammar doesn't know, so it must keep every
+// received URL finding it had. A changed copy of the card rule counts too.
+func TestCardURLInboundKeepsOperatorRules(t *testing.T) {
+	pan := cardtest.Issuer("4019", 16)
+	builtIn := func() config.DLPPattern {
+		for _, p := range config.Defaults().DLP.Patterns {
+			if p.Validator == config.ValidatorLuhn {
+				return p
+			}
+		}
+		t.Fatal("built-in card pattern missing")
+		return config.DLPPattern{}
+	}
+	window := 100
+	gated := config.DLPPattern{Name: "Invoice", Regex: `\b\d{16}\b`, Validator: config.ValidatorLuhn, Severity: config.SeverityHigh, Keywords: []string{"invoice"}, KeywordWindow: &window}
+	raised := builtIn()
+	raised.Severity, raised.BuiltInCreditCard = config.SeverityCritical, false // as the loader marks a changed copy
+	for _, tc := range []struct {
+		name    string
+		pattern config.DLPPattern
+		query   string
+	}{
+		{"custom number", config.DLPPattern{Name: "Account", Regex: `\b\d{16}\b`, Validator: config.ValidatorLuhn, Severity: config.SeverityHigh}, "a=" + pan[:8] + "&b=" + pan[8:]},
+		{"custom prefix", config.DLPPattern{Name: "Account", Regex: `ACCT\d{16}`, Validator: config.ValidatorLuhn, Severity: config.SeverityHigh}, "n=%41CCT" + pan},
+		{"keyword gated", gated, "invoice=" + pan[:8] + "&b=" + pan[8:]},
+		{"changed severity", raised, "ids=" + pan[:8] + "%2C" + pan[8:]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.DLP.ScanEnv = false
+			cfg.DLP.Patterns = []config.DLPPattern{tc.pattern}
+			s := MustNew(cfg)
+			t.Cleanup(s.Close)
+			text := "1. [GET] https://ads.vendor.example/request?" + tc.query + " => [200]"
+			if out := s.ScanTextForDLP(t.Context(), text); out.Clean {
+				t.Fatalf("fixture doesn't match outbound: %+v", out)
+			}
+			if in := s.ScanTextForDLPInbound(t.Context(), text); in.Clean {
+				t.Fatalf("operator rule stopped blocking inbound: %+v", in)
+			}
+		})
+	}
+}

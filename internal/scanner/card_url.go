@@ -143,7 +143,9 @@ func (s *Scanner) textURLCardTokenMatches(ctx context.Context, text string, loc 
 			p.cardURL = true
 			p.cardReceipt = decodes != nil && decodes.receiptCards
 			var example, joined textByteSpan
-			if joins != nil && p.genericCard {
+			// Only the built-in card rule shares the written-card grammar. An
+			// operator's own Luhn rule keeps enforcing every URL view.
+			if joins != nil && p.builtInCreditCard && p.keywords == nil {
 				prior := p.skipSpan
 				p.skipSpan = func(start, end int) bool {
 					if prior != nil && prior(start, end) {
