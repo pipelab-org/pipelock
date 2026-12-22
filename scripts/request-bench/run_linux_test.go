@@ -7,13 +7,14 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
-	"time"
 )
 
 // The MCP transport starts this executable again as its tool server.
@@ -88,28 +89,24 @@ func measureTransport(t *testing.T, bin, transport string) {
 	}
 }
 
-func TestLockWaitsForRelease(t *testing.T) {
+func TestLockExcludesUntilRelease(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "lock")
 	release, err := holdLock(path)
 	if err != nil {
 		t.Fatal(err)
 	}
-	second := make(chan error, 1)
-	go func() {
-		next, err := holdLock(path)
-		if err == nil {
-			next()
-		}
-		second <- err
-	}()
-	select {
-	case err = <-second:
-		t.Fatalf("lock was granted twice: %v", err)
-	case <-time.After(50 * time.Millisecond):
+	other, err := os.Open(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = other.Close() }()
+	try := func() error { return syscall.Flock(int(other.Fd()), syscall.LOCK_EX|syscall.LOCK_NB) }
+	if err = try(); !errors.Is(err, syscall.EWOULDBLOCK) {
+		t.Fatalf("second lock while held = %v", err)
 	}
 	release()
-	if err = <-second; err != nil {
-		t.Fatal(err)
+	if err = try(); err != nil {
+		t.Fatalf("lock after release = %v", err)
 	}
 }
 
