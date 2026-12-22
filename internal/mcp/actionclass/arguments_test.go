@@ -44,6 +44,7 @@ func TestHasEffectArguments(t *testing.T) {
 	}
 	isMarker := func(text string) bool { return text == "marker" }
 	tests[`{"input":["\u006darker"]}`] = true
+	tests[`{"\u006darker":1}`] = true
 	for args, want := range tests {
 		t.Run(args, func(t *testing.T) {
 			t.Parallel()

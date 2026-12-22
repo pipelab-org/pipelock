@@ -42,7 +42,7 @@ func IsMutatingMethod(method string) bool {
 // parsed can't rule any of them out. It decides only whether a tool with "run"
 // in its name may stop counting as exec, so it matches keys by word and is
 // broader than the per-class checks. A false match costs a refusal. textEffect
-// sees each decoded string, so a JSON escape can't hide text it looks for.
+// sees each decoded key and string, so a JSON escape can't hide text it looks for.
 func HasEffectArguments(raw string, textEffect func(string) bool) bool {
 	if raw == "" {
 		return false
@@ -60,7 +60,7 @@ func HasEffectArguments(raw string, textEffect func(string) bool) bool {
 		case map[string]any:
 			for key, child := range typed {
 				method, isString := child.(string)
-				effect = effect ||
+				effect = effect || textEffect(key) ||
 					NameHasWord(key, runEffectKeyWords...) ||
 					slices.Contains(OutboundArgumentKeys, strings.Join(SplitWords(key), "_")) ||
 					(NameHasWord(key, "method") && isString && IsMutatingMethod(method))
