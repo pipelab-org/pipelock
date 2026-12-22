@@ -1251,9 +1251,6 @@ jobs:
           LICENSE_SERVICE_ARM64_DIGEST: ${{ needs.release-build.outputs.license_service_arm64 }}
         run: |
           set -euo pipefail
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
           promote_image() {
             local repository="$1" index_digest="$2" version="${TAG#v}"
             local tags existing latest_digest
@@ -1264,15 +1261,7 @@ jobs:
             else
               crane copy --no-clobber "${repository}@${index_digest}" "${repository}:${version}"
             fi
-            if [[ "$version" != *-* ]]; then
-              if [[ "$newest_stable" = "$version" ]]; then
-                latest_digest="$(crane digest "${repository}:latest" 2>/dev/null || true)"
-                if [[ "$latest_digest" != "$index_digest" ]]; then
-                  crane copy "${repository}@${index_digest}" "${repository}:latest"
-                fi
-                test "$(crane digest "${repository}:latest")" = "$index_digest"
-              fi
-            fi
+            # :latest moves in release-point-latest, only after the release is public.
             test "$(crane digest "${repository}:${version}")" = "$index_digest"
           }
           promote_platform_image() {
@@ -1586,56 +1575,6 @@ jobs:
           digest-mismatch: error
           path: ${{ runner.temp }}/frozen
 
-      # Before this job updates Homebrew, the draft's archives must carry the
-      # frozen, smoke-tested executables and its checksums.txt must be the
-      # signed one. The publishing step checks again, immediately before
-      # leaving draft.
-      - name: Bind the draft release to the frozen bytes before the Homebrew update
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
-          FROZEN: ${{ runner.temp }}/frozen
-          RECEIPT_ARCHIVE_SHA256: ${{ needs.release-receipt-check.outputs.archive_sha256 }}
-        run: scripts/release-bind-draft.sh "$GITHUB_REF_NAME" "$FROZEN"
-
-      - name: Publish Homebrew formula
-        env:
-          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          TAG_NAME: ${{ github.ref_name }}
-        run: |
-          set -euo pipefail
-          version="${TAG_NAME#v}"
-          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
-          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
-          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
-          if [[ "$version" != "$newest_stable" ]]; then
-            echo "Not updating Homebrew for ${TAG_NAME}; newest stable release is v${newest_stable}"
-            exit 0
-          fi
-          formula="dist/homebrew/Formula/pipelock.rb"
-          test -s "$formula" || { echo "::error::promotion bundle has no Homebrew formula"; exit 1; }
-          path="Formula/pipelock.rb"
-          encoded="$(base64 -w0 "$formula")"
-          existing_json="$RUNNER_TEMP/homebrew-existing.json"
-          if gh api "repos/luckyPipewrench/homebrew-tap/contents/${path}?ref=main" >"$existing_json" 2>"$RUNNER_TEMP/homebrew-read.err"; then
-            existing_sha="$(jq -r .sha "$existing_json")"
-            jq -r .content "$existing_json" | tr -d '\n' | base64 -d >"$RUNNER_TEMP/homebrew-existing.rb"
-            if cmp -s "$formula" "$RUNNER_TEMP/homebrew-existing.rb"; then
-              echo "Homebrew formula already matches ${TAG_NAME}"
-              exit 0
-            fi
-            gh api --method PUT "repos/luckyPipewrench/homebrew-tap/contents/${path}" \
-              -f message="Update Pipelock to ${TAG_NAME}" -f branch=main \
-              -f content="$encoded" -f sha="$existing_sha" >/dev/null
-          elif grep -q 'HTTP 404' "$RUNNER_TEMP/homebrew-read.err"; then
-            gh api --method PUT "repos/luckyPipewrench/homebrew-tap/contents/${path}" \
-              -f message="Add Pipelock ${TAG_NAME}" -f branch=main -f content="$encoded" >/dev/null
-          else
-            cat "$RUNNER_TEMP/homebrew-read.err" >&2
-            echo "::error::could not read the existing Homebrew formula"
-            exit 1
-          fi
-
       # Promote only after the proof gate, Kubernetes digest bundle, chart
       # push, and chart attestation have all succeeded. The draft kept GitHub
       # Release assets private while those checks ran. Container images and
@@ -1747,6 +1686,15 @@ jobs:
             exit 1
           }
           jq -c '.[1]' <<< "$bound" > "$verify_dir/assets.json"
+          # GitHub marks a newly published release as the latest one unless told
+          # otherwise, and installed copies update to the latest release. Only
+          # the newest stable tag may take it: not a prerelease, and not a patch
+          # for an older line.
+          version="${GITHUB_REF_NAME#v}"
+          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
+          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1 || true)"
+          if [ "$version" = "$newest_stable" ]; then make_latest=true; else make_latest=false; fi
+          echo "publishing ${GITHUB_REF_NAME} with make_latest=${make_latest} (newest stable tag: ${newest_stable:-none})"
           # The downloaded bytes must hash to these GitHub-computed digests, so
           # what is checked is what this snapshot, and the one after
           # publication, names.
@@ -1754,7 +1702,7 @@ jobs:
           # A failed edit may still have published (a lost response), so any
           # failure is treated as unknown: the step tries to return the release
           # to draft and fails.
-          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false > /dev/null; then
+          if [ "$was_draft" = true ] && ! gh api -X PATCH "$release_api" -F draft=false -f make_latest="$make_latest" > /dev/null; then
             state="$(withdraw)"
             echo "::error::publishing ${GITHUB_REF_NAME} failed or its result is unknown; ${state}"
             exit 1
@@ -1784,6 +1732,46 @@ jobs:
           # assets unchanged; publication succeeded only if the release is public.
           if [ "$(jq -r '.[1]' <<< "$state_after")" != false ]; then
             echo "::error::${GITHUB_REF_NAME} is not public after the publish edit (draft again); nothing after this step runs"
+            exit 1
+          fi
+
+      # Homebrew points at this release's public download URLs, so it moves only
+      # once they answer. A failure here leaves brew on the previous release.
+      - name: Publish Homebrew formula
+        env:
+          GH_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAG_NAME: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${TAG_NAME#v}"
+          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
+          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
+          if [[ "$version" != "$newest_stable" ]]; then
+            echo "Not updating Homebrew for ${TAG_NAME}; newest stable release is v${newest_stable}"
+            exit 0
+          fi
+          formula="dist/homebrew/Formula/pipelock.rb"
+          test -s "$formula" || { echo "::error::promotion bundle has no Homebrew formula"; exit 1; }
+          path="Formula/pipelock.rb"
+          encoded="$(base64 -w0 "$formula")"
+          existing_json="$RUNNER_TEMP/homebrew-existing.json"
+          if gh api "repos/luckyPipewrench/homebrew-tap/contents/${path}?ref=main" >"$existing_json" 2>"$RUNNER_TEMP/homebrew-read.err"; then
+            existing_sha="$(jq -r .sha "$existing_json")"
+            jq -r .content "$existing_json" | tr -d '\n' | base64 -d >"$RUNNER_TEMP/homebrew-existing.rb"
+            if cmp -s "$formula" "$RUNNER_TEMP/homebrew-existing.rb"; then
+              echo "Homebrew formula already matches ${TAG_NAME}"
+              exit 0
+            fi
+            gh api --method PUT "repos/luckyPipewrench/homebrew-tap/contents/${path}" \
+              -f message="Update Pipelock to ${TAG_NAME}" -f branch=main \
+              -f content="$encoded" -f sha="$existing_sha" >/dev/null
+          elif grep -q 'HTTP 404' "$RUNNER_TEMP/homebrew-read.err"; then
+            gh api --method PUT "repos/luckyPipewrench/homebrew-tap/contents/${path}" \
+              -f message="Add Pipelock ${TAG_NAME}" -f branch=main -f content="$encoded" >/dev/null
+          else
+            cat "$RUNNER_TEMP/homebrew-read.err" >&2
+            echo "::error::could not read the existing Homebrew formula"
             exit 1
           fi
 
@@ -1823,3 +1811,81 @@ jobs:
           git tag -fa "v${major}" "${TAG_NAME}^{}" -m "Update v${major} to ${TAG_NAME}"
           git push origin "$floating_ref" --force-with-lease="${floating_ref}:${remote_oid}"
           echo "Moved floating tag v${major} to ${TAG_NAME}"
+
+  # Container :latest is a customer pointer like Homebrew and the floating tag,
+  # so it moves only after the release is public. A failure here leaves :latest
+  # on the previous release, and rerunning this job finishes it.
+  release-point-latest:
+    needs: [release-build, release-publish]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      packages: write
+    env:
+      IMAGE_NAMESPACE: ${{ needs.release-build.outputs.image_namespace }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+
+      - name: Install verified crane
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CRANE_VERSION: v0.21.9
+          CRANE_LINUX_AMD64_SHA256: 5c16d8ddb971cb1d5e6ed8b1e743da8224414eeba2c2762d8f1a61b2f095699e
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/crane-${CRANE_VERSION}"
+          archive="go-containerregistry_Linux_x86_64.tar.gz"
+          mkdir -p "$tool_dir"
+          gh release download "$CRANE_VERSION" --repo google/go-containerregistry --pattern "$archive" --dir "$tool_dir"
+          printf '%s  %s\n' "$CRANE_LINUX_AMD64_SHA256" "$tool_dir/$archive" | sha256sum --check
+          tar -xzf "$tool_dir/$archive" -C "$tool_dir" crane
+          test "$("$tool_dir/crane" version)" = "${CRANE_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Login to GHCR for promotion
+        uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      # A rerun of this job alone must not point customers at a release that was
+      # withdrawn meanwhile. Drafts are not found by tag, so only a public,
+      # non-prerelease release passes.
+      - name: Move container latest tags
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ github.ref_name }}
+          PIPELOCK_INDEX_DIGEST: ${{ needs.release-build.outputs.pipelock_index }}
+          PIPELOCK_INIT_INDEX_DIGEST: ${{ needs.release-build.outputs.pipelock_init_index }}
+          LICENSE_SERVICE_INDEX_DIGEST: ${{ needs.release-build.outputs.license_service_index }}
+        run: |
+          set -euo pipefail
+          version="${TAG#v}"
+          if [[ "$version" == *-* ]]; then
+            echo "Not moving :latest: ${TAG} is a prerelease"
+            exit 0
+          fi
+          public="$(gh api "repos/${GITHUB_REPOSITORY}/releases/tags/${TAG}" --jq '.draft == false and .prerelease == false')" || public=unknown
+          test "$public" = true || { echo "::error::${TAG} is not a public release (${public}); leaving :latest alone"; exit 1; }
+          remote_stable_tags="$(git ls-remote --tags --refs origin 'refs/tags/v*')"
+          newest_stable="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/v", "", $2); print $2}' | grep -E '^[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -n 1)"
+          test -n "$newest_stable" || { echo "::error::could not determine newest stable release tag"; exit 1; }
+          if [[ "$version" != "$newest_stable" ]]; then
+            echo "Not moving :latest: ${TAG} is not the newest stable release"
+            exit 0
+          fi
+          point_latest() {
+            local repository="$1" index_digest="$2"
+            test "$(crane digest "${repository}:${version}")" = "$index_digest"
+            if [[ "$(crane digest "${repository}:latest" 2>/dev/null || true)" != "$index_digest" ]]; then
+              crane copy "${repository}@${index_digest}" "${repository}:latest"
+            fi
+            test "$(crane digest "${repository}:latest")" = "$index_digest"
+          }
+          point_latest "${IMAGE_NAMESPACE}/pipelock" "$PIPELOCK_INDEX_DIGEST"
+          point_latest "${IMAGE_NAMESPACE}/pipelock-init" "$PIPELOCK_INIT_INDEX_DIGEST"
+          point_latest "${IMAGE_NAMESPACE}/pipelock-license-service" "$LICENSE_SERVICE_INDEX_DIGEST"

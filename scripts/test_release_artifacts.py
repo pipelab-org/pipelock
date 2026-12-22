@@ -1147,15 +1147,16 @@ class TestReleaseArtifacts(unittest.TestCase):
         self.assertLess(bundle, promotion)
         self.assertIn('crane copy --no-clobber "${repository}@${index_digest}"', self.workflow)
         self.assertIn('crane copy --no-clobber "${repository}@${digest}" "$target"', self.workflow)
-        self.assertIn('"${repository}:latest"', self.workflow)
-        self.assertIn('if [[ "$version" != *-* ]]; then', self.workflow)
         self.assertIn("grep -E '^[0-9]+\\.[0-9]+\\.[0-9]+$'", self.workflow)
-        self.assertIn('if [[ "$newest_stable" = "$version" ]]; then', self.workflow)
-        self.assertIn('if [[ "$latest_digest" != "$index_digest" ]]; then', self.workflow)
         runs = self._job_runs("release-promote")
         image_promotion = dict(runs)["Promote verified image manifests"]
         publish_job_runs = self._job_runs("release-publish")
-        self.assertIn("git ls-remote --tags --refs origin 'refs/tags/v*'", image_promotion)
+        # Promotion runs while the release is still a draft, so it never touches :latest.
+        self.assertNotIn(":latest\"", image_promotion)
+        for job_name in load_workflow(WORKFLOW)["jobs"]:
+            for _, script in self._job_runs(job_name):
+                if ':latest"' in script:
+                    self.assertEqual(job_name, "release-point-latest")
         self.assertNotIn("printf '%s\\n%s\\n' \"$tags\" \"$version\"", image_promotion)
         floating_steps = [
             script
@@ -1258,7 +1259,49 @@ class TestReleaseArtifacts(unittest.TestCase):
                         step.get("name"),
                     )
                     self.assertIn("release-receipt-check", job["needs"])
-        self.assertEqual(sites, 3)
+        self.assertEqual(sites, 2)
+
+    def test_container_latest_moves_last_and_only_to_a_public_newest_release(self) -> None:
+        """Run the real step against stub gh, git and crane."""
+        import tempfile
+        job = load_workflow(WORKFLOW)["jobs"]["release-point-latest"]
+        self.assertEqual(job["needs"], ["release-build", "release-publish"])
+        self.assertNotIn("if", job)
+        self.assertEqual(job["permissions"], {"contents": "read", "packages": "write"})
+        script = dict(self._job_runs("release-point-latest"))["Move container latest tags"]
+        digest = {"pipelock": "sha256:" + "1" * 64, "pipelock-init": "sha256:" + "2" * 64, "pipelock-license-service": "sha256:" + "3" * 64}
+
+        def move(tag="v9.9.9", public="true", tags=("v9.9.8", "v9.9.9"), version_ok=True):
+            with tempfile.TemporaryDirectory() as tmp:
+                work = Path(tmp)
+                for name, d in digest.items():
+                    (work / f"{name}:{tag[1:]}").write_text(d if version_ok else "sha256:other")
+                    (work / f"{name}:latest").write_text("sha256:old")
+                    (work / f"{name}@{d}").write_text(d)
+                listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in tags)
+                stubs = {
+                    "gh": f'case "$*" in "api repos/o/r/releases/tags/{tag} "*) [ {public} = missing ] && exit 1; echo {public};; *) exit 3;; esac',
+                    "git": f"cat <<'EOF'\n{listing}\nEOF",
+                    "crane": 'f() { echo "$WORK/${1#ghcr.io/x/}"; }\ncase "$1" in digest) cat "$(f "$2")";; copy) cp "$(f "$2")" "$(f "$3")";; esac',
+                }
+                (work / "bin").mkdir()
+                for name, body in stubs.items():
+                    (work / "bin" / name).write_text("#!/bin/bash\n" + body + "\n")
+                    (work / "bin" / name).chmod(0o755)
+                env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", WORK=str(work), TAG=tag, GITHUB_REPOSITORY="o/r",
+                           IMAGE_NAMESPACE="ghcr.io/x", PIPELOCK_INDEX_DIGEST=digest["pipelock"],
+                           PIPELOCK_INIT_INDEX_DIGEST=digest["pipelock-init"], LICENSE_SERVICE_INDEX_DIGEST=digest["pipelock-license-service"])
+                code = subprocess.run(["bash", "-c", script], cwd=work, env=env, capture_output=True, text=True).returncode
+                return code, [(work / f"{name}:latest").read_text() for name in digest]
+
+        old = ["sha256:old"] * 3
+        self.assertEqual(move(), (0, list(digest.values())))
+        self.assertEqual(move(tags=("v9.9.9", "v9.10.0")), (0, old))   # an older patch
+        self.assertEqual(move(tag="v9.9.9-rc.1"), (0, old))
+        for kw in ({"public": "false"}, {"public": "missing"}, {"tags": ("junk",)}, {"version_ok": False}):
+            code, latest = move(**kw)
+            self.assertNotEqual(code, 0, kw)
+            self.assertEqual(latest, old, kw)
 
     def test_publish_step_acts_only_on_the_bound_release_id(self) -> None:
         """Review R19-F1/F2: run the real publish fragment against a stub gh."""
@@ -1279,20 +1322,24 @@ case "$*" in
   *) exit 3;;
 esac
 """
-        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false", draft_before="true"):
+        def run_fragment(release_id, tag_of_id="v9.9.9", tag_after="v9.9.9", draft_after="false", draft_before="true",
+                         tag="v9.9.9", remote_tags=("v9.9.8", "v9.9.9", "v10.0.0-rc.1")):
             work = Path(tempfile.mkdtemp())
             self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(work)], check=False))
             (work / "bin").mkdir()
             (work / "scripts").mkdir()
-            (work / "bin" / "gh").write_text(stub)
+            (work / "bin" / "gh").write_text(stub.replace("v9.9.9", tag))
             (work / "bin" / "gh").chmod(0o755)
+            listing = "\n".join(f"{'0' * 40}\trefs/tags/{t}" for t in remote_tags or ())
+            (work / "bin" / "git").write_text(f"#!/bin/bash\n[ {len(remote_tags or ())} -gt 0 ] || exit 128\ncat <<'EOF'\n{listing}\nEOF\n")
+            (work / "bin" / "git").chmod(0o755)
             (work / "scripts" / "release-bind-draft.sh").write_text("#!/bin/bash\n")
             (work / "scripts" / "release-bind-draft.sh").chmod(0o755)
             (work / "state").mkdir()
             (work / "state" / "id").write_text(release_id + "\n")
             (work / "step.sh").write_text("set -euo pipefail\nsleep() { :; }\nverify_dir=$PWD/vd; mkdir -p vd\n" + fragment)
             env = dict(os.environ, PATH=f"{work / 'bin'}:{os.environ['PATH']}", LOG=str(work / "log"),
-                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, DRAFT_BEFORE=draft_before, GITHUB_REF_NAME="v9.9.9",
+                       STATE=str(work / "state"), TAG_OF_ID=tag_of_id, TAG_AFTER=tag_after, DRAFT_AFTER=draft_after, DRAFT_BEFORE=draft_before, GITHUB_REF_NAME=tag,
                        GITHUB_REPOSITORY="o/r", FROZEN="/frozen")
             result = subprocess.run(["bash", "step.sh"], cwd=work, env=env, capture_output=True, text=True)
             log = (work / "log").read_text() if (work / "log").exists() else ""
@@ -1307,7 +1354,16 @@ esac
         # Publication edits release 101 by ID and never by tag.
         code, log = run_fragment("101")
         self.assertEqual(code, 0, log)
-        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false", log)
+        self.assertIn("gh api -X PATCH repos/o/r/releases/101 -F draft=false -f make_latest=true", log)
+        # Only the newest stable tag becomes the latest release.
+        for tag, tags in (("v9.8.5", ("v9.8.5", "v9.9.9")), ("v10.0.0-rc.1", ("v9.9.9", "v10.0.0-rc.1"))):
+            code, log = run_fragment("101", tag_of_id=tag, tag_after=tag, tag=tag, remote_tags=tags)
+            self.assertEqual(code, 0, log)
+            self.assertIn("-F draft=false -f make_latest=false", log, tag)
+        # Unreadable tags publish nothing.
+        code, log = run_fragment("101", remote_tags=None)
+        self.assertNotEqual(code, 0)
+        self.assertNotIn("draft=false", log)
         self.assertNotIn("release edit", log)
         self.assertEqual(log.count("gh release view"), 1)
         self.assertNotIn("draft=true", log)
@@ -1371,10 +1427,9 @@ esac
             [
                 "Verify Go version",
                 "Preflight Homebrew tap credential",
-                # The draft must carry the frozen, smoke-tested bytes before Homebrew.
-                "Bind the draft release to the frozen bytes before the Homebrew update",
-                "Publish Homebrew formula",
+                # Every customer pointer moves after the release is public.
                 "Reverify the release manifest signature and publish",
+                "Publish Homebrew formula",
                 "Update floating major tag for GitHub Action",
             ],
         )
@@ -1491,7 +1546,7 @@ esac
             self.assertIn(digest_name, input_checks)
         self.assertIn("^sha256:[a-f0-9]{64}$", input_checks)
 
-        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false > /dev/null'
+        undraft_cmd = 'gh api -X PATCH "$release_api" -F draft=false -f make_latest="$make_latest" > /dev/null'
         verify_cmd = "go run ./cmd/pipelock-release-manifest --verify --manifest"
         promotion_steps = [
             script
