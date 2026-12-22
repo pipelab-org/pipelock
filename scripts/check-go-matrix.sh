@@ -7,7 +7,8 @@
 # scripts/ci_go_toolchain.py); test-replay-go127 runs on every pull request.
 # Pushes to main and the release workflow are the only two places every
 # supported Go minor is still exercised together, and AGENTS.md promises
-# "CI tests Go 1.26 and 1.27". This asserts release.yaml's release-tests matrix is a superset of
+# "CI tests Go 1.26 and 1.27". This asserts release-tests.yaml's matrix
+# (which release.yaml calls for every tag) is a superset of
 # the Go minors ci.yaml's producer jobs actually install, so trimming a
 # version from one workflow without the other fails here.
 #
@@ -26,7 +27,7 @@ set -uo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CI_WORKFLOW="$ROOT/.github/workflows/ci.yaml"
-RELEASE_WORKFLOW="$ROOT/.github/workflows/release.yaml"
+RELEASE_WORKFLOW="$ROOT/.github/workflows/release-tests.yaml"
 
 for f in "$CI_WORKFLOW" "$RELEASE_WORKFLOW"; do
 	if [[ ! -f "$f" ]]; then

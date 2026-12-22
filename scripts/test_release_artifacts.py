@@ -533,7 +533,7 @@ class TestReleaseArtifacts(unittest.TestCase):
         release_build = self.workflow.index("\n  release-build:\n", gate)
         gate_block = self.workflow[gate:release_build]
 
-        self.assertIn("needs: [release-tests]", gate_block)
+        self.assertIn("needs: [release-preflight]", gate_block)
         self.assertIn("fetch-depth: 0", gate_block)
         self.assertIn(
             'scripts/release-verifier-install-gate.sh --tag "$GITHUB_REF_NAME"',

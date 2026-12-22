@@ -159,7 +159,10 @@ class WorkflowGoPinTest(unittest.TestCase):
         # Tag-triggered workflows can restore default-branch caches. Release
         # build inputs must not depend on that mutable build/module cache.
         checked = 0
-        for job_name, steps in _jobs(WORKFLOW_DIR / "release.yaml"):
+        release = WORKFLOW_DIR / "release.yaml"
+        # Local reusable workflows release.yaml calls build and test the same tag.
+        called = re.findall(r"^\s+uses: \./\.github/workflows/(\S+)$", release.read_text(encoding="utf-8"), re.MULTILINE)
+        for job_name, steps in [pair for path in (release, *(WORKFLOW_DIR / name for name in called)) for pair in _jobs(path)]:
             for step in steps:
                 if not _is_setup_go_step(step):
                     continue

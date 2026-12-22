@@ -1,0 +1,130 @@
+#!/usr/bin/env python3
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+"""Choose which shards release-tests.yaml runs.
+
+A push to main that changes the chart (a release preparation commit) and a
+manual run test every shard. A release tag tests every shard too, unless
+release-tests.yaml already passed on the tag's exact commit. Then the tag runs
+one short shard per suite and Go version, and the earlier run is the proof for
+the rest: same commit, so same tests, same workflow and same pinned Go.
+
+The earlier run counts only if all of this holds:
+
+* it is this repository's release-tests.yaml, started by a push or by hand,
+  on exactly the tag's commit;
+* its first attempt succeeded, and no other run or attempt on that commit
+  ended any other way, so a rerun never hides a failure;
+* every suite, Go version and shard has its own successful job in it.
+
+Anything else, including any API or parse error, runs every shard. The reason
+goes to stderr. A pull request that edits this workflow runs the short set,
+which is never accepted as proof.
+
+  release_test_plan.py --event NAME --ref REF --sha SHA --repo OWNER/NAME
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+import subprocess
+import sys
+from pathlib import Path
+from typing import Callable
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from ci_test_packages import SHARDS  # noqa: E402
+
+WORKFLOW = ".github/workflows/release-tests.yaml"
+# The job names of the matrix in WORKFLOW. scripts/test_release_test_plan.py
+# keeps these equal to it.
+SUITES = ("default", "enterprise")
+GO_VERSIONS = ("1.26.12", "1.27.5")
+# The quickest shard on hosted runners.
+SHORT = ("mcpsub-1",)
+PROOF_EVENTS = ("push", "workflow_dispatch")
+PAGE = 50
+
+Api = Callable[[str], object]
+
+
+class Refusal(Exception):
+    """A reason every shard must run."""
+
+
+def gh_api(path: str) -> object:
+    completed = subprocess.run(["gh", "api", "-X", "GET", path], check=True, capture_output=True, timeout=60)
+    return json.loads(completed.stdout)
+
+
+def job_name(suite: str, go: str, shard: str) -> str:
+    return f"release-tests ({suite}, go{go}, {shard})"
+
+
+def listing(api: Api, path: str, key: str) -> list[dict]:
+    """Every entry of a paged listing, or a refusal if it is incomplete."""
+    entries: list[dict] = []
+    for page in range(1, 21):
+        value = api(f"{path}{'&' if '?' in path else '?'}per_page={PAGE}&page={page}")
+        got = value[key]
+        entries += got
+        if len(entries) >= value["total_count"]:
+            return entries
+        if not got:
+            break
+    raise Refusal(f"the {key} listing is incomplete")
+
+
+def proof(repo: str, sha: str, api: Api) -> int:
+    """The run that already tested this commit completely, or a refusal."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise Refusal("the commit is malformed")
+    runs = [
+        run for run in listing(api, f"repos/{repo}/actions/runs?head_sha={sha}", "workflow_runs")
+        if run["path"] == WORKFLOW and run["event"] in PROOF_EVENTS and run["head_sha"] == sha
+        and run["repository"]["full_name"] == repo and run["head_repository"]["full_name"] == repo
+    ]
+    if not runs:
+        raise Refusal("no earlier release test run on this commit")
+    for run in runs:
+        if (run["status"], run["conclusion"], run["run_attempt"]) != ("completed", "success", 1):
+            raise Refusal(f"run {run['id']} on this commit is {run['status']}/{run['conclusion']}, attempt {run['run_attempt']}")
+    want = {job_name(suite, go, shard) for suite in SUITES for go in GO_VERSIONS for shard in SHARDS}
+    for run in runs:
+        jobs = listing(api, f"repos/{repo}/actions/runs/{run['id']}/attempts/1/jobs", "jobs")
+        passed = {job["name"] for job in jobs if job["conclusion"] == "success" and job["head_sha"] == sha}
+        if want <= passed:
+            return run["id"]
+    raise Refusal("no earlier run on this commit tested every shard")
+
+
+def plan(event: str, ref: str, sha: str, repo: str, api: Api = gh_api) -> tuple[tuple[str, ...], str]:
+    """The shards to run and why."""
+    if event == "pull_request":
+        return SHORT, "a pull request checks this workflow with the short set"
+    if event != "push" or not ref.startswith("refs/tags/"):
+        return SHARDS, "testing every shard of this commit"
+    try:
+        run = proof(repo, sha, api)
+    except Refusal as refusal:
+        return SHARDS, f"testing every shard: {refusal}"
+    except Exception as error:  # noqa: BLE001 - any lookup failure means run everything
+        return SHARDS, f"testing every shard: the lookup failed ({type(error).__name__})"
+    return SHORT, f"https://github.com/{repo}/actions/runs/{run} already tested every shard of {sha}"
+
+
+def main(argv: list[str] | None = None, api: Api = gh_api) -> int:
+    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    for name in ("event", "ref", "sha", "repo"):
+        parser.add_argument(f"--{name}", required=True)
+    args = parser.parse_args(argv)
+    shards, reason = plan(args.event, args.ref, args.sha, args.repo, api)
+    print(reason, file=sys.stderr)
+    print("shards=" + json.dumps(shards))
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
