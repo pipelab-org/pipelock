@@ -85,8 +85,8 @@ func TestCardURLInboundJoins(t *testing.T) {
 	}
 }
 
-// MCP response scanning calls ScanTextForDLP with the inbound direction, not
-// ScanTextForDLPInbound. Both have to apply the same join rule.
+// Received text reaches the scanner through ScanTextForDLPInbound or through
+// ScanTextForDLP with the inbound direction. Both apply the same join rule.
 func TestCardURLInboundDirectionUsesTheSameJoinRule(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
