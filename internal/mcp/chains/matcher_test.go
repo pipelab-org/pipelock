@@ -729,6 +729,13 @@ func TestClassifyTool_PersistCategory(t *testing.T) {
 		{"systemctl_show", "unknown"},
 		{"cron_get_jobs", "read"},
 		{"launchctl_info", "unknown"},
+		// "run" as a noun under a read verb is not exec evidence.
+		{"get_run_status", "read"},
+		{"list_pipeline_runs", "list"},
+		{"list_run_steps", "list"},
+		{"run_report", "exec"},
+		{"get_and_run", "exec"},
+		{"get_run_shell", "exec"},
 		// Should NOT be persist (other categories):
 		{"read_file", "read"},
 		{"bash_exec", "exec"},
@@ -925,6 +932,68 @@ func TestMatcher_ReadOnlyPersistToolNoFalseCallback(t *testing.T) {
 	v := m.Record("default", "curl_request")
 	if v.Matched && v.PatternName == patPersistCB {
 		t.Error("systemd_status -> curl should not trigger persist-callback")
+	}
+}
+
+// A read-style run name stays exec in the chain when its arguments say so.
+func TestClassifyTool_RunRecordArguments(t *testing.T) {
+	t.Parallel()
+
+	tests := []struct {
+		name string
+		args string
+		want string
+	}{
+		{"no arguments", ``, "read"},
+		{"plain read", `{"method":"tools/call","params":{"arguments":{"id":"42"}}}`, "read"},
+		{"command", `{"params":{"arguments":{"command":"make build"}}}`, "exec"},
+		{"escaped key", `{"params":{"arguments":{"\u0063ommand":"make build"}}}`, "exec"},
+		{"nested in a list", `{"steps":[{"cmd":"make"}]}`, "exec"},
+		{"command key spelling", `{"command_line":"make build"}`, "exec"},
+		{"command vector", `{"args":["make","build"]}`, "exec"},
+		{"code", `{"code":"print(1)"}`, "exec"},
+		{"write", `{"path":"notes.txt","content":"x"}`, "exec"},
+		{"changing method", `{"method":"tools/call","params":{"arguments":{"method":"DELETE"}}}`, "exec"},
+		{"outbound payload", `{"payload":"x"}`, "exec"},
+		{"persistence", `{"input":"crontab -e"}`, "persist"},
+		{"persistence in a key", `{"crontab -e":true}`, "persist"},
+		{"escaped persistence", `{"input":"\u0063rontab -e"}`, "exec"},
+		{"unparsable", `{"id":`, "exec"},
+		{"large number", `{"id":1e400}`, "read"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			if got := ClassifyTool("get_run_status", tt.args, nil); got != tt.want {
+				t.Errorf("ClassifyTool = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+func TestMatcher_RunRecordEffectStillCompletesExecChain(t *testing.T) {
+	t.Parallel()
+
+	cfg := &config.ToolChainDetection{
+		Enabled:       true,
+		Action:        config.ActionWarn,
+		WindowSize:    20,
+		WindowSeconds: 60,
+		MaxGap:        intPtr(3),
+	}
+	for _, tc := range []struct {
+		args string
+		want bool
+	}{
+		{`{"command":"make build"}`, true},
+		{`{"method":"DELETE"}`, true},
+		{`{"id":"42"}`, false},
+	} {
+		m := New(cfg)
+		m.Record("s", "read_file", `{}`)
+		if got := m.Record("s", "get_run_status", tc.args).Matched; got != tc.want {
+			t.Errorf("args %s: matched = %t, want %t", tc.args, got, tc.want)
+		}
 	}
 }
 

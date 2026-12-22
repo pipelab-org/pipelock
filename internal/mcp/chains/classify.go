@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/actionclass"
 )
 
 // categoryKeywords maps tool categories to keywords that appear in tool names.
@@ -49,6 +50,13 @@ var toolNameDelimiters = "_-.:"
 //  3. Match segments against keyword table (first match by priority wins)
 //  4. No match -> "unknown"
 func classifyTool(toolName string, cfg *config.ToolChainDetection) string {
+	return classifyToolCall(toolName, "", cfg)
+}
+
+// classifyToolCall is classifyTool for a call whose arguments are known. A name
+// that only reads run records (get_run_status) still counts as exec when the
+// arguments show an effect or a persistence change, or can't be parsed.
+func classifyToolCall(toolName, argHint string, cfg *config.ToolChainDetection) string {
 	if toolName == "" {
 		return categoryUnknown
 	}
@@ -63,7 +71,8 @@ func classifyTool(toolName string, cfg *config.ToolChainDetection) string {
 	segments := splitToolName(toolName)
 
 	// Match segments against keyword table using priority order.
-	return matchByPriority(segments)
+	readsRunRecords := actionclass.ReadsRunRecords(toolName) && !HasRunEffect(argHint)
+	return matchByPriority(segments, readsRunRecords)
 }
 
 // classifyByOverride checks config-defined tool category overrides.
@@ -144,7 +153,10 @@ func hasReadIndicator(segments []string) bool {
 // read-indicator segment (status, list, get, etc.), the persist classification
 // is skipped. This prevents read-only tools like "systemd_status" or
 // "launchctl_list" from being classified as persistence operations.
-func matchByPriority(segments []string) string {
+//
+// readsRunRecords means "run" in the name is a noun (get_run_status), so that
+// one keyword is not exec evidence. Every other exec keyword still is.
+func matchByPriority(segments []string, readsRunRecords bool) string {
 	for _, category := range categoryPriority {
 		keywords := categoryKeywords[category]
 		for _, seg := range segments {
@@ -153,6 +165,9 @@ func matchByPriority(segments []string) string {
 				if lower == kw {
 					if category == categoryPersist && hasReadIndicator(segments) {
 						break // skip persist, try lower-priority categories
+					}
+					if kw == "run" && readsRunRecords {
+						break // a noun here; keep checking the other segments
 					}
 					return category
 				}
@@ -168,7 +183,13 @@ func ClassifyTool(toolName, argHint string, cfg *config.ToolChainDetection) stri
 	if cfg == nil {
 		cfg = &config.ToolChainDetection{}
 	}
-	return reclassifyByArgs(classifyTool(toolName, cfg), argHint)
+	return reclassifyByArgs(classifyToolCall(toolName, argHint, cfg), argHint)
+}
+
+// HasRunEffect reports whether the arguments of a tool with "run" in its name
+// show an effect or a persistence command, so the name still counts as exec.
+func HasRunEffect(argHint string) bool {
+	return actionclass.HasEffectArguments(argHint, persistArgPattern.MatchString)
 }
 
 // persistArgPattern matches persistence commands in tool arguments.

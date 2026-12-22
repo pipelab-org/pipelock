@@ -337,7 +337,12 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassSecret, Sensitivity: SensitivityProtected, ActionRef: secretPath, OverrideRefs: secretTargets, Confident: true}
 	}
 
-	if looksLikeShellTool(toolName) || category == "exec" {
+	// "run" stops being exec evidence only for a plain read. Any sign of an
+	// effect in the same call, or arguments that can't be read, keeps the exec
+	// hold.
+	runWithEffect := actionclass.NameHasWord(toolName, "run") &&
+		(chains.HasRunEffect(argsJSON) || category == "write" || looksLikeWriteTool(name))
+	if looksLikeShellTool(toolName) || category == "exec" || runWithEffect {
 		if command := firstMutatingMCPCommand(argsJSON); command != "" {
 			return ActionClassification{Class: ActionClassExec, Sensitivity: classifyShellSensitivity(command, targetPath, protectedPatterns, elevatedPatterns), ActionRef: targetPath, OverrideRefs: targets.refs, Confident: true}
 		}
@@ -1190,8 +1195,10 @@ func firstSecretPath(values []string) string {
 
 func looksLikeShellTool(name string) bool {
 	// Whole words only. "run" inside "prune" is not a shell tool, and a read
-	// pin still cannot hide a real shell word such as run_shell.
-	return actionclass.NameHasWord(name, "bash", "shell", "exec", "command", "terminal", "run")
+	// pin still cannot hide a real shell word such as run_shell. "run" alone is
+	// not evidence when it names the records being read, as in get_run_status.
+	return actionclass.NameHasWord(name, "bash", "shell", "exec", "command", "terminal") ||
+		(actionclass.NameHasWord(name, "run") && !actionclass.ReadsRunRecords(name))
 }
 
 func looksLikeWriteTool(name string) bool {
@@ -1528,8 +1535,8 @@ func containsAny(value string, needles ...string) bool {
 func hasWriteIntent(argsJSON string) bool {
 	decoded, ok := decodeJSONValue(argsJSON)
 	if ok {
-		return jsonHasAnyKey(decoded, "path", "file_path", "filepath", "target_path", "destination_path", "new_path", "old_path") &&
-			jsonHasAnyKey(decoded, "content", "contents", "text", "diff", "patch", "replacement", "edits", "changes")
+		return jsonHasAnyKey(decoded, actionclass.WritePathKeys...) &&
+			jsonHasAnyKey(decoded, actionclass.WriteContentKeys...)
 	}
 	lower := normalizeIntentJSON(argsJSON)
 	return containsAny(lower,
@@ -1540,7 +1547,7 @@ func hasWriteIntent(argsJSON string) bool {
 
 func hasExecIntent(argsJSON string) bool {
 	if decoded, ok := decodeJSONValue(argsJSON); ok {
-		return jsonHasAnyKey(decoded, "command", "cmd", "script", "shell", "program", "argv")
+		return jsonHasAnyKey(decoded, actionclass.ExecArgumentKeys...)
 	}
 	lower := normalizeIntentJSON(argsJSON)
 	return containsAny(lower, `"command"`, `"cmd"`, `"script"`, `"shell"`, `"program"`, `"argv"`)
@@ -1550,7 +1557,7 @@ func hasMutatingNetworkIntent(argsJSON string) bool {
 	decoded, ok := decodeJSONValue(argsJSON)
 	if ok {
 		return hasMutatingNetworkMethod(argsJSON) ||
-			jsonHasAnyKey(decoded, "webhook", "endpoint", "payload", "request_body", "form_data", "upload")
+			jsonHasAnyKey(decoded, actionclass.OutboundArgumentKeys...)
 	}
 	lower := normalizeIntentJSON(argsJSON)
 	return containsAny(lower,
@@ -1592,15 +1599,7 @@ func hasMutatingNetworkMethod(argsJSON string) bool {
 			return false
 		}
 		method, ok := value.(string)
-		if !ok {
-			return false
-		}
-		switch strings.ToUpper(strings.TrimSpace(method)) {
-		case "POST", "PUT", "PATCH", "DELETE", methodQuery:
-			return true
-		default:
-			return false
-		}
+		return ok && actionclass.IsMutatingMethod(method)
 	})
 }
 

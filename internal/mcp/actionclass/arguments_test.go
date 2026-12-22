@@ -1,0 +1,56 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package actionclass
+
+import (
+	"fmt"
+	"testing"
+)
+
+func TestHasEffectArguments(t *testing.T) {
+	t.Parallel()
+
+	tests := map[string]bool{
+		``:                              false,
+		`{}`:                            false,
+		`{"id":"42","status":"failed"}`: false,
+		`{"id":1e400}`:                  false,
+		`{"path":"logs/1.txt"}`:         false,
+		`{"content":"x"}`:               false,
+		`{"owner":"a","repo":"b","run_id":7,"per_page":30,"status":"failed","description":"x"}`: false,
+		`{"httpMethod":"DELETE"}`:           true,
+		`{"filePath":"a","newContent":"b"}`: true,
+		`{"method":"GET"}`:                  false,
+		`{"jsonrpc":"2.0","method":"tools/call","params":{"name":"x","arguments":{"id":"42"}}}`: false,
+		`{"id":`:                           true,
+		`{"path":"a","content":"b"}`:       true,
+		`{"file":{"path":"a"},"text":"b"}`: true,
+		`{"method":" delete "}`:            true,
+		`{"steps":[{"CMD":"make"}]}`:       true,
+		`{"\u0063ode":"print(1)"}`:         true,
+	}
+	spellings := []string{
+		"shellCommand", "command_line", "commandLine", "commandline", "commands", "bash_cmd", "script_path",
+		"kwargs", "sourceCode", "webhook_url", "formData", "requestBody", "upload-url",
+	}
+	for _, keys := range [][]string{ExecArgumentKeys, OutboundArgumentKeys, runEffectKeyWords, spellings} {
+		for _, key := range keys {
+			tests[fmt.Sprintf(`{"params":{"arguments":{%q:"x"}}}`, key)] = true
+		}
+	}
+	for _, method := range []string{"POST", "PUT", "PATCH", "DELETE", "QUERY"} {
+		tests[fmt.Sprintf(`{"method":%q}`, method)] = true
+	}
+	isMarker := func(text string) bool { return text == "marker" }
+	tests[`{"input":["\u006darker"]}`] = true
+	tests[`{"\u006darker":1}`] = true
+	for args, want := range tests {
+		t.Run(args, func(t *testing.T) {
+			t.Parallel()
+			if got := HasEffectArguments(args, isMarker); got != want {
+				t.Fatalf("HasEffectArguments(%s) = %t, want %t", args, got, want)
+			}
+		})
+	}
+}

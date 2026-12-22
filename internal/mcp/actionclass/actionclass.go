@@ -225,6 +225,71 @@ func NameHasWord(name string, words ...string) bool {
 	return false
 }
 
+// runNouns are the "run" words that name a record or a machine, not an action.
+var runNouns = []string{"run", "runs", "runner", "runners", "runtime", "runtimes", "runbook", "runbooks"}
+
+// runRecordWords are the only words allowed beside the leading read verb in a
+// name that reads run records. Any other word could name an action
+// (get_run_restart, get_restart_run) or be a joined spelling (runscript), so it
+// keeps the name as exec evidence. A missing word costs a refusal, never a
+// protection.
+// "output" is left out because it is publish evidence ("put"), a weaker hold.
+var runRecordWords = map[string]struct{}{
+	"actions": {}, "active": {}, "all": {}, "annotation": {}, "annotations": {},
+	"artifact": {}, "artifacts": {}, "attempt": {}, "attempts": {},
+	"branch": {}, "build": {}, "builds": {}, "by": {}, "check": {}, "ci": {},
+	"commit": {}, "completed": {}, "conclusion": {}, "count": {}, "current": {},
+	"data": {}, "detail": {}, "details": {}, "duration": {}, "error": {},
+	"errors": {}, "event": {}, "events": {}, "failed": {}, "for": {},
+	"group": {}, "groups": {}, "history": {}, "id": {}, "ids": {}, "in": {},
+	"info": {}, "job": {}, "jobs": {}, "label": {}, "labels": {}, "last": {},
+	"latest": {}, "log": {}, "logs": {}, "metadata": {}, "metric": {},
+	"metrics": {}, "name": {}, "names": {}, "nightly": {}, "of": {},
+	"pipeline": {}, "pipelines": {},
+	"previous": {}, "project": {}, "queued": {}, "recent": {}, "repo": {},
+	"report": {}, "reports": {}, "repository": {}, "result": {}, "results": {},
+	"run": {}, "runbook": {}, "runbooks": {}, "runner": {}, "runners": {},
+	"runs": {}, "runtime": {}, "runtimes": {}, "scheduled": {}, "state": {},
+	"status": {}, "statuses": {}, "step": {}, "steps": {}, "suite": {},
+	"summary": {}, "tag": {}, "tags": {}, "task": {}, "tasks": {}, "test": {},
+	"tests": {}, "timing": {}, "usage": {}, "user": {}, "version": {},
+	"workflow": {}, "workflows": {},
+}
+
+// ReadsRunRecords reports whether "run" in name is a noun, as in
+// get_run_status or list_pipeline_runs, so it is not evidence that the tool
+// executes something. The operation must lead with a read verb and use only
+// known record words after it. A run word in the server prefix isn't explained
+// by the operation. Callers must still check the arguments.
+func ReadsRunRecords(name string) bool {
+	operation := OperationName(name)
+	if NameHasWord(strings.TrimSuffix(name, operation), "run") {
+		return false
+	}
+	// A remaining namespace separator means the real operation is unknown:
+	// search.tools.run is a tool called run, not a search.
+	if strings.Contains(operation, "__") || strings.ContainsAny(operation, ".:/") {
+		return false
+	}
+	spans := toolNameWordSpans(operation)
+	if len(spans) == 0 {
+		return false
+	}
+	switch spans[0].word {
+	case "get", "list", "read", "show", "view", "describe", "search", "find":
+	default:
+		return false
+	}
+	found := false
+	for _, span := range spans[1:] {
+		if _, known := runRecordWords[span.word]; !known {
+			return false
+		}
+		found = found || slices.Contains(runNouns, span.word)
+	}
+	return found
+}
+
 func isToolNameSeparator(r rune) bool {
 	return !unicode.IsLetter(r) && !unicode.IsDigit(r)
 }

@@ -204,12 +204,11 @@ func (m *Matcher) Record(sessionKey, toolName string, argHint ...string) Verdict
 	}
 
 	// Classify tool by name, then refine by arguments if provided.
-	category := classifyTool(toolName, cfg)
 	argHintStr := ""
 	if len(argHint) > 0 {
 		argHintStr = argHint[0]
-		category = reclassifyByArgs(category, argHintStr)
 	}
+	category := reclassifyByArgs(classifyToolCall(toolName, argHintStr, cfg), argHintStr)
 	sensitivity := ClassifySensitivity(toolName, argHintStr, cfg)
 	// Skip recording only if BOTH axes are uninformative. A tool that's
 	// "unknown" by category but carries a real sensitivity label
