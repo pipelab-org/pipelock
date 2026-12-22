@@ -1776,6 +1776,7 @@ jobs:
       # consumer-facing pointer backward.
       - name: Update floating major tag for GitHub Action
         env:
+          GH_TOKEN: ${{ github.token }}
           TAG_NAME: ${{ github.ref_name }}
         run: |
           set -euo pipefail
@@ -1786,14 +1787,9 @@ jobs:
             echo "Not moving any floating tag: ${TAG_NAME} is not an exact vX.Y.Z product tag"
             exit 0
           fi
-          remote_stable_tags="$(git ls-remote --tags --refs origin "refs/tags/v${major}.*")"
-          latest_stable_tag="$(printf '%s\n' "$remote_stable_tags" | awk '{sub("refs/tags/", "", $2); print $2}' | grep -E "^v${major}\.[0-9]+\.[0-9]+$" | sort -V | tail -n 1 || true)"
-          if [[ -z "$latest_stable_tag" ]]; then
-            echo "Cannot determine the newest stable v${major} tag from origin" >&2
-            exit 1
-          fi
-          if [[ "$TAG_NAME" != "$latest_stable_tag" ]]; then
-            echo "Not moving v${major}: ${TAG_NAME} is not the newest stable tag in the v${major} line (newest is ${latest_stable_tag:-none})"
+          newest="$(scripts/release-is-newest.sh "$TAG_NAME" --same-major)"
+          if [ "$newest" != true ]; then
+            echo "Not moving v${major}: ${TAG_NAME} is not the newest stable release in the v${major} line"
             exit 0
           fi
           git config user.name "github-actions[bot]"

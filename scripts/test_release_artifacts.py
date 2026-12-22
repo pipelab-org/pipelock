@@ -1193,7 +1193,6 @@ class TestReleaseArtifacts(unittest.TestCase):
         ]
         self.assertEqual(len(floating_steps), 1, "expected exactly one floating-tag step")
         floating_lines = self._executable_lines(floating_steps[0])
-        self.assertTrue(any("git ls-remote --tags --refs origin" in line for line in floating_lines))
         self.assertFalse(any("git tag --list" in line for line in floating_lines))
         self.assertTrue(
             any(
@@ -1201,10 +1200,8 @@ class TestReleaseArtifacts(unittest.TestCase):
                 for line in floating_lines
             )
         )
-        self.assertTrue(any('grep -E "^v${major}\\.[0-9]+\\.[0-9]+$"' in line for line in floating_lines))
-        self.assertTrue(
-            any('if [[ "$TAG_NAME" != "$latest_stable_tag" ]]; then' in line for line in floating_lines)
-        )
+        asks = floating_lines.index('newest="$(scripts/release-is-newest.sh "$TAG_NAME" --same-major)"')
+        self.assertEqual(floating_lines[asks + 1], 'if [ "$newest" != true ]; then')
         self.assertTrue(
             any(
                 line.startswith("remote_oid=")
@@ -1305,14 +1302,14 @@ class TestReleaseArtifacts(unittest.TestCase):
     def test_newest_release_is_judged_by_public_stable_releases(self) -> None:
         import tempfile
 
-        def newest(tag, listing):
+        def newest(tag, listing, *option):
             with tempfile.TemporaryDirectory() as tmp:
                 work = Path(tmp)
                 case = self._stub_releases(work, listing)
                 (work / "gh").write_text(f'#!/bin/bash\ncase "$*" in {case} *) exit 3;; esac\n')
                 (work / "gh").chmod(0o755)
                 env = dict(os.environ, PATH=f"{work}:{os.environ['PATH']}", GITHUB_REPOSITORY="o/r")
-                res = subprocess.run(["bash", str(work / "scripts/release-is-newest.sh"), tag], env=env, capture_output=True, text=True)
+                res = subprocess.run(["bash", str(work / "scripts/release-is-newest.sh"), tag, *option], env=env, capture_output=True, text=True)
                 return res.returncode, res.stdout.strip()
 
         draft = json.dumps([{"tag_name": "v3.10.0", "draft": True, "prerelease": False}, {"tag_name": "v3.11.0", "draft": False, "prerelease": True}])
@@ -1325,6 +1322,10 @@ class TestReleaseArtifacts(unittest.TestCase):
             ("v4.0.0-rc.1", ("v3.9.0",), "false"), ("v3", (), "false"), ("main", (), "false"),
         ):
             self.assertEqual(newest(tag, listing), (0, want), (tag, listing))
+        # The Action's v3 tag follows its own line, even once v4 exists.
+        self.assertEqual(newest("v3.9.1", ("v3.9.0", "v4.0.0", "v30.0.0"), "--same-major"), (0, "true"))
+        self.assertEqual(newest("v3.9.1", ("v3.10.0", "v4.0.0"), "--same-major"), (0, "false"))
+        self.assertNotEqual(newest("v3.9.1", (), "--other")[0], 0)
         for listing in (None, "", "not json", '{"message": "Bad credentials"}', "[{}]{}"):
             code, out = newest("v3.9.1", listing)
             self.assertNotEqual(code, 0, listing)
