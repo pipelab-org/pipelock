@@ -4609,12 +4609,13 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 							}
 						}
 					case mKey:
-						if b == '=' {
+						switch b {
+						case '=':
 							cur.mode = mVal
 							cur.valOpen = true
 							valSrc = 0
 							valChunk.Reset()
-						} else if b == '&' {
+						case '&':
 							cur.hasAmp = true
 						}
 					case mVal:
@@ -4668,8 +4669,6 @@ func (s *Scanner) proveURLTargetCardDecodes(ctx context.Context, plan *receiptFr
 					cur.prevWord = (last >= 'a' && last <= 'z') || (last >= 'A' && last <= 'Z') || (last >= '0' && last <= '9') || last == '_'
 				}
 				if len(g.edges[e.to]) == 0 {
-					if dstFinal {
-					}
 					continue
 				}
 				if seen[e.to] == nil {

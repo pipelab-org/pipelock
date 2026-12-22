@@ -613,7 +613,8 @@ func (p *receiptFragmentPlan) cleanWIF(view string) bool {
 	if len(p.wifPatterns) == 0 {
 		return true
 	}
-	for start, i := 0, 0; i <= len(view); i++ {
+	start := 0
+	for i := range len(view) + 1 { // the last step ends the open run
 		if i < len(view) && receiptBase58Byte[view[i]] {
 			continue
 		}
@@ -633,7 +634,8 @@ func (p *receiptFragmentPlan) cleanWIF(view string) bool {
 // length.
 func cleanIBAN(view string) bool {
 	word := func(b byte) bool { return isASCIIAlphanumeric(b) || b == '_' }
-	for start, i := 0, 0; i <= len(view); i++ {
+	start := 0
+	for i := range len(view) + 1 { // the last step ends the open run
 		if i < len(view) && word(view[i]) {
 			continue
 		}
@@ -653,7 +655,7 @@ func cleanIBAN(view string) bool {
 // enough for a card is checked with every card rule.
 func (c *inertSegments) cleanCardRuns(view string) bool {
 	digits, start := 0, 0
-	for i := 0; i <= len(view); i++ {
+	for i := range len(view) + 1 { // the last step ends the open run
 		switch {
 		case i == len(view) || isASCIIAlphaByte(view[i]):
 			if digits >= carddlp.MinDigits && !c.s.interiorCardSpanClean(view[start:i]) {
@@ -671,7 +673,8 @@ func (c *inertSegments) cleanCardRuns(view string) bool {
 // decodeSplitHexRuns would decode.
 func cleanSplitHex(view string) bool {
 	joined, fields := 0, 0
-	for start, i := 0, 0; i <= len(view); i++ {
+	start := 0
+	for i := range len(view) + 1 { // the last step ends the open run
 		if i < len(view) && !encodingDelimiters[view[i]] && view[i] != '#' {
 			continue
 		}
