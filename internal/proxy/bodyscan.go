@@ -1371,6 +1371,13 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	}
 	applyUnreadUpload()
 
+	// Two role/content messages have eight fields including keys. Avoid
+	// allocating maps for tiny documents with little opportunity for reuse.
+	const minMemoFields = 8
+	if !websocketFrame && dlpExtracted.RawDocument != "" && len(texts) >= minMemoFields {
+		ctx = req.Scanner.WithBodyFieldMemo(ctx)
+	}
+
 	// Redaction and extraction are complete, so texts and dlpExtracted are
 	// immutable from here on. For larger bodies, overlap outbound prompt-injection
 	// scanning with DLP and run joined injection views concurrently, buffering

@@ -459,20 +459,33 @@ func mcpIndicesAllInArguments(indices []int, valInArgs []bool, valCount int) boo
 	return true
 }
 
+// inputSplitViews keeps the original source-ordered atoms from the same
+// extraction as the joined scan. Appended method and ID copies belong only
+// to the joined view. The split pass still extracts sorted string values
+// separately to preserve its indices and protocol version handling.
+type inputSplitViews struct {
+	raw       []byte
+	joined    string
+	atoms     []extract.DLPAtom
+	method    string
+	strs      []string
+	baseCount int
+}
+
 // scanInputSplit preserves the producing view before the raw fallback can
 // merge more matches. The final verdict also carries inspection-limit flags.
-func scanInputSplit(ctx context.Context, raw []byte, joined string, strs []string, baseCount int, sc *scanner.Scanner, initial scanner.TextDLPResult, method string) (scanner.TextDLPResult, bool, string, []bool) {
-	result, partial, splitIndices, valCount := scanSplitSecretWithProvenance(ctx, raw, joined, sc, initial)
+func scanInputSplit(ctx context.Context, sc *scanner.Scanner, initial scanner.TextDLPResult, v inputSplitViews) (scanner.TextDLPResult, bool, string, []bool) {
+	result, partial, splitIndices, valCount := scanSplitSecretWithProvenance(ctx, v.raw, v.joined, v.atoms, sc, initial)
 	var allInArgs, valInArgs []bool
-	if method == methodToolsCall {
-		allInArgs, valInArgs = mcpToolsCallArgFlags(raw)
+	if v.method == methodToolsCall {
+		allInArgs, valInArgs = mcpToolsCallArgFlags(v.raw)
 	}
 	view := rawSite
 	if len(result.Matches)+len(result.InformationalMatches) > len(initial.Matches)+len(initial.InformationalMatches) {
-		if method == methodToolsCall && mcpIndicesAllInArguments(splitIndices, valInArgs, valCount) {
+		if v.method == methodToolsCall && mcpIndicesAllInArguments(splitIndices, valInArgs, valCount) {
 			view = splitSite
 		}
-	} else if method == methodToolsCall && mcpJoinedFindingsInArguments(strs, baseCount, allInArgs, initial) {
+	} else if v.method == methodToolsCall && mcpJoinedFindingsInArguments(v.strs, v.baseCount, allInArgs, initial) {
 		view = argumentsSite
 	}
 	return result, partial, view, allInArgs

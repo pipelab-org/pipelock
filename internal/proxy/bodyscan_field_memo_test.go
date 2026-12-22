@@ -6,7 +6,9 @@ package proxy
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
+	"fmt"
 	"reflect"
 	"slices"
 	"strings"
@@ -182,6 +184,52 @@ func TestScanRequestBody_UnboundCallerScansInFull(t *testing.T) {
 		})
 		if !result.Clean || sc.CleanRequestFields() != 0 {
 			t.Errorf("unbound caller %q: clean=%v retained=%d", agent, result.Clean, sc.CleanRequestFields())
+		}
+	}
+}
+
+// A deny-all issuer allowance disables both clean stores without authorizing
+// any destination. Compare the complete body result and forwarded bytes.
+func TestUnboundJSONFieldMemo(t *testing.T) {
+	sc := scanner.MustNew(testScannerConfig())
+	defer sc.Close()
+	direct := scanner.WithIssuerHostAllowance(t.Context(), func(string) bool { return false })
+	key := fakeAPIKey()
+	for _, size := range []int{63, 64, 65, 4096} {
+		history := []string{"résumé 世界", "résumé 世界", strings.Repeat("x", size), strings.Repeat("x", size)}
+		for _, tc := range []struct {
+			name  string
+			tail  []string
+			block bool
+		}{
+			{"clean", []string{"report"}, false},
+			{"append", []string{key[10:]}, true},
+			{"split", []string{key[:10], key[:10], key[10:]}, true},
+			{"encoded", []string{base64.StdEncoding.EncodeToString([]byte(fakeGitHubToken()))}, true},
+			{"repeated", []string{fakeGitHubToken(), fakeGitHubToken()}, true},
+			{"invalid", nil, true},
+		} {
+			t.Run(fmt.Sprintf("%s/%d", tc.name, size), func(t *testing.T) {
+				prior := slices.Clone(history)
+				if tc.name == "append" {
+					prior = append(prior, key[:10])
+				}
+				body := fieldMemoBody(t, append(prior, tc.tail...)...)
+				if tc.name == "invalid" {
+					body = body[:len(body)-1]
+				}
+				scan := func(ctx context.Context) ([]byte, BodyScanResult) {
+					return scanRequestBody(ctx, BodyScanRequest{Body: bytes.NewReader(body), ContentType: "application/json", MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionBlock})
+				}
+				wantBytes, want := scan(direct)
+				if tc.block && (want.Clean || want.Action != config.ActionBlock) || !tc.block && !want.Clean {
+					t.Fatalf("unexpected reference decision: %v %s %v %s", want.Clean, want.Reason, dlpMatchNames(want.DLPMatches), want.ScanError)
+				}
+				gotBytes, got := scan(t.Context())
+				if !bytes.Equal(gotBytes, wantBytes) || !reflect.DeepEqual(got, want) {
+					t.Fatal("result changed with body memo")
+				}
+			})
 		}
 	}
 }

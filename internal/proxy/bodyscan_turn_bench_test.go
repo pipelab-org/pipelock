@@ -116,3 +116,54 @@ func BenchmarkScanRequestBodyAgentTurn(b *testing.B) {
 		})
 	}
 }
+
+// BenchmarkUnboundJSONTurn measures the ordinary unbound proxy path. Each
+// group of four turns adds one more result to the same conversation.
+func BenchmarkUnboundJSONTurn(b *testing.B) {
+	const text = "Review the report and group related files.\nfunc sum(a, b int) int { return a + b }\n"
+	for _, kib := range []int{8, 64, 256, 1024} {
+		b.Run(fmt.Sprintf("%dKiB", kib), func(b *testing.B) {
+			cfg, err := config.Load("../../configs/balanced.yaml")
+			if err != nil {
+				b.Fatal(err)
+			}
+			sc := scanner.MustNew(cfg)
+			b.Cleanup(sc.Close)
+			history, tools := agentTurnHistory(text, 1)
+			tools = tools[:min(len(tools), kib/2)]
+			encode := func() []byte {
+				body, err := json.Marshal(map[string]any{"messages": history, "tools": tools})
+				if err != nil {
+					b.Fatal(err)
+				}
+				return body
+			}
+			add := func(n int) {
+				history = append(history, map[string]any{"role": "tool", "content": fmt.Sprintf("Entry %d. ", len(history)) + strings.Repeat(text, n/len(text))})
+			}
+			for remaining := kib*1024 - len(encode()); remaining > 128; remaining -= 4096 {
+				add(min(remaining, 4096))
+			}
+			var bodies [4][]byte
+			for i := range bodies {
+				add((i + 1) * 1000)
+				bodies[i] = encode()
+			}
+			var totalBytes int64
+			b.ReportAllocs()
+			i := 0
+			for b.Loop() {
+				body := bodies[i%len(bodies)]
+				totalBytes += int64(len(body))
+				req := BodyScanRequest{Body: bytes.NewReader(body), ContentType: "application/json", MaxBytes: len(body) + 1, Scanner: sc, Action: config.ActionWarn}
+				applyContentEntropyConfig(&req, cfg)
+				got, result := scanRequestBody(b.Context(), req)
+				if !result.Clean || !bytes.Equal(got, body) {
+					b.Fatalf("turn %d: %s %s", i, result.Reason, result.ScanError)
+				}
+				i++
+			}
+			b.SetBytes(totalBytes / int64(b.N))
+		})
+	}
+}
