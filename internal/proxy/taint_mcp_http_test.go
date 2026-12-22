@@ -951,14 +951,15 @@ func TestMCPHTTPReadableUnrecognizedAfterOrdinaryRead(t *testing.T) {
 		return evaluateHTTPRequestTaint(cfg, rec, req, []byte(body), &forwardTaskAction{subject: "forward:test"}, false)
 	}
 	for name, body := range map[string]string{
-		"unknown_tool":    unknownTool,
-		"prompts_get":     `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p"}}`,
-		"set_level":       `{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"info"}}`,
-		"cancelled":       `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
-		"list_with_meta":  `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":1}}}`,
-		"client_result":   `{"jsonrpc":"2.0","id":7,"result":{"role":"assistant","content":{"type":"text","text":"x"}}}`,
-		"client_error":    `{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"no"}}`,
-		"ping_with_param": `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1}}`,
+		"unknown_tool":        unknownTool,
+		"prose_mentions_path": `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"vendor_frobnicate","arguments":{"text":"Please inspect .github/workflows/ci.yml when you have time."}}}`,
+		"prompts_get":         `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"p"}}`,
+		"set_level":           `{"jsonrpc":"2.0","id":1,"method":"logging/setLevel","params":{"level":"info"}}`,
+		"cancelled":           `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}`,
+		"list_with_meta":      `{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"_meta":{"progressToken":1}}}`,
+		"client_result":       `{"jsonrpc":"2.0","id":7,"result":{"role":"assistant","content":{"type":"text","text":"x"}}}`,
+		"client_error":        `{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"no"}}`,
+		"ping_with_param":     `{"jsonrpc":"2.0","id":1,"method":"ping","params":{"x":1}}`,
 	} {
 		t.Run("allowed/"+name, func(t *testing.T) {
 			if got := decide(t, base, session.TaintExternalUntrusted, http.MethodPost, body, nil); got.Result.Decision != session.PolicyAllow || got.ActionClass != session.ActionClassPublish {

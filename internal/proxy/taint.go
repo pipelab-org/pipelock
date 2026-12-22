@@ -529,6 +529,8 @@ func classifyHTTPActionTaint(cfg *config.Config, rec session.Recorder, method st
 				classifiedConfident = false
 				if !mcpClass.Readable {
 					decision.Sensitivity = session.SensitivityProtected
+				} else {
+					decision.Sensitivity = max(decision.Sensitivity, mcpClass.Sensitivity)
 				}
 			}
 		}

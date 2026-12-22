@@ -328,22 +328,23 @@ func classifyMCPHTTPRequest(
 		if len(frame.Args) > 0 {
 			argsJSON = string(frame.Args)
 		}
+		opts := session.ClassificationOptions{
+			FailSafe:          cfg.Taint.FailSafeClassification,
+			HostileMCP:        risk.Level >= session.TaintExternalHostile,
+			ExternalMCPServer: true,
+			MCPToolClasses:    cfg.Taint.MCPToolClasses,
+		}
 		classified := session.ClassifyMCPToolCallWithOptions(
-			frame.ToolCallName,
-			argsJSON,
-			cfg.Taint.ProtectedPaths,
-			cfg.Taint.ElevatedPaths,
-			session.ClassificationOptions{
-				FailSafe:          cfg.Taint.FailSafeClassification,
-				HostileMCP:        risk.Level >= session.TaintExternalHostile,
-				ExternalMCPServer: true,
-				MCPToolClasses:    cfg.Taint.MCPToolClasses,
-			},
+			frame.ToolCallName, argsJSON, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, opts,
 		)
-		// The HTTP/intercept proxy has no MCP tool-inventory baseline, so an
-		// unrecognized tool name must not relax an HTTP POST below publish.
+		// An unknown tool keeps the HTTP publish fallback and its HTTP
+		// references. Apply the shared publish target checks to that fallback.
 		if classified.Class == session.ActionClassUnknown {
-			return mcpHTTPClassification{Readable: true}, false
+			opts.MCPToolClasses = map[string]string{frame.ToolCallName: session.ActionClassPublish.String()}
+			target := session.ClassifyMCPToolCallWithOptions(
+				frame.ToolCallName, argsJSON, cfg.Taint.ProtectedPaths, cfg.Taint.ElevatedPaths, opts,
+			)
+			return mcpHTTPClassification{Readable: true, Sensitivity: target.Sensitivity}, false
 		}
 		primaryRef := mcpHTTPActionRef(frame.ToolCallName, classified.ActionRef)
 		overrideRefs := mcpHTTPOverrideRefs(frame.ToolCallName, classified.OverrideRefs, primaryRef)
