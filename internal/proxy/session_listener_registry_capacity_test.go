@@ -162,10 +162,32 @@ func TestSessionEnforcementListenerRegistryProtectedCapacity(t *testing.T) {
 			return nil
 		}
 	})
-	for i := range listenerRegistryCapacity {
-		if status, body := l.send(fmt.Sprintf("protected-%d", i), "read_file"); status != http.StatusOK || strings.Contains(body, `"error"`) {
-			t.Fatalf("protected client %d: %d %s", i, status, body)
+	admit := func(client capacityListener, i int) {
+		client.t.Helper()
+		if status, body := client.send(fmt.Sprintf("protected-%d", i), "read_file"); status != http.StatusOK || strings.Contains(body, `"error"`) {
+			client.t.Fatalf("protected client %d: %d %s", i, status, body)
 		}
+	}
+	// The first client must be the oldest. The rest fill in parallel, because
+	// thousands of requests in sequence are slow under the race detector.
+	admit(*l, 0)
+	const workers = 4
+	if !t.Run("fill", func(t *testing.T) {
+		for worker := range workers {
+			t.Run(fmt.Sprint(worker), func(t *testing.T) {
+				t.Parallel()
+				client := *l
+				client.t = t
+				for i := worker + 1; i < listenerRegistryCapacity; i += workers {
+					admit(client, i)
+				}
+			})
+		}
+	}) {
+		return
+	}
+	if got := sm.Len(); got != listenerRegistryCapacity {
+		t.Fatalf("filled %d protected clients, want %d", got, listenerRegistryCapacity)
 	}
 	before := l.hits.Load()
 	record.Store(true)

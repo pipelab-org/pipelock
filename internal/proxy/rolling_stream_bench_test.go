@@ -85,25 +85,32 @@ func benignRollingSSEWire(name string, messages []string) string {
 	return out.String()
 }
 
-func TestBenignLongRollingStreamParity(t *testing.T) {
+func TestBenignLongRollingStreamParityWebSocket(t *testing.T) {
+	checkBenignLongRollingStream(t, "WebSocket")
+}
+
+func TestBenignLongRollingStreamParitySSE(t *testing.T) { checkBenignLongRollingStream(t, "SSE") }
+
+func TestBenignLongRollingStreamParityA2A(t *testing.T) { checkBenignLongRollingStream(t, "A2A") }
+
+func checkBenignLongRollingStream(t *testing.T, transport string) {
+	t.Helper()
 	for _, language := range []string{"ASCII", "Japanese"} {
-		messages := benignRollingMessages(language, 128)
-		for _, transport := range []string{"WebSocket", "SSE", "A2A"} {
-			t.Run(language+"/"+transport, func(t *testing.T) {
-				cfg, sc := benignRollingScanner(t)
-				var got bytes.Buffer
-				if err := scanBenignRollingCorpus(t.Context(), cfg, sc, transport, messages, &got); err != nil {
-					t.Fatal(err)
-				}
-				want := strings.Join(messages, "")
-				if transport != "WebSocket" {
-					want = benignRollingSSEWire(transport, messages)
-				}
-				if got.String() != want {
-					t.Fatalf("delivery differs: got %d bytes, want %d", got.Len(), len(want))
-				}
-			})
-		}
+		t.Run(language, func(t *testing.T) {
+			messages := benignRollingMessages(language, 128)
+			cfg, sc := benignRollingScanner(t)
+			var got bytes.Buffer
+			if err := scanBenignRollingCorpus(t.Context(), cfg, sc, transport, messages, &got); err != nil {
+				t.Fatal(err)
+			}
+			want := strings.Join(messages, "")
+			if transport != "WebSocket" {
+				want = benignRollingSSEWire(transport, messages)
+			}
+			if got.String() != want {
+				t.Fatalf("delivery differs: got %d bytes, want %d", got.Len(), len(want))
+			}
+		})
 	}
 }
 
