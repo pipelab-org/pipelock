@@ -171,8 +171,8 @@ func TestInputVerdictIsWordingOnly(t *testing.T) {
 	}
 }
 
-// Every independent gate keeps a wording refusal scored; only plain rule
-// decisions may join it.
+// Every independent gate that refuses keeps a wording refusal scored; only
+// plain rule decisions and warn-level observations may join it.
 func TestNeutralInputRefusalKeepsIndependentGatesScored(t *testing.T) {
 	wording := InputVerdict{Inject: []scanner.ResponseMatch{{PatternName: "Prompt Injection"}}}
 	tests := []struct {
@@ -189,7 +189,8 @@ func TestNeutralInputRefusalKeepsIndependentGatesScored(t *testing.T) {
 		{name: "wording and non-rule policy match", eval: MCPInputEvaluation{PolicyVerdict: policy.Verdict{Matched: true, Action: config.ActionBlock}}, content: wording},
 		{name: "wording and blocking gate", eval: MCPInputEvaluation{BlockingGate: blockingGateChain}, content: wording},
 		{name: "wording and binding", eval: MCPInputEvaluation{BindingAction: config.ActionBlock}, content: wording},
-		{name: "wording and chain", eval: MCPInputEvaluation{ChainAction: config.ActionWarn}, content: wording},
+		{name: "wording and enforced chain", eval: MCPInputEvaluation{ChainAction: config.ActionBlock}, content: wording},
+		{name: "wording and observed chain", eval: MCPInputEvaluation{ChainAction: config.ActionWarn}, content: wording, want: true},
 		{name: "wording and baseline", baseline: config.ActionBlock, content: wording},
 		{name: "wording and A2A", eval: MCPInputEvaluation{A2AEffectiveAction: config.ActionBlock}, content: wording},
 		{name: "wording and spent budget", eval: MCPInputEvaluation{DoWAction: config.ActionBlock}, content: wording},

@@ -257,6 +257,69 @@ func TestMCPAdaptiveRecoveryAcrossDeliveredWarnings(t *testing.T) {
 	}
 }
 
+// A tool-policy refusal and an observed sequence each add nothing on their own,
+// so meeting in one call must not restrict later unrelated work.
+func TestMCPPolicyRefusalBesideObservedChainStaysNeutral(t *testing.T) {
+	for _, mode := range []string{"stdio", "listener"} {
+		t.Run(mode, func(t *testing.T) {
+			_, opts, rec := newMCPRecoveryFixture(t)
+			opts.ChainMatcher = chains.New(&config.ToolChainDetection{
+				Enabled: true, Action: config.ActionWarn, WindowSize: 10, WindowSeconds: 60,
+				ToolCategories: map[string][]string{"read": {"lookup"}, "exec": {"restricted_1", "restricted_2", "restricted_3"}},
+			})
+			log := &recoveryTestLog{}
+			send := mcpRecoverySend(t, mode, opts, log)
+			if !send(recoveryToolCall(1, "lookup", "ordinary text")) {
+				t.Fatal("first leg was not delivered")
+			}
+			for i := 1; i <= 3; i++ {
+				if send(recoveryToolCall(i+1, fmt.Sprintf("restricted_%d", i), "ordinary text")) {
+					t.Fatalf("restricted tool %d was delivered", i)
+				}
+			}
+			if !strings.Contains(log.String(), "read-then-exec") {
+				t.Fatalf("sequence was not observed: %s", log)
+			}
+			if rec.EscalationLevel() != 0 || rec.ThreatScore() != 0 {
+				t.Errorf("refusals beside an observed sequence changed level=%d score=%v", rec.EscalationLevel(), rec.ThreatScore())
+			}
+			if !send(recoveryToolCall(9, "lookup", "observation-marker")) {
+				t.Error("later warned call was blocked")
+			}
+			credential := "AKIA" + strings.Repeat("F", 16)
+			if send(recoveryToolCall(10, "restricted_1", credential)) {
+				t.Fatal("credential was delivered")
+			}
+			if score := rec.ThreatScore(); score != session.SignalPoints[session.SignalBlock] {
+				t.Errorf("credential beside a refusal and a sequence scored %v", score)
+			}
+		})
+	}
+}
+
+// Batches are refused because MCP doesn't use them. The format says nothing
+// about the session, so repeats must not restrict later single calls.
+func TestMCPBatchRefusalsPreserveAdaptiveLevel(t *testing.T) {
+	for _, mode := range []string{"stdio", "listener"} {
+		t.Run(mode, func(t *testing.T) {
+			_, opts, rec := newMCPRecoveryFixture(t)
+			log := &recoveryTestLog{}
+			send := mcpRecoverySend(t, mode, opts, log)
+			for i := 1; i <= 7; i++ {
+				if send("[" + recoveryToolCall(i, "lookup", "ordinary text") + "]") {
+					t.Fatalf("batch %d was delivered", i)
+				}
+			}
+			if rec.EscalationLevel() != 0 || rec.ThreatScore() != 0 {
+				t.Errorf("batch refusals changed level=%d score=%v", rec.EscalationLevel(), rec.ThreatScore())
+			}
+			if !send(recoveryToolCall(20, "lookup", "observation-marker")) {
+				t.Error("warned call after refused batches was blocked")
+			}
+		})
+	}
+}
+
 func TestMCPToolChainCountsPolicyRefusal(t *testing.T) {
 	for _, mode := range []string{"stdio", "listener"} {
 		t.Run(mode, func(t *testing.T) {

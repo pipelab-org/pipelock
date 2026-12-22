@@ -366,11 +366,12 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	// (proxy.go, proxy_http.go upstream handler). Forwarding a batch
 	// would produce a response blackhole. Rejecting here also closes the
 	// verdict.Method gap where per-call checks (DoW, chain, A2A) were
-	// silently skipped because the aggregated verdict had no Method.
+	// silently skipped because the aggregated verdict had no Method. The
+	// message format is not evidence about the session, so the refusal adds
+	// no score.
 	if trimmed := bytes.TrimSpace(msg); len(trimmed) > 0 && trimmed[0] == '[' {
 		denialAudit = mcpInputGateBlockAudit(scanner.AuditMCPProtocol, mcpBatchReason, audit.BlockClassProtective)
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked batch request (not supported by MCP)\n")
-		recordAdaptiveSignal(session.SignalBlock)
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{
 			ID:           frame.ID,

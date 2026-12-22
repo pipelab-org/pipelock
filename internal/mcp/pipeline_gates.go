@@ -200,14 +200,25 @@ type MCPInputEvaluation struct {
 	CrossAgentObservation decide.CrossAgentResult
 }
 
+// otherGatesNeutral reports that no gate outside the request's content and
+// tool-policy verdicts gives a refusal a reason to score. A gate whose action
+// is warn is an observation that adds no points alone, so it adds none beside
+// a refusal that adds none either. Every other gate action, including an
+// unrecognized one, keeps the refusal scored.
+func (e MCPInputEvaluation) otherGatesNeutral(baselineAction string) bool {
+	observedOnly := func(action string) bool { return action == "" || action == config.ActionWarn }
+	return e.BlockingGate == "" && observedOnly(e.BindingAction) && observedOnly(e.ChainAction) &&
+		observedOnly(baselineAction) && (e.DoWAllowed || observedOnly(e.DoWAction)) &&
+		!e.TaintAuditDecisionSet && !e.CrossAgentEscalate
+}
+
 // plainToolPolicyRefusal recognizes a completed rule block with no other
-// findings. Use the final content verdict so redacted DLP evidence still counts.
+// enforced finding. Use the final content verdict so redacted DLP evidence
+// still counts.
 func (e MCPInputEvaluation) plainToolPolicyRefusal(content InputVerdict, scoringAction, baselineAction string) bool {
 	return e.PolicyVerdict.RuleDecision && e.PolicyVerdict.Action == config.ActionBlock &&
 		scoringAction == config.ActionBlock && content.Clean &&
-		e.BlockingGate == "" && e.BindingAction == "" && e.ChainAction == "" &&
-		baselineAction == "" && e.A2AEffectiveAction == "" && (e.DoWAllowed || e.DoWAction == "") &&
-		!e.TaintAuditDecisionSet && !e.CrossAgentEscalate
+		e.A2AEffectiveAction == "" && e.otherGatesNeutral(baselineAction)
 }
 
 // neutralInputRefusal reports a refusal whose every cause must leave the
@@ -219,10 +230,8 @@ func (e MCPInputEvaluation) neutralInputRefusal(content InputVerdict, scoringAct
 	if e.plainToolPolicyRefusal(content, scoringAction, baselineAction) {
 		return true
 	}
-	if !content.IsWordingOnly() ||
-		e.BlockingGate != "" || e.BindingAction != "" || e.ChainAction != "" ||
-		baselineAction != "" || (e.A2AEffectiveAction != "" && !e.A2AResult.IsWordingOnly()) || (!e.DoWAllowed && e.DoWAction != "") ||
-		e.TaintAuditDecisionSet || e.CrossAgentEscalate {
+	if !content.IsWordingOnly() || !e.otherGatesNeutral(baselineAction) ||
+		(e.A2AEffectiveAction != "" && !e.A2AResult.IsWordingOnly()) {
 		return false
 	}
 	if !e.PolicyVerdict.Matched {
