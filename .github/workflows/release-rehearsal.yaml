@@ -50,6 +50,7 @@ jobs:
       contents: read
     outputs:
       archive_artifact_id: ${{ steps.receipt-archive.outputs.artifact-id }}
+      archive_sha256: ${{ steps.archive-digest.outputs.archive_sha256 }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -136,6 +137,15 @@ jobs:
             dist/checksums.txt
           if-no-files-found: error
           retention-days: 14
+
+      - name: Record packaged linux/amd64 archive digest
+        id: archive-digest
+        env:
+          VERSION: ${{ needs.frozen.outputs.version }}
+        run: |
+          set -euo pipefail
+          archive_sha256="$(sha256sum "dist/pipelock_${VERSION}_linux_amd64.tar.gz" | cut -d' ' -f1)"
+          echo "archive_sha256=$archive_sha256" >> "$GITHUB_OUTPUT"
 
       # If the binding refuses, show every target that differs and what differs
       # (build metadata and size), and keep both binaries for comparison.
@@ -365,6 +375,8 @@ jobs:
           PACKAGE_RESULT: ${{ needs.package.result }}
           RECEIPTS_RESULT: ${{ needs.receipts.result }}
           REFUSALS_RESULT: ${{ needs.receipt-refusals.result }}
+          PACKAGED_ARCHIVE_SHA256: ${{ needs.package.outputs.archive_sha256 }}
+          RECEIPT_ARCHIVE_SHA256: ${{ needs.receipts.outputs.archive_sha256 }}
         run: |
           set -euo pipefail
           gh api "repos/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT/jobs?per_page=50" > jobs.json
@@ -414,3 +426,5 @@ jobs:
           PY
           test "$FROZEN_RESULT" = success && test "$PACKAGE_RESULT" = success
           test "$RECEIPTS_RESULT" = success && test "$REFUSALS_RESULT" = success
+          [[ "$RECEIPT_ARCHIVE_SHA256" =~ ^[0-9a-f]{64}$ ]] || { echo "::error::receipt check returned no archive digest"; exit 1; }
+          test "$RECEIPT_ARCHIVE_SHA256" = "$PACKAGED_ARCHIVE_SHA256" || { echo "::error::receipt check returned $RECEIPT_ARCHIVE_SHA256, not packaged $PACKAGED_ARCHIVE_SHA256"; exit 1; }

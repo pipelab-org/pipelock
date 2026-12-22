@@ -301,6 +301,31 @@ class Wiring(unittest.TestCase):
         self.assertEqual(self.shared.get("on", self.shared.get(True))["workflow_call"]["outputs"]["archive_sha256"]["value"],
                          "${{ jobs.check.outputs.archive_sha256 }}")
         self.assertEqual(job["outputs"], {"archive_sha256": "${{ steps.check.outputs.archive_sha256 }}"})
+        check_step = next(s for s in job["steps"] if s.get("id") == "check")
+        # Run the step's real post-check lines to verify GITHUB_OUTPUT emission and jq -er refusal.
+        lines = check_step["run"].splitlines()
+        post_idx = next(i for i, line in enumerate(lines) if "--freeze-attempt" in line) + 1
+        post_script = "set -euo pipefail\n" + "\n".join(lines[post_idx:]) + "\n"
+        with tempfile.TemporaryDirectory() as tmpdir:
+            td = Path(tmpdir)
+            out_file, summary_file = td / "github_output", td / "summary"
+            digest = "a" * 64
+            (td / "receipt-check.json").write_text(json.dumps({"archive_sha256": digest}) + "\n")
+            res = subprocess.run(["bash", "-c", post_script],
+                                 env={**os.environ, "RUNNER_TEMP": tmpdir,
+                                      "GITHUB_OUTPUT": str(out_file), "GITHUB_STEP_SUMMARY": str(summary_file)},
+                                 capture_output=True, text=True, timeout=5, check=False)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(out_file.read_text(), f"archive_sha256={digest}\n")
+            for bad in ({}, {"archive_sha256": None}):
+                out_file.write_text("")
+                (td / "receipt-check.json").write_text(json.dumps(bad) + "\n")
+                res = subprocess.run(["bash", "-c", post_script],
+                                     env={**os.environ, "RUNNER_TEMP": tmpdir,
+                                          "GITHUB_OUTPUT": str(out_file), "GITHUB_STEP_SUMMARY": str(summary_file)},
+                                     capture_output=True, text=True, timeout=5, check=False)
+                self.assertNotEqual(res.returncode, 0, bad)
+                self.assertEqual(out_file.read_text(), "", bad)
         self.assertEqual(guard["env"], {
             "FROZEN_ID": "${{ inputs.frozen_artifact_id }}",
             "ARCHIVE_ID": "${{ inputs.archive_artifact_id }}",
@@ -347,8 +372,14 @@ class Wiring(unittest.TestCase):
     def test_the_rehearsal_fails_unless_the_check_and_its_refusals_pass(self):
         timing = self.rehearsal["jobs"]["timing"]
         self.assertLessEqual({"receipts", "receipt-refusals"}, set(timing["needs"]))
-        run = timing["steps"][0]["run"]
+        step = timing["steps"][0]
+        run = step["run"]
         self.assertIn('test "$RECEIPTS_RESULT" = success && test "$REFUSALS_RESULT" = success', run)
+        self.assertEqual(self.rehearsal["jobs"]["package"]["outputs"]["archive_sha256"],
+                         "${{ steps.archive-digest.outputs.archive_sha256 }}")
+        self.assertEqual(step["env"]["PACKAGED_ARCHIVE_SHA256"], "${{ needs.package.outputs.archive_sha256 }}")
+        self.assertEqual(step["env"]["RECEIPT_ARCHIVE_SHA256"], "${{ needs.receipts.outputs.archive_sha256 }}")
+        self.assertIn('test "$RECEIPT_ARCHIVE_SHA256" = "$PACKAGED_ARCHIVE_SHA256"', run)
         control = self.rehearsal["jobs"]["receipt-refusals"]["steps"][-1]["run"]
         for label in ("an executable rebuilt from the same commit", "another program", "a missing archive",
                       "an archive its checksums file does not name", "another version", "another commit", "another freeze attempt"):

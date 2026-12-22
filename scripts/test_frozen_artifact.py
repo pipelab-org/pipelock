@@ -333,7 +333,10 @@ class Bind(unittest.TestCase):
         self.assertIn("--verify --manifest", (self.tmp / "go-calls").read_text())
         # Same frozen executable, but not the archive file that passed the receipt check.
         for digest, reason in (("a" * 64, f"is {checked}, not the archive the receipt check passed"),
-                               ("", "no digest of a receipt-checked archive"), ("A" * 64, "no digest of a receipt-checked archive")):
+                               ("", "no digest of a receipt-checked archive"),
+                               ("A" * 64, "no digest of a receipt-checked archive"),
+                               (checked + "\n", "no digest of a receipt-checked archive"),
+                               (checked + "\n" + checked, "no digest of a receipt-checked archive")):
             env["RECEIPT_ARCHIVE_SHA256"] = digest
             refused = run()
             self.assertNotEqual(refused.returncode, 0, digest)
