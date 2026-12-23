@@ -418,3 +418,38 @@ func TestPreviewCheckHint(t *testing.T) {
 		})
 	}
 }
+
+// The answer is the same when the named Preview was withdrawn or GitHub is down,
+// because a Stable install never asks GitHub about it.
+func TestStableRefusesAPreviewWithoutAskingGitHub(t *testing.T) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		requests.Add(1)
+		w.WriteHeader(http.StatusNotFound)
+	}))
+	t.Cleanup(srv.Close)
+	for _, tc := range []struct {
+		name  string
+		check bool
+		json  bool
+	}{{"update", false, false}, {"check", true, false}, {"update json", false, true}, {"check json", true, true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			opts := baseOptions(&releaseServer{srv: srv}, writeTargetBinary(t, "OLD"))
+			opts.CurrentVersion, opts.TargetVersion = "3.9.0", "v3.9.1-preview.2"
+			opts.CheckOnly, opts.JSON = tc.check, tc.json
+			cmd := &cobra.Command{}
+			var out strings.Builder
+			cmd.SetOut(&out)
+			err := runCommand(t.Context(), cmd, opts, false)
+			if !errors.Is(err, ErrPreviewNotAllowed) || !strings.Contains(err.Error(), previewGuideURL) {
+				t.Fatalf("err = %v, want the refusal with the guide", err)
+			}
+			if tc.json != strings.Contains(out.String(), previewGuideURL) {
+				t.Fatalf("output = %q", out.String())
+			}
+		})
+	}
+	if n := requests.Load(); n != 0 {
+		t.Fatalf("made %d requests", n)
+	}
+}

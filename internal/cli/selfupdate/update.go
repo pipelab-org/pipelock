@@ -302,6 +302,11 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 	if o.TargetVersion == "" && cliutil.IsPreviewVersion(o.CurrentVersion) {
 		return o.fetchNewestForPreview(ctx)
 	}
+	if !cliutil.IsPreviewVersion(o.CurrentVersion) && cliutil.IsPreviewVersion(o.TargetVersion) {
+		// The signing keys refuse this switch anyway. Say so before any request or question.
+		return nil, fmt.Errorf("%w: %s is a Preview, a test build. This install can't switch to it, and nothing was changed. "+
+			"To try it, install it separately: %s", ErrPreviewNotAllowed, o.TargetVersion, previewGuideURL)
+	}
 	var url string
 	if o.TargetVersion == "" {
 		url = fmt.Sprintf("%s/repos/%s/%s/releases/latest", o.APIBase, repoOwner, repoName)
@@ -328,12 +333,7 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 		return nil, fmt.Errorf("%w: asked for %q, got %q", ErrInvalidReleaseTag, o.TargetVersion, rel.TagName)
 	}
 	if !cliutil.IsPreviewVersion(o.CurrentVersion) && cliutil.IsPreviewVersion(rel.TagName) {
-		if o.TargetVersion == "" {
-			return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
-		}
-		// The signing keys refuse this switch anyway. Say so before asking anyone to confirm it.
-		return nil, fmt.Errorf("%w: %s is a Preview, a test build. This install can't switch to it, and nothing was changed. "+
-			"To try it, install it separately: %s", ErrPreviewNotAllowed, rel.TagName, previewGuideURL)
+		return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
 	}
 	return &rel, nil
 }
