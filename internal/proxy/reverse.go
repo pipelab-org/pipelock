@@ -3242,7 +3242,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		memory.finishScan()
 		if responseReceiptState != nil {
 			if paced, ok := memory.deliver(responseReceiptState.client, resp.Request, cfg).(*pacedWriter); ok {
-				resp.Body = &pacedBody{ReadCloser: resp.Body, before: paced.before}
+				resp.Body = &pacedBody{ReadCloser: resp.Body, before: paced.before, after: paced.after}
 			}
 		}
 	}()

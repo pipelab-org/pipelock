@@ -249,12 +249,14 @@ func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *con
 	}
 	before := func() { l.client(time.Now().Add(clientIdleTimeout(cfg))) }
 	before() // headers may be flushed ahead of the body
-	return &pacedWriter{ResponseWriter: w, before: before}
+	return &pacedWriter{ResponseWriter: w, before: before, after: func() { l.client(time.Time{}) }}
 }
 
+// pacedWriter arms the deadline only while it writes. HTTP/2 resets a stream
+// whose deadline passes, even when it is only waiting for the upstream.
 type pacedWriter struct {
 	http.ResponseWriter
-	before func()
+	before, after func()
 }
 
 func (w *pacedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
@@ -265,6 +267,7 @@ func (w *pacedWriter) Write(body []byte) (int, error) {
 		chunk := body[written:min(len(body), written+responseWriteStep)]
 		w.before()
 		n, err := w.ResponseWriter.Write(chunk)
+		w.after()
 		written += n
 		if err != nil || written == len(body) {
 			return written, err
@@ -275,10 +278,11 @@ func (w *pacedWriter) Write(body []byte) (int, error) {
 // pacedBody does the same for a body that httputil.ReverseProxy copies.
 type pacedBody struct {
 	io.ReadCloser
-	before func()
+	before, after func()
 }
 
 func (b *pacedBody) Read(p []byte) (int, error) {
+	b.after()
 	n, err := b.ReadCloser.Read(p[:min(len(p), responseWriteStep)])
 	b.before() // the copied bytes are written next
 	return n, err
@@ -341,7 +345,8 @@ func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, d
 }
 
 // chargedBody charges a continuation for the bytes it is about to add, in steps
-// so that a slow download holds little more than it has buffered.
+// so that a slow download holds little more than it has buffered. The extra
+// quarter covers the spare capacity of a buffer that append has grown.
 type chargedBody struct {
 	io.Reader
 	ctx   context.Context
@@ -356,7 +361,7 @@ func (b *chargedBody) Read(p []byte) (int, error) {
 	}
 	p = p[:min(len(p), responsePrefix)]
 	if need := b.have + int64(len(p)); need > b.lease.held {
-		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+responseReadStep); b.err != nil {
+		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+need/4+responseReadStep); b.err != nil {
 			return 0, b.err
 		}
 	}

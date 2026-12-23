@@ -549,11 +549,16 @@ func TestResponseMemoryDeliveryDeadline(t *testing.T) {
 			if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), body) {
 				t.Fatalf("status %d, %d bytes", w.Code, w.Body.Len())
 			}
-			renewed := 0
+			renewed, cleared := 0, 0
 			for _, deadline := range w.deadlines {
-				if !deadline.IsZero() {
+				if deadline.IsZero() {
+					cleared++
+				} else {
 					renewed++
 				}
+			}
+			if cleared < length/responsePrefix {
+				t.Fatalf("deadline cleared %d times, so it stayed armed between writes", cleared)
 			}
 			if renewed < length/responsePrefix || !w.deadlines[len(w.deadlines)-1].IsZero() {
 				t.Fatalf("%d renewals, last %v", renewed, w.deadlines[len(w.deadlines)-1])
@@ -588,6 +593,7 @@ func TestResponseMemoryDeliveryKeepsOtherLimits(t *testing.T) {
 	if _, err := l.deliver(w, request(ctx), cfg).Write([]byte("a")); err != nil {
 		t.Fatal(err)
 	}
+	w.stop = nil
 	if last := w.deadlines[len(w.deadlines)-1]; last.IsZero() || time.Until(last) > 0 {
 		t.Fatalf("capacity cutoff extended to %v", last)
 	}
@@ -721,7 +727,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				b := &sizeExemptScanBudget{responses: q}
 				check := func(l *responseLease, full []byte, err error) {
 					t.Helper()
-					if room && (err != nil || string(full) != doc || l.held < int64(len(doc)) || l.held > int64(len(doc))+2*responseReadStep) {
+					if room && (err != nil || string(full) != doc || l.held < int64(len(doc)) || l.held > int64(len(doc))*5/4+2*responseReadStep) {
 						t.Fatalf("read %d of %d bytes, charged %d: %v", len(full), len(doc), l.held, err)
 					}
 					if !room && !errors.Is(err, errResponseMemory) {
@@ -731,14 +737,22 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				}
 				l := lease()
 				l.patience = time.Second
-				full, _, release, err := b.readStructuredAdmitted(t.Context(), nil, strings.NewReader(doc), cfg, 1, l)
+				source := strings.NewReader(doc)
+				full, _, release, err := b.readStructuredAdmitted(t.Context(), nil, source, cfg, 1, l)
 				release()
+				if !room && source.Len() != len(doc) {
+					t.Fatal("structured body read before it was charged")
+				}
 				check(l, full, err)
 
 				l = lease()
 				l.patience = time.Second
-				full, release, failure := b.readSizeExemptAdmitted(t.Context(), "downloads.vendor.example", nil, strings.NewReader(doc), 0, 0, sizeRemedies{}, l)
+				source = strings.NewReader(doc)
+				full, release, failure := b.readSizeExemptAdmitted(t.Context(), "downloads.vendor.example", nil, source, 0, 0, sizeRemedies{}, l)
 				release()
+				if !room && source.Len() != len(doc) {
+					t.Fatal("size-exempt body read before it was charged")
+				}
 				err = nil
 				if failure != nil {
 					err = failure.Err
