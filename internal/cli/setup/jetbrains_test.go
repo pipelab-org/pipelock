@@ -6,8 +6,10 @@ package setup
 import (
 	"bytes"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 )
@@ -992,4 +994,58 @@ func wrappedByThisBinaryJSON(t *testing.T) string {
 	}
 	return `{"mcpServers": {"srv": {"type": "stdio", "command": ` + string(encoded) +
 		`, "args": ["mcp", "proxy", "--", "echo"], "_pipelock": {"original_type": "stdio", "original_command": "echo"}}}}`
+}
+
+// Junie's documented remote form is a url with no type.
+func TestJetbrainsInstall_RemoteServerWithoutType(t *testing.T) {
+	const native = `{"mcpServers":{"remote":{"url":"https://api.vendor.example/mcp","timeout":60000},` +
+		`"signin":{"url":"https://api.vendor.example/signin","oauth":{"clientId":"public"}},` +
+		`"local":{"command":"node","args":["server.js"]}}}`
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	path := filepath.Join(home, ".junie", "mcp", "mcp.json")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte(native), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (map[string]map[string]interface{}, string) {
+		t.Helper()
+		cmd := JetbrainsCmd()
+		var stderr bytes.Buffer
+		cmd.SetOut(io.Discard)
+		cmd.SetErr(&stderr)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("%v: %v", args, err)
+		}
+		cfg, _, err := readMCPConfig(path, junieServersKey)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.Servers, stderr.String()
+	}
+	before, _, err := readMCPConfig(path, junieServersKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	servers, warnings := run("install")
+	args := strings.Join(interfaceSliceToStrings(servers["remote"][mcpFieldArgs]), " ")
+	if !isWrappedBySelf(servers["remote"]) || !strings.HasSuffix(args, "--upstream https://api.vendor.example/mcp") {
+		t.Errorf("remote server not wrapped: %v", servers["remote"])
+	}
+	if !isWrappedBySelf(servers["local"]) {
+		t.Errorf("local server not wrapped: %v", servers["local"])
+	}
+	if !reflect.DeepEqual(servers["signin"], before.Servers["signin"]) {
+		t.Errorf("sign-in server changed: %v", servers["signin"])
+	}
+	if !strings.Contains(warnings, `skipping server "signin"`) || !strings.Contains(warnings, "own sign-in") {
+		t.Errorf("sign-in server skipped without saying why: %s", warnings)
+	}
+	if servers, _ = run("remove"); !reflect.DeepEqual(servers, before.Servers) {
+		t.Errorf("remove restored %v, want %v", servers, before.Servers)
+	}
 }

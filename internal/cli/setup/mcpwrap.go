@@ -106,6 +106,14 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 	typeOmitted := serverType == ""
 	if typeOmitted {
 		serverType = vsTypeStdio
+		_, hasCommand := server[mcpFieldCommand]
+		if url, _ := server[mcpFieldURL].(string); url != "" && !hasCommand {
+			// Junie documents remote servers as a url with no type.
+			serverType = mcpHTTPWrapType
+		}
+	}
+	if oauth, ok := server[opencodeFieldOAuth].(map[string]interface{}); ok && len(oauth) > 0 {
+		return nil, nil, fmt.Errorf("server uses the client's own sign-in, which a wrapped server can't do")
 	}
 
 	result := make(map[string]interface{})

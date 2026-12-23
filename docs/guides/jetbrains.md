@@ -86,7 +86,9 @@ configurations are stored in a `_pipelock` metadata field for clean removal.
 **Environment variables:** If your MCP server config has an `env` block, pipelock adds `--env KEY` flags so the child process receives allowed values. The proxy refuses code-loading and other blocked names at startup. See [child environment restrictions](sandbox.md#child-environment-restrictions) before passing runtime settings; ordinary credentials can still pass through.
 
 **HTTP/SSE servers** without custom headers are converted to stdio with
-`--upstream`. Servers with authentication headers (e.g., `Authorization`) are
+`--upstream`, whether or not the entry sets a `type`. An entry with `oauth`
+settings is left unwrapped with a warning, because the wrapped server can't use
+that sign-in. Servers with authentication headers (e.g., `Authorization`) are
 skipped with a warning, because the JetBrains installer does not move header
 values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
