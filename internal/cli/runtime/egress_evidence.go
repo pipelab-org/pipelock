@@ -274,6 +274,7 @@ type egressEvidenceManager struct {
 	probeTimeout          time.Duration
 	metrics               *metrics.Metrics
 	faultW                io.Writer // set before serving; nil stays silent
+	reportingFault        atomic.Bool
 	healthCheckFn         func() bool
 	closeRecFn            func(*recorder.Recorder) error
 	writeReportFn         func(string, []byte, os.FileMode) error
@@ -619,7 +620,7 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		MaxDecisions: maxDec,
 		Authorize:    authorize,
 		OnUnavailable: func(reason string) {
-			reportEgressWriterFault(m.faultW, m.scopeName(), reason, cfg.FlightRecorder.RequireReceipts)
+			m.reportFault(m.scopeName(), reason, cfg.FlightRecorder.RequireReceipts)
 		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
@@ -638,6 +639,18 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 	}, nil
 }
 
+// A stalled stderr must not hold the append slot or delay a refusal.
+// Allow only one outstanding diagnostic per scope across run rotations.
+func (m *egressEvidenceManager) reportFault(scope, reason string, required bool) {
+	if m.faultW == nil || !m.reportingFault.CompareAndSwap(false, true) {
+		return
+	}
+	go func() {
+		defer m.reportingFault.Store(false)
+		reportEgressWriterFault(m.faultW, scope, reason, required)
+	}()
+}
+
 // reportEgressWriterFault tells the operator that a run stopped accepting
 // records. Without it the only sign is the refusals themselves.
 func reportEgressWriterFault(w io.Writer, scope, reason string, required bool) {
@@ -648,7 +661,11 @@ func reportEgressWriterFault(w io.Writer, scope, reason string, required bool) {
 	if required {
 		effect = "requests in this scope that need a signed record are refused"
 	}
-	_, _ = fmt.Fprintf(w, "CRITICAL: signed egress evidence stopped for %s: %s; %s until the configuration is reloaded or Pipelock restarts\n", scope, reason, effect)
+	recovery := "the configuration is reloaded or Pipelock restarts"
+	if strings.HasPrefix(scope, "mcp_") {
+		recovery = "Pipelock restarts"
+	}
+	_, _ = fmt.Fprintf(w, "CRITICAL: signed egress evidence stopped for %s: %s; %s until %s\n", scope, reason, effect, recovery)
 }
 
 // RunPtr returns the atomic pointer published to ReverseProxyHandler.

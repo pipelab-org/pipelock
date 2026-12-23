@@ -205,11 +205,12 @@ Operational notes:
 - **Signed egress evidence stops separately, and says so.** Decisions on
   requests with a finding are also written to a signed log per traffic scope. If
   one of those records can't be signed, stored or confirmed in time, that scope
-  stops recording and Pipelock prints one `CRITICAL: signed egress evidence
-  stopped` line naming it. Under `require_receipts`, requests in that scope that
-  need a record are then refused with `receipt_emission_failed`, while other
-  requests continue. Reload the configuration or restart Pipelock to open a new
-  run.
+  stops recording. Pipelock writes a `CRITICAL: signed egress evidence stopped`
+  warning to stderr. If that write stalls, later warnings for the same scope
+  are suppressed until it finishes. Under `require_receipts`, Pipelock refuses
+  requests that need a record in that scope. The HTTP proxy reports
+  `receipt_emission_failed`. After fixing the cause, restart Pipelock to open
+  a new run. On the proxy server you can also reload the configuration.
 - **An allowed request that is later blocked carries two receipts.** The
   pre-egress allow receipt attests the egress *decision*; if response scanning
   then blocks the reply, a block receipt is emitted under the **same

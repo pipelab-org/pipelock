@@ -277,7 +277,7 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		MaxDecisions: maxDec,
 		Authorize:    mcp.AuthorizeMCPEgressDecision(reg, cfg, sc, m.mode, m.ref, m.hidden, m.upstreamURL),
 		OnUnavailable: func(reason string) {
-			reportEgressWriterFault(m.faultW, string(m.mode), reason, cfg.FlightRecorder.RequireReceipts)
+			m.reportFault(string(m.mode), reason, cfg.FlightRecorder.RequireReceipts)
 		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {

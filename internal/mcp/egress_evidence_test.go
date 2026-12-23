@@ -1075,6 +1075,50 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	}
 
+	t.Run("discovery_cancel_during_intent", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		f := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(d egressevidence.Decision) {
+			if d.Phase == egressevidence.PhaseIntent {
+				cancel()
+				<-release
+			}
+		})
+		defer unblock()
+		var hits atomic.Int32
+		f.opts.UpstreamHeaders = http.Header{"X-Probe": []string{mcpMarker}}
+		req := discoveryRequest(ctx, f, discoveryServer(t, &hits))
+		done := make(chan error, 1)
+		go func() { done <- discoverMCPToolContract(req) }()
+		select {
+		case <-ctx.Done():
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("intent never started")
+		}
+		select {
+		case err := <-done:
+			if !errors.Is(err, context.Canceled) || hits.Load() != 0 {
+				t.Fatalf("cancelled discovery returned %v, upstream hits %d", err, hits.Load())
+			}
+		case <-time.After(testwait.Deadline(time.Second)):
+			t.Fatal("cancelled discovery waited for stalled intent")
+		}
+		if f.run.BeginRetire(ctx) {
+			t.Fatal("released run during intent")
+		}
+		unblock()
+		drain, stop := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+		defer stop()
+		if !f.run.BeginRetire(drain) || f.run.Interrupted() {
+			t.Fatal("cancelled intent did not settle cleanly")
+		}
+		if d := f.report(t, true, "findings", 1)[0]; d.Outcome.Release != egressevidence.ReleaseNone {
+			t.Fatalf("unsent discovery outcome = %+v", d.Outcome)
+		}
+	})
+
 	t.Run("discovery_outcome_write_is_bounded_by_the_acquisition_deadline", func(t *testing.T) {
 		var stall atomic.Bool
 		stalled, release := make(chan struct{}), make(chan struct{})

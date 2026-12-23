@@ -1959,14 +1959,21 @@ func TestEgressWriterFaultReachesOperator(t *testing.T) {
 			}
 		})
 	}
+	var standalone bytes.Buffer
+	reportEgressWriterFault(&standalone, string(egressevidence.TransportMCPStdio), "timeout", true)
+	if strings.Contains(standalone.String(), "reload") || !strings.Contains(standalone.String(), "restarts") {
+		t.Fatalf("standalone recovery advice = %q", standalone.String())
+	}
 	reportEgressWriterFault(nil, "http_proxy", "x", true) // no output configured
 
 	// Through a real manager: a storage fault is reported, and a new run
 	// under the same policy accepts records again.
 	m, cfg, sc, _ := newTestEgressManager(t, func(c *config.Config) { c.FlightRecorder.RequireReceipts = true })
 	t.Cleanup(func() { _ = m.Close(false) })
-	var out bytes.Buffer
-	m.faultW = &out
+	reader, output := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = output.Close() }()
+	m.faultW = output
 	d := egressevidence.Decision{
 		Version:            egressevidence.ContractVersion,
 		ActionID:           "01990000-0000-7000-8000-000000000011",
@@ -1987,12 +1994,35 @@ func TestEgressWriterFaultReachesOperator(t *testing.T) {
 		Authorization:      egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
 	}
 	m.active.rec.SetSyncForTest(func(*os.File) error { return errors.New("private storage detail") })
-	for range 2 {
-		if _, err := m.RunPtr().Load().Before(t.Context(), d); !errors.Is(err, egresswriter.ErrWriterUnavailable) {
+	refused := make(chan error, 1)
+	go func() {
+		_, err := m.RunPtr().Load().Before(t.Context(), d)
+		refused <- err
+	}()
+	var buf [1024]byte
+	timer := time.AfterFunc(testwait.Deadline(5*time.Second), func() { _ = reader.Close() })
+	defer timer.Stop()
+	// Read only the first byte so the diagnostic is known to be in
+	// progress and its writer remains blocked until after the refusal.
+	if _, err := io.ReadFull(reader, buf[:1]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-refused:
+		if !errors.Is(err, egresswriter.ErrWriterUnavailable) {
 			t.Fatalf("Before with failed storage = %v, want unavailable", err)
 		}
+	case <-time.After(testwait.Deadline(time.Second)):
+		t.Fatal("blocked diagnostic output delayed refusal")
 	}
-	if got := out.String(); strings.Count(got, "CRITICAL") != 1 || !strings.Contains(got, m.scopeName()) || strings.Contains(got, "private") {
+	if _, err := m.RunPtr().Load().Before(t.Context(), d); !errors.Is(err, egresswriter.ErrWriterUnavailable) {
+		t.Fatalf("retry = %v, want unavailable", err)
+	}
+	n, err := reader.Read(buf[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(buf[:n+1]); strings.Count(got, "CRITICAL") != 1 || !strings.Contains(got, m.scopeName()) || strings.Contains(got, "private") {
 		t.Fatalf("operator output %q, want one report naming the scope", got)
 	}
 	// The failed run can't be closed cleanly, and Rotate says so, but the new
