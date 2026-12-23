@@ -1179,31 +1179,50 @@ func TestOverdueScheduledRetryDoesNotRemintClampedLicense(t *testing.T) {
 }
 
 func TestScheduledRetryUsesChangedPolarGrant(t *testing.T) {
-	c, ts := newTestCron(t)
-	ctx := t.Context()
-	sub := testActiveSubscription(testProductID, tierPro)
-	if err := ts.handler.processSubscription(ctx, sub); err != nil {
-		t.Fatal(err)
-	}
-	ent, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
-	if err != nil || ent == nil {
-		t.Fatalf("load: %v", err)
-	}
-	if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, cronFailed, time.Now()); err != nil {
-		t.Fatal(err)
-	}
-	sub.Customer.Email = testEmailNew
-	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		if err := json.NewEncoder(w).Encode(sub); err != nil {
-			t.Error(err)
-		}
-	}))
-	defer mock.Close()
-	ts.handler.polar.baseURL = mock.URL
-	c.tick(ctx)
-	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
-	if err != nil || got == nil || got.LastLicenseID == ent.LastLicenseID || got.CustomerEmail != testEmailNew || got.LastDeliveryStatus != "sent" {
-		t.Fatalf("did not issue for current grant: %v", err)
+	for _, state := range []string{"direct", "past_due"} {
+		t.Run(state, func(t *testing.T) {
+			c, ts := newTestCron(t)
+			ctx := t.Context()
+			sub := testActiveSubscription(testProductID, tierPro)
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			ent, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || ent == nil {
+				t.Fatalf("load: %v", err)
+			}
+			if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, cronFailed, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			sub.Customer.Email = testEmailNew
+			sub.Customer.Metadata["org"] = "updated"
+			if state == "past_due" {
+				sub.Status = state
+				if err := ts.handler.processSubscription(ctx, sub); err != nil {
+					t.Fatal(err)
+				}
+				pending, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+				if err != nil || pending == nil || pending.CustomerEmail != ent.CustomerEmail || pending.Org != ent.Org {
+					t.Fatalf("intermediate update replaced the signed recipient: %v", err)
+				}
+				if err := ts.db.UpdateNextRefresh(ctx, sub.ID, time.Now().Add(-time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+				sub.Status = statusActive
+			}
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if err := json.NewEncoder(w).Encode(sub); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer mock.Close()
+			ts.handler.polar.baseURL = mock.URL
+			c.tick(ctx)
+			got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || got == nil || got.LastLicenseID == ent.LastLicenseID || got.CustomerEmail != testEmailNew || got.Org != "updated" || got.LastDeliveryStatus != "sent" {
+				t.Fatalf("did not issue for current grant: %v", err)
+			}
+		})
 	}
 }
 

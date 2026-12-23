@@ -391,6 +391,12 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		// Preserve existing license state so an unknown status doesn't
 		// wipe previously-tracked fields (LastLicense*, NextRefreshAt, etc.).
 		if existing != nil {
+			// Retries reconstruct the signed recipient from these fields.
+			// Only an active grant can replace it with a new issuance.
+			if existing.LastLicenseID != "" {
+				ent.CustomerEmail = existing.CustomerEmail
+				ent.Org = existing.Org
+			}
 			ent.LastLicenseID = existing.LastLicenseID
 			ent.LastLicenseIssuedAt = existing.LastLicenseIssuedAt
 			ent.LastLicenseExpiresAt = existing.LastLicenseExpiresAt
