@@ -1104,20 +1104,20 @@ func TestSessionTerminate_ClosesConnectionsUnlocked(t *testing.T) {
 			sm := NewSessionManager(testSessionConfig(), nil, metrics.New(), SessionManagerOptions{AirlockCfg: &config.Airlock{Enabled: true}})
 			defer sm.Close()
 			sess := sm.GetOrCreate(key)
-			closed := false
+			closed := 0
 			for range 2 {
 				sess.registerAirlockCancel("destination:api.vendor.example", func() {
 					sm.GetOrCreate("other|10.0.0.2").airlockTierForScope("")
 					sess.airlockTierForScope("")
-					closed = true
+					closed++
 				})
 			}
 			done := make(chan error, 1)
 			go func() { done <- terminate(sm) }()
 			select {
 			case err := <-done:
-				if err != nil || !closed {
-					t.Fatalf("closed = %t, err = %v", closed, err)
+				if err != nil || closed != 2 {
+					t.Fatalf("closed %d of 2 connections, err = %v", closed, err)
 				}
 			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("connections were closed under a session or manager lock")
