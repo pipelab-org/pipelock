@@ -5008,11 +5008,36 @@ func TestTerminalOnlyAuditBeforeAcknowledgement(t *testing.T) {
 				t.Fatal(err)
 			}
 			var entry AuditEntry
-			if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
+			if err := json.Unmarshal(bytes.SplitN(data, []byte("\n"), 2)[0], &entry); err != nil {
 				t.Fatal(err)
 			}
 			if entry.Event != AuditError || entry.SubscriptionID != testSubscriptionID || !strings.Contains(entry.Detail, "untracked terminal") || !strings.Contains(entry.Detail, statusRevoked) || entry.Error == "" {
 				t.Fatalf("missing terminal audit detail: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestTerminalRecordSurvivesLateDelivery(t *testing.T) {
+	for _, tc := range []struct{ tier, status string }{{tierFoundingPro, statusActive}, {tierPro, "past_due"}, {tierFoundingPro, "past_due"}} {
+		t.Run(tc.tier+"-"+tc.status, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			prior := testEntitlement(testSubscriptionID)
+			prior.Status = statusUnpaid
+			prior.Tier = "unmapped"
+			if err := ts.db.Upsert(ctx, prior); err != nil {
+				t.Fatal(err)
+			}
+			sub := testActiveSubscription(testProductID, tc.tier)
+			sub.CurrentPeriodEnd = time.Now().Add(time.Hour)
+			sub.Status = tc.status
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+			if err != nil || got == nil || got.Status != statusUnpaid || got.FoundingReservedAt != nil || countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+				t.Fatalf("late %s changed terminal state: %v", tc.status, err)
 			}
 		})
 	}

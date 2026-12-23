@@ -377,9 +377,21 @@ type PolarOrder struct {
 
 // extractOrderData unmarshals the webhook event data into a PolarOrder.
 func extractOrderData(data json.RawMessage) (*PolarOrder, error) {
-	var order PolarOrder
-	if err := decodeVendorJSON(data, &order); err != nil {
+	// Only routing fields are needed before the authoritative GetOrder.
+	var snapshot struct {
+		ID            string `json:"id"`
+		Status        string `json:"status"`
+		BillingReason string `json:"billing_reason"`
+		Product       struct {
+			Metadata map[string]any `json:"metadata"`
+		} `json:"product"`
+	}
+	if err := decodeVendorJSON(data, &snapshot); err != nil {
 		return nil, fmt.Errorf("parse order data: %w", err)
+	}
+	order := PolarOrder{ID: snapshot.ID, Status: snapshot.Status, BillingReason: snapshot.BillingReason}
+	if tier, ok := snapshot.Product.Metadata["pipelock_tier"].(string); ok {
+		order.Product.Metadata = polarMetadata{"pipelock_tier": tier}
 	}
 	if order.ID == "" {
 		return nil, fmt.Errorf("order ID is empty in event data")

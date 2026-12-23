@@ -60,6 +60,9 @@ const (
 	statusUnpaid   = "unpaid"
 )
 
+// Storage marker only. This is never a grantable tier.
+const tierUnmapped = "unmapped"
+
 // Tier constants for Pipelock subscription levels.
 const (
 	tierFoundingPro     = "founding_pro"
@@ -312,7 +315,7 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 				if auditErr := h.ledger.LogError(sub.ID, detail+": "+sub.Status, errLicensingMetadata); auditErr != nil {
 					return fmt.Errorf("audit untracked terminal subscription: %w", auditErr)
 				}
-				terminal := &Entitlement{SubscriptionID: sub.ID, Status: sub.Status, Features: "[]"}
+				terminal := &Entitlement{SubscriptionID: sub.ID, Status: sub.Status, Tier: tierUnmapped, Features: "[]"}
 				return h.persistEnded(ctx, terminal, eventType, msgID)
 			}
 		}
@@ -320,19 +323,23 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		return fmt.Errorf("map subscription: %w", err)
 	}
 
-	if ent.Founding {
-		if err := h.checkFoundingCap(ctx, ent); err != nil {
-			return err
-		}
-	}
-
 	existing, err := h.db.GetBySubscriptionID(ctx, sub.ID)
 	if err != nil {
 		return fmt.Errorf("load existing entitlement: %w", err)
 	}
 
+	// A delivery can have been fetched before another handler committed
+	// termination. Check before any write, including founding reservation.
+	if existing != nil && isTerminalEntitlementStatus(existing.Status) && !isTerminalSubscriptionStatus(sub.Status) {
+		return h.ignoreStaleDelivery(existing, sub.Status)
+	}
 	switch sub.Status {
 	case statusActive:
+		if ent.Founding {
+			if err := h.checkFoundingCap(ctx, ent); err != nil {
+				return err
+			}
+		}
 		return h.handleActiveDelivery(ctx, ent, existing, eventType, msgID)
 	case statusCanceled, statusRevoked, statusUnpaid:
 		return h.handleEnded(ctx, ent, existing, eventType, msgID)
@@ -369,15 +376,15 @@ func (h *WebhookHandler) handleActive(ctx context.Context, ent *Entitlement, exi
 	return h.handleActiveDelivery(ctx, ent, existing, "", "")
 }
 
+func (h *WebhookHandler) ignoreStaleDelivery(existing *Entitlement, incoming string) error {
+	err := fmt.Errorf("%w: subscription %s status %s", ErrTerminalEntitlement, existing.SubscriptionID, existing.Status)
+	h.log.Warn().Err(err).Str("subscription_id", existing.SubscriptionID).Str("incoming_status", incoming).Str("stored_tier", existing.Tier).Msg("ignored stale subscription state after terminal entitlement")
+	return h.ledger.LogError(existing.SubscriptionID, "ignore stale "+incoming+" subscription after terminal entitlement", err)
+}
+
 func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string) error {
 	if existing != nil && isTerminalEntitlementStatus(existing.Status) {
-		err := fmt.Errorf("%w: subscription %s status %s", ErrTerminalEntitlement, ent.SubscriptionID, existing.Status)
-		h.log.Warn().
-			Err(err).
-			Str("subscription_id", ent.SubscriptionID).
-			Msg("stale active subscription state ignored after terminal entitlement")
-		_ = h.ledger.LogError(ent.SubscriptionID, "ignore stale active subscription after terminal entitlement", err)
-		return nil
+		return h.ignoreStaleDelivery(existing, ent.Status)
 	}
 
 	// Idempotency check: compare the full set of fields that affect the
@@ -885,14 +892,6 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 		}
 	}
 
-	_ = h.ledger.Log(AuditEntry{
-		Event:          AuditSubscriptionEnd,
-		SubscriptionID: ent.SubscriptionID,
-		CustomerEmail:  ent.CustomerEmail,
-		Tier:           ent.Tier,
-		Detail:         ent.Status,
-	})
-
 	h.log.Info().
 		Str("subscription_id", ent.SubscriptionID).
 		Str("status", ent.Status).
@@ -913,6 +912,14 @@ func (h *WebhookHandler) persistEnded(ctx context.Context, ent *Entitlement, eve
 	for _, id := range revoked {
 		_ = h.ledger.LogLicenseRevoked(ent.SubscriptionID, ent.CustomerEmail, id, "subscription_"+ent.Status)
 	}
+
+	_ = h.ledger.Log(AuditEntry{
+		Event:          AuditSubscriptionEnd,
+		SubscriptionID: ent.SubscriptionID,
+		CustomerEmail:  ent.CustomerEmail,
+		Tier:           ent.Tier,
+		Detail:         ent.Status,
+	})
 
 	return nil
 }

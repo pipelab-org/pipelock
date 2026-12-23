@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -541,5 +542,56 @@ func TestRefreshTerminalRevokesIssuedLicense(t *testing.T) {
 	got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
 	if err != nil || got == nil || got.Status != statusRevoked || got.NextRefreshAt != nil || got.ProductID != ent.ProductID {
 		t.Fatalf("wrong terminal state: %v", err)
+	}
+	// Simulate a stale due-list item after another delivery already ended it.
+	stale := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"canceled"}`, testSubscriptionID)
+	}))
+	defer stale.Close()
+	ts.handler.polar.baseURL = stale.URL
+	if err := cron.refreshOne(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || got == nil || got.Status != statusRevoked {
+		t.Errorf("stale refresh overwrote revocation: %v", err)
+	}
+	data, err := os.ReadFile(ts.ledger.path)
+	if err != nil || bytes.Count(data, []byte(AuditSubscriptionEnd)) != 1 {
+		t.Errorf("expected one subscription end audit: %v", err)
+	}
+}
+
+func TestRefreshPastDueRechecksAndCannotUndoTermination(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	past := time.Now().UTC().Add(-time.Minute)
+	ent.NextRefreshAt = &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	for _, status := range []string{"past_due", statusRevoked, "past_due", statusCanceled} {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprintf(w, `{"id":%q,"status":%q,"product":{"metadata":{"note":true}}}`, testSubscriptionID, status)
+		}))
+		ts.handler.polar.baseURL = mock.URL
+		if status == statusRevoked {
+			cutoff := time.Now().In(time.FixedZone("UTC-5", -5*60*60))
+			if due, err := ts.db.ListDueForRefresh(ctx, cutoff); err != nil || len(due) != 1 {
+				t.Fatalf("due count = %d, err = %v", len(due), err)
+			}
+			c.tick(ctx)
+		} else if err := c.refreshOne(ctx, ent); err != nil {
+			t.Error(err)
+		}
+		mock.Close()
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || got == nil || got.Status != statusRevoked || got.NextRefreshAt != nil {
+		t.Errorf("lost terminal state: %+v %v", got, err)
+	}
+	if countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+		t.Fatal("nonactive refresh issued a license")
 	}
 }

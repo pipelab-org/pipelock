@@ -137,7 +137,7 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 		return err
 	}
 
-	if isTerminalSubscriptionStatus(sub.Status) {
+	if sub.Status != statusActive {
 		// Reload under the same locks as webhook processing. A renewal may
 		// have issued another license since the due list was read.
 		return c.db.withTrialSupportLock(ctx, func() error {
@@ -145,25 +145,22 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			defer c.handler.processMu.Unlock()
 			current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
 			if err != nil {
-				return fmt.Errorf("load terminal subscription: %w", err)
+				return fmt.Errorf("load subscription for refresh: %w", err)
 			}
 			if current == nil {
 				return fmt.Errorf("missing subscription %s during refresh", ent.SubscriptionID)
 			}
+			if isTerminalEntitlementStatus(current.Status) {
+				return nil
+			}
 			current.Status = sub.Status
-			return c.handler.persistEnded(ctx, current, "", "")
+			if isTerminalSubscriptionStatus(sub.Status) {
+				return c.handler.persistEnded(ctx, current, "", "")
+			}
+			// Keep the due timestamp. Recheck on the next pass without
+			// minting while the provider reports an intermediate state.
+			return c.db.Upsert(ctx, current)
 		})
-	}
-	if sub.Status != statusActive {
-		c.log.Info().
-			Str("subscription_id", ent.SubscriptionID).
-			Str("status", sub.Status).
-			Msg("subscription no longer active, skipping refresh")
-
-		// Update the local entitlement status and clear refresh schedule.
-		ent.Status = sub.Status
-		ent.NextRefreshAt = nil
-		return c.db.Upsert(ctx, ent)
 	}
 
 	_ = c.ledger.Log(AuditEntry{

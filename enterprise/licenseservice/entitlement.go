@@ -1230,7 +1230,7 @@ func getEntitlementBySubscriptionID(ctx context.Context, q entitlementQueryer, s
 	return ent, nil
 }
 
-// ListDueForRefresh returns all active entitlements whose next_refresh_at
+// ListDueForRefresh returns scheduled nonterminal entitlements whose next_refresh_at
 // is at or before the given time. Used by the cron loop to issue fresh tokens.
 func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time) ([]*Entitlement, error) {
 	const query = `
@@ -1242,13 +1242,13 @@ func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time)
 		last_license_product_id, last_delivery_status, last_delivery_attempt_at,
 		next_refresh_at, created_at, updated_at
 	FROM entitlements
-	WHERE status = 'active'
+	WHERE status NOT IN (?, ?, ?)
 	  AND next_refresh_at IS NOT NULL
 	  AND next_refresh_at <= ?
 	ORDER BY next_refresh_at ASC
 	`
 
-	rows, err := e.db.QueryContext(ctx, query, before)
+	rows, err := e.db.QueryContext(ctx, query, statusCanceled, statusRevoked, statusUnpaid, before.UTC())
 	if err != nil {
 		return nil, fmt.Errorf("list due for refresh: %w", err)
 	}

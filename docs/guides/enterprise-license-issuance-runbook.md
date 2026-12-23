@@ -20,6 +20,12 @@ Set `PROBE_POLAR_WHEN_IDLE=true` to let the refresh job make an authenticated `G
 
 The idle check defaults to off. When enabled, `PROVIDER_SUCCESS_WINDOW` must be at least the default `15m`. This leaves a third five-minute interval for scheduling, renewals and response time after a missed check. It is a floor, not a recovery guarantee. Renewals run serially before the idle read, and each provider request can take up to 15 seconds. A successful renewal read refreshes readiness and skips the idle check for that pass. If no renewal read succeeds, a long backlog can delay the idle check past the window. Measure the gap between successful reads under load and allow extra time for that work. Verify that `last_provider_success` advances during a quiet period before enabling the readiness probe.
 
+## Terminal subscriptions
+
+The service treats `canceled`, `revoked` and `unpaid` as terminal for a subscription ID. When invalid metadata prevents mapping an untracked terminal subscription, the service records its ID and status with the storage-only tier `unmapped`. Empty customer and product fields indicate missing information. This record prevents a delayed active delivery from issuing a license. Correcting metadata alone does not reopen the subscription. If Polar shows an active subscription for that same ID, reconcile the subscription history and the audit ledger before taking any action. Do not delete the terminal record to force a grant.
+
+The refresh job keeps checking scheduled subscriptions in intermediate states such as `past_due` without issuing licenses. A terminal read records revocations and clears the schedule. Cancellation emails remain on the webhook path.
+
 ## Polar API version
 
 Every Polar read is pinned via the `Polar-Version` header, default `2026-10`, overridable with `POLAR_API_VERSION` (must be a `YYYY-MM` date). Polar retires versions on a schedule; once the pinned version is retired, every subscription and order read fails with `404`. Re-pin `POLAR_API_VERSION` to a supported version before that happens. Check the webhook endpoint’s separate `api_version` in Polar as well. Changing the request header leaves webhook deliveries unchanged.

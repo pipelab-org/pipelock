@@ -869,6 +869,9 @@ func TestUntrackedTerminalDelivery(t *testing.T) {
 			if err != nil || ent == nil || ent.Status != statusRevoked {
 				t.Fatalf("wrong terminal record: %v", err)
 			}
+			if tc.name == "missing tier" && (ent.Tier != "unmapped" || validTiers[ent.Tier] || ent.Features != "[]") {
+				t.Fatal("missing explicit non-granting terminal marker")
+			}
 		})
 	}
 }
@@ -889,5 +892,26 @@ func TestTerminalFallbackRevokesOutstandingLicense(t *testing.T) {
 	}
 	if committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID); err != nil || !committed {
 		t.Fatalf("expected committed delivery: %v", err)
+	}
+}
+
+func TestNullDeliveryTierUsesFetchedOrder(t *testing.T) {
+	ctx := t.Context()
+	s := newEvalTestSetup(t)
+	event := evalPaidEvent()
+	event.Data = json.RawMessage(fmt.Sprintf(`{"id":%q,"product":{"metadata":{"pipelock_tier":null}}}`, testEvalOrderID))
+	if err := s.handler.HandleOrderPaidEvent(ctx, event, "paid-null"); err != nil {
+		t.Error(err)
+	}
+	if countLicenseIssuances(t, s.db, testEvalOrderID) != 1 {
+		t.Error("missing eval issuance")
+	}
+	ts := newTestSetup(t)
+	trial := &PolarWebhookEvent{Type: EventOrderCreated, Data: json.RawMessage(`{"id":"order_enterprise_trial_first","billing_reason":"purchase","product":{"metadata":{"pipelock_tier":null}}}`)}
+	if err := ts.handler.HandleOrderEvent(ctx, trial); err != nil {
+		t.Error(err)
+	}
+	if countLicenseIssuances(t, ts.db, "order_enterprise_trial_first") != 1 {
+		t.Error("missing trial issuance")
 	}
 }
