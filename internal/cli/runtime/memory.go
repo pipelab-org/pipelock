@@ -4,7 +4,6 @@
 package runtime
 
 import (
-	"context"
 	"fmt"
 	"io"
 	"math"
@@ -18,7 +17,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 )
 
-func configureResponseMemory(ctx context.Context, out io.Writer) {
+func configureResponseMemory(out io.Writer) {
 	limit := debug.SetMemoryLimit(-1)
 	source := "GOMEMLIMIT"
 	if _, set := os.LookupEnv(source); !set && runtime.GOOS == "linux" {
@@ -33,7 +32,7 @@ func configureResponseMemory(ctx context.Context, out io.Writer) {
 	if limit == math.MaxInt64 {
 		return
 	}
-	proxy.SetResponseMemoryLimit(ctx, limit)
+	proxy.SetResponseMemoryLimit(limit)
 	_, _ = fmt.Fprintf(out, "Go memory limit: %d bytes (%s)\n", limit, source)
 }
 

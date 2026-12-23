@@ -3917,6 +3917,13 @@ responseScanning:
 		if shieldOnly && cfg.BrowserShield.MaxShieldBytes > 0 {
 			// No response scanner, including the core floor, is active on this
 			// path, so Browser Shield alone owns its documented oversize action.
+			if err := memory.scan(resp.Request.Context(), int64(len(body))); err != nil {
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
+				}
+				refuseResponseMemory()
+				return nil
+			}
 			decision := applyShieldOversize(body, false, cfg.BrowserShield.MaxShieldBytes)
 			if !decision.shieldable {
 				resp.Body = readCloserWithClose{

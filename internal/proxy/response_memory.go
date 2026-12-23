@@ -35,10 +35,10 @@ var (
 
 // SetResponseMemoryLimit installs the shared allowance once at run startup.
 // Reload changes individual read caps without replacing outstanding charges.
-func SetResponseMemoryLimit(ctx context.Context, limit int64) {
+func SetResponseMemoryLimit(limit int64) {
 	allowance := max(0, limit-responseBaseline)
 	reads := max(responseReadFloor, allowance/4)
-	processResponses.Store(&responseQueue{stop: ctx.Done(), readLimit: reads, scanLimit: max(0, allowance-reads)})
+	processResponses.Store(&responseQueue{readLimit: reads, scanLimit: max(0, allowance-reads)})
 }
 
 // responseQueue bounds buffered responses with two separate allowances. A body
@@ -46,8 +46,6 @@ func SetResponseMemoryLimit(ctx context.Context, limit int64) {
 // working memory only once the whole body is here, so a slow download never
 // holds the much larger scan allowance while it waits for the network.
 type responseQueue struct {
-	stop <-chan struct{}
-
 	mu                  sync.Mutex
 	readLimit, readUsed int64 // every buffer except the overflow response's
 	largeUsed           int64 // the part of readUsed held by large buffers
@@ -208,7 +206,6 @@ func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size in
 		}
 		return nil
 	case <-ctx.Done():
-	case <-q.stop:
 	}
 	q.mu.Lock()
 	defer q.mu.Unlock()
@@ -361,7 +358,9 @@ func (b *pacedBody) Read(p []byte) (int, error) {
 }
 
 // readResponse reads up to capBytes and one probe byte, then takes the scan
-// charge for what it read. The first 64 KiB never waits.
+// charge for what it read. The first 64 KiB never waits. A body past the cap
+// isn't charged for a scan: the caller refuses it, streams it, or charges the
+// part it goes on to scan.
 func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Response, capBytes int64, cfg *config.Config, l *responseLease) ([]byte, error) {
 	if b.responses == nil {
 		return io.ReadAll(io.LimitReader(resp.Body, capBytes+1))
@@ -379,7 +378,7 @@ func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Resp
 		return body, err
 	}
 	body, err = l.readAll(ctx, resp.Body, body, resp.ContentLength, capBytes+1)
-	if err != nil {
+	if err != nil || int64(len(body)) > capBytes {
 		return body, err
 	}
 	return body, l.scan(ctx, int64(len(body)))

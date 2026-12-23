@@ -231,7 +231,11 @@ func TestResponseMemoryRead(t *testing.T) {
 				t.Fatalf("read %d bytes, want %d: %v", len(body), len(want), err)
 			}
 			charged := int64(len(body)) > responsePrefix
-			if (q.scanUsed == int64(len(body))*responseScanCost) != charged || charged && l.held < int64(len(body)) {
+			scans := int64(0)
+			if charged && tc.size <= tc.limit {
+				scans = int64(len(body)) * responseScanCost
+			}
+			if q.scanUsed != scans || charged && l.held < int64(len(body)) {
 				t.Fatalf("scan charge %d body charge %d for %d bytes", q.scanUsed, l.held, len(body))
 			}
 			l.release()
@@ -422,13 +426,18 @@ func TestResponseMemoryForwardDeliveryFailureOutcome(t *testing.T) {
 }
 
 func TestResponseMemoryRefusal(t *testing.T) {
-	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading", "forward structured", "forward size exempt", "intercept structured", "intercept size exempt", "reverse structured", "reverse size exempt"} {
+	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading", "forward structured", "forward size exempt", "intercept structured", "intercept size exempt", "reverse structured", "reverse size exempt", "fetch oversized", "forward oversized", "intercept oversized", "reverse oversized"} {
 		t.Run(surface, func(t *testing.T) {
 			q := &responseQueue{busy: 1, readLimit: 1 << 20, scanUsed: 1, scanLimit: 1}
 			if surface == "forward while reading" {
 				q = &responseQueue{busy: 1, readUsed: 1, readLimit: 1}
 			}
 			const ordinaryCap = 1 << 20
+			// A body past the cap is refused for its size, without a scan.
+			oversized := strings.HasSuffix(surface, "oversized")
+			if oversized {
+				q.readLimit = 4 << 20
+			}
 			continuation := strings.HasSuffix(surface, "structured") || strings.HasSuffix(surface, "size exempt")
 			if continuation {
 				q = &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1 + (ordinaryCap+1)*responseScanCost}
@@ -442,10 +451,14 @@ func TestResponseMemoryRefusal(t *testing.T) {
 					_, _ = io.WriteString(w, `{"data":"`+strings.Repeat("garden ", ordinaryCap/6)+`"}`)
 					return
 				}
-				_, _ = w.Write(bytes.Repeat([]byte("a"), 4*responsePrefix))
+				size := 4 * responsePrefix
+				if oversized {
+					size = ordinaryCap + 1
+				}
+				_, _ = w.Write(bytes.Repeat([]byte("a"), size))
 			})
 			configure := func(cfg *config.Config) {
-				if continuation {
+				if continuation || oversized {
 					cfg.FetchProxy.MaxResponseMB = 1
 					cfg.TLSInterception.MaxResponseBytes = ordinaryCap
 					if strings.HasSuffix(surface, "size exempt") {
@@ -479,7 +492,9 @@ func TestResponseMemoryRefusal(t *testing.T) {
 				check = func() {
 					waitForReverseOutcomeReceipt(t, dir)
 					closeRec()
-					findReceiptByLayer(t, extractReceiptsFromDir(t, dir), responseMemoryLayer)
+					if !oversized {
+						findReceiptByLayer(t, extractReceiptsFromDir(t, dir), responseMemoryLayer)
+					}
 				}
 			case "intercept":
 				origin := httptest.NewTLSServer(handler)
@@ -505,7 +520,7 @@ func TestResponseMemoryRefusal(t *testing.T) {
 				rph := newReceiptProxyHelper(t)
 				h := setupFetchProxyWithReceipts(t, rph, configure)
 				target := origin.URL + "/sample"
-				if surface == "fetch" {
+				if transport == "fetch" {
 					target = "/fetch?url=" + target
 				}
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
@@ -516,10 +531,16 @@ func TestResponseMemoryRefusal(t *testing.T) {
 			}
 			defer func() { _ = resp.Body.Close() }()
 			data, err := io.ReadAll(resp.Body)
-			if err != nil || resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get(blockreason.HeaderRetry) != string(blockreason.RetryTransient) {
+			if oversized {
+				if err != nil || resp.StatusCode == http.StatusServiceUnavailable || resp.Header.Get(blockreason.HeaderReason) != string(blockreason.ResponseSize) {
+					t.Fatalf("status %d headers %v body %.120s error %v", resp.StatusCode, resp.Header, data, err)
+				}
+			} else if err != nil || resp.StatusCode != http.StatusServiceUnavailable || resp.Header.Get(blockreason.HeaderRetry) != string(blockreason.RetryTransient) {
 				t.Fatalf("status %d headers %v body %.120s error %v", resp.StatusCode, resp.Header, data, err)
 			}
-			check()
+			if !oversized || transport == "reverse" {
+				check()
+			}
 			q.busy--
 			if q.readUsed+q.scanUsed != 1 {
 				t.Fatal("refusal leaked a charge")
@@ -775,7 +796,7 @@ func TestResponseMemoryStalledClient(t *testing.T) {
 	}
 }
 
-func TestResponseMemoryLimitAndShutdown(t *testing.T) {
+func TestResponseMemoryLimitAndDeadline(t *testing.T) {
 	old := processResponses.Load()
 	defer processResponses.Store(old)
 	for _, tc := range []struct{ limit, reads, scans int64 }{
@@ -783,28 +804,18 @@ func TestResponseMemoryLimitAndShutdown(t *testing.T) {
 		{responseBaseline + 30<<20, responseReadFloor, 8 << 20},
 		{1 << 20, responseReadFloor, 0},
 	} {
-		SetResponseMemoryLimit(t.Context(), tc.limit)
+		SetResponseMemoryLimit(tc.limit)
 		if q := processResponses.Load(); q.readLimit != tc.reads || q.scanLimit != tc.scans {
 			t.Fatalf("limit %d gave %d for reads and %d for scans", tc.limit, q.readLimit, q.scanLimit)
 		}
 	}
 	synctest.Test(t, func(t *testing.T) {
-		stop := make(chan struct{})
 		q, lease := newTestResponseQueue(1, 1)
-		q.stop = stop
 		holder, waiter := lease(), lease()
 		if err := holder.scan(t.Context(), responsePrefix+1); err != nil {
 			t.Fatal(err)
 		}
-		result := make(chan error, 1)
-		go func() { result <- waiter.scan(t.Context(), responsePrefix+1) }()
-		synctest.Wait()
-		close(stop)
-		if err := <-result; !errors.Is(err, errResponseMemory) {
-			t.Fatal("shutdown did not wake the waiter", err)
-		}
-		// The upstream request's own deadline also ends a wait.
-		q.stop = nil
+		// The upstream request's own deadline ends a wait.
 		waiter.deadline = time.Now().Add(time.Second)
 		if err := waiter.scan(t.Context(), responsePrefix+1); !errors.Is(err, errResponseMemory) {
 			t.Fatal("request deadline ignored", err)
@@ -1079,3 +1090,34 @@ type shortResponseWriter struct {
 }
 
 func (w *shortResponseWriter) Write([]byte) (int, error) { return w.accept, nil }
+
+// A body cut to the byte budget is still scanned, so it still needs a charge.
+func TestResponseMemoryChargesBudgetTruncatedScan(t *testing.T) {
+	for _, room := range []bool{true, false} {
+		q := &responseQueue{busy: 1, readLimit: 4 << 20, scanLimit: 1 << 40}
+		if !room {
+			q.scanUsed, q.scanLimit = 1, 1
+		}
+		old := processResponses.Swap(q)
+		defer processResponses.Store(old)
+		origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			_, _ = w.Write(bytes.Repeat([]byte("a"), 4*responsePrefix))
+		}))
+		defer origin.Close()
+		addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) { cfg.FetchProxy.TimeoutSeconds = 1 })
+		defer cleanup()
+		p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{
+			cfg: p.cfgPtr.Load(), sc: p.scannerPtr.Load(), budget: newFixedRemainingBudget(2 * responsePrefix),
+		}})
+		resp := doGet(t, forwardHTTPClient(t, addr), origin.URL)
+		body, err := io.ReadAll(resp.Body)
+		_ = resp.Body.Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if room && (resp.StatusCode != http.StatusOK || len(body) != 2*responsePrefix) || !room && resp.StatusCode != http.StatusServiceUnavailable {
+			t.Fatalf("room %t: status %d, %d bytes", room, resp.StatusCode, len(body))
+		}
+	}
+}

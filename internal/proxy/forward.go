@@ -3389,6 +3389,17 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				// the post-write budget_truncated anomaly log fire as before.
 				respBody = respBody[:maxBytes]
 				bufferedBudgetTruncated = true
+				if err := memory.scan(r.Context(), maxBytes); err != nil {
+					if requestClientCanceled(r.Context()) {
+						writeClientCanceled(w)
+						outcomeStatus = strconv.Itoa(resp.StatusCode)
+						outcomeBytes = -1
+						outcomeReason = httpstream.Cancelled
+						return
+					}
+					refuseResponseMemory()
+					return
+				}
 			} else {
 				// Could not fully inspect the response within the configured
 				// scan cap - block fail-closed, matching intercept/reverse.
