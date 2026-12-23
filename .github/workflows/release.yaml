@@ -536,8 +536,11 @@ jobs:
           bind pipelock-init amd64 "$PIPELOCK_INIT_AMD64"
           bind pipelock-init arm64 "$PIPELOCK_INIT_ARM64"
 
-      # Start every container by the digest that ships, while all of it is private.
+      # Start every container by the digest that ships, before any tag that people
+      # use points at it. Only the -staging tags exist yet. The limit also covers
+      # a Docker call that never returns.
       - name: Start the release containers
+        timeout-minutes: 15
         env:
           TAG: ${{ github.ref_name }}
           PIPELOCK_AMD64: ${{ steps.platform-digests.outputs.pipelock_amd64 }}

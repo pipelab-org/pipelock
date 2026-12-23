@@ -12,7 +12,7 @@
 # pipelock-license-service  starts and refuses to serve without its settings.
 #
 # Checking the bytes inside an image says nothing about its entrypoint, user,
-# base image or file modes. This does, before anything is public.
+# base image or file modes. This does, before a tag that people use points at it.
 
 set -euo pipefail
 

@@ -242,6 +242,7 @@ jobs:
 
       # The same start check release-build applies, on the locally built images.
       - name: Start the rehearsal containers
+        timeout-minutes: 15
         env:
           VERSION: ${{ needs.frozen.outputs.version }}
         run: |

@@ -131,8 +131,10 @@ class StartReleaseImage(unittest.TestCase):
         def step(workflow, job, name):
             steps = yaml.safe_load((ROOT / ".github/workflows" / workflow).read_text())["jobs"][job]["steps"]
             names = [s.get("name") for s in steps]
-            return names, names.index(name), steps[names.index(name)]["run"]
-        names, at, run = step("release.yaml", "release-build", "Start the release containers")
+            return names, names.index(name), steps[names.index(name)]
+        names, at, start = step("release.yaml", "release-build", "Start the release containers")
+        run = start["run"]
+        self.assertEqual(start["timeout-minutes"], 15, "a Docker call that never returns must not hold a release")
         self.assertEqual(names[at - 1], "Bind the release images to the frozen bytes")
         for image in ("pipelock", "pipelock-init", "pipelock-license-service"):
             for arch in ("amd64", "arm64"):
@@ -142,10 +144,11 @@ class StartReleaseImage(unittest.TestCase):
         for required_path in ("scripts/start-release-image.sh", "Dockerfile.goreleaser", "Dockerfile.init", "Dockerfile.license-service"):
             self.assertIn(required_path, paths)
         jobs = rehearsal_doc["jobs"]
-        rehearsal = [s["run"] for job in jobs.values() for s in job.get("steps", []) if s.get("name") == "Start the rehearsal containers"]
+        rehearsal = [s for job in jobs.values() for s in job.get("steps", []) if s.get("name") == "Start the rehearsal containers"]
         self.assertEqual(len(rehearsal), 1)
-        self.assertIn("for image in pipelock pipelock-init pipelock-license-service; do", rehearsal[0])
-        self.assertIn("for arch in amd64 arm64; do", rehearsal[0])
+        self.assertEqual(rehearsal[0]["timeout-minutes"], 15)
+        self.assertIn("for image in pipelock pipelock-init pipelock-license-service; do", rehearsal[0]["run"])
+        self.assertIn("for arch in amd64 arm64; do", rehearsal[0]["run"])
 
 
 if __name__ == "__main__":
