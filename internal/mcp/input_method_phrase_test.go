@@ -136,11 +136,12 @@ func TestToolNamePhrase_Transports(t *testing.T) {
 			return calls.Load()
 		},
 		"websocket upstream": func(t *testing.T, line string) int64 {
-			upstream, frames := wsDrainServer(t)
+			upstream, frames, closed := wsDrainServerObserved(t)
 			t.Cleanup(upstream.Close)
 			if err := RunWSProxy(t.Context(), strings.NewReader(line+"\n"), io.Discard, io.Discard, wsURL(upstream), opts(t)); err != nil {
 				t.Fatal(err)
 			}
+			waitForSignal(t, closed, "WebSocket upstream close")
 			return frames.Load()
 		},
 		"http listener": func(t *testing.T, line string) int64 {

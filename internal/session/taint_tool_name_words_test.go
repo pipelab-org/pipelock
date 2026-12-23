@@ -158,6 +158,10 @@ func TestReadNamedOutputToolsAreNotPublish(t *testing.T) {
 		{"plural", "list_step_outputs", id, session.ActionClassRead},
 		{"namespaced", "mcp__ci__get_job_output", id, session.ActionClassRead},
 		{"absent arguments", "get_job_output", "", session.ActionClassRead},
+		{"show verb", "show_job_output", id, session.ActionClassRead},
+		{"describe verb", "describe_job_output", id, session.ActionClassRead},
+		{"view verb", "viewJobOutput", id, session.ActionClassRead},
+		{"show with changing method", "show_job_output", `{"method":"POST"}`, session.ActionClassPublish},
 
 		{"send verb", "send_job_output", id, session.ActionClassPublish},
 		{"put verb", "put_output", id, session.ActionClassPublish},

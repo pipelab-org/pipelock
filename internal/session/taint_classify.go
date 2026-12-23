@@ -533,7 +533,8 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassBrowse, Sensitivity: SensitivityNormal, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
 	}
 
-	if allowRead && (looksLikeReadTool(operation) || category == "read" || category == "list") {
+	if allowRead && (looksLikeReadTool(operation) || category == "read" || category == "list" ||
+		actionclass.ReadsOutputRecords(toolName) && !chains.HasRunEffect(argsJSON)) {
 		return ActionClassification{Class: ActionClassRead, Sensitivity: failSafeSensitivity(opts, pathClass.Confident), ActionRef: targetPath, OverrideRefs: pathClass.OverrideRefs, Confident: pathClass.Confident}
 	}
 
