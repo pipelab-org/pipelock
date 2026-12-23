@@ -55,7 +55,7 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 			return path, "", true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
 		}
 		if source != "" {
-			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run; remove that setting, or run /hooks in Claude Code to see whether another settings file overrides it", source)
+			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run. Run /hooks in Claude Code to check. Removing the setting turns every other hook back on too", source)
 		}
 	}
 	return path, repair, installed, nil
