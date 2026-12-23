@@ -13,6 +13,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"sort"
 	"strconv"
 	"strings"
@@ -277,6 +278,15 @@ func loadCodexSettings(servers []codexMCPServer) ([]codexMCPServer, error) {
 	return loaded, nil
 }
 
+// tomlStrings matches every TOML string form, so that a # left over after
+// removing them starts a comment. The first comment always survives: nothing
+// before it can open a string.
+var tomlStrings = regexp.MustCompile(`(?s)"""(?:\\.|[^\\])*?"""|'''.*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'`)
+
+func hasTOMLComment(data []byte) bool {
+	return bytes.Contains(tomlStrings.ReplaceAll(data, nil), []byte("#"))
+}
+
 // backupCodexConfig keeps comments before either Codex's remove/add or our
 // own TOML rewrite can drop them.
 func backupCodexConfig(out io.Writer) error {
@@ -291,8 +301,8 @@ func backupCodexConfig(out io.Writer) error {
 	if err != nil {
 		return fmt.Errorf("reading Codex config: %w", err)
 	}
-	if !bytes.Contains(data, []byte("#")) {
-		return nil
+	if !hasTOMLComment(data) {
+		return nil // nothing to lose, and an earlier copy may hold comments
 	}
 	backup := path + ".bak"
 	if err := vscodeAtomicWrite(backup, data, filepath.Dir(backup)); err != nil {

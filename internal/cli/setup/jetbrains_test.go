@@ -6,6 +6,7 @@ package setup
 import (
 	"bytes"
 	"encoding/json"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
@@ -1000,7 +1001,8 @@ func wrappedByThisBinaryJSON(t *testing.T) string {
 func TestJetbrainsInstall_RemoteServerWithoutType(t *testing.T) {
 	const native = `{"mcpServers":{"remote":{"url":"https://api.vendor.example/mcp","timeout":60000},` +
 		`"signin":{"url":"https://api.vendor.example/signin","oauth":{"clientId":"public"}},` +
-		`"local":{"command":"node","args":["server.js"]}}}`
+		`"flag":{"url":"https://api.vendor.example/flag","oauth":true},` +
+		`"local":{"command":"node","args":["server.js"],"oauth":{"clientId":"ignored"}}}}`
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	path := filepath.Join(home, ".junie", "mcp", "mcp.json")
@@ -1039,11 +1041,13 @@ func TestJetbrainsInstall_RemoteServerWithoutType(t *testing.T) {
 	if !isWrappedBySelf(servers["local"]) {
 		t.Errorf("local server not wrapped: %v", servers["local"])
 	}
-	if !reflect.DeepEqual(servers["signin"], before.Servers["signin"]) {
-		t.Errorf("sign-in server changed: %v", servers["signin"])
-	}
-	if !strings.Contains(warnings, `skipping server "signin"`) || !strings.Contains(warnings, "own sign-in") {
-		t.Errorf("sign-in server skipped without saying why: %s", warnings)
+	for _, name := range []string{"signin", "flag"} {
+		if !reflect.DeepEqual(servers[name], before.Servers[name]) {
+			t.Errorf("sign-in server %q changed: %v", name, servers[name])
+		}
+		if !strings.Contains(warnings, fmt.Sprintf("skipping server %q: server uses the client's own sign-in", name)) {
+			t.Errorf("sign-in server %q skipped without saying why: %s", name, warnings)
+		}
 	}
 	if servers, _ = run("remove"); !reflect.DeepEqual(servers, before.Servers) {
 		t.Errorf("remove restored %v, want %v", servers, before.Servers)

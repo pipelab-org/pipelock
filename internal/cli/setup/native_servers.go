@@ -107,7 +107,7 @@ func shouldRestoreNativeServer(name string, server map[string]interface{}) (bool
 		return false, nil
 	}
 	if !isRestorableWrapper(server) {
-		return false, fmt.Errorf("restoring server %q: wrapper is missing restoration metadata", name)
+		return false, fmt.Errorf("restoring server %q: install did not write its Pipelock wrapper, so the original is unknown; edit that entry by hand", name)
 	}
 	return true, nil
 }

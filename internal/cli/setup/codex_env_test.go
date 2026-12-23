@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -633,5 +634,41 @@ func TestLoadCodexSettingsWithoutConfig(t *testing.T) {
 	}
 	if _, err := loadCodexSettings(servers); err == nil {
 		t.Fatal("unreadable config accepted")
+	}
+}
+
+func TestHasTOMLComment(t *testing.T) {
+	for contents, want := range map[string]bool{
+		"":                                    false,
+		"a = \"#x\"\nb = '#y'\n":              false,
+		"a = \"\"\"\n# \\\"\"\"\n# x\"\"\"\n": false,
+		"a = '''\n# y\n'''\n":                 false,
+		"a = \"\\\"#x\"\n":                    false,
+		"# note\n":                            true,
+		"a = 1 # don't\nb = 'x'\n":            true,
+		"a = \"#x\" # note\n":                 true,
+		"a = '''\nx\n'''\n# it's \"\"\"\n":    true,
+	} {
+		if got := hasTOMLComment([]byte(contents)); got != want {
+			t.Errorf("%q: comment = %t, want %t", contents, got, want)
+		}
+	}
+}
+
+// A config whose only # is inside a string has no comments to save, so it must
+// not replace an earlier copy that does.
+func TestCodexBackupKeepsEarlierComments(t *testing.T) {
+	t.Setenv("CODEX_HOME", t.TempDir())
+	path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	for _, contents := range []string{"# notes\na = \"#x\"\n", "a = \"#x\"\n"} {
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := backupCodexConfig(io.Discard); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if saved, err := os.ReadFile(filepath.Clean(path + ".bak")); err != nil || !strings.Contains(string(saved), "# notes") {
+		t.Fatalf("earlier comments lost: %q %v", saved, err)
 	}
 }

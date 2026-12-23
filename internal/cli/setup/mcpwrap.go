@@ -112,7 +112,7 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 			serverType = mcpHTTPWrapType
 		}
 	}
-	if oauth, ok := server[opencodeFieldOAuth].(map[string]interface{}); ok && len(oauth) > 0 {
+	if serverType != vsTypeStdio && unsupportedOpenCodeRemoteAuth(server) {
 		return nil, nil, fmt.Errorf("server uses the client's own sign-in, which a wrapped server can't do")
 	}
 
