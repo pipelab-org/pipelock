@@ -271,6 +271,7 @@ func resolveZedTargets(override string) (zedDiscoveryResult, error) {
 		return zedDiscoveryResult{}, err
 	}
 	existing := make([]string, 0, len(candidates))
+	var seen []os.FileInfo
 	for _, p := range candidates {
 		info, statErr := os.Stat(p)
 		if statErr != nil {
@@ -279,9 +280,16 @@ func resolveZedTargets(override string) (zedDiscoveryResult, error) {
 			}
 			return zedDiscoveryResult{}, fmt.Errorf("checking Zed settings path %s: %w", p, statErr)
 		}
-		if info.IsDir() {
+		dir, err := os.Stat(filepath.Dir(p))
+		if err != nil {
+			return zedDiscoveryResult{}, fmt.Errorf("checking Zed settings folder %s: %w", filepath.Dir(p), err)
+		}
+		// Two candidates can be in one folder, reached through a link. A linked
+		// file isn't skipped: writing it replaces the link, not its target.
+		if info.IsDir() || slices.ContainsFunc(seen, func(other os.FileInfo) bool { return os.SameFile(dir, other) }) {
 			continue
 		}
+		seen = append(seen, dir)
 		existing = append(existing, p)
 	}
 

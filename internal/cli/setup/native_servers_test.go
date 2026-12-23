@@ -345,3 +345,46 @@ func TestUnwrapCodexArgsRefusesOptionsAfterURL(t *testing.T) {
 		t.Fatalf("own wrapper: url = %q, err = %v", got, err)
 	}
 }
+
+// Candidates in one linked folder are one file; a linked file is replaced, so
+// the file it pointed at still needs its own wrap.
+func TestZedInstallHandlesLinkedCandidates(t *testing.T) {
+	const contents = `{"context_servers":{"docs":{"command":"docs"}}}`
+	for _, linkFolder := range []bool{true, false} {
+		isolateHome(t)
+		chdirIsolated(t)
+		paths, err := zedDefaultCandidates()
+		if err != nil || len(paths) < 2 {
+			t.Fatalf("candidates %v: %v", paths, err)
+		}
+		link, target := paths[0], paths[1]
+		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(target, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if linkFolder {
+			link, target = filepath.Dir(link), filepath.Dir(target)
+		} else if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		cmd := ZedCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"install"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("linked folder %t: %v\n%s", linkFolder, err, out.String())
+		}
+		for _, path := range paths[:2] {
+			cfg, _, err := readZedConfig(path)
+			if err != nil || !isWrappedBySelf(cfg.Servers["docs"]) {
+				t.Fatalf("linked folder %t: %s not wrapped: %v", linkFolder, path, err)
+			}
+		}
+	}
+}
