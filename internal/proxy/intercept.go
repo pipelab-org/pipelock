@@ -3112,7 +3112,7 @@ func newInterceptHandler(
 		refuseResponseMemory := func() {
 			ic.Logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 			ic.Metrics.RecordTLSResponseBlocked(responseMemoryLayer)
-			_ = interceptEmitResponseReceipt(ic, receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))
 			info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(ic.RequestID)
 			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
 			emitBlockedPostRoundTripOutcome(http.StatusServiceUnavailable, responseMemoryLayer)
