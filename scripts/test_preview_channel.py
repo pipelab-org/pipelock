@@ -80,7 +80,7 @@ class FakeGitHub:
                 if self.latest == rel["tag_name"]:
                     self.latest = max((r["tag_name"] for r in self.rels if not r["draft"] and pc.STABLE.match(r["tag_name"])), key=pc.order)
             return dict(rel)
-        rel.update(draft=body["draft"], prerelease=body["prerelease"])
+        rel.update(body)
         if not body["draft"]:
             self.tags.setdefault(rel["tag_name"], OLD if self.wrong_tag else rel["target_commitish"])
             if self.steals_latest:
@@ -208,6 +208,16 @@ class Publish(unittest.TestCase):
             self.go(gh)
             self.assertEqual((gh.public(), gh.latest), ([TAG, "v3.9.0"], "v3.9.0"), step)
             self.assertEqual(sum(r["tag_name"] == TAG for r in gh.rels), 1, step)
+
+    def test_resumed_draft_gets_current_preview_title_and_notes(self):
+        gh = FakeGitHub()
+        gh.die_at = "upload"
+        with self.assertRaises(Stop):
+            self.go(gh)
+        gh.rels[0].update(name=TAG, body="old notes")
+        self.go(gh)
+        self.assertEqual(gh.rels[0]["name"], f"Preview {TAG[1:]} (test build, not a Stable release)")
+        self.assertEqual(gh.rels[0]["body"], "notes")
 
     def test_running_again_after_success_changes_nothing(self):
         gh = FakeGitHub()

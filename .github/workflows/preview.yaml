@@ -391,7 +391,7 @@ jobs:
           cat > notes.md <<NOTES
           **This is a Preview: a test build of \`main\`, not a Stable release. It may change or break.**
 
-          - **Try it:** [install it beside your Stable copy]($guide#try-one). A Stable install can't switch to a Preview, and refuses to if asked.
+          - **Try it:** [install it beside your Stable copy]($guide#try-one). A Stable install won't download a Preview.
           - **Go back:** [use your Stable copy again, or move this one to a Stable release]($guide#go-back).
           - **Want Stable?** Use the [latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest).
 

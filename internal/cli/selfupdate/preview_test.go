@@ -335,13 +335,14 @@ func TestRunCommand_NamesTheChannel(t *testing.T) {
 	}{
 		{"Preview to Preview", "3.9.1-preview.1", next, []string{"3.9.1-preview.1 (Preview) to v3.9.1-preview.2 (Preview)", "Updated to v3.9.1-preview.2 (Preview)."}, true},
 		{"Preview to Stable", "3.9.1-preview.1", stable, []string{"3.9.1-preview.1 (Preview) to v3.9.1 (Stable)", "This install is on Stable now"}, false},
+		{"Preview to RC", "3.9.1-preview.1", "v3.9.1-rc.1", []string{"v3.9.1-rc.1 (Prerelease)"}, true},
 		{"Stable to Stable", "3.9.0", stable, []string{"from 3.9.0 to v3.9.1?", "Updated to v3.9.1."}, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assets, _ := standardAssets(t, tc.target, testGOOS)
 			opts := baseOptions(newReleaseServer(t, tc.target, assets), writeTargetBinary(t, "OLD"))
 			opts.CurrentVersion, opts.TargetVersion = tc.current, tc.target
-			if tc.target == stable && !tc.stays {
+			if tc.current != "3.9.0" && tc.target != next {
 				opts.ReleaseKeyringHex = strings.Repeat("ab", 32) + "," + opts.ReleaseKeyringHex
 			}
 			cmd := &cobra.Command{}
@@ -361,6 +362,58 @@ func TestRunCommand_NamesTheChannel(t *testing.T) {
 			}
 			if tc.current == "3.9.0" && (strings.Contains(out.String(), "(Stable)") || strings.Contains(out.String(), "Preview")) {
 				t.Fatalf("a Stable install was shown channel words: %q", out.String())
+			}
+		})
+	}
+}
+
+func TestPreviewRefusalJSON(t *testing.T) {
+	const tag = "v3.9.1-preview.2"
+	for _, current := range []string{"3.9.0", "0.0.0-dev.unknown"} {
+		t.Run(current, func(t *testing.T) {
+			opts := baseOptions(newReleaseServer(t, tag, nil), writeTargetBinary(t, "OLD"))
+			opts.CurrentVersion, opts.TargetVersion, opts.JSON = current, tag, true
+			for _, check := range []bool{false, true} {
+				opts.CheckOnly = check
+				cmd := &cobra.Command{}
+				var out strings.Builder
+				cmd.SetOut(&out)
+				err := runCommand(t.Context(), cmd, opts, false)
+				var got struct {
+					Status
+					Error string
+				}
+				if !errors.Is(err, ErrPreviewNotAllowed) || json.Unmarshal([]byte(out.String()), &got) != nil || got.LatestVersion != tag || got.CurrentVersion != current || got.UpdateAvailable || !strings.Contains(got.Error, previewGuideURL) {
+					t.Fatalf("check=%v: err=%v, output=%q", check, err, out.String())
+				}
+			}
+		})
+	}
+}
+
+func TestPreviewCheckHint(t *testing.T) {
+	for _, tc := range []struct{ latest, pin, want, hint string }{
+		{"v3.9.1", "", "Latest:  v3.9.1 (Stable)", "without --check"},
+		{"v3.9.0", "v3.9.0", "Target:  v3.9.0 (Stable)", "without --check"},
+		{"v3.9.0", "", "Latest:  v3.9.0 (Stable)", "No newer release"},
+	} {
+		t.Run(tc.latest+" target="+tc.pin, func(t *testing.T) {
+			var rs *releaseServer
+			if tc.pin != "" {
+				rs = newReleaseServer(t, tc.pin, nil)
+			} else {
+				rs = previewServer(t, tc.latest, []release{{TagName: tc.latest}}, nil)
+			}
+			opts := baseOptions(rs, writeTargetBinary(t, "OLD"))
+			opts.CurrentVersion, opts.TargetVersion, opts.CheckOnly = "3.9.1-preview.1", tc.pin, true
+			cmd := &cobra.Command{}
+			var out strings.Builder
+			cmd.SetOut(&out)
+			if err := runCommand(t.Context(), cmd, opts, false); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), tc.want) || !strings.Contains(out.String(), tc.hint) || strings.Contains(out.String(), "pipelock update") || strings.Contains(out.String(), "latest release") {
+				t.Fatal(out.String())
 			}
 		})
 	}

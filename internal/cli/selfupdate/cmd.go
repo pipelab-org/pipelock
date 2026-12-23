@@ -51,8 +51,8 @@ available for rollback. When downgrading to a release that predates the update c
 the downgraded binary and prints the manual recovery command.
 
 A Preview build (X.Y.Z-preview.N) updates to the newest Preview, or to a Stable
-release once that is newer. A Stable build only ever updates to Stable releases,
-and can't be switched to a Preview.
+release once that is newer. A Stable build never downloads a Preview.
+Rollback restores the saved binary, which may itself be a Preview.
 
 Examples:
   pipelock update --check              # report current vs latest, change nothing
@@ -104,10 +104,20 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 		if err != nil {
 			return emitErr(cmd, opts, st, err)
 		}
-		msg := fmt.Sprintf("Current: %s\nLatest:  %s", labeled(opts, st.CurrentVersion), labeled(opts, st.LatestVersion))
-		if st.UpdateAvailable {
+		preview := cliutil.IsPreviewVersion(opts.CurrentVersion)
+		heading := "Latest"
+		if preview && opts.TargetVersion != "" {
+			heading = "Target"
+		}
+		msg := fmt.Sprintf("Current: %s\n%s:  %s", labeled(opts, st.CurrentVersion), heading, labeled(opts, st.LatestVersion))
+		switch {
+		case preview && (opts.TargetVersion != "" || st.UpdateAvailable):
+			msg += "\nTo install it, run the same command without --check."
+		case preview:
+			msg += "\nNo newer release is available."
+		case st.UpdateAvailable:
 			msg += "\nAn update is available. Run `pipelock update` to install it."
-		} else {
+		default:
 			msg += "\nYou are running the latest release."
 		}
 		return emit(cmd, opts, st, msg)
@@ -136,7 +146,7 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 			return emitErr(cmd, opts, st, err)
 		}
 		msg := fmt.Sprintf("Updated to %s. Previous binary saved at %s.", labeled(opts, st.LatestVersion), st.BackupPath)
-		if cliutil.IsPreviewVersion(opts.CurrentVersion) && !cliutil.IsPreviewVersion(st.LatestVersion) {
+		if cliutil.IsPreviewVersion(opts.CurrentVersion) && !strings.Contains(st.LatestVersion, "-") {
 			msg += "\nThis install is on Stable now and won't be offered Previews."
 		}
 		return emit(cmd, opts, st, msg)
@@ -151,6 +161,8 @@ func labeled(opts *Options, v string) string {
 		return display(v)
 	case cliutil.IsPreviewVersion(v):
 		return display(v) + " (Preview)"
+	case strings.Contains(v, "-"):
+		return display(v) + " (Prerelease)"
 	default:
 		return display(v) + " (Stable)"
 	}
@@ -187,6 +199,10 @@ func emit(cmd *cobra.Command, opts *Options, st *Status, human string) error {
 // emitErr prints status as JSON (with the error) if --json, else returns the
 // error for cobra to render. The status is always whatever state we reached.
 func emitErr(cmd *cobra.Command, opts *Options, st *Status, err error) error {
+	if opts.JSON && errors.Is(err, ErrPreviewNotAllowed) {
+		// The refusal precedes asset lookup, before Check or Run builds a status.
+		st = &Status{CurrentVersion: opts.CurrentVersion, LatestVersion: opts.TargetVersion, TargetPath: opts.TargetPath}
+	}
 	if opts.JSON && st != nil {
 		// Emit best-effort status alongside a non-zero exit via the returned error.
 		_ = printJSONWithError(cmd, st, err)

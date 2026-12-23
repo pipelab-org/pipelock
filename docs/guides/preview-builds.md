@@ -10,7 +10,7 @@ Previews are named after the next patch version and the time of the commit: `vX.
 
 Only people who install one on purpose. `pipelock update` on a Stable install never offers a Preview. Homebrew, container tags, the Helm chart, the GitHub Action's default version and GitHub's "latest release" all stay on Stable.
 
-A Stable install can't switch to a Preview, even if you name one with `--version`. The two are signed by different keys. See [signing key custody](../security/self-update-signing-custody.md#preview-key-custody).
+A Stable install won't download a Preview, even if you name one with `--version`. The two are signed by different keys. See [signing key custody](../security/self-update-signing-custody.md#preview-key-custody).
 
 ## Try one
 
@@ -46,10 +46,10 @@ A Preview moves to whichever is newest: the next Preview, or a Stable release. I
 
 ## Go back
 
-`./pipelock-preview update --rollback` returns to the build you had before the last update. To leave Previews, use your Stable binary again, or name a Stable release:
+`./pipelock-preview update --rollback` restores the saved binary. If you just moved from Preview to Stable, this puts you back on Preview. Run `./pipelock-preview version` to check. Releases before v2.8.0 lack the update command, so follow the manual recovery instructions printed during the downgrade. To leave Previews, use your Stable binary again, or name a Stable release:
 
 ```bash
 ./pipelock-preview update --version vX.Y.Z
 ```
 
-Report problems in a [GitHub issue](https://github.com/pipelab-org/pipelock/issues) with the output of `pipelock version`. Report security problems [privately](../../SECURITY.md).
+Report problems in a [GitHub issue](https://github.com/pipelab-org/pipelock/issues) with the output of `./pipelock-preview version`. Report security problems [privately](../../SECURITY.md).

@@ -26,7 +26,7 @@ pipelock update --insecure-skip-signature   # deprecated no-op (native signature
 
 | Flag | Description |
 |------|-------------|
-| `--check` | Report the current and latest versions and whether an update is available. Makes no changes. Exits 0. |
+| `--check` | Report the current and latest versions and whether an update is available. Makes no changes. Exits 0 on a successful check. |
 | `--version <vX.Y.Z>` | Target a specific release tag instead of the latest. |
 | `--yes`, `-y` | Skip the interactive confirmation prompt. |
 | `--rollback` | Restore the previous binary from the `.bak` backup saved by a prior update. |
@@ -37,7 +37,7 @@ pipelock update --insecure-skip-signature   # deprecated no-op (native signature
 
 A Stable install follows Stable releases only. It is never offered a [Preview](../guides/preview-builds.md), and naming one with `--version` stops with a link to the guide. Stable binaries don't trust the Preview key, so they couldn't install it anyway.
 
-An install that is already a Preview follows whichever is newest, the next Preview or a Stable release, and trusts both keys. It labels each version `(Preview)` or `(Stable)`. Once it installs a Stable release it is a Stable install again.
+An install that is already a Preview follows whichever is newest, the next Preview or a Stable release, and trusts both keys. Human output labels versions `(Preview)` or `(Stable)`. Other prereleases named with `--version` show `(Prerelease)`. Once it installs a Stable release it is a Stable install again.
 
 ## Verification chain
 
