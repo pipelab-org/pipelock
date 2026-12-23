@@ -175,3 +175,110 @@ func TestHookSettingsKeepUserValuesOfAnyType(t *testing.T) {
 		})
 	}
 }
+
+// Settings Pipelock cannot understand stop the command and stay as they were.
+func TestHookSettingsRefuseUnreadableFiles(t *testing.T) {
+	type agent struct {
+		dir, file       string
+		install, remove func() *cobra.Command
+	}
+	claude := agent{".claude", "settings.json", claudeSetupCmd, claudeRemoveCmd}
+	cursor := agent{".cursor", "hooks.json", cursorInstallCmd, cursorRemoveCmd}
+	for _, tc := range []struct {
+		name, contents string
+		agent          agent
+	}{
+		{"claude not an object", `null`, claude},
+		{"claude group is a string", `{"hooks":{"PreToolUse":["x"]}}`, claude},
+		{"claude hook is a string", `{"hooks":{"PreToolUse":[{"hooks":["x"]}]}}`, claude},
+		{"cursor version is a string", `{"version":"1","hooks":{}}`, cursor},
+		{"cursor hooks is a string", `{"version":1,"hooks":"x"}`, cursor},
+		{"cursor hook is a string", `{"version":1,"hooks":{"stop":["x"]}}`, cursor},
+		{"cursor legacy hook is a string", `{"hooks":["x"]}`, cursor},
+		{"cursor legacy event is a number", `{"hooks":[{"event":1,"command":"x"}]}`, cursor},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.Mkdir(tc.agent.dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(tc.agent.dir, tc.agent.file)
+			if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for name, cmd := range map[string]*cobra.Command{"install": tc.agent.install(), "remove": tc.agent.remove()} {
+				cmd.SetOut(&bytes.Buffer{})
+				cmd.SetErr(&bytes.Buffer{})
+				cmd.SetArgs([]string{"--project"})
+				if err := cmd.Execute(); err == nil {
+					t.Errorf("%s accepted %s", name, tc.contents)
+				}
+			}
+			if got := readHookSettingsTestFile(t, path); string(got) != tc.contents {
+				t.Errorf("file changed to %s", got)
+			}
+		})
+	}
+}
+
+func TestClaudeSettingsKeepNullGroup(t *testing.T) {
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(".claude", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const existing = `{"hooks":{"PreToolUse":[null,{"matcher":"Bash","hooks":[{"type":"command","command":"user-check"}]}]}}`
+	path := filepath.Join(".claude", "settings.json")
+	if err := os.WriteFile(path, []byte(existing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	runHookSettingsCommand(t, claudeSetupCmd(), "--project")
+	runHookSettingsCommand(t, claudeRemoveCmd(), "--project")
+	requireHookJSONEqual(t, readHookSettingsTestFile(t, path), existing)
+}
+
+func TestClaudeHookFailurePolicy(t *testing.T) {
+	const hook = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook%s"%s}]}]}}`
+	fill := func(args, field string) string {
+		return strings.Replace(strings.Replace(hook, "%s", args, 1), "%s", field, 1)
+	}
+	for _, tc := range []struct {
+		name, contents, repair string
+		link                   string
+		installed, wantErr     bool
+	}{
+		{name: "missing file"},
+		{name: "other hooks only", contents: strings.Replace(fill("", ""), "pipelock claude hook", "user-check", 1)},
+		{name: "blocks on failure", contents: fill("", `,"onFailure":"block"`), installed: true},
+		{name: "no failure setting", contents: fill("", ""), installed: true, repair: "pipelock claude setup --project"},
+		{name: "continue on failure", contents: fill("", `,"onFailure":"continue"`), installed: true, repair: "pipelock claude setup --project"},
+		{name: "config path kept", contents: fill(" --config /etc/pipelock/p.yaml", ""), installed: true, repair: "pipelock claude setup --project --config /etc/pipelock/p.yaml"},
+		{name: "symlinked settings", contents: fill("", ""), link: "real.json", installed: true, repair: "pipelock claude setup --project"},
+		{name: "dangling symlink", link: "gone.json", wantErr: true},
+		{name: "empty file", contents: " ", wantErr: true},
+		{name: "malformed", contents: "{", wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.Mkdir(".claude", 0o750); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(".claude", "settings.json")
+			target := path
+			if tc.link != "" {
+				target = filepath.Join(".claude", tc.link)
+				if err := os.Symlink(tc.link, path); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			if tc.contents != "" {
+				if err := os.WriteFile(target, []byte(strings.TrimSpace(tc.contents)), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got, repair, installed, err := ClaudeHookFailurePolicy(true)
+			if got != path || repair != tc.repair || installed != tc.installed || (err != nil) != tc.wantErr {
+				t.Fatalf("got path %q repair %q installed %t err %v", got, repair, installed, err)
+			}
+		})
+	}
+}
