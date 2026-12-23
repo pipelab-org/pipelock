@@ -1,0 +1,205 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Secretless pull-request rehearsal for the Preview build pipeline.
+# Mirrors release-rehearsal.yaml so pull_request workflows never reference
+# custom secrets (scripts/release-audit.sh). Builds the frozen binaries,
+# packages archives, runs the receipt check, and signs with a throwaway key
+# without write permissions or any published release.
+name: Preview rehearsal
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/preview.yaml
+      - .github/workflows/preview-rehearsal.yaml
+      - scripts/preview_channel.py
+      - scripts/preview-sign.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: preview-rehearsal-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      tag: ${{ steps.version.outputs.tag }}
+    steps:
+      - name: Pick a rehearsal Preview version
+        id: version
+        run: |
+          set -euo pipefail
+          version="0.0.0-preview.$(date -u +%Y%m%d%H%M)"
+          printf 'version=%s\ntag=v%s\n' "$version" "$version" | tee -a "$GITHUB_OUTPUT"
+
+  frozen:
+    needs: [plan]
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      label: preview-rehearsal
+
+  package:
+    needs: [plan, frozen]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      dist_artifact_id: ${{ steps.dist.outputs.artifact-id }}
+      archive_artifact_id: ${{ steps.receipt-archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - name: Install and verify GoReleaser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GORELEASER_VERSION: v2.15.4
+          GORELEASER_LINUX_AMD64_SHA256: aae00c71a4a6d55e08cce9273a1516bdce33c1e07cffb7e502fa6fec4377dede
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/goreleaser-${GORELEASER_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$GORELEASER_VERSION" \
+            --repo goreleaser/goreleaser \
+            --pattern goreleaser_Linux_x86_64.tar.gz \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$GORELEASER_LINUX_AMD64_SHA256" \
+            "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
+          tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
+          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          test "$got" = "${GORELEASER_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Require exact frozen artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.frozen.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::frozen artifact ID missing or malformed: '$ARTIFACT_ID'"; exit 1; }
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.frozen.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      - name: Package the frozen binaries
+        env:
+          PIPELOCK_SNAPSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
+          IMAGE_NAMESPACE: ghcr.io/preview-builds-no-images
+          LICENSE_PUBLIC_KEY: ''
+          RULES_KEYRING_HEX: ''
+          RELEASE_KEYRING_HEX: ''
+        run: |
+          set -euo pipefail
+          GOVERSION="$(go env GOVERSION)"
+          export GOVERSION
+          goreleaser release --snapshot --clean --skip=publish,sign,sbom,announce,validate,docker,homebrew
+
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: dist
+        with:
+          name: preview-rehearsal-dist-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: receipt-archive
+        with:
+          name: packaged-linux-amd64-preview-rehearsal-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/pipelock_${{ needs.plan.outputs.version }}_linux_amd64.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  receipts:
+    needs: [plan, frozen, package]
+    uses: ./.github/workflows/receipt-check.yaml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      label: preview-rehearsal
+      frozen_artifact_id: ${{ needs.frozen.outputs.artifact_id }}
+      freeze_attempt: ${{ needs.frozen.outputs.attempt }}
+      archive_artifact_id: ${{ needs.package.outputs.archive_artifact_id }}
+
+  rehearse:
+    needs: [plan, frozen, package, receipts]
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - name: Require exact dist artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.package.outputs.dist_artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::dist artifact ID missing or malformed: '$ARTIFACT_ID'"; exit 1; }
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.dist_artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+
+      - name: Sign with a throwaway key and check who trusts it
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+          CHECKED_ARCHIVE: ${{ needs.receipts.outputs.archive_sha256 }}
+        run: |
+          set -euo pipefail
+          scripts/preview-sign.sh dist
+          echo "Rehearsal of \`$TAG\`: built, checked and signed. Nothing was published." >> "$GITHUB_STEP_SUMMARY"

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -67,7 +68,11 @@ func (o *Options) verifyPublisherSignature(ctx context.Context, dir, tagName str
 }
 
 // releaseWorkflowIdentities lists the exact signer identities accepted for tag.
+// A Preview and a release never accept each other's workflow.
 func releaseWorkflowIdentities(tagName string) []string {
+	if isPreviewVersion(tagName) {
+		return []string{previewWorkflowIdentity}
+	}
 	return []string{
 		fmt.Sprintf(releaseWorkflowIdentity, tagName),
 		fmt.Sprintf(orgReleaseWorkflowIdentity, tagName),
@@ -334,4 +339,19 @@ func copyFile(src, dst string) error {
 		return fmt.Errorf("renaming into place: %w", err)
 	}
 	return nil
+}
+
+// keyringFor returns the embedded keys allowed to sign tag. A Preview build's
+// keyring is its Preview key followed by the Stable keys (scripts/preview-sign.sh
+// enforces that). The Preview key may sign only Previews: whoever holds it must
+// not be able to hand a Preview user something labelled as a Stable release.
+func (o *Options) keyringFor(tag string) string {
+	if !isPreviewVersion(o.CurrentVersion) || isPreviewVersion(tag) {
+		return o.ReleaseKeyringHex
+	}
+	first, stable, _ := strings.Cut(o.ReleaseKeyringHex, ",")
+	if raw, err := hex.DecodeString(strings.TrimSpace(first)); err != nil || len(raw) != ed25519.PublicKeySize {
+		return o.ReleaseKeyringHex
+	}
+	return stable
 }

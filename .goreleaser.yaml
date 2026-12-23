@@ -1,5 +1,10 @@
 version: 2
 
+# A Preview tag is never "the previous release": Stable's notes start from the last Stable.
+git:
+  ignore_tags:
+    - 'v*-preview.*'
+
 before:
   hooks:
     - go mod tidy
