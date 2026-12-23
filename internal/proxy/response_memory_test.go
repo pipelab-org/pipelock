@@ -663,7 +663,7 @@ func TestResponseMemoryDeliveryKeepsOtherLimits(t *testing.T) {
 		t.Fatalf("capacity cutoff extended to %v", last)
 	}
 	w.deadlines = nil
-	if err := flushResponseBeforeOutcome(w, request(ctx), cfg); !errors.Is(err, ael.ErrCapacity) {
+	if err := l.flush(w, request(ctx), cfg); !errors.Is(err, ael.ErrCapacity) {
 		t.Fatalf("flush after capacity stop returned %v", err)
 	}
 	if len(w.deadlines) != 0 {
@@ -986,4 +986,21 @@ func TestResponseMemoryOverflowFreesItsOldCharge(t *testing.T) {
 		}
 		requireNoResponseCharges(t, q)
 	})
+}
+
+// Without a memory limit, a capacity stop leaves the final flush as it was.
+func TestResponseMemoryUnchargedFlush(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(t.Context())
+	cancel(ael.ErrCapacity)
+	w := httptest.NewRecorder()
+	if err := flushResponseBeforeOutcome(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), config.Defaults()); err != nil || !w.Flushed {
+		t.Fatalf("flushed = %t, err = %v", w.Flushed, err)
+	}
+}
+
+func TestResponseMemoryLargeShareRoundsDown(t *testing.T) {
+	q, lease := newTestResponseQueue(32<<20+1, 0)
+	if share := int64(24 << 20); !q.fits(lease(), share) || q.fits(lease(), share+1) {
+		t.Fatal("large buffers may use three quarters of the allowance and no more")
+	}
 }

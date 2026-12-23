@@ -3979,7 +3979,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// A successful Write may leave bytes buffered in net/http.
 			// Observe the flush before releasing the body or awarding clean credit.
 			if deliveryErr == nil {
-				deliveryErr = flushResponseBeforeOutcome(w, r, cfg)
+				deliveryErr = memory.flush(w, r, cfg)
 				bufferedFlushed = deliveryErr == nil
 			}
 			if deliveryErr != nil {

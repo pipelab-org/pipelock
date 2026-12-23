@@ -134,7 +134,7 @@ func (q *responseQueue) fits(l *responseLease, size int64) bool {
 	if l.large() {
 		size -= l.held
 	}
-	return size <= q.readLimit-q.readLimit/4-q.largeUsed
+	return size <= q.readLimit/4*3-q.largeUsed
 }
 
 func (l *responseLease) large() bool { return l.held > responseReadStep }
@@ -300,6 +300,20 @@ func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *con
 	before := func() { l.client(time.Now().Add(clientIdleTimeout(cfg))) }
 	before() // headers may be flushed ahead of the body
 	return &pacedWriter{ResponseWriter: w, before: before, after: func() { l.client(time.Time{}) }}
+}
+
+// flush reports whether a charged body reached the client. A capacity stop has
+// already cut the connection off, so its deadline isn't renewed to flush.
+func (l *responseLease) flush(w http.ResponseWriter, r *http.Request, cfg *config.Config) error {
+	if cause := context.Cause(r.Context()); isNativeCapacityStop(cause) {
+		return cause
+	}
+	err := flushResponseBeforeOutcome(w, r, cfg)
+	if cause := context.Cause(r.Context()); isNativeCapacityStop(cause) {
+		_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
+		return cause
+	}
+	return err
 }
 
 // pacedWriter arms the deadline only while it writes. HTTP/2 resets a stream
