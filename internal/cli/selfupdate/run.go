@@ -143,6 +143,10 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 		return st, ErrUpToDate
 	}
 
+	if o.confirmedVersion != "" && rel.TagName != o.confirmedVersion {
+		return st, fmt.Errorf("you confirmed %s, but %s is available now; run the update again", o.confirmedVersion, rel.TagName)
+	}
+
 	// Writability gate FIRST — never start a destructive flow we can't finish.
 	if err := checkWritable(o.TargetPath); err != nil {
 		return st, err

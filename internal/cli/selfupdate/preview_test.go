@@ -13,6 +13,7 @@ import (
 	"os"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 )
 
@@ -144,45 +145,51 @@ func TestRun_PreviewReleaseLookupErrorsChangeNothing(t *testing.T) {
 	}
 }
 
-// The prompt names one version. A Stable release that appears before the answer
-// must not be installed instead, because it would end the Preview.
-func TestRunCommand_InstallsTheVersionThePromptShowed(t *testing.T) {
+// The prompt names one version. If another is newest by the time the answer comes,
+// nothing is installed: a Stable release in its place would end the Preview.
+func TestRunCommand_StopsWhenTheReleaseIsNotTheOneShown(t *testing.T) {
 	const shown = "v3.9.1-preview.2"
-	assets, _ := standardAssets(t, shown, testGOOS)
+	assets, _ := standardAssets(t, "v3.9.1", testGOOS)
 	target := writeTargetBinary(t, "OLD")
 	rs := previewServer(t, "v3.9.0", []release{{TagName: shown}}, assets)
-	var asked []string
-	inner := rs.srv.Config.Handler
+	later := previewServer(t, "v3.9.1", []release{{TagName: "v3.9.1"}, {TagName: shown}}, assets)
+	var lists atomic.Int32
+	first, second := rs.srv.Config.Handler, later.srv.Config.Handler
 	rs.srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		asked = append(asked, r.URL.Path)
-		if strings.HasSuffix(r.URL.Path, "/releases/tags/"+shown) {
-			rel := release{TagName: shown}
-			for name := range assets {
-				rel.Assets = append(rel.Assets, struct {
-					Name string `json:"name"`
-					URL  string `json:"browser_download_url"`
-				}{name, "http://" + r.Host + "/dl/" + name})
-			}
-			_ = json.NewEncoder(w).Encode(rel)
+		if strings.HasSuffix(r.URL.Path, "/releases") {
+			lists.Add(1)
+		}
+		if lists.Load() > 1 {
+			second.ServeHTTP(w, r)
 			return
 		}
-		inner.ServeHTTP(w, r)
+		first.ServeHTTP(w, r)
 	})
 	opts := baseOptions(rs, target)
 	opts.CurrentVersion = "3.9.1-preview.1"
-	opts.AssumeYes = false
 	cmd := Cmd()
 	cmd.SetIn(strings.NewReader("y\n"))
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(io.Discard)
-	if err := runCommand(context.Background(), cmd, opts, false); err != nil {
-		t.Fatalf("update: %v", err)
+	err := runCommand(context.Background(), cmd, opts, false)
+	if err == nil || !strings.Contains(err.Error(), "v3.9.1 is available now") {
+		t.Fatalf("err = %v, want a stop naming the new version", err)
 	}
-	if string(readT(target)) == "OLD" {
-		t.Fatal("nothing was installed")
+	if string(readT(target)) != "OLD" {
+		t.Fatal("a version that was not shown was installed")
 	}
-	if !slices.ContainsFunc(asked, func(p string) bool { return strings.HasSuffix(p, "/releases/tags/"+shown) }) {
-		t.Fatalf("the shown version was not the one requested: %v", asked)
+}
+
+func TestFetchRelease_NamedVersionMustBeTheOneReturned(t *testing.T) {
+	assets, _ := standardAssets(t, "v3.8.0", testGOOS)
+	target := writeTargetBinary(t, "OLD")
+	opts := baseOptions(newReleaseServer(t, "v3.8.0", assets), target)
+	opts.CurrentVersion, opts.TargetVersion = "3.9.0", "v3.9.1"
+	if _, err := opts.Run(context.Background()); !errors.Is(err, ErrInvalidReleaseTag) {
+		t.Fatalf("err = %v, want ErrInvalidReleaseTag", err)
+	}
+	if string(readT(target)) != "OLD" {
+		t.Fatal("another version was installed")
 	}
 }
 

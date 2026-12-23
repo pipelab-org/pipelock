@@ -159,6 +159,9 @@ type Options struct {
 	CurrentVersion string
 	// TargetVersion pins a specific tag (e.g. "v2.7.0"). Empty = latest.
 	TargetVersion string
+	// confirmedVersion is the version the prompt showed. Run stops if the
+	// release it finds is another one. Empty = no prompt.
+	confirmedVersion string
 	// GOOS / GOARCH select the asset. Default: runtime values.
 	GOOS, GOARCH string
 
@@ -316,6 +319,9 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 	}
 	if !cliutil.IsProductReleaseTag(rel.TagName) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidReleaseTag, rel.TagName)
+	}
+	if o.TargetVersion != "" && rel.TagName != o.TargetVersion {
+		return nil, fmt.Errorf("%w: asked for %q, got %q", ErrInvalidReleaseTag, o.TargetVersion, rel.TagName)
 	}
 	if o.TargetVersion == "" && !isPreviewVersion(o.CurrentVersion) && isPreviewVersion(rel.TagName) {
 		return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
