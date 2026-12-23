@@ -230,18 +230,18 @@ For the Helm chart, start with at least a 256Mi limit and a 160Mi request. With 
 
 #### Large buffered responses
 
-Scanning a large response needs far more memory than the response itself, so `pipelock run` keeps to a memory limit and makes large responses take turns.
+Scanning a large response needs far more memory than the response itself, so `pipelock run` uses a memory limit to make large responses take turns.
 
-- If you set `GOMEMLIMIT`, that value is used. Otherwise, on Linux, the proxy takes the smallest memory limit set on its cgroup or a parent and leaves some room outside the Go heap: a quarter of the limit up to 64 MiB, or 10% if that's more. The room is mostly for kernel socket buffers, which count against a container. Startup prints the limit in use.
+- If you set `GOMEMLIMIT`, that value is used. Otherwise, on Linux, the proxy looks for its cgroup and its parents under `/sys/fs/cgroup` and uses the smallest finite limit it finds and leaves some room outside the Go heap: a quarter of the limit up to 64 MiB, or 10% if that's more. The room is mostly for kernel socket buffers, which count against a container. Startup prints the limit in use.
 - With no limit set, nothing queues.
 - A standalone `pipelock mcp proxy` doesn't read the cgroup limit or queue responses.
 
 Fetch, forward, intercepted CONNECT and reverse proxy responses share the queue. The first 64 KiB of a response never waits. Beyond that:
 
-- **Arriving:** a response is charged only for the buffer it has filled so far, so a slow download doesn't hold up the others.
-- **Scanning:** once the body is complete, its scan is charged 12 bytes for each body byte. Scans run in arrival order, and one that is larger than the whole allowance runs alone.
+- **Arriving:** the ordinary read is charged as its buffer capacity grows. Smaller reads that fit can pass larger ones. If all buffer holders are waiting for more space, one can continue growing beyond the allowance until it finishes. Structured and size-exempt continuations retain their existing separate buffering quotas.
+- **Scanning:** once the body is complete, its scan is charged 12 bytes for each body byte. Scans queue in the order they request space, and one that is larger than the whole allowance runs alone.
 
-A response that waits longer than `fetch_proxy.timeout_seconds` is refused with HTTP 503, a transient retry hint and a `response_memory` receipt. Response size limits and size exemptions are unchanged, and streamed responses don't queue.
+Memory admission uses `fetch_proxy.timeout_seconds` as a waiting budget and can end sooner at the upstream request deadline. Admission timeout returns HTTP 503, a transient retry hint and a `response_memory` block receipt when recording is enabled. Response size limits and size exemptions are unchanged. Streamed responses and buffering for authenticated-artifact verification are outside this queue.
 
 We measured a Linux/amd64 development build on December 23, 2026 with Go 1.27.4 on a 12-thread Core i7-10750H, default detection, required receipts and swap off. The table shows the slowest of the concurrent 9 MiB text responses, in seconds. Every response matched the original.
 

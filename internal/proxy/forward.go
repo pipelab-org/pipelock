@@ -3308,8 +3308,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// HTML / model output), which violates fail-closed in spirit.
 		var memory responseLease
 		defer memory.release()
-		respBody, readErr := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
-		if errors.Is(readErr, errResponseMemory) {
+		refuseResponseMemory := func() {
 			p.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 			p.metrics.RecordBlocked(fwdRespHost, responseMemoryLayer, time.Since(start), agentLabel)
 			emitForwardReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "forward", Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent})
@@ -3317,6 +3316,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = responseMemoryLayer
+		}
+		respBody, readErr := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			refuseResponseMemory()
 			return
 		}
 		bufferedBudgetTruncated := false
@@ -3340,7 +3343,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxBytes && !budgetLimited && !structuredEncodingBlocked && !fwdRespSizeExempt {
-			full, inspection, release := p.sizeExemptScanBudget.readStructuredAdmitted(r.Context(), respBody, resp.Body, cfg, maxBytes, &memory)
+			full, inspection, release, admissionErr := p.sizeExemptScanBudget.readStructuredAdmitted(r.Context(), respBody, resp.Body, cfg, maxBytes, &memory)
+			if errors.Is(admissionErr, errResponseMemory) {
+				refuseResponseMemory()
+				return
+			}
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), p.logger, actx, r.Context().Err())
 				if !p.v3ReceiptsEnabled() {
@@ -3466,6 +3473,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					var releaseSizeExemptScan sizeExemptScanRelease
 					respBody, releaseSizeExemptScan, scanFailure = p.sizeExemptScanBudget.readSizeExemptAdmitted(r.Context(), fwdRespHost, respBody, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(cfg, resp.Header, false), &memory)
 					if scanFailure != nil {
+						if errors.Is(scanFailure.Err, errResponseMemory) {
+							refuseResponseMemory()
+							return
+						}
 						if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 							logRequestFailure(r.Context(), p.logger, actx, scanFailure.Err)
 							if !p.v3ReceiptsEnabled() {

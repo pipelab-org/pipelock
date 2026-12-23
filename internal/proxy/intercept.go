@@ -3109,14 +3109,17 @@ func newInterceptHandler(
 		// Buffer response for scanning (scan-then-send, fail-closed).
 		var memory responseLease
 		defer memory.release()
-		respBody, readErr := interceptSizeExemptScanBudget(ic).readResponse(r.Context(), resp, maxResp, ic.Config, &memory)
-		if errors.Is(readErr, errResponseMemory) {
+		refuseResponseMemory := func() {
 			ic.Logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 			ic.Metrics.RecordTLSResponseBlocked(responseMemoryLayer)
 			_ = interceptEmitResponseReceipt(ic, receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})
 			info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(ic.RequestID)
 			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
 			emitBlockedPostRoundTripOutcome(http.StatusServiceUnavailable, responseMemoryLayer)
+		}
+		respBody, readErr := interceptSizeExemptScanBudget(ic).readResponse(r.Context(), resp, maxResp, ic.Config, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			refuseResponseMemory()
 			return
 		}
 		if readErr != nil {
@@ -3150,7 +3153,11 @@ func newInterceptHandler(
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxResp && !structuredEncodingBlocked && !isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains) {
-			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredAdmitted(r.Context(), respBody, resp.Body, ic.Config, maxResp, &memory)
+			full, inspection, release, admissionErr := interceptSizeExemptScanBudget(ic).readStructuredAdmitted(r.Context(), respBody, resp.Body, ic.Config, maxResp, &memory)
+			if errors.Is(admissionErr, errResponseMemory) {
+				refuseResponseMemory()
+				return
+			}
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
 				writeClientCanceled(w)
@@ -3247,6 +3254,10 @@ func newInterceptHandler(
 				var releaseSizeExemptScan sizeExemptScanRelease
 				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readSizeExemptAdmitted(r.Context(), ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true), &memory)
 				if scanFailure != nil {
+					if errors.Is(scanFailure.Err, errResponseMemory) {
+						refuseResponseMemory()
+						return
+					}
 					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
 						writeClientCanceled(w)

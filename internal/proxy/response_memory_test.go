@@ -8,6 +8,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -27,7 +28,7 @@ func newTestResponseQueue(reads, scans int64) (*responseQueue, func() *responseL
 
 func requireNoResponseCharges(t *testing.T, q *responseQueue) {
 	t.Helper()
-	if q.readUsed != 0 || q.scanUsed != 0 || q.busy != 0 || len(q.reads) != 0 || len(q.scans) != 0 {
+	if q.readUsed != 0 || q.scanUsed != 0 || q.busy != 0 || q.overflow != nil || len(q.reads) != 0 || len(q.scans) != 0 {
 		t.Fatalf("leaked: reads %d scans %d busy %d waiting %d/%d", q.readUsed, q.scanUsed, q.busy, len(q.reads), len(q.scans))
 	}
 }
@@ -93,6 +94,20 @@ func TestResponseMemoryReadersNeverDeadlock(t *testing.T) {
 		synctest.Wait()
 		if len(done) != 1 || <-done != "first" {
 			t.Fatal("the oldest reader must continue when all of them wait")
+		}
+		// The same reader must finish crossing the limit before another
+		// builds up its own overshoot.
+		go grow("first again", first, 18)
+		synctest.Wait()
+		if len(done) != 1 {
+			t.Fatal("neither reader could continue")
+		}
+		if name := <-done; name != "first again" || q.readUsed != 23 {
+			used := q.readUsed
+			second.release()
+			synctest.Wait()
+			first.release()
+			t.Fatalf("read overrun went to %q with %d bytes held", name, used)
 		}
 		first.release()
 		synctest.Wait()
@@ -168,6 +183,7 @@ func TestResponseMemoryRead(t *testing.T) {
 		{"declared", large, large, 2 * large},
 		{"chunked", large, -1, 2 * large},
 		{"declared is stale and long", large, large + 1, 2 * large},
+		{"declared is maximum", large, math.MaxInt64, 2 * large},
 		{"declared is stale and short", large, 2*responsePrefix + 1, 2 * large},
 		{"at the cap", large, -1, large},
 		{"over the cap", 2 * large, -1, large},
@@ -224,10 +240,29 @@ func TestResponseMemoryContinuations(t *testing.T) {
 					}
 					return l
 				}
-				l := reach()
-				full, view, release := b.readStructuredAdmitted(ctx, nil, strings.NewReader(doc), cfg, size, l)
+				l := &responseLease{}
+				cfg.FetchProxy.TimeoutSeconds = 1
+				origin := strings.NewReader(doc)
+				prefix, err := b.readResponse(ctx, &http.Response{Body: io.NopCloser(origin)}, 1024, cfg, l)
+				if err != nil || l.held != 0 || l.scanning != 0 {
+					t.Fatalf("small ordinary read held a charge: %v", err)
+				}
+				if refuse == "disconnect" {
+					time.AfterFunc(time.Second/2, cancel)
+				}
+				full, view, release, admissionErr := b.readStructuredAdmitted(ctx, prefix, origin, cfg, 1024, l)
 				if refuse == "" && (view == nil || string(full) != doc || l.scanning != int64(len(doc))*responseScanCost) || refuse != "" && view != nil {
 					t.Fatalf("structured view %v scan charge %d", view != nil, l.scanning)
+				}
+				var wantErr error
+				switch refuse {
+				case "timeout":
+					wantErr = errResponseMemory
+				case "disconnect":
+					wantErr = context.Canceled
+				}
+				if !errors.Is(admissionErr, wantErr) {
+					t.Fatalf("structured admission error = %v, want %v", admissionErr, wantErr)
 				}
 				release()
 				l.release()
@@ -316,19 +351,35 @@ func TestResponseMemoryDelivery(t *testing.T) {
 }
 
 func TestResponseMemoryRefusal(t *testing.T) {
-	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading"} {
+	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading", "forward structured", "forward size exempt"} {
 		t.Run(surface, func(t *testing.T) {
 			q := &responseQueue{busy: 1, readLimit: 1 << 20, scanUsed: 1, scanLimit: 1}
 			if surface == "forward while reading" {
 				q = &responseQueue{busy: 1, readUsed: 1, readLimit: 1}
 			}
+			const ordinaryCap = 1 << 20
+			continuation := surface == "forward structured" || surface == "forward size exempt"
+			if continuation {
+				q = &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1 + (ordinaryCap+1)*responseScanCost}
+			}
 			old := processResponses.Swap(q)
 			defer processResponses.Store(old)
 			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/plain")
+				if continuation {
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, `{"data":"`+strings.Repeat("garden ", ordinaryCap/6)+`"}`)
+					return
+				}
 				_, _ = w.Write(bytes.Repeat([]byte("a"), 4*responsePrefix))
 			})
 			configure := func(cfg *config.Config) {
+				if continuation {
+					cfg.FetchProxy.MaxResponseMB = 1
+					if surface == "forward size exempt" {
+						cfg.ResponseScanning.SizeExemptDomains = []string{"127.0.0.1"}
+					}
+				}
 				cfg.FetchProxy.TimeoutSeconds = 1
 				cfg.FlightRecorder.RequireReceipts = true
 				cfg.ForwardProxy.Enabled = true

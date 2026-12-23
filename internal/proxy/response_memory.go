@@ -51,6 +51,7 @@ type responseQueue struct {
 	// busy counts responses that hold body bytes and aren't waiting for room
 	// to read more. Each one finishes without needing the read allowance.
 	busy         int
+	overflow     *responseLease // sole response allowed to grow beyond the read allowance
 	reads, scans []*responseWait
 }
 
@@ -86,8 +87,11 @@ func (q *responseQueue) settle() {
 	// waiting, none can finish and free its bytes, so the oldest goes on.
 	q.reads = slices.DeleteFunc(q.reads, func(w *responseWait) bool {
 		grow := w.size - w.lease.held
-		if q.busy != 0 && grow > q.readLimit-q.readUsed {
-			return false
+		if grow > q.readLimit-q.readUsed {
+			if q.busy != 0 {
+				return false
+			}
+			q.overflow = w.lease
 		}
 		q.readUsed += grow
 		q.busy++
@@ -99,6 +103,9 @@ func (q *responseQueue) settle() {
 
 // wait queues for size bytes on one allowance and blocks until granted.
 func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size int64) error {
+	if errors.Is(ctx.Err(), context.Canceled) {
+		return ctx.Err()
+	}
 	q := l.queue
 	reading := line == &q.reads
 	w := &responseWait{lease: l, size: size, ready: make(chan struct{})}
@@ -106,11 +113,20 @@ func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size in
 	if reading && l.held > 0 {
 		q.busy--
 	}
-	*line = append(*line, w)
+	if reading && q.overflow == l {
+		// Keep the deadlock escape with this response until it finishes.
+		// Rotating the escape would let every stalled reader grow over budget.
+		*line = slices.Insert(*line, 0, w)
+	} else {
+		*line = append(*line, w)
+	}
 	q.settle()
 	q.mu.Unlock()
 	select {
 	case <-w.ready:
+		if errors.Is(ctx.Err(), context.Canceled) {
+			return ctx.Err()
+		}
 		return nil
 	default:
 	}
@@ -128,6 +144,9 @@ func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size in
 	start := time.Now()
 	select {
 	case <-w.ready:
+		if errors.Is(caller.Err(), context.Canceled) {
+			return caller.Err()
+		}
 		if l.patience > 0 {
 			l.patience = max(1, l.patience-time.Since(start))
 		}
@@ -191,6 +210,9 @@ func (l *responseLease) release() {
 		q.busy--
 	}
 	l.scanning, l.held = 0, 0
+	if q.overflow == l {
+		q.overflow = nil
+	}
 	q.settle()
 	q.mu.Unlock()
 }
@@ -198,13 +220,10 @@ func (l *responseLease) release() {
 // readResponse reads up to capBytes and one probe byte, then takes the scan
 // charge for what it read. The first 64 KiB never waits.
 func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Response, capBytes int64, cfg *config.Config, l *responseLease) ([]byte, error) {
-	if b.responses == nil || capBytes <= responsePrefix {
+	if b.responses == nil {
 		return io.ReadAll(io.LimitReader(resp.Body, capBytes+1))
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, responsePrefix+1))
-	if err != nil || len(body) <= responsePrefix {
-		return body, err
-	}
+	l.finishScan()
 	if l.queue == nil {
 		l.queue = b.responses
 		l.patience = time.Duration(max(0, cfg.FetchProxy.TimeoutSeconds)) * time.Second
@@ -212,7 +231,10 @@ func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Resp
 			l.deadline, _ = resp.Request.Context().Deadline()
 		}
 	}
-	l.finishScan()
+	body, err := io.ReadAll(io.LimitReader(resp.Body, min(capBytes, responsePrefix)+1))
+	if err != nil || capBytes <= responsePrefix || len(body) <= responsePrefix {
+		return body, err
+	}
 	body, err = l.readAll(ctx, resp.Body, body, resp.ContentLength, capBytes+1)
 	if err != nil {
 		return body, err
@@ -226,8 +248,8 @@ func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, d
 	for have := int64(len(body)); have < limit; have = int64(len(body)) {
 		if len(body) == cap(body) {
 			size := 2 * have
-			if declared >= have {
-				size = min(size, declared+1) // one spare byte to see EOF
+			if declared >= have && declared < size {
+				size = declared + 1 // one spare byte to see EOF
 			}
 			size = min(size, limit)
 			if size > l.held {
@@ -253,14 +275,16 @@ func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, d
 
 // readStructuredAdmitted drops the scan charge while more of the body arrives,
 // then takes one for the whole body.
-func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, l *responseLease) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
+func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, l *responseLease) ([]byte, *structuredResponseInspection, sizeExemptScanRelease, error) {
 	l.finishScan()
 	full, inspection, release := b.readStructuredResponse(ctx, prefix, body, cfg, ordinaryCap)
-	if inspection != nil && l.scan(ctx, int64(len(full))) != nil {
-		release()
-		return nil, nil, noopSizeExemptScanRelease
+	if inspection != nil {
+		if err := l.scan(ctx, int64(len(full))); err != nil {
+			release()
+			return nil, nil, noopSizeExemptScanRelease, err
+		}
 	}
-	return full, inspection, release
+	return full, inspection, release, nil
 }
 
 // readSizeExemptAdmitted does the same for a size-exempt host.
@@ -275,7 +299,7 @@ func (b *sizeExemptScanBudget) readSizeExemptAdmitted(ctx context.Context, host 
 		return full, release, nil
 	}
 	release()
-	failure = &sizeExemptResponseReadError{Kind: sizeExemptReadFailureInflight, Reason: responseMemoryReason}
+	failure = &sizeExemptResponseReadError{Kind: sizeExemptReadFailureInflight, Reason: responseMemoryReason, Err: err}
 	if !errors.Is(err, errResponseMemory) {
 		failure = &sizeExemptResponseReadError{Kind: sizeExemptReadFailureReadError, Reason: "response read error", Err: err}
 	}

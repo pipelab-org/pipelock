@@ -3238,19 +3238,21 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		defer memory.release()
 	}
 	defer memory.finishScan()
+	refuseResponseMemory := func() {
+		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "503")
+		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, responseMemoryLayer)
+		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID})
+		rp.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+		emitReverseReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "reverse", Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent})
+		replaceWithBlockReason(resp, responseMemoryReason, blockInfoFor(blockreason.Timeout, responseMemoryLayer))
+		resp.StatusCode = http.StatusServiceUnavailable
+		resp.Status = "503 Service Unavailable"
+		recordReverseOutcome(resp.StatusCode, -1, responseMemoryLayer)
+	}
 	readBuffered := func(limit int64) ([]byte, error) {
 		body, err := rp.sizeExemptScanBudget.readResponse(resp.Request.Context(), resp, limit, cfg, memory)
 		if errors.Is(err, errResponseMemory) {
-			_ = resp.Body.Close()
-			rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "503")
-			rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, responseMemoryLayer)
-			actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID})
-			rp.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
-			emitReverseReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "reverse", Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent})
-			replaceWithBlockReason(resp, responseMemoryReason, blockInfoFor(blockreason.Timeout, responseMemoryLayer))
-			resp.StatusCode = http.StatusServiceUnavailable
-			resp.Status = "503 Service Unavailable"
-			recordReverseOutcome(resp.StatusCode, -1, responseMemoryLayer)
+			refuseResponseMemory()
 		}
 		return body, err
 	}
@@ -3848,7 +3850,11 @@ responseScanning:
 	// requests) and ensures response scanning cannot be bypassed by size.
 	var structured *structuredResponseInspection
 	if len(body) > maxBytes && !shieldOnly && !structuredEncodingBlocked && !revRespSizeExempt {
-		full, inspection, release := rp.sizeExemptScanBudget.readStructuredAdmitted(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes), memory)
+		full, inspection, release, admissionErr := rp.sizeExemptScanBudget.readStructuredAdmitted(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes), memory)
+		if errors.Is(admissionErr, errResponseMemory) {
+			refuseResponseMemory()
+			return nil
+		}
 		if inspection == nil && requestClientCanceled(resp.Request.Context()) {
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
@@ -3866,6 +3872,10 @@ responseScanning:
 		var releaseSizeExemptScan sizeExemptScanRelease
 		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 		if scanFailure != nil {
+			if errors.Is(scanFailure.Err, errResponseMemory) {
+				refuseResponseMemory()
+				return nil
+			}
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
 			}
@@ -3985,6 +3995,10 @@ responseScanning:
 			var releaseSizeExemptScan sizeExemptScanRelease
 			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 			if scanFailure != nil {
+				if errors.Is(scanFailure.Err, errResponseMemory) {
+					refuseResponseMemory()
+					return nil
+				}
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
 				}
