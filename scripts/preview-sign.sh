@@ -64,7 +64,7 @@ if [ "${PUBLISH:-}" = true ]; then
 	tar -xzf "$dist/pipelock_${TAG#v}_linux_amd64.tar.gz" -C "$tool" pipelock
 	reported="$("$tool/pipelock" version)" || fail "the packaged Preview binary does not run"
 	grep -Fq "release verification: available (embedded keyring)" <<<"$reported" || fail "the packaged Preview binary has no valid embedded release keyring"
-	grep -aFq -- "$PREVIEW_KEYRING" "$tool/pipelock" || fail "the packaged Preview binary does not embed the expected Preview keyring"
+	LC_ALL=C grep -aEq -- "(^|[^0-9a-fA-F,])${PREVIEW_KEYRING}([^0-9a-fA-F,]|$)" "$tool/pipelock" || fail "the packaged Preview binary does not embed the expected Preview keyring"
 fi
 if "$tool/manifest" -verify -dist "$dist" -keyring-hex "$stable" >/dev/null 2>&1; then
 	fail "the Stable key accepted a Preview"

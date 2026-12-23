@@ -99,6 +99,12 @@ jobs:
               echo "::error::PREVIEW_KEYRING_HEX must include every key in RELEASE_KEYRING_HEX"; exit 1
             }
           done
+          IFS=',' read -r -a other_keys <<< "${PREVIEW_KEYRING_HEX#*,}"
+          for key in "${other_keys[@]}"; do
+            [[ ",${RELEASE_KEYRING_HEX,,}," == *",${key,,},"* ]] || {
+              echo "::error::PREVIEW_KEYRING_HEX must be the Preview key and then only Stable keys"; exit 1
+            }
+          done
           IFS=',' read -r -a preview_keys <<< "$PREVIEW_KEYRING_HEX"
           IFS=',' read -r -a rules_keys <<< "$RULES_KEYRING_HEX"
           for key in "${preview_keys[@]}"; do

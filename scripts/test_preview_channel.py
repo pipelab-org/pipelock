@@ -7,6 +7,7 @@ from __future__ import annotations
 import datetime as dt
 import json
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -437,6 +438,57 @@ class Workflow(unittest.TestCase):
         self.assertIn("v*-preview.*", yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())["git"]["ignore_tags"])
         steps = [step for job in yaml.safe_load(release)["jobs"].values() for step in job.get("steps", []) if "goreleaser release" in step.get("run", "")]
         self.assertEqual([step["env"]["GORELEASER_CURRENT_TAG"] for step in steps], ["${{ github.ref_name }}"])
+
+    def test_plan_keyring_check_requires_preview_key_then_only_stable_keys(self):
+        verify = next(s["run"] for s in self.jobs["plan"]["steps"] if s.get("name") == "Verify embedded public keys for publish")
+        p1, p2, s1, s2, lic, rules = ("1" * 64, "2" * 64, "3" * 64, "4" * 64, "5" * 64, "6" * 64)
+        for label, preview_ring, stable_ring, ok in (
+            ("preview then one stable", f"{p1},{s1}", s1, True),
+            ("preview then two stables", f"{p1},{s1},{s2}", f"{s1},{s2}", True),
+            ("extra non-stable before stable", f"{p2},{p1},{s1}", s1, False),
+            ("extra non-stable after stable", f"{p1},{s1},{p2}", s1, False),
+            ("preview key repeated after stable", f"{p1},{s1},{p1}", s1, False),
+        ):
+            with self.subTest(label):
+                done = subprocess.run(
+                    ["bash", "-c", verify],
+                    env={
+                        "PATH": "/usr/bin:/bin",
+                        "LICENSE_PUBLIC_KEY": lic,
+                        "RULES_KEYRING_HEX": rules,
+                        "PREVIEW_KEYRING_HEX": preview_ring,
+                        "RELEASE_KEYRING_HEX": stable_ring,
+                    },
+                    capture_output=True,
+                    text=True,
+                    check=False,
+                )
+                self.assertEqual(done.returncode == 0, ok, done.stderr)
+
+    def test_preview_sign_embedded_keyring_check_rejects_superset_rings(self):
+        sign_script = (ROOT / "scripts/preview-sign.sh").read_text()
+        match = re.search(r"^(.*PREVIEW_KEYRING.*pipelock.*)\|\|\s*fail", sign_script, re.MULTILINE)
+        self.assertIsNotNone(match, "embedded keyring grep line not found in preview-sign.sh")
+        check_cmd = match[1].strip()
+        p0, p1, s1 = "0" * 64, "1" * 64, "2" * 64
+        expected = f"{p1},{s1}"
+        with tempfile.TemporaryDirectory() as tmp:
+            tool = Path(tmp)
+            for label, embedded, ok in (
+                ("exact embedded keyring", f"{p1},{s1}", True),
+                ("extra leading key (P0,P1,S)", f"{p0},{p1},{s1}", False),
+                ("extra trailing key (P1,S,P0)", f"{p1},{s1},{p0}", False),
+            ):
+                with self.subTest(label):
+                    (tool / "pipelock").write_bytes(b"\x00" + embedded.encode() + b"\x00")
+                    done = subprocess.run(
+                        ["bash", "-c", check_cmd],
+                        env={"PATH": "/usr/bin:/bin", "PREVIEW_KEYRING": expected, "tool": str(tool)},
+                        capture_output=True,
+                        text=True,
+                        check=False,
+                    )
+                    self.assertEqual(done.returncode == 0, ok, f"{label}: {check_cmd}")
 
 
 if __name__ == "__main__":

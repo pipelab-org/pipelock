@@ -378,7 +378,11 @@ func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
 // isPreviewVersion reports whether version (with or without a leading "v") is a
 // public Preview build: X.Y.Z-preview.N where N is a SemVer numeric identifier.
 func isPreviewVersion(version string) bool {
-	_, prerelease, found := strings.Cut(strings.TrimSpace(version), "-")
+	v := strings.TrimSpace(version)
+	if v == "" || !cliutil.IsProductReleaseTag("v"+strings.TrimPrefix(v, "v")) {
+		return false
+	}
+	_, prerelease, found := strings.Cut(v, "-")
 	if !found {
 		return false
 	}

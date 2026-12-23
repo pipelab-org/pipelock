@@ -15,6 +15,8 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+
+	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
 )
 
 // previewServer serves a release list, the latest Stable, and one release's assets.
@@ -187,23 +189,35 @@ func TestRun_PreviewKeyCannotSignAStableVersion(t *testing.T) {
 	signer := baseOptions(previewServer(t, "v3.9.0", nil, nil), writeTargetBinary(t, "OLD")).ReleaseKeyringHex
 	other := strings.Repeat("ab", 32)
 	for _, tc := range []struct {
-		name, keyring, tag string
-		ok                 bool
+		name, current, keyring, tag, pin string
+		wantErr                          error
+		ok                               bool
 	}{
-		{"Stable version, Stable key", other + "," + signer, "v3.9.1", true},
-		{"Stable version, second Stable key", other + "," + strings.Repeat("cd", 32) + "," + signer, "v3.9.1", true},
-		{"Stable version, Preview key", signer + "," + other, "v3.9.1", false},
-		{"Stable version, no Stable key embedded", signer, "v3.9.1", false},
-		{"Preview, Preview key", signer + "," + other, "v3.9.1-preview.2", true},
+		{"Stable version, Stable key", "3.9.1-preview.1", other + "," + signer, "v3.9.1", "", nil, true},
+		{"Stable version, second Stable key", "3.9.1-preview.1", other + "," + strings.Repeat("cd", 32) + "," + signer, "v3.9.1", "", nil, true},
+		{"Stable version, Preview key", "3.9.1-preview.1", signer + "," + other, "v3.9.1", "", ErrSignatureVerify, false},
+		{"Stable version, no Stable key embedded", "3.9.1-preview.1", signer, "v3.9.1", "", ErrSignatureVerify, false},
+		{"Stable version, malformed leading key", "3.9.1-preview.1", "not-hex," + signer, "v3.9.1", "", releasetrust.ErrReleaseTrustInput, false},
+		{"Stable version, empty leading key", "3.9.1-preview.1", "," + signer, "v3.9.1", "", releasetrust.ErrReleaseTrustInput, false},
+		{"RC version, Preview key", "3.9.1-preview.1", signer + "," + other, "v3.9.1-rc1", "v3.9.1-rc1", ErrSignatureVerify, false},
+		{"RC build with single Stable key moves to Stable", "3.9.1-rc1", signer, "v3.9.1", "", nil, true},
+		{"Custom non-semver version with single key moves to Stable", "custom-preview.1", signer, "v3.9.1", "", nil, true},
+		{"Preview, Preview key", "3.9.1-preview.1", signer + "," + other, "v3.9.1-preview.2", "", nil, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			assets, _ := standardAssets(t, tc.tag, testGOOS)
 			target := writeTargetBinary(t, "OLD")
-			opts := baseOptions(previewServer(t, "v3.9.0", []release{{TagName: tc.tag}}, assets), target)
-			opts.CurrentVersion, opts.ReleaseKeyringHex = "3.9.1-preview.1", tc.keyring
+			var rs *releaseServer
+			if tc.pin != "" {
+				rs = newReleaseServer(t, tc.tag, assets)
+			} else {
+				rs = previewServer(t, tc.tag, []release{{TagName: tc.tag}}, assets)
+			}
+			opts := baseOptions(rs, target)
+			opts.CurrentVersion, opts.TargetVersion, opts.ReleaseKeyringHex = tc.current, tc.pin, tc.keyring
 			_, err := opts.Run(context.Background())
-			if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, ErrSignatureVerify)) {
-				t.Fatalf("err = %v, want accepted=%v", err, tc.ok)
+			if tc.ok != (err == nil) || (!tc.ok && (!errors.Is(err, ErrSignatureVerify) || !errors.Is(err, tc.wantErr))) {
+				t.Fatalf("err = %v, want accepted=%v err=%v", err, tc.ok, tc.wantErr)
 			}
 			if changed := string(readT(target)) != "OLD"; changed != tc.ok {
 				t.Fatalf("binary changed=%v, want %v", changed, tc.ok)
@@ -229,7 +243,10 @@ func TestFetchRelease_NamedVersionMustBeTheOneReturned(t *testing.T) {
 // never shown a Preview, however new it is.
 func TestCheck_OnlyPreviewBuildsReadTheList(t *testing.T) {
 	list := []release{{TagName: "v9.9.9-preview.1"}}
-	for _, current := range []string{"3.9.0", "v3.9.0", "3.9.0-rc1", "3.9.0-3-g7575dbf0", "0.0.0-dev", "3.9.0-previewer.1", ""} {
+	for _, current := range []string{
+		"3.9.0", "v3.9.0", "3.9.0-rc1", "3.9.0-3-g7575dbf0", "0.0.0-dev", "3.9.0-previewer.1", "",
+		"dev-preview.1", "custom-preview.1", "-preview.1", "3.9-preview.1", "01.2.3-preview.1", "vv3.9.1-preview.1",
+	} {
 		opts := baseOptions(previewServer(t, "v3.9.0", list, nil), writeTargetBinary(t, "OLD"))
 		opts.CurrentVersion = current
 		st, err := opts.Check(context.Background())

@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -348,6 +349,9 @@ func (o *Options) keyringFor(tag string) string {
 	if !isPreviewVersion(o.CurrentVersion) || isPreviewVersion(tag) {
 		return o.ReleaseKeyringHex
 	}
-	_, stable, _ := strings.Cut(o.ReleaseKeyringHex, ",")
+	first, stable, _ := strings.Cut(o.ReleaseKeyringHex, ",")
+	if raw, err := hex.DecodeString(strings.TrimSpace(first)); err != nil || len(raw) != ed25519.PublicKeySize {
+		return o.ReleaseKeyringHex
+	}
 	return stable
 }
