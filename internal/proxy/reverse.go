@@ -3252,7 +3252,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID})
 		rp.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 		emitReverseReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "reverse", Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent})
-		replaceWithBlockReason(resp, responseMemoryReason, blockInfoFor(blockreason.Timeout, responseMemoryLayer))
+		replaceWithBlockReason(resp, responseMemoryReason, responseMemoryInfo(resp.Request.Method))
 		resp.StatusCode = http.StatusServiceUnavailable
 		resp.Status = "503 Service Unavailable"
 		recordReverseOutcome(resp.StatusCode, -1, responseMemoryLayer)

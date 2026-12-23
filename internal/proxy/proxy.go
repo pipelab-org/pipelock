@@ -7164,7 +7164,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		log.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 		p.metrics.RecordBlocked(parsed.Hostname(), responseMemoryLayer, time.Since(start), agentLabel)
 		emitFetchReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "fetch", Method: r.Method, Target: displayURL, RequestID: requestID, Agent: agent})
-		info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(requestID)
+		info := responseMemoryInfo(r.Method).WithRequestID(requestID)
 		writeBlockedJSON(w, info, http.StatusServiceUnavailable, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: responseMemoryReason})
 		outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 		outcomeReason = responseMemoryLayer

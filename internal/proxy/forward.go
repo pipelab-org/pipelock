@@ -3312,7 +3312,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			p.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 			p.metrics.RecordBlocked(fwdRespHost, responseMemoryLayer, time.Since(start), agentLabel)
 			emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "forward", Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}))
-			info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(requestID)
+			info := responseMemoryInfo(r.Method).WithRequestID(requestID)
 			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = responseMemoryLayer
@@ -3430,8 +3430,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						copyResponseHeaders(w.Header(), resp.Header)
 						w.WriteHeader(resp.StatusCode)
-						memory.finishScan()
-						written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
+						written, copyErr := httpstream.Copy(memory.deliver(w, r, cfg), io.MultiReader(bytes.NewReader(respBody), resp.Body))
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = written
 						if copyErr != nil {

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -463,8 +464,9 @@ func TestResponseMemoryRefusal(t *testing.T) {
 	}
 }
 
-// A grant that lands after the wait has run out is still a refusal.
-func TestResponseMemoryLateGrant(t *testing.T) {
+// A grant and the end of the wait can arrive together. Either may win, and
+// neither may leave a charge behind.
+func TestResponseMemoryGrantAtDeadline(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		q, lease := newTestResponseQueue(0, 1)
 		holder, late := lease(), lease()
@@ -473,8 +475,8 @@ func TestResponseMemoryLateGrant(t *testing.T) {
 		}
 		late.patience = time.Second
 		time.AfterFunc(time.Second, holder.release)
-		if err := late.scan(t.Context(), responsePrefix+1); !errors.Is(err, errResponseMemory) {
-			t.Fatalf("late grant returned %v", err)
+		if err := late.scan(t.Context(), responsePrefix+1); err != nil && !errors.Is(err, errResponseMemory) {
+			t.Fatalf("grant at the deadline returned %v", err)
 		}
 		synctest.Wait()
 		holder.release()
@@ -500,15 +502,24 @@ func (w *deadlineRecorder) SetWriteDeadline(deadline time.Time) error {
 // Every transport renews the write deadline as a charged body goes out and
 // leaves the connection without one afterwards.
 func TestResponseMemoryDeliveryDeadline(t *testing.T) {
-	const length = 5 * responsePrefix
-	for _, transport := range []string{"fetch", "forward", "reverse"} {
+	for _, transport := range []string{"fetch", "forward", "reverse", "forward passthrough"} {
 		t.Run(transport, func(t *testing.T) {
-			q, _ := newTestResponseQueue(1<<20, 1<<30)
+			passthrough := transport == "forward passthrough"
+			length := 5 * responsePrefix
+			if passthrough {
+				length += 1 << 20 // past the ordinary cap
+			}
+			q, _ := newTestResponseQueue(4<<20, 1<<30)
 			old := processResponses.Swap(q)
 			defer processResponses.Store(old)
 			body := bytes.Repeat([]byte("a"), length)
 			origin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/plain")
+				if passthrough {
+					w.Header().Set("Content-Type", "application/octet-stream")
+					w.Header().Set("Content-Disposition", "attachment")
+					w.Header().Set("Content-Length", strconv.Itoa(length))
+				}
 				_, _ = w.Write(body)
 			})
 			w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
@@ -522,7 +533,17 @@ func TestResponseMemoryDeliveryDeadline(t *testing.T) {
 				if transport == "fetch" {
 					target = "/fetch?url=" + target
 				}
-				h := setupFetchProxyWithReceipts(t, newReceiptProxyHelper(t), func(cfg *config.Config) { cfg.ForwardProxy.Enabled = true })
+				h := setupFetchProxyWithReceipts(t, newReceiptProxyHelper(t), func(cfg *config.Config) {
+					cfg.ForwardProxy.Enabled = true
+					if passthrough {
+						cfg.FetchProxy.MaxResponseMB = 1
+						cfg.ResponseScanning.SizeExemptDomains = []string{"127.0.0.1"}
+						cfg.ResponseScanning.UnscannablePassthrough = []config.UnscannablePassthroughEntry{{
+							Host: "127.0.0.1", Paths: []string{"/sample"}, ContentTypes: []string{"application/octet-stream"},
+							Reason: "opaque archive", Expires: temporaryExpiryDate(config.MaxUnscannablePassthroughHorizon),
+						}}
+					}
+				})
 				h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
 			}
 			if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), body) {
@@ -684,4 +705,65 @@ func TestResponseMemoryLimitAndShutdown(t *testing.T) {
 		waiter.release()
 		requireNoResponseCharges(t, q)
 	})
+}
+
+// Bytes read past the ordinary cap are charged before they are buffered.
+func TestResponseMemoryContinuationReads(t *testing.T) {
+	doc := `{"data":"` + strings.Repeat("garden ", 3*responseReadStep/7) + `"}`
+	cfg := config.Defaults()
+	for _, room := range []bool{true, false} {
+		t.Run(fmt.Sprintf("room=%t", room), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, lease := newTestResponseQueue(8<<20, 1<<40)
+				if !room {
+					q.readLimit, q.busy = responseReadStep/2, 1
+				}
+				b := &sizeExemptScanBudget{responses: q}
+				check := func(l *responseLease, full []byte, err error) {
+					t.Helper()
+					if room && (err != nil || string(full) != doc || l.held < int64(len(doc)) || l.held > int64(len(doc))+2*responseReadStep) {
+						t.Fatalf("read %d of %d bytes, charged %d: %v", len(full), len(doc), l.held, err)
+					}
+					if !room && !errors.Is(err, errResponseMemory) {
+						t.Fatalf("uncharged read returned %v", err)
+					}
+					l.release()
+				}
+				l := lease()
+				l.patience = time.Second
+				full, _, release, err := b.readStructuredAdmitted(t.Context(), nil, strings.NewReader(doc), cfg, 1, l)
+				release()
+				check(l, full, err)
+
+				l = lease()
+				l.patience = time.Second
+				full, release, failure := b.readSizeExemptAdmitted(t.Context(), "downloads.vendor.example", nil, strings.NewReader(doc), 0, 0, sizeRemedies{}, l)
+				release()
+				err = nil
+				if failure != nil {
+					err = failure.Err
+				}
+				check(l, full, err)
+				if !room {
+					q.busy--
+				}
+				requireNoResponseCharges(t, q)
+				if b.inflightBytes.Load() != 0 {
+					t.Fatal("leaked size-exempt reservation")
+				}
+			})
+		})
+	}
+}
+
+// The upstream has already acted on the request when a response is refused.
+func TestResponseMemoryRetryHint(t *testing.T) {
+	for method, want := range map[string]blockreason.Retry{
+		http.MethodGet: blockreason.RetryTransient, http.MethodHead: blockreason.RetryTransient,
+		http.MethodPost: blockreason.RetryNone, http.MethodDelete: blockreason.RetryNone, "CUSTOM": blockreason.RetryNone,
+	} {
+		if got := responseMemoryInfo(method); got.Retry != want || got.Reason != blockreason.Timeout || got.Layer != responseMemoryLayer {
+			t.Errorf("%s: %+v, want retry %s", method, got, want)
+		}
+	}
 }

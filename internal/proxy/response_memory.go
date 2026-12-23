@@ -13,6 +13,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -21,6 +22,8 @@ const (
 	responseBaseline     = 150 << 20
 	responseReadFloor    = 16 << 20
 	responseScanCost     = 12
+	responseReadStep     = 1 << 20
+	responseWriteStep    = 8 << 10
 	responseMemoryLayer  = "response_memory"
 	responseMemoryReason = "response memory admission timed out (Go memory limit)"
 )
@@ -228,8 +231,8 @@ func (l *responseLease) release() {
 
 // deliver starts sending the scanned body, which stays charged until release.
 // Without a server write timeout, a client that stopped reading would hold that
-// charge for good, so each chunk gets the idle time a tunnel gets. A client
-// that keeps reading is never cut off.
+// charge for good, so each small chunk gets the idle time a tunnel gets. A
+// client is cut off only if it reads less than one chunk in that time.
 func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *config.Config) http.ResponseWriter {
 	l.finishScan()
 	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
@@ -244,7 +247,9 @@ func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *con
 			_ = controller.SetWriteDeadline(time.Now())
 		}
 	}
-	return &pacedWriter{ResponseWriter: w, before: func() { l.client(time.Now().Add(clientIdleTimeout(cfg))) }}
+	before := func() { l.client(time.Now().Add(clientIdleTimeout(cfg))) }
+	before() // headers may be flushed ahead of the body
+	return &pacedWriter{ResponseWriter: w, before: before}
 }
 
 type pacedWriter struct {
@@ -257,7 +262,7 @@ func (w *pacedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
 func (w *pacedWriter) Write(body []byte) (int, error) {
 	written := 0
 	for {
-		chunk := body[written:min(len(body), written+responsePrefix)]
+		chunk := body[written:min(len(body), written+responseWriteStep)]
 		w.before()
 		n, err := w.ResponseWriter.Write(chunk)
 		written += n
@@ -274,7 +279,7 @@ type pacedBody struct {
 }
 
 func (b *pacedBody) Read(p []byte) (int, error) {
-	n, err := b.ReadCloser.Read(p)
+	n, err := b.ReadCloser.Read(p[:min(len(p), responseWriteStep)])
 	b.before() // the copied bytes are written next
 	return n, err
 }
@@ -335,11 +340,62 @@ func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, d
 	return body, nil
 }
 
+// chargedBody charges a continuation for the bytes it is about to add, in steps
+// so that a slow download holds little more than it has buffered.
+type chargedBody struct {
+	io.Reader
+	ctx   context.Context
+	lease *responseLease
+	have  int64
+	err   error
+}
+
+func (b *chargedBody) Read(p []byte) (int, error) {
+	if b.err != nil {
+		return 0, b.err
+	}
+	p = p[:min(len(p), responsePrefix)]
+	if need := b.have + int64(len(p)); need > b.lease.held {
+		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+responseReadStep); b.err != nil {
+			return 0, b.err
+		}
+	}
+	n, err := b.Reader.Read(p)
+	b.have += int64(n)
+	return n, err
+}
+
+func (l *responseLease) charged(ctx context.Context, prefix []byte, body io.Reader) *chargedBody {
+	if l.queue == nil {
+		return nil
+	}
+	return &chargedBody{Reader: body, ctx: ctx, lease: l, have: int64(len(prefix))}
+}
+
+// responseMemoryInfo describes the refusal. The upstream has already answered,
+// so only a request without side effects is offered for a retry.
+func responseMemoryInfo(method string) blockreason.Info {
+	info := blockInfoFor(blockreason.Timeout, responseMemoryLayer)
+	switch method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions, http.MethodTrace:
+	default:
+		info.Retry = blockreason.RetryNone
+	}
+	return info
+}
+
 // readStructuredAdmitted drops the scan charge while more of the body arrives,
 // then takes one for the whole body.
 func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, l *responseLease) ([]byte, *structuredResponseInspection, sizeExemptScanRelease, error) {
 	l.finishScan()
+	charged := l.charged(ctx, prefix, body)
+	if charged != nil {
+		body = charged
+	}
 	full, inspection, release := b.readStructuredResponse(ctx, prefix, body, cfg, ordinaryCap)
+	if inspection == nil && charged != nil && charged.err != nil {
+		return nil, nil, release, charged.err
+	}
 	if inspection != nil {
 		if err := l.scan(ctx, int64(len(full))); err != nil {
 			release()
@@ -352,6 +408,9 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 // readSizeExemptAdmitted does the same for a size-exempt host.
 func (b *sizeExemptScanBudget) readSizeExemptAdmitted(ctx context.Context, host string, prefix []byte, body io.Reader, scanMaxBytes, inflightMaxBytes int, rem sizeRemedies, l *responseLease) ([]byte, sizeExemptScanRelease, *sizeExemptResponseReadError) {
 	l.finishScan()
+	if charged := l.charged(ctx, prefix, body); charged != nil {
+		body = charged
+	}
 	full, release, failure := b.readBoundedSizeExemptResponse(host, prefix, body, scanMaxBytes, inflightMaxBytes, rem)
 	if failure != nil {
 		return full, release, failure

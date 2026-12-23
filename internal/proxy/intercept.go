@@ -3113,7 +3113,7 @@ func newInterceptHandler(
 			ic.Logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 			ic.Metrics.RecordTLSResponseBlocked(responseMemoryLayer)
 			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))
-			info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(ic.RequestID)
+			info := responseMemoryInfo(r.Method).WithRequestID(ic.RequestID)
 			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
 			emitBlockedPostRoundTripOutcome(http.StatusServiceUnavailable, responseMemoryLayer)
 		}
@@ -3218,8 +3218,7 @@ func newInterceptHandler(
 					if flushIssuedRedirect() {
 						return
 					}
-					memory.finishScan()
-					written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
+					written, copyErr := httpstream.Copy(memory.deliver(w, r, ic.Config), io.MultiReader(bytes.NewReader(respBody), resp.Body))
 					// Account before outcome emission on both copy success and failure.
 					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
 					if copyErr != nil {
