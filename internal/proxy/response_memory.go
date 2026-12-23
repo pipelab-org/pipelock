@@ -597,11 +597,9 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 	var scanErr error
 	if charged != nil {
 		// A full instance quota refuses at once, so don't queue for memory first.
-		size := int64(len(prefix))
-		if !b.reserveSizeExemptScanBytes(size, sizeExemptScanInflightLimit(cfg.ResponseScanning.SizeExemptScanMaxInflightBytes)) {
+		if !b.hasQuota(int64(len(prefix)), cfg.ResponseScanning.SizeExemptScanMaxInflightBytes) {
 			return nil, nil, noopSizeExemptScanRelease, nil
 		}
-		b.releaseSizeExemptScanBytes(size)
 		body = charged
 		admission.text = func(n int64) error {
 			charged.extra += n
@@ -632,10 +630,16 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 func (b *sizeExemptScanBudget) readSizeExemptAdmitted(ctx context.Context, host string, prefix []byte, body io.Reader, scanMaxBytes, inflightMaxBytes int, rem sizeRemedies, l *responseLease) ([]byte, sizeExemptScanRelease, *sizeExemptResponseReadError) {
 	l.finishScan()
 	// io.ReadAll joins its chunks into a second copy at the end, and the caller
-	// keeps the prefix it copies first. Charging the prefix as it is copied lets
-	// a full instance quota refuse before anything queues for memory.
+	// keeps the prefix it copies first.
 	if charged := l.charged(ctx, nil, io.MultiReader(bytes.NewReader(prefix), body), 100); charged != nil {
 		charged.extra = int64(len(prefix))
+		// A full instance quota refuses below at once. Otherwise wait for memory
+		// without holding any quota, so other responses can still use it.
+		if b.hasQuota(sizeExemptScanCeiling(scanMaxBytes), inflightMaxBytes) {
+			if err := charged.reserve(charged.extra); err != nil {
+				return nil, noopSizeExemptScanRelease, admissionFailure(err)
+			}
+		}
 		prefix, body = nil, charged
 	}
 	full, release, failure := b.readBoundedSizeExemptResponse(host, prefix, body, scanMaxBytes, inflightMaxBytes, rem)

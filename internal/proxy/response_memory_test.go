@@ -1542,8 +1542,8 @@ func TestResponseMemorySizeExemptChargesPrefixCopy(t *testing.T) {
 			done <- failure
 		}()
 		synctest.Wait()
-		if n := waiting(); n != 1 {
-			t.Fatalf("copied before admission: %d waiting", n)
+		if n := waiting(); n != 1 || b.inflightBytes.Load() != 0 {
+			t.Fatalf("copied before admission: %d waiting, %d bytes of quota held", n, b.inflightBytes.Load())
 		}
 		if failure := <-done; failure == nil || !errors.Is(failure.Err, errResponseMemory) || failure.Kind != sizeExemptReadFailureInflight {
 			t.Fatalf("refusal = %+v", failure)

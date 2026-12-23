@@ -273,6 +273,11 @@ func (b *sizeExemptScanBudget) reserveSizeExemptScanBytes(bytesToReserve, limit 
 	}
 }
 
+// hasQuota reports whether size more bytes fit right now, without holding them.
+func (b *sizeExemptScanBudget) hasQuota(size int64, inflightMaxBytes int) bool {
+	return b.inflightBytes.Load() <= sizeExemptScanInflightLimit(inflightMaxBytes)-size
+}
+
 func (b *sizeExemptScanBudget) releaseSizeExemptScanBytes(bytesToRelease int64) {
 	if bytesToRelease <= 0 {
 		return
