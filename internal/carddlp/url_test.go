@@ -139,3 +139,28 @@ func TestCardMixedControlContext(t *testing.T) {
 		}
 	}
 }
+
+func TestVisitWrittenURL(t *testing.T) {
+	pan, amex := cardtest.Issuer("4019", 16), cardtest.Issuer("3719", 15)
+	for _, tc := range []struct {
+		name, text string
+		want       bool
+	}{
+		{"contiguous", pan, true},
+		{"dashed pair", pan[:8] + "-" + pan[8:], true},
+		{"dotted pair", pan[:8] + "." + pan[8:], true},
+		{"spaced uneven", pan[:10] + " " + pan[10:], true},
+		{"standard list", cardtest.Grouped(pan, ","), true},
+		{"standard parameters", cardtest.Grouped(pan, "&"), true},
+		{"standard 4-6-5", amex[:4] + "," + amex[4:10] + "," + amex[10:], true},
+		{"pair list", pan[:8] + "," + pan[8:], false},
+		{"pair parameters", pan[:8] + "&" + pan[8:], false},
+		{"mixed separators", pan[:4] + "-" + pan[4:8] + "," + pan[8:], false},
+		{"card after a pair", pan[:8] + "," + pan[8:] + "," + pan, true},
+	} {
+		got := VisitWrittenURL(tc.text, func(c Candidate) bool { return c.Digits == pan || c.Digits == amex })
+		if got != tc.want {
+			t.Errorf("%s: got %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
