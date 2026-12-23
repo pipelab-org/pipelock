@@ -1347,11 +1347,17 @@ func TestCommittedIntermediateCannotResendLaterLicense(t *testing.T) {
 		t.Fatal(err)
 	}
 	event := &PolarWebhookEvent{Type: EventSubscriptionCreated, Data: json.RawMessage(testSubscriptionJSON)}
+	var logs bytes.Buffer
+	ts.handler.log = zerolog.New(&logs)
 	for i := int32(1); i <= 2; i++ {
 		c.tick(ctx)
 		if err := ts.handler.HandleEventDelivery(ctx, event, testWebhookMsgID); err != nil {
 			t.Fatal(err)
 		}
+		if !strings.Contains(logs.String(), "skipped unbound webhook resend") || !strings.Contains(logs.String(), testSubscriptionID) || strings.Contains(logs.String(), testCustomerEmail) {
+			t.Fatal("expected a skipped resend diagnostic with subscription ID and no recipient")
+		}
+		logs.Reset()
 		if sends.Load() != i {
 			t.Fatalf("old receipt sent a later license: %d attempts after %d ticks", sends.Load(), i)
 		}

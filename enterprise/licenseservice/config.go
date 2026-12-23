@@ -173,7 +173,7 @@ const (
 	// release, at which point every request pinned to it returns 404. Nothing
 	// in this process can detect that in advance, so this constant must be
 	// re-pinned to a supported version before the pinned one is retired.
-	defaultPolarAPIVersion       = "2026-10"
+	defaultPolarAPIVersion       = "2026-04"
 	defaultEvalCurrency          = "usd"
 	defaultProviderSuccessWindow = 15 * time.Minute
 )

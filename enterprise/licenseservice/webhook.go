@@ -651,8 +651,14 @@ func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID, 
 	}
 	if msgID != "" {
 		issued, err := h.db.webhookIssuedLicense(ctx, msgID, ent.LastLicenseID)
-		if err != nil || !issued {
+		if err != nil {
 			return err
+		}
+		if !issued {
+			// A legacy receipt or an event that issued no license cannot
+			// authorize delivery of the current license.
+			h.log.Warn().Str("subscription_id", subID).Msg("skipped unbound webhook resend")
+			return nil
 		}
 	}
 	// A replayed webhook reaches this path from the already-committed branch,

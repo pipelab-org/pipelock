@@ -374,8 +374,8 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{name: "omitted uses the pinned default", env: "", want: defaultPolarAPIVersion},
-		{name: "explicit version is honored", env: "2026-04", want: "2026-04"},
+		{name: "omitted uses the pinned default", env: "", want: "2026-04"},
+		{name: "explicit version is honored", env: "2026-10", want: "2026-10"},
 		{name: "not a date is refused", env: "latest", wantErr: true},
 		{name: "month out of range is refused", env: "2026-13", wantErr: true},
 		{name: "zero month is refused", env: "2026-00", wantErr: true},
@@ -386,9 +386,7 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			setRequiredConfigEnv(t)
-			if tt.env != "" {
-				t.Setenv("POLAR_API_VERSION", tt.env)
-			}
+			t.Setenv("POLAR_API_VERSION", tt.env)
 
 			cfg, err := LoadConfig()
 			if tt.wantErr {

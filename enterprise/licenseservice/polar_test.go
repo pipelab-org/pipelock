@@ -669,7 +669,7 @@ func TestPolarClient_SendsVersionHeader(t *testing.T) {
 	}
 
 	for _, call := range calls {
-		for _, version := range []string{defaultPolarAPIVersion, "2026-04"} {
+		for _, version := range []string{defaultPolarAPIVersion, "2026-10"} {
 			t.Run(call.name+"/"+version, func(t *testing.T) {
 				var got string
 				var seen bool
