@@ -1543,3 +1543,38 @@ func TestIntermediatePollLimitsAndPriority(t *testing.T) {
 		t.Fatalf("expected renewal, retry, poll: %v", err)
 	}
 }
+
+func TestOverduePassYieldsIntermediateBacklog(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	start := time.Now().Add(-2 * cronCheckInterval)
+	for i, id := range []string{"poll1", "poll2", "renewal", "later"} {
+		ent := testEntitlement(id)
+		due := start.Add(time.Duration(i-2) * time.Minute)
+		ent.NextRefreshAt = &due
+		if i < 2 {
+			ent.Status = "past_due"
+		}
+		if err := ts.db.Upsert(ctx, ent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := make(chan string, 8)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/v1/subscriptions/")
+		reads <- id
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"canceled"}`, id)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	// The pass is already over budget. Finish active work and still allow
+	// one intermediate check so slow renewals cannot starve all rechecks.
+	c.tickAt(ctx, start)
+	if len(reads) != 2 || <-reads != "renewal" || <-reads != "poll1" {
+		t.Fatal("overdue pass did not yield after one intermediate check")
+	}
+	c.tick(ctx)
+	if len(reads) != 2 || <-reads != "later" || <-reads != "poll2" {
+		t.Fatal("newly due renewal did not precede the remaining poll")
+	}
+}
