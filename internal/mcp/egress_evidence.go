@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -774,16 +775,8 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 		}
 	}
 	pending, late := t.pending, t.late
-	releases := make([]func(), 0, len(t.pins))
-	for _, release := range t.pins {
-		releases = append(releases, release)
-	}
+	pins, lateRun := maps.Clone(t.pins), t.run
 	finalize := func() {
-		if late != nil {
-			if res := <-late; res.ticket != nil {
-				_ = res.ticket.Finish(context.Background(), ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone})
-			}
-		}
 		for _, p := range pending {
 			out := ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone}
 			if written {
@@ -795,7 +788,20 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 			}
 			_ = p.ticket.Finish(context.Background(), out)
 		}
-		for _, release := range releases {
+		// Only the run with an intent still settling has to wait for it. The
+		// others can retire now.
+		for run, release := range pins {
+			if late == nil || run != lateRun {
+				release()
+			}
+		}
+		if late == nil {
+			return
+		}
+		if res := <-late; res.ticket != nil {
+			_ = res.ticket.Finish(context.Background(), ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone})
+		}
+		if release := pins[lateRun]; release != nil {
 			release()
 		}
 	}

@@ -208,7 +208,8 @@ Operational notes:
   stops recording. Pipelock writes a `CRITICAL: signed egress evidence stopped`
   warning to stderr. If that write stalls, only the newest warning for the
   scope is kept until it finishes. A record that waits too long for its turn
-  isn't written and doesn't print this warning. Under `require_receipts`, Pipelock refuses
+  isn't written and doesn't print this warning. A failure in a run that a
+  reload already replaced is reported as incomplete, not stopped. Under `require_receipts`, Pipelock refuses
   requests that need a record in that scope. The HTTP proxy reports
   `receipt_emission_failed`. After fixing the cause, restart Pipelock to open
   a new run. On the proxy server you can also reload the configuration.

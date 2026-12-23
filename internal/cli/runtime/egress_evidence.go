@@ -609,7 +609,8 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 	} else {
 		authorize = proxy.AuthorizeReverseEgressDecision(reg, cfg, sc, m.upstreamURL)
 	}
-	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+	var run *egresswriter.Run
+	run, err = egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
 		Session:      m.sessionName(),
@@ -622,7 +623,7 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		MaxDecisions: maxDec,
 		Authorize:    authorize,
 		OnUnavailable: func(reason string) {
-			m.reportFault(m.scopeName(), reason, cfg.FlightRecorder.RequireReceipts)
+			m.reportFault(run, m.scopeName(), reason, cfg.FlightRecorder.RequireReceipts)
 		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
@@ -645,13 +646,21 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 // stalled stderr must not hold the append slot or delay a refusal. One notice
 // is written at a time, and the newest one waiting is kept, so a later stop is
 // still reported.
-func (m *egressEvidenceManager) reportFault(scope, reason string, required bool) {
+func (m *egressEvidenceManager) reportFault(run *egresswriter.Run, scope, reason string, required bool) {
 	if m.faultW == nil {
 		return
 	}
 	m.faultMu.Lock()
 	defer m.faultMu.Unlock()
-	m.faultNext = func() { reportEgressWriterFault(m.faultW, scope, reason, required) }
+	m.faultNext = func() {
+		// A request can still be finishing on a run that was already replaced.
+		// Its failure doesn't stop the current run, so don't say it did.
+		if m.activeRunPtr.Load() != run {
+			_, _ = fmt.Fprintf(m.faultW, "CRITICAL: signed egress evidence for %s is incomplete for an earlier run: %s; that run was already replaced or closed\n", scope, reason)
+			return
+		}
+		reportEgressWriterFault(m.faultW, scope, reason, required)
+	}
 	if m.faultIdle != nil {
 		return
 	}

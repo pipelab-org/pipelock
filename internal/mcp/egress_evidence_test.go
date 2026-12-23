@@ -1161,6 +1161,46 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 	})
 
+	// An intent already confirmed on a full run must not wait for one still
+	// settling on the run that replaced it.
+	t.Run("cancelled_close_settles_earlier_run_first", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 1)
+		next := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(egressevidence.Decision) {
+			cancel()
+			<-release
+		})
+		defer unblock()
+		f.opts.EgressEvidenceRotate = func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error) {
+			rel, _ := next.run.BeginUse()
+			return next.run, rel, nil
+		}
+		tr := f.opts.beginEgress()
+		tr.observe(argumentsSite, metrics.EgressFinding, nil)
+		tr.observe(rawSite, metrics.EgressFinding, nil)
+		if tr.admit(ctx, true) || !tr.cancelled {
+			t.Fatal("cancelled request was admitted")
+		}
+		tr.close()
+		drain, stop := context.WithTimeout(t.Context(), testwait.Deadline(2*time.Second))
+		defer stop()
+		if !f.run.BeginRetire(drain) || f.run.Interrupted() {
+			t.Fatal("the full run waited for its replacement")
+		}
+		if d := f.report(t, true, "findings", 1)[0]; d.Outcome.Release != egressevidence.ReleaseNone {
+			t.Fatalf("earlier outcome = %+v", d.Outcome)
+		}
+		unblock()
+		drainNext, stopNext := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+		defer stopNext()
+		if !next.run.BeginRetire(drainNext) || next.run.Interrupted() {
+			t.Fatal("the late intent did not settle")
+		}
+	})
+
 	// A late intent that fails must release the run and count as lost evidence.
 	t.Run("cancelled_intent_that_fails_releases_the_run", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())

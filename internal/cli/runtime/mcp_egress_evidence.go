@@ -264,7 +264,8 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		DestinationID: m.destinationID,
 	}
 	policyHash := cfg.CanonicalPolicyHash()
-	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+	var run *egresswriter.Run
+	run, err = egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
 		Session:      egressEvidenceSession + "-" + string(m.mode),
@@ -277,7 +278,7 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		MaxDecisions: maxDec,
 		Authorize:    mcp.AuthorizeMCPEgressDecision(reg, cfg, sc, m.mode, m.ref, m.hidden, m.upstreamURL),
 		OnUnavailable: func(reason string) {
-			m.reportFault(string(m.mode), reason, cfg.FlightRecorder.RequireReceipts)
+			m.reportFault(run, string(m.mode), reason, cfg.FlightRecorder.RequireReceipts)
 		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
