@@ -731,34 +731,54 @@ func TestRunBeforeRotatableCancelable(t *testing.T) {
 		})
 	})
 
-	t.Run("cancel_during_sync_still_quarantines_and_interrupts", func(t *testing.T) {
+	t.Run("cancel_during_sync_still_confirms", func(t *testing.T) {
 		r, d := sampleRun(t, true)
 		entered, release := make(chan struct{}), make(chan struct{})
+		enter := sync.OnceFunc(func() { close(entered) })
 		unblock := sync.OnceFunc(func() { close(release) })
 		defer unblock()
-		r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
+		r.writer.cfg.Recorder.SetSyncForTest(func(f *os.File) error { enter(); <-release; return f.Sync() })
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
-		done := make(chan error, 1)
+		type admission struct {
+			ticket *Pending
+			err    error
+		}
+		done := make(chan admission, 1)
 		go func() {
-			_, err := r.BeforeRotatableCancelable(ctx, d)
-			done <- err
+			ticket, err := r.BeforeRotatableCancelable(ctx, d)
+			done <- admission{ticket, err}
 		}()
 		select {
 		case <-entered:
-		case err := <-done:
-			t.Fatalf("returned before sync: %v", err)
+		case got := <-done:
+			t.Fatalf("returned before sync: %v", got.err)
 		case <-time.After(testwait.Deadline(5 * time.Second)):
 			t.Fatal("sync did not start")
 		}
 		cancel()
+		// The record isn't durable yet, so the caller must still be waiting.
 		select {
-		case err := <-done:
-			if !errors.Is(err, ErrWriterUnavailable) || !r.Interrupted() || !errors.Is(r.writer.HealthError(), ErrWriterUnavailable) {
-				t.Fatalf("sync cancel = (err=%v, interrupted=%t, writerHealth=%v), want unavailable + interrupted + quarantined", err, r.Interrupted(), r.writer.HealthError())
-			}
+		case got := <-done:
+			t.Fatalf("returned before the record was durable: %v", got.err)
+		case <-time.After(20 * time.Millisecond):
+		}
+		unblock()
+		var got admission
+		select {
+		case got = <-done:
 		case <-time.After(testwait.Deadline(5 * time.Second)):
-			t.Fatal("sync cancel did not return")
+			t.Fatal("append did not settle")
+		}
+		if got.err != nil || got.ticket == nil || r.Interrupted() || r.HealthError() != nil {
+			t.Fatalf("cancel during append = (%v, interrupted=%t, health=%v), want a ticket and a healthy run", got.err, r.Interrupted(), r.HealthError())
+		}
+		if err := got.ticket.Finish(context.WithoutCancel(ctx), egressevidence.Outcome{Release: egressevidence.ReleaseNone, ByteForm: egressevidence.ByteFormNone}); err != nil {
+			t.Fatalf("outcome: %v", err)
+		}
+		d.DecisionID = "01990000-0000-7000-8000-000000000098"
+		if ticket, err := r.BeforeRotatableCancelable(t.Context(), d); err != nil || ticket == nil {
+			t.Fatalf("next caller = (%v, %v), want a ticket", ticket, err)
 		}
 	})
 

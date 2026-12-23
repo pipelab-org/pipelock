@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
@@ -1934,4 +1936,207 @@ func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
 			t.Fatalf("request 2 status = %d, want 200", code)
 		}
 	})
+}
+
+// A run that stops accepting records must say so once, name its scope and say
+// what the operator can do, without leaking the storage error.
+func TestEgressWriterFaultReachesOperator(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			var buf bytes.Buffer
+			reportEgressWriterFault(&buf, "http_proxy", "run-1", "a record could not be signed or stored", required)
+			got := buf.String()
+			for _, want := range []string{"CRITICAL", "http_proxy", "run-1", "could not be signed or stored", "reloaded or Pipelock restarts"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("message %q lacks %q", got, want)
+				}
+			}
+			if strings.Contains(got, "refused") != required {
+				t.Fatalf("message %q misstates the effect for required=%t", got, required)
+			}
+			if strings.Count(got, "\n") != 1 {
+				t.Fatalf("message %q is not one line", got)
+			}
+		})
+	}
+	var standalone bytes.Buffer
+	reportEgressWriterFault(&standalone, string(egressevidence.TransportMCPStdio), "run-1", "timeout", true)
+	if strings.Contains(standalone.String(), "reload") || !strings.Contains(standalone.String(), "restarts") {
+		t.Fatalf("standalone recovery advice = %q", standalone.String())
+	}
+	reportEgressWriterFault(nil, "http_proxy", "run-1", "x", true) // no output configured
+
+	// Through a real manager: a storage fault is reported, and a new run
+	// under the same policy accepts records again.
+	m, cfg, sc, _ := newTestEgressManager(t, func(c *config.Config) { c.FlightRecorder.RequireReceipts = true })
+	t.Cleanup(func() { _ = m.Close(false) })
+	reader, output := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	defer func() { _ = output.Close() }()
+	m.faultW = output
+	d := egressevidence.Decision{
+		Version:            egressevidence.ContractVersion,
+		ActionID:           "01990000-0000-7000-8000-000000000011",
+		DecisionID:         "01990000-0000-7000-8000-000000000012",
+		SiteID:             proxy.SiteReverseBodyOriginal,
+		Plane:              egressevidence.PlaneProxy,
+		Transport:          egressevidence.TransportReverse,
+		Location:           egressevidence.LocationBody,
+		View:               egressevidence.ViewOriginal,
+		Boundary:           egressevidence.BoundaryUpstreamRequest,
+		Phase:              egressevidence.PhaseIntent,
+		DestinationKind:    egressevidence.DestinationNetwork,
+		DestinationRef:     "api.vendor.example",
+		PatternClass:       egressevidence.PatternConfigured,
+		RuleID:             "dlp.benignmarker",
+		FindingDisposition: egressevidence.FindingObserve,
+		PlannedByteForm:    egressevidence.ByteFormOriginal,
+		Authorization:      egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+	}
+	m.active.rec.SetSyncForTest(func(*os.File) error { return errors.New("private storage detail") })
+	refused := make(chan error, 1)
+	go func() {
+		_, err := m.RunPtr().Load().Before(t.Context(), d)
+		refused <- err
+	}()
+	var buf [1024]byte
+	timer := time.AfterFunc(testwait.Deadline(5*time.Second), func() { _ = reader.Close() })
+	defer timer.Stop()
+	// Read only the first byte so the diagnostic is known to be in
+	// progress and its writer remains blocked until after the refusal.
+	if _, err := io.ReadFull(reader, buf[:1]); err != nil {
+		t.Fatal(err)
+	}
+	select {
+	case err := <-refused:
+		if !errors.Is(err, egresswriter.ErrWriterUnavailable) {
+			t.Fatalf("Before with failed storage = %v, want unavailable", err)
+		}
+	case <-time.After(testwait.Deadline(time.Second)):
+		t.Fatal("blocked diagnostic output delayed refusal")
+	}
+	if _, err := m.RunPtr().Load().Before(t.Context(), d); !errors.Is(err, egresswriter.ErrWriterUnavailable) {
+		t.Fatalf("retry = %v, want unavailable", err)
+	}
+	n, err := reader.Read(buf[1:])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := string(buf[:n+1]); strings.Count(got, "CRITICAL") != 1 || !strings.Contains(got, m.scopeName()) || strings.Contains(got, "private") {
+		t.Fatalf("operator output %q, want one report naming the scope", got)
+	}
+	// The failed run can't be closed cleanly, and Rotate says so, but the new
+	// run is live.
+	if err := m.Rotate(cfg, sc); !errors.Is(err, recorder.ErrDurabilityInherited) {
+		t.Fatalf("Rotate = %v, want the failed run's close error", err)
+	}
+	if ticket, err := m.RunPtr().Load().Before(t.Context(), d); err != nil || ticket == nil {
+		t.Fatalf("Before on the new run = (%v, %v), want a ticket", ticket, err)
+	}
+}
+
+// Notices reported while an earlier one is stuck must all be written, in order
+// and worded for the run they are about. Shutdown must wait for them without
+// hanging on a stuck one.
+func TestEgressFaultNoticesSurviveStalledOutput(t *testing.T) {
+	reader, output := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	active, replaced := new(egresswriter.Run), new(egresswriter.Run)
+	m := &egressEvidenceManager{faultW: output}
+	m.activeRunPtr.Store(active)
+	m.reportFault(replaced, "http_proxy", "first", true)
+	var got [4096]byte
+	if _, err := io.ReadFull(reader, got[:1]); err != nil {
+		t.Fatal(err)
+	}
+	m.reportFault(active, "http_proxy", "second", true)
+	m.reportFault(replaced, "http_proxy", "third", true)
+
+	expired := make(chan time.Time)
+	close(expired)
+	m.awaitFaultReport(expired) // the stuck notice must not hold shutdown
+
+	text := string(got[:1])
+	timer := time.AfterFunc(testwait.Deadline(5*time.Second), func() { _ = reader.Close() })
+	defer timer.Stop()
+	for strings.Count(text, "\n") < 3 {
+		n, err := reader.Read(got[:])
+		if err != nil {
+			t.Fatalf("read %q: %v", text, err)
+		}
+		text += string(got[:n])
+	}
+	m.awaitFaultReport(time.After(testwait.Deadline(5 * time.Second)))
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	for n, want := range [][2]string{{"earlier run", "first"}, {"stopped for http_proxy", "second"}, {"earlier run", "third"}} {
+		if !strings.Contains(lines[n], want[0]) || !strings.Contains(lines[n], want[1]) {
+			t.Fatalf("notice %d = %q, want %q and %q", n, lines[n], want[0], want[1])
+		}
+	}
+	m.faultMu.Lock()
+	defer m.faultMu.Unlock()
+	if m.faultQueue != nil || m.faultIdle != nil {
+		t.Fatal("finished notices are still held")
+	}
+}
+
+// A request can still be finishing on a run that was already replaced. If that
+// append fails, the notice must not say the healthy replacement has stopped.
+func TestEgressFaultOnReplacedRunIsNotReportedAsStopped(t *testing.T) {
+	m, cfg, sc, _ := newTestEgressManager(t, func(c *config.Config) { c.FlightRecorder.RequireReceipts = true })
+	t.Cleanup(func() { _ = m.Close(false) })
+	var out bytes.Buffer
+	m.faultW = &out
+	old := m.RunPtr().Load()
+	entered, release := make(chan struct{}), make(chan struct{})
+	enter := sync.OnceFunc(func() { close(entered) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	defer unblock()
+	m.active.rec.SetSyncForTest(func(*os.File) error { enter(); <-release; return errors.New("sync failed") })
+	d := egressevidence.Decision{
+		Version:            egressevidence.ContractVersion,
+		ActionID:           "01990000-0000-7000-8000-000000000011",
+		DecisionID:         "01990000-0000-7000-8000-000000000012",
+		SiteID:             proxy.SiteReverseBodyOriginal,
+		Plane:              egressevidence.PlaneProxy,
+		Transport:          egressevidence.TransportReverse,
+		Location:           egressevidence.LocationBody,
+		View:               egressevidence.ViewOriginal,
+		Boundary:           egressevidence.BoundaryUpstreamRequest,
+		Phase:              egressevidence.PhaseIntent,
+		DestinationKind:    egressevidence.DestinationNetwork,
+		DestinationRef:     "api.vendor.example",
+		PatternClass:       egressevidence.PatternConfigured,
+		RuleID:             "dlp.benignmarker",
+		FindingDisposition: egressevidence.FindingObserve,
+		PlannedByteForm:    egressevidence.ByteFormOriginal,
+		Authorization:      egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+	}
+	done := make(chan error, 1)
+	go func() { _, err := old.Before(t.Context(), d); done <- err }()
+	select {
+	case <-entered:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("append never started")
+	}
+	staged, err := m.PrepareRotate(cfg, sc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	retired, ok := staged.Publish()
+	if !ok {
+		t.Fatal("replacement was not published")
+	}
+	unblock()
+	if err := <-done; !errors.Is(err, egresswriter.ErrWriterUnavailable) {
+		t.Fatalf("append on the replaced run = %v, want unavailable", err)
+	}
+	m.awaitFaultReport(time.After(testwait.Deadline(5 * time.Second)))
+	if got := out.String(); strings.Count(got, "CRITICAL") != 1 || !strings.Contains(got, "earlier run") || strings.Contains(got, "refused") {
+		t.Fatalf("notice = %q, want one about an earlier run", got)
+	}
+	if ticket, err := m.RunPtr().Load().Before(t.Context(), d); err != nil || ticket == nil {
+		t.Fatalf("replacement = (%v, %v), want a ticket", ticket, err)
+	}
+	_ = m.FinalizeRetired(retired, false, egressevidence.CoverageReasonReloadGap)
 }

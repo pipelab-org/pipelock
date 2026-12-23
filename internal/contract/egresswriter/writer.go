@@ -57,7 +57,16 @@ type WriterConfig struct {
 	Timeout      time.Duration
 	MaxDecisions int
 	Authorize    func(egressevidence.Decision) bool
+	// OnUnavailable, when set, runs once when an unconfirmed append disables
+	// this writer. The reason is a fixed phrase with no input or storage detail.
+	// It must not block or call back into the writer.
+	OnUnavailable func(reason string)
 }
+
+const (
+	reasonAppendTimeout     = "a record was not confirmed within the write time limit"
+	reasonAppendUnconfirmed = "a record could not be signed or stored"
+)
 
 // Keep only commitments and the optional observed result. Never evict a
 // decision within a run: an old retry must not acquire a new record identity.
@@ -151,6 +160,10 @@ func (w *Writer) Checkpoint() (session string, count uint64, lastHash string, er
 // Write confirms both phases durably. A nil error means the exact record was
 // confirmed, including on an identical retry. The caller alone decides how a
 // failure affects the protected action under the effective persistence policy.
+//
+// The caller's context decides only whether an append starts. Once started, the
+// append is bounded by the writer's own timeout alone, so a caller that goes
+// away cannot leave the record uncertain and disable the writer for others.
 func (w *Writer) Write(ctx context.Context, d egressevidence.Decision) error {
 	if w == nil || w.session == "" || ctx == nil || ctx.Err() != nil {
 		return ErrWriterUnavailable
@@ -171,6 +184,12 @@ func (w *Writer) Write(ctx context.Context, d egressevidence.Decision) error {
 	}
 	hash := sha256.Sum256(raw)
 
+	var disabled string
+	defer func() {
+		if disabled != "" && w.cfg.OnUnavailable != nil {
+			w.cfg.OnUnavailable(disabled)
+		}
+	}()
 	w.mu.Lock()
 	defer w.mu.Unlock()
 	if w.quarantined {
@@ -216,17 +235,24 @@ func (w *Writer) Write(ctx context.Context, d egressevidence.Decision) error {
 	w.busy = true
 	seq, prev := w.count, w.lastHash
 	w.mu.Unlock()
+	appendCtx, stop := context.WithTimeout(context.WithoutCancel(caller), w.cfg.Timeout)
+	defer stop()
 	done := make(chan writeResult, 1)
-	go func() { done <- w.appendDecision(ctx, d, seq, prev) }()
+	go func() { done <- w.appendDecision(appendCtx, d, seq, prev) }()
 	var result writeResult
 	select {
 	case result = <-done:
-	case <-ctx.Done():
+	case <-appendCtx.Done():
 	}
+	timedOut := expired(appendCtx)
 	w.mu.Lock()
 	w.busy = false
-	if expired(ctx) || (result.err != nil && !errors.Is(result.err, ErrDecisionRejected)) {
+	if timedOut || (result.err != nil && !errors.Is(result.err, ErrDecisionRejected)) {
 		w.quarantined = true
+		disabled = reasonAppendUnconfirmed
+		if timedOut {
+			disabled = reasonAppendTimeout
+		}
 		return ErrWriterUnavailable
 	}
 	if result.err != nil {

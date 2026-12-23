@@ -26,7 +26,7 @@ import (
 // Reasons recorded when required egress evidence stops a WebSocket session
 // from sending before any handshake or write is attempted.
 const (
-	// The session ended before any evidence append began: the caller's
+	// The session ended during evidence admission: the caller's
 	// shutdown, not an evidence failure.
 	wsEvidenceCanceledReason = "egress_evidence_canceled"
 	// The evidence could not be recorded, so nothing was sent.
@@ -262,7 +262,7 @@ func RunWSProxy(
 		dialEgress.restoreFindings(startupFindings, startupIncomplete)
 		if !dialEgress.admit(innerCtx, true) {
 			if dialEgress.cancelled {
-				// The session ended before any evidence append began. That is
+				// The session ended during evidence admission. That is
 				// the caller's shutdown, not an evidence failure, so report the
 				// cancellation and let the session exit path treat it as one.
 				recordTransportAdmissionResult(safeLogW, transportReceiptOpts, transportAdmission, "cancelled", wsEvidenceCanceledReason)
@@ -328,7 +328,7 @@ func RunWSProxy(
 	}
 
 	// settleCancelledBeforeSend closes a request whose message was never sent
-	// because the session ended before any evidence append began. That is the
+	// because the session ended during evidence admission. That is the
 	// caller's shutdown, not a receipt failure.
 	settleCancelledBeforeSend := func(decision httpInputDecision) {
 		recordTransportAdmissionResult(safeLogW, wsOpts, decision.admission, "cancelled", wsEvidenceCanceledReason)
@@ -489,7 +489,7 @@ func RunWSProxy(
 
 		egressAdmitted := inputOpts.egress.admit(innerCtx, true)
 		if !egressAdmitted && inputOpts.egress.cancelled {
-			// The session ended before any evidence append began. The message
+			// The session ended during evidence admission. The message
 			// is never sent and nothing failed, so settle it as cancelled
 			// instead of denying it as a receipt failure.
 			settleCancelledBeforeSend(decision)
