@@ -275,8 +275,7 @@ type egressEvidenceManager struct {
 	metrics               *metrics.Metrics
 	faultW                io.Writer // set before serving; nil stays silent
 	faultMu               sync.Mutex
-	faultNext             func() // newest notice not yet being written
-	faultNextRun          *egresswriter.Run
+	faultQueue            []func()      // stop notices not yet written, oldest first
 	faultIdle             chan struct{} // closed when the writing goroutine ends
 	healthCheckFn         func() bool
 	closeRecFn            func(*recorder.Recorder) error
@@ -643,29 +642,24 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 	}, nil
 }
 
-// reportFault prints a stopped-run notice without making the caller wait: a
-// stalled stderr must not hold the append slot or delay a refusal. One notice
-// is written at a time, and the newest one waiting is kept, so a later stop is
-// still reported. A replaced run's notice never displaces the active run's.
+// reportFault queues a stopped-run notice and returns at once: a stalled stderr
+// must not hold the append slot or delay a refusal. Notices are written in
+// order. A run stops only once, so the queue holds at most one per run.
 func (m *egressEvidenceManager) reportFault(run *egresswriter.Run, scope, reason string, required bool) {
 	if m.faultW == nil {
 		return
 	}
 	m.faultMu.Lock()
 	defer m.faultMu.Unlock()
-	if active := m.activeRunPtr.Load(); m.faultNext != nil && m.faultNextRun == active && run != active {
-		return
-	}
-	m.faultNextRun = run
-	m.faultNext = func() {
+	m.faultQueue = append(m.faultQueue, func() {
 		// A request can still be finishing on a run that was already replaced.
 		// Its failure doesn't stop the current run, so don't say it did.
 		if m.activeRunPtr.Load() != run {
-			_, _ = fmt.Fprintf(m.faultW, "CRITICAL: signed egress evidence for %s is incomplete for an earlier run: %s; that run was already replaced or closed\n", scope, reason)
+			_, _ = fmt.Fprintf(m.faultW, "CRITICAL: signed egress evidence for %s is incomplete for an earlier run (%s): %s; that run was already replaced or closed\n", scope, run.Session(), reason)
 			return
 		}
-		reportEgressWriterFault(m.faultW, scope, reason, required)
-	}
+		reportEgressWriterFault(m.faultW, scope, run.Session(), reason, required)
+	})
 	if m.faultIdle != nil {
 		return
 	}
@@ -675,20 +669,21 @@ func (m *egressEvidenceManager) reportFault(run *egresswriter.Run, scope, reason
 		defer close(idle)
 		for {
 			m.faultMu.Lock()
-			next := m.faultNext
-			m.faultNext = nil
-			if next == nil {
-				m.faultIdle = nil
+			if len(m.faultQueue) == 0 {
+				m.faultQueue, m.faultIdle = nil, nil
 				m.faultMu.Unlock()
 				return
 			}
+			next := m.faultQueue[0]
+			m.faultQueue[0] = nil
+			m.faultQueue = m.faultQueue[1:]
 			m.faultMu.Unlock()
 			next()
 		}
 	}()
 }
 
-// awaitFaultReport lets a notice in progress finish at shutdown. A stalled
+// awaitFaultReport lets queued notices finish at shutdown. A stalled
 // stderr stops the wait at the caller's deadline and isn't a cleanup failure.
 func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
 	m.faultMu.Lock()
@@ -705,7 +700,7 @@ func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
 
 // reportEgressWriterFault tells the operator that a run stopped accepting
 // records. Without it the only sign is the refusals themselves.
-func reportEgressWriterFault(w io.Writer, scope, reason string, required bool) {
+func reportEgressWriterFault(w io.Writer, scope, session, reason string, required bool) {
 	if w == nil {
 		return
 	}
@@ -717,7 +712,7 @@ func reportEgressWriterFault(w io.Writer, scope, reason string, required bool) {
 	if strings.HasPrefix(scope, "mcp_") {
 		recovery = "Pipelock restarts"
 	}
-	_, _ = fmt.Fprintf(w, "CRITICAL: signed egress evidence stopped for %s: %s; %s until %s\n", scope, reason, effect, recovery)
+	_, _ = fmt.Fprintf(w, "CRITICAL: signed egress evidence stopped for %s (run %s): %s; %s until %s\n", scope, session, reason, effect, recovery)
 }
 
 // RunPtr returns the atomic pointer published to ReverseProxyHandler.

@@ -778,8 +778,8 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 	pending, late := t.pending, t.late
 	pins, lateRun := maps.Clone(t.pins), t.run
 	finalize := func() {
-		// Each run is released once its own intents are settled, so a slow run
-		// can't hold back another that is ready to retire.
+		// Intents settle oldest run first, and each run is released once its
+		// own are settled. A replacement can't hold back the run it replaced.
 		left := make(map[*egresswriter.Run]int, len(pins))
 		for _, p := range pending {
 			left[p.run]++
@@ -794,7 +794,7 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 				release()
 			}
 		}
-		for run := range maps.Clone(pins) {
+		for run := range pins {
 			if left[run] == 0 {
 				settled(run)
 			}

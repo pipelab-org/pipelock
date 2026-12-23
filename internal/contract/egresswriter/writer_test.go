@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,8 +199,10 @@ func TestLimits(t *testing.T) {
 func TestHeldConfirmation(t *testing.T) {
 	cfg, d := fixture(t, t.TempDir())
 	entered, release := make(chan struct{}), make(chan struct{})
-	cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
-	defer close(release)
+	enter := sync.OnceFunc(func() { close(entered) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	cfg.Recorder.SetSyncForTest(func(f *os.File) error { enter(); <-release; return f.Sync() })
+	defer unblock()
 	w := openWriter(t, cfg)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -218,17 +221,25 @@ func TestHeldConfirmation(t *testing.T) {
 	if _, _, _, err := w.Checkpoint(); err == nil {
 		t.Fatal("unconfirmed checkpoint")
 	}
+	// The caller leaving doesn't settle the record: Write waits for storage,
+	// then confirms it.
 	cancel()
 	select {
 	case err := <-result:
-		if !errors.Is(err, ErrWriterUnavailable) {
-			t.Fatalf("unconfirmed write: %v", err)
+		t.Fatalf("returned before the record was durable: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("held write: %v", err)
 		}
 	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("cancellation ignored")
+		t.Fatal("held write did not settle")
 	}
-	if !errors.Is(w.HealthError(), ErrWriterUnavailable) || !errors.Is(w.Write(t.Context(), d), ErrWriterUnavailable) {
-		t.Fatal("uncertain writer reused")
+	if _, n, _, err := w.Checkpoint(); err != nil || n != 1 || w.HealthError() != nil {
+		t.Fatalf("checkpoint count %d: %v, health %v", n, err, w.HealthError())
 	}
 }
 

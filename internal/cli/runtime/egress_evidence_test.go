@@ -1944,9 +1944,9 @@ func TestEgressWriterFaultReachesOperator(t *testing.T) {
 	for _, required := range []bool{true, false} {
 		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
 			var buf bytes.Buffer
-			reportEgressWriterFault(&buf, "http_proxy", "a record could not be signed or stored", required)
+			reportEgressWriterFault(&buf, "http_proxy", "run-1", "a record could not be signed or stored", required)
 			got := buf.String()
-			for _, want := range []string{"CRITICAL", "http_proxy", "could not be signed or stored", "reloaded or Pipelock restarts"} {
+			for _, want := range []string{"CRITICAL", "http_proxy", "run-1", "could not be signed or stored", "reloaded or Pipelock restarts"} {
 				if !strings.Contains(got, want) {
 					t.Fatalf("message %q lacks %q", got, want)
 				}
@@ -1960,11 +1960,11 @@ func TestEgressWriterFaultReachesOperator(t *testing.T) {
 		})
 	}
 	var standalone bytes.Buffer
-	reportEgressWriterFault(&standalone, string(egressevidence.TransportMCPStdio), "timeout", true)
+	reportEgressWriterFault(&standalone, string(egressevidence.TransportMCPStdio), "run-1", "timeout", true)
 	if strings.Contains(standalone.String(), "reload") || !strings.Contains(standalone.String(), "restarts") {
 		t.Fatalf("standalone recovery advice = %q", standalone.String())
 	}
-	reportEgressWriterFault(nil, "http_proxy", "x", true) // no output configured
+	reportEgressWriterFault(nil, "http_proxy", "run-1", "x", true) // no output configured
 
 	// Through a real manager: a storage fault is reported, and a new run
 	// under the same policy accepts records again.
@@ -2035,43 +2035,49 @@ func TestEgressWriterFaultReachesOperator(t *testing.T) {
 	}
 }
 
-// A stop reported while an earlier notice is stuck must not be lost, and
-// shutdown must wait for a notice in progress without hanging on a stuck one.
+// Notices reported while an earlier one is stuck must all be written, in order
+// and worded for the run they are about. Shutdown must wait for them without
+// hanging on a stuck one.
 func TestEgressFaultNoticesSurviveStalledOutput(t *testing.T) {
 	reader, output := io.Pipe()
 	defer func() { _ = reader.Close() }()
+	active, replaced := new(egresswriter.Run), new(egresswriter.Run)
 	m := &egressEvidenceManager{faultW: output}
-	m.reportFault(nil, "first", "stuck", true)
+	m.activeRunPtr.Store(active)
+	m.reportFault(replaced, "http_proxy", "first", true)
 	var got [4096]byte
 	if _, err := io.ReadFull(reader, got[:1]); err != nil {
 		t.Fatal(err)
 	}
-	m.reportFault(nil, "second", "superseded", true)
-	m.reportFault(nil, "third", "newest", true)
+	m.reportFault(active, "http_proxy", "second", true)
+	m.reportFault(replaced, "http_proxy", "third", true)
 
 	expired := make(chan time.Time)
 	close(expired)
 	m.awaitFaultReport(expired) // the stuck notice must not hold shutdown
 
-	waited := make(chan struct{})
-	go func() { defer close(waited); m.awaitFaultReport(nil) }()
 	text := string(got[:1])
-	for !strings.Contains(text, "third") {
+	timer := time.AfterFunc(testwait.Deadline(5*time.Second), func() { _ = reader.Close() })
+	defer timer.Stop()
+	for strings.Count(text, "\n") < 3 {
 		n, err := reader.Read(got[:])
 		if err != nil {
-			t.Fatal(err)
+			t.Fatalf("read %q: %v", text, err)
 		}
 		text += string(got[:n])
 	}
-	select {
-	case <-waited:
-	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("shutdown did not see the notices finish")
+	m.awaitFaultReport(time.After(testwait.Deadline(5 * time.Second)))
+	lines := strings.Split(strings.TrimSpace(text), "\n")
+	for n, want := range [][2]string{{"earlier run", "first"}, {"stopped for http_proxy", "second"}, {"earlier run", "third"}} {
+		if !strings.Contains(lines[n], want[0]) || !strings.Contains(lines[n], want[1]) {
+			t.Fatalf("notice %d = %q, want %q and %q", n, lines[n], want[0], want[1])
+		}
 	}
-	if !strings.Contains(text, "first") || strings.Contains(text, "second") || strings.Count(text, "CRITICAL") != 2 {
-		t.Fatalf("notices = %q, want the first and the newest", text)
+	m.faultMu.Lock()
+	defer m.faultMu.Unlock()
+	if m.faultQueue != nil || m.faultIdle != nil {
+		t.Fatal("finished notices are still held")
 	}
-	m.awaitFaultReport(nil) // idle: returns at once
 }
 
 // A request can still be finishing on a run that was already replaced. If that
@@ -2133,36 +2139,4 @@ func TestEgressFaultOnReplacedRunIsNotReportedAsStopped(t *testing.T) {
 		t.Fatalf("replacement = (%v, %v), want a ticket", ticket, err)
 	}
 	_ = m.FinalizeRetired(retired, false, egressevidence.CoverageReasonReloadGap)
-}
-
-// While a notice is stuck, a late failure on a replaced run must not displace
-// the waiting notice that the active run has stopped.
-func TestEgressFaultKeepsActiveStopOverReplacedRun(t *testing.T) {
-	reader, output := io.Pipe()
-	defer func() { _ = reader.Close() }()
-	active, replaced := new(egresswriter.Run), new(egresswriter.Run)
-	m := &egressEvidenceManager{faultW: output}
-	m.activeRunPtr.Store(active)
-	m.reportFault(replaced, "http_proxy", "stuck", true)
-	var got [4096]byte
-	if _, err := io.ReadFull(reader, got[:1]); err != nil {
-		t.Fatal(err)
-	}
-	m.reportFault(replaced, "http_proxy", "old one", true)
-	m.reportFault(active, "http_proxy", "current stop", true)
-	m.reportFault(replaced, "http_proxy", "old two", true)
-	text := string(got[:1])
-	timer := time.AfterFunc(testwait.Deadline(5*time.Second), func() { _ = reader.Close() })
-	defer timer.Stop()
-	for strings.Count(text, "\n") < 2 {
-		n, err := reader.Read(got[:])
-		if err != nil {
-			t.Fatalf("read %q: %v", text, err)
-		}
-		text += string(got[:n])
-	}
-	m.awaitFaultReport(time.After(testwait.Deadline(5 * time.Second)))
-	if !strings.Contains(text, "stopped for http_proxy: current stop") || strings.Contains(text, "old") {
-		t.Fatalf("notices = %q, want the active run's stop", text)
-	}
 }

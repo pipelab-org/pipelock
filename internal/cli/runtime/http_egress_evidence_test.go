@@ -484,7 +484,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		if srv.httpEgressEvidence == nil {
 			t.Fatal("expected an HTTP egress evidence manager")
 		}
-		reportEgressWriterFault(srv.httpEgressEvidence.faultW, proxy.HTTPProxyEgressScope, "wiring check", false)
+		reportEgressWriterFault(srv.httpEgressEvidence.faultW, proxy.HTTPProxyEgressScope, "run-1", "wiring check", false)
 		if !strings.Contains(stderr.String(), "wiring check") {
 			t.Fatal("HTTP evidence faults do not reach the operator output")
 		}
