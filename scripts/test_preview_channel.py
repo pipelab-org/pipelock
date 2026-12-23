@@ -214,6 +214,19 @@ class Publish(unittest.TestCase):
         self.assertIn("already public", self.go(gh))
         self.assertEqual(gh.calls, [])
 
+    def test_a_rerun_that_signed_again_accepts_the_public_programs(self):
+        gh = FakeGitHub()
+        self.go(gh)
+        for name in pc.SIGNATURE_FILES:
+            next(a for a in gh.rels[0]["assets"] if a["name"] == name)["digest"] = "sha256:" + "1" * 64
+        gh.calls.clear()
+        self.assertIn("same programs", self.go(gh))
+        self.assertEqual(gh.calls, [])
+        gh.latest = TAG
+        with self.assertRaisesRegex(pc.Refused, "withdraw"):
+            self.go(gh)
+        self.assertEqual(gh.public(), ["v3.9.0"])
+
     def test_a_public_tag_with_other_files_is_refused(self):
         gh = FakeGitHub()
         self.go(gh)

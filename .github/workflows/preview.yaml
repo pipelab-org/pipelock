@@ -372,9 +372,7 @@ jobs:
             --output-signature=dist/checksums.txt.sig \
             dist/checksums.txt
 
-      # Safe to rerun after any stop before the draft goes public; if the
-      # release already went public before a rerun, fresh timestamps/ephemeral
-      # cosign certs will differ and fail closed (see scripts/preview_channel.py).
+      # Safe to run again after any stop: see scripts/preview_channel.py.
       - name: Publish the Preview
         env:
           GH_TOKEN: ${{ github.token }}

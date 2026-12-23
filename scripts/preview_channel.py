@@ -17,11 +17,11 @@ first attempt, the commit is on main, and nothing public is newer or equal. A
 rerun that turned green may have hidden a failure, so it waits for the next commit.
 --min-gap-hours also says no while the newest Preview is younger than that.
 
-publish can be stopped anywhere before going public and run again (or rerun with
-the same signed dist directory after going public). Everything happens on a draft,
-which nobody else can see, until the last step. The draft's files must equal the
-local ones before it goes public. If it became GitHub's latest release anyway, it
-goes back to a draft and the run fails.
+publish can be stopped anywhere and run again. Everything happens on a draft, which
+nobody else can see, until the last step. The draft's files must equal the local
+ones before it goes public. If it became GitHub's latest release anyway, it goes
+back to a draft and the run fails. A run after it went public checks that again and
+leaves it alone if it holds the same programs; its signatures may be the earlier run's.
 """
 
 from __future__ import annotations
@@ -45,6 +45,8 @@ PREVIEW = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-preview\.(\d{12})$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PAGE = 100
+# Made fresh by every run, over the same checksums.txt.
+SIGNATURE_FILES = ("checksums.txt.sig", "checksums.txt.pem", "release.json", "release.json.sig")
 SIDE_FILES = ("checksums.txt", "checksums.txt.sig", "checksums.txt.pem", "release.json", "release.json.sig")
 
 
@@ -177,13 +179,13 @@ def local_files(dist: Path, tag: str, sha: str) -> dict[str, Path]:
     return files
 
 
-def same_files(release: dict[str, Any], files: dict[str, Path]) -> str:
-    """Why the release's files are not exactly these, or nothing."""
+def same_files(release: dict[str, Any], files: dict[str, Path], ignore: tuple[str, ...] = ()) -> str:
+    """Why the release's files are not exactly these, or nothing. Files in ignore must exist but may differ."""
     remote = {asset["name"]: asset for asset in release.get("assets", [])}
     if set(remote) != set(files):
         return f"file names differ: {sorted(set(remote) ^ set(files))}"
     for name, path in files.items():
-        if remote[name].get("state") != "uploaded" or remote[name].get("digest") != f"sha256:{digest(path)}":
+        if remote[name].get("state") != "uploaded" or (name not in ignore and remote[name].get("digest") != f"sha256:{digest(path)}"):
             return f"{name} differs"
     return ""
 
@@ -226,10 +228,10 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if len(mine) > 1:
         raise Refused(f"{len(mine)} releases use {tag}; remove the extra drafts")
     if mine and not mine[0]["draft"]:
-        if problem := same_files(mine[0], files):
-            raise Refused(f"{tag} is already public with other files: {problem}")
         after = verify_public(gh, f"releases/{mine[0]['id']}", mine[0], tag, sha, latest_tag(gh))
-        return f"{tag} was already public with exactly these files; latest is still {after}"
+        if problem := same_files(mine[0], files, SIGNATURE_FILES):
+            raise Refused(f"{tag} is already public with other files: {problem}")
+        return f"{tag} was already public with the same programs; latest is still {after}"
     before = latest_tag(gh)
     if order(before) is not None and order(before) >= order(tag):  # type: ignore[operator]
         raise Refused(f"{before} came out first; {tag} is not needed any more")

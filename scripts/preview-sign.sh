@@ -57,7 +57,8 @@ unset private SIGNING_KEY pair
 if [ "${PUBLISH:-}" = true ]; then
 	"$tool/manifest" -verify -dist "$dist" -keyring-hex "$PREVIEW_KEYRING" || fail "the Preview keyring does not verify its own signature"
 	tar -xzf "$dist/pipelock_${TAG#v}_linux_amd64.tar.gz" -C "$tool" pipelock
-	"$tool/pipelock" version | grep -Fq "release verification: available (embedded keyring)" || fail "the packaged Preview binary has no valid embedded release keyring"
+	reported="$("$tool/pipelock" version)" || fail "the packaged Preview binary does not run"
+	grep -Fq "release verification: available (embedded keyring)" <<<"$reported" || fail "the packaged Preview binary has no valid embedded release keyring"
 	grep -aFq -- "$PREVIEW_KEYRING" "$tool/pipelock" || fail "the packaged Preview binary does not embed the expected Preview keyring"
 fi
 if "$tool/manifest" -verify -dist "$dist" -keyring-hex "$stable" >/dev/null 2>&1; then
