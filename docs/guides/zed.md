@@ -116,7 +116,7 @@ pipelock spawned as a stdio-to-HTTP bridge via `--upstream`:
 }
 ```
 
-`pipelock zed install` converts remote entries, and warns when it can't convert one. Once converted, a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+`pipelock zed install` converts remote entries, and warns when it can't convert one. Once converted, a server that uses the client's own sign-in can no longer sign in. Use `--skip-server` to keep it native, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 
 Credential-bearing `headers` blocks (e.g. `Authorization: Bearer ...`) land
 in a 0o600 header-sidecar file referenced via `--header-file`, so header

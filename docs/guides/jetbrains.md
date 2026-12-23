@@ -94,7 +94,7 @@ values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
 `pipelock mcp proxy --upstream <url> --header-file <path>`.
 
-`pipelock jetbrains install` converts remote entries that have no `headers`, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+`pipelock jetbrains install` converts remote entries that have no `headers`, so a server that uses the client's own sign-in can no longer sign in. Use `--skip-server` to keep it native, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 
 ## Limitations
 
