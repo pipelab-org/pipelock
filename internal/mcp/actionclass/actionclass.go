@@ -233,7 +233,8 @@ var runNouns = []string{"run", "runs", "runner", "runners", "runtime", "runtimes
 // (get_run_restart, get_restart_run) or be a joined spelling (runscript), so it
 // keeps the name as exec evidence. A missing word costs a refusal, never a
 // protection.
-// "output" is left out because it is publish evidence ("put"), a weaker hold.
+// "output" is left out so get_run_output stays exec evidence; outputNouns
+// admits it only for names judged on "put".
 var runRecordWords = map[string]struct{}{
 	"actions": {}, "active": {}, "all": {}, "annotation": {}, "annotations": {},
 	"artifact": {}, "artifacts": {}, "attempt": {}, "attempts": {},
@@ -266,6 +267,24 @@ func ReadsRunRecords(name string) bool {
 	if NameHasWord(strings.TrimSuffix(name, operation), "run") {
 		return false
 	}
+	return readsRecords(operation, runNouns)
+}
+
+// outputNouns are carriers whose spelling contains "put" but which name data.
+var outputNouns = []string{"output", "outputs"}
+
+// ReadsOutputRecords reports whether "output" in name is a noun, as in
+// get_job_output or list_step_outputs, so its "put" is not evidence that the
+// tool publishes something. It follows the same word rule as ReadsRunRecords.
+// It says nothing about the server prefix, and callers must still check the
+// arguments.
+func ReadsOutputRecords(name string) bool {
+	return readsRecords(OperationName(name), outputNouns)
+}
+
+// readsRecords reports whether operation leads with a read verb, uses only
+// known record words after it, and names at least one of nouns.
+func readsRecords(operation string, nouns []string) bool {
 	// A remaining namespace separator means the real operation is unknown:
 	// search.tools.run is a tool called run, not a search.
 	if strings.Contains(operation, "__") || strings.ContainsAny(operation, ".:/") {
@@ -282,10 +301,11 @@ func ReadsRunRecords(name string) bool {
 	}
 	found := false
 	for _, span := range spans[1:] {
-		if _, known := runRecordWords[span.word]; !known {
+		isNoun := slices.Contains(nouns, span.word)
+		if _, known := runRecordWords[span.word]; !known && !isNoun {
 			return false
 		}
-		found = found || slices.Contains(runNouns, span.word)
+		found = found || isNoun
 	}
 	return found
 }
