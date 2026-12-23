@@ -1142,6 +1142,46 @@ func TestResponseMemoryNonJSONNeedsNoPrefixCopy(t *testing.T) {
 }
 
 // Opaque media is delivered unscanned, so a busy scan queue can't refuse it.
+// An image waits for the scan queue only when its metadata is stripped, and
+// text under a generic type still waits before it is scanned.
+func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
+	image := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4*responsePrefix)...)
+	text := bytes.Repeat([]byte("plain words "), responsePrefix/2)
+	for _, tc := range []struct {
+		name, contentType string
+		body              []byte
+		strip             bool
+		status            int
+	}{
+		{name: "image kept as is", contentType: "image/png", body: image, status: http.StatusOK},
+		{name: "image stripped", contentType: "image/png", body: image, strip: true, status: http.StatusServiceUnavailable},
+		{name: "generic text", contentType: "application/octet-stream", body: text, status: http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1}
+			old := processResponses.Swap(q)
+			defer processResponses.Store(old)
+			cfg := reverseTestConfig()
+			cfg.MediaPolicy.StripImageMetadata = &tc.strip
+			cfg.FetchProxy.TimeoutSeconds = 1
+			srv, _, closeRec := reverseReceiptParitySetup(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tc.contentType)
+				_, _ = w.Write(tc.body)
+			}))
+			defer closeRec()
+			resp := doGet(t, srv.Client(), srv.URL)
+			body, err := io.ReadAll(resp.Body)
+			_ = resp.Body.Close()
+			if err != nil || resp.StatusCode != tc.status {
+				t.Fatalf("status %d, want %d, err %v", resp.StatusCode, tc.status, err)
+			}
+			if tc.status == http.StatusOK && !bytes.Equal(body, tc.body) {
+				t.Fatalf("got %d bytes, want %d", len(body), len(tc.body))
+			}
+		})
+	}
+}
+
 func TestResponseMemoryOpaqueMediaSkipsScanQueue(t *testing.T) {
 	q := &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1}
 	old := processResponses.Swap(q)

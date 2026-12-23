@@ -3380,8 +3380,10 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				maxRead = config.DefaultMaxImageBytes
 			}
 			// +1 so we can detect overrun via a single comparison
-			// instead of counting bytes during the read.
-			body, err := readBuffered(maxRead, true)
+			// instead of counting bytes during the read. Only metadata
+			// stripping processes the bytes here; a body that turns out to
+			// be text takes its scan charge when it is read below.
+			body, err := readBuffered(maxRead, cfg.MediaPolicy.ShouldStripImageMetadata())
 			if errors.Is(err, errResponseMemory) {
 				return nil
 			}
