@@ -1545,6 +1545,13 @@ func TestIntermediatePollLimitsAndPriority(t *testing.T) {
 }
 
 func TestOverduePassYieldsIntermediateBacklog(t *testing.T) {
+	for _, crossing := range []bool{false, true} {
+		t.Run(fmt.Sprintf("crossing=%t", crossing), func(t *testing.T) { testIntermediateBudget(t, crossing) })
+	}
+}
+
+func testIntermediateBudget(t *testing.T, crossing bool) {
+	t.Helper()
 	c, ts := newTestCron(t)
 	ctx := t.Context()
 	start := time.Now().Add(-2 * cronCheckInterval)
@@ -1567,9 +1574,14 @@ func TestOverduePassYieldsIntermediateBacklog(t *testing.T) {
 	}))
 	defer mock.Close()
 	ts.handler.polar.baseURL = mock.URL
-	// The pass is already over budget. Finish active work and still allow
-	// one intermediate check so slow renewals cannot starve all rechecks.
-	c.tickAt(ctx, start)
+	// In one case renewals consumed the budget. In the other case
+	// the first intermediate read crosses the deadline.
+	c.tickWithClock(ctx, func() time.Time {
+		if len(reads) == 0 || (crossing && len(reads) == 1) {
+			return start
+		}
+		return start.Add(cronCheckInterval)
+	})
 	if len(reads) != 2 || <-reads != "renewal" || <-reads != "poll1" {
 		t.Fatal("overdue pass did not yield after one intermediate check")
 	}

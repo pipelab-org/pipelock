@@ -1033,3 +1033,58 @@ func TestResendDeliversOutsideTheWebhookLock(t *testing.T) {
 		t.Fatal("the webhook lock was held while the email was being sent")
 	}
 }
+
+func TestFailedResendPreservesDeliveryOwnership(t *testing.T) {
+	for _, state := range []string{cronPending, cronFailed, "replacement"} {
+		t.Run(state, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			sub := testActiveSubscription(testProductID, tierPro)
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			ent, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || ent == nil {
+				t.Fatalf("load: %v", err)
+			}
+			before := time.Now().UTC().Add(-time.Hour).Truncate(time.Second)
+			if state != "replacement" {
+				if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, state, before); err != nil {
+					t.Fatal(err)
+				}
+			}
+			failing := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if state == "replacement" {
+					next := *ent
+					next.LastLicenseID = "replacement"
+					next.LastDeliveryStatus = "sent"
+					if err := ts.db.Upsert(ctx, &next); err != nil {
+						t.Error(err)
+					}
+				}
+				http.Error(w, "provider down", http.StatusInternalServerError)
+			}))
+			defer failing.Close()
+			ts.handler.email = &EmailSender{apiKey: "re_test", fromEmail: "test@pipelock.dev", client: failing.Client(), apiURL: failing.URL}
+			sent, err := ts.handler.ResendLicensesForEmail(ctx, ent.CustomerEmail, time.Now())
+			if err == nil || sent != 0 {
+				t.Errorf("failed resend returned %d, %v", sent, err)
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || got == nil {
+				t.Fatalf("reload: %v", err)
+			}
+			if state == "replacement" {
+				if got.LastLicenseID != "replacement" || got.LastDeliveryStatus != "sent" {
+					t.Error("replacement delivery changed")
+				}
+			} else if got.LastDeliveryStatus != state || got.LastDeliveryAttemptAt == nil || !got.LastDeliveryAttemptAt.Equal(before) {
+				t.Error("lost scheduled delivery retry or original attempt time")
+			}
+			data, err := os.ReadFile(ts.ledger.path)
+			if err != nil || strings.Contains(string(data), `"event":"`+AuditLicenseResent+`"`) {
+				t.Fatalf("unexpected resend completion: %v", err)
+			}
+		})
+	}
+}

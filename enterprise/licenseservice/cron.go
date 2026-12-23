@@ -68,10 +68,11 @@ func (c *RefreshCron) Run(ctx context.Context) {
 // tick performs a single refresh cycle: finds all due subscriptions and
 // issues fresh tokens for each.
 func (c *RefreshCron) tick(ctx context.Context) {
-	c.tickAt(ctx, time.Now())
+	c.tickWithClock(ctx, time.Now)
 }
 
-func (c *RefreshCron) tickAt(ctx context.Context, now time.Time) {
+func (c *RefreshCron) tickWithClock(ctx context.Context, clock func() time.Time) {
+	now := clock()
 	due, err := c.db.listRefreshWork(ctx, now, true)
 	if err != nil {
 		c.log.Error().Err(err).Msg("list due for refresh")
@@ -91,7 +92,7 @@ func (c *RefreshCron) tickAt(ctx context.Context, now time.Time) {
 	polled := false
 	for _, ent := range due {
 		if ent.Status != statusActive {
-			if polled && time.Since(now) >= cronCheckInterval {
+			if clock().Sub(now) >= cronCheckInterval && polled {
 				break
 			}
 			polled = true

@@ -603,7 +603,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 	if ent.LastDeliveryStatus == cronPending {
 		failure = cronFailed
 	}
-	if err := h.sendAndRecordLicense(ctx, ent, token, ent.Tier, now, failure); err != nil {
+	if _, err := h.sendAndRecordLicense(ctx, ent, token, ent.Tier, now, failure, false); err != nil {
 		return err
 	}
 
@@ -680,26 +680,29 @@ func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID, 
 // relevant, so it lives in one place: a future change (a retry limit, another
 // audit field) must not be able to land on one path and miss the other.
 func (h *WebhookHandler) deliverLicenseEmail(ctx context.Context, ent *Entitlement, token, tier string, now time.Time) error {
-	return h.sendAndRecordLicense(ctx, ent, token, tier, now, "failed")
+	_, err := h.sendAndRecordLicense(ctx, ent, token, tier, now, "failed", false)
+	return err
 }
 
-func (h *WebhookHandler) sendAndRecordLicense(ctx context.Context, ent *Entitlement, token, tier string, now time.Time, failure string) error {
+// The boolean reports this attempt. A recorded mail failure is retryable
+// by the delivery owner and does not fail an already committed issuance.
+func (h *WebhookHandler) sendAndRecordLicense(ctx context.Context, ent *Entitlement, token, tier string, now time.Time, failure string, selfServe bool) (bool, error) {
 	msgID, emailErr := h.email.SendLicenseDelivery(ctx, ent.CustomerEmail, token, tier, string(h.intermediateCert))
 	if emailErr != nil {
 		h.log.Error().Err(emailErr).
 			Str("subscription_id", ent.SubscriptionID).
 			Msg("email delivery failed")
-		if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, failure, now); err != nil {
-			return fmt.Errorf("update delivery status after email failure: %w", err)
+		if err := h.db.updateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, failure, now, selfServe); err != nil {
+			return false, fmt.Errorf("update delivery status after email failure: %w", err)
 		}
 		_ = h.ledger.LogEmailFailed(ent.SubscriptionID, ent.CustomerEmail, emailErr)
-		return nil
+		return false, nil
 	}
 	if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, "sent", now); err != nil {
-		return fmt.Errorf("update delivery status after email success: %w", err)
+		return false, fmt.Errorf("update delivery status after email success: %w", err)
 	}
 	_ = h.ledger.LogEmailSent(ent.SubscriptionID, ent.CustomerEmail, msgID)
-	return nil
+	return true, nil
 }
 
 // TrialAccess is the support-facing view of a trial entitlement. It excludes
