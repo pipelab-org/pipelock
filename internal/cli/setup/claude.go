@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
@@ -510,14 +511,88 @@ type claudeSettings struct {
 type claudeMatcherGroup struct {
 	Matcher string            `json:"matcher,omitempty"`
 	Hooks   []claudeHookEntry `json:"hooks"`
+	raw     map[string]json.RawMessage
+	isNull  bool
 }
 
-// claudeHookEntry is a single hook within a matcher group.
-type claudeHookEntry struct {
-	Type    string `json:"type"`
-	Command string `json:"command"`
-	Timeout int    `json:"timeout,omitempty"`
+func (g *claudeMatcherGroup) UnmarshalJSON(data []byte) error {
+	g.isNull = string(data) == "null"
+	type group claudeMatcherGroup
+	if err := json.Unmarshal(data, (*group)(g)); err != nil {
+		return err
+	}
+	if err := json.Unmarshal(data, &g.raw); err != nil {
+		return err
+	}
+	// encoding/json also accepts "Matcher" or "Hooks", but Claude Code reads
+	// only the lowercase names. Refuse a group the two would read differently.
+	for name := range g.raw {
+		for _, field := range []string{"matcher", "hooks"} {
+			if name != field && strings.EqualFold(name, field) {
+				return fmt.Errorf("unsupported hook group field %q; use %q", name, field)
+			}
+		}
+	}
+	return nil
 }
+
+func (g claudeMatcherGroup) MarshalJSON() ([]byte, error) {
+	if g.isNull {
+		return []byte("null"), nil
+	}
+	fields := make(map[string]any, len(g.raw)+2)
+	for name, value := range g.raw {
+		fields[name] = value
+	}
+	if g.raw == nil && g.Matcher != "" {
+		fields["matcher"] = g.Matcher
+	}
+	if _, present := fields["hooks"]; present || g.Hooks != nil || g.raw == nil {
+		fields["hooks"] = g.Hooks
+	}
+	return json.Marshal(fields)
+}
+
+// claudeHookEntry keeps the original JSON for hooks belonging to the user.
+type claudeHookEntry struct {
+	Type      string `json:"type"`
+	Command   string `json:"command"`
+	Timeout   int    `json:"timeout,omitempty"`
+	OnFailure string `json:"onFailure,omitempty"`
+	raw       json.RawMessage
+}
+
+func (h *claudeHookEntry) UnmarshalJSON(data []byte) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
+		return err
+	}
+	hookField(fields, "type", &h.Type)
+	hookField(fields, "command", &h.Command)
+	hookField(fields, "timeout", &h.Timeout)
+	hookField(fields, "onFailure", &h.OnFailure)
+	return h.raw.UnmarshalJSON(data)
+}
+
+// hookField reads one field of an installed hook. A value of another type
+// belongs to the user: it leaves dst empty, so the hook is not taken for a
+// Pipelock hook, and raw keeps it unchanged.
+func hookField[T any](fields map[string]json.RawMessage, name string, dst *T) {
+	var value T
+	if json.Unmarshal(fields[name], &value) == nil {
+		*dst = value
+	}
+}
+
+func (h claudeHookEntry) MarshalJSON() ([]byte, error) {
+	if h.raw != nil {
+		return h.raw, nil
+	}
+	type entry claudeHookEntry
+	return json.Marshal(entry(h))
+}
+
+const claudeHookFailureBlock = "block"
 
 // claudeHookTimeout is the default timeout (seconds) for pipelock hook entries.
 const claudeHookTimeout = 10
@@ -546,88 +621,83 @@ func parseClaudeSettings(data []byte) (*claudeSettings, error) {
 // unrelated user hook that merely contains "claude hook" mid-command is never
 // clobbered. Mirrors cursor.go's isPipelockHook detection pattern.
 func isClaudePipelockHook(h claudeHookEntry) bool {
-	return isGeneratedPipelockHookCommand(h.Command, "claude")
+	return h.Type == "command" && isGeneratedPipelockHookCommand(h.Command, "claude")
 }
 
-// mergeClaudeHooks removes existing pipelock hooks from PreToolUse and adds
-// fresh ones. Non-pipelock hooks are preserved even if they share a matcher
-// group with a pipelock hook. All other events are copied unchanged.
+// mergeClaudeHooks updates the first installed catch-all hook in place,
+// removing duplicates. A hook in a narrower group is moved to a catch-all.
 func mergeClaudeHooks(settings *claudeSettings, exe, configFile string) *claudeSettings {
-	result := &claudeSettings{
-		Hooks: make(map[string][]claudeMatcherGroup),
+	command := shellQuote(exe) + " claude hook"
+	if configFile != "" {
+		command += " --config " + shellQuote(configFile)
+	}
+	hook := claudeHookEntry{
+		Type: "command", Command: command, Timeout: claudeHookTimeout, OnFailure: claudeHookFailureBlock,
 	}
 
-	// Copy existing groups, filtering out pipelock hooks from PreToolUse.
+	result := &claudeSettings{Hooks: maps.Clone(settings.Hooks)}
+	if result.Hooks == nil {
+		result.Hooks = make(map[string][]claudeMatcherGroup)
+	}
+	groups, replaced := rewriteClaudeHookGroups(settings.Hooks[claudeHookEventPreToolUse], &hook)
+	if !replaced {
+		groups = append(groups, claudeMatcherGroup{Matcher: claudeToolMatcher, Hooks: []claudeHookEntry{hook}})
+	}
+	result.Hooks[claudeHookEventPreToolUse] = groups
+	return result
+}
+
+func removeClaudeHooks(settings *claudeSettings) *claudeSettings {
+	result := &claudeSettings{Hooks: maps.Clone(settings.Hooks)}
 	for event, groups := range settings.Hooks {
-		for _, g := range groups {
-			if event == claudeHookEventPreToolUse {
-				// Filter individual hooks, keeping non-pipelock ones.
-				var kept []claudeHookEntry
-				for _, h := range g.Hooks {
-					if !isClaudePipelockHook(h) {
-						kept = append(kept, h)
-					}
-				}
-				if len(kept) > 0 {
-					result.Hooks[event] = append(result.Hooks[event], claudeMatcherGroup{
-						Matcher: g.Matcher,
-						Hooks:   kept,
-					})
-				}
+		kept, _ := rewriteClaudeHookGroups(groups, nil)
+		if len(groups) != 0 && len(kept) == 0 {
+			delete(result.Hooks, event)
+		} else {
+			result.Hooks[event] = kept
+		}
+	}
+	return result
+}
+
+func (g claudeMatcherGroup) hasExtraFields() bool {
+	for field := range g.raw {
+		if field != "matcher" && field != "hooks" {
+			return true
+		}
+	}
+	return false
+}
+
+func rewriteClaudeHookGroups(groups []claudeMatcherGroup, replacement *claudeHookEntry) ([]claudeMatcherGroup, bool) {
+	if len(groups) == 0 {
+		return groups, false
+	}
+	kept := make([]claudeMatcherGroup, 0, len(groups))
+	replaced := false
+	for _, group := range groups {
+		hooks := make([]claudeHookEntry, 0, len(group.Hooks))
+		changed := false
+		for _, hook := range group.Hooks {
+			if !isClaudePipelockHook(hook) {
+				hooks = append(hooks, hook)
 				continue
 			}
-			result.Hooks[event] = append(result.Hooks[event], g)
-		}
-	}
-
-	// Add fresh pipelock group to PreToolUse. A single .* matcher catches
-	// every tool; dispatch in claudePayloadToAction decides what to scan.
-	quoted := shellQuote(exe)
-	hookCommand := quoted + " claude hook"
-	if configFile != "" {
-		hookCommand += " --config " + shellQuote(configFile)
-	}
-
-	result.Hooks[claudeHookEventPreToolUse] = append(
-		result.Hooks[claudeHookEventPreToolUse],
-		claudeMatcherGroup{
-			Matcher: claudeToolMatcher,
-			Hooks: []claudeHookEntry{{
-				Type:    "command",
-				Command: hookCommand,
-				Timeout: claudeHookTimeout,
-			}},
-		},
-	)
-
-	return result
-}
-
-// removeClaudeHooks removes all pipelock hooks from all events.
-// Non-pipelock hooks are preserved even if they share a matcher group.
-func removeClaudeHooks(settings *claudeSettings) *claudeSettings {
-	result := &claudeSettings{
-		Hooks: make(map[string][]claudeMatcherGroup),
-	}
-
-	for event, groups := range settings.Hooks {
-		for _, g := range groups {
-			var kept []claudeHookEntry
-			for _, h := range g.Hooks {
-				if !isClaudePipelockHook(h) {
-					kept = append(kept, h)
-				}
-			}
-			if len(kept) > 0 {
-				result.Hooks[event] = append(result.Hooks[event], claudeMatcherGroup{
-					Matcher: g.Matcher,
-					Hooks:   kept,
-				})
+			changed = true
+			if replacement != nil && !replaced && group.Matcher == claudeToolMatcher {
+				hooks = append(hooks, *replacement)
+				replaced = true
 			}
 		}
+		if changed {
+			if len(hooks) == 0 && !group.hasExtraFields() {
+				continue
+			}
+			group.Hooks = hooks
+		}
+		kept = append(kept, group)
 	}
-
-	return result
+	return kept, replaced
 }
 
 // ---------------------------------------------------------------------------
@@ -843,6 +913,9 @@ func parseClaudeSettingsRaw(data []byte) (*claudeSettings, map[string]json.RawMe
 	}
 
 	settings := &claudeSettings{Hooks: make(map[string][]claudeMatcherGroup)}
+	if rawMap == nil {
+		return nil, nil, fmt.Errorf("expected a settings object")
+	}
 	if hooksRaw, ok := rawMap["hooks"]; ok {
 		if err := json.Unmarshal(hooksRaw, &settings.Hooks); err != nil {
 			return nil, nil, fmt.Errorf("parsing hooks section: %w", err)

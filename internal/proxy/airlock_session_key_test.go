@@ -562,6 +562,9 @@ func TestAirlockCancel_ConnectTunnel_TornDownOnScopedEscalation(t *testing.T) {
 	if sess == nil {
 		t.Fatal("CONNECT did not materialize the bounded airlock session for teardown registration")
 	}
+	if got := len(sess.ScopedSnapshots()); got != 0 {
+		t.Errorf("opaque CONNECT admission consumed %d lanes", got)
+	}
 
 	// Escalate the RAW session's destination scope to drain through the real
 	// bridge. This is the writer that transitions the tier and fires the

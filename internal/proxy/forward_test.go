@@ -5149,7 +5149,10 @@ func TestConnectTLSInterceptIntegration(t *testing.T) {
 	backendPool := x509.NewCertPool()
 	backendPool.AddCert(backend.Certificate())
 
-	proxyAddr, pool, cleanup := setupForwardProxyWithTLS(t, nil, backendPool)
+	var proxy *Proxy
+	proxyAddr, pool, cleanup := setupForwardProxyWithTLSLoggerInstance(
+		t, nil, airlockDrainProxyConfig, backendPool, nil, func(p *Proxy) { proxy = p },
+	)
 	defer cleanup()
 
 	// CONNECT to the backend through the proxy.
@@ -5194,6 +5197,27 @@ func TestConnectTLSInterceptIntegration(t *testing.T) {
 	}
 	if !strings.Contains(string(body), "clean response from backend") {
 		t.Errorf("unexpected body: %s", body)
+	}
+	sess := proxy.sessionMgrPtr.Load().SessionByKey(testLoopbackIP)
+	if sess == nil {
+		t.Fatal("intercepted CONNECT did not establish a session")
+	}
+	if got := len(sess.ScopedSnapshots()); got != 0 {
+		t.Errorf("intercepted CONNECT and inner admission consumed %d lanes", got)
+	}
+	if changed, _, _ := sess.escalateAirlockForScope(adaptiveScopeForHost(host), config.AirlockTierDrain, "test"); !changed {
+		t.Fatal("intercepted destination did not enter drain")
+	}
+	if err := tlsConn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := tlsConn.Read(make([]byte, 1)); err == nil {
+		t.Fatal("intercepted tunnel remained active after destination drain")
+	} else {
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("intercepted tunnel was not cancelled by destination drain")
+		}
 	}
 }
 

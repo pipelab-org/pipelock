@@ -1097,7 +1097,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		// Register airlock cancel for intercepted tunnels so escalation to
 		// hard/drain terminates the inner-request http.Server via context.
 		for _, connectAirlockSess := range connectAirlockSessions {
-			connectAirlockSess.AirlockForScope(adaptiveScopeForHost(host)).RegisterCancel(interceptCancel)
+			unregister := connectAirlockSess.registerAirlockCancel(adaptiveScopeForHost(host), interceptCancel)
+			defer unregister()
 		}
 		// Obtain a live session recorder for the tunnel. This provides live
 		// escalation level lookups instead of a stale snapshot from sr.Level.
@@ -1167,11 +1168,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer stopCapacityClose()
 	var airlockCancelled atomic.Bool
 	for _, connectAirlockSess := range connectAirlockSessions {
-		connectAirlockSess.AirlockForScope(adaptiveScopeForHost(host)).RegisterCancel(func() {
+		unregister := connectAirlockSess.registerAirlockCancel(adaptiveScopeForHost(host), func() {
 			airlockCancelled.Store(true)
 			safeClose(clientConn, "airlock.clientConn", p.logger)
 			safeClose(targetConn, "airlock.targetConn", p.logger)
 		})
+		defer unregister()
 	}
 
 	// Attach cancellation before flushing pipelined bytes. Registration closes

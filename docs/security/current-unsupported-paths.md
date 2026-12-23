@@ -116,7 +116,9 @@ If a user opens Chrome, Firefox, Safari, or Edge on the workstation and the brow
 
 Some tooling does not honour the standard proxy environment variables. Examples include `git` without `http.proxy` configured, `curl` invoked with `--noproxy`, language SDKs with their own proxy logic, and container runtimes that do not propagate proxy settings to child processes.
 
-**Integrator action.** Enumerate the tooling on the workstation, set explicit proxy configuration per tool, and audit periodically. First-party config installers exist for Claude Code (`pipelock claude setup`), Cursor (`pipelock cursor install`), VS Code (`pipelock vscode install`), JetBrains (`pipelock jetbrains install`), Cline (`pipelock cline install`), OpenCode (`pipelock opencode install`), Codex (`pipelock codex install`), and Zed (`pipelock zed install`). These installers wire known MCP config surfaces; they do not make unrelated child processes honor proxy environment variables.
+**Integrator action.** Enumerate the tooling on the workstation, set explicit proxy configuration per tool, and audit periodically. First-party config installers exist for Claude Code (`pipelock claude setup`), Cursor (`pipelock cursor install`), VS Code (`pipelock vscode install`), JetBrains (`pipelock jetbrains install`), Cline (`pipelock cline install`), OpenCode (`pipelock opencode install`), Codex (`pipelock codex install`), and Zed (`pipelock zed install`). The Claude Code and Cursor installers register tool hooks. The other installers listed here wrap configured MCP servers. Unrelated child processes can still ignore proxy environment variables.
+
+Claude Code versions before 2.1.295 can proceed with a tool call when the Pipelock hook fails. [Upgrade Claude Code and rerun setup](../guides/claude-code.md#fail-closed-defaults) to enable blocking on hook failure.
 
 ## MCP stdio servers without Pipelock wrapping
 

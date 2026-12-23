@@ -260,6 +260,8 @@ This registers pipelock as a `PreToolUse` hook for security-relevant tools:
 
 ### Fail-closed defaults
 
+`pipelock claude setup` sets `"onFailure": "block"` on its `PreToolUse` hook. With Claude Code 2.1.295 or later, Claude Code blocks the tool call if the hook can't start, crashes, is killed, times out, or returns malformed JSON or JSON that fails validation. On older versions, a hook failure can still let the tool call proceed. Run `pipelock doctor` to check the installed setting. Rerun setup with the original scope and config arguments to upgrade an existing hook. [Claude Code hooks reference](https://code.claude.com/docs/en/hooks#block-the-action-when-a-hook-fails)
+
 The hook fails closed (denies) on every supported input path it cannot positively classify as safe. Concretely:
 
 - **Unsupported hook events** — any `hook_event_name` outside the supported set deny rather than fall through to allow.
