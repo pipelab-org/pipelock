@@ -12,7 +12,7 @@ pipelock vscode install --config "$PWD/pipelock.yaml"
 
 By default this rewrites `.vscode/mcp.json` in the current directory (project-level). Pass `--global` to target the VS Code user-level `mcp.json` instead. If `mcp.json` already exists, servers are wrapped in place; an already-wrapped server is skipped (install is idempotent), and a `.bak` backup is written before any change. Non-server fields such as `inputs` and `sandbox` are preserved. Re-running after upgrading Pipelock also recovers and re-wraps an older Pipelock-authored entry using the current binary's invocation shape; an entry it cannot safely normalize is refused with a message identifying the file and entry, and nothing is changed.
 
-To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock vscode install`. Repeat the flag for more than one server. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
+To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock vscode install`. Repeat the flag for more than one server, and pass it each time you install. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
 
 Stdio servers get their `command` and `args` rewritten to launch through `pipelock mcp proxy`. HTTP and SSE servers are converted to a stdio entry that launches the proxy with `--upstream` pointed at the original URL.
 

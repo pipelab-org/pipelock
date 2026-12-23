@@ -66,7 +66,7 @@ or `/etc/pipelock/pipelock.yaml`. It prints the selected config source during
 install so the wrapped MCP servers do not depend on Codex's later working
 directory.
 
-Install converts remote servers too, which ends Codex's own OAuth sign-in for them. Pass `--skip-server NAME` to leave one native, and repeat the flag for more than one. If Pipelock already wrapped that server, install restores it.
+Install converts remote servers too, which ends Codex's own OAuth sign-in for them. Pass `--skip-server NAME` to leave one native, repeat the flag for more than one, and pass it each time you install. If Pipelock already wrapped that server, install restores it.
 
 Restart Codex after an install or removal and confirm the expected server in
 `codex mcp list`; then run a harmless tool action. A registered server is not

@@ -43,7 +43,7 @@ original MCP server. The original command, args, and env block are stashed
 in a `_pipelock` metadata field, which `pipelock zed remove` uses to restore
 the file later.
 
-To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock zed install`. Repeat the flag for more than one server. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
+To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock zed install`. Repeat the flag for more than one server, and pass it each time you install. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
 
 ## What `pipelock zed install` Wraps
 
