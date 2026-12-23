@@ -54,8 +54,9 @@ If it may have leaked:
 2. Cancel any Preview run in progress. One that already started publishing doesn't
    read the variable again.
 3. Delete the Previews the key signed.
-4. Tell Preview users to reinstall from a Stable release. An installed Preview
-   keeps trusting the old key until it is replaced.
+4. Tell Preview users to reinstall from a Stable release and delete the
+   `.bak` file next to it. An installed Preview keeps trusting the old key until it
+   is replaced, and `pipelock update --rollback` would bring it back.
 5. Make a new key.
 
 ## Signing Runbook

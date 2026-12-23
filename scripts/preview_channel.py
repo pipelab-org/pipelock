@@ -20,7 +20,8 @@ rerun that turned green may have hidden a failure, so it waits for the next comm
 publish can be stopped anywhere and run again. Everything happens on a draft, which
 nobody else can see, until the last step. The draft's files must equal the local
 ones before it goes public. If it became GitHub's latest release anyway, it goes
-back to a draft and the run fails. Every run signs again, so a rerun after it went
+back to a draft and the run fails. The same happens if GitHub stops answering at
+that point, so a rerun can finish. Every run signs again, so a rerun after it went
 public checks that much, changes nothing else and fails: the next Preview replaces it.
 """
 
@@ -225,6 +226,8 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if len(mine) > 1:
         raise Refused(f"{len(mine)} releases use {tag}; remove the extra drafts")
     if mine and not mine[0]["draft"]:
+        if mine[0].get("target_commitish") != sha:
+            raise Refused(f"{tag} is already public for another commit; left alone")
         after = verify_public(gh, f"releases/{mine[0]['id']}", mine[0], tag, sha, latest_tag(gh))
         if problem := same_files(mine[0], files):
             raise Refused(f"{tag} is already public and latest is still {after}, but not with this run's files: {problem}")
@@ -253,9 +256,14 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
             break
     if problem:
         raise Refused(f"the draft does not hold exactly the signed files: {problem}")
-    gh.send("PATCH", path, {"draft": False, "prerelease": True, "make_latest": "false"})
-    now = gh.get(path)
-    after = verify_public(gh, path, now, tag, sha, before)
+    try:
+        gh.send("PATCH", path, {"draft": False, "prerelease": True, "make_latest": "false"})
+        now = gh.get(path)
+        after = verify_public(gh, path, now, tag, sha, before)
+    except Refused:
+        raise
+    except Exception as exc:  # it may be public by now, and nothing has checked it
+        withdraw(gh, path, tag, f"could not confirm it went public correctly: {exc}")
     if problem := same_files(now, files):
         withdraw(gh, path, tag, f"its files changed as it went public: {problem}")
     return f"{tag} is public; latest is still {after}"

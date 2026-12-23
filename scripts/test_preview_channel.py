@@ -23,7 +23,7 @@ TAG = "v3.9.1-preview.202612222112"
 ROOT = Path(__file__).resolve().parent.parent
 
 
-class Stop(Exception):
+class Stop(BaseException):
     """The job dies here."""
 
 
@@ -331,6 +331,40 @@ class Publish(unittest.TestCase):
         with self.assertRaisesRegex(pc.Refused, "now tagged"):
             self.go(gh)
         self.assertEqual(gh.public(), ["v3.9.0"])
+
+    def test_no_answer_after_going_public_takes_it_back_and_a_rerun_finishes(self):
+        for lost in ("patch", "read"):
+            with self.subTest(lost):
+                gh = FakeGitHub()
+                send, get, state = gh.send, gh.get, {"public": False}
+
+                def lossy_send(method, path, body):
+                    out = send(method, path, body)
+                    if method == "PATCH" and not body["draft"]:
+                        state["public"] = True
+                        if lost == "patch":
+                            raise RuntimeError("connection lost")
+                    return out
+
+                def lossy_get(path):
+                    if lost == "read" and state["public"] and path.startswith("releases/5"):
+                        raise RuntimeError("connection lost")
+                    return get(path)
+                gh.send, gh.get = lossy_send, lossy_get
+                with self.assertRaisesRegex(pc.Refused, "withdrawn: could not confirm"):
+                    self.go(gh)
+                self.assertEqual(gh.public(), ["v3.9.0"])
+                gh.send, gh.get = send, get
+                self.assertIn("is public", self.go(gh))
+
+    def test_a_newer_preview_with_the_same_name_is_left_alone(self):
+        gh = FakeGitHub()
+        self.go(gh)
+        gh.rels[0]["target_commitish"] = gh.tags[TAG] = OLD
+        gh.calls.clear()
+        with self.assertRaisesRegex(pc.Refused, "another commit; left alone"):
+            self.go(gh)
+        self.assertEqual((gh.calls, gh.public()), ([], [TAG, "v3.9.0"]))
 
     def test_a_moved_tag_withdraws_a_public_preview(self):
         gh = FakeGitHub()
