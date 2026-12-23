@@ -243,6 +243,14 @@ ALLOCATION_EXCLUSIONS: dict[tuple[str, str], str] = {
         "allocs/op varies after warm-up: 4497097, 4497158, 4497166 (3 iterations)",
     ("github.com/luckyPipewrench/pipelock/internal/mcp", "BenchmarkGenericSSEInjectionSustainedNovel/TokenLeadingSpace"):
         "allocs/op varies after warm-up: 4089526, 4089593, 4089551 (3 iterations)",
+    ("github.com/luckyPipewrench/pipelock/internal/mcp", "BenchmarkSSEReply1500/chat"):
+        "allocs/op varies after warm-up: 6250386, 6249730, 6248143 (1 iteration)",
+    ("github.com/luckyPipewrench/pipelock/internal/mcp", "BenchmarkSSEReply1500/content_blocks"):
+        "allocs/op varies after warm-up: 8445714, 8446568, 8447570 (1 iteration)",
+    ("github.com/luckyPipewrench/pipelock/internal/proxy", "BenchmarkUnboundJSONTurn/1024KiB"):
+        "allocs/op varies after warm-up: 1429812, 1429849, 1429860 (1 iteration)",
+    ("github.com/luckyPipewrench/pipelock/internal/proxy", "BenchmarkUnboundJSONTurn/256KiB"):
+        "allocs/op varies after warm-up: 355688, 355649, 355645 (1 iteration)",
     ("github.com/luckyPipewrench/pipelock/internal/mcp", "BenchmarkMCPScanResponseLargeWarn"):
         "allocs/op varies after warm-up: 53170, 53171, 53165 (20 iterations)",
     ("github.com/luckyPipewrench/pipelock/internal/mcp", "BenchmarkMCPScanResponse_Clean"):
