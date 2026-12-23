@@ -309,7 +309,7 @@ func TestCheck_AlreadyCurrent(t *testing.T) {
 
 func TestRun_PrereleaseMovesToItsRelease(t *testing.T) {
 	assets, _ := standardAssets(t, testLatest, testGOOS)
-	rs := newReleaseServer(t, testLatest, assets)
+	rs := previewServer(t, testLatest, []release{{TagName: testLatest}}, assets)
 	target := writeTargetBinary(t, "OLD")
 	opts := baseOptions(rs, target)
 	opts.CurrentVersion = testLatest + "-preview.1"

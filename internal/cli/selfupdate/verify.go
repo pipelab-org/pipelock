@@ -67,7 +67,11 @@ func (o *Options) verifyPublisherSignature(ctx context.Context, dir, tagName str
 }
 
 // releaseWorkflowIdentities lists the exact signer identities accepted for tag.
+// A Preview and a release never accept each other's workflow.
 func releaseWorkflowIdentities(tagName string) []string {
+	if isPreviewVersion(tagName) {
+		return []string{previewWorkflowIdentity}
+	}
 	return []string{
 		fmt.Sprintf(releaseWorkflowIdentity, tagName),
 		fmt.Sprintf(orgReleaseWorkflowIdentity, tagName),

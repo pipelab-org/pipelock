@@ -1,0 +1,327 @@
+# Copyright 2026 Pipelock contributors
+# SPDX-License-Identifier: Apache-2.0
+#
+# Public Preview builds: a prerelease from a main commit that passed its own CI,
+# for people who opt in. It reuses the release's frozen build, native smoke runs,
+# packaging and receipt check, so a Preview is the same kind of file a release is.
+#
+# What a Preview never does: it isn't signed by the Stable release key, and it
+# moves nothing Stable users follow (GitHub's latest release, Homebrew, container
+# tags, the Helm chart, the floating major tag). Stable binaries embed only the
+# Stable key, so they refuse it.
+#
+# The channel is OFF until the repository variable PREVIEW_CHANNEL is "on".
+# While it's off, the schedule does nothing, and a manual run builds, checks,
+# signs with a key it makes and throws away, and publishes nothing.
+name: Preview
+
+on:
+  schedule:
+    # Often, so a commit whose CI is still running is picked up soon after. plan
+    # allows about one scheduled Preview a day.
+    - cron: '23 */2 * * *'
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/preview.yaml
+      - scripts/preview_channel.py
+      - scripts/preview-sign.sh
+
+permissions:
+  contents: read
+
+# One Preview at a time, and never stop one halfway through publishing.
+concurrency:
+  group: preview-${{ github.event_name == 'pull_request' && github.ref || 'channel' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  plan:
+    if: ${{ github.event_name != 'schedule' || vars.PREVIEW_CHANNEL == 'on' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      build: ${{ steps.plan.outputs.build }}
+      publish: ${{ steps.plan.outputs.publish }}
+      version: ${{ steps.plan.outputs.version }}
+      tag: ${{ steps.plan.outputs.tag }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Decide whether this commit becomes a Preview
+        id: plan
+        env:
+          GH_TOKEN: ${{ github.token }}
+          CHANNEL: ${{ vars.PREVIEW_CHANNEL }}
+        run: |
+          set -euo pipefail
+          publish=false
+          if [ "$CHANNEL" = on ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then
+            publish=true
+          fi
+          gap=0
+          if [ "$GITHUB_EVENT_NAME" = schedule ]; then gap=20; fi
+          out="$(python3 scripts/preview_channel.py plan --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" --min-gap-hours "$gap")"
+          # A rehearsal builds any commit, at a version no release can have.
+          if [ "$publish" = false ]; then
+            version="0.0.0-preview.$(date -u +%Y%m%d%H%M)"
+            out="$(printf 'build=true\nversion=%s\ntag=v%s' "$version" "$version")"
+          fi
+          { printf '%s\n' "$out"; echo "publish=$publish"; } | tee -a "$GITHUB_OUTPUT"
+
+  frozen:
+    needs: [plan]
+    if: ${{ needs.plan.outputs.build == 'true' }}
+    uses: ./.github/workflows/frozen-build.yaml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      label: preview
+    secrets:
+      # Public verification keys. PREVIEW_KEYRING_HEX holds the Preview key and
+      # then the Stable key, so a Preview can move on to a Stable release.
+      LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+      RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+      RELEASE_KEYRING_HEX: ${{ secrets.PREVIEW_KEYRING_HEX }}
+
+  package:
+    needs: [plan, frozen]
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    outputs:
+      dist_artifact_id: ${{ steps.dist.outputs.artifact-id }}
+      archive_artifact_id: ${{ steps.receipt-archive.outputs.artifact-id }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      # The same archive and digest as release.yaml's release-build.
+      - name: Install and verify GoReleaser
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GORELEASER_VERSION: v2.15.4
+          GORELEASER_LINUX_AMD64_SHA256: aae00c71a4a6d55e08cce9273a1516bdce33c1e07cffb7e502fa6fec4377dede
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/goreleaser-${GORELEASER_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$GORELEASER_VERSION" \
+            --repo goreleaser/goreleaser \
+            --pattern goreleaser_Linux_x86_64.tar.gz \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$GORELEASER_LINUX_AMD64_SHA256" \
+            "$tool_dir/goreleaser_Linux_x86_64.tar.gz" | sha256sum --check
+          tar -xzf "$tool_dir/goreleaser_Linux_x86_64.tar.gz" -C "$tool_dir"
+          got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
+          test "$got" = "${GORELEASER_VERSION#v}"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.frozen.outputs.artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: ${{ runner.temp }}/frozen
+
+      # Archives only: a Preview ships no container images, chart or formula.
+      - name: Package the frozen binaries
+        env:
+          PIPELOCK_SNAPSHOT_VERSION: ${{ needs.plan.outputs.version }}
+          PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
+          IMAGE_NAMESPACE: ghcr.io/preview-builds-no-images
+          LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+          RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+          RELEASE_KEYRING_HEX: ${{ secrets.PREVIEW_KEYRING_HEX }}
+        run: |
+          set -euo pipefail
+          GOVERSION="$(go env GOVERSION)"
+          export GOVERSION
+          goreleaser release --snapshot --clean --skip=publish,sign,sbom,announce,validate,docker,homebrew
+
+      - name: Bind the packaged archives to the frozen bytes
+        env:
+          FROZEN: ${{ runner.temp }}/frozen
+        run: python3 scripts/frozen_artifact.py bind dist "$FROZEN"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: dist
+        with:
+          name: preview-dist-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      # The exact archive and checksums file the receipt check runs from.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        id: receipt-archive
+        with:
+          name: packaged-linux-amd64-preview-${{ github.sha }}
+          overwrite: true
+          path: |
+            dist/pipelock_${{ needs.plan.outputs.version }}_linux_amd64.tar.gz
+            dist/checksums.txt
+          if-no-files-found: error
+          retention-days: 14
+
+  receipts:
+    needs: [plan, frozen, package]
+    uses: ./.github/workflows/receipt-check.yaml
+    with:
+      version: ${{ needs.plan.outputs.version }}
+      label: preview
+      frozen_artifact_id: ${{ needs.frozen.outputs.artifact_id }}
+      freeze_attempt: ${{ needs.frozen.outputs.attempt }}
+      archive_artifact_id: ${{ needs.package.outputs.archive_artifact_id }}
+
+  # Signs with a throwaway key and shows the Stable key refuses the result. No
+  # Preview secret, no write token, nothing published.
+  rehearse:
+    needs: [plan, frozen, package, receipts]
+    if: ${{ needs.plan.outputs.publish != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.dist_artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+
+      - name: Sign with a throwaway key and check who trusts it
+        env:
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+          CHECKED_ARCHIVE: ${{ needs.receipts.outputs.archive_sha256 }}
+          STABLE_KEYRING: ${{ secrets.RELEASE_KEYRING_HEX }}
+        run: |
+          set -euo pipefail
+          scripts/preview-sign.sh dist
+          echo "Rehearsal of \`$TAG\`: built, checked and signed. Nothing was published." >> "$GITHUB_STEP_SUMMARY"
+
+  # The only job that can write. The preview-release environment holds the Preview
+  # signing key and accepts only main.
+  publish:
+    needs: [plan, frozen, package, receipts]
+    if: ${{ needs.plan.outputs.publish == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    environment: preview-release
+    permissions:
+      contents: write # create and publish the prerelease
+      id-token: write # keyless signature of checksums.txt
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version: '1.26.12'
+          check-latest: true
+          cache: false
+
+      - name: Verify Go version
+        run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          artifact-ids: ${{ needs.package.outputs.dist_artifact_id }}
+          merge-multiple: true
+          digest-mismatch: error
+          path: dist
+
+      - name: Install and verify cosign
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COSIGN_VERSION: v2.6.5
+          COSIGN_LINUX_AMD64_SHA256: c3b4f5410e608af03a5eb0aaac84a4313d8da131248e08ff1759ac70c79d1644
+        run: |
+          set -euo pipefail
+          tool_dir="$RUNNER_TEMP/cosign-${COSIGN_VERSION}"
+          mkdir -p "$tool_dir"
+          gh release download "$COSIGN_VERSION" \
+            --repo sigstore/cosign \
+            --pattern cosign-linux-amd64 \
+            --dir "$tool_dir"
+          printf '%s  %s\n' \
+            "$COSIGN_LINUX_AMD64_SHA256" \
+            "$tool_dir/cosign-linux-amd64" | sha256sum --check
+          install -m 0755 "$tool_dir/cosign-linux-amd64" "$tool_dir/cosign"
+          got="$($tool_dir/cosign version | awk '/^GitVersion:/ { print $2 }')"
+          expected="$COSIGN_VERSION"
+          test "$got" = "$expected" || {
+            echo "::error::cosign reports $got, expected $expected"
+            exit 1
+          }
+          echo "cosign version: $got"
+          echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Sign with the Preview key and check who trusts it
+        env:
+          PUBLISH: 'true'
+          TAG: ${{ needs.plan.outputs.tag }}
+          COMMIT: ${{ github.sha }}
+          CHECKED_ARCHIVE: ${{ needs.receipts.outputs.archive_sha256 }}
+          SIGNING_KEY: ${{ secrets.PREVIEW_SIGNING_KEY_HEX }}
+          PREVIEW_KEYRING: ${{ secrets.PREVIEW_KEYRING_HEX }}
+          STABLE_KEYRING: ${{ secrets.RELEASE_KEYRING_HEX }}
+        run: scripts/preview-sign.sh dist
+
+      - name: Sign the checksums with this workflow's identity
+        run: |
+          cosign sign-blob --yes \
+            --output-certificate=dist/checksums.txt.pem \
+            --output-signature=dist/checksums.txt.sig \
+            dist/checksums.txt
+
+      # Safe to run again after a stop: see scripts/preview_channel.py.
+      - name: Publish the Preview
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.plan.outputs.tag }}
+        run: |
+          set -euo pipefail
+          printf '%s\n\n%s\n' \
+            "Preview build of main at $GITHUB_SHA. It passed the same CI, platform runs and receipt check as a release, but it is not a Stable release and may change or break." \
+            "It is signed with the Preview key, so Stable installs won't take it. See docs/guides/preview-builds.md to try it or go back." > notes.md
+          python3 scripts/preview_channel.py publish --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
+            --tag "$TAG" --dist dist --notes notes.md | tee -a "$GITHUB_STEP_SUMMARY"

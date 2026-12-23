@@ -24,6 +24,29 @@ A non-exportable hardware-backed key is the preferred next hardening step; the
 current signer can read key material from standard input so it does not appear
 in the process argument list.
 
+## Preview Key Custody
+
+[Preview builds](../guides/preview-builds.md) are signed by a different key. It is
+held by GitHub Actions in the `preview-release` environment, which accepts only
+`main`, so Previews can go out without a person signing each one.
+
+That makes it easier to steal than the Stable key, so it is worth less:
+
+- Stable binaries embed only the Stable keyring. They refuse anything the
+  Preview key signed, even when the user names the tag.
+- Preview binaries embed the Preview key and the Stable keyring, so a Preview can
+  move to a Stable release.
+- The Preview workflow stops if the Stable keyring contains the Preview key, or if
+  the Stable keyring accepts the Preview's signature.
+
+Someone who stole the Preview key and could also publish a release here could
+offer a bad build to Preview users. They could not reach Stable users.
+
+If it may have leaked: set the repository variable `PREVIEW_CHANNEL` to `off`,
+delete the Previews it signed, tell Preview users to reinstall from a Stable
+release, and make a new key. Previews already installed keep trusting the old
+key until they are replaced.
+
 ## Signing Runbook
 
 1. Download `release.json` from the draft GitHub release. If signing happens on

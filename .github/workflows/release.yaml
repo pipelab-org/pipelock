@@ -15,6 +15,8 @@ on:
       # v1/v2 pointers. Strict SemVer remains enforced in the release-preflight
       # gate (check-release-ready.sh), which is the fail-closed check.
       - 'v[0-9]*.[0-9]*.[0-9]*'
+      # Preview builds have their own workflow, preview.yaml.
+      - '!v*-preview.*'
 
 # Serialize release publications so two overlapping tag pushes cannot race on the
 # GoReleaser uploads or a shared force-updated major tag (an older run could
