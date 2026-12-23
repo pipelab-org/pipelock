@@ -304,6 +304,20 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 				terminal.Status = sub.Status
 				return h.handleEnded(ctx, &terminal, existing, eventType, msgID)
 			}
+			// A terminal-only response has no grant data to persist. Only
+			// acknowledge it when there is also no live license to revoke.
+			if sub.terminalOnly {
+				issued, lookupErr := h.db.ListUnexpiredLicenseIssuances(ctx, sub.ID, time.Now().UTC())
+				if lookupErr != nil {
+					return fmt.Errorf("check untracked terminal issuances: %w", lookupErr)
+				}
+				if len(issued) == 0 {
+					if msgID == "" {
+						return nil
+					}
+					return h.db.MarkWebhookCommitted(ctx, msgID, eventType, sub.ID)
+				}
+			}
 		}
 		_ = h.ledger.LogError(sub.ID, "map subscription to entitlement", err)
 		return fmt.Errorf("map subscription: %w", err)

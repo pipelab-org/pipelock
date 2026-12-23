@@ -4162,7 +4162,7 @@ func TestHandleOrderRefund_RevokesMintedEnterpriseTrial(t *testing.T) {
 		if r.URL.Path != "/v1/orders/"+entitlement.SubscriptionID {
 			t.Error("unexpected refund lookup")
 		}
-		_, _ = w.Write([]byte(`{"id":"order_enterprise_trial_refunded","status":"refunded","refunded_amount":1,"customer":{"metadata":{"org":null}},"product":{"metadata":{"pipelock_tier":null}}}`))
+		_, _ = w.Write([]byte(`{"id":"order_enterprise_trial_refunded","status":"refunded","refunded_amount":1,"customer":{"metadata":{"org":null}},"product":{"metadata":{"PIPELOCK_TIER":"enterprise_eval"}}}`))
 	}))
 	defer mock.Close()
 	originalURL := ts.handler.polar.baseURL

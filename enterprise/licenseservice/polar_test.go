@@ -744,7 +744,7 @@ func TestPolarScalarMetadata(t *testing.T) {
 		if err := decodeVendorJSON([]byte(body), target); err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{`"pipelock_tier":2`, `"org":false`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"org":null`, `"x":1,"x":2`} {
+		for _, bad := range []string{`"pipelock_tier":2`, `"org":false`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"x":1,"x":2`} {
 			if err := decodeVendorJSON([]byte(`{"product":{"metadata":{`+bad+`}}}`), target); err == nil {
 				t.Errorf("accepted %s", bad)
 			}
@@ -780,9 +780,9 @@ func TestUnrelatedNullDoesNotBlockRevocation(t *testing.T) {
 
 func TestRevocationReadBoundaries(t *testing.T) {
 	for _, tc := range []struct{ name, body string }{
-		{"null org", `{"id":"expected","status":"active","customer":{"metadata":{"org":null}}}`},
+		{"boolean org", `{"id":"expected","status":"active","customer":{"metadata":{"org":true}}}`},
 		{"null tier", `{"id":"expected","status":"active","product":{"metadata":{"pipelock_tier":null}}}`},
-		{"different record", `{"id":"other","status":"revoked","customer":{"metadata":{"org":null}}}`},
+		{"different record", `{"id":"other","status":"revoked","customer":{"metadata":{"org":false}}}`},
 		{"ambiguous state", `{"id":"expected","status":"active","Status":"revoked","customer":{"metadata":{"org":null}}}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -801,5 +801,82 @@ func TestRevocationReadBoundaries(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestRefundTierExactKey(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"trial","product":{"metadata":{"pipelock_tier":"trial","PIPELOCK_TIER":"enterprise_eval"}}}`))
+	}))
+	defer mock.Close()
+	c := NewPolarClient("fixture", mock.URL, "")
+	order, err := c.getRefundOrder(t.Context(), "trial")
+	if err != nil || order.Product.Metadata["pipelock_tier"] != "trial" {
+		t.Fatalf("wrong refund classification: %v", err)
+	}
+}
+
+func TestOptionalNullOrganization(t *testing.T) {
+	const data = `{"customer":{"metadata":{"org":null}},"product":{"metadata":{"pipelock_tier":"pro"}}}`
+	var sub PolarSubscription
+	var order PolarOrder
+	for _, out := range []any{&sub, &order} {
+		if err := decodeVendorJSON([]byte(data), out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sub.Customer.Metadata["org"] != "" || order.Customer.Metadata["org"] != "" || sub.Product.Metadata["pipelock_tier"] != "pro" || order.Product.Metadata["pipelock_tier"] != "pro" {
+		t.Fatal("null organization changed licensing fields")
+	}
+}
+
+func TestUntrackedTerminalDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name, metadata string
+		wantRecord     bool
+	}{
+		{"missing tier", `{"pipelock_tier":null}`, false},
+		{"valid tier", `{"pipelock_tier":"pro"}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"id":%q,"status":"revoked","customer":{"email":%q,"metadata":{"org":null}},"product":{"id":%q,"metadata":%s}}`, testSubscriptionID, testCustomerEmail, testProductID, tc.metadata)
+			}))
+			defer mock.Close()
+			srv.handler.polar.baseURL = mock.URL
+			body := fmt.Sprintf(`{"type":"subscription.revoked","data":{"id":%q}}`, testSubscriptionID)
+			for range 2 {
+				w := httptest.NewRecorder()
+				srv.mux.ServeHTTP(w, signedWebhookRequest(t, srv, body))
+				if w.Code != http.StatusOK {
+					t.Fatalf("webhook returned %d", w.Code)
+				}
+			}
+			committed, err := srv.handler.db.WebhookCommitted(t.Context(), testWebhookMsgID)
+			if err != nil || !committed {
+				t.Fatalf("delivery not recorded: %v", err)
+			}
+			ent, err := srv.handler.db.GetBySubscriptionID(t.Context(), testSubscriptionID)
+			if err != nil || (ent != nil) != tc.wantRecord || (ent != nil && ent.Status != statusRevoked) {
+				t.Fatalf("wrong terminal record: %v", err)
+			}
+		})
+	}
+}
+
+func TestTerminalFallbackDoesNotAcknowledgeOutstandingLicense(t *testing.T) {
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if err := ts.db.InsertLicenseIssuance(ctx, LicenseIssuance{LicenseID: "lic_untracked", SubscriptionID: testSubscriptionID, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked, terminalOnly: true}
+	if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID); err == nil {
+		t.Fatal("acknowledged unrevoked license")
+	}
+	if committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID); err != nil || committed {
+		t.Fatalf("expected retryable delivery: %v", err)
 	}
 }

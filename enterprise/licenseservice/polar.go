@@ -52,6 +52,8 @@ type PolarWebhookEvent struct {
 // PolarSubscription represents the subscription object returned by Polar's API
 // and embedded in webhook event payloads.
 type PolarSubscription struct {
+	// terminalOnly marks the ID/status fallback, never an active grant.
+	terminalOnly      bool
 	ID                string    `json:"id"`
 	Status            string    `json:"status"`
 	CustomerEmail     string    `json:"customer_email"`
@@ -398,7 +400,7 @@ func decodeVendorJSON(data []byte, out any) error {
 			Status string `json:"status"`
 		}
 		if json.Unmarshal(data, &terminal) == nil && terminal.ID != "" && isTerminalSubscriptionStatus(terminal.Status) {
-			*sub = PolarSubscription{ID: terminal.ID, Status: terminal.Status}
+			*sub = PolarSubscription{ID: terminal.ID, Status: terminal.Status, terminalOnly: true}
 			return nil
 		}
 	}
@@ -422,7 +424,12 @@ func (m *polarMetadata) UnmarshalJSON(data []byte) error {
 		switch val := v.(type) {
 		case string:
 			out[key] = val
-		case nil, bool, float64:
+		case nil:
+			// An optional org historically decoded as empty. A tier is required.
+			if key == "pipelock_tier" {
+				return fmt.Errorf("%w: expected string for %s", errLicensingMetadata, key)
+			}
+		case bool, float64:
 			if key == "org" || key == "pipelock_tier" {
 				return fmt.Errorf("%w: expected string for %s", errLicensingMetadata, key)
 			}
@@ -475,10 +482,8 @@ func (p *PolarClient) getRefundOrder(ctx context.Context, id string) (*PolarOrde
 			Email string `json:"email"`
 		} `json:"customer"`
 		Product struct {
-			ID       string `json:"id"`
-			Metadata struct {
-				Tier string `json:"pipelock_tier"`
-			} `json:"metadata"`
+			ID       string                     `json:"id"`
+			Metadata map[string]json.RawMessage `json:"metadata"`
 		} `json:"product"`
 	}
 	if err := p.getJSON(ctx, "/v1/orders/"+id, "order "+id, &r); err != nil {
@@ -490,6 +495,13 @@ func (p *PolarClient) getRefundOrder(ctx context.Context, id string) (*PolarOrde
 	o := &PolarOrder{ID: r.ID, Status: r.Status, Paid: r.Paid, TotalAmount: r.Total, RefundedAmount: r.Refunded, Currency: r.Currency}
 	o.Customer.Email = r.Customer.Email
 	o.Product.ID = r.Product.ID
-	o.Product.Metadata = polarMetadata{"pipelock_tier": r.Product.Metadata.Tier}
+	// Metadata names are case-sensitive, unlike JSON struct fields.
+	if raw, ok := r.Product.Metadata["pipelock_tier"]; ok {
+		var tier string
+		if err := json.Unmarshal(raw, &tier); err != nil {
+			return nil, fmt.Errorf("refund tier: %w", err)
+		}
+		o.Product.Metadata = polarMetadata{"pipelock_tier": tier}
+	}
 	return o, nil
 }
