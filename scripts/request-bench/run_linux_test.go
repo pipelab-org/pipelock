@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,5 +131,35 @@ func TestExecuteRefusesUnusableArguments(t *testing.T) {
 				t.Fatalf("error %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// The port is free again before the proxy binds it. On a shared address another
+// proxy could take it and answer this one's client.
+func TestProxiesUseSeparateAddresses(t *testing.T) {
+	seen := map[string]bool{"127.0.0.1": true}
+	for range 20 {
+		addr, err := freeAddress(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		host, port, err := net.SplitHostPort(addr)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if seen[host] || !net.ParseIP(host).IsLoopback() {
+			t.Fatalf("address %s is shared or not loopback", addr)
+		}
+		seen[host] = true
+		for _, other := range []string{net.JoinHostPort("127.0.0.1", port), addr} {
+			ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", other)
+			if err != nil {
+				if other != addr { // an unrelated program can hold this one
+					continue
+				}
+				t.Fatal(err)
+			}
+			defer func() { _ = ln.Close() }()
+		}
 	}
 }

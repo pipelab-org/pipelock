@@ -6,12 +6,14 @@ package main
 import (
 	"bufio"
 	"context"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -143,13 +145,25 @@ type child struct {
 	startup float64
 }
 
-func (x instance) start(ctx context.Context) (*child, error) {
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+// freeAddress returns an address for one proxy to listen on. The proxy binds it
+// after this listener closes, and port 0 isn't a valid setting, so proxies
+// starting together on one IP could be given the same port.
+func freeAddress(ctx context.Context) (string, error) {
+	// Linux answers on all of 127.0.0.0/8, so give each proxy its own IP.
+	ip := [4]byte{127}
+	if _, err := rand.Read(ip[1:]); err != nil {
+		return "", err
 	}
-	addr := ln.Addr().String()
-	if err = ln.Close(); err != nil {
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", netip.AddrPortFrom(netip.AddrFrom4(ip), 0).String())
+	if err != nil {
+		return "", err
+	}
+	return ln.Addr().String(), ln.Close()
+}
+
+func (x instance) start(ctx context.Context) (*child, error) {
+	addr, err := freeAddress(ctx)
+	if err != nil {
 		return nil, err
 	}
 	cmd := x.command(ctx, "run", "--config", "config.yaml", "--home", filepath.Join(x.dir, "HOME"), "--listen", addr)
