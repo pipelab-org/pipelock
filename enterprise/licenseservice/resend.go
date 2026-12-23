@@ -342,19 +342,21 @@ func (h *WebhookHandler) prepareResend(ctx context.Context, subID, normalized st
 
 // deliverPreparedResend sends a prepared license and confirms the delivery.
 func (h *WebhookHandler) deliverPreparedResend(ctx context.Context, p *preparedResend, now time.Time) error {
+	var err error
 	if p.ent.Tier == tierEnterpriseEval {
-		if err := h.deliverEvalToken(ctx, p.ent, p.token); err != nil {
-			return fmt.Errorf("deliver license: %w", err)
-		}
+		err = h.deliverEvalToken(ctx, p.ent, p.token)
 	} else {
-		// A later renewal may have already replaced the row while mail was in flight.
-		sent, err := h.sendAndRecordLicense(ctx, p.ent, p.token, p.ent.LastLicenseTier, now, "failed", true)
-		if err != nil {
-			return fmt.Errorf("deliver license: %w", err)
-		}
-		if !sent {
-			return fmt.Errorf("license %s email delivery failed", p.ent.LastLicenseID)
-		}
+		err = h.deliverLicenseEmail(ctx, p.ent, p.token, p.ent.LastLicenseTier, now)
+	}
+	if err != nil {
+		return fmt.Errorf("deliver license: %w", err)
+	}
+	updated, err := h.db.GetBySubscriptionID(ctx, p.ent.SubscriptionID)
+	if err != nil {
+		return fmt.Errorf("confirm delivery status: %w", err)
+	}
+	if updated == nil || updated.LastDeliveryStatus != "sent" {
+		return fmt.Errorf("license %s email delivery failed", p.ent.LastLicenseID)
 	}
 	if err := h.ledger.Log(AuditEntry{
 		Event:          AuditLicenseResent,

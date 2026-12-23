@@ -54,14 +54,12 @@ const billingIntervalOneTime = "one_time"
 
 // Subscription/entitlement status values used by Polar.
 const (
-	statusIncompleteExpired = "incomplete_expired"
-	statusActive            = "active"
-	statusCanceled          = "canceled"
-	statusRevoked           = "revoked"
-	statusUnpaid            = "unpaid"
+	statusActive   = "active"
+	statusCanceled = "canceled"
+	statusRevoked  = "revoked"
+	statusUnpaid   = "unpaid"
 )
 
-// Storage marker only. This is never a grantable tier.
 const tierUnmapped = "unmapped"
 
 // Tier constants for Pipelock subscription levels.
@@ -240,52 +238,18 @@ func (h *WebhookHandler) HandleEventDelivery(ctx context.Context, event *PolarWe
 			return fmt.Errorf("check webhook delivery: %w", err)
 		}
 		if committed {
-			return h.withSubscriptionLock(ctx, func() error { return h.resendSubscriptionIfNeeded(ctx, subID, msgID) })
+			return h.resendSubscriptionIfNeeded(ctx, subID)
 		}
 	}
 
-	// A webhook and a scheduled renewal can fetch different versions at
-	// the same time. Retry a superseded read once outside the locks. If
-	// contention continues, leave the delivery uncommitted for redelivery.
-	for range 2 {
-		before, err := h.db.GetBySubscriptionID(ctx, subID)
-		if err != nil {
-			return fmt.Errorf("load subscription before provider read: %w", err)
-		}
-		sub, err := h.polar.GetSubscription(ctx, subID)
-		if err != nil {
-			_ = h.ledger.LogError(subID, "fetch subscription from polar", err)
-			return fmt.Errorf("fetch subscription from polar: %w", err)
-		}
-		var superseded bool
-		err = h.withSubscriptionLock(ctx, func() error {
-			// Another copy may have committed while the provider read was in flight.
-			if msgID != "" {
-				committed, err := h.db.WebhookCommitted(ctx, msgID)
-				if err != nil {
-					return fmt.Errorf("recheck webhook delivery: %w", err)
-				}
-				if committed {
-					return h.resendSubscriptionIfNeeded(ctx, subID, msgID)
-				}
-			}
-			if !isTerminalSubscriptionStatus(sub.Status) {
-				current, err := h.db.GetBySubscriptionID(ctx, subID)
-				if err != nil {
-					return fmt.Errorf("check subscription after provider read: %w", err)
-				}
-				if !sameSubscriptionSnapshot(current, before) {
-					superseded = true
-					return nil
-				}
-			}
-			return h.processSubscriptionDeliveryLocked(ctx, sub, event.Type, msgID, false)
-		})
-		if !superseded {
-			return err
-		}
+	// Fetch current subscription state from Polar (source of truth).
+	sub, err := h.polar.GetSubscription(ctx, subID)
+	if err != nil {
+		_ = h.ledger.LogError(subID, "fetch subscription from polar", err)
+		return fmt.Errorf("fetch subscription from polar: %w", err)
 	}
-	return errors.New("subscription changed during both provider reads")
+
+	return h.processSubscriptionDelivery(ctx, sub, event.Type, msgID)
 }
 
 // processSubscription handles the core subscription logic shared by both
@@ -316,7 +280,7 @@ func (h *WebhookHandler) processSubscription(ctx context.Context, sub *PolarSubs
 
 func (h *WebhookHandler) processSubscriptionDelivery(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
 	return h.withSubscriptionLock(ctx, func() error {
-		return h.processSubscriptionDeliveryLocked(ctx, sub, eventType, msgID, false)
+		return h.processSubscriptionDeliveryLocked(ctx, sub, eventType, msgID)
 	})
 }
 
@@ -328,7 +292,7 @@ func (h *WebhookHandler) withSubscriptionLock(ctx context.Context, fn func() err
 	})
 }
 
-func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, sub *PolarSubscription, eventType, msgID string, fromCron bool) error {
+func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
 	ent, err := h.subscriptionToEntitlement(sub)
 	if err != nil {
 		// Refusing to GRANT on a product we cannot map is correct. Refusing to
@@ -380,7 +344,7 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 				return err
 			}
 		}
-		return h.handleActiveDelivery(ctx, ent, existing, eventType, msgID, fromCron)
+		return h.handleActiveDelivery(ctx, ent, existing, eventType, msgID)
 	case statusCanceled, statusRevoked, statusUnpaid:
 		return h.handleEnded(ctx, ent, existing, eventType, msgID)
 	default:
@@ -408,16 +372,9 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 			ent.LastDeliveryAttemptAt = existing.LastDeliveryAttemptAt
 			ent.NextRefreshAt = existing.NextRefreshAt
 		}
-		// A first intermediate delivery may be the only webhook we get.
-		if ent.Status == statusIncompleteExpired {
-			ent.NextRefreshAt = nil
-		} else if ent.NextRefreshAt == nil && ent.BillingInterval != billingIntervalOneTime && recoverableStatus(ent.Status) {
-			now := time.Now().UTC()
-			ent.NextRefreshAt = &now
-		}
 		err := h.db.UpsertWithWebhook(ctx, ent, msgID, eventType)
 		if errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID, msgID)
+			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
 		}
 		return err
 	}
@@ -426,7 +383,7 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 // handleActive processes an active subscription: checks idempotency,
 // mints a license if needed, persists state, then attempts email delivery.
 func (h *WebhookHandler) handleActive(ctx context.Context, ent *Entitlement, existing *Entitlement) error {
-	return h.handleActiveDelivery(ctx, ent, existing, "", "", false)
+	return h.handleActiveDelivery(ctx, ent, existing, "", "")
 }
 
 func (h *WebhookHandler) ignoreStaleDelivery(existing *Entitlement, incoming string) error {
@@ -438,7 +395,7 @@ func (h *WebhookHandler) ignoreStaleDelivery(existing *Entitlement, incoming str
 	return nil
 }
 
-func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string, fromCron bool) error {
+func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string) error {
 	if existing != nil && isTerminalEntitlementStatus(existing.Status) {
 		return h.ignoreStaleDelivery(existing, ent.Status)
 	}
@@ -487,7 +444,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 		if existing.LastLicenseID == "" || existing.LastLicenseIssuedAt == nil || existing.LastLicenseExpiresAt == nil {
 			return fmt.Errorf("one-time trial retry for %s has no persisted issuance", ent.SubscriptionID)
 		}
-		return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID, msgID)
+		return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
 	}
 
 	// Mint a new license token.
@@ -537,16 +494,13 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 	// Schedule next refresh for subscription tiers only. One-time purchases
 	// (trials) expire and are done - no refresh, no cron pickup.
 	if ent.BillingInterval != billingIntervalOneTime {
-		nextRefresh := renewalDue(expiresAt)
+		nextRefresh := expiresAt.Add(-time.Duration(refreshLeadDays) * 24 * time.Hour)
 		ent.NextRefreshAt = &nextRefresh
 	}
 
 	// Persist entitlement BEFORE external side effects (email).
 	// If email fails, we still have the issuance record and can retry later.
 	ent.LastDeliveryStatus = "pending"
-	if fromCron && ent.NextRefreshAt != nil {
-		ent.LastDeliveryStatus = cronPending
-	}
 	deliveryAttempt := now
 	ent.LastDeliveryAttemptAt = &deliveryAttempt
 
@@ -583,7 +537,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 			return nil
 		}
 		if errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID, msgID)
+			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
 		}
 		if errors.Is(err, ErrTerminalEntitlement) {
 			h.log.Warn().
@@ -599,11 +553,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 	_ = h.ledger.LogLicenseIssued(ent.SubscriptionID, ent.CustomerEmail, lic.ID, ent.Tier, expiresAt)
 
 	// Attempt email delivery, update delivery status after.
-	failure := "failed"
-	if ent.LastDeliveryStatus == cronPending {
-		failure = cronFailed
-	}
-	if _, err := h.sendAndRecordLicense(ctx, ent, token, ent.Tier, now, failure, false); err != nil {
+	if err := h.deliverLicenseEmail(ctx, ent, token, ent.Tier, now); err != nil {
 		return err
 	}
 
@@ -614,11 +564,6 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 		Msg("license issued")
 
 	return nil
-}
-
-// renewalDue returns when a license with this expiration should be renewed.
-func renewalDue(expiresAt time.Time) time.Time {
-	return expiresAt.Add(-refreshLeadDays * 24 * time.Hour)
 }
 
 func (h *WebhookHandler) verifiedIntermediateAt(now time.Time) (license.Intermediate, error) {
@@ -641,25 +586,13 @@ func (h *WebhookHandler) clampedTokenExpiry(now time.Time, lifetime time.Duratio
 	return expiresAt
 }
 
-func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID, msgID string) error {
+func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID string) error {
 	ent, err := h.db.GetBySubscriptionID(ctx, subID)
 	if err != nil {
 		return fmt.Errorf("load entitlement for resend: %w", err)
 	}
 	if ent == nil || ent.LastLicenseID == "" || ent.LastDeliveryStatus == "sent" {
 		return nil
-	}
-	if msgID != "" {
-		issued, err := h.db.webhookIssuedLicense(ctx, msgID, ent.LastLicenseID)
-		if err != nil {
-			return err
-		}
-		if !issued {
-			// A legacy receipt or an event that issued no license cannot
-			// authorize delivery of the current license.
-			h.log.Warn().Str("subscription_id", subID).Msg("skipped unbound webhook resend")
-			return nil
-		}
 	}
 	// A replayed webhook reaches this path from the already-committed branch,
 	// which skips the Polar re-fetch and reads only local state. Without these
@@ -686,40 +619,22 @@ func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID, 
 // relevant, so it lives in one place: a future change (a retry limit, another
 // audit field) must not be able to land on one path and miss the other.
 func (h *WebhookHandler) deliverLicenseEmail(ctx context.Context, ent *Entitlement, token, tier string, now time.Time) error {
-	_, err := h.sendAndRecordLicense(ctx, ent, token, tier, now, "failed", false)
-	return err
-}
-
-// The boolean reports this attempt. A recorded mail failure is retryable
-// by the delivery owner and does not fail an already committed issuance.
-func (h *WebhookHandler) sendAndRecordLicense(ctx context.Context, ent *Entitlement, token, tier string, now time.Time, failure string, selfServe bool) (bool, error) {
 	msgID, emailErr := h.email.SendLicenseDelivery(ctx, ent.CustomerEmail, token, tier, string(h.intermediateCert))
-	status := "sent"
 	if emailErr != nil {
-		status = failure
-		h.log.Error().Err(emailErr).Str("subscription_id", ent.SubscriptionID).Msg("email delivery failed")
+		h.log.Error().Err(emailErr).
+			Str("subscription_id", ent.SubscriptionID).
+			Msg("email delivery failed")
+		if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, "failed", now); err != nil {
+			return fmt.Errorf("update delivery status after email failure: %w", err)
+		}
 		_ = h.ledger.LogEmailFailed(ent.SubscriptionID, ent.CustomerEmail, emailErr)
-	} else {
-		// Record the provider receipt even if the database write fails.
-		_ = h.ledger.LogEmailSent(ent.SubscriptionID, ent.CustomerEmail, msgID)
+		return nil
 	}
-
-	// Scheduled and webhook callers already hold the subscription lock.
-	// Self-serve sends run outside it. Serialize just their result with
-	// refresh read-modify-write cycles so a stale row cannot restore a retry.
-	persist := func() error {
-		return h.db.updateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, status, now, selfServe && emailErr != nil)
+	if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, "sent", now); err != nil {
+		return fmt.Errorf("update delivery status after email success: %w", err)
 	}
-	var err error
-	if selfServe {
-		err = h.withSubscriptionLock(ctx, persist)
-	} else {
-		err = persist()
-	}
-	if err != nil {
-		return false, fmt.Errorf("record license delivery status %s: %w", status, err)
-	}
-	return emailErr == nil, nil
+	_ = h.ledger.LogEmailSent(ent.SubscriptionID, ent.CustomerEmail, msgID)
+	return nil
 }
 
 // TrialAccess is the support-facing view of a trial entitlement. It excludes
@@ -1606,14 +1521,7 @@ func (h *WebhookHandler) checkFoundingCap(ctx context.Context, ent *Entitlement)
 	// Reserve the slot atomically by persisting to DB within the mutex.
 	// This ensures concurrent calls see the reservation immediately via
 	// CountFounding, preventing double-allocation of founding slots.
-	// A replacement can still fail to sign. Until issuance commits, only
-	// change the reservation on an existing row, retaining its retry state.
-	reservation := ent
-	if existing != nil {
-		existing.FoundingReservedAt = &reservedAt
-		reservation = existing
-	}
-	if err := h.db.Upsert(ctx, reservation); err != nil {
+	if err := h.db.Upsert(ctx, ent); err != nil {
 		return fmt.Errorf("reserve founding slot: %w", err)
 	}
 

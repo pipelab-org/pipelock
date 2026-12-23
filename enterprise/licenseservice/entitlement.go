@@ -13,7 +13,6 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
-	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -60,7 +59,7 @@ type Entitlement struct {
 	LastLicenseProductID string
 
 	// Delivery tracking.
-	LastDeliveryStatus    string // "sent", "failed", "pending", cronPending or cronFailed
+	LastDeliveryStatus    string // "sent", "failed", "pending"
 	LastDeliveryAttemptAt *time.Time
 
 	// Rolling refresh scheduling.
@@ -510,12 +509,6 @@ func (e *EntitlementDB) migrate(ctx context.Context) error {
 		status       TEXT NOT NULL DEFAULT 'committed',
 		committed_at DATETIME NOT NULL DEFAULT (datetime('now')),
 		error_reason TEXT NOT NULL DEFAULT ''
-	);
-
-	-- Only a receipt that issued the current license may retry its email.
-	CREATE TABLE IF NOT EXISTS webhook_issuances (
-		msg_id TEXT PRIMARY KEY,
-		license_id TEXT NOT NULL
 	);
 
 	-- crl_generation holds the issuer's monotonic CRL generation counter as a
@@ -1047,11 +1040,6 @@ func (e *EntitlementDB) Upsert(ctx context.Context, ent *Entitlement) error {
 }
 
 func upsertEntitlement(ctx context.Context, exec entitlementExecer, ent *Entitlement) error {
-	var nextRefresh *time.Time
-	if ent.NextRefreshAt != nil {
-		utc := ent.NextRefreshAt.UTC()
-		nextRefresh = &utc
-	}
 	const query = `
 	INSERT INTO entitlements (
 		subscription_id, customer_email, product_id, tier, billing_interval,
@@ -1101,7 +1089,7 @@ func upsertEntitlement(ctx context.Context, exec entitlementExecer, ent *Entitle
 		ent.LastLicenseID, ent.LastLicenseIssuedAt, ent.LastLicenseExpiresAt,
 		ent.LastLicensePeriodEnd, ent.LastLicenseTier, ent.LastLicenseInterval,
 		ent.LastLicenseProductID, ent.LastDeliveryStatus, ent.LastDeliveryAttemptAt,
-		nextRefresh,
+		ent.NextRefreshAt,
 	)
 	return err
 }
@@ -1242,13 +1230,9 @@ func getEntitlementBySubscriptionID(ctx context.Context, q entitlementQueryer, s
 	return ent, nil
 }
 
-// ListDueForRefresh returns scheduled nonterminal entitlements whose next_refresh_at
+// ListDueForRefresh returns all active entitlements whose next_refresh_at
 // is at or before the given time. Used by the cron loop to issue fresh tokens.
 func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time) ([]*Entitlement, error) {
-	return e.listRefreshWork(ctx, before, false)
-}
-
-func (e *EntitlementDB) listRefreshWork(ctx context.Context, before time.Time, includeRetries bool) ([]*Entitlement, error) {
 	const query = `
 	SELECT
 		subscription_id, customer_email, product_id, tier, billing_interval,
@@ -1258,11 +1242,13 @@ func (e *EntitlementDB) listRefreshWork(ctx context.Context, before time.Time, i
 		last_license_product_id, last_delivery_status, last_delivery_attempt_at,
 		next_refresh_at, created_at, updated_at
 	FROM entitlements
-	WHERE status NOT IN (?, ?, ?, ?)
+	WHERE status = 'active'
 	  AND next_refresh_at IS NOT NULL
+	  AND next_refresh_at <= ?
+	ORDER BY next_refresh_at ASC
 	`
 
-	rows, err := e.db.QueryContext(ctx, query, statusCanceled, statusRevoked, statusUnpaid, statusIncompleteExpired)
+	rows, err := e.db.QueryContext(ctx, query, before)
 	if err != nil {
 		return nil, fmt.Errorf("list due for refresh: %w", err)
 	}
@@ -1282,22 +1268,8 @@ func (e *EntitlementDB) listRefreshWork(ctx context.Context, before time.Time, i
 		); err != nil {
 			return nil, fmt.Errorf("scan entitlement row: %w", err)
 		}
-		// Legacy SQLite timestamps include local offsets. Text comparisons
-		// and ordering would compare wall clocks across different zones.
-		if !ent.NextRefreshAt.After(before) || (includeRetries && ent.needsCronDelivery()) {
-			results = append(results, ent)
-		}
+		results = append(results, ent)
 	}
-	slices.SortFunc(results, func(a, b *Entitlement) int {
-		// Prioritize active renewals and pending deliveries over status polls.
-		if includeRetries && (a.Status == statusActive) != (b.Status == statusActive) {
-			if a.Status == statusActive {
-				return -1
-			}
-			return 1
-		}
-		return a.NextRefreshAt.Compare(*b.NextRefreshAt)
-	})
 	return results, rows.Err()
 }
 
@@ -1318,22 +1290,14 @@ func (e *EntitlementDB) CountFounding(ctx context.Context) (int, error) {
 
 // UpdateDeliveryStatus updates just the delivery tracking fields after
 // an email send attempt.
-func (e *EntitlementDB) UpdateDeliveryStatus(ctx context.Context, subID, licenseID, status string, attemptAt time.Time) error {
-	return e.updateDeliveryStatus(ctx, subID, licenseID, status, attemptAt, false)
-}
-
-// A failed self-serve attempt can update an already delivered license,
-// but must leave an outstanding delivery to its owner. Both the cron markers
-// and the first webhook attempt time determine automatic retry eligibility.
-func (e *EntitlementDB) updateDeliveryStatus(ctx context.Context, subID, licenseID, status string, attemptAt time.Time, preserveRetry bool) error {
+func (e *EntitlementDB) UpdateDeliveryStatus(ctx context.Context, subID, status string, attemptAt time.Time) error {
 	const query = `
 	UPDATE entitlements
 	SET last_delivery_status = ?, last_delivery_attempt_at = ?, updated_at = datetime('now')
-	WHERE subscription_id = ? AND last_license_id = ?
-	  AND (NOT ? OR last_delivery_status = 'sent')
+	WHERE subscription_id = ?
 	`
 	//nolint:gosec // G701 false positive: status is a parameterized value, not concatenated into SQL
-	_, err := e.db.ExecContext(ctx, query, status, attemptAt, subID, licenseID, preserveRetry)
+	_, err := e.db.ExecContext(ctx, query, status, attemptAt, subID)
 	if err != nil {
 		return fmt.Errorf("update delivery status %s: %w", subID, err)
 	}
@@ -1347,7 +1311,7 @@ func (e *EntitlementDB) UpdateNextRefresh(ctx context.Context, subID string, nex
 	SET next_refresh_at = ?, updated_at = datetime('now')
 	WHERE subscription_id = ?
 	`
-	_, err := e.db.ExecContext(ctx, query, nextRefresh.UTC(), subID)
+	_, err := e.db.ExecContext(ctx, query, nextRefresh, subID)
 	if err != nil {
 		return fmt.Errorf("update next refresh %s: %w", subID, err)
 	}
@@ -1591,11 +1555,6 @@ func (e *EntitlementDB) UpsertWithLicenseIssuanceAndWebhook(ctx context.Context,
 	}
 	if err := insertLicenseIssuance(ctx, tx, issuance); err != nil {
 		return fmt.Errorf("insert license issuance %s: %w", issuance.LicenseID, err)
-	}
-	if msgID != "" {
-		if _, err := tx.ExecContext(ctx, "INSERT INTO webhook_issuances (msg_id, license_id) VALUES (?, ?)", msgID, issuance.LicenseID); err != nil {
-			return fmt.Errorf("bind webhook to issuance: %w", err)
-		}
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit entitlement issuance transaction: %w", err)
@@ -1865,12 +1824,4 @@ func isTerminalEntitlementStatus(status string) bool {
 	default:
 		return false
 	}
-}
-
-// webhookIssuedLicense checks the original transaction, never just the
-// subscription ID. Older receipts without a proven binding cannot resend.
-func (e *EntitlementDB) webhookIssuedLicense(ctx context.Context, msgID, licenseID string) (bool, error) {
-	var issued bool
-	err := e.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM webhook_issuances WHERE msg_id = ? AND license_id = ?)", msgID, licenseID).Scan(&issued)
-	return issued, err
 }

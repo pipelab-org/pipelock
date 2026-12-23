@@ -24,37 +24,7 @@ The idle check defaults to off. When enabled, `PROVIDER_SUCCESS_WINDOW` must be 
 
 The service treats `canceled`, `revoked` and `unpaid` as terminal for a subscription ID. When a terminal subscription has no local record and its product cannot be mapped (for example, a missing or unknown tier or a product outside the allowlist), the service records its ID and status with the storage-only tier `unmapped`. Empty customer and product fields indicate missing information. On workers that check terminal state before reserving a founding slot, this record prevents a delayed active delivery from issuing a license. Correcting metadata alone does not reopen the subscription. If Polar shows an active subscription for that same ID, reconcile the subscription history and the audit ledger before taking any action. Do not delete the terminal record to force a grant.
 
-The refresh job keeps checking scheduled subscriptions in intermediate states such as `past_due` without issuing licenses. A terminal read records revocations and clears the schedule. Cancellation emails remain on the webhook path. Active renewals and delivery retries run first. Intermediate checks, including failed reads, wait at least five minutes and at most 30 minutes before becoming eligible again. Incomplete checkouts without a license keep doubling their polling interval as they age. It stops checking an expired checkout (`incomplete_expired`) without revoking a license. When the next five-minute tick is due, the worker finishes the current check and leaves remaining intermediate rows scheduled for the next pass. Even after a long renewal batch, it allows one intermediate check per pass so those rows can still progress. Active work and an in-flight check can still delay the next pass. Check the oldest due timestamp as well as provider readiness.
-
 Do not roll back to a worker that reserves founding slots before checking terminal state while terminal subscriptions can receive active deliveries. This includes `unmapped` records. On older workers a delayed active delivery that now maps to Founding Pro can overwrite the terminal status and issue a license. Use a rollback build that checks terminal state before reservation.
-
-Use a rollback build that compares refresh timestamps as instants, even if every scheduled subscription is active. This version writes UTC timestamps. An older worker comparing stored timestamps as text against its local clock can renew too early or delay a revocation check when the offsets differ. Verify due times against the stored offsets before switching workers.
-
-For `cron_pending` and `cron_failed`, the refresh job reads Polar again before sending email. A failed read leaves the retry pending. A terminal response revokes the license. If Polar still reports the same active grant and the current signing certificate covers the unexpired license, the job retries that license even when renewal is already due. A changed grant or an expired license goes through normal issuance checks. A second email failure leaves `failed`. Check the delivery log before requesting a resend. An interrupted send may have reached the recipient before the service recorded the result.
-
-When the signing certificate expires within the 15-day renewal window, a new license can already be due for renewal. The job keeps checking Polar but skips a duplicate grant with the same expiration. For a webhook license due at that same certificate limit, the job also retries a pending or failed first email once after confirming the active grant. The first attempt shares the issuance timestamp. A later attempt timestamp means the job has no further automatic email retry for that license. Verify that renewal extends the expiration after switching to a longer-lived signing certificate.
-
-A redelivered subscription webhook can retry an unsent email only for the unexpired license that the same message issued while the subscription remains locally active. The service records that link in `webhook_issuances` in the issuance transaction. Older receipts have no link. The service logs `skipped unbound webhook resend` with the subscription ID when a receipt does not match the current unsent license. This can also happen when an earlier event issued no license. Check issuance and delivery records before reconciling older unsent deliveries manually. Keep a worker that enforces the link during rollback.
-
-Before switching workers, test the replacement against representative active and terminal Polar responses, including numeric and boolean metadata outside the licensing fields. Verify both renewal and revocation in isolation. A worker that rejects those responses can miss a termination even when the handoff query is empty.
-
-Run this read-only query on the entitlement database at handoff. If it returns rows, do not switch to a worker that cannot process them. Reconcile the rows or retain a compatible worker. Repeat the check after the last write from the outgoing worker.
-
-```sql
-SELECT subscription_id, status, last_delivery_status, last_delivery_attempt_at,
-       last_license_issued_at, last_license_expires_at,
-       COUNT(*) OVER (PARTITION BY status, last_delivery_status) AS outstanding
-FROM entitlements
-WHERE (next_refresh_at IS NOT NULL AND status <> 'active')
-   OR (status = 'active' AND last_delivery_status IN ('cron_pending', 'cron_failed'))
-   OR (status = 'active' AND next_refresh_at IS NOT NULL
-       AND last_delivery_status IN ('pending', 'failed'))
-ORDER BY status, last_delivery_status, subscription_id;
-```
-
-For `pending` and `failed` rows, compare the last attempt with issuance and check the certificate expiration before deciding whether a retry is outstanding. Before rollback, check for `cron_pending` and `cron_failed` even on active rows with future refresh times. Keep a worker that handles these markers until each delivery is confirmed or reconciled. A worker that selects only overdue renewals can leave customers waiting until the next renewal.
-
-Check for scheduled rows with an intermediate status before switching to a worker that refreshes only active subscriptions. The older worker skips those rows even though it can open the database. Keep a worker that supports intermediate rechecks until those rows are reconciled. If rollback is unavoidable, monitor terminal webhooks and reconcile outstanding subscriptions against Polar during the gap. Confirm that ended licenses appear on the signed revocation list. Restoring the newer worker resumes pending checks but cannot undo earlier use.
 
 The advisory Founding Pro count includes subscriptions with a recorded slot reservation. A mapped founding subscription reserves a slot on an active or terminal delivery, including a first delivery marked canceled, revoked or unpaid. An intermediate first delivery such as `past_due` does not count until a reservation is recorded. A slot stays reserved for that subscription ID. The count does not establish payment or license issuance. Look for `terminal founding reservation` in the `subscription_ended` audit entry and `founding_cap_hit` if the reservation exceeded the cap. An unmapped terminal record alone reserves no slot.
 
