@@ -229,7 +229,7 @@ func TestFetchEndpoint_GitHubActionsResultsSASRedirect(t *testing.T) {
 			}))
 			defer origin.Close()
 			cfg := config.Defaults()
-			cfg.FetchProxy.TimeoutSeconds = 5
+			cfg.FetchProxy.TimeoutSeconds = 30 // race builds on loaded CI runners exceed 5 s
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 			cfg.APIAllowlist = nil
@@ -302,7 +302,7 @@ func TestFetchEndpoint_GitHubActionsResultsSASEarnsNoCleanCredit(t *testing.T) {
 			}))
 			defer origin.Close()
 			cfg := config.Defaults()
-			cfg.FetchProxy.TimeoutSeconds = 5
+			cfg.FetchProxy.TimeoutSeconds = 30 // race builds on loaded CI runners exceed 5 s
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 			cfg.APIAllowlist = nil
