@@ -1344,21 +1344,33 @@ func TestCommittedIntermediateCannotResendLaterLicense(t *testing.T) {
 func TestFailedIntermediateReadYieldsToDueWork(t *testing.T) {
 	c, ts := newTestCron(t)
 	ctx := t.Context()
-	ent := testEntitlement(testSubscriptionID)
-	past := time.Now().UTC().Add(-time.Hour)
-	ent.Status, ent.NextRefreshAt = "past_due", &past
-	if err := ts.db.Upsert(ctx, ent); err != nil {
-		t.Fatal(err)
-	}
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
 	defer mock.Close()
 	ts.handler.polar.baseURL = mock.URL
-	if err := c.refreshOne(ctx, ent); err == nil {
-		t.Fatal("expected provider error")
-	}
-	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
-	if err != nil || got == nil || got.NextRefreshAt == nil || !got.NextRefreshAt.After(past) || got.Status != "past_due" {
-		t.Fatalf("failed read did not yield: %v", err)
+	past := time.Now().UTC().Add(-time.Hour)
+	for _, status := range []string{"past_due", "unknown_intermediate", statusActive} {
+		ent := testEntitlement(testSubscriptionID)
+		ent.Status, ent.NextRefreshAt = status, &past
+		if status != "past_due" {
+			ent.LastLicenseID = "existing-license"
+		}
+		if err := ts.db.Upsert(ctx, ent); err != nil {
+			t.Fatal(err)
+		}
+		if err := c.refreshOne(ctx, ent); err == nil {
+			t.Fatal("expected provider error")
+		}
+		got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+		if err != nil || got == nil || got.NextRefreshAt == nil || got.Status != status || got.LastLicenseID != ent.LastLicenseID {
+			t.Fatalf("%s: failed read changed stored grant: %v", status, err)
+		}
+		if status == statusActive {
+			if !got.NextRefreshAt.Equal(past) {
+				t.Fatal("failed active renewal lost its place")
+			}
+		} else if !got.NextRefreshAt.After(past) {
+			t.Fatalf("%s: failed read did not yield", status)
+		}
 	}
 }
 

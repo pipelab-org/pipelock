@@ -155,9 +155,10 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 	// between the last webhook and this refresh cycle.
 	sub, err := c.handler.polar.GetSubscription(ctx, ent.SubscriptionID)
 	if err != nil {
-		if recoverableStatus(ent.Status) && ent.NextRefreshAt != nil {
-			// A failing checkout must yield to renewals already waiting. Never
-			// move a newer webhook's schedule or change the stored grant.
+		// The due list excludes terminal rows but can include a previously
+		// licensed subscription in an unfamiliar intermediate state. Yield to
+		// waiting renewals without moving a newer webhook's schedule.
+		if ent.Status != statusActive && ent.NextRefreshAt != nil {
 			requeueErr := c.handler.withSubscriptionLock(ctx, func() error {
 				current, loadErr := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
 				if loadErr != nil || !sameSubscriptionSnapshot(current, ent) {
