@@ -675,3 +675,27 @@ func TestCodexBackupKeepsEarlierComments(t *testing.T) {
 		t.Fatalf("earlier comments lost: %q %v", saved, err)
 	}
 }
+
+// Install must not touch a commented config it could not copy first.
+func TestCodexInstallStopsWithoutBackup(t *testing.T) {
+	bin, log := fakeCodex(t, `[{"name":"demo","enabled":true,"transport":{"type":"stdio","command":"node"}}]`)
+	path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	const contents = "# notes\n[mcp_servers.demo]\ncommand = \"node\"\n"
+	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(path+".bak", "taken"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	root := newCodexTestRoot()
+	root.SetArgs([]string{"codex", "install", "--codex-path", bin})
+	if err := root.Execute(); err == nil || !strings.Contains(err.Error(), "backing up Codex config") {
+		t.Fatalf("install error = %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Clean(path)); err != nil || string(got) != contents {
+		t.Fatalf("config changed: %q %v", got, err)
+	}
+	if calls, err := os.ReadFile(filepath.Clean(log)); err == nil && len(calls) != 0 {
+		t.Fatalf("servers changed without a backup: %s", calls)
+	}
+}

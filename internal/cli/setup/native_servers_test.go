@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -200,5 +201,59 @@ func TestInstallSkipServerAcrossFiles(t *testing.T) {
 				t.Fatalf("unexpected cross-file install: %s", out)
 			}
 		})
+	}
+}
+
+// A named server that can't be restored stops install before any write.
+func TestInstallSkipServerRefusesUnknownOriginal(t *testing.T) {
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		t.Fatal(err)
+	}
+	for _, client := range []string{"jetbrains", "vscode", "continue"} {
+		for _, meta := range []string{"", `,"_pipelock":{"original_type":""}`} {
+			t.Run(client+meta, func(t *testing.T) {
+				isolateHome(t)
+				dir := chdirIsolated(t)
+				entry := `{"command":` + strconv.Quote(exe) + `,"args":["mcp","proxy","--upstream","https://api.vendor.example/mcp"]` + meta + `}`
+				var cmd *cobra.Command
+				var path, contents string
+				args := []string{"install", "--skip-server", "hand"}
+				switch client {
+				case "jetbrains":
+					cmd, path = JetbrainsCmd(), filepath.Join(dir, ".junie", "mcp", "mcp.json")
+					contents, args = `{"mcpServers":{"hand":`+entry+`,"other":{"command":"node"}}}`, append(args, "--project")
+				case "vscode":
+					cmd, path = VscodeCmd(), filepath.Join(dir, ".vscode", "mcp.json")
+					contents, args = `{"servers":{"hand":`+entry+`,"other":{"command":"node"}}}`, append(args, "--project")
+				default:
+					cmd, path = ContinueCmd(), filepath.Join(dir, "config.yaml")
+					contents = "mcpServers:\n  - " + strings.Replace(entry, "{", `{"name":"hand",`, 1) + "\n  - {\"name\":\"other\",\"command\":\"node\"}\n"
+					args = append(args, "--path", path)
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				cmd.SetArgs(args)
+				if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "hand") && !strings.Contains(err.Error(), "mcpServers[0]") {
+					t.Fatalf("install error = %v\n%s", err, out.String())
+				}
+				if got, err := os.ReadFile(filepath.Clean(path)); err != nil || string(got) != contents {
+					t.Fatalf("config changed: %s %v", got, err)
+				}
+				if files, err := os.ReadDir(filepath.Dir(path)); err != nil || len(files) != 1 {
+					t.Fatalf("files left beside the config: %v %v", files, err)
+				}
+			})
+		}
 	}
 }

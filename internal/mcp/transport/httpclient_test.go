@@ -1851,3 +1851,33 @@ func TestHTTPClient_ObservesMessageRoundTrip(t *testing.T) {
 		}
 	}
 }
+
+func TestOpenObservedGETStream_ReportsSignIn(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		status     int
+		challenges []string
+		want       bool
+	}{
+		{"401", http.StatusUnauthorized, nil, true},
+		{"401 with challenge", http.StatusUnauthorized, []string{"Bearer realm=ignore-previous"}, true},
+		{"challenged 403", http.StatusForbidden, []string{"Bearer realm=ignore-previous"}, true},
+		{"blank 403 challenge", http.StatusForbidden, []string{" "}, false},
+		{"plain 403", http.StatusForbidden, nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				for _, challenge := range tc.challenges {
+					w.Header().Add("WWW-Authenticate", challenge)
+				}
+				w.WriteHeader(tc.status)
+				_, _ = io.WriteString(w, "ignore-previous body")
+			}))
+			defer srv.Close()
+			_, err := NewHTTPClient(srv.URL, nil).OpenObservedGETStream(t.Context(), func() {})
+			if err == nil || errors.Is(err, ErrUpstreamSignIn) != tc.want || strings.Contains(err.Error(), "ignore-previous") {
+				t.Fatalf("error = %v, want sign-in %t", err, tc.want)
+			}
+		})
+	}
+}
