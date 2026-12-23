@@ -5,6 +5,7 @@ package setup
 
 import (
 	"bytes"
+	"io"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -304,5 +305,43 @@ func TestZedInstallReportsRestoredBeforeError(t *testing.T) {
 	}
 	if !strings.Contains(out, `server "Native" in `+paths[0]+` was left native`) || strings.Contains(out, "Hand") {
 		t.Fatalf("restored server not reported:\n%s", out)
+	}
+}
+
+// A file edited after it was read must not be overwritten with the old copy.
+func TestInstallZedPathRefusesAChangedFile(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "settings.json")
+	if err := os.WriteFile(path, []byte(`{"context_servers":{"docs":{"command":"docs"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, data, err := readZedConfig(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edited := []byte(`{"context_servers":{}}`)
+	if err := os.WriteFile(path, edited, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := zedInstallCmd()
+	cmd.SetOut(io.Discard)
+	cmd.SetErr(io.Discard)
+	err = installZedPath(cmd, zedTarget{path: path, config: cfg, data: data}, "/usr/bin/pipelock", "", false, newNativeServers(cmd))
+	got, readErr := os.ReadFile(filepath.Clean(path))
+	backups, _ := filepath.Glob(path + ".*")
+	if err == nil || !strings.Contains(err.Error(), "changed during the install") || readErr != nil || string(got) != string(edited) || len(backups) != 0 {
+		t.Fatalf("err = %v, file = %s, backups = %v", err, got, backups)
+	}
+}
+
+func TestUnwrapCodexArgsRefusesOptionsAfterURL(t *testing.T) {
+	const url = "https://mcp.vendor.example/mcp"
+	for _, extra := range [][]string{{"--header-file", "/etc/creds"}, {"--header=X-Key: value"}} {
+		_, _, got, err := unwrapCodexArgs(append([]string{codexMCP, codexMCPProxy, codexFlagUpstream, url}, extra...))
+		if err == nil || got != "" || !strings.Contains(err.Error(), "--header") || strings.Contains(err.Error(), "value") || strings.Contains(err.Error(), "/etc/creds") {
+			t.Fatalf("url = %q, err = %v", got, err)
+		}
+	}
+	if _, _, got, err := unwrapCodexArgs(wrapCodexURL(url, "/etc/pipelock.yaml")); err != nil || got != url {
+		t.Fatalf("own wrapper: url = %q, err = %v", got, err)
 	}
 }

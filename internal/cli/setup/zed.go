@@ -4,6 +4,7 @@
 package setup
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -425,6 +426,15 @@ func installZedPath(cmd *cobra.Command, file zedTarget, exe, configFile string, 
 	targetDir := filepath.Dir(targetPath)
 	if err := os.MkdirAll(targetDir, 0o750); err != nil {
 		return fmt.Errorf("creating directory %s: %w", targetDir, err)
+	}
+
+	// Every file is read before the first write, so this one may be stale.
+	current, err := os.ReadFile(filepath.Clean(targetPath))
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("rereading %s: %w", targetPath, err)
+	}
+	if !bytes.Equal(current, existingData) {
+		return fmt.Errorf("%s changed during the install and was left alone; run the install again", targetPath)
 	}
 
 	if len(existingData) > 0 {

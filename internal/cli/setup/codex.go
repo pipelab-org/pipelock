@@ -398,6 +398,10 @@ func unwrapCodexArgs(args []string) (origCmd string, origArgs []string, origURL 
 			if len(rest) < 2 {
 				return "", nil, "", fmt.Errorf("malformed wrap: trailing %s", codexFlagUpstream)
 			}
+			if len(rest) > 2 {
+				// A hand-written wrapper may carry credentials here.
+				return "", nil, "", fmt.Errorf("the wrapper has options after its URL (%s) that a native entry cannot keep", strings.SplitN(rest[2], "=", 2)[0])
+			}
 			return "", nil, rest[1], nil
 		case codexArgSeparator:
 			rest = rest[1:]
