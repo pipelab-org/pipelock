@@ -2400,6 +2400,7 @@ Examples:
 			var label string
 			var receipts []receipt.Receipt
 			if chainDir != "" {
+				chainDir = cliutil.OperatorPath(chainDir)
 				if err := refuseTranscriptRootV3(chainDir, true); err != nil {
 					return err
 				}

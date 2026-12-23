@@ -28,26 +28,37 @@ func TestReceiptCommandsAcceptPathsInTheWorkingDirectory(t *testing.T) {
 		t.Fatal(err)
 	}
 	dir := t.TempDir()
-	if err := os.WriteFile(filepath.Join(dir, "evidence.jsonl"), evidence, 0o600); err != nil {
+	file := "evidence-proxy.run.4afd8cc0467e39b006176090dceca2cb-0.jsonl"
+	if err := os.WriteFile(filepath.Join(dir, file), evidence, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	t.Chdir(dir)
-	for name, newCmd := range map[string]func() *cobra.Command{"verify-receipt": VerifyReceiptCmd, "transcript-root": TranscriptRootCmd} {
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		newCmd func() *cobra.Command
+		flags  []string
+		path   string
+	}{
+		{"verify-receipt file", VerifyReceiptCmd, nil, file},
+		{"verify-receipt directory", VerifyReceiptCmd, []string{"--chain"}, "."},
+		{"transcript-root file", TranscriptRootCmd, nil, file},
+		{"transcript-root directory", TranscriptRootCmd, []string{"--chain"}, "."},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			run := func(path string) (string, error) {
-				cmd := newCmd()
+				cmd := tc.newCmd()
 				var out bytes.Buffer
 				cmd.SetOut(&out)
 				cmd.SetErr(&out)
-				cmd.SetArgs([]string{path, "--key", fixture.Key})
+				cmd.SetArgs(append(append([]string{"--key", fixture.Key}, tc.flags...), path))
 				err := cmd.Execute()
 				return out.String(), err
 			}
-			want, err := run(filepath.Join(dir, "evidence.jsonl"))
+			want, err := run(filepath.Join(dir, tc.path))
 			if err != nil {
 				t.Fatalf("full path: %v\n%s", err, want)
 			}
-			got, err := run("evidence.jsonl")
+			got, err := run(tc.path)
 			if err != nil || got != want {
 				t.Fatalf("relative path: %v\ngot  %s\nwant %s", err, got, want)
 			}

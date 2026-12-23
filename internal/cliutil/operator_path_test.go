@@ -83,3 +83,19 @@ func TestWithOperatorPathsUsesThePhysicalWorkingDirectory(t *testing.T) {
 		t.Fatal("the symlink file was replaced by its target before the command ran")
 	}
 }
+
+func TestOperatorPathKeepsTheTypedPathWhenTheDirectoryIsGone(t *testing.T) {
+	gone := filepath.Join(t.TempDir(), "gone")
+	if err := os.Mkdir(gone, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(gone)
+	if err := os.Remove(gone); err != nil {
+		t.Skipf("can't remove the working directory: %v", err)
+	}
+	for _, path := range []string{".", "evidence.jsonl"} {
+		if got := OperatorPath(path); got != path {
+			t.Fatalf("OperatorPath(%q) = %q, want it unchanged", path, got)
+		}
+	}
+}
