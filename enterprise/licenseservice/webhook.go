@@ -243,14 +243,38 @@ func (h *WebhookHandler) HandleEventDelivery(ctx context.Context, event *PolarWe
 		}
 	}
 
-	// Fetch current subscription state from Polar (source of truth).
-	sub, err := h.polar.GetSubscription(ctx, subID)
-	if err != nil {
-		_ = h.ledger.LogError(subID, "fetch subscription from polar", err)
-		return fmt.Errorf("fetch subscription from polar: %w", err)
+	// A webhook and a scheduled renewal can fetch different versions at
+	// the same time. Retry a superseded read once outside the locks. If
+	// contention continues, leave the delivery uncommitted for redelivery.
+	for range 2 {
+		before, err := h.db.GetBySubscriptionID(ctx, subID)
+		if err != nil {
+			return fmt.Errorf("load subscription before provider read: %w", err)
+		}
+		sub, err := h.polar.GetSubscription(ctx, subID)
+		if err != nil {
+			_ = h.ledger.LogError(subID, "fetch subscription from polar", err)
+			return fmt.Errorf("fetch subscription from polar: %w", err)
+		}
+		var superseded bool
+		err = h.withSubscriptionLock(ctx, func() error {
+			if !isTerminalSubscriptionStatus(sub.Status) {
+				current, err := h.db.GetBySubscriptionID(ctx, subID)
+				if err != nil {
+					return fmt.Errorf("check subscription after provider read: %w", err)
+				}
+				if !sameSubscriptionSnapshot(current, before) {
+					superseded = true
+					return nil
+				}
+			}
+			return h.processSubscriptionDeliveryLocked(ctx, sub, event.Type, msgID)
+		})
+		if !superseded {
+			return err
+		}
 	}
-
-	return h.processSubscriptionDelivery(ctx, sub, event.Type, msgID)
+	return errors.New("subscription changed during both provider reads")
 }
 
 // processSubscription handles the core subscription logic shared by both
@@ -366,6 +390,11 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 			ent.LastDeliveryStatus = existing.LastDeliveryStatus
 			ent.LastDeliveryAttemptAt = existing.LastDeliveryAttemptAt
 			ent.NextRefreshAt = existing.NextRefreshAt
+		}
+		// A first intermediate delivery may be the only webhook we get.
+		if ent.NextRefreshAt == nil && ent.BillingInterval != billingIntervalOneTime {
+			now := time.Now().UTC()
+			ent.NextRefreshAt = &now
 		}
 		err := h.db.UpsertWithWebhook(ctx, ent, msgID, eventType)
 		if errors.Is(err, ErrWebhookAlreadyCommitted) {
@@ -1516,7 +1545,14 @@ func (h *WebhookHandler) checkFoundingCap(ctx context.Context, ent *Entitlement)
 	// Reserve the slot atomically by persisting to DB within the mutex.
 	// This ensures concurrent calls see the reservation immediately via
 	// CountFounding, preventing double-allocation of founding slots.
-	if err := h.db.Upsert(ctx, ent); err != nil {
+	// A replacement can still fail to sign. Until issuance commits, only
+	// change the reservation on an existing row, retaining its retry state.
+	reservation := ent
+	if existing != nil {
+		existing.FoundingReservedAt = &reservedAt
+		reservation = existing
+	}
+	if err := h.db.Upsert(ctx, reservation); err != nil {
 		return fmt.Errorf("reserve founding slot: %w", err)
 	}
 

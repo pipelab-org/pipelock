@@ -155,7 +155,7 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			current.Status = sub.Status
 			return c.handler.persistEnded(ctx, current, "", "")
 		}
-		if !sameRefreshSnapshot(current, ent) {
+		if !sameSubscriptionSnapshot(current, ent) {
 			return nil
 		}
 		if sub.Status != statusActive {
@@ -180,7 +180,10 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 }
 
 // SQLite timestamps alone cannot distinguish renewals within the same second.
-func sameRefreshSnapshot(current, due *Entitlement) bool {
+func sameSubscriptionSnapshot(current, due *Entitlement) bool {
+	if current == nil || due == nil {
+		return current == due
+	}
 	if current.Status != due.Status || current.LastLicenseID != due.LastLicenseID ||
 		current.CustomerEmail != due.CustomerEmail || current.Tier != due.Tier ||
 		current.ProductID != due.ProductID || current.BillingInterval != due.BillingInterval ||
