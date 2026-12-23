@@ -294,7 +294,7 @@ func TestStructuredResponseReadAdmission(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var budget sizeExemptScanBudget
-			body, view, release := budget.readStructuredResponse(tc.ctx, nil, tc.body, cfg, 0)
+			body, view, release := budget.readStructuredResponse(tc.ctx, nil, tc.body, cfg, 0, structuredAdmission{})
 			release()
 			if body != nil || view != nil || budget.inflightBytes.Load() != 0 {
 				t.Fatal("failed admission retained payload, partial extraction or reservation")
@@ -304,12 +304,12 @@ func TestStructuredResponseReadAdmission(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
 	var budget sizeExemptScanBudget
-	body, view, release := budget.readStructuredResponse(ctx, nil, strings.NewReader(`{}`), cfg, 0)
+	body, view, release := budget.readStructuredResponse(ctx, nil, strings.NewReader(`{}`), cfg, 0, structuredAdmission{})
 	release()
 	if body != nil || view != nil || budget.inflightBytes.Load() != 0 {
 		t.Fatal("cancelled admission retained bytes")
 	}
-	body, view, release = budget.readStructuredResponse(t.Context(), nil, strings.NewReader(`{}`), cfg, 0)
+	body, view, release = budget.readStructuredResponse(t.Context(), nil, strings.NewReader(`{}`), cfg, 0, structuredAdmission{})
 	if view == nil || budget.inflightBytes.Load() < int64(cap(body)) || budget.inflightBytes.Load() != view.account.reserved {
 		t.Fatal("clean body has no live reservation")
 	}
@@ -507,7 +507,7 @@ func TestStructuredResponseConfigAndReload(t *testing.T) {
 	_, p, cleanup := setupForwardProxyWithInstance(t, configureStructuredTest)
 	defer cleanup()
 	cfg := p.CurrentConfig()
-	_, view, release := p.sizeExemptScanBudget.readStructuredResponse(t.Context(), nil, strings.NewReader(`{}`), cfg, 0)
+	_, view, release := p.sizeExemptScanBudget.readStructuredResponse(t.Context(), nil, strings.NewReader(`{}`), cfg, 0, structuredAdmission{})
 	if view == nil {
 		t.Fatal("initial reservation failed")
 	}
@@ -531,7 +531,7 @@ func TestStructuredResponseConfigAndReload(t *testing.T) {
 	}
 	reload(false)
 	reload(true)
-	body, view, refund := p.sizeExemptScanBudget.readStructuredResponse(t.Context(), nil, strings.NewReader(`{}`), p.CurrentConfig(), 0)
+	body, view, refund := p.sizeExemptScanBudget.readStructuredResponse(t.Context(), nil, strings.NewReader(`{}`), p.CurrentConfig(), 0, structuredAdmission{})
 	refund()
 	if body != nil || view != nil {
 		t.Fatal("new admission ignored lowered live budget")
@@ -545,7 +545,7 @@ func TestStructuredResponseConfigAndReload(t *testing.T) {
 	if !p.Reload(next, scanner.MustNew(next)) {
 		t.Fatal("ceiling reload rejected")
 	}
-	body, view, refund = p.sizeExemptScanBudget.readStructuredResponse(t.Context(), nil, strings.NewReader(strings.Repeat(" ", structuredTestCeiling)+`{}`), p.CurrentConfig(), 0)
+	body, view, refund = p.sizeExemptScanBudget.readStructuredResponse(t.Context(), nil, strings.NewReader(strings.Repeat(" ", structuredTestCeiling)+`{}`), p.CurrentConfig(), 0, structuredAdmission{})
 	refund()
 	if body != nil || view != nil {
 		t.Fatal("new admission ignored lowered per-response ceiling")

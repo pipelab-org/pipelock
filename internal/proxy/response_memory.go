@@ -593,7 +593,7 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 			return nil, nil, noopSizeExemptScanRelease, err
 		}
 	}
-	full, inspection, release := b.readStructuredAs(ctx, prefix, body, cfg, ordinaryCap, admission)
+	full, inspection, release := b.readStructuredResponse(ctx, prefix, body, cfg, ordinaryCap, admission)
 	if inspection == nil {
 		l.finishScan()
 		if charged != nil && charged.err != nil {

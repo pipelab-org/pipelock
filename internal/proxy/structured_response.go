@@ -290,12 +290,9 @@ func (r *structuredResponseReader) Read(p []byte) (int, error) {
 
 // readStructuredResponse validates JSON while buffering it. Invalid syntax,
 // failed reads and failed body/view charges discard every retained byte and
-// view, release the shared budget, and retain the ordinary refusal.
-func (b *sizeExemptScanBudget) readStructuredResponse(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
-	return b.readStructuredAs(ctx, prefix, body, cfg, ordinaryCap, structuredAdmission{})
-}
-
-func (b *sizeExemptScanBudget) readStructuredAs(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, admission structuredAdmission) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
+// view, release the shared budget, and retain the ordinary refusal. The zero
+// admission adds no response-memory charges.
+func (b *sizeExemptScanBudget) readStructuredResponse(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, admission structuredAdmission) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
 	if ctx.Err() != nil || !structuredJSONStartPossible(prefix) {
 		return nil, nil, noopSizeExemptScanRelease
 	}
