@@ -275,9 +275,10 @@ spec:
 ```
 
 > **Memory with receipts on.** The 160Mi request and 256Mi limit cover ordinary
-> traffic with small requests. Large responses take turns being scanned to stay
-> within the limit, so several at once are slower, and one that waits longer than
-> `fetch_proxy.timeout_seconds` is refused with HTTP 503. If agents often fetch
+> traffic with small requests. Large responses take turns being scanned to
+> limit memory use, so several at once are slower, and one that waits longer than
+> `fetch_proxy.timeout_seconds` is refused with HTTP 503. One very large response
+> can still need more than a small container has. If agents often fetch
 > large responses in parallel, raise the memory limit or lower
 > `fetch_proxy.max_response_mb`. See
 > [Deployment sizing](../performance.md#deployment-sizing).

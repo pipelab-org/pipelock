@@ -677,13 +677,18 @@ func TestResponseMemoryDeliveryKeepsOtherLimits(t *testing.T) {
 	for _, before := range []bool{true, false} {
 		ctx, cancel := context.WithCancelCause(t.Context())
 		stop := func() { cancel(ael.ErrCapacity) }
-		w.deadlines, w.stop = nil, stop
+		w.deadlines, w.stop, w.Flushed = nil, nil, false
+		l.deliver(w, request(ctx), cfg)
 		if before {
 			stop()
+		} else {
+			w.stop = stop // while the flush sets its deadline
 		}
-		l.deliver(w, request(ctx), cfg)
 		if err := l.flush(w, request(ctx), cfg); !errors.Is(err, ael.ErrCapacity) {
 			t.Fatalf("stopped before the flush = %t: %v", before, err)
+		}
+		if w.Flushed {
+			t.Fatal("the body was flushed after the cutoff")
 		}
 		if last := w.deadlines[len(w.deadlines)-1]; last.IsZero() || time.Until(last) > 0 {
 			t.Fatalf("flush extended the cutoff to %v", last)
