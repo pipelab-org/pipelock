@@ -819,6 +819,10 @@ func replaceCodexEntry(ctx context.Context, codexBin, name, action string, origi
 		return err
 	}
 	if err := codexMCPRemoveBestEffort(ctx, codexBin, name); err != nil {
+		if codexConfigMatches(saved) {
+			removeSavedCodexConfig(saved) // nothing changed, and it can hold credentials
+			return err
+		}
 		return fmt.Errorf("%w%s", err, savedCodexConfigHint(saved))
 	}
 	addErr := add()

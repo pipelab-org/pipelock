@@ -400,6 +400,26 @@ func TestCodexFailedRollbackKeepsOriginalConfig(t *testing.T) {
 		})
 	}
 
+	for _, changed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failed remove, config changed %t", changed), func(t *testing.T) {
+			bin, _ := fakeCodex(t, "[]")
+			path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+			if err := os.WriteFile(path, []byte(entry), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			script := "#!/bin/sh\n"
+			if changed {
+				script += fmt.Sprintf(": > %q\n", path)
+			}
+			writeShellScript(t, bin, script+"exit 1\n")
+			err := toStdio(bin, stdio)
+			copies, globErr := filepath.Glob(path + ".pipelock-*")
+			if err == nil || globErr != nil || (len(copies) == 1) != changed || strings.Contains(err.Error(), "saved at") != changed {
+				t.Fatalf("remove failure: %v, copies %v", err, copies)
+			}
+		})
+	}
+
 	t.Run("no copy, no change", func(t *testing.T) {
 		bin, log := fakeCodex(t, "[]")
 		home := os.Getenv("CODEX_HOME")

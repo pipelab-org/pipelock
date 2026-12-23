@@ -339,6 +339,17 @@ func saveCodexConfig() (string, error) {
 	return file.Name(), nil
 }
 
+// codexConfigMatches reports whether the config still has a saved copy's bytes.
+func codexConfigMatches(saved string) bool {
+	path, err := codexConfigPath()
+	if err != nil || saved == "" {
+		return false
+	}
+	before, savedErr := os.ReadFile(filepath.Clean(saved))
+	now, err := os.ReadFile(filepath.Clean(path))
+	return savedErr == nil && err == nil && bytes.Equal(before, now)
+}
+
 func removeSavedCodexConfig(saved string) {
 	if saved != "" {
 		_ = os.Remove(saved)
