@@ -75,6 +75,9 @@ type codexMCPTransport struct {
 	EnvHTTPHeaders    json.RawMessage   `json:"env_http_headers,omitempty"`
 	// EnvVarsNonLocal marks an env_vars entry that is not a local name.
 	EnvVarsNonLocal bool `json:"-"`
+	// Settings holds the entry's other config.toml fields, such as
+	// enabled_tools. codex mcp add can't set them, so they are written back.
+	Settings map[string]any `json:"-"`
 }
 
 // CodexCmd returns the `pipelock codex` command tree.
@@ -300,6 +303,13 @@ func unsupportedCodexInstallReason(server codexMCPServer) string {
 	}
 	if server.Transport.URL != "" && codexURLTransportHasAuthOrHeaders(server.Transport) {
 		return "HTTP auth/header settings cannot be preserved by stdio --upstream wrapper"
+	}
+	if server.Transport.URL != "" {
+		for _, key := range codexSignInSettings {
+			if _, set := server.Transport.Settings[key]; set {
+				return fmt.Sprintf("%s is part of Codex's own sign-in, which a wrapped server can't use", key)
+			}
+		}
 	}
 	return ""
 }
@@ -583,6 +593,10 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 	if err != nil {
 		return err
 	}
+	servers, err = loadCodexSettings(servers)
+	if err != nil {
+		return err
+	}
 	native := newNativeServers(cmd)
 	var left, rest []codexMCPServer
 	for _, server := range servers {
@@ -619,6 +633,20 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 			return fmt.Errorf("unwrapping %q: %w", p.Server, err)
 		}
 	}
+	var changing []codexMCPTransport
+	for _, p := range plans {
+		if p.Action == codexActionWrapStdio || p.Action == codexActionWrapURL {
+			changing = append(changing, p.Original)
+		}
+	}
+	for _, p := range restores {
+		changing = append(changing, p.Original)
+	}
+	if !dryRun {
+		if err := backupCodexConfig(cmd.OutOrStdout(), changing); err != nil {
+			return err
+		}
+	}
 	for _, p := range restores {
 		if err := applyCodexUnwrap(cmd, codexBin, p, dryRun); err != nil {
 			return err
@@ -639,7 +667,7 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 				wrapped++
 				continue
 			}
-			if err := codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars}, p.Original); err != nil {
+			if err := codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original); err != nil {
 				return fmt.Errorf("wrapping %q: %w", p.Server, err)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "wrapped %s\n", p.Server)
@@ -679,16 +707,27 @@ func runCodexRemove(cmd *cobra.Command, dryRun bool, codexPathOverride string) e
 	if err != nil {
 		return err
 	}
+	servers, err = loadCodexSettings(servers)
+	if err != nil {
+		return err
+	}
 	plans, err := planCodexRemove(servers)
 	if err != nil {
 		return err
 	}
 
+	var changing []codexMCPTransport
 	for _, p := range plans {
 		if p.Action == codexActionUnwrapStdio || p.Action == codexActionUnwrapURL {
 			if err := preflightCodexEnv(p.Original); err != nil {
 				return fmt.Errorf("unwrapping %q: %w", p.Server, err)
 			}
+			changing = append(changing, p.Original)
+		}
+	}
+	if !dryRun {
+		if err := backupCodexConfig(cmd.OutOrStdout(), changing); err != nil {
+			return err
 		}
 	}
 	unwrapped, skipped := 0, 0
@@ -729,7 +768,7 @@ func applyCodexUnwrap(cmd *cobra.Command, codexBin string, p codexRemovePlan, dr
 				p.Server, p.Server, strconv.Quote(p.NewCmd), joinArgs(p.NewArgs)+formatEnvFlags(p.Env, p.EnvVars))
 			return nil
 		}
-		err = codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars}, p.Original)
+		err = codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original)
 	}
 	if err != nil {
 		return fmt.Errorf("unwrapping %q: %w", p.Server, err)
@@ -775,7 +814,7 @@ func codexReplaceURL(ctx context.Context, codexBin, name, url string, original c
 	if err := codexMCPRemoveBestEffort(ctx, codexBin, name); err != nil {
 		return err
 	}
-	if _, addErr := runCodexCommand(ctx, codexBin, "mcp", "add", name, "--url", url); addErr != nil {
+	if addErr := addCodexURL(ctx, codexBin, name, codexMCPTransport{URL: url, Settings: original.Settings}); addErr != nil {
 		if rbErr := rollbackCodexAdd(ctx, codexBin, name, original); rbErr != nil {
 			return fmt.Errorf("codex mcp add %s --url failed and rollback also failed (server may be missing; verify with `codex mcp list`): %w", name, errors.Join(addErr, rbErr))
 		}
@@ -798,10 +837,21 @@ func addCodexStdio(ctx context.Context, codexBin, name string, transport codexMC
 	if _, err := runCodexCommand(ctx, codexBin, buildCodexAddArgs(name, transport.Command, transport.Args)...); err != nil {
 		return err
 	}
-	if err := persistCodexEnvNames(name, transport); err != nil {
-		// The add succeeded but its env_vars were not recorded, so the new
-		// registration would start without its environment. Remove it before
-		// the caller restores the original.
+	return finishCodexAdd(ctx, codexBin, name, transport)
+}
+
+func addCodexURL(ctx context.Context, codexBin, name string, transport codexMCPTransport) error {
+	if _, err := runCodexCommand(ctx, codexBin, "mcp", "add", name, "--url", transport.URL); err != nil {
+		return err
+	}
+	return finishCodexAdd(ctx, codexBin, name, transport)
+}
+
+func finishCodexAdd(ctx context.Context, codexBin, name string, transport codexMCPTransport) error {
+	if err := persistCodexEntry(name, transport); err != nil {
+		// The add succeeded but the rest of the entry was not recorded, so the
+		// new registration would start without its environment or the user's
+		// tool limits. Remove it before the caller restores the original.
 		if rmErr := codexMCPRemoveBestEffort(ctx, codexBin, name); rmErr != nil {
 			return errors.Join(err, fmt.Errorf("removing incomplete registration: %w", rmErr))
 		}
@@ -818,8 +868,7 @@ func rollbackCodexAdd(ctx context.Context, codexBin, name string, original codex
 		return addCodexStdio(ctx, codexBin, name, original)
 	}
 	if original.URL != "" {
-		_, err := runCodexCommand(ctx, codexBin, "mcp", "add", name, "--url", original.URL)
-		return err
+		return addCodexURL(ctx, codexBin, name, original)
 	}
 	return fmt.Errorf("captured original transport has neither command nor url (type=%q)", original.Type)
 }

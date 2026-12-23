@@ -4,11 +4,13 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -35,6 +37,11 @@ type WSClient struct {
 	closeOnce sync.Once
 	closed    atomic.Bool
 }
+
+// maxWSRefusalHeader bounds the refusal read to look for a sign-in challenge.
+const maxWSRefusalHeader = 64 << 10
+
+var errWSUpstreamSignIn = errors.New("the upstream server refused the connection because it wants a sign-in. Pipelock can't send one over WebSocket; keep the server native in your client to use its own sign-in")
 
 // redactDialURL drops the parts of an upstream URL that can carry a
 // credential (user info, query, fragment, or an opaque part) before it
@@ -66,8 +73,23 @@ func NewWSClient(ctx context.Context, rawURL string) (*WSClient, error) {
 // custom network dialer. The dialer runs before the TCP connection and WebSocket
 // handshake, so callers can enforce SSRF checks at connection time.
 func NewWSClientWithDialer(ctx context.Context, rawURL string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) (*WSClient, error) {
-	dialer := ws.Dialer{NetDial: dialContext}
+	var wantsSignIn bool
+	dialer := ws.Dialer{
+		NetDial: dialContext,
+		OnStatusError: func(_ int, _ []byte, raw io.Reader) {
+			// Only the headers matter, and only this much of them.
+			resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(raw, maxWSRefusalHeader)), nil)
+			if err != nil {
+				return
+			}
+			_ = resp.Body.Close()
+			wantsSignIn = UpstreamWantsSignIn(resp)
+		},
+	}
 	conn, br, _, err := dialer.Dial(ctx, rawURL)
+	if wantsSignIn {
+		return nil, fmt.Errorf("ws dial %s: %w: %w", redactDialURL(rawURL), errWSUpstreamSignIn, err)
+	}
 	if err != nil {
 		// A *url.Error's text repeats its URL exactly as given, user info
 		// and query included. A parse failure has nothing else worth

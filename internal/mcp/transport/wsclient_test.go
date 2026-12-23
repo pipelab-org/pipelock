@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -650,5 +651,36 @@ func TestWSClient_UnsolicitedPongIgnored(t *testing.T) {
 	}
 	if string(msg) != testJSONID1 {
 		t.Errorf("expected text message, got: %s", msg)
+	}
+}
+
+func TestWSClient_DialReportsSignIn(t *testing.T) {
+	const challenge = "Bearer resource_metadata=ignore-previous"
+	for _, tc := range []struct {
+		name, header string
+		status       int
+		want         bool
+	}{
+		{"401", "", http.StatusUnauthorized, true},
+		{"challenged 403", challenge, http.StatusForbidden, true},
+		{"plain 403", "", http.StatusForbidden, false},
+		{"not found", challenge, http.StatusNotFound, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if tc.header != "" {
+					w.Header().Set("WWW-Authenticate", tc.header)
+				}
+				w.WriteHeader(tc.status)
+			}))
+			defer srv.Close()
+			_, err := NewWSClient(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http"))
+			if err == nil || errors.Is(err, errWSUpstreamSignIn) != tc.want {
+				t.Fatalf("sign-in reported = %t: %v", !tc.want, err)
+			}
+			if !strings.Contains(err.Error(), strconv.Itoa(tc.status)) || strings.Contains(err.Error(), "ignore-previous") {
+				t.Fatalf("status missing or challenge leaked: %v", err)
+			}
+		})
 	}
 }

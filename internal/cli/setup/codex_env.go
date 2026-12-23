@@ -8,6 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -151,12 +153,12 @@ func readCodexConfig() (string, map[string]any, error) {
 func encodeCodexConfig(document map[string]any) ([]byte, error) {
 	var output bytes.Buffer
 	if err := toml.NewEncoder(&output).Encode(preserveTOMLLocalTimes(document)); err != nil {
-		return nil, errors.New("cannot encode Codex config for name-only environment forwarding")
+		return nil, errors.New("cannot encode Codex config")
 	}
 	var reparsed map[string]any
 	if _, err := toml.Decode(output.String(), &reparsed); err != nil ||
 		!reflect.DeepEqual(canonicalTOML(document), canonicalTOML(reparsed)) {
-		return nil, errors.New("cannot rewrite Codex config without changing other settings; add env_vars to the server entry manually")
+		return nil, errors.New("cannot rewrite Codex config without changing other settings; edit the server entry by hand")
 	}
 	return output.Bytes(), nil
 }
@@ -242,17 +244,79 @@ func canonicalTOML(value any) any {
 	return value
 }
 
-// persistCodexEnvNames updates the entry written by `codex mcp add`. The CLI
-// has no name-only stdio flag; the vendor config reference defines env_vars:
+// codexTransportFields are the entry fields codexMCPTransport already carries.
+var codexTransportFields = []string{"command", "args", "env", "env_vars", "url", "type"}
+
+// codexSignInSettings are the entry fields for Codex's own MCP sign-in.
+var codexSignInSettings = []string{"scopes", "oauth_resource", "oauth", "auth", "http_headers_helper"}
+
+// loadCodexSettings adds the fields that `codex mcp list` leaves out. A server
+// registered outside the user's config.toml has none to add.
+func loadCodexSettings(servers []codexMCPServer) ([]codexMCPServer, error) {
+	if len(servers) == 0 {
+		return servers, nil
+	}
+	_, document, err := readCodexConfig()
+	if errors.Is(err, os.ErrNotExist) {
+		return servers, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	entries, _ := document["mcp_servers"].(map[string]any)
+	loaded := make([]codexMCPServer, 0, len(servers))
+	for _, server := range servers {
+		entry, _ := entries[server.Name].(map[string]any)
+		settings := maps.Clone(entry)
+		for _, field := range codexTransportFields {
+			delete(settings, field)
+		}
+		server.Transport.Settings = settings
+		loaded = append(loaded, server)
+	}
+	return loaded, nil
+}
+
+// backupCodexConfig keeps a copy of a config.toml with comments before a
+// rewrite that would drop them. Entries without extra fields aren't rewritten.
+func backupCodexConfig(out io.Writer, originals []codexMCPTransport) error {
+	rewrites := false
+	for _, t := range originals {
+		rewrites = rewrites || len(t.Env)+len(t.EnvVars)+len(t.Settings) > 0
+	}
+	if !rewrites {
+		return nil
+	}
+	path, err := codexConfigPath()
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		return fmt.Errorf("reading Codex config: %w", err)
+	}
+	if !bytes.Contains(data, []byte("#")) {
+		return nil
+	}
+	backup := path + ".bak"
+	if err := vscodeAtomicWrite(backup, data, filepath.Dir(backup)); err != nil {
+		return fmt.Errorf("backing up Codex config: %w", err)
+	}
+	_, _ = fmt.Fprintf(out, "Copied %s to %s first, because rewriting it drops comments.\n", path, backup)
+	return nil
+}
+
+// persistCodexEntry completes the entry written by `codex mcp add`, which has
+// no flag for environment names or for the other settings. The vendor config reference defines env_vars:
 // https://developers.openai.com/codex/config-reference/#config-toml
 // Reuse the installers' private atomic writer rather than passing values in
 // argv. Unrelated TOML data is retained, but comments/formatting are normalized.
-func persistCodexEnvNames(name string, transport codexMCPTransport) error {
+func persistCodexEntry(name string, transport codexMCPTransport) error {
 	env, err := codexEnvKeys(transport)
 	if err != nil {
 		return err
 	}
-	if len(env) == 0 {
+	if len(env) == 0 && len(transport.Settings) == 0 {
 		return nil
 	}
 	path, document, err := readCodexConfig()
@@ -272,8 +336,11 @@ func persistCodexEnvNames(name string, transport codexMCPTransport) error {
 		keys = append(keys, key)
 	}
 	sort.Strings(keys)
-	delete(server, "env")
-	server["env_vars"] = keys
+	if len(keys) > 0 {
+		delete(server, "env")
+		server["env_vars"] = keys
+	}
+	maps.Copy(server, transport.Settings)
 	output, err := encodeCodexConfig(document)
 	if err != nil {
 		return err
@@ -286,7 +353,7 @@ func preflightCodexEnv(transport codexMCPTransport) error {
 	if err := validateCodexEnv(transport); err != nil {
 		return err
 	}
-	if len(transport.Env)+len(transport.EnvVars) > 0 {
+	if len(transport.Env)+len(transport.EnvVars)+len(transport.Settings) > 0 {
 		_, document, err := readCodexConfig()
 		if err != nil {
 			return err
