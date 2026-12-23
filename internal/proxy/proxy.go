@@ -1931,6 +1931,15 @@ func clientIdleTimeout(cfg *config.Config) time.Duration {
 }
 
 func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Config, requireFlush bool) error {
+	cutoff := func() error {
+		if cause := context.Cause(r.Context()); isNativeCapacityStop(cause) {
+			return cause
+		}
+		return nil
+	}
+	if err := cutoff(); err != nil {
+		return err
+	}
 	controller := http.NewResponseController(w)
 	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
 	// A positive server WriteTimeout already bounds this write. Leave its
@@ -1943,6 +1952,10 @@ func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Co
 		if err := controller.SetWriteDeadline(time.Now().Add(clientIdleTimeout(cfg))); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
+		if err := cutoff(); err != nil {
+			_ = controller.SetWriteDeadline(time.Now())
+			return err
+		}
 	}
 	err := controller.Flush()
 	if !requireFlush && errors.Is(err, http.ErrNotSupported) {
@@ -1953,6 +1966,10 @@ func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Co
 		// These servers had no write deadline before this flush.
 		if resetErr := controller.SetWriteDeadline(time.Time{}); resetErr != nil && !errors.Is(resetErr, http.ErrNotSupported) {
 			return resetErr
+		}
+		if err := cutoff(); err != nil {
+			_ = controller.SetWriteDeadline(time.Now())
+			return err
 		}
 	}
 	return err

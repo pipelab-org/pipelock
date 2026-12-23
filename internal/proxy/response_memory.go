@@ -241,6 +241,10 @@ func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *con
 	}
 	ctx, controller := r.Context(), http.NewResponseController(w)
 	l.client = func(deadline time.Time) {
+		if isNativeCapacityStop(context.Cause(ctx)) {
+			_ = controller.SetWriteDeadline(time.Now())
+			return
+		}
 		_ = controller.SetWriteDeadline(deadline)
 		if isNativeCapacityStop(context.Cause(ctx)) {
 			// Keep the cutoff a capacity stop has already set.
@@ -269,6 +273,9 @@ func (w *pacedWriter) Write(body []byte) (int, error) {
 		n, err := w.ResponseWriter.Write(chunk)
 		w.after()
 		written += n
+		if err == nil && n != len(chunk) {
+			err = io.ErrShortWrite
+		}
 		if err != nil || written == len(body) {
 			return written, err
 		}
@@ -316,6 +323,13 @@ func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Resp
 // readAll extends body to EOF or limit bytes, charging each larger buffer
 // before allocating it. declared only sizes the buffer; net/http checks it.
 func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, declared, limit int64) ([]byte, error) {
+	// ReadAll may have left spare capacity in the prefix buffer. Charge it
+	// before reading into it, even when the next read is already EOF.
+	if int64(cap(body)) > l.held {
+		if err := l.wait(ctx, &l.queue.reads, int64(cap(body))); err != nil {
+			return nil, err
+		}
+	}
 	for have := int64(len(body)); have < limit; have = int64(len(body)) {
 		if len(body) == cap(body) {
 			size := 2 * have

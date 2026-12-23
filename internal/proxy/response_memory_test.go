@@ -186,6 +186,7 @@ func TestResponseMemoryRead(t *testing.T) {
 		size, declared, limit int64
 	}{
 		{"small", responsePrefix, -1, 2 * large},
+		{"just above the free prefix", responsePrefix + 1, responsePrefix + 1, 2 * large},
 		{"declared", large, large, 2 * large},
 		{"chunked", large, -1, 2 * large},
 		{"declared is stale and long", large, large + 1, 2 * large},
@@ -303,11 +304,23 @@ func TestResponseMemoryContinuations(t *testing.T) {
 type interruptedDelivery struct {
 	*httptest.ResponseRecorder
 	interrupt func()
+	flushErr  error
 }
 
-func (w *interruptedDelivery) Write(_ []byte) (int, error) {
+func (w *interruptedDelivery) Write(body []byte) (int, error) {
+	if w.interrupt == nil {
+		return w.ResponseRecorder.Write(body)
+	}
 	w.interrupt()
 	return 0, io.ErrClosedPipe
+}
+
+func (w *interruptedDelivery) FlushError() error {
+	if w.flushErr != nil {
+		return w.flushErr
+	}
+	w.Flush()
+	return nil
 }
 
 func TestResponseMemoryDelivery(t *testing.T) {
@@ -350,6 +363,38 @@ func TestResponseMemoryDelivery(t *testing.T) {
 			}()
 			if held < length || scanning != 0 {
 				t.Fatalf("delivery held body charge %d, scan charge %d", held, scanning)
+			}
+			requireNoResponseCharges(t, q)
+		})
+	}
+}
+
+func TestResponseMemoryForwardDeliveryFailureOutcome(t *testing.T) {
+	q := &responseQueue{}
+	old := processResponses.Swap(q)
+	defer processResponses.Store(old)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, strings.Repeat("ordinary response ", 8192))
+	}))
+	defer origin.Close()
+	for _, failure := range []string{"write", "flush"} {
+		t.Run(failure, func(t *testing.T) {
+			rph := newReceiptProxyHelper(t)
+			h := setupFetchProxyWithReceipts(t, rph, func(cfg *config.Config) {
+				cfg.ForwardProxy.Enabled = true
+				cfg.FlightRecorder.RequireReceipts = true
+			})
+			w := &interruptedDelivery{ResponseRecorder: httptest.NewRecorder()}
+			if failure == "write" {
+				w.interrupt = func() {}
+			} else {
+				w.flushErr = io.ErrClosedPipe
+			}
+			h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
+			outcome := rph.requireReceipt(t, receiptOutcomeLayer)
+			if !strings.Contains(outcome.ActionRecord.Pattern, "reason=stream_cancelled") {
+				t.Fatalf("failed %s outcome = %q", failure, outcome.ActionRecord.Pattern)
 			}
 			requireNoResponseCharges(t, q)
 		})
@@ -597,6 +642,13 @@ func TestResponseMemoryDeliveryKeepsOtherLimits(t *testing.T) {
 	w.stop = nil
 	if last := w.deadlines[len(w.deadlines)-1]; last.IsZero() || time.Until(last) > 0 {
 		t.Fatalf("capacity cutoff extended to %v", last)
+	}
+	w.deadlines = nil
+	if err := flushResponseBeforeOutcome(w, request(ctx), cfg); !errors.Is(err, ael.ErrCapacity) {
+		t.Fatalf("flush after capacity stop returned %v", err)
+	}
+	if len(w.deadlines) != 0 {
+		t.Fatalf("flush after capacity stop changed deadlines: %v", w.deadlines)
 	}
 }
 

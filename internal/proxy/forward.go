@@ -2882,11 +2882,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// A scanned SSE stream records "complete" on success. Its failed final
 	// flush keeps the SSE cancellation reason a mid-stream departure records.
 	sseDelivered := false
+	bufferedFlushed := false
 	defer func() {
 		aborted := recover()
 		var flushErr error
 		if p.legacyReceiptsRequired(cfg) && aborted == nil {
-			flushErr = flushResponseBeforeOutcome(w, r, cfg)
+			if !bufferedFlushed {
+				flushErr = flushResponseBeforeOutcome(w, r, cfg)
+			}
 			if flushErr != nil && outcomeReasonClaimsDelivery(outcomeReason, config.ActionAllow) {
 				outcomeReason, outcomeBytes = flushFailureReason(outcomeReason), -1
 				if sseDelivered {
@@ -3970,6 +3973,25 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 		_ = resolved.Budget.RecordBytes(written)
 
+		outcomeStatus = strconv.Itoa(resp.StatusCode)
+		outcomeBytes = written
+		if memory.held > 0 {
+			// A successful Write may leave bytes buffered in net/http.
+			// Observe the flush before releasing the body or awarding clean credit.
+			if deliveryErr == nil {
+				deliveryErr = flushResponseBeforeOutcome(w, r, cfg)
+				bufferedFlushed = deliveryErr == nil
+			}
+			if deliveryErr != nil {
+				outcomeReason = httpstream.Cancelled
+				if isNativeCapacityStop(context.Cause(r.Context())) {
+					outcomeReason = finishDownloadError(deliveryErr)
+				}
+				_ = httpstream.Abort(r.Context(), deliveryErr)
+				return
+			}
+		}
+
 		if budgetRemaining >= 0 && written >= budgetRemaining {
 			reason := fmt.Sprintf("response truncated at byte budget: %d bytes written", written)
 			p.logger.LogAnomaly(actx, "budget_truncated", reason, 0)
@@ -3980,8 +4002,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
-		outcomeStatus = strconv.Itoa(resp.StatusCode)
-		outcomeBytes = written
 		outcomeReason = "complete"
 		if responseBudgetTruncated {
 			outcomeReason = "budget_truncated"
