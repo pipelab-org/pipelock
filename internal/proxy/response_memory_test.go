@@ -24,6 +24,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func newTestResponseQueue(reads, scans int64) (*responseQueue, func() *responseLease) {
@@ -665,7 +666,7 @@ func TestResponseMemoryStalledClient(t *testing.T) {
 			}
 			select {
 			case <-done:
-			case <-time.After(30 * time.Second):
+			case <-time.After(testwait.Deadline(30 * time.Second)):
 				t.Fatal("a client that stopped reading kept its charge")
 			}
 			requireNoResponseCharges(t, q)
