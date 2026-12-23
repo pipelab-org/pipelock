@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 const (
@@ -987,6 +988,35 @@ func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
 			t.Fatal("registration escaped concurrent drain")
 		}
 	})
+
+	// Closing a connection can wait on its peer. The callback reads the session,
+	// which would deadlock if it still ran under the session lock.
+	for name, cut := range map[string]func(*SessionState){
+		"escalation": func(s *SessionState) { s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test") },
+		"operator": func(s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+		},
+		"already drained": func(s *SessionState) {
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+			s.registerAirlockCancel(scope, func() { airlockTierForScope(s, other) })
+		},
+	} {
+		t.Run("teardown leaves the session usable/"+name, func(t *testing.T) {
+			s := &SessionState{airlock: *NewAirlockState()}
+			var during string
+			s.registerAirlockCancel(scope, func() { during = airlockTierForScope(s, scope) })
+			done := make(chan struct{})
+			go func() { defer close(done); cut(s) }()
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("teardown ran under the session lock")
+			}
+			if during != config.AirlockTierDrain {
+				t.Fatalf("tier during teardown = %q, want drain", during)
+			}
+		})
+	}
 
 	t.Run("many open connections stay open until the cutoff", func(t *testing.T) {
 		const open = 3000

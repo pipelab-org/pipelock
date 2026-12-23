@@ -244,6 +244,10 @@ func (s *SessionState) EscalateAirlock(tier, trigger string) (changed bool, from
 }
 
 func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (changed bool, from, to string) {
+	var cut []context.CancelFunc
+	// Runs after the unlock below: closing a connection can wait on its peer,
+	// and every other request of this session needs the lock meanwhile.
+	defer func() { runCancels(cut) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Serialize the live-config check and tier write with releaseAirlockLanes.
@@ -261,7 +265,7 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 			// The lane that admits a destination also ends its connections. A
 			// session-wide change leaves a scored destination to its own lane.
 			if s.admissionAirlockLocked(conn.scope) == lane {
-				conn.cancel()
+				cut = append(cut, conn.cancel)
 				delete(s.airlockConnections, conn)
 			}
 		}
@@ -284,6 +288,8 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 // and scoped writes makes the operator override one admission-visible change:
 // a scoped reader cannot observe the new global tier with an old scoped tier.
 func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string) (changed bool, from, to string) {
+	var cut []context.CancelFunc
+	defer func() { runCancels(cut) }() // after the unlock below
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.airlockAssignmentAllowedLocked(tier) {
@@ -307,7 +313,10 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 		}
 	}
 	if changed && airlockCutsConnections(to) {
-		s.clearAirlockConnectionsLocked(true)
+		for conn := range s.airlockConnections {
+			cut = append(cut, conn.cancel)
+		}
+		s.airlockConnections = nil
 	}
 	return changed, from, to
 }
@@ -444,11 +453,12 @@ type airlockConnection struct {
 func (s *SessionState) registerAirlockCancel(scope string, cancel context.CancelFunc) func() {
 	scope = normalizeAdaptiveScope(scope)
 	s.mu.Lock()
-	defer s.mu.Unlock()
 	if airlockCutsConnections(s.admissionAirlockLocked(scope).Tier()) {
+		s.mu.Unlock()
 		cancel()
 		return func() {}
 	}
+	defer s.mu.Unlock()
 	if s.airlockConnections == nil {
 		s.airlockConnections = make(map[*airlockConnection]struct{})
 	}
@@ -458,6 +468,12 @@ func (s *SessionState) registerAirlockCancel(scope string, cancel context.Cancel
 		s.mu.Lock()
 		defer s.mu.Unlock()
 		delete(s.airlockConnections, conn)
+	}
+}
+
+func runCancels(cancels []context.CancelFunc) {
+	for _, cancel := range cancels {
+		cancel()
 	}
 }
 
