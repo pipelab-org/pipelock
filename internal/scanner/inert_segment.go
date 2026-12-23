@@ -313,7 +313,7 @@ func (v *inertVerdicts) cleanURLCards(ctx context.Context, token string, receipt
 		memo.cardText = true
 		memo.receiptCards = receipt
 		memo.minimumDecodedBytes = carddlp.MinDigits
-		if len(s.textURLCardTokenMatches(ctx, token, memo, nil, false)) != 0 {
+		if len(s.textURLCardTokenMatches(ctx, token, textByteSpan{0, len(token)}, memo, nil, false)) != 0 {
 			return false
 		}
 		res := finishAssembled(TextDLPResult{Clean: true}, memo)
