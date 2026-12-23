@@ -33,6 +33,7 @@ class FakeGitHub:
         self.latest = max((t for t in tags if pc.STABLE.match(t)), key=pc.order)
         self.runs = {w: [{"head_sha": SHA, "event": "push", "status": "completed", "conclusion": "success", "run_attempt": 1}] for w in pc.REQUIRED_WORKFLOWS}
         self.compare, self.calls, self.die_at, self.corrupt, self.steals_latest, self.wrong_tag, self.withdraw_fails, self.withdraw_stuck = "ahead", [], None, None, False, False, False, False
+        self.blobs = {}
 
     def _step(self, name):
         self.calls.append(name)
@@ -92,8 +93,15 @@ class FakeGitHub:
             if n == 3:
                 self._step("upload")
             rel["assets"] = [a for a in rel["assets"] if a["name"] != path.name]
+            raw = path.read_bytes()
             value = "0" * 64 if path.name == self.corrupt else pc.digest(path)
-            rel["assets"].append({"name": path.name, "state": "uploaded", "digest": f"sha256:{value}"})
+            self.blobs[(tag, path.name)] = raw
+            rel["assets"].append({"name": path.name, "state": "uploaded", "size": len(raw), "digest": f"sha256:{value}"})
+
+    def download(self, tag, names, dest):
+        self._step("download")
+        for name in names:
+            (dest / name).write_bytes(self.blobs[(tag, name)])
 
     def public(self):
         return [r["tag_name"] for r in self.rels if not r["draft"]]
@@ -186,8 +194,8 @@ class Publish(unittest.TestCase):
             json.dumps({"tag": TAG, "commit": SHA, "checksum_file_sha256": sums_sha, "assets": assets, **change})
         )
 
-    def go(self, gh):
-        return pc.publish(gh, SHA, TAG, self.dist, "notes", wait=lambda _: None)
+    def go(self, gh, verify_signatures=None):
+        return pc.publish(gh, SHA, TAG, self.dist, "notes", wait=lambda _: None, verify_signatures=verify_signatures)
 
     def test_publishes_a_prerelease_and_leaves_latest_alone(self):
         gh = FakeGitHub()
@@ -214,18 +222,57 @@ class Publish(unittest.TestCase):
         self.assertIn("already public", self.go(gh))
         self.assertEqual(gh.calls, [])
 
-    def test_a_rerun_that_signed_again_accepts_the_public_programs(self):
+    def test_a_rerun_that_signed_again_verifies_the_earlier_signatures(self):
         gh = FakeGitHub()
         self.go(gh)
         for name in pc.SIGNATURE_FILES:
-            next(a for a in gh.rels[0]["assets"] if a["name"] == name)["digest"] = "sha256:" + "1" * 64
+            raw = (self.dist / name).read_bytes()
+            if name == "release.json":
+                doc = json.loads(raw)
+                doc["created_utc"] = "2026-12-22T21:13:00Z"
+                raw = json.dumps(doc).encode()
+            else:
+                raw = raw + b"-earlier"
+            gh.blobs[(TAG, name)] = raw
+            asset = next(a for a in gh.rels[0]["assets"] if a["name"] == name)
+            asset["size"] = len(raw)
+            asset["digest"] = "sha256:" + pc.hashlib.sha256(raw).hexdigest()
         gh.calls.clear()
-        self.assertIn("same programs", self.go(gh))
-        self.assertEqual(gh.calls, [])
+        with self.assertRaisesRegex(pc.Refused, "no signature verifier"):
+            self.go(gh)
+        verified_dirs = []
+        out = self.go(gh, verify_signatures=lambda d: verified_dirs.append(sorted(p.name for p in d.iterdir())))
+        self.assertIn("verified earlier signatures", out)
+        self.assertEqual(verified_dirs, [sorted((*pc.SIGNATURE_FILES, "checksums.txt"))])
+        self.assertEqual(gh.calls, ["download"])
         gh.latest = TAG
         with self.assertRaisesRegex(pc.Refused, "withdraw"):
-            self.go(gh)
+            self.go(gh, verify_signatures=lambda _: None)
         self.assertEqual(gh.public(), ["v3.9.0"])
+
+    def test_a_rerun_refuses_empty_tampered_or_unverified_remote_signatures(self):
+        def replace_remote(gh, name, data, digest_override=None, size_override=None):
+            gh.blobs[(TAG, name)] = data
+            asset = next(a for a in gh.rels[0]["assets"] if a["name"] == name)
+            asset["size"] = len(data) if size_override is None else size_override
+            asset["digest"] = ("sha256:" + pc.hashlib.sha256(data).hexdigest()) if digest_override is None else digest_override
+
+        cases = (
+            ("empty signature file", lambda gh: replace_remote(gh, "release.json.sig", b""), lambda _: None, "other files"),
+            ("missing digest", lambda gh: next(a for a in gh.rels[0]["assets"] if a["name"] == "release.json.sig").pop("digest"), lambda _: None, "other files"),
+            ("bad remote manifest tag", lambda gh: replace_remote(gh, "release.json", json.dumps({"tag": "v9.9.9", "commit": SHA, "checksum_file_sha256": pc.digest(self.dist / "checksums.txt"), "assets": []}).encode()), lambda _: None, "release.json is for"),
+            ("bad remote manifest checksum", lambda gh: replace_remote(gh, "release.json", json.dumps({"tag": TAG, "commit": SHA, "checksum_file_sha256": "0" * 64, "assets": []}).encode()), lambda _: None, "checksum_file_sha256"),
+            ("malformed remote manifest", lambda gh: replace_remote(gh, "release.json", b"{not-json"), lambda _: None, "malformed"),
+            ("tampered download mismatch", lambda gh: replace_remote(gh, "release.json.sig", b"swapped", digest_override="sha256:" + "1" * 64), lambda _: None, "changed during download"),
+            ("verifier rejects signature", lambda gh: replace_remote(gh, "release.json.sig", b"forged-sig"), lambda _: (_ for _ in ()).throw(pc.Refused("signature invalid")), "signature invalid"),
+        )
+        for label, mutate, verifier, pattern in cases:
+            with self.subTest(label):
+                gh = FakeGitHub()
+                self.go(gh)
+                mutate(gh)
+                with self.assertRaisesRegex(pc.Refused, pattern):
+                    self.go(gh, verify_signatures=verifier)
 
     def test_a_public_tag_with_other_files_is_refused(self):
         gh = FakeGitHub()
@@ -381,6 +428,11 @@ class Workflow(unittest.TestCase):
             steps = self.jobs[job_name]["steps"]
             dl_idx = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/download-artifact@"))
             self.assertRegex(steps[dl_idx - 1].get("run", ""), r"\[\[\s*\"\$ARTIFACT_ID\"\s*=~\s*\^\[0-9\]\+\$\s*\]\]", job_name)
+        pub_step = next(step for step in publish["steps"] if step.get("name") == "Publish the Preview")
+        self.assertIn("--verify-signatures scripts/preview-sign.sh", pub_step["run"])
+        self.assertIn("COSIGN_IDENTITY=", pub_step["run"])
+        self.assertIn("COSIGN_ISSUER=", pub_step["run"])
+        self.assertNotIn("PREVIEW_SIGNING_KEY_HEX", yaml.safe_dump(pub_step))
 
     def test_a_preview_moves_nothing_stable(self):
         package = next(step["run"] for step in self.jobs["package"]["steps"] if "goreleaser release" in step.get("run", ""))

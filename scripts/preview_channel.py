@@ -20,8 +20,9 @@ rerun that turned green may have hidden a failure, so it waits for the next comm
 publish can be stopped anywhere and run again. Everything happens on a draft, which
 nobody else can see, until the last step. The draft's files must equal the local
 ones before it goes public. If it became GitHub's latest release anyway, it goes
-back to a draft and the run fails. A run after it went public checks that again and
-leaves it alone if it holds the same programs; its signatures may be the earlier run's.
+back to a draft and the run fails. A run after it went public checks that again,
+requires identical archives and checksums.txt, and cryptographically verifies any
+earlier signature files that differ from this run's before accepting it.
 """
 
 from __future__ import annotations
@@ -31,8 +32,10 @@ import datetime as dt
 import hashlib
 import json
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Callable
@@ -44,6 +47,7 @@ STABLE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 PREVIEW = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-preview\.(\d{12})$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
+EMPTY_SHA256 = hashlib.sha256(b"").hexdigest()
 PAGE = 100
 # Made fresh by every run, over the same checksums.txt.
 SIGNATURE_FILES = ("checksums.txt.sig", "checksums.txt.pem", "release.json", "release.json.sig")
@@ -85,6 +89,12 @@ class GitHub:
 
     def upload(self, tag: str, files: list[Path]) -> None:
         self._gh("release", "upload", tag, "--repo", self.repo, "--clobber", *map(str, files))
+
+    def download(self, tag: str, names: list[str], dest: Path) -> None:
+        args = ["release", "download", tag, "--repo", self.repo, "--dir", str(dest), "--clobber"]
+        for name in names:
+            args.extend(["--pattern", name])
+        self._gh(*args)
 
 
 def releases(gh: GitHub) -> list[dict[str, Any]]:
@@ -146,13 +156,9 @@ def digest(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-def local_files(dist: Path, tag: str, sha: str) -> dict[str, Path]:
-    """Every file to publish, checked against checksums.txt and the signed manifest's own claims."""
-    for name in SIDE_FILES:
-        if not (dist / name).is_file() or not (dist / name).stat().st_size:
-            raise Refused(f"{name} is missing or empty")
+def parse_checksums(path: Path) -> dict[str, str]:
     sums: dict[str, str] = {}
-    for line in (dist / "checksums.txt").read_text().splitlines():
+    for line in path.read_text().splitlines():
         if not line.strip():
             continue
         parts = line.split()
@@ -164,30 +170,93 @@ def local_files(dist: Path, tag: str, sha: str) -> dict[str, Path]:
         if name in sums:
             raise Refused(f"checksums.txt lists {name} more than once")
         sums[name] = value
-    manifest = json.loads((dist / "release.json").read_text())
+    return sums
+
+
+def check_manifest(manifest_path: Path, checksums_path: Path, tag: str, sha: str, sums: dict[str, str]) -> None:
+    try:
+        manifest = json.loads(manifest_path.read_text())
+        if not isinstance(manifest, dict):
+            raise Refused("release.json is not a JSON object")
+        assets = manifest["assets"]
+        if not isinstance(assets, list):
+            raise Refused("release.json assets is not a list")
+        listed = {asset["name"]: asset["sha256"] for asset in assets}
+    except Refused:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError, KeyError, TypeError) as exc:
+        raise Refused(f"release.json is malformed: {exc}") from exc
     if manifest.get("tag") != tag or manifest.get("commit") != sha:
         raise Refused(f"release.json is for {manifest.get('tag')} at {manifest.get('commit')}")
-    if manifest.get("checksum_file_sha256") != digest(dist / "checksums.txt"):
+    if manifest.get("checksum_file_sha256") != digest(checksums_path):
         raise Refused("release.json checksum_file_sha256 disagrees with checksums.txt")
-    listed = {asset["name"]: asset["sha256"] for asset in manifest["assets"]}
     if not listed or any(sums.get(name) != value for name, value in listed.items()):
         raise Refused("release.json and checksums.txt disagree")
+
+
+def local_files(dist: Path, tag: str, sha: str) -> tuple[dict[str, Path], dict[str, str]]:
+    """Every file to publish, checked against checksums.txt and the signed manifest's own claims."""
+    for name in SIDE_FILES:
+        if not (dist / name).is_file() or not (dist / name).stat().st_size:
+            raise Refused(f"{name} is missing or empty")
+    sums = parse_checksums(dist / "checksums.txt")
+    check_manifest(dist / "release.json", dist / "checksums.txt", tag, sha, sums)
     files = {name: dist / name for name in (*sums, *SIDE_FILES)}
     for name, value in sums.items():
         if not files[name].is_file() or digest(files[name]) != value:
             raise Refused(f"{name} does not match checksums.txt")
-    return files
+    return files, sums
 
 
 def same_files(release: dict[str, Any], files: dict[str, Path], ignore: tuple[str, ...] = ()) -> str:
-    """Why the release's files are not exactly these, or nothing. Files in ignore must exist but may differ."""
+    """Why the release's files are not exactly these, or nothing. Files in ignore must exist, be non-empty, and carry a sha256 digest."""
     remote = {asset["name"]: asset for asset in release.get("assets", [])}
     if set(remote) != set(files):
         return f"file names differ: {sorted(set(remote) ^ set(files))}"
     for name, path in files.items():
-        if remote[name].get("state") != "uploaded" or (name not in ignore and remote[name].get("digest") != f"sha256:{digest(path)}"):
+        asset = remote[name]
+        remote_digest = asset.get("digest")
+        valid_digest = isinstance(remote_digest, str) and remote_digest.startswith("sha256:") and bool(HEX64.match(remote_digest[7:]))
+        if asset.get("state") != "uploaded" or asset.get("size") == 0 or not valid_digest or remote_digest == f"sha256:{EMPTY_SHA256}":
+            return f"{name} is incomplete or empty"
+        if name not in ignore and remote_digest != f"sha256:{digest(path)}":
             return f"{name} differs"
     return ""
+
+
+def verify_remote_signatures(
+    gh: GitHub,
+    release: dict[str, Any],
+    tag: str,
+    sha: str,
+    dist: Path,
+    sums: dict[str, str],
+    verify_signatures: Callable[[Path], None] | None,
+) -> None:
+    """Download and cryptographically verify differing remote signature files on an already-public release."""
+    if verify_signatures is None:
+        raise Refused(f"{tag} is already public with different signature files and no signature verifier was configured")
+    remote = {asset["name"]: asset for asset in release.get("assets", [])}
+    with tempfile.TemporaryDirectory() as tmp_name:
+        tmp = Path(tmp_name)
+        shutil.copy2(dist / "checksums.txt", tmp / "checksums.txt")
+        try:
+            gh.download(tag, list(SIGNATURE_FILES), tmp)
+        except Exception as exc:
+            raise Refused(f"{tag} is already public with different signature files that could not be downloaded: {exc}") from exc
+        for name in SIGNATURE_FILES:
+            path = tmp / name
+            if not path.is_file() or not path.stat().st_size:
+                raise Refused(f"{tag} is already public with missing or empty remote {name}")
+            if f"sha256:{digest(path)}" != remote[name].get("digest"):
+                raise Refused(f"{tag} remote {name} changed during download")
+        check_manifest(tmp / "release.json", tmp / "checksums.txt", tag, sha, sums)
+        try:
+            verify_signatures(tmp)
+        except Refused:
+            raise
+        except Exception as exc:
+            raise Refused(f"{tag} is already public with invalid signature files: {exc}") from exc
 
 
 def latest_tag(gh: GitHub) -> str:
@@ -217,10 +286,18 @@ def verify_public(gh: GitHub, path: str, now: dict[str, Any], tag: str, sha: str
     return after
 
 
-def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callable[[float], None] = time.sleep) -> str:
+def publish(
+    gh: GitHub,
+    sha: str,
+    tag: str,
+    dist: Path,
+    notes: str,
+    wait: Callable[[float], None] = time.sleep,
+    verify_signatures: Callable[[Path], None] | None = None,
+) -> str:
     if not PREVIEW.match(tag) or not SHA.match(sha):
         raise Refused("not a Preview tag and full commit ID")
-    files = local_files(dist, tag, sha)
+    files, sums = local_files(dist, tag, sha)
     existing_tag = gh.find(f"git/ref/tags/{tag}")
     if existing_tag is not None and existing_tag["object"]["sha"] != sha:
         raise Refused(f"tag {tag} already names another commit")
@@ -229,9 +306,12 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
         raise Refused(f"{len(mine)} releases use {tag}; remove the extra drafts")
     if mine and not mine[0]["draft"]:
         after = verify_public(gh, f"releases/{mine[0]['id']}", mine[0], tag, sha, latest_tag(gh))
+        if not same_files(mine[0], files):
+            return f"{tag} was already public with the same programs and signatures; latest is still {after}"
         if problem := same_files(mine[0], files, SIGNATURE_FILES):
             raise Refused(f"{tag} is already public with other files: {problem}")
-        return f"{tag} was already public with the same programs; latest is still {after}"
+        verify_remote_signatures(gh, mine[0], tag, sha, dist, sums, verify_signatures)
+        return f"{tag} was already public with the same programs and verified earlier signatures; latest is still {after}"
     before = latest_tag(gh)
     if order(before) is not None and order(before) >= order(tag):  # type: ignore[operator]
         raise Refused(f"{before} came out first; {tag} is not needed any more")
@@ -266,6 +346,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--min-gap-hours", type=float, default=0)
     parser.add_argument("--dist", type=Path)
     parser.add_argument("--notes", type=Path)
+    parser.add_argument("--verify-signatures", type=Path)
     args = parser.parse_args(argv)
     gh = GitHub(args.repo)
     if args.action == "plan":
@@ -279,8 +360,21 @@ def main(argv: list[str] | None = None) -> int:
         return 0
     if not args.tag or not args.dist or not args.notes:
         parser.error("publish needs --tag, --dist and --notes")
+    verify_cb: Callable[[Path], None] | None = None
+    if args.verify_signatures is not None:
+        verifier_path = str(args.verify_signatures)
+
+        def verify_cb(remote_dir: Path) -> None:
+            done = subprocess.run(
+                [verifier_path, "--verify-only", str(remote_dir)],
+                capture_output=True, text=True, check=False, timeout=300,
+            )
+            if done.returncode != 0:
+                detail = (done.stderr or done.stdout).strip()[:400]
+                raise Refused(f"remote signature verification failed: {detail}")
+
     try:
-        print(publish(gh, args.sha, args.tag, args.dist, args.notes.read_text()))
+        print(publish(gh, args.sha, args.tag, args.dist, args.notes.read_text(), verify_signatures=verify_cb))
     except Refused as reason:
         print(f"::error::{reason}", file=sys.stderr)
         return 1
