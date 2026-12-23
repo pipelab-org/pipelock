@@ -28,6 +28,30 @@ var runEffectKeyWords = slices.Concat(ExecArgumentKeys, []string{
 	"body", "endpoint", "payload", "upload", "webhook",
 })
 
+// namesWriteDestination reports whether a key says where a tool should save its
+// result, such as output_path, saveTo or destination. "output_format" doesn't,
+// and a bare "output" does only when its value looks like a path.
+func namesWriteDestination(key string, value any) bool {
+	words := SplitWords(key)
+	switch joined := strings.Join(words, ""); joined {
+	case "dest", "destination", "saveto", "saveas", "writeto", "outfile", "outputfile", "outputpath", "outputdir", "savepath":
+		return true
+	case "output", "out":
+		text, _ := value.(string)
+		return strings.ContainsAny(text, `/\`)
+	}
+	destination, place := false, false
+	for _, word := range words {
+		switch word {
+		case "output", "out", "dest", "destination", "save", "download", "export", "target", "write":
+			destination = true
+		case "path", "file", "filename", "filepath", "dir", "directory", "folder":
+			place = true
+		}
+	}
+	return destination && place
+}
+
 // IsMutatingMethod reports whether an HTTP method argument changes something.
 func IsMutatingMethod(method string) bool {
 	switch strings.ToUpper(strings.TrimSpace(method)) {
@@ -69,6 +93,7 @@ func HasEffectArguments(raw string, textEffect func(string) bool) bool {
 				method, isString := child.(string)
 				effect = effect || textEffect(key) ||
 					NameHasWord(key, runEffectKeyWords...) ||
+					namesWriteDestination(key, child) ||
 					slices.Contains(OutboundArgumentKeys, strings.Join(SplitWords(key), "_")) ||
 					(NameHasWord(key, "method") && isString && IsMutatingMethod(method))
 				writePath = writePath || NameHasWord(key, WritePathKeys...)

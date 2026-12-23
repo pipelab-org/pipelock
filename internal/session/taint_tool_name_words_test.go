@@ -179,6 +179,15 @@ func TestReadNamedOutputToolsAreNotPublish(t *testing.T) {
 		{"duplicate method key", "get_job_output", `{"method":"POST","method":"GET"}`, session.ActionClassPublish},
 		{"duplicate persist key", "get_job_output", `{"note":"crontab -e","note":"ok"}`, session.ActionClassPublish},
 		{"unreadable arguments", "get_job_output", `{"id":`, session.ActionClassPublish},
+		{"output path", "get_job_output", `{"output_path":"/workspace/.github/workflows/ci.yml"}`, session.ActionClassPublish},
+		{"output path camel case", "show_job_output", `{"id":"42","outputPath":"out.txt"}`, session.ActionClassPublish},
+		{"save to", "get_job_output", `{"save_to":"out.txt"}`, session.ActionClassPublish},
+		{"destination", "get_job_output", `{"destination":"out.txt"}`, session.ActionClassPublish},
+		{"download folder", "get_job_output", `{"downloadDir":"logs"}`, session.ActionClassPublish},
+		{"bare output with a path", "get_job_output", `{"output":"logs/out.txt"}`, session.ActionClassPublish},
+		{"output format", "get_job_output", `{"id":"42","output_format":"text"}`, session.ActionClassRead},
+		{"output option", "get_job_output", `{"id":"42","output":"json","include_output":true}`, session.ActionClassRead},
+		{"source file", "get_job_output", `{"id":"42","file":"build.log"}`, session.ActionClassRead},
 		{"secret path", "get_job_output", `{"path":"/home/user/.ssh/id_rsa"}`, session.ActionClassSecret},
 	}
 	for _, tc := range cases {
