@@ -1334,3 +1334,91 @@ func TestFailedIntermediateReadYieldsToDueWork(t *testing.T) {
 		t.Fatalf("failed read did not yield: %v", err)
 	}
 }
+
+// A pass that sees past_due reschedules the row for polling. Recovery must put
+// the renewal date back, or the following pass issues a second license.
+func TestRecoveredRetryRestoresRenewalDate(t *testing.T) {
+	for _, tc := range []struct {
+		name                 string
+		failAgain, readFails bool
+		wantDelivery         string
+	}{
+		{name: "delivered", wantDelivery: "sent"},
+		{name: "second email fails", failAgain: true, wantDelivery: "failed"},
+		{name: "provider read fails while past due", readFails: true, wantDelivery: "sent"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, ts := newTestCron(t)
+			ctx := t.Context()
+			var sends atomic.Int32
+			mail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if sends.Add(1) == 1 || tc.failAgain {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":"ok"}`))
+			}))
+			defer mail.Close()
+			ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: mail.Client(), apiURL: mail.URL}
+
+			sub := testActiveSubscription(testProductID, tierPro)
+			unavailable := false
+			polar := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if unavailable {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if err := json.NewEncoder(w).Encode(sub); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer polar.Close()
+			ts.handler.polar.baseURL = polar.URL
+
+			load := func() *Entitlement {
+				t.Helper()
+				row, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+				if err != nil || row == nil || row.NextRefreshAt == nil {
+					t.Fatalf("load scheduled row: %v", err)
+				}
+				return row
+			}
+
+			sub.Status = "past_due"
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			sub.Status = statusActive
+			c.tick(ctx)
+			issued := load()
+			if issued.LastDeliveryStatus != cronFailed || !issued.NextRefreshAt.After(time.Now()) {
+				t.Fatalf("expected an unsent license with a future renewal, got delivery %q", issued.LastDeliveryStatus)
+			}
+
+			sub.Status = "past_due"
+			c.tick(ctx)
+			if row := load(); row.Status != "past_due" || row.NextRefreshAt.After(time.Now()) {
+				t.Fatalf("expected past_due polling, got status %q", row.Status)
+			}
+			if tc.readFails {
+				unavailable = true
+				c.tick(ctx)
+				unavailable = false
+			}
+
+			sub.Status = statusActive
+			c.tick(ctx)
+			c.tick(ctx)
+			got := load()
+			if n := countLicenseIssuances(t, ts.db, sub.ID); n != 1 || sends.Load() != 2 {
+				t.Fatalf("got %d issuances and %d sends, want one issuance and two attempts", n, sends.Load())
+			}
+			if got.Status != statusActive || got.LastLicenseID != issued.LastLicenseID || got.LastDeliveryStatus != tc.wantDelivery {
+				t.Fatalf("unexpected recovered row: status %q delivery %q", got.Status, got.LastDeliveryStatus)
+			}
+			if !got.NextRefreshAt.Equal(*issued.NextRefreshAt) {
+				t.Fatalf("renewal date %v, want %v", got.NextRefreshAt, issued.NextRefreshAt)
+			}
+		})
+	}
+}

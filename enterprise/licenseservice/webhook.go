@@ -531,7 +531,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 	// Schedule next refresh for subscription tiers only. One-time purchases
 	// (trials) expire and are done - no refresh, no cron pickup.
 	if ent.BillingInterval != billingIntervalOneTime {
-		nextRefresh := expiresAt.Add(-time.Duration(refreshLeadDays) * 24 * time.Hour)
+		nextRefresh := renewalDue(expiresAt)
 		ent.NextRefreshAt = &nextRefresh
 	}
 
@@ -608,6 +608,11 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 		Msg("license issued")
 
 	return nil
+}
+
+// renewalDue returns when a license with this expiration should be renewed.
+func renewalDue(expiresAt time.Time) time.Time {
+	return expiresAt.Add(-refreshLeadDays * 24 * time.Hour)
 }
 
 func (h *WebhookHandler) verifiedIntermediateAt(now time.Time) (license.Intermediate, error) {

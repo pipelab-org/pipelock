@@ -251,8 +251,12 @@ func (c *RefreshCron) reuseScheduledLicense(ctx context.Context, current *Entitl
 		return false, nil
 	}
 	// Restore only a verified, unchanged grant. Resend reloads this row.
+	// Intermediate polling replaced the renewal date with its own schedule.
+	// Without the original date, the next pass issues a duplicate license.
 	if current.Status != statusActive {
 		current.Status = statusActive
+		next := renewalDue(*current.LastLicenseExpiresAt)
+		current.NextRefreshAt = &next
 		if err := c.db.Upsert(ctx, current); err != nil {
 			return false, fmt.Errorf("restore active subscription: %w", err)
 		}
