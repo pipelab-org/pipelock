@@ -128,6 +128,7 @@ Use --codex-path to override the codex binary location (default: PATH lookup).`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "preview changes without modifying Codex config")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "pipelock config path passed through to 'pipelock mcp proxy'")
 	cmd.Flags().StringVar(&codexPath, "codex-path", "", "path to the codex binary (default: PATH lookup)")
+	addSkipServerFlag(cmd)
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "suppress config provenance output")
 	return cmd
 }
@@ -582,7 +583,25 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 	if err != nil {
 		return err
 	}
-	plans, err := planCodexInstall(servers, pipelockBin, resolvedConfig.Path)
+	native := newNativeServers(cmd)
+	var left, rest []codexMCPServer
+	for _, server := range servers {
+		native.add(server.Name)
+		switch {
+		case !native.skip(server.Name):
+			rest = append(rest, server)
+		case isCodexRestorableWrapper(server):
+			left = append(left, server)
+		}
+	}
+	if err := native.validate(); err != nil {
+		return err
+	}
+	restores, err := planCodexRemove(left)
+	if err != nil {
+		return err
+	}
+	plans, err := planCodexInstall(rest, pipelockBin, resolvedConfig.Path)
 	if err != nil {
 		return err
 	}
@@ -595,10 +614,21 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 			}
 		}
 	}
+	for _, p := range restores {
+		if err := preflightCodexEnv(p.Original); err != nil {
+			return fmt.Errorf("unwrapping %q: %w", p.Server, err)
+		}
+	}
+	for _, p := range restores {
+		if err := applyCodexUnwrap(cmd, codexBin, p, dryRun); err != nil {
+			return err
+		}
+	}
 	wrapped, skipped := 0, 0
 	for _, p := range plans {
 		switch p.Action {
 		case codexActionWrapStdio, codexActionWrapURL:
+			native.wrappedRemote = native.wrappedRemote || p.Action == codexActionWrapURL
 			if p.Reason != "" {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: server %q %s\n", p.Server, p.Reason)
 			}
@@ -631,6 +661,7 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "      Run pipelock locally and export HTTPS_PROXY=http://127.0.0.1:8888 to scan those.")
 		}
 	}
+	native.report(cmd, dryRun)
 	return nil
 }
 
@@ -663,31 +694,10 @@ func runCodexRemove(cmd *cobra.Command, dryRun bool, codexPathOverride string) e
 	unwrapped, skipped := 0, 0
 	for _, p := range plans {
 		switch p.Action {
-		case codexActionUnwrapStdio:
-			if dryRun {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(),
-					"would unwrap %s: codex mcp add %s -- %s %s\n",
-					p.Server, p.Server, strconv.Quote(p.NewCmd), joinArgs(p.NewArgs)+formatEnvFlags(p.Env, p.EnvVars))
-				unwrapped++
-				continue
+		case codexActionUnwrapStdio, codexActionUnwrapURL:
+			if err := applyCodexUnwrap(cmd, codexBin, p, dryRun); err != nil {
+				return err
 			}
-			if err := codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars}, p.Original); err != nil {
-				return fmt.Errorf("unwrapping %q: %w", p.Server, err)
-			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "unwrapped %s\n", p.Server)
-			writeCodexRuntimeEnv(cmd.OutOrStdout(), p.Server, p.Env, p.EnvVars)
-			unwrapped++
-		case codexActionUnwrapURL:
-			if dryRun {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "would unwrap %s: codex mcp add %s --url %s\n", p.Server, p.Server, strconv.Quote(p.NewURL))
-				unwrapped++
-				continue
-			}
-			if err := codexReplaceURL(cmd.Context(), codexBin, p.Server, p.NewURL, p.Original); err != nil {
-				return fmt.Errorf("unwrapping %q: %w", p.Server, err)
-			}
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "unwrapped %s\n", p.Server)
-			writeCodexRuntimeEnv(cmd.OutOrStdout(), p.Server, p.Env, p.EnvVars)
 			unwrapped++
 		case codexActionSkipNotWrapped:
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "skip %s (%s)\n", p.Server, p.Reason)
@@ -700,6 +710,32 @@ func runCodexRemove(cmd *cobra.Command, dryRun bool, codexPathOverride string) e
 	} else {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Unwrapped %d server(s), skipped %d.\n", unwrapped, skipped)
 	}
+	return nil
+}
+
+// applyCodexUnwrap restores one wrapped server to its original entry.
+func applyCodexUnwrap(cmd *cobra.Command, codexBin string, p codexRemovePlan, dryRun bool) error {
+	var err error
+	if p.Action == codexActionUnwrapURL {
+		if dryRun {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "would unwrap %s: codex mcp add %s --url %s\n", p.Server, p.Server, strconv.Quote(p.NewURL))
+			return nil
+		}
+		err = codexReplaceURL(cmd.Context(), codexBin, p.Server, p.NewURL, p.Original)
+	} else {
+		if dryRun {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(),
+				"would unwrap %s: codex mcp add %s -- %s %s\n",
+				p.Server, p.Server, strconv.Quote(p.NewCmd), joinArgs(p.NewArgs)+formatEnvFlags(p.Env, p.EnvVars))
+			return nil
+		}
+		err = codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars}, p.Original)
+	}
+	if err != nil {
+		return fmt.Errorf("unwrapping %q: %w", p.Server, err)
+	}
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "unwrapped %s\n", p.Server)
+	writeCodexRuntimeEnv(cmd.OutOrStdout(), p.Server, p.Env, p.EnvVars)
 	return nil
 }
 

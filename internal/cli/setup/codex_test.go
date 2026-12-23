@@ -1606,3 +1606,55 @@ func selfCommandJSON(t *testing.T) string {
 	}
 	return string(encoded)
 }
+
+func TestRunCodexInstall_SkipServer(t *testing.T) {
+	const url = "https://mcp.vendor.example/mcp"
+	list := `[
+		{"name":"hosted","enabled":true,"transport":{"type":"streamable_http","url":"` + url + `"}},
+		{"name":"wrapped","enabled":true,"transport":{"type":"stdio","command":"/usr/local/bin/pipelock","args":["mcp","proxy","--upstream","` + url + `"]}},
+		{"name":"local","enabled":true,"transport":{"type":"stdio","command":"/usr/bin/node","args":["server.js"]}}
+	]`
+	for _, tc := range []struct {
+		name          string
+		args          []string
+		want, notWant []string // codex commands that ran
+		out, wantErr  string
+	}{
+		{name: "native entry untouched", args: []string{"--skip-server", "hosted"}, want: []string{"mcp add local --"}, notWant: []string{"hosted"}, out: `Server "hosted" left native`},
+		{name: "wrapped entry restored", args: []string{"--skip-server", "wrapped"}, want: []string{"mcp add wrapped --url " + url, "mcp add local --", "mcp add hosted --"}, out: `Server "wrapped" left native`},
+		{name: "two servers", args: []string{"--skip-server", "hosted", "--skip-server", "wrapped"}, want: []string{"mcp add wrapped --url " + url}, notWant: []string{"hosted"}},
+		{name: "dry run", args: []string{"--dry-run", "--skip-server", "wrapped"}, notWant: []string{"mcp"}, out: `Would leave server "wrapped" native`},
+		{name: "unknown name", args: []string{"--skip-server", "Hosted"}, notWant: []string{"mcp"}, wantErr: `available servers: "hosted", "local", "wrapped"`},
+		{name: "hint without the flag", want: []string{"mcp add hosted --"}, out: "own sign-in"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			codexBin, invokeLog := fakeCodex(t, list)
+			root := newCodexTestRoot()
+			root.SetArgs(append([]string{"codex", "install", "--codex-path", codexBin}, tc.args...))
+			var out bytes.Buffer
+			root.SetOut(&out)
+			root.SetErr(&out)
+			err := root.ExecuteContext(t.Context())
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error = %v, want %q\n%s", err, tc.wantErr, out.String())
+			}
+			ran, err := os.ReadFile(filepath.Clean(invokeLog))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(string(ran), want) {
+					t.Errorf("codex was not asked to %q:\n%s", want, ran)
+				}
+			}
+			for _, notWant := range tc.notWant {
+				if strings.Contains(string(ran), notWant) {
+					t.Errorf("codex was asked about %q:\n%s", notWant, ran)
+				}
+			}
+			if !strings.Contains(out.String(), tc.out) {
+				t.Errorf("output is missing %q:\n%s", tc.out, out.String())
+			}
+		})
+	}
+}
