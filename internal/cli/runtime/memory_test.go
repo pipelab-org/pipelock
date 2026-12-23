@@ -39,3 +39,12 @@ func TestCgroupMemory(t *testing.T) {
 		})
 	}
 }
+
+func TestMemoryHeadroom(t *testing.T) {
+	const mib = 1 << 20
+	for hard, want := range map[int64]int64{128 * mib: 32 * mib, 256 * mib: 64 * mib, 512 * mib: 64 * mib, 2000 * mib: 200 * mib} {
+		if got := memoryHeadroom(hard); got != want {
+			t.Errorf("%d MiB limit leaves %d MiB, want %d", hard/mib, got/mib, want/mib)
+		}
+	}
+}

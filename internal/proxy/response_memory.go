@@ -19,7 +19,7 @@ import (
 const (
 	responsePrefix       = 64 << 10
 	responseBaseline     = 150 << 20
-	responseReadFloor    = 8 << 20
+	responseReadFloor    = 16 << 20
 	responseScanCost     = 12
 	responseMemoryLayer  = "response_memory"
 	responseMemoryReason = "response memory admission timed out (Go memory limit)"

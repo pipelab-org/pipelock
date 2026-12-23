@@ -230,22 +230,31 @@ For the Helm chart, start with at least a 256Mi limit and a 160Mi request. With 
 
 #### Large buffered responses
 
-When you set `GOMEMLIMIT`, `pipelock run` uses that value. Otherwise, on Linux it uses 90% of the smallest finite memory limit it finds in the process's cgroup or its parents. This leaves room for memory outside the Go runtime, following the [Go GC guide](https://go.dev/doc/gc-guide#Memory_limit). Startup reports the limit and its source. Without a limit, large responses don't queue. A standalone `pipelock mcp proxy` doesn't apply this automatic setting.
+Scanning a large response needs far more memory than the response itself, so `pipelock run` keeps to a memory limit and makes large responses take turns.
 
-Fetch, forward, intercepted CONNECT and reverse responses share a queue. A buffered response can read its first 64 KiB and one probe byte without waiting. Larger reads take turns in arrival order. The proxy sets aside 150 MiB for its measured idle footprint and allows 12 bytes per response byte during scanning. A 9 MiB response therefore needs 108 MiB of scanning capacity. The estimate uses the declared length when it fits and reserves for the possible read ceiling otherwise. Delivery keeps only the body charge. Existing scan limits and size exemptions still apply. A wait that times out returns HTTP 503 with a transient retry hint. Streaming paths skip the queue.
+- If you set `GOMEMLIMIT`, that value is used. Otherwise, on Linux, the proxy takes the smallest memory limit set on its cgroup or a parent and leaves some room outside the Go heap: a quarter of the limit up to 64 MiB, or 10% if that's more. The room is mostly for kernel socket buffers, which count against a container. Startup prints the limit in use.
+- With no limit set, nothing queues.
+- A standalone `pipelock mcp proxy` doesn't read the cgroup limit or queue responses.
 
-On December 22, 2026, we tested a Linux/amd64 development build with Go 1.27.4, four logical processors and default detection. The table shows the slowest successful request in seconds for concurrent 9 MiB text responses. Each run used a Linux cgroup with swap disabled, required receipts and two chains. Mixed runs alternated fetch and forward. All 174 large responses matched the original text, all 355 small probes completed, and the verifier confirmed all 24 signed group closes.
+Fetch, forward, intercepted CONNECT and reverse proxy responses share the queue. The first 64 KiB of a response never waits. Beyond that:
+
+- **Arriving:** a response is charged only for the buffer it has filled so far, so a slow download doesn't hold up the others.
+- **Scanning:** once the body is complete, its scan is charged 12 bytes for each body byte. Scans run in arrival order, and one that is larger than the whole allowance runs alone.
+
+A response that waits longer than `fetch_proxy.timeout_seconds` is refused with HTTP 503, a transient retry hint and a `response_memory` receipt. Response size limits and size exemptions are unchanged, and streamed responses don't queue.
+
+We measured a Linux/amd64 development build on December 23, 2026 with Go 1.27.4 on a 12-thread Core i7-10750H, default detection, required receipts and swap off. The table shows the slowest of the concurrent 9 MiB text responses, in seconds. Every response matched the original.
 
 | Memory limit | Path | 1 request | 4 | 8 | 16 |
 |---|---|---:|---:|---:|---:|
-| 256 MiB | Fetch | 1.18 | 2.65 | 4.93 | 9.49 |
-| 256 MiB | Forward | 1.07 | 2.69 | 5.34 | 8.85 |
-| 256 MiB | Mixed | 0.70 | 3.55 | 4.27 | 8.12 |
-| 512 MiB | Fetch | 0.71 | 1.78 | 2.43 | 3.36 |
-| 512 MiB | Forward | 0.57 | 1.55 | 2.60 | 4.12 |
-| 512 MiB | Mixed | 0.85 | 1.39 | 1.94 | 3.70 |
+| 256 MiB | Fetch | 0.43 | 1.65 | 3.59 | 7.54 |
+| 256 MiB | Forward | 0.37 | 1.49 | 3.33 | 6.59 |
+| 512 MiB | Fetch | 0.44 | 0.87 | 1.72 | 3.61 |
+| 512 MiB | Forward | 0.35 | 0.80 | 1.61 | 3.51 |
 
-In the one-chain baseline before queuing and automatic memory sizing, the proxy was killed at four concurrent responses with 256 MiB and eight with 512 MiB. These results cover this workload only. Go's memory limit is soft. The queue lets one response run when idle even if its estimate exceeds the allowance. Size the container for your largest individual scan, other traffic and receipt workload.
+Before this change, four concurrent 9 MiB responses got the proxy killed at 256 MiB. While one 3 MiB response arrived over 15 seconds, twenty 100 KB pages each finished in under a second.
+
+These results cover this workload only. Memory peaked at 229 MiB under the 256 MiB limit and 466 MiB under 512 MiB. Go's memory limit is soft, and one very large scan can still exceed a small container. Give the proxy more memory if you raise the response size limits or run many agents through it.
 
 ### CPU
 

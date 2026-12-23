@@ -48,7 +48,7 @@ uses CONNECT tunnels (see below) and does not increment request counters.
 |--------|------|--------|-------------|
 | `pipelock_requests_total` | counter | `result`, `agent` | Total HTTP requests. `result` is `allowed` or `blocked`. `agent` is the agent *profile* name (matched against the `agents` config section), not the raw `X-Pipelock-Agent` header — bounded cardinality for Prometheus. Unknown/unmatched agents fall to `_default`. For per-request raw agent identity, read the `actor` field on signed receipts. |
 | `pipelock_request_duration_seconds` | histogram | (none) | HTTP request latency. Buckets: 10ms to 10s. |
-| `pipelock_scanner_hits_total` | counter | `scanner`, `agent` | Fetch and forward memory admission timeouts use `response_memory`. Blocks by scanner type (e.g. `dlp`, `prompt_injection`, `domain`). `agent` follows the same profile-mapping rule as `pipelock_requests_total`. |
+| `pipelock_scanner_hits_total` | counter | `scanner`, `agent` | Blocks by scanner type (e.g. `dlp`, `prompt_injection`, `domain`). Fetch and forward responses refused for lack of memory use `response_memory`. `agent` follows the same profile-mapping rule as `pipelock_requests_total`. |
 
 ## Denial-of-Wallet Metrics
 
@@ -355,7 +355,7 @@ integrations. Disabled by default; set `scan_api.listen` to enable.
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `pipelock_reverse_proxy_requests_total` | counter | `method`, `status` | Total reverse proxy requests by method and status. |
-| `pipelock_reverse_proxy_scan_blocked_total` | counter | `direction`, `reason` | Reverse proxy requests blocked by scanning. Memory admission timeouts use `direction="response"` and `reason="response_memory"`. `direction` is `request` (DLP on inbound body) or `response` (injection on response). |
+| `pipelock_reverse_proxy_scan_blocked_total` | counter | `direction`, `reason` | Reverse proxy requests blocked by scanning. `direction` is `request` (DLP on inbound body) or `response` (injection on response). Responses refused for lack of memory use `reason="response_memory"`. |
 
 ## Mediation Envelope Metrics
 

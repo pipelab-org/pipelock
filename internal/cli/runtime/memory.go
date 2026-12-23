@@ -24,10 +24,9 @@ func configureResponseMemory(ctx context.Context, out io.Writer) {
 	if _, set := os.LookupEnv(source); !set && runtime.GOOS == "linux" {
 		if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
 			if hard := cgroupMemory(string(data), "/sys/fs/cgroup"); hard > 0 {
-				// https://go.dev/doc/gc-guide recommends 5-10% headroom.
-				limit = hard - hard/10
+				limit = hard - memoryHeadroom(hard)
 				debug.SetMemoryLimit(limit)
-				source = "90% of cgroup memory limit"
+				source = "cgroup memory limit less headroom"
 			}
 		}
 	}
@@ -36,6 +35,14 @@ func configureResponseMemory(ctx context.Context, out io.Writer) {
 	}
 	proxy.SetResponseMemoryLimit(ctx, limit)
 	_, _ = fmt.Fprintf(out, "Go memory limit: %d bytes (%s)\n", limit, source)
+}
+
+// memoryHeadroom is what a cgroup needs beyond the Go heap.
+// https://go.dev/doc/gc-guide recommends 5-10%. The cgroup is also charged for
+// kernel socket buffers, which don't shrink with the limit: downloads waiting
+// their turn held about 30 MiB of them under load.
+func memoryHeadroom(hard int64) int64 {
+	return max(hard/10, min(64<<20, hard/4))
 }
 
 func cgroupMemory(membership, root string) int64 {

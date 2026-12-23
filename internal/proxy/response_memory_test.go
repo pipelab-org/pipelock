@@ -406,7 +406,7 @@ func TestResponseMemoryLimitAndShutdown(t *testing.T) {
 	defer processResponses.Store(old)
 	for _, tc := range []struct{ limit, reads, scans int64 }{
 		{responseBaseline + 400<<20, 100 << 20, 300 << 20},
-		{responseBaseline + 10<<20, responseReadFloor, 2 << 20},
+		{responseBaseline + 20<<20, responseReadFloor, 4 << 20},
 		{1 << 20, responseReadFloor, 0},
 	} {
 		SetResponseMemoryLimit(t.Context(), tc.limit)
