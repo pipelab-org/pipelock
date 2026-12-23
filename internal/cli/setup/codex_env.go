@@ -312,6 +312,46 @@ func backupCodexConfig(out io.Writer) error {
 	return nil
 }
 
+// saveCodexConfig copies the config to a new private file beside it and returns
+// the copy's path, or "" when there is no config yet. Each copy has its own
+// name, so a later run can't overwrite one that a failed run left behind.
+func saveCodexConfig() (string, error) {
+	path, err := codexConfigPath()
+	if err != nil {
+		return "", err
+	}
+	data, err := os.ReadFile(filepath.Clean(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("reading Codex config: %w", err)
+	}
+	file, err := os.CreateTemp(filepath.Dir(path), "config.toml.pipelock-*")
+	if err != nil {
+		return "", fmt.Errorf("saving a copy of Codex config: %w", err)
+	}
+	_, err = file.Write(data)
+	if err = errors.Join(err, file.Close()); err != nil {
+		removeSavedCodexConfig(file.Name())
+		return "", fmt.Errorf("saving a copy of Codex config: %w", err)
+	}
+	return file.Name(), nil
+}
+
+func removeSavedCodexConfig(saved string) {
+	if saved != "" {
+		_ = os.Remove(saved)
+	}
+}
+
+func savedCodexConfigHint(saved string) string {
+	if saved == "" {
+		return ""
+	}
+	return "; the config from before this change is saved at " + saved
+}
+
 // persistCodexEntry completes the entry written by `codex mcp add`, which has
 // no flag for environment names or for the other settings. The vendor config reference defines env_vars:
 // https://developers.openai.com/codex/config-reference/#config-toml

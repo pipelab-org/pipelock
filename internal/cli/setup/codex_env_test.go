@@ -328,6 +328,97 @@ fi
 	}
 }
 
+// Recording an entry's settings can fail for the replacement and again for the
+// original. The user must still be able to recover the entry.
+func TestCodexFailedRollbackKeepsOriginalConfig(t *testing.T) {
+	const entry = "[mcp_servers.example]\nenabled_tools = [\"read\"]\n"
+	stdio := codexMCPTransport{Type: codexTransportStdio, Command: "node", Settings: map[string]any{"enabled_tools": []any{"read"}}}
+	url := codexMCPTransport{Type: "streamable_http", URL: "https://api.vendor.example/mcp", Settings: stdio.Settings}
+	toStdio := func(bin string, original codexMCPTransport) error {
+		return codexReplaceServer(t.Context(), bin, "example", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original)
+	}
+	toURL := func(bin string, original codexMCPTransport) error {
+		return codexReplaceURL(t.Context(), bin, "example", url.URL, original)
+	}
+	for _, tc := range []struct {
+		name     string
+		contents string
+		original codexMCPTransport
+		replace  func(string, codexMCPTransport) error
+	}{
+		{"wrap url", entry + "url = \"https://api.vendor.example/mcp\"\n", url, toStdio},
+		{"wrap stdio", entry + "command = \"node\"\n", stdio, toStdio},
+		{"unwrap url", entry + "command = \"node\"\n", stdio, toURL},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, log := fakeCodex(t, "[]")
+			path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+			reset := func(add string) {
+				t.Helper()
+				if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				writeShellScript(t, bin, fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\n[ \"$2\" = add ] || exec sh -c ': > %s'\n%s\n", log, path, add))
+			}
+			copies := func() []string {
+				t.Helper()
+				found, err := filepath.Glob(path + ".pipelock-*")
+				if err != nil {
+					t.Fatal(err)
+				}
+				return found
+			}
+
+			reset(fmt.Sprintf("printf '[mcp_servers.example]\\n' > %q", path))
+			if err := tc.replace(bin, tc.original); err != nil || len(copies()) != 0 {
+				t.Fatalf("successful replace: %v, copies %v", err, copies())
+			}
+
+			// Every add leaves no entry to record the settings in.
+			reset("exit 0")
+			for want := 1; want <= 2; want++ { // a retry keeps the first copy
+				err := tc.replace(bin, tc.original)
+				found := copies()
+				if err == nil || !strings.Contains(err.Error(), "rollback also failed") || len(found) != want {
+					t.Fatalf("failed rollback: %v, copies %v", err, found)
+				}
+				named := false
+				for _, saved := range found {
+					named = named || strings.Contains(err.Error(), saved)
+				}
+				if !named {
+					t.Fatalf("error does not name the copy: %v", err)
+				}
+				if want == 1 {
+					data, readErr := os.ReadFile(filepath.Clean(found[0]))
+					info, statErr := os.Stat(found[0])
+					if readErr != nil || statErr != nil || string(data) != tc.contents || info.Mode().Perm() != 0o600 {
+						t.Fatalf("copy %q does not hold the original: %v %v", data, readErr, statErr)
+					}
+				}
+			}
+		})
+	}
+
+	t.Run("no copy, no change", func(t *testing.T) {
+		bin, log := fakeCodex(t, "[]")
+		home := os.Getenv("CODEX_HOME")
+		if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte(entry), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(home, os.ModeDir|0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(home, os.ModeDir|0o750) })
+		if err := toStdio(bin, stdio); err == nil {
+			t.Fatal("replaced an entry without saving it")
+		}
+		if data, _ := os.ReadFile(filepath.Clean(log)); len(data) != 0 {
+			t.Fatalf("ran codex before saving a copy: %s", data)
+		}
+	})
+}
+
 func TestCodexEnvironmentPreflightKeepsOriginal(t *testing.T) {
 	bin, log := fakeCodex(t, `[{"name":"example","transport":{"command":"node"}}]`)
 	t.Setenv("EXAMPLE_TOKEN", "")
@@ -610,6 +701,9 @@ func TestCodexKeepsEntrySettings(t *testing.T) {
 	}
 	if got := entry(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("rolled back to %v, want %v", got, want)
+	}
+	if copies, err := filepath.Glob(path + ".pipelock-*"); err != nil || len(copies) != 0 {
+		t.Fatalf("left copies %v after restoring the entry: %v", copies, err)
 	}
 }
 

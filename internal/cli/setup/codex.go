@@ -783,14 +783,7 @@ func applyCodexUnwrap(cmd *cobra.Command, codexBin string, p codexRemovePlan, dr
 	return nil
 }
 
-// codexReplaceServer is the stdio-server replace primitive: remove + add.
-// The remove is best-effort: a "not found" error is treated as success.
-//
-// If the add step fails after the remove succeeded, the server is gone from
-// Codex's config. We attempt to roll back by re-adding the original transport
-// (captured before the remove call). The error returned distinguishes the
-// rollback-succeeded case ("rolled back to original config") from the
-// rollback-failed case ("rollback also failed; verify with codex mcp list").
+// codexReplaceServer replaces an entry with a stdio server.
 func codexReplaceServer(ctx context.Context, codexBin, name string, replacement, original codexMCPTransport) error {
 	// Check inheritance and config readability before removing the original.
 	for _, transport := range []codexMCPTransport{replacement, original} {
@@ -798,34 +791,46 @@ func codexReplaceServer(ctx context.Context, codexBin, name string, replacement,
 			return err
 		}
 	}
-	if err := codexMCPRemoveBestEffort(ctx, codexBin, name); err != nil {
-		return err
-	}
-	if addErr := addCodexStdio(ctx, codexBin, name, replacement); addErr != nil {
-		if rbErr := rollbackCodexAdd(ctx, codexBin, name, original); rbErr != nil {
-			return fmt.Errorf("codex mcp add %s failed and rollback also failed (server may be missing; verify with `codex mcp list`): %w", name, errors.Join(addErr, rbErr))
-		}
-		return fmt.Errorf("codex mcp add %s: %w (rolled back to original config)", name, addErr)
-	}
-	return nil
+	return replaceCodexEntry(ctx, codexBin, name, "codex mcp add "+name, original, func() error {
+		return addCodexStdio(ctx, codexBin, name, replacement)
+	})
 }
 
-// codexReplaceURL is the URL-server replace primitive: remove + add --url.
-// Same rollback semantics as codexReplaceServer.
+// codexReplaceURL replaces an entry with a URL server.
 func codexReplaceURL(ctx context.Context, codexBin, name, url string, original codexMCPTransport) error {
 	if err := preflightCodexEnv(original); err != nil {
 		return err
 	}
-	if err := codexMCPRemoveBestEffort(ctx, codexBin, name); err != nil {
+	return replaceCodexEntry(ctx, codexBin, name, "codex mcp add "+name+" --url", original, func() error {
+		return addCodexURL(ctx, codexBin, name, codexMCPTransport{URL: url, Settings: original.Settings})
+	})
+}
+
+// replaceCodexEntry removes an entry and adds its replacement. The remove is
+// best-effort: a "not found" error is treated as success.
+//
+// If the add fails after the remove, the entry is gone from Codex's config, so
+// the original transport is added back. Adding it back can fail for the same
+// reason the replacement did, so a copy of the config is saved before the
+// remove. It is deleted once an entry is in place; otherwise the error names it.
+func replaceCodexEntry(ctx context.Context, codexBin, name, action string, original codexMCPTransport, add func() error) error {
+	saved, err := saveCodexConfig()
+	if err != nil {
 		return err
 	}
-	if addErr := addCodexURL(ctx, codexBin, name, codexMCPTransport{URL: url, Settings: original.Settings}); addErr != nil {
-		if rbErr := rollbackCodexAdd(ctx, codexBin, name, original); rbErr != nil {
-			return fmt.Errorf("codex mcp add %s --url failed and rollback also failed (server may be missing; verify with `codex mcp list`): %w", name, errors.Join(addErr, rbErr))
-		}
-		return fmt.Errorf("codex mcp add %s --url: %w (rolled back to original config)", name, addErr)
+	if err := codexMCPRemoveBestEffort(ctx, codexBin, name); err != nil {
+		return fmt.Errorf("%w%s", err, savedCodexConfigHint(saved))
 	}
-	return nil
+	addErr := add()
+	if addErr == nil {
+		removeSavedCodexConfig(saved)
+		return nil
+	}
+	if rbErr := rollbackCodexAdd(ctx, codexBin, name, original); rbErr != nil {
+		return fmt.Errorf("%s failed and rollback also failed (server may be missing; verify with `codex mcp list`%s): %w", action, savedCodexConfigHint(saved), errors.Join(addErr, rbErr))
+	}
+	removeSavedCodexConfig(saved)
+	return fmt.Errorf("%s: %w (rolled back to original config)", action, addErr)
 }
 
 // buildCodexAddArgs contains only the command and its arguments. Environment
