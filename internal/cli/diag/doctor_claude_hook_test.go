@@ -80,3 +80,25 @@ func TestDoctorClaudeHookWithoutHome(t *testing.T) {
 		t.Fatalf("checks without a home directory = %+v, want none", got)
 	}
 }
+
+func TestDoctorClaudeHookLinkedSettings(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	dir := filepath.Join(home, ".claude")
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	shared := filepath.Join(home, "shared.json")
+	if err := os.WriteFile(shared, []byte(`{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"}]}]}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(shared, filepath.Join(dir, "settings.json")); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	got := checkDoctorClaudeHook()
+	if len(got) != 1 || got[0].Status != doctorStatusWarn || !strings.Contains(got[0].Detail, "setup replaces it with a separate file") {
+		t.Fatalf("checks = %+v", got)
+	}
+}

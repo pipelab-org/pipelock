@@ -5,6 +5,7 @@ package diag
 
 import (
 	"fmt"
+	"os"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/setup"
@@ -34,6 +35,9 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 			check.Detail = path + ` has a Pipelock hook that can let a tool call proceed: it lacks onFailure: "block", runs in the background, or doesn't run for every call. Setup replaces the hook entry, including fields added to it`
 			if !strings.Contains(repair, " --config ") {
 				check.Detail += "; the hook uses built-in defaults, and setup will use a Pipelock config file if it finds one"
+			}
+			if info, statErr := os.Lstat(path); statErr == nil && info.Mode()&os.ModeSymlink != 0 {
+				check.Detail += "; this path is a link, and setup replaces it with a separate file, so change the linked file yourself to keep sharing it"
 			}
 			check.Next = repair
 		}
