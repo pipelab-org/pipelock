@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -272,6 +273,7 @@ type egressEvidenceManager struct {
 	closeTimeout          time.Duration
 	probeTimeout          time.Duration
 	metrics               *metrics.Metrics
+	faultW                io.Writer // set before serving; nil stays silent
 	healthCheckFn         func() bool
 	closeRecFn            func(*recorder.Recorder) error
 	writeReportFn         func(string, []byte, os.FileMode) error
@@ -616,6 +618,9 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		Timeout:      egressWriteTimeout,
 		MaxDecisions: maxDec,
 		Authorize:    authorize,
+		OnUnavailable: func(reason string) {
+			reportEgressWriterFault(m.faultW, m.scopeName(), reason, cfg.FlightRecorder.RequireReceipts)
+		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
 		_ = rec.Close()
@@ -631,6 +636,19 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		policyHash: policyHash,
 		cursor:     run.Start(),
 	}, nil
+}
+
+// reportEgressWriterFault tells the operator that a run stopped accepting
+// records. Without it the only sign is the refusals themselves.
+func reportEgressWriterFault(w io.Writer, scope, reason string, required bool) {
+	if w == nil {
+		return
+	}
+	effect := "decisions in this scope are no longer recorded"
+	if required {
+		effect = "requests in this scope that need a signed record are refused"
+	}
+	_, _ = fmt.Fprintf(w, "CRITICAL: signed egress evidence stopped for %s: %s; %s until the configuration is reloaded or Pipelock restarts\n", scope, reason, effect)
 }
 
 // RunPtr returns the atomic pointer published to ReverseProxyHandler.

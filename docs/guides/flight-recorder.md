@@ -202,6 +202,14 @@ Operational notes:
   under `require_receipts` Pipelock still stops the whole group, because a
   required group cannot keep writing to its surviving chains as if complete.
   Closing the group reports it incomplete.
+- **Signed egress evidence stops separately, and says so.** Decisions on
+  requests with a finding are also written to a signed log per traffic scope. If
+  one of those records can't be signed, stored or confirmed in time, that scope
+  stops recording and Pipelock prints one `CRITICAL: signed egress evidence
+  stopped` line naming it. Under `require_receipts`, requests in that scope that
+  need a record are then refused with `receipt_emission_failed`, while other
+  requests continue. Reload the configuration or restart Pipelock to open a new
+  run.
 - **An allowed request that is later blocked carries two receipts.** The
   pre-egress allow receipt attests the egress *decision*; if response scanning
   then blocks the reply, a block receipt is emitted under the **same

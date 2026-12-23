@@ -1552,6 +1552,7 @@ Key-free evidence capture:
 						})
 					} else {
 						evidence = mgr
+						evidence.faultW = cmd.ErrOrStderr()
 						// Standalone MCP has no server evidence-health monitor. Probe
 						// the primary recorder directly alongside the dedicated writer.
 						evidence.healthCheckFn = func() bool { return !rec.DurabilityFailed() && !mcpMetrics.RecorderFaultObserved() }

@@ -10,6 +10,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net"
 	"net/http"
@@ -25,6 +26,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
@@ -1934,4 +1936,71 @@ func TestServerEgressEvidenceLifecycleHardening(t *testing.T) {
 			t.Fatalf("request 2 status = %d, want 200", code)
 		}
 	})
+}
+
+// A run that stops accepting records must say so once, name its scope and say
+// what the operator can do, without leaking the storage error.
+func TestEgressWriterFaultReachesOperator(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			var buf bytes.Buffer
+			reportEgressWriterFault(&buf, "http_proxy", "a record could not be signed or stored", required)
+			got := buf.String()
+			for _, want := range []string{"CRITICAL", "http_proxy", "could not be signed or stored", "reloaded or Pipelock restarts"} {
+				if !strings.Contains(got, want) {
+					t.Fatalf("message %q lacks %q", got, want)
+				}
+			}
+			if strings.Contains(got, "refused") != required {
+				t.Fatalf("message %q misstates the effect for required=%t", got, required)
+			}
+			if strings.Count(got, "\n") != 1 {
+				t.Fatalf("message %q is not one line", got)
+			}
+		})
+	}
+	reportEgressWriterFault(nil, "http_proxy", "x", true) // no output configured
+
+	// Through a real manager: a storage fault is reported, and a new run
+	// under the same policy accepts records again.
+	m, cfg, sc, _ := newTestEgressManager(t, func(c *config.Config) { c.FlightRecorder.RequireReceipts = true })
+	t.Cleanup(func() { _ = m.Close(false) })
+	var out bytes.Buffer
+	m.faultW = &out
+	d := egressevidence.Decision{
+		Version:            egressevidence.ContractVersion,
+		ActionID:           "01990000-0000-7000-8000-000000000011",
+		DecisionID:         "01990000-0000-7000-8000-000000000012",
+		SiteID:             proxy.SiteReverseBodyOriginal,
+		Plane:              egressevidence.PlaneProxy,
+		Transport:          egressevidence.TransportReverse,
+		Location:           egressevidence.LocationBody,
+		View:               egressevidence.ViewOriginal,
+		Boundary:           egressevidence.BoundaryUpstreamRequest,
+		Phase:              egressevidence.PhaseIntent,
+		DestinationKind:    egressevidence.DestinationNetwork,
+		DestinationRef:     "api.vendor.example",
+		PatternClass:       egressevidence.PatternConfigured,
+		RuleID:             "dlp.benignmarker",
+		FindingDisposition: egressevidence.FindingObserve,
+		PlannedByteForm:    egressevidence.ByteFormOriginal,
+		Authorization:      egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+	}
+	m.active.rec.SetSyncForTest(func(*os.File) error { return errors.New("private storage detail") })
+	for range 2 {
+		if _, err := m.RunPtr().Load().Before(t.Context(), d); !errors.Is(err, egresswriter.ErrWriterUnavailable) {
+			t.Fatalf("Before with failed storage = %v, want unavailable", err)
+		}
+	}
+	if got := out.String(); strings.Count(got, "CRITICAL") != 1 || !strings.Contains(got, m.scopeName()) || strings.Contains(got, "private") {
+		t.Fatalf("operator output %q, want one report naming the scope", got)
+	}
+	// The failed run can't be closed cleanly, and Rotate says so, but the new
+	// run is live.
+	if err := m.Rotate(cfg, sc); !errors.Is(err, recorder.ErrDurabilityInherited) {
+		t.Fatalf("Rotate = %v, want the failed run's close error", err)
+	}
+	if ticket, err := m.RunPtr().Load().Before(t.Context(), d); err != nil || ticket == nil {
+		t.Fatalf("Before on the new run = (%v, %v), want a ticket", ticket, err)
+	}
 }

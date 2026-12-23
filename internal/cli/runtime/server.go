@@ -819,6 +819,9 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: reverse-proxy egress evidence unavailable (best-effort): %v\n", egressErr)
 	}
 	s.egressEvidence = egressMgr
+	if egressMgr != nil {
+		egressMgr.faultW = opts.Stderr
+	}
 	if s.egressEvidence != nil {
 		m.SetEgressEvidenceStatsFunc(s.egressEvidence.Stats)
 		m.SetEgressEvidenceScopeStatsFunc(proxy.ReverseProxyEgressScope, s.egressEvidence.Stats)
@@ -845,6 +848,9 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: websocket egress evidence unavailable (best-effort): %v\n", wsEgressErr)
 	}
 	s.wsEgressEvidence = wsEgressMgr
+	if wsEgressMgr != nil {
+		wsEgressMgr.faultW = opts.Stderr
+	}
 	if s.wsEgressEvidence != nil {
 		m.SetEgressEvidenceScopeStatsFunc(proxy.WebSocketEgressScope, s.wsEgressEvidence.Stats)
 	} else if cfg.WebSocketProxy.Enabled {
@@ -868,6 +874,9 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		_, _ = fmt.Fprintf(opts.Stderr, "WARNING: http proxy egress evidence unavailable (best-effort): %v\n", httpEgressErr)
 	}
 	s.httpEgressEvidence = httpEgressMgr
+	if httpEgressMgr != nil {
+		httpEgressMgr.faultW = opts.Stderr
+	}
 	if s.httpEgressEvidence != nil {
 		m.SetEgressEvidenceScopeStatsFunc(proxy.HTTPProxyEgressScope, s.httpEgressEvidence.Stats)
 	} else if cfg.FlightRecorder.Enabled && strings.TrimSpace(cfg.FlightRecorder.Dir) != "" {
