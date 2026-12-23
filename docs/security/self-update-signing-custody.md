@@ -57,7 +57,10 @@ If it may have leaked:
 4. Tell Preview users to reinstall from a Stable release and delete the
    `.bak` file next to it. An installed Preview keeps trusting the old key until it
    is replaced, and `pipelock update --rollback` would bring it back.
-5. Make a new key.
+5. Make a new key. Replace both `PREVIEW_SIGNING_KEY_HEX` in the `preview-release`
+   environment and the first key in the repository secret `PREVIEW_KEYRING_HEX`
+   before switching the channel back on. Until then new Previews would still trust
+   the old one.
 
 ## Signing Runbook
 

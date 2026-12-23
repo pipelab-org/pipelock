@@ -291,18 +291,29 @@ class Publish(unittest.TestCase):
         self.assertIn("is public", self.go(gh))
         self.assertEqual(gh.public()[0], TAG)
 
-    def test_ci_that_was_rerun_since_plan_stops_a_new_release_but_not_a_started_one(self):
-        gh = FakeGitHub()
-        gh.runs["ci.yaml"][0]["run_attempt"] = 2
-        with self.assertRaisesRegex(pc.Refused, "first attempt"):
-            self.go(gh)
-        self.assertEqual(gh.calls, [])
+    def test_ci_that_was_rerun_since_plan_stops_a_new_or_started_release(self):
+        for started in (False, True):
+            gh = FakeGitHub()
+            if started:
+                gh.die_at = "upload"
+                with self.assertRaises(Stop):
+                    self.go(gh)
+            gh.runs["ci.yaml"][0]["run_attempt"] = 2
+            gh.calls.clear()
+            with self.assertRaisesRegex(pc.Refused, "first attempt"):
+                self.go(gh)
+            self.assertEqual((gh.calls, gh.public()), ([], ["v3.9.0"]))
+
+    def test_a_started_preview_does_not_follow_a_newer_one(self):
         gh = FakeGitHub()
         gh.die_at = "upload"
         with self.assertRaises(Stop):
             self.go(gh)
-        gh.runs["ci.yaml"][0]["run_attempt"] = 2
-        self.assertIn("is public", self.go(gh))
+        newer = "v3.9.1-preview.202612230100"
+        gh.rels.append(dict(gh.rels[-1], id=99, tag_name=newer, draft=False, prerelease=True))
+        with self.assertRaisesRegex(pc.Refused, f"{newer} came out first"):
+            self.go(gh)
+        self.assertNotIn(TAG, gh.public())
 
     def test_files_that_change_as_it_goes_public_withdraw_it(self):
         gh = FakeGitHub()
@@ -365,6 +376,10 @@ class Publish(unittest.TestCase):
         with self.assertRaisesRegex(pc.Refused, "another commit; left alone"):
             self.go(gh)
         self.assertEqual((gh.calls, gh.public()), ([], [TAG, "v3.9.0"]))
+        gh.latest = TAG   # unless it took over from Stable
+        with self.assertRaisesRegex(pc.Refused, "withdraw"):
+            self.go(gh)
+        self.assertEqual(gh.public(), ["v3.9.0"])
 
     def test_a_moved_tag_withdraws_a_public_preview(self):
         gh = FakeGitHub()

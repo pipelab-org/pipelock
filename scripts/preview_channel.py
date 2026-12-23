@@ -222,11 +222,14 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if not PREVIEW.match(tag) or not SHA.match(sha):
         raise Refused("not a Preview tag and full commit ID")
     files = local_files(dist, tag, sha)
-    mine = [rel for rel in releases(gh) if rel["tag_name"] == tag]
+    listed = releases(gh)
+    mine = [rel for rel in listed if rel["tag_name"] == tag]
     if len(mine) > 1:
         raise Refused(f"{len(mine)} releases use {tag}; remove the extra drafts")
     if mine and not mine[0]["draft"]:
         if mine[0].get("target_commitish") != sha:
+            if latest_tag(gh) == tag:   # no Preview may be, whoever made it
+                withdraw(gh, f"releases/{mine[0]['id']}", tag, "it became the latest release")
             raise Refused(f"{tag} is already public for another commit; left alone")
         after = verify_public(gh, f"releases/{mine[0]['id']}", mine[0], tag, sha, latest_tag(gh))
         if problem := same_files(mine[0], files):
@@ -238,10 +241,13 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     before = latest_tag(gh)
     if order(before) is not None and order(before) >= order(tag):  # type: ignore[operator]
         raise Refused(f"{before} came out first; {tag} is not needed any more")
+    newer = [rel["tag_name"] for rel in listed if not rel["draft"] and PREVIEW.match(rel["tag_name"]) and order(rel["tag_name"]) > order(tag)]  # type: ignore[operator]
+    if newer:
+        raise Refused(f"{newer[0]} came out first; {tag} is not needed any more")
+    passed_first_time(gh, sha)   # someone may have run CI again since plan, or since the draft
     if mine:
         draft = mine[0]
     else:
-        passed_first_time(gh, sha)   # someone may have run CI again since plan
         draft = gh.send("POST", "releases", {
             "tag_name": tag, "target_commitish": sha, "name": tag, "body": notes,
             "draft": True, "prerelease": True, "make_latest": "false"})
