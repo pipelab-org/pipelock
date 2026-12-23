@@ -11,6 +11,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/textproto"
 	"net/url"
 	"sync"
 	"sync/atomic"
@@ -76,14 +77,28 @@ func NewWSClientWithDialer(ctx context.Context, rawURL string, dialContext func(
 	var wantsSignIn bool
 	dialer := ws.Dialer{
 		NetDial: dialContext,
-		OnStatusError: func(_ int, _ []byte, raw io.Reader) {
-			// Only the headers matter, and only this much of them.
-			resp, err := http.ReadResponse(bufio.NewReader(io.LimitReader(raw, maxWSRefusalHeader)), nil)
+		OnStatusError: func(status int, _ []byte, raw io.Reader) {
+			switch status {
+			case http.StatusUnauthorized:
+				wantsSignIn = true
+				return
+			case http.StatusForbidden:
+				// A 403 needs a challenge before it can be diagnosed as sign-in.
+			default:
+				return
+			}
+			// Gobwas validated the status line and will close the failed
+			// connection. Read headers only, so an open response body cannot
+			// delay the diagnosis.
+			reader := textproto.NewReader(bufio.NewReader(io.LimitReader(raw, maxWSRefusalHeader)))
+			if _, err := reader.ReadLine(); err != nil {
+				return
+			}
+			headers, err := reader.ReadMIMEHeader()
 			if err != nil {
 				return
 			}
-			_ = resp.Body.Close()
-			wantsSignIn = UpstreamWantsSignIn(resp)
+			wantsSignIn = UpstreamWantsSignIn(&http.Response{StatusCode: status, Header: http.Header(headers)})
 		},
 	}
 	conn, br, _, err := dialer.Dial(ctx, rawURL)

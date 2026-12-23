@@ -667,14 +667,26 @@ func TestWSClient_DialReportsSignIn(t *testing.T) {
 		{"not found", challenge, http.StatusNotFound, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				if tc.header != "" {
 					w.Header().Set("WWW-Authenticate", tc.header)
 				}
 				w.WriteHeader(tc.status)
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Error(err)
+					return
+				}
+				// The refusal is complete for the handshake once its headers
+				// arrive. The HTTP body can still be open.
+				<-r.Context().Done()
 			}))
 			defer srv.Close()
-			_, err := NewWSClient(t.Context(), "ws"+strings.TrimPrefix(srv.URL, "http"))
+			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			defer cancel()
+			_, err := NewWSClient(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"))
+			if ctx.Err() != nil {
+				t.Fatalf("dial waited for the refusal body: %v", ctx.Err())
+			}
 			if err == nil || errors.Is(err, errWSUpstreamSignIn) != tc.want {
 				t.Fatalf("sign-in reported = %t: %v", !tc.want, err)
 			}
