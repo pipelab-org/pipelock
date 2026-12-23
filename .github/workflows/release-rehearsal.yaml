@@ -23,6 +23,9 @@ on:
       - .github/workflows/receipt-check.yaml
       - .github/workflows/release.yaml
       - .goreleaser.yaml
+      - Dockerfile.goreleaser
+      - Dockerfile.init
+      - Dockerfile.license-service
       - scripts/frozen_artifact.py
       - scripts/release_receipt_check.py
       - scripts/start-release-image.sh
