@@ -172,6 +172,8 @@ func TestReadNamedOutputToolsAreNotPublish(t *testing.T) {
 		{"write arguments", "get_job_output", `{"path":"notes.txt","content":"x"}`, session.ActionClassPublish},
 		{"outbound arguments", "get_job_output", `{"url":"https://api.vendor.example","body":"x"}`, session.ActionClassPublish},
 		{"outbound payload", "get_job_output", `{"payload":"x"}`, session.ActionClassPublish},
+		{"duplicate method key", "get_job_output", `{"method":"POST","method":"GET"}`, session.ActionClassPublish},
+		{"duplicate persist key", "get_job_output", `{"note":"crontab -e","note":"ok"}`, session.ActionClassPublish},
 		{"unreadable arguments", "get_job_output", `{"id":`, session.ActionClassPublish},
 		{"secret path", "get_job_output", `{"path":"/home/user/.ssh/id_rsa"}`, session.ActionClassSecret},
 	}

@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 )
 
 // Argument keys that show what a tool call does. Taint classification and
@@ -46,6 +47,12 @@ func IsMutatingMethod(method string) bool {
 func HasEffectArguments(raw string, textEffect func(string) bool) bool {
 	if raw == "" {
 		return false
+	}
+	// Duplicate object keys can hide an earlier mutating method or persistence
+	// string from last-key-wins map decoding while a first-key-wins receiver
+	// executes it. Fail closed as an effect.
+	if jsonscan.ValidateKeys([]byte(raw), jsonscan.MaxDecoderNestingDepth) != nil {
+		return true
 	}
 	var decoded any
 	if err := extract.DecodeJSON([]byte(raw), &decoded); err != nil {

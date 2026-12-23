@@ -8,6 +8,9 @@ import (
 	"encoding/json"
 	"slices"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 )
 
 // mcpToolUseIDMetaKey is the _meta key where Claude Code puts the ID of the
@@ -38,10 +41,14 @@ func withoutMCPToolUseID(body []byte, texts []string, minLength int) []string {
 	if !bytes.Contains(body, []byte(mcpToolUseIDMetaKey)) {
 		return texts
 	}
+	if jsonscan.ValidateKeys(body, jsonscan.MaxDecoderNestingDepth) != nil {
+		return texts
+	}
 	// Maps keep key matching exact; struct fields match case-insensitively.
 	var message, params, meta map[string]json.RawMessage
-	var method, id string
+	var version, method, id string
 	if json.Unmarshal(body, &message) != nil ||
+		json.Unmarshal(message["jsonrpc"], &version) != nil || version != jsonrpc.Version ||
 		json.Unmarshal(message["method"], &method) != nil || method != mcpHTTPMethodToolsCall ||
 		json.Unmarshal(message["params"], &params) != nil ||
 		json.Unmarshal(params["_meta"], &meta) != nil ||
