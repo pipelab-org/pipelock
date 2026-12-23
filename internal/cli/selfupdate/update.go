@@ -76,6 +76,8 @@ const (
 	// for a Preview tag, never for a release.
 	previewWorkflowIdentity = "https://github.com/pipelab-org/pipelock/.github/workflows/preview.yaml@refs/heads/main"
 
+	previewGuideURL = "https://github.com/pipelab-org/pipelock/blob/main/docs/guides/preview-builds.md"
+
 	// releasePageSize is how many releases a Preview build reads to find the
 	// newest one it may move to. It is GitHub's page limit.
 	releasePageSize = 100
@@ -120,6 +122,8 @@ var (
 	// malformed or does not describe a product release, so no asset from it
 	// should be trusted.
 	ErrInvalidReleaseTag = errors.New("release metadata tag is not a valid product release tag")
+	// ErrPreviewNotAllowed is returned when a Stable install names a Preview.
+	ErrPreviewNotAllowed = errors.New("not a Stable release")
 	// ErrAssetNotFound is returned when the release has no matching archive asset.
 	ErrAssetNotFound = errors.New("release asset not found")
 	// ErrNotWritable is returned when the target binary or its directory is not
@@ -295,7 +299,7 @@ func assetName(version, goos, goarch string) string {
 
 // fetchRelease retrieves the latest release or a specific tag.
 func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
-	if o.TargetVersion == "" && isPreviewVersion(o.CurrentVersion) {
+	if o.TargetVersion == "" && cliutil.IsPreviewVersion(o.CurrentVersion) {
 		return o.fetchNewestForPreview(ctx)
 	}
 	var url string
@@ -323,8 +327,13 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 	if o.TargetVersion != "" && rel.TagName != o.TargetVersion {
 		return nil, fmt.Errorf("%w: asked for %q, got %q", ErrInvalidReleaseTag, o.TargetVersion, rel.TagName)
 	}
-	if o.TargetVersion == "" && !isPreviewVersion(o.CurrentVersion) && isPreviewVersion(rel.TagName) {
-		return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
+	if !cliutil.IsPreviewVersion(o.CurrentVersion) && cliutil.IsPreviewVersion(rel.TagName) {
+		if o.TargetVersion == "" {
+			return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
+		}
+		// The signing keys refuse this switch anyway. Say so before asking anyone to confirm it.
+		return nil, fmt.Errorf("%w: %s is a Preview, a test build. This install can't switch to it, and nothing was changed. "+
+			"To try it, install it separately: %s", ErrPreviewNotAllowed, rel.TagName, previewGuideURL)
 	}
 	return &rel, nil
 }
@@ -362,7 +371,7 @@ func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
 		if rel.Draft || !cliutil.IsProductReleaseTag(rel.TagName) {
 			continue
 		}
-		if strings.Contains(rel.TagName, "-") && !isPreviewVersion(rel.TagName) {
+		if strings.Contains(rel.TagName, "-") && !cliutil.IsPreviewVersion(rel.TagName) {
 			continue
 		}
 		if newest == nil || isNewer(newest.TagName, rel.TagName) {
@@ -373,29 +382,6 @@ func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
 		return nil, fmt.Errorf("%w: GitHub lists no Preview or Stable release", ErrInvalidReleaseTag)
 	}
 	return newest, nil
-}
-
-// isPreviewVersion reports whether version (with or without a leading "v") is a
-// public Preview build: X.Y.Z-preview.N where N is a SemVer numeric identifier.
-func isPreviewVersion(version string) bool {
-	v := strings.TrimSpace(version)
-	if v == "" || !cliutil.IsProductReleaseTag("v"+strings.TrimPrefix(v, "v")) {
-		return false
-	}
-	_, prerelease, found := strings.Cut(v, "-")
-	if !found {
-		return false
-	}
-	num, ok := strings.CutPrefix(prerelease, "preview.")
-	if !ok || num == "" || (len(num) > 1 && num[0] == '0') {
-		return false
-	}
-	for i := 0; i < len(num); i++ {
-		if num[i] < '0' || num[i] > '9' {
-			return false
-		}
-	}
-	return true
 }
 
 // httpGet performs a bounded GET with context.

@@ -73,6 +73,25 @@ func TestVersionCmd_ReleaseVerification(t *testing.T) {
 	}
 }
 
+func TestVersionCmd_SaysWhenItIsAPreview(t *testing.T) {
+	original := cliutil.Version
+	t.Cleanup(func() { cliutil.Version = original })
+	for version, preview := range map[string]bool{"3.9.1-preview.202612240300": true, "3.9.1": false, "3.9.1-rc.1": false, "3.9.1-previewer.1": false} {
+		cliutil.Version = version
+		cmd := versionCmd()
+		var out strings.Builder
+		cmd.SetOut(&out)
+		cmd.Run(cmd, nil)
+		// Release checks read the first line exactly.
+		if first, _, _ := strings.Cut(out.String(), "\n"); first != "pipelock version "+version {
+			t.Fatalf("first line = %q", first)
+		}
+		if got := strings.Contains(out.String(), "channel: Preview (a test build, not a Stable release"); got != preview {
+			t.Fatalf("%s: preview label = %v\n%s", version, got, out.String())
+		}
+	}
+}
+
 func TestVersionCmd_ContainsVersion(t *testing.T) {
 	cmd := versionCmd()
 

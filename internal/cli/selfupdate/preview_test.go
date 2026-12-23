@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	releasetrust "github.com/luckyPipewrench/pipelock/internal/release"
 )
 
@@ -274,18 +276,29 @@ func TestRun_PreviewInstallsTheNextPreview(t *testing.T) {
 	}
 }
 
-// A Stable build trusts only the Stable key, so a Preview signed by its own key is
-// refused even when it is named, and nothing on disk changes.
-func TestRun_StableRefusesAPreviewSignedByAnotherKey(t *testing.T) {
+// A Stable install can't be switched to a Preview by naming it, whoever signed it.
+// It is told how to install one instead, before any question, and nothing changes.
+func TestStableInstallCannotBeSwitchedToAPreview(t *testing.T) {
 	const preview = "v3.9.1-preview.1"
 	assets, _ := standardAssets(t, preview, testGOOS)
 	target := writeTargetBinary(t, "OLD")
 	opts := baseOptions(newReleaseServer(t, preview, assets), target)
 	opts.CurrentVersion = "3.9.0"
 	opts.TargetVersion = preview
-	opts.ReleaseKeyringHex = strings.Repeat("ab", 32)
-	if _, err := opts.Run(context.Background()); !errors.Is(err, ErrSignatureVerify) {
-		t.Fatalf("err = %v, want ErrSignatureVerify", err)
+	for name, call := range map[string]func(context.Context) (*Status, error){"check": opts.Check, "run": opts.Run} {
+		_, err := call(context.Background())
+		if !errors.Is(err, ErrPreviewNotAllowed) || !strings.Contains(err.Error(), previewGuideURL) {
+			t.Fatalf("%s: err = %v, want ErrPreviewNotAllowed with the guide", name, err)
+		}
+	}
+	// The key is the real lock: even without the message, a Preview key signs nothing for Stable.
+	keyring := strings.Repeat("ab", 32)
+	opts.ReleaseKeyringHex = keyring
+	if got := opts.keyringFor(preview); got != keyring {
+		t.Fatalf("a Stable install trusts %q for a Preview", got)
+	}
+	if _, err := releasetrust.VerifyManifest(assets[releasetrust.ManifestFile], assets[releasetrust.ManifestSigFile], keyring); err == nil {
+		t.Fatal("a manifest signed by another key verified")
 	}
 	if string(readT(target)) != "OLD" {
 		t.Fatal("a refused update changed the binary")
@@ -308,5 +321,47 @@ func TestReleaseWorkflowIdentities_PreviewAndReleaseNeverMix(t *testing.T) {
 		if slices.Contains(releaseWorkflowIdentities(tag), previewWorkflowIdentity) {
 			t.Fatalf("%s accepts the Preview workflow", tag)
 		}
+	}
+}
+
+// Someone on a Preview sees which channel each version is on, once, and is told when
+// an update takes them off it. A Stable install's output has no channel words.
+func TestRunCommand_NamesTheChannel(t *testing.T) {
+	const next, stable = "v3.9.1-preview.2", "v3.9.1"
+	for _, tc := range []struct {
+		name, current, target string
+		want                  []string
+		stays                 bool
+	}{
+		{"Preview to Preview", "3.9.1-preview.1", next, []string{"3.9.1-preview.1 (Preview) to v3.9.1-preview.2 (Preview)", "Updated to v3.9.1-preview.2 (Preview)."}, true},
+		{"Preview to Stable", "3.9.1-preview.1", stable, []string{"3.9.1-preview.1 (Preview) to v3.9.1 (Stable)", "This install is on Stable now"}, false},
+		{"Stable to Stable", "3.9.0", stable, []string{"from 3.9.0 to v3.9.1?", "Updated to v3.9.1."}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assets, _ := standardAssets(t, tc.target, testGOOS)
+			opts := baseOptions(newReleaseServer(t, tc.target, assets), writeTargetBinary(t, "OLD"))
+			opts.CurrentVersion, opts.TargetVersion = tc.current, tc.target
+			if tc.target == stable && !tc.stays {
+				opts.ReleaseKeyringHex = strings.Repeat("ab", 32) + "," + opts.ReleaseKeyringHex
+			}
+			cmd := &cobra.Command{}
+			var out strings.Builder
+			cmd.SetOut(&out)
+			cmd.SetIn(strings.NewReader("y\n"))
+			if err := runCommand(context.Background(), cmd, opts, false); err != nil {
+				t.Fatalf("runCommand: %v\n%s", err, out.String())
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(out.String(), want) {
+					t.Fatalf("output %q is missing %q", out.String(), want)
+				}
+			}
+			if strings.Contains(out.String(), "on Stable now") == tc.stays {
+				t.Fatalf("wrong channel message: %q", out.String())
+			}
+			if tc.current == "3.9.0" && (strings.Contains(out.String(), "(Stable)") || strings.Contains(out.String(), "Preview")) {
+				t.Fatalf("a Stable install was shown channel words: %q", out.String())
+			}
+		})
 	}
 }

@@ -51,7 +51,8 @@ available for rollback. When downgrading to a release that predates the update c
 the downgraded binary and prints the manual recovery command.
 
 A Preview build (X.Y.Z-preview.N) updates to the newest Preview, or to a Stable
-release once that is newer. A Stable build only ever updates to Stable releases.
+release once that is newer. A Stable build only ever updates to Stable releases,
+and can't be switched to a Preview.
 
 Examples:
   pipelock update --check              # report current vs latest, change nothing
@@ -103,7 +104,7 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 		if err != nil {
 			return emitErr(cmd, opts, st, err)
 		}
-		msg := fmt.Sprintf("Current: %s\nLatest:  %s", display(st.CurrentVersion), display(st.LatestVersion))
+		msg := fmt.Sprintf("Current: %s\nLatest:  %s", labeled(opts, st.CurrentVersion), labeled(opts, st.LatestVersion))
 		if st.UpdateAvailable {
 			msg += "\nAn update is available. Run `pipelock update` to install it."
 		} else {
@@ -122,7 +123,7 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 				return emit(cmd, opts, pre, "You are running the latest release. Nothing to do.")
 			}
 			if !confirm(cmd, fmt.Sprintf("Update Pipelock from %s to %s? [y/N]: ",
-				display(pre.CurrentVersion), display(pre.LatestVersion))) {
+				labeled(opts, pre.CurrentVersion), labeled(opts, pre.LatestVersion))) {
 				return emit(cmd, opts, pre, "Update cancelled.")
 			}
 			opts.confirmedVersion = pre.LatestVersion
@@ -134,8 +135,24 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 			}
 			return emitErr(cmd, opts, st, err)
 		}
-		msg := fmt.Sprintf("Updated to %s. Previous binary saved at %s.", display(st.LatestVersion), st.BackupPath)
+		msg := fmt.Sprintf("Updated to %s. Previous binary saved at %s.", labeled(opts, st.LatestVersion), st.BackupPath)
+		if cliutil.IsPreviewVersion(opts.CurrentVersion) && !cliutil.IsPreviewVersion(st.LatestVersion) {
+			msg += "\nThis install is on Stable now and won't be offered Previews."
+		}
 		return emit(cmd, opts, st, msg)
+	}
+}
+
+// labeled is display plus the channel, for an install that can see both. A
+// Stable install only ever sees Stable releases, so its output stays plain.
+func labeled(opts *Options, v string) string {
+	switch {
+	case !cliutil.IsPreviewVersion(opts.CurrentVersion):
+		return display(v)
+	case cliutil.IsPreviewVersion(v):
+		return display(v) + " (Preview)"
+	default:
+		return display(v) + " (Stable)"
 	}
 }
 

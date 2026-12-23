@@ -37,6 +37,29 @@ func IsProductReleaseTag(tag string) bool {
 	return len(tag) <= MaxProductReleaseVersionLength+1 && productReleaseTagRE.MatchString(tag)
 }
 
+// IsPreviewVersion reports whether version (with or without a leading "v") is a
+// public Preview build: X.Y.Z-preview.N where N is a SemVer numeric identifier.
+func IsPreviewVersion(version string) bool {
+	v := strings.TrimSpace(version)
+	if v == "" || !IsProductReleaseTag("v"+strings.TrimPrefix(v, "v")) {
+		return false
+	}
+	_, prerelease, found := strings.Cut(v, "-")
+	if !found {
+		return false
+	}
+	num, ok := strings.CutPrefix(prerelease, "preview.")
+	if !ok || num == "" || (len(num) > 1 && num[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 // HasExactBuildIdentity reports whether the running binary has both a
 // deliberately stamped version and source revision. Build-derived display
 // versions are useful for diagnostics, but they are not an artifact identity

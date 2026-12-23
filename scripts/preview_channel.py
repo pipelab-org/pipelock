@@ -249,7 +249,7 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
         draft = mine[0]
     else:
         draft = gh.send("POST", "releases", {
-            "tag_name": tag, "target_commitish": sha, "name": tag, "body": notes,
+            "tag_name": tag, "target_commitish": sha, "name": f"Preview {tag[1:]} (test build, not a Stable release)", "body": notes,
             "draft": True, "prerelease": True, "make_latest": "false"})
     if draft.get("target_commitish") != sha:
         raise Refused(f"the draft for {tag} is for {draft.get('target_commitish')}")

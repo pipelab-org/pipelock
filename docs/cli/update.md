@@ -35,9 +35,9 @@ pipelock update --insecure-skip-signature   # deprecated no-op (native signature
 
 ## Preview builds
 
-A Stable install follows Stable releases only. It is never offered a [Preview](../guides/preview-builds.md), and naming one with `--version` fails the signature check, because Stable binaries don't trust the Preview key.
+A Stable install follows Stable releases only. It is never offered a [Preview](../guides/preview-builds.md), and naming one with `--version` stops with a link to the guide. Stable binaries don't trust the Preview key, so they couldn't install it anyway.
 
-An install that is already a Preview follows whichever is newest, the next Preview or a Stable release, and trusts both keys. Once it installs a Stable release it is a Stable install again.
+An install that is already a Preview follows whichever is newest, the next Preview or a Stable release, and trusts both keys. It labels each version `(Preview)` or `(Stable)`. Once it installs a Stable release it is a Stable install again.
 
 ## Verification chain
 

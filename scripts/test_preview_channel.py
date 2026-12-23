@@ -196,6 +196,7 @@ class Publish(unittest.TestCase):
         rel = gh.rels[0]
         self.assertEqual((rel["draft"], rel["prerelease"], gh.tags[TAG], gh.latest), (False, True, SHA, "v3.9.0"))
         self.assertEqual(len(rel["assets"]), 8)
+        self.assertIn(f"Preview {TAG[1:]} (test build, not a Stable release)", [r.get("name") for r in gh.rels])
 
     def test_stopped_anywhere_nothing_is_public_and_a_rerun_finishes(self):
         for step in ("create", "upload", "go-public"):
