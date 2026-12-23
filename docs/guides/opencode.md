@@ -43,6 +43,8 @@ it cannot safely normalize (for example one still carrying a `headers` field
 outside the wrapped command) is refused with a message identifying the file
 and entry, and nothing is changed.
 
+The installer refuses an entry with a non-empty `oauth` object or `oauth: true`. It converts other remote entries, including one with an empty `oauth` object. If it can't pass one of an entry's headers through, such as `Accept`, it prints a warning and leaves that entry unwrapped, so read the warnings before you rely on a server being scanned. A server that uses the client's own sign-in can no longer sign in once converted. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 After restarting OpenCode, use `opencode mcp list` and a harmless tool action
 to confirm the server connects. A rewritten config does not by itself prove an
 MCP connection.

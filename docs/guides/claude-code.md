@@ -133,8 +133,7 @@ Wrap each MCP server independently:
 
 ### Remote MCP Servers (Streamable HTTP)
 
-For MCP servers accessible over HTTP (e.g., hosted services, Docker containers),
-use `--upstream` instead of `--`:
+If the client signs in to the server itself, as with most hosted OAuth servers, go to [Remote MCP servers that use the client's own sign-in](#remote-mcp-servers-that-use-the-clients-own-sign-in). For a server that accepts a static token or needs no sign-in, use `--upstream` instead of `--`:
 
 ```json
 {
@@ -144,7 +143,7 @@ use `--upstream` instead of `--`:
       "args": [
         "mcp", "proxy",
         "--config", "pipelock.yaml",
-        "--upstream", "http://localhost:8080/mcp"
+        "--upstream", "https://mcp.vendor.example/mcp"
       ]
     }
   }
@@ -155,6 +154,31 @@ Pipelock bridges Claude Code's stdio transport to the upstream HTTP server,
 applying the same bidirectional scanning as subprocess mode. Session IDs are
 tracked automatically, and a GET SSE stream is opened for server-initiated
 messages when the server supports it.
+
+If the server accepts a static bearer token you supply, add `--header-file` with the path to a private file containing one `Authorization: Bearer <token>` line. On Unix, set the file mode to `0600`.
+
+#### Remote MCP servers that use the client's own sign-in
+
+Keep the server's HTTPS URL configured directly in the client so it can sign in with OAuth. Start `pipelock run --config pipelock.yaml` with [TLS interception configured](tls-interception.md). Then launch the client and sign in as usual.
+
+```sh
+pipelock exec --config pipelock.yaml --require-intercept -- claude
+```
+
+For another client, replace `claude` with the command that starts it. See [pipelock exec](../cli/exec.md) for proxy and CA trust settings. If Pipelock logs an entropy block on the authorization request's `state` or `nonce` parameter, see [exact OAuth authorization endpoint grants](../configuration.md#fetch-proxy). A separate browser uses its own proxy and CA settings.
+
+| | Native HTTPS through the intercepting proxy | `mcp proxy --upstream` |
+|---|---|---|
+| Sign-in | The client handles OAuth. | Pipelock sends the static headers you supply. The client sees a local stdio server and its remote OAuth flow never starts. |
+| Scanned | HTTP request headers and bodies for secrets, and responses for prompt injection, according to your HTTP settings. This includes tool arguments in the request body. | MCP tool arguments, results and tool descriptions, with MCP tool policy and other [MCP checks](transport-modes.md#mcp-http-proxy-pipelock-mcp-proxy---upstream-url) as configured. |
+| Outside these checks | The dedicated `mcp_input_scanning`, `mcp_tool_scanning` and `mcp_tool_policy` checks do not run. Configured [MCP HTTP taint rules](../configuration.md#taint-aware-policy-escalation-v21) can classify calls by method and tool. | The client's other HTTP traffic, such as model requests, is outside this wrapper. |
+| Signed receipt for a call | Names the HTTPS destination (scheme, host and port), HTTP method and verdict. The legacy outcome also records HTTP status and response bytes. | Names the MCP tool and verdict. V3 also records the MCP method and JSON-RPC request ID. |
+
+Pipelock writes signed receipts only when a [recorder directory and signing key](flight-recorder.md) are configured. Call receipts do not include the tool arguments. The intercepted HTTP receipt has no ID from the remote service's records. Use time and destination to match records, and treat the match as approximate.
+
+If you put model hosts in `tls_interception.passthrough_domains`, those requests stay encrypted through Pipelock, so it cannot scan their request or response bodies. TLS interception starts off in both the defaults and the Claude Code preset. When enabled, the built-in passthrough list contains only `*.googlevideo.com`, and the Claude Code preset starts with an empty list.
+
+Programs that ignore the proxy settings can connect directly. See [pipelock contain](../contain-cli.md) for operating-system enforcement on supported Linux setups.
 
 ## HTTP Fetch Proxy Mode
 
