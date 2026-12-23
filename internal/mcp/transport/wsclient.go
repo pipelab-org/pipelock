@@ -103,6 +103,9 @@ func NewWSClientWithDialer(ctx context.Context, rawURL string, dialContext func(
 			// connection. Read headers only and not for long, so neither an
 			// open body nor unfinished headers can delay the refusal.
 			_ = dialed.SetReadDeadline(time.Now().Add(wsRefusalHeaderWait))
+			if ctx.Err() != nil {
+				return // the caller gave up, and this extended its cutoff
+			}
 			reader := textproto.NewReader(bufio.NewReader(io.LimitReader(raw, maxWSRefusalHeader)))
 			if _, err := reader.ReadLine(); err != nil {
 				return
