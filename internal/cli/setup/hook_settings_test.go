@@ -365,6 +365,22 @@ func TestClaudeHooksDisabledBy(t *testing.T) {
 	}
 }
 
+func TestClaudeHooksDisabledByUnreadableDropIns(t *testing.T) {
+	dropIns := filepath.Join(filepath.Dir(setClaudeManagedSettings(t)), "managed-settings.d")
+	isolateHome(t)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Chdir(t.TempDir())
+	if err := os.Mkdir(dropIns, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadDir(dropIns); err == nil {
+		t.Skip("this user can read a folder without permission")
+	}
+	if source, unread := claudeHooksDisabledBy(); source != "" || unread != dropIns {
+		t.Fatalf("disabled by %q, unread %q, want %q", source, unread, dropIns)
+	}
+}
+
 // Claude Code reads its user settings from CLAUDE_CONFIG_DIR when that is set.
 func TestClaudeHookFailurePolicyMovedConfig(t *testing.T) {
 	setClaudeManagedSettings(t)

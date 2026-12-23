@@ -122,11 +122,21 @@ var claudeManagedSettingsPath = func() string {
 // claudeHooksDisabledBy names a settings file that sets disableAllHooks. Claude
 // Code decides which of its files wins, and may reject one; doctor only points
 // at the setting: https://code.claude.com/docs/en/settings#settings-precedence
-// unread names a file that could hold the setting but couldn't be read.
+// unread names a file or folder that could hold the setting but couldn't be
+// read.
 func claudeHooksDisabledBy() (source, unread string) {
 	managed := claudeManagedSettingsPath()
-	paths, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(managed, ".json")+".d", "*.json"))
-	paths = append(paths, managed)
+	paths := []string{managed}
+	dropIns := strings.TrimSuffix(managed, ".json") + ".d"
+	entries, err := os.ReadDir(dropIns)
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		unread = dropIns
+	}
+	for _, entry := range entries {
+		if filepath.Ext(entry.Name()) == ".json" {
+			paths = append(paths, filepath.Join(dropIns, entry.Name()))
+		}
+	}
 	if dir, err := claudeSettingsDir(true); err == nil {
 		paths = append(paths, filepath.Join(dir, "settings.local.json"), filepath.Join(dir, "settings.json"))
 	}
