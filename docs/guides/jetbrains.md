@@ -90,6 +90,9 @@ values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
 `pipelock mcp proxy --upstream <url> --header-file <path>`.
 
+If a server uses the client's own sign-in, run `pipelock jetbrains install --skip-server NAME` to keep it native or restore its original entry.
+Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
+
 ## Limitations
 
 - **Header passthrough:** the installer cannot wrap HTTP/SSE servers that send

@@ -49,6 +49,7 @@ func continueInstallCmd() *cobra.Command {
 	cmd.Flags().StringVar(&mcpDir, "mcp-dir", "", "path to standalone MCP block directory (default ~/.continue/mcpServers)")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show changes without modifying files")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file for --config passthrough")
+	addSkipServerFlag(cmd)
 	return cmd
 }
 
@@ -124,10 +125,11 @@ func runContinue(cmd *cobra.Command, path, mcpDir string, dryRun bool, configFil
 		}
 	}
 	sort.Strings(targets[1:])
+	native := newNativeServers(cmd)
 	plans := make([]continuePlan, 0, len(targets))
 	var warnings strings.Builder
 	for _, target := range targets {
-		plan, err := planContinueFile(target, exe, configFile, remove)
+		plan, err := planContinueFile(target, exe, configFile, remove, native)
 		if err != nil {
 			return err
 		}
@@ -136,11 +138,15 @@ func runContinue(cmd *cobra.Command, path, mcpDir string, dryRun bool, configFil
 			plans = append(plans, plan)
 		}
 	}
+	if err := native.validate(); err != nil {
+		return err
+	}
 	_, _ = fmt.Fprint(cmd.ErrOrStderr(), warnings.String())
 	if dryRun {
 		for _, plan := range plans {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would write to %s:\n%s", plan.path, plan.output)
 		}
+		native.report(cmd, true)
 		return nil
 	}
 	for _, plan := range plans {
@@ -156,6 +162,7 @@ func runContinue(cmd *cobra.Command, path, mcpDir string, dryRun bool, configFil
 		verb = "Unwrapped"
 	}
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "%s Continue MCP servers in %d file(s)\n", verb, len(plans))
+	native.report(cmd, false)
 	return nil
 }
 
@@ -174,7 +181,7 @@ type continueEntryRewrite struct {
 
 var encodeContinueDocument = marshalContinueDocument
 
-func planContinueFile(path, exe, configFile string, remove bool) (continuePlan, error) {
+func planContinueFile(path, exe, configFile string, remove bool, native *nativeServers) (continuePlan, error) {
 	data, err := os.ReadFile(filepath.Clean(path))
 	if errors.Is(err, os.ErrNotExist) {
 		return continuePlan{path: path}, nil
@@ -215,13 +222,27 @@ func planContinueFile(path, exe, configFile string, remove bool) (continuePlan, 
 		}
 		name := continueServerName(server, i)
 		var result map[string]interface{}
-		if remove {
+		entryName, named := server["name"].(string)
+		if named {
+			native.add(entryName)
+		}
+		switch {
+		case named && native.skip(entryName):
+			restore, restoreErr := shouldRestoreNativeServer(entryName, server)
+			if restoreErr != nil {
+				return continuePlan{}, restoreErr
+			}
+			if !restore {
+				continue
+			}
+			result, err = unwrapMCPServer(server)
+		case remove:
 			if !isRestorableWrapper(server) {
 				warnUnrestorableWrapper(&warnings, name, server)
 				continue
 			}
 			result, err = unwrapMCPServer(server)
-		} else {
+		default:
 			if err := validateContinueHeaders(server); err != nil {
 				return continuePlan{}, fmt.Errorf("%s mcpServers[%d]: %w", path, i, err)
 			}
@@ -230,6 +251,11 @@ func planContinueFile(path, exe, configFile string, remove bool) (continuePlan, 
 			}
 			warnForeignWrapper(&warnings, name, server)
 			result, err = wrapContinueServer(server, exe, configFile)
+			if native != nil && err == nil {
+				meta, _ := result[mcpFieldPipelock].(map[string]interface{})
+				url, _ := meta["original_url"].(string)
+				native.wrappedRemote = native.wrappedRemote || url != ""
+			}
 		}
 		if err != nil {
 			return continuePlan{}, fmt.Errorf("%s mcpServers[%d]: %w", path, i, err)

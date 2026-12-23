@@ -41,6 +41,9 @@ it cannot safely normalize (for example one still carrying a `headers` field
 outside the wrapped command) is refused with a message identifying the file
 and entry, and nothing is changed.
 
+If a server uses the client's own sign-in, run `pipelock opencode install --skip-server NAME` to keep it native or restore its original entry.
+Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
+
 After restarting OpenCode, use `opencode mcp list` and a harmless tool action
 to confirm the server connects. A rewritten config does not by itself prove an
 MCP connection.

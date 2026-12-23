@@ -197,6 +197,7 @@ Non-server fields (inputs, sandbox) are preserved.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file for --config passthrough")
 
+	addSkipServerFlag(cmd)
 	return cmd
 }
 
@@ -306,12 +307,25 @@ func runVscodeInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 		}
 	}
 
-	// Wrap each server through pipelock.
+	native := newNativeServers(cmd)
+	native.addEntries(mcpCfg.Servers)
+	if err := native.validate(); err != nil {
+		return err
+	}
+
+	nativeCleanup, restoredNative, err := restoreNamedServers(native, mcpCfg.Servers, targetPath, unwrapSharedVscodeServer)
+	if err != nil {
+		return err
+	}
+
 	wrapped := 0
 	skipped := 0
 	var sidecarOps []sidecarOp
 	var legacyCleanupOps []sidecarOp
 	for name, server := range mcpCfg.Servers {
+		if native.skip(name) {
+			continue
+		}
 		var oldPlan *sharedmcpwrap.SidecarOp
 		if isWrappedBySelf(server) {
 			meta, ok, metaErr := sharedmcpwrap.ParseMeta(server)
@@ -377,7 +391,13 @@ func runVscodeInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 		if oldPlan != nil && (!sameSidecarPath || deferLegacyDelete) {
 			legacyCleanupOps = append(legacyCleanupOps, sidecarOp{kind: sidecarOpDelete, path: oldPlan.Path()})
 		}
+		native.wrappedRemote = native.wrappedRemote || meta.OriginalURL != ""
 		wrapped++
+	}
+
+	if len(native.requested) != 0 && wrapped == 0 && !restoredNative {
+		native.report(cmd, dryRun)
+		return nil
 	}
 
 	// Marshal result, preserving unknown top-level fields.
@@ -392,6 +412,7 @@ func runVscodeInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 		// preview already references the deterministic sidecar path so the
 		// operator can see what would land where.
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would write to %s (%d wrapped, %d already wrapped):\n%s", targetPath, wrapped, skipped, output)
+		native.report(cmd, true)
 		return nil
 	}
 
@@ -421,14 +442,15 @@ func runVscodeInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 	if err := vscodeAtomicWrite(targetPath, output, targetDir); err != nil {
 		return errors.Join(err, rollbackSidecarWrites(sidecarOps))
 	}
-	if err := applySidecarOps(legacyCleanupOps); err != nil {
-		return fmt.Errorf("configuration updated, but removing a legacy header sidecar failed; remove it manually and retry: %w", err)
+	if err := applySidecarOps(append(legacyCleanupOps, nativeCleanup...)); err != nil {
+		return fmt.Errorf("configuration updated, but removing a header sidecar failed; remove it manually and retry: %w", err)
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrapped %d server(s) in %s (%d already wrapped)\n", wrapped, targetPath, skipped)
 	if wrapped > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restart VS Code to activate pipelock scanning.\n")
 	}
+	native.report(cmd, false)
 	return nil
 }
 
@@ -466,21 +488,15 @@ func runVscodeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 			continue
 		}
 
-		restored, sharedPlan, err := sharedmcpwrap.UnwrapServer(server, targetPath, name)
+		restored, plan, err := unwrapSharedVscodeServer(server, targetPath, name)
 		if err != nil {
 			_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "warning: could not unwrap %q: %v\n", name, err)
 			continue
 		}
 
 		mcpCfg.Servers[name] = restored
-		if sharedPlan != nil {
-			plan := sidecarOp{path: sharedPlan.Path(), body: sharedPlan.Body()}
-			if sharedPlan.IsWrite() {
-				plan.kind = sidecarOpWrite
-			} else {
-				plan.kind = sidecarOpDelete
-			}
-			sidecarOps = append(sidecarOps, plan)
+		if plan != nil {
+			sidecarOps = append(sidecarOps, *plan)
 		}
 		unwrapped++
 	}
@@ -532,6 +548,18 @@ const (
 	mcpFlagHeader     = "--header"
 	mcpFlagHeaderFile = "--header-file"
 )
+
+func unwrapSharedVscodeServer(server map[string]interface{}, targetPath, name string) (map[string]interface{}, *sidecarOp, error) {
+	restored, sharedPlan, err := sharedmcpwrap.UnwrapServer(server, targetPath, name)
+	if err != nil || sharedPlan == nil {
+		return restored, nil, err
+	}
+	plan := &sidecarOp{kind: sidecarOpDelete, path: sharedPlan.Path(), body: sharedPlan.Body()}
+	if sharedPlan.IsWrite() {
+		plan.kind = sidecarOpWrite
+	}
+	return restored, plan, nil
+}
 
 // isVscodeHTTPType returns true for server types that use URL-based upstream
 // (anything that is not stdio).

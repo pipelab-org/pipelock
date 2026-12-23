@@ -93,6 +93,7 @@ modification. Non-server fields are preserved.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file for --config passthrough")
 
+	addSkipServerFlag(cmd)
 	return cmd
 }
 
@@ -167,10 +168,24 @@ func runClineInstall(cmd *cobra.Command, override string, dryRun bool, configFil
 		}
 	}
 
+	native := newNativeServers(cmd)
+	native.addEntries(mcpCfg.Servers)
+	if err := native.validate(); err != nil {
+		return err
+	}
+
+	nativeCleanup, restoredNative, err := restoreNamedServers(native, mcpCfg.Servers, targetPath, unwrapVscodeServer)
+	if err != nil {
+		return err
+	}
+
 	wrapped := 0
 	skipped := 0
 	var sidecarOps []sidecarOp
 	for name, server := range mcpCfg.Servers {
+		if native.skip(name) {
+			continue
+		}
 		if isWrappedBySelf(server) {
 			skipped++
 			continue
@@ -200,7 +215,13 @@ func runClineInstall(cmd *cobra.Command, override string, dryRun bool, configFil
 		if plan != nil {
 			sidecarOps = append(sidecarOps, *plan)
 		}
+		native.wrappedRemote = native.wrappedRemote || meta.OriginalURL != ""
 		wrapped++
+	}
+
+	if len(native.requested) != 0 && wrapped == 0 && !restoredNative {
+		native.report(cmd, dryRun)
+		return nil
 	}
 
 	output, err := marshalClineConfig(existingData, mcpCfg)
@@ -212,6 +233,7 @@ func runClineInstall(cmd *cobra.Command, override string, dryRun bool, configFil
 		// Dry-run is read-only: do not write the canonical config AND do not
 		// write any sidecar.
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would write to %s (%d wrapped, %d already wrapped):\n%s", targetPath, wrapped, skipped, output)
+		native.report(cmd, true)
 		return nil
 	}
 
@@ -240,10 +262,15 @@ func runClineInstall(cmd *cobra.Command, override string, dryRun bool, configFil
 		return errors.Join(err, rollbackSidecarWrites(sidecarOps))
 	}
 
+	if err := applySidecarOps(nativeCleanup); err != nil {
+		return fmt.Errorf("configuration was restored but sidecar cleanup failed: %w", err)
+	}
+
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrapped %d server(s) in %s (%d already wrapped)\n", wrapped, targetPath, skipped)
 	if wrapped > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restart Cline to activate pipelock scanning.\n")
 	}
+	native.report(cmd, false)
 	return nil
 }
 

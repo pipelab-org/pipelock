@@ -1,0 +1,119 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package setup
+
+import (
+	"fmt"
+	"maps"
+	"slices"
+	"strings"
+
+	"github.com/spf13/cobra"
+)
+
+const skipServerFlag = "skip-server"
+
+func addSkipServerFlag(cmd *cobra.Command) {
+	cmd.Flags().StringArray(skipServerFlag, nil, "leave a named MCP server native (repeatable)")
+}
+
+type nativeServers struct {
+	requested     map[string]bool
+	available     map[string]bool
+	wrappedRemote bool
+}
+
+func newNativeServers(cmd *cobra.Command) *nativeServers {
+	names, _ := cmd.Flags().GetStringArray(skipServerFlag)
+	s := &nativeServers{requested: make(map[string]bool), available: make(map[string]bool)}
+	for _, name := range names {
+		s.requested[name] = true
+	}
+	return s
+}
+
+func (s *nativeServers) add(name string) {
+	if s != nil && len(s.requested) != 0 {
+		s.available[name] = true
+	}
+}
+
+func (s *nativeServers) skip(name string) bool {
+	return s != nil && s.requested[name]
+}
+
+func (s *nativeServers) validate() error {
+	for _, name := range slices.Sorted(maps.Keys(s.requested)) {
+		if !s.available[name] {
+			available := "(none)"
+			if len(s.available) > 0 {
+				names := slices.Sorted(maps.Keys(s.available))
+				for i, choice := range names {
+					names[i] = fmt.Sprintf("%q", choice)
+				}
+				available = strings.Join(names, ", ")
+			}
+			return fmt.Errorf("--%s: unknown server %q (available servers: %s)", skipServerFlag, name, available)
+		}
+	}
+	return nil
+}
+
+func (s *nativeServers) report(cmd *cobra.Command, dryRun bool) {
+	for _, name := range slices.Sorted(maps.Keys(s.requested)) {
+		if dryRun {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would leave server %q native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", name)
+		} else {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Server %q left native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", name)
+		}
+	}
+	if s.wrappedRemote {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "If a remote server uses the client's own sign-in, rerun install with --%s NAME.\n", skipServerFlag)
+	}
+}
+
+type nativeServerUnwrap func(map[string]interface{}, string, string) (map[string]interface{}, *sidecarOp, error)
+
+func restoreNamedServers(s *nativeServers, servers map[string]map[string]interface{}, path string, unwrap nativeServerUnwrap) ([]sidecarOp, bool, error) {
+	var cleanup []sidecarOp
+	changed := false
+	for name, server := range servers {
+		if !s.skip(name) {
+			continue
+		}
+		restore, err := shouldRestoreNativeServer(name, server)
+		if err != nil {
+			return nil, false, err
+		}
+		if !restore {
+			continue
+		}
+		restored, op, err := unwrap(server, path, name)
+		if err != nil {
+			return nil, false, fmt.Errorf("restoring server %q: %w", name, err)
+		}
+		servers[name] = restored
+		changed = true
+		if op != nil {
+			cleanup = append(cleanup, *op)
+		}
+	}
+	return cleanup, changed, nil
+}
+
+func shouldRestoreNativeServer(name string, server map[string]interface{}) (bool, error) {
+	if classifyWrapper(server) == stateNotWrapper {
+		return false, nil
+	}
+	if !isRestorableWrapper(server) {
+		return false, fmt.Errorf("restoring server %q: wrapper is missing restoration metadata", name)
+	}
+	return true, nil
+}
+
+func (s *nativeServers) addEntries(servers map[string]map[string]interface{}) {
+	for name := range servers {
+		s.add(name)
+	}
+}

@@ -22,6 +22,9 @@ The proxy refuses code-loading and other blocked target names at startup, includ
 
 ## Remote servers with headers
 
+If a server uses the client's own sign-in, run `pipelock vscode install --skip-server NAME` to keep it native or restore its original entry.
+Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
+
 An HTTP or SSE server's `headers` map is validated at install time, not at launch: an empty or non-string header value, a header name with invalid characters, or a value with invalid characters (control characters other than tab) fails the install with an error naming the header, rather than surfacing only after the agent starts. Headers that VS Code's own HTTP/SSE transport manages (`Content-Type`, `Accept`, `Mcp-Session-Id`, `Content-Length`, `Transfer-Encoding`, `Host`) are refused, because they cannot be passed through.
 
 A header value that contains a VS Code substitution (`${...}`) is carried the same way as `env`, with `--header-carrier <Header>=<CARRIER>`, so VS Code still resolves it at launch. Every other valid header is written to an operator-private (`0700`) sidecar file, one `Key: Value` line per header, and the wrapped server's launch args add `--header-file` pointing at it. The original `url` and `headers` are preserved in the `_pipelock` metadata so `remove` can restore them.

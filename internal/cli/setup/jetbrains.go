@@ -78,6 +78,7 @@ servers are skipped (idempotent). A .bak backup is created before modification.`
 	cmd.Flags().StringVar(&workspace, "workspace", "", "workspace path for sandbox mode")
 	cmd.Flags().BoolVar(&quiet, "quiet", false, "suppress config provenance output")
 
+	addSkipServerFlag(cmd)
 	return cmd
 }
 
@@ -156,9 +157,23 @@ func runJetbrainsInstall(cmd *cobra.Command, global, project, dryRun bool, confi
 		return err
 	}
 
+	native := newNativeServers(cmd)
+	native.addEntries(cfg.Servers)
+	if err := native.validate(); err != nil {
+		return err
+	}
+
+	_, restoredNative, err := restoreNamedServers(native, cfg.Servers, targetPath, unwrapJetbrainsServer)
+	if err != nil {
+		return err
+	}
+
 	wrapped := 0
 	skipped := 0
 	for name, server := range cfg.Servers {
+		if native.skip(name) {
+			continue
+		}
 		if isWrappedBySelf(server) {
 			skipped++
 			continue
@@ -183,7 +198,13 @@ func runJetbrainsInstall(cmd *cobra.Command, global, project, dryRun bool, confi
 		newServer["_pipelock"] = metaMap
 
 		cfg.Servers[name] = newServer
+		native.wrappedRemote = native.wrappedRemote || meta.OriginalURL != ""
 		wrapped++
+	}
+
+	if len(native.requested) != 0 && wrapped == 0 && !restoredNative {
+		native.report(cmd, dryRun)
+		return nil
 	}
 
 	output, err := marshalMCPConfig(originalData, cfg, junieServersKey)
@@ -193,6 +214,7 @@ func runJetbrainsInstall(cmd *cobra.Command, global, project, dryRun bool, confi
 
 	if dryRun {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would write to %s (%d wrapped, %d already wrapped):\n%s", targetPath, wrapped, skipped, output)
+		native.report(cmd, true)
 		return nil
 	}
 
@@ -217,7 +239,13 @@ func runJetbrainsInstall(cmd *cobra.Command, global, project, dryRun bool, confi
 	if wrapped > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restart your JetBrains IDE to activate pipelock scanning.\n")
 	}
+	native.report(cmd, false)
 	return nil
+}
+
+func unwrapJetbrainsServer(server map[string]interface{}, _, _ string) (map[string]interface{}, *sidecarOp, error) {
+	restored, err := unwrapMCPServer(server)
+	return restored, nil, err
 }
 
 func runJetbrainsRemove(cmd *cobra.Command, global, project, dryRun bool) error {

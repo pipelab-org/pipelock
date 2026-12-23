@@ -114,6 +114,9 @@ pipelock spawned as a stdio-to-HTTP bridge via `--upstream`:
 }
 ```
 
+If a server uses the client's own sign-in, run `pipelock zed install --skip-server NAME` to keep it native or restore its original entry.
+Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
+
 Credential-bearing `headers` blocks (e.g. `Authorization: Bearer ...`) land
 in a 0o600 header-sidecar file referenced via `--header-file`, so header
 values never appear in `/proc/<pid>/cmdline`.

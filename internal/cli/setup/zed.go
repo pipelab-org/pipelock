@@ -108,6 +108,7 @@ fields in settings.json are preserved.`,
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file for --config passthrough")
 
+	addSkipServerFlag(cmd)
 	return cmd
 }
 
@@ -293,8 +294,12 @@ func runZedInstall(cmd *cobra.Command, override string, dryRun bool, configFile 
 	if err != nil {
 		return err
 	}
+	native := newNativeServers(cmd)
 	paths := targets.existingPaths
 	if override == "" && len(paths) == 0 {
+		if err := native.validate(); err != nil {
+			return err
+		}
 		// Default discovery with no file present: name every path we probed
 		// so the operator can decide whether to point --path at a custom
 		// location, install Zed in a different channel, or bootstrap one
@@ -318,24 +323,47 @@ func runZedInstall(cmd *cobra.Command, override string, dryRun bool, configFile 
 
 	configFile = discoverConfigForWrap(cmd, configFile)
 
-	for _, targetPath := range paths {
-		if err := installZedPath(cmd, targetPath, exe, configFile, dryRun); err != nil {
+	files := make([]zedTarget, 0, len(paths))
+	for _, path := range paths {
+		cfg, data, err := readZedConfig(path)
+		if err != nil {
+			return err
+		}
+		native.addEntries(cfg.Servers)
+		files = append(files, zedTarget{path: path, config: cfg, data: data})
+	}
+	if err := native.validate(); err != nil {
+		return err
+	}
+	for _, file := range files {
+		if err := installZedPath(cmd, file, exe, configFile, dryRun, native); err != nil {
 			return err
 		}
 	}
+	native.report(cmd, dryRun)
 	return nil
 }
 
-func installZedPath(cmd *cobra.Command, targetPath, exe, configFile string, dryRun bool) error {
-	cfg, existingData, parseErr := readZedConfig(targetPath)
-	if parseErr != nil {
-		return parseErr
+type zedTarget struct {
+	path   string
+	config *mcpConfig
+	data   []byte
+}
+
+func installZedPath(cmd *cobra.Command, file zedTarget, exe, configFile string, dryRun bool, native *nativeServers) error {
+	targetPath, cfg, existingData := file.path, file.config, file.data
+	nativeCleanup, restoredNative, err := restoreNamedServers(native, cfg.Servers, targetPath, unwrapVscodeServer)
+	if err != nil {
+		return err
 	}
 
 	wrapped := 0
 	skipped := 0
 	var sidecarOps []sidecarOp
 	for name, server := range cfg.Servers {
+		if native.skip(name) {
+			continue
+		}
 		if isWrappedBySelf(server) {
 			skipped++
 			continue
@@ -365,7 +393,12 @@ func installZedPath(cmd *cobra.Command, targetPath, exe, configFile string, dryR
 		if plan != nil {
 			sidecarOps = append(sidecarOps, *plan)
 		}
+		native.wrappedRemote = native.wrappedRemote || meta.OriginalURL != ""
 		wrapped++
+	}
+
+	if len(native.requested) != 0 && wrapped == 0 && !restoredNative {
+		return nil
 	}
 
 	output, err := marshalMCPConfig(existingData, cfg, zedServersKey)
@@ -399,6 +432,10 @@ func installZedPath(cmd *cobra.Command, targetPath, exe, configFile string, dryR
 
 	if err := vscodeAtomicWrite(targetPath, output, targetDir); err != nil {
 		return errors.Join(err, rollbackSidecarWrites(sidecarOps))
+	}
+
+	if err := applySidecarOps(nativeCleanup); err != nil {
+		return fmt.Errorf("configuration was restored but sidecar cleanup failed: %w", err)
 	}
 
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(),

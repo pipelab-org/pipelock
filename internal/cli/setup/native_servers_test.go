@@ -1,0 +1,204 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package setup
+
+import (
+	"bytes"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+
+	"github.com/spf13/cobra"
+	"gopkg.in/yaml.v3"
+)
+
+func TestInstallSkipServer(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, path, serverType string
+		command                     func() *cobra.Command
+	}{
+		{"cline", "mcpServers", "mcp.json", "", ClineCmd},
+		{"continue", "mcpServers", "config.yaml", "", ContinueCmd},
+		{"jetbrains", "mcpServers", ".junie/mcp/mcp.json", "http", JetbrainsCmd},
+		{"opencode", "mcp", "opencode.json", "remote", OpenCodeCmd},
+		{"vscode", "servers", ".vscode/mcp.json", "http", VscodeCmd},
+		{"zed", "context_servers", "settings.json", "", ZedCmd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			dir := chdirIsolated(t)
+			path := filepath.Join(dir, tc.path)
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			entry := `{"url":"https://mcp.vendor.example/mcp","extra":"preserve"`
+			if tc.serverType != "" {
+				entry += `,"type":"` + tc.serverType + `"`
+			}
+			entry += "}"
+			initial := []byte(`{"` + tc.key + `":{"Native":` + entry + `,"other":` + entry + "}}")
+			if tc.name == "continue" {
+				initial = []byte("mcpServers:\n  - " + strings.Replace(entry, "{", "{\"name\":\"Native\",", 1) +
+					"\n  - " + strings.Replace(entry, "{", "{\"name\":\"other\",", 1) + "\n")
+			}
+			if err := os.WriteFile(path, initial, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := func(verb string, args ...string) (string, error) {
+				t.Helper()
+				cmd := tc.command()
+				switch tc.name {
+				case "vscode", "jetbrains":
+					args = append(args, "--project")
+				default:
+					args = append(args, "--path", path)
+				}
+				cmd.SetArgs(append([]string{verb}, args...))
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				err := cmd.Execute()
+				return out.String(), err
+			}
+			mustRun := func(verb string, args ...string) string {
+				t.Helper()
+				out, err := run(verb, args...)
+				if err != nil {
+					t.Fatalf("%s %v: %v\n%s", verb, args, err, out)
+				}
+				return out
+			}
+			read := func() []byte {
+				t.Helper()
+				b, err := os.ReadFile(filepath.Clean(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
+			}
+			entries := func(b []byte) map[string]any {
+				t.Helper()
+				var root map[string]any
+				if err := yaml.Unmarshal(b, &root); err != nil {
+					t.Fatal(err)
+				}
+				if tc.name != "continue" {
+					return root[tc.key].(map[string]any)
+				}
+				byName := make(map[string]any)
+				for _, e := range root[tc.key].([]any) {
+					byName[e.(map[string]any)["name"].(string)] = e
+				}
+				return byName
+			}
+			flags := []string{"--skip-server", "Native"}
+			if out, err := run("install", "--skip-server", "native"); err == nil ||
+				!strings.Contains(err.Error(), `available servers: "Native", "other"`) || !bytes.Equal(initial, read()) {
+				t.Errorf("unknown name must list choices and leave the file alone. Output: %s, error: %v", out, err)
+			}
+			dryOutput := mustRun("install", append([]string{"--dry-run"}, flags...)...)
+			if !bytes.Equal(initial, read()) || !strings.Contains(dryOutput, "Native") {
+				t.Fatal("dry run should describe the exclusion without changing the file")
+			}
+			out := mustRun("install", flags...)
+			if !strings.Contains(out, "left native") || !strings.Contains(out, "does not scan") || strings.Count(out, "own sign-in") != 1 {
+				t.Errorf("missing coverage or sign-in guidance: %s", out)
+			}
+			wrapped := read()
+			want := entries(initial)
+			got := entries(wrapped)
+			if !reflect.DeepEqual(got["Native"], want["Native"]) || got["other"].(map[string]any)["_pipelock"] == nil {
+				t.Fatal("expected the named server to stay native and the other to be wrapped")
+			}
+			mustRun("install", flags...)
+			if !bytes.Equal(wrapped, read()) {
+				t.Fatal("second install changed the config")
+			}
+			mustRun("install")
+			fullyWrapped := read()
+			if entries(fullyWrapped)["Native"].(map[string]any)["_pipelock"] == nil {
+				t.Fatal("expected the native entry to be wrapped without the flag")
+			}
+			mustRun("install", "--dry-run", "--skip-server", "Native", "--skip-server", "other")
+			if !bytes.Equal(fullyWrapped, read()) {
+				t.Fatal("dry run restored a wrapper on disk")
+			}
+			mustRun("install", flags...)
+			if !reflect.DeepEqual(entries(read())["Native"], want["Native"]) {
+				t.Fatal("install did not restore the original named entry")
+			}
+			mustRun("remove")
+			if !reflect.DeepEqual(entries(read()), want) {
+				t.Fatal("remove did not restore the original entries")
+			}
+		})
+	}
+}
+
+func TestInstallSkipServerAcrossFiles(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		command func() *cobra.Command
+	}{
+		{"continue", ContinueCmd},
+		{"zed", ZedCmd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateHome(t)
+			project := chdirIsolated(t)
+			first, second := filepath.Join(project, ".zed/settings.json"), filepath.Join(home, ".config/zed/settings.json")
+			firstBody := `{"context_servers":{"other":{"url":"https://mcp.vendor.example/other"}}}`
+			secondBody := `{"context_servers":{"Native":{"url":"https://mcp.vendor.example/native"}}}`
+			args := []string{"install", "--skip-server", "Native"}
+			if tc.name == "continue" {
+				first, second = filepath.Join(project, "config.yaml"), filepath.Join(project, "mcpServers/block.yaml")
+				firstBody = "mcpServers:\n  - name: other\n    url: https://mcp.vendor.example/other\n"
+				secondBody = "mcpServers:\n  - name: Native\n    url: https://mcp.vendor.example/native\n"
+				args = append(args, "--path", first, "--mcp-dir", filepath.Dir(second))
+			}
+			for path, content := range map[string]string{first: firstBody, second: secondBody} {
+				if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			run := func(args []string) (string, error) {
+				t.Helper()
+				cmd := tc.command()
+				var out bytes.Buffer
+				cmd.SetArgs(args)
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				err := cmd.Execute()
+				return out.String(), err
+			}
+			read := func(path string) string {
+				t.Helper()
+				b, err := os.ReadFile(filepath.Clean(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return string(b)
+			}
+			if _, err := run(append(append([]string(nil), args...), "--skip-server", "missing")); err == nil ||
+				!strings.Contains(err.Error(), `available servers: "Native", "other"`) {
+				t.Fatalf("expected names from both files, got %v", err)
+			}
+			if read(first) != firstBody || read(second) != secondBody {
+				t.Fatal("unknown name modified a config")
+			}
+			out, err := run(args)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(read(first), "_pipelock") || read(second) != secondBody || strings.Count(out, "own sign-in") != 1 {
+				t.Fatalf("unexpected cross-file install: %s", out)
+			}
+		})
+	}
+}

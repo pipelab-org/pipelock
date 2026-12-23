@@ -515,7 +515,7 @@ func TestContinueInstall_WarnsForForeignAndUnrestorableWrappers(t *testing.T) {
 func TestPlanContinueFileNoServersAndMissing(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing.yaml")
-	plan, err := planContinueFile(missing, "/bin/pipelock", "", false)
+	plan, err := planContinueFile(missing, "/bin/pipelock", "", false, nil)
 	if err != nil || plan.exists {
 		t.Fatalf("missing file plan = %#v, %v", plan, err)
 	}
@@ -523,7 +523,7 @@ func TestPlanContinueFileNoServersAndMissing(t *testing.T) {
 	if err := os.WriteFile(path, []byte("models: []\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	plan, err = planContinueFile(path, "/bin/pipelock", "", false)
+	plan, err = planContinueFile(path, "/bin/pipelock", "", false, nil)
 	if err != nil || plan.changed {
 		t.Fatalf("no-server plan = %#v, %v", plan, err)
 	}
@@ -664,7 +664,7 @@ func TestPlanContinueFile_RejectsUnparseableEncodedOutput(t *testing.T) {
 		return []byte("[unterminated"), nil
 	}
 	t.Cleanup(func() { encodeContinueDocument = originalEncoder })
-	if _, err := planContinueFile(path, "/bin/pipelock", "", false); err == nil || !strings.Contains(err.Error(), "rewritten YAML does not parse") {
+	if _, err := planContinueFile(path, "/bin/pipelock", "", false, nil); err == nil || !strings.Contains(err.Error(), "rewritten YAML does not parse") {
 		t.Fatalf("unparseable encoded output error = %v", err)
 	}
 }
@@ -679,7 +679,7 @@ func TestPlanContinueFile_RejectsEncoderError(t *testing.T) {
 		return nil, errors.New("encoder failed")
 	}
 	t.Cleanup(func() { encodeContinueDocument = originalEncoder })
-	if _, err := planContinueFile(path, "/bin/pipelock", "", false); err == nil || !strings.Contains(err.Error(), "encoder failed") {
+	if _, err := planContinueFile(path, "/bin/pipelock", "", false, nil); err == nil || !strings.Contains(err.Error(), "encoder failed") {
 		t.Fatalf("encoder error = %v", err)
 	}
 }
@@ -699,7 +699,7 @@ func TestContinuePlanRejectsInvalidServerShapes(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tt.fixture), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := planContinueFile(path, "/bin/pipelock", "", false); err == nil {
+			if _, err := planContinueFile(path, "/bin/pipelock", "", false, nil); err == nil {
 				t.Fatal("invalid server shape unexpectedly planned")
 			}
 		})
@@ -743,7 +743,7 @@ func TestContinuePlanAndWriteErrors(t *testing.T) {
 		if err := os.WriteFile(path, []byte("- not-a-mapping\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := planContinueFile(path, "/bin/pipelock", "", false); err == nil || !strings.Contains(err.Error(), "document must contain a mapping") {
+		if _, err := planContinueFile(path, "/bin/pipelock", "", false, nil); err == nil || !strings.Contains(err.Error(), "document must contain a mapping") {
 			t.Fatalf("root error = %v", err)
 		}
 	})
@@ -896,7 +896,7 @@ func TestContinueInstall_RejectsDuplicateKeys(t *testing.T) {
 			if err := os.WriteFile(path, []byte(doc), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			_, err := planContinueFile(path, "/bin/pipelock", "", false)
+			_, err := planContinueFile(path, "/bin/pipelock", "", false, nil)
 			if err == nil || !strings.Contains(err.Error(), "duplicate mapping key") {
 				t.Fatalf("duplicate key error = %v", err)
 			}
