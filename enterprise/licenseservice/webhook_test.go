@@ -5089,3 +5089,35 @@ func TestStaleActiveDiscardWithUnavailableLedger(t *testing.T) {
 		t.Fatal("issued after revocation")
 	}
 }
+
+// The stored token is rebuilt from the stored recipient, so an intermediate
+// update must not replace it. The next active grant mints for the new one.
+func TestIntermediateUpdateKeepsSignedRecipient(t *testing.T) {
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	sub := testActiveSubscription(testProductID, tierPro)
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	issued, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || issued == nil || issued.LastLicenseID == "" {
+		t.Fatalf("mint: %v", err)
+	}
+	sub.Customer.Email = testEmailNew
+	sub.Status = "past_due"
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.CustomerEmail != issued.CustomerEmail {
+		t.Fatalf("intermediate update replaced the signed recipient: %v", err)
+	}
+	sub.Status = statusActive
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.CustomerEmail != testEmailNew || got.LastLicenseID == issued.LastLicenseID {
+		t.Fatalf("new recipient did not get a new license: %v", err)
+	}
+}

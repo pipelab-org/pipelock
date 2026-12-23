@@ -283,6 +283,9 @@ func TestRefundMalformedTier(t *testing.T) {
 			if err := other.handler.HandleOrderRefundEvent(ctx, evalRefundEvent(), "unknown"); err == nil {
 				t.Fatal("unclassified refund acknowledged")
 			}
+			if !other.handler.polar.LastProviderSuccess().IsZero() {
+				t.Fatal("partly decoded refund order counted toward readiness")
+			}
 			if done, err := other.db.WebhookCommitted(ctx, "unknown"); err != nil || done {
 				t.Fatalf("unclassified refund committed: %v", err)
 			}
