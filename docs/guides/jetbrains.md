@@ -90,6 +90,8 @@ values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
 `pipelock mcp proxy --upstream <url> --header-file <path>`.
 
+For a remote server that uses the client's own sign-in, keep the native remote entry and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 ## Limitations
 
 - **Header passthrough:** the installer cannot wrap HTTP/SSE servers that send

@@ -107,6 +107,8 @@ codex mcp add remote-tools \
   --upstream http://localhost:8080/mcp
 ```
 
+For a remote server that uses the client's own sign-in, keep the native remote entry and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 ### Or Edit the Config Directly
 
 Codex stores MCP server config in `~/.codex/config.toml`:

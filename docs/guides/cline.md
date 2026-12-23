@@ -41,6 +41,8 @@ pipelock cline install
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, persist-then-callback, etc.) |
 | Session inventory | First-seen tool set | Inventory pinning so a malicious mid-session server can't add new tools silently |
 
+For a remote server that uses the client's own sign-in, keep the native remote entry and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 ## Forward Proxy Mode for HTTP Calls
 
 For outbound HTTP that Cline executes through tool calls (`curl`, `wget`, etc.), run pipelock as a forward proxy and point the agent shell at it:

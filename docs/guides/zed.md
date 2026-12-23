@@ -114,6 +114,8 @@ pipelock spawned as a stdio-to-HTTP bridge via `--upstream`:
 }
 ```
 
+For a remote server that uses the client's own sign-in, keep the native remote entry and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 Credential-bearing `headers` blocks (e.g. `Authorization: Bearer ...`) land
 in a 0o600 header-sidecar file referenced via `--header-file`, so header
 values never appear in `/proc/<pid>/cmdline`.

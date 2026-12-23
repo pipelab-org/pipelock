@@ -55,6 +55,8 @@ Removal takes the same `--global`/`--project` scoping as install and only remove
 
 `configs/cursor.yaml` also works with the same manual MCP-proxy wrapping pattern used by [Claude Code](claude-code.md), for operators who would rather route MCP traffic through the proxy directly than rely on the hook.
 
+For a remote server that uses the client's own sign-in, keep the native remote entry and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+
 ## See also
 
 - [Claude Code guide](claude-code.md)
