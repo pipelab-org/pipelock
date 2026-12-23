@@ -533,7 +533,8 @@ func ClassifyMCPToolCallWithOptions(toolName, argsJSON string, protectedPatterns
 		return ActionClassification{Class: ActionClassBrowse, Sensitivity: SensitivityNormal, ActionRef: targetURL, OverrideRefs: targets.urls, Confident: true}
 	}
 
-	if allowRead && (looksLikeReadTool(operation) || category == "read" || category == "list") {
+	if allowRead && (looksLikeReadTool(operation) || category == "read" || category == "list" ||
+		actionclass.ReadsOutputRecords(toolName) && !chains.HasRunEffect(argsJSON)) {
 		return ActionClassification{Class: ActionClassRead, Sensitivity: failSafeSensitivity(opts, pathClass.Confident), ActionRef: targetPath, OverrideRefs: pathClass.OverrideRefs, Confident: pathClass.Confident}
 	}
 
@@ -1400,7 +1401,8 @@ func mcpOperationEvidenceName(name, argsJSON string) string {
 		return name
 	}
 	operation := splitArgumentKey(alias)
-	if readOnlyOperationName(operation, argsJSON) {
+	if readOnlyOperationName(operation, argsJSON) ||
+		actionclass.ReadsOutputRecords(name) && !chains.HasRunEffect(argsJSON) {
 		return strings.TrimSuffix(name, alias) + "read"
 	}
 	if len(operation) < 2 || !slices.Contains([]string{"read", "get", "list", "search", "find", "query", "fetch", "show", "describe", "check"}, operation[0]) {

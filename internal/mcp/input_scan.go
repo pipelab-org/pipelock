@@ -674,7 +674,16 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 
 	// Run injection patterns (reuses response scanning patterns).
 	// First scan joined text for injection phrases that span fields.
-	injResult := sc.ScanRequestFieldForInjection(ctx, joined)
+	// strs repeats the method after the last parameter for the DLP views. That
+	// copy is not on the wire there, so a tool named "phone_call" followed by
+	// it would read as the instruction "call tools/call". The envelope strings
+	// already hold the method and ID where the sender put them. An unknown
+	// method is sender-chosen text, so it keeps the full join.
+	injJoined := joined
+	if isStandardMCPMethod(rpc.Method) && len(extracted.Strings) > 0 {
+		injJoined = joinStrings(extracted.Strings)
+	}
+	injResult := sc.ScanRequestFieldForInjection(ctx, injJoined)
 
 	// Also scan each extracted string individually for injection. Catches
 	// encoded injection (e.g. base64) in a single field that doesn't decode

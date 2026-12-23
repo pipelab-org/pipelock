@@ -1550,6 +1550,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		// rest of the body only.
 		entropyTexts = slices.DeleteFunc(slices.Clone(entropyTexts), func(text string) bool { return text == oauthCredential })
 	}
+	entropyTexts = withoutMCPToolUseID(buf, entropyTexts, req.ContentEntropyMinLength)
 	finding := scanBodyTextsForContentEntropy(entropyTexts, req)
 	for _, token := range dlpExtracted.HeaderTokens {
 		if finding != nil {
