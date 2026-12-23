@@ -1022,7 +1022,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	ctx = withCorrelation(ctx, correlation)
 	ctx = context.WithValue(ctx, ctxKeyReverseEnvelopeCfg, cfg)
 	ctx = context.WithValue(ctx, ctxKeyReverseScanner, sc)
-	responseReceiptState := &reverseResponseReceiptState{header: w.Header()}
+	responseReceiptState := &reverseResponseReceiptState{client: w, header: w.Header()}
 	defer responseReceiptState.memory.release()
 	ctx = context.WithValue(ctx, ctxKeyReverseResponseReceipt, responseReceiptState)
 	r = r.WithContext(ctx)
@@ -2830,6 +2830,7 @@ func reverseRequestContext(resp *http.Response) context.Context {
 // The buffered block receipt must replace it, or no receipt header may remain.
 type reverseResponseReceiptState struct {
 	memory responseLease
+	client http.ResponseWriter
 	header http.Header
 	// admissionReceiptID is the handle ServeHTTP put on the writer for the
 	// required admission receipt. httputil.ReverseProxy clears the writer's
@@ -3237,7 +3238,14 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	} else {
 		defer memory.release()
 	}
-	defer memory.finishScan()
+	defer func() {
+		memory.finishScan()
+		if responseReceiptState != nil {
+			if paced, ok := memory.deliver(responseReceiptState.client, resp.Request, cfg).(*pacedWriter); ok {
+				resp.Body = &pacedBody{ReadCloser: resp.Body, before: paced.before}
+			}
+		}
+	}()
 	refuseResponseMemory := func() {
 		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "503")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, responseMemoryLayer)

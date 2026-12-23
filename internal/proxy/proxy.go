@@ -1921,6 +1921,15 @@ func flushResponseBeforeOutcome(w http.ResponseWriter, r *http.Request, cfg *con
 	return flushOutcomeResponse(w, r, cfg, false)
 }
 
+// clientIdleTimeout is how long a client may stop reading a response.
+func clientIdleTimeout(cfg *config.Config) time.Duration {
+	seconds := cfg.ForwardProxy.IdleTimeoutSeconds
+	if seconds <= 0 {
+		seconds = config.Defaults().ForwardProxy.IdleTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Config, requireFlush bool) error {
 	controller := http.NewResponseController(w)
 	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
@@ -1931,12 +1940,7 @@ func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Co
 		// forward_proxy.idle_timeout_seconds bounds inactivity on established
 		// tunnels. Reuse it for a client that stops reading the final response,
 		// including the inner HTTP writer of an intercepted CONNECT tunnel.
-		timeoutSeconds := cfg.ForwardProxy.IdleTimeoutSeconds
-		if timeoutSeconds <= 0 {
-			timeoutSeconds = config.Defaults().ForwardProxy.IdleTimeoutSeconds
-		}
-		timeout := time.Duration(timeoutSeconds) * time.Second
-		if err := controller.SetWriteDeadline(time.Now().Add(timeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		if err := controller.SetWriteDeadline(time.Now().Add(clientIdleTimeout(cfg))); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
 	}
@@ -7584,8 +7588,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if delivery, ok := w.(*v3DeliveryWriter); ok && fetchReceipt != nil {
 		delivery.admissionID = fetchReceipt.admissionID
 	}
-	memory.finishScan()
-	writeErr := encodeJSON(w, http.StatusOK, FetchResponse{
+	writeErr := encodeJSON(memory.deliver(w, r, cfg), http.StatusOK, FetchResponse{
 		URL:           displayURL,
 		Agent:         agent,
 		StatusCode:    resp.StatusCode,

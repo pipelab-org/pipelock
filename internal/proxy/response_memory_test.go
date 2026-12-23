@@ -4,11 +4,14 @@
 package proxy
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -16,6 +19,7 @@ import (
 	"testing/synctest"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -351,14 +355,14 @@ func TestResponseMemoryDelivery(t *testing.T) {
 }
 
 func TestResponseMemoryRefusal(t *testing.T) {
-	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading", "forward structured", "forward size exempt"} {
+	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading", "forward structured", "forward size exempt", "intercept structured", "intercept size exempt", "reverse structured", "reverse size exempt"} {
 		t.Run(surface, func(t *testing.T) {
 			q := &responseQueue{busy: 1, readLimit: 1 << 20, scanUsed: 1, scanLimit: 1}
 			if surface == "forward while reading" {
 				q = &responseQueue{busy: 1, readUsed: 1, readLimit: 1}
 			}
 			const ordinaryCap = 1 << 20
-			continuation := surface == "forward structured" || surface == "forward size exempt"
+			continuation := strings.HasSuffix(surface, "structured") || strings.HasSuffix(surface, "size exempt")
 			if continuation {
 				q = &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1 + (ordinaryCap+1)*responseScanCost}
 			}
@@ -376,7 +380,8 @@ func TestResponseMemoryRefusal(t *testing.T) {
 			configure := func(cfg *config.Config) {
 				if continuation {
 					cfg.FetchProxy.MaxResponseMB = 1
-					if surface == "forward size exempt" {
+					cfg.TLSInterception.MaxResponseBytes = ordinaryCap
+					if strings.HasSuffix(surface, "size exempt") {
 						cfg.ResponseScanning.SizeExemptDomains = []string{"127.0.0.1"}
 					}
 				}
@@ -386,11 +391,17 @@ func TestResponseMemoryRefusal(t *testing.T) {
 			}
 			var resp *http.Response
 			var check func()
-			switch surface {
+			transport, _, _ := strings.Cut(surface, " ")
+			switch transport {
 			case "reverse":
 				cfg := reverseTestConfig()
 				configure(cfg)
 				srv, dir, closeRec := reverseReceiptParitySetup(t, cfg, handler)
+				if rp, ok := srv.Config.Handler.(*ReverseProxyHandler); ok {
+					rp.responseBodyLimit = ordinaryCap
+				} else {
+					t.Fatalf("unexpected handler %T", srv.Config.Handler)
+				}
 				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL, nil)
 				req.RequestURI = ""
 				var err error
@@ -447,6 +458,189 @@ func TestResponseMemoryRefusal(t *testing.T) {
 				t.Fatal("refusal leaked a charge")
 			}
 			q.readUsed, q.scanUsed = 0, 0
+			requireNoResponseCharges(t, q)
+		})
+	}
+}
+
+// A grant that lands after the wait has run out is still a refusal.
+func TestResponseMemoryLateGrant(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, lease := newTestResponseQueue(0, 1)
+		holder, late := lease(), lease()
+		if err := holder.scan(t.Context(), responsePrefix+1); err != nil {
+			t.Fatal(err)
+		}
+		late.patience = time.Second
+		time.AfterFunc(time.Second, holder.release)
+		if err := late.scan(t.Context(), responsePrefix+1); !errors.Is(err, errResponseMemory) {
+			t.Fatalf("late grant returned %v", err)
+		}
+		synctest.Wait()
+		holder.release()
+		late.release()
+		requireNoResponseCharges(t, q)
+	})
+}
+
+type deadlineRecorder struct {
+	*httptest.ResponseRecorder
+	deadlines []time.Time
+	stop      func()
+}
+
+func (w *deadlineRecorder) SetWriteDeadline(deadline time.Time) error {
+	w.deadlines = append(w.deadlines, deadline)
+	if w.stop != nil {
+		w.stop()
+	}
+	return nil
+}
+
+// Every transport renews the write deadline as a charged body goes out and
+// leaves the connection without one afterwards.
+func TestResponseMemoryDeliveryDeadline(t *testing.T) {
+	const length = 5 * responsePrefix
+	for _, transport := range []string{"fetch", "forward", "reverse"} {
+		t.Run(transport, func(t *testing.T) {
+			q, _ := newTestResponseQueue(1<<20, 1<<30)
+			old := processResponses.Swap(q)
+			defer processResponses.Store(old)
+			body := bytes.Repeat([]byte("a"), length)
+			origin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write(body)
+			})
+			w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+			if transport == "reverse" {
+				srv, _, _ := reverseReceiptParitySetup(t, reverseTestConfig(), origin)
+				srv.Config.Handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+			} else {
+				srv := httptest.NewServer(origin)
+				defer srv.Close()
+				target := srv.URL + "/sample"
+				if transport == "fetch" {
+					target = "/fetch?url=" + target
+				}
+				h := setupFetchProxyWithReceipts(t, newReceiptProxyHelper(t), func(cfg *config.Config) { cfg.ForwardProxy.Enabled = true })
+				h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil))
+			}
+			if w.Code != http.StatusOK || !bytes.Contains(w.Body.Bytes(), body) {
+				t.Fatalf("status %d, %d bytes", w.Code, w.Body.Len())
+			}
+			renewed := 0
+			for _, deadline := range w.deadlines {
+				if !deadline.IsZero() {
+					renewed++
+				}
+			}
+			if renewed < length/responsePrefix || !w.deadlines[len(w.deadlines)-1].IsZero() {
+				t.Fatalf("%d renewals, last %v", renewed, w.deadlines[len(w.deadlines)-1])
+			}
+			requireNoResponseCharges(t, q)
+		})
+	}
+}
+
+func TestResponseMemoryDeliveryKeepsOtherLimits(t *testing.T) {
+	cfg := config.Defaults()
+	q, lease := newTestResponseQueue(1<<20, 0)
+	l := lease()
+	if err := l.wait(t.Context(), &q.reads, responsePrefix); err != nil {
+		t.Fatal(err)
+	}
+	defer l.release()
+	w := &deadlineRecorder{ResponseRecorder: httptest.NewRecorder()}
+	request := func(ctx context.Context) *http.Request {
+		return httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+	}
+	limited := context.WithValue(t.Context(), http.ServerContextKey, &http.Server{WriteTimeout: time.Second, ReadHeaderTimeout: time.Second})
+	if got := l.deliver(w, request(limited), cfg); got != http.ResponseWriter(w) {
+		t.Fatal("a server write timeout was replaced")
+	}
+	if got := lease().deliver(w, request(t.Context()), cfg); got != http.ResponseWriter(w) {
+		t.Fatal("an uncharged response was paced")
+	}
+	// A capacity stop that lands while a deadline is renewed still cuts it off.
+	ctx, cancel := context.WithCancelCause(t.Context())
+	w.stop = func() { cancel(ael.ErrCapacity) }
+	if _, err := l.deliver(w, request(ctx), cfg).Write([]byte("a")); err != nil {
+		t.Fatal(err)
+	}
+	if last := w.deadlines[len(w.deadlines)-1]; last.IsZero() || time.Until(last) > 0 {
+		t.Fatalf("capacity cutoff extended to %v", last)
+	}
+}
+
+// A client that stops reading gives its charge back. One that reads slowly for
+// longer than the idle limit still gets the whole body.
+func TestResponseMemoryStalledClient(t *testing.T) {
+	const length = 2 << 20
+	for _, stalled := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stalled=%t", stalled), func(t *testing.T) {
+			q, _ := newTestResponseQueue(8<<20, 1<<30)
+			buffer := 4 << 10
+			if !stalled {
+				buffer = 256 << 10
+			}
+			old := processResponses.Swap(q)
+			defer processResponses.Store(old)
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "text/plain")
+				_, _ = w.Write(bytes.Repeat([]byte("a"), length))
+			}))
+			defer origin.Close()
+			h := setupFetchProxyWithReceipts(t, newReceiptProxyHelper(t), func(cfg *config.Config) {
+				cfg.ForwardProxy.Enabled = true
+				cfg.ForwardProxy.IdleTimeoutSeconds = 1
+			})
+			done := make(chan struct{})
+			srv := httptest.NewUnstartedServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				defer close(done)
+				h.ServeHTTP(w, r)
+			}))
+			srv.Config.ConnContext = func(ctx context.Context, conn net.Conn) context.Context {
+				if tcp, ok := conn.(*net.TCPConn); ok {
+					_ = tcp.SetWriteBuffer(buffer)
+				}
+				return ctx
+			}
+			srv.Start()
+			defer srv.Close()
+			conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", srv.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			if tcp, ok := conn.(*net.TCPConn); ok {
+				_ = tcp.SetReadBuffer(buffer)
+			}
+			if _, err := fmt.Fprintf(conn, "GET %s/sample HTTP/1.1\r\nHost: origin\r\n\r\n", origin.URL); err != nil {
+				t.Fatal(err)
+			}
+			if !stalled {
+				resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer func() { _ = resp.Body.Close() }()
+				tick := time.NewTicker(50 * time.Millisecond)
+				defer tick.Stop()
+				read := int64(0)
+				for start := time.Now(); read < length; {
+					n, err := io.CopyN(io.Discard, resp.Body, responsePrefix)
+					read += n
+					if err != nil {
+						t.Fatalf("cut off after %d bytes and %v: %v", read, time.Since(start), err)
+					}
+					<-tick.C
+				}
+			}
+			select {
+			case <-done:
+			case <-time.After(30 * time.Second):
+				t.Fatal("a client that stopped reading kept its charge")
+			}
 			requireNoResponseCharges(t, q)
 		})
 	}

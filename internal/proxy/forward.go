@@ -3950,7 +3950,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} // end ResponseScanningEnabled
 
-		memory.finishScan()
+		delivery := memory.deliver(w, r, cfg)
 		// Scan passed - now copy upstream headers and write response.
 		copyResponseHeaders(w.Header(), resp.Header)
 		// The final buffered representation has a known length (including any
@@ -3965,7 +3965,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
 		w.WriteHeader(resp.StatusCode)
-		n, _ := w.Write(respBody)
+		n, _ := delivery.Write(respBody)
 		written := int64(n)
 
 		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))

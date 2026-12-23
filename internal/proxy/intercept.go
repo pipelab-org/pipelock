@@ -3797,14 +3797,14 @@ func newInterceptHandler(
 			responseScanExempt:    interceptRespExempt,
 			authenticatedArtifact: interceptAuthenticatedArtifact,
 		})
-		memory.finishScan()
+		delivery := memory.deliver(w, r, ic.Config)
 		resourceDelivery.begin(ic, resp, respBody, issuerProof)
 		// Follow-ups can start when Location headers become visible, before
 		// body completion. Register notification before either is delivered.
 		if flushIssuedRedirect() {
 			return
 		}
-		written, writeErr := w.Write(respBody)
+		written, writeErr := delivery.Write(respBody)
 		// The client may half-close its request direction and still receive
 		// the complete response. Judge delivery by the write, not read-side EOF.
 		delivered := writeErr == nil && written == len(respBody)

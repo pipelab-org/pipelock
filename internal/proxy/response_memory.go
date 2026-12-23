@@ -67,6 +67,7 @@ type responseLease struct {
 	deadline time.Time     // the upstream request's own deadline
 	held     int64         // body bytes
 	scanning int64         // scan working memory
+	client   func(time.Time)
 }
 
 // settle grants every wait that now fits. Callers hold q.mu.
@@ -147,6 +148,10 @@ func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size in
 		if errors.Is(caller.Err(), context.Canceled) {
 			return caller.Err()
 		}
+		if ctx.Err() != nil {
+			// The wait ran out as it was granted. release returns the charge.
+			return errResponseMemory
+		}
 		if l.patience > 0 {
 			l.patience = max(1, l.patience-time.Since(start))
 		}
@@ -202,6 +207,10 @@ func (l *responseLease) release() {
 	if l.queue == nil {
 		return
 	}
+	if l.client != nil {
+		l.client(time.Time{})
+		l.client = nil
+	}
 	q := l.queue
 	q.mu.Lock()
 	q.scanUsed -= l.scanning
@@ -215,6 +224,59 @@ func (l *responseLease) release() {
 	}
 	q.settle()
 	q.mu.Unlock()
+}
+
+// deliver starts sending the scanned body, which stays charged until release.
+// Without a server write timeout, a client that stopped reading would hold that
+// charge for good, so each chunk gets the idle time a tunnel gets. A client
+// that keeps reading is never cut off.
+func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *config.Config) http.ResponseWriter {
+	l.finishScan()
+	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
+	if l.held == 0 || server != nil && server.WriteTimeout > 0 {
+		return w
+	}
+	ctx, controller := r.Context(), http.NewResponseController(w)
+	l.client = func(deadline time.Time) {
+		_ = controller.SetWriteDeadline(deadline)
+		if isNativeCapacityStop(context.Cause(ctx)) {
+			// Keep the cutoff a capacity stop has already set.
+			_ = controller.SetWriteDeadline(time.Now())
+		}
+	}
+	return &pacedWriter{ResponseWriter: w, before: func() { l.client(time.Now().Add(clientIdleTimeout(cfg))) }}
+}
+
+type pacedWriter struct {
+	http.ResponseWriter
+	before func()
+}
+
+func (w *pacedWriter) Unwrap() http.ResponseWriter { return w.ResponseWriter }
+
+func (w *pacedWriter) Write(body []byte) (int, error) {
+	written := 0
+	for {
+		chunk := body[written:min(len(body), written+responsePrefix)]
+		w.before()
+		n, err := w.ResponseWriter.Write(chunk)
+		written += n
+		if err != nil || written == len(body) {
+			return written, err
+		}
+	}
+}
+
+// pacedBody does the same for a body that httputil.ReverseProxy copies.
+type pacedBody struct {
+	io.ReadCloser
+	before func()
+}
+
+func (b *pacedBody) Read(p []byte) (int, error) {
+	n, err := b.ReadCloser.Read(p)
+	b.before() // the copied bytes are written next
+	return n, err
 }
 
 // readResponse reads up to capBytes and one probe byte, then takes the scan
