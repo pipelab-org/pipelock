@@ -51,7 +51,7 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 	}
 	if installed {
 		if source := claudeHooksDisabledBy(); source != "" {
-			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook never runs; remove that setting", source)
+			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run; remove that setting, or run /hooks in Claude Code to see whether another settings file overrides it", source)
 		}
 	}
 	return path, repair, installed, nil
@@ -99,11 +99,13 @@ var claudeManagedSettingsPath = func() string {
 	}
 }
 
-// claudeHooksDisabledBy names the settings file whose disableAllHooks turns
-// hooks off here. The first file that sets the key decides:
-// https://code.claude.com/docs/en/settings#settings-precedence
+// claudeHooksDisabledBy names a settings file that sets disableAllHooks. Claude
+// Code decides which of its files wins, and may reject one; doctor only points
+// at the setting: https://code.claude.com/docs/en/settings#settings-precedence
 func claudeHooksDisabledBy() string {
-	paths := []string{claudeManagedSettingsPath()}
+	managed := claudeManagedSettingsPath()
+	paths, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(managed, ".json")+".d", "*.json"))
+	paths = append(paths, managed)
 	if dir, err := claudeSettingsDir(true); err == nil {
 		paths = append(paths, filepath.Join(dir, "settings.local.json"), filepath.Join(dir, "settings.json"))
 	}
@@ -114,14 +116,10 @@ func claudeHooksDisabledBy() string {
 	}
 	for _, path := range paths {
 		_, raw, err := readClaudeSettings(path)
-		var disabled *bool
-		if err != nil || json.Unmarshal(raw["disableAllHooks"], &disabled) != nil || disabled == nil {
-			continue // Claude Code skips a file it can't use
-		}
-		if *disabled {
+		var disabled bool
+		if err == nil && json.Unmarshal(raw["disableAllHooks"], &disabled) == nil && disabled {
 			return path
 		}
-		return ""
 	}
 	return ""
 }

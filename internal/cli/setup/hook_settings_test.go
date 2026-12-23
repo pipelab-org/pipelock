@@ -272,6 +272,7 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 		{name: "malformed", contents: "{", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			setClaudeManagedSettings(t)
 			isolateHome(t)
 			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			t.Chdir(t.TempDir())
@@ -299,59 +300,61 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 	}
 }
 
-func TestClaudeHooksDisabledAcrossSettings(t *testing.T) {
-	const on, off = `{"disableAllHooks":true}`, `{"disableAllHooks":false}`
-	managed := filepath.Join(t.TempDir(), "managed-settings.json")
-	realManaged := claudeManagedSettingsPath
-	claudeManagedSettingsPath = func() string { return managed }
-	t.Cleanup(func() { claudeManagedSettingsPath = realManaged })
-	for _, tc := range []struct {
-		name, managed, local, project, user, source string
-		configDir                                   bool
-	}{
-		{name: "unset", project: "{}"},
-		{name: "managed disables", managed: on, local: off, source: "managed-settings.json"},
-		{name: "managed false wins", managed: off, local: on},
-		{name: "user directory moved", user: on, configDir: true, source: "settings.json"},
-		{name: "local disables", local: on, source: "settings.local.json"},
-		{name: "local false wins", local: off, project: on, user: on},
-		{name: "project disables", project: on, user: off, source: "settings.json"},
-		{name: "user disables", user: on, source: "settings.json"},
-		{name: "unusable file is skipped", local: "{", user: on, source: "settings.json"},
-		{name: "null is unset", local: `{"disableAllHooks":null}`, user: on, source: "settings.json"},
+// setClaudeManagedSettings points managed settings away from the real machine.
+func setClaudeManagedSettings(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "managed-settings.json")
+	previous := claudeManagedSettingsPath
+	claudeManagedSettingsPath = func() string { return path }
+	t.Cleanup(func() { claudeManagedSettingsPath = previous })
+	return path
+}
+
+func TestClaudeHooksDisabledBy(t *testing.T) {
+	const on = `{"disableAllHooks":true}`
+	for _, tc := range []struct{ name, contents, file string }{
+		{"no files", "", "user"},
+		{"unset", `{}`, "project"},
+		{"false", `{"disableAllHooks":false}`, "local"},
+		{"null", `{"disableAllHooks":null}`, "user"},
+		{"not JSON", `{`, "local"},
+		{"user", on, "user"},
+		{"moved user directory", on, "moved"},
+		{"project", on, "project"},
+		{"local", on, "local"},
+		{"managed", on, "managed"},
+		{"managed drop-in", on, "drop-in"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			home := isolateHome(t)
-			if tc.configDir {
-				home = filepath.Join(t.TempDir(), "moved")
-				t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
-			} else {
-				t.Setenv("CLAUDE_CONFIG_DIR", "")
-			}
+			managed := setClaudeManagedSettings(t)
+			home, moved := isolateHome(t), t.TempDir()
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			t.Chdir(t.TempDir())
-			_ = os.Remove(managed)
-			for path, contents := range map[string]string{
-				managed: tc.managed,
-				filepath.Join(".claude", "settings.local.json"): tc.local,
-				filepath.Join(".claude", "settings.json"):       tc.project,
-				filepath.Join(home, ".claude", "settings.json"): tc.user,
-			} {
-				if contents == "" {
-					continue
-				}
+			if tc.file == "moved" {
+				t.Setenv("CLAUDE_CONFIG_DIR", moved)
+			}
+			path := map[string]string{
+				"user":    filepath.Join(home, ".claude", "settings.json"),
+				"moved":   filepath.Join(moved, "settings.json"),
+				"project": filepath.Join(".claude", "settings.json"),
+				"local":   filepath.Join(".claude", "settings.local.json"),
+				"managed": managed,
+				"drop-in": filepath.Join(filepath.Dir(managed), "managed-settings.d", "10-hooks.json"),
+			}[tc.file]
+			if tc.contents != "" {
 				if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
 					t.Fatal(err)
 				}
-				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+				if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
 					t.Fatal(err)
 				}
 			}
-			got := claudeHooksDisabledBy()
-			if (got == "") != (tc.source == "") || !strings.HasSuffix(got, tc.source) {
-				t.Fatalf("disabled by %q, want %q", got, tc.source)
+			want := ""
+			if tc.contents == on {
+				want = path
 			}
-			if fromUser := strings.HasPrefix(got, home); got != "" && fromUser != (tc.user == on) {
-				t.Fatalf("wrong scope: %q", got)
+			if got := claudeHooksDisabledBy(); got != want {
+				t.Fatalf("disabled by %q, want %q", got, want)
 			}
 		})
 	}

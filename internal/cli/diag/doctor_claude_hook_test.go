@@ -12,7 +12,17 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
+// Managed settings live at a fixed system path, so a machine that has them
+// can't run these cases.
+func skipWithManagedClaudeSettings(t *testing.T) {
+	t.Helper()
+	if matches, _ := filepath.Glob("/etc/claude-code/managed-settings*"); len(matches) != 0 {
+		t.Skip("this machine has managed Claude settings")
+	}
+}
+
 func TestDoctorClaudeHookFailurePolicy(t *testing.T) {
+	skipWithManagedClaudeSettings(t)
 	const before = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"`
 	const after = `}]}]}}`
 	for _, tc := range []struct {
@@ -32,6 +42,7 @@ func TestDoctorClaudeHookFailurePolicy(t *testing.T) {
 			home, project := t.TempDir(), t.TempDir()
 			t.Setenv("HOME", home)
 			t.Setenv("USERPROFILE", home)
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			t.Chdir(project)
 			path := filepath.Join(home, ".claude", "settings.json")
 			if tc.project {
@@ -82,9 +93,11 @@ func TestDoctorClaudeHookWithoutHome(t *testing.T) {
 }
 
 func TestDoctorClaudeHookLinkedSettings(t *testing.T) {
+	skipWithManagedClaudeSettings(t)
 	home := t.TempDir()
 	t.Setenv("HOME", home)
 	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
 	t.Chdir(t.TempDir())
 	dir := filepath.Join(home, ".claude")
 	if err := os.Mkdir(dir, 0o750); err != nil {
