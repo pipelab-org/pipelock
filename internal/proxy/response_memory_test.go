@@ -1142,6 +1142,53 @@ func TestResponseMemoryNonJSONNeedsNoPrefixCopy(t *testing.T) {
 }
 
 // Opaque media is delivered unscanned, so a busy scan queue can't refuse it.
+// A second read of a buffered body must not make a copy the lease never charged.
+func TestResponseMemoryReusesKeptBody(t *testing.T) {
+	const size = 4 * responsePrefix
+	for _, tc := range []struct {
+		name        string
+		rest, limit int
+		want        int
+		copied      bool
+	}{
+		{name: "whole body", limit: size, want: size},
+		{name: "past the scan limit", limit: size / 2, want: size/2 + 1},
+		{name: "past the scan limit with more to come", rest: 100, limit: size / 2, want: size/2 + 1},
+		{name: "more to read", rest: 100, limit: 2 * size, want: size + 100, copied: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &responseQueue{busy: 1, readLimit: 4 << 20, scanLimit: 4 << 20}
+			b, l := &sizeExemptScanBudget{responses: q}, &responseLease{}
+			defer l.release()
+			all := bytes.Repeat([]byte("abcdefg"), (size+tc.rest)/7+1)[:size+tc.rest]
+			resp := &http.Response{Body: io.NopCloser(bytes.NewReader(all)), ContentLength: -1}
+			first, err := b.readUnscanned(t.Context(), resp, size-1, config.Defaults(), l)
+			if err != nil || len(first) != size {
+				t.Fatalf("first read: %d bytes, err %v", len(first), err)
+			}
+			var rest io.ReadCloser
+			if tc.rest > 0 {
+				rest = resp.Body
+			}
+			resp.Body = keepBody(first, rest)
+			body, err := b.readUnscanned(t.Context(), resp, int64(tc.limit), config.Defaults(), l)
+			if err != nil || len(body) != tc.want {
+				t.Fatalf("second read: %d bytes, want %d, err %v", len(body), tc.want, err)
+			}
+			if copied := &body[0] != &first[0]; copied != tc.copied {
+				t.Fatalf("copied %t, want %t", copied, tc.copied)
+			}
+			if int64(cap(body)) > l.held {
+				t.Fatalf("buffer of %d bytes, charged %d", cap(body), l.held)
+			}
+			tail, err := io.ReadAll(resp.Body)
+			if err != nil || !bytes.Equal(append(body, tail...), all) {
+				t.Fatalf("the body changed: %d+%d bytes, want %d, err %v", len(body), len(tail), len(all), err)
+			}
+		})
+	}
+}
+
 // Media waits for the scan queue only when its metadata is stripped, and
 // text under a generic type still waits before it is scanned.
 func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {

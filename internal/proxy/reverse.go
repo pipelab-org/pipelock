@@ -3493,13 +3493,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				// Returning here would forward instruction-bearing text without
 				// applying the operator's response policy.
 				if oversize {
-					resp.Body = readCloserWithClose{
-						Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
-						Closer: resp.Body,
-					}
+					resp.Body = keepBody(body, resp.Body)
 				} else {
 					_ = resp.Body.Close()
 					setBufferedReverseResponseBody(resp, body, cfg)
+					resp.Body = keepBody(body, nil)
 				}
 				// sc.ResponseScanningEnabled(), not the raw flag: generic MIME
 				// that sniffed as non-media is still text the core floor must

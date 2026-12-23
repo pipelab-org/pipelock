@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -382,11 +383,46 @@ func (b *sizeExemptScanBudget) readUnscanned(ctx context.Context, resp *http.Res
 			l.deadline, _ = resp.Request.Context().Deadline()
 		}
 	}
+	if kept, ok := resp.Body.(*keptBody); ok {
+		return l.reuse(ctx, resp, kept, capBytes+1)
+	}
 	body, err := io.ReadAll(io.LimitReader(resp.Body, min(capBytes, responsePrefix)+1))
 	if err != nil || capBytes <= responsePrefix || len(body) <= responsePrefix {
 		return body, err
 	}
 	return l.readAll(ctx, resp.Body, body, resp.ContentLength, capBytes+1)
+}
+
+// keptBody is a body whose start is already in memory and charged, so a second
+// buffered read can use those bytes instead of an uncharged copy.
+type keptBody struct {
+	io.Reader
+	io.Closer
+	start []byte
+	rest  io.Reader // nil when start is the whole body
+}
+
+func keepBody(start []byte, rest io.ReadCloser) *keptBody {
+	if rest == nil {
+		return &keptBody{Reader: bytes.NewReader(start), Closer: http.NoBody, start: start}
+	}
+	return &keptBody{Reader: io.MultiReader(bytes.NewReader(start), rest), Closer: rest, start: start, rest: rest}
+}
+
+// reuse returns up to limit bytes of a kept body that nothing has read yet, and
+// leaves the remainder in resp.Body.
+func (l *responseLease) reuse(ctx context.Context, resp *http.Response, kept *keptBody, limit int64) ([]byte, error) {
+	n := min(int64(len(kept.start)), limit)
+	body := kept.start[:n:n] // an append must not overwrite the remainder
+	remainder := []io.Reader{bytes.NewReader(kept.start[n:])}
+	if kept.rest != nil {
+		remainder = append(remainder, kept.rest)
+	}
+	resp.Body = readCloserWithClose{Reader: io.MultiReader(remainder...), Closer: kept.Closer}
+	if n == limit || kept.rest == nil {
+		return body, nil
+	}
+	return l.readAll(ctx, kept.rest, body, resp.ContentLength, limit)
 }
 
 // readAll extends body to EOF or limit bytes, charging each larger buffer
