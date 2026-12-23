@@ -682,7 +682,7 @@ func TestWSClient_DialReportsSignIn(t *testing.T) {
 				<-r.Context().Done()
 			}))
 			defer srv.Close()
-			ctx, cancel := context.WithTimeout(t.Context(), time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Second))
 			defer cancel()
 			_, err := NewWSClient(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"))
 			if ctx.Err() != nil {

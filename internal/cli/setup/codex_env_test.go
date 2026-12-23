@@ -231,9 +231,14 @@ func TestCodexEnvironmentConfigErrors(t *testing.T) {
 		})
 	}
 	t.Run("relative home", func(t *testing.T) {
+		t.Chdir(t.TempDir())
 		t.Setenv("CODEX_HOME", "relative")
-		if _, err := codexConfigPath(); err == nil {
-			t.Fatal("relative home accepted")
+		dir, err := os.Getwd() // a linked temporary directory reads back resolved
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path, err := codexConfigPath(); err != nil || path != filepath.Join(dir, "relative", "config.toml") {
+			t.Fatalf("relative home resolved to %q: %v", path, err)
 		}
 	})
 	t.Run("default home", func(t *testing.T) {
@@ -492,12 +497,6 @@ func TestCodexEnvironmentErrorGuards(t *testing.T) {
 		err := persistCodexEntry("example", codexMCPTransport{EnvVars: []string{"A=B"}})
 		if err == nil || !strings.Contains(err.Error(), "name") {
 			t.Fatal("persistence accepted an invalid name")
-		}
-	})
-	t.Run("relative config path", func(t *testing.T) {
-		t.Setenv("CODEX_HOME", "relative")
-		if _, _, err := readCodexConfig(); err == nil {
-			t.Fatal("read accepted a relative Codex home")
 		}
 	})
 	t.Run("missing home", func(t *testing.T) {

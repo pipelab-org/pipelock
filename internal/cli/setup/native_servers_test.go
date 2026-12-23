@@ -346,6 +346,16 @@ func TestUnwrapCodexArgsRefusesOptionsAfterURL(t *testing.T) {
 			t.Fatalf("url = %q, err = %v", got, err)
 		}
 	}
+	after := []string{codexMCP, codexMCPProxy, codexFlagUpstream, url, codexFlagConfig, "/etc/pipelock.yaml"}
+	if _, _, got, err := unwrapCodexArgs(after); err != nil || got != url {
+		t.Errorf("config after the URL: %q %v", got, err)
+	}
+	if _, _, _, err := unwrapCodexArgs(append(after, "--header", "X-Test: 1")); err == nil {
+		t.Error("an option after the config was dropped silently")
+	}
+	if _, _, _, err := unwrapCodexArgs(after[:5]); err == nil {
+		t.Error("accepted a config option without its file")
+	}
 	if _, _, got, err := unwrapCodexArgs(wrapCodexURL(url, "/etc/pipelock.yaml")); err != nil || got != url {
 		t.Fatalf("own wrapper: url = %q, err = %v", got, err)
 	}

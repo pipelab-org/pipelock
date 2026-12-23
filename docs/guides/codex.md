@@ -288,7 +288,9 @@ previous registration if that replacement fails. If it reports that rollback
 also failed, stop and inspect `codex mcp list` before retrying or editing the
 server. The error names a private copy of `config.toml` from before the change,
 which you can take the server's entry from. Delete the copy afterwards, since it
-can hold credentials. The remove command leaves registrations it does not recognize as
+can hold credentials. If install or remove is interrupted, a copy named
+`config.toml.pipelock-*` can stay beside `config.toml`. Check your servers with
+`codex mcp list`, then delete it. The remove command leaves registrations it does not recognize as
 Pipelock wrappers unchanged.
 
 ### False positives

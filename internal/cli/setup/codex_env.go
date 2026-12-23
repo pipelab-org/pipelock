@@ -120,10 +120,13 @@ func codexConfigPath() (string, error) {
 		}
 		home = filepath.Join(userHome, ".codex")
 	}
-	if !filepath.IsAbs(home) {
-		return "", errors.New("CODEX_HOME must be an absolute path")
+	// Codex resolves a relative CODEX_HOME from its working directory, and the
+	// setup commands run it in ours.
+	path, err := filepath.Abs(filepath.Join(home, "config.toml"))
+	if err != nil {
+		return "", fmt.Errorf("resolving Codex home: %w", err)
 	}
-	return filepath.Join(home, "config.toml"), nil
+	return path, nil
 }
 
 func readCodexConfig() (string, map[string]any, error) {

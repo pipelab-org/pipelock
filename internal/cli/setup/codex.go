@@ -398,9 +398,14 @@ func unwrapCodexArgs(args []string) (origCmd string, origArgs []string, origURL 
 			if len(rest) < 2 {
 				return "", nil, "", fmt.Errorf("malformed wrap: trailing %s", codexFlagUpstream)
 			}
-			if len(rest) > 2 {
-				// A hand-written wrapper may carry credentials here.
-				return "", nil, "", fmt.Errorf("the wrapper has options after its URL (%s) that a native entry cannot keep", strings.SplitN(rest[2], "=", 2)[0])
+			// The proxy's own config path has no place in a native entry. A
+			// hand-written wrapper may carry credentials in any other option.
+			after := rest[2:]
+			for len(after) >= 2 && after[0] == codexFlagConfig {
+				after = after[2:]
+			}
+			if len(after) > 0 {
+				return "", nil, "", fmt.Errorf("the wrapper has options after its URL (%s) that a native entry cannot keep", strings.SplitN(after[0], "=", 2)[0])
 			}
 			return "", nil, rest[1], nil
 		case codexArgSeparator:
