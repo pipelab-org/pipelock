@@ -238,6 +238,10 @@ func AmbientOptions(getenv func(string) string) Options {
 		opts.ClaudeConfigDirs = append(opts.ClaudeConfigDirs, dir)
 	}
 	if dir := getenv(EnvCodexHome); dir != "" {
+		// Codex resolves a relative value from its working directory.
+		if abs, err := filepath.Abs(dir); err == nil {
+			dir = abs
+		}
 		opts.CodexHomes = append(opts.CodexHomes, dir)
 	}
 	if cwd, err := os.Getwd(); err == nil {

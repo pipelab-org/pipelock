@@ -22,10 +22,25 @@ func writeCodexConfig(t *testing.T, dir, serverName string) string {
 	return path
 }
 
+// Codex resolves a relative CODEX_HOME from its working directory, and so does
+// codex install, so discovery has to look in the same place.
+func TestAmbientOptionsRelativeCodexHome(t *testing.T) {
+	t.Chdir(t.TempDir())
+	cwd, err := os.Getwd()
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := AmbientOptions(func(k string) string { return map[string]string{EnvCodexHome: "codex-work"}[k] })
+	if want := filepath.Join(cwd, "codex-work"); len(got.CodexHomes) != 1 || got.CodexHomes[0] != want {
+		t.Fatalf("CodexHomes = %q, want %q", got.CodexHomes, want)
+	}
+}
+
 func TestAmbientOptionsCodexHome(t *testing.T) {
-	env := map[string]string{EnvCodexHome: "/srv/codex-work"}
+	home := t.TempDir()
+	env := map[string]string{EnvCodexHome: home}
 	got := AmbientOptions(func(k string) string { return env[k] })
-	if len(got.CodexHomes) != 1 || got.CodexHomes[0] != "/srv/codex-work" {
+	if len(got.CodexHomes) != 1 || got.CodexHomes[0] != home {
 		t.Fatalf("AmbientOptions = %+v", got)
 	}
 	if empty := AmbientOptions(func(string) string { return "" }); len(empty.CodexHomes) != 0 {
