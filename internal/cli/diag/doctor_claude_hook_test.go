@@ -57,6 +57,12 @@ func TestDoctorClaudeHookFailurePolicy(t *testing.T) {
 					break
 				}
 			}
+			// A repair without --config lets setup pick up a config file the hook
+			// was not using, so the report has to say so.
+			wantNote := tc.next != "" && !strings.Contains(tc.next, " --config ")
+			if gotNote := strings.Contains(got.Detail, "setup will use a Pipelock config file if it finds one"); gotNote != wantNote {
+				t.Errorf("config note = %t, want %t: %s", gotNote, wantNote, got.Detail)
+			}
 			if got.Status != tc.status || got.Next != tc.next {
 				t.Fatalf("check = %+v, want status %q and next %q", got, tc.status, tc.next)
 			}

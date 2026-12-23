@@ -5,6 +5,7 @@ package diag
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/setup"
 )
@@ -31,6 +32,9 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 		default:
 			check.Status = doctorStatusWarn
 			check.Detail = path + ` has a Pipelock hook without onFailure: "block"`
+			if !strings.Contains(repair, " --config ") {
+				check.Detail += "; the hook uses built-in defaults, and setup will use a Pipelock config file if it finds one"
+			}
 			check.Next = repair
 		}
 		checks = append(checks, check)

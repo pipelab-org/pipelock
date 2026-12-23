@@ -39,7 +39,7 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		return path, "", false, fmt.Errorf("reading settings: %w", err)
 	}
 	if len(data) == 0 {
-		return path, "", false, errors.New("empty settings file")
+		return path, "", false, nil // setup treats an empty file as fresh settings
 	}
 	settings, _, err := parseClaudeSettingsRaw(data)
 	if err != nil {

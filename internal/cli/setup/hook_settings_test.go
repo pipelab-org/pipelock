@@ -254,7 +254,7 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 		{name: "config path kept", contents: fill(" --config /etc/pipelock/p.yaml", ""), installed: true, repair: "pipelock claude setup --project --config /etc/pipelock/p.yaml"},
 		{name: "symlinked settings", contents: fill("", ""), link: "real.json", installed: true, repair: "pipelock claude setup --project"},
 		{name: "dangling symlink", link: "gone.json", wantErr: true},
-		{name: "empty file", contents: " ", wantErr: true},
+		{name: "empty file", contents: " "},
 		{name: "malformed", contents: "{", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
