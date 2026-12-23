@@ -306,3 +306,38 @@ func TestResponseDecodePassSharesOnlyEmptyWalks(t *testing.T) {
 		t.Fatalf("corpus exercised skipped=%d found=%d", skipped, found)
 	}
 }
+
+func TestASCIIUpperResponseAllocations(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		input     string
+		want      string
+		maxAllocs float64
+	}{
+		{"unchanged", "A 1234567", "A 1234567", 0},
+		{"prefix words and tail", "123abcDEfgHijklmnopq", "123ABCDEFGHIJKLMNOPQ", 1},
+		{"large", strings.Repeat("abcDEF12", 1<<17), strings.Repeat("ABCDEF12", 1<<17), 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			allocs := testing.AllocsPerRun(10, func() {
+				got = asciiUpperResponse(tc.input)
+			})
+			if got != tc.want {
+				t.Fatal("unexpected uppercase bytes")
+			}
+			if allocs > tc.maxAllocs {
+				t.Fatalf("got %.1f allocations, want at most %.0f", allocs, tc.maxAllocs)
+			}
+		})
+	}
+}
+
+func BenchmarkASCIIUpperResponse(b *testing.B) {
+	body := strings.Repeat("abcDEF12", 9<<17)
+	b.SetBytes(int64(len(body)))
+	b.ReportAllocs()
+	for b.Loop() {
+		asciiUpperResponse(body)
+	}
+}
