@@ -147,7 +147,7 @@ func parseHooksJSON(data []byte) (*hooksJSON, error) {
 			}
 		}
 		if event == "" {
-			continue
+			return nil, errors.New("legacy hook has no event")
 		}
 		delete(fields, "event")
 		data, err := json.Marshal(fields)

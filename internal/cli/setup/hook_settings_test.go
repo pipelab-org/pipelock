@@ -195,6 +195,8 @@ func TestHookSettingsRefuseUnreadableFiles(t *testing.T) {
 		{"cursor hooks is a string", `{"version":1,"hooks":"x"}`, cursor},
 		{"cursor hook is a string", `{"version":1,"hooks":{"stop":["x"]}}`, cursor},
 		{"cursor legacy hook is a string", `{"hooks":["x"]}`, cursor},
+		{"cursor legacy event is missing", `{"hooks":[{"command":"x"}]}`, cursor},
+		{"cursor legacy event is null", `{"hooks":[{"event":null,"command":"x"}]}`, cursor},
 		{"cursor legacy event is a number", `{"hooks":[{"event":1,"command":"x"}]}`, cursor},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -252,6 +254,13 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 		{name: "no failure setting", contents: fill("", ""), installed: true, repair: "pipelock claude setup --project"},
 		{name: "continue on failure", contents: fill("", `,"onFailure":"continue"`), installed: true, repair: "pipelock claude setup --project"},
 		{name: "config path kept", contents: fill(" --config /etc/pipelock/p.yaml", ""), installed: true, repair: "pipelock claude setup --project --config /etc/pipelock/p.yaml"},
+		{name: "omitted matcher", contents: strings.Replace(fill("", `,"onFailure":"block"`), `"matcher":".*",`, "", 1), installed: true},
+		{name: "harmless fields", contents: fill("", `,"onFailure":"block","async":false,"asyncRewake":null,"if":""`), installed: true},
+		{name: "background", contents: fill("", `,"onFailure":"block","async":true`), installed: true, repair: "pipelock claude setup --project"},
+		{name: "background with rewake", contents: fill("", `,"onFailure":"block","asyncRewake":true`), installed: true, repair: "pipelock claude setup --project"},
+		{name: "conditional", contents: fill("", `,"onFailure":"block","if":"Bash(git *)"`), installed: true, repair: "pipelock claude setup --project"},
+		{name: "one tool only", contents: strings.Replace(fill("", `,"onFailure":"block"`), ".*", "Bash", 1), installed: true, repair: "pipelock claude setup --project"},
+		{name: "two matcher spellings", contents: strings.Replace(fill("", ""), `"matcher":".*"`, `"matcher":"Bash","Matcher":".*"`, 1), wantErr: true},
 		{name: "symlinked settings", contents: fill("", ""), link: "real.json", installed: true, repair: "pipelock claude setup --project"},
 		{name: "dangling symlink", link: "gone.json", wantErr: true},
 		{name: "empty file", contents: " "},

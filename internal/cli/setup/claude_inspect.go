@@ -4,6 +4,7 @@
 package setup
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,7 +17,8 @@ import (
 const maxClaudeDoctorSettingsBytes = 1 << 20
 
 // ClaudeHookFailurePolicy inspects the settings file managed by Claude setup.
-// A nonempty repair command means a managed hook lacks blocking on failure.
+// A nonempty repair command means a failure of a managed hook can let a tool
+// call proceed.
 func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool, err error) {
 	dir, err := claudeSettingsDir(project)
 	if err != nil {
@@ -51,12 +53,34 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 				continue
 			}
 			installed = true
-			if hook.OnFailure != claudeHookFailureBlock && repair == "" {
+			if !claudeHookGatesEveryCall(group, hook) && repair == "" {
 				repair = claudeHookRepairCommand(project, hook.Command)
 			}
 		}
 	}
 	return path, repair, installed, nil
+}
+
+// claudeHookGatesEveryCall reports whether Claude Code waits for the hook on
+// every tool call and blocks the call when the hook fails. Field meanings:
+// https://code.claude.com/docs/en/hooks
+func claudeHookGatesEveryCall(group claudeMatcherGroup, hook claudeHookEntry) bool {
+	switch group.Matcher {
+	case claudeToolMatcher, "*", "":
+	default:
+		return false
+	}
+	var fields map[string]json.RawMessage
+	if json.Unmarshal(hook.raw, &fields) != nil {
+		return false
+	}
+	// These run the hook in the background or only for some calls.
+	for name, harmless := range map[string]string{"async": "false", "asyncRewake": "false", "if": `""`} {
+		if value, set := fields[name]; set && string(value) != harmless && string(value) != "null" {
+			return false
+		}
+	}
+	return hook.OnFailure == claudeHookFailureBlock
 }
 
 func claudeHookRepairCommand(project bool, hookCommand string) string {

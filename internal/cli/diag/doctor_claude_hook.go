@@ -28,10 +28,10 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 			check.Detail = fmt.Sprintf("cannot inspect Claude hook settings %s: %v", path, err)
 		case repair == "":
 			check.Status = doctorStatusOK
-			check.Detail = path + ` sets onFailure: "block" on the installed Pipelock hook (requires Claude Code v2.1.295 or later)`
+			check.Detail = path + ` runs the Pipelock hook on every tool call with onFailure: "block" (requires Claude Code v2.1.295 or later)`
 		default:
 			check.Status = doctorStatusWarn
-			check.Detail = path + ` has a Pipelock hook without onFailure: "block"`
+			check.Detail = path + ` has a Pipelock hook that can let a tool call proceed: it lacks onFailure: "block", runs in the background, or doesn't run for every call. Setup replaces the hook entry, including fields added to it`
 			if !strings.Contains(repair, " --config ") {
 				check.Detail += "; the hook uses built-in defaults, and setup will use a Pipelock config file if it finds one"
 			}
