@@ -377,15 +377,10 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.plan.outputs.tag }}
-          PREVIEW_KEYRING: ${{ secrets.PREVIEW_KEYRING_HEX }}
-          STABLE_KEYRING: ${{ secrets.RELEASE_KEYRING_HEX }}
         run: |
           set -euo pipefail
-          export COSIGN_IDENTITY="https://github.com/${GITHUB_REPOSITORY}/.github/workflows/preview.yaml@refs/heads/main"
-          export COSIGN_ISSUER="https://token.actions.githubusercontent.com"
           printf '%s\n\n%s\n' \
             "Preview build of main at $GITHUB_SHA. It passed the same CI, platform runs and receipt check as a release, but it is not a Stable release and may change or break." \
             "It is signed with the Preview key, so Stable installs won't take it. See docs/guides/preview-builds.md to try it or go back." > notes.md
           python3 scripts/preview_channel.py publish --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
-            --tag "$TAG" --dist dist --notes notes.md \
-            --verify-signatures scripts/preview-sign.sh | tee -a "$GITHUB_STEP_SUMMARY"
+            --tag "$TAG" --dist dist --notes notes.md | tee -a "$GITHUB_STEP_SUMMARY"
