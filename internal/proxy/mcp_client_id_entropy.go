@@ -18,8 +18,9 @@ const (
 	// toolUseIDPrefix starts every client tool-use ID in the publisher's API
 	// reference (platform.claude.com, "Handle tool calls").
 	toolUseIDPrefix = "toolu_"
-	// The published example has 23 letters and digits after the prefix and
-	// observed requests have 24.
+	// The publisher shows examples, not a format. Its example has 23 letters
+	// and digits after the prefix and an observed request has 24, so nothing
+	// shorter or longer is accepted.
 	toolUseIDMinSuffix = 23
 	toolUseIDMaxSuffix = 24
 )
@@ -30,7 +31,7 @@ const (
 // The ID is shorter than the content entropy minimum, so it is never scored
 // alone. Joined with the other fields of a short call it is most of the text,
 // and an ordinary call then scores as opaque data. Only the ID leaves the
-// view: one occurrence, at that exact path, with the published shape, and
+// view: one occurrence, at that exact path, matching isToolUseID, and
 // under minLength. Credential, injection and address checks do not use this
 // view, and a copy of the ID anywhere else in the body is still scored.
 func withoutMCPToolUseID(body []byte, texts []string, minLength int) []string {
