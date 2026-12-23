@@ -375,7 +375,7 @@ func TestProbeFailureLog(t *testing.T) {
 	s.handler.cfg.ProbePolarWhenIdle = true
 	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusForbidden)
-		_, _ = w.Write([]byte("private-body"))
+		_, _ = w.Write([]byte(strings.Repeat("private-body", 100000)))
 	}))
 	defer mock.Close()
 	s.handler.polar.baseURL = mock.URL

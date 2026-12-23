@@ -15,6 +15,7 @@ import (
 // Split credential-like values at runtime to avoid gosec G101.
 func setRequiredConfigEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("PROBE_POLAR_WHEN_IDLE", "false")
 	t.Setenv("POLAR_WEBHOOK_SECRET", "whsec_"+"dGVzdA==")
 	t.Setenv("POLAR_API_TOKEN", "polar_"+"test")
 	t.Setenv("PIPELOCK_LICENSE_KEY_PATH", "/tmp/test.key")
@@ -415,7 +416,8 @@ func TestIdleProbeConfig(t *testing.T) {
 		{"true", "5m", false, true},
 		{"true", "8m", false, true},
 		{"true", "10m14s", false, true},
-		{"true", "10m15s", true, false},
+		{"true", "10m15s", false, true},
+		{"true", "14m59s", false, true},
 		{"typo", "15m", false, true},
 	} {
 		setRequiredConfigEnv(t)

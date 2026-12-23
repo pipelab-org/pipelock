@@ -212,8 +212,8 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("PROBE_POLAR_WHEN_IDLE must be a boolean")
 	}
-	// Allow one missed tick and a full request timeout on the following tick.
-	const minProbeWindow = 2*cronCheckInterval + polarRequestTimeout
+	// Reserve a third interval for scheduling, renewal work and request latency.
+	const minProbeWindow = 3 * cronCheckInterval
 	if cfg.ProbePolarWhenIdle && providerSuccessWindow < minProbeWindow {
 		return nil, fmt.Errorf("PROVIDER_SUCCESS_WINDOW must be at least %s when PROBE_POLAR_WHEN_IDLE is enabled", minProbeWindow)
 	}

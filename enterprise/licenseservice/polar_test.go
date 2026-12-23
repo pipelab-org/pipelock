@@ -766,7 +766,7 @@ func TestUnrelatedNullDoesNotBlockRevocation(t *testing.T) {
 		t.Fatal(err)
 	}
 	var sub PolarSubscription
-	if err := decodeVendorJSON([]byte(`{"id":"`+testSubscriptionID+`","status":"revoked","product":{"metadata":{"note":null}}}`), &sub); err != nil {
+	if err := decodeVendorJSON([]byte(`{"id":"`+testSubscriptionID+`","status":"revoked","customer":{"metadata":{"org":null}},"product":{"metadata":{"note":null,"pipelock_tier":null}}}`), &sub); err != nil {
 		t.Fatal(err)
 	}
 	if err := ts.handler.processSubscription(ctx, &sub); err != nil {
@@ -775,5 +775,31 @@ func TestUnrelatedNullDoesNotBlockRevocation(t *testing.T) {
 	ent, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
 	if err != nil || ent == nil || ent.Status != statusRevoked {
 		t.Fatalf("revocation not recorded: %v", err)
+	}
+}
+
+func TestRevocationReadBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"null org", `{"id":"expected","status":"active","customer":{"metadata":{"org":null}}}`},
+		{"null tier", `{"id":"expected","status":"active","product":{"metadata":{"pipelock_tier":null}}}`},
+		{"different record", `{"id":"other","status":"revoked","customer":{"metadata":{"org":null}}}`},
+		{"ambiguous state", `{"id":"expected","status":"active","Status":"revoked","customer":{"metadata":{"org":null}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			defer mock.Close()
+			c := NewPolarClient("fixture", mock.URL, "")
+			if _, err := c.GetSubscription(t.Context(), "expected"); err == nil {
+				t.Fatal("accepted invalid subscription")
+			}
+			if _, err := c.GetOrder(t.Context(), "expected"); err == nil {
+				t.Fatal("accepted invalid grant order")
+			}
+			if tc.name == "different record" || tc.name == "ambiguous state" {
+				if _, err := c.getRefundOrder(t.Context(), "expected"); err == nil {
+					t.Fatal("accepted wrong or ambiguous refund")
+				}
+			}
+		})
 	}
 }

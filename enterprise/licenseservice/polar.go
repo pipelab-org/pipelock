@@ -149,6 +149,11 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	// A failed probe needs only the status. Do not read or log the error body.
+	page, probing := out.(*probePage)
+	if probing && resp.StatusCode != http.StatusOK {
+		return &polarStatusError{resp.StatusCode, fmt.Errorf("polar probe returned %d", resp.StatusCode)}
+	}
 	// Cap response body to prevent memory exhaustion from malformed responses.
 	// 1 MiB is generous for a single subscription/order JSON object.
 	const maxResponseBody = 1 << 20
@@ -156,7 +161,6 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", label, err)
 	}
-	page, probing := out.(*probePage)
 	if len(body) > maxResponseBody {
 		if probing {
 			return errInvalidProbeResponse
@@ -213,6 +217,9 @@ func (p *PolarClient) GetSubscription(ctx context.Context, subscriptionID string
 	var sub PolarSubscription
 	if err := p.getJSON(ctx, "/v1/subscriptions/"+subscriptionID, "subscription "+subscriptionID, &sub); err != nil {
 		return nil, err
+	}
+	if isTerminalSubscriptionStatus(sub.Status) && sub.ID != subscriptionID {
+		return nil, errors.New("terminal subscription ID does not match request")
 	}
 	return &sub, nil
 }
@@ -382,8 +389,23 @@ func decodeVendorJSON(data []byte, out any) error {
 	if err := jsonscan.RejectDuplicateFields(data, out); err != nil {
 		return err
 	}
-	return json.Unmarshal(data, out)
+	err := json.Unmarshal(data, out)
+	// A terminal subscription can be revoked from its stored entitlement.
+	// Never use partially decoded product data or relax checks on active grants.
+	if sub, ok := out.(*PolarSubscription); ok && errors.Is(err, errLicensingMetadata) {
+		var terminal struct {
+			ID     string `json:"id"`
+			Status string `json:"status"`
+		}
+		if json.Unmarshal(data, &terminal) == nil && terminal.ID != "" && isTerminalSubscriptionStatus(terminal.Status) {
+			*sub = PolarSubscription{ID: terminal.ID, Status: terminal.Status}
+			return nil
+		}
+	}
+	return err
 }
+
+var errLicensingMetadata = errors.New("invalid licensing metadata")
 
 // polarMetadata keeps strings used by licensing. Polar also allows numbers
 // and booleans on unrelated keys. Preserve support for unrelated nulls
@@ -402,7 +424,7 @@ func (m *polarMetadata) UnmarshalJSON(data []byte) error {
 			out[key] = val
 		case nil, bool, float64:
 			if key == "org" || key == "pipelock_tier" {
-				return fmt.Errorf("expected string for %s", key)
+				return fmt.Errorf("%w: expected string for %s", errLicensingMetadata, key)
 			}
 		default:
 			return fmt.Errorf("invalid Polar metadata value")
@@ -436,4 +458,38 @@ func (p *probePage) valid() bool {
 
 func (p *PolarClient) probe(ctx context.Context) error {
 	return p.getJSON(ctx, "/v1/subscriptions/?limit=1", "readiness", &probePage{})
+}
+
+// getRefundOrder reads only the fields used to identify and record a refund.
+// A null org or tier cannot block revocation of a stored license. This view
+// must never be used to grant one. Fulfillment uses GetOrder.
+func (p *PolarClient) getRefundOrder(ctx context.Context, id string) (*PolarOrder, error) {
+	var r struct {
+		ID       string `json:"id"`
+		Status   string `json:"status"`
+		Paid     bool   `json:"paid"`
+		Total    int    `json:"total_amount"`
+		Refunded int    `json:"refunded_amount"`
+		Currency string `json:"currency"`
+		Customer struct {
+			Email string `json:"email"`
+		} `json:"customer"`
+		Product struct {
+			ID       string `json:"id"`
+			Metadata struct {
+				Tier string `json:"pipelock_tier"`
+			} `json:"metadata"`
+		} `json:"product"`
+	}
+	if err := p.getJSON(ctx, "/v1/orders/"+id, "order "+id, &r); err != nil {
+		return nil, err
+	}
+	if r.ID != id || id == "" {
+		return nil, errors.New("refund order ID does not match request")
+	}
+	o := &PolarOrder{ID: r.ID, Status: r.Status, Paid: r.Paid, TotalAmount: r.Total, RefundedAmount: r.Refunded, Currency: r.Currency}
+	o.Customer.Email = r.Customer.Email
+	o.Product.ID = r.Product.ID
+	o.Product.Metadata = polarMetadata{"pipelock_tier": r.Product.Metadata.Tier}
+	return o, nil
 }

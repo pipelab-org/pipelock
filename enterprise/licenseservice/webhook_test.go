@@ -4158,11 +4158,21 @@ func TestHandleOrderRefund_RevokesMintedEnterpriseTrial(t *testing.T) {
 		t.Fatalf("seed enterprise trial: %v", err)
 	}
 
-	event := &PolarWebhookEvent{Type: EventOrderRefunded, Data: json.RawMessage(`{"id":"order_enterprise_trial_refunded"}`)}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/orders/"+entitlement.SubscriptionID {
+			t.Error("unexpected refund lookup")
+		}
+		_, _ = w.Write([]byte(`{"id":"order_enterprise_trial_refunded","status":"refunded","refunded_amount":1,"customer":{"metadata":{"org":null}},"product":{"metadata":{"pipelock_tier":null}}}`))
+	}))
+	defer mock.Close()
+	originalURL := ts.handler.polar.baseURL
+	ts.handler.polar.baseURL = mock.URL
+	event := &PolarWebhookEvent{Type: EventOrderRefunded, Data: json.RawMessage(`{"id":"order_enterprise_trial_refunded","customer":{"metadata":{"org":null}}}`)}
 	if err := ts.handler.HandleOrderRefundEvent(ctx, event, "msg_enterprise_trial_refund"); err != nil {
 		t.Fatalf("HandleOrderRefundEvent: %v", err)
 	}
 
+	ts.handler.polar.baseURL = originalURL
 	refunded, err := ts.db.GetBySubscriptionID(ctx, entitlement.SubscriptionID)
 	if err != nil {
 		t.Fatalf("GetBySubscriptionID refunded: %v", err)
