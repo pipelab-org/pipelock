@@ -187,13 +187,17 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 	if probing && !page.valid() {
 		return errInvalidProbeResponse
 	}
-	p.lastProviderSuccessMu.Lock()
-	p.lastProviderSuccess = time.Now().UTC()
-	p.lastProviderSuccessMu.Unlock()
 	return nil
 }
 
-// LastProviderSuccess returns the time of the most recent successfully decoded
+// Call only after the resource-specific checks have also succeeded.
+func (p *PolarClient) recordProviderSuccess() {
+	p.lastProviderSuccessMu.Lock()
+	p.lastProviderSuccess = time.Now().UTC()
+	p.lastProviderSuccessMu.Unlock()
+}
+
+// LastProviderSuccess returns the time of the most recent validated
 // Polar API read. A zero time means no provider call has succeeded yet.
 func (p *PolarClient) LastProviderSuccess() time.Time {
 	p.lastProviderSuccessMu.RLock()
@@ -224,6 +228,7 @@ func (p *PolarClient) GetSubscription(ctx context.Context, subscriptionID string
 	if strings.TrimSpace(sub.Status) == "" {
 		return nil, errors.New("missing subscription status")
 	}
+	p.recordProviderSuccess()
 	return &sub, nil
 }
 
@@ -239,6 +244,10 @@ func (p *PolarClient) GetOrder(ctx context.Context, orderID string) (*PolarOrder
 	if order.ID == "" {
 		return nil, fmt.Errorf("order ID is empty in API response for %s", orderID)
 	}
+	if order.ID != orderID {
+		return nil, errors.New("order ID does not match request")
+	}
+	p.recordProviderSuccess()
 	return &order, nil
 }
 
@@ -488,7 +497,11 @@ func (p *probePage) valid() bool {
 }
 
 func (p *PolarClient) probe(ctx context.Context) error {
-	return p.getJSON(ctx, "/v1/subscriptions/?limit=1", "readiness", &probePage{})
+	if err := p.getJSON(ctx, "/v1/subscriptions/?limit=1", "readiness", &probePage{}); err != nil {
+		return err
+	}
+	p.recordProviderSuccess()
+	return nil
 }
 
 // getRefundOrder reads only the fields used to identify and record a refund.
@@ -527,5 +540,6 @@ func (p *PolarClient) getRefundOrder(ctx context.Context, id string) (*PolarOrde
 		}
 		o.Product.Metadata = polarMetadata{"pipelock_tier": tier}
 	}
+	p.recordProviderSuccess()
 	return o, nil
 }

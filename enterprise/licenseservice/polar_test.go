@@ -7,6 +7,7 @@
 package licenseservice
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -915,5 +916,54 @@ func TestNullDeliveryTierUsesFetchedOrder(t *testing.T) {
 	}
 	if countLicenseIssuances(t, ts.db, "order_enterprise_trial_first") != 1 {
 		t.Error("missing trial issuance")
+	}
+}
+
+func TestProviderSuccessRequiresValidatedRead(t *testing.T) {
+	for _, tc := range []struct{ kind, body string }{
+		{"subscription", `{}`},
+		{"subscription", `{"id":"expected","status":" "}`},
+		{"subscription", `{"id":"other","status":"active"}`},
+		{"order", `{}`},
+		{"order", `{"id":"other"}`},
+		{"refund", `{"id":"other"}`},
+		{"refund", `{"id":"expected","product":{"metadata":{"pipelock_tier":false}}}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer mock.Close()
+			client := NewPolarClient(testPolarAPIToken, mock.URL, defaultPolarAPIVersion)
+			for _, prior := range []time.Time{{}, time.Now().UTC().Add(-time.Hour)} {
+				client.lastProviderSuccess = prior
+				var err error
+				switch tc.kind {
+				case "subscription":
+					_, err = client.GetSubscription(t.Context(), "expected")
+				case "order":
+					_, err = client.GetOrder(t.Context(), "expected")
+				case "refund":
+					_, err = client.getRefundOrder(t.Context(), "expected")
+				}
+				if err == nil || !client.ProviderAttempted() || !client.LastProviderSuccess().Equal(prior) {
+					t.Fatalf("invalid %s response changed readiness or returned success: %v", tc.kind, err)
+				}
+			}
+		})
+	}
+}
+
+func TestValidatedOrderReadsAdvanceReadiness(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"paid"}`, testOrderID)
+	}))
+	defer mock.Close()
+	client := NewPolarClient(testPolarAPIToken, mock.URL, defaultPolarAPIVersion)
+	for _, read := range []func(context.Context, string) (*PolarOrder, error){client.GetOrder, client.getRefundOrder} {
+		client.lastProviderSuccess = time.Time{}
+		if _, err := read(t.Context(), testOrderID); err != nil || client.LastProviderSuccess().IsZero() {
+			t.Fatalf("valid order read did not advance readiness: %v", err)
+		}
 	}
 }
