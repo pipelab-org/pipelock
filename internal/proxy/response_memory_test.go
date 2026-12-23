@@ -1323,3 +1323,49 @@ func TestResponseMemoryOpaqueMediaSkipsScanQueue(t *testing.T) {
 	waitForReverseOutcomeReceipt(t, dir)
 	closeRec()
 }
+
+func TestResponseMemoryGrowsOneBufferAtATime(t *testing.T) {
+	const size = 4 << 20
+	q := &responseQueue{readLimit: 64 << 20, scanLimit: 64 << 20}
+	want := bytes.Repeat([]byte("a"), size)
+	type result struct {
+		body []byte
+		err  error
+	}
+	done := make(chan result, 2)
+	leases := []*responseLease{{queue: q}, {queue: q}}
+
+	q.growing.Lock() // another response is copying
+	for _, l := range leases {
+		go func() {
+			body, err := l.readAll(t.Context(), bytes.NewReader(want[responsePrefix:]), bytes.Clone(want[:responsePrefix]), -1, size+1)
+			done <- result{body, err}
+		}()
+	}
+	select {
+	case <-done:
+		q.growing.Unlock()
+		t.Fatal("a buffer grew while another response was copying")
+	case <-time.After(100 * time.Millisecond):
+	}
+	// The copy must not hold up other responses' accounting.
+	other := &responseLease{queue: q}
+	if err := other.wait(t.Context(), &q.reads, 1<<20); err != nil {
+		t.Fatal(err)
+	}
+	other.release()
+	q.growing.Unlock()
+
+	for range leases {
+		got := <-done
+		if got.err != nil || !bytes.Equal(got.body, want) {
+			t.Fatalf("read %d of %d bytes: %v", len(got.body), size, got.err)
+		}
+	}
+	for _, l := range leases {
+		l.release()
+	}
+	if q.readUsed != 0 || q.busy != 0 || q.largeBusy != 0 {
+		t.Fatalf("leaked %d read bytes, %d busy, %d large", q.readUsed, q.busy, q.largeBusy)
+	}
+}

@@ -58,6 +58,9 @@ type responseQueue struct {
 	// only its own size limit's worth and never counts against the others.
 	overflow     *responseLease
 	reads, scans []*responseWait
+	// growing lets one response at a time copy into a larger buffer. The old
+	// buffer isn't charged during the copy, so only one is ever left out.
+	growing sync.Mutex
 }
 
 type responseWait struct {
@@ -450,9 +453,11 @@ func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, d
 					return nil, err
 				}
 			}
+			l.queue.growing.Lock()
 			next := make([]byte, have, size)
 			copy(next, body)
 			body = next
+			l.queue.growing.Unlock()
 		}
 		n, err := r.Read(body[have:min(int64(cap(body)), limit)])
 		body = body[:have+int64(n)]
