@@ -15,6 +15,8 @@ on:
       # v1/v2 pointers. Strict SemVer remains enforced in the release-preflight
       # gate (check-release-ready.sh), which is the fail-closed check.
       - 'v[0-9]*.[0-9]*.[0-9]*'
+      # Preview builds have their own workflow, preview.yaml.
+      - '!v*-preview.*'
 
 # Serialize release publications so two overlapping tag pushes cannot race on the
 # GoReleaser uploads or a shared force-updated major tag (an older run could
@@ -385,6 +387,9 @@ jobs:
           RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
           RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
           PIPELOCK_FROZEN_DIR: ${{ runner.temp }}/frozen
+          # Without this GoReleaser picks any tag on the commit, and a Preview
+          # may have been published from the same one.
+          GORELEASER_CURRENT_TAG: ${{ github.ref_name }}
 
       # The draft is still private. Each pipelock and pipelock-verifier archive
       # GoReleaser just packaged must carry exactly the frozen, smoke-tested

@@ -109,6 +109,14 @@ class GitVersionScriptTest(unittest.TestCase):
         self._tag("v1.2.3-beta.1")
         self.assertEqual(self._version(), "1.2.3-beta.1")
 
+    def test_a_preview_tag_does_not_name_a_development_build(self) -> None:
+        self._commit("one")
+        self._tag("v1.2.3")
+        self._commit("two")
+        self._tag("v1.2.4-preview.202612220100")
+
+        self.assertTrue(self._version().startswith("1.2.3-1-g"), self._version())
+
     def test_floating_action_tag_does_not_shadow_product_version(self) -> None:
         """The repo carries floating v1/v2 tags for the GitHub Action."""
         self._commit("one")

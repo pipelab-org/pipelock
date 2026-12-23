@@ -33,13 +33,21 @@ pipelock update --insecure-skip-signature   # deprecated no-op (native signature
 | `--json` | Emit machine-readable JSON status (consistent with `doctor` / `keys`). |
 | `--insecure-skip-signature` | **Deprecated no-op**, kept for backward compatibility. Native Ed25519 verification of the signed release manifest is always required; this flag no longer relaxes any check. |
 
+## Preview builds
+
+A Stable install follows Stable releases only. It is never offered a [Preview](../guides/preview-builds.md), and naming one with `--version` fails the signature check, because Stable binaries don't trust the Preview key.
+
+An install that is already a Preview follows whichever is newest, the next Preview or a Stable release, and trusts both keys. Once it installs a Stable release it is a Stable install again.
+
 ## Verification chain
 
 Every step below must succeed; **any failure aborts the update with the
 installed binary unchanged**:
 
 1. **Resolve the release.** Fetch `releases/latest` (or `releases/tags/<tag>`
-   with `--version`) from the GitHub API for `luckyPipewrench/pipelock`. The
+   with `--version`) from the GitHub API for `luckyPipewrench/pipelock`. A
+   Preview without `--version` reads the release list and takes the newest
+   Preview or Stable release instead. The
    HTTP client honors `HTTPS_PROXY` / `HTTP_PROXY` from the environment, so the
    updater works inside a contained Pipelock deployment.
 2. **Publisher authenticity (native, mandatory).** Download the signed release
@@ -60,9 +68,10 @@ installed binary unchanged**:
    (`https://token.actions.githubusercontent.com`) and the release workflow
    identity for the target tag. Two exact identities are accepted: the
    `luckyPipewrench/pipelock` release workflow and the same workflow under
-   `pipelab-org/pipelock`, where the repository is moving. No pattern is
-   accepted. If cosign is present and rejects the signature under both
-   identities, the update **aborts**. If cosign
+   `pipelab-org/pipelock`, where the repository is moving. A Preview tag accepts
+   only `pipelab-org/pipelock`'s Preview workflow on `main`. No pattern is
+   accepted. If cosign is present and rejects the signature under every
+   accepted identity, the update **aborts**. If cosign
    is **absent**, this step is skipped — it is a secondary ecosystem check, not
    the publisher-authentication path, so its absence is **not** a bypass (native
    verification in step 2 already proved authenticity).

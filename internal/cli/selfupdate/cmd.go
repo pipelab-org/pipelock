@@ -50,6 +50,9 @@ available for rollback. When downgrading to a release that predates the update c
 (before v2.8.0), the updater warns that --rollback will not be available from
 the downgraded binary and prints the manual recovery command.
 
+A Preview build (X.Y.Z-preview.N) updates to the newest Preview, or to a Stable
+release once that is newer. A Stable build only ever updates to Stable releases.
+
 Examples:
   pipelock update --check              # report current vs latest, change nothing
   pipelock update                      # interactive update to the latest release
@@ -122,6 +125,7 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 				display(pre.CurrentVersion), display(pre.LatestVersion))) {
 				return emit(cmd, opts, pre, "Update cancelled.")
 			}
+			opts.confirmedVersion = pre.LatestVersion
 		}
 		st, err := opts.Run(ctx)
 		if err != nil {
