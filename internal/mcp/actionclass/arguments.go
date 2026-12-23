@@ -50,7 +50,7 @@ var outputSelectors = []string{
 // only selects a format or a stream.
 func namesWriteDestination(key string, value any) bool {
 	words := SplitWords(key)
-	joined := strings.TrimSuffix(strings.Join(words, ""), "s")
+	joined := singular(strings.Join(words, ""))
 	switch joined {
 	case "dest", "destination", "savea", "writea": // save_as and write_as, trimmed
 		return true
@@ -65,37 +65,49 @@ func namesWriteDestination(key string, value any) bool {
 			return true
 		}
 	}
-	destination, place, address, source := false, false, false, false
+	destination, place, address, sink := false, false, false, false
 	for _, word := range words {
-		word = strings.TrimSuffix(word, "s")
+		word = singular(word)
 		destination = destination || slices.Contains(destinationWords, word)
 		place = place || slices.Contains(placeWords, word)
 		address = address || word == "url" || word == "uri"
-		source = source || word == "target" || word == "download"
+		// target_url and download_url can be where to read from; export_url and
+		// export_target_url aren't.
+		sink = sink || (slices.Contains(destinationWords, word) && word != "target" && word != "download")
 	}
 	for _, suffix := range []string{"url", "uri"} {
 		before, ok := strings.CutSuffix(joined, suffix)
 		if ok && (slices.Contains(destinationWords, before) || strings.HasSuffix(before, "output")) {
 			destination, address = true, true
-			source = before == "target" || before == "download"
+			sink = sink || (before != "target" && before != "download")
 		}
 	}
-	// target_url and download_url can be where to read from; export_url isn't.
-	if address && destination && (!source || slices.Contains(words, "output")) {
-		return true
-	}
-	return destination && place
+	return destination && place || address && sink
 }
 
-func selectsOutput(value any) bool {
+func singular(word string) string {
+	if stem, ok := strings.CutSuffix(word, "ies"); ok {
+		return stem + "y"
+	}
+	return strings.TrimSuffix(word, "s")
+}
+
+func selectsOutput(value any) bool { return selectsOutputAt(value, 0) }
+
+// selectsOutputAt stops at a depth no format option reaches. Each nested
+// "output" key starts its own walk, so an unbounded one would be quadratic.
+func selectsOutputAt(value any, depth int) bool {
+	if depth > extract.MaxExtractDepth {
+		return false
+	}
 	switch typed := value.(type) {
 	case string:
 		return slices.Contains(outputSelectors, strings.ToLower(strings.TrimSpace(typed)))
 	case []any:
-		return !slices.ContainsFunc(typed, func(item any) bool { return !selectsOutput(item) })
+		return !slices.ContainsFunc(typed, func(item any) bool { return !selectsOutputAt(item, depth+1) })
 	case map[string]any:
 		for key, item := range typed {
-			if slices.ContainsFunc(SplitWords(key), func(word string) bool { return slices.Contains(placeWords, strings.TrimSuffix(word, "s")) }) || !selectsOutput(item) {
+			if slices.ContainsFunc(SplitWords(key), func(word string) bool { return slices.Contains(placeWords, singular(word)) }) || !selectsOutputAt(item, depth+1) {
 				return false
 			}
 		}
