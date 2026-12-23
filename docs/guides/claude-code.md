@@ -133,7 +133,7 @@ Wrap each MCP server independently:
 
 ### Remote MCP Servers (Streamable HTTP)
 
-For a remote MCP server that accepts a static token or needs no sign-in, use `--upstream` instead of `--`:
+If the client signs in to the server itself, as with most hosted OAuth servers, go to [Remote MCP servers that use the client's own sign-in](#remote-mcp-servers-that-use-the-clients-own-sign-in). For a server that accepts a static token or needs no sign-in, use `--upstream` instead of `--`:
 
 ```json
 {
