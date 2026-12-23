@@ -142,3 +142,43 @@ func TestReadNamedRunToolsAreNotExec(t *testing.T) {
 		})
 	}
 }
+
+// "output" contains "put". A name that only reads output records is a read,
+// while any other sign of an effect in the name or arguments still wins.
+func TestReadNamedOutputToolsAreNotPublish(t *testing.T) {
+	t.Parallel()
+
+	const id = `{"id":"42"}`
+	cases := []struct {
+		name, tool, args string
+		want             session.ActionClass
+	}{
+		{"job", "get_job_output", id, session.ActionClassRead},
+		{"build camel case", "getBuildOutput", id, session.ActionClassRead},
+		{"plural", "list_step_outputs", id, session.ActionClassRead},
+		{"namespaced", "mcp__ci__get_job_output", id, session.ActionClassRead},
+		{"absent arguments", "get_job_output", "", session.ActionClassRead},
+
+		{"send verb", "send_job_output", id, session.ActionClassPublish},
+		{"put verb", "put_output", id, session.ActionClassPublish},
+		{"second operation", "get_output_and_put", id, session.ActionClassPublish},
+		{"put beside output", "getPutOutput", id, session.ActionClassPublish},
+		{"webhook word", "get_output_webhook", id, session.ActionClassPublish},
+		{"server prefix", "mcp__put__get_job_output", id, session.ActionClassPublish},
+		{"changing method", "get_job_output", `{"method":"POST"}`, session.ActionClassPublish},
+		{"run output", "get_run_output", id, session.ActionClassExec},
+		{"command output", "get_command_output", id, session.ActionClassExec},
+		{"command argument", "get_job_output", `{"command":"make build"}`, session.ActionClassExec},
+		{"write arguments", "get_job_output", `{"path":"notes.txt","content":"x"}`, session.ActionClassPublish},
+		{"secret path", "get_job_output", `{"path":"/home/user/.ssh/id_rsa"}`, session.ActionClassSecret},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := session.ClassifyMCPToolCallWithOptions(tc.tool, tc.args, nil, nil, session.ClassificationOptions{ExternalMCPServer: true})
+			if got.Class != tc.want {
+				t.Fatalf("class = %s, want %s", got.Class, tc.want)
+			}
+		})
+	}
+}

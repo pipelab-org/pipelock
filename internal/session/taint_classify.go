@@ -1400,7 +1400,7 @@ func mcpOperationEvidenceName(name, argsJSON string) string {
 		return name
 	}
 	operation := splitArgumentKey(alias)
-	if readOnlyOperationName(operation, argsJSON) {
+	if readOnlyOperationName(operation, argsJSON) || actionclass.ReadsOutputRecords(name) {
 		return strings.TrimSuffix(name, alias) + "read"
 	}
 	if len(operation) < 2 || !slices.Contains([]string{"read", "get", "list", "search", "find", "query", "fetch", "show", "describe", "check"}, operation[0]) {
