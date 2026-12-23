@@ -12,6 +12,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -93,6 +94,10 @@ type PolarClient struct {
 	providerAttempted bool
 }
 
+const polarRequestTimeout = 15 * time.Second
+
+var errInvalidProbeResponse = errors.New("invalid Polar subscription page")
+
 // NewPolarClient creates a Polar API client with the given token, base URL, and
 // dated API version. The version is sent as the Polar-Version header on every
 // request so a quarterly Polar release cannot change the response contract
@@ -103,7 +108,7 @@ func NewPolarClient(apiToken, baseURL, apiVersion string) *PolarClient {
 		baseURL:    baseURL,
 		apiVersion: apiVersion,
 		client: &http.Client{
-			Timeout: 15 * time.Second, // 15s: generous for external API, prevents hanging
+			Timeout: polarRequestTimeout,
 		},
 	}
 }
@@ -151,7 +156,11 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 	if err != nil {
 		return fmt.Errorf("read %s response: %w", label, err)
 	}
+	page, probing := out.(*probePage)
 	if len(body) > maxResponseBody {
+		if probing {
+			return errInvalidProbeResponse
+		}
 		return fmt.Errorf("read %s response: exceeds %d bytes", label, maxResponseBody)
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -166,10 +175,13 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 		return &polarStatusError{resp.StatusCode, fmt.Errorf("polar API returned %d for %s: %s", resp.StatusCode, label, string(body))}
 	}
 	if err := decodeVendorJSON(body, out); err != nil {
+		if probing {
+			return errInvalidProbeResponse
+		}
 		return fmt.Errorf("parse %s response: %w", label, err)
 	}
-	if page, ok := out.(*probePage); ok && !page.valid() {
-		return fmt.Errorf("invalid Polar subscription page")
+	if probing && !page.valid() {
+		return errInvalidProbeResponse
 	}
 	p.lastProviderSuccessMu.Lock()
 	p.lastProviderSuccess = time.Now().UTC()
@@ -374,7 +386,8 @@ func decodeVendorJSON(data []byte, out any) error {
 }
 
 // polarMetadata keeps strings used by licensing. Polar also allows numbers
-// and booleans on unrelated keys. Never coerce those into licensing values.
+// and booleans on unrelated keys. Preserve support for unrelated nulls
+// on refund and cancellation events. Never coerce licensing values.
 type polarMetadata map[string]string
 
 func (m *polarMetadata) UnmarshalJSON(data []byte) error {
@@ -387,7 +400,7 @@ func (m *polarMetadata) UnmarshalJSON(data []byte) error {
 		switch val := v.(type) {
 		case string:
 			out[key] = val
-		case bool, float64:
+		case nil, bool, float64:
 			if key == "org" || key == "pipelock_tier" {
 				return fmt.Errorf("expected string for %s", key)
 			}

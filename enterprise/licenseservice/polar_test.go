@@ -744,7 +744,7 @@ func TestPolarScalarMetadata(t *testing.T) {
 		if err := decodeVendorJSON([]byte(body), target); err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{`"pipelock_tier":2`, `"org":false`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"x":null`, `"x":1,"x":2`} {
+		for _, bad := range []string{`"pipelock_tier":2`, `"org":false`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"org":null`, `"x":1,"x":2`} {
 			if err := decodeVendorJSON([]byte(`{"product":{"metadata":{`+bad+`}}}`), target); err == nil {
 				t.Errorf("accepted %s", bad)
 			}
@@ -752,5 +752,28 @@ func TestPolarScalarMetadata(t *testing.T) {
 	}
 	if o.Product.Metadata["pipelock_tier"] != "pro" || sub.Product.Metadata["pipelock_tier"] != "pro" || o.Customer.Metadata["org"] != "example" || sub.Customer.Metadata["org"] != "example" {
 		t.Fatal("lost licensing metadata")
+	}
+}
+
+func TestUnrelatedNullDoesNotBlockRevocation(t *testing.T) {
+	order, err := extractOrderData([]byte(`{"id":"ord_refund","status":"refunded","customer":{"metadata":{"note":null}}}`))
+	if err != nil || order.Status != "refunded" {
+		t.Fatalf("refunded order rejected: %v", err)
+	}
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	if err := ts.db.Upsert(ctx, testEntitlement(testSubscriptionID)); err != nil {
+		t.Fatal(err)
+	}
+	var sub PolarSubscription
+	if err := decodeVendorJSON([]byte(`{"id":"`+testSubscriptionID+`","status":"revoked","product":{"metadata":{"note":null}}}`), &sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.handler.processSubscription(ctx, &sub); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || ent == nil || ent.Status != statusRevoked {
+		t.Fatalf("revocation not recorded: %v", err)
 	}
 }

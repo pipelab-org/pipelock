@@ -212,8 +212,10 @@ func LoadConfig() (*Config, error) {
 	if err != nil {
 		return nil, fmt.Errorf("PROBE_POLAR_WHEN_IDLE must be a boolean")
 	}
-	if cfg.ProbePolarWhenIdle && providerSuccessWindow <= cronCheckInterval {
-		return nil, fmt.Errorf("PROVIDER_SUCCESS_WINDOW must exceed the refresh interval %s", cronCheckInterval)
+	// Allow one missed tick and a full request timeout on the following tick.
+	const minProbeWindow = 2*cronCheckInterval + polarRequestTimeout
+	if cfg.ProbePolarWhenIdle && providerSuccessWindow < minProbeWindow {
+		return nil, fmt.Errorf("PROVIDER_SUCCESS_WINDOW must be at least %s when PROBE_POLAR_WHEN_IDLE is enabled", minProbeWindow)
 	}
 
 	// Parse founding pro cap.

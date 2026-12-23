@@ -409,7 +409,14 @@ func TestIdleProbeConfig(t *testing.T) {
 		flag, window     string
 		enabled, invalid bool
 	}{
-		{"", "15m", false, false}, {"true", "15m", true, false}, {"false", "1m", false, false}, {"true", "5m", false, true}, {"typo", "15m", false, true},
+		{"", "15m", false, false},
+		{"true", "15m", true, false},
+		{"false", "1m", false, false},
+		{"true", "5m", false, true},
+		{"true", "8m", false, true},
+		{"true", "10m14s", false, true},
+		{"true", "10m15s", true, false},
+		{"typo", "15m", false, true},
 	} {
 		setRequiredConfigEnv(t)
 		t.Setenv("PROBE_POLAR_WHEN_IDLE", tt.flag)

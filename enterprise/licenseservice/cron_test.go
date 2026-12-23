@@ -410,3 +410,96 @@ func TestProbePageContract(t *testing.T) {
 		}
 	}
 }
+
+func TestProbeFailureCategories(t *testing.T) {
+	for _, tc := range []struct{ name, body, reason string }{
+		{"malformed", "sensitive-value", "invalid_response"},
+		{"missing pagination", `{"items":[],"detail":"sensitive-value"}`, "invalid_response"},
+		{"transport", "", "transport"},
+		{"deadline", "", "timeout"},
+		{"canceled", "", "canceled"},
+		{"oversized", strings.Repeat("x", 1<<20+1), "invalid_response"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			defer mock.Close()
+			s.handler.polar.baseURL = mock.URL + "/sensitive-value"
+			ctx := t.Context()
+			if tc.reason == "transport" {
+				mock.Close()
+			}
+			if tc.reason == "canceled" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithCancel(ctx)
+				cancel()
+			}
+			if tc.reason == "timeout" {
+				var cancel context.CancelFunc
+				ctx, cancel = context.WithDeadline(ctx, time.Now().Add(-time.Second))
+				defer cancel()
+			}
+			var logs bytes.Buffer
+			NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.New(&logs)).probeProvider(ctx)
+			if got := logs.String(); !strings.Contains(got, `"reason":"`+tc.reason+`"`) || strings.Contains(got, "sensitive-value") {
+				t.Fatalf("unexpected probe diagnostic: %s", got)
+			}
+			if !s.handler.polar.LastProviderSuccess().IsZero() {
+				t.Fatal("failed probe changed success time")
+			}
+		})
+	}
+}
+
+func TestProbeAfterListingFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		enabled      bool
+		status, want int
+	}{
+		{"enabled", true, 200, 200}, {"outage", true, 503, 503}, {"disabled", false, 200, 503},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.handler.cfg.ProbePolarWhenIdle = tc.enabled
+			s.handler.polar.lastProviderSuccess = time.Now().Add(-time.Hour)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.RequestURI() != "/v1/subscriptions/?limit=1" {
+					t.Error("unexpected request")
+				}
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(`{"items":[],"pagination":{"total_count":0,"max_page":0}}`))
+			}))
+			defer mock.Close()
+			s.handler.polar.baseURL = mock.URL
+			if err := s.handler.db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			var logs bytes.Buffer
+			NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.New(&logs)).tick(t.Context())
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+			if !strings.Contains(logs.String(), "list due for refresh") || s.handler.polar.ProviderAttempted() != tc.enabled || w.Code != tc.want {
+				t.Fatalf("logs=%s attempted=%v status=%d, want %d", logs.String(), s.handler.polar.ProviderAttempted(), w.Code, tc.want)
+			}
+		})
+	}
+}
+
+func TestFirstIdleFailureLeavesCRLHandlerAvailable(t *testing.T) {
+	s := newTestServer(t)
+	s.handler.cfg.ProbePolarWhenIdle = true
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer mock.Close()
+	s.handler.polar.baseURL = mock.URL
+	NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.Nop()).tick(t.Context())
+	for path, want := range map[string]int{"/ready": http.StatusServiceUnavailable, "/health": http.StatusOK, "/crl.json": http.StatusOK} {
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, path, nil))
+		if w.Code != want {
+			t.Errorf("%s status = %d, want %d", path, w.Code, want)
+		}
+	}
+}

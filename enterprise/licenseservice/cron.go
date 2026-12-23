@@ -72,7 +72,8 @@ func (c *RefreshCron) tick(ctx context.Context) {
 	due, err := c.db.ListDueForRefresh(ctx, now)
 	if err != nil {
 		c.log.Error().Err(err).Msg("list due for refresh")
-		return
+		// Discard any partial results, but still check provider access below.
+		due = nil
 	}
 
 	if len(due) > 0 {
@@ -108,8 +109,17 @@ func (c *RefreshCron) probeProvider(ctx context.Context) {
 	}
 	event := c.log.Warn()
 	var statusErr *polarStatusError
-	if errors.As(err, &statusErr) {
+	switch {
+	case errors.As(err, &statusErr):
 		event = event.Int("http_status", statusErr.code)
+	case errors.Is(err, errInvalidProbeResponse):
+		event = event.Str("reason", "invalid_response")
+	case errors.Is(err, context.DeadlineExceeded):
+		event = event.Str("reason", "timeout")
+	case errors.Is(err, context.Canceled):
+		event = event.Str("reason", "canceled")
+	default:
+		event = event.Str("reason", "transport")
 	}
 	event.Msg("idle Polar readiness read failed")
 }
