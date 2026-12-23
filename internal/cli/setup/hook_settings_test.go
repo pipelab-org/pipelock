@@ -318,6 +318,8 @@ func TestClaudeHooksDisabledBy(t *testing.T) {
 		{"false", `{"disableAllHooks":false}`, "local"},
 		{"null", `{"disableAllHooks":null}`, "user"},
 		{"not JSON", `{`, "local"},
+		{"beside hooks of another shape", `{"hooks":{"PreToolUse":"x"},"disableAllHooks":true}`, "local"},
+		{"hooks of another shape", `{"hooks":{"PreToolUse":"x"}}`, "local"},
 		{"user", on, "user"},
 		{"moved user directory", on, "moved"},
 		{"project", on, "project"},
@@ -350,15 +352,37 @@ func TestClaudeHooksDisabledBy(t *testing.T) {
 				}
 			}
 			want, wantUnread := "", ""
-			switch tc.contents {
-			case on:
+			switch {
+			case strings.Contains(tc.contents, `"disableAllHooks":true`):
 				want = path
-			case "{":
+			case tc.contents == "{":
 				wantUnread = path
 			}
 			if got, unread := claudeHooksDisabledBy(); got != want || unread != wantUnread {
 				t.Fatalf("disabled by %q, unread %q, want %q and %q", got, unread, want, wantUnread)
 			}
 		})
+	}
+}
+
+// Claude Code reads its user settings from CLAUDE_CONFIG_DIR when that is set.
+func TestClaudeHookFailurePolicyMovedConfig(t *testing.T) {
+	setClaudeManagedSettings(t)
+	home := isolateHome(t)
+	t.Chdir(t.TempDir())
+	dir := filepath.Join(home, ".claude")
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	const hook = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook","onFailure":"block"}]}]}}`
+	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(hook), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for configDir, wantErr := range map[string]bool{"": false, dir: false, dir + string(filepath.Separator): false, t.TempDir(): true} {
+		t.Setenv("CLAUDE_CONFIG_DIR", configDir)
+		_, repair, installed, err := ClaudeHookFailurePolicy(false)
+		if !installed || repair != "" || (err != nil) != wantErr || wantErr && !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
+			t.Fatalf("CLAUDE_CONFIG_DIR %q: installed %t, repair %q, err %v", configDir, installed, repair, err)
+		}
 	}
 }

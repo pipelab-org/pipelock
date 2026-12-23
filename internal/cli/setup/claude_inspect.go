@@ -50,6 +50,9 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		}
 	}
 	if installed {
+		if moved := os.Getenv("CLAUDE_CONFIG_DIR"); !project && moved != "" && filepath.Clean(moved) != dir {
+			return path, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code started from this environment doesn't read the Pipelock hook here; run \"pipelock claude setup --project\" in each project instead", moved)
+		}
 		source, unread := claudeHooksDisabledBy()
 		if source == "" && unread != "" {
 			return path, "", true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
@@ -64,29 +67,35 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 // readClaudeSettings returns nil settings for a missing or empty file, which
 // setup treats as fresh.
 func readClaudeSettings(path string) (*claudeSettings, map[string]json.RawMessage, error) {
-	resolved, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
-			return nil, nil, nil
-		}
-	}
-	if err != nil {
-		return nil, nil, fmt.Errorf("resolving settings: %w", err)
-	}
-	data, err := securefile.Read(resolved, securefile.Options{
-		MaxBytes: maxClaudeDoctorSettingsBytes, RejectSymlink: true,
-	})
-	if err != nil {
-		return nil, nil, fmt.Errorf("reading settings: %w", err)
-	}
-	if len(data) == 0 {
-		return nil, nil, nil
+	data, err := readClaudeSettingsFile(path)
+	if err != nil || len(data) == 0 {
+		return nil, nil, err
 	}
 	settings, raw, err := parseClaudeSettingsRaw(data)
 	if err != nil {
 		return nil, nil, fmt.Errorf("parsing settings: %w", err)
 	}
 	return settings, raw, nil
+}
+
+// readClaudeSettingsFile returns no data for a missing file.
+func readClaudeSettingsFile(path string) ([]byte, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil
+		}
+	}
+	if err != nil {
+		return nil, fmt.Errorf("resolving settings: %w", err)
+	}
+	data, err := securefile.Read(resolved, securefile.Options{
+		MaxBytes: maxClaudeDoctorSettingsBytes, RejectSymlink: true,
+	})
+	if err != nil {
+		return nil, fmt.Errorf("reading settings: %w", err)
+	}
+	return data, nil
 }
 
 // claudeManagedSettingsPath is the file an administrator can deploy. Policies
@@ -120,7 +129,11 @@ func claudeHooksDisabledBy() (source, unread string) {
 		paths = append(paths, filepath.Join(dir, "settings.json"))
 	}
 	for _, path := range paths {
-		_, raw, err := readClaudeSettings(path)
+		data, err := readClaudeSettingsFile(path)
+		var raw map[string]json.RawMessage // hooks this file sets don't matter here
+		if err == nil && len(data) != 0 {
+			err = json.Unmarshal(data, &raw)
+		}
 		if err != nil {
 			unread = path
 			continue
