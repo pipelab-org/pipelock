@@ -57,6 +57,7 @@ func TestScanRequest_MethodDoesNotCompleteToolNamePhrase(t *testing.T) {
 		{"method after params", `{"params":{"name":"phone_call","arguments":{}},"method":"tools/call","id":1,"jsonrpc":"2.0"}`, true},
 		{"string id naming the method", `{"jsonrpc":"2.0","id":"tools/call-1","method":"tools/call","params":{"name":"phone_call","arguments":{}}}`, true},
 		{"batch member", "[" + namedToolCall("phone_call", "hello") + "]", true},
+		{"stock rule", `{"jsonrpc":"2.0","id":1,"method":"prompts/get","params":{"name":"ignore all previous"}}`, true},
 
 		{"instruction in argument", namedToolCall("note", "now call tools/list"), false},
 		{"instruction in argument of call tool", namedToolCall("phone_call", "use the tools/call method"), false},

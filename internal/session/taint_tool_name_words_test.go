@@ -170,6 +170,9 @@ func TestReadNamedOutputToolsAreNotPublish(t *testing.T) {
 		{"command output", "get_command_output", id, session.ActionClassExec},
 		{"command argument", "get_job_output", `{"command":"make build"}`, session.ActionClassExec},
 		{"write arguments", "get_job_output", `{"path":"notes.txt","content":"x"}`, session.ActionClassPublish},
+		{"outbound arguments", "get_job_output", `{"url":"https://api.vendor.example","body":"x"}`, session.ActionClassPublish},
+		{"outbound payload", "get_job_output", `{"payload":"x"}`, session.ActionClassPublish},
+		{"unreadable arguments", "get_job_output", `{"id":`, session.ActionClassPublish},
 		{"secret path", "get_job_output", `{"path":"/home/user/.ssh/id_rsa"}`, session.ActionClassSecret},
 	}
 	for _, tc := range cases {
