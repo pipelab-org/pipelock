@@ -49,6 +49,8 @@ pipelock jetbrains install --dry-run
 pipelock jetbrains install --config ~/.config/pipelock/pipelock.yaml
 ```
 
+To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock jetbrains install`. Repeat the flag for more than one server. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
+
 During install, Pipelock validates the selected config and writes the resolved
 absolute path into each wrapped MCP server. Without `--config`, it uses the
 standard config discovery order and prints the source it embedded.
@@ -89,9 +91,6 @@ skipped with a warning, because the JetBrains installer does not move header
 values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
 `pipelock mcp proxy --upstream <url> --header-file <path>`.
-
-If a server uses the client's own sign-in, run `pipelock jetbrains install --skip-server NAME` to keep it native or restore its original entry.
-Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
 
 ## Limitations
 

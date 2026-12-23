@@ -31,6 +31,8 @@ pipelock cline install
 
 `pipelock cline install` discovers Cline's MCP server configuration, rewrites each entry to launch through `pipelock mcp proxy`, and is idempotent — re-running it on an already-installed setup is a no-op. Add or remove an MCP server in Cline's settings as usual, then re-run `pipelock cline install` to wrap any new entries. Re-running after upgrading Pipelock also recovers and re-wraps an older Pipelock-authored entry using the current binary's invocation shape; an entry it cannot safely normalize (for example one still carrying a `headers` field outside the wrapped command) is refused with a message identifying the file and entry, and nothing is changed.
 
+To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock cline install`. Repeat the flag for more than one server. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
+
 ## What Gets Scanned
 
 | Direction | What | Scanning |
@@ -40,9 +42,6 @@ pipelock cline install
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift across sessions |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, persist-then-callback, etc.) |
 | Session inventory | First-seen tool set | Inventory pinning so a malicious mid-session server can't add new tools silently |
-
-If a server uses the client's own sign-in, run `pipelock cline install --skip-server NAME` to keep it native or restore its original entry.
-Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
 
 ## Forward Proxy Mode for HTTP Calls
 

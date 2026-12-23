@@ -12,6 +12,8 @@ pipelock vscode install --config "$PWD/pipelock.yaml"
 
 By default this rewrites `.vscode/mcp.json` in the current directory (project-level). Pass `--global` to target the VS Code user-level `mcp.json` instead. If `mcp.json` already exists, servers are wrapped in place; an already-wrapped server is skipped (install is idempotent), and a `.bak` backup is written before any change. Non-server fields such as `inputs` and `sandbox` are preserved. Re-running after upgrading Pipelock also recovers and re-wraps an older Pipelock-authored entry using the current binary's invocation shape; an entry it cannot safely normalize is refused with a message identifying the file and entry, and nothing is changed.
 
+To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock vscode install`. Repeat the flag for more than one server. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
+
 Stdio servers get their `command` and `args` rewritten to launch through `pipelock mcp proxy`. HTTP and SSE servers are converted to a stdio entry that launches the proxy with `--upstream` pointed at the original URL.
 
 ## Environment variables
@@ -21,9 +23,6 @@ VS Code resolves `${input:...}` and `${env:...}` substitutions in a server's `en
 The proxy refuses code-loading and other blocked target names at startup, including entries in `envFile`. Generated carriers preserve VS Code substitution but don't exempt those names. See [child environment restrictions](sandbox.md#child-environment-restrictions) for supported credential passing and startup refusal.
 
 ## Remote servers with headers
-
-If a server uses the client's own sign-in, run `pipelock vscode install --skip-server NAME` to keep it native or restore its original entry.
-Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
 
 An HTTP or SSE server's `headers` map is validated at install time, not at launch: an empty or non-string header value, a header name with invalid characters, or a value with invalid characters (control characters other than tab) fails the install with an error naming the header, rather than surfacing only after the agent starts. Headers that VS Code's own HTTP/SSE transport manages (`Content-Type`, `Accept`, `Mcp-Session-Id`, `Content-Length`, `Transfer-Encoding`, `Host`) are refused, because they cannot be passed through.
 

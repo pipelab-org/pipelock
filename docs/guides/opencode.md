@@ -30,6 +30,8 @@ pipelock opencode install --config "$PWD/pipelock.yaml" --dry-run
 pipelock opencode install --config "$PWD/pipelock.yaml"
 ```
 
+To leave a server native, for example one that uses the client's own sign-in, pass `--skip-server NAME` to `pipelock opencode install`. Repeat the flag for more than one server. If Pipelock already wrapped it, install restores the original entry. Pipelock then scans that server's traffic only if the client sends it through the proxy.
+
 `pipelock opencode install` reads `OPENCODE_CONFIG` when set, otherwise
 `~/.config/opencode/opencode.json` (or its JSONC variant), rewrites each MCP
 server to launch through `pipelock mcp proxy`, and is idempotent. Pass
@@ -40,9 +42,6 @@ Pipelock-authored entry using the current binary's invocation shape; an entry
 it cannot safely normalize (for example one still carrying a `headers` field
 outside the wrapped command) is refused with a message identifying the file
 and entry, and nothing is changed.
-
-If a server uses the client's own sign-in, run `pipelock opencode install --skip-server NAME` to keep it native or restore its original entry.
-Pipelock only scans that server's MCP traffic if the client routes it through the proxy.
 
 After restarting OpenCode, use `opencode mcp list` and a harmless tool action
 to confirm the server connects. A rewritten config does not by itself prove an
