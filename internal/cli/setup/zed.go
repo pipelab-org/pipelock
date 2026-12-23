@@ -307,12 +307,22 @@ func resolveZedTargets(override string) (zedDiscoveryResult, error) {
 func linkHops(path string) int {
 	const most = 40 // the caller already opened the path, so this isn't a loop
 	for hops := range most {
-		target, err := os.Readlink(path)
+		// Resolve the folder first: a ".." after a folder link leaves the
+		// folder it points to, which joining the text would get wrong.
+		dir, name := filepath.Split(path)
+		if dir == "" {
+			dir = "."
+		}
+		dir, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			return hops
+		}
+		target, err := os.Readlink(filepath.Join(dir, name))
 		if err != nil {
 			return hops
 		}
 		if !filepath.IsAbs(target) {
-			target = filepath.Join(filepath.Dir(path), target)
+			target = dir + string(filepath.Separator) + target
 		}
 		path = target
 	}

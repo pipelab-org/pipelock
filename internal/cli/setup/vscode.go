@@ -443,6 +443,7 @@ func runVscodeInstall(cmd *cobra.Command, global, project, dryRun bool, configFi
 		return errors.Join(err, rollbackSidecarWrites(sidecarOps))
 	}
 	if err := applySidecarOps(append(legacyCleanupOps, nativeCleanup...)); err != nil {
+		native.report(cmd, false) // the config already changed
 		return fmt.Errorf("configuration updated, but removing a header sidecar failed; remove it manually and retry: %w", err)
 	}
 

@@ -263,6 +263,7 @@ func runClineInstall(cmd *cobra.Command, override string, dryRun bool, configFil
 	}
 
 	if err := applySidecarOps(nativeCleanup); err != nil {
+		native.report(cmd, false) // the config already changed
 		return fmt.Errorf("configuration was restored but sidecar cleanup failed: %w", err)
 	}
 

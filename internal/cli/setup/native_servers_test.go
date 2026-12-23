@@ -5,10 +5,12 @@ package setup
 
 import (
 	"bytes"
+	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -466,4 +468,111 @@ func TestFailedInstallNamesNativeServers(t *testing.T) {
 			t.Fatalf("err %v, output is missing %q:\n%s", err, warning, out)
 		}
 	})
+	for _, tc := range []struct {
+		name, file, contents string
+		cmd                  func() *cobra.Command
+	}{
+		{"cline", ".cline/mcp.json", `{"mcpServers":{"docs":{"type":"streamableHttp",%s}}}`, ClineCmd},
+		{"opencode", ".config/opencode/opencode.json", `{"mcp":{"docs":{"type":"remote",%s}}}`, OpenCodeCmd},
+		{"vscode", ".vscode/mcp.json", `{"servers":{"docs":{"type":"http",%s}}}`, VscodeCmd},
+	} {
+		t.Run(tc.name+" cleanup", func(t *testing.T) {
+			home := isolateHome(t)
+			t.Setenv("USERPROFILE", home) // Windows
+			t.Setenv("OPENCODE_CONFIG", "")
+			t.Chdir(home)
+			path := filepath.Join(home, filepath.FromSlash(tc.file))
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			server := `"url":"https://mcp.vendor.example/mcp","headers":{"X-Team":"docs"}`
+			if err := os.WriteFile(path, fmt.Appendf(nil, tc.contents, server), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			install := func(args ...string) (string, error) {
+				cmd := tc.cmd()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				cmd.SetArgs(append([]string{"install"}, args...))
+				err := cmd.Execute()
+				return out.String(), err
+			}
+			if out, err := install(); err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			sidecars, err := filepath.Glob(filepath.Join(home, ".config", "pipelock", "wrap-headers", "*"))
+			if err != nil || len(sidecars) != 1 {
+				t.Fatalf("header files %v: %v", sidecars, err)
+			}
+			// A folder with a file in it can't be removed as a header file.
+			if err := os.Remove(sidecars[0]); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.MkdirAll(filepath.Join(sidecars[0], "x"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			out, err := install("--skip-server", "docs")
+			if err == nil || !strings.Contains(out, `Server "docs" left native.`) {
+				t.Fatalf("err %v, the native server isn't named:\n%s", err, out)
+			}
+			after, err := os.ReadFile(filepath.Clean(path))
+			if err != nil || strings.Contains(string(after), "_pipelock") {
+				t.Fatalf("server not restored: %v\n%s", err, after)
+			}
+		})
+	}
+}
+
+// A ".." after a folder link leaves the folder the link points to.
+func TestZedInstallFollowsFolderLinkBeforeParent(t *testing.T) {
+	home := isolateHome(t)
+	project := t.TempDir()
+	t.Chdir(project)
+	const contents = `{"context_servers":{"docs":{"command":"docs"}}}`
+	first := filepath.Join(project, ".zed", "settings.json")
+	candidates, err := zedDefaultCandidates()
+	if err != nil {
+		t.Fatal(err)
+	}
+	i := slices.IndexFunc(candidates, func(p string) bool { return strings.HasPrefix(p, home) })
+	if i < 0 {
+		t.Skipf("no candidate under %s: %v", home, candidates)
+	}
+	second := candidates[i]
+	source := filepath.Join(project, "source.json")
+	for _, dir := range []string{filepath.Dir(first), filepath.Dir(second), filepath.Join(project, "subdir")} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(source, []byte(contents), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for link, target := range map[string]string{
+		first: source,
+		filepath.Join(filepath.Dir(second), "jump"): filepath.Join(project, "subdir"),
+		second: filepath.FromSlash("jump/../.zed/settings.json"),
+	} {
+		if err := os.Symlink(target, link); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+	}
+	if _, err := os.Stat(second); err != nil {
+		t.Skipf("this system resolves the parent folder by name: %v", err)
+	}
+	cmd := ZedCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"install"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("%v\n%s", err, out.String())
+	}
+	for _, path := range []string{first, second} {
+		cfg, _, err := readZedConfig(path)
+		if err != nil || !isWrappedBySelf(cfg.Servers["docs"]) {
+			t.Fatalf("%s not wrapped: %v", path, err)
+		}
+	}
 }
