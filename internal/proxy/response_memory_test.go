@@ -15,12 +15,14 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
+	"weak"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -1187,6 +1189,30 @@ func TestResponseMemoryReusesKeptBody(t *testing.T) {
 			}
 		})
 	}
+}
+
+// Once a kept body has grown into a larger buffer, only that one is charged, so
+// nothing may keep the first alive.
+func TestResponseMemoryDropsOutgrownKeptBody(t *testing.T) {
+	q := &responseQueue{busy: 1, readLimit: 4 << 20, scanLimit: 4 << 20}
+	b, l := &sizeExemptScanBudget{responses: q}, &responseLease{}
+	defer l.release()
+	resp := &http.Response{Body: io.NopCloser(bytes.NewReader(make([]byte, 8*responsePrefix))), ContentLength: -1}
+	first, err := b.readUnscanned(t.Context(), resp, 4*responsePrefix, config.Defaults(), l)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old := weak.Make(&first[0])
+	resp.Body = keepBody(first, resp.Body)
+	body, err := b.readUnscanned(t.Context(), resp, 16*responsePrefix, config.Defaults(), l)
+	if err != nil || len(body) != 8*responsePrefix {
+		t.Fatalf("%d bytes, err %v", len(body), err)
+	}
+	runtime.GC()
+	if old.Value() != nil {
+		t.Fatal("the outgrown buffer is still referenced")
+	}
+	runtime.KeepAlive(resp)
 }
 
 // Media waits for the scan queue only when its metadata is stripped, and

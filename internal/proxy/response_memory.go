@@ -414,7 +414,10 @@ func keepBody(start []byte, rest io.ReadCloser) *keptBody {
 func (l *responseLease) reuse(ctx context.Context, resp *http.Response, kept *keptBody, limit int64) ([]byte, error) {
 	n := min(int64(len(kept.start)), limit)
 	body := kept.start[:n:n] // an append must not overwrite the remainder
-	remainder := []io.Reader{bytes.NewReader(kept.start[n:])}
+	var remainder []io.Reader
+	if n < int64(len(kept.start)) { // an empty reader would keep the buffer alive
+		remainder = append(remainder, bytes.NewReader(kept.start[n:]))
+	}
 	if kept.rest != nil {
 		remainder = append(remainder, kept.rest)
 	}
