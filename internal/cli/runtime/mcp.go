@@ -895,10 +895,8 @@ Key-free evidence capture:
   'pipelock run --capture-output'. Captured tool arguments are DLP-redacted
   unless flight_recorder.redact is set to false.`,
 		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
-			// Background diagnostics and transport logs share this writer. A
-			// sandboxed child still gets the original, so it inherits the file.
-			rawStderr := cmd.ErrOrStderr()
-			cmd.SetErr(&stderrSyncWriter{w: rawStderr})
+			// Background diagnostics and transport logs share this writer.
+			cmd.SetErr(&stderrSyncWriter{w: cmd.ErrOrStderr()})
 			dashIdx := cmd.ArgsLenAtDash()
 			hasSubprocess := dashIdx >= 0 && dashIdx < len(args)
 			hasUpstream := upstreamURL != ""
@@ -2173,7 +2171,7 @@ Key-free evidence capture:
 				if sErr != nil {
 					return fmt.Errorf("sandbox prepare: %w", sErr)
 				}
-				sandboxLaunch.Cmd.Stderr = rawStderr
+				sandboxLaunch.Cmd.Stderr = cmd.ErrOrStderr()
 
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(),
 					"pipelock: proxying MCP server %v [SANDBOXED] (%s, input=%s, tools=%s, policy=%s, workspace=%s)\n",

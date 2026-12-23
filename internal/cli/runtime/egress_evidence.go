@@ -275,7 +275,8 @@ type egressEvidenceManager struct {
 	metrics               *metrics.Metrics
 	faultW                io.Writer // set before serving; nil stays silent
 	faultMu               sync.Mutex
-	faultNext             func()        // newest notice not yet being written
+	faultNext             func() // newest notice not yet being written
+	faultNextRun          *egresswriter.Run
 	faultIdle             chan struct{} // closed when the writing goroutine ends
 	healthCheckFn         func() bool
 	closeRecFn            func(*recorder.Recorder) error
@@ -645,13 +646,17 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 // reportFault prints a stopped-run notice without making the caller wait: a
 // stalled stderr must not hold the append slot or delay a refusal. One notice
 // is written at a time, and the newest one waiting is kept, so a later stop is
-// still reported.
+// still reported. A replaced run's notice never displaces the active run's.
 func (m *egressEvidenceManager) reportFault(run *egresswriter.Run, scope, reason string, required bool) {
 	if m.faultW == nil {
 		return
 	}
 	m.faultMu.Lock()
 	defer m.faultMu.Unlock()
+	if active := m.activeRunPtr.Load(); m.faultNext != nil && m.faultNextRun == active && run != active {
+		return
+	}
+	m.faultNextRun = run
 	m.faultNext = func() {
 		// A request can still be finishing on a run that was already replaced.
 		// Its failure doesn't stop the current run, so don't say it did.

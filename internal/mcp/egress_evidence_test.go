@@ -1173,9 +1173,14 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		release := make(chan struct{})
 		unblock := sync.OnceFunc(func() { close(release) })
 		f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 1)
+		// The replacement confirms one intent, then stalls on the next, so its
+		// own outcome waits too.
+		var appends atomic.Int32
 		next := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(egressevidence.Decision) {
-			cancel()
-			<-release
+			if appends.Add(1) == 2 {
+				cancel()
+				<-release
+			}
 		})
 		defer unblock()
 		f.opts.EgressEvidenceRotate = func(context.Context, *egresswriter.Run) (*egresswriter.Run, func(), error) {
@@ -1185,6 +1190,7 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		tr := f.opts.beginEgress()
 		tr.observe(argumentsSite, metrics.EgressFinding, nil)
 		tr.observe(rawSite, metrics.EgressFinding, nil)
+		tr.observe(resourceSite, metrics.EgressFinding, nil)
 		if tr.admit(ctx, true) || !tr.cancelled {
 			t.Fatal("cancelled request was admitted")
 		}
@@ -1202,6 +1208,11 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		defer stopNext()
 		if !next.run.BeginRetire(drainNext) || next.run.Interrupted() {
 			t.Fatal("the late intent did not settle")
+		}
+		for _, d := range next.report(t, true, "findings", 2) {
+			if d.Outcome.Release != egressevidence.ReleaseNone {
+				t.Fatalf("replacement outcome = %+v", d.Outcome)
+			}
 		}
 	})
 

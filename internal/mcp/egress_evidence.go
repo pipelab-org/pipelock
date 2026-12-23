@@ -275,6 +275,7 @@ type mcpFinding struct {
 type mcpPending struct {
 	ticket *egresswriter.Pending
 	form   ee.ByteForm
+	run    *egresswriter.Run
 }
 
 type intentResult struct {
@@ -636,7 +637,7 @@ func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision, cancelSafe
 			ticket, err = t.run.BeforeRotatable(ctx, d)
 		}
 		if ticket != nil && err == nil {
-			t.pending = append(t.pending, mcpPending{ticket, d.PlannedByteForm})
+			t.pending = append(t.pending, mcpPending{ticket, d.PlannedByteForm, t.run})
 			if cancelSafe && ctx != nil && ctx.Err() != nil {
 				return false, true
 			}
@@ -777,6 +778,27 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 	pending, late := t.pending, t.late
 	pins, lateRun := maps.Clone(t.pins), t.run
 	finalize := func() {
+		// Each run is released once its own intents are settled, so a slow run
+		// can't hold back another that is ready to retire.
+		left := make(map[*egresswriter.Run]int, len(pins))
+		for _, p := range pending {
+			left[p.run]++
+		}
+		if late != nil {
+			left[lateRun]++
+		}
+		settled := func(run *egresswriter.Run) {
+			left[run]--
+			if release := pins[run]; release != nil && left[run] <= 0 {
+				delete(pins, run)
+				release()
+			}
+		}
+		for run := range maps.Clone(pins) {
+			if left[run] == 0 {
+				settled(run)
+			}
+		}
 		for _, p := range pending {
 			out := ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone}
 			if written {
@@ -787,13 +809,7 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 				out.ByteForm = ee.ByteFormUnknown
 			}
 			_ = p.ticket.Finish(context.Background(), out)
-		}
-		// Only the run with an intent still settling has to wait for it. The
-		// others can retire now.
-		for run, release := range pins {
-			if late == nil || run != lateRun {
-				release()
-			}
+			settled(p.run)
 		}
 		if late == nil {
 			return
@@ -801,9 +817,7 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 		if res := <-late; res.ticket != nil {
 			_ = res.ticket.Finish(context.Background(), ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone})
 		}
-		if release := pins[lateRun]; release != nil {
-			release()
-		}
+		settled(lateRun)
 	}
 	if late != nil || t.cancelled {
 		// The caller is gone and nothing was sent. Settle in the background;

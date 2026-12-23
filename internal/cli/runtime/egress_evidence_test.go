@@ -2134,3 +2134,35 @@ func TestEgressFaultOnReplacedRunIsNotReportedAsStopped(t *testing.T) {
 	}
 	_ = m.FinalizeRetired(retired, false, egressevidence.CoverageReasonReloadGap)
 }
+
+// While a notice is stuck, a late failure on a replaced run must not displace
+// the waiting notice that the active run has stopped.
+func TestEgressFaultKeepsActiveStopOverReplacedRun(t *testing.T) {
+	reader, output := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	active, replaced := new(egresswriter.Run), new(egresswriter.Run)
+	m := &egressEvidenceManager{faultW: output}
+	m.activeRunPtr.Store(active)
+	m.reportFault(replaced, "http_proxy", "stuck", true)
+	var got [4096]byte
+	if _, err := io.ReadFull(reader, got[:1]); err != nil {
+		t.Fatal(err)
+	}
+	m.reportFault(replaced, "http_proxy", "old one", true)
+	m.reportFault(active, "http_proxy", "current stop", true)
+	m.reportFault(replaced, "http_proxy", "old two", true)
+	text := string(got[:1])
+	timer := time.AfterFunc(testwait.Deadline(5*time.Second), func() { _ = reader.Close() })
+	defer timer.Stop()
+	for strings.Count(text, "\n") < 2 {
+		n, err := reader.Read(got[:])
+		if err != nil {
+			t.Fatalf("read %q: %v", text, err)
+		}
+		text += string(got[:n])
+	}
+	m.awaitFaultReport(time.After(testwait.Deadline(5 * time.Second)))
+	if !strings.Contains(text, "stopped for http_proxy: current stop") || strings.Contains(text, "old") {
+		t.Fatalf("notices = %q, want the active run's stop", text)
+	}
+}
