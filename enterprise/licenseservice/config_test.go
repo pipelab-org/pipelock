@@ -372,7 +372,7 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 		wantErr bool
 	}{
 		{name: "omitted uses the pinned default", env: "", want: defaultPolarAPIVersion},
-		{name: "explicit version is honored", env: "2026-10", want: "2026-10"},
+		{name: "explicit version is honored", env: "2026-04", want: "2026-04"},
 		{name: "not a date is refused", env: "latest", wantErr: true},
 		{name: "month out of range is refused", env: "2026-13", wantErr: true},
 		{name: "zero month is refused", env: "2026-00", wantErr: true},
@@ -401,5 +401,22 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 				t.Errorf("PolarAPIVersion = %q, want %q", cfg.PolarAPIVersion, tt.want)
 			}
 		})
+	}
+}
+
+func TestIdleProbeConfig(t *testing.T) {
+	for _, tt := range []struct {
+		flag, window     string
+		enabled, invalid bool
+	}{
+		{"", "15m", false, false}, {"true", "15m", true, false}, {"false", "1m", false, false}, {"true", "5m", false, true}, {"typo", "15m", false, true},
+	} {
+		setRequiredConfigEnv(t)
+		t.Setenv("PROBE_POLAR_WHEN_IDLE", tt.flag)
+		t.Setenv("PROVIDER_SUCCESS_WINDOW", tt.window)
+		cfg, err := LoadConfig()
+		if (err != nil) != tt.invalid || (err == nil && cfg.ProbePolarWhenIdle != tt.enabled) {
+			t.Errorf("unexpected result for %q / %q: %v", tt.flag, tt.window, err)
+		}
 	}
 }

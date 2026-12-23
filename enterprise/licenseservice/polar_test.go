@@ -668,7 +668,7 @@ func TestPolarClient_SendsVersionHeader(t *testing.T) {
 	}
 
 	for _, call := range calls {
-		for _, version := range []string{defaultPolarAPIVersion, "2026-10"} {
+		for _, version := range []string{defaultPolarAPIVersion, "2026-04"} {
 			t.Run(call.name+"/"+version, func(t *testing.T) {
 				var got string
 				var seen bool
@@ -733,5 +733,24 @@ func TestPolarClient_404NamesVersionPin(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "POLAR_API_VERSION") {
 		t.Errorf("500 error should not suggest the version pin: %q", err.Error())
+	}
+}
+
+func TestPolarScalarMetadata(t *testing.T) {
+	const body = `{"customer":{"metadata":{"org":"example","flag":true}},"product":{"metadata":{"pipelock_tier":"pro","count":2,"ratio":1.25}}}`
+	var o PolarOrder
+	var sub PolarSubscription
+	for _, target := range []any{&o, &sub} {
+		if err := decodeVendorJSON([]byte(body), target); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{`"pipelock_tier":2`, `"org":false`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"x":null`, `"x":1,"x":2`} {
+			if err := decodeVendorJSON([]byte(`{"product":{"metadata":{`+bad+`}}}`), target); err == nil {
+				t.Errorf("accepted %s", bad)
+			}
+		}
+	}
+	if o.Product.Metadata["pipelock_tier"] != "pro" || sub.Product.Metadata["pipelock_tier"] != "pro" || o.Customer.Metadata["org"] != "example" || sub.Customer.Metadata["org"] != "example" {
+		t.Fatal("lost licensing metadata")
 	}
 }

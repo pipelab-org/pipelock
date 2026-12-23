@@ -63,15 +63,15 @@ type PolarSubscription struct {
 
 	// Customer metadata (may contain org name).
 	Customer struct {
-		Email    string            `json:"email"`
-		Metadata map[string]string `json:"metadata"`
+		Email    string        `json:"email"`
+		Metadata polarMetadata `json:"metadata"`
 	} `json:"customer"`
 
 	// Product metadata (must contain tier info).
 	Product struct {
-		ID       string            `json:"id"`
-		Name     string            `json:"name"`
-		Metadata map[string]string `json:"metadata"`
+		ID       string        `json:"id"`
+		Name     string        `json:"name"`
+		Metadata polarMetadata `json:"metadata"`
 	} `json:"product"`
 }
 
@@ -160,6 +160,9 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 	}
 	if err := decodeVendorJSON(body, out); err != nil {
 		return fmt.Errorf("parse %s response: %w", label, err)
+	}
+	if page, ok := out.(*probePage); ok && !page.valid() {
+		return fmt.Errorf("invalid Polar subscription page")
 	}
 	p.lastProviderSuccessMu.Lock()
 	p.lastProviderSuccess = time.Now().UTC()
@@ -333,14 +336,14 @@ type PolarOrder struct {
 	Currency       string `json:"currency"`        // ISO 4217, lowercase (e.g. "usd")
 
 	Customer struct {
-		Email    string            `json:"email"`
-		Metadata map[string]string `json:"metadata"`
+		Email    string        `json:"email"`
+		Metadata polarMetadata `json:"metadata"`
 	} `json:"customer"`
 
 	Product struct {
-		ID       string            `json:"id"`
-		Name     string            `json:"name"`
-		Metadata map[string]string `json:"metadata"`
+		ID       string        `json:"id"`
+		Name     string        `json:"name"`
+		Metadata polarMetadata `json:"metadata"`
 	} `json:"product"`
 }
 
@@ -361,4 +364,56 @@ func decodeVendorJSON(data []byte, out any) error {
 		return err
 	}
 	return json.Unmarshal(data, out)
+}
+
+// polarMetadata keeps strings used by licensing. Polar also allows numbers
+// and booleans on unrelated keys. Never coerce those into licensing values.
+type polarMetadata map[string]string
+
+func (m *polarMetadata) UnmarshalJSON(data []byte) error {
+	var values map[string]any
+	if err := json.Unmarshal(data, &values); err != nil {
+		return err
+	}
+	out := make(polarMetadata, len(values))
+	for key, v := range values {
+		switch val := v.(type) {
+		case string:
+			out[key] = val
+		case bool, float64:
+			if key == "org" || key == "pipelock_tier" {
+				return fmt.Errorf("expected string for %s", key)
+			}
+		default:
+			return fmt.Errorf("invalid Polar metadata value")
+		}
+	}
+	*m = out
+	return nil
+}
+
+// Decode only the page shape and ID. Never retain customer details.
+type probePage struct {
+	Items []struct {
+		ID string `json:"id"`
+	} `json:"items"`
+	Pagination struct {
+		Total   *int `json:"total_count"`
+		MaxPage *int `json:"max_page"`
+	} `json:"pagination"`
+}
+
+func (p *probePage) valid() bool {
+	total, maxPage := p.Pagination.Total, p.Pagination.MaxPage
+	if total == nil || maxPage == nil || *total < 0 || *maxPage < 0 || p.Items == nil {
+		return false
+	}
+	if *total == 0 {
+		return len(p.Items) == 0
+	}
+	return len(p.Items) == 1 && p.Items[0].ID != "" && *maxPage > 0
+}
+
+func (p *PolarClient) probe(ctx context.Context) error {
+	return p.getJSON(ctx, "/v1/subscriptions/?limit=1", "readiness", &probePage{})
 }

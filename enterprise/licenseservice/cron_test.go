@@ -280,3 +280,68 @@ func TestRefreshCron_RefreshOne_CanceledSub(t *testing.T) {
 		t.Error("NextRefreshAt should be nil for canceled sub")
 	}
 }
+
+func TestIdleReadinessRecovery(t *testing.T) {
+	s := newTestServer(t)
+	c := NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.Nop())
+	s.handler.cfg.ProbePolarWhenIdle = true
+	p := s.handler.polar
+	p.lastProviderSuccess = time.Now().Add(-time.Hour)
+	p.providerAttempted = true
+	check := func(status int) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+		if w.Code != status {
+			t.Fatalf("got %d, want %d", w.Code, status)
+		}
+	}
+	check(503)
+	for _, tc := range []struct {
+		code int
+		body string
+		want int
+	}{
+		{503, "down", 503},
+		{200, `{}`, 503},
+		{200, `{"items":null,"pagination":{}}`, 503},
+		{200, `{"items":[],"pagination":{"total_count":0,"max_page":0}}`, 200},
+	} {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if r.Method != http.MethodGet || r.URL.RequestURI() != "/v1/subscriptions/?limit=1" || r.Header.Get("Polar-Version") != defaultPolarAPIVersion {
+				t.Error("unexpected provider request")
+			}
+			w.WriteHeader(tc.code)
+			_, _ = w.Write([]byte(tc.body))
+		}))
+		p.baseURL = mock.URL
+		c.tick(t.Context())
+		mock.Close()
+		check(tc.want)
+	}
+}
+
+func TestIdleProbeDisabled(t *testing.T) {
+	c, ts := newTestCron(t)
+	c.tick(t.Context())
+	if ts.handler.polar.ProviderAttempted() {
+		t.Fatal("unexpected provider read")
+	}
+}
+
+func TestProbePageContract(t *testing.T) {
+	for _, tc := range []struct {
+		body string
+		ok   bool
+	}{
+		{`{"items":[{"id":"a"}],"pagination":{"total_count":1,"max_page":1}}`, true},
+		{`{"items":[{}],"pagination":{"total_count":1,"max_page":1}}`, false},
+		{`{"items":[],"pagination":{"total_count":2,"max_page":2}}`, false},
+		{`{"items":[],"pagination":{"total_count":0,"max_page":-1}}`, false},
+	} {
+		var page probePage
+		if err := decodeVendorJSON([]byte(tc.body), &page); err != nil || page.valid() != tc.ok {
+			t.Errorf("wrong page result: %v", err)
+		}
+	}
+}

@@ -75,6 +75,14 @@ func (c *RefreshCron) tick(ctx context.Context) {
 	}
 
 	if len(due) == 0 {
+		// A quiet instance cannot rely on incoming webhooks to restore readiness
+		// after Kubernetes has removed it from the Service.
+		if c.handler.cfg.ProbePolarWhenIdle {
+			if err := c.handler.polar.probe(ctx); err != nil {
+				// Never log response bodies or subscription data.
+				c.log.Warn().Msg("idle Polar readiness read failed")
+			}
+		}
 		return
 	}
 

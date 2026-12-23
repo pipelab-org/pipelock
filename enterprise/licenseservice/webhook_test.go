@@ -371,9 +371,9 @@ func TestMapProductToTier(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sub := &PolarSubscription{
 				Product: struct {
-					ID       string            `json:"id"`
-					Name     string            `json:"name"`
-					Metadata map[string]string `json:"metadata"`
+					ID       string        `json:"id"`
+					Name     string        `json:"name"`
+					Metadata polarMetadata `json:"metadata"`
 				}{
 					ID:       testProductID,
 					Name:     testProductName,

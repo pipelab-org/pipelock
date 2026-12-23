@@ -10,11 +10,17 @@ license that grants the `fleet` feature.
 
 ## License service probes
 
-The license service keeps `GET /health` as unconditional liveness, while `GET /ready` reports whether a Polar provider read has succeeded within `PROVIDER_SUCCESS_WINDOW` (default `15m`). Point readiness probes at `/ready` and liveness probes at `/health` so a provider outage removes the pod from service without restarting it.
+The license service keeps `GET /health` as unconditional liveness, while `GET /ready` reports whether a Polar provider read has succeeded within `PROVIDER_SUCCESS_WINDOW` (default `15m`). Before the first attempt, readiness returns 200. A failed first read or a stale last success returns 503. Keep liveness on `/health`.
+
+On a quiet service, the last success can expire even when Polar is healthy. A pod removed from service cannot rely on the next webhook to make it ready again. Before routing readiness to `/ready`, check that a read can succeed independently of incoming traffic.
+
+Set `PROBE_POLAR_WHEN_IDLE=true` to let the refresh job make an authenticated `GET /v1/subscriptions/?limit=1` when no renewals are due, at startup and every five minutes. This requires permission to list subscriptions. The service checks the page shape and discards the response. A failed check does not advance the success timestamp. This check tests subscription access only. It cannot confirm order permissions or webhook delivery.
+
+The idle check defaults to off. When enabled, `PROVIDER_SUCCESS_WINDOW` must exceed five minutes. Leave enough time for network delays and retries. Verify that `last_provider_success` advances during a quiet period before enabling the readiness probe.
 
 ## Polar API version
 
-Every Polar read is pinned via the `Polar-Version` header, default `2026-04`, overridable with `POLAR_API_VERSION` (must be a `YYYY-MM` date). Polar retires versions on a schedule; once the pinned version is retired, every subscription and order read fails with `404`. Re-pin `POLAR_API_VERSION` to a supported version before that happens.
+Every Polar read is pinned via the `Polar-Version` header, default `2026-10`, overridable with `POLAR_API_VERSION` (must be a `YYYY-MM` date). Polar retires versions on a schedule; once the pinned version is retired, every subscription and order read fails with `404`. Re-pin `POLAR_API_VERSION` to a supported version before that happens. Check the webhook endpoint’s separate `api_version` in Polar as well. Changing the request header leaves webhook deliveries unchanged.
 
 ## License recovery
 
