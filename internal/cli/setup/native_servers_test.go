@@ -350,41 +350,120 @@ func TestUnwrapCodexArgsRefusesOptionsAfterURL(t *testing.T) {
 // the file it pointed at still needs its own wrap.
 func TestZedInstallHandlesLinkedCandidates(t *testing.T) {
 	const contents = `{"context_servers":{"docs":{"command":"docs"}}}`
-	for _, linkFolder := range []bool{true, false} {
-		isolateHome(t)
-		chdirIsolated(t)
-		paths, err := zedDefaultCandidates()
-		if err != nil || len(paths) < 2 {
-			t.Fatalf("candidates %v: %v", paths, err)
-		}
-		link, target := paths[0], paths[1]
-		if err := os.MkdirAll(filepath.Dir(target), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.WriteFile(target, []byte(contents), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if linkFolder {
-			link, target = filepath.Dir(link), filepath.Dir(target)
-		} else if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Symlink(target, link); err != nil {
-			t.Skipf("symlinks unavailable: %v", err)
-		}
-		cmd := ZedCmd()
-		var out bytes.Buffer
-		cmd.SetOut(&out)
-		cmd.SetErr(&out)
-		cmd.SetArgs([]string{"install"})
-		if err := cmd.Execute(); err != nil {
-			t.Fatalf("linked folder %t: %v\n%s", linkFolder, err, out.String())
-		}
-		for _, path := range paths[:2] {
-			cfg, _, err := readZedConfig(path)
-			if err != nil || !isWrappedBySelf(cfg.Servers["docs"]) {
-				t.Fatalf("linked folder %t: %s not wrapped: %v", linkFolder, path, err)
+	for _, tc := range []struct {
+		name       string
+		linkFolder bool
+		order      []int // each candidate links to the next one
+	}{
+		{name: "folder link first", linkFolder: true, order: []int{0, 1}},
+		{name: "folder link last", linkFolder: true, order: []int{1, 0}},
+		{name: "file link first", order: []int{0, 1}},
+		{name: "file link last", order: []int{1, 0}},
+		{name: "chain of file links", order: []int{1, 2, 0}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			chdirIsolated(t)
+			candidates, err := zedDefaultCandidates()
+			if err != nil {
+				t.Fatal(err)
 			}
-		}
+			var paths []string
+			for _, i := range tc.order {
+				if i >= len(candidates) {
+					t.Skipf("only %d candidates here", len(candidates))
+				}
+				path, err := filepath.Abs(candidates[i])
+				if err != nil {
+					t.Fatal(err)
+				}
+				paths = append(paths, path)
+			}
+			last := paths[len(paths)-1]
+			if err := os.MkdirAll(filepath.Dir(last), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(last, []byte(contents), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			for i := len(paths) - 2; i >= 0; i-- {
+				link, target := paths[i], paths[i+1]
+				if tc.linkFolder {
+					link, target = filepath.Dir(link), filepath.Dir(target)
+				}
+				if err := os.MkdirAll(filepath.Dir(link), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, link); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			cmd := ZedCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs([]string{"install"})
+			if err := cmd.Execute(); err != nil {
+				t.Fatalf("%v\n%s", err, out.String())
+			}
+			for _, path := range paths {
+				cfg, _, err := readZedConfig(path)
+				if err != nil || !isWrappedBySelf(cfg.Servers["docs"]) {
+					t.Fatalf("%s not wrapped: %v", path, err)
+				}
+			}
+		})
 	}
+}
+
+// A server that already went native must be named when a later step fails.
+func TestFailedInstallNamesNativeServers(t *testing.T) {
+	const warning = `Before the error, server "docs"`
+	t.Run("codex", func(t *testing.T) {
+		codexBin, _ := rollbackFakeCodex(t, `[
+			{"name":"docs","enabled":true,"transport":{"type":"stdio","command":"/usr/local/bin/pipelock","args":["mcp","proxy","--upstream","https://mcp.vendor.example/mcp"]}},
+			{"name":"local","enabled":true,"transport":{"type":"stdio","command":"/usr/bin/node","args":["server.js"]}}
+		]`)
+		root := newCodexTestRoot()
+		var out bytes.Buffer
+		root.SetOut(&out)
+		root.SetErr(&out)
+		root.SetArgs([]string{"codex", "install", "--codex-path", codexBin, "--skip-server", "docs"})
+		if err := root.ExecuteContext(t.Context()); err == nil || !strings.Contains(out.String(), warning) {
+			t.Fatalf("err %v, output is missing %q:\n%s", err, warning, out.String())
+		}
+	})
+	t.Run("continue", func(t *testing.T) {
+		dir := filepath.Join(isolateHome(t), ".continue")
+		block := filepath.Join(dir, "mcpServers", "local.yaml")
+		if err := os.MkdirAll(filepath.Dir(block), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		install := func(args ...string) (string, error) {
+			cmd := ContinueCmd()
+			var out bytes.Buffer
+			cmd.SetOut(&out)
+			cmd.SetErr(&out)
+			cmd.SetArgs(append([]string{"install"}, args...))
+			err := cmd.Execute()
+			return out.String(), err
+		}
+		config := filepath.Join(dir, "config.yaml")
+		if err := os.WriteFile(config, []byte("mcpServers:\n  - name: docs\n    command: docs\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := install(); err != nil {
+			t.Fatalf("%v\n%s", err, out)
+		}
+		if err := os.WriteFile(block, []byte("mcpServers:\n  - name: local\n    command: local\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// A folder in the backup's place makes the second file fail.
+		if err := os.MkdirAll(filepath.Join(block+".bak", "x"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := install("--skip-server", "docs"); err == nil || !strings.Contains(out, warning) {
+			t.Fatalf("err %v, output is missing %q:\n%s", err, warning, out)
+		}
+	})
 }

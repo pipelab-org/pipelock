@@ -151,11 +151,14 @@ func runContinue(cmd *cobra.Command, path, mcpDir string, dryRun bool, configFil
 	}
 	for _, plan := range plans {
 		if err := writeInstallerBackup(plan.path, plan.original); err != nil {
+			native.reportCommitted(cmd)
 			return fmt.Errorf("creating backup for %s: %w", plan.path, err)
 		}
 		if err := vscodeAtomicWrite(plan.path, plan.output, filepath.Dir(plan.path)); err != nil {
+			native.reportCommitted(cmd)
 			return err
 		}
+		native.committed = append(native.committed, plan.restored...)
 	}
 	verb := "Wrapped"
 	if remove {
@@ -171,6 +174,7 @@ type continuePlan struct {
 	original, output []byte
 	exists, changed  bool
 	warnings         string
+	restored         []string // named servers this file leaves native
 }
 
 type continueEntryRewrite struct {
@@ -210,6 +214,7 @@ func planContinueFile(path, exe, configFile string, remove bool, native *nativeS
 		return continuePlan{}, fmt.Errorf("parsing %s: %s must be a list", path, continueServersKey)
 	}
 	changed := false
+	var restored []string
 	var warnings bytes.Buffer
 	rewrites := make([]continueEntryRewrite, 0, len(serversNode.Content))
 	for i, serverNode := range serversNode.Content {
@@ -236,6 +241,7 @@ func planContinueFile(path, exe, configFile string, remove bool, native *nativeS
 				continue
 			}
 			result, err = unwrapMCPServer(server)
+			restored = append(restored, fmt.Sprintf("%q in %s", entryName, path))
 		case remove:
 			if !isRestorableWrapper(server) {
 				warnUnrestorableWrapper(&warnings, name, server)
@@ -292,7 +298,7 @@ func planContinueFile(path, exe, configFile string, remove bool, native *nativeS
 	if err := yaml.Unmarshal(output, &verified); err != nil {
 		return continuePlan{}, fmt.Errorf("marshaling %s: rewritten YAML does not parse: %w", path, err)
 	}
-	return continuePlan{path: path, original: data, output: output, exists: true, changed: true, warnings: warnings.String()}, nil
+	return continuePlan{path: path, original: data, output: output, exists: true, changed: true, warnings: warnings.String(), restored: restored}, nil
 }
 
 func marshalContinueDocument(document *yaml.Node) ([]byte, error) {

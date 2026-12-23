@@ -293,10 +293,30 @@ func resolveZedTargets(override string) (zedDiscoveryResult, error) {
 		existing = append(existing, p)
 	}
 
+	// Writing a linked file replaces the link, so do it while its target still
+	// has the contents read through it.
+	slices.SortStableFunc(existing, func(a, b string) int { return linkHops(b) - linkHops(a) })
+
 	return zedDiscoveryResult{
 		candidatePaths: candidates,
 		existingPaths:  existing,
 	}, nil
+}
+
+// linkHops counts the links between a settings path and the file it opens.
+func linkHops(path string) int {
+	const most = 40 // the caller already opened the path, so this isn't a loop
+	for hops := range most {
+		target, err := os.Readlink(path)
+		if err != nil {
+			return hops
+		}
+		if !filepath.IsAbs(target) {
+			target = filepath.Join(filepath.Dir(path), target)
+		}
+		path = target
+	}
+	return most
 }
 
 func runZedInstall(cmd *cobra.Command, override string, dryRun bool, configFile string) error {

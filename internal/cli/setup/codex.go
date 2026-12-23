@@ -646,7 +646,11 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 	}
 	for _, p := range restores {
 		if err := applyCodexUnwrap(cmd, codexBin, p, dryRun); err != nil {
+			native.reportCommitted(cmd)
 			return err
+		}
+		if !dryRun {
+			native.committed = append(native.committed, strconv.Quote(p.Server))
 		}
 	}
 	wrapped, skipped := 0, 0
@@ -665,6 +669,7 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 				continue
 			}
 			if err := codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original); err != nil {
+				native.reportCommitted(cmd)
 				return fmt.Errorf("wrapping %q: %w", p.Server, err)
 			}
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "wrapped %s\n", p.Server)
