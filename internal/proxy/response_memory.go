@@ -362,6 +362,15 @@ func (b *pacedBody) Read(p []byte) (int, error) {
 // isn't charged for a scan: the caller refuses it, streams it, or charges the
 // part it goes on to scan.
 func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Response, capBytes int64, cfg *config.Config, l *responseLease) ([]byte, error) {
+	body, err := b.readUnscanned(ctx, resp, capBytes, cfg, l)
+	if err != nil || int64(len(body)) > capBytes {
+		return body, err
+	}
+	return body, l.scan(ctx, int64(len(body)))
+}
+
+// readUnscanned is readResponse for a body that no text scan will read.
+func (b *sizeExemptScanBudget) readUnscanned(ctx context.Context, resp *http.Response, capBytes int64, cfg *config.Config, l *responseLease) ([]byte, error) {
 	if b.responses == nil {
 		return io.ReadAll(io.LimitReader(resp.Body, capBytes+1))
 	}
@@ -377,11 +386,7 @@ func (b *sizeExemptScanBudget) readResponse(ctx context.Context, resp *http.Resp
 	if err != nil || capBytes <= responsePrefix || len(body) <= responsePrefix {
 		return body, err
 	}
-	body, err = l.readAll(ctx, resp.Body, body, resp.ContentLength, capBytes+1)
-	if err != nil || int64(len(body)) > capBytes {
-		return body, err
-	}
-	return body, l.scan(ctx, int64(len(body)))
+	return l.readAll(ctx, resp.Body, body, resp.ContentLength, capBytes+1)
 }
 
 // readAll extends body to EOF or limit bytes, charging each larger buffer
@@ -478,6 +483,9 @@ func responseMemoryInfo(method string) blockreason.Info {
 // then takes one for the whole body.
 func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, l *responseLease) ([]byte, *structuredResponseInspection, sizeExemptScanRelease, error) {
 	l.finishScan()
+	if !structuredJSONStartPossible(prefix) {
+		return nil, nil, noopSizeExemptScanRelease, nil // nothing more is read
+	}
 	charged := l.charged(ctx, prefix, body, 25) // append grows a large slice by a quarter
 	if charged != nil {
 		body = charged

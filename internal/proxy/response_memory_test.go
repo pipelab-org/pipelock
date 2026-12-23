@@ -1051,7 +1051,7 @@ func TestResponseMemoryContinuationChargesPrefixCopy(t *testing.T) {
 	q, lease := newTestResponseQueue(16<<20, 1<<40)
 	l := lease()
 	defer l.release()
-	prefix := []byte(`{"data":"` + strings.Repeat("a", 1<<20))
+	prefix := []byte(`{"data":"` + strings.Repeat("a", 4<<20))
 	if err := l.wait(t.Context(), &q.reads, int64(len(prefix))); err != nil {
 		t.Fatal(err)
 	}
@@ -1120,4 +1120,48 @@ func TestResponseMemoryChargesBudgetTruncatedScan(t *testing.T) {
 			t.Fatalf("room %t: status %d, %d bytes", room, resp.StatusCode, len(body))
 		}
 	}
+}
+
+// A body that can't be JSON goes straight to its size verdict.
+func TestResponseMemoryNonJSONNeedsNoPrefixCopy(t *testing.T) {
+	q, lease := newTestResponseQueue(1<<20, 0)
+	other, l := lease(), lease()
+	defer other.release()
+	defer l.release()
+	if err := other.wait(t.Context(), &q.reads, 2<<20); err != nil { // the one read allowed past the limit
+		t.Fatal(err)
+	}
+	l.patience = time.Millisecond
+	b := &sizeExemptScanBudget{responses: q}
+	prefix := append([]byte("<"), make([]byte, 4<<20)...)
+	full, inspection, release, err := b.readStructuredAdmitted(t.Context(), prefix, http.NoBody, config.Defaults(), 1, l)
+	defer release()
+	if full != nil || inspection != nil || err != nil {
+		t.Fatalf("read %d bytes, inspection %v, err %v", len(full), inspection, err)
+	}
+}
+
+// Opaque media is delivered unscanned, so a busy scan queue can't refuse it.
+func TestResponseMemoryOpaqueMediaSkipsScanQueue(t *testing.T) {
+	q := &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1}
+	old := processResponses.Swap(q)
+	defer processResponses.Store(old)
+	cfg := reverseTestConfig()
+	allow := false
+	cfg.MediaPolicy.StripAudio = &allow
+	cfg.FetchProxy.TimeoutSeconds = 1
+	cfg.FlightRecorder.RequireReceipts = true
+	cfg.ResponseScanning.SizeExemptDomains = []string{"127.0.0.1"}
+	srv, dir, closeRec := reverseReceiptParitySetup(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "audio/mpeg")
+		_, _ = w.Write(make([]byte, 4*responsePrefix))
+	}))
+	resp := doGet(t, srv.Client(), srv.URL)
+	body, err := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if err != nil || resp.StatusCode != http.StatusOK || len(body) != 4*responsePrefix {
+		t.Fatalf("status %d, %d bytes, err %v", resp.StatusCode, len(body), err)
+	}
+	waitForReverseOutcomeReceipt(t, dir)
+	closeRec()
 }

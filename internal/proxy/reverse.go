@@ -3257,8 +3257,12 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		resp.Status = "503 Service Unavailable"
 		recordReverseOutcome(resp.StatusCode, -1, responseMemoryLayer)
 	}
-	readBuffered := func(limit int64) ([]byte, error) {
-		body, err := rp.sizeExemptScanBudget.readResponse(resp.Request.Context(), resp, limit, cfg, memory)
+	readBuffered := func(limit int64, scanned bool) ([]byte, error) {
+		read := rp.sizeExemptScanBudget.readUnscanned
+		if scanned {
+			read = rp.sizeExemptScanBudget.readResponse
+		}
+		body, err := read(resp.Request.Context(), resp, limit, cfg, memory)
 		if errors.Is(err, errResponseMemory) {
 			refuseResponseMemory()
 		}
@@ -3377,7 +3381,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			}
 			// +1 so we can detect overrun via a single comparison
 			// instead of counting bytes during the read.
-			body, err := readBuffered(maxRead)
+			body, err := readBuffered(maxRead, true)
 			if errors.Is(err, errResponseMemory) {
 				return nil
 			}
@@ -3549,7 +3553,7 @@ responseScanning:
 	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree {
 		binaryOutcomeReason := mediaUnscannedOutcome
 		if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt {
-			body, err := readBuffered(int64(responseBodyLimit))
+			body, err := readBuffered(int64(responseBodyLimit), false)
 			if errors.Is(err, errResponseMemory) {
 				return nil
 			}
@@ -3819,7 +3823,7 @@ responseScanning:
 		// the response scanner's smaller compile-time ceiling.
 		maxBytes = cfg.BrowserShield.MaxShieldBytes
 	}
-	body, err := readBuffered(int64(maxBytes))
+	body, err := readBuffered(int64(maxBytes), true)
 	if errors.Is(err, errResponseMemory) {
 		return nil
 	}
