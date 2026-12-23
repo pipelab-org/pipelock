@@ -209,6 +209,7 @@ func buildDoctorReport(cfg *config.Config, cfgLabel string) doctorReport {
 		})
 	}
 	report.Checks = append(report.Checks, checkDoctorConfigSemantics(cfg)...)
+	report.Checks = append(report.Checks, checkDoctorClaudeHook()...)
 	for _, diagnostic := range cfg.MCPTaintDiagnostics() {
 		surface := doctorSurfaceMCP
 		if diagnostic.Field == "taint.mcp_recorder" {
