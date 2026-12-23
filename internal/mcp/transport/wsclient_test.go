@@ -729,7 +729,7 @@ func TestWSClient_DialUnfinishedRefusal(t *testing.T) {
 		if err == nil || errors.Is(err, errWSUpstreamSignIn) || !strings.Contains(err.Error(), "403") {
 			t.Fatalf("dial error = %v", err)
 		}
-	case <-time.After(20 * time.Second):
+	case <-time.After(testwait.Deadline(20 * time.Second)):
 		t.Fatal("dial waited for headers that never came")
 	}
 }
