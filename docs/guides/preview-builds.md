@@ -46,7 +46,7 @@ A Preview moves to whichever is newest: the next Preview, or a Stable release. I
 
 ## Go back
 
-`./pipelock-preview update --rollback` restores the saved binary. If you just moved from Preview to Stable, this puts you back on Preview. Run `./pipelock-preview version` to check. Releases before v2.8.0 lack the update command, so follow the manual recovery instructions printed during the downgrade. To leave Previews, use your Stable binary again, or name a Stable release:
+`./pipelock-preview update --rollback` restores the saved binary. If you just moved from Preview to Stable, this puts you back on Preview. Run `./pipelock-preview version` to check. To leave Previews, use your Stable binary again, or name a Stable release:
 
 ```bash
 ./pipelock-preview update --version vX.Y.Z
