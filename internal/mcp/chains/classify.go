@@ -186,8 +186,9 @@ func ClassifyTool(toolName, argHint string, cfg *config.ToolChainDetection) stri
 	return reclassifyByArgs(classifyToolCall(toolName, argHint, cfg), argHint)
 }
 
-// HasRunEffect reports whether the arguments of a tool with "run" in its name
-// show an effect or a persistence command, so the name still counts as exec.
+// HasRunEffect reports whether the arguments show an effect or a persistence
+// command, or can't be read. A tool name whose "run" or "output" would
+// otherwise be a noun then keeps its exec or publish evidence.
 func HasRunEffect(argHint string) bool {
 	return actionclass.HasEffectArguments(argHint, persistArgPattern.MatchString)
 }

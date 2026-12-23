@@ -124,6 +124,39 @@ func TestHasPublishNameEvidenceAndFallbackAtLeastWrite(t *testing.T) {
 	}
 }
 
+func TestReadsOutputRecords(t *testing.T) {
+	t.Parallel()
+
+	for name, want := range map[string]bool{
+		"get_job_output":          true,
+		"getBuildOutput":          true,
+		"list_step_outputs":       true,
+		"mcp__ci__get_job_output": true,
+		"ci.read_test_output":     true,
+
+		"":                       false,
+		"get_job_status":         false,
+		"output":                 false,
+		"set_output":             false,
+		"send_job_output":        false,
+		"get_output_and_put":     false,
+		"get_put_output":         false,
+		"get_output_webhook":     false,
+		"get_job_putoutput":      false,
+		"getJobPUTOutput":        false,
+		"get_command_output":     false,
+		"tools.put.get.output":   false,
+		"get_job_output__delete": false,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			if got := ReadsOutputRecords(name); got != want {
+				t.Fatalf("ReadsOutputRecords(%q) = %t, want %t", name, got, want)
+			}
+		})
+	}
+}
+
 func TestReadsRunRecords(t *testing.T) {
 	t.Parallel()
 

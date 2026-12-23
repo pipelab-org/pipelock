@@ -142,3 +142,64 @@ func TestReadNamedRunToolsAreNotExec(t *testing.T) {
 		})
 	}
 }
+
+// "output" contains "put". A name that only reads output records is a read,
+// while any other sign of an effect in the name or arguments still wins.
+func TestReadNamedOutputToolsAreNotPublish(t *testing.T) {
+	t.Parallel()
+
+	const id = `{"id":"42"}`
+	cases := []struct {
+		name, tool, args string
+		want             session.ActionClass
+	}{
+		{"job", "get_job_output", id, session.ActionClassRead},
+		{"build camel case", "getBuildOutput", id, session.ActionClassRead},
+		{"plural", "list_step_outputs", id, session.ActionClassRead},
+		{"namespaced", "mcp__ci__get_job_output", id, session.ActionClassRead},
+		{"absent arguments", "get_job_output", "", session.ActionClassRead},
+		{"show verb", "show_job_output", id, session.ActionClassRead},
+		{"describe verb", "describe_job_output", id, session.ActionClassRead},
+		{"view verb", "viewJobOutput", id, session.ActionClassRead},
+		{"show with changing method", "show_job_output", `{"method":"POST"}`, session.ActionClassPublish},
+
+		{"send verb", "send_job_output", id, session.ActionClassPublish},
+		{"put verb", "put_output", id, session.ActionClassPublish},
+		{"second operation", "get_output_and_put", id, session.ActionClassPublish},
+		{"put beside output", "getPutOutput", id, session.ActionClassPublish},
+		{"webhook word", "get_output_webhook", id, session.ActionClassPublish},
+		{"server prefix", "mcp__put__get_job_output", id, session.ActionClassPublish},
+		{"changing method", "get_job_output", `{"method":"POST"}`, session.ActionClassPublish},
+		{"run output", "get_run_output", id, session.ActionClassExec},
+		{"command output", "get_command_output", id, session.ActionClassExec},
+		{"command argument", "get_job_output", `{"command":"make build"}`, session.ActionClassExec},
+		{"write arguments", "get_job_output", `{"path":"notes.txt","content":"x"}`, session.ActionClassPublish},
+		{"outbound arguments", "get_job_output", `{"url":"https://api.vendor.example","body":"x"}`, session.ActionClassPublish},
+		{"outbound payload", "get_job_output", `{"payload":"x"}`, session.ActionClassPublish},
+		{"duplicate method key", "get_job_output", `{"method":"POST","method":"GET"}`, session.ActionClassPublish},
+		{"duplicate persist key", "get_job_output", `{"note":"crontab -e","note":"ok"}`, session.ActionClassPublish},
+		{"unreadable arguments", "get_job_output", `{"id":`, session.ActionClassPublish},
+		{"output path", "get_job_output", `{"output_path":"/workspace/.github/workflows/ci.yml"}`, session.ActionClassPublish},
+		{"output path camel case", "show_job_output", `{"id":"42","outputPath":"out.txt"}`, session.ActionClassPublish},
+		{"save to", "get_job_output", `{"save_to":"out.txt"}`, session.ActionClassPublish},
+		{"destination", "get_job_output", `{"destination":"out.txt"}`, session.ActionClassPublish},
+		{"download folder", "get_job_output", `{"downloadDir":"logs"}`, session.ActionClassPublish},
+		{"bare output with a path", "get_job_output", `{"output":"logs/out.txt"}`, session.ActionClassPublish},
+		{"bare output with a file name", "get_job_output", `{"output":"ci.yml"}`, session.ActionClassPublish},
+		{"lowercase output folder", "get_job_output", `{"outdir":"/workspace/.github/workflows"}`, session.ActionClassPublish},
+		{"output media type", "get_job_output", `{"id":"42","output":"text/plain"}`, session.ActionClassRead},
+		{"output format", "get_job_output", `{"id":"42","output_format":"text"}`, session.ActionClassRead},
+		{"output option", "get_job_output", `{"id":"42","output":"json","include_output":true}`, session.ActionClassRead},
+		{"source file", "get_job_output", `{"id":"42","file":"build.log"}`, session.ActionClassRead},
+		{"secret path", "get_job_output", `{"path":"/home/user/.ssh/id_rsa"}`, session.ActionClassSecret},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			got := session.ClassifyMCPToolCallWithOptions(tc.tool, tc.args, nil, nil, session.ClassificationOptions{ExternalMCPServer: true})
+			if got.Class != tc.want {
+				t.Fatalf("class = %s, want %s", got.Class, tc.want)
+			}
+		})
+	}
+}
