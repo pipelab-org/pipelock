@@ -141,6 +141,25 @@ const methodResourcesRead = "resources/read"
 
 const methodNotificationsInitialized = "notifications/initialized"
 
+// isStandardMCPMethod reports whether method is a fixed request or notification
+// name from the MCP schema (https://modelcontextprotocol.io/specification)
+// that a client or server may send. The match is exact: any other value is
+// sender-chosen text.
+func isStandardMCPMethod(method string) bool {
+	switch method {
+	case methodToolsCall, methodResourcesRead, methodPromptsGet, methodNotificationsInitialized,
+		"initialize", "ping", "server/discover",
+		"tools/list", "prompts/list", "resources/list", "resources/templates/list",
+		"resources/subscribe", "resources/unsubscribe",
+		"completion/complete", "logging/setLevel",
+		"sampling/createMessage", "roots/list", "elicitation/create",
+		"notifications/cancelled", "notifications/progress", "notifications/roots/list_changed":
+		return true
+	default:
+		return false
+	}
+}
+
 // isRequiredReceiptMetadataMethod reports whether method is part of the
 // ordinary MCP handshake that must receive an action identity when
 // require_receipts is enabled. tools/list has an established ActionRead
