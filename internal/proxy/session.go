@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -174,6 +175,7 @@ type SessionState struct {
 	atBlockAll                 bool // true when current level has block_all=true
 	globalSignalsAuthoritative bool
 	scopes                     map[string]*adaptiveScopeState
+	airlockConnections         map[*airlockConnection]struct{}
 	overflowMembers            map[string]struct{}
 	overflowSaturated          bool
 	// classifiedDenials remembers the first scored denial per destination
@@ -251,7 +253,18 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 			return false, "", ""
 		}
 	}
-	return s.airlockForScopeLocked(scope).SetTierWithProvenance(tier, trigger, airlockSourceTriggers)
+	scope = normalizeAdaptiveScope(scope)
+	lane := s.airlockForScopeLocked(scope)
+	changed, from, to = lane.SetTierWithProvenance(tier, trigger, airlockSourceTriggers)
+	if changed && airlockCutsConnections(to) {
+		for conn := range s.airlockConnections {
+			if scope == "" || s.admissionAirlockLocked(conn.scope) == lane {
+				conn.cancel()
+				delete(s.airlockConnections, conn)
+			}
+		}
+	}
+	return changed, from, to
 }
 
 // ForceSetAirlockTierAllScopes force-sets the session-wide airlock tier AND
@@ -278,6 +291,9 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 		}
 		return false, current, current
 	}
+	if tier == config.AirlockTierNone {
+		s.dropReleasedAirlockConnectionsLocked()
+	}
 	changed, from, to = s.airlock.ForceSetTierWithProvenance(tier, trigger, source)
 	for _, st := range s.scopes {
 		scopeChanged, scopeFrom, _ := st.airlock.ForceSetTierWithProvenance(tier, trigger, source)
@@ -287,6 +303,9 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 				from = scopeFrom
 			}
 		}
+	}
+	if changed && airlockCutsConnections(to) {
+		s.clearAirlockConnectionsLocked(true)
 	}
 	return changed, from, to
 }
@@ -306,9 +325,8 @@ func (s *SessionState) airlockAssignmentAllowedLocked(tier string) bool {
 }
 
 // maxAdaptiveScopes bounds the per-session destination-scope cardinality.
-// Each scope holds its own adaptive lane and airlock (mutex + cancel slice),
-// so an agent that touches an unbounded number of distinct hosts must not be
-// able to grow this map without limit. Past the cap, new destinations
+// Each scored scope holds its own adaptive lane and airlock, so findings
+// across distinct destinations must not grow this map without limit. Past the cap, new destinations
 // share an overflow lane. Once its bounded membership table fills,
 // all untracked destinations share that lane to fail closed.
 // Mirrors the 10,000-tool MCP baseline cap in spirit.
@@ -389,6 +407,82 @@ func adaptiveScopeForHost(host string) string {
 		return ""
 	}
 	return "destination:" + host
+}
+
+// admissionAirlockLocked resolves the existing enforcement lane without
+// allocating a lane or enrolling the destination in overflow. At the lane
+// limit, preserve admission against the existing shared overflow airlock.
+func (s *SessionState) admissionAirlockLocked(scope string) *AirlockState {
+	if scope != "" {
+		if st := s.scopeStateLocked(scope); st != nil {
+			return &st.airlock
+		}
+		if st := s.scopes[adaptiveOverflowScope]; len(s.scopes) >= maxAdaptiveScopes && st != nil {
+			return &st.airlock
+		}
+	}
+	return &s.airlock
+}
+
+func (s *SessionState) airlockTierForScope(scope string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.admissionAirlockLocked(normalizeAdaptiveScope(scope)).Tier()
+}
+
+// Bound live cancellation state independently from the scored destinations.
+// At capacity a new connection is closed so it cannot outlive a later cutoff.
+const maxAirlockConnections = 1024
+
+type airlockConnection struct {
+	scope  string
+	cancel context.CancelFunc
+}
+
+// registerAirlockCancel tracks a long-lived connection until it closes.
+// Registrations keep the destination key, so they follow its lane when it
+// starts scoring. Registration and tier transitions share the session lock.
+func (s *SessionState) registerAirlockCancel(scope string, cancel context.CancelFunc) func() {
+	scope = normalizeAdaptiveScope(scope)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if airlockCutsConnections(s.admissionAirlockLocked(scope).Tier()) || len(s.airlockConnections) >= maxAirlockConnections {
+		cancel()
+		return func() {}
+	}
+	if s.airlockConnections == nil {
+		s.airlockConnections = make(map[*airlockConnection]struct{})
+	}
+	conn := &airlockConnection{scope: scope, cancel: cancel}
+	s.airlockConnections[conn] = struct{}{}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.airlockConnections, conn)
+	}
+}
+
+func airlockCutsConnections(tier string) bool {
+	return tier == config.AirlockTierHard || tier == config.AirlockTierDrain
+}
+
+// Called before a release to none. Match the lane's existing behavior: only
+// a transition to none drops active cancellation hooks.
+func (s *SessionState) dropReleasedAirlockConnectionsLocked() {
+	for conn := range s.airlockConnections {
+		if tier := s.admissionAirlockLocked(conn.scope).Tier(); tier != "" && tier != config.AirlockTierNone {
+			delete(s.airlockConnections, conn)
+		}
+	}
+}
+
+func (s *SessionState) clearAirlockConnectionsLocked(cancelInFlight bool) {
+	if cancelInFlight {
+		for conn := range s.airlockConnections {
+			conn.cancel()
+		}
+	}
+	s.airlockConnections = nil
 }
 
 // AirlockForScope returns the scoped airlock state for scope, creating it when
@@ -1236,6 +1330,7 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 		}
 		scoped.airlock.mu.Unlock()
 	}
+	s.clearAirlockConnectionsLocked(cancelInFlight)
 	s.scopes = nil
 	s.overflowMembers = nil
 	s.overflowSaturated = false
@@ -2356,6 +2451,7 @@ func (sm *SessionManager) releaseUnenforcedAirlock() {
 func (s *SessionState) releaseAirlockLanes(trigger, source string) []scopedAirlockTransition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.dropReleasedAirlockConnectionsLocked()
 	var out []scopedAirlockTransition
 	if changed, from, to := releaseAirlockLane(&s.airlock, trigger, source); changed {
 		out = append(out, scopedAirlockTransition{from: from, to: to})

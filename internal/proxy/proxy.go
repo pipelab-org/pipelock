@@ -4444,7 +4444,7 @@ func airlockTierForScope(sess *SessionState, scope string) string {
 	if sess == nil {
 		return config.AirlockTierNone
 	}
-	tier := sess.AirlockForScope(scope).Tier()
+	tier := sess.airlockTierForScope(scope)
 	if tier == "" {
 		return config.AirlockTierNone
 	}

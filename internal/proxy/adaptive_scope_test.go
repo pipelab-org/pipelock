@@ -5,9 +5,11 @@ package proxy
 
 import (
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -866,4 +868,131 @@ func TestAdaptiveScope_AggregateCriticalAcrossDestinationsDeniesNoDestination(t 
 	if blockAll, tier := denied("fresh.example"); blockAll || tier != config.AirlockTierNone {
 		t.Fatalf("fresh destination block_all=%t airlock=%q after the hot one latched, want neither", blockAll, tier)
 	}
+}
+
+func TestAdaptiveScope_CleanAdmissionPreservesLaneBudget(t *testing.T) {
+	cfg := adaptiveScopedAirlockConfig()
+	cfg.Airlock.Triggers.OnElevated = config.AirlockTierDrain
+	cfg.Airlock.Triggers.OnHigh = config.AirlockTierDrain
+	p, logger := newAdaptiveScopeProxy(t, cfg)
+	sess := scopedSession(t, p)
+
+	for i := range 2000 {
+		scope := adaptiveScopeForHost(fmt.Sprintf("clean-%d.vendor.example", i))
+		if got := airlockTierForScope(sess, scope); got != config.AirlockTierNone {
+			t.Fatalf("clean admission %d tier = %q, want none", i, got)
+		}
+	}
+	if got := len(sess.ScopedSnapshots()); got != 0 {
+		t.Fatalf("2000 clean admissions consumed %d lanes, want 0", got)
+	}
+
+	recordPollThreat(p, logger, cfg, "req-poll-1")
+	recordPollThreat(p, logger, cfg, "req-poll-2")
+	for _, tc := range []struct {
+		host string
+		want string
+	}{
+		{adaptiveScopePollHost, config.AirlockTierDrain},
+		{"clean-0.vendor.example", config.AirlockTierNone},
+		{"fresh.vendor.example", config.AirlockTierNone},
+	} {
+		t.Run(tc.host, func(t *testing.T) {
+			got := airlockTierForScope(sess, adaptiveScopeForHost(tc.host))
+			if got != tc.want {
+				t.Fatalf("tier = %q, want %q", got, tc.want)
+			}
+			allowed, reason := ClassifyAction(got, http.MethodGet, TransportForward, false)
+			if allowed != (tc.want == config.AirlockTierNone) {
+				t.Fatalf("GET allowed = %t (%s), tier %q", allowed, reason, got)
+			}
+		})
+	}
+	if lanes := sess.ScopedSnapshots(); len(lanes) != 1 || lanes[0].Scope != adaptiveScopeForHost(adaptiveScopePollHost) {
+		t.Fatalf("scored destination did not get its own lane: %+v", lanes)
+	}
+}
+
+func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
+	const scope = "destination:active.vendor.example"
+	const other = "destination:other.vendor.example"
+	for _, tc := range []struct {
+		name       string
+		escalate   func(*SessionState)
+		closeFirst bool
+		wantCutoff bool
+	}{
+		{"destination", func(s *SessionState) {
+			s.RecordScopedSignal(scope, session.SignalBlock, 1)
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		}, false, true},
+		{"unrelated destination", func(s *SessionState) {
+			s.escalateAirlockForScope(other, config.AirlockTierHard, "test")
+		}, false, false},
+		{"session", func(s *SessionState) {
+			s.RecordScopedSignal(scope, session.SignalBlock, 1)
+			s.EscalateAirlock(config.AirlockTierDrain, "test")
+		}, false, true},
+		{"operator", func(s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+		}, false, true},
+		{"connection closed", func(s *SessionState) {
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		}, true, false},
+		{"reset", func(s *SessionState) { s.Reset(false) }, false, false},
+		{"terminate", func(s *SessionState) { s.Reset(true) }, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := &SessionState{airlock: *NewAirlockState()}
+			airlockTierForScope(s, scope)
+			cancelled := false
+			unregister := s.registerAirlockCancel(" DESTINATION:ACTIVE.VENDOR.EXAMPLE ", func() { cancelled = true })
+			defer unregister()
+			if tc.closeFirst {
+				unregister()
+			}
+			if got := len(s.ScopedSnapshots()); got != 0 {
+				t.Fatalf("read and registration consumed %d lanes", got)
+			}
+			tc.escalate(s)
+			if cancelled != tc.wantCutoff {
+				t.Fatalf("cancelled = %t, want %t", cancelled, tc.wantCutoff)
+			}
+		})
+	}
+
+	t.Run("concurrent registration and escalation", func(t *testing.T) {
+		s := &SessionState{airlock: *NewAirlockState()}
+		cancelled := make(chan struct{})
+		var unregister func()
+		var workers sync.WaitGroup
+		workers.Go(func() {
+			unregister = s.registerAirlockCancel(scope, func() { close(cancelled) })
+		})
+		workers.Go(func() {
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		})
+		workers.Wait()
+		defer unregister()
+		select {
+		case <-cancelled:
+		default:
+			t.Fatal("registration escaped concurrent drain")
+		}
+	})
+
+	t.Run("capacity closes the new connection and ordinary close frees space", func(t *testing.T) {
+		s := &SessionState{airlock: *NewAirlockState()}
+		unregister := s.registerAirlockCancel(scope, func() { t.Error("first connection cancelled") })
+		for range maxAirlockConnections - 1 {
+			s.registerAirlockCancel(scope, func() { t.Error("existing connection cancelled") })
+		}
+		refused := false
+		s.registerAirlockCancel(other, func() { refused = true })()
+		if !refused {
+			t.Fatal("connection without cancellation capacity stayed open")
+		}
+		unregister()
+		s.registerAirlockCancel(other, func() { t.Error("connection refused after capacity freed") })()
+	})
 }

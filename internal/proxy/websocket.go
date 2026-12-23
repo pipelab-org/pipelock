@@ -1390,10 +1390,11 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	for _, wsSess := range wsAirlockSessions {
 		// Register airlock cancel for WebSocket connections. When the session
 		// escalates to hard/drain, closing both ends terminates the relay.
-		wsSess.AirlockForScope(wsScope).RegisterCancel(func() {
+		unregister := wsSess.registerAirlockCancel(wsScope, func() {
 			safeClose(clientConn, "airlock.ws.clientConn", log)
 			safeClose(upstreamConn, "airlock.ws.upstreamConn", log)
 		})
+		defer unregister()
 	}
 
 	p.metrics.IncrActiveWS()
