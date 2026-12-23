@@ -12,6 +12,8 @@ pipelock cursor install --config "$PWD/pipelock.yaml"
 
 By default this writes to `~/.cursor/hooks.json` (user-level). Pass `--project` to write to `.cursor/hooks.json` in the current directory instead; `--global` and `--project` are mutually exclusive. If `hooks.json` already exists, Pipelock's entries are merged in without disturbing other hooks, and a `.bak` backup is written first. Running install twice is idempotent.
 
+Pipelock sets `"failClosed": true` on its shell, MCP, and file-read hooks. Hosts that support this setting block the action when the hook can't start, crashes, is killed, or times out. Rerun install with the original scope and config arguments to upgrade existing entries. The publisher's reference doesn't specify a minimum version for `failClosed`. [Agents Window hooks reference](https://docs.grok.com/build/agents-window/hooks)
+
 Without `--config`, the hook command uses a security-focused default profile (tool policy enabled with several default rules, plus MCP input scanning) that differs from Pipelock's own base defaults, which ship with tool policy disabled. With `--config`, the hook respects every setting in the file, including an explicit `enabled: false` on any feature.
 
 The hook decides each shell command, MCP tool call, and file read before it runs. It does not route Cursor's network traffic through Pipelock. Installing the hook isn't proof that traffic passes through Pipelock; for that, run `pipelock run` and point the client at it, or use `pipelock contain`.

@@ -8,8 +8,10 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -57,61 +59,101 @@ type cursorHookPayload struct {
 type hooksJSON struct {
 	Version int                    `json:"version"`
 	Hooks   map[string][]hookEntry `json:"hooks"`
+	raw     map[string]json.RawMessage
 }
 
-// hookEntry represents a single hook script in hooks.json.
-type hookEntry struct {
-	Command string   `json:"command"`
-	Args    []string `json:"args,omitempty"`
-	Timeout int      `json:"timeout,omitempty"`
-}
-
-// legacyHooksJSON represents the pre-v0.3.4 hooks.json format where hooks
-// was a flat array with an "event" field per entry.
-type legacyHooksJSON struct {
-	Hooks []legacyHookEntry `json:"hooks"`
-}
-
-type legacyHookEntry struct {
-	Event   string   `json:"event"`
-	Command string   `json:"command"`
-	Args    []string `json:"args,omitempty"`
-	Timeout int      `json:"timeout"`
-}
-
-// parseHooksJSON parses hooks.json data, supporting both the current v1 format
-// (hooks as a map keyed by event name) and the legacy pre-v0.3.4 format
-// (hooks as a flat array with an "event" field per entry).
-func parseHooksJSON(data []byte) (*hooksJSON, error) {
-	var hooks hooksJSON
-	if err := json.Unmarshal(data, &hooks); err == nil && (hooks.Hooks != nil || hooks.Version > 0) {
-		if hooks.Version == 0 {
-			hooks.Version = 1
-		}
-		if hooks.Hooks == nil {
-			hooks.Hooks = make(map[string][]hookEntry)
-		}
-		return &hooks, nil
+func (h hooksJSON) MarshalJSON() ([]byte, error) {
+	fields := maps.Clone(h.raw)
+	if fields == nil {
+		fields = make(map[string]json.RawMessage)
 	}
+	version, err := json.Marshal(h.Version)
+	if err != nil {
+		return nil, err
+	}
+	hooks, err := json.Marshal(h.Hooks)
+	if err != nil {
+		return nil, err
+	}
+	fields["version"] = version
+	fields["hooks"] = hooks
+	return json.Marshal(fields)
+}
 
-	// Try legacy format (pre-v0.3.4: hooks as array with event field).
-	var legacy legacyHooksJSON
-	if err := json.Unmarshal(data, &legacy); err != nil {
+// hookEntry keeps the original JSON for hooks belonging to the user.
+type hookEntry struct {
+	Type       string   `json:"type,omitempty"`
+	Command    string   `json:"command"`
+	Args       []string `json:"args,omitempty"`
+	Timeout    int      `json:"timeout,omitempty"`
+	FailClosed bool     `json:"failClosed,omitempty"`
+	raw        json.RawMessage
+}
+
+func (h *hookEntry) UnmarshalJSON(data []byte) error {
+	type entry hookEntry
+	if err := json.Unmarshal(data, (*entry)(h)); err != nil {
+		return err
+	}
+	return h.raw.UnmarshalJSON(data)
+}
+
+func (h hookEntry) MarshalJSON() ([]byte, error) {
+	if h.raw != nil {
+		return h.raw, nil
+	}
+	type entry hookEntry
+	return json.Marshal(entry(h))
+}
+
+// parseHooksJSON accepts the current event map and the pre-v0.3.4 flat array.
+func parseHooksJSON(data []byte) (*hooksJSON, error) {
+	result := &hooksJSON{Version: 1, Hooks: make(map[string][]hookEntry)}
+	if err := json.Unmarshal(data, &result.raw); err != nil {
 		return nil, fmt.Errorf("unrecognized hooks.json format: %w", err)
 	}
-
-	result := &hooksJSON{
-		Version: 1,
-		Hooks:   make(map[string][]hookEntry),
-	}
-	for _, le := range legacy.Hooks {
-		if le.Event != "" {
-			result.Hooks[le.Event] = append(result.Hooks[le.Event], hookEntry{
-				Command: le.Command,
-				Args:    le.Args,
-				Timeout: le.Timeout,
-			})
+	if version, ok := result.raw["version"]; ok {
+		if err := json.Unmarshal(version, &result.Version); err != nil {
+			return nil, fmt.Errorf("parsing hooks.json version: %w", err)
 		}
+		result.Version = max(1, result.Version)
+	}
+
+	raw := result.raw["hooks"]
+	if len(raw) == 0 || string(raw) == "null" {
+		return result, nil
+	}
+	if raw[0] != '[' {
+		if err := json.Unmarshal(raw, &result.Hooks); err != nil {
+			return nil, fmt.Errorf("parsing hooks section: %w", err)
+		}
+		return result, nil
+	}
+
+	var legacy []map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &legacy); err != nil {
+		return nil, fmt.Errorf("parsing legacy hooks: %w", err)
+	}
+	for _, fields := range legacy {
+		var event string
+		if rawEvent, ok := fields["event"]; ok {
+			if err := json.Unmarshal(rawEvent, &event); err != nil {
+				return nil, fmt.Errorf("parsing legacy hook event: %w", err)
+			}
+		}
+		if event == "" {
+			continue
+		}
+		delete(fields, "event")
+		data, err := json.Marshal(fields)
+		if err != nil {
+			return nil, err
+		}
+		var hook hookEntry
+		if err := json.Unmarshal(data, &hook); err != nil {
+			return nil, fmt.Errorf("parsing legacy hook: %w", err)
+		}
+		result.Hooks[event] = append(result.Hooks[event], hook)
 	}
 	return result, nil
 }
@@ -522,20 +564,7 @@ func runCursorRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 		return fmt.Errorf("parsing existing %s: %w", targetPath, err)
 	}
 
-	removed := 0
-	result := &hooksJSON{Version: existing.Version, Hooks: make(map[string][]hookEntry)}
-	if result.Version < 1 {
-		result.Version = 1
-	}
-	for event, entries := range existing.Hooks {
-		for _, h := range entries {
-			if isPipelockHook(h) {
-				removed++
-				continue
-			}
-			result.Hooks[event] = append(result.Hooks[event], h)
-		}
-	}
+	result, removed := removeCursorHooks(existing)
 	if removed == 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No pipelock hooks found in %s\n", targetPath)
 		return nil
@@ -582,8 +611,9 @@ func buildHookEntries(exe, configFile string) map[string][]hookEntry {
 			command += " --config " + shellQuote(configFile)
 		}
 		result[event] = []hookEntry{{
-			Command: command,
-			Timeout: cursorHookTimeout,
+			Command:    command,
+			Timeout:    cursorHookTimeout,
+			FailClosed: true,
 		}}
 	}
 	return result
@@ -600,31 +630,28 @@ func shellQuote(s string) string {
 // hooks are preserved. Extra stale pipelock entries for the same event are
 // dropped (deduplication).
 func mergeHooks(existing *hooksJSON, newEntries map[string][]hookEntry) *hooksJSON {
-	// Preserve existing version if higher than 1 (future-proof).
-	version := existing.Version
-	if version < 1 {
-		version = 1
-	}
-	result := &hooksJSON{
-		Version: version,
-		Hooks:   make(map[string][]hookEntry),
-	}
-
-	// Preserve existing non-pipelock hooks per event.
-	for event, entries := range existing.Hooks {
-		for _, h := range entries {
-			if !isPipelockHook(h) {
-				result.Hooks[event] = append(result.Hooks[event], h)
-			}
-		}
-	}
-
-	// Add new pipelock entries (replaces any old pipelock entries).
+	result, _ := removeCursorHooks(existing)
 	for event, entries := range newEntries {
 		result.Hooks[event] = append(result.Hooks[event], entries...)
 	}
-
 	return result
+}
+
+func removeCursorHooks(existing *hooksJSON) (*hooksJSON, int) {
+	result := &hooksJSON{
+		Version: max(1, existing.Version),
+		Hooks:   make(map[string][]hookEntry, len(existing.Hooks)),
+		raw:     existing.raw,
+	}
+	removed := 0
+	for event, entries := range existing.Hooks {
+		kept := slices.DeleteFunc(slices.Clone(entries), isPipelockHook)
+		removed += len(entries) - len(kept)
+		if len(entries) == 0 || len(kept) != 0 {
+			result.Hooks[event] = kept
+		}
+	}
+	return result, removed
 }
 
 // isPipelockHook returns true if a hook entry is a pipelock cursor hook.
@@ -633,7 +660,7 @@ func mergeHooks(existing *hooksJSON, newEntries map[string][]hookEntry) *hooksJS
 // unrelated user hook that merely contains "cursor hook" mid-command is never
 // clobbered on install or remove.
 func isPipelockHook(h hookEntry) bool {
-	return isGeneratedPipelockHookCommand(h.Command, "cursor")
+	return (h.Type == "" || h.Type == "command") && isGeneratedPipelockHookCommand(h.Command, "cursor")
 }
 
 func cursorHooksDir(project bool) (string, error) {

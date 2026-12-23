@@ -1,0 +1,65 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package diag
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func TestDoctorClaudeHookFailurePolicy(t *testing.T) {
+	const before = `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook"`
+	const after = `}]}]}}`
+	for _, tc := range []struct {
+		name, contents, status, next string
+		project                      bool
+	}{
+		{name: "not installed"},
+		{name: "other hook", contents: strings.ReplaceAll(before+after, "pipelock claude hook", "user-check")},
+		{name: "healthy", contents: before + `,"onFailure":"block"` + after, status: doctorStatusOK},
+		{name: "legacy global", contents: before + after, status: doctorStatusWarn, next: "pipelock claude setup --global"},
+		{name: "legacy config", contents: strings.ReplaceAll(before, "claude hook", "claude hook --config '/etc/pipelock/custom config.yaml'") + after, status: doctorStatusWarn, next: "pipelock claude setup --global --config '/etc/pipelock/custom config.yaml'"},
+		{name: "legacy project", contents: before + after, status: doctorStatusWarn, next: "pipelock claude setup --project", project: true},
+		{name: "malformed", contents: "{broken", status: doctorStatusWarn},
+		{name: "unreadable", status: doctorStatusWarn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home, project := t.TempDir(), t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("USERPROFILE", home)
+			t.Chdir(project)
+			path := filepath.Join(home, ".claude", "settings.json")
+			if tc.project {
+				path = filepath.Join(project, ".claude", "settings.json")
+			}
+			switch {
+			case tc.name == "unreadable":
+				if err := os.MkdirAll(path, 0o750); err != nil {
+					t.Fatal(err)
+				}
+			case tc.contents != "":
+				if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got doctorReportCheck
+			for _, check := range buildDoctorReport(config.Defaults(), configLabelDefaults).Checks {
+				if check.Name == "claude_hook_failure_policy" {
+					got = check
+					break
+				}
+			}
+			if got.Status != tc.status || got.Next != tc.next {
+				t.Fatalf("check = %+v, want status %q and next %q", got, tc.status, tc.next)
+			}
+		})
+	}
+}

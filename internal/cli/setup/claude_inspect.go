@@ -1,0 +1,73 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package setup
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/luckyPipewrench/pipelock/internal/securefile"
+)
+
+// Match the project preflight limit for inspecting settings.
+const maxClaudeDoctorSettingsBytes = 1 << 20
+
+// ClaudeHookFailurePolicy inspects the settings file managed by Claude setup.
+// A nonempty repair command means a managed hook lacks blocking on failure.
+func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool, err error) {
+	dir, err := claudeSettingsDir(project)
+	if err != nil {
+		return "", "", false, err
+	}
+	path = filepath.Join(dir, "settings.json")
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return path, "", false, nil
+		}
+	}
+	if err != nil {
+		return path, "", false, fmt.Errorf("resolving settings: %w", err)
+	}
+	data, err := securefile.Read(resolved, securefile.Options{
+		MaxBytes: maxClaudeDoctorSettingsBytes, RejectSymlink: true,
+	})
+	if err != nil {
+		return path, "", false, fmt.Errorf("reading settings: %w", err)
+	}
+	if len(data) == 0 {
+		return path, "", false, errors.New("empty settings file")
+	}
+	settings, _, err := parseClaudeSettingsRaw(data)
+	if err != nil {
+		return path, "", false, fmt.Errorf("parsing settings: %w", err)
+	}
+	for _, group := range settings.Hooks[claudeHookEventPreToolUse] {
+		for _, hook := range group.Hooks {
+			if !isClaudePipelockHook(hook) {
+				continue
+			}
+			installed = true
+			if hook.OnFailure != claudeHookFailureBlock && repair == "" {
+				repair = claudeHookRepairCommand(project, hook.Command)
+			}
+		}
+	}
+	return path, repair, installed, nil
+}
+
+func claudeHookRepairCommand(project bool, hookCommand string) string {
+	command := "pipelock claude setup --global"
+	if project {
+		command = "pipelock claude setup --project"
+	}
+	// Ownership detection already validated the generated command shape.
+	args, _ := splitHookCommandFields(hookCommand)
+	if len(args) == 5 {
+		command += " --config " + shellQuote(args[4])
+	}
+	return command
+}
