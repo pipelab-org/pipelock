@@ -437,7 +437,7 @@ func TestPolarClient_GetSubscription(t *testing.T) {
 func TestPolarClient_LastProviderSuccess(t *testing.T) {
 	success := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"sub_test123"}`))
+		_, _ = w.Write([]byte(`{"id":"sub_test123","status":"active"}`))
 	}))
 	t.Cleanup(success.Close)
 

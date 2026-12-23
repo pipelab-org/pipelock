@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"net/url"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -1040,6 +1041,11 @@ func (e *EntitlementDB) Upsert(ctx context.Context, ent *Entitlement) error {
 }
 
 func upsertEntitlement(ctx context.Context, exec entitlementExecer, ent *Entitlement) error {
+	var nextRefresh *time.Time
+	if ent.NextRefreshAt != nil {
+		utc := ent.NextRefreshAt.UTC()
+		nextRefresh = &utc
+	}
 	const query = `
 	INSERT INTO entitlements (
 		subscription_id, customer_email, product_id, tier, billing_interval,
@@ -1089,7 +1095,7 @@ func upsertEntitlement(ctx context.Context, exec entitlementExecer, ent *Entitle
 		ent.LastLicenseID, ent.LastLicenseIssuedAt, ent.LastLicenseExpiresAt,
 		ent.LastLicensePeriodEnd, ent.LastLicenseTier, ent.LastLicenseInterval,
 		ent.LastLicenseProductID, ent.LastDeliveryStatus, ent.LastDeliveryAttemptAt,
-		ent.NextRefreshAt,
+		nextRefresh,
 	)
 	return err
 }
@@ -1244,11 +1250,9 @@ func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time)
 	FROM entitlements
 	WHERE status NOT IN (?, ?, ?)
 	  AND next_refresh_at IS NOT NULL
-	  AND next_refresh_at <= ?
-	ORDER BY next_refresh_at ASC
 	`
 
-	rows, err := e.db.QueryContext(ctx, query, statusCanceled, statusRevoked, statusUnpaid, before.UTC())
+	rows, err := e.db.QueryContext(ctx, query, statusCanceled, statusRevoked, statusUnpaid)
 	if err != nil {
 		return nil, fmt.Errorf("list due for refresh: %w", err)
 	}
@@ -1268,8 +1272,15 @@ func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time)
 		); err != nil {
 			return nil, fmt.Errorf("scan entitlement row: %w", err)
 		}
-		results = append(results, ent)
+		// Legacy SQLite timestamps include local offsets. Text comparisons
+		// and ordering would compare wall clocks across different zones.
+		if !ent.NextRefreshAt.After(before) {
+			results = append(results, ent)
+		}
 	}
+	slices.SortFunc(results, func(a, b *Entitlement) int {
+		return a.NextRefreshAt.Compare(*b.NextRefreshAt)
+	})
 	return results, rows.Err()
 }
 
@@ -1311,7 +1322,7 @@ func (e *EntitlementDB) UpdateNextRefresh(ctx context.Context, subID string, nex
 	SET next_refresh_at = ?, updated_at = datetime('now')
 	WHERE subscription_id = ?
 	`
-	_, err := e.db.ExecContext(ctx, query, nextRefresh, subID)
+	_, err := e.db.ExecContext(ctx, query, nextRefresh.UTC(), subID)
 	if err != nil {
 		return fmt.Errorf("update next refresh %s: %w", subID, err)
 	}

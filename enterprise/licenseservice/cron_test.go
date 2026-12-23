@@ -595,3 +595,65 @@ func TestRefreshPastDueRechecksAndCannotUndoTermination(t *testing.T) {
 		t.Fatal("nonactive refresh issued a license")
 	}
 }
+
+func TestRefreshRejectsInvalidSubscription(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	for _, body := range []string{`{}`, `{"id":"sub_test123","status":" "}`, `{"id":"other","status":"past_due"}`, `{"id":"other","status":"active"}`} {
+		mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			_, _ = fmt.Fprint(w, body)
+		}))
+		ts.handler.polar.baseURL = mock.URL
+		err := c.refreshOne(ctx, ent)
+		mock.Close()
+		if err == nil {
+			t.Errorf("accepted invalid subscription %s", body)
+		}
+		got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+		if err != nil || got == nil || got.Status != ent.Status {
+			t.Fatalf("changed stored status for %s: %+v %v", body, got, err)
+		}
+	}
+}
+
+func TestRefreshAcrossStoredOffsets(t *testing.T) {
+	_, ts := newTestCron(t)
+	ctx := t.Context()
+	cutoff := time.Date(2026, 1, 10, 12, 0, 0, 0, time.UTC)
+	for i, hours := range []int{5, -5, 0} {
+		ent := testEntitlement(fmt.Sprintf("offset-%d", i))
+		when := cutoff.Add(time.Duration(i-1) * time.Hour).In(time.FixedZone("LOC", hours*3600))
+		ent.NextRefreshAt = &when
+		if err := ts.db.Upsert(ctx, ent); err != nil {
+			t.Fatal(err)
+		}
+		if i == 1 {
+			when = cutoff.Add(time.Minute).In(when.Location())
+			if err := ts.db.UpdateNextRefresh(ctx, ent.SubscriptionID, when); err != nil {
+				t.Fatal(err)
+			}
+		}
+		stored, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+		if err != nil || stored == nil || stored.NextRefreshAt == nil {
+			t.Fatalf("missing refresh time: %v", err)
+		}
+		if _, offset := stored.NextRefreshAt.Zone(); offset != 0 || !stored.NextRefreshAt.Equal(when) {
+			t.Fatalf("stored %v, want %v", stored.NextRefreshAt, when.UTC())
+		}
+		// Simulate rows written before timestamp normalization.
+		if i == 2 {
+			when = cutoff
+		}
+		if _, err := ts.db.db.ExecContext(ctx, "UPDATE entitlements SET next_refresh_at = ? WHERE subscription_id = ?", when, ent.SubscriptionID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	due, err := ts.db.ListDueForRefresh(ctx, cutoff)
+	if err != nil || len(due) != 2 || due[0].SubscriptionID != "offset-0" || due[1].SubscriptionID != "offset-2" {
+		t.Fatalf("incorrect due selection: %v %v", due, err)
+	}
+}

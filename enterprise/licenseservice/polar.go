@@ -220,8 +220,11 @@ func (p *PolarClient) GetSubscription(ctx context.Context, subscriptionID string
 	if err := p.getJSON(ctx, "/v1/subscriptions/"+subscriptionID, "subscription "+subscriptionID, &sub); err != nil {
 		return nil, err
 	}
-	if isTerminalSubscriptionStatus(sub.Status) && sub.ID != subscriptionID {
-		return nil, errors.New("terminal subscription ID does not match request")
+	if sub.ID == "" || sub.ID != subscriptionID {
+		return nil, errors.New("subscription ID does not match request")
+	}
+	if strings.TrimSpace(sub.Status) == "" {
+		return nil, errors.New("missing subscription status")
 	}
 	return &sub, nil
 }
