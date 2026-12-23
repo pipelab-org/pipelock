@@ -35,7 +35,7 @@ func newTestResponseQueue(reads, scans int64) (*responseQueue, func() *responseL
 
 func requireNoResponseCharges(t *testing.T, q *responseQueue) {
 	t.Helper()
-	if q.readUsed != 0 || q.scanUsed != 0 || q.busy != 0 || q.overflow != nil || len(q.reads) != 0 || len(q.scans) != 0 {
+	if q.readUsed != 0 || q.largeUsed != 0 || q.scanUsed != 0 || q.busy != 0 || q.largeBusy != 0 || q.overflow != nil || len(q.reads) != 0 || len(q.scans) != 0 {
 		t.Fatalf("leaked: reads %d scans %d busy %d waiting %d/%d", q.readUsed, q.scanUsed, q.busy, len(q.reads), len(q.scans))
 	}
 }
@@ -76,73 +76,91 @@ func TestResponseMemoryScansRunInOrder(t *testing.T) {
 }
 
 func TestResponseMemoryReadersNeverDeadlock(t *testing.T) {
+	const mib = 1 << 20
 	synctest.Test(t, func(t *testing.T) {
-		q, lease := newTestResponseQueue(10, 0)
+		q, lease := newTestResponseQueue(16*mib, 0) // large buffers share 12 MiB
 		first, second, third := lease(), lease(), lease()
+		hold := func(l *responseLease, size int64) error { return l.wait(t.Context(), &q.reads, size) }
 		for _, l := range []*responseLease{first, second} {
-			if err := l.wait(t.Context(), &q.reads, 5); err != nil {
+			if err := hold(l, 6*mib); err != nil {
 				t.Fatal(err)
 			}
 		}
-		done := make(chan string, 3)
+		done := make(chan string, 4)
 		grow := func(name string, l *responseLease, size int64) {
-			if err := l.wait(t.Context(), &q.reads, size); err != nil {
+			if err := hold(l, size); err != nil {
 				t.Error(name, err)
 			}
 			done <- name
 		}
-		go grow("first", first, 9)
+		go grow("first", first, 8*mib)
 		synctest.Wait()
 		if len(done) != 0 {
 			t.Fatal("read beyond the allowance while another response could finish")
 		}
-		// Every holder now waits for room only another holder could free.
-		go grow("second", second, 9)
+		// Every large holder now waits for room only another could free. The
+		// oldest goes past the allowance, and the other has it to itself.
+		go grow("second", second, 11*mib)
 		synctest.Wait()
-		if len(done) != 1 || <-done != "first" {
-			t.Fatal("the oldest reader must continue when all of them wait")
+		if len(done) != 2 || q.overflow != first || q.largeUsed != 11*mib {
+			t.Fatal("the oldest reader must continue when all of them wait", len(done), q.largeUsed)
 		}
-		// The same reader must finish crossing the limit before another
-		// builds up its own overshoot.
-		go grow("first again", first, 18)
-		synctest.Wait()
-		if len(done) != 1 {
-			t.Fatal("neither reader could continue")
+		// It keeps going past any amount without taking the others' room, and
+		// steady pages don't hold it back.
+		page := lease()
+		if err := hold(page, mib); err != nil {
+			t.Fatal(err)
 		}
-		if name := <-done; name != "first again" || q.readUsed != 23 {
-			used := q.readUsed
-			second.release()
-			synctest.Wait()
-			first.release()
-			t.Fatalf("read overrun went to %q with %d bytes held", name, used)
+		if err := hold(first, 60*mib); err != nil {
+			t.Fatal(err)
 		}
-		first.release()
-		synctest.Wait()
-		if len(done) != 1 || <-done != "second" {
-			t.Fatal("the second reader must follow")
-		}
-		// A body that fits passes one that doesn't.
-		blocked, stop := context.WithCancel(t.Context())
-		refused := make(chan error, 1)
-		go func() { refused <- third.wait(blocked, &q.reads, 8) }()
-		synctest.Wait()
-		small := lease()
-		if err := small.wait(t.Context(), &q.reads, 1); err != nil || q.readUsed != 10 {
-			t.Fatal("small body stuck behind a large one", err, q.readUsed)
-		}
-		stop()
-		if err := <-refused; !errors.Is(err, context.Canceled) {
-			t.Fatalf("client disconnect reported as %v", err)
+		// The overflow slot isn't handed on while its holder reads.
+		third.patience = time.Second
+		if err := hold(third, 2*mib); !errors.Is(err, errResponseMemory) {
+			t.Fatal("a second response read past the allowance", err)
 		}
 		// Giving up on more room keeps what is already held.
 		second.patience = time.Second
-		if err := second.wait(t.Context(), &q.reads, 20); !errors.Is(err, errResponseMemory) || q.busy != 2 || q.readUsed != 10 {
-			t.Fatal("refusal", err, q.busy, q.readUsed)
+		if err := hold(second, 13*mib); !errors.Is(err, errResponseMemory) || second.held != 11*mib || q.largeBusy != 1 {
+			t.Fatal("refusal", err, second.held, q.largeBusy)
 		}
-		small.release()
-		second.release()
-		third.release()
+		blocked, stop := context.WithCancel(t.Context())
+		time.AfterFunc(time.Second, stop)
+		third.patience = 0
+		if err := third.wait(blocked, &q.reads, 2*mib); !errors.Is(err, context.Canceled) {
+			t.Fatalf("client disconnect reported as %v", err)
+		}
+		first.release()
+		if q.overflow != nil {
+			t.Fatal("overflow slot kept after release")
+		}
+		for _, l := range []*responseLease{second, third, page} {
+			l.release()
+		}
 		requireNoResponseCharges(t, q)
+
+		// Small buffers can't deadlock among themselves either.
+		tiny, lease := newTestResponseQueue(2, 0)
+		one, two := lease(), lease()
+		for _, l := range []*responseLease{one, two} {
+			if err := l.wait(t.Context(), &tiny.reads, 1); err != nil {
+				t.Fatal(err)
+			}
+		}
+		grown := make(chan error, 2)
+		for _, l := range []*responseLease{one, two} {
+			go func() {
+				err := l.wait(t.Context(), &tiny.reads, 2)
+				l.release()
+				grown <- err
+			}()
+		}
+		for range 2 {
+			if err := <-grown; err != nil {
+				t.Fatal(err)
+			}
+		}
+		requireNoResponseCharges(t, tiny)
 	})
 }
 
@@ -776,7 +794,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				q, lease := newTestResponseQueue(16<<20, 1<<40)
 				if !room {
-					q.readLimit, q.busy = responseReadStep/2, 1
+					q.readLimit, q.busy, q.largeBusy = responseReadStep/2, 1, 1
 				}
 				b := &sizeExemptScanBudget{responses: q}
 				check := func(l *responseLease, full []byte, spare int64, err error) {
@@ -813,7 +831,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				}
 				check(l, full, 200, err)
 				if !room {
-					q.busy--
+					q.busy, q.largeBusy = 0, 0
 				}
 				requireNoResponseCharges(t, q)
 				if b.inflightBytes.Load() != 0 {
@@ -828,6 +846,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 func TestResponseMemoryRetryHint(t *testing.T) {
 	for method, want := range map[string]blockreason.Retry{
 		http.MethodGet: blockreason.RetryTransient, http.MethodHead: blockreason.RetryTransient,
+		http.MethodOptions: blockreason.RetryTransient, http.MethodTrace: blockreason.RetryTransient,
 		http.MethodPost: blockreason.RetryNone, http.MethodDelete: blockreason.RetryNone, "CUSTOM": blockreason.RetryNone,
 	} {
 		if got := responseMemoryInfo(method); got.Retry != want || got.Reason != blockreason.Timeout || got.Layer != responseMemoryLayer {
@@ -864,10 +883,11 @@ func TestResponseMemoryKeepsSizeVerdict(t *testing.T) {
 func TestResponseMemoryPagesBesideLargeDownloads(t *testing.T) {
 	const limit = 16 << 20
 	for name, sizes := range map[string][]int64{
-		"allowance full":  {8 << 20, 4 << 20, 4 << 20},
-		"past the limit":  {17 << 20},
-		"far past limit":  {60 << 20},
-		"past and others": {17 << 20, 4 << 20, 4 << 20},
+		"allowance full":   {8 << 20, 4 << 20, 4 << 20},
+		"past the limit":   {17 << 20},
+		"far past limit":   {60 << 20},
+		"past and others":  {17 << 20, 4 << 20, 4 << 20},
+		"others then past": {9 << 20, 32 << 20},
 	} {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
@@ -891,7 +911,7 @@ func TestResponseMemoryPagesBesideLargeDownloads(t *testing.T) {
 				for range 8 {
 					page := lease()
 					page.patience = time.Second
-					if err := page.wait(t.Context(), &q.reads, 2*responsePrefix); err != nil || time.Since(start) != 0 {
+					if err := page.wait(t.Context(), &q.reads, responseReadStep); err != nil || time.Since(start) != 0 {
 						t.Fatalf("page waited %v: %v", time.Since(start), err)
 					}
 					page.release()
@@ -902,4 +922,68 @@ func TestResponseMemoryPagesBesideLargeDownloads(t *testing.T) {
 			})
 		})
 	}
+}
+
+// The reservation covers buffering, not only the bytes of the next read.
+func TestResponseMemoryContinuationCoversBuffering(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		for _, spare := range []int64{25, 100} {
+			q, lease := newTestResponseQueue(responsePrefix, 0)
+			l := lease()
+			l.patience = time.Second
+			if err := l.wait(t.Context(), &q.reads, responsePrefix); err != nil {
+				t.Fatal(err)
+			}
+			q.busy++ // another response is using the allowance
+			q.largeBusy++
+			source := strings.NewReader("x")
+			// One byte more fits the reservation, but not with its buffering.
+			body := l.charged(t.Context(), make([]byte, responsePrefix-1), source, spare)
+			if _, err := body.Read(make([]byte, 1)); !errors.Is(err, errResponseMemory) || source.Len() != 1 {
+				t.Fatalf("spare %d%%: read past the reservation: %v", spare, err)
+			}
+			l.release()
+			q.busy--
+			q.largeBusy--
+			requireNoResponseCharges(t, q)
+		}
+	})
+}
+
+// A page that was waiting when a large download moved past the allowance gets
+// the room it left, without needing another event.
+func TestResponseMemoryOverflowFreesItsOldCharge(t *testing.T) {
+	const mib = 1 << 20
+	synctest.Test(t, func(t *testing.T) {
+		q, lease := newTestResponseQueue(16*mib, 0)
+		large, held := lease(), []*responseLease{}
+		if err := large.wait(t.Context(), &q.reads, 12*mib); err != nil {
+			t.Fatal(err)
+		}
+		for range 4 {
+			page := lease()
+			if err := page.wait(t.Context(), &q.reads, mib); err != nil {
+				t.Fatal(err)
+			}
+			held = append(held, page)
+		}
+		last := lease()
+		done := make(chan error, 1)
+		go func() { done <- last.wait(t.Context(), &q.reads, mib) }()
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("the allowance was not full")
+		}
+		if err := large.wait(t.Context(), &q.reads, 14*mib); err != nil {
+			t.Fatal(err)
+		}
+		synctest.Wait()
+		if len(done) != 1 {
+			t.Fatal("the waiting page was passed over")
+		}
+		for _, l := range append(held, large, last) {
+			l.release()
+		}
+		requireNoResponseCharges(t, q)
+	})
 }

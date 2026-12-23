@@ -49,12 +49,15 @@ type responseQueue struct {
 	stop <-chan struct{}
 
 	mu                  sync.Mutex
-	readLimit, readUsed int64
+	readLimit, readUsed int64 // every buffer except the overflow response's
+	largeUsed           int64 // the part of readUsed held by large buffers
 	scanLimit, scanUsed int64
-	// busy counts responses that hold body bytes and aren't waiting for room
-	// to read more. Each one finishes without needing the read allowance.
-	busy         int
-	overflow     *responseLease // sole response allowed to grow beyond the read allowance
+	// busy and largeBusy count holders in readUsed and largeUsed that aren't
+	// waiting to read more. Each finishes without needing the read allowance.
+	busy, largeBusy int
+	// overflow is the one response that may read past the allowance. It holds
+	// only its own size limit's worth and never counts against the others.
+	overflow     *responseLease
 	reads, scans []*responseWait
 }
 
@@ -87,36 +90,73 @@ func (q *responseQueue) settle() {
 		w.lease.scanning = w.size
 		close(w.ready)
 	}
-	// A reader that doesn't fit lets smaller ones pass. If every reader is
-	// waiting, none can finish and free its bytes, so the oldest goes on.
+	q.settleReads()
+}
+
+// settleReads lets a reader that fits pass earlier ones that don't.
+func (q *responseQueue) settleReads() {
+	before := q.overflow
 	q.reads = slices.DeleteFunc(q.reads, func(w *responseWait) bool {
-		grow := w.size - w.lease.held
-		if grow > q.readRoom(w.size) {
-			if q.busy != 0 {
-				return false
-			}
-			q.overflow = w.lease
+		l, large := w.lease, w.size > responseReadStep
+		switch {
+		case l == q.overflow || q.fits(l, w.size):
+		case large && q.overflow == nil && q.largeBusy == 0:
+			// Every large response is waiting, so none can finish and make
+			// room. The oldest goes on outside the allowance.
+			q.count(l, -1)
+			q.overflow = l
+		case !large && q.busy == 0:
+			// The same for small ones, which can't exceed it by much.
+		default:
+			return false
 		}
-		q.readUsed += grow
-		q.busy++
-		w.lease.held = w.size
+		q.count(l, -1)
+		l.held = w.size
+		q.count(l, 1)
+		q.active(l, 1)
 		close(w.ready)
 		return true
 	})
+	if q.overflow != before {
+		q.settleReads() // its old charge is free for readers already passed over
+	}
 }
 
-// readRoom is what a buffer of size bytes may still use. Small buffers keep a
-// quarter to themselves, and the response reading past the allowance counts for
-// at most half of it, so slow large downloads always leave room for pages.
-func (q *responseQueue) readRoom(size int64) int64 {
-	room := q.readLimit - q.readUsed
-	if size > responseReadStep {
-		room -= q.readLimit / 4
+// fits reports whether l may hold size bytes. Large buffers share three
+// quarters of the allowance, so ordinary pages always have the rest.
+func (q *responseQueue) fits(l *responseLease, size int64) bool {
+	if size-l.held > q.readLimit-q.readUsed {
+		return false
 	}
-	if q.overflow != nil {
-		room += max(0, q.overflow.held-q.readLimit/2)
+	if size <= responseReadStep {
+		return true
 	}
-	return room
+	if l.large() {
+		size -= l.held
+	}
+	return size <= q.readLimit-q.readLimit/4-q.largeUsed
+}
+
+func (l *responseLease) large() bool { return l.held > responseReadStep }
+
+func (q *responseQueue) count(l *responseLease, sign int64) {
+	if l == q.overflow {
+		return
+	}
+	q.readUsed += sign * l.held
+	if l.large() {
+		q.largeUsed += sign * l.held
+	}
+}
+
+func (q *responseQueue) active(l *responseLease, sign int) {
+	if l == q.overflow || l.held == 0 {
+		return
+	}
+	q.busy += sign
+	if l.large() {
+		q.largeBusy += sign
+	}
 }
 
 // wait queues for size bytes on one allowance and blocks until granted.
@@ -128,16 +168,10 @@ func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size in
 	reading := line == &q.reads
 	w := &responseWait{lease: l, size: size, ready: make(chan struct{})}
 	q.mu.Lock()
-	if reading && l.held > 0 {
-		q.busy--
+	if reading {
+		q.active(l, -1)
 	}
-	if reading && q.overflow == l {
-		// Keep the deadlock escape with this response until it finishes.
-		// Rotating the escape would let every stalled reader grow over budget.
-		*line = slices.Insert(*line, 0, w)
-	} else {
-		*line = append(*line, w)
-	}
+	*line = append(*line, w)
 	q.settle()
 	q.mu.Unlock()
 	select {
@@ -184,8 +218,8 @@ func (l *responseLease) wait(ctx context.Context, line *[]*responseWait, size in
 	default:
 		i := slices.Index(*line, w)
 		*line = slices.Delete(*line, i, i+1)
-		if reading && l.held > 0 {
-			q.busy++
+		if reading {
+			q.active(l, 1)
 		}
 		q.settle()
 	}
@@ -231,10 +265,8 @@ func (l *responseLease) release() {
 	q := l.queue
 	q.mu.Lock()
 	q.scanUsed -= l.scanning
-	q.readUsed -= l.held
-	if l.held > 0 {
-		q.busy--
-	}
+	q.active(l, -1)
+	q.count(l, -1)
 	l.scanning, l.held = 0, 0
 	if q.overflow == l {
 		q.overflow = nil
