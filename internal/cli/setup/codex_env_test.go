@@ -523,6 +523,25 @@ func TestCodexAddRemovesRegistrationWhenEnvNamesNotPersisted(t *testing.T) {
 
 // codex mcp add writes only the launch command or the url, so every other
 // field of the entry has to survive a wrap, a restore and a rollback.
+func TestCodexBacksUpCommentsForPlainServer(t *testing.T) {
+	const original = "# notes\n[mcp_servers.demo]\ncommand = 'node'\n"
+	bin, _ := fakeCodex(t, `[{"name":"demo","enabled":true,"transport":{"type":"stdio","command":"node"}}]`)
+	path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	if err := os.WriteFile(path, []byte(original), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	root := newCodexTestRoot()
+	root.SetArgs([]string{"codex", "install", "--codex-path", bin})
+	root.SetOut(&bytes.Buffer{})
+	if err := root.ExecuteContext(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	saved, err := os.ReadFile(filepath.Clean(path + ".bak"))
+	if err != nil || string(saved) != original {
+		t.Fatalf("expected the original config in the backup: %v", err)
+	}
+}
+
 func TestCodexKeepsEntrySettings(t *testing.T) {
 	const settings = "enabled_tools = [\"read\"]\nrequired = true\n[mcp_servers.remote.tools.read]\napproval_mode = \"prompt\"\n"
 	bin, _ := fakeCodex(t, "[]")
@@ -553,7 +572,7 @@ func TestCodexKeepsEntrySettings(t *testing.T) {
 	original := servers[0].Transport
 
 	var out bytes.Buffer
-	if err := backupCodexConfig(&out, []codexMCPTransport{original}); err != nil {
+	if err := backupCodexConfig(&out); err != nil {
 		t.Fatal(err)
 	}
 	if saved, err := os.ReadFile(filepath.Clean(path + ".bak")); err != nil || !strings.Contains(string(saved), "# notes") || !strings.Contains(out.String(), ".bak") {

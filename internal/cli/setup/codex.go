@@ -621,11 +621,13 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 	}
 
 	// Validate every candidate before any remove/add can change a server.
+	changing := len(restores) > 0
 	for _, p := range plans {
 		if p.Action == codexActionWrapStdio || p.Action == codexActionWrapURL {
 			if err := preflightCodexEnv(p.Original); err != nil {
 				return fmt.Errorf("wrapping %q: %w", p.Server, err)
 			}
+			changing = true
 		}
 	}
 	for _, p := range restores {
@@ -633,17 +635,8 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 			return fmt.Errorf("unwrapping %q: %w", p.Server, err)
 		}
 	}
-	var changing []codexMCPTransport
-	for _, p := range plans {
-		if p.Action == codexActionWrapStdio || p.Action == codexActionWrapURL {
-			changing = append(changing, p.Original)
-		}
-	}
-	for _, p := range restores {
-		changing = append(changing, p.Original)
-	}
-	if !dryRun {
-		if err := backupCodexConfig(cmd.OutOrStdout(), changing); err != nil {
+	if changing && !dryRun {
+		if err := backupCodexConfig(cmd.OutOrStdout()); err != nil {
 			return err
 		}
 	}
@@ -716,17 +709,17 @@ func runCodexRemove(cmd *cobra.Command, dryRun bool, codexPathOverride string) e
 		return err
 	}
 
-	var changing []codexMCPTransport
+	changing := false
 	for _, p := range plans {
 		if p.Action == codexActionUnwrapStdio || p.Action == codexActionUnwrapURL {
 			if err := preflightCodexEnv(p.Original); err != nil {
 				return fmt.Errorf("unwrapping %q: %w", p.Server, err)
 			}
-			changing = append(changing, p.Original)
+			changing = true
 		}
 	}
-	if !dryRun {
-		if err := backupCodexConfig(cmd.OutOrStdout(), changing); err != nil {
+	if changing && !dryRun {
+		if err := backupCodexConfig(cmd.OutOrStdout()); err != nil {
 			return err
 		}
 	}

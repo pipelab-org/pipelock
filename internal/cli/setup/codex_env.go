@@ -277,21 +277,17 @@ func loadCodexSettings(servers []codexMCPServer) ([]codexMCPServer, error) {
 	return loaded, nil
 }
 
-// backupCodexConfig keeps a copy of a config.toml with comments before a
-// rewrite that would drop them. Entries without extra fields aren't rewritten.
-func backupCodexConfig(out io.Writer, originals []codexMCPTransport) error {
-	rewrites := false
-	for _, t := range originals {
-		rewrites = rewrites || len(t.Env)+len(t.EnvVars)+len(t.Settings) > 0
-	}
-	if !rewrites {
-		return nil
-	}
+// backupCodexConfig keeps comments before either Codex's remove/add or our
+// own TOML rewrite can drop them.
+func backupCodexConfig(out io.Writer) error {
 	path, err := codexConfigPath()
 	if err != nil {
 		return err
 	}
 	data, err := os.ReadFile(filepath.Clean(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
 	if err != nil {
 		return fmt.Errorf("reading Codex config: %w", err)
 	}
