@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strconv"
 	"strings"
 	"sync"
@@ -564,6 +565,15 @@ func (w *deadlineRecorder) SetWriteDeadline(deadline time.Time) error {
 	return nil
 }
 
+// FlushError fails once the deadline has passed, as a real connection does.
+func (w *deadlineRecorder) FlushError() error {
+	if n := len(w.deadlines); n > 0 && !w.deadlines[n-1].IsZero() && time.Until(w.deadlines[n-1]) <= 0 {
+		return os.ErrDeadlineExceeded
+	}
+	w.Flush()
+	return nil
+}
+
 // Every transport renews the write deadline as a charged body goes out and
 // leaves the connection without one afterwards.
 func TestResponseMemoryDeliveryDeadline(t *testing.T) {
@@ -662,12 +672,27 @@ func TestResponseMemoryDeliveryKeepsOtherLimits(t *testing.T) {
 	if last := w.deadlines[len(w.deadlines)-1]; last.IsZero() || time.Until(last) > 0 {
 		t.Fatalf("capacity cutoff extended to %v", last)
 	}
-	w.deadlines = nil
-	if err := l.flush(w, request(ctx), cfg); !errors.Is(err, ael.ErrCapacity) {
-		t.Fatalf("flush after capacity stop returned %v", err)
+	// The same holds for the final flush, whether the stop came before it or
+	// lands while its deadline is set.
+	for _, before := range []bool{true, false} {
+		ctx, cancel := context.WithCancelCause(t.Context())
+		stop := func() { cancel(ael.ErrCapacity) }
+		w.deadlines, w.stop = nil, stop
+		if before {
+			stop()
+		}
+		l.deliver(w, request(ctx), cfg)
+		if err := l.flush(w, request(ctx), cfg); !errors.Is(err, ael.ErrCapacity) {
+			t.Fatalf("stopped before the flush = %t: %v", before, err)
+		}
+		if last := w.deadlines[len(w.deadlines)-1]; last.IsZero() || time.Until(last) > 0 {
+			t.Fatalf("flush extended the cutoff to %v", last)
+		}
 	}
-	if len(w.deadlines) != 0 {
-		t.Fatalf("flush after capacity stop changed deadlines: %v", w.deadlines)
+	w.stop = nil
+	l.deliver(w, request(t.Context()), cfg)
+	if err := l.flush(w, request(t.Context()), cfg); err != nil || !w.deadlines[len(w.deadlines)-1].IsZero() {
+		t.Fatalf("ordinary flush = %v, last deadline %v", err, w.deadlines[len(w.deadlines)-1])
 	}
 }
 

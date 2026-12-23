@@ -302,15 +302,20 @@ func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *con
 	return &pacedWriter{ResponseWriter: w, before: before, after: func() { l.client(time.Time{}) }}
 }
 
-// flush reports whether a charged body reached the client. A capacity stop has
-// already cut the connection off, so its deadline isn't renewed to flush.
+// flush reports whether a charged body reached the client. It uses the same
+// deadline as each write, which never outlives a capacity stop.
 func (l *responseLease) flush(w http.ResponseWriter, r *http.Request, cfg *config.Config) error {
-	if cause := context.Cause(r.Context()); isNativeCapacityStop(cause) {
-		return cause
+	if l.client != nil {
+		l.client(time.Now().Add(clientIdleTimeout(cfg)))
 	}
-	err := flushResponseBeforeOutcome(w, r, cfg)
+	err := http.NewResponseController(w).Flush()
+	if l.client != nil {
+		l.client(time.Time{})
+	}
+	if err == nil || errors.Is(err, http.ErrNotSupported) {
+		return nil // an unsupported flush counts as it does for an uncharged body
+	}
 	if cause := context.Cause(r.Context()); isNativeCapacityStop(cause) {
-		_ = http.NewResponseController(w).SetWriteDeadline(time.Now())
 		return cause
 	}
 	return err
