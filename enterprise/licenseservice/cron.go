@@ -157,8 +157,12 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			if isTerminalSubscriptionStatus(sub.Status) {
 				return c.handler.persistEnded(ctx, current, "", "")
 			}
-			// Keep the due timestamp. Recheck on the next pass without
-			// minting while the provider reports an intermediate state.
+			// Requeue behind work already due. Preserve a newer renewal's
+			// future schedule if a webhook ran during the provider read.
+			now := time.Now().UTC()
+			if current.NextRefreshAt != nil && current.NextRefreshAt.Before(now) {
+				current.NextRefreshAt = &now
+			}
 			return c.db.Upsert(ctx, current)
 		})
 	}

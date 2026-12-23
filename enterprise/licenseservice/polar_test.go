@@ -834,7 +834,9 @@ func TestUntrackedTerminalDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name, metadata string
 	}{
-		{"missing tier", `{"pipelock_tier":null}`},
+		{"missing tier", `{}`},
+		{"unknown tier", `{"pipelock_tier":"unknown"}`},
+		{"null tier", `{"pipelock_tier":null}`},
 		{"valid tier", `{"pipelock_tier":"pro"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -869,7 +871,7 @@ func TestUntrackedTerminalDelivery(t *testing.T) {
 			if err != nil || ent == nil || ent.Status != statusRevoked {
 				t.Fatalf("wrong terminal record: %v", err)
 			}
-			if tc.name == "missing tier" && (ent.Tier != "unmapped" || validTiers[ent.Tier] || ent.Features != "[]") {
+			if tc.name != "valid tier" && (ent.Tier != "unmapped" || validTiers[ent.Tier] || ent.Features != "[]") {
 				t.Fatal("missing explicit non-granting terminal marker")
 			}
 		})
@@ -883,7 +885,7 @@ func TestTerminalFallbackRevokesOutstandingLicense(t *testing.T) {
 	if err := ts.db.InsertLicenseIssuance(ctx, LicenseIssuance{LicenseID: "lic_untracked", SubscriptionID: testSubscriptionID, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
 		t.Fatal(err)
 	}
-	sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked, terminalOnly: true}
+	sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked}
 	if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID); err != nil {
 		t.Fatal(err)
 	}

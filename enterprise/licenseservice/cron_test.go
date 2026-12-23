@@ -657,3 +657,30 @@ func TestRefreshAcrossStoredOffsets(t *testing.T) {
 		t.Fatalf("incorrect due selection: %v %v", due, err)
 	}
 }
+
+func TestIntermediateRefreshYieldsToOtherDueWork(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	old := testEntitlement(testSubscriptionID)
+	other := testEntitlement("other")
+	past := time.Now().UTC().Add(-time.Hour)
+	recent := past.Add(time.Minute)
+	old.NextRefreshAt, other.NextRefreshAt = &past, &recent
+	for _, ent := range []*Entitlement{old, other} {
+		if err := ts.db.Upsert(ctx, ent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"past_due"}`, testSubscriptionID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, old); err != nil {
+		t.Fatal(err)
+	}
+	due, err := ts.db.ListDueForRefresh(ctx, time.Now())
+	if err != nil || len(due) != 2 || due[0].SubscriptionID != other.SubscriptionID || due[1].SubscriptionID != old.SubscriptionID {
+		t.Fatalf("intermediate retry did not yield: %v", err)
+	}
+}

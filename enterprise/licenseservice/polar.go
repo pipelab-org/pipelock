@@ -52,8 +52,6 @@ type PolarWebhookEvent struct {
 // PolarSubscription represents the subscription object returned by Polar's API
 // and embedded in webhook event payloads.
 type PolarSubscription struct {
-	// terminalOnly marks the ID/status fallback, never an active grant.
-	terminalOnly      bool
 	ID                string    `json:"id"`
 	Status            string    `json:"status"`
 	CustomerEmail     string    `json:"customer_email"`
@@ -415,7 +413,7 @@ func decodeVendorJSON(data []byte, out any) error {
 			Status string `json:"status"`
 		}
 		if json.Unmarshal(data, &terminal) == nil && terminal.ID != "" && isTerminalSubscriptionStatus(terminal.Status) {
-			*sub = PolarSubscription{ID: terminal.ID, Status: terminal.Status, terminalOnly: true}
+			*sub = PolarSubscription{ID: terminal.ID, Status: terminal.Status}
 			return nil
 		}
 	}

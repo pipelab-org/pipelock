@@ -4988,7 +4988,7 @@ func TestTerminalOnlyAuditBeforeAcknowledgement(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked, terminalOnly: true}
+			sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked}
 			err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID)
 			if (err != nil) != closed {
 				t.Fatalf("delivery error = %v, ledger closed = %v", err, closed)
@@ -5040,5 +5040,47 @@ func TestTerminalRecordSurvivesLateDelivery(t *testing.T) {
 				t.Fatalf("late %s changed terminal state: %v", tc.status, err)
 			}
 		})
+	}
+}
+
+func TestFirstTerminalFoundingReservation(t *testing.T) {
+	for _, status := range []string{statusCanceled, statusRevoked, statusUnpaid} {
+		t.Run(status, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			sub := testActiveSubscription(testProductID, tierFoundingPro)
+			sub.Status = status
+			for range 2 {
+				if err := ts.handler.processSubscription(ctx, sub); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if n, err := ts.db.CountFounding(ctx); err != nil || n != 1 {
+				t.Fatalf("founding count = %d, err = %v", n, err)
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+			if err != nil || got == nil || got.Status != status || countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+				t.Fatalf("wrong terminal state: %v", err)
+			}
+		})
+	}
+}
+
+func TestStaleActiveDiscardWithUnavailableLedger(t *testing.T) {
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	ent.Status = statusRevoked
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.handler.processSubscription(ctx, testActiveSubscription(testProductID, tierPro)); err != nil {
+		t.Fatal(err)
+	}
+	if countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+		t.Fatal("issued after revocation")
 	}
 }

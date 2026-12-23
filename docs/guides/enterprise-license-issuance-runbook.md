@@ -22,9 +22,11 @@ The idle check defaults to off. When enabled, `PROVIDER_SUCCESS_WINDOW` must be 
 
 ## Terminal subscriptions
 
-The service treats `canceled`, `revoked` and `unpaid` as terminal for a subscription ID. When invalid metadata prevents mapping an untracked terminal subscription, the service records its ID and status with the storage-only tier `unmapped`. Empty customer and product fields indicate missing information. This record prevents a delayed active delivery from issuing a license. Correcting metadata alone does not reopen the subscription. If Polar shows an active subscription for that same ID, reconcile the subscription history and the audit ledger before taking any action. Do not delete the terminal record to force a grant.
+The service treats `canceled`, `revoked` and `unpaid` as terminal for a subscription ID. When a terminal subscription has no local record and its product cannot be mapped (for example, a missing or unknown tier or a product outside the allowlist), the service records its ID and status with the storage-only tier `unmapped`. Empty customer and product fields indicate missing information. This record prevents a delayed active delivery from issuing a license. Correcting metadata alone does not reopen the subscription. If Polar shows an active subscription for that same ID, reconcile the subscription history and the audit ledger before taking any action. Do not delete the terminal record to force a grant.
 
-The refresh job keeps checking scheduled subscriptions in intermediate states such as `past_due` without issuing licenses. A terminal read records revocations and clears the schedule. Cancellation emails remain on the webhook path.
+The refresh job keeps checking scheduled subscriptions in intermediate states such as `past_due` without issuing licenses. A terminal read records revocations and clears the schedule. Cancellation emails remain on the webhook path. After each intermediate read, the job moves that retry behind work already due. A large backlog can still delay later renewals. Check the oldest due timestamp as well as provider readiness.
+
+Before rolling back to a worker that refreshes only active subscriptions, check for scheduled rows with an intermediate status. The older worker skips those rows even though it can open the database. Keep a worker that supports intermediate rechecks until those rows are reconciled. If rollback is unavoidable, monitor terminal webhooks and reconcile outstanding subscriptions against Polar during the gap. Confirm that ended licenses appear on the signed revocation list. Restoring the newer worker resumes pending checks but cannot undo earlier use.
 
 ## Polar API version
 

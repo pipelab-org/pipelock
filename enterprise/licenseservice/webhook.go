@@ -309,8 +309,8 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 			}
 			// Store terminal state even if an older active delivery is still
 			// waiting on the lock. Never invent grant data from invalid metadata.
-			if sub.terminalOnly {
-				const detail = "untracked terminal subscription with invalid licensing metadata"
+			if sub.ID != "" {
+				const detail = "untracked terminal subscription with unmappable product"
 				h.log.Warn().Str("subscription_id", sub.ID).Str("status", sub.Status).Msg(detail)
 				if auditErr := h.ledger.LogError(sub.ID, detail+": "+sub.Status, errLicensingMetadata); auditErr != nil {
 					return fmt.Errorf("audit untracked terminal subscription: %w", auditErr)
@@ -342,6 +342,12 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		}
 		return h.handleActiveDelivery(ctx, ent, existing, eventType, msgID)
 	case statusCanceled, statusRevoked, statusUnpaid:
+		// Count paid founding slots even when termination arrives first.
+		// Persist the reservation with revocations, never as a separate grant.
+		if ent.Founding && (existing == nil || existing.FoundingReservedAt == nil) {
+			reservedAt := time.Now().UTC()
+			ent.FoundingReservedAt = &reservedAt
+		}
 		return h.handleEnded(ctx, ent, existing, eventType, msgID)
 	default:
 		h.log.Warn().
@@ -379,7 +385,10 @@ func (h *WebhookHandler) handleActive(ctx context.Context, ent *Entitlement, exi
 func (h *WebhookHandler) ignoreStaleDelivery(existing *Entitlement, incoming string) error {
 	err := fmt.Errorf("%w: subscription %s status %s", ErrTerminalEntitlement, existing.SubscriptionID, existing.Status)
 	h.log.Warn().Err(err).Str("subscription_id", existing.SubscriptionID).Str("incoming_status", incoming).Str("stored_tier", existing.Tier).Msg("ignored stale subscription state after terminal entitlement")
-	return h.ledger.LogError(existing.SubscriptionID, "ignore stale "+incoming+" subscription after terminal entitlement", err)
+	if auditErr := h.ledger.LogError(existing.SubscriptionID, "ignore stale "+incoming+" subscription after terminal entitlement", err); auditErr != nil {
+		h.log.Error().Err(auditErr).Msg("audit stale subscription discard failed")
+	}
+	return nil
 }
 
 func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string) error {
