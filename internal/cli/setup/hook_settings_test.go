@@ -378,7 +378,12 @@ func TestClaudeHookFailurePolicyMovedConfig(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte(hook), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	for configDir, wantErr := range map[string]bool{"": false, dir: false, dir + string(filepath.Separator): false, t.TempDir(): true} {
+	cases := map[string]bool{"": false, dir: false, dir + string(filepath.Separator): false, t.TempDir(): true, filepath.Join(home, "missing"): true}
+	link := filepath.Join(t.TempDir(), "claude")
+	if err := os.Symlink(dir, link); err == nil {
+		cases[link] = false
+	}
+	for configDir, wantErr := range cases {
 		t.Setenv("CLAUDE_CONFIG_DIR", configDir)
 		_, repair, installed, err := ClaudeHookFailurePolicy(false)
 		if !installed || repair != "" || (err != nil) != wantErr || wantErr && !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {

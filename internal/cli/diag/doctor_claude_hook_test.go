@@ -115,3 +115,29 @@ func TestDoctorClaudeHookLinkedSettings(t *testing.T) {
 		t.Fatalf("checks = %+v", got)
 	}
 }
+
+// Another settings file that can't be read may turn every hook off.
+func TestDoctorClaudeHookUnreadableLocalSettings(t *testing.T) {
+	skipWithManagedClaudeSettings(t)
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("CLAUDE_CONFIG_DIR", "")
+	t.Chdir(t.TempDir())
+	local := filepath.Join(".claude", "settings.local.json")
+	for path, contents := range map[string]string{
+		filepath.Join(home, ".claude", "settings.json"): `{"hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook","onFailure":"block"}]}]}}`,
+		local: "{broken",
+	} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got := checkDoctorClaudeHook()
+	if len(got) != 1 || got[0].Status != doctorStatusWarn || !strings.Contains(got[0].Detail, "could not read "+local) {
+		t.Fatalf("checks = %+v", got)
+	}
+}

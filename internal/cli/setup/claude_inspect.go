@@ -50,7 +50,7 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		}
 	}
 	if installed {
-		if moved := os.Getenv("CLAUDE_CONFIG_DIR"); !project && moved != "" && filepath.Clean(moved) != dir {
+		if moved := os.Getenv("CLAUDE_CONFIG_DIR"); !project && moved != "" && !sameDir(moved, dir) {
 			return path, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code started from this environment doesn't read the Pipelock hook here; run \"pipelock claude setup --project\" in each project instead", moved)
 		}
 		source, unread := claudeHooksDisabledBy()
@@ -62,6 +62,13 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		}
 	}
 	return path, repair, installed, nil
+}
+
+// sameDir also matches two paths that reach one folder through a link.
+func sameDir(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 // readClaudeSettings returns nil settings for a missing or empty file, which
