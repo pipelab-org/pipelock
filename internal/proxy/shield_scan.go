@@ -28,6 +28,7 @@ import (
 // raw HTML when primary extraction was empty) that must stay on the
 // classification-only scan surface without being delivered.
 type fetchResponseSurface struct {
+	raw                    []byte
 	content, title, hidden string
 	html, readabilityOK    bool
 	extractionErr          error
@@ -46,6 +47,7 @@ func deriveFetchResponse(ctx context.Context, body []byte, contentType string, t
 	mediaType, valid := shieldMediaTypeEssence(contentType)
 	surface.html = valid && (mediaType == "text/html" || mediaType == "application/xhtml+xml") && !scanner.IsVerifiedImageResponseBody(body)
 	if !surface.html {
+		surface.raw = body
 		return surface
 	}
 	decoded, utf16, err := decodeShieldUTF16(body, contentType, shield.PipelineHTML)
@@ -389,7 +391,11 @@ func scanFetchResponse(ctx context.Context, sc *scanner.Scanner, cfg *config.Con
 			}
 		}
 	} else {
-		scanned.result = sc.ScanResponseBodyWithSuppress(ctx, []byte(surface.content), target, cfg.Suppress)
+		raw := surface.raw
+		if raw == nil || string(raw) != surface.content {
+			raw = []byte(surface.content)
+		}
+		scanned.result = sc.ScanResponseBodyWithSuppress(ctx, raw, target, cfg.Suppress)
 	}
 
 	for _, prior := range surface.retained {

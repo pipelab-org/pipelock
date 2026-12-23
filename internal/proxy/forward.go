@@ -3306,7 +3306,19 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// truncated-then-forwarded: that would emit an apparently-successful,
 		// scanned response that is not the upstream response (corrupted JSON /
 		// HTML / model output), which violates fail-closed in spirit.
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		memory := responseLease{continuation: max(sizeExemptScanCeiling(admittedScanLimit), sizeExemptScanCeiling(cfg.ResponseScanning.SizeExemptScanMaxBytes))}
+		defer memory.release()
+		respBody, readErr := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			p.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+			p.metrics.RecordBlocked(fwdRespHost, responseMemoryLayer, time.Since(start), agentLabel)
+			emitForwardReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "forward", Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent})
+			info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(requestID)
+			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
+			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+			outcomeReason = responseMemoryLayer
+			return
+		}
 		bufferedBudgetTruncated := false
 		if readErr != nil {
 			logRequestFailure(r.Context(), p.logger, actx, readErr)
@@ -3926,6 +3938,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} // end ResponseScanningEnabled
 
+		memory.resize(int64(len(respBody)))
 		// Scan passed - now copy upstream headers and write response.
 		copyResponseHeaders(w.Header(), resp.Header)
 		// The final buffered representation has a known length (including any

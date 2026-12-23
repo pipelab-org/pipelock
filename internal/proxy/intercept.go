@@ -3107,7 +3107,18 @@ func newInterceptHandler(
 		}
 
 		// Buffer response for scanning (scan-then-send, fail-closed).
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+		memory := responseLease{continuation: max(sizeExemptScanCeiling(admittedScanLimit), sizeExemptScanCeiling(ic.Config.ResponseScanning.SizeExemptScanMaxBytes))}
+		defer memory.release()
+		respBody, readErr := interceptSizeExemptScanBudget(ic).readResponse(r.Context(), resp, maxResp, ic.Config, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			ic.Logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+			ic.Metrics.RecordTLSResponseBlocked(responseMemoryLayer)
+			_ = interceptEmitResponseReceipt(ic, receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent})
+			info := blockInfoFor(blockreason.Timeout, responseMemoryLayer).WithRequestID(ic.RequestID)
+			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
+			emitBlockedPostRoundTripOutcome(http.StatusServiceUnavailable, responseMemoryLayer)
+			return
+		}
 		if readErr != nil {
 			logRequestFailure(r.Context(), ic.Logger, actx, readErr)
 			if requestClientCanceled(r.Context()) {
@@ -3774,6 +3785,7 @@ func newInterceptHandler(
 			responseScanExempt:    interceptRespExempt,
 			authenticatedArtifact: interceptAuthenticatedArtifact,
 		})
+		memory.resize(int64(len(respBody)))
 		resourceDelivery.begin(ic, resp, respBody, issuerProof)
 		// Follow-ups can start when Location headers become visible, before
 		// body completion. Register notification before either is delivered.
