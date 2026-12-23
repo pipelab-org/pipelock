@@ -639,15 +639,18 @@ func TestLoadCodexSettingsWithoutConfig(t *testing.T) {
 
 func TestHasTOMLComment(t *testing.T) {
 	for contents, want := range map[string]bool{
-		"":                                    false,
-		"a = \"#x\"\nb = '#y'\n":              false,
-		"a = \"\"\"\n# \\\"\"\"\n# x\"\"\"\n": false,
-		"a = '''\n# y\n'''\n":                 false,
-		"a = \"\\\"#x\"\n":                    false,
-		"# note\n":                            true,
-		"a = 1 # don't\nb = 'x'\n":            true,
-		"a = \"#x\" # note\n":                 true,
-		"a = '''\nx\n'''\n# it's \"\"\"\n":    true,
+		"":                                     false,
+		"a = \"#x\"\nb = '#y'\n":               false,
+		"a = \"\"\"\n# \\\"\"\"\n# x\"\"\"\n":  false,
+		"a = '''\n# y\n'''\n":                  false,
+		"a = \"\\\"#x\"\n":                     false,
+		"a = [\"\"\"x\"\"\"\", \"#\"]\n":       false,
+		"a = [\"\"\"x\"\"\"\" # \"note\"\n]\n": true,
+		"a = ['''x'''', '#']\n":                false,
+		"# note\n":                             true,
+		"a = 1 # don't\nb = 'x'\n":             true,
+		"a = \"#x\" # note\n":                  true,
+		"a = '''\nx\n'''\n# it's \"\"\"\n":     true,
 	} {
 		if got := hasTOMLComment([]byte(contents)); got != want {
 			t.Errorf("%q: comment = %t, want %t", contents, got, want)

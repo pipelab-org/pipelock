@@ -15,6 +15,7 @@ import (
 	"net/url"
 	"sync"
 	"sync/atomic"
+	"time"
 	"unicode/utf8"
 
 	"github.com/gobwas/ws"
@@ -40,7 +41,10 @@ type WSClient struct {
 }
 
 // maxWSRefusalHeader bounds the refusal read to look for a sign-in challenge.
-const maxWSRefusalHeader = 64 << 10
+const (
+	maxWSRefusalHeader  = 64 << 10
+	wsRefusalHeaderWait = 2 * time.Second
+)
 
 var errWSUpstreamSignIn = errors.New("the upstream server refused the connection because it wants a sign-in. Pipelock can't send one over WebSocket; keep the server native in your client to use its own sign-in")
 
@@ -74,9 +78,17 @@ func NewWSClient(ctx context.Context, rawURL string) (*WSClient, error) {
 // custom network dialer. The dialer runs before the TCP connection and WebSocket
 // handshake, so callers can enforce SSRF checks at connection time.
 func NewWSClientWithDialer(ctx context.Context, rawURL string, dialContext func(ctx context.Context, network, addr string) (net.Conn, error)) (*WSClient, error) {
+	if dialContext == nil {
+		dialContext = (&net.Dialer{}).DialContext
+	}
 	var wantsSignIn bool
+	var dialed net.Conn
 	dialer := ws.Dialer{
-		NetDial: dialContext,
+		NetDial: func(ctx context.Context, network, addr string) (net.Conn, error) {
+			conn, err := dialContext(ctx, network, addr)
+			dialed = conn
+			return conn, err
+		},
 		OnStatusError: func(status int, _ []byte, raw io.Reader) {
 			switch status {
 			case http.StatusUnauthorized:
@@ -88,8 +100,9 @@ func NewWSClientWithDialer(ctx context.Context, rawURL string, dialContext func(
 				return
 			}
 			// Gobwas validated the status line and will close the failed
-			// connection. Read headers only, so an open response body cannot
-			// delay the diagnosis.
+			// connection. Read headers only and not for long, so neither an
+			// open body nor unfinished headers can delay the refusal.
+			_ = dialed.SetReadDeadline(time.Now().Add(wsRefusalHeaderWait))
 			reader := textproto.NewReader(bufio.NewReader(io.LimitReader(raw, maxWSRefusalHeader)))
 			if _, err := reader.ReadLine(); err != nil {
 				return

@@ -281,7 +281,7 @@ func loadCodexSettings(servers []codexMCPServer) ([]codexMCPServer, error) {
 // tomlStrings matches every TOML string form, so that a # left over after
 // removing them starts a comment. The first comment always survives: nothing
 // before it can open a string.
-var tomlStrings = regexp.MustCompile(`(?s)"""(?:\\.|[^\\])*?"""|'''.*?'''|"(?:\\.|[^"\\\n])*"|'[^'\n]*'`)
+var tomlStrings = regexp.MustCompile(`(?s)"""(?:\\.|[^\\])*?"{3,5}|'''.*?'{3,5}|"(?:\\.|[^"\\\n])*"|'[^'\n]*'`)
 
 func hasTOMLComment(data []byte) bool {
 	return bytes.Contains(tomlStrings.ReplaceAll(data, nil), []byte("#"))

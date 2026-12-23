@@ -4,6 +4,7 @@
 package transport
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"io"
@@ -694,5 +695,41 @@ func TestWSClient_DialReportsSignIn(t *testing.T) {
 				t.Fatalf("status missing or challenge leaked: %v", err)
 			}
 		})
+	}
+}
+
+// A refusal whose headers never end is still reported as a refusal.
+func TestWSClient_DialUnfinishedRefusal(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	released := make(chan struct{})
+	defer close(released)
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		if _, err := http.ReadRequest(bufio.NewReader(conn)); err != nil {
+			return
+		}
+		_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nX-Partial: 1\r\n")
+		<-released
+	}()
+	done := make(chan error, 1)
+	go func() {
+		_, err := NewWSClient(t.Context(), "ws://"+ln.Addr().String())
+		done <- err
+	}()
+	select {
+	case err := <-done:
+		if err == nil || errors.Is(err, errWSUpstreamSignIn) || !strings.Contains(err.Error(), "403") {
+			t.Fatalf("dial error = %v", err)
+		}
+	case <-time.After(20 * time.Second):
+		t.Fatal("dial waited for headers that never came")
 	}
 }
