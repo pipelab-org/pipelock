@@ -207,6 +207,8 @@ def withdraw(gh: GitHub, path: str, tag: str, reason: str) -> None:
 def verify_public(gh: GitHub, path: str, now: dict[str, Any], tag: str, sha: str, before: str) -> str:
     """Confirm a public Preview stayed a prerelease, did not move latest, and tags sha."""
     after = latest_tag(gh)
+    if now.get("tag_name") != tag:
+        withdraw(gh, path, tag, f"the release is now tagged {now.get('tag_name')}")
     if now.get("draft") or not now.get("prerelease") or after == tag:
         withdraw(gh, path, tag, f"latest went from {before} to {after}, prerelease={now.get('prerelease')}")
     tag_ref = gh.find(f"git/ref/tags/{tag}")

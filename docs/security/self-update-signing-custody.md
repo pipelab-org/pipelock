@@ -34,13 +34,19 @@ That makes it easier to steal than the Stable key, so it is worth less:
 
 - Stable binaries embed only the Stable keyring. They refuse anything the
   Preview key signed, even when the user names the tag.
-- Preview binaries embed the Preview key and the Stable keyring, so a Preview can
-  move to a Stable release.
+- Preview binaries embed the Preview key and then the Stable keyring, so a Preview
+  can move to a Stable release. They accept a Stable version only when a Stable key
+  signed it.
 - The Preview workflow stops if the Stable keyring contains the Preview key, or if
   the Stable keyring accepts the Preview's signature.
 
 Someone who stole the Preview key and could also publish a release here could
-offer a bad build to Preview users. They could not reach Stable users.
+offer a bad Preview to Preview users. They could not reach Stable users.
+
+GitHub has no token that can edit only some releases, so the publish job's token
+could also change a Stable release's files or which release is latest. Stable
+installs would refuse altered files, but downloads could be disrupted. The job
+runs only on `main`, after every check, and holds the token for a few minutes.
 
 If it may have leaked:
 

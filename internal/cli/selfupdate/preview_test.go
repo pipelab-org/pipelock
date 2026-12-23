@@ -110,11 +110,12 @@ func TestRun_PreviewReleaseLookupErrorsChangeNothing(t *testing.T) {
 	for name, broken := range map[string]struct {
 		path, body string
 		code       int
+		want       string
 	}{
-		"list refused":     {list, "", http.StatusInternalServerError},
-		"list malformed":   {list, "{", http.StatusOK},
-		"latest refused":   {latest, "", http.StatusInternalServerError},
-		"latest malformed": {latest, "[", http.StatusOK},
+		"list refused":     {list, "", http.StatusInternalServerError, "fetching the release list"},
+		"list malformed":   {list, "{", http.StatusOK, "parsing the release list"},
+		"latest refused":   {latest, "", http.StatusInternalServerError, "fetching release metadata"},
+		"latest malformed": {latest, "[", http.StatusOK, "parsing release metadata"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			mux := http.NewServeMux()
@@ -132,8 +133,8 @@ func TestRun_PreviewReleaseLookupErrorsChangeNothing(t *testing.T) {
 			target := writeTargetBinary(t, "OLD")
 			opts := baseOptions(&releaseServer{srv: srv}, target)
 			opts.CurrentVersion = "3.9.1-preview.1"
-			if _, err := opts.Run(context.Background()); err == nil {
-				t.Fatal("a failed lookup was accepted")
+			if _, err := opts.Run(context.Background()); err == nil || !strings.Contains(err.Error(), broken.want) {
+				t.Fatalf("err = %v, want one from %q", err, broken.want)
 			}
 			if string(readT(target)) != "OLD" {
 				t.Fatal("a failed lookup changed the binary")
@@ -177,6 +178,37 @@ func TestRunCommand_StopsWhenTheReleaseIsNotTheOneShown(t *testing.T) {
 	}
 	if string(readT(target)) != "OLD" {
 		t.Fatal("a version that was not shown was installed")
+	}
+}
+
+// The Preview key signs Previews. A Stable version needs a Stable key, even though
+// a Preview build embeds both.
+func TestRun_PreviewKeyCannotSignAStableVersion(t *testing.T) {
+	signer := baseOptions(previewServer(t, "v3.9.0", nil, nil), writeTargetBinary(t, "OLD")).ReleaseKeyringHex
+	other := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name, keyring, tag string
+		ok                 bool
+	}{
+		{"Stable version, Stable key", other + "," + signer, "v3.9.1", true},
+		{"Stable version, second Stable key", other + "," + strings.Repeat("cd", 32) + "," + signer, "v3.9.1", true},
+		{"Stable version, Preview key", signer + "," + other, "v3.9.1", false},
+		{"Stable version, no Stable key embedded", signer, "v3.9.1", false},
+		{"Preview, Preview key", signer + "," + other, "v3.9.1-preview.2", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			assets, _ := standardAssets(t, tc.tag, testGOOS)
+			target := writeTargetBinary(t, "OLD")
+			opts := baseOptions(previewServer(t, "v3.9.0", []release{{TagName: tc.tag}}, assets), target)
+			opts.CurrentVersion, opts.ReleaseKeyringHex = "3.9.1-preview.1", tc.keyring
+			_, err := opts.Run(context.Background())
+			if tc.ok != (err == nil) || (!tc.ok && !errors.Is(err, ErrSignatureVerify)) {
+				t.Fatalf("err = %v, want accepted=%v", err, tc.ok)
+			}
+			if changed := string(readT(target)) != "OLD"; changed != tc.ok {
+				t.Fatalf("binary changed=%v, want %v", changed, tc.ok)
+			}
+		})
 	}
 }
 

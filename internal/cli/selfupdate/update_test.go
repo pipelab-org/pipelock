@@ -313,6 +313,7 @@ func TestRun_PrereleaseMovesToItsRelease(t *testing.T) {
 	target := writeTargetBinary(t, "OLD")
 	opts := baseOptions(rs, target)
 	opts.CurrentVersion = testLatest + "-preview.1"
+	opts.ReleaseKeyringHex = strings.Repeat("ab", 32) + "," + opts.ReleaseKeyringHex // Preview key, then Stable
 
 	st, err := opts.Run(context.Background())
 	if err != nil {

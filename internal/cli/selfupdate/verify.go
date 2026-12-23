@@ -339,3 +339,15 @@ func copyFile(src, dst string) error {
 	}
 	return nil
 }
+
+// keyringFor returns the embedded keys allowed to sign tag. A Preview build's
+// keyring is its Preview key followed by the Stable keys (scripts/preview-sign.sh
+// enforces that). The Preview key may sign only Previews: whoever holds it must
+// not be able to hand a Preview user something labelled as a Stable release.
+func (o *Options) keyringFor(tag string) string {
+	if !isPreviewVersion(o.CurrentVersion) || isPreviewVersion(tag) {
+		return o.ReleaseKeyringHex
+	}
+	_, stable, _ := strings.Cut(o.ReleaseKeyringHex, ",")
+	return stable
+}

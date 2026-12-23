@@ -317,6 +317,20 @@ class Publish(unittest.TestCase):
             self.go(gh)
         self.assertEqual(gh.public(), ["v3.9.0"])
 
+    def test_a_release_that_was_retagged_is_withdrawn(self):
+        gh = FakeGitHub()
+        real = gh.send
+
+        def send(method, path, body):
+            out = real(method, path, body)
+            if method == "PATCH" and not body["draft"]:
+                gh.rels[0]["tag_name"] = "v3.9.1-preview.202612222359"
+            return out
+        gh.send = send
+        with self.assertRaisesRegex(pc.Refused, "now tagged"):
+            self.go(gh)
+        self.assertEqual(gh.public(), ["v3.9.0"])
+
     def test_a_moved_tag_withdraws_a_public_preview(self):
         gh = FakeGitHub()
         self.go(gh)

@@ -188,7 +188,7 @@ func (o *Options) Run(ctx context.Context) (*Status, error) {
 	if err != nil {
 		return st, fmt.Errorf("%w: downloading %s: %w", ErrSignatureVerify, releasetrust.ManifestSigFile, err)
 	}
-	verification, err := releasetrust.VerifyManifest(manifestData, manifestSig, o.ReleaseKeyringHex)
+	verification, err := releasetrust.VerifyManifest(manifestData, manifestSig, o.keyringFor(rel.TagName))
 	if err != nil {
 		if errors.Is(err, releasetrust.ErrNoReleaseKey) {
 			err = fmt.Errorf("%w: this binary has no embedded release verification keys; "+

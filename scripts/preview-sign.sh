@@ -36,6 +36,11 @@ if [ "${PUBLISH:-}" = true ]; then
 	for key in "${stable_keys[@]}"; do
 		[[ ",${PREVIEW_KEYRING,,}," == *",${key,,},"* ]] || fail "the Preview keyring does not also trust the Stable key, so a Preview could never move to Stable"
 	done
+	# Updaters treat every key after the first as a Stable key.
+	IFS=',' read -r -a other_keys <<< "${PREVIEW_KEYRING#*,}"
+	for key in "${other_keys[@]}"; do
+		[[ ",${STABLE_KEYRING,,}," == *",${key,,},"* ]] || fail "the Preview keyring must be the Preview key and then only Stable keys"
+	done
 	stable="$STABLE_KEYRING"
 else
 	pair="$("$tool/manifest" -gen-key 2>/dev/null)"
