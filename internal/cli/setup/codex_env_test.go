@@ -41,7 +41,7 @@ func TestCodexEnvironmentNeverInArgv(t *testing.T) {
 			if rollback {
 				err = rollbackCodexAdd(t.Context(), bin, "example", original)
 			} else {
-				err = codexReplaceServer(t.Context(), bin, "example", codexMCPTransport{Command: "pipelock", Args: wrapCodexArgs("node", nil, original.Env, ""), Env: original.Env}, original)
+				err = codexReplaceServer(t.Context(), io.Discard, bin, "example", codexMCPTransport{Command: "pipelock", Args: wrapCodexArgs("node", nil, original.Env, ""), Env: original.Env}, original)
 			}
 			if err != nil {
 				t.Fatal(err)
@@ -132,7 +132,7 @@ func TestCodexEnvironmentRefusalBeforeMutation(t *testing.T) {
 				}
 			}
 			transport := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{key: value}}
-			err := codexReplaceServer(t.Context(), bin, "example", transport, transport)
+			err := codexReplaceServer(t.Context(), io.Discard, bin, "example", transport, transport)
 			if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "export") || strings.Contains(err.Error(), value) {
 				t.Fatalf("expected refusal naming only key and remedy, got %v", err)
 			}
@@ -179,7 +179,7 @@ func TestCodexEnvironmentWhitelistLifecycle(t *testing.T) {
 		t.Fatal("name-only server skipped")
 	}
 	wrapped := codexMCPTransport{Type: codexTransportStdio, Command: pipelockBin, Args: plans[0].NewArgs, Env: plans[0].Env, EnvVars: plans[0].EnvVars}
-	if err := codexReplaceServer(t.Context(), bin, "example", wrapped, original); err != nil {
+	if err := codexReplaceServer(t.Context(), io.Discard, bin, "example", wrapped, original); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"EXAMPLE_EMPTY", "EXAMPLE_NAME"}
@@ -202,7 +202,7 @@ func TestCodexEnvironmentWhitelistLifecycle(t *testing.T) {
 		t.Fatal("name-only server could not be removed")
 	}
 	replacement := codexMCPTransport{Type: codexTransportStdio, Command: removed[0].NewCmd, Args: removed[0].NewArgs, EnvVars: removed[0].EnvVars}
-	if err := codexReplaceServer(t.Context(), bin, "example", replacement, wrapped); err != nil {
+	if err := codexReplaceServer(t.Context(), io.Discard, bin, "example", replacement, wrapped); err != nil {
 		t.Fatal(err)
 	}
 	assertCodexEnvNames(t, "example", want)
@@ -317,7 +317,7 @@ fi
 `, log, countPath, countPath, configPath, configPath)
 	writeShellScript(t, bin, script)
 	original := codexMCPTransport{Type: codexTransportStdio, Command: "node", EnvVars: []string{"EXAMPLE_NAME"}}
-	err := codexReplaceServer(t.Context(), bin, "example", original, original)
+	err := codexReplaceServer(t.Context(), io.Discard, bin, "example", original, original)
 	if err == nil || !strings.Contains(err.Error(), "rolled back to original config") {
 		t.Fatalf("wrong rollback outcome: %v", err)
 	}
@@ -335,10 +335,10 @@ func TestCodexFailedRollbackKeepsOriginalConfig(t *testing.T) {
 	stdio := codexMCPTransport{Type: codexTransportStdio, Command: "node", Settings: map[string]any{"enabled_tools": []any{"read"}}}
 	url := codexMCPTransport{Type: "streamable_http", URL: "https://api.vendor.example/mcp", Settings: stdio.Settings}
 	toStdio := func(bin string, original codexMCPTransport) error {
-		return codexReplaceServer(t.Context(), bin, "example", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original)
+		return codexReplaceServer(t.Context(), io.Discard, bin, "example", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original)
 	}
 	toURL := func(bin string, original codexMCPTransport) error {
-		return codexReplaceURL(t.Context(), bin, "example", url.URL, original)
+		return codexReplaceURL(t.Context(), io.Discard, bin, "example", url.URL, original)
 	}
 	for _, tc := range []struct {
 		name     string
@@ -449,9 +449,9 @@ func TestCodexEnvironmentPreflightKeepsOriginal(t *testing.T) {
 	for _, replaceURL := range []bool{false, true} {
 		var err error
 		if replaceURL {
-			err = codexReplaceURL(t.Context(), bin, "example", "https://api.vendor.example/mcp", original)
+			err = codexReplaceURL(t.Context(), io.Discard, bin, "example", "https://api.vendor.example/mcp", original)
 		} else {
-			err = codexReplaceServer(t.Context(), bin, "example", codexMCPTransport{Command: "node"}, original)
+			err = codexReplaceServer(t.Context(), io.Discard, bin, "example", codexMCPTransport{Command: "node"}, original)
 		}
 		if err == nil || !strings.Contains(err.Error(), "EXAMPLE_TOKEN") {
 			t.Fatal("unrestorable original accepted")
@@ -655,7 +655,8 @@ func TestCodexBacksUpCommentsForPlainServer(t *testing.T) {
 }
 
 func TestCodexKeepsEntrySettings(t *testing.T) {
-	const settings = "enabled_tools = [\"read\"]\nrequired = true\n[mcp_servers.remote.tools.read]\napproval_mode = \"prompt\"\n"
+	// Codex refuses a config whose stdio server has an HTTP field, even an empty one.
+	const settings = "enabled_tools = [\"read\"]\nrequired = true\nhttp_headers = {}\nenv_http_headers = {}\nbearer_token_env_var = \"\"\n[mcp_servers.remote.tools.read]\napproval_mode = \"prompt\"\n"
 	bin, _ := fakeCodex(t, "[]")
 	path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
 	write := func(contents string) {
@@ -701,22 +702,27 @@ func TestCodexKeepsEntrySettings(t *testing.T) {
 		writeShellScript(t, bin, fmt.Sprintf("#!/bin/sh\n[ \"$2\" = add ] || exit 0\n[ \"$4\" = --url ] || [ %d = 0 ] || exit 1\nprintf '[mcp_servers.remote]\\n%s\\n' > %q\n", status, bare, path))
 	}
 	add(`command = "pipelock"`, false)
-	if err := codexReplaceServer(t.Context(), bin, "remote", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original); err != nil {
+	if err := codexReplaceServer(t.Context(), io.Discard, bin, "remote", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original); err != nil {
 		t.Fatal(err)
 	}
 	wrapped := entry()
 	if wrapped["command"] != "pipelock" || !reflect.DeepEqual(wrapped["enabled_tools"], want["enabled_tools"]) || !reflect.DeepEqual(wrapped["tools"], want["tools"]) || wrapped["required"] != true {
 		t.Fatalf("wrapped entry lost settings: %v", wrapped)
 	}
+	for _, key := range codexHTTPSettings {
+		if _, set := wrapped[key]; set {
+			t.Errorf("wrapped entry kept %s, which Codex accepts only with a url", key)
+		}
+	}
 	add(`url = "https://api.vendor.example/mcp"`, false)
-	if err := codexReplaceURL(t.Context(), bin, "remote", original.URL, original); err != nil {
+	if err := codexReplaceURL(t.Context(), io.Discard, bin, "remote", original.URL, original); err != nil {
 		t.Fatal(err)
 	}
 	if got := entry(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("restored %v, want %v", got, want)
 	}
 	add(`url = "https://api.vendor.example/mcp"`, true)
-	if err := codexReplaceServer(t.Context(), bin, "remote", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original); err == nil || !strings.Contains(err.Error(), "rolled back") {
+	if err := codexReplaceServer(t.Context(), io.Discard, bin, "remote", codexMCPTransport{Command: "pipelock", Settings: original.Settings}, original); err == nil || !strings.Contains(err.Error(), "rolled back") {
 		t.Fatalf("failed add: %v", err)
 	}
 	if got := entry(); !reflect.DeepEqual(got, want) {
@@ -724,6 +730,32 @@ func TestCodexKeepsEntrySettings(t *testing.T) {
 	}
 	if copies, err := filepath.Glob(path + ".pipelock-*"); err != nil || len(copies) != 0 {
 		t.Fatalf("left copies %v after restoring the entry: %v", copies, err)
+	}
+}
+
+// The saved copy can hold credentials, so a copy left behind is named.
+func TestCodexReportsSavedConfigItCannotRemove(t *testing.T) {
+	if os.Geteuid() == 0 {
+		t.Skip("root ignores directory permissions")
+	}
+	bin, _ := fakeCodex(t, "[]")
+	home := os.Getenv("CODEX_HOME")
+	if err := os.WriteFile(filepath.Join(home, "config.toml"), []byte("[mcp_servers.example]\ncommand = \"node\"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(home)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(home, info.Mode()) })
+	writeShellScript(t, bin, fmt.Sprintf("#!/bin/sh\n[ \"$2\" = add ] || exit 0\nchmod 500 %q\n", home))
+	var out bytes.Buffer
+	if err := codexReplaceServer(t.Context(), &out, bin, "example", codexMCPTransport{Command: "pipelock"}, codexMCPTransport{Command: "node"}); err != nil {
+		t.Fatal(err)
+	}
+	copies, err := filepath.Glob(filepath.Join(home, "config.toml.pipelock-*"))
+	if err != nil || len(copies) != 1 || !strings.Contains(out.String(), copies[0]) {
+		t.Fatalf("copies %v, output %q, err %v", copies, out.String(), err)
 	}
 }
 

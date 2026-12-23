@@ -6,6 +6,7 @@ package setup
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"slices"
 	"strings"
 	"testing"
@@ -451,7 +452,7 @@ func TestHostCapabilities_MatchRealWrapFunctions(t *testing.T) {
 		transport := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{"API_KEY": "test-only-value"}}
 		wrapped := transport
 		wrapped.Args = wrapCodexArgs("node", nil, transport.Env, "")
-		if err := codexReplaceServer(t.Context(), bin, "example", wrapped, transport); err != nil {
+		if err := codexReplaceServer(t.Context(), io.Discard, bin, "example", wrapped, transport); err != nil {
 			t.Fatal(err)
 		}
 		assertCodexEnvNames(t, "example", []string{"API_KEY"})

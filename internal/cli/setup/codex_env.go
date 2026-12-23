@@ -251,6 +251,10 @@ var codexTransportFields = []string{"command", "args", "env", "env_vars", "url",
 // codexSignInSettings are the entry fields for Codex's own MCP sign-in.
 var codexSignInSettings = []string{"scopes", "oauth_resource", "oauth", "auth", "http_headers_helper"}
 
+// codexHTTPSettings are the entry fields Codex accepts only beside a url. With
+// one on a stdio server, even an empty one, it refuses the whole config.
+var codexHTTPSettings = []string{"http_headers", "env_http_headers", "bearer_token_env_var"}
+
 // loadCodexSettings adds the fields that `codex mcp list` leaves out. A server
 // registered outside the user's config.toml has none to add.
 func loadCodexSettings(servers []codexMCPServer) ([]codexMCPServer, error) {
@@ -333,8 +337,7 @@ func saveCodexConfig() (string, error) {
 	}
 	_, err = file.Write(data)
 	if err = errors.Join(err, file.Close()); err != nil {
-		removeSavedCodexConfig(file.Name())
-		return "", fmt.Errorf("saving a copy of Codex config: %w", err)
+		return "", fmt.Errorf("saving a copy of Codex config: %w", errors.Join(err, os.Remove(file.Name())))
 	}
 	return file.Name(), nil
 }
@@ -350,9 +353,14 @@ func codexConfigMatches(saved string) bool {
 	return savedErr == nil && err == nil && bytes.Equal(before, now)
 }
 
-func removeSavedCodexConfig(saved string) {
-	if saved != "" {
-		_ = os.Remove(saved)
+// removeSavedCodexConfig names a copy it can't delete, since it can hold
+// credentials. The change itself already has its own result.
+func removeSavedCodexConfig(out io.Writer, saved string) {
+	if saved == "" {
+		return
+	}
+	if err := os.Remove(saved); err != nil && !errors.Is(err, os.ErrNotExist) {
+		_, _ = fmt.Fprintf(out, "warning: delete %s yourself: this copy of your Codex config can hold credentials, and removing it failed: %v\n", saved, err)
 	}
 }
 
@@ -398,6 +406,11 @@ func persistCodexEntry(name string, transport codexMCPTransport) error {
 		server["env_vars"] = keys
 	}
 	maps.Copy(server, transport.Settings)
+	if transport.URL == "" {
+		for _, field := range codexHTTPSettings {
+			delete(server, field)
+		}
+	}
 	output, err := encodeCodexConfig(document)
 	if err != nil {
 		return err

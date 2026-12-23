@@ -668,7 +668,7 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 				wrapped++
 				continue
 			}
-			if err := codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original); err != nil {
+			if err := codexReplaceServer(cmd.Context(), cmd.ErrOrStderr(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original); err != nil {
 				native.reportCommitted(cmd)
 				return fmt.Errorf("wrapping %q: %w", p.Server, err)
 			}
@@ -765,7 +765,7 @@ func applyCodexUnwrap(cmd *cobra.Command, codexBin string, p codexRemovePlan, dr
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "would unwrap %s: codex mcp add %s --url %s\n", p.Server, p.Server, strconv.Quote(p.NewURL))
 			return nil
 		}
-		err = codexReplaceURL(cmd.Context(), codexBin, p.Server, p.NewURL, p.Original)
+		err = codexReplaceURL(cmd.Context(), cmd.ErrOrStderr(), codexBin, p.Server, p.NewURL, p.Original)
 	} else {
 		if dryRun {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(),
@@ -773,7 +773,7 @@ func applyCodexUnwrap(cmd *cobra.Command, codexBin string, p codexRemovePlan, dr
 				p.Server, p.Server, strconv.Quote(p.NewCmd), joinArgs(p.NewArgs)+formatEnvFlags(p.Env, p.EnvVars))
 			return nil
 		}
-		err = codexReplaceServer(cmd.Context(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original)
+		err = codexReplaceServer(cmd.Context(), cmd.ErrOrStderr(), codexBin, p.Server, codexMCPTransport{Type: codexTransportStdio, Command: p.NewCmd, Args: p.NewArgs, Env: p.Env, EnvVars: p.EnvVars, Settings: p.Original.Settings}, p.Original)
 	}
 	if err != nil {
 		return fmt.Errorf("unwrapping %q: %w", p.Server, err)
@@ -784,24 +784,24 @@ func applyCodexUnwrap(cmd *cobra.Command, codexBin string, p codexRemovePlan, dr
 }
 
 // codexReplaceServer replaces an entry with a stdio server.
-func codexReplaceServer(ctx context.Context, codexBin, name string, replacement, original codexMCPTransport) error {
+func codexReplaceServer(ctx context.Context, out io.Writer, codexBin, name string, replacement, original codexMCPTransport) error {
 	// Check inheritance and config readability before removing the original.
 	for _, transport := range []codexMCPTransport{replacement, original} {
 		if err := preflightCodexEnv(transport); err != nil {
 			return err
 		}
 	}
-	return replaceCodexEntry(ctx, codexBin, name, "codex mcp add "+name, original, func() error {
+	return replaceCodexEntry(ctx, out, codexBin, name, "codex mcp add "+name, original, func() error {
 		return addCodexStdio(ctx, codexBin, name, replacement)
 	})
 }
 
 // codexReplaceURL replaces an entry with a URL server.
-func codexReplaceURL(ctx context.Context, codexBin, name, url string, original codexMCPTransport) error {
+func codexReplaceURL(ctx context.Context, out io.Writer, codexBin, name, url string, original codexMCPTransport) error {
 	if err := preflightCodexEnv(original); err != nil {
 		return err
 	}
-	return replaceCodexEntry(ctx, codexBin, name, "codex mcp add "+name+" --url", original, func() error {
+	return replaceCodexEntry(ctx, out, codexBin, name, "codex mcp add "+name+" --url", original, func() error {
 		return addCodexURL(ctx, codexBin, name, codexMCPTransport{URL: url, Settings: original.Settings})
 	})
 }
@@ -813,27 +813,27 @@ func codexReplaceURL(ctx context.Context, codexBin, name, url string, original c
 // the original transport is added back. Adding it back can fail for the same
 // reason the replacement did, so a copy of the config is saved before the
 // remove. It is deleted once an entry is in place; otherwise the error names it.
-func replaceCodexEntry(ctx context.Context, codexBin, name, action string, original codexMCPTransport, add func() error) error {
+func replaceCodexEntry(ctx context.Context, out io.Writer, codexBin, name, action string, original codexMCPTransport, add func() error) error {
 	saved, err := saveCodexConfig()
 	if err != nil {
 		return err
 	}
 	if err := codexMCPRemoveBestEffort(ctx, codexBin, name); err != nil {
 		if codexConfigMatches(saved) {
-			removeSavedCodexConfig(saved) // nothing changed, and it can hold credentials
+			removeSavedCodexConfig(out, saved) // nothing changed, and it can hold credentials
 			return err
 		}
 		return fmt.Errorf("%w%s", err, savedCodexConfigHint(saved))
 	}
 	addErr := add()
 	if addErr == nil {
-		removeSavedCodexConfig(saved)
+		removeSavedCodexConfig(out, saved)
 		return nil
 	}
 	if rbErr := rollbackCodexAdd(ctx, codexBin, name, original); rbErr != nil {
 		return fmt.Errorf("%s failed and rollback also failed (server may be missing; verify with `codex mcp list`%s): %w", action, savedCodexConfigHint(saved), errors.Join(addErr, rbErr))
 	}
-	removeSavedCodexConfig(saved)
+	removeSavedCodexConfig(out, saved)
 	return fmt.Errorf("%s: %w (rolled back to original config)", action, addErr)
 }
 

@@ -750,6 +750,7 @@ func TestWSClient_DialRefusalStopsWithCaller(t *testing.T) {
 	for _, name := range []string{"deadline", "cancel"} {
 		t.Run(name, func(t *testing.T) {
 			url := stalledRefusal(t)
+			start := time.Now()
 			ctx, cancel := context.WithCancel(t.Context())
 			if name == "deadline" {
 				ctx, cancel = context.WithTimeout(t.Context(), wait)
@@ -757,9 +758,8 @@ func TestWSClient_DialRefusalStopsWithCaller(t *testing.T) {
 				time.AfterFunc(wait, cancel)
 			}
 			defer cancel()
-			start := time.Now()
 			_, err := NewWSClient(ctx, url)
-			if elapsed := time.Since(start); err == nil || elapsed >= wsRefusalHeaderWait {
+			if elapsed := time.Since(start); err == nil || elapsed < wait || elapsed >= wsRefusalHeaderWait {
 				t.Fatalf("dial took %s after the caller gave up at %s: %v", elapsed, wait, err)
 			}
 		})
