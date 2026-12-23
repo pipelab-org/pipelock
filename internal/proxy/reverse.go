@@ -3614,7 +3614,7 @@ responseScanning:
 					binaryOutcomeReason = "unscannable_passthrough"
 				}
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 			} else {
@@ -3943,7 +3943,7 @@ responseScanning:
 			decision := applyShieldOversize(body, false, cfg.BrowserShield.MaxShieldBytes)
 			if !decision.shieldable {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, strconv.Itoa(resp.StatusCode))
@@ -3955,7 +3955,7 @@ responseScanning:
 			}
 			if cfg.BrowserShield.OversizeAction == config.ShieldOversizeScanHead {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(decision.body), resp.Body),
+					Reader: memory.passthrough(decision.body, resp.Body),
 					Closer: resp.Body,
 				}
 				delta := len(decision.body) - len(body)
@@ -3975,7 +3975,7 @@ responseScanning:
 				}
 			} else {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(decision.body), resp.Body),
+					Reader: memory.passthrough(decision.body, resp.Body),
 					Closer: resp.Body,
 				}
 			}
@@ -4000,7 +4000,7 @@ responseScanning:
 					return nil
 				}
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 				captureAgent := reverseCaptureAgent(resp.Request)

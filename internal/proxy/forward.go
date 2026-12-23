@@ -3444,7 +3444,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						copyResponseHeaders(w.Header(), resp.Header)
 						w.WriteHeader(resp.StatusCode)
-						written, copyErr := httpstream.Copy(memory.deliver(w, r, cfg), io.MultiReader(bytes.NewReader(respBody), resp.Body))
+						written, copyErr := httpstream.Copy(memory.deliver(w, r, cfg), memory.passthrough(respBody, resp.Body))
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = written
 						if copyErr != nil {

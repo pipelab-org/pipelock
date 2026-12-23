@@ -3219,7 +3219,7 @@ func newInterceptHandler(
 					if flushIssuedRedirect() {
 						return
 					}
-					written, copyErr := httpstream.Copy(delivery, io.MultiReader(bytes.NewReader(respBody), resp.Body))
+					written, copyErr := httpstream.Copy(delivery, memory.passthrough(respBody, resp.Body))
 					// Account before outcome emission on both copy success and failure.
 					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
 					if copyErr != nil {

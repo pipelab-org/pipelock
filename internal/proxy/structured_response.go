@@ -62,6 +62,14 @@ type structuredResponseAccount struct {
 	limit    int64
 	reserved int64
 	release  func()
+	text     func(int64) error // structuredAdmission.text, only while reading
+}
+
+// structuredAdmission also charges a response to the memory shared by every
+// response. Either hook may be nil.
+type structuredAdmission struct {
+	text  func(size int64) error // each decoded string, while the body arrives
+	views func(size int64) error // the whole body, before its views are built
 }
 
 func (a *structuredResponseAccount) charge(n int64) error {
@@ -217,8 +225,14 @@ func readStructuredJSONStrings(body io.Reader, account *structuredResponseAccoun
 		case string:
 			before := cap(texts)
 			texts = append(texts, v)
-			if err := account.charge(int64(len(v)) + int64(cap(texts)-before)*structuredStringHeaderBytes); err != nil {
+			size := int64(len(v)) + int64(cap(texts)-before)*structuredStringHeaderBytes
+			if err := account.charge(size); err != nil {
 				return nil, err
+			}
+			if account != nil && account.text != nil {
+				if err := account.text(size); err != nil {
+					return nil, err
+				}
 			}
 		}
 		if depth == 0 {
@@ -278,16 +292,24 @@ func (r *structuredResponseReader) Read(p []byte) (int, error) {
 // failed reads and failed body/view charges discard every retained byte and
 // view, release the shared budget, and retain the ordinary refusal.
 func (b *sizeExemptScanBudget) readStructuredResponse(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
+	return b.readStructuredAs(ctx, prefix, body, cfg, ordinaryCap, structuredAdmission{})
+}
+
+func (b *sizeExemptScanBudget) readStructuredAs(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, admission structuredAdmission) ([]byte, *structuredResponseInspection, sizeExemptScanRelease) {
 	if ctx.Err() != nil || !structuredJSONStartPossible(prefix) {
 		return nil, nil, noopSizeExemptScanRelease
 	}
-	account := &structuredResponseAccount{budget: b, limit: sizeExemptScanInflightLimit(cfg.ResponseScanning.SizeExemptScanMaxInflightBytes)}
+	account := &structuredResponseAccount{budget: b, limit: sizeExemptScanInflightLimit(cfg.ResponseScanning.SizeExemptScanMaxInflightBytes), text: admission.text}
 	account.release = sync.OnceFunc(func() { b.releaseSizeExemptScanBytes(account.reserved) })
 	ceiling := sizeExemptScanCeiling(cfg.ResponseScanning.SizeExemptScanMaxBytes)
 	reader := &structuredResponseReader{ctx: ctx, reader: io.MultiReader(bytes.NewReader(prefix), body), ceiling: ceiling, account: account}
 	// Limit each decoder read to the remaining ceiling plus a refusal probe.
 	// This preserves the bounded size-exempt reader's existing ceiling rule.
 	texts, err := readStructuredJSONStrings(io.LimitReader(reader, ceiling+1), account)
+	account.text = nil // a rescan must not wait for read memory
+	if err == nil && admission.views != nil {
+		err = admission.views(int64(len(reader.body)))
+	}
 	var inspection *structuredResponseInspection
 	if err == nil {
 		inspection, err = buildStructuredResponse(reader.body, texts, account)

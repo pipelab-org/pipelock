@@ -266,14 +266,46 @@ func (l *responseLease) release() {
 	q := l.queue
 	q.mu.Lock()
 	q.scanUsed -= l.scanning
+	l.scanning = 0
+	q.dropBody(l)
+	q.settle()
+	q.mu.Unlock()
+}
+
+// dropBody returns the body charge. Callers hold q.mu and settle afterwards.
+func (q *responseQueue) dropBody(l *responseLease) {
 	q.active(l, -1)
 	q.count(l, -1)
-	l.scanning, l.held = 0, 0
+	l.held = 0
 	if q.overflow == l {
 		q.overflow = nil
 	}
-	q.settle()
-	q.mu.Unlock()
+}
+
+// passthrough streams a buffered start and then the rest of the upstream body.
+// The start's charge is returned once it has been sent, so a long download
+// doesn't keep other responses waiting for memory it no longer uses.
+func (l *responseLease) passthrough(start []byte, rest io.Reader) io.Reader {
+	return io.MultiReader(&sentBody{Reader: bytes.NewReader(start), lease: l}, rest)
+}
+
+// sentBody is a charged buffer. The read that finds it empty comes after its
+// last bytes were written, and io.MultiReader then lets go of it.
+type sentBody struct {
+	io.Reader
+	lease *responseLease
+}
+
+func (b *sentBody) Read(p []byte) (int, error) {
+	n, err := b.Reader.Read(p)
+	if errors.Is(err, io.EOF) && b.lease != nil && b.lease.queue != nil {
+		q := b.lease.queue
+		q.mu.Lock()
+		q.dropBody(b.lease)
+		q.settle()
+		q.mu.Unlock()
+	}
+	return n, err
 }
 
 // deliver starts sending the scanned body, which stays charged until release.
@@ -480,6 +512,7 @@ type chargedBody struct {
 	lease *responseLease
 	have  int64
 	spare int64 // percent of the bytes read that buffering holds on top
+	extra int64 // anything else held beside the body
 	err   error
 }
 
@@ -498,7 +531,7 @@ func (b *chargedBody) Read(p []byte) (int, error) {
 
 func (b *chargedBody) reserve(more int64) error {
 	need := b.have + more
-	if need += need * b.spare / 100; need > b.lease.held {
+	if need += need*b.spare/100 + b.extra; need > b.lease.held {
 		b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+responseReadStep)
 	}
 	return b.err
@@ -524,30 +557,38 @@ func responseMemoryInfo(method string) blockreason.Info {
 }
 
 // readStructuredAdmitted drops the scan charge while more of the body arrives,
-// then takes one for the whole body.
+// then takes one for the whole body before building the views to scan.
 func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, l *responseLease) ([]byte, *structuredResponseInspection, sizeExemptScanRelease, error) {
 	l.finishScan()
 	if !structuredJSONStartPossible(prefix) {
 		return nil, nil, noopSizeExemptScanRelease, nil // nothing more is read
 	}
 	charged := l.charged(ctx, prefix, body, 25) // append grows a large slice by a quarter
+	var admission structuredAdmission
+	var scanErr error
 	if charged != nil {
 		body = charged
+		admission.text = func(n int64) error {
+			charged.extra += n
+			return charged.reserve(0)
+		}
+		admission.views = func(size int64) error {
+			scanErr = l.scan(ctx, size)
+			return scanErr
+		}
 		// The reader copies the prefix into its own buffer first.
 		charged.have *= 2
 		if err := charged.reserve(0); err != nil {
 			return nil, nil, noopSizeExemptScanRelease, err
 		}
 	}
-	full, inspection, release := b.readStructuredResponse(ctx, prefix, body, cfg, ordinaryCap)
-	if inspection == nil && charged != nil && charged.err != nil {
-		return nil, nil, release, charged.err
-	}
-	if inspection != nil {
-		if err := l.scan(ctx, int64(len(full))); err != nil {
-			release()
-			return nil, nil, noopSizeExemptScanRelease, err
+	full, inspection, release := b.readStructuredAs(ctx, prefix, body, cfg, ordinaryCap, admission)
+	if inspection == nil {
+		l.finishScan()
+		if charged != nil && charged.err != nil {
+			return nil, nil, release, charged.err
 		}
+		return nil, nil, release, scanErr
 	}
 	return full, inspection, release, nil
 }
@@ -555,9 +596,14 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 // readSizeExemptAdmitted does the same for a size-exempt host.
 func (b *sizeExemptScanBudget) readSizeExemptAdmitted(ctx context.Context, host string, prefix []byte, body io.Reader, scanMaxBytes, inflightMaxBytes int, rem sizeRemedies, l *responseLease) ([]byte, sizeExemptScanRelease, *sizeExemptResponseReadError) {
 	l.finishScan()
-	// io.ReadAll joins its chunks into a second copy at the end.
+	// io.ReadAll joins its chunks into a second copy at the end, and the caller
+	// keeps the prefix it copies first.
 	if charged := l.charged(ctx, prefix, body, 100); charged != nil {
 		body = charged
+		charged.extra = int64(len(prefix))
+		if err := charged.reserve(0); err != nil {
+			return nil, noopSizeExemptScanRelease, admissionFailure(err)
+		}
 	}
 	full, release, failure := b.readBoundedSizeExemptResponse(host, prefix, body, scanMaxBytes, inflightMaxBytes, rem)
 	if failure != nil {
@@ -568,9 +614,12 @@ func (b *sizeExemptScanBudget) readSizeExemptAdmitted(ctx context.Context, host 
 		return full, release, nil
 	}
 	release()
-	failure = &sizeExemptResponseReadError{Kind: sizeExemptReadFailureInflight, Reason: responseMemoryReason, Err: err}
-	if !errors.Is(err, errResponseMemory) {
-		failure = &sizeExemptResponseReadError{Kind: sizeExemptReadFailureReadError, Reason: "response read error", Err: err}
+	return nil, noopSizeExemptScanRelease, admissionFailure(err)
+}
+
+func admissionFailure(err error) *sizeExemptResponseReadError {
+	if errors.Is(err, errResponseMemory) {
+		return &sizeExemptResponseReadError{Kind: sizeExemptReadFailureInflight, Reason: responseMemoryReason, Err: err}
 	}
-	return nil, noopSizeExemptScanRelease, failure
+	return &sizeExemptResponseReadError{Kind: sizeExemptReadFailureReadError, Reason: "response read error", Err: err}
 }

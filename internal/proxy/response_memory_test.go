@@ -843,7 +843,8 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				b := &sizeExemptScanBudget{responses: q}
 				check := func(l *responseLease, full []byte, spare int64, err error) {
 					t.Helper()
-					if room && (err != nil || string(full) != doc || l.held < int64(len(doc))*spare/100 || l.held > int64(len(doc))*spare/100+2*responseReadStep) {
+					want := int64(len(doc)) * spare / 100
+					if room && (err != nil || string(full) != doc || l.held < want || l.held > want+2*responseReadStep) {
 						t.Fatalf("read %d of %d bytes, charged %d: %v", len(full), len(doc), l.held, err)
 					}
 					if !room && !errors.Is(err, errResponseMemory) {
@@ -859,7 +860,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				if !room && source.Len() != len(doc) {
 					t.Fatal("structured body read before it was charged")
 				}
-				check(l, full, 125, err)
+				check(l, full, 225, err) // the body, its spare room and its one long string
 
 				l = lease()
 				l.patience = time.Second
@@ -1368,4 +1369,157 @@ func TestResponseMemoryGrowsOneBufferAtATime(t *testing.T) {
 	if q.readUsed != 0 || q.busy != 0 || q.largeBusy != 0 {
 		t.Fatalf("leaked %d read bytes, %d busy, %d large", q.readUsed, q.busy, q.largeBusy)
 	}
+}
+
+// A long passthrough download must not keep the charge for bytes already sent.
+func TestResponseMemoryPassthroughReturnsSentCharge(t *testing.T) {
+	const size = 4 << 20
+	q, lease := newTestResponseQueue(6<<20, 0)
+	l := lease()
+	if err := l.wait(t.Context(), &q.reads, size); err != nil {
+		t.Fatal(err)
+	}
+	start := bytes.Repeat([]byte("a"), size)
+	during := int64(-1)
+	rest := io.MultiReader(readerFunc(func([]byte) (int, error) { during = q.readUsed; return 0, io.EOF }), strings.NewReader("tail"))
+	body := l.passthrough(start, rest)
+	if _, err := io.CopyN(io.Discard, body, size/2); err != nil || l.held != size {
+		t.Fatalf("held %d with half of it unsent: %v", l.held, err)
+	}
+	left, err := io.ReadAll(body)
+	if err != nil || len(left) != size/2+len("tail") || !bytes.HasSuffix(left, []byte("tail")) {
+		t.Fatalf("read %d more bytes: %v", len(left), err)
+	}
+	if during != 0 {
+		t.Fatalf("%d bytes charged while the rest streams", during)
+	}
+	l.release()
+	requireNoResponseCharges(t, q)
+
+	// Without a memory limit nothing is charged.
+	if got, err := io.ReadAll((&responseLease{}).passthrough([]byte("ab"), strings.NewReader("cd"))); err != nil || string(got) != "abcd" {
+		t.Fatalf("%q %v", got, err)
+	}
+}
+
+// The views of a structured response wait for scan memory, and its decoded
+// strings are charged while the body arrives.
+func TestResponseMemoryAdmitsStructuredViews(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		var doc strings.Builder
+		doc.WriteString(`["start"`)
+		for i := range 100_000 {
+			_, _ = fmt.Fprintf(&doc, `,"%x"`, i)
+		}
+		q, lease := newTestResponseQueue(64<<20, 1)
+		b := &sizeExemptScanBudget{responses: q}
+		other, l := lease(), lease()
+		if err := other.wait(t.Context(), &q.scans, 1); err != nil {
+			t.Fatal(err)
+		}
+		var held, retained int64
+		rest := io.MultiReader(strings.NewReader(doc.String()), readerFunc(func([]byte) (int, error) {
+			held, retained = l.held, b.inflightBytes.Load()
+			return 0, io.EOF
+		}), strings.NewReader("]"))
+		type result struct {
+			view    *structuredResponseInspection
+			release sizeExemptScanRelease
+			err     error
+		}
+		done := make(chan result, 1)
+		go func() {
+			_, view, release, err := b.readStructuredAdmitted(t.Context(), nil, rest, config.Defaults(), 1, l)
+			done <- result{view, release, err}
+		}()
+		synctest.Wait()
+		q.mu.Lock()
+		scans := len(q.scans)
+		q.mu.Unlock()
+		if len(done) != 0 || scans != 1 {
+			t.Fatal("the response did not wait for scan memory")
+		}
+		if held < retained {
+			t.Errorf("charged %d bytes while retaining %d", held, retained)
+		}
+		waiting := b.inflightBytes.Load()
+		other.release()
+		got := <-done
+		if got.err != nil || got.view == nil {
+			t.Fatal("not admitted", got.err)
+		}
+		if built := b.inflightBytes.Load(); built <= waiting {
+			t.Errorf("views built before admission: %d bytes then, %d after", waiting, built)
+		}
+		got.release()
+		l.release()
+
+		// A refusal while waiting to build them keeps nothing.
+		if err := other.wait(t.Context(), &q.scans, 1); err != nil {
+			t.Fatal(err)
+		}
+		refused := lease()
+		refused.patience = time.Second
+		_, view, release, err := b.readStructuredAdmitted(t.Context(), nil, strings.NewReader(`["a"]`+strings.Repeat(" ", 2*responsePrefix)), config.Defaults(), 1, refused)
+		release()
+		if view != nil || !errors.Is(err, errResponseMemory) || b.inflightBytes.Load() != 0 {
+			t.Fatalf("refusal: %v, %d bytes kept", err, b.inflightBytes.Load())
+		}
+		for _, l := range []*responseLease{other, refused} {
+			l.release()
+		}
+		requireNoResponseCharges(t, q)
+	})
+}
+
+// The size-exempt reader copies the prefix first, so that copy is charged first.
+func TestResponseMemorySizeExemptChargesPrefixCopy(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 2 << 20
+		q, lease := newTestResponseQueue(16<<20, 1<<40)
+		b := &sizeExemptScanBudget{responses: q}
+		prefix := bytes.Repeat([]byte("a"), size)
+		read := func(l *responseLease, rest io.Reader) ([]byte, sizeExemptScanRelease, *sizeExemptResponseReadError) {
+			return b.readSizeExemptAdmitted(t.Context(), "downloads.vendor.example", prefix, rest, 0, 0, sizeRemedies{}, l)
+		}
+		l := lease()
+		if err := l.wait(t.Context(), &q.reads, size); err != nil {
+			t.Fatal(err)
+		}
+		during := int64(0)
+		full, release, failure := read(l, readerFunc(func([]byte) (int, error) { during = l.held; return 0, io.EOF }))
+		if failure != nil || len(full) != size || during < 3*size {
+			t.Fatalf("read %d bytes with %d charged: %v", len(full), during, failure)
+		}
+		release()
+
+		// With no room, it waits before copying anything.
+		blocked := lease()
+		if err := blocked.wait(t.Context(), &q.reads, size); err != nil {
+			t.Fatal(err)
+		}
+		q.readLimit = q.readUsed
+		blocked.patience = time.Second
+		waiting := func() int {
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			return len(q.reads)
+		}
+		done := make(chan *sizeExemptResponseReadError, 1)
+		go func() {
+			_, release, failure := read(blocked, strings.NewReader("b"))
+			release()
+			done <- failure
+		}()
+		synctest.Wait()
+		if n := waiting(); n != 1 || b.inflightBytes.Load() != 0 {
+			t.Fatalf("copied before admission: %d waiting, %d bytes reserved", n, b.inflightBytes.Load())
+		}
+		if failure := <-done; failure == nil || !errors.Is(failure.Err, errResponseMemory) || failure.Kind != sizeExemptReadFailureInflight {
+			t.Fatalf("refusal = %+v", failure)
+		}
+		l.release()
+		blocked.release()
+		requireNoResponseCharges(t, q)
+	})
 }
