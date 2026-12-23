@@ -43,20 +43,28 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 	if len(data) == 0 {
 		return path, "", false, nil // setup treats an empty file as fresh settings
 	}
-	settings, _, err := parseClaudeSettingsRaw(data)
+	settings, raw, err := parseClaudeSettingsRaw(data)
 	if err != nil {
 		return path, "", false, fmt.Errorf("parsing settings: %w", err)
 	}
+	command := ""
 	for _, group := range settings.Hooks[claudeHookEventPreToolUse] {
 		for _, hook := range group.Hooks {
 			if !isClaudePipelockHook(hook) {
 				continue
 			}
-			installed = true
+			if installed && hook.Command != command {
+				return path, "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
+			}
+			installed, command = true, hook.Command
 			if !claudeHookGatesEveryCall(group, hook) && repair == "" {
 				repair = claudeHookRepairCommand(project, hook.Command)
 			}
 		}
+	}
+	var disabled bool
+	if installed && json.Unmarshal(raw["disableAllHooks"], &disabled) == nil && disabled {
+		return path, "", true, errors.New("disableAllHooks is true, so the Pipelock hook never runs; remove that setting")
 	}
 	return path, repair, installed, nil
 }

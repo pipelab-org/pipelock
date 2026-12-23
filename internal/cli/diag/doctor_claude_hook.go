@@ -25,7 +25,7 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 		switch {
 		case err != nil:
 			check.Status = doctorStatusWarn
-			check.Detail = fmt.Sprintf("cannot inspect Claude hook settings %s: %v", path, err)
+			check.Detail = fmt.Sprintf("Claude hook settings %s: %v", path, err)
 		case repair == "":
 			check.Status = doctorStatusOK
 			check.Detail = path + ` runs the Pipelock hook on every tool call with onFailure: "block" (requires Claude Code v2.1.295 or later)`

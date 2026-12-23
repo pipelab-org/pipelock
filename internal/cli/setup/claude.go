@@ -527,8 +527,10 @@ func (g *claudeMatcherGroup) UnmarshalJSON(data []byte) error {
 	// encoding/json also accepts "Matcher" or "Hooks", but Claude Code reads
 	// only the lowercase names. Refuse a group the two would read differently.
 	for name := range g.raw {
-		if lower := strings.ToLower(name); name != lower && (lower == "matcher" || lower == "hooks") {
-			return fmt.Errorf("unsupported hook group field %q; use %q", name, lower)
+		for _, field := range []string{"matcher", "hooks"} {
+			if name != field && strings.EqualFold(name, field) {
+				return fmt.Errorf("unsupported hook group field %q; use %q", name, field)
+			}
 		}
 	}
 	return nil
