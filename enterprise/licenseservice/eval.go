@@ -283,6 +283,11 @@ func (h *WebhookHandler) handleOrderRefundEventLocked(ctx context.Context, event
 		if trialEntitlement != nil && isRefundableOneTimeTrial(trialEntitlement) {
 			return h.revokeOneTimeTrialForOrder(ctx, trialEntitlement, order, refundState, msgID, event.Type)
 		}
+		if order.refundTierError != nil {
+			// No stored order or allowlist match. Keep the delivery retryable
+			// instead of acknowledging a possible refund before payment.
+			return order.refundTierError
+		}
 		if isTrialTier(order.Product.Metadata["pipelock_tier"]) {
 			return h.recordPendingOneTimeTrialRefund(ctx, order, refundState, msgID, event.Type)
 		}

@@ -256,6 +256,40 @@ func TestHandleOrderPaid_RefundBeforePaidRefusesMint(t *testing.T) {
 	}
 }
 
+func TestRefundMalformedTier(t *testing.T) {
+	for _, raw := range []string{"false", "42"} {
+		t.Run(raw, func(t *testing.T) {
+			s := newEvalTestSetup(t)
+			ctx := t.Context()
+			if err := s.handler.HandleOrderPaidEvent(ctx, evalPaidEvent(), "paid"); err != nil {
+				t.Fatal(err)
+			}
+			ent, err := s.db.GetBySubscriptionID(ctx, testEvalOrderID)
+			if err != nil || ent == nil || ent.LastLicenseID == "" {
+				t.Fatalf("mint: %v", err)
+			}
+			body := strings.Replace(defaultEvalOrderJSON(orderStatusRefunded), `"enterprise_eval"`, raw, 1)
+			body = strings.Replace(body, testEvalProductID, "retired-product", 1)
+			s.orderJSON.Store(&body)
+			if err := s.handler.HandleOrderRefundEvent(ctx, evalRefundEvent(), "refund"); err != nil {
+				t.Fatal(err)
+			}
+			revs, err := s.db.ListLicenseRevocations(ctx)
+			if err != nil || len(revs) != 1 || revs[0].LicenseID != ent.LastLicenseID {
+				t.Fatalf("stored license not revoked: %v", err)
+			}
+			other := newEvalTestSetup(t)
+			other.orderJSON.Store(&body)
+			if err := other.handler.HandleOrderRefundEvent(ctx, evalRefundEvent(), "unknown"); err == nil {
+				t.Fatal("unclassified refund acknowledged")
+			}
+			if done, err := other.db.WebhookCommitted(ctx, "unknown"); err != nil || done {
+				t.Fatalf("unclassified refund committed: %v", err)
+			}
+		})
+	}
+}
+
 func TestHandleOrderRefund_RevokesMintedEval(t *testing.T) {
 	for _, status := range []string{orderStatusRefunded, orderStatusPartiallyRefunded} {
 		t.Run(status, func(t *testing.T) {

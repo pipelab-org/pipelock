@@ -146,6 +146,16 @@ func (c *RefreshCron) probeProvider(ctx context.Context) {
 	event.Msg("idle Polar readiness read failed")
 }
 
+// Leave time for renewals between polls. Bound the delay for subscriptions
+// that may recover or need revocation, including after a failed provider read.
+func nextIntermediatePoll(ent *Entitlement, now time.Time) time.Time {
+	delay := max(cronCheckInterval, now.Sub(ent.CreatedAt))
+	if ent.Status != "incomplete" || ent.LastLicenseID != "" {
+		delay = min(delay, 30*time.Minute)
+	}
+	return now.Add(delay)
+}
+
 // refreshOne issues a fresh token for a single subscription. It re-fetches
 // the subscription from Polar to ensure the status is still active before
 // issuing.
@@ -164,7 +174,7 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 				if loadErr != nil || !sameSubscriptionSnapshot(current, ent) {
 					return loadErr
 				}
-				return c.db.UpdateNextRefresh(ctx, ent.SubscriptionID, time.Now())
+				return c.db.UpdateNextRefresh(ctx, ent.SubscriptionID, nextIntermediatePoll(current, time.Now().UTC()))
 			})
 			return errors.Join(err, requeueErr)
 		}
@@ -199,12 +209,9 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			switch {
 			case sub.Status == statusIncompleteExpired || (current.LastLicenseID == "" && !recoverableStatus(sub.Status)):
 				current.NextRefreshAt = nil
-			case sub.Status == "incomplete" && current.LastLicenseID == "":
-				// Double the age between checks for an abandoned checkout.
-				next := now.Add(max(cronCheckInterval, now.Sub(current.CreatedAt)))
-				current.NextRefreshAt = &next
 			case current.NextRefreshAt != nil:
-				current.NextRefreshAt = &now
+				next := nextIntermediatePoll(current, now)
+				current.NextRefreshAt = &next
 			}
 			return c.db.Upsert(ctx, current)
 		}

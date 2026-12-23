@@ -361,8 +361,9 @@ func ExtractSubscriptionID(data json.RawMessage) (string, error) {
 // PolarOrder represents an order object from Polar's order.created webhook.
 // Used for one-time purchases (e.g., trial tier).
 type PolarOrder struct {
-	ID            string `json:"id"`
-	BillingReason string `json:"billing_reason"` // "purchase", "subscription_create", "subscription_cycle", "subscription_update"
+	refundTierError error  // Only set by the refund reader. Never used to grant a license.
+	ID              string `json:"id"`
+	BillingReason   string `json:"billing_reason"` // "purchase", "subscription_create", "subscription_cycle", "subscription_update"
 
 	// Payment + refund state. Eval fulfillment trusts these only after a
 	// re-fetch from the Polar API (the webhook body is not authoritative).
@@ -539,7 +540,13 @@ func (p *PolarClient) getRefundOrder(ctx context.Context, id string) (*PolarOrde
 	if raw, ok := r.Product.Metadata["pipelock_tier"]; ok {
 		var tier string
 		if err := json.Unmarshal(raw, &tier); err != nil {
-			return nil, fmt.Errorf("refund tier: %w", err)
+			if classifyRefund(o) == refundStateNone {
+				return nil, fmt.Errorf("refund tier: %w", err)
+			}
+			// The stored order can still identify the license. Do not count
+			// this incomplete response as a successful readiness check.
+			o.refundTierError = fmt.Errorf("refund tier: %w", err)
+			return o, nil
 		}
 		o.Product.Metadata = polarMetadata{"pipelock_tier": tier}
 	}

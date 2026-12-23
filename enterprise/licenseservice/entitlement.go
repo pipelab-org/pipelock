@@ -1289,6 +1289,13 @@ func (e *EntitlementDB) listRefreshWork(ctx context.Context, before time.Time, i
 		}
 	}
 	slices.SortFunc(results, func(a, b *Entitlement) int {
+		// Prioritize active renewals and pending deliveries over status polls.
+		if includeRetries && (a.Status == statusActive) != (b.Status == statusActive) {
+			if a.Status == statusActive {
+				return -1
+			}
+			return 1
+		}
 		return a.NextRefreshAt.Compare(*b.NextRefreshAt)
 	})
 	return results, rows.Err()

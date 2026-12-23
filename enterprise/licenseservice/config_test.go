@@ -7,6 +7,8 @@
 package licenseservice
 
 import (
+	"errors"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -424,6 +426,9 @@ func TestIdleProbeConfig(t *testing.T) {
 		t.Setenv("PROBE_POLAR_WHEN_IDLE", tt.flag)
 		t.Setenv("PROVIDER_SUCCESS_WINDOW", tt.window)
 		cfg, err := LoadConfig()
+		if tt.flag == "typo" && !errors.Is(err, strconv.ErrSyntax) {
+			t.Errorf("missing parse error: %v", err)
+		}
 		if (err != nil) != tt.invalid || (err == nil && cfg.ProbePolarWhenIdle != tt.enabled) {
 			t.Errorf("unexpected result for %q / %q: %v", tt.flag, tt.window, err)
 		}

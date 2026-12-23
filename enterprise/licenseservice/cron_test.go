@@ -579,6 +579,12 @@ func TestRefreshPastDueRechecksAndCannotUndoTermination(t *testing.T) {
 		}))
 		ts.handler.polar.baseURL = mock.URL
 		if status == statusRevoked {
+			if due, err := ts.db.ListDueForRefresh(ctx, time.Now()); err != nil || len(due) != 0 {
+				t.Fatalf("past_due was immediately eligible: %v", err)
+			}
+			if err := ts.db.UpdateNextRefresh(ctx, ent.SubscriptionID, past); err != nil {
+				t.Fatal(err)
+			}
 			cutoff := time.Now().In(time.FixedZone("UTC-5", -5*60*60))
 			if due, err := ts.db.ListDueForRefresh(ctx, cutoff); err != nil || len(due) != 1 {
 				t.Fatalf("due count = %d, err = %v", len(due), err)
@@ -682,7 +688,7 @@ func TestIntermediateRefreshYieldsToOtherDueWork(t *testing.T) {
 		t.Fatal(err)
 	}
 	due, err := ts.db.ListDueForRefresh(ctx, time.Now())
-	if err != nil || len(due) != 2 || due[0].SubscriptionID != other.SubscriptionID || due[1].SubscriptionID != old.SubscriptionID {
+	if err != nil || len(due) != 1 || due[0].SubscriptionID != other.SubscriptionID {
 		t.Fatalf("intermediate retry did not yield: %v", err)
 	}
 }
@@ -1115,7 +1121,7 @@ func TestScheduledRetryRequiresCurrentPolarDecision(t *testing.T) {
 					t.Fatal("terminal retry not persisted")
 				}
 			case "past_due":
-				if got.Status != status || got.NextRefreshAt == nil || got.NextRefreshAt.After(time.Now()) {
+				if got.Status != status || got.NextRefreshAt == nil || !got.NextRefreshAt.After(time.Now()) {
 					t.Fatal("lost intermediate recheck")
 				}
 			case "unavailable":
@@ -1368,7 +1374,7 @@ func TestFailedIntermediateReadYieldsToDueWork(t *testing.T) {
 			if !got.NextRefreshAt.Equal(past) {
 				t.Fatal("failed active renewal lost its place")
 			}
-		} else if !got.NextRefreshAt.After(past) {
+		} else if !got.NextRefreshAt.After(time.Now()) {
 			t.Fatalf("%s: failed read did not yield", status)
 		}
 	}
@@ -1436,13 +1442,21 @@ func TestRecoveredRetryRestoresRenewalDate(t *testing.T) {
 
 			sub.Status = "past_due"
 			c.tick(ctx)
-			if row := load(); row.Status != "past_due" || row.NextRefreshAt.After(time.Now()) {
+			if row := load(); row.Status != "past_due" || !row.NextRefreshAt.After(time.Now()) {
 				t.Fatalf("expected past_due polling, got status %q", row.Status)
 			}
+			makeDue := func() {
+				t.Helper()
+				if err := ts.db.UpdateNextRefresh(ctx, sub.ID, time.Now().Add(-time.Minute)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			makeDue()
 			if tc.readFails {
 				unavailable = true
 				c.tick(ctx)
 				unavailable = false
+				makeDue()
 			}
 
 			sub.Status = statusActive
@@ -1496,5 +1510,36 @@ func TestFailedIntermediateReadKeepsConcurrentRenewal(t *testing.T) {
 	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
 	if err != nil || got == nil || got.NextRefreshAt == nil || got.LastLicenseID != renewed.LastLicenseID || !got.NextRefreshAt.Equal(*renewed.NextRefreshAt) {
 		t.Fatalf("failed read replaced the concurrent renewal schedule: %v", err)
+	}
+}
+
+func TestIntermediatePollLimitsAndPriority(t *testing.T) {
+	_, ts := newTestCron(t)
+	now := time.Now().UTC()
+	for _, status := range []string{"past_due", "trialing", "unknown_intermediate"} {
+		ent := &Entitlement{Status: status, CreatedAt: now.Add(-48 * time.Hour)}
+		if delay := nextIntermediatePoll(ent, now).Sub(now); delay != 30*time.Minute {
+			t.Fatalf("%s delay: %v", status, delay)
+		}
+		ent.CreatedAt = now
+		if delay := nextIntermediatePoll(ent, now).Sub(now); delay != cronCheckInterval {
+			t.Fatalf("%s initial delay: %v", status, delay)
+		}
+	}
+	for i, status := range []string{"past_due", statusActive, statusActive} {
+		ent := testEntitlement(fmt.Sprintf("work-%d", i))
+		due := now.Add(time.Duration(i-2) * time.Hour)
+		ent.Status, ent.NextRefreshAt = status, &due
+		if i == 2 {
+			ent.LastDeliveryStatus = cronFailed
+			due = now.Add(time.Hour)
+		}
+		if err := ts.db.Upsert(t.Context(), ent); err != nil {
+			t.Fatal(err)
+		}
+	}
+	work, err := ts.db.listRefreshWork(t.Context(), now, true)
+	if err != nil || len(work) != 3 || work[0].SubscriptionID != "work-1" || work[1].SubscriptionID != "work-2" || work[2].SubscriptionID != "work-0" {
+		t.Fatalf("expected renewal, retry, poll: %v", err)
 	}
 }

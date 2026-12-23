@@ -210,7 +210,7 @@ func LoadConfig() (*Config, error) {
 	cfg.ProviderSuccessWindow = providerSuccessWindow
 	cfg.ProbePolarWhenIdle, err = strconv.ParseBool(envOrDefault("PROBE_POLAR_WHEN_IDLE", "false"))
 	if err != nil {
-		return nil, fmt.Errorf("PROBE_POLAR_WHEN_IDLE must be a boolean")
+		return nil, fmt.Errorf("parse PROBE_POLAR_WHEN_IDLE: %w", err)
 	}
 	// Reserve a third interval for scheduling, renewal work and request latency.
 	const minProbeWindow = 3 * cronCheckInterval
