@@ -13,7 +13,9 @@ func checkDoctorClaudeHook() []doctorReportCheck {
 	var checks []doctorReportCheck
 	for _, project := range []bool{false, true} {
 		path, repair, installed, err := setup.ClaudeHookFailurePolicy(project)
-		if err == nil && !installed {
+		if path == "" || err == nil && !installed {
+			// No path means the account has no home directory, so it has no
+			// user-level settings.
 			continue
 		}
 		check := doctorReportCheck{

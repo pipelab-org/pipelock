@@ -149,3 +149,29 @@ func TestCursorHookFailureSettings(t *testing.T) {
 	runHookSettingsCommand(t, cursorRemoveCmd(), "--project")
 	requireHookJSONEqual(t, readHookSettingsTestFile(t, path), existing)
 }
+
+// A field Pipelock does not use must not decide whether it can edit the file.
+func TestHookSettingsKeepUserValuesOfAnyType(t *testing.T) {
+	const user = `{"type":"command","command":"user-check","timeout":1.5,"onFailure":null}`
+	for _, tc := range []struct {
+		name, dir, file, existing string
+		install, remove           func() *cobra.Command
+	}{
+		{"claude", ".claude", "settings.json", `{"hooks":{"PreToolUse":[{"matcher":"Bash","hooks":[` + user + `]}]}}`, claudeSetupCmd, claudeRemoveCmd},
+		{"cursor", ".cursor", "hooks.json", `{"version":1,"hooks":{"beforeShellExecution":[` + user + `]}}`, cursorInstallCmd, cursorRemoveCmd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			if err := os.Mkdir(tc.dir, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			path := filepath.Join(tc.dir, tc.file)
+			if err := os.WriteFile(path, []byte(tc.existing), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			runHookSettingsCommand(t, tc.install(), "--project")
+			runHookSettingsCommand(t, tc.remove(), "--project")
+			requireHookJSONEqual(t, readHookSettingsTestFile(t, path), tc.existing)
+		})
+	}
+}

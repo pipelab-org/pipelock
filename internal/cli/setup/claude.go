@@ -551,11 +551,25 @@ type claudeHookEntry struct {
 }
 
 func (h *claudeHookEntry) UnmarshalJSON(data []byte) error {
-	type entry claudeHookEntry
-	if err := json.Unmarshal(data, (*entry)(h)); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
+	hookField(fields, "type", &h.Type)
+	hookField(fields, "command", &h.Command)
+	hookField(fields, "timeout", &h.Timeout)
+	hookField(fields, "onFailure", &h.OnFailure)
 	return h.raw.UnmarshalJSON(data)
+}
+
+// hookField reads one field of an installed hook. A value of another type
+// belongs to the user: it leaves dst empty, so the hook is not taken for a
+// Pipelock hook, and raw keeps it unchanged.
+func hookField[T any](fields map[string]json.RawMessage, name string, dst *T) {
+	var value T
+	if json.Unmarshal(fields[name], &value) == nil {
+		*dst = value
+	}
 }
 
 func (h claudeHookEntry) MarshalJSON() ([]byte, error) {

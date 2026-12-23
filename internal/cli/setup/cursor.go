@@ -91,10 +91,15 @@ type hookEntry struct {
 }
 
 func (h *hookEntry) UnmarshalJSON(data []byte) error {
-	type entry hookEntry
-	if err := json.Unmarshal(data, (*entry)(h)); err != nil {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(data, &fields); err != nil {
 		return err
 	}
+	hookField(fields, "type", &h.Type)
+	hookField(fields, "command", &h.Command)
+	hookField(fields, "args", &h.Args)
+	hookField(fields, "timeout", &h.Timeout)
+	hookField(fields, "failClosed", &h.FailClosed)
 	return h.raw.UnmarshalJSON(data)
 }
 

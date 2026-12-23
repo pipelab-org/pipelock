@@ -63,3 +63,14 @@ func TestDoctorClaudeHookFailurePolicy(t *testing.T) {
 		})
 	}
 }
+
+// Service accounts and minimal containers often have no home directory, so
+// there is no user-level settings file to report on.
+func TestDoctorClaudeHookWithoutHome(t *testing.T) {
+	t.Setenv("HOME", "")
+	t.Setenv("USERPROFILE", "")
+	t.Chdir(t.TempDir())
+	if got := checkDoctorClaudeHook(); len(got) != 0 {
+		t.Fatalf("checks without a home directory = %+v, want none", got)
+	}
+}
