@@ -530,7 +530,7 @@ func planCodexRemove(servers []codexMCPServer) ([]codexRemovePlan, error) {
 			continue
 		}
 		if reason := unsupportedCodexRemoveReason(s); reason != "" {
-			return nil, fmt.Errorf("unwrapping %q: %s; edit ~/.codex/config.toml manually", s.Name, reason)
+			return nil, fmt.Errorf("unwrapping %q: %s; edit the server in Codex's config.toml by hand", s.Name, reason)
 		}
 		origCmd, origArgs, origURL, err := unwrapCodexArgs(s.Transport.Args)
 		if err != nil {
@@ -676,6 +676,9 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Plan: %d to wrap, %d skipped (dry-run, no changes made)\n", wrapped, skipped)
 	} else {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrapped %d server(s), skipped %d.\n", wrapped, skipped)
+		if len(restores) > 0 && wrapped == 0 {
+			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Restart Codex sessions to pick up the change.")
+		}
 		if wrapped > 0 {
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Restart Codex sessions to pick up the wrapped MCP servers.")
 			_, _ = fmt.Fprintln(cmd.OutOrStdout(), "Note: Codex's HTTP fetches (LLM calls, WebFetch) follow HTTPS_PROXY from your shell.")

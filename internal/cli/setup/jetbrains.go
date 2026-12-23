@@ -238,6 +238,8 @@ func runJetbrainsInstall(cmd *cobra.Command, global, project, dryRun bool, confi
 	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrapped %d server(s) in %s (%d already wrapped)\n", wrapped, targetPath, skipped)
 	if wrapped > 0 {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restart your JetBrains IDE to activate pipelock scanning.\n")
+	} else if restoredNative {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restart your JetBrains IDE to pick up the change.\n")
 	}
 	native.report(cmd, false)
 	return nil
