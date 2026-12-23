@@ -656,6 +656,9 @@ func TestResponseMemoryDeliveryDeadline(t *testing.T) {
 					renewed++
 				}
 			}
+			if start := (1<<20)/responseWriteStep + 1; passthrough && renewed > start+1 {
+				t.Fatalf("%d renewals for a start of %d writes: the uncharged rest was cut off for a slow client", renewed, start)
+			}
 			if cleared < length/responsePrefix {
 				t.Fatalf("deadline cleared %d times, so it stayed armed between writes", cleared)
 			}

@@ -75,6 +75,7 @@ type responseLease struct {
 	deadline time.Time     // the upstream request's own deadline
 	held     int64         // body bytes
 	scanning int64         // scan working memory
+	sent     bool          // a passthrough's buffered start is gone
 	client   func(time.Time)
 }
 
@@ -304,6 +305,7 @@ func (b *sentBody) Read(p []byte) (int, error) {
 		q.dropBody(b.lease)
 		q.settle()
 		q.mu.Unlock()
+		b.lease.sent = true
 	}
 	return n, err
 }
@@ -330,16 +332,25 @@ func (l *responseLease) deliver(w http.ResponseWriter, r *http.Request, cfg *con
 			_ = controller.SetWriteDeadline(time.Now())
 		}
 	}
-	before := func() { l.client(time.Now().Add(clientIdleTimeout(cfg))) }
+	before := func() { l.client(l.writeDeadline(cfg)) }
 	before() // headers may be flushed ahead of the body
 	return &pacedWriter{ResponseWriter: w, before: before, after: func() { l.client(time.Time{}) }}
+}
+
+// writeDeadline bounds a write only while a charge is held. The rest of a
+// passthrough download holds none, so a slow client may take its time.
+func (l *responseLease) writeDeadline(cfg *config.Config) time.Time {
+	if l.sent {
+		return time.Time{}
+	}
+	return time.Now().Add(clientIdleTimeout(cfg))
 }
 
 // flush reports whether a charged body reached the client. It uses the same
 // deadline as each write, which never outlives a capacity stop.
 func (l *responseLease) flush(w http.ResponseWriter, r *http.Request, cfg *config.Config) error {
 	if l.client != nil {
-		l.client(time.Now().Add(clientIdleTimeout(cfg)))
+		l.client(l.writeDeadline(cfg))
 	}
 	err := http.NewResponseController(w).Flush()
 	if l.client != nil {
