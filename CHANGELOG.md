@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **Preview builds, not switched on yet.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. A Preview install updates to the next Preview or Stable release. Stable installs are never offered one and refuse one named with `--version`.
+
 ## [3.9.0] - 2026-12-21
 
 ### Breaking Changes / Upgrade Notes
