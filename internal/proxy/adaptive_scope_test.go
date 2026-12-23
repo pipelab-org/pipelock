@@ -1065,8 +1065,8 @@ func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
 	})
 }
 
-// Terminating a session also holds the manager lock, which every other session
-// needs for admission.
+// These operations also hold the manager lock, which every other session needs
+// for admission.
 func TestSessionTerminate_ClosesConnectionsUnlocked(t *testing.T) {
 	const key = "agent|10.0.0.1"
 	for name, terminate := range map[string]func(*SessionManager) error{
@@ -1076,6 +1076,18 @@ func TestSessionTerminate_ClosesConnectionsUnlocked(t *testing.T) {
 				return errors.New("session not found")
 			}
 			return err
+		},
+		"operator drain": func(sm *SessionManager) error {
+			if _, changed, _, _ := sm.ForceSetAirlockTier(key, config.AirlockTierDrain); !changed {
+				return errors.New("tier unchanged")
+			}
+			return nil
+		},
+		"reset helper": func(sm *SessionManager) error {
+			if _, found := sm.ResetSession(key); !found {
+				return errors.New("session not found")
+			}
+			return nil
 		},
 		"recorder reset": func(sm *SessionManager) error {
 			sm.GetOrCreate(key).Reset(true)
@@ -1089,7 +1101,7 @@ func TestSessionTerminate_ClosesConnectionsUnlocked(t *testing.T) {
 		},
 	} {
 		t.Run(name, func(t *testing.T) {
-			sm := NewSessionManager(testSessionConfig(), nil, metrics.New())
+			sm := NewSessionManager(testSessionConfig(), nil, metrics.New(), SessionManagerOptions{AirlockCfg: &config.Airlock{Enabled: true}})
 			defer sm.Close()
 			sess := sm.GetOrCreate(key)
 			closed := false

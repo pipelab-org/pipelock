@@ -288,8 +288,14 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 // and scoped writes makes the operator override one admission-visible change:
 // a scoped reader cannot observe the new global tier with an old scoped tier.
 func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string) (changed bool, from, to string) {
-	var cut []context.CancelFunc
-	defer func() { runCancels(cut) }() // after the unlock below
+	changed, from, to, cut := s.forceAirlockTier(tier, trigger, source)
+	runCancels(cut)
+	return changed, from, to
+}
+
+// forceAirlockTier returns the connections to close, for a caller that holds
+// the manager lock and has to release it first.
+func (s *SessionState) forceAirlockTier(tier, trigger, source string) (changed bool, from, to string, cut []context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.airlockAssignmentAllowedLocked(tier) {
@@ -297,7 +303,7 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 		if current == "" {
 			current = config.AirlockTierNone
 		}
-		return false, current, current
+		return false, current, current, nil
 	}
 	changed, from, to = s.airlock.ForceSetTierWithProvenance(tier, trigger, source)
 	for _, st := range s.scopes {
@@ -315,7 +321,7 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 		}
 		s.airlockConnections = nil
 	}
-	return changed, from, to
+	return changed, from, to, cut
 }
 
 // airlockAssignmentAllowedLocked reports whether an operator assignment may
@@ -1282,14 +1288,19 @@ func (s *SessionState) RecentEvents() []SessionEvent {
 // fired, so the recovery command an operator reaches for when a destination
 // scope has locked a session out also killed that session's in-flight work.
 func (s *SessionState) Reset(cancelInFlight bool) (prevScore float64, prevLevel int) {
-	var cut []context.CancelFunc
-	defer func() { runCancels(cut) }() // after the unlocks below
+	prevScore, prevLevel, cut := s.reset(cancelInFlight)
+	runCancels(cut)
+	return prevScore, prevLevel
+}
+
+// reset returns the connections to close, for a caller that holds the manager
+// lock and has to release it first.
+func (s *SessionState) reset(cancelInFlight bool) (prevScore float64, prevLevel int, cut []context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.airlock.mu.Lock()
 	defer s.airlock.mu.Unlock()
-	prevScore, prevLevel, cut = s.resetWhileLocked(cancelInFlight)
-	return prevScore, prevLevel
+	return s.resetWhileLocked(cancelInFlight)
 }
 
 // resetWhileLocked performs the in-place reset under the assumption
@@ -2622,8 +2633,9 @@ func (sm *SessionManager) ResetSession(key string) (prev SessionSnapshot, found 
 	// Reset session in place while still holding sm.mu to prevent an
 	// eviction race between lock release and Reset.
 	// Destructive path: in-flight work is torn down.
-	prevScore, prevLevel := sess.Reset(true)
+	prevScore, prevLevel, cut := sess.reset(true)
 	sm.mu.Unlock()
+	runCancels(cut)
 
 	// Decrement adaptive gauge if session was escalated (lock-free prometheus op).
 	if prevLevel > 0 && sm.metrics != nil {
@@ -3211,12 +3223,12 @@ func (sm *SessionManager) ForceSetAirlockTier(key, tier string) (found, changed 
 		return false, false, "", ""
 	}
 	// Hold RLock across the tier change so cleanup/eviction can't remove
-	// the session between lookup and mutation. ForceSetAirlockTierAllScopes
+	// the session between lookup and mutation. forceAirlockTier
 	// acquires s.mu and airlock.mu internally (lock ordering: sm.mu > s.mu >
 	// airlock.mu). Apply to every destination scope, not just the session-wide
 	// airlock, so an operator release clears a scoped drain and an operator
 	// drain quarantines every destination the session has touched.
-	changed, from, to = sess.ForceSetAirlockTierAllScopes(tier, airlockTriggerManual, airlockSourceAdminAPI)
+	changed, from, to, cut := sess.forceAirlockTier(tier, airlockTriggerManual, airlockSourceAdminAPI)
 	if changed {
 		sess.RecordEvent(SessionEvent{
 			Kind:     "airlock_override",
@@ -3226,6 +3238,7 @@ func (sm *SessionManager) ForceSetAirlockTier(key, tier string) (found, changed 
 		})
 	}
 	sm.mu.RUnlock()
+	runCancels(cut)
 	return true, changed, from, to
 }
 
