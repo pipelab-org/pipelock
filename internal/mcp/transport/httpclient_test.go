@@ -934,6 +934,34 @@ func TestHTTPClient_DeleteSession_ServerError(t *testing.T) {
 	}
 }
 
+func TestHTTPClient_DeleteSession_SignIn(t *testing.T) {
+	const realm = "session-cleanup-fixture"
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodDelete {
+					t.Error("expected session DELETE")
+				}
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+realm+`"`)
+				w.WriteHeader(status)
+			}))
+			defer srv.Close()
+
+			client := NewHTTPClient(srv.URL, nil)
+			client.sessionID = "active"
+			var log strings.Builder
+			client.DeleteSession(&log)
+			if client.sessionID != "" {
+				t.Error("failed cleanup reused the session")
+			}
+			if !strings.Contains(log.String(), strconv.Itoa(status)) ||
+				!strings.Contains(log.String(), "wants a sign-in") || strings.Contains(log.String(), realm) {
+				t.Error("expected the upstream status and a sign-in diagnostic without the challenge")
+			}
+		})
+	}
+}
+
 func TestHTTPClient_DeleteSession_ConnectionError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {

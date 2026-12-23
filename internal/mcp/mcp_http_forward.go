@@ -175,6 +175,9 @@ func RunHTTPProxy(
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	wireClientOut := newMCPClientWriter(clientOut, opts)
 	safeLogW := &syncWriter{w: logW}
+	logSignIn := func() {
+		_, _ = fmt.Fprintf(safeLogW, "pipelock: %v\n", transport.ErrUpstreamSignIn)
+	}
 	ctx, cancel, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer cancel()
 	defer opts.closeNativeInputOnStop(clientIn)()
@@ -691,7 +694,7 @@ func RunHTTPProxy(
 						}
 						releaseCtx := heldOpts.warnContext()
 						releaseOpts := heldOpts
-						messageOpts := transport.HTTPMessageOptions{Headers: releaseHeaders}
+						messageOpts := transport.HTTPMessageOptions{Headers: releaseHeaders, OnSignIn: logSignIn}
 						var exchange *mcpV3Exchange
 						// localReply links a held call's local error reply to its
 						// upstream send, as the non-held path does.
@@ -1006,7 +1009,7 @@ func RunHTTPProxy(
 		// POST to upstream.
 		awaitReply := isTrackableRequest(decision.ForwardMessage, frame.ID)
 		sendCtx := ctx
-		messageOpts := transport.HTTPMessageOptions{Headers: requestHeaders}
+		messageOpts := transport.HTTPMessageOptions{Headers: requestHeaders, OnSignIn: logSignIn}
 		var roundTripConfirmed bool
 		var wroteOneWay func() bool
 		messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }

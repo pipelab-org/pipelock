@@ -177,6 +177,8 @@ type HTTPMessageOptions struct {
 	// ObserveRoundTrip receives the transport result before HTTP status handling
 	// or error sanitization.
 	ObserveRoundTrip func(error)
+	// OnSignIn reports an upstream authentication refusal without exposing headers.
+	OnSignIn func()
 }
 
 // SendMessage POSTs msg as a JSON-RPC 2.0 request and returns a MessageReader
@@ -313,6 +315,10 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 	// reply, not a transport failure, so it goes back to the caller as the
 	// response and through the same scanning as any other.
 	if resp.StatusCode >= 400 {
+		wantsSignIn := UpstreamWantsSignIn(resp)
+		if wantsSignIn && opts.OnSignIn != nil {
+			opts.OnSignIn()
+		}
 		if IsClientError(resp.StatusCode) {
 			if requestID, ok := clientErrorCandidate(resp, msg); ok {
 				// The body is read on the first ReadMessage, not here, so the
@@ -322,7 +328,7 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 			}
 		}
 		_ = resp.Body.Close()
-		if UpstreamWantsSignIn(resp) {
+		if wantsSignIn {
 			return nil, ErrUpstreamSignIn
 		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
@@ -922,6 +928,9 @@ func (c *HTTPClient) DeleteSession(logW io.Writer) {
 
 	if resp.StatusCode >= 400 && logW != nil {
 		_, _ = fmt.Fprintf(logW, "pipelock: session delete: server returned HTTP %d\n", resp.StatusCode)
+		if UpstreamWantsSignIn(resp) {
+			_, _ = fmt.Fprintf(logW, "pipelock: %v\n", ErrUpstreamSignIn)
+		}
 	}
 }
 

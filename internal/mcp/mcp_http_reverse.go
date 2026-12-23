@@ -1117,6 +1117,10 @@ func RunHTTPListenerProxy(
 			if !transport.IsClientError(upResp.StatusCode) {
 				return false
 			}
+			wantsSignIn := transport.UpstreamWantsSignIn(upResp)
+			if wantsSignIn {
+				_, _ = fmt.Fprintf(safeLogW, "pipelock: %v\n", transport.ErrUpstreamSignIn)
+			}
 			effect.observed = true
 			outcomeReason := "upstream_http_client_error"
 			defer func() {
@@ -1131,7 +1135,7 @@ func RunHTTPListenerProxy(
 				message := "upstream HTTP request failed"
 				if len(callerDetail) > 0 {
 					message = callerDetail[0]
-				} else if transport.UpstreamWantsSignIn(upResp) {
+				} else if wantsSignIn {
 					message = transport.ErrUpstreamSignIn.Error()
 				}
 				_, _ = w.Write(upstreamErrorResponse(rpcID, fmt.Errorf("%s", message)))

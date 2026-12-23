@@ -1216,3 +1216,42 @@ func TestMCPHTTPUpstreamSignIn(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPHTTPUpstreamSignInWithRelayedError(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	const body = `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Access refused"}}`
+	const realm = "diagnostic-fixture-realm"
+	for _, status := range []int{http.StatusUnauthorized, http.StatusForbidden} {
+		t.Run(http.StatusText(status), func(t *testing.T) {
+			challenge := `Bearer realm="` + realm + `"`
+			upstream := newUpstreamStatusServer(t, upstreamStatusReply{
+				status: status,
+				header: http.Header{"Content-Type": {"application/json"}, "Www-Authenticate": {challenge}},
+				body:   []byte(body),
+			})
+			checkDiagnostic := func(log string) {
+				t.Helper()
+				if !strings.Contains(log, "wants a sign-in") || strings.Contains(log, realm) {
+					t.Error("expected a sign-in diagnostic without the challenge")
+				}
+			}
+
+			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t)}
+			var out, diagnostic bytes.Buffer
+			if err := RunHTTPProxy(context.Background(), strings.NewReader(request+"\n"), &out, &diagnostic, upstream.URL, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			if strings.TrimSpace(out.String()) != body {
+				t.Errorf("relayed stdio error = %q", out.String())
+			}
+			checkDiagnostic(diagnostic.String())
+
+			baseURL, log := startListenerProxyWithOpts(t, upstream.URL, opts)
+			reply, data := doListenerRequest(t, http.MethodPost, baseURL+"/mcp", request, nil)
+			if reply.StatusCode != status || string(data) != body || reply.Header.Get("WWW-Authenticate") != challenge {
+				t.Error("listener changed the scanned upstream refusal")
+			}
+			checkDiagnostic(log.String())
+		})
+	}
+}
