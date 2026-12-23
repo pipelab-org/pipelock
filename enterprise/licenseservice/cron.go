@@ -137,52 +137,58 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 		return err
 	}
 
-	if sub.Status != statusActive {
-		// Reload under the same locks as webhook processing. A renewal may
-		// have issued another license since the due list was read.
-		return c.db.withTrialSupportLock(ctx, func() error {
-			c.handler.processMu.Lock()
-			defer c.handler.processMu.Unlock()
-			current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
-			if err != nil {
-				return fmt.Errorf("load subscription for refresh: %w", err)
-			}
-			if current == nil {
-				return fmt.Errorf("missing subscription %s during refresh", ent.SubscriptionID)
-			}
-			if isTerminalEntitlementStatus(current.Status) {
-				return nil
-			}
-			if isTerminalSubscriptionStatus(sub.Status) {
-				current.Status = sub.Status
-				return c.handler.persistEnded(ctx, current, "", "")
-			}
-			// Ignore stale intermediate results even if a renewal committed
-			// within the same SQLite timestamp second.
-			if current.Status != ent.Status || current.LastLicenseID != ent.LastLicenseID ||
-				current.NextRefreshAt == nil || ent.NextRefreshAt == nil ||
-				!current.NextRefreshAt.Equal(*ent.NextRefreshAt) {
-				return nil
-			}
+	// Keep the provider request outside the locks, then compare the due
+	// snapshot and apply the result without letting a webhook interleave.
+	return c.handler.withSubscriptionLock(ctx, func() error {
+		current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+		if err != nil {
+			return fmt.Errorf("load subscription for refresh: %w", err)
+		}
+		if current == nil {
+			return fmt.Errorf("missing subscription %s during refresh", ent.SubscriptionID)
+		}
+		if isTerminalEntitlementStatus(current.Status) {
+			return nil
+		}
+		// A terminal response must revoke even a newly issued license.
+		if isTerminalSubscriptionStatus(sub.Status) {
+			current.Status = sub.Status
+			return c.handler.persistEnded(ctx, current, "", "")
+		}
+		if !sameRefreshSnapshot(current, ent) {
+			return nil
+		}
+		if sub.Status != statusActive {
 			current.Status = sub.Status
 			// Requeue behind work already due.
 			now := time.Now().UTC()
-			if current.NextRefreshAt.Before(now) {
+			if current.NextRefreshAt != nil && current.NextRefreshAt.Before(now) {
 				current.NextRefreshAt = &now
 			}
 			return c.db.Upsert(ctx, current)
+		}
+
+		_ = c.ledger.Log(AuditEntry{
+			Event:          AuditRefreshIssued,
+			SubscriptionID: ent.SubscriptionID,
+			CustomerEmail:  ent.CustomerEmail,
+			Tier:           ent.Tier,
+			Detail:         "cron refresh",
 		})
-	}
-
-	_ = c.ledger.Log(AuditEntry{
-		Event:          AuditRefreshIssued,
-		SubscriptionID: ent.SubscriptionID,
-		CustomerEmail:  ent.CustomerEmail,
-		Tier:           ent.Tier,
-		Detail:         "cron refresh",
+		return c.handler.processSubscriptionDeliveryLocked(ctx, sub, "", "")
 	})
+}
 
-	// Use the shared processing path directly, avoiding a redundant
-	// Polar API fetch that HandleEvent would perform.
-	return c.handler.processSubscription(ctx, sub)
+// SQLite timestamps alone cannot distinguish renewals within the same second.
+func sameRefreshSnapshot(current, due *Entitlement) bool {
+	if current.Status != due.Status || current.LastLicenseID != due.LastLicenseID ||
+		current.CustomerEmail != due.CustomerEmail || current.Tier != due.Tier ||
+		current.ProductID != due.ProductID || current.BillingInterval != due.BillingInterval ||
+		current.Org != due.Org || !current.CurrentPeriodEnd.Equal(due.CurrentPeriodEnd) {
+		return false
+	}
+	if current.NextRefreshAt == nil || due.NextRefreshAt == nil {
+		return current.NextRefreshAt == due.NextRefreshAt
+	}
+	return current.NextRefreshAt.Equal(*due.NextRefreshAt)
 }

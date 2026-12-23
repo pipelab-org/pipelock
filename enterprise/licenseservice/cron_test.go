@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -718,5 +719,46 @@ func TestIntermediateRefreshPreservesConcurrentRenewal(t *testing.T) {
 	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
 	if err != nil || got == nil || got.Status != statusActive || got.LastLicenseID != "renewed" || got.NextRefreshAt == nil || !got.NextRefreshAt.Equal(future) {
 		t.Fatalf("stale refresh changed renewed state: %+v %v", got, err)
+	}
+}
+
+func TestActiveRefreshPreservesConcurrentWebhook(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	ent.Status = "past_due"
+	past := time.Now().UTC().Add(-time.Hour)
+	ent.NextRefreshAt = &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	due, err := ts.db.ListDueForRefresh(ctx, time.Now())
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due count %d: %v", len(due), err)
+	}
+	stale := testActiveSubscription(testProductID, tierPro)
+	stale.CurrentPeriodEnd = time.Now().UTC().Add(24 * time.Hour)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		newer := testActiveSubscription(testProductID, tierEnterprise)
+		newer.CurrentPeriodEnd = stale.CurrentPeriodEnd
+		newer.Customer.Email = testEmailNew
+		if err := ts.handler.processSubscriptionDelivery(ctx, newer, EventSubscriptionCreated, testWebhookMsgID); err != nil {
+			t.Error(err)
+		}
+		if err := json.NewEncoder(w).Encode(stale); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, due[0]); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.CustomerEmail != testEmailNew || got.Tier != tierEnterprise {
+		t.Errorf("refresh overwrote webhook recipient or tier: %v", err)
+	}
+	if n := countLicenseIssuances(t, ts.db, testSubscriptionID); n != 1 {
+		t.Fatalf("got %d issuances, want only the webhook issuance", n)
 	}
 }

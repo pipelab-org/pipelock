@@ -467,6 +467,9 @@ func decodeMetadata(data []byte, field string, m *map[string]string) error {
 				return fmt.Errorf("%w: expected string for %s", errLicensingMetadata, key)
 			}
 		default:
+			if key == field {
+				return fmt.Errorf("%w: unsupported value for %s", errLicensingMetadata, key)
+			}
 			return fmt.Errorf("invalid Polar metadata value")
 		}
 	}

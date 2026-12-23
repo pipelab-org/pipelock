@@ -280,15 +280,20 @@ func (h *WebhookHandler) processSubscription(ctx context.Context, sub *PolarSubs
 }
 
 func (h *WebhookHandler) processSubscriptionDelivery(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
-	return h.db.withTrialSupportLock(ctx, func() error {
+	return h.withSubscriptionLock(ctx, func() error {
 		return h.processSubscriptionDeliveryLocked(ctx, sub, eventType, msgID)
 	})
 }
 
-func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
-	h.processMu.Lock()
-	defer h.processMu.Unlock()
+func (h *WebhookHandler) withSubscriptionLock(ctx context.Context, fn func() error) error {
+	return h.db.withTrialSupportLock(ctx, func() error {
+		h.processMu.Lock()
+		defer h.processMu.Unlock()
+		return fn()
+	})
+}
 
+func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
 	ent, err := h.subscriptionToEntitlement(sub)
 	if err != nil {
 		// Refusing to GRANT on a product we cannot map is correct. Refusing to

@@ -967,3 +967,26 @@ func TestValidatedOrderReadsAdvanceReadiness(t *testing.T) {
 		}
 	}
 }
+
+func TestNestedLicensingMetadataOnlyAllowsTermination(t *testing.T) {
+	for _, field := range []string{`"product":{"metadata":{"pipelock_tier":%s}}`, `"customer":{"metadata":{"org":%s}}`} {
+		for _, value := range []string{"{}", "[]"} {
+			for _, status := range []string{statusRevoked, statusActive} {
+				body := fmt.Sprintf(`{"id":"expected","status":%q,%s}`, status, fmt.Sprintf(field, value))
+				var sub PolarSubscription
+				err := decodeVendorJSON([]byte(body), &sub)
+				if status == statusRevoked {
+					if err != nil || sub.ID != "expected" || sub.Status != statusRevoked {
+						t.Errorf("lost termination for %s: %v", body, err)
+					}
+				} else if err == nil {
+					t.Errorf("accepted invalid grant for %s", body)
+				}
+			}
+		}
+	}
+	var sub PolarSubscription
+	if err := decodeVendorJSON([]byte(`{"id":"expected","status":"revoked","product":{"metadata":{"note":[]}}}`), &sub); err == nil {
+		t.Fatal("unexpected fallback for unrelated nested metadata")
+	}
+}
