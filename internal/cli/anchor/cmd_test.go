@@ -1074,3 +1074,18 @@ func TestReceiptsCmdSurfacesBundleWriteFailure(t *testing.T) {
 		t.Fatalf("command output = %q, want no success announcement alongside a write failure", out.String())
 	}
 }
+
+func TestReceiptsCmdAcceptsAFileInTheWorkingDirectory(t *testing.T) {
+	receiptsPath, keyHex := cliReceiptJSONL(t)
+	bundlePath := filepath.Join(filepath.Dir(receiptsPath), "bundle.json")
+	t.Chdir(filepath.Dir(receiptsPath))
+	cmd := receiptsCmd()
+	cmd.SetOut(&bytes.Buffer{})
+	cmd.SetArgs([]string{filepath.Base(receiptsPath), "--key", keyHex, "--local-log", filepath.Join(t.TempDir(), "log.jsonl"), "--out", bundlePath})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(bundlePath); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -17,9 +17,9 @@ import (
 // paths. Evidence readers refuse the working directory as a root, so that a
 // path a caller forgot to set can't read whatever happens to be there. A path
 // typed on the command line is deliberate, so one that names the working
-// directory or a file directly in it is made absolute before the command runs.
-// Other paths, any path containing "..", the empty string and "-" are passed
-// through unchanged.
+// directory or a file directly in it is resolved from the physical directory
+// before the command runs. Other paths, any path containing "..", the empty
+// string and "-" are passed through unchanged.
 func WithOperatorPaths(run func(*cobra.Command, []string) error) func(*cobra.Command, []string) error {
 	return func(cmd *cobra.Command, args []string) error {
 		resolved := make([]string, len(args))
