@@ -536,6 +536,33 @@ jobs:
           bind pipelock-init amd64 "$PIPELOCK_INIT_AMD64"
           bind pipelock-init arm64 "$PIPELOCK_INIT_ARM64"
 
+      # Start every container by the digest that ships, before any tag that people
+      # use points at it. Only the -staging tags exist yet. The limit also covers
+      # a Docker call that never returns.
+      - name: Start the release containers
+        timeout-minutes: 15
+        env:
+          TAG: ${{ github.ref_name }}
+          PIPELOCK_AMD64: ${{ steps.platform-digests.outputs.pipelock_amd64 }}
+          PIPELOCK_ARM64: ${{ steps.platform-digests.outputs.pipelock_arm64 }}
+          PIPELOCK_INIT_AMD64: ${{ steps.platform-digests.outputs.pipelock_init_amd64 }}
+          PIPELOCK_INIT_ARM64: ${{ steps.platform-digests.outputs.pipelock_init_arm64 }}
+          LICENSE_SERVICE_AMD64: ${{ steps.platform-digests.outputs.license_service_amd64 }}
+          LICENSE_SERVICE_ARM64: ${{ steps.platform-digests.outputs.license_service_arm64 }}
+        run: |
+          set -euo pipefail
+          start() {
+            local repository="$1" arch="$2" digest="$3"
+            [[ "$digest" =~ ^sha256:[0-9a-f]{64}$ ]] || { echo "::error::no ${repository} ${arch} digest"; exit 1; }
+            scripts/start-release-image.sh "$repository" "${IMAGE_NAMESPACE}/${repository}@${digest}" "$arch" "${TAG#v}"
+          }
+          start pipelock amd64 "$PIPELOCK_AMD64"
+          start pipelock arm64 "$PIPELOCK_ARM64"
+          start pipelock-init amd64 "$PIPELOCK_INIT_AMD64"
+          start pipelock-init arm64 "$PIPELOCK_INIT_ARM64"
+          start pipelock-license-service amd64 "$LICENSE_SERVICE_AMD64"
+          start pipelock-license-service arm64 "$LICENSE_SERVICE_ARM64"
+
       # Attach a CycloneDX SBOM for every platform-specific image, not a source
       # dependency list that says nothing about the image base or architecture.
       # The generator follows the same exact-version, exact-digest rule as the
