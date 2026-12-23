@@ -28,28 +28,58 @@ var runEffectKeyWords = slices.Concat(ExecArgumentKeys, []string{
 	"body", "endpoint", "payload", "upload", "webhook",
 })
 
+// Words that together say where a tool saves its result: output_path, saveTo,
+// outdir, destinations.
+var (
+	destinationWords = []string{"output", "out", "destination", "dest", "target", "save", "write", "download", "export", "copy", "dump", "store"}
+	placeWords       = []string{"path", "file", "filename", "filepath", "dir", "directory", "folder", "location", "url", "uri", "bucket", "to", "into"}
+)
+
+// outputSelectors are the values that make a bare "output" key choose a format
+// or a stream. Any other text there can be a file name.
+var outputSelectors = []string{
+	"", "json", "jsonl", "ndjson", "yaml", "yml", "xml", "csv", "tsv", "table", "text", "txt", "plain", "raw",
+	"html", "markdown", "md", "full", "summary", "head", "tail", "stdout", "stderr", "all", "both", "combined", "none", "true", "false",
+	"text/plain", "text/html", "text/csv", "text/markdown", "text/xml",
+	"application/json", "application/xml", "application/yaml", "application/x-ndjson",
+}
+
 // namesWriteDestination reports whether a key says where a tool should save its
-// result, such as output_path, saveTo or destination. "output_format" doesn't,
-// and a bare "output" does only when its value looks like a path.
+// result. "output_format" doesn't, and a bare "output" does unless its value
+// only selects a format or a stream.
 func namesWriteDestination(key string, value any) bool {
 	words := SplitWords(key)
-	switch joined := strings.Join(words, ""); joined {
-	case "dest", "destination", "saveto", "saveas", "writeto", "outfile", "outputfile", "outputpath", "outputdir", "savepath":
+	joined := strings.TrimSuffix(strings.Join(words, ""), "s")
+	switch joined {
+	case "dest", "destination", "savea", "writea": // save_as and write_as, trimmed
 		return true
-	case "output", "out":
-		text, _ := value.(string)
-		return strings.ContainsAny(text, `/\`)
+	case "output", "out", "save", "download", "export", "dump":
+		return !selectsOutput(value)
+	}
+	for _, word := range destinationWords {
+		if place, ok := strings.CutPrefix(joined, word); ok && slices.Contains(placeWords, place) {
+			return true
+		}
 	}
 	destination, place := false, false
 	for _, word := range words {
-		switch word {
-		case "output", "out", "dest", "destination", "save", "download", "export", "target", "write":
-			destination = true
-		case "path", "file", "filename", "filepath", "dir", "directory", "folder":
-			place = true
-		}
+		word = strings.TrimSuffix(word, "s")
+		destination = destination || slices.Contains(destinationWords, word)
+		place = place || slices.Contains(placeWords, word)
 	}
 	return destination && place
+}
+
+func selectsOutput(value any) bool {
+	switch typed := value.(type) {
+	case string:
+		return slices.Contains(outputSelectors, strings.ToLower(strings.TrimSpace(typed)))
+	case []any:
+		return !slices.ContainsFunc(typed, func(item any) bool { return !selectsOutput(item) })
+	case map[string]any:
+		return len(typed) == 0
+	}
+	return true // a number, a boolean or null
 }
 
 // IsMutatingMethod reports whether an HTTP method argument changes something.
