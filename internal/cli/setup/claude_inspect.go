@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
@@ -84,15 +85,31 @@ func readClaudeSettings(path string) (*claudeSettings, map[string]json.RawMessag
 	return settings, raw, nil
 }
 
+// claudeManagedSettingsPath is the file an administrator can deploy. Policies
+// delivered another way, such as MDM, aren't visible here:
+// https://code.claude.com/docs/en/managed-settings
+var claudeManagedSettingsPath = func() string {
+	switch runtime.GOOS {
+	case "darwin":
+		return "/Library/Application Support/ClaudeCode/managed-settings.json"
+	case "windows":
+		return `C:\Program Files\ClaudeCode\managed-settings.json`
+	default:
+		return "/etc/claude-code/managed-settings.json"
+	}
+}
+
 // claudeHooksDisabledBy names the settings file whose disableAllHooks turns
 // hooks off here. The first file that sets the key decides:
 // https://code.claude.com/docs/en/settings#settings-precedence
 func claudeHooksDisabledBy() string {
-	var paths []string
+	paths := []string{claudeManagedSettingsPath()}
 	if dir, err := claudeSettingsDir(true); err == nil {
 		paths = append(paths, filepath.Join(dir, "settings.local.json"), filepath.Join(dir, "settings.json"))
 	}
-	if dir, err := claudeSettingsDir(false); err == nil {
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		paths = append(paths, filepath.Join(dir, "settings.json"))
+	} else if dir, err := claudeSettingsDir(false); err == nil {
 		paths = append(paths, filepath.Join(dir, "settings.json"))
 	}
 	for _, path := range paths {

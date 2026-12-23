@@ -272,6 +272,8 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 		{name: "malformed", contents: "{", wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			isolateHome(t)
+			t.Setenv("CLAUDE_CONFIG_DIR", "")
 			t.Chdir(t.TempDir())
 			if err := os.Mkdir(".claude", 0o750); err != nil {
 				t.Fatal(err)
@@ -299,8 +301,18 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 
 func TestClaudeHooksDisabledAcrossSettings(t *testing.T) {
 	const on, off = `{"disableAllHooks":true}`, `{"disableAllHooks":false}`
-	for _, tc := range []struct{ name, local, project, user, source string }{
+	managed := filepath.Join(t.TempDir(), "managed-settings.json")
+	realManaged := claudeManagedSettingsPath
+	claudeManagedSettingsPath = func() string { return managed }
+	t.Cleanup(func() { claudeManagedSettingsPath = realManaged })
+	for _, tc := range []struct {
+		name, managed, local, project, user, source string
+		configDir                                   bool
+	}{
 		{name: "unset", project: "{}"},
+		{name: "managed disables", managed: on, local: off, source: "managed-settings.json"},
+		{name: "managed false wins", managed: off, local: on},
+		{name: "user directory moved", user: on, configDir: true, source: "settings.json"},
 		{name: "local disables", local: on, source: "settings.local.json"},
 		{name: "local false wins", local: off, project: on, user: on},
 		{name: "project disables", project: on, user: off, source: "settings.json"},
@@ -310,8 +322,16 @@ func TestClaudeHooksDisabledAcrossSettings(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			home := isolateHome(t)
+			if tc.configDir {
+				home = filepath.Join(t.TempDir(), "moved")
+				t.Setenv("CLAUDE_CONFIG_DIR", filepath.Join(home, ".claude"))
+			} else {
+				t.Setenv("CLAUDE_CONFIG_DIR", "")
+			}
 			t.Chdir(t.TempDir())
+			_ = os.Remove(managed)
 			for path, contents := range map[string]string{
+				managed: tc.managed,
 				filepath.Join(".claude", "settings.local.json"): tc.local,
 				filepath.Join(".claude", "settings.json"):       tc.project,
 				filepath.Join(home, ".claude", "settings.json"): tc.user,
