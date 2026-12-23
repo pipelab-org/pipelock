@@ -442,13 +442,13 @@ func (h *WebhookHandler) deliverEvalToken(ctx context.Context, ent *Entitlement,
 	now := time.Now()
 	msgID, emailErr := h.email.SendLicenseDelivery(ctx, ent.CustomerEmail, token, ent.Tier, string(h.IntermediateCert()))
 	if emailErr != nil {
-		if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, "failed", now); err != nil {
+		if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, "failed", now); err != nil {
 			return fmt.Errorf("update delivery status after email failure: %w", err)
 		}
 		_ = h.ledger.LogEmailFailed(ent.SubscriptionID, ent.CustomerEmail, emailErr)
 		return fmt.Errorf("eval email delivery failed: %w", emailErr)
 	}
-	if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, "sent", now); err != nil {
+	if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, "sent", now); err != nil {
 		return fmt.Errorf("update delivery status after email success: %w", err)
 	}
 	_ = h.ledger.LogEmailSent(ent.SubscriptionID, ent.CustomerEmail, msgID)

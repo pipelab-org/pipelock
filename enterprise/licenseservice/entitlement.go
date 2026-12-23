@@ -60,7 +60,7 @@ type Entitlement struct {
 	LastLicenseProductID string
 
 	// Delivery tracking.
-	LastDeliveryStatus    string // "sent", "failed", "pending"
+	LastDeliveryStatus    string // "sent", "failed", "pending", cronPending or cronFailed
 	LastDeliveryAttemptAt *time.Time
 
 	// Rolling refresh scheduling.
@@ -1239,6 +1239,10 @@ func getEntitlementBySubscriptionID(ctx context.Context, q entitlementQueryer, s
 // ListDueForRefresh returns scheduled nonterminal entitlements whose next_refresh_at
 // is at or before the given time. Used by the cron loop to issue fresh tokens.
 func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time) ([]*Entitlement, error) {
+	return e.listRefreshWork(ctx, before, false)
+}
+
+func (e *EntitlementDB) listRefreshWork(ctx context.Context, before time.Time, includeRetries bool) ([]*Entitlement, error) {
 	const query = `
 	SELECT
 		subscription_id, customer_email, product_id, tier, billing_interval,
@@ -1248,11 +1252,11 @@ func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time)
 		last_license_product_id, last_delivery_status, last_delivery_attempt_at,
 		next_refresh_at, created_at, updated_at
 	FROM entitlements
-	WHERE status NOT IN (?, ?, ?)
+	WHERE status NOT IN (?, ?, ?, ?)
 	  AND next_refresh_at IS NOT NULL
 	`
 
-	rows, err := e.db.QueryContext(ctx, query, statusCanceled, statusRevoked, statusUnpaid)
+	rows, err := e.db.QueryContext(ctx, query, statusCanceled, statusRevoked, statusUnpaid, statusIncompleteExpired)
 	if err != nil {
 		return nil, fmt.Errorf("list due for refresh: %w", err)
 	}
@@ -1274,7 +1278,7 @@ func (e *EntitlementDB) ListDueForRefresh(ctx context.Context, before time.Time)
 		}
 		// Legacy SQLite timestamps include local offsets. Text comparisons
 		// and ordering would compare wall clocks across different zones.
-		if !ent.NextRefreshAt.After(before) {
+		if !ent.NextRefreshAt.After(before) || (includeRetries && ent.needsCronDelivery()) {
 			results = append(results, ent)
 		}
 	}
@@ -1301,14 +1305,14 @@ func (e *EntitlementDB) CountFounding(ctx context.Context) (int, error) {
 
 // UpdateDeliveryStatus updates just the delivery tracking fields after
 // an email send attempt.
-func (e *EntitlementDB) UpdateDeliveryStatus(ctx context.Context, subID, status string, attemptAt time.Time) error {
+func (e *EntitlementDB) UpdateDeliveryStatus(ctx context.Context, subID, licenseID, status string, attemptAt time.Time) error {
 	const query = `
 	UPDATE entitlements
 	SET last_delivery_status = ?, last_delivery_attempt_at = ?, updated_at = datetime('now')
-	WHERE subscription_id = ?
+	WHERE subscription_id = ? AND last_license_id = ?
 	`
 	//nolint:gosec // G701 false positive: status is a parameterized value, not concatenated into SQL
-	_, err := e.db.ExecContext(ctx, query, status, attemptAt, subID)
+	_, err := e.db.ExecContext(ctx, query, status, attemptAt, subID, licenseID)
 	if err != nil {
 		return fmt.Errorf("update delivery status %s: %w", subID, err)
 	}

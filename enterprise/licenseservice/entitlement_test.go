@@ -679,7 +679,7 @@ func TestEntitlementDB_UpdateDeliveryStatus(t *testing.T) {
 	}
 
 	now := time.Now().UTC()
-	if err := db.UpdateDeliveryStatus(ctx, testSubscriptionID, testDeliveryStatusSent, now); err != nil {
+	if err := db.UpdateDeliveryStatus(ctx, testSubscriptionID, ent.LastLicenseID, testDeliveryStatusSent, now); err != nil {
 		t.Fatalf("UpdateDeliveryStatus: %v", err)
 	}
 
@@ -787,7 +787,7 @@ func TestEntitlementDB_ClosedDBErrors(t *testing.T) {
 		t.Error("CountFounding on closed DB should error")
 	}
 
-	if err := db.UpdateDeliveryStatus(ctx, "sub_x", testDeliveryStatusSent, time.Now()); err == nil {
+	if err := db.UpdateDeliveryStatus(ctx, "sub_x", "", testDeliveryStatusSent, time.Now()); err == nil {
 		t.Error("UpdateDeliveryStatus on closed DB should error")
 	}
 

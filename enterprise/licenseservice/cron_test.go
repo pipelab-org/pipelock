@@ -883,3 +883,175 @@ func TestWebhookRepeatedContentionLeavesDeliveryUncommitted(t *testing.T) {
 		t.Fatalf("unexpected webhook commit or issuance: %v", err)
 	}
 }
+
+func TestConcurrentCommittedDeliverySkipsSecondRead(t *testing.T) {
+	for _, status := range []string{statusActive, statusCanceled} {
+		t.Run(status, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			var calls atomic.Int32
+			var sends atomic.Int32
+			email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sends.Add(1)
+				_, _ = w.Write([]byte(`{"id":"ok"}`))
+			}))
+			defer email.Close()
+			ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: email.Client(), apiURL: email.URL}
+			sub := testActiveSubscription(testProductID, tierPro)
+			if status == statusCanceled {
+				if err := ts.handler.processSubscription(ctx, sub); err != nil {
+					t.Fatal(err)
+				}
+				sends.Store(0)
+			}
+			sub.Status = status
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				if calls.Add(1) > 1 {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionCreated, testWebhookMsgID); err != nil {
+					t.Error(err)
+				}
+				if err := json.NewEncoder(w).Encode(sub); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer mock.Close()
+			ts.handler.polar.baseURL = mock.URL
+			event := &PolarWebhookEvent{Type: EventSubscriptionCreated, Data: json.RawMessage(testSubscriptionJSON)}
+			if err := ts.handler.HandleEventDelivery(ctx, event, testWebhookMsgID); err != nil || calls.Load() != 1 || sends.Load() != 1 {
+				t.Fatalf("reads=%d sends=%d err=%v", calls.Load(), sends.Load(), err)
+			}
+		})
+	}
+}
+
+func TestCronEmailRetryDoesNotRemint(t *testing.T) {
+	for _, failAgain := range []bool{false, true} {
+		c, ts := newTestCron(t)
+		ctx := t.Context()
+		var sends atomic.Int32
+		email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			if sends.Add(1) == 1 || failAgain {
+				w.WriteHeader(http.StatusBadGateway)
+				return
+			}
+			_, _ = w.Write([]byte(`{"id":"ok"}`))
+		}))
+		ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: email.Client(), apiURL: email.URL}
+		sub := testActiveSubscription(testProductID, tierPro)
+		sub.Status = "past_due"
+		if err := ts.handler.processSubscription(ctx, sub); err != nil {
+			t.Fatal(err)
+		}
+		c.tick(ctx)
+		c.tick(ctx)
+		c.tick(ctx)
+		email.Close()
+		got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+		want := "sent"
+		if failAgain {
+			want = "failed"
+		}
+		if err != nil || got == nil || got.LastDeliveryStatus != want || sends.Load() != 2 || countLicenseIssuances(t, ts.db, sub.ID) != 1 {
+			t.Fatalf("retry sends=%d, want two attempts and one issuance ending %s: %v", sends.Load(), want, err)
+		}
+	}
+}
+
+func TestExpiredCheckoutLeavesRefreshQueue(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	sub := testActiveSubscription(testProductID, tierPro)
+	sub.Status = "incomplete_expired"
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	if due, err := ts.db.ListDueForRefresh(ctx, time.Now()); err != nil || len(due) != 0 {
+		t.Fatalf("expired checkout scheduled: %v", err)
+	}
+	sub.Status = "incomplete"
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"incomplete_expired"}`, sub.ID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	c.tick(ctx)
+	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.Status != "incomplete_expired" || got.NextRefreshAt != nil {
+		t.Fatalf("expired checkout kept polling: %v", err)
+	}
+}
+
+func TestLateEmailResultCannotChangeReplacement(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	ent.LastLicenseID = "new"
+	ent.LastDeliveryStatus = cronPending
+	later := time.Now().Add(time.Hour)
+	ent.NextRefreshAt = &later
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{"sent", "failed"} {
+		if err := ts.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, "old", result, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	old := *ent
+	old.LastLicenseID = "old"
+	if err := c.retryDelivery(ctx, &old); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || got == nil || got.LastDeliveryStatus != cronPending || got.LastDeliveryAttemptAt != nil {
+		t.Fatalf("replacement changed: %v", err)
+	}
+}
+
+func TestCronRecoversInterruptedDelivery(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	sub := testActiveSubscription(testProductID, tierPro)
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil {
+		t.Fatalf("load: %v", err)
+	}
+	if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, got.LastLicenseID, cronPending, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	c.tick(ctx)
+	after, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || after == nil || after.LastLicenseID != got.LastLicenseID || after.LastDeliveryStatus != "sent" {
+		t.Fatalf("pending delivery did not recover: %v", err)
+	}
+}
+
+func TestIncompleteCheckoutBacksOff(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	sub := testActiveSubscription(testProductID, tierPro)
+	sub.Status = "incomplete"
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"incomplete"}`, sub.ID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	before := time.Now()
+	c.tick(ctx)
+	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.NextRefreshAt == nil || got.NextRefreshAt.Before(before.Add(cronCheckInterval)) {
+		t.Fatalf("checkout still immediately due: %v", err)
+	}
+}

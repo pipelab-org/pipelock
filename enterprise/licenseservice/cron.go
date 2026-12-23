@@ -70,7 +70,7 @@ func (c *RefreshCron) Run(ctx context.Context) {
 func (c *RefreshCron) tick(ctx context.Context) {
 	now := time.Now()
 
-	due, err := c.db.ListDueForRefresh(ctx, now)
+	due, err := c.db.listRefreshWork(ctx, now, true)
 	if err != nil {
 		c.log.Error().Err(err).Msg("list due for refresh")
 		// Discard any partial results, but still check provider access below.
@@ -84,6 +84,12 @@ func (c *RefreshCron) tick(ctx context.Context) {
 	}
 
 	for _, ent := range due {
+		if ent.NextRefreshAt.After(now) {
+			if err := c.retryDelivery(ctx, ent); err != nil {
+				c.log.Error().Err(err).Msg("retry scheduled license delivery")
+			}
+			continue
+		}
 		if err := c.refreshOne(ctx, ent); err != nil {
 			c.log.Error().Err(err).
 				Str("subscription_id", ent.SubscriptionID).
@@ -98,6 +104,37 @@ func (c *RefreshCron) tick(ctx context.Context) {
 	if c.handler.cfg.ProbePolarWhenIdle && c.handler.polar.LastProviderSuccess().Before(now) {
 		c.probeProvider(ctx)
 	}
+}
+
+const (
+	cronPending = "cron_pending"
+	cronFailed  = "cron_failed"
+)
+
+func (ent *Entitlement) needsCronDelivery() bool {
+	return ent.Status == statusActive && (ent.LastDeliveryStatus == cronPending || ent.LastDeliveryStatus == cronFailed)
+}
+
+// Retry only the scheduled issuance selected at tick start, never its replacement.
+func (c *RefreshCron) retryDelivery(ctx context.Context, ent *Entitlement) error {
+	return c.handler.withSubscriptionLock(ctx, func() error {
+		current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+		if err != nil {
+			return err
+		}
+		if current == nil || current.LastLicenseID != ent.LastLicenseID || !current.needsCronDelivery() {
+			return nil
+		}
+		return c.handler.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
+	})
+}
+
+func recoverableStatus(status string) bool {
+	switch status {
+	case "past_due", "trialing", "incomplete":
+		return true
+	}
+	return false
 }
 
 // probeProvider checks subscription read access. It logs the HTTP status, which
@@ -162,7 +199,14 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			current.Status = sub.Status
 			// Requeue behind work already due.
 			now := time.Now().UTC()
-			if current.NextRefreshAt != nil && current.NextRefreshAt.Before(now) {
+			switch {
+			case sub.Status == statusIncompleteExpired || (current.LastLicenseID == "" && !recoverableStatus(sub.Status)):
+				current.NextRefreshAt = nil
+			case sub.Status == "incomplete" && current.LastLicenseID == "":
+				// Double the age between checks for an abandoned checkout.
+				next := now.Add(max(cronCheckInterval, now.Sub(current.CreatedAt)))
+				current.NextRefreshAt = &next
+			case current.NextRefreshAt != nil && current.NextRefreshAt.Before(now):
 				current.NextRefreshAt = &now
 			}
 			return c.db.Upsert(ctx, current)
@@ -175,7 +219,7 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			Tier:           ent.Tier,
 			Detail:         "cron refresh",
 		})
-		return c.handler.processSubscriptionDeliveryLocked(ctx, sub, "", "")
+		return c.handler.processSubscriptionDeliveryLocked(ctx, sub, "", "", true)
 	})
 }
 
