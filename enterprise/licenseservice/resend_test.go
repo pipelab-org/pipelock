@@ -1088,3 +1088,49 @@ func TestFailedResendPreservesDeliveryOwnership(t *testing.T) {
 		})
 	}
 }
+
+func TestResendAuditsSendEvenWhenStatusCannotCommit(t *testing.T) {
+	for _, fault := range []string{"lock", "write"} {
+		t.Run(fault, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			sub := testActiveSubscription(testProductID, tierPro)
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			ent, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || ent == nil {
+				t.Fatalf("load: %v", err)
+			}
+			if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, cronPending, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Now()
+			email, err := NormalizeEmail(ent.CustomerEmail)
+			if err != nil {
+				t.Fatal(err)
+			}
+			p, err := ts.handler.prepareResend(ctx, sub.ID, email, nil, now)
+			if err != nil || p == nil {
+				t.Fatalf("prepare: %v", err)
+			}
+			rec := recordEmails(t, ts.handler)
+			if fault == "lock" {
+				ts.db.trialSupportLockPath = filepath.Join(t.TempDir(), "missing", "trial-support.lock")
+			} else if _, err := ts.db.db.ExecContext(ctx, `CREATE TRIGGER reject_status BEFORE UPDATE OF last_delivery_status ON entitlements BEGIN SELECT RAISE(ABORT, 'status unavailable'); END`); err != nil {
+				t.Fatal(err)
+			}
+			if err := ts.handler.deliverPreparedResend(ctx, p, now); err == nil {
+				t.Error("missing status persistence error")
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || got == nil || got.LastDeliveryStatus != cronPending {
+				t.Errorf("delivery changed without serialized write: %v", err)
+			}
+			data, err := os.ReadFile(ts.ledger.path)
+			if err != nil || len(rec.all()) != 1 || strings.Count(string(data), "msg_resend_test") != 1 || strings.Contains(string(data), `"event":"`+AuditLicenseResent+`"`) {
+				t.Errorf("expected one provider receipt and no completed resend: %v", err)
+			}
+		})
+	}
+}

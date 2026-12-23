@@ -688,21 +688,32 @@ func (h *WebhookHandler) deliverLicenseEmail(ctx context.Context, ent *Entitleme
 // by the delivery owner and does not fail an already committed issuance.
 func (h *WebhookHandler) sendAndRecordLicense(ctx context.Context, ent *Entitlement, token, tier string, now time.Time, failure string, selfServe bool) (bool, error) {
 	msgID, emailErr := h.email.SendLicenseDelivery(ctx, ent.CustomerEmail, token, tier, string(h.intermediateCert))
+	status := "sent"
 	if emailErr != nil {
-		h.log.Error().Err(emailErr).
-			Str("subscription_id", ent.SubscriptionID).
-			Msg("email delivery failed")
-		if err := h.db.updateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, failure, now, selfServe); err != nil {
-			return false, fmt.Errorf("update delivery status after email failure: %w", err)
-		}
+		status = failure
+		h.log.Error().Err(emailErr).Str("subscription_id", ent.SubscriptionID).Msg("email delivery failed")
 		_ = h.ledger.LogEmailFailed(ent.SubscriptionID, ent.CustomerEmail, emailErr)
-		return false, nil
+	} else {
+		// Record the provider receipt even if the database write fails.
+		_ = h.ledger.LogEmailSent(ent.SubscriptionID, ent.CustomerEmail, msgID)
 	}
-	if err := h.db.UpdateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, "sent", now); err != nil {
-		return false, fmt.Errorf("update delivery status after email success: %w", err)
+
+	// Scheduled and webhook callers already hold the subscription lock.
+	// Self-serve sends run outside it. Serialize just their result with
+	// refresh read-modify-write cycles so a stale row cannot restore a retry.
+	persist := func() error {
+		return h.db.updateDeliveryStatus(ctx, ent.SubscriptionID, ent.LastLicenseID, status, now, selfServe && emailErr != nil)
 	}
-	_ = h.ledger.LogEmailSent(ent.SubscriptionID, ent.CustomerEmail, msgID)
-	return true, nil
+	var err error
+	if selfServe {
+		err = h.withSubscriptionLock(ctx, persist)
+	} else {
+		err = persist()
+	}
+	if err != nil {
+		return false, fmt.Errorf("record license delivery status %s: %w", status, err)
+	}
+	return emailErr == nil, nil
 }
 
 // TrialAccess is the support-facing view of a trial entitlement. It excludes
