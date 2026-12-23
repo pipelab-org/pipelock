@@ -20,7 +20,7 @@ import (
 const (
 	responsePrefix       = 64 << 10
 	responseBaseline     = 150 << 20
-	responseReadFloor    = 16 << 20
+	responseReadFloor    = 22 << 20
 	responseScanCost     = 12
 	responseReadStep     = 1 << 20
 	responseWriteStep    = 8 << 10
