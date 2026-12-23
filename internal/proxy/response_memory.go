@@ -91,7 +91,7 @@ func (q *responseQueue) settle() {
 	// waiting, none can finish and free its bytes, so the oldest goes on.
 	q.reads = slices.DeleteFunc(q.reads, func(w *responseWait) bool {
 		grow := w.size - w.lease.held
-		if grow > q.readLimit-q.readUsed {
+		if grow > q.readRoom(w.size) {
 			if q.busy != 0 {
 				return false
 			}
@@ -103,6 +103,20 @@ func (q *responseQueue) settle() {
 		close(w.ready)
 		return true
 	})
+}
+
+// readRoom is what a buffer of size bytes may still use. Small buffers keep a
+// quarter to themselves, and the response reading past the allowance counts for
+// at most half of it, so slow large downloads always leave room for pages.
+func (q *responseQueue) readRoom(size int64) int64 {
+	room := q.readLimit - q.readUsed
+	if size > responseReadStep {
+		room -= q.readLimit / 4
+	}
+	if q.overflow != nil {
+		room += max(0, q.overflow.held-q.readLimit/2)
+	}
+	return room
 }
 
 // wait queues for size bytes on one allowance and blocks until granted.
@@ -375,8 +389,9 @@ func (b *chargedBody) Read(p []byte) (int, error) {
 		return 0, b.err
 	}
 	p = p[:min(len(p), responsePrefix)]
-	if need := b.have + int64(len(p)); need > b.lease.held {
-		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+need*b.spare/100+responseReadStep); b.err != nil {
+	need := b.have + int64(len(p))
+	if need += need * b.spare / 100; need > b.lease.held {
+		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+responseReadStep); b.err != nil {
 			return 0, b.err
 		}
 	}

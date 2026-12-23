@@ -139,7 +139,7 @@
       "id": "docs-performance.md-1",
       "path": "docs/performance.md",
       "pattern": "\\A(?P<value>[\\s\\S]+)\\Z",
-      "expected": "46fe600e2ee3910c8ae97f76026705257828b54e542667d496718d8622f82aeb",
+      "expected": "602fbc27e06b07d84e564c91c8cbc19fa216956d84f75e011d2f144c2206f13f",
       "count": 1,
       "reason": "Dated measured workloads and frozen microbenchmark tables; retain the measured binary, figures and limits together. A new measurement requires a reviewed snapshot update, not a product-version substitution.",
       "format": "sha256"

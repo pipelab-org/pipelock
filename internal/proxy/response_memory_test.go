@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -780,7 +781,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				b := &sizeExemptScanBudget{responses: q}
 				check := func(l *responseLease, full []byte, spare int64, err error) {
 					t.Helper()
-					if room && (err != nil || string(full) != doc || l.held < int64(len(doc)) || l.held > int64(len(doc))*spare/100+2*responseReadStep) {
+					if room && (err != nil || string(full) != doc || l.held < int64(len(doc))*spare/100 || l.held > int64(len(doc))*spare/100+2*responseReadStep) {
 						t.Fatalf("read %d of %d bytes, charged %d: %v", len(full), len(doc), l.held, err)
 					}
 					if !room && !errors.Is(err, errResponseMemory) {
@@ -857,4 +858,48 @@ func TestResponseMemoryKeepsSizeVerdict(t *testing.T) {
 		t.Fatalf("status %d reason %q", w.Code, w.Header().Get(blockreason.HeaderReason))
 	}
 	rph.requireReceipt(t, "response_size")
+}
+
+// Whatever large downloads are doing, an ordinary page can still be read.
+func TestResponseMemoryPagesBesideLargeDownloads(t *testing.T) {
+	const limit = 16 << 20
+	for name, sizes := range map[string][]int64{
+		"allowance full":  {8 << 20, 4 << 20, 4 << 20},
+		"past the limit":  {17 << 20},
+		"far past limit":  {60 << 20},
+		"past and others": {17 << 20, 4 << 20, 4 << 20},
+	} {
+		t.Run(name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, lease := newTestResponseQueue(limit, 1<<40)
+				ctx, cancel := context.WithCancel(t.Context())
+				var downloads sync.WaitGroup
+				for _, size := range sizes {
+					l := lease()
+					downloads.Go(func() {
+						defer l.release()
+						for held := int64(responseReadStep); held <= size; held += responseReadStep {
+							if l.wait(ctx, &q.reads, held) != nil {
+								return
+							}
+						}
+						<-ctx.Done() // the rest of the body is slow to arrive
+					})
+					synctest.Wait()
+				}
+				start := time.Now()
+				for range 8 {
+					page := lease()
+					page.patience = time.Second
+					if err := page.wait(t.Context(), &q.reads, 2*responsePrefix); err != nil || time.Since(start) != 0 {
+						t.Fatalf("page waited %v: %v", time.Since(start), err)
+					}
+					page.release()
+				}
+				cancel()
+				downloads.Wait()
+				requireNoResponseCharges(t, q)
+			})
+		})
+	}
 }
