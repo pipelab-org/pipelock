@@ -930,9 +930,16 @@ func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
 			s.escalateAirlockForScope(other, config.AirlockTierHard, "test")
 		}, false, false},
 		{"session", func(s *SessionState) {
-			s.RecordScopedSignal(scope, session.SignalBlock, 1)
 			s.EscalateAirlock(config.AirlockTierDrain, "test")
 		}, false, true},
+		{"session with a scored destination", func(s *SessionState) {
+			// The destination has its own lane, which still admits it.
+			s.RecordScopedSignal(scope, session.SignalBlock, 1)
+			s.EscalateAirlock(config.AirlockTierDrain, "test")
+			if tier := airlockTierForScope(s, scope); tier != config.AirlockTierNone {
+				t.Errorf("scored destination tier = %q, want none", tier)
+			}
+		}, false, false},
 		{"operator", func(s *SessionState) {
 			s.ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
 		}, false, true},
@@ -981,18 +988,23 @@ func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
 		}
 	})
 
-	t.Run("capacity closes the new connection and ordinary close frees space", func(t *testing.T) {
+	t.Run("many open connections stay open until the cutoff", func(t *testing.T) {
+		const open = 3000
 		s := &SessionState{airlock: *NewAirlockState()}
-		unregister := s.registerAirlockCancel(scope, func() { t.Error("first connection cancelled") })
-		for range maxAirlockConnections - 1 {
-			s.registerAirlockCancel(scope, func() { t.Error("existing connection cancelled") })
+		cancelled := 0
+		var unregister []func()
+		for range open {
+			unregister = append(unregister, s.registerAirlockCancel(scope, func() { cancelled++ }))
 		}
-		refused := false
-		s.registerAirlockCancel(other, func() { refused = true })()
-		if !refused {
-			t.Fatal("connection without cancellation capacity stayed open")
+		if cancelled != 0 {
+			t.Fatalf("%d connections closed before any cutoff", cancelled)
 		}
-		unregister()
-		s.registerAirlockCancel(other, func() { t.Error("connection refused after capacity freed") })()
+		for _, closed := range unregister[:open/2] {
+			closed()
+		}
+		s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+		if cancelled != open/2 || len(s.airlockConnections) != 0 {
+			t.Fatalf("cancelled %d with %d still tracked, want %d and 0", cancelled, len(s.airlockConnections), open/2)
+		}
 	})
 }

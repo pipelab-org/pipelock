@@ -258,7 +258,9 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 	changed, from, to = lane.SetTierWithProvenance(tier, trigger, airlockSourceTriggers)
 	if changed && airlockCutsConnections(to) {
 		for conn := range s.airlockConnections {
-			if scope == "" || s.admissionAirlockLocked(conn.scope) == lane {
+			// The lane that admits a destination also ends its connections. A
+			// session-wide change leaves a scored destination to its own lane.
+			if s.admissionAirlockLocked(conn.scope) == lane {
 				conn.cancel()
 				delete(s.airlockConnections, conn)
 			}
@@ -430,23 +432,20 @@ func (s *SessionState) airlockTierForScope(scope string) string {
 	return s.admissionAirlockLocked(normalizeAdaptiveScope(scope)).Tier()
 }
 
-// Bound live cancellation state independently from the scored destinations.
-// At capacity a new connection is closed so it cannot outlive a later cutoff.
-const maxAirlockConnections = 1024
-
 type airlockConnection struct {
 	scope  string
 	cancel context.CancelFunc
 }
 
-// registerAirlockCancel tracks a long-lived connection until it closes.
+// registerAirlockCancel tracks a long-lived connection until it closes, so the
+// registry holds one entry per open connection and needs no limit of its own.
 // Registrations keep the destination key, so they follow its lane when it
 // starts scoring. Registration and tier transitions share the session lock.
 func (s *SessionState) registerAirlockCancel(scope string, cancel context.CancelFunc) func() {
 	scope = normalizeAdaptiveScope(scope)
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if airlockCutsConnections(s.admissionAirlockLocked(scope).Tier()) || len(s.airlockConnections) >= maxAirlockConnections {
+	if airlockCutsConnections(s.admissionAirlockLocked(scope).Tier()) {
 		cancel()
 		return func() {}
 	}
