@@ -3237,12 +3237,7 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 	} else {
 		defer memory.release()
 	}
-	defer func() {
-		if memory.queue != nil {
-			memory.resize(max(0, resp.ContentLength))
-		}
-	}()
-	memory.continuation = max(int64(responseBodyLimit), sizeExemptScanCeiling(admittedScanLimit), sizeExemptScanCeiling(cfg.ResponseScanning.SizeExemptScanMaxBytes))
+	defer memory.finishScan()
 	readBuffered := func(limit int64) ([]byte, error) {
 		body, err := rp.sizeExemptScanBudget.readResponse(resp.Request.Context(), resp, limit, cfg, memory)
 		if errors.Is(err, errResponseMemory) {
@@ -3853,7 +3848,7 @@ responseScanning:
 	// requests) and ensures response scanning cannot be bypassed by size.
 	var structured *structuredResponseInspection
 	if len(body) > maxBytes && !shieldOnly && !structuredEncodingBlocked && !revRespSizeExempt {
-		full, inspection, release := rp.sizeExemptScanBudget.readStructuredResponse(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes))
+		full, inspection, release := rp.sizeExemptScanBudget.readStructuredAdmitted(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes), memory)
 		if inspection == nil && requestClientCanceled(resp.Request.Context()) {
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
@@ -3869,7 +3864,7 @@ responseScanning:
 	if structured == nil && len(body) > maxBytes && shieldOnly && revRespSizeExempt {
 		var scanFailure *sizeExemptResponseReadError
 		var releaseSizeExemptScan sizeExemptScanRelease
-		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readBoundedSizeExemptResponse(revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{})
+		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 		if scanFailure != nil {
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
@@ -3988,7 +3983,7 @@ responseScanning:
 			}
 			var scanFailure *sizeExemptResponseReadError
 			var releaseSizeExemptScan sizeExemptScanRelease
-			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readBoundedSizeExemptResponse(revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{})
+			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 			if scanFailure != nil {
 				if err := closeResponseAfterReadError(); err != nil {
 					return err

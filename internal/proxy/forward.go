@@ -3306,7 +3306,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// truncated-then-forwarded: that would emit an apparently-successful,
 		// scanned response that is not the upstream response (corrupted JSON /
 		// HTML / model output), which violates fail-closed in spirit.
-		memory := responseLease{continuation: max(sizeExemptScanCeiling(admittedScanLimit), sizeExemptScanCeiling(cfg.ResponseScanning.SizeExemptScanMaxBytes))}
+		var memory responseLease
 		defer memory.release()
 		respBody, readErr := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
 		if errors.Is(readErr, errResponseMemory) {
@@ -3340,7 +3340,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxBytes && !budgetLimited && !structuredEncodingBlocked && !fwdRespSizeExempt {
-			full, inspection, release := p.sizeExemptScanBudget.readStructuredResponse(r.Context(), respBody, resp.Body, cfg, maxBytes)
+			full, inspection, release := p.sizeExemptScanBudget.readStructuredAdmitted(r.Context(), respBody, resp.Body, cfg, maxBytes, &memory)
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), p.logger, actx, r.Context().Err())
 				if !p.v3ReceiptsEnabled() {
@@ -3423,6 +3423,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						copyResponseHeaders(w.Header(), resp.Header)
 						w.WriteHeader(resp.StatusCode)
+						memory.finishScan()
 						written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = written
@@ -3463,7 +3464,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 					var scanFailure *sizeExemptResponseReadError
 					var releaseSizeExemptScan sizeExemptScanRelease
-					respBody, releaseSizeExemptScan, scanFailure = p.sizeExemptScanBudget.readBoundedSizeExemptResponse(fwdRespHost, respBody, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(cfg, resp.Header, false))
+					respBody, releaseSizeExemptScan, scanFailure = p.sizeExemptScanBudget.readSizeExemptAdmitted(r.Context(), fwdRespHost, respBody, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(cfg, resp.Header, false), &memory)
 					if scanFailure != nil {
 						if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 							logRequestFailure(r.Context(), p.logger, actx, scanFailure.Err)
@@ -3938,7 +3939,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} // end ResponseScanningEnabled
 
-		memory.resize(int64(len(respBody)))
+		memory.finishScan()
 		// Scan passed - now copy upstream headers and write response.
 		copyResponseHeaders(w.Header(), resp.Header)
 		// The final buffered representation has a known length (including any

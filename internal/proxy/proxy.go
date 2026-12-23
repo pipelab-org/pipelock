@@ -7584,7 +7584,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if delivery, ok := w.(*v3DeliveryWriter); ok && fetchReceipt != nil {
 		delivery.admissionID = fetchReceipt.admissionID
 	}
-	memory.resize(int64(len(content)))
+	memory.finishScan()
 	writeErr := encodeJSON(w, http.StatusOK, FetchResponse{
 		URL:           displayURL,
 		Agent:         agent,

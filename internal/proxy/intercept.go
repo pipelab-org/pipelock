@@ -3107,7 +3107,7 @@ func newInterceptHandler(
 		}
 
 		// Buffer response for scanning (scan-then-send, fail-closed).
-		memory := responseLease{continuation: max(sizeExemptScanCeiling(admittedScanLimit), sizeExemptScanCeiling(ic.Config.ResponseScanning.SizeExemptScanMaxBytes))}
+		var memory responseLease
 		defer memory.release()
 		respBody, readErr := interceptSizeExemptScanBudget(ic).readResponse(r.Context(), resp, maxResp, ic.Config, &memory)
 		if errors.Is(readErr, errResponseMemory) {
@@ -3150,7 +3150,7 @@ func newInterceptHandler(
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxResp && !structuredEncodingBlocked && !isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains) {
-			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredResponse(r.Context(), respBody, resp.Body, ic.Config, maxResp)
+			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredAdmitted(r.Context(), respBody, resp.Body, ic.Config, maxResp, &memory)
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
 				writeClientCanceled(w)
@@ -3211,6 +3211,7 @@ func newInterceptHandler(
 					if flushIssuedRedirect() {
 						return
 					}
+					memory.finishScan()
 					written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
 					// Account before outcome emission on both copy success and failure.
 					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
@@ -3244,7 +3245,7 @@ func newInterceptHandler(
 				}
 				var scanFailure *sizeExemptResponseReadError
 				var releaseSizeExemptScan sizeExemptScanRelease
-				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readBoundedSizeExemptResponse(ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true))
+				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readSizeExemptAdmitted(r.Context(), ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true), &memory)
 				if scanFailure != nil {
 					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
@@ -3785,7 +3786,7 @@ func newInterceptHandler(
 			responseScanExempt:    interceptRespExempt,
 			authenticatedArtifact: interceptAuthenticatedArtifact,
 		})
-		memory.resize(int64(len(respBody)))
+		memory.finishScan()
 		resourceDelivery.begin(ic, resp, respBody, issuerProof)
 		// Follow-ups can start when Location headers become visible, before
 		// body completion. Register notification before either is delivered.

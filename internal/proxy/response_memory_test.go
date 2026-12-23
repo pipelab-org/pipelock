@@ -10,78 +10,251 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-func TestResponseMemoryQueue(t *testing.T) {
+func newTestResponseQueue(reads, scans int64) (*responseQueue, func() *responseLease) {
+	q := &responseQueue{readLimit: reads, scanLimit: scans}
+	return q, func() *responseLease { return &responseLease{queue: q} }
+}
+
+func requireNoResponseCharges(t *testing.T, q *responseQueue) {
+	t.Helper()
+	if q.readUsed != 0 || q.scanUsed != 0 || q.busy != 0 || len(q.reads) != 0 || len(q.scans) != 0 {
+		t.Fatalf("leaked: reads %d scans %d busy %d waiting %d/%d", q.readUsed, q.scanUsed, q.busy, len(q.reads), len(q.scans))
+	}
+}
+
+func TestResponseMemoryScansRunInOrder(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		q := &responseQueue{limit: 10}
-		var holder, first, second responseLease
-		if err := holder.acquire(t.Context(), q, 20); err != nil {
-			t.Fatal(err)
+		const unit = responsePrefix + 1
+		q, lease := newTestResponseQueue(0, 2*unit*responseScanCost)
+		huge, big, small := lease(), lease(), lease()
+		if err := huge.scan(t.Context(), 5*unit); err != nil {
+			t.Fatal("a scan larger than the allowance must run when it is alone", err)
 		}
-		holder.resize(4)
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		a, b := make(chan error, 1), make(chan error, 1)
-		go func() { a <- first.acquire(ctx, q, 8) }()
+		bigDone, smallDone := make(chan error, 1), make(chan error, 1)
+		go func() { bigDone <- big.scan(t.Context(), 2*unit) }()
 		synctest.Wait()
-		go func() { b <- second.acquire(t.Context(), q, 5) }()
+		go func() { smallDone <- small.scan(t.Context(), unit) }()
 		synctest.Wait()
-		if len(q.waiting) != 2 || q.used != 4 {
-			t.Fatal("smaller waiter passed head")
+		if len(q.scans) != 2 {
+			t.Fatalf("%d scans waiting, want 2", len(q.scans))
 		}
-		cancel()
-		if !errors.Is(<-a, errResponseMemory) {
-			t.Fatal("missing refusal")
+		if err := lease().scan(t.Context(), responsePrefix); err != nil {
+			t.Fatal("a small body waited", err)
 		}
-		if err := <-b; err != nil {
-			t.Fatal(err)
+		huge.finishScan()
+		synctest.Wait()
+		if len(bigDone) != 1 || len(smallDone) != 0 {
+			t.Fatal("a later scan passed the head of the line")
 		}
-		if q.used != 9 {
-			t.Fatalf("used %d", q.used)
+		big.release()
+		synctest.Wait()
+		if len(smallDone) != 1 {
+			t.Fatal("scan not granted once room was free")
 		}
+		small.release()
+		huge.release()
+		requireNoResponseCharges(t, q)
+	})
+}
+
+func TestResponseMemoryReadersNeverDeadlock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, lease := newTestResponseQueue(10, 0)
+		first, second, third := lease(), lease(), lease()
+		for _, l := range []*responseLease{first, second} {
+			if err := l.wait(t.Context(), &q.reads, 5); err != nil {
+				t.Fatal(err)
+			}
+		}
+		done := make(chan string, 3)
+		grow := func(name string, l *responseLease, size int64) {
+			if err := l.wait(t.Context(), &q.reads, size); err != nil {
+				t.Error(name, err)
+			}
+			done <- name
+		}
+		go grow("first", first, 9)
+		synctest.Wait()
+		if len(done) != 0 {
+			t.Fatal("read beyond the allowance while another response could finish")
+		}
+		// Every holder now waits for room only another holder could free.
+		go grow("second", second, 9)
+		synctest.Wait()
+		if len(done) != 1 || <-done != "first" {
+			t.Fatal("the oldest reader must continue when all of them wait")
+		}
+		first.release()
+		synctest.Wait()
+		if len(done) != 1 || <-done != "second" {
+			t.Fatal("the second reader must follow")
+		}
+		// A body that fits passes one that doesn't.
+		blocked, stop := context.WithCancel(t.Context())
+		refused := make(chan error, 1)
+		go func() { refused <- third.wait(blocked, &q.reads, 8) }()
+		synctest.Wait()
+		small := lease()
+		if err := small.wait(t.Context(), &q.reads, 1); err != nil || q.readUsed != 10 {
+			t.Fatal("small body stuck behind a large one", err, q.readUsed)
+		}
+		stop()
+		if err := <-refused; !errors.Is(err, context.Canceled) {
+			t.Fatalf("client disconnect reported as %v", err)
+		}
+		// Giving up on more room keeps what is already held.
+		second.patience = time.Second
+		if err := second.wait(t.Context(), &q.reads, 20); !errors.Is(err, errResponseMemory) || q.busy != 2 || q.readUsed != 10 {
+			t.Fatal("refusal", err, q.busy, q.readUsed)
+		}
+		small.release()
 		second.release()
-		holder.release()
-		if q.used != 0 {
-			t.Fatal("leaked charge")
+		third.release()
+		requireNoResponseCharges(t, q)
+	})
+}
+
+// A response still arriving must not hold the scan allowance other bodies need.
+func TestResponseMemorySlowDownloadLeavesRoomToScan(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		q, _ := newTestResponseQueue(1<<20, responsePrefix)
+		b := &sizeExemptScanBudget{responses: q}
+		cfg := config.Defaults()
+		pr, pw := io.Pipe()
+		slow := &responseLease{}
+		done := make(chan error, 1)
+		go func() {
+			_, err := b.readResponse(t.Context(), &http.Response{Body: pr, ContentLength: 10 << 20}, 10<<20, cfg, slow)
+			done <- err
+		}()
+		if _, err := pw.Write(make([]byte, 3*responsePrefix)); err != nil {
+			t.Fatal(err)
 		}
+		synctest.Wait()
+		start := time.Now()
+		page := &responseLease{}
+		data := bytes.Repeat([]byte("a"), 2*responsePrefix)
+		body, err := b.readResponse(t.Context(), &http.Response{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: -1}, 10<<20, cfg, page)
+		if err != nil || !bytes.Equal(body, data) || time.Since(start) != 0 {
+			t.Fatalf("page waited %v behind a slow download: %v", time.Since(start), err)
+		}
+		page.release()
+		_ = pw.CloseWithError(io.ErrUnexpectedEOF)
+		if err := <-done; !errors.Is(err, io.ErrUnexpectedEOF) {
+			t.Fatal(err)
+		}
+		slow.release()
+		requireNoResponseCharges(t, q)
 	})
 }
 
 func TestResponseMemoryRead(t *testing.T) {
-	const large = responsePrefix + 100
+	const large = 5*responsePrefix + 100
 	for _, tc := range []struct {
-		name           string
-		size, declared int
-		fail           bool
+		name                  string
+		size, declared, limit int64
 	}{
-		{"small", responsePrefix, -1, false}, {"known", large, large, false}, {"chunked", large, -1, false}, {"short", large, large + 1, true}, {"overrun", large, large - 1, true},
+		{"small", responsePrefix, -1, 2 * large},
+		{"declared", large, large, 2 * large},
+		{"chunked", large, -1, 2 * large},
+		{"declared is stale and long", large, large + 1, 2 * large},
+		{"declared is stale and short", large, 2*responsePrefix + 1, 2 * large},
+		{"at the cap", large, -1, large},
+		{"over the cap", 2 * large, -1, large},
+		{"over the cap declared", 2 * large, 2 * large, large},
+		{"cap below the free prefix", large, large, 100},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			q := &responseQueue{limit: 1}
-			old := processResponses.Swap(q)
-			defer processResponses.Store(old)
+			q, _ := newTestResponseQueue(1, 1)
 			b := sizeExemptScanBudget{responses: q}
 			var l responseLease
-			defer l.release()
-			data := bytes.Repeat([]byte("a"), tc.size)
-			resp := &http.Response{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: int64(tc.declared)}
-			if tc.declared < 0 {
-				resp.TransferEncoding = []string{"chunked"}
+			data := make([]byte, tc.size)
+			for i := range data {
+				data[i] = byte(i * 31 >> 3)
 			}
-			body, err := b.readResponse(t.Context(), resp, large+10, config.Defaults(), &l)
-			if (err != nil) != tc.fail || !tc.fail && !bytes.Equal(body, data) {
-				t.Fatalf("len %d error %v", len(body), err)
+			resp := &http.Response{Body: io.NopCloser(bytes.NewReader(data)), ContentLength: tc.declared}
+			body, err := b.readResponse(t.Context(), resp, tc.limit, config.Defaults(), &l)
+			if want := data[:min(tc.size, tc.limit+1)]; err != nil || !bytes.Equal(body, want) {
+				t.Fatalf("read %d bytes, want %d: %v", len(body), len(want), err)
 			}
-			if (q.used > 0) != (tc.size > responsePrefix) {
-				t.Fatalf("charge %d", q.used)
+			charged := int64(len(body)) > responsePrefix
+			if (q.scanUsed == int64(len(body))*responseScanCost) != charged || charged && l.held < int64(len(body)) {
+				t.Fatalf("scan charge %d body charge %d for %d bytes", q.scanUsed, l.held, len(body))
 			}
+			l.release()
+			requireNoResponseCharges(t, q)
+		})
+	}
+}
+
+func TestResponseMemoryContinuations(t *testing.T) {
+	const size = 2 * responsePrefix
+	doc := `{"data":"` + strings.Repeat("garden ", size/7) + `"}`
+	for _, refuse := range []string{"", "timeout", "disconnect"} {
+		t.Run("refuse="+refuse, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				q, lease := newTestResponseQueue(1<<20, 1)
+				b := &sizeExemptScanBudget{responses: q}
+				cfg := config.Defaults()
+				ctx, cancel := context.WithCancel(t.Context())
+				defer cancel()
+				var other responseLease
+				if refuse != "" {
+					other.queue = q
+					if err := other.scan(t.Context(), size); err != nil {
+						t.Fatal(err)
+					}
+				}
+				reach := func() *responseLease {
+					l := lease()
+					l.patience = time.Second
+					if refuse == "disconnect" {
+						l.patience = 0
+						time.AfterFunc(time.Second, cancel)
+					}
+					return l
+				}
+				l := reach()
+				full, view, release := b.readStructuredAdmitted(ctx, nil, strings.NewReader(doc), cfg, size, l)
+				if refuse == "" && (view == nil || string(full) != doc || l.scanning != int64(len(doc))*responseScanCost) || refuse != "" && view != nil {
+					t.Fatalf("structured view %v scan charge %d", view != nil, l.scanning)
+				}
+				release()
+				l.release()
+				l = reach()
+				full, release, failure := b.readSizeExemptAdmitted(ctx, "downloads.vendor.example", nil, strings.NewReader(doc), 0, 0, sizeRemedies{}, l)
+				switch refuse {
+				case "":
+					if failure != nil || string(full) != doc || l.scanning != int64(len(doc))*responseScanCost {
+						t.Fatal("size-exempt body", failure, l.scanning)
+					}
+				case "timeout":
+					if failure == nil || failure.Kind != sizeExemptReadFailureInflight || failure.Reason != responseMemoryReason {
+						t.Fatal("size-exempt refusal", failure)
+					}
+				default:
+					if failure == nil || !errors.Is(failure.Err, context.Canceled) {
+						t.Fatal("size-exempt disconnect", failure)
+					}
+				}
+				release()
+				l.release()
+				other.release()
+				requireNoResponseCharges(t, q)
+				if b.inflightBytes.Load() != 0 {
+					t.Fatal("leaked size-exempt reservation")
+				}
+			})
 		})
 	}
 }
@@ -102,7 +275,7 @@ func TestResponseMemoryDelivery(t *testing.T) {
 			q := &responseQueue{}
 			old := processResponses.Swap(q)
 			defer processResponses.Store(old)
-			const length = responsePrefix + 10
+			const length = 4 * responsePrefix
 			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/plain")
 				_, _ = w.Write(bytes.Repeat([]byte("x"), length))
@@ -112,9 +285,9 @@ func TestResponseMemoryDelivery(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
 			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/fetch?url="+origin.URL, nil)
-			var held int64
+			var held, scanning int64
 			w := &interruptedDelivery{ResponseRecorder: httptest.NewRecorder(), interrupt: func() {
-				held = q.used
+				held, scanning = q.readUsed, q.scanUsed
 				if mode == "panic" {
 					panic(http.ErrAbortHandler)
 				}
@@ -134,22 +307,26 @@ func TestResponseMemoryDelivery(t *testing.T) {
 				}()
 				h.ServeHTTP(w, req)
 			}()
-			if held != length || q.used != 0 {
-				t.Fatalf("charge during delivery %d, after %d", held, q.used)
+			if held < length || scanning != 0 {
+				t.Fatalf("delivery held body charge %d, scan charge %d", held, scanning)
 			}
+			requireNoResponseCharges(t, q)
 		})
 	}
 }
 
 func TestResponseMemoryRefusal(t *testing.T) {
-	for _, surface := range []string{"fetch", "forward", "intercept", "reverse"} {
+	for _, surface := range []string{"fetch", "forward", "intercept", "reverse", "forward while reading"} {
 		t.Run(surface, func(t *testing.T) {
-			q := &responseQueue{used: 1, limit: 1}
+			q := &responseQueue{busy: 1, readLimit: 1 << 20, scanUsed: 1, scanLimit: 1}
+			if surface == "forward while reading" {
+				q = &responseQueue{busy: 1, readUsed: 1, readLimit: 1}
+			}
 			old := processResponses.Swap(q)
 			defer processResponses.Store(old)
 			handler := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "text/plain")
-				_, _ = w.Write(bytes.Repeat([]byte("a"), responsePrefix+1))
+				_, _ = w.Write(bytes.Repeat([]byte("a"), 4*responsePrefix))
 			})
 			configure := func(cfg *config.Config) {
 				cfg.FetchProxy.TimeoutSeconds = 1
@@ -214,54 +391,52 @@ func TestResponseMemoryRefusal(t *testing.T) {
 				t.Fatalf("status %d headers %v body %.120s error %v", resp.StatusCode, resp.Header, data, err)
 			}
 			check()
-			if q.used != 1 || len(q.waiting) != 0 {
-				t.Fatal("refusal leaked a charge or waiter")
+			q.busy--
+			if q.readUsed+q.scanUsed != 1 {
+				t.Fatal("refusal leaked a charge")
 			}
+			q.readUsed, q.scanUsed = 0, 0
+			requireNoResponseCharges(t, q)
 		})
 	}
 }
 
-func TestResponseMemoryShutdownAndReload(t *testing.T) {
+func TestResponseMemoryLimitAndShutdown(t *testing.T) {
+	old := processResponses.Load()
+	defer processResponses.Store(old)
+	for _, tc := range []struct{ limit, reads, scans int64 }{
+		{responseBaseline + 400<<20, 100 << 20, 300 << 20},
+		{responseBaseline + 10<<20, responseReadFloor, 2 << 20},
+		{1 << 20, responseReadFloor, 0},
+	} {
+		SetResponseMemoryLimit(t.Context(), tc.limit)
+		if q := processResponses.Load(); q.readLimit != tc.reads || q.scanLimit != tc.scans {
+			t.Fatalf("limit %d gave %d for reads and %d for scans", tc.limit, q.readLimit, q.scanLimit)
+		}
+	}
 	synctest.Test(t, func(t *testing.T) {
 		stop := make(chan struct{})
-		q := &responseQueue{limit: responsePrefix, stop: stop}
-		b := sizeExemptScanBudget{responses: q}
-		const length = responsePrefix + 1
-		data := bytes.Repeat([]byte("x"), length)
-		read := func(l *responseLease, n int, limit int64) error {
-			resp := &http.Response{Body: io.NopCloser(bytes.NewReader(data[:n])), ContentLength: int64(n)}
-			_, err := b.readResponse(t.Context(), resp, limit, config.Defaults(), l)
-			return err
-		}
-		var holder, waiter, small responseLease
-		if err := read(&holder, length, length); err != nil {
+		q, lease := newTestResponseQueue(1, 1)
+		q.stop = stop
+		holder, waiter := lease(), lease()
+		if err := holder.scan(t.Context(), responsePrefix+1); err != nil {
 			t.Fatal(err)
 		}
-		// A new cap applies to later reads only. The first scan remains charged.
 		result := make(chan error, 1)
-		go func() { result <- read(&waiter, length, 2*length) }()
+		go func() { result <- waiter.scan(t.Context(), responsePrefix+1) }()
 		synctest.Wait()
-		if len(q.waiting) != 1 || q.used != length*responseScanCost {
-			t.Fatal("outstanding scan lost on cap change")
-		}
-		if err := read(&small, 128, length); err != nil || small.queue != nil {
-			t.Fatal("small read queued")
-		}
-		holder.resize(length)
-		if q.used != length {
-			t.Fatal("slow delivery retained scan charge")
-		}
 		close(stop)
-		synctest.Wait()
-		if len(result) == 0 {
-			t.Fatal("waiter still queued before timeout")
+		if err := <-result; !errors.Is(err, errResponseMemory) {
+			t.Fatal("shutdown did not wake the waiter", err)
 		}
-		if !errors.Is(<-result, errResponseMemory) {
-			t.Fatal("shutdown did not wake waiter")
+		// The upstream request's own deadline also ends a wait.
+		q.stop = nil
+		waiter.deadline = time.Now().Add(time.Second)
+		if err := waiter.scan(t.Context(), responsePrefix+1); !errors.Is(err, errResponseMemory) {
+			t.Fatal("request deadline ignored", err)
 		}
 		holder.release()
-		if q.used != 0 || len(q.waiting) != 0 {
-			t.Fatal("leak after shutdown")
-		}
+		waiter.release()
+		requireNoResponseCharges(t, q)
 	})
 }
