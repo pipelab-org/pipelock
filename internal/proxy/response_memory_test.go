@@ -1057,3 +1057,25 @@ func TestResponseMemoryContinuationChargesPrefixCopy(t *testing.T) {
 type readerFunc func([]byte) (int, error)
 
 func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
+
+func TestPacedWriterReportsShortWrites(t *testing.T) {
+	for _, accept := range []int{0, 3} {
+		armed := false
+		w := &pacedWriter{
+			ResponseWriter: &shortResponseWriter{ResponseWriter: httptest.NewRecorder(), accept: accept},
+			before:         func() { armed = true },
+			after:          func() { armed = false },
+		}
+		n, err := w.Write([]byte("example"))
+		if n != accept || !errors.Is(err, io.ErrShortWrite) || armed {
+			t.Fatalf("accept %d: wrote %d, deadline armed = %t, err = %v", accept, n, armed, err)
+		}
+	}
+}
+
+type shortResponseWriter struct {
+	http.ResponseWriter
+	accept int
+}
+
+func (w *shortResponseWriter) Write([]byte) (int, error) { return w.accept, nil }
