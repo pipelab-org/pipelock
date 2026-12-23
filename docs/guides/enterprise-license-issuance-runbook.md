@@ -30,9 +30,23 @@ Do not roll back to a worker that reserves founding slots before checking termin
 
 Use a rollback build that compares refresh timestamps as instants, even if every scheduled subscription is active. This version writes UTC timestamps. An older worker comparing stored timestamps as text against its local clock can renew too early or delay a revocation check when the offsets differ. Verify due times against the stored offsets before switching workers.
 
-If the refresh job issued a license but delivery stopped at `cron_pending` or `cron_failed`, the next pass retries the same license while it remains current, active and unexpired. A second email failure leaves `failed`. Check the delivery log before requesting a resend. An interrupted send may have reached the recipient before the service recorded the result.
+For `cron_pending` and `cron_failed`, the refresh job reads Polar again before sending email. A failed read leaves the retry pending. A terminal response revokes the license. If Polar still reports the same active grant and the current signing certificate covers the unexpired license, the job retries that license even when renewal is already due. A changed grant or an expired license goes through normal issuance checks. A second email failure leaves `failed`. Check the delivery log before requesting a resend. An interrupted send may have reached the recipient before the service recorded the result.
 
-Before rolling back to a worker that refreshes only active subscriptions, check for scheduled rows with an intermediate status. The older worker skips those rows even though it can open the database. Keep a worker that supports intermediate rechecks until those rows are reconciled. If rollback is unavoidable, monitor terminal webhooks and reconcile outstanding subscriptions against Polar during the gap. Confirm that ended licenses appear on the signed revocation list. Restoring the newer worker resumes pending checks but cannot undo earlier use.
+When the signing certificate expires within the 15-day renewal window, a new license can already be due for renewal. The job keeps checking Polar but skips a duplicate grant with the same expiration. Verify that renewal extends the expiration after switching to a longer-lived signing certificate.
+
+Run this read-only query on the entitlement database at handoff. If it returns rows, do not switch to a worker that cannot process them. Reconcile the rows or retain a compatible worker. Repeat the check after the last write from the outgoing worker.
+
+```sql
+SELECT status, last_delivery_status, COUNT(*) AS outstanding
+FROM entitlements
+WHERE (next_refresh_at IS NOT NULL AND status <> 'active')
+   OR (status = 'active' AND last_delivery_status IN ('cron_pending', 'cron_failed'))
+GROUP BY status, last_delivery_status;
+```
+
+Before rollback, check for `cron_pending` and `cron_failed` even on active rows with future refresh times. Keep a worker that handles these markers until each delivery is confirmed or reconciled. A worker that selects only overdue renewals can leave customers waiting until the next renewal.
+
+Check for scheduled rows with an intermediate status before switching to a worker that refreshes only active subscriptions. The older worker skips those rows even though it can open the database. Keep a worker that supports intermediate rechecks until those rows are reconciled. If rollback is unavoidable, monitor terminal webhooks and reconcile outstanding subscriptions against Polar during the gap. Confirm that ended licenses appear on the signed revocation list. Restoring the newer worker resumes pending checks but cannot undo earlier use.
 
 The advisory Founding Pro count includes subscriptions with a recorded slot reservation. A mapped founding subscription reserves a slot on an active or terminal delivery, including a first delivery marked canceled, revoked or unpaid. An intermediate first delivery such as `past_due` does not count until a reservation is recorded. A slot stays reserved for that subscription ID. The count does not establish payment or license issuance. Look for `terminal founding reservation` in the `subscription_ended` audit entry and `founding_cap_hit` if the reservation exceeded the cap. An unmapped terminal record alone reserves no slot.
 

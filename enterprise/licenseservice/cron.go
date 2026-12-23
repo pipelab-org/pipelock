@@ -84,12 +84,6 @@ func (c *RefreshCron) tick(ctx context.Context) {
 	}
 
 	for _, ent := range due {
-		if ent.NextRefreshAt.After(now) {
-			if err := c.retryDelivery(ctx, ent); err != nil {
-				c.log.Error().Err(err).Msg("retry scheduled license delivery")
-			}
-			continue
-		}
 		if err := c.refreshOne(ctx, ent); err != nil {
 			c.log.Error().Err(err).
 				Str("subscription_id", ent.SubscriptionID).
@@ -113,20 +107,6 @@ const (
 
 func (ent *Entitlement) needsCronDelivery() bool {
 	return ent.Status == statusActive && (ent.LastDeliveryStatus == cronPending || ent.LastDeliveryStatus == cronFailed)
-}
-
-// Retry only the scheduled issuance selected at tick start, never its replacement.
-func (c *RefreshCron) retryDelivery(ctx context.Context, ent *Entitlement) error {
-	return c.handler.withSubscriptionLock(ctx, func() error {
-		current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
-		if err != nil {
-			return err
-		}
-		if current == nil || current.LastLicenseID != ent.LastLicenseID || !current.needsCronDelivery() {
-			return nil
-		}
-		return c.handler.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
-	})
 }
 
 func recoverableStatus(status string) bool {
@@ -192,7 +172,7 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			current.Status = sub.Status
 			return c.handler.persistEnded(ctx, current, "", "")
 		}
-		if !sameSubscriptionSnapshot(current, ent) {
+		if !sameSubscriptionSnapshot(current, ent) || (ent.needsCronDelivery() && !current.needsCronDelivery()) {
 			return nil
 		}
 		if sub.Status != statusActive {
@@ -206,10 +186,16 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 				// Double the age between checks for an abandoned checkout.
 				next := now.Add(max(cronCheckInterval, now.Sub(current.CreatedAt)))
 				current.NextRefreshAt = &next
-			case current.NextRefreshAt != nil && current.NextRefreshAt.Before(now):
+			case current.NextRefreshAt != nil:
 				current.NextRefreshAt = &now
 			}
 			return c.db.Upsert(ctx, current)
+		}
+
+		// A delivery retry must pass the same provider and local checks as
+		// renewal. A changed grant goes through the normal issuance path.
+		if handled, err := c.reuseScheduledLicense(ctx, current, sub); handled || err != nil {
+			return err
 		}
 
 		_ = c.ledger.Log(AuditEntry{
@@ -221,6 +207,32 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 		})
 		return c.handler.processSubscriptionDeliveryLocked(ctx, sub, "", "", true)
 	})
+}
+
+// Called under the subscription lock after an active Polar read. An
+// intermediate expiring inside the renewal window can make a license due
+// immediately. Do not keep minting identical grants with the same expiry.
+func (c *RefreshCron) reuseScheduledLicense(ctx context.Context, current *Entitlement, sub *PolarSubscription) (bool, error) {
+	now := time.Now()
+	if current.Status != statusActive || current.LastLicenseID == "" || current.LastLicenseExpiresAt == nil || !now.Before(*current.LastLicenseExpiresAt) {
+		return false, nil
+	}
+	grant, err := c.handler.subscriptionToEntitlement(sub)
+	if err != nil {
+		return false, err
+	}
+	if !c.handler.isIdempotent(grant, current) || grant.CustomerEmail != current.CustomerEmail || grant.Org != current.Org {
+		return false, nil
+	}
+	im, err := c.handler.verifiedIntermediateAt(now)
+	if err != nil {
+		return false, fmt.Errorf("verify intermediate before scheduled delivery: %w", err)
+	}
+	limit := time.Unix(im.Payload.NotAfter, 0)
+	if current.needsCronDelivery() && !current.LastLicenseExpiresAt.After(limit) {
+		return true, c.handler.resendSubscriptionIfNeeded(ctx, current.SubscriptionID)
+	}
+	return current.LastLicenseExpiresAt.Equal(limit), nil
 }
 
 // SQLite timestamps alone cannot distinguish renewals within the same second.

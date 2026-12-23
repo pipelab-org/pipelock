@@ -1005,7 +1005,7 @@ func TestLateEmailResultCannotChangeReplacement(t *testing.T) {
 	}
 	old := *ent
 	old.LastLicenseID = "old"
-	if err := c.retryDelivery(ctx, &old); err != nil {
+	if err := c.refreshOne(ctx, &old); err != nil {
 		t.Fatal(err)
 	}
 	got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
@@ -1053,5 +1053,151 @@ func TestIncompleteCheckoutBacksOff(t *testing.T) {
 	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
 	if err != nil || got == nil || got.NextRefreshAt == nil || got.NextRefreshAt.Before(before.Add(cronCheckInterval)) {
 		t.Fatalf("checkout still immediately due: %v", err)
+	}
+}
+
+func TestScheduledRetryRequiresCurrentPolarDecision(t *testing.T) {
+	for _, status := range []string{statusCanceled, "past_due", "unavailable", "replaced", "delivered"} {
+		t.Run(status, func(t *testing.T) {
+			c, ts := newTestCron(t)
+			ctx := t.Context()
+			sub := testActiveSubscription(testProductID, tierPro)
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			ent, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || ent == nil {
+				t.Fatalf("load: %v", err)
+			}
+			if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, cronFailed, time.Now()); err != nil {
+				t.Fatal(err)
+			}
+			var sends, reads atomic.Int32
+			email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				sends.Add(1)
+				_, _ = w.Write([]byte(`{"id":"ok"}`))
+			}))
+			defer email.Close()
+			ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: email.Client(), apiURL: email.URL}
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				reads.Add(1)
+				switch status {
+				case "unavailable":
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				case "replaced":
+					ent.LastLicenseID = "replacement"
+					ent.LastDeliveryStatus = cronPending
+					if err := ts.db.Upsert(ctx, ent); err != nil {
+						t.Error(err)
+					}
+				case "delivered":
+					if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, "sent", time.Now()); err != nil {
+						t.Error(err)
+					}
+				default:
+					sub.Status = status
+				}
+				if err := json.NewEncoder(w).Encode(sub); err != nil {
+					t.Error(err)
+				}
+			}))
+			defer mock.Close()
+			ts.handler.polar.baseURL = mock.URL
+			c.tick(ctx)
+			got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+			if err != nil || got == nil || reads.Load() != 1 || sends.Load() != 0 || countLicenseIssuances(t, ts.db, sub.ID) != 1 {
+				t.Fatalf("reads %d sends %d, want one read and no delivery or issuance: %v", reads.Load(), sends.Load(), err)
+			}
+			switch status {
+			case statusCanceled:
+				if got.Status != statusCanceled || got.NextRefreshAt != nil {
+					t.Fatal("terminal retry not persisted")
+				}
+			case "past_due":
+				if got.Status != status || got.NextRefreshAt == nil || got.NextRefreshAt.After(time.Now()) {
+					t.Fatal("lost intermediate recheck")
+				}
+			case "unavailable":
+				if got.LastDeliveryStatus != cronFailed {
+					t.Fatal("lost retry on provider failure")
+				}
+			}
+		})
+	}
+}
+
+func TestOverdueScheduledRetryDoesNotRemintClampedLicense(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	root, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := ts.handler.privateKey.Public().(ed25519.PublicKey)
+	now := time.Now()
+	restart := func(serial string, lifetime time.Duration) {
+		cfg := *ts.handler.cfg
+		cfg.RootPublicKey = root
+		cfg.IntermediateCert = testServiceIntermediateCertWithRoot(t, key, pub, serial, now.Add(-time.Hour), now.Add(lifetime))
+		h, err := NewWebhookHandler(&cfg, ts.db, ts.handler.polar, ts.handler.email, ts.ledger, ts.handler.privateKey, zerolog.Nop())
+		if err != nil {
+			t.Fatal(err)
+		}
+		ts.handler = h
+		c.handler = h
+	}
+	restart("short", 24*time.Hour)
+	var sends atomic.Int32
+	email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		sends.Add(1)
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer email.Close()
+	ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: email.Client(), apiURL: email.URL}
+	sub := testActiveSubscription(testProductID, tierPro)
+	sub.Status = "past_due"
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	c.tick(ctx)
+	c.tick(ctx)
+	c.tick(ctx)
+	if n := countLicenseIssuances(t, ts.db, sub.ID); n != 1 || sends.Load() != 2 {
+		t.Fatalf("got %d issuances and %d sends, want one issuance and two attempts", n, sends.Load())
+	}
+	restart("long", 90*24*time.Hour)
+	c.tick(ctx)
+	if n := countLicenseIssuances(t, ts.db, sub.ID); n != 2 {
+		t.Fatalf("renewal did not resume with longer certificate: %d", n)
+	}
+}
+
+func TestScheduledRetryUsesChangedPolarGrant(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	sub := testActiveSubscription(testProductID, tierPro)
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || ent == nil {
+		t.Fatalf("load: %v", err)
+	}
+	if err := ts.db.UpdateDeliveryStatus(ctx, sub.ID, ent.LastLicenseID, cronFailed, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	sub.Customer.Email = testEmailNew
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := json.NewEncoder(w).Encode(sub); err != nil {
+			t.Error(err)
+		}
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	c.tick(ctx)
+	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.LastLicenseID == ent.LastLicenseID || got.CustomerEmail != testEmailNew || got.LastDeliveryStatus != "sent" {
+		t.Fatalf("did not issue for current grant: %v", err)
 	}
 }
