@@ -229,10 +229,17 @@ func (c *RefreshCron) reuseScheduledLicense(ctx context.Context, current *Entitl
 		return false, fmt.Errorf("verify intermediate before scheduled delivery: %w", err)
 	}
 	limit := time.Unix(im.Payload.NotAfter, 0)
-	if current.needsCronDelivery() && !current.LastLicenseExpiresAt.After(limit) {
+	clamped := current.LastLicenseExpiresAt.Equal(limit)
+	// The first webhook send records the issuance instant as its attempt
+	// time, even on failure. A subsequent send records its own time, so
+	// a failed retry stays exhausted across restarts and later ticks.
+	firstAttempt := current.LastDeliveryAttemptAt == nil ||
+		(current.LastLicenseIssuedAt != nil && current.LastDeliveryAttemptAt.Equal(*current.LastLicenseIssuedAt))
+	retryWebhook := clamped && firstAttempt && (current.LastDeliveryStatus == "pending" || current.LastDeliveryStatus == "failed")
+	if retryWebhook || (current.needsCronDelivery() && !current.LastLicenseExpiresAt.After(limit)) {
 		return true, c.handler.resendSubscriptionIfNeeded(ctx, current.SubscriptionID)
 	}
-	return current.LastLicenseExpiresAt.Equal(limit), nil
+	return clamped, nil
 }
 
 // SQLite timestamps alone cannot distinguish renewals within the same second.

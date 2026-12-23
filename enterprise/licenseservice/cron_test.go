@@ -1127,16 +1127,15 @@ func TestScheduledRetryRequiresCurrentPolarDecision(t *testing.T) {
 	}
 }
 
-func TestOverdueScheduledRetryDoesNotRemintClampedLicense(t *testing.T) {
-	c, ts := newTestCron(t)
-	ctx := t.Context()
+func restartWithTestCertificate(t *testing.T, c *RefreshCron, ts *testSetup) func(string, time.Duration) {
+	t.Helper()
 	root, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	pub := ts.handler.privateKey.Public().(ed25519.PublicKey)
 	now := time.Now()
-	restart := func(serial string, lifetime time.Duration) {
+	return func(serial string, lifetime time.Duration) {
 		cfg := *ts.handler.cfg
 		cfg.RootPublicKey = root
 		cfg.IntermediateCert = testServiceIntermediateCertWithRoot(t, key, pub, serial, now.Add(-time.Hour), now.Add(lifetime))
@@ -1147,6 +1146,12 @@ func TestOverdueScheduledRetryDoesNotRemintClampedLicense(t *testing.T) {
 		ts.handler = h
 		c.handler = h
 	}
+}
+
+func TestOverdueScheduledRetryDoesNotRemintClampedLicense(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	restart := restartWithTestCertificate(t, c, ts)
 	restart("short", 24*time.Hour)
 	var sends atomic.Int32
 	email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
@@ -1199,5 +1204,55 @@ func TestScheduledRetryUsesChangedPolarGrant(t *testing.T) {
 	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
 	if err != nil || got == nil || got.LastLicenseID == ent.LastLicenseID || got.CustomerEmail != testEmailNew || got.LastDeliveryStatus != "sent" {
 		t.Fatalf("did not issue for current grant: %v", err)
+	}
+}
+
+func TestClampedWebhookDeliveryGetsOneRetry(t *testing.T) {
+	for _, scenario := range []string{"failed", "pending", "permanent_failure", "sent"} {
+		t.Run(scenario, func(t *testing.T) {
+			c, ts := newTestCron(t)
+			ctx := t.Context()
+			restart := restartWithTestCertificate(t, c, ts)
+			restart("short", 24*time.Hour)
+			var sends atomic.Int32
+			email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				attempt := sends.Add(1)
+				if scenario == "permanent_failure" || (scenario != "sent" && attempt == 1) {
+					w.WriteHeader(http.StatusBadGateway)
+					return
+				}
+				_, _ = w.Write([]byte(`{"id":"ok"}`))
+			}))
+			defer email.Close()
+			ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: email.Client(), apiURL: email.URL}
+			event := &PolarWebhookEvent{Type: EventSubscriptionCreated, Data: json.RawMessage(testSubscriptionJSON)}
+			if err := ts.handler.HandleEventDelivery(ctx, event, testWebhookMsgID); err != nil {
+				t.Fatal(err)
+			}
+			first, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+			if err != nil || first == nil || first.NextRefreshAt == nil || first.NextRefreshAt.After(time.Now()) {
+				t.Fatalf("expected due webhook issuance: %v", err)
+			}
+			if scenario == "pending" {
+				if err := ts.db.UpdateDeliveryStatus(ctx, testSubscriptionID, first.LastLicenseID, "pending", *first.LastLicenseIssuedAt); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c.tick(ctx)
+			restart("short", 24*time.Hour)
+			c.tick(ctx)
+			wantSends := int32(2)
+			if scenario == "sent" {
+				wantSends = 1
+			}
+			wantStatus := "sent"
+			if scenario == "permanent_failure" {
+				wantStatus = "failed"
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+			if err != nil || got == nil || got.LastLicenseID != first.LastLicenseID || got.LastDeliveryStatus != wantStatus || sends.Load() != wantSends || countLicenseIssuances(t, ts.db, testSubscriptionID) != 1 {
+				t.Fatalf("got %d attempts, want %d ending %s with original license: %v", sends.Load(), wantSends, wantStatus, err)
+			}
+		})
 	}
 }
