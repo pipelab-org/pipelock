@@ -3983,6 +3983,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				bufferedFlushed = deliveryErr == nil
 			}
 			if deliveryErr != nil {
+				// The request was allowed and sent, whatever the client received.
+				if !p.v3ReceiptsEnabled() {
+					emitForwardAllowReceipt()
+				}
 				outcomeReason = httpstream.Cancelled
 				if isNativeCapacityStop(context.Cause(r.Context())) {
 					outcomeReason = finishDownloadError(deliveryErr)

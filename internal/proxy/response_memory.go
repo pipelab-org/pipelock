@@ -359,13 +359,14 @@ func (l *responseLease) readAll(ctx context.Context, r io.Reader, body []byte, d
 }
 
 // chargedBody charges a continuation for the bytes it is about to add, in steps
-// so that a slow download holds little more than it has buffered. The extra
-// quarter covers the spare capacity of a buffer that append has grown.
+// so that a slow download holds little more than it has buffered. The spare
+// covers what buffering holds beyond the bytes themselves.
 type chargedBody struct {
 	io.Reader
 	ctx   context.Context
 	lease *responseLease
 	have  int64
+	spare int64 // percent of the bytes read that buffering holds on top
 	err   error
 }
 
@@ -375,7 +376,7 @@ func (b *chargedBody) Read(p []byte) (int, error) {
 	}
 	p = p[:min(len(p), responsePrefix)]
 	if need := b.have + int64(len(p)); need > b.lease.held {
-		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+need/4+responseReadStep); b.err != nil {
+		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+need*b.spare/100+responseReadStep); b.err != nil {
 			return 0, b.err
 		}
 	}
@@ -384,11 +385,11 @@ func (b *chargedBody) Read(p []byte) (int, error) {
 	return n, err
 }
 
-func (l *responseLease) charged(ctx context.Context, prefix []byte, body io.Reader) *chargedBody {
+func (l *responseLease) charged(ctx context.Context, prefix []byte, body io.Reader, spare int64) *chargedBody {
 	if l.queue == nil {
 		return nil
 	}
-	return &chargedBody{Reader: body, ctx: ctx, lease: l, have: int64(len(prefix))}
+	return &chargedBody{Reader: body, ctx: ctx, lease: l, have: int64(len(prefix)), spare: spare}
 }
 
 // responseMemoryInfo describes the refusal. The upstream has already answered,
@@ -407,7 +408,7 @@ func responseMemoryInfo(method string) blockreason.Info {
 // then takes one for the whole body.
 func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefix []byte, body io.Reader, cfg *config.Config, ordinaryCap int64, l *responseLease) ([]byte, *structuredResponseInspection, sizeExemptScanRelease, error) {
 	l.finishScan()
-	charged := l.charged(ctx, prefix, body)
+	charged := l.charged(ctx, prefix, body, 25) // append grows a large slice by a quarter
 	if charged != nil {
 		body = charged
 	}
@@ -427,7 +428,8 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 // readSizeExemptAdmitted does the same for a size-exempt host.
 func (b *sizeExemptScanBudget) readSizeExemptAdmitted(ctx context.Context, host string, prefix []byte, body io.Reader, scanMaxBytes, inflightMaxBytes int, rem sizeRemedies, l *responseLease) ([]byte, sizeExemptScanRelease, *sizeExemptResponseReadError) {
 	l.finishScan()
-	if charged := l.charged(ctx, prefix, body); charged != nil {
+	// io.ReadAll joins its chunks into a second copy at the end.
+	if charged := l.charged(ctx, prefix, body, 100); charged != nil {
 		body = charged
 	}
 	full, release, failure := b.readBoundedSizeExemptResponse(host, prefix, body, scanMaxBytes, inflightMaxBytes, rem)

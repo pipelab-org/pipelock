@@ -773,14 +773,14 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 	for _, room := range []bool{true, false} {
 		t.Run(fmt.Sprintf("room=%t", room), func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
-				q, lease := newTestResponseQueue(8<<20, 1<<40)
+				q, lease := newTestResponseQueue(16<<20, 1<<40)
 				if !room {
 					q.readLimit, q.busy = responseReadStep/2, 1
 				}
 				b := &sizeExemptScanBudget{responses: q}
-				check := func(l *responseLease, full []byte, err error) {
+				check := func(l *responseLease, full []byte, spare int64, err error) {
 					t.Helper()
-					if room && (err != nil || string(full) != doc || l.held < int64(len(doc)) || l.held > int64(len(doc))*5/4+2*responseReadStep) {
+					if room && (err != nil || string(full) != doc || l.held < int64(len(doc)) || l.held > int64(len(doc))*spare/100+2*responseReadStep) {
 						t.Fatalf("read %d of %d bytes, charged %d: %v", len(full), len(doc), l.held, err)
 					}
 					if !room && !errors.Is(err, errResponseMemory) {
@@ -796,7 +796,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				if !room && source.Len() != len(doc) {
 					t.Fatal("structured body read before it was charged")
 				}
-				check(l, full, err)
+				check(l, full, 125, err)
 
 				l = lease()
 				l.patience = time.Second
@@ -810,7 +810,7 @@ func TestResponseMemoryContinuationReads(t *testing.T) {
 				if failure != nil {
 					err = failure.Err
 				}
-				check(l, full, err)
+				check(l, full, 200, err)
 				if !room {
 					q.busy--
 				}
