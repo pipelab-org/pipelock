@@ -20,6 +20,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/iotest"
 	"testing/synctest"
 	"time"
 	"weak"
@@ -1186,6 +1187,41 @@ func TestResponseMemoryReusesKeptBody(t *testing.T) {
 			tail, err := io.ReadAll(resp.Body)
 			if err != nil || !bytes.Equal(append(body, tail...), all) {
 				t.Fatalf("the body changed: %d+%d bytes, want %d, err %v", len(body), len(tail), len(all), err)
+			}
+		})
+	}
+}
+
+func TestResponseMemoryKeptBodyExtensionFailure(t *testing.T) {
+	broken := errors.New("upstream reset")
+	for _, tc := range []struct {
+		name      string
+		rest      io.Reader
+		readLimit int64
+		want      error
+	}{
+		{name: "upstream fails", rest: iotest.ErrReader(broken), readLimit: 4 << 20, want: broken},
+		{name: "no room to grow", rest: bytes.NewReader(make([]byte, 100)), readLimit: 5 * responsePrefix, want: errResponseMemory},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := &responseQueue{busy: 1, readLimit: tc.readLimit, scanLimit: 4 << 20}
+			b, l := &sizeExemptScanBudget{responses: q}, &responseLease{}
+			cfg := config.Defaults()
+			cfg.FetchProxy.TimeoutSeconds = 1
+			resp := &http.Response{Body: io.NopCloser(bytes.NewReader(make([]byte, 4*responsePrefix))), ContentLength: 4 * responsePrefix}
+			first, err := b.readUnscanned(t.Context(), resp, 4*responsePrefix, cfg, l)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp.Body, resp.ContentLength = keepBody(first, io.NopCloser(tc.rest)), -1
+			if _, err := b.readResponse(t.Context(), resp, 16*responsePrefix, cfg, l); !errors.Is(err, tc.want) {
+				t.Fatalf("err %v, want %v", err, tc.want)
+			}
+			l.release()
+			q.mu.Lock()
+			defer q.mu.Unlock()
+			if q.readUsed != 0 || q.scanUsed != 0 || len(q.reads) != 0 {
+				t.Fatalf("left %d read bytes, %d scan bytes and %d waiters", q.readUsed, q.scanUsed, len(q.reads))
 			}
 		})
 	}
