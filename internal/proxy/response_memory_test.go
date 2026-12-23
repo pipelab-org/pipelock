@@ -530,7 +530,12 @@ func TestResponseMemoryRefusal(t *testing.T) {
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, req)
 				resp = w.Result()
-				check = func() { rph.requireReceipt(t, responseMemoryLayer) }
+				check = func() {
+					record := rph.requireReceipt(t, responseMemoryLayer).ActionRecord
+					if transport == TransportForward && (record.SessionTaintLevel == "" || record.AuthorityKind == "" || record.TaintDecision == "") {
+						t.Fatalf("refusal receipt lacks the session context of other forward blocks: %+v", record)
+					}
+				}
 			}
 			defer func() { _ = resp.Body.Close() }()
 			data, err := io.ReadAll(resp.Body)
@@ -1399,6 +1404,28 @@ func TestResponseMemoryPassthroughReturnsSentCharge(t *testing.T) {
 	l.release()
 	requireNoResponseCharges(t, q)
 
+	// A kept buffer that a smaller second read split stays charged until both
+	// parts are sent.
+	kept := lease()
+	if err := kept.wait(t.Context(), &q.reads, size); err != nil {
+		t.Fatal(err)
+	}
+	during = -1
+	resp := &http.Response{Body: keepBody(start, io.NopCloser(readerFunc(func([]byte) (int, error) { during = q.readUsed; return 0, io.EOF })))}
+	first, err := kept.reuse(t.Context(), resp, resp.Body.(*keptBody), size/4)
+	if err != nil || len(first) != size/4 {
+		t.Fatalf("split read: %d bytes, %v", len(first), err)
+	}
+	body = kept.passthrough(first, resp.Body)
+	if _, err := io.CopyN(io.Discard, body, size/2); err != nil || kept.held != size || kept.sent {
+		t.Fatalf("held %d with half of the buffer unsent: %v", kept.held, err)
+	}
+	if left, err := io.ReadAll(body); err != nil || len(left) != size/2 || during != 0 || !kept.sent {
+		t.Fatalf("read %d more bytes, %d charged after the buffer: %v", len(left), during, err)
+	}
+	kept.release()
+	requireNoResponseCharges(t, q)
+
 	// Without a memory limit nothing is charged.
 	if got, err := io.ReadAll((&responseLease{}).passthrough([]byte("ab"), strings.NewReader("cd"))); err != nil || string(got) != "abcd" {
 		t.Fatalf("%q %v", got, err)
@@ -1515,14 +1542,53 @@ func TestResponseMemorySizeExemptChargesPrefixCopy(t *testing.T) {
 			done <- failure
 		}()
 		synctest.Wait()
-		if n := waiting(); n != 1 || b.inflightBytes.Load() != 0 {
-			t.Fatalf("copied before admission: %d waiting, %d bytes reserved", n, b.inflightBytes.Load())
+		if n := waiting(); n != 1 {
+			t.Fatalf("copied before admission: %d waiting", n)
 		}
 		if failure := <-done; failure == nil || !errors.Is(failure.Err, errResponseMemory) || failure.Kind != sizeExemptReadFailureInflight {
 			t.Fatalf("refusal = %+v", failure)
 		}
+		if n := b.inflightBytes.Load(); n != 0 {
+			t.Fatalf("a refused read kept %d bytes of the instance quota", n)
+		}
 		l.release()
 		blocked.release()
+		requireNoResponseCharges(t, q)
+	})
+}
+
+// A full instance quota refuses at once, even when memory is also short.
+func TestResponseMemoryInstanceQuotaRefusesFirst(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		const size = 2 << 20
+		q, lease := newTestResponseQueue(4*size, 1<<40)
+		b := &sizeExemptScanBudget{responses: q}
+		cfg := config.Defaults()
+		b.inflightBytes.Store(sizeExemptScanInflightLimit(cfg.ResponseScanning.SizeExemptScanMaxInflightBytes))
+		prefix := bytes.Repeat([]byte(" "), size)
+		l, other := lease(), lease()
+		for _, holder := range []*responseLease{l, other} {
+			if err := holder.wait(t.Context(), &q.reads, size); err != nil {
+				t.Fatal(err)
+			}
+		}
+		q.readLimit = q.readUsed
+		l.patience = time.Minute
+		start := time.Now()
+
+		_, _, failure := b.readSizeExemptAdmitted(t.Context(), "downloads.vendor.example", prefix, strings.NewReader("b"), 0, 0, sizeRemedies{}, l)
+		if failure == nil || failure.Kind != sizeExemptReadFailureInflight || failure.Err != nil || !strings.Contains(failure.Reason, "size_exempt_scan_max_inflight_bytes") {
+			t.Fatalf("size-exempt refusal = %+v", failure)
+		}
+		_, view, _, err := b.readStructuredAdmitted(t.Context(), prefix, strings.NewReader("{}"), cfg, size, l)
+		if view != nil || err != nil {
+			t.Fatalf("structured refusal: %v", err)
+		}
+		if waited := time.Since(start); waited != 0 {
+			t.Fatalf("waited %s for memory first", waited)
+		}
+		l.release()
+		other.release()
 		requireNoResponseCharges(t, q)
 	})
 }

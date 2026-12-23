@@ -3314,7 +3314,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		refuseResponseMemory := func() {
 			p.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 			p.metrics.RecordBlocked(fwdRespHost, responseMemoryLayer, time.Since(start), agentLabel)
-			emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "forward", Method: r.Method, Target: targetURL, RequestID: requestID, Agent: agent}))
+			emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
+				ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method,
+				Target: targetURL, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Taint: forwardTaint,
+			})))
 			info := responseMemoryInfo(r.Method).WithRequestID(requestID)
 			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
