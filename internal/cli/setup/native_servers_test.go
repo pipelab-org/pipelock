@@ -257,3 +257,52 @@ func TestInstallSkipServerRefusesUnknownOriginal(t *testing.T) {
 		}
 	}
 }
+
+// Zed keeps one settings file per channel. If a later one fails, the operator
+// still has to learn which servers are already unwrapped.
+func TestZedInstallReportsRestoredBeforeError(t *testing.T) {
+	isolateHome(t)
+	chdirIsolated(t)
+	paths, err := zedDefaultCandidates()
+	if err != nil || len(paths) < 2 {
+		t.Fatalf("candidates %v: %v", paths, err)
+	}
+	write := func(path, contents string) {
+		t.Helper()
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	run := func(args ...string) (string, error) {
+		cmd := ZedCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs(append([]string{"install"}, args...))
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	write(paths[0], `{"context_servers":{"Native":{"url":"https://api.vendor.example/mcp"}}}`)
+	if out, err := run(); err != nil {
+		t.Fatalf("%v\n%s", err, out)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exe, err = filepath.EvalSymlinks(exe); err != nil {
+		t.Fatal(err)
+	}
+	// Written by hand, so its original is unknown.
+	write(paths[1], `{"context_servers":{"Native":{"command":`+strconv.Quote(exe)+`,"args":["mcp","proxy","--upstream","https://api.vendor.example/mcp"]}}}`)
+	out, err := run("--skip-server", "Native")
+	if err == nil {
+		t.Fatalf("install succeeded:\n%s", out)
+	}
+	if !strings.Contains(out, "Already restored in "+paths[0]) || !strings.Contains(out, `"Native" left native`) {
+		t.Fatalf("restored server not reported:\n%s", out)
+	}
+}

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -337,6 +338,10 @@ func runZedInstall(cmd *cobra.Command, override string, dryRun bool, configFile 
 	}
 	for _, file := range files {
 		if err := installZedPath(cmd, file, exe, configFile, dryRun, native); err != nil {
+			if len(native.restoredIn) > 0 {
+				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Already restored in %s before the error:\n", strings.Join(native.restoredIn, ", "))
+				native.report(cmd, false)
+			}
 			return err
 		}
 	}
@@ -432,6 +437,9 @@ func installZedPath(cmd *cobra.Command, file zedTarget, exe, configFile string, 
 
 	if err := vscodeAtomicWrite(targetPath, output, targetDir); err != nil {
 		return errors.Join(err, rollbackSidecarWrites(sidecarOps))
+	}
+	if restoredNative {
+		native.restoredIn = append(native.restoredIn, targetPath)
 	}
 
 	if err := applySidecarOps(nativeCleanup); err != nil {

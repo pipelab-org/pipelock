@@ -22,6 +22,7 @@ type nativeServers struct {
 	requested     map[string]bool
 	available     map[string]bool
 	wrappedRemote bool
+	restoredIn    []string // files already rewritten with a server restored
 }
 
 func newNativeServers(cmd *cobra.Command) *nativeServers {
