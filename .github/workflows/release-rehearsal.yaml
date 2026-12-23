@@ -25,6 +25,7 @@ on:
       - .goreleaser.yaml
       - scripts/frozen_artifact.py
       - scripts/release_receipt_check.py
+      - scripts/start-release-image.sh
       - scripts/receipt-load/**
   workflow_dispatch:
 
@@ -233,6 +234,18 @@ jobs:
               cid="$(docker create --platform "linux/${arch}" "$ref")"
               docker export "$cid" | python3 scripts/frozen_artifact.py bind-image "$FROZEN" "$arch"
               docker rm "$cid" > /dev/null
+            done
+          done
+
+      # The same start check release-build applies, on the locally built images.
+      - name: Start the rehearsal containers
+        env:
+          VERSION: ${{ needs.frozen.outputs.version }}
+        run: |
+          set -euo pipefail
+          for image in pipelock pipelock-init pipelock-license-service; do
+            for arch in amd64 arm64; do
+              scripts/start-release-image.sh "$image" "ghcr.io/rehearsal-only/${image}:${VERSION}-staging-${arch}" "$arch" "$VERSION"
             done
           done
 
