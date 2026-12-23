@@ -254,7 +254,15 @@ func (c *RefreshCron) reuseScheduledLicense(ctx context.Context, current *Entitl
 	// Intermediate polling replaced the renewal date with its own schedule.
 	// Without the original date, the next pass issues a duplicate license.
 	if current.Status != statusActive {
+		// An intermediate webhook can change the subscription fields without
+		// replacing the signed license. Restore the confirmed grant in place.
 		current.Status = statusActive
+		current.ProductID = grant.ProductID
+		current.Tier = grant.Tier
+		current.BillingInterval = grant.BillingInterval
+		current.CurrentPeriodEnd = grant.CurrentPeriodEnd
+		current.Founding = grant.Founding
+		current.Features = grant.Features
 		next := renewalDue(*current.LastLicenseExpiresAt)
 		current.NextRefreshAt = &next
 		if err := c.db.Upsert(ctx, current); err != nil {

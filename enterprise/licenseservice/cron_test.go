@@ -1298,14 +1298,22 @@ func TestRecoveredClampedGrantReusesWebhookLicense(t *testing.T) {
 	if err != nil || row == nil {
 		t.Fatalf("first issuance: %v", err)
 	}
-	row.Status = "past_due"
-	if err := ts.db.Upsert(ctx, row); err != nil {
+	intermediate := testActiveSubscription("intermediate-product", tierEnterprise)
+	intermediate.RecurringInterval = testIntervalYear
+	intermediate.Status = "past_due"
+	intermediate.CurrentPeriodEnd = row.CurrentPeriodEnd.Add(24 * time.Hour)
+	if err := ts.handler.processSubscriptionDelivery(ctx, intermediate, EventSubscriptionCreated, "intermediate-repro"); err != nil {
 		t.Fatal(err)
 	}
 	c.tick(ctx)
 	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
 	if err != nil || got == nil || got.LastLicenseID != row.LastLicenseID || got.Status != statusActive || got.LastDeliveryStatus != "sent" || sends.Load() != 2 {
 		t.Fatalf("expected active, original license delivered on second attempt: sends=%d err=%v", sends.Load(), err)
+	}
+	if !got.CurrentPeriodEnd.Equal(row.CurrentPeriodEnd) || got.Tier != row.Tier ||
+		got.ProductID != row.ProductID || got.BillingInterval != row.BillingInterval ||
+		got.Features != row.Features || got.Founding != row.Founding {
+		t.Fatalf("recovered stale grant: %s %s %s %v %s", got.ProductID, got.Tier, got.BillingInterval, got.CurrentPeriodEnd, got.Features)
 	}
 }
 
