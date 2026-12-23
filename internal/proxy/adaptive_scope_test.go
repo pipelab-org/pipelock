@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"os"
@@ -1062,4 +1063,53 @@ func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
 			t.Fatalf("cancelled %d with %d still tracked, want %d and 0", cancelled, len(s.airlockConnections), open/2)
 		}
 	})
+}
+
+// Terminating a session also holds the manager lock, which every other session
+// needs for admission.
+func TestSessionTerminate_ClosesConnectionsUnlocked(t *testing.T) {
+	const key = "agent|10.0.0.1"
+	for name, terminate := range map[string]func(*SessionManager) error{
+		"one session": func(sm *SessionManager) error {
+			_, found, err := sm.SnapshotAndResetIfResettable(key)
+			if !found {
+				return errors.New("session not found")
+			}
+			return err
+		},
+		"recorder reset": func(sm *SessionManager) error {
+			sm.GetOrCreate(key).Reset(true)
+			return nil
+		},
+		"all sessions": func(sm *SessionManager) error {
+			if reset, _ := sm.ResetAllIdentitySessions(); reset != 1 {
+				return fmt.Errorf("reset %d sessions, want 1", reset)
+			}
+			return nil
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			sm := NewSessionManager(testSessionConfig(), nil, metrics.New())
+			defer sm.Close()
+			sess := sm.GetOrCreate(key)
+			closed := false
+			for range 2 {
+				sess.registerAirlockCancel("destination:api.vendor.example", func() {
+					sm.GetOrCreate("other|10.0.0.2").airlockTierForScope("")
+					sess.airlockTierForScope("")
+					closed = true
+				})
+			}
+			done := make(chan error, 1)
+			go func() { done <- terminate(sm) }()
+			select {
+			case err := <-done:
+				if err != nil || !closed {
+					t.Fatalf("closed = %t, err = %v", closed, err)
+				}
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("connections were closed under a session or manager lock")
+			}
+		})
+	}
 }

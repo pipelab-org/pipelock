@@ -1282,11 +1282,14 @@ func (s *SessionState) RecentEvents() []SessionEvent {
 // fired, so the recovery command an operator reaches for when a destination
 // scope has locked a session out also killed that session's in-flight work.
 func (s *SessionState) Reset(cancelInFlight bool) (prevScore float64, prevLevel int) {
+	var cut []context.CancelFunc
+	defer func() { runCancels(cut) }() // after the unlocks below
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.airlock.mu.Lock()
 	defer s.airlock.mu.Unlock()
-	return s.resetWhileLocked(cancelInFlight)
+	prevScore, prevLevel, cut = s.resetWhileLocked(cancelInFlight)
+	return prevScore, prevLevel
 }
 
 // resetWhileLocked performs the in-place reset under the assumption
@@ -1298,8 +1301,10 @@ func (s *SessionState) Reset(cancelInFlight bool) (prevScore float64, prevLevel 
 // that never actually existed at the moment of terminate.
 //
 // Callers are responsible for holding s.mu AND s.airlock.mu. Lock
-// order is sess.mu > sess.airlock.mu; acquire in that order.
-func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64, prevLevel int) {
+// order is sess.mu > sess.airlock.mu; acquire in that order. The caller
+// runs the returned cancels after releasing every lock, because closing a
+// connection can wait on its peer.
+func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64, prevLevel int, cut []context.CancelFunc) {
 	s.slackIdentity = nil
 	s.slackIdentityGeneration++
 	prevScore = s.threatScore
@@ -1315,19 +1320,17 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 	for _, scoped := range s.scopes {
 		scoped.airlock.mu.Lock()
 		if cancelInFlight {
-			scoped.airlock.callCancelFuncsLocked()
-		} else {
-			// Drop the callbacks without firing them: the scope is going away,
-			// so nothing may re-fire, but the connections stay up.
-			scoped.airlock.cancelFuncs = nil
+			cut = append(cut, scoped.airlock.cancelFuncs...)
 		}
+		// The scope is going away, so nothing may re-fire.
+		scoped.airlock.cancelFuncs = nil
 		scoped.airlock.mu.Unlock()
 	}
 	// Open connections stay registered across a reset that leaves them up, so a
 	// later quarantine can still cut them. Closed ones have already left.
 	if cancelInFlight {
 		for conn := range s.airlockConnections {
-			conn.cancel()
+			cut = append(cut, conn.cancel)
 		}
 		s.airlockConnections = nil
 	}
@@ -1344,8 +1347,8 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 	s.uniqueTools = nil
 	s.recentEvents = nil
 
-	// Release airlock quarantine. Fire pending cancel funcs so in-flight
-	// long-lived connections tear down, then clear the slice so stale
+	// Release airlock quarantine. Return pending cancel funcs so in-flight
+	// long-lived connections tear down, and clear the slice so stale
 	// callbacks cannot re-fire on a future hard/drain escalation. This
 	// mirrors ForceSetTierWithProvenance(none), which explicitly clears
 	// cancelFuncs on release. Without the nil assignment, Reset() +
@@ -1356,11 +1359,11 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 	s.airlock.trigger = ""
 	s.airlock.source = ""
 	if cancelInFlight {
-		s.airlock.callCancelFuncsLocked()
+		cut = append(cut, s.airlock.cancelFuncs...)
 	}
 	s.airlock.cancelFuncs = nil
 
-	return prevScore, prevLevel
+	return prevScore, prevLevel, cut
 }
 
 // RiskSnapshot returns a copy of the session taint state.
@@ -2737,6 +2740,8 @@ func (sm *SessionManager) ResetSessionIfResettable(key string) (prev SessionSnap
 func (sm *SessionManager) SnapshotAndResetIfResettable(key string) (preSnap sessionAdminSnapshot, found bool, err error) {
 	_, agent, ip := classifySessionKey(key)
 
+	var cut []context.CancelFunc
+	defer func() { runCancels(cut) }() // after the unlocks below
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -2794,7 +2799,7 @@ func (sm *SessionManager) SnapshotAndResetIfResettable(key string) (preSnap sess
 	// so the snapshot fields above and the fields being cleared come
 	// from the same critical section. No concurrent goroutine can
 	// mutate sess or sess.airlock between the capture and the reset.
-	_, _ = sess.resetWhileLocked(true)
+	_, _, cut = sess.resetWhileLocked(true)
 
 	// Decrement adaptive gauge if session was escalated. Lock-free
 	// prometheus op; safe to call under the session locks.
@@ -2809,6 +2814,8 @@ func (sm *SessionManager) SnapshotAndResetIfResettable(key string) (preSnap sess
 // and drops IP-domain burst windows. Invocation sessions are left alone
 // because they are ephemeral transport contexts.
 func (sm *SessionManager) ResetAllIdentitySessions() (reset, skipped int) {
+	var cut []context.CancelFunc
+	defer func() { runCancels(cut) }() // after the unlocks below
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -2821,7 +2828,8 @@ func (sm *SessionManager) ResetAllIdentitySessions() (reset, skipped int) {
 		sess.mu.Lock()
 		sess.airlock.mu.Lock()
 		prevLevel := sess.escalationLevel
-		sess.resetWhileLocked(true)
+		_, _, sessionCut := sess.resetWhileLocked(true)
+		cut = append(cut, sessionCut...)
 		sess.airlock.mu.Unlock()
 		sess.mu.Unlock()
 		if prevLevel > 0 && sm.metrics != nil {
