@@ -1149,3 +1149,70 @@ func TestUpstreamClientErrorScanClassifiesWordingOnly(t *testing.T) {
 		})
 	}
 }
+
+func TestMCPHTTPUpstreamSignIn(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	const challengeHeader = "Www-Authenticate"
+	const queryMarker = "private-query-marker"
+	fakeKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	for _, status := range []struct {
+		name       string
+		code       int
+		challenge  bool
+		wantSignIn bool
+	}{
+		{"unauthorized", http.StatusUnauthorized, false, true},
+		{"forbidden_challenged", http.StatusForbidden, true, true},
+		{"forbidden", http.StatusForbidden, false, false},
+		{"server_error", http.StatusInternalServerError, false, false},
+	} {
+		t.Run(status.name, func(t *testing.T) {
+			for _, surface := range []string{"stdio", http.MethodPost, http.MethodGet} {
+				t.Run(surface, func(t *testing.T) {
+					headers := http.Header{"Content-Type": {"text/plain"}}
+					if status.challenge {
+						headers.Set(challengeHeader, `Bearer realm="`+fakeKey+`"`)
+					}
+					upstream := newUpstreamStatusServer(t, upstreamStatusReply{
+						status: status.code, header: headers, body: []byte(upstreamStatusInjection + " aws_access_key_id=" + fakeKey),
+					})
+					target := upstream.URL + "?key=" + queryMarker
+					opts := MCPProxyOpts{Scanner: testScannerForHTTP(t)}
+					var output string
+					if surface == "stdio" {
+						var stdout, stderr bytes.Buffer
+						if err := RunHTTPProxy(context.Background(), strings.NewReader(request+"\n"), &stdout, &stderr, target, nil, opts); err != nil {
+							t.Fatal(err)
+						}
+						output = stdout.String()
+					} else {
+						baseURL, _ := startListenerProxyWithOpts(t, target, opts)
+						body := request
+						header := http.Header{}
+						if surface == http.MethodGet {
+							body = ""
+							header.Set("Accept", "text/event-stream")
+						}
+						reply, data := doListenerRequest(t, surface, baseURL+"/mcp", body, header)
+						if reply.StatusCode != http.StatusBadGateway || reply.Header.Get(challengeHeader) != "" {
+							t.Fatalf("unexpected listener refusal: %#v", reply)
+						}
+						output = string(data)
+					}
+					want := "upstream HTTP request failed"
+					if status.wantSignIn {
+						want = "--header-file"
+					}
+					if !strings.Contains(output, want) || !strings.Contains(output, `"code":-32003`) {
+						t.Errorf("want %q and upstream error code: %s", want, output)
+					}
+					for _, forbidden := range []string{queryMarker, upstreamStatusInjection, fakeKey} {
+						if strings.Contains(output, forbidden) {
+							t.Error("upstream content reached the client")
+						}
+					}
+				})
+			}
+		})
+	}
+}

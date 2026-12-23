@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
@@ -23,6 +24,26 @@ const MaxClientErrorBodySize = 64 << 10
 // faithfully: too large, in an encoding that cannot be decoded, or not UTF-8
 // text the response scanner reads the same way the client will.
 var ErrClientErrorNotRelayable = errors.New("upstream error reply cannot be relayed")
+
+// ErrUpstreamSignIn is safe for client output. It contains no challenge
+// parameters or other upstream content.
+var ErrUpstreamSignIn = errors.New("the upstream server refused the request because it wants a sign-in. Use --header-file for a static token, or keep the server native in your client to use its own sign-in")
+
+// UpstreamWantsSignIn classifies an authentication refusal by HTTP status and
+// the presence of a challenge. The challenge's value is never used as wording.
+func UpstreamWantsSignIn(resp *http.Response) bool {
+	if resp.StatusCode == http.StatusUnauthorized {
+		return true
+	}
+	if resp.StatusCode == http.StatusForbidden {
+		for _, challenge := range resp.Header.Values("WWW-Authenticate") {
+			if strings.TrimSpace(challenge) != "" {
+				return true
+			}
+		}
+	}
+	return false
+}
 
 // AcceptedWithoutBody reports whether resp is a successful reply that carries
 // no JSON-RPC message, which is how an MCP server acknowledges a notification

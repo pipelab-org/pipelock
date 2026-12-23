@@ -322,6 +322,9 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 			}
 		}
 		_ = resp.Body.Close()
+		if UpstreamWantsSignIn(resp) {
+			return nil, ErrUpstreamSignIn
+		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
@@ -523,6 +526,9 @@ func (r *clientErrorReader) ReadMessage() ([]byte, error) {
 	if err == nil && IsClientErrorReply(body, r.requestID) {
 		return body, nil
 	}
+	if UpstreamWantsSignIn(r.resp) {
+		return clientErrorReplyWithMessage(r.requestID, "pipelock: upstream error: "+ErrUpstreamSignIn.Error()), nil
+	}
 	return sanitizedClientErrorReply(r.requestID), nil
 }
 
@@ -535,7 +541,11 @@ func (r *clientErrorReader) Close() error {
 // JSON string or number already accepted by httpRPCID, and the rest is
 // constant, so the bytes are exactly what an encoder would produce.
 func sanitizedClientErrorReply(id json.RawMessage) []byte {
-	return []byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"error":{"code":-32003,"message":"` + UpstreamRequestFailedMessage + `"}}`)
+	return clientErrorReplyWithMessage(id, UpstreamRequestFailedMessage)
+}
+
+func clientErrorReplyWithMessage(id json.RawMessage, message string) []byte {
+	return []byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"error":{"code":-32003,"message":"` + message + `"}}`)
 }
 
 // IsClientErrorReply reports whether body is a JSON-RPC error answering id.
@@ -812,6 +822,9 @@ func (c *HTTPClient) OpenObservedGETStream(ctx context.Context, observed func())
 
 	if resp.StatusCode >= 400 {
 		_ = resp.Body.Close()
+		if UpstreamWantsSignIn(resp) {
+			return nil, ErrUpstreamSignIn
+		}
 		return nil, fmt.Errorf("GET stream returned HTTP %d", resp.StatusCode)
 	}
 	if resp.StatusCode != http.StatusOK {

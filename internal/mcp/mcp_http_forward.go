@@ -761,7 +761,7 @@ func RunHTTPProxy(
 								finishDeniedRelease()
 							}
 							if !deferredReq.IsNotification {
-								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP request failed")))
+								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, bridgeUpstreamRequestError(sendErr)))
 							}
 							return
 						}
@@ -1108,7 +1108,7 @@ func RunHTTPProxy(
 			// Send sanitized error to client - don't include upstream body content
 			// which could contain prompt injection payloads.
 			rpcID := frame.ID
-			errResp := upstreamErrorResponse(rpcID, fmt.Errorf("upstream HTTP request failed"))
+			errResp := upstreamErrorResponse(rpcID, bridgeUpstreamRequestError(err))
 			size := int64(len(errResp))
 			var writeErr error
 			if fwdOpts.receiptEffects.enabled {
@@ -1239,4 +1239,11 @@ func emitBridgeHeaderContractRefusal(logW io.Writer, outcome TrackedRequestOutco
 	intent.Layer = mcpReceiptLayerHeaderContract
 	outcome.Receipt = intent
 	outcome.settle(logW, opts, mcpOutcomeStatusBlocked, -1, reason)
+}
+
+func bridgeUpstreamRequestError(err error) error {
+	if errors.Is(err, transport.ErrUpstreamSignIn) {
+		return transport.ErrUpstreamSignIn
+	}
+	return fmt.Errorf("upstream HTTP request failed")
 }

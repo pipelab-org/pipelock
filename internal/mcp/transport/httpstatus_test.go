@@ -174,6 +174,7 @@ func TestHTTPClient_SendMessage_ClientErrorReply(t *testing.T) {
 		encoding    string
 		body        string
 		wantReply   bool
+		wantSignIn  bool
 	}{
 		{name: "400 JSON-RPC error for this request", request: request, status: http.StatusBadRequest, contentType: []string{"application/json"}, body: reply, wantReply: true},
 		{name: "charset parameter accepted", request: request, status: http.StatusBadRequest, contentType: []string{"application/json; charset=utf-8"}, body: reply, wantReply: true},
@@ -202,7 +203,7 @@ func TestHTTPClient_SendMessage_ClientErrorReply(t *testing.T) {
 		{name: "notification has nothing to answer", request: `{"jsonrpc":"2.0","method":"notifications/initialized"}`, status: http.StatusBadRequest, contentType: []string{"application/json"}, body: `{"jsonrpc":"2.0","id":null,"error":{"code":1,"message":"x"}}`},
 		{name: "client response has nothing to answer", request: `{"jsonrpc":"2.0","id":7,"result":{}}`, status: http.StatusBadRequest, contentType: []string{"application/json"}, body: reply},
 		{name: "unparseable request", request: `not json`, status: http.StatusBadRequest, contentType: []string{"application/json"}, body: reply},
-		{name: "401 challenge without a JSON-RPC body", request: request, status: http.StatusUnauthorized, contentType: []string{"application/json"}, body: `{"error":"invalid_token"}`},
+		{name: "401 without a JSON-RPC body", request: request, status: http.StatusUnauthorized, contentType: []string{"application/json"}, body: `{"error":"invalid_token"}`, wantSignIn: true},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
@@ -250,8 +251,12 @@ func TestHTTPClient_SendMessage_ClientErrorReply(t *testing.T) {
 				t.Fatalf("ReadMessage: %v", readErr)
 			}
 			want := tt.body
-			if !tt.wantReply {
-				want = string(sanitizedClientErrorReply(json.RawMessage(requestIDOf(tt.request))))
+			id := json.RawMessage(requestIDOf(tt.request))
+			switch {
+			case tt.wantSignIn:
+				want = string(clientErrorReplyWithMessage(id, "pipelock: upstream error: "+ErrUpstreamSignIn.Error()))
+			case !tt.wantReply:
+				want = string(sanitizedClientErrorReply(id))
 			}
 			if string(msg) != want {
 				t.Fatalf("reply = %q, want %q", msg, want)

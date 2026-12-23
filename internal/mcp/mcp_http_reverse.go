@@ -1131,6 +1131,8 @@ func RunHTTPListenerProxy(
 				message := "upstream HTTP request failed"
 				if len(callerDetail) > 0 {
 					message = callerDetail[0]
+				} else if transport.UpstreamWantsSignIn(upResp) {
+					message = transport.ErrUpstreamSignIn.Error()
 				}
 				_, _ = w.Write(upstreamErrorResponse(rpcID, fmt.Errorf("%s", message)))
 			}
