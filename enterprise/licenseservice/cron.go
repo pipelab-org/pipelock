@@ -8,6 +8,7 @@ package licenseservice
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -74,21 +75,11 @@ func (c *RefreshCron) tick(ctx context.Context) {
 		return
 	}
 
-	if len(due) == 0 {
-		// A quiet instance cannot rely on incoming webhooks to restore readiness
-		// after Kubernetes has removed it from the Service.
-		if c.handler.cfg.ProbePolarWhenIdle {
-			if err := c.handler.polar.probe(ctx); err != nil {
-				// Never log response bodies or subscription data.
-				c.log.Warn().Msg("idle Polar readiness read failed")
-			}
-		}
-		return
+	if len(due) > 0 {
+		c.log.Info().
+			Int("count", len(due)).
+			Msg("processing due refreshes")
 	}
-
-	c.log.Info().
-		Int("count", len(due)).
-		Msg("processing due refreshes")
 
 	for _, ent := range due {
 		if err := c.refreshOne(ctx, ent); err != nil {
@@ -98,6 +89,29 @@ func (c *RefreshCron) tick(ctx context.Context) {
 			_ = c.ledger.LogError(ent.SubscriptionID, "cron refresh failed", err)
 		}
 	}
+
+	// An instance removed from its Service cannot rely on incoming webhooks to
+	// restore readiness. A renewal that keeps failing must not block recovery
+	// either, so probe whenever this pass produced no successful read.
+	if c.handler.cfg.ProbePolarWhenIdle && c.handler.polar.LastProviderSuccess().Before(now) {
+		c.probeProvider(ctx)
+	}
+}
+
+// probeProvider checks subscription read access. It logs the HTTP status, which
+// separates a missing scope from a retired API version, but never the response
+// body or subscription data.
+func (c *RefreshCron) probeProvider(ctx context.Context) {
+	err := c.handler.polar.probe(ctx)
+	if err == nil {
+		return
+	}
+	event := c.log.Warn()
+	var statusErr *polarStatusError
+	if errors.As(err, &statusErr) {
+		event = event.Int("http_status", statusErr.code)
+	}
+	event.Msg("idle Polar readiness read failed")
 }
 
 // refreshOne issues a fresh token for a single subscription. It re-fetches

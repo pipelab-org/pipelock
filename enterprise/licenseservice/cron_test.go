@@ -7,11 +7,13 @@
 package licenseservice
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
@@ -318,6 +320,69 @@ func TestIdleReadinessRecovery(t *testing.T) {
 		c.tick(t.Context())
 		mock.Close()
 		check(tc.want)
+	}
+}
+
+// A renewal that keeps failing must not hold readiness down while the provider
+// answers, and a renewal that reads successfully makes the probe unnecessary.
+func TestProbeWithDueRenewal(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		renewalCode  int
+		renewalBody  string
+		probeCode    int
+		probes, want int
+	}{
+		{"missing subscription", 404, `{}`, 200, 1, 200},
+		{"rejected metadata", 200, `{"customer":{"metadata":{"org":false}}}`, 200, 1, 200},
+		{"provider down", 503, `{}`, 503, 1, 503},
+		{"renewal read succeeded", 200, `{"id":"` + testSubscriptionID + `","status":"canceled"}`, 503, 0, 200},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s := newTestServer(t)
+			s.handler.cfg.ProbePolarWhenIdle = true
+			probes := 0
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/v1/subscriptions/" {
+					probes++
+					w.WriteHeader(tc.probeCode)
+					_, _ = w.Write([]byte(`{"items":[],"pagination":{"total_count":0,"max_page":0}}`))
+					return
+				}
+				w.WriteHeader(tc.renewalCode)
+				_, _ = w.Write([]byte(tc.renewalBody))
+			}))
+			defer mock.Close()
+			s.handler.polar.baseURL = mock.URL
+			ent := testEntitlement(testSubscriptionID)
+			past := time.Now().Add(-time.Hour)
+			ent.NextRefreshAt = &past
+			if err := s.handler.db.Upsert(t.Context(), ent); err != nil {
+				t.Fatal(err)
+			}
+			NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.Nop()).tick(t.Context())
+			w := httptest.NewRecorder()
+			s.mux.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/ready", nil))
+			if probes != tc.probes || w.Code != tc.want {
+				t.Fatalf("probes=%d ready=%d, want %d and %d", probes, w.Code, tc.probes, tc.want)
+			}
+		})
+	}
+}
+
+func TestProbeFailureLog(t *testing.T) {
+	s := newTestServer(t)
+	s.handler.cfg.ProbePolarWhenIdle = true
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusForbidden)
+		_, _ = w.Write([]byte("private-body"))
+	}))
+	defer mock.Close()
+	s.handler.polar.baseURL = mock.URL
+	var logs bytes.Buffer
+	NewRefreshCron(s.handler, s.handler.db, s.ledger, zerolog.New(&logs)).tick(t.Context())
+	if got := logs.String(); !strings.Contains(got, `"http_status":403`) || strings.Contains(got, "private-body") {
+		t.Fatalf("unexpected probe log: %s", got)
 	}
 }
 

@@ -108,6 +108,13 @@ func NewPolarClient(apiToken, baseURL, apiVersion string) *PolarClient {
 	}
 }
 
+// polarStatusError carries the status of a non-200 response, so a caller can
+// report it without logging the response body held in the message.
+type polarStatusError struct {
+	code int
+	error
+}
+
 // getJSON performs an authenticated GET against a Polar API path and decodes the
 // JSON response into out. It is the shared fetch/read/status/decode flow for
 // GetSubscription and GetOrder, so their behavior (auth header, body cap, status
@@ -153,10 +160,10 @@ func (p *PolarClient) getJSON(ctx context.Context, path, label string, out any) 
 		// exist". Name the pin in the error so the operator has a control to
 		// reach for; POLAR_API_VERSION is the knob that changes it.
 		if resp.StatusCode == http.StatusNotFound && p.apiVersion != "" {
-			return fmt.Errorf("polar API returned 404 for %s (pinned to API version %s via POLAR_API_VERSION; a retired version returns 404 for every request): %s",
-				label, p.apiVersion, string(body))
+			return &polarStatusError{resp.StatusCode, fmt.Errorf("polar API returned 404 for %s (pinned to API version %s via POLAR_API_VERSION; a retired version returns 404 for every request): %s",
+				label, p.apiVersion, string(body))}
 		}
-		return fmt.Errorf("polar API returned %d for %s: %s", resp.StatusCode, label, string(body))
+		return &polarStatusError{resp.StatusCode, fmt.Errorf("polar API returned %d for %s: %s", resp.StatusCode, label, string(body))}
 	}
 	if err := decodeVendorJSON(body, out); err != nil {
 		return fmt.Errorf("parse %s response: %w", label, err)

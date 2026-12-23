@@ -97,7 +97,8 @@ type Config struct {
 	// ProviderSuccessWindow is the maximum age of a successful Polar API read
 	// before the readiness endpoint reports the service unavailable.
 	ProviderSuccessWindow time.Duration
-	// ProbePolarWhenIdle enables authenticated reads during quiet refresh cycles.
+	// ProbePolarWhenIdle enables an authenticated read after any refresh cycle
+	// that made no successful provider read of its own.
 	ProbePolarWhenIdle bool
 
 	// EvalProductIDs is the allowlist of Polar product IDs that fulfill the
