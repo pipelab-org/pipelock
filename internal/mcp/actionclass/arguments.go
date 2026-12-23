@@ -56,8 +56,12 @@ func namesWriteDestination(key string, value any) bool {
 	case "output", "out", "save", "download", "export", "dump":
 		return !selectsOutput(value)
 	}
-	for _, word := range destinationWords {
-		if place, ok := strings.CutPrefix(joined, word); ok && slices.Contains(placeWords, place) {
+	for _, place := range placeWords {
+		before, ok := strings.CutSuffix(joined, place)
+		if ok && slices.ContainsFunc(destinationWords, func(word string) bool {
+			// "out" also ends checkout and timeout, so it must stand alone.
+			return before == word || word != "out" && strings.HasSuffix(before, word)
+		}) {
 			return true
 		}
 	}

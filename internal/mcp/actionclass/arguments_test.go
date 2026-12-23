@@ -46,7 +46,7 @@ func TestHasEffectArguments(t *testing.T) {
 	}
 	for _, key := range []string{
 		"outdir", "downloaddir", "destdir", "destpath", "targetdir", "exportpath", "writepath", "output_files", "destinations", "dest",
-		"output_to", "copy_to", "dump_to", "saveTo", "save_as", "saveas", "output_location", "outputUrl", "local_output_path",
+		"output_to", "copy_to", "dump_to", "saveTo", "save_as", "saveas", "output_location", "outputUrl", "local_output_path", "localOUTPUTPath", "localoutputpath",
 	} {
 		tests[fmt.Sprintf(`{%q:"x"}`, key)] = true
 	}
@@ -56,7 +56,7 @@ func TestHasEffectArguments(t *testing.T) {
 	} {
 		tests[`{"id":"42","output":`+value+`}`] = want
 	}
-	for _, key := range []string{"output_format", "include_output", "from", "to", "url", "file", "target", "outcome", "exported", "store"} {
+	for _, key := range []string{"output_format", "include_output", "from", "to", "url", "file", "target", "outcome", "exported", "store", "checkout_path", "checkoutdir", "timeoutfile"} {
 		tests[fmt.Sprintf(`{%q:"x"}`, key)] = false
 	}
 	isMarker := func(text string) bool { return text == "marker" }
