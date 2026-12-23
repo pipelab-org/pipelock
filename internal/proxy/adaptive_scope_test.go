@@ -989,6 +989,31 @@ func TestAdaptiveScope_ConnectionRegistration(t *testing.T) {
 		}
 	})
 
+	// A connection that outlives a release or a reset is still cut by the next
+	// quarantine of its destination.
+	for name, recoverSession := range map[string]func(*SessionState){
+		"operator release": func(s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierNone, "test", airlockSourceAdminAPI)
+		},
+		"airlock turned off": func(s *SessionState) { s.releaseAirlockLanes("test", airlockSourceAdminAPI) },
+		"reset":              func(s *SessionState) { s.Reset(false) },
+	} {
+		t.Run("cut after recovery/"+name, func(t *testing.T) {
+			s := &SessionState{airlock: *NewAirlockState()}
+			cancelled := 0
+			s.registerAirlockCancel(scope, func() { cancelled++ })
+			s.escalateAirlockForScope(scope, config.AirlockTierSoft, "test")
+			recoverSession(s)
+			if cancelled != 0 {
+				t.Fatal("recovery cut an open connection")
+			}
+			s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+			if cancelled != 1 {
+				t.Fatalf("connection cut %d times after a later quarantine, want 1", cancelled)
+			}
+		})
+	}
+
 	// Closing a connection can wait on its peer. The callback reads the session,
 	// which would deadlock if it still ran under the session lock.
 	for name, cut := range map[string]func(*SessionState){

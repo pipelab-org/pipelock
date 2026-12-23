@@ -299,9 +299,6 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 		}
 		return false, current, current
 	}
-	if tier == config.AirlockTierNone {
-		s.dropReleasedAirlockConnectionsLocked()
-	}
 	changed, from, to = s.airlock.ForceSetTierWithProvenance(tier, trigger, source)
 	for _, st := range s.scopes {
 		scopeChanged, scopeFrom, _ := st.airlock.ForceSetTierWithProvenance(tier, trigger, source)
@@ -479,25 +476,6 @@ func runCancels(cancels []context.CancelFunc) {
 
 func airlockCutsConnections(tier string) bool {
 	return tier == config.AirlockTierHard || tier == config.AirlockTierDrain
-}
-
-// Called before a release to none. Match the lane's existing behavior: only
-// a transition to none drops active cancellation hooks.
-func (s *SessionState) dropReleasedAirlockConnectionsLocked() {
-	for conn := range s.airlockConnections {
-		if tier := s.admissionAirlockLocked(conn.scope).Tier(); tier != "" && tier != config.AirlockTierNone {
-			delete(s.airlockConnections, conn)
-		}
-	}
-}
-
-func (s *SessionState) clearAirlockConnectionsLocked(cancelInFlight bool) {
-	if cancelInFlight {
-		for conn := range s.airlockConnections {
-			conn.cancel()
-		}
-	}
-	s.airlockConnections = nil
 }
 
 // AirlockForScope returns the scoped airlock state for scope, creating it when
@@ -1345,7 +1323,14 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 		}
 		scoped.airlock.mu.Unlock()
 	}
-	s.clearAirlockConnectionsLocked(cancelInFlight)
+	// Open connections stay registered across a reset that leaves them up, so a
+	// later quarantine can still cut them. Closed ones have already left.
+	if cancelInFlight {
+		for conn := range s.airlockConnections {
+			conn.cancel()
+		}
+		s.airlockConnections = nil
+	}
 	s.scopes = nil
 	s.overflowMembers = nil
 	s.overflowSaturated = false
@@ -2466,7 +2451,6 @@ func (sm *SessionManager) releaseUnenforcedAirlock() {
 func (s *SessionState) releaseAirlockLanes(trigger, source string) []scopedAirlockTransition {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	s.dropReleasedAirlockConnectionsLocked()
 	var out []scopedAirlockTransition
 	if changed, from, to := releaseAirlockLane(&s.airlock, trigger, source); changed {
 		out = append(out, scopedAirlockTransition{from: from, to: to})
