@@ -5,11 +5,14 @@ package setup
 
 import (
 	"bytes"
+	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -397,7 +400,7 @@ func TestZedInstallHandlesLinkedCandidates(t *testing.T) {
 					t.Fatal(err)
 				}
 				if err := os.Symlink(target, link); err != nil {
-					t.Skipf("symlinks unavailable: %v", err)
+					skipWindowsLinkError(t, err)
 				}
 			}
 			cmd := ZedCmd()
@@ -416,6 +419,16 @@ func TestZedInstallHandlesLinkedCandidates(t *testing.T) {
 			}
 		})
 	}
+}
+
+// skipWindowsLinkError fails except on Windows, where making a link needs a
+// privilege the test user may not have.
+func skipWindowsLinkError(t *testing.T, err error) {
+	t.Helper()
+	if runtime.GOOS != "windows" {
+		t.Fatal(err)
+	}
+	t.Skipf("symlinks unavailable: %v", err)
 }
 
 // A server that already went native must be named when a later step fails.
@@ -517,8 +530,15 @@ func TestFailedInstallNamesNativeServers(t *testing.T) {
 				t.Fatalf("err %v, the native server isn't named:\n%s", err, out)
 			}
 			after, err := os.ReadFile(filepath.Clean(path))
-			if err != nil || strings.Contains(string(after), "_pipelock") {
-				t.Fatalf("server not restored: %v\n%s", err, after)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var got, want any
+			if err := errors.Join(json.Unmarshal(after, &got), json.Unmarshal(fmt.Appendf(nil, tc.contents, server), &want)); err != nil {
+				t.Fatal(err)
+			}
+			if !reflect.DeepEqual(got, want) {
+				t.Fatalf("server not restored:\n%s", after)
 			}
 		})
 	}
@@ -555,11 +575,11 @@ func TestZedInstallFollowsFolderLinkBeforeParent(t *testing.T) {
 		second: filepath.FromSlash("jump/../.zed/settings.json"),
 	} {
 		if err := os.Symlink(target, link); err != nil {
-			t.Skipf("symlinks unavailable: %v", err)
+			skipWindowsLinkError(t, err)
 		}
 	}
 	if _, err := os.Stat(second); err != nil {
-		t.Skipf("this system resolves the parent folder by name: %v", err)
+		skipWindowsLinkError(t, err) // Windows resolves the parent by name
 	}
 	cmd := ZedCmd()
 	var out bytes.Buffer
