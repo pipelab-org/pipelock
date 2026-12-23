@@ -3381,9 +3381,22 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 			}
 			// +1 so we can detect overrun via a single comparison
 			// instead of counting bytes during the read. Only metadata
-			// stripping processes the bytes here; a body that turns out to
-			// be text takes its scan charge when it is read below.
-			body, err := readBuffered(maxRead, cfg.MediaPolicy.ShouldStripImageMetadata())
+			// stripping processes the bytes here, and it takes the scan
+			// charge itself. A body that turns out to be text takes its
+			// charge when it is read below.
+			body, err := readBuffered(maxRead, false)
+			var verdict MediaPolicyVerdict
+			if err == nil {
+				verdict = applyMediaPolicy(cfg, mediaCTForPolicy, body, mediaPolicyOptions{
+					host: resp.Request.URL.Hostname(),
+					beforeStrip: func() error {
+						if err = memory.scan(resp.Request.Context(), int64(len(body))); errors.Is(err, errResponseMemory) {
+							refuseResponseMemory()
+						}
+						return err
+					},
+				})
+			}
 			if errors.Is(err, errResponseMemory) {
 				return nil
 			}
@@ -3419,7 +3432,6 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				return nil
 			}
 			oversize := int64(len(body)) > maxRead
-			verdict := applyMediaPolicy(cfg, mediaCTForPolicy, body, mediaPolicyOptions{host: resp.Request.URL.Hostname()})
 			verdict = refusePartialMediaRewrite(resp.StatusCode, verdict)
 			// If oversized, synthesize a block verdict with an
 			// explicit exposure payload so the exposure event still

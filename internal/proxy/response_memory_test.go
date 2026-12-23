@@ -1142,10 +1142,12 @@ func TestResponseMemoryNonJSONNeedsNoPrefixCopy(t *testing.T) {
 }
 
 // Opaque media is delivered unscanned, so a busy scan queue can't refuse it.
-// An image waits for the scan queue only when its metadata is stripped, and
+// Media waits for the scan queue only when its metadata is stripped, and
 // text under a generic type still waits before it is scanned.
 func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 	image := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 4*responsePrefix)...)
+	gif := append([]byte("GIF89a\x01\x00\x01\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
+	audio := append([]byte("ID3\x04\x00\x00\x00\x00\x00\x00"), make([]byte, 4*responsePrefix)...)
 	text := bytes.Repeat([]byte("plain words "), responsePrefix/2)
 	for _, tc := range []struct {
 		name, contentType string
@@ -1155,6 +1157,10 @@ func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 	}{
 		{name: "image kept as is", contentType: "image/png", body: image, status: http.StatusOK},
 		{name: "image stripped", contentType: "image/png", body: image, strip: true, status: http.StatusServiceUnavailable},
+		{name: "generic image stripped", contentType: "application/octet-stream", body: image, strip: true, status: http.StatusServiceUnavailable},
+		{name: "image format never stripped", contentType: "image/gif", body: gif, strip: true, status: http.StatusOK},
+		{name: "allowed generic audio", contentType: "application/octet-stream", body: audio, strip: true, status: http.StatusOK},
+		{name: "refused image type", contentType: "image/x-icon", body: image, strip: true, status: http.StatusForbidden},
 		{name: "generic text", contentType: "application/octet-stream", body: text, status: http.StatusServiceUnavailable},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1163,6 +1169,9 @@ func TestResponseMemoryMediaPolicyScanCharge(t *testing.T) {
 			defer processResponses.Store(old)
 			cfg := reverseTestConfig()
 			cfg.MediaPolicy.StripImageMetadata = &tc.strip
+			stripAudio := false
+			cfg.MediaPolicy.StripAudio = &stripAudio
+			cfg.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/gif"}
 			cfg.FetchProxy.TimeoutSeconds = 1
 			srv, _, closeRec := reverseReceiptParitySetup(t, cfg, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", tc.contentType)

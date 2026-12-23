@@ -248,6 +248,9 @@ type mediaPolicyOptions struct {
 	// bot-verification provider, whose challenge may read its images byte for
 	// byte; every type, size and parse check still applies.
 	host string
+	// beforeStrip, when supplied, runs just before image metadata is parsed.
+	// An error blocks the response, and the caller reports why.
+	beforeStrip func() error
 }
 
 // isChallengeProviderHost reports whether host is a shipped bot-verification
@@ -430,6 +433,11 @@ func applyMediaPolicy(cfg *config.Config, contentType string, body []byte, optio
 		exposure.ContentType = audit.MediaContentType(proven)
 	}
 	if cfg.MediaPolicy.ShouldStripImageMetadata() {
+		if option.beforeStrip != nil && media.StripsMetadata(mt) {
+			if err := option.beforeStrip(); err != nil {
+				return MediaPolicyVerdict{Blocked: true, BlockReason: err.Error(), MediaType: mt}
+			}
+		}
 		sr, err := media.StripMetadata(mt, body)
 		if err != nil {
 			// Malformed image bytes. Fail closed: block rather than forward

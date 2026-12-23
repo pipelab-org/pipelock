@@ -29,6 +29,12 @@ func DescribeBytes(body []byte) string {
 // fails that parse.
 var strippedRasterTypes = map[string]bool{"image/jpeg": true, "image/jpg": true, "image/pjpeg": true, "image/png": true}
 
+// StripsMetadata reports whether StripMetadata rewrites bodies of this type.
+// It returns every other type unread.
+func StripsMetadata(contentType string) bool {
+	return strippedRasterTypes[canonicalMediaType(contentType)]
+}
+
 // sniffableRasterTypes are the formats DetectType validates by their full
 // container header, not a short prefix. ICO is excluded because its
 // signature is four bytes that arbitrary data can start with.
