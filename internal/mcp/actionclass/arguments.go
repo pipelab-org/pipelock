@@ -32,14 +32,15 @@ var runEffectKeyWords = slices.Concat(ExecArgumentKeys, []string{
 // outdir, destinations.
 var (
 	destinationWords = []string{"output", "out", "destination", "dest", "target", "save", "write", "download", "export", "copy", "dump", "store"}
-	placeWords       = []string{"path", "file", "filename", "filepath", "dir", "directory", "folder", "location", "url", "uri", "bucket", "to", "into"}
+	placeWords       = []string{"path", "file", "filename", "filepath", "dir", "directory", "folder", "location", "bucket", "to", "into"}
 )
 
 // outputSelectors are the values that make a bare "output" key choose a format
 // or a stream. Any other text there can be a file name.
 var outputSelectors = []string{
 	"", "json", "jsonl", "ndjson", "yaml", "yml", "xml", "csv", "tsv", "table", "text", "txt", "plain", "raw",
-	"html", "markdown", "md", "full", "summary", "head", "tail", "stdout", "stderr", "all", "both", "combined", "none", "true", "false",
+	"html", "markdown", "md", "full", "summary", "head", "tail", "stdout", "stderr", "log", "logs", "console", "-",
+	"pretty", "compact", "wide", "name", "default", "auto", "verbose", "brief", "short", "long", "all", "both", "combined", "none", "true", "false",
 	"text/plain", "text/html", "text/csv", "text/markdown", "text/xml",
 	"application/json", "application/xml", "application/yaml", "application/x-ndjson",
 }
@@ -57,11 +58,17 @@ func namesWriteDestination(key string, value any) bool {
 		return !selectsOutput(value)
 	}
 	for _, place := range placeWords {
+		// Only "output" is matched after other letters: the shorter words also
+		// end oldest, restore and timeout.
 		before, ok := strings.CutSuffix(joined, place)
-		if ok && slices.ContainsFunc(destinationWords, func(word string) bool {
-			// "out" also ends checkout and timeout, so it must stand alone.
-			return before == word || word != "out" && strings.HasSuffix(before, word)
-		}) {
+		if ok && (slices.Contains(destinationWords, before) || strings.HasSuffix(before, "output")) {
+			return true
+		}
+	}
+	// A URL beside target or download can be where to read from.
+	for _, address := range []string{"url", "uri"} {
+		before, ok := strings.CutSuffix(joined, address)
+		if ok && (strings.HasSuffix(before, "output") || slices.Contains([]string{"out", "dest", "destination", "save", "write"}, before)) {
 			return true
 		}
 	}
@@ -81,7 +88,11 @@ func selectsOutput(value any) bool {
 	case []any:
 		return !slices.ContainsFunc(typed, func(item any) bool { return !selectsOutput(item) })
 	case map[string]any:
-		return len(typed) == 0
+		for key, item := range typed {
+			if slices.ContainsFunc(SplitWords(key), func(word string) bool { return slices.Contains(placeWords, word) }) || !selectsOutput(item) {
+				return false
+			}
+		}
 	}
 	return true // a number, a boolean or null
 }

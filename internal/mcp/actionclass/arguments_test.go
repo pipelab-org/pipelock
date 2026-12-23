@@ -46,17 +46,18 @@ func TestHasEffectArguments(t *testing.T) {
 	}
 	for _, key := range []string{
 		"outdir", "downloaddir", "destdir", "destpath", "targetdir", "exportpath", "writepath", "output_files", "destinations", "dest",
-		"output_to", "copy_to", "dump_to", "saveTo", "save_as", "saveas", "output_location", "outputUrl", "local_output_path", "localOUTPUTPath", "localoutputpath",
+		"output_to", "copy_to", "dump_to", "saveTo", "save_as", "saveas", "output_location", "outputUrl", "local_output_path", "localOUTPUTPath", "localoutputpath", "dest_uri", "save_url",
 	} {
 		tests[fmt.Sprintf(`{%q:"x"}`, key)] = true
 	}
 	for value, want := range map[string]bool{
 		`"result.txt"`: true, `"result"`: true, `"logs/out.txt"`: true, `"text/out.txt"`: true, `{"path":"x"}`: true, `["json","ci.yml"]`: true,
 		`"JSON"`: false, `"text/plain"`: false, `"application/json"`: false, `["stdout","stderr"]`: false, `true`: false, `5`: false, `null`: false, `""`: false, `{}`: false,
+		`"pretty"`: false, `"wide"`: false, `"-"`: false, `{"format":"json"}`: false, `{"file":"json"}`: true, `{"format":"ci.yml"}`: true,
 	} {
 		tests[`{"id":"42","output":`+value+`}`] = want
 	}
-	for _, key := range []string{"output_format", "include_output", "from", "to", "url", "file", "target", "outcome", "exported", "store", "checkout_path", "checkoutdir", "timeoutfile"} {
+	for _, key := range []string{"output_format", "include_output", "from", "to", "url", "file", "target", "outcome", "exported", "store", "checkout_path", "checkoutdir", "oldest_file", "restore_path", "download_url", "target_url", "datastorePath", "timeoutfile"} {
 		tests[fmt.Sprintf(`{%q:"x"}`, key)] = false
 	}
 	isMarker := func(text string) bool { return text == "marker" }
