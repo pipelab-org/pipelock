@@ -1331,16 +1331,9 @@ func TestParseHooksJSON_LegacyPreservesArgs(t *testing.T) {
 }
 
 func TestParseHooksJSON_LegacyEmptyEvent(t *testing.T) {
-	data := `{"hooks":[{"event":"","command":"skip-me"},{"event":"beforeShellExecution","command":"keep-me"}]}`
-	hooks, err := parseHooksJSON([]byte(data))
-	if err != nil {
-		t.Fatalf("unexpected error: %v", err)
-	}
-	if len(hooks.Hooks) != 1 {
-		t.Errorf("expected 1 event group, got %d", len(hooks.Hooks))
-	}
-	if len(hooks.Hooks["beforeShellExecution"]) != 1 {
-		t.Errorf("expected 1 entry for beforeShellExecution, got %d", len(hooks.Hooks["beforeShellExecution"]))
+	data := `{"hooks":[{"event":"","command":"check"},{"event":"beforeShellExecution","command":"keep-me"}]}`
+	if _, err := parseHooksJSON([]byte(data)); err == nil {
+		t.Fatal("a rewrite would silently drop the hook without an event")
 	}
 }
 
