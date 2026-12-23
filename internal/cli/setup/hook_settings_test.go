@@ -349,12 +349,15 @@ func TestClaudeHooksDisabledBy(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			want := ""
-			if tc.contents == on {
+			want, wantUnread := "", ""
+			switch tc.contents {
+			case on:
 				want = path
+			case "{":
+				wantUnread = path
 			}
-			if got := claudeHooksDisabledBy(); got != want {
-				t.Fatalf("disabled by %q, want %q", got, want)
+			if got, unread := claudeHooksDisabledBy(); got != want || unread != wantUnread {
+				t.Fatalf("disabled by %q, unread %q, want %q and %q", got, unread, want, wantUnread)
 			}
 		})
 	}

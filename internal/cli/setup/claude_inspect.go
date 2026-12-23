@@ -50,7 +50,11 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		}
 	}
 	if installed {
-		if source := claudeHooksDisabledBy(); source != "" {
+		source, unread := claudeHooksDisabledBy()
+		if source == "" && unread != "" {
+			return path, "", true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)
+		}
+		if source != "" {
 			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook may not run; remove that setting, or run /hooks in Claude Code to see whether another settings file overrides it", source)
 		}
 	}
@@ -102,7 +106,8 @@ var claudeManagedSettingsPath = func() string {
 // claudeHooksDisabledBy names a settings file that sets disableAllHooks. Claude
 // Code decides which of its files wins, and may reject one; doctor only points
 // at the setting: https://code.claude.com/docs/en/settings#settings-precedence
-func claudeHooksDisabledBy() string {
+// unread names a file that could hold the setting but couldn't be read.
+func claudeHooksDisabledBy() (source, unread string) {
 	managed := claudeManagedSettingsPath()
 	paths, _ := filepath.Glob(filepath.Join(strings.TrimSuffix(managed, ".json")+".d", "*.json"))
 	paths = append(paths, managed)
@@ -116,12 +121,16 @@ func claudeHooksDisabledBy() string {
 	}
 	for _, path := range paths {
 		_, raw, err := readClaudeSettings(path)
+		if err != nil {
+			unread = path
+			continue
+		}
 		var disabled bool
-		if err == nil && json.Unmarshal(raw["disableAllHooks"], &disabled) == nil && disabled {
-			return path
+		if json.Unmarshal(raw["disableAllHooks"], &disabled) == nil && disabled {
+			return path, ""
 		}
 	}
-	return ""
+	return "", unread
 }
 
 // claudeHookGatesEveryCall reports whether Claude Code waits for the hook on
