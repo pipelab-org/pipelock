@@ -744,7 +744,7 @@ func TestPolarScalarMetadata(t *testing.T) {
 		if err := decodeVendorJSON([]byte(body), target); err != nil {
 			t.Fatal(err)
 		}
-		for _, bad := range []string{`"pipelock_tier":2`, `"org":false`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"x":1,"x":2`} {
+		for _, bad := range []string{`"pipelock_tier":2`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"x":1,"x":2`} {
 			if err := decodeVendorJSON([]byte(`{"product":{"metadata":{`+bad+`}}}`), target); err == nil {
 				t.Errorf("accepted %s", bad)
 			}
@@ -817,7 +817,7 @@ func TestRefundTierExactKey(t *testing.T) {
 }
 
 func TestOptionalNullOrganization(t *testing.T) {
-	const data = `{"customer":{"metadata":{"org":null}},"product":{"metadata":{"pipelock_tier":"pro"}}}`
+	const data = `{"customer":{"metadata":{"org":null,"pipelock_tier":null}},"product":{"metadata":{"pipelock_tier":"pro"}}}`
 	var sub PolarSubscription
 	var order PolarOrder
 	for _, out := range []any{&sub, &order} {
@@ -833,10 +833,9 @@ func TestOptionalNullOrganization(t *testing.T) {
 func TestUntrackedTerminalDelivery(t *testing.T) {
 	for _, tc := range []struct {
 		name, metadata string
-		wantRecord     bool
 	}{
-		{"missing tier", `{"pipelock_tier":null}`, false},
-		{"valid tier", `{"pipelock_tier":"pro"}`, true},
+		{"missing tier", `{"pipelock_tier":null}`},
+		{"valid tier", `{"pipelock_tier":"pro"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			srv := newTestServer(t)
@@ -857,15 +856,24 @@ func TestUntrackedTerminalDelivery(t *testing.T) {
 			if err != nil || !committed {
 				t.Fatalf("delivery not recorded: %v", err)
 			}
+			// The active response was fetched first, but its handler got the lock last.
+			active := testActiveSubscription(testProductID, tierPro)
+			active.CurrentPeriodEnd = time.Now().Add(24 * time.Hour)
+			if err := srv.handler.processSubscriptionDelivery(t.Context(), active, EventSubscriptionCreated, "earlier-active"); err != nil {
+				t.Fatal(err)
+			}
+			if countLicenseIssuances(t, srv.handler.db, testSubscriptionID) != 0 {
+				t.Fatal("issued after acknowledged termination")
+			}
 			ent, err := srv.handler.db.GetBySubscriptionID(t.Context(), testSubscriptionID)
-			if err != nil || (ent != nil) != tc.wantRecord || (ent != nil && ent.Status != statusRevoked) {
+			if err != nil || ent == nil || ent.Status != statusRevoked {
 				t.Fatalf("wrong terminal record: %v", err)
 			}
 		})
 	}
 }
 
-func TestTerminalFallbackDoesNotAcknowledgeOutstandingLicense(t *testing.T) {
+func TestTerminalFallbackRevokesOutstandingLicense(t *testing.T) {
 	ts := newTestSetup(t)
 	ctx := t.Context()
 	now := time.Now().UTC()
@@ -873,10 +881,13 @@ func TestTerminalFallbackDoesNotAcknowledgeOutstandingLicense(t *testing.T) {
 		t.Fatal(err)
 	}
 	sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked, terminalOnly: true}
-	if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID); err == nil {
-		t.Fatal("acknowledged unrevoked license")
+	if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID); err != nil {
+		t.Fatal(err)
 	}
-	if committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID); err != nil || committed {
-		t.Fatalf("expected retryable delivery: %v", err)
+	if rows, err := ts.db.ListLicenseRevocations(ctx); err != nil || len(rows) != 1 || rows[0].LicenseID != "lic_untracked" {
+		t.Fatalf("missing revocation: %v %v", rows, err)
+	}
+	if committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID); err != nil || !committed {
+		t.Fatalf("expected committed delivery: %v", err)
 	}
 }

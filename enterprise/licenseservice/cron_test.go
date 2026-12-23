@@ -503,3 +503,43 @@ func TestFirstIdleFailureLeavesCRLHandlerAvailable(t *testing.T) {
 		}
 	}
 }
+
+func TestRefreshTerminalRevokesIssuedLicense(t *testing.T) {
+	cron, ts := newTestCron(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	ent := testEntitlement(testSubscriptionID)
+	ent.NextRefreshAt = &now
+	if err := ts.db.UpsertWithLicenseIssuance(ctx, ent, LicenseIssuance{LicenseID: "lic_cron", SubscriptionID: ent.SubscriptionID, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"revoked","product":{"metadata":{"pipelock_tier":null}}}`, testSubscriptionID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if _, err := ts.db.db.ExecContext(ctx, "CREATE TRIGGER fail_cron_revocation BEFORE INSERT ON license_revocations BEGIN SELECT RAISE(ABORT, 'forced storage failure'); END"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cron.refreshOne(ctx, ent); err == nil {
+		t.Fatal("accepted failed revocation")
+	}
+	pending, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || pending == nil || pending.Status != statusActive || pending.NextRefreshAt == nil {
+		t.Fatalf("failed revocation lost retry: %v", err)
+	}
+	if _, err := ts.db.db.ExecContext(ctx, "DROP TRIGGER fail_cron_revocation"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cron.refreshOne(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := ts.db.ListLicenseRevocations(ctx)
+	if err != nil || len(rows) != 1 || rows[0].LicenseID != "lic_cron" {
+		t.Fatalf("missing revocation: %v %v", rows, err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+	if err != nil || got == nil || got.Status != statusRevoked || got.NextRefreshAt != nil || got.ProductID != ent.ProductID {
+		t.Fatalf("wrong terminal state: %v", err)
+	}
+}

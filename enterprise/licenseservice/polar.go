@@ -66,8 +66,8 @@ type PolarSubscription struct {
 
 	// Customer metadata (may contain org name).
 	Customer struct {
-		Email    string        `json:"email"`
-		Metadata polarMetadata `json:"metadata"`
+		Email    string                `json:"email"`
+		Metadata polarCustomerMetadata `json:"metadata"`
 	} `json:"customer"`
 
 	// Product metadata (must contain tier info).
@@ -364,8 +364,8 @@ type PolarOrder struct {
 	Currency       string `json:"currency"`        // ISO 4217, lowercase (e.g. "usd")
 
 	Customer struct {
-		Email    string        `json:"email"`
-		Metadata polarMetadata `json:"metadata"`
+		Email    string                `json:"email"`
+		Metadata polarCustomerMetadata `json:"metadata"`
 	} `json:"customer"`
 
 	Product struct {
@@ -414,23 +414,34 @@ var errLicensingMetadata = errors.New("invalid licensing metadata")
 // on refund and cancellation events. Never coerce licensing values.
 type polarMetadata map[string]string
 
+type polarCustomerMetadata map[string]string
+
+func (m *polarCustomerMetadata) UnmarshalJSON(data []byte) error {
+	return decodeMetadata(data, "org", (*map[string]string)(m))
+}
+
 func (m *polarMetadata) UnmarshalJSON(data []byte) error {
+	return decodeMetadata(data, "pipelock_tier", (*map[string]string)(m))
+}
+
+// Only the product tier and customer org have licensing semantics.
+func decodeMetadata(data []byte, field string, m *map[string]string) error {
 	var values map[string]any
 	if err := json.Unmarshal(data, &values); err != nil {
 		return err
 	}
-	out := make(polarMetadata, len(values))
+	out := make(map[string]string, len(values))
 	for key, v := range values {
 		switch val := v.(type) {
 		case string:
 			out[key] = val
 		case nil:
 			// An optional org historically decoded as empty. A tier is required.
-			if key == "pipelock_tier" {
+			if key == field && field == "pipelock_tier" {
 				return fmt.Errorf("%w: expected string for %s", errLicensingMetadata, key)
 			}
 		case bool, float64:
-			if key == "org" || key == "pipelock_tier" {
+			if key == field {
 				return fmt.Errorf("%w: expected string for %s", errLicensingMetadata, key)
 			}
 		default:

@@ -304,26 +304,16 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 				terminal.Status = sub.Status
 				return h.handleEnded(ctx, &terminal, existing, eventType, msgID)
 			}
-			// A terminal-only response has no grant data to persist. Only
-			// acknowledge it when there is also no live license to revoke.
+			// Store terminal state even if an older active delivery is still
+			// waiting on the lock. Never invent grant data from invalid metadata.
 			if sub.terminalOnly {
-				issued, lookupErr := h.db.ListUnexpiredLicenseIssuances(ctx, sub.ID, time.Now().UTC())
-				if lookupErr != nil {
-					return fmt.Errorf("check untracked terminal issuances: %w", lookupErr)
+				const detail = "untracked terminal subscription with invalid licensing metadata"
+				h.log.Warn().Str("subscription_id", sub.ID).Str("status", sub.Status).Msg(detail)
+				if auditErr := h.ledger.LogError(sub.ID, detail+": "+sub.Status, errLicensingMetadata); auditErr != nil {
+					return fmt.Errorf("audit untracked terminal subscription: %w", auditErr)
 				}
-				if len(issued) == 0 {
-					// Record the decision before committing the delivery so an
-					// unavailable audit ledger leaves the webhook retryable.
-					const detail = "untracked terminal subscription with invalid licensing metadata"
-					h.log.Warn().Str("subscription_id", sub.ID).Str("status", sub.Status).Msg(detail)
-					if auditErr := h.ledger.LogError(sub.ID, detail+": "+sub.Status, errLicensingMetadata); auditErr != nil {
-						return fmt.Errorf("audit untracked terminal subscription: %w", auditErr)
-					}
-					if msgID == "" {
-						return nil
-					}
-					return h.db.MarkWebhookCommitted(ctx, msgID, eventType, sub.ID)
-				}
+				terminal := &Entitlement{SubscriptionID: sub.ID, Status: sub.Status, Features: "[]"}
+				return h.persistEnded(ctx, terminal, eventType, msgID)
 			}
 		}
 		_ = h.ledger.LogError(sub.ID, "map subscription to entitlement", err)
@@ -865,9 +855,6 @@ func (h *WebhookHandler) regenerateToken(ent *Entitlement) (string, error) {
 // handleEnded processes a canceled/revoked/unpaid subscription. The terminal
 // entitlement state, revocations, and delivery marker are persisted together.
 func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string) error {
-	// Clear the refresh schedule.
-	ent.NextRefreshAt = nil
-
 	// Preserve license state from existing entitlement so the upsert
 	// doesn't wipe last-issued license fields (needed for support
 	// lookups, email retry, and the cancellation email below).
@@ -883,18 +870,8 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 		ent.LastDeliveryAttemptAt = existing.LastDeliveryAttemptAt
 	}
 
-	lastLicenseID := ""
-	if existing != nil {
-		lastLicenseID = existing.LastLicenseID
-	}
-	revoked, err := h.db.endWithWebhook(ctx, ent, msgID, eventType, lastLicenseID, time.Now().UTC())
-	if err != nil {
-		if !errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return fmt.Errorf("persist ended entitlement and revocations: %w", err)
-		}
-	}
-	for _, id := range revoked {
-		_ = h.ledger.LogLicenseRevoked(ent.SubscriptionID, ent.CustomerEmail, id, "subscription_"+ent.Status)
+	if err := h.persistEnded(ctx, ent, eventType, msgID); err != nil {
+		return err
 	}
 
 	// Send cancellation email if we have a last-issued license.
@@ -920,6 +897,22 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 		Str("subscription_id", ent.SubscriptionID).
 		Str("status", ent.Status).
 		Msg("subscription ended")
+
+	return nil
+}
+
+// persistEnded commits terminal state, revocations and any delivery ID together.
+func (h *WebhookHandler) persistEnded(ctx context.Context, ent *Entitlement, eventType, msgID string) error {
+	ent.NextRefreshAt = nil
+	revoked, err := h.db.endWithWebhook(ctx, ent, msgID, eventType, ent.LastLicenseID, time.Now().UTC())
+	if err != nil {
+		if !errors.Is(err, ErrWebhookAlreadyCommitted) {
+			return fmt.Errorf("persist ended entitlement and revocations: %w", err)
+		}
+	}
+	for _, id := range revoked {
+		_ = h.ledger.LogLicenseRevoked(ent.SubscriptionID, ent.CustomerEmail, id, "subscription_"+ent.Status)
+	}
 
 	return nil
 }

@@ -9,6 +9,7 @@ package licenseservice
 import (
 	"context"
 	"errors"
+	"fmt"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -136,6 +137,23 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 		return err
 	}
 
+	if isTerminalSubscriptionStatus(sub.Status) {
+		// Reload under the same locks as webhook processing. A renewal may
+		// have issued another license since the due list was read.
+		return c.db.withTrialSupportLock(ctx, func() error {
+			c.handler.processMu.Lock()
+			defer c.handler.processMu.Unlock()
+			current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+			if err != nil {
+				return fmt.Errorf("load terminal subscription: %w", err)
+			}
+			if current == nil {
+				return fmt.Errorf("missing subscription %s during refresh", ent.SubscriptionID)
+			}
+			current.Status = sub.Status
+			return c.handler.persistEnded(ctx, current, "", "")
+		})
+	}
 	if sub.Status != statusActive {
 		c.log.Info().
 			Str("subscription_id", ent.SubscriptionID).
