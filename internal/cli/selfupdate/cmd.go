@@ -125,6 +125,8 @@ func runCommand(ctx context.Context, cmd *cobra.Command, opts *Options, doRollba
 				display(pre.CurrentVersion), display(pre.LatestVersion))) {
 				return emit(cmd, opts, pre, "Update cancelled.")
 			}
+			// Install what was shown, even if something newer appeared meanwhile.
+			opts.TargetVersion = pre.LatestVersion
 		}
 		st, err := opts.Run(ctx)
 		if err != nil {

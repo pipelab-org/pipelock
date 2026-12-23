@@ -325,7 +325,8 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 
 // fetchNewestForPreview returns the newest release a Preview build may move to:
 // a newer Preview, or the Stable release that has caught up with it. GitHub's
-// "latest" endpoint never names a prerelease, so the list is read instead.
+// "latest" endpoint never names a prerelease, so the newest page of the list is
+// read too. "latest" still finds the Stable release if that page misses it.
 // Release candidates and the repository's other tags are not Previews and are
 // skipped. The list only chooses a tag; the chosen release still has to pass
 // every signature and checksum check.
@@ -339,6 +340,16 @@ func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
 	if err := json.Unmarshal(body, &rels); err != nil {
 		return nil, fmt.Errorf("parsing the release list: %w", err)
 	}
+	latestURL := fmt.Sprintf("%s/repos/%s/%s/releases/latest", o.APIBase, repoOwner, repoName)
+	body, err = o.httpGet(ctx, latestURL)
+	if err != nil {
+		return nil, fmt.Errorf("fetching release metadata: %w", err)
+	}
+	var latest release
+	if err := json.Unmarshal(body, &latest); err != nil {
+		return nil, fmt.Errorf("parsing release metadata: %w", err)
+	}
+	rels = append(rels, latest)
 	var newest *release
 	for i := range rels {
 		rel := &rels[i]
@@ -353,7 +364,7 @@ func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
 		}
 	}
 	if newest == nil {
-		return nil, fmt.Errorf("%w: the release list has no Preview or Stable release", ErrInvalidReleaseTag)
+		return nil, fmt.Errorf("%w: GitHub lists no Preview or Stable release", ErrInvalidReleaseTag)
 	}
 	return newest, nil
 }

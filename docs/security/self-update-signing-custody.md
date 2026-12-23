@@ -42,10 +42,15 @@ That makes it easier to steal than the Stable key, so it is worth less:
 Someone who stole the Preview key and could also publish a release here could
 offer a bad build to Preview users. They could not reach Stable users.
 
-If it may have leaked: set the repository variable `PREVIEW_CHANNEL` to `off`,
-delete the Previews it signed, tell Preview users to reinstall from a Stable
-release, and make a new key. Previews already installed keep trusting the old
-key until they are replaced.
+If it may have leaked:
+
+1. Set the repository variable `PREVIEW_CHANNEL` to `off`.
+2. Cancel any Preview run in progress. One that already started publishing doesn't
+   read the variable again.
+3. Delete the Previews the key signed.
+4. Tell Preview users to reinstall from a Stable release. An installed Preview
+   keeps trusting the old key until it is replaced.
+5. Make a new key.
 
 ## Signing Runbook
 

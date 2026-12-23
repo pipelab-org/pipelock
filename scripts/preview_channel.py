@@ -219,9 +219,6 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if not PREVIEW.match(tag) or not SHA.match(sha):
         raise Refused("not a Preview tag and full commit ID")
     files = local_files(dist, tag, sha)
-    existing_tag = gh.find(f"git/ref/tags/{tag}")
-    if existing_tag is not None and existing_tag["object"]["sha"] != sha:
-        raise Refused(f"tag {tag} already names another commit")
     mine = [rel for rel in releases(gh) if rel["tag_name"] == tag]
     if len(mine) > 1:
         raise Refused(f"{len(mine)} releases use {tag}; remove the extra drafts")
@@ -230,12 +227,16 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
         if problem := same_files(mine[0], files):
             raise Refused(f"{tag} is already public and latest is still {after}, but not with this run's files: {problem}")
         return f"{tag} was already public with exactly these files; latest is still {after}"
+    existing_tag = gh.find(f"git/ref/tags/{tag}")
+    if existing_tag is not None and existing_tag["object"]["sha"] != sha:
+        raise Refused(f"tag {tag} already names another commit")
     before = latest_tag(gh)
     if order(before) is not None and order(before) >= order(tag):  # type: ignore[operator]
         raise Refused(f"{before} came out first; {tag} is not needed any more")
     if mine:
         draft = mine[0]
     else:
+        passed_first_time(gh, sha)   # someone may have run CI again since plan
         draft = gh.send("POST", "releases", {
             "tag_name": tag, "target_commitish": sha, "name": tag, "body": notes,
             "draft": True, "prerelease": True, "make_latest": "false"})
@@ -251,7 +252,10 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if problem:
         raise Refused(f"the draft does not hold exactly the signed files: {problem}")
     gh.send("PATCH", path, {"draft": False, "prerelease": True, "make_latest": "false"})
-    after = verify_public(gh, path, gh.get(path), tag, sha, before)
+    now = gh.get(path)
+    after = verify_public(gh, path, now, tag, sha, before)
+    if problem := same_files(now, files):
+        withdraw(gh, path, tag, f"its files changed as it went public: {problem}")
     return f"{tag} is public; latest is still {after}"
 
 

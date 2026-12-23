@@ -290,6 +290,41 @@ class Publish(unittest.TestCase):
         self.assertIn("is public", self.go(gh))
         self.assertEqual(gh.public()[0], TAG)
 
+    def test_ci_that_was_rerun_since_plan_stops_a_new_release_but_not_a_started_one(self):
+        gh = FakeGitHub()
+        gh.runs["ci.yaml"][0]["run_attempt"] = 2
+        with self.assertRaisesRegex(pc.Refused, "first attempt"):
+            self.go(gh)
+        self.assertEqual(gh.calls, [])
+        gh = FakeGitHub()
+        gh.die_at = "upload"
+        with self.assertRaises(Stop):
+            self.go(gh)
+        gh.runs["ci.yaml"][0]["run_attempt"] = 2
+        self.assertIn("is public", self.go(gh))
+
+    def test_files_that_change_as_it_goes_public_withdraw_it(self):
+        gh = FakeGitHub()
+        real = gh.send
+
+        def send(method, path, body):
+            out = real(method, path, body)
+            if method == "PATCH" and not body["draft"]:
+                gh.rels[0]["assets"][0]["digest"] = "sha256:" + "4" * 64
+            return out
+        gh.send = send
+        with self.assertRaisesRegex(pc.Refused, "withdrawn: its files changed"):
+            self.go(gh)
+        self.assertEqual(gh.public(), ["v3.9.0"])
+
+    def test_a_moved_tag_withdraws_a_public_preview(self):
+        gh = FakeGitHub()
+        self.go(gh)
+        gh.tags[TAG] = OLD
+        with self.assertRaisesRegex(pc.Refused, "withdrawn"):
+            self.go(gh)
+        self.assertEqual(gh.public(), ["v3.9.0"])
+
     def test_local_files_must_agree(self):
         for label, damage in {
             "changed archive": lambda a: a.write_bytes(b"other"),
@@ -386,6 +421,8 @@ class Workflow(unittest.TestCase):
         self.assertNotIn("PREVIEW_", release)
         self.assertIn("!v*-preview.*", yaml.safe_load(release)[True]["push"]["tags"])
         self.assertIn("v*-preview.*", yaml.safe_load((ROOT / ".goreleaser.yaml").read_text())["git"]["ignore_tags"])
+        steps = [step for job in yaml.safe_load(release)["jobs"].values() for step in job.get("steps", []) if "goreleaser release" in step.get("run", "")]
+        self.assertEqual([step["env"]["GORELEASER_CURRENT_TAG"] for step in steps], ["${{ github.ref_name }}"])
 
 
 if __name__ == "__main__":

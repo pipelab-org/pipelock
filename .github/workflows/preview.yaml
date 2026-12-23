@@ -299,6 +299,7 @@ jobs:
     environment: preview-release
     permissions:
       contents: write # create and publish the prerelease
+      actions: read # check again that CI passed the first time
       id-token: write # keyless signature of checksums.txt
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -372,7 +373,8 @@ jobs:
             --output-signature=dist/checksums.txt.sig \
             dist/checksums.txt
 
-      # Safe to run again after any stop: see scripts/preview_channel.py.
+      # Safe to run again after any stop. If the Preview was already public, the
+      # run checks it and ends red without changing it: scripts/preview_channel.py.
       - name: Publish the Preview
         env:
           GH_TOKEN: ${{ github.token }}

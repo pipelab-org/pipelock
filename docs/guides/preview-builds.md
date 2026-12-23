@@ -18,21 +18,20 @@ Install it next to your Stable binary, so going back is easy. On Linux amd64, wi
 
 ```bash
 TAG=vX.Y.Z-preview.YYYYMMDDHHMM   # one from the releases page
-mkdir pipelock-preview && cd pipelock-preview
+FILE="pipelock_${TAG#v}_linux_amd64.tar.gz"
+mkdir pipelock-preview && cd pipelock-preview &&
 gh release download "$TAG" --repo pipelab-org/pipelock \
-  --pattern '*_linux_amd64.tar.gz' --pattern 'checksums.txt*'
-
+  --pattern "$FILE" --pattern 'checksums.txt*' &&
 cosign verify-blob checksums.txt \
   --signature checksums.txt.sig --certificate checksums.txt.pem \
   --certificate-identity https://github.com/pipelab-org/pipelock/.github/workflows/preview.yaml@refs/heads/main \
-  --certificate-oidc-issuer https://token.actions.githubusercontent.com
-sha256sum --check --ignore-missing checksums.txt
-
-tar -xzf "pipelock_${TAG#v}_linux_amd64.tar.gz" pipelock
+  --certificate-oidc-issuer https://token.actions.githubusercontent.com &&
+grep -F "  $FILE" checksums.txt | sha256sum --check &&
+tar -xzf "$FILE" pipelock &&
 ./pipelock version
 ```
 
-Stop if either check fails.
+Each step runs only if the one before it passed. If a check fails, nothing is unpacked, so don't unpack it by hand.
 
 ## Keep it current
 
