@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/securefile"
 )
@@ -25,48 +26,87 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		return "", "", false, err
 	}
 	path = filepath.Join(dir, "settings.json")
-	resolved, err := filepath.EvalSymlinks(path)
-	if errors.Is(err, os.ErrNotExist) {
-		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
-			return path, "", false, nil
-		}
+	settings, _, err := readClaudeSettings(path)
+	if settings == nil || err != nil {
+		return path, "", false, err
 	}
-	if err != nil {
-		return path, "", false, fmt.Errorf("resolving settings: %w", err)
-	}
-	data, err := securefile.Read(resolved, securefile.Options{
-		MaxBytes: maxClaudeDoctorSettingsBytes, RejectSymlink: true,
-	})
-	if err != nil {
-		return path, "", false, fmt.Errorf("reading settings: %w", err)
-	}
-	if len(data) == 0 {
-		return path, "", false, nil // setup treats an empty file as fresh settings
-	}
-	settings, raw, err := parseClaudeSettingsRaw(data)
-	if err != nil {
-		return path, "", false, fmt.Errorf("parsing settings: %w", err)
-	}
-	command := ""
+	config := ""
 	for _, group := range settings.Hooks[claudeHookEventPreToolUse] {
 		for _, hook := range group.Hooks {
 			if !isClaudePipelockHook(hook) {
 				continue
 			}
-			if installed && hook.Command != command {
+			// Ownership detection already validated the command shape.
+			args, _ := splitHookCommandFields(hook.Command)
+			next := strings.Join(args[3:], " ")
+			if installed && next != config {
 				return path, "", true, errors.New("installed Pipelock hooks differ, and setup keeps one; rerun setup with the --config you want")
 			}
-			installed, command = true, hook.Command
+			installed, config = true, next
 			if !claudeHookGatesEveryCall(group, hook) && repair == "" {
 				repair = claudeHookRepairCommand(project, hook.Command)
 			}
 		}
 	}
-	var disabled bool
-	if installed && json.Unmarshal(raw["disableAllHooks"], &disabled) == nil && disabled {
-		return path, "", true, errors.New("disableAllHooks is true, so the Pipelock hook never runs; remove that setting")
+	if installed {
+		if source := claudeHooksDisabledBy(); source != "" {
+			return path, "", true, fmt.Errorf("disableAllHooks is true in %s, so the Pipelock hook never runs; remove that setting", source)
+		}
 	}
 	return path, repair, installed, nil
+}
+
+// readClaudeSettings returns nil settings for a missing or empty file, which
+// setup treats as fresh.
+func readClaudeSettings(path string) (*claudeSettings, map[string]json.RawMessage, error) {
+	resolved, err := filepath.EvalSymlinks(path)
+	if errors.Is(err, os.ErrNotExist) {
+		if _, statErr := os.Lstat(path); errors.Is(statErr, os.ErrNotExist) {
+			return nil, nil, nil
+		}
+	}
+	if err != nil {
+		return nil, nil, fmt.Errorf("resolving settings: %w", err)
+	}
+	data, err := securefile.Read(resolved, securefile.Options{
+		MaxBytes: maxClaudeDoctorSettingsBytes, RejectSymlink: true,
+	})
+	if err != nil {
+		return nil, nil, fmt.Errorf("reading settings: %w", err)
+	}
+	if len(data) == 0 {
+		return nil, nil, nil
+	}
+	settings, raw, err := parseClaudeSettingsRaw(data)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parsing settings: %w", err)
+	}
+	return settings, raw, nil
+}
+
+// claudeHooksDisabledBy names the settings file whose disableAllHooks turns
+// hooks off here. The first file that sets the key decides:
+// https://code.claude.com/docs/en/settings#settings-precedence
+func claudeHooksDisabledBy() string {
+	var paths []string
+	if dir, err := claudeSettingsDir(true); err == nil {
+		paths = append(paths, filepath.Join(dir, "settings.local.json"), filepath.Join(dir, "settings.json"))
+	}
+	if dir, err := claudeSettingsDir(false); err == nil {
+		paths = append(paths, filepath.Join(dir, "settings.json"))
+	}
+	for _, path := range paths {
+		_, raw, err := readClaudeSettings(path)
+		var disabled *bool
+		if err != nil || json.Unmarshal(raw["disableAllHooks"], &disabled) != nil || disabled == nil {
+			continue // Claude Code skips a file it can't use
+		}
+		if *disabled {
+			return path
+		}
+		return ""
+	}
+	return ""
 }
 
 // claudeHookGatesEveryCall reports whether Claude Code waits for the hook on

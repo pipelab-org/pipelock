@@ -263,6 +263,7 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 		{name: "all hooks disabled", contents: strings.Replace(fill("", `,"onFailure":"block"`), "{", `{"disableAllHooks":true,`, 1), installed: true, wantErr: true},
 		{name: "hooks not disabled", contents: strings.Replace(fill("", `,"onFailure":"block"`), "{", `{"disableAllHooks":false,`, 1), installed: true},
 		{name: "hooks with different configs", contents: strings.Replace(fill("", `,"onFailure":"block"`), `"hooks":[{"type"`, `"hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook --config /etc/other.yaml"},{"type"`, 1), installed: true, wantErr: true},
+		{name: "same config quoted differently", contents: strings.Replace(fill(" --config /etc/p.yaml", `,"onFailure":"block"`), `"hooks":[{"type"`, `"hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook --config '/etc/p.yaml'","onFailure":"block"},{"type"`, 1), installed: true},
 		{name: "folded hooks spelling", contents: strings.Replace(fill("", ""), `"hooks":[{`, `"hookſ":[{`, 1), wantErr: true},
 		{name: "two matcher spellings", contents: strings.Replace(fill("", ""), `"matcher":".*"`, `"matcher":"Bash","Matcher":".*"`, 1), wantErr: true},
 		{name: "symlinked settings", contents: fill("", ""), link: "real.json", installed: true, repair: "pipelock claude setup --project"},
@@ -291,6 +292,46 @@ func TestClaudeHookFailurePolicy(t *testing.T) {
 			got, repair, installed, err := ClaudeHookFailurePolicy(true)
 			if got != path || repair != tc.repair || installed != tc.installed || (err != nil) != tc.wantErr {
 				t.Fatalf("got path %q repair %q installed %t err %v", got, repair, installed, err)
+			}
+		})
+	}
+}
+
+func TestClaudeHooksDisabledAcrossSettings(t *testing.T) {
+	const on, off = `{"disableAllHooks":true}`, `{"disableAllHooks":false}`
+	for _, tc := range []struct{ name, local, project, user, source string }{
+		{name: "unset", project: "{}"},
+		{name: "local disables", local: on, source: "settings.local.json"},
+		{name: "local false wins", local: off, project: on, user: on},
+		{name: "project disables", project: on, user: off, source: "settings.json"},
+		{name: "user disables", user: on, source: "settings.json"},
+		{name: "unusable file is skipped", local: "{", user: on, source: "settings.json"},
+		{name: "null is unset", local: `{"disableAllHooks":null}`, user: on, source: "settings.json"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateHome(t)
+			t.Chdir(t.TempDir())
+			for path, contents := range map[string]string{
+				filepath.Join(".claude", "settings.local.json"): tc.local,
+				filepath.Join(".claude", "settings.json"):       tc.project,
+				filepath.Join(home, ".claude", "settings.json"): tc.user,
+			} {
+				if contents == "" {
+					continue
+				}
+				if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			got := claudeHooksDisabledBy()
+			if (got == "") != (tc.source == "") || !strings.HasSuffix(got, tc.source) {
+				t.Fatalf("disabled by %q, want %q", got, tc.source)
+			}
+			if fromUser := strings.HasPrefix(got, home); got != "" && fromUser != (tc.user == on) {
+				t.Fatalf("wrong scope: %q", got)
 			}
 		})
 	}
