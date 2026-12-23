@@ -90,6 +90,9 @@ func TestAirlockAdmissionAfterHeaderFinding(t *testing.T) {
 		{"forward control", TransportForward, http.MethodPost, config.AirlockTierNone, "", true, http.StatusOK},
 		{"fetch control", TransportFetch, http.MethodGet, config.AirlockTierNone, "", true, http.StatusOK},
 		{"reverse control", TransportReverse, http.MethodPost, config.AirlockTierNone, "", true, http.StatusOK},
+		{"forward clean", TransportForward, http.MethodPost, config.AirlockTierNone, "", false, http.StatusOK},
+		{"fetch clean", TransportFetch, http.MethodGet, config.AirlockTierNone, "", false, http.StatusOK},
+		{"reverse clean", TransportReverse, http.MethodPost, config.AirlockTierNone, "", false, http.StatusOK},
 		{"reverse hard read", TransportReverse, http.MethodGet, config.AirlockTierNone, config.AirlockTierHard, false, http.StatusOK},
 		{"reverse hard write", TransportReverse, http.MethodPost, config.AirlockTierNone, config.AirlockTierHard, false, http.StatusForbidden},
 		{"reverse existing drain", TransportReverse, http.MethodGet, config.AirlockTierNone, config.AirlockTierDrain, false, http.StatusForbidden},
@@ -135,6 +138,11 @@ func TestAirlockAdmissionAfterHeaderFinding(t *testing.T) {
 				}
 			} else if calls.Load() != 1 || !strings.Contains(w.Body.String(), "upstream-control") {
 				t.Fatalf("positive control did not reach upstream: calls=%d body=%s", calls.Load(), w.Body.String())
+			}
+			if !tc.finding && tc.initial == "" {
+				if got := len(rec.ScopedSnapshots()); got != 0 {
+					t.Errorf("clean %s admission consumed %d lanes", tc.transport, got)
+				}
 			}
 		})
 	}
