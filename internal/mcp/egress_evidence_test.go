@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -68,6 +69,7 @@ type evidenceFixture struct {
 	opts   MCPProxyOpts
 	cfg    *config.Config
 	run    *egresswriter.Run
+	rec    *recorder.Recorder
 	target *url.URL
 }
 
@@ -151,7 +153,7 @@ func newGatedEvidenceFixture(t *testing.T, mode egressevidence.Transport, requir
 		EgressEvidenceDestRef:   ref,
 	}
 	opts.EgressEvidenceRun.Store(run)
-	return &evidenceFixture{opts, cfg, run, target}
+	return &evidenceFixture{opts, cfg, run, rec, target}
 }
 
 func (f *evidenceFixture) report(t *testing.T, health bool, status string, count int) []egressevidence.Decision {
@@ -1116,6 +1118,72 @@ func TestMCPEgressEvidenceReviewRegressions(t *testing.T) {
 		}
 		if d := f.report(t, true, "findings", 1)[0]; d.Outcome.Release != egressevidence.ReleaseNone {
 			t.Fatalf("unsent discovery outcome = %+v", d.Outcome)
+		}
+	})
+
+	// The intent can be confirmed just before the caller goes away. Closing the
+	// unsent message must still not wait for a stalled outcome append.
+	t.Run("cancelled_close_does_not_wait_for_a_confirmed_intent", func(t *testing.T) {
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		f := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(d egressevidence.Decision) {
+			if d.Phase == egressevidence.PhaseOutcome {
+				<-release
+			}
+		})
+		defer unblock()
+		tr := f.opts.beginEgress()
+		tr.observe(argumentsSite, metrics.EgressFinding, nil)
+		if !tr.admit(t.Context(), true) || len(tr.pending) != 1 {
+			t.Fatal("intent was not confirmed")
+		}
+		tr.cancelled = true
+		closed := make(chan struct{})
+		go func() { defer close(closed); tr.close() }()
+		select {
+		case <-closed:
+		case <-time.After(testwait.Deadline(time.Second)):
+			t.Fatal("cancelled close waited for the outcome append")
+		}
+		pinned, stop := context.WithTimeout(t.Context(), 20*time.Millisecond)
+		defer stop()
+		if f.run.BeginRetire(pinned) {
+			t.Fatal("run released before the outcome was written")
+		}
+		unblock()
+		drain, stopDrain := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+		defer stopDrain()
+		if !f.run.BeginRetire(drain) || f.run.Interrupted() {
+			t.Fatal("cancelled intent did not settle cleanly")
+		}
+		if d := f.report(t, true, "findings", 1)[0]; d.Outcome.Release != egressevidence.ReleaseNone {
+			t.Fatalf("unsent outcome = %+v", d.Outcome)
+		}
+	})
+
+	// A late intent that fails must release the run and count as lost evidence.
+	t.Run("cancelled_intent_that_fails_releases_the_run", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		unblock := sync.OnceFunc(func() { close(release) })
+		f := newGatedEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, func(egressevidence.Decision) {
+			cancel()
+			<-release
+		})
+		defer unblock()
+		f.rec.SetSyncForTest(func(*os.File) error { return errors.New("sync failed") })
+		tr := f.opts.beginEgress()
+		tr.observe(argumentsSite, metrics.EgressFinding, nil)
+		if tr.admit(ctx, true) || !tr.cancelled {
+			t.Fatal("cancelled request was admitted")
+		}
+		tr.close()
+		unblock()
+		drain, stopDrain := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+		defer stopDrain()
+		if !f.run.BeginRetire(drain) || !f.run.Interrupted() {
+			t.Fatal("failed late intent kept the run pinned or was not counted as lost")
 		}
 	})
 

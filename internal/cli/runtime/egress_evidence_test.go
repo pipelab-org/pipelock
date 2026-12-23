@@ -2034,3 +2034,42 @@ func TestEgressWriterFaultReachesOperator(t *testing.T) {
 		t.Fatalf("Before on the new run = (%v, %v), want a ticket", ticket, err)
 	}
 }
+
+// A stop reported while an earlier notice is stuck must not be lost, and
+// shutdown must wait for a notice in progress without hanging on a stuck one.
+func TestEgressFaultNoticesSurviveStalledOutput(t *testing.T) {
+	reader, output := io.Pipe()
+	defer func() { _ = reader.Close() }()
+	m := &egressEvidenceManager{faultW: output}
+	m.reportFault("first", "stuck", true)
+	var got [4096]byte
+	if _, err := io.ReadFull(reader, got[:1]); err != nil {
+		t.Fatal(err)
+	}
+	m.reportFault("second", "superseded", true)
+	m.reportFault("third", "newest", true)
+
+	expired := make(chan time.Time)
+	close(expired)
+	m.awaitFaultReport(expired) // the stuck notice must not hold shutdown
+
+	waited := make(chan struct{})
+	go func() { defer close(waited); m.awaitFaultReport(nil) }()
+	text := string(got[:1])
+	for !strings.Contains(text, "third") {
+		n, err := reader.Read(got[:])
+		if err != nil {
+			t.Fatal(err)
+		}
+		text += string(got[:n])
+	}
+	select {
+	case <-waited:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("shutdown did not see the notices finish")
+	}
+	if !strings.Contains(text, "first") || strings.Contains(text, "second") || strings.Count(text, "CRITICAL") != 2 {
+		t.Fatalf("notices = %q, want the first and the newest", text)
+	}
+	m.awaitFaultReport(nil) // idle: returns at once
+}

@@ -799,7 +799,9 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 			release()
 		}
 	}
-	if late != nil {
+	if late != nil || t.cancelled {
+		// The caller is gone and nothing was sent. Settle in the background;
+		// the run stays pinned until every outcome is written.
 		go finalize()
 		return
 	}

@@ -274,7 +274,9 @@ type egressEvidenceManager struct {
 	probeTimeout          time.Duration
 	metrics               *metrics.Metrics
 	faultW                io.Writer // set before serving; nil stays silent
-	reportingFault        atomic.Bool
+	faultMu               sync.Mutex
+	faultNext             func()        // newest notice not yet being written
+	faultIdle             chan struct{} // closed when the writing goroutine ends
 	healthCheckFn         func() bool
 	closeRecFn            func(*recorder.Recorder) error
 	writeReportFn         func(string, []byte, os.FileMode) error
@@ -639,16 +641,52 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 	}, nil
 }
 
-// A stalled stderr must not hold the append slot or delay a refusal.
-// Allow only one outstanding diagnostic per scope across run rotations.
+// reportFault prints a stopped-run notice without making the caller wait: a
+// stalled stderr must not hold the append slot or delay a refusal. One notice
+// is written at a time, and the newest one waiting is kept, so a later stop is
+// still reported.
 func (m *egressEvidenceManager) reportFault(scope, reason string, required bool) {
-	if m.faultW == nil || !m.reportingFault.CompareAndSwap(false, true) {
+	if m.faultW == nil {
 		return
 	}
+	m.faultMu.Lock()
+	defer m.faultMu.Unlock()
+	m.faultNext = func() { reportEgressWriterFault(m.faultW, scope, reason, required) }
+	if m.faultIdle != nil {
+		return
+	}
+	idle := make(chan struct{})
+	m.faultIdle = idle
 	go func() {
-		defer m.reportingFault.Store(false)
-		reportEgressWriterFault(m.faultW, scope, reason, required)
+		defer close(idle)
+		for {
+			m.faultMu.Lock()
+			next := m.faultNext
+			m.faultNext = nil
+			if next == nil {
+				m.faultIdle = nil
+				m.faultMu.Unlock()
+				return
+			}
+			m.faultMu.Unlock()
+			next()
+		}
 	}()
+}
+
+// awaitFaultReport lets a notice in progress finish at shutdown. A stalled
+// stderr stops the wait at the caller's deadline and isn't a cleanup failure.
+func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
+	m.faultMu.Lock()
+	idle := m.faultIdle
+	m.faultMu.Unlock()
+	if idle == nil {
+		return
+	}
+	select {
+	case <-idle:
+	case <-deadline:
+	}
 }
 
 // reportEgressWriterFault tells the operator that a run stopped accepting
@@ -1145,6 +1183,7 @@ func (m *egressEvidenceManager) FinishClose(retired *egressGeneration, drainInco
 	defer timer.Stop()
 	select {
 	case <-waitDone:
+		m.awaitFaultReport(timer.C)
 		return err
 	case <-timer.C:
 		return errors.Join(err, fmt.Errorf("egress evidence shutdown cleanup timed out after %s", waitBudget))

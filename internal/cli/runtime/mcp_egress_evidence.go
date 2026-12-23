@@ -687,6 +687,7 @@ func (m *mcpEgressEvidenceManager) FinishClose(retired *egressGeneration, drainI
 	defer timer.Stop()
 	select {
 	case <-waitDone:
+		m.awaitFaultReport(timer.C)
 		return err
 	case <-timer.C:
 		return errors.Join(err, fmt.Errorf("egress evidence shutdown cleanup timed out after %s", waitBudget))
