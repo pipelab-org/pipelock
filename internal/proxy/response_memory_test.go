@@ -767,3 +767,27 @@ func TestResponseMemoryRetryHint(t *testing.T) {
 		}
 	}
 }
+
+// A body already known to be too large keeps that verdict, and its byte-budget
+// accounting, when no scan memory is free.
+func TestResponseMemoryKeepsSizeVerdict(t *testing.T) {
+	q := &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1}
+	old := processResponses.Swap(q)
+	defer processResponses.Store(old)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(make([]byte, 1<<20+1))
+	}))
+	defer origin.Close()
+	rph := newReceiptProxyHelper(t)
+	h := setupFetchProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		cfg.FetchProxy.MaxResponseMB = 1
+		cfg.FetchProxy.TimeoutSeconds = 1
+	})
+	w := httptest.NewRecorder()
+	h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+origin.URL, nil))
+	if w.Code != http.StatusBadGateway || w.Header().Get(blockreason.HeaderReason) != string(blockreason.ResponseSize) {
+		t.Fatalf("status %d reason %q", w.Code, w.Header().Get(blockreason.HeaderReason))
+	}
+	rph.requireReceipt(t, "response_size")
+}

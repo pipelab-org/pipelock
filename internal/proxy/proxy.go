@@ -7160,6 +7160,9 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	var memory responseLease
 	defer memory.release()
 	body, err := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
+	if errors.Is(err, errResponseMemory) && int64(len(body)) > maxBytes {
+		err = nil // over a size limit or the byte budget: refused below, without a scan
+	}
 	if errors.Is(err, errResponseMemory) {
 		log.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
 		p.metrics.RecordBlocked(parsed.Hostname(), responseMemoryLayer, time.Since(start), agentLabel)

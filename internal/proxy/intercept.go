@@ -3215,10 +3215,11 @@ func newInterceptHandler(
 						}
 					}
 					removeHopByHopHeaders(w.Header())
+					delivery := memory.deliver(w, r, ic.Config)
 					if flushIssuedRedirect() {
 						return
 					}
-					written, copyErr := httpstream.Copy(memory.deliver(w, r, ic.Config), io.MultiReader(bytes.NewReader(respBody), resp.Body))
+					written, copyErr := httpstream.Copy(delivery, io.MultiReader(bytes.NewReader(respBody), resp.Body))
 					// Account before outcome emission on both copy success and failure.
 					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
 					if copyErr != nil {
