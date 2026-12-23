@@ -9,7 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
+	"slices"
 
 	"github.com/spf13/cobra"
 )
@@ -338,10 +338,7 @@ func runZedInstall(cmd *cobra.Command, override string, dryRun bool, configFile 
 	}
 	for _, file := range files {
 		if err := installZedPath(cmd, file, exe, configFile, dryRun, native); err != nil {
-			if len(native.restoredIn) > 0 {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Already restored in %s before the error:\n", strings.Join(native.restoredIn, ", "))
-				native.report(cmd, false)
-			}
+			native.reportCommitted(cmd)
 			return err
 		}
 	}
@@ -357,6 +354,13 @@ type zedTarget struct {
 
 func installZedPath(cmd *cobra.Command, file zedTarget, exe, configFile string, dryRun bool, native *nativeServers) error {
 	targetPath, cfg, existingData := file.path, file.config, file.data
+	var restoring []string
+	for name, server := range cfg.Servers {
+		if native.skip(name) && isRestorableWrapper(server) {
+			restoring = append(restoring, fmt.Sprintf("%q in %s", name, targetPath))
+		}
+	}
+	slices.Sort(restoring)
 	nativeCleanup, restoredNative, err := restoreNamedServers(native, cfg.Servers, targetPath, unwrapVscodeServer)
 	if err != nil {
 		return err
@@ -438,9 +442,7 @@ func installZedPath(cmd *cobra.Command, file zedTarget, exe, configFile string, 
 	if err := vscodeAtomicWrite(targetPath, output, targetDir); err != nil {
 		return errors.Join(err, rollbackSidecarWrites(sidecarOps))
 	}
-	if restoredNative {
-		native.restoredIn = append(native.restoredIn, targetPath)
-	}
+	native.committed = append(native.committed, restoring...)
 
 	if err := applySidecarOps(nativeCleanup); err != nil {
 		return fmt.Errorf("configuration was restored but sidecar cleanup failed: %w", err)

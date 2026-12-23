@@ -297,12 +297,12 @@ func TestZedInstallReportsRestoredBeforeError(t *testing.T) {
 		t.Fatal(err)
 	}
 	// Written by hand, so its original is unknown.
-	write(paths[1], `{"context_servers":{"Native":{"command":`+strconv.Quote(exe)+`,"args":["mcp","proxy","--upstream","https://api.vendor.example/mcp"]}}}`)
-	out, err := run("--skip-server", "Native")
+	write(paths[1], `{"context_servers":{"Hand":{"command":`+strconv.Quote(exe)+`,"args":["mcp","proxy","--upstream","https://api.vendor.example/mcp"]}}}`)
+	out, err := run("--skip-server", "Native", "--skip-server", "Hand")
 	if err == nil {
 		t.Fatalf("install succeeded:\n%s", out)
 	}
-	if !strings.Contains(out, "Already restored in "+paths[0]) || !strings.Contains(out, `"Native" left native`) {
+	if !strings.Contains(out, `server "Native" in `+paths[0]+` was left native`) || strings.Contains(out, "Hand") {
 		t.Fatalf("restored server not reported:\n%s", out)
 	}
 }

@@ -22,7 +22,7 @@ type nativeServers struct {
 	requested     map[string]bool
 	available     map[string]bool
 	wrappedRemote bool
-	restoredIn    []string // files already rewritten with a server restored
+	committed     []string // servers restored in files already rewritten
 }
 
 func newNativeServers(cmd *cobra.Command) *nativeServers {
@@ -59,6 +59,13 @@ func (s *nativeServers) validate() error {
 		}
 	}
 	return nil
+}
+
+// reportCommitted names what already changed when a later file failed.
+func (s *nativeServers) reportCommitted(cmd *cobra.Command) {
+	for _, entry := range s.committed {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Before the error, server %s was left native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", entry)
+	}
 }
 
 func (s *nativeServers) report(cmd *cobra.Command, dryRun bool) {
