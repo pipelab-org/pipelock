@@ -6,7 +6,6 @@ package main
 import (
 	"bufio"
 	"context"
-	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -20,6 +19,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -145,16 +145,16 @@ type child struct {
 	startup float64
 }
 
+var addresses atomic.Uint32
+
 // freeAddress returns an address for one proxy to listen on. The proxy binds it
 // after this listener closes, and port 0 isn't a valid setting, so proxies
-// starting together on one IP could be given the same port.
+// starting together on one IP could be given the same port. Linux answers on
+// all of 127.0.0.0/8, so each proxy in this process gets its own IP.
 func freeAddress(ctx context.Context) (string, error) {
-	// Linux answers on all of 127.0.0.0/8, so give each proxy its own IP.
-	ip := [4]byte{127}
-	if _, err := rand.Read(ip[1:]); err != nil {
-		return "", err
-	}
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", netip.AddrPortFrom(netip.AddrFrom4(ip), 0).String())
+	n := addresses.Add(1)
+	ip := netip.AddrFrom4([4]byte{127, byte(os.Getpid() & 0x7f), byte(n >> 8 & 0xff), byte(n & 0xff)})
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", netip.AddrPortFrom(ip, 0).String())
 	if err != nil {
 		return "", err
 	}
