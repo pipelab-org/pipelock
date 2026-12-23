@@ -1233,16 +1233,17 @@ func TestScheduledRetryUsesChangedPolarGrant(t *testing.T) {
 }
 
 func TestClampedWebhookDeliveryGetsOneRetry(t *testing.T) {
-	for _, scenario := range []string{"failed", "pending", "permanent_failure", "sent"} {
+	for _, scenario := range []string{"failed", "pending", "permanent_failure", "sent", "pending_resend", "failed_resend"} {
 		t.Run(scenario, func(t *testing.T) {
 			c, ts := newTestCron(t)
 			ctx := t.Context()
 			restart := restartWithTestCertificate(t, c, ts)
 			restart("short", 24*time.Hour)
+			failedResend := strings.HasSuffix(scenario, "_resend")
 			var sends atomic.Int32
 			email := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				attempt := sends.Add(1)
-				if scenario == "permanent_failure" || (scenario != "sent" && attempt == 1) {
+				if scenario == "permanent_failure" || (failedResend && attempt == 2) || (scenario != "sent" && attempt == 1) {
 					w.WriteHeader(http.StatusBadGateway)
 					return
 				}
@@ -1258,15 +1259,25 @@ func TestClampedWebhookDeliveryGetsOneRetry(t *testing.T) {
 			if err != nil || first == nil || first.NextRefreshAt == nil || first.NextRefreshAt.After(time.Now()) {
 				t.Fatalf("expected due webhook issuance: %v", err)
 			}
-			if scenario == "pending" {
+			if scenario == "pending" || scenario == "pending_resend" {
 				if err := ts.db.UpdateDeliveryStatus(ctx, testSubscriptionID, first.LastLicenseID, "pending", *first.LastLicenseIssuedAt); err != nil {
 					t.Fatal(err)
 				}
+			}
+			if failedResend {
+				sent, sendErr := ts.handler.ResendLicensesForEmail(ctx, first.CustomerEmail, first.LastLicenseIssuedAt.Add(time.Minute))
+				if sendErr == nil || sent != 0 || sends.Load() != 2 {
+					t.Fatalf("expected a failed manual resend: %d, %v", sent, sendErr)
+				}
+				restart("short", 24*time.Hour)
 			}
 			c.tick(ctx)
 			restart("short", 24*time.Hour)
 			c.tick(ctx)
 			wantSends := int32(2)
+			if failedResend {
+				wantSends++
+			}
 			if scenario == "sent" {
 				wantSends = 1
 			}

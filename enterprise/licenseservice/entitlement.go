@@ -1322,17 +1322,18 @@ func (e *EntitlementDB) UpdateDeliveryStatus(ctx context.Context, subID, license
 	return e.updateDeliveryStatus(ctx, subID, licenseID, status, attemptAt, false)
 }
 
-// A self-serve failure must not consume a scheduled retry or change its
-// attempt time. The scheduled retry itself still records its final result.
+// A failed self-serve attempt can update an already delivered license,
+// but must leave an outstanding delivery to its owner. Both the cron markers
+// and the first webhook attempt time determine automatic retry eligibility.
 func (e *EntitlementDB) updateDeliveryStatus(ctx context.Context, subID, licenseID, status string, attemptAt time.Time, preserveRetry bool) error {
 	const query = `
 	UPDATE entitlements
 	SET last_delivery_status = ?, last_delivery_attempt_at = ?, updated_at = datetime('now')
 	WHERE subscription_id = ? AND last_license_id = ?
-	  AND NOT (? AND last_delivery_status IN (?, ?))
+	  AND (NOT ? OR last_delivery_status = 'sent')
 	`
 	//nolint:gosec // G701 false positive: status is a parameterized value, not concatenated into SQL
-	_, err := e.db.ExecContext(ctx, query, status, attemptAt, subID, licenseID, preserveRetry, cronPending, cronFailed)
+	_, err := e.db.ExecContext(ctx, query, status, attemptAt, subID, licenseID, preserveRetry)
 	if err != nil {
 		return fmt.Errorf("update delivery status %s: %w", subID, err)
 	}
