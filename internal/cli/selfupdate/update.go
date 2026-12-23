@@ -317,6 +317,9 @@ func (o *Options) fetchRelease(ctx context.Context) (*release, error) {
 	if !cliutil.IsProductReleaseTag(rel.TagName) {
 		return nil, fmt.Errorf("%w: %q", ErrInvalidReleaseTag, rel.TagName)
 	}
+	if o.TargetVersion == "" && !isPreviewVersion(o.CurrentVersion) && isPreviewVersion(rel.TagName) {
+		return nil, fmt.Errorf("%w: %q is a Preview release", ErrInvalidReleaseTag, rel.TagName)
+	}
 	return &rel, nil
 }
 
@@ -356,10 +359,22 @@ func (o *Options) fetchNewestForPreview(ctx context.Context) (*release, error) {
 }
 
 // isPreviewVersion reports whether version (with or without a leading "v") is a
-// public Preview build: X.Y.Z-preview.N.
+// public Preview build: X.Y.Z-preview.N where N is a SemVer numeric identifier.
 func isPreviewVersion(version string) bool {
 	_, prerelease, found := strings.Cut(strings.TrimSpace(version), "-")
-	return found && strings.HasPrefix(prerelease, "preview.")
+	if !found {
+		return false
+	}
+	num, ok := strings.CutPrefix(prerelease, "preview.")
+	if !ok || num == "" || (len(num) > 1 && num[0] == '0') {
+		return false
+	}
+	for i := 0; i < len(num); i++ {
+		if num[i] < '0' || num[i] > '9' {
+			return false
+		}
+	}
+	return true
 }
 
 // httpGet performs a bounded GET with context.

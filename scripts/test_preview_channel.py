@@ -32,7 +32,7 @@ class FakeGitHub:
         self.tags = {t: OLD for t in tags}
         self.latest = max((t for t in tags if pc.STABLE.match(t)), key=pc.order)
         self.runs = {w: [{"head_sha": SHA, "event": "push", "status": "completed", "conclusion": "success", "run_attempt": 1}] for w in pc.REQUIRED_WORKFLOWS}
-        self.compare, self.calls, self.die_at, self.corrupt, self.steals_latest, self.wrong_tag = "ahead", [], None, None, False, False
+        self.compare, self.calls, self.die_at, self.corrupt, self.steals_latest, self.wrong_tag, self.withdraw_fails, self.withdraw_stuck = "ahead", [], None, None, False, False, False, False
 
     def _step(self, name):
         self.calls.append(name)
@@ -71,6 +71,14 @@ class FakeGitHub:
             return dict(rel)
         self._step("withdraw" if body["draft"] else "go-public")
         rel = next(r for r in self.rels if path == f"releases/{r['id']}")
+        if body["draft"]:
+            if self.withdraw_fails:
+                raise RuntimeError("gh api PATCH: HTTP 500 withdrawal failed")
+            if not self.withdraw_stuck:
+                rel.update(draft=True, prerelease=body["prerelease"])
+                if self.latest == rel["tag_name"]:
+                    self.latest = max((r["tag_name"] for r in self.rels if not r["draft"] and pc.STABLE.match(r["tag_name"])), key=pc.order)
+            return dict(rel)
         rel.update(draft=body["draft"], prerelease=body["prerelease"])
         if not body["draft"]:
             self.tags.setdefault(rel["tag_name"], OLD if self.wrong_tag else rel["target_commitish"])
@@ -173,7 +181,10 @@ class Publish(unittest.TestCase):
 
     def write_manifest(self, **change):
         assets = [{"name": p.name, "sha256": pc.digest(p)} for p in sorted(self.dist.glob("pipelock_*"))]
-        (self.dist / "release.json").write_text(json.dumps({"tag": TAG, "commit": SHA, "assets": assets, **change}))
+        sums_sha = pc.digest(self.dist / "checksums.txt")
+        (self.dist / "release.json").write_text(
+            json.dumps({"tag": TAG, "commit": SHA, "checksum_file_sha256": sums_sha, "assets": assets, **change})
+        )
 
     def go(self, gh):
         return pc.publish(gh, SHA, TAG, self.dist, "notes", wait=lambda _: None)
@@ -236,6 +247,30 @@ class Publish(unittest.TestCase):
                 self.go(gh)
             self.assertEqual(gh.public(), ["v3.9.0"], fault)
 
+    def test_already_public_rerun_withdraws_if_latest_or_prerelease_or_tag_is_wrong(self):
+        for label, mutate in (
+            ("stole latest", lambda gh: setattr(gh, "latest", TAG)),
+            ("not prerelease", lambda gh: gh.rels[0].update(prerelease=False)),
+            ("missing tag", lambda gh: gh.tags.pop(TAG)),
+        ):
+            with self.subTest(label):
+                gh = FakeGitHub()
+                self.go(gh)
+                mutate(gh)
+                with self.assertRaisesRegex(pc.Refused, "withdrawn"):
+                    self.go(gh)
+                self.assertEqual(gh.public(), ["v3.9.0"])
+
+    def test_failure_to_withdraw_reports_failure_honestly(self):
+        for fault in ("withdraw_fails", "withdraw_stuck"):
+            with self.subTest(fault):
+                gh = FakeGitHub()
+                gh.steals_latest = True
+                setattr(gh, fault, True)
+                with self.assertRaisesRegex(pc.Refused, "failed to withdraw"):
+                    self.go(gh)
+                self.assertNotIn("withdrawn:", str(gh.calls))
+
     def test_a_stable_released_first_makes_the_preview_unneeded(self):
         gh = FakeGitHub(("v3.9.0", "v3.9.1"))
         with self.assertRaisesRegex(pc.Refused, "came out first"):
@@ -258,6 +293,9 @@ class Publish(unittest.TestCase):
             "empty signature": lambda _: (self.dist / "release.json.sig").write_text(""),
             "other tag": lambda _: self.write_manifest(tag="v3.9.1"),
             "other commit": lambda _: self.write_manifest(commit=OLD),
+            "checksum file digest mismatch": lambda _: self.write_manifest(checksum_file_sha256="4" * 64),
+            "duplicate checksum line": lambda _: (self.dist / "checksums.txt").write_text((self.dist / "checksums.txt").read_text() * 2),
+            "malformed checksum line": lambda _: (self.dist / "checksums.txt").write_text("not-a-valid-line\n"),
             "no assets": lambda _: self.write_manifest(assets=[]),
             "other digest": lambda a: self.write_manifest(assets=[{"name": a.name, "sha256": "3" * 64}]),
         }.items():
@@ -296,6 +334,7 @@ class Workflow(unittest.TestCase):
 
     def test_only_the_publish_job_can_write_or_sees_the_signing_key(self):
         self.assertEqual(self.doc["permissions"], {"contents": "read"})
+        self.assertNotIn("pull_request", self.doc[True])
         for name, job in self.jobs.items():
             body = yaml.safe_dump(job)
             can_write = any(value == "write" for value in (job.get("permissions") or {}).values())
@@ -304,14 +343,31 @@ class Workflow(unittest.TestCase):
             self.assertNotIn("secrets: inherit", body)
         self.assertEqual(self.jobs["publish"]["environment"], "preview-release")
 
+    def test_pr_rehearsal_workflow_is_secretless_and_read_only(self):
+        rehearsal_text = (ROOT / ".github/workflows/preview-rehearsal.yaml").read_text()
+        rehearsal = yaml.safe_load(rehearsal_text)
+        self.assertIn("pull_request", rehearsal[True])
+        self.assertEqual(rehearsal["permissions"], {"contents": "read"})
+        self.assertNotRegex(rehearsal_text, r"secrets\.(?!GITHUB_TOKEN\b)[A-Za-z0-9_]+")
+        for name, job in rehearsal["jobs"].items():
+            can_write = any(value == "write" for value in (job.get("permissions") or {}).values())
+            self.assertFalse(can_write, name)
+
     def test_publishing_needs_the_switch_main_and_every_check(self):
         publish = self.jobs["publish"]
-        self.assertEqual(publish["if"], "${{ needs.plan.outputs.publish == 'true' }}")
+        self.assertEqual(
+            publish["if"],
+            "${{ needs.plan.outputs.publish == 'true' && vars.PREVIEW_CHANNEL == 'on' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}",
+        )
         self.assertEqual(set(publish["needs"]), {"plan", "frozen", "package", "receipts"})
         decide = next(step for step in self.jobs["plan"]["steps"] if step.get("id") == "plan")
         self.assertEqual(decide["env"]["CHANNEL"], "${{ vars.PREVIEW_CHANNEL }}")
         self.assertIn('if [ "$CHANNEL" = on ] && [ "$GITHUB_REF" = refs/heads/main ] && [ "$GITHUB_EVENT_NAME" != pull_request ]; then\n  publish=true', decide["run"])
         self.assertEqual(decide["run"].count("publish=true"), 1)
+        for job_name in ("package", "rehearse", "publish"):
+            steps = self.jobs[job_name]["steps"]
+            dl_idx = next(i for i, s in enumerate(steps) if str(s.get("uses", "")).startswith("actions/download-artifact@"))
+            self.assertRegex(steps[dl_idx - 1].get("run", ""), r"\[\[\s*\"\$ARTIFACT_ID\"\s*=~\s*\^\[0-9\]\+\$\s*\]\]", job_name)
 
     def test_a_preview_moves_nothing_stable(self):
         package = next(step["run"] for step in self.jobs["package"]["steps"] if "goreleaser release" in step.get("run", ""))

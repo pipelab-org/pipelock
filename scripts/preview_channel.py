@@ -17,10 +17,11 @@ first attempt, the commit is on main, and nothing public is newer or equal. A
 rerun that turned green may have hidden a failure, so it waits for the next commit.
 --min-gap-hours also says no while the newest Preview is younger than that.
 
-publish can be stopped anywhere and run again. Everything happens on a draft, which
-nobody else can see, until the last step. The draft's files must equal the local
-ones before it goes public. If it became GitHub's latest release anyway, it goes
-back to a draft and the run fails.
+publish can be stopped anywhere before going public and run again (or rerun with
+the same signed dist directory after going public). Everything happens on a draft,
+which nobody else can see, until the last step. The draft's files must equal the
+local ones before it goes public. If it became GitHub's latest release anyway, it
+goes back to a draft and the run fails.
 """
 
 from __future__ import annotations
@@ -42,6 +43,7 @@ REQUIRED_WORKFLOWS = ("ci.yaml", "security.yaml")
 STABLE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 PREVIEW = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-preview\.(\d{12})$")
 SHA = re.compile(r"^[0-9a-f]{40}$")
+HEX64 = re.compile(r"^[0-9a-f]{64}$")
 PAGE = 100
 SIDE_FILES = ("checksums.txt", "checksums.txt.sig", "checksums.txt.pem", "release.json", "release.json.sig")
 
@@ -147,16 +149,30 @@ def local_files(dist: Path, tag: str, sha: str) -> dict[str, Path]:
     for name in SIDE_FILES:
         if not (dist / name).is_file() or not (dist / name).stat().st_size:
             raise Refused(f"{name} is missing or empty")
-    sums = dict(reversed(line.split(maxsplit=1)) for line in (dist / "checksums.txt").read_text().splitlines() if line.strip())
+    sums: dict[str, str] = {}
+    for line in (dist / "checksums.txt").read_text().splitlines():
+        if not line.strip():
+            continue
+        parts = line.split()
+        if len(parts) != 2 or not HEX64.match(parts[0].lower()):
+            raise Refused(f"malformed line in checksums.txt: {line!r}")
+        value, name = parts[0].lower(), parts[1]
+        if Path(name).name != name or name.startswith("-"):
+            raise Refused(f"unsafe file name in checksums.txt: {name!r}")
+        if name in sums:
+            raise Refused(f"checksums.txt lists {name} more than once")
+        sums[name] = value
     manifest = json.loads((dist / "release.json").read_text())
     if manifest.get("tag") != tag or manifest.get("commit") != sha:
         raise Refused(f"release.json is for {manifest.get('tag')} at {manifest.get('commit')}")
+    if manifest.get("checksum_file_sha256") != digest(dist / "checksums.txt"):
+        raise Refused("release.json checksum_file_sha256 disagrees with checksums.txt")
     listed = {asset["name"]: asset["sha256"] for asset in manifest["assets"]}
     if not listed or any(sums.get(name) != value for name, value in listed.items()):
         raise Refused("release.json and checksums.txt disagree")
     files = {name: dist / name for name in (*sums, *SIDE_FILES)}
     for name, value in sums.items():
-        if Path(name).name != name or not files[name].is_file() or digest(files[name]) != value:
+        if not files[name].is_file() or digest(files[name]) != value:
             raise Refused(f"{name} does not match checksums.txt")
     return files
 
@@ -176,6 +192,29 @@ def latest_tag(gh: GitHub) -> str:
     return gh.get("releases/latest")["tag_name"]
 
 
+def withdraw(gh: GitHub, path: str, tag: str, reason: str) -> None:
+    """Return a bad public release to draft and verify withdrawal succeeded."""
+    try:
+        withdrawn = gh.send("PATCH", path, {"draft": True, "prerelease": True, "make_latest": "false"})
+        after = latest_tag(gh)
+    except Exception as exc:
+        raise Refused(f"failed to withdraw {tag} ({reason}): {exc}") from exc
+    if not withdrawn.get("draft") or after == tag:
+        raise Refused(f"failed to withdraw {tag} ({reason}): draft={withdrawn.get('draft')}, latest={after}")
+    raise Refused(f"withdrawn: {reason}")
+
+
+def verify_public(gh: GitHub, path: str, now: dict[str, Any], tag: str, sha: str, before: str) -> str:
+    """Confirm a public Preview stayed a prerelease, did not move latest, and tags sha."""
+    after = latest_tag(gh)
+    if now.get("draft") or not now.get("prerelease") or after == tag:
+        withdraw(gh, path, tag, f"latest went from {before} to {after}, prerelease={now.get('prerelease')}")
+    tag_ref = gh.find(f"git/ref/tags/{tag}")
+    if tag_ref is None or tag_ref["object"]["sha"] != sha:
+        withdraw(gh, path, tag, f"tag {tag} does not name {sha}")
+    return after
+
+
 def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callable[[float], None] = time.sleep) -> str:
     if not PREVIEW.match(tag) or not SHA.match(sha):
         raise Refused("not a Preview tag and full commit ID")
@@ -189,7 +228,8 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if mine and not mine[0]["draft"]:
         if problem := same_files(mine[0], files):
             raise Refused(f"{tag} is already public with other files: {problem}")
-        return f"{tag} was already public with exactly these files"
+        after = verify_public(gh, f"releases/{mine[0]['id']}", mine[0], tag, sha, latest_tag(gh))
+        return f"{tag} was already public with exactly these files; latest is still {after}"
     before = latest_tag(gh)
     if order(before) is not None and order(before) >= order(tag):  # type: ignore[operator]
         raise Refused(f"{before} came out first; {tag} is not needed any more")
@@ -211,14 +251,7 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if problem:
         raise Refused(f"the draft does not hold exactly the signed files: {problem}")
     gh.send("PATCH", path, {"draft": False, "prerelease": True, "make_latest": "false"})
-    now = gh.get(path)
-    after = latest_tag(gh)
-    if now["draft"] or not now["prerelease"] or after == tag:
-        gh.send("PATCH", path, {"draft": True, "prerelease": True, "make_latest": "false"})
-        raise Refused(f"withdrawn: latest went from {before} to {after}, prerelease={now['prerelease']}")
-    if gh.get(f"git/ref/tags/{tag}")["object"]["sha"] != sha:
-        gh.send("PATCH", path, {"draft": True, "prerelease": True, "make_latest": "false"})
-        raise Refused(f"withdrawn: tag {tag} does not name {sha}")
+    after = verify_public(gh, path, gh.get(path), tag, sha, before)
     return f"{tag} is public; latest is still {after}"
 
 

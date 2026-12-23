@@ -68,7 +68,7 @@ func TestCheck_PreviewFollowsNewestPreviewOrStable(t *testing.T) {
 		{"already newest", "3.9.1-preview.202612230100", rel("v3.9.1-preview.202612230100", stable), "v3.9.1-preview.202612230100", false},
 		{"never back to an older stable", "3.9.1-preview.202612230100", rel(stable), stable, false},
 		{"a draft is not offered", "3.9.1-preview.202612220100", append([]release{{TagName: "v3.9.1-preview.202612230100", Draft: true}}, rel("v3.9.1-preview.202612220100")...), "v3.9.1-preview.202612220100", false},
-		{"other tags are not offered", "3.9.1-preview.202612220100", rel("verifier-v9.0.0", "v9", "v4.0.0-rc1", "v4.0.0-beta.1", "v3.9.1-preview.202612220100"), "v3.9.1-preview.202612220100", false},
+		{"other tags are not offered", "3.9.1-preview.202612220100", rel("verifier-v9.0.0", "v9", "v4.0.0-rc1", "v4.0.0-beta.1", "v3.9.1-preview.foo", "v3.9.1-preview.1-rc1", "v3.9.1-preview.01", "v3.9.1-preview.202612220100"), "v3.9.1-preview.202612220100", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts := baseOptions(previewServer(t, stable, tc.list, nil), writeTargetBinary(t, "OLD"))
@@ -142,11 +142,19 @@ func TestRun_StableRefusesAPreviewSignedByAnotherKey(t *testing.T) {
 	}
 }
 
+func TestCheck_StableRefusesPreviewReturnedAsLatest(t *testing.T) {
+	opts := baseOptions(previewServer(t, "v3.9.1-preview.202612220100", nil, nil), writeTargetBinary(t, "OLD"))
+	opts.CurrentVersion = "3.9.0"
+	if _, err := opts.Check(context.Background()); !errors.Is(err, ErrInvalidReleaseTag) {
+		t.Fatalf("err = %v, want ErrInvalidReleaseTag", err)
+	}
+}
+
 func TestReleaseWorkflowIdentities_PreviewAndReleaseNeverMix(t *testing.T) {
 	if got := releaseWorkflowIdentities("v3.9.1-preview.1"); !slices.Equal(got, []string{previewWorkflowIdentity}) {
 		t.Fatalf("preview identities = %v", got)
 	}
-	for _, tag := range []string{"v3.9.1", "v3.9.1-rc1"} {
+	for _, tag := range []string{"v3.9.1", "v3.9.1-rc1", "v3.9.1-preview.foo", "v3.9.1-preview.1-rc1", "v3.9.1-preview.01"} {
 		if slices.Contains(releaseWorkflowIdentities(tag), previewWorkflowIdentity) {
 			t.Fatalf("%s accepts the Preview workflow", tag)
 		}

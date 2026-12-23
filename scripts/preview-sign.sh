@@ -28,15 +28,21 @@ field() { sed -n "s/^$1=//p" <<<"$2"; }
 
 if [ "${PUBLISH:-}" = true ]; then
 	[ -n "${SIGNING_KEY:-}" ] && [ -n "${PREVIEW_KEYRING:-}" ] && [ -n "${STABLE_KEYRING:-}" ] || fail "a Preview key, Preview keyring or Stable keyring is not configured"
+	[[ "$PREVIEW_KEYRING" =~ ^[0-9a-fA-F]{64}(,[0-9a-fA-F]{64})*$ ]] || fail "the Preview keyring is malformed"
+	[[ "$STABLE_KEYRING" =~ ^[0-9a-fA-F]{64}(,[0-9a-fA-F]{64})*$ ]] || fail "the Stable keyring is malformed"
 	private="$SIGNING_KEY"
 	public="${PREVIEW_KEYRING%%,*}"
-	[[ ",${PREVIEW_KEYRING,,}," == *",${STABLE_KEYRING,,},"* ]] || fail "the Preview keyring does not also trust the Stable key, so a Preview could never move to Stable"
+	IFS=',' read -r -a stable_keys <<< "$STABLE_KEYRING"
+	for key in "${stable_keys[@]}"; do
+		[[ ",${PREVIEW_KEYRING,,}," == *",${key,,},"* ]] || fail "the Preview keyring does not also trust the Stable key, so a Preview could never move to Stable"
+	done
 	stable="$STABLE_KEYRING"
 else
 	pair="$("$tool/manifest" -gen-key 2>/dev/null)"
 	private="$(field private_hex "$pair")"
 	public="$(field public_hex "$pair")"
 	stable="${STABLE_KEYRING:-$(field public_hex "$("$tool/manifest" -gen-key 2>/dev/null)")}"
+	[[ "$stable" =~ ^[0-9a-fA-F]{64}(,[0-9a-fA-F]{64})*$ ]] || fail "the Stable keyring is malformed"
 	echo "rehearsal: signing with a throwaway key"
 fi
 [[ "$public" =~ ^[0-9a-fA-F]{64}$ ]] || fail "the Preview public key is malformed"
@@ -48,6 +54,12 @@ printf '%s\n' "$private" | "$tool/manifest" -sign-only -dist "$dist" -private-ke
 unset private SIGNING_KEY pair
 
 "$tool/manifest" -verify -dist "$dist" -keyring-hex "$public" || fail "the Preview key does not verify its own signature"
+if [ "${PUBLISH:-}" = true ]; then
+	"$tool/manifest" -verify -dist "$dist" -keyring-hex "$PREVIEW_KEYRING" || fail "the Preview keyring does not verify its own signature"
+	tar -xzf "$dist/pipelock_${TAG#v}_linux_amd64.tar.gz" -C "$tool" pipelock
+	"$tool/pipelock" version | grep -Fq "release verification: available (embedded keyring)" || fail "the packaged Preview binary has no valid embedded release keyring"
+	grep -aFq -- "$PREVIEW_KEYRING" "$tool/pipelock" || fail "the packaged Preview binary does not embed the expected Preview keyring"
+fi
 if "$tool/manifest" -verify -dist "$dist" -keyring-hex "$stable" >/dev/null 2>&1; then
 	fail "the Stable key accepted a Preview"
 fi

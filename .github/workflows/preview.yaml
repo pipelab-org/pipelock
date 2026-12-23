@@ -21,20 +21,14 @@ on:
     # allows about one scheduled Preview a day.
     - cron: '23 */2 * * *'
   workflow_dispatch:
-  pull_request:
-    branches: [main]
-    paths:
-      - .github/workflows/preview.yaml
-      - scripts/preview_channel.py
-      - scripts/preview-sign.sh
 
 permissions:
   contents: read
 
 # One Preview at a time, and never stop one halfway through publishing.
 concurrency:
-  group: preview-${{ github.event_name == 'pull_request' && github.ref || 'channel' }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: preview-channel
+  cancel-in-progress: false
 
 jobs:
   plan:
@@ -74,6 +68,49 @@ jobs:
             out="$(printf 'build=true\nversion=%s\ntag=v%s' "$version" "$version")"
           fi
           { printf '%s\n' "$out"; echo "publish=$publish"; } | tee -a "$GITHUB_OUTPUT"
+
+      # Fail fast before the 15-minute frozen build if any repo-level public key
+      # that frozen/package embeds is missing, malformed, or mis-scoped into an
+      # environment where frozen cannot read it.
+      - name: Verify embedded public keys for publish
+        if: ${{ steps.plan.outputs.build == 'true' && steps.plan.outputs.publish == 'true' }}
+        env:
+          LICENSE_PUBLIC_KEY: ${{ secrets.LICENSE_PUBLIC_KEY }}
+          RULES_KEYRING_HEX: ${{ secrets.RULES_KEYRING_HEX }}
+          PREVIEW_KEYRING_HEX: ${{ secrets.PREVIEW_KEYRING_HEX }}
+          RELEASE_KEYRING_HEX: ${{ secrets.RELEASE_KEYRING_HEX }}
+        run: |
+          set -euo pipefail
+          [[ "$LICENSE_PUBLIC_KEY" =~ ^[0-9A-Fa-f]{64}$ ]] || {
+            echo "::error::LICENSE_PUBLIC_KEY must be a 64-hex Ed25519 public key"; exit 1
+          }
+          for name in RULES_KEYRING_HEX PREVIEW_KEYRING_HEX RELEASE_KEYRING_HEX; do
+            [[ "${!name}" =~ ^[0-9A-Fa-f]{64}(,[0-9A-Fa-f]{64})*$ ]] || {
+              echo "::error::${name} must be configured at repository scope as comma-separated 64-hex Ed25519 public keys"; exit 1
+            }
+          done
+          preview_primary="${PREVIEW_KEYRING_HEX%%,*}"
+          [[ ",${RELEASE_KEYRING_HEX,,}," != *",${preview_primary,,},"* ]] || {
+            echo "::error::RELEASE_KEYRING_HEX must not contain the Preview key"; exit 1
+          }
+          IFS=',' read -r -a stable_keys <<< "$RELEASE_KEYRING_HEX"
+          for key in "${stable_keys[@]}"; do
+            [[ ",${PREVIEW_KEYRING_HEX,,}," == *",${key,,},"* ]] || {
+              echo "::error::PREVIEW_KEYRING_HEX must include every key in RELEASE_KEYRING_HEX"; exit 1
+            }
+          done
+          IFS=',' read -r -a preview_keys <<< "$PREVIEW_KEYRING_HEX"
+          IFS=',' read -r -a rules_keys <<< "$RULES_KEYRING_HEX"
+          for key in "${preview_keys[@]}"; do
+            [[ "${key,,}" != "${LICENSE_PUBLIC_KEY,,}" ]] || {
+              echo "::error::PREVIEW_KEYRING_HEX must not reuse LICENSE_PUBLIC_KEY"; exit 1
+            }
+            for rkey in "${rules_keys[@]}"; do
+              [[ "${key,,}" != "${rkey,,}" ]] || {
+                echo "::error::PREVIEW_KEYRING_HEX must not reuse a key from RULES_KEYRING_HEX"; exit 1
+              }
+            done
+          done
 
   frozen:
     needs: [plan]
@@ -134,6 +171,13 @@ jobs:
           got="$($tool_dir/goreleaser --version | awk '/^GitVersion:/ { print $2 }')"
           test "$got" = "${GORELEASER_VERSION#v}"
           echo "$tool_dir" >> "$GITHUB_PATH"
+
+      - name: Require exact frozen artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.frozen.outputs.artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::frozen artifact ID missing or malformed: '$ARTIFACT_ID'"; exit 1; }
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -219,6 +263,13 @@ jobs:
       - name: Verify Go version
         run: test "$(go env GOVERSION)" = "go1.26.12"
 
+      - name: Require exact dist artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.package.outputs.dist_artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::dist artifact ID missing or malformed: '$ARTIFACT_ID'"; exit 1; }
+
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           artifact-ids: ${{ needs.package.outputs.dist_artifact_id }}
@@ -238,10 +289,11 @@ jobs:
           echo "Rehearsal of \`$TAG\`: built, checked and signed. Nothing was published." >> "$GITHUB_STEP_SUMMARY"
 
   # The only job that can write. The preview-release environment holds the Preview
-  # signing key and accepts only main.
+  # signing key and accepts only main. Re-checking PREVIEW_CHANNEL and ref here
+  # ensures a rerun of a failed publish job cannot bypass an incident shutoff.
   publish:
     needs: [plan, frozen, package, receipts]
-    if: ${{ needs.plan.outputs.publish == 'true' }}
+    if: ${{ needs.plan.outputs.publish == 'true' && vars.PREVIEW_CHANNEL == 'on' && github.ref == 'refs/heads/main' && github.event_name != 'pull_request' }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     environment: preview-release
@@ -261,6 +313,13 @@ jobs:
 
       - name: Verify Go version
         run: test "$(go env GOVERSION)" = "go1.26.12"
+
+      - name: Require exact dist artifact ID
+        env:
+          ARTIFACT_ID: ${{ needs.package.outputs.dist_artifact_id }}
+        run: |
+          set -euo pipefail
+          [[ "$ARTIFACT_ID" =~ ^[0-9]+$ ]] || { echo "::error::dist artifact ID missing or malformed: '$ARTIFACT_ID'"; exit 1; }
 
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
@@ -313,7 +372,9 @@ jobs:
             --output-signature=dist/checksums.txt.sig \
             dist/checksums.txt
 
-      # Safe to run again after a stop: see scripts/preview_channel.py.
+      # Safe to rerun after any stop before the draft goes public; if the
+      # release already went public before a rerun, fresh timestamps/ephemeral
+      # cosign certs will differ and fail closed (see scripts/preview_channel.py).
       - name: Publish the Preview
         env:
           GH_TOKEN: ${{ github.token }}
