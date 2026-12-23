@@ -106,7 +106,11 @@ const (
 )
 
 func (ent *Entitlement) needsCronDelivery() bool {
-	return ent.Status == statusActive && (ent.LastDeliveryStatus == cronPending || ent.LastDeliveryStatus == cronFailed)
+	return ent.Status == statusActive && ent.hasScheduledRetry()
+}
+
+func (ent *Entitlement) hasScheduledRetry() bool {
+	return ent.LastDeliveryStatus == cronPending || ent.LastDeliveryStatus == cronFailed
 }
 
 func recoverableStatus(status string) bool {
@@ -151,6 +155,18 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 	// between the last webhook and this refresh cycle.
 	sub, err := c.handler.polar.GetSubscription(ctx, ent.SubscriptionID)
 	if err != nil {
+		if recoverableStatus(ent.Status) && ent.NextRefreshAt != nil {
+			// A failing checkout must yield to renewals already waiting. Never
+			// move a newer webhook's schedule or change the stored grant.
+			requeueErr := c.handler.withSubscriptionLock(ctx, func() error {
+				current, loadErr := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+				if loadErr != nil || !sameSubscriptionSnapshot(current, ent) {
+					return loadErr
+				}
+				return c.db.UpdateNextRefresh(ctx, ent.SubscriptionID, time.Now())
+			})
+			return errors.Join(err, requeueErr)
+		}
 		return err
 	}
 
@@ -214,7 +230,7 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 // immediately. Do not keep minting identical grants with the same expiry.
 func (c *RefreshCron) reuseScheduledLicense(ctx context.Context, current *Entitlement, sub *PolarSubscription) (bool, error) {
 	now := time.Now()
-	if current.Status != statusActive || current.LastLicenseID == "" || current.LastLicenseExpiresAt == nil || !now.Before(*current.LastLicenseExpiresAt) {
+	if current.LastLicenseID == "" || current.LastLicenseExpiresAt == nil || !now.Before(*current.LastLicenseExpiresAt) {
 		return false, nil
 	}
 	grant, err := c.handler.subscriptionToEntitlement(sub)
@@ -230,16 +246,27 @@ func (c *RefreshCron) reuseScheduledLicense(ctx context.Context, current *Entitl
 	}
 	limit := time.Unix(im.Payload.NotAfter, 0)
 	clamped := current.LastLicenseExpiresAt.Equal(limit)
+	retryScheduled := current.hasScheduledRetry() && !current.LastLicenseExpiresAt.After(limit)
+	if !clamped && !retryScheduled {
+		return false, nil
+	}
+	// Restore only a verified, unchanged grant. Resend reloads this row.
+	if current.Status != statusActive {
+		current.Status = statusActive
+		if err := c.db.Upsert(ctx, current); err != nil {
+			return false, fmt.Errorf("restore active subscription: %w", err)
+		}
+	}
 	// The first webhook send records the issuance instant as its attempt
 	// time, even on failure. A subsequent send records its own time, so
 	// a failed retry stays exhausted across restarts and later ticks.
 	firstAttempt := current.LastDeliveryAttemptAt == nil ||
 		(current.LastLicenseIssuedAt != nil && current.LastDeliveryAttemptAt.Equal(*current.LastLicenseIssuedAt))
 	retryWebhook := clamped && firstAttempt && (current.LastDeliveryStatus == "pending" || current.LastDeliveryStatus == "failed")
-	if retryWebhook || (current.needsCronDelivery() && !current.LastLicenseExpiresAt.After(limit)) {
-		return true, c.handler.resendSubscriptionIfNeeded(ctx, current.SubscriptionID)
+	if retryWebhook || retryScheduled {
+		return true, c.handler.resendSubscriptionIfNeeded(ctx, current.SubscriptionID, "")
 	}
-	return clamped, nil
+	return true, nil
 }
 
 // SQLite timestamps alone cannot distinguish renewals within the same second.

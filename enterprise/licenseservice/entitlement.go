@@ -512,6 +512,12 @@ func (e *EntitlementDB) migrate(ctx context.Context) error {
 		error_reason TEXT NOT NULL DEFAULT ''
 	);
 
+	-- Only a receipt that issued the current license may retry its email.
+	CREATE TABLE IF NOT EXISTS webhook_issuances (
+		msg_id TEXT PRIMARY KEY,
+		license_id TEXT NOT NULL
+	);
+
 	-- crl_generation holds the issuer's monotonic CRL generation counter as a
 	-- single row (id = 0). It is the durable high-water mark on the issuing
 	-- side: NextCRLGeneration advances it atomically so every newly signed CRL
@@ -1571,6 +1577,11 @@ func (e *EntitlementDB) UpsertWithLicenseIssuanceAndWebhook(ctx context.Context,
 	if err := insertLicenseIssuance(ctx, tx, issuance); err != nil {
 		return fmt.Errorf("insert license issuance %s: %w", issuance.LicenseID, err)
 	}
+	if msgID != "" {
+		if _, err := tx.ExecContext(ctx, "INSERT INTO webhook_issuances (msg_id, license_id) VALUES (?, ?)", msgID, issuance.LicenseID); err != nil {
+			return fmt.Errorf("bind webhook to issuance: %w", err)
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit entitlement issuance transaction: %w", err)
 	}
@@ -1839,4 +1850,12 @@ func isTerminalEntitlementStatus(status string) bool {
 	default:
 		return false
 	}
+}
+
+// webhookIssuedLicense checks the original transaction, never just the
+// subscription ID. Older receipts without a proven binding cannot resend.
+func (e *EntitlementDB) webhookIssuedLicense(ctx context.Context, msgID, licenseID string) (bool, error) {
+	var issued bool
+	err := e.db.QueryRowContext(ctx, "SELECT EXISTS (SELECT 1 FROM webhook_issuances WHERE msg_id = ? AND license_id = ?)", msgID, licenseID).Scan(&issued)
+	return issued, err
 }

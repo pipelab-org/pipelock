@@ -1256,3 +1256,81 @@ func TestClampedWebhookDeliveryGetsOneRetry(t *testing.T) {
 		})
 	}
 }
+
+func TestRecoveredClampedGrantReusesWebhookLicense(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	restartWithTestCertificate(t, c, ts)("short", 24*time.Hour)
+	var sends atomic.Int32
+	mail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if sends.Add(1) == 1 {
+			w.WriteHeader(http.StatusBadGateway)
+			return
+		}
+		_, _ = w.Write([]byte(`{"id":"ok"}`))
+	}))
+	defer mail.Close()
+	ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: mail.Client(), apiURL: mail.URL}
+	event := &PolarWebhookEvent{Type: EventSubscriptionCreated, Data: json.RawMessage(testSubscriptionJSON)}
+	if err := ts.handler.HandleEventDelivery(ctx, event, testWebhookMsgID); err != nil {
+		t.Fatal(err)
+	}
+	row, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || row == nil {
+		t.Fatalf("first issuance: %v", err)
+	}
+	row.Status = "past_due"
+	if err := ts.db.Upsert(ctx, row); err != nil {
+		t.Fatal(err)
+	}
+	c.tick(ctx)
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.LastLicenseID != row.LastLicenseID || got.Status != statusActive || got.LastDeliveryStatus != "sent" || sends.Load() != 2 {
+		t.Fatalf("expected active, original license delivered on second attempt: sends=%d err=%v", sends.Load(), err)
+	}
+}
+
+func TestCommittedIntermediateCannotResendLaterLicense(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	var sends atomic.Int32
+	mail := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { sends.Add(1); w.WriteHeader(http.StatusBadGateway) }))
+	defer mail.Close()
+	ts.handler.email = &EmailSender{apiKey: "test", fromEmail: testCustomerEmail, client: mail.Client(), apiURL: mail.URL}
+	sub := testActiveSubscription(testProductID, tierPro)
+	sub.Status = "past_due"
+	if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionCreated, testWebhookMsgID); err != nil {
+		t.Fatal(err)
+	}
+	event := &PolarWebhookEvent{Type: EventSubscriptionCreated, Data: json.RawMessage(testSubscriptionJSON)}
+	for i := int32(1); i <= 2; i++ {
+		c.tick(ctx)
+		if err := ts.handler.HandleEventDelivery(ctx, event, testWebhookMsgID); err != nil {
+			t.Fatal(err)
+		}
+		if sends.Load() != i {
+			t.Fatalf("old receipt sent a later license: %d attempts after %d ticks", sends.Load(), i)
+		}
+	}
+}
+
+func TestFailedIntermediateReadYieldsToDueWork(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	past := time.Now().UTC().Add(-time.Hour)
+	ent.Status, ent.NextRefreshAt = "past_due", &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusBadGateway) }))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, ent); err == nil {
+		t.Fatal("expected provider error")
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.NextRefreshAt == nil || !got.NextRefreshAt.After(past) || got.Status != "past_due" {
+		t.Fatalf("failed read did not yield: %v", err)
+	}
+}

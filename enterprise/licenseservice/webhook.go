@@ -240,7 +240,7 @@ func (h *WebhookHandler) HandleEventDelivery(ctx context.Context, event *PolarWe
 			return fmt.Errorf("check webhook delivery: %w", err)
 		}
 		if committed {
-			return h.withSubscriptionLock(ctx, func() error { return h.resendSubscriptionIfNeeded(ctx, subID) })
+			return h.withSubscriptionLock(ctx, func() error { return h.resendSubscriptionIfNeeded(ctx, subID, msgID) })
 		}
 	}
 
@@ -266,7 +266,7 @@ func (h *WebhookHandler) HandleEventDelivery(ctx context.Context, event *PolarWe
 					return fmt.Errorf("recheck webhook delivery: %w", err)
 				}
 				if committed {
-					return h.resendSubscriptionIfNeeded(ctx, subID)
+					return h.resendSubscriptionIfNeeded(ctx, subID, msgID)
 				}
 			}
 			if !isTerminalSubscriptionStatus(sub.Status) {
@@ -411,7 +411,7 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		}
 		err := h.db.UpsertWithWebhook(ctx, ent, msgID, eventType)
 		if errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
+			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID, msgID)
 		}
 		return err
 	}
@@ -481,7 +481,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 		if existing.LastLicenseID == "" || existing.LastLicenseIssuedAt == nil || existing.LastLicenseExpiresAt == nil {
 			return fmt.Errorf("one-time trial retry for %s has no persisted issuance", ent.SubscriptionID)
 		}
-		return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
+		return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID, msgID)
 	}
 
 	// Mint a new license token.
@@ -577,7 +577,7 @@ func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlem
 			return nil
 		}
 		if errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID)
+			return h.resendSubscriptionIfNeeded(ctx, ent.SubscriptionID, msgID)
 		}
 		if errors.Is(err, ErrTerminalEntitlement) {
 			h.log.Warn().
@@ -630,13 +630,19 @@ func (h *WebhookHandler) clampedTokenExpiry(now time.Time, lifetime time.Duratio
 	return expiresAt
 }
 
-func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID string) error {
+func (h *WebhookHandler) resendSubscriptionIfNeeded(ctx context.Context, subID, msgID string) error {
 	ent, err := h.db.GetBySubscriptionID(ctx, subID)
 	if err != nil {
 		return fmt.Errorf("load entitlement for resend: %w", err)
 	}
 	if ent == nil || ent.LastLicenseID == "" || ent.LastDeliveryStatus == "sent" {
 		return nil
+	}
+	if msgID != "" {
+		issued, err := h.db.webhookIssuedLicense(ctx, msgID, ent.LastLicenseID)
+		if err != nil || !issued {
+			return err
+		}
 	}
 	// A replayed webhook reaches this path from the already-committed branch,
 	// which skips the Polar re-fetch and reads only local state. Without these

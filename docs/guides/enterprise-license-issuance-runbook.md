@@ -34,16 +34,22 @@ For `cron_pending` and `cron_failed`, the refresh job reads Polar again before s
 
 When the signing certificate expires within the 15-day renewal window, a new license can already be due for renewal. The job keeps checking Polar but skips a duplicate grant with the same expiration. For a webhook license due at that same certificate limit, the job also retries a pending or failed first email once after confirming the active grant. The first attempt shares the issuance timestamp. A later attempt timestamp means the job has no further automatic email retry for that license. Verify that renewal extends the expiration after switching to a longer-lived signing certificate.
 
+A redelivered subscription webhook can retry an unsent email only for the unexpired license that the same message issued while the subscription remains locally active. The service records that link in `webhook_issuances` in the issuance transaction. Older receipts have no link. Reconcile those unsent deliveries manually. Keep a worker that enforces the link during rollback.
+
+Before switching workers, test the replacement against representative active and terminal Polar responses, including numeric and boolean metadata outside the licensing fields. Verify both renewal and revocation in isolation. A worker that rejects those responses can miss a termination even when the handoff query is empty.
+
 Run this read-only query on the entitlement database at handoff. If it returns rows, do not switch to a worker that cannot process them. Reconcile the rows or retain a compatible worker. Repeat the check after the last write from the outgoing worker.
 
 ```sql
-SELECT status, last_delivery_status, COUNT(*) AS outstanding
+SELECT subscription_id, status, last_delivery_status, last_delivery_attempt_at,
+       last_license_issued_at, last_license_expires_at,
+       COUNT(*) OVER (PARTITION BY status, last_delivery_status) AS outstanding
 FROM entitlements
 WHERE (next_refresh_at IS NOT NULL AND status <> 'active')
    OR (status = 'active' AND last_delivery_status IN ('cron_pending', 'cron_failed'))
    OR (status = 'active' AND next_refresh_at IS NOT NULL
        AND last_delivery_status IN ('pending', 'failed'))
-GROUP BY status, last_delivery_status;
+ORDER BY status, last_delivery_status, subscription_id;
 ```
 
 For `pending` and `failed` rows, compare the last attempt with issuance and check the certificate expiration before deciding whether a retry is outstanding. Before rollback, check for `cron_pending` and `cron_failed` even on active rows with future refresh times. Keep a worker that handles these markers until each delivery is confirmed or reconciled. A worker that selects only overdue renewals can leave customers waiting until the next renewal.
