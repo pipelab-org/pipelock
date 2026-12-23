@@ -158,6 +158,10 @@ func newGatedEvidenceFixture(t *testing.T, mode egressevidence.Transport, requir
 
 func (f *evidenceFixture) report(t *testing.T, health bool, status string, count int) []egressevidence.Decision {
 	t.Helper()
+	// Like the runtime, let a cancelled call finish in the background first.
+	drain, stop := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+	f.run.BeginRetire(drain)
+	stop()
 	start, end := f.run.Seal()
 	if health {
 		cfgCopy := *f.cfg
