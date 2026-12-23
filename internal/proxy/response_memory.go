@@ -440,15 +440,20 @@ func (b *chargedBody) Read(p []byte) (int, error) {
 		return 0, b.err
 	}
 	p = p[:min(len(p), responsePrefix)]
-	need := b.have + int64(len(p))
-	if need += need * b.spare / 100; need > b.lease.held {
-		if b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+responseReadStep); b.err != nil {
-			return 0, b.err
-		}
+	if b.reserve(int64(len(p))) != nil {
+		return 0, b.err
 	}
 	n, err := b.Reader.Read(p)
 	b.have += int64(n)
 	return n, err
+}
+
+func (b *chargedBody) reserve(more int64) error {
+	need := b.have + more
+	if need += need * b.spare / 100; need > b.lease.held {
+		b.err = b.lease.wait(b.ctx, &b.lease.queue.reads, need+responseReadStep)
+	}
+	return b.err
 }
 
 func (l *responseLease) charged(ctx context.Context, prefix []byte, body io.Reader, spare int64) *chargedBody {
@@ -477,6 +482,11 @@ func (b *sizeExemptScanBudget) readStructuredAdmitted(ctx context.Context, prefi
 	charged := l.charged(ctx, prefix, body, 25) // append grows a large slice by a quarter
 	if charged != nil {
 		body = charged
+		// The reader copies the prefix into its own buffer first.
+		charged.have *= 2
+		if err := charged.reserve(0); err != nil {
+			return nil, nil, noopSizeExemptScanRelease, err
+		}
 	}
 	full, inspection, release := b.readStructuredResponse(ctx, prefix, body, cfg, ordinaryCap)
 	if inspection == nil && charged != nil && charged.err != nil {

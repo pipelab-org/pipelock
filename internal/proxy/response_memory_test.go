@@ -1034,3 +1034,26 @@ func TestResponseMemoryLargeShareRoundsDown(t *testing.T) {
 		t.Fatal("large buffers may use three quarters of the allowance and no more")
 	}
 }
+
+// A structured read starts by copying the prefix it was given.
+func TestResponseMemoryContinuationChargesPrefixCopy(t *testing.T) {
+	q, lease := newTestResponseQueue(16<<20, 1<<40)
+	l := lease()
+	defer l.release()
+	prefix := []byte(`{"data":"` + strings.Repeat("a", 1<<20))
+	if err := l.wait(t.Context(), &q.reads, int64(len(prefix))); err != nil {
+		t.Fatal(err)
+	}
+	during := int64(0)
+	rest := io.MultiReader(readerFunc(func([]byte) (int, error) { during = l.held; return 0, io.EOF }), strings.NewReader(`"}`))
+	b := &sizeExemptScanBudget{responses: q}
+	full, _, release, err := b.readStructuredAdmitted(t.Context(), prefix, rest, config.Defaults(), 1, l)
+	defer release()
+	if err != nil || len(full) != len(prefix)+2 || during < 2*int64(len(prefix)) {
+		t.Fatalf("read %d bytes with %d charged for a %d byte prefix: %v", len(full), during, len(prefix), err)
+	}
+}
+
+type readerFunc func([]byte) (int, error)
+
+func (f readerFunc) Read(p []byte) (int, error) { return f(p) }
