@@ -1422,3 +1422,40 @@ func TestRecoveredRetryRestoresRenewalDate(t *testing.T) {
 		})
 	}
 }
+
+// A webhook can renew the row while a past_due read is failing. Requeueing that
+// failed read must not pull the new license's renewal date forward.
+func TestFailedIntermediateReadKeepsConcurrentRenewal(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	past := time.Now().UTC().Add(-time.Hour)
+	ent.Status, ent.NextRefreshAt = "past_due", &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	var renewed *Entitlement
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		if err := ts.handler.processSubscription(ctx, testActiveSubscription(testProductID, tierPro)); err != nil {
+			t.Error(err)
+		}
+		row, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+		if err != nil {
+			t.Error(err)
+		}
+		renewed = row
+		w.WriteHeader(http.StatusBadGateway)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, ent); err == nil {
+		t.Fatal("expected provider error")
+	}
+	if renewed == nil || renewed.NextRefreshAt == nil || !renewed.NextRefreshAt.After(time.Now()) {
+		t.Fatal("concurrent webhook did not schedule a future renewal")
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.NextRefreshAt == nil || got.LastLicenseID != renewed.LastLicenseID || !got.NextRefreshAt.Equal(*renewed.NextRefreshAt) {
+		t.Fatalf("failed read replaced the concurrent renewal schedule: %v", err)
+	}
+}
