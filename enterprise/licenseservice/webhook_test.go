@@ -4975,3 +4975,45 @@ func TestHandleActive_UncanonicalizableTrialEmailIsDenied(t *testing.T) {
 		t.Fatalf("trial with an uncanonicalizable email was persisted: %+v", got)
 	}
 }
+
+func TestTerminalOnlyAuditBeforeAcknowledgement(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%t", closed), func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			var logs bytes.Buffer
+			ts.handler.log = zerolog.New(&logs)
+			if closed {
+				if err := ts.ledger.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked, terminalOnly: true}
+			err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID)
+			if (err != nil) != closed {
+				t.Fatalf("delivery error = %v, ledger closed = %v", err, closed)
+			}
+			committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID)
+			if err != nil || committed == closed {
+				t.Fatalf("committed=%t err=%v", committed, err)
+			}
+			if closed {
+				return
+			}
+			if !strings.Contains(logs.String(), `"level":"warn"`) || !strings.Contains(logs.String(), testSubscriptionID) {
+				t.Fatal("missing untracked subscription warning")
+			}
+			data, err := os.ReadFile(ts.ledger.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entry AuditEntry
+			if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Event != AuditError || entry.SubscriptionID != testSubscriptionID || !strings.Contains(entry.Detail, "untracked terminal") || !strings.Contains(entry.Detail, statusRevoked) || entry.Error == "" {
+				t.Fatalf("missing terminal audit detail: %+v", entry)
+			}
+		})
+	}
+}

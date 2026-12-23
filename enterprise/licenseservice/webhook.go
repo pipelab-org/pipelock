@@ -312,6 +312,13 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 					return fmt.Errorf("check untracked terminal issuances: %w", lookupErr)
 				}
 				if len(issued) == 0 {
+					// Record the decision before committing the delivery so an
+					// unavailable audit ledger leaves the webhook retryable.
+					const detail = "untracked terminal subscription with invalid licensing metadata"
+					h.log.Warn().Str("subscription_id", sub.ID).Str("status", sub.Status).Msg(detail)
+					if auditErr := h.ledger.LogError(sub.ID, detail+": "+sub.Status, errLicensingMetadata); auditErr != nil {
+						return fmt.Errorf("audit untracked terminal subscription: %w", auditErr)
+					}
 					if msgID == "" {
 						return nil
 					}
