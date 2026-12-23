@@ -698,15 +698,18 @@ func TestWSClient_DialReportsSignIn(t *testing.T) {
 	}
 }
 
-// A refusal whose headers never end is still reported as a refusal.
-func TestWSClient_DialUnfinishedRefusal(t *testing.T) {
+// stalledRefusal answers one upgrade with a 403 whose headers never end.
+func stalledRefusal(t *testing.T) string {
+	t.Helper()
 	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = ln.Close() }()
 	released := make(chan struct{})
-	defer close(released)
+	t.Cleanup(func() {
+		close(released)
+		_ = ln.Close()
+	})
 	go func() {
 		conn, err := ln.Accept()
 		if err != nil {
@@ -719,9 +722,15 @@ func TestWSClient_DialUnfinishedRefusal(t *testing.T) {
 		_, _ = io.WriteString(conn, "HTTP/1.1 403 Forbidden\r\nX-Partial: 1\r\n")
 		<-released
 	}()
+	return "ws://" + ln.Addr().String()
+}
+
+// A refusal whose headers never end is still reported as a refusal.
+func TestWSClient_DialUnfinishedRefusal(t *testing.T) {
+	url := stalledRefusal(t)
 	done := make(chan error, 1)
 	go func() {
-		_, err := NewWSClient(t.Context(), "ws://"+ln.Addr().String())
+		_, err := NewWSClient(t.Context(), url)
 		done <- err
 	}()
 	select {
@@ -731,5 +740,28 @@ func TestWSClient_DialUnfinishedRefusal(t *testing.T) {
 		}
 	case <-time.After(testwait.Deadline(20 * time.Second)):
 		t.Fatal("dial waited for headers that never came")
+	}
+}
+
+// Waiting for a refusal's headers never outlasts the caller: gobwas interrupts
+// the read when the dial context ends.
+func TestWSClient_DialRefusalStopsWithCaller(t *testing.T) {
+	const wait = 200 * time.Millisecond
+	for _, name := range []string{"deadline", "cancel"} {
+		t.Run(name, func(t *testing.T) {
+			url := stalledRefusal(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			if name == "deadline" {
+				ctx, cancel = context.WithTimeout(t.Context(), wait)
+			} else {
+				time.AfterFunc(wait, cancel)
+			}
+			defer cancel()
+			start := time.Now()
+			_, err := NewWSClient(ctx, url)
+			if elapsed := time.Since(start); err == nil || elapsed >= wsRefusalHeaderWait {
+				t.Fatalf("dial took %s after the caller gave up at %s: %v", elapsed, wait, err)
+			}
+		})
 	}
 }

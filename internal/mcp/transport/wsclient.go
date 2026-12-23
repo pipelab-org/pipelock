@@ -102,6 +102,7 @@ func NewWSClientWithDialer(ctx context.Context, rawURL string, dialContext func(
 			// Gobwas validated the status line and will close the failed
 			// connection. Read headers only and not for long, so neither an
 			// open body nor unfinished headers can delay the refusal.
+			// Gobwas interrupts the read if ctx ends while it waits.
 			_ = dialed.SetReadDeadline(time.Now().Add(wsRefusalHeaderWait))
 			if ctx.Err() != nil {
 				return // the caller gave up, and this extended its cutoff
