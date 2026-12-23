@@ -526,10 +526,11 @@ func waitWSDLPRecord(t *testing.T, obs *wsDLPRecordObserver) capture.DLPVerdictR
 }
 
 func TestWebSocket_ScopedAirlockDoesNotBlockUnrelatedHost(t *testing.T) {
-	backendAddr, stopBackend := wsAckServer(t)
+	backendAddr, stopBackend := wsEchoServer(t)
 	defer stopBackend()
 	proxyAddr, p, stopProxy := setupWSProxyDefaultWithProxy(t, func(cfg *config.Config) {
 		cfg.SessionProfiling.Enabled = true
+		cfg.Airlock.Enabled = true
 	})
 	defer stopProxy()
 
@@ -552,8 +553,29 @@ func TestWebSocket_ScopedAirlockDoesNotBlockUnrelatedHost(t *testing.T) {
 	if err != nil {
 		t.Fatalf("read ws reply: %v", err)
 	}
-	if string(reply) != "ok" {
-		t.Fatalf("reply = %q, want ok", reply)
+	if string(reply) != "hello" {
+		t.Fatalf("reply = %q, want hello", reply)
+	}
+	if got := len(sess.ScopedSnapshots()); got != 1 {
+		t.Errorf("clean WebSocket grew scored lanes to %d, want 1", got)
+	}
+	host, _, err := net.SplitHostPort(backendAddr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if changed, _, _ := sess.escalateAirlockForScope(adaptiveScopeForHost(host), config.AirlockTierDrain, "test"); !changed {
+		t.Fatal("destination did not enter drain")
+	}
+	if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(time.Second))); err != nil {
+		t.Fatal(err)
+	}
+	_, _, err = wsutil.ReadServerData(conn)
+	if err == nil {
+		t.Fatal("WebSocket remained active after destination drain")
+	}
+	var timeout net.Error
+	if errors.As(err, &timeout) && timeout.Timeout() {
+		t.Fatal("WebSocket was not cancelled by destination drain")
 	}
 }
 

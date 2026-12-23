@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"cmp"
+	"context"
 	"errors"
 	"fmt"
 	"maps"
@@ -174,6 +175,7 @@ type SessionState struct {
 	atBlockAll                 bool // true when current level has block_all=true
 	globalSignalsAuthoritative bool
 	scopes                     map[string]*adaptiveScopeState
+	airlockConnections         map[*airlockConnection]struct{}
 	overflowMembers            map[string]struct{}
 	overflowSaturated          bool
 	// classifiedDenials remembers the first scored denial per destination
@@ -242,6 +244,10 @@ func (s *SessionState) EscalateAirlock(tier, trigger string) (changed bool, from
 }
 
 func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (changed bool, from, to string) {
+	var cut []context.CancelFunc
+	// Runs after the unlock below: closing a connection can wait on its peer,
+	// and every other request of this session needs the lock meanwhile.
+	defer func() { runCancels(cut) }()
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	// Serialize the live-config check and tier write with releaseAirlockLanes.
@@ -251,7 +257,20 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 			return false, "", ""
 		}
 	}
-	return s.airlockForScopeLocked(scope).SetTierWithProvenance(tier, trigger, airlockSourceTriggers)
+	scope = normalizeAdaptiveScope(scope)
+	lane := s.airlockForScopeLocked(scope)
+	changed, from, to = lane.SetTierWithProvenance(tier, trigger, airlockSourceTriggers)
+	if changed && airlockCutsConnections(to) {
+		for conn := range s.airlockConnections {
+			// The lane that admits a destination also ends its connections. A
+			// session-wide change leaves a scored destination to its own lane.
+			if s.admissionAirlockLocked(conn.scope) == lane {
+				cut = append(cut, conn.cancel)
+				delete(s.airlockConnections, conn)
+			}
+		}
+	}
+	return changed, from, to
 }
 
 // ForceSetAirlockTierAllScopes force-sets the session-wide airlock tier AND
@@ -269,6 +288,14 @@ func (s *SessionState) escalateAirlockForScope(scope, tier, trigger string) (cha
 // and scoped writes makes the operator override one admission-visible change:
 // a scoped reader cannot observe the new global tier with an old scoped tier.
 func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string) (changed bool, from, to string) {
+	changed, from, to, cut := s.forceAirlockTier(tier, trigger, source)
+	runCancels(cut)
+	return changed, from, to
+}
+
+// forceAirlockTier returns the connections to close, for a caller that holds
+// the manager lock and has to release it first.
+func (s *SessionState) forceAirlockTier(tier, trigger, source string) (changed bool, from, to string, cut []context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if !s.airlockAssignmentAllowedLocked(tier) {
@@ -276,7 +303,7 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 		if current == "" {
 			current = config.AirlockTierNone
 		}
-		return false, current, current
+		return false, current, current, nil
 	}
 	changed, from, to = s.airlock.ForceSetTierWithProvenance(tier, trigger, source)
 	for _, st := range s.scopes {
@@ -288,7 +315,13 @@ func (s *SessionState) ForceSetAirlockTierAllScopes(tier, trigger, source string
 			}
 		}
 	}
-	return changed, from, to
+	if changed && airlockCutsConnections(to) {
+		for conn := range s.airlockConnections {
+			cut = append(cut, conn.cancel)
+		}
+		s.airlockConnections = nil
+	}
+	return changed, from, to, cut
 }
 
 // airlockAssignmentAllowedLocked reports whether an operator assignment may
@@ -306,9 +339,8 @@ func (s *SessionState) airlockAssignmentAllowedLocked(tier string) bool {
 }
 
 // maxAdaptiveScopes bounds the per-session destination-scope cardinality.
-// Each scope holds its own adaptive lane and airlock (mutex + cancel slice),
-// so an agent that touches an unbounded number of distinct hosts must not be
-// able to grow this map without limit. Past the cap, new destinations
+// Each scored scope holds its own adaptive lane and airlock, so findings
+// across distinct destinations must not grow this map without limit. Past the cap, new destinations
 // share an overflow lane. Once its bounded membership table fills,
 // all untracked destinations share that lane to fail closed.
 // Mirrors the 10,000-tool MCP baseline cap in spirit.
@@ -389,6 +421,67 @@ func adaptiveScopeForHost(host string) string {
 		return ""
 	}
 	return "destination:" + host
+}
+
+// admissionAirlockLocked resolves the existing enforcement lane without
+// allocating a lane or enrolling the destination in overflow. At the lane
+// limit, preserve admission against the existing shared overflow airlock.
+func (s *SessionState) admissionAirlockLocked(scope string) *AirlockState {
+	if scope != "" {
+		if st := s.scopeStateLocked(scope); st != nil {
+			return &st.airlock
+		}
+		if st := s.scopes[adaptiveOverflowScope]; len(s.scopes) >= maxAdaptiveScopes && st != nil {
+			return &st.airlock
+		}
+	}
+	return &s.airlock
+}
+
+func (s *SessionState) airlockTierForScope(scope string) string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.admissionAirlockLocked(normalizeAdaptiveScope(scope)).Tier()
+}
+
+type airlockConnection struct {
+	scope  string
+	cancel context.CancelFunc
+}
+
+// registerAirlockCancel tracks a long-lived connection until it closes, so the
+// registry holds one entry per open connection and needs no limit of its own.
+// Registrations keep the destination key, so they follow its lane when it
+// starts scoring. Registration and tier transitions share the session lock.
+func (s *SessionState) registerAirlockCancel(scope string, cancel context.CancelFunc) func() {
+	scope = normalizeAdaptiveScope(scope)
+	s.mu.Lock()
+	if airlockCutsConnections(s.admissionAirlockLocked(scope).Tier()) {
+		s.mu.Unlock()
+		cancel()
+		return func() {}
+	}
+	defer s.mu.Unlock()
+	if s.airlockConnections == nil {
+		s.airlockConnections = make(map[*airlockConnection]struct{})
+	}
+	conn := &airlockConnection{scope: scope, cancel: cancel}
+	s.airlockConnections[conn] = struct{}{}
+	return func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		delete(s.airlockConnections, conn)
+	}
+}
+
+func runCancels(cancels []context.CancelFunc) {
+	for _, cancel := range cancels {
+		cancel()
+	}
+}
+
+func airlockCutsConnections(tier string) bool {
+	return tier == config.AirlockTierHard || tier == config.AirlockTierDrain
 }
 
 // AirlockForScope returns the scoped airlock state for scope, creating it when
@@ -1195,6 +1288,14 @@ func (s *SessionState) RecentEvents() []SessionEvent {
 // fired, so the recovery command an operator reaches for when a destination
 // scope has locked a session out also killed that session's in-flight work.
 func (s *SessionState) Reset(cancelInFlight bool) (prevScore float64, prevLevel int) {
+	prevScore, prevLevel, cut := s.reset(cancelInFlight)
+	runCancels(cut)
+	return prevScore, prevLevel
+}
+
+// reset returns the connections to close, for a caller that holds the manager
+// lock and has to release it first.
+func (s *SessionState) reset(cancelInFlight bool) (prevScore float64, prevLevel int, cut []context.CancelFunc) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.airlock.mu.Lock()
@@ -1211,8 +1312,10 @@ func (s *SessionState) Reset(cancelInFlight bool) (prevScore float64, prevLevel 
 // that never actually existed at the moment of terminate.
 //
 // Callers are responsible for holding s.mu AND s.airlock.mu. Lock
-// order is sess.mu > sess.airlock.mu; acquire in that order.
-func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64, prevLevel int) {
+// order is sess.mu > sess.airlock.mu; acquire in that order. The caller
+// runs the returned cancels after releasing every lock, because closing a
+// connection can wait on its peer.
+func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64, prevLevel int, cut []context.CancelFunc) {
 	s.slackIdentity = nil
 	s.slackIdentityGeneration++
 	prevScore = s.threatScore
@@ -1228,13 +1331,19 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 	for _, scoped := range s.scopes {
 		scoped.airlock.mu.Lock()
 		if cancelInFlight {
-			scoped.airlock.callCancelFuncsLocked()
-		} else {
-			// Drop the callbacks without firing them: the scope is going away,
-			// so nothing may re-fire, but the connections stay up.
-			scoped.airlock.cancelFuncs = nil
+			cut = append(cut, scoped.airlock.cancelFuncs...)
 		}
+		// The scope is going away, so nothing may re-fire.
+		scoped.airlock.cancelFuncs = nil
 		scoped.airlock.mu.Unlock()
+	}
+	// Open connections stay registered across a reset that leaves them up, so a
+	// later quarantine can still cut them. Closed ones have already left.
+	if cancelInFlight {
+		for conn := range s.airlockConnections {
+			cut = append(cut, conn.cancel)
+		}
+		s.airlockConnections = nil
 	}
 	s.scopes = nil
 	s.overflowMembers = nil
@@ -1249,8 +1358,8 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 	s.uniqueTools = nil
 	s.recentEvents = nil
 
-	// Release airlock quarantine. Fire pending cancel funcs so in-flight
-	// long-lived connections tear down, then clear the slice so stale
+	// Release airlock quarantine. Return pending cancel funcs so in-flight
+	// long-lived connections tear down, and clear the slice so stale
 	// callbacks cannot re-fire on a future hard/drain escalation. This
 	// mirrors ForceSetTierWithProvenance(none), which explicitly clears
 	// cancelFuncs on release. Without the nil assignment, Reset() +
@@ -1261,11 +1370,11 @@ func (s *SessionState) resetWhileLocked(cancelInFlight bool) (prevScore float64,
 	s.airlock.trigger = ""
 	s.airlock.source = ""
 	if cancelInFlight {
-		s.airlock.callCancelFuncsLocked()
+		cut = append(cut, s.airlock.cancelFuncs...)
 	}
 	s.airlock.cancelFuncs = nil
 
-	return prevScore, prevLevel
+	return prevScore, prevLevel, cut
 }
 
 // RiskSnapshot returns a copy of the session taint state.
@@ -2524,8 +2633,9 @@ func (sm *SessionManager) ResetSession(key string) (prev SessionSnapshot, found 
 	// Reset session in place while still holding sm.mu to prevent an
 	// eviction race between lock release and Reset.
 	// Destructive path: in-flight work is torn down.
-	prevScore, prevLevel := sess.Reset(true)
+	prevScore, prevLevel, cut := sess.reset(true)
 	sm.mu.Unlock()
+	runCancels(cut)
 
 	// Decrement adaptive gauge if session was escalated (lock-free prometheus op).
 	if prevLevel > 0 && sm.metrics != nil {
@@ -2642,6 +2752,8 @@ func (sm *SessionManager) ResetSessionIfResettable(key string) (prev SessionSnap
 func (sm *SessionManager) SnapshotAndResetIfResettable(key string) (preSnap sessionAdminSnapshot, found bool, err error) {
 	_, agent, ip := classifySessionKey(key)
 
+	var cut []context.CancelFunc
+	defer func() { runCancels(cut) }() // after the unlocks below
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -2699,7 +2811,7 @@ func (sm *SessionManager) SnapshotAndResetIfResettable(key string) (preSnap sess
 	// so the snapshot fields above and the fields being cleared come
 	// from the same critical section. No concurrent goroutine can
 	// mutate sess or sess.airlock between the capture and the reset.
-	_, _ = sess.resetWhileLocked(true)
+	_, _, cut = sess.resetWhileLocked(true)
 
 	// Decrement adaptive gauge if session was escalated. Lock-free
 	// prometheus op; safe to call under the session locks.
@@ -2714,6 +2826,8 @@ func (sm *SessionManager) SnapshotAndResetIfResettable(key string) (preSnap sess
 // and drops IP-domain burst windows. Invocation sessions are left alone
 // because they are ephemeral transport contexts.
 func (sm *SessionManager) ResetAllIdentitySessions() (reset, skipped int) {
+	var cut []context.CancelFunc
+	defer func() { runCancels(cut) }() // after the unlocks below
 	sm.mu.Lock()
 	defer sm.mu.Unlock()
 
@@ -2726,7 +2840,8 @@ func (sm *SessionManager) ResetAllIdentitySessions() (reset, skipped int) {
 		sess.mu.Lock()
 		sess.airlock.mu.Lock()
 		prevLevel := sess.escalationLevel
-		sess.resetWhileLocked(true)
+		_, _, sessionCut := sess.resetWhileLocked(true)
+		cut = append(cut, sessionCut...)
 		sess.airlock.mu.Unlock()
 		sess.mu.Unlock()
 		if prevLevel > 0 && sm.metrics != nil {
@@ -3108,12 +3223,12 @@ func (sm *SessionManager) ForceSetAirlockTier(key, tier string) (found, changed 
 		return false, false, "", ""
 	}
 	// Hold RLock across the tier change so cleanup/eviction can't remove
-	// the session between lookup and mutation. ForceSetAirlockTierAllScopes
+	// the session between lookup and mutation. forceAirlockTier
 	// acquires s.mu and airlock.mu internally (lock ordering: sm.mu > s.mu >
 	// airlock.mu). Apply to every destination scope, not just the session-wide
 	// airlock, so an operator release clears a scoped drain and an operator
 	// drain quarantines every destination the session has touched.
-	changed, from, to = sess.ForceSetAirlockTierAllScopes(tier, airlockTriggerManual, airlockSourceAdminAPI)
+	changed, from, to, cut := sess.forceAirlockTier(tier, airlockTriggerManual, airlockSourceAdminAPI)
 	if changed {
 		sess.RecordEvent(SessionEvent{
 			Kind:     "airlock_override",
@@ -3123,6 +3238,7 @@ func (sm *SessionManager) ForceSetAirlockTier(key, tier string) (found, changed 
 		})
 	}
 	sm.mu.RUnlock()
+	runCancels(cut)
 	return true, changed, from, to
 }
 
