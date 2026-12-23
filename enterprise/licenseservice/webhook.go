@@ -342,12 +342,6 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		}
 		return h.handleActiveDelivery(ctx, ent, existing, eventType, msgID)
 	case statusCanceled, statusRevoked, statusUnpaid:
-		// Count paid founding slots even when termination arrives first.
-		// Persist the reservation with revocations, never as a separate grant.
-		if ent.Founding && (existing == nil || existing.FoundingReservedAt == nil) {
-			reservedAt := time.Now().UTC()
-			ent.FoundingReservedAt = &reservedAt
-		}
 		return h.handleEnded(ctx, ent, existing, eventType, msgID)
 	default:
 		h.log.Warn().
@@ -875,6 +869,7 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 	// doesn't wipe last-issued license fields (needed for support
 	// lookups, email retry, and the cancellation email below).
 	if existing != nil {
+		ent.FoundingReservedAt = existing.FoundingReservedAt
 		ent.LastLicenseID = existing.LastLicenseID
 		ent.LastLicenseIssuedAt = existing.LastLicenseIssuedAt
 		ent.LastLicenseExpiresAt = existing.LastLicenseExpiresAt
@@ -911,23 +906,36 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 
 // persistEnded commits terminal state, revocations and any delivery ID together.
 func (h *WebhookHandler) persistEnded(ctx context.Context, ent *Entitlement, eventType, msgID string) error {
+	// Count mapped founding subscriptions regardless of delivery order.
+	// Commit any first reservation in the same transaction as revocation.
+	reserve := ent.Founding && ent.FoundingReservedAt == nil
+	if reserve {
+		now := time.Now().UTC()
+		ent.FoundingReservedAt = &now
+	}
 	ent.NextRefreshAt = nil
 	revoked, err := h.db.endWithWebhook(ctx, ent, msgID, eventType, ent.LastLicenseID, time.Now().UTC())
 	if err != nil {
-		if !errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return fmt.Errorf("persist ended entitlement and revocations: %w", err)
+		if errors.Is(err, ErrWebhookAlreadyCommitted) {
+			return nil
 		}
+		return fmt.Errorf("persist ended entitlement and revocations: %w", err)
 	}
 	for _, id := range revoked {
 		_ = h.ledger.LogLicenseRevoked(ent.SubscriptionID, ent.CustomerEmail, id, "subscription_"+ent.Status)
 	}
 
+	detail := ent.Status
+	if reserve {
+		detail += " (terminal founding reservation)"
+		h.recordTerminalFoundingCount(ctx, ent)
+	}
 	_ = h.ledger.Log(AuditEntry{
 		Event:          AuditSubscriptionEnd,
 		SubscriptionID: ent.SubscriptionID,
 		CustomerEmail:  ent.CustomerEmail,
 		Tier:           ent.Tier,
-		Detail:         ent.Status,
+		Detail:         detail,
 	})
 
 	return nil
@@ -1419,6 +1427,26 @@ func (h *WebhookHandler) tokenLifetimeForTier(tier string) time.Duration {
 		return policy.lifetime
 	}
 	return tokenLifetime
+}
+
+// A committed termination must not depend on the advisory cap check.
+func (h *WebhookHandler) recordTerminalFoundingCount(ctx context.Context, ent *Entitlement) {
+	h.foundingMu.Lock()
+	defer h.foundingMu.Unlock()
+	count, err := h.db.CountFounding(ctx)
+	if err != nil {
+		h.log.Error().Err(err).Msg("count founding slots after termination")
+		return
+	}
+	h.foundingCount = count
+	// The new reservation is already included in the count.
+	if count > h.cfg.FoundingProCap {
+		_ = h.ledger.Log(AuditEntry{
+			Event:          AuditFoundingCapHit,
+			SubscriptionID: ent.SubscriptionID,
+			Detail:         fmt.Sprintf("terminal subscription exceeded founding cap (%d/%d)", count, h.cfg.FoundingProCap),
+		})
+	}
 }
 
 // checkFoundingCap verifies that the Founding Pro cap has not been reached.

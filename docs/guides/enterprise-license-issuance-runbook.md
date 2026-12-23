@@ -28,6 +28,8 @@ The refresh job keeps checking scheduled subscriptions in intermediate states su
 
 Before rolling back to a worker that refreshes only active subscriptions, check for scheduled rows with an intermediate status. The older worker skips those rows even though it can open the database. Keep a worker that supports intermediate rechecks until those rows are reconciled. If rollback is unavoidable, monitor terminal webhooks and reconcile outstanding subscriptions against Polar during the gap. Confirm that ended licenses appear on the signed revocation list. Restoring the newer worker resumes pending checks but cannot undo earlier use.
 
+The advisory Founding Pro count includes every mapped founding subscription, even when the first delivery is canceled, revoked or unpaid. A slot stays reserved for that subscription ID. The count does not establish payment or license issuance. Look for `terminal founding reservation` in the `subscription_ended` audit entry and `founding_cap_hit` if the reservation exceeded the cap. An unmapped terminal record alone reserves no slot.
+
 ## Polar API version
 
 Every Polar read is pinned via the `Polar-Version` header, default `2026-10`, overridable with `POLAR_API_VERSION` (must be a `YYYY-MM` date). Polar retires versions on a schedule; once the pinned version is retired, every subscription and order read fails with `404`. Re-pin `POLAR_API_VERSION` to a supported version before that happens. Check the webhook endpoint’s separate `api_version` in Polar as well. Changing the request header leaves webhook deliveries unchanged.

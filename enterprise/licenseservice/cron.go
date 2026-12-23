@@ -153,14 +153,21 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 			if isTerminalEntitlementStatus(current.Status) {
 				return nil
 			}
-			current.Status = sub.Status
 			if isTerminalSubscriptionStatus(sub.Status) {
+				current.Status = sub.Status
 				return c.handler.persistEnded(ctx, current, "", "")
 			}
-			// Requeue behind work already due. Preserve a newer renewal's
-			// future schedule if a webhook ran during the provider read.
+			// Ignore stale intermediate results even if a renewal committed
+			// within the same SQLite timestamp second.
+			if current.Status != ent.Status || current.LastLicenseID != ent.LastLicenseID ||
+				current.NextRefreshAt == nil || ent.NextRefreshAt == nil ||
+				!current.NextRefreshAt.Equal(*ent.NextRefreshAt) {
+				return nil
+			}
+			current.Status = sub.Status
+			// Requeue behind work already due.
 			now := time.Now().UTC()
-			if current.NextRefreshAt != nil && current.NextRefreshAt.Before(now) {
+			if current.NextRefreshAt.Before(now) {
 				current.NextRefreshAt = &now
 			}
 			return c.db.Upsert(ctx, current)

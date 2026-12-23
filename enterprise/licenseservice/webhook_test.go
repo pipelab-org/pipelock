@@ -5048,12 +5048,17 @@ func TestFirstTerminalFoundingReservation(t *testing.T) {
 		t.Run(status, func(t *testing.T) {
 			ts := newTestSetup(t)
 			ctx := t.Context()
+			ts.cfg.FoundingProCap = 0
 			sub := testActiveSubscription(testProductID, tierFoundingPro)
 			sub.Status = status
 			for range 2 {
 				if err := ts.handler.processSubscription(ctx, sub); err != nil {
 					t.Fatal(err)
 				}
+			}
+			data, err := os.ReadFile(ts.ledger.path)
+			if err != nil || bytes.Count(data, []byte("terminal founding reservation")) != 1 || bytes.Count(data, []byte(AuditFoundingCapHit)) != 1 {
+				t.Fatalf("expected one reservation and one cap audit: %s %v", data, err)
 			}
 			if n, err := ts.db.CountFounding(ctx); err != nil || n != 1 {
 				t.Fatalf("founding count = %d, err = %v", n, err)

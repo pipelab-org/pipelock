@@ -684,3 +684,39 @@ func TestIntermediateRefreshYieldsToOtherDueWork(t *testing.T) {
 		t.Fatalf("intermediate retry did not yield: %v", err)
 	}
 }
+
+func TestIntermediateRefreshPreservesConcurrentRenewal(t *testing.T) {
+	c, ts := newTestCron(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	past := time.Now().UTC().Add(-time.Hour)
+	ent.NextRefreshAt = &past
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	due, err := ts.db.ListDueForRefresh(ctx, time.Now())
+	if err != nil || len(due) != 1 {
+		t.Fatalf("due count %d: %v", len(due), err)
+	}
+	future := time.Now().UTC().Add(time.Hour)
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		// Commit a renewal after the request starts but before the older
+		// provider snapshot reaches the worker.
+		renewed := *ent
+		renewed.LastLicenseID = "renewed"
+		renewed.NextRefreshAt = &future
+		if err := ts.db.Upsert(ctx, &renewed); err != nil {
+			t.Error(err)
+		}
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"past_due"}`, testSubscriptionID)
+	}))
+	defer mock.Close()
+	ts.handler.polar.baseURL = mock.URL
+	if err := c.refreshOne(ctx, due[0]); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || got == nil || got.Status != statusActive || got.LastLicenseID != "renewed" || got.NextRefreshAt == nil || !got.NextRefreshAt.Equal(future) {
+		t.Fatalf("stale refresh changed renewed state: %+v %v", got, err)
+	}
+}
