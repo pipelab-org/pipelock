@@ -151,14 +151,14 @@ var addresses atomic.Uint32
 // after this listener closes, and port 0 isn't a valid setting, so proxies
 // starting together on one IP could be given the same port. Linux answers on
 // all of 127.0.0.0/8, so each proxy in this process gets its own IP.
-func freeAddress(ctx context.Context) (string, error) {
+func freeAddress(ctx context.Context) (addr string, err error) {
 	n := addresses.Add(1)
 	ip := netip.AddrFrom4([4]byte{127, byte(os.Getpid() & 0x7f), byte(n >> 8 & 0xff), byte(n & 0xff)})
 	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", netip.AddrPortFrom(ip, 0).String())
-	if err != nil {
-		return "", err
+	if err == nil {
+		addr, err = ln.Addr().String(), ln.Close()
 	}
-	return ln.Addr().String(), ln.Close()
+	return addr, err
 }
 
 func (x instance) start(ctx context.Context) (*child, error) {
