@@ -165,7 +165,7 @@ Keep the server's HTTPS URL configured directly in the client so it can sign in 
 pipelock exec --config pipelock.yaml --require-intercept -- claude
 ```
 
-See [pipelock exec](../cli/exec.md) for proxy and CA trust settings. If Pipelock logs an entropy block on the authorization request's `state` or `nonce` parameter, see [exact OAuth authorization endpoint grants](../configuration.md#fetch-proxy). A separate browser uses its own proxy and CA settings.
+For another client, replace `claude` with the command that starts it. See [pipelock exec](../cli/exec.md) for proxy and CA trust settings. If Pipelock logs an entropy block on the authorization request's `state` or `nonce` parameter, see [exact OAuth authorization endpoint grants](../configuration.md#fetch-proxy). A separate browser uses its own proxy and CA settings.
 
 | | Native HTTPS through the intercepting proxy | `mcp proxy --upstream` |
 |---|---|---|
@@ -174,7 +174,7 @@ See [pipelock exec](../cli/exec.md) for proxy and CA trust settings. If Pipelock
 | Outside these checks | The dedicated `mcp_input_scanning`, `mcp_tool_scanning` and `mcp_tool_policy` checks do not run. Configured [MCP HTTP taint rules](../configuration.md#taint-aware-policy-escalation-v21) can classify calls by method and tool. | The client's other HTTP traffic, such as model requests, is outside this wrapper. |
 | Signed receipt for a call | Names the HTTPS destination (scheme, host and port), HTTP method and verdict. The legacy outcome also records HTTP status and response bytes. | Names the MCP tool and verdict. V3 also records the MCP method and JSON-RPC request ID. |
 
-Call receipts do not include the tool arguments. The intercepted HTTP receipt has no ID from the remote service's records. Use time and destination to match records, and treat the match as approximate.
+Pipelock writes signed receipts only when a [recorder directory and signing key](flight-recorder.md) are configured. Call receipts do not include the tool arguments. The intercepted HTTP receipt has no ID from the remote service's records. Use time and destination to match records, and treat the match as approximate.
 
 If you put model hosts in `tls_interception.passthrough_domains`, those requests stay encrypted through Pipelock, so it cannot scan their request or response bodies. TLS interception starts off in both the defaults and the Claude Code preset. When enabled, the built-in passthrough list contains only `*.googlevideo.com`, and the Claude Code preset starts with an empty list.
 
