@@ -5,6 +5,7 @@ package cliutil
 
 import (
 	"fmt"
+	"os"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -42,12 +43,23 @@ func operatorPath(path string) (string, error) {
 	if slices.Contains(strings.Split(filepath.ToSlash(path), "/"), "..") {
 		return path, nil
 	}
-	if clean := filepath.Clean(path); clean != "." && filepath.Dir(clean) != "." {
+	clean := filepath.Clean(path)
+	if clean != "." && filepath.Dir(clean) != "." {
 		return path, nil
 	}
-	abs, err := filepath.Abs(path)
+	// filepath.Abs keeps the path the shell used to enter this directory.
+	// When that path contains a symlink, evidence discovery refuses it, while
+	// the same command with the physical directory succeeds. The kernel
+	// resolves a relative name from the physical directory, so "." and a file
+	// directly in it use that directory. The final component is not resolved:
+	// a symlink file must stay the name the operator typed.
+	wd, err := os.Getwd()
 	if err != nil {
 		return "", fmt.Errorf("resolve %q: %w", path, err)
 	}
-	return abs, nil
+	wd, err = filepath.EvalSymlinks(wd)
+	if err != nil {
+		return "", fmt.Errorf("resolve %q: %w", path, err)
+	}
+	return filepath.Join(wd, clean), nil
 }
