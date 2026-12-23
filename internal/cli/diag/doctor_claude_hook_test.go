@@ -16,8 +16,10 @@ import (
 // can't run these cases.
 func skipWithManagedClaudeSettings(t *testing.T) {
 	t.Helper()
-	if matches, _ := filepath.Glob("/etc/claude-code/managed-settings*"); len(matches) != 0 {
-		t.Skip("this machine has managed Claude settings")
+	for _, dir := range []string{"/etc/claude-code", "/Library/Application Support/ClaudeCode", `C:\Program Files\ClaudeCode`} {
+		if matches, _ := filepath.Glob(filepath.Join(dir, "managed-settings*")); len(matches) != 0 {
+			t.Skip("this machine has managed Claude settings")
+		}
 	}
 }
 
