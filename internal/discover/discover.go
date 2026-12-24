@@ -9,7 +9,9 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
+	"strings"
 	"syscall"
 )
 
@@ -230,6 +232,18 @@ const codexConfigName = "config.toml"
 // absolute, for the same reason as errClaudeConfigDirNotAbsolute.
 var errCodexHomeNotAbsolute = errors.New(EnvCodexHome + " must be an absolute path")
 
+// CodexHome returns the folder Codex uses for a CODEX_HOME value. Codex resolves
+// a relative value from its working directory, and follows a link before any
+// ".." after it, which cleaning the path as text would get wrong.
+func CodexHome(dir string) (string, error) {
+	if slices.Contains(strings.Split(filepath.ToSlash(dir), "/"), "..") {
+		if resolved, err := filepath.EvalSymlinks(dir); err == nil {
+			dir = resolved
+		}
+	}
+	return filepath.Abs(dir)
+}
+
 // AmbientOptions returns the documented overrides set in the given
 // environment lookup, normally os.Getenv, and the current project directory.
 func AmbientOptions(getenv func(string) string) Options {
@@ -238,9 +252,8 @@ func AmbientOptions(getenv func(string) string) Options {
 		opts.ClaudeConfigDirs = append(opts.ClaudeConfigDirs, dir)
 	}
 	if dir := getenv(EnvCodexHome); dir != "" {
-		// Codex resolves a relative value from its working directory.
-		if abs, err := filepath.Abs(dir); err == nil {
-			dir = abs
+		if home, err := CodexHome(dir); err == nil {
+			dir = home
 		}
 		opts.CodexHomes = append(opts.CodexHomes, dir)
 	}

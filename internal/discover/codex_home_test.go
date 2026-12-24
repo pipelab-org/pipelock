@@ -36,6 +36,43 @@ func TestAmbientOptionsRelativeCodexHome(t *testing.T) {
 	}
 }
 
+// Codex follows a link before the ".." after it. Cleaning the text first would
+// name a folder beside the link instead.
+func TestCodexHomeFollowsLinksBeforeParent(t *testing.T) {
+	root := t.TempDir()
+	target := filepath.Join(root, "elsewhere", "target")
+	want := filepath.Join(root, "elsewhere", "codex")
+	for _, dir := range []string{target, want, filepath.Join(root, "work")} {
+		if err := os.MkdirAll(dir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(root, "work", "link")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	sep := string(filepath.Separator)
+	got, err := CodexHome(link + sep + ".." + sep + "codex")
+	if err != nil {
+		t.Fatal(err)
+	}
+	gotInfo, err := os.Stat(got)
+	if err != nil {
+		t.Fatalf("resolved to %q: %v", got, err)
+	}
+	wantInfo, err := os.Stat(want)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(gotInfo, wantInfo) {
+		t.Fatalf("resolved to %q, want %q", got, want)
+	}
+	// Without "..", the path stays as the operator wrote it.
+	if got, err := CodexHome(link); err != nil || got != link {
+		t.Fatalf("resolved to %q (%v), want %q", got, err, link)
+	}
+}
+
 func TestAmbientOptionsCodexHome(t *testing.T) {
 	home := t.TempDir()
 	env := map[string]string{EnvCodexHome: home}

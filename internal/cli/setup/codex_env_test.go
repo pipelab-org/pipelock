@@ -241,6 +241,27 @@ func TestCodexEnvironmentConfigErrors(t *testing.T) {
 			t.Fatalf("relative home resolved to %q: %v", path, err)
 		}
 	})
+	// Reading the wrong folder would drop an entry's tool limits when it is wrapped.
+	t.Run("home beside a link target", func(t *testing.T) {
+		root := t.TempDir()
+		for _, dir := range []string{"work", filepath.Join("elsewhere", "target"), filepath.Join("elsewhere", "codex")} {
+			if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.Symlink(filepath.Join(root, "elsewhere", "target"), filepath.Join(root, "work", "link")); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		config := "[mcp_servers.example]\ncommand = \"node\"\nenabled_tools = [\"read\"]\n"
+		if err := os.WriteFile(filepath.Join(root, "elsewhere", "codex", "config.toml"), []byte(config), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CODEX_HOME", strings.Join([]string{root, "work", "link", "..", "codex"}, string(filepath.Separator)))
+		servers, err := loadCodexSettings([]codexMCPServer{{Name: "example"}})
+		if err != nil || len(servers) != 1 || servers[0].Transport.Settings["enabled_tools"] == nil {
+			t.Fatalf("tool limits not read: %+v %v", servers, err)
+		}
+	})
 	t.Run("default home", func(t *testing.T) {
 		t.Setenv("CODEX_HOME", "")
 		t.Setenv("HOME", t.TempDir())

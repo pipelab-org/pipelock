@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/BurntSushi/toml"
+	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 )
 
@@ -112,21 +113,20 @@ func validateCodexEnv(transport codexMCPTransport) error {
 }
 
 func codexConfigPath() (string, error) {
-	home := os.Getenv("CODEX_HOME")
+	home := os.Getenv(discover.EnvCodexHome)
 	if home == "" {
 		userHome, err := os.UserHomeDir()
 		if err != nil {
 			return "", fmt.Errorf("finding Codex home: %w", err)
 		}
-		home = filepath.Join(userHome, ".codex")
+		return filepath.Join(userHome, ".codex", "config.toml"), nil
 	}
-	// Codex resolves a relative CODEX_HOME from its working directory, and the
-	// setup commands run it in ours.
-	path, err := filepath.Abs(filepath.Join(home, "config.toml"))
+	// The setup commands run Codex in our working directory.
+	home, err := discover.CodexHome(home)
 	if err != nil {
 		return "", fmt.Errorf("resolving Codex home: %w", err)
 	}
-	return path, nil
+	return filepath.Join(home, "config.toml"), nil
 }
 
 func readCodexConfig() (string, map[string]any, error) {
