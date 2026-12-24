@@ -900,7 +900,7 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 		switch {
 		case errors.Is(err, ael.ErrNoSignedClose):
 			d.addFinding("native_close_missing", where+" has a signed receipt close and no signed native close")
-		case errors.Is(err, fs.ErrPermission), errors.Is(err, ael.ErrStreamTooLarge):
+		case recorder.IsEvidenceUnavailable(err), errors.Is(err, ael.ErrStreamTooLarge):
 			d.addIncompleteRead(where+" native evidence", err)
 		default:
 			d.addFinding("native_run_invalid", fmt.Sprintf("%s native evidence does not verify: %v", where, err))

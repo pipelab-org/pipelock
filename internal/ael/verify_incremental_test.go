@@ -1042,7 +1042,7 @@ func TestRunVerifierConcurrentAppendUsesFixedPrefix(t *testing.T) {
 			head, err := verifier.Advance(mode == "final_append")
 			verifier.fileOps.open = original
 			if mode == "final_append" {
-				if err == nil || err.Error() != "native AEL stream changed during verification" {
+				if err == nil || !errors.Is(err, recorder.ErrEvidenceChanged) {
 					t.Fatalf("final append error=%v, want changed during verification", err)
 				}
 				return

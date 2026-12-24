@@ -52,6 +52,7 @@ func TestEvidenceDoctorReportsMissingNativeClose(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	removeRunLocks(t, dir)
 	if hasDoctorFinding(closed, "native_close_missing") {
 		t.Fatalf("complete native close reported missing: %+v", closed.Findings)
 	}
@@ -519,6 +520,7 @@ func TestEvidenceDoctorRefusesInvalidRunID(t *testing.T) {
 		}
 		for _, run := range []string{"../../gone", ".", "\x1b[2J", strings.Repeat("A", 32)} {
 			altered := r.ActionRecord
+			altered.RunNonce = run // only the form is wrong, not the match
 			control := *altered.SessionControl
 			switch {
 			case control.Open != nil:
@@ -683,6 +685,12 @@ func TestEvidenceDoctorNativeLayoutChangedAfterReadIsInconclusive(t *testing.T) 
 // nothing recorded to compare.
 func TestEvidenceDoctorNativeStatErrorIsNotHealthy(t *testing.T) {
 	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("directory search permission is not enforced here")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory without the execute bit")
+	}
 	dir := t.TempDir()
 	completeDoctorRun(t, dir)
 	run := oneNativePath(t, dir)
@@ -1101,4 +1109,53 @@ func TestEvidenceDoctorUndatedRunWithoutNativeEvidence(t *testing.T) {
 	if !d.readIncomplete || d.structuralDamage || len(d.findings) != 1 || d.findings[0].Kind != "file_read_unavailable" {
 		t.Fatalf("undated run: incomplete %v damaged %v %+v", d.readIncomplete, d.structuralDamage, d.findings)
 	}
+}
+
+// removeRunLocks drops the lock files of stopped runs. A missing lock proves the
+// writer is gone on every platform; Windows can't probe one that is present.
+func removeRunLocks(t *testing.T, dir string) {
+	t.Helper()
+	locks, err := filepath.Glob(filepath.Join(dir, recorder.RunWriterLockPrefix+"*"+recorder.RunWriterLockSuffix))
+	if err != nil || len(locks) == 0 {
+		t.Fatalf("run locks: %v %v", locks, err)
+	}
+	for _, lock := range locks {
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A run ID in the right form that differs between the record and its payload
+// must not choose which run is audited.
+func TestEvidenceDoctorRefusesMismatchedRunID(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	session := completeDoctorRun(t, dir)
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		var r receipt.Receipt
+		if entry.Type != "action_receipt" || json.Unmarshal(entry.RawDetail, &r) != nil || r.ActionRecord.SessionControl == nil {
+			continue
+		}
+		r.ActionRecord.RunNonce = "0123456789abcdef0123456789abcdef"
+		signed, err := receipt.Sign(r.ActionRecord, doctorKey(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim), nativeRead: make(map[string]nativeSight)}
+		d.noteNativeRun(session, signed)
+		if !d.structuralDamage || len(d.nativeRuns) != 0 {
+			t.Fatalf("mismatched run ID accepted: runs %v findings %+v", d.nativeRuns, d.findings)
+		}
+		return
+	}
+	t.Fatal("no session control receipt")
 }

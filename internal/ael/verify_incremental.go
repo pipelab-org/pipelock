@@ -17,6 +17,8 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 type pathSnapshot struct {
@@ -208,7 +210,7 @@ func (v *RunVerifier) Advance(requireClose bool) (VerifiedHead, error) {
 	}
 	if err != nil || !os.SameFile(before, after) || after.Size() < before.Size() ||
 		(requireClose && (before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()))) {
-		return v.fail(errors.New("native AEL stream changed during verification"))
+		return v.fail(fmt.Errorf("native AEL stream changed during verification: %w", recorder.ErrEvidenceChanged))
 	}
 	if err := v.verifyLayout(); err != nil {
 		return v.fail(err)
@@ -287,7 +289,7 @@ func (v *RunVerifier) verifyPrefixUnchanged(complete bool) error {
 		return ErrStreamTooLarge
 	}
 	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(v.streamPath, beforeIdentity, after) || complete && after.Size() != v.verifiedOffset {
-		return errors.New("native AEL stream changed during final verification")
+		return fmt.Errorf("native AEL stream changed during final verification: %w", recorder.ErrEvidenceChanged)
 	}
 	if err := v.verifyLayout(); err != nil {
 		return err
@@ -342,7 +344,7 @@ func readPathSnapshotWithOpen(path string, limit int64, open func(string) (*os.F
 	after, err := f.Stat()
 	pathInfo, pathErr := os.Lstat(path)
 	if err != nil || pathErr != nil || !os.SameFile(before, after) || !os.SameFile(before, pathInfo) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(path, beforeIdentity, after) || evidenceIdentityChanged(path, beforeIdentity, pathInfo) {
-		return pathSnapshot{}, fmt.Errorf("native AEL file %q changed while reading", path)
+		return pathSnapshot{}, fmt.Errorf("native AEL file %q changed while reading: %w", path, recorder.ErrEvidenceChanged)
 	}
 	return pathSnapshot{path: path, info: before, content: content}, nil
 }
