@@ -6,6 +6,8 @@ package scanner
 import (
 	"slices"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 )
 
 // decodeKnownPrefixDelta replays the completed base walk's admissions in BFS
@@ -88,6 +90,11 @@ func decodeKnownPrefixDeltaWithArena(key decodingMemoKey, base decodedRun, arena
 		for _, view := range views {
 			if len(view.text) < minimum || seen.has(view.text) {
 				continue
+			}
+			// The base walk looked for compressed files in its own views. This replay
+			// does not, so the canonical walk reads a recovered one that may hold one.
+			if baseIdx[view.text] == 0 && (fileinspect.PrefixKind([]byte(view.text)) != "" || !carriesNoWrapper(view.text)) {
+				return memoDecode{}, false
 			}
 			if key.inbound {
 				if len(view.text) > maxDecodeTotalBytes-consumed {

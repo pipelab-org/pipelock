@@ -1940,7 +1940,8 @@ func (w arenaWindowBinding) live() bool {
 
 // SyncStreamWindow synchronizes a bounded per-stream StreamPhaseArena for slot
 // with joined (and optionally its trailing fixedSuffix) and registers both
-// views on the stream's sharedDecodes for the current event.
+// views on the stream's sharedDecodes for the current event. The work waits for
+// the event's first full scan. An event whose texts are proved clean has none.
 func SyncStreamWindow(ctx context.Context, sc *Scanner, slot, joined, fixedSuffix string) {
 	syncStreamWindow(ctx, sc, slot, joined, fixedSuffix, 0)
 }
@@ -1964,5 +1965,9 @@ func syncStreamWindow(ctx context.Context, sc *Scanner, slot, joined, fixedSuffi
 		return
 	}
 	defer shared.endScan()
-	shared.syncArenaWindow(sc, slot, joined, fixedSuffix, retained)
+	shared.mu.Lock()
+	defer shared.mu.Unlock()
+	if shared.streamScoped {
+		shared.arenaPending = append(shared.arenaPending, arenaPendingWindow{sc, slot, joined, fixedSuffix, retained})
+	}
 }

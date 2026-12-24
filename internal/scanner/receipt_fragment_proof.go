@@ -137,6 +137,7 @@ type receiptSecretPhase0Plan struct {
 
 type receiptFragmentPlan struct {
 	eligible bool
+	noGraphs bool // the run classes below do not fit: single texts can be proved, fragments not
 
 	// Plaintext, dotless, and whitespace-compacted literal prefilter covering
 	// all dlpDelta.core + dlpDelta.configured prefixes plus data:image/ and
@@ -147,11 +148,18 @@ type receiptFragmentPlan struct {
 	// literal. A literal alone is ordinary text ("api" in a hostname), so a hit
 	// asks for proof that none of those patterns can match.
 	prefixProofs []receiptPrefixProof
+	// proofs holds one entry for every pattern outside the card class.
+	proofs map[*compiledPattern]*receiptPatternProof
+	// foreignAlike reports that no pattern tells one character outside ASCII
+	// from another once ForDLP has folded the lookalikes.
+	foreignAlike bool
+	screen       *patternScreen // nil when a pattern does not fit it, and before inertSegments.prepare
 
 	// Individual immutable DFAs for core + configured alwaysRun regexes.
 	alwaysDFAs  []receiptAlwaysDFA
 	wifPatterns []*compiledPattern // canonical Bitcoin WIF, checksum validated
 	checkIBAN   bool
+	ibanRules   []*compiledPattern
 
 	// Exact lower bound on contiguous printable-ASCII bytes (0x20..0x7E) in
 	// normalize.ForDLP(decoded) needed for any core/configured pattern, card,
@@ -179,7 +187,11 @@ type receiptFragmentPlan struct {
 	kind0PatternMin []uint16
 
 	// Phase-0 known-secret Aho-Corasick automata (nil when no secrets exist).
+	// Canary tokens are in its first automaton too, for the screens of decoded text.
 	secretPlan *receiptSecretPhase0Plan
+	// canaries is nil when no canary tokens are configured. The receipt provers do
+	// not cover them and decline when it is set.
+	canaries *canaryScreen
 
 	// Generation-local keyed-digest cache of verified clean concrete decode
 	// candidates (segments and frozen prefixes). Retains only 16-byte keyed
@@ -325,7 +337,7 @@ func (s *Scanner) getReceiptFragmentPlan() *receiptFragmentPlan {
 
 func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	plan := &receiptFragmentPlan{}
-	if !textDLPSinglePass || s.hasDLPKeywords() || len(s.canaryTokens) > 0 || s.dlpDelta == nil || s.core == nil {
+	if !textDLPSinglePass || s.hasDLPKeywords() || s.dlpDelta == nil || s.core == nil {
 		return plan
 	}
 	if s.reassemblyPlan == nil || s.reassemblyPlan.assembled == nil || len(s.reassemblyPlan.assembled.unscreened) > 0 {
@@ -412,6 +424,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			if p.name == "IBAN" && p.re.String() == canonicalIBAN && p.withoutLeftBoundary == nil &&
 				!p.relaxSingleGluedBoundary && p.validate != nil && reflect.ValueOf(p.validate).Pointer() == mod97Ptr {
 				plan.checkIBAN = true
+				plan.ibanRules = append(plan.ibanRules, p)
 				continue
 			}
 			dfa, ok := compileReceiptAlwaysDFA(p.name, p.re.String())
@@ -442,7 +455,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	// detection runs before this screen so non-ASCII separators are never
 	// skipped).
 	minLen := carddlp.MinDigits
-	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 {
+	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 || len(s.canaryTokens) > 0 {
 		secMin := min(minKnownSecretSubstringLen, s.minEnvSecretLen)
 		if secMin > 0 {
 			minLen = min(minLen, secMin)
@@ -549,9 +562,11 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		plan.reassemblyKind0Out[codec] = flags
 	}
 
-	addClass := func(members *[256]bool, required int) bool {
+	// Only the proof of fragments reads the classes, so only it stops without them.
+	addClass := func(members *[256]bool, required int) {
 		if required <= 0 || plan.reassemblyClassCount >= 8 {
-			return false
+			plan.noGraphs = true
+			return
 		}
 		bit := uint8(1) << uint(plan.reassemblyClassCount)
 		for b := range 256 {
@@ -561,16 +576,14 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		}
 		plan.reassemblyClassReq[plan.reassemblyClassCount] = uint16(min(required, maxReassembledTokenLen))
 		plan.reassemblyClassCount++
-		return true
 	}
 	for _, sh := range ap.shapes {
 		req := min(sh.minimum, maxReassembledTokenLen)
-		if !addClass(&sh.members, req) {
-			return plan
-		}
+		addClass(&sh.members, req)
 		if s.reassemblyPlan.patterns[sh.id].genericCard {
 			if plan.cardClassCount >= 8 || req <= 0 || req > 0xffff {
-				return plan
+				plan.noGraphs = true
+				continue
 			}
 			cbit := uint8(1) << uint(plan.cardClassCount)
 			for b := range 256 {
@@ -619,9 +632,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		for _, b := range []byte("\u017f\u212a") {
 			discordM[b] = true
 		}
-		if !addClass(&discordM, 23) {
-			return plan
-		}
+		addClass(&discordM, 23)
 	}
 	if hasKind2 {
 		var twilioM [256]bool
@@ -634,13 +645,16 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		for c := byte('A'); c <= 'F'; c++ {
 			twilioM[c] = true
 		}
-		if !addClass(&twilioM, 32) {
-			return plan
-		}
+		addClass(&twilioM, 32)
 	}
 
 	// 4. Precompute phase-0 known-secret Aho-Corasick automata if any secrets exist.
-	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 {
+	if len(s.canaryTokens) > 0 {
+		if plan.canaries = newCanaryScreen(s.canaryTokens, min(minKnownSecretSubstringLen, s.minEnvSecretLen)); plan.canaries == nil {
+			return plan
+		}
+	}
+	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 || plan.canaries != nil {
 		sp := s.compileReceiptSecretPhase0Plan(receiptProofMaxSecretACBytes)
 		if sp.unsupported {
 			return plan
@@ -648,12 +662,78 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		plan.secretPlan = sp
 	}
 
+	plan.proofs = patternProofs
+	plan.foreignAlike = true
+	for _, patterns := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
+		for _, p := range patterns {
+			if patternProofs[p] == nil {
+				patternProofs[p] = &receiptPatternProof{pattern: p}
+			}
+			for _, re := range []*regexp.Regexp{p.re, p.withoutLeftBoundary} {
+				plan.foreignAlike = plan.foreignAlike && (re == nil || foreignRunesAlike(re.String()))
+			}
+		}
+	}
 	plan.decodeCache.init()
 	plan.eligible = true
 	return plan
 }
 
+// proofFor returns the automata of one core or configured pattern. The map is
+// complete and read-only once the plan is built.
+func (p *receiptFragmentPlan) proofFor(pattern *compiledPattern) *receiptPatternProof {
+	return p.proofs[pattern]
+}
+
+// foreignRunesAlike reports that every character class of expr holds either all
+// characters outside ASCII or none of them. Case-insensitive classes also treat
+// U+017F and U+212A as the letters s and k. ForDLP never emits those two, so a
+// class may differ on them.
+func foreignRunesAlike(expr string) bool {
+	tree, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	prog, err := syntax.Compile(tree.Simplify())
+	if err != nil {
+		return false
+	}
+	for i := range prog.Inst {
+		inst := &prog.Inst[i]
+		if inst.Op != syntax.InstRune && inst.Op != syntax.InstRune1 {
+			continue
+		}
+		if len(inst.Rune) == 1 {
+			if inst.Rune[0] >= utf8.RuneSelf {
+				return false
+			}
+			continue
+		}
+		held := 0
+		for at := 0; at+1 < len(inst.Rune); at += 2 {
+			if low, high := max(inst.Rune[at], utf8.RuneSelf), inst.Rune[at+1]; low <= high {
+				held += int(high-low) + 1
+				for _, fold := range [...]rune{'\u017f', '\u212a'} {
+					if low <= fold && fold <= high {
+						held--
+					}
+				}
+			}
+		}
+		if all := unicode.MaxRune - utf8.RuneSelf + 1 - 2; held != 0 && held != int(all) {
+			return false
+		}
+	}
+	return true
+}
+
 func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
+	return compileReceiptDFA(name, expr, receiptProofMaxAlwaysDFAStates)
+}
+
+// compileReceiptDFA builds the whole table, or only the program when it would
+// need more than maxStates states.
+func compileReceiptDFA(name, expr string, maxStates int) (receiptAlwaysDFA, bool) {
 	tree, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
 		return receiptAlwaysDFA{}, false
@@ -688,6 +768,7 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 	nodes[receiptDFAStart] = node{prev: -1}
 	states := make([][receiptDFAColumns]uint16, receiptDFAStart+1)
 
+	same := sameColumns(prog)
 	overflow := false
 	for id := int(receiptDFAStart); id < len(nodes); id++ {
 		st := nodes[id]
@@ -700,6 +781,10 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 		// Printable ASCII transitions (0x20..0x7E) and U+FFFD
 		for c := 0x20; c < receiptDFAColumns; c++ {
 			if c > 0x7e && c != receiptDFAReplace {
+				continue
+			}
+			if first := same[c]; first != c {
+				states[id][c] = states[id][first]
 				continue
 			}
 			r := rune(c)
@@ -715,7 +800,7 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 			k := key{prev: nPrev, pcs: encodePCs(nextPCs)}
 			nid, ok := intern[k]
 			if !ok {
-				if len(nodes) >= receiptProofMaxAlwaysDFAStates {
+				if len(nodes) >= maxStates {
 					overflow = true
 					break
 				}
@@ -734,6 +819,40 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 		return receiptAlwaysDFA{name: name, prog: prog}, true
 	}
 	return receiptAlwaysDFA{name: name, states: states}, true
+}
+
+// sameColumns gives each column the first one that every instruction of prog and
+// every word boundary treats the same.
+func sameColumns(prog *syntax.Prog) (same [receiptDFAColumns]int) {
+	seen := make(map[string]int)
+	for c := 0x20; c < receiptDFAColumns; c++ {
+		r := rune(c)
+		if c == receiptDFAReplace {
+			r = utf8.RuneError
+		} else if c > 0x7e {
+			continue
+		}
+		key := make([]byte, 1, len(prog.Inst)+1)
+		if syntax.IsWordChar(r) {
+			key[0] = 1
+		}
+		for i := range prog.Inst {
+			if op := prog.Inst[i].Op; op == syntax.InstRune || op == syntax.InstRune1 {
+				held := byte(0)
+				if prog.Inst[i].MatchRune(r) {
+					held = 1
+				}
+				key = append(key, held)
+			}
+		}
+		first, ok := seen[string(key)]
+		if !ok {
+			first = c
+			seen[string(key)] = c
+		}
+		same[c] = first
+	}
+	return same
 }
 
 // receiptProofMaxSecretACBytes caps the combined dense transition-table
@@ -874,6 +993,11 @@ func (s *Scanner) compileReceiptSecretPhase0Plan(maxACBytes int) *receiptSecretP
 	}
 	if !processList(s.envSecrets) || !processList(s.fileSecrets) {
 		return &receiptSecretPhase0Plan{unsupported: true}
+	}
+	for _, literal := range canaryLiterals(s.canaryTokens) {
+		if !addDirect(literal) {
+			return &receiptSecretPhase0Plan{unsupported: true}
+		}
 	}
 	if sp.hasDirect {
 		sp.directAC.build()
@@ -1383,7 +1507,7 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 		return false
 	}
 	plan := s.getReceiptFragmentPlan()
-	if !plan.eligible {
+	if !plan.eligible || plan.noGraphs || plan.canaries != nil {
 		return false
 	}
 	g, ok := buildReceiptProofGraph(in)
@@ -4102,6 +4226,9 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 				}
 			}
 		}
+		if plan.canaries != nil && (len(s.matchCanaryTokens(d.text, "", false, "")) != 0 || len(s.matchCanaryDecimalView(d.text, "")) != 0) {
+			return 0, 0, 0, false
+		}
 		// Seed-phrase detection supports non-ASCII Unicode separators (e.g. Pd
 		// dashes, U+2022, U+00B7, Unicode spaces), so run it BEFORE the
 		// contiguous printable-ASCII-run screen below. DetectSpans already
@@ -4236,7 +4363,7 @@ func decodedViewIsWrapper(view []byte) bool {
 // decodedViewHasSeed reports whether one decoded view holds a seed phrase, with
 // invisible characters read both as removed and as spaces.
 func (s *Scanner) decodedViewHasSeed(text string) bool {
-	if len(text) < 12 {
+	if len(text) < 12 || !seedprotect.MayContain(text, s.seedMinWords) {
 		return false
 	}
 	if len(seedprotect.DetectSpans(text, s.seedMinWords, s.seedVerifyChecksum)) > 0 ||
@@ -4251,6 +4378,9 @@ func (s *Scanner) decodedViewHasSeed(text string) bool {
 // for quoted-printable text: a stray byte beside a phrase otherwise attaches to
 // its first or last word.
 func (s *Scanner) textRunsHaveSeed(text string) bool {
+	if !seedprotect.MayContain(text, s.seedMinWords) {
+		return false
+	}
 	if s.decodedViewHasSeed(text) {
 		return true
 	}
