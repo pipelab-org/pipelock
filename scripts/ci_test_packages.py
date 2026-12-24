@@ -89,12 +89,12 @@ REST_SHARDS = ("rest-0", "rest-1", "rest-2", "rest-3", "rest-4", "rest-5", "rest
 # Proxy splits four ways: by 2026-11-05 the name-split enterprise proxy-1 shard
 # took 494s on main against the 8-minute package timeout plus setup (about
 # 540s), and two pull requests adding a few proxy tests timed it out.
-# Scanner splits two ways: by 2026-11-06 internal/scanner took 385s to 405s of
-# package time on main against the same 8-minute timeout, and a slow runner
-# stretched it past 480s and turned main red (run 42252669510).
+# Scanner splits three ways: on 2026-12-24 its two shards took 481s and 431s on a
+# slow runner in a green main run, and the next run hit the same 8-minute timeout
+# and turned main red (run 51656233091).
 UNIT_SPLITS = {
     "proxy": 4,
-    "scanner": 2,
+    "scanner": 3,
     "mcp": 2,
     "mcpsub": 1,
     "runtime": 1,
