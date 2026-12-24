@@ -1220,9 +1220,9 @@ test "${{ needs.test-replay-go127.result }}" = "success"
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
     def test_pair_cancellation_drain_is_bounded_by_elapsed_time(self):
-        # GitHub sends SIGTERM 7.5s after SIGINT, so the force-kill must come
-        # sooner however slow the runner is. Each drain poll advances Bash's
-        # clock by one second here, so the result does not depend on load.
+        # Give the force-kill time to run before GitHub sends SIGTERM.
+        # Advance Bash's clock by a simulated second per poll to verify the
+        # five-second drain deadline without a wall-clock assertion.
         for producer in sorted(RACE_PRODUCERS):
             step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
             with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
@@ -1252,7 +1252,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                         proc.terminate()
                         proc.communicate(timeout=HANG_GUARD)
                         self.assertNotEqual(proc.returncode, 0)
-                        self.assertIn(len(polls.read_text().splitlines()), range(1, 8))
+                        self.assertIn(len(polls.read_text().splitlines()), range(1, 6))
                         for shard in ("a", "b"):
                             leader = int((Path(tmp) / "race" / shard / "session").read_text())
                             self.assertTrue(wait_until_gone(leader), f"{shard} survived the drain")
