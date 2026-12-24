@@ -818,7 +818,7 @@ def check_measured(durations: dict | None = None) -> int:
         names = set(tree_test_names(ROOT / root, TREE_SCOPE.get(tree, "tree")))
         measured = len(names & set(durations.get(tree, {})))
         print(f"{tree}: {measured} of {len(names)} tests measured")
-        if measured <= MIN_MEASURED_RATIO * len(names):
+        if not names or measured < MIN_MEASURED_RATIO * len(names):
             print(f"::error title=Shard measurements are stale::{tree} has measurements for {measured} of "
                   f"{len(names)} tests; commit a refreshed scripts/ci_test_durations.json")
             status = 1

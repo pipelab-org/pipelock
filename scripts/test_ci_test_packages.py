@@ -539,9 +539,9 @@ class TestPackageSharding(unittest.TestCase):
         first = next(iter(TEST_SPLITS))
         with patch.object(ci_test_packages, "tree_test_names", return_value=names), redirect_stdout(io.StringIO()) as out:
             self.assertEqual(ci_test_packages.check_measured(full), 0)
-            self.assertEqual(ci_test_packages.check_measured({**full, first: dict.fromkeys(names[:91], 1.0)}), 0)
+            self.assertEqual(ci_test_packages.check_measured({**full, first: dict.fromkeys(names[:90], 1.0)}), 0)
             self.assertNotIn("::error", out.getvalue())
-            for stale in ({**full, first: dict.fromkeys(names[:90], 1.0)}, {**full, first: {}}, {}):
+            for stale in ({**full, first: dict.fromkeys(names[:89], 1.0)}, {**full, first: {}}, {}):
                 self.assertEqual(ci_test_packages.check_measured(stale), 1)
         self.assertIn(f"::error title=Shard measurements are stale::{first} ", out.getvalue())
 
