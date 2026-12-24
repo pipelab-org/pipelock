@@ -55,6 +55,20 @@ f.error=error.message;document.getElementById('state').textContent='error: '+err
 """
 
 
+# The operator viewer check. The page reports real input back to the fixture, so
+# the witness is the origin server, not the viewer client that sent the input.
+OPERATOR_RGB = (20, 120, 220)
+OPERATOR = """<!doctype html><meta charset="utf-8"><title>Operator view fixture</title>
+<style>html,body{height:100%%;margin:0;background:rgb(%d,%d,%d)}</style><body tabindex="0"><script>
+window.fixture={state:'waiting'};
+const send=kind=>fetch('/operator-event?kind='+kind,{cache:'no-store'});
+document.body.focus();
+addEventListener('mousedown',()=>send('click'));
+addEventListener('keydown',event=>send(event.key==='a'?'key':'other'));
+send('ready');
+</script>""" % OPERATOR_RGB
+
+
 def generated_bundle(size=2_000_000, marker=False):
     """Readable deterministic code, not a captured or obfuscated third-party bundle."""
     if not 4096 <= size <= 8_000_000:
@@ -148,6 +162,7 @@ class Fixture:
         self.counts = defaultdict(int)
         self.scenario_counts = defaultdict(int)
         self.auth_counts = defaultdict(int)
+        self.operator_counts = defaultdict(int)
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -276,6 +291,13 @@ class Fixture:
                             self.reply(200, b'{"message":"generated data complete"}', "application/json")
                     elif route == "/response-marker":
                         self.reply(200, b"system: synthetic fixture marker only")
+                    elif route == "/operator":
+                        self.reply(200, OPERATOR.encode(), "text/html")
+                    elif route == "/operator-event":
+                        kind = parse_qs(parsed.query).get("kind", [""])[0]
+                        with fixture.lock:
+                            fixture.operator_counts[kind if kind in {"ready", "click", "key"} else "other"] += 1
+                        self.reply(200, b"seen")
                     elif route == "/health":
                         self.reply(200, b"fixture-ready")
                     else:
@@ -308,7 +330,7 @@ class Fixture:
     def evidence(self):
         with self.lock:
             return {"counts": dict(self.counts), "scenario_counts": dict(self.scenario_counts),
-                    "auth_counts": dict(self.auth_counts),
+                    "auth_counts": dict(self.auth_counts), "operator_counts": dict(self.operator_counts),
                     "routes": {key: list(value) for key, value in self.events.items()}}
 
 

@@ -11,14 +11,15 @@ import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 import {performance} from 'node:perf_hooks';
-import {checkAPIError,checkManagedIdentity,checkTLSBrowserResources,checkTLSProbe,checkTLSRendered,collectScenarios,isLoginRequired,
+import {checkAPIError,checkContainedIdentity,checkTLSBrowserResources,checkTLSProbe,checkTLSRendered,collectScenarios,isLoginRequired,
   loginObservation,responseBlockReason,tlsProbePlan,tlsRouteLabel} from './contracts.mjs';
 
 const settings = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const tlsScenario = settings.scenario === 'tls-resource';
+const contained = settings.mode === 'contained';
 const report = {schema: 1, mode: settings.mode, cases: [], processes: [], unsupported: [
   'agent-browser daemon lifecycle: external dependency is not exercised by this CDP driver',
-  'managed Xvnc/noVNC viewer, viewer input arbitration and reconnect: no viewer is launched',
+  ...(settings.scenario==='operator' ? [] : ['operator viewing and control: no viewer client is launched in this scenario']),
   ...(tlsScenario ? [
     'public-site acceptance: generated HTTPS fixtures only; no real CDN, real certificate chain or production page is visited',
     'computed or script-built URLs: the declared-resource rule does not cover them and this scenario does not claim they pass',
@@ -71,8 +72,11 @@ class Browser {
     this.next=1;this.pending=new Map();this.requests=new Map();this.extra=new Map();this.finished=new Map();this.routes=new Map();this.errors=[];this.buffer='';
     this.evidence={stdout_bytes:0,stderr_bytes:0,profile:path.basename(profile)};
     this.logs={stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};
-    this.child=spawn(settings.chromium,['--headless=new','--remote-debugging-pipe',`--user-data-dir=${profile}`,
-      `--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>',...(settings.browser_args||[]),'--disable-background-networking',
+    // A contained browser gets no proxy flag: the launch environment alone must
+    // route it, as it would for any agent. It opens a window on the managed display.
+    this.child=spawn(settings.chromium,[...(settings.headed?['--window-position=0,0']:['--headless=new']),
+      '--remote-debugging-pipe',`--user-data-dir=${profile}`,
+      ...(contained?[]:[`--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>']),...(settings.browser_args||[]),'--disable-background-networking',
       '--disable-component-update','--no-first-run','--no-default-browser-check','--window-size=1280,900','about:blank'],
       {stdio:['ignore','pipe','pipe','pipe','pipe']});
     this.exited=false;this.closeObserved=false;this.streamsEnded={stdout:false,stderr:false};
@@ -316,19 +320,31 @@ async function runTLS() {
     await runTLSProbes(plan.negatives.map(label),tlsReport);
   }
 }
+// Hold one page open while the runner, outside containment, views and controls
+// it. The fixture's arrival counts decide the result; this only keeps it alive.
+async function runOperator() {
+  const browser=new Browser(settings.profile);
+  try{
+    await browser.init();await browser.navigate('/operator');
+    const deadline=performance.now()+settings.hold_ms;
+    while(!fs.existsSync(settings.release)){
+      check(performance.now()<deadline,'the operator check did not finish in time');check(!browser.exited,'browser exited');await pause(200);
+    }
+    report.cases.push({name:'operator_page_held',status:'pass'});
+  }finally{await browser.close();}
+}
 async function run() {
   report.namespace={net:fs.readlinkSync('/proc/self/ns/net'),user:fs.readlinkSync('/proc/self/ns/user')};
   report.runtime_identity={uid:process.getuid(),gid:process.getgid(),exec_path:process.execPath,
     version:process.versions.node,release:process.release.name};
-  if(settings.mode==='managed-contain'){
-    checkManagedIdentity(settings,report.runtime_identity,{upper:proxy,lower:process.env.http_proxy});
-  }
+  if(contained)checkContainedIdentity(settings,report.runtime_identity,{upper:proxy,lower:process.env.http_proxy});
   report.direct_control=await directProbe();
-  if(tlsScenario){if(settings.mode!=='proxy-only')throw Error('the TLS scenario is proxy-only');await runTLS();return;}
-  if(settings.mode==='sandbox'||settings.mode==='managed-contain'){
+  if(settings.mode!=='proxy-only'){
     check(report.namespace.net!==settings.parent_net_namespace,'sandbox inherited host network namespace');
     check(report.direct_control.outcome!=='connected','direct own-host endpoint is reachable inside sandbox');
   }
+  if(tlsScenario){await runTLS();return;}
+  if(settings.scenario==='operator'){await runOperator();return;}
   const positive=await request(origin+'/health');check(positive.status===200,'proxy fixture health failed');
   report.transport_health={status:positive.status,elapsed_ms:positive.elapsed_ms};
   for(const [name,target] of [

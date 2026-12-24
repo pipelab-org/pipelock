@@ -14,7 +14,6 @@ import tempfile
 import unittest
 from unittest.mock import Mock, patch
 
-import managed
 import run
 import tls_resource
 
@@ -45,10 +44,6 @@ class ArtifactFileTests(unittest.TestCase):
         self.assertEqual(report["containment"], "not_established")
         return browser, report
 
-    def test_both_runners_share_the_reader_decoder_and_artifact_helpers(self):
-        for name in ("read_regular", "decode_json", "preserve_browser_report", "copy_browser_screenshots"):
-            self.assertIs(getattr(run, name), getattr(managed, name))
-
     def test_valid_report_preserves_exact_bounded_bytes_without_an_acceptance_claim(self):
         raw = (json.dumps(browser_report(), separators=(",", ":")) + "\n").encode()
         (self.work / "browser.json").write_bytes(raw)
@@ -78,7 +73,7 @@ class ArtifactFileTests(unittest.TestCase):
     def test_invalid_json_and_report_identity_are_rejected(self):
         invalid = [b"{", b"\xff", b"[]", b"null", b'{"value":NaN}',
             b'{"status":"fail","status":"complete"}', b"[" * 1500 + b"]" * 1500]
-        for field, value in (("schema", True), ("schema", 2), ("mode", "managed-contain"),
+        for field, value in (("schema", True), ("schema", 2), ("mode", "contained"),
                              ("status", "unknown"), ("status", None)):
             invalid.append(json.dumps({**browser_report(), field: value}).encode())
         invalid.append(json.dumps({"mode": "sandbox", "status": "complete"}).encode())

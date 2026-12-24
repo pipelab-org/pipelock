@@ -329,6 +329,10 @@ class Cancellation:
 
 class Process:
     """Continuously drain both pipes; cap retained bytes, never stop reading."""
+    # The TLS verdict counts every block event in the proxy log, and a current
+    # Chromium's own background traffic alone is more than 64 KiB of it.
+    retain_bytes = 4 * 1024 * 1024
+
     def __init__(self, command, output, env, cwd, cancellation=None, signal_grace_seconds=2):
         if type(signal_grace_seconds) is not int or not 2 <= signal_grace_seconds <= 20:
             raise ValueError("signal grace must be an integer from 2 to 20 seconds")
@@ -365,7 +369,7 @@ class Process:
                 with self.output_lock:
                     self.counts[name] += len(chunk)
                     self.buffers[name].extend(chunk)
-                    del self.buffers[name][:-65536]
+                    del self.buffers[name][:-self.retain_bytes]
             self.eof[name] = True
         except Exception as error:
             self.read_errors[name] = str(error)[:512]

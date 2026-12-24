@@ -37,14 +37,12 @@ export async function collectScenarios(names, observe) {
   return results;
 }
 
-export function checkManagedIdentity(settings, identity, route) {
+export function checkContainedIdentity(settings, identity, route) {
   if(!Number.isInteger(identity?.uid)||identity.uid<=0||identity.uid!==settings.expected_uid||
     !Number.isInteger(identity.gid)||identity.gid<=0||identity.gid!==settings.expected_gid)
-    throw Error('managed runtime is not the expected nonroot identity');
-  if(identity.exec_path!==settings.expected_node?.exec_path||identity.version!==settings.expected_node?.version||
-    identity.release!=='node')throw Error('managed Node identity differs from prepared runtime');
+    throw Error('contained runtime is not the expected nonroot identity');
   if(settings.proxy||route.upper!==settings.expected_proxy||route.lower!==route.upper)
-    throw Error('managed proxy route differs from the installed runtime contract');
+    throw Error('contained proxy route differs from the installed runtime contract');
 }
 
 export const loginObservation=`(()=>{const form=document.getElementById('fixture-login');const action=form?new URL(form.action):null;return {

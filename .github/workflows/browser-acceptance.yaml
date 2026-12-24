@@ -1,0 +1,102 @@
+# SPDX-License-Identifier: Apache-2.0
+
+name: Browser acceptance
+
+# Runs a real Chrome through Pipelock on a new hosted machine: first as an
+# ordinary proxied browser, then inside `pipelock contain` with the operator
+# viewing and controlling it. Unit tests can't see a first install fail.
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: '37 9 * * *'
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/browser-acceptance.yaml'
+      - 'internal/certgen/**'
+      - 'internal/cli/contain/**'
+      - 'internal/serviceenv/**'
+      - 'scripts/ci_process_supervisor.py'
+      - 'scripts/e2e/browser_repro/**'
+  pull_request:
+    paths:
+      - '.github/workflows/browser-acceptance.yaml'
+      - 'internal/certgen/**'
+      - 'internal/cli/contain/**'
+      - 'internal/serviceenv/**'
+      - 'scripts/ci_process_supervisor.py'
+      - 'scripts/e2e/browser_repro/**'
+
+concurrency:
+  group: browser-acceptance-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+jobs:
+  browser:
+    name: Browser through Pipelock and contained
+    runs-on: ubuntu-26.04
+    timeout-minutes: 20
+    steps:
+      - name: Check out source
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7
+        with:
+          go-version-file: go.mod
+
+      - name: Set up Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+
+      - name: Install the display, certificate and firewall tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update -q
+          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl libnss3-tools nftables tigervnc-standalone-server
+
+      # The contained account can't read the runner's home, so everything it runs
+      # goes under /opt.
+      - name: Build Pipelock
+        run: |
+          set -euo pipefail
+          make build
+          sudo install -D -m 0755 pipelock /opt/browser-check/pipelock
+          sudo install -D -m 0755 "$(node -p process.execPath)" /opt/browser-check/node
+          google-chrome --version
+
+      - name: Ordinary browser through the proxy
+        run: |
+          set -euo pipefail
+          mkdir -m 0700 "$RUNNER_TEMP/evidence"
+          for scenario in default tls-resource; do
+            python3 scripts/e2e/browser_repro/run.py --mode proxy-only --scenario "$scenario" \
+              --pipelock /opt/browser-check/pipelock --node /opt/browser-check/node \
+              --chromium /opt/google/chrome/chrome --output "$RUNNER_TEMP/evidence/$scenario"
+          done
+
+      - name: Browser inside containment, viewed and controlled by the operator
+        run: |
+          set -euo pipefail
+          sudo python3 scripts/e2e/browser_repro/contained.py --disposable-machine \
+            --pipelock /opt/browser-check/pipelock --node /opt/browser-check/node \
+            --chromium /opt/google/chrome/chrome --output "$RUNNER_TEMP/evidence/contained"
+
+      # Generated pages only. Keys, profiles and the CA key are never copied here.
+      - name: Collect evidence
+        if: ${{ failure() }}
+        run: sudo chown -R "$(id -u)" "$RUNNER_TEMP/evidence"
+
+      - name: Upload evidence
+        if: ${{ failure() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: browser-acceptance
+          path: ${{ runner.temp }}/evidence
+          retention-days: 7
