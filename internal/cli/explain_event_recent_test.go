@@ -703,3 +703,49 @@ func TestExplainEventRecent_UnreadableLogIsNotEmpty(t *testing.T) {
 		t.Fatalf("err = %v\n%s", err, out)
 	}
 }
+
+// An action id lookup reads one line, so it must not claim nothing was sent,
+// whether or not the request had already been delivered.
+func TestExplainEvent_ActionIDLookupMakesNoSendClaim(t *testing.T) {
+	block := `{"event":"blocked","method":"GET","url":"http://a.vendor.example","scanner":"core_dlp","reason":"x","request_id":"r","action_id":"act","event_id":"ev"}`
+	log := writeAuditLines(t, `{"event":"forward_http","url":"http://a.vendor.example","request_id":"r"}`, block)
+	for _, id := range []string{"act", "ev", "r"} {
+		out, err := runExplainCmd(t, "event", id, "--log", log)
+		if err != nil || strings.Contains(out, "refused before being sent") {
+			t.Errorf("%s: err = %v\n%s", id, err, out)
+		}
+	}
+}
+
+// On a shared install the config can name a license the caller cannot read.
+// Looking up an event does not need it; status reports on it, so it stops.
+func TestSavedConfigWithUnreadableLicense(t *testing.T) {
+	fx := newReceiptFixture(t, []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock}}, recentBlockedLine)
+	data, err := os.ReadFile(fx.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, []byte("license_file: "+filepath.Join(t.TempDir(), "service-owned.token")+"\n")...)
+	if err := os.WriteFile(fx.cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := resolveInspectionConfig
+	t.Cleanup(func() { resolveInspectionConfig = prev })
+	resolveInspectionConfig = func(path string) (string, error) {
+		if path != "" {
+			return path, nil
+		}
+		return fx.cfgPath, nil
+	}
+	for _, args := range [][]string{{"event"}, {"event", "req-no", "--save-receipt", filepath.Join(t.TempDir(), "e.json")}} {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
+	}
+	if out, err := runStatusCmd(t); err == nil || !strings.Contains(err.Error(), "pass --config") || !strings.Contains(err.Error(), fx.cfgPath) {
+		t.Errorf("status err = %v\n%s", err, out)
+	}
+	if _, err := runStatusCmd(t, "--config", fx.cfgPath); err == nil || strings.Contains(err.Error(), "was found") {
+		t.Errorf("status with a named config: err = %v", err)
+	}
+}

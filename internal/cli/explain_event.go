@@ -206,7 +206,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 				redactionNote = fmt.Sprintf("only the built-in redaction rules were applied to this log: %v", err)
 				resolved = ""
 			}
-			cfg, cfgLabel, err := explainLoadConfig(resolved)
+			cfg, cfgLabel, err := explainLoadLookupConfig(resolved)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
@@ -270,6 +270,21 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 	cmd.Flags().StringVar(&auditLog, "log", "", "audit JSONL log path (default: logging.file from config when output is file or both)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
 	return cmd
+}
+
+// explainLoadLookupConfig loads what an audit lookup needs: the log path, the
+// redaction rules and the recorder paths. It does not read license or service
+// credential files, which on a shared install the person looking up an event
+// often cannot read.
+func explainLoadLookupConfig(path string) (*config.Config, string, error) {
+	if path == "" {
+		return explainLoadConfig("")
+	}
+	cfg, err := config.LoadForInspection(path)
+	if err != nil {
+		return nil, "", fmt.Errorf("config load error: %w", err)
+	}
+	return cfg, path, nil
 }
 
 func resolveExplainEventLogPath(cfg *config.Config, auditLog string, configGiven bool) (string, error) {

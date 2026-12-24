@@ -91,7 +91,7 @@ other fields describe the local configuration, not loaded runtime state.`,
 			}
 			cfg, cfgLabel, err := explainLoadConfig(resolved)
 			if err != nil {
-				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				return cliutil.ExitCodeError(cliutil.ExitConfig, cliutil.DiscoveredConfigError(configFile, resolved, err))
 			}
 			if identityAgent != "" && identityURL == "" {
 				return errors.New("--identity-agent requires --identity-url")

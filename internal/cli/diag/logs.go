@@ -150,7 +150,8 @@ func configuredAuditLog(configFile string) (string, error) {
 	if path == "" {
 		return "", errLogFileRequired
 	}
-	cfg, err := config.Load(path)
+	// Only the log path is needed, so license and credential files are not read.
+	cfg, err := config.LoadForInspection(path)
 	if err != nil {
 		return "", fmt.Errorf("config load error: %w", err)
 	}

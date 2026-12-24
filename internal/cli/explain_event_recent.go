@@ -350,6 +350,11 @@ func explainEventPlainSummary(report explainEventReport) string {
 // the request address qualifies. A redirect hop, a response finding or an id
 // that also covers delivered traffic may already have sent something.
 func explainEventNotSent(report explainEventReport) bool {
+	// Only a request_id lookup reads every line of the request. A match on an
+	// action or event id describes one line and cannot rule out an earlier send.
+	if report.MatchedField != explainEventIDRequest {
+		return false
+	}
 	if report.Event != string(audit.EventBlocked) || report.mayHaveSent ||
 		strings.Contains(strings.ToLower(report.Reason), "redirect") {
 		return false

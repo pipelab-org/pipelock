@@ -104,7 +104,7 @@ this" report.`,
 			}
 			cfg, cfgLabel, err := loadTestConfig(resolved)
 			if err != nil {
-				return cliutil.ExitCodeError(2, err)
+				return cliutil.ExitCodeError(2, cliutil.DiscoveredConfigError(configFile, resolved, err))
 			}
 			report := buildDoctorReport(cfg, cfgLabel)
 			if startup {

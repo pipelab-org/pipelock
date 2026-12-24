@@ -53,6 +53,16 @@ func ResolveConfigForInspection(path string) (string, error) {
 	return found, nil
 }
 
+// DiscoveredConfigError explains a load failure for a config the user did not
+// name, and says what they can do about it. It returns err unchanged when the
+// user named the file.
+func DiscoveredConfigError(named, resolved string, err error) error {
+	if err == nil || named != "" || resolved == "" {
+		return err
+	}
+	return fmt.Errorf("the saved config %s was found but could not be used; run this as a user who can read the files it names, or pass --config to choose another: %w", resolved, err)
+}
+
 // InstallConfigResolution records the config path embedded into an installed
 // hook/wrapper and the source used to choose it.
 type InstallConfigResolution struct {
