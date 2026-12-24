@@ -956,7 +956,11 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	if osParam != "" {
 		rawKey := artifactCacheKey{token: queryToken, os: ""}
 		if s.bundleCache.get(rawKey) == nil {
-			if raw, rawErr := s.fetchVMArtifact(fetchCtx, binding.lease, queryToken, ""); rawErr == nil && raw.status == http.StatusOK {
+			if s.lookupToken(queryToken) != binding {
+				// The session ended during the kit fetch. Serve the kit we
+				// have, but never dial the released VM for the raw bundle.
+				sealToken = false
+			} else if raw, rawErr := s.fetchVMArtifact(fetchCtx, binding.lease, queryToken, ""); rawErr == nil && raw.status == http.StatusOK {
 				prefetchedRaw = &raw
 			} else {
 				sealToken = false

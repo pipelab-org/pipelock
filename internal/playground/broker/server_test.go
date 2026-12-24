@@ -2937,41 +2937,63 @@ func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
 }
 
 func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
-	vm := newFakeVM(t, "release-during-fetch")
-	// A fresh connection prevents the transport from retrying the interrupted
-	// GET on a second connection after reusing the session creation socket.
-	vm.server.Config.SetKeepAlivesEnabled(false)
-	vm.bundleHoldOS = "linux"
-	vm.bundleHold = make(chan struct{})
-	vm.bundleHeld = make(chan struct{}, 1)
-	srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
-	status, session := postBrokerSession(t, ts)
-	if status != http.StatusOK {
-		t.Fatalf("session status = %d, want 200", status)
-	}
-	defer close(vm.bundleHold)
-	target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + "&os=linux"
-	rec := httptest.NewRecorder()
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
-	}()
-	select {
-	case <-vm.bundleHeld:
-	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("kit fetch did not start")
-	}
-	srv.bundleCache.put(artifactCacheKey{token: session.Token}, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
-	srv.releaseToken(t.Context(), session.Token)
-	vm.server.CloseClientConnections()
-	select {
-	case <-done:
-	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("kit fetch did not recover")
-	}
-	if rec.Code != http.StatusOK || rec.Body.String() != "kit-linux-raw-bundle" {
-		t.Fatalf("status = %d body = %q, want kit from cached bundle", rec.Code, rec.Body.String())
+	const token = "release-during-fetch"
+	for _, tc := range []struct {
+		name, want  string
+		interrupted bool
+	}{
+		{"fetch interrupted with raw bundle cached", "kit-linux-raw-bundle", true},
+		{"fetch finished with nothing cached", "kit-linux-" + token, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newFakeVM(t, token)
+			// A fresh connection prevents the transport from retrying the interrupted
+			// GET on a second connection after reusing the session creation socket.
+			vm.server.Config.SetKeepAlivesEnabled(false)
+			vm.bundleHoldOS = "linux"
+			vm.bundleHold = make(chan struct{})
+			vm.bundleHeld = make(chan struct{}, 1)
+			finishFetch := sync.OnceFunc(func() { close(vm.bundleHold) })
+			srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
+			status, session := postBrokerSession(t, ts)
+			if status != http.StatusOK {
+				t.Fatalf("session status = %d, want 200", status)
+			}
+			defer finishFetch()
+			target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + "&os=linux"
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+			go func() {
+				defer close(done)
+				srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+			}()
+			select {
+			case <-vm.bundleHeld:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("kit fetch did not start")
+			}
+			if tc.interrupted {
+				srv.bundleCache.put(artifactCacheKey{token: session.Token}, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
+			}
+			srv.releaseToken(t.Context(), session.Token)
+			if tc.interrupted {
+				vm.server.CloseClientConnections()
+			} else {
+				finishFetch()
+			}
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("kit download did not finish")
+			}
+			if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
+				t.Fatalf("status = %d body = %q, want 200 and %q", rec.Code, rec.Body.String(), tc.want)
+			}
+			// The VM stays reachable, so a raw request after release would count.
+			if got := vm.bundleHits.Load(); got != 1 {
+				t.Fatalf("VM bundle requests = %d, want only the kit fetch", got)
+			}
+		})
 	}
 }
 
