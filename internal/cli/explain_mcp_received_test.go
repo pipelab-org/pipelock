@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -17,6 +18,7 @@ func TestExplainMCPResponseReceivedValues(t *testing.T) {
 	segment := base64.RawURLEncoding.EncodeToString
 	token := segment([]byte(`{"alg":"HS256","typ":"JWT"}`)) + "." + segment([]byte(`{"sub":"user-1001","x":1}`)) + "." + strings.Repeat("Sg4_", 10)
 	clientID := "123456789012-" + strings.Repeat("ab3d", 8) + ".apps.googleusercontent.com"
+	card := cardtest.Issuer("4019", 16)
 	for name, tc := range map[string]struct {
 		sectionAction, text, action, note string
 		allowed                           bool
@@ -24,6 +26,8 @@ func TestExplainMCPResponseReceivedValues(t *testing.T) {
 	}{
 		"client id under block": {config.ActionBlock, clientID, config.ActionWarn, "public identifier", true, mcpExplainA2AContext{}},
 		"token under block":     {config.ActionBlock, token, config.ActionBlock, "cannot be suppressed", false, mcpExplainA2AContext{}},
+		"card under block":      {config.ActionBlock, card, config.ActionBlock, "cannot be suppressed", false, mcpExplainA2AContext{}},
+		"card under strip":      {config.ActionStrip, card, config.ActionStrip, "card numbers and JWTs removed", true, mcpExplainA2AContext{}},
 		"token under strip":     {config.ActionStrip, token, config.ActionStrip, "card numbers and JWTs removed", true, mcpExplainA2AContext{}},
 		// The proxy keeps an A2A refusal even when a2a_scanning is off.
 		"A2A token, scanning off": {config.ActionStrip, token, config.ActionBlock, "cannot be suppressed", false, mcpExplainA2AContext{Method: "SendMessage", Origin: "https://agent.vendor.example"}},

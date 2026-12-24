@@ -5,6 +5,7 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"encoding/base64"
 	"encoding/json"
 	"slices"
@@ -278,5 +279,61 @@ func TestReceivedValuesReasoningServerUnderStrip(t *testing.T) {
 	}
 	if got := rvForward(t, cfg, makeResponse(1, rvJWT+" "+rvAccessKey)); strings.Contains(got, `"result"`) {
 		t.Errorf("must stay refused, got %s", got)
+	}
+}
+
+// An Agent Card is recognized by shape, whatever request it answers. Its
+// signature and drift checks own the decision, so a client ID, card or token in
+// the same result must not release it.
+func TestReceivedValuesAgentCardShapeStaysRefused(t *testing.T) {
+	for name, text := range map[string]string{"client ID": rvClientID, "token": rvJWT} {
+		for _, cfg := range map[string]*config.A2AScanning{"signature required": requireSignedBlockCfg(t), "unsigned allowed": enabledA2ACfg()} {
+			var msg struct {
+				JSONRPC string                     `json:"jsonrpc"`
+				ID      json.RawMessage            `json:"id"`
+				Result  map[string]json.RawMessage `json:"result"`
+			}
+			if err := json.Unmarshal([]byte(unsignedAgentCardRPC()), &msg); err != nil {
+				t.Fatal(err)
+			}
+			content, err := json.Marshal([]map[string]string{{"type": "text", "text": text}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			msg.Result["content"] = content
+			line, err := json.Marshal(msg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			tracker := NewRequestTracker()
+			tracker.TrackRequest(json.RawMessage(`1`), "tools/call")
+			out, logs, found := forwardA2AResponseTracked(t, string(line), MCPProxyOpts{
+				Scanner:                testScannerWithAction(t, config.ActionStrip),
+				A2ACfg:                 cfg,
+				ResponseActionOverride: config.ActionBlock,
+			}, tracker)
+			t.Run(name, func(t *testing.T) { assertMCPResponseBlocked(t, out, logs, found) })
+		}
+	}
+}
+
+// A verdict that carries a cause of its own came from a scanner whose refusal
+// the generic rescan can't reproduce.
+func TestReceivedValuesKeepOtherScannersRefusal(t *testing.T) {
+	sc := testScannerWithAction(t, config.ActionStrip)
+	line := []byte(makeResponse(1, rvClientID))
+	verdict := ScanResponse(line, sc)
+	if action, _ := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{}); action != config.ActionWarn {
+		t.Fatalf("control: action = %q, want warn", action)
+	}
+	verdict.TaintFindingKinds = []string{"tool_provenance"}
+	if action, _ := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{}); action != "" {
+		t.Errorf("a separate finding resolved to %q", action)
+	}
+	verdict.TaintFindingKinds = nil
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if action, _ := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{Context: ctx}); action != "" {
+		t.Errorf("a canceled request resolved to %q", action)
 	}
 }

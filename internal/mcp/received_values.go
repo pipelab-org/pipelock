@@ -24,15 +24,20 @@ import (
 // another secret, injection wording, or a value outside the fields strip can
 // rewrite.
 //
-// method is the correlated request method, if known. An A2A result keeps its
-// refusal because the rescan here is the generic response scan. So does a
-// tools/list result, whose delivery also commits the tool inventory, and a
-// batch, which can hold either.
+// Only a refusal from the plain response scan qualifies, because that is the
+// scan repeated here. method is the correlated request method, if known. These
+// keep their refusal:
+//   - an A2A result, including an Agent Card recognized only by its shape, whose
+//     signature and drift checks own the decision
+//   - a tools/list result, whose delivery also commits the tool inventory
+//   - a batch, which can hold either
+//   - a verdict that names a cause of its own, or a canceled request
 func ResolveReceivedValues(line []byte, method string, v jsonrpc.ScanVerdict, sc *scanner.Scanner, opts ResponseScanOptions) (string, []byte) {
-	if IsA2AMethod(method) || bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) || isToolsListResponse(line) {
+	if IsA2AMethod(method) || isAgentCardResultShape(line) || isToolsListResponse(line) || bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) {
 		return "", nil
 	}
-	if v.Error != "" || len(v.Matches)+len(v.Unscanned)+len(v.ToolFindings) != 0 {
+	if v.Error != "" || len(v.Matches)+len(v.Unscanned)+len(v.ToolFindings)+len(v.TaintFindingKinds) != 0 ||
+		(opts.Context != nil && opts.Context.Err() != nil) {
 		return "", nil
 	}
 	removable, publicOnly := sc.ReceivedValuesRemovable(v.DLPMatches)
