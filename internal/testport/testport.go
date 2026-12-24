@@ -32,6 +32,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 )
 
 // Ports are drawn from [minPort, maxPort). Linux assigns ephemeral ports from
@@ -44,10 +45,14 @@ const (
 	maxAttempts = 100
 )
 
-var used = struct {
-	sync.Mutex
-	ports map[int]bool
-}{ports: map[int]bool{}}
+// portPool hands out each port in [first, limit) once.
+type portPool struct {
+	mu           sync.Mutex
+	first, limit int
+	used         map[int]bool
+}
+
+var pool = &portPool{first: minPort, limit: maxPort, used: map[int]bool{}}
 
 // Addr returns a loopback address with no listener. It stays unused until the
 // test binds it.
@@ -76,7 +81,10 @@ func ListenOn(t testing.TB, host string) net.Listener {
 	t.Helper()
 	var lastErr error
 	for range maxAttempts {
-		port := claimPort()
+		port, ok := pool.claim()
+		if !ok {
+			t.Fatalf("every port in [%d, %d) was already handed out in this process", minPort, maxPort)
+		}
 		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if err == nil {
 			return ln
@@ -90,9 +98,11 @@ func ListenOn(t testing.TB, host string) net.Listener {
 // NewServer is httptest.NewServer on an address from Listen.
 func NewServer(t testing.TB, handler http.Handler) *httptest.Server {
 	t.Helper()
-	srv := httptest.NewUnstartedServer(handler)
-	_ = srv.Listener.Close()
-	srv.Listener = Listen(t)
+	// httptest.NewUnstartedServer would open a kernel-chosen port first.
+	srv := &httptest.Server{
+		Listener: Listen(t),
+		Config:   &http.Server{Handler: handler, ReadHeaderTimeout: 10 * time.Second},
+	}
 	srv.Start()
 	return srv
 }
@@ -120,15 +130,19 @@ func loopbackHost() string {
 	return fmt.Sprintf("127.%d.%d.%d", 64+rand.IntN(64), rand.IntN(256), 1+rand.IntN(254))
 }
 
-func claimPort() int {
-	used.Lock()
-	defer used.Unlock()
-	for {
-		//nolint:gosec // G404: spreads test ports; nothing depends on secrecy.
-		port := minPort + rand.IntN(maxPort-minPort)
-		if !used.ports[port] {
-			used.ports[port] = true
-			return port
+// claim returns a port it has not returned before, or false when none is left.
+func (p *portPool) claim() (int, bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	size := p.limit - p.first
+	//nolint:gosec // G404: spreads test ports; nothing depends on secrecy.
+	start := rand.IntN(size)
+	for i := range size {
+		port := p.first + (start+i)%size
+		if !p.used[port] {
+			p.used[port] = true
+			return port, true
 		}
 	}
+	return 0, false
 }

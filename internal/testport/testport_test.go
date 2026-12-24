@@ -51,6 +51,21 @@ func TestAddrIsUnusedDistinctAndOutsideTheEphemeralRange(t *testing.T) {
 	_ = ln.Close()
 }
 
+func TestPortPoolStopsWhenExhausted(t *testing.T) {
+	p := &portPool{first: 100, limit: 105, used: map[int]bool{}}
+	seen := map[int]bool{}
+	for range 5 {
+		port, ok := p.claim()
+		if !ok || port < 100 || port >= 105 || seen[port] {
+			t.Fatalf("claim = %d, %v after %v", port, ok, seen)
+		}
+		seen[port] = true
+	}
+	if port, ok := p.claim(); ok {
+		t.Fatalf("exhausted pool returned %d", port)
+	}
+}
+
 func TestClosedServerRefusesConnections(t *testing.T) {
 	srv := NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = io.WriteString(w, "up")
