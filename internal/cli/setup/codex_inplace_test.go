@@ -203,6 +203,14 @@ func TestCodexKeepsCopyOfComments(t *testing.T) {
 	if err != nil || !strings.Contains(output, path+".bak") && !strings.Contains(output, "config.toml.bak") {
 		t.Fatalf("install: %v; %s", err, output)
 	}
+	// A hand edit in between changes the layout and adds no comment.
+	edited := strings.Replace(readCodexFile(t, path), `"example#1"`, `'example#1'`, 1)
+	if !strings.Contains(edited, "'example#1'") {
+		t.Fatalf("no value to edit:\n%s", edited)
+	}
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	listed := fmt.Sprintf(`[{"name":"example","transport":{"type":"stdio","command":%q,"args":["%s"]}}]`, codexEntry(t, "example")["command"], strings.Join(codexEntryArgs(t, "example"), `","`))
 	if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "list.json"), []byte(listed), 0o600); err != nil {
 		t.Fatal(err)
@@ -311,6 +319,34 @@ func TestCodexConflictKeepsPreviousBackup(t *testing.T) {
 	}
 	if strings.Contains(out.String(), ".bak") {
 		t.Fatalf("conflict reported a backup save: %s", out.String())
+	}
+}
+
+// A hand edit that adds a '#' only inside a value isn't a comment to save.
+func TestCodexCommentDetection(t *testing.T) {
+	for text, want := range map[string]bool{
+		"":                                      false,
+		"a = 1 # note":                          true,
+		"# note\na = 1":                         true,
+		`a = "#1"`:                              false,
+		`args = ['--tag=#1', "x\"#"]`:           false,
+		`a = "x\\" # note`:                      true,
+		`a = 'x\' # note`:                       true,
+		`"#key" = 1`:                            false,
+		"a = \"\"\"\n# text \"quoted\"\n\"\"\"": false,
+		`a = """x""""" # note`:                  true,
+		`a = """x"""""`:                         false,
+		"a = '''\n# it's\n'''\nb = 2":           false,
+		`a = "" # note`:                         true,
+		`a = ['', "", '#']`:                     false,
+	} {
+		var document map[string]any
+		if _, err := toml.Decode(text, &document); err != nil {
+			t.Fatalf("%q isn't valid TOML: %v", text, err)
+		}
+		if got := hasTOMLComment(text); got != want {
+			t.Errorf("hasTOMLComment(%q) = %v", text, got)
+		}
 	}
 }
 

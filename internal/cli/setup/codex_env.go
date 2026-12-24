@@ -168,13 +168,38 @@ func readCodexConfig() (*codexConfig, error) {
 		// TOML errors can quote a line containing credentials.
 		return nil, errors.New("cannot parse Codex config; repair config.toml before retrying (parser details withheld to protect environment values)")
 	}
-	// A quoted '#' survives normalization. Never replace the commented
-	// backup just because a value in our own output contains one.
-	if bytes.Contains(data, []byte("#")) {
-		normalized, err := encodeCodexConfig(config.document)
-		config.backup = err != nil || !bytes.Equal(data, normalized)
-	}
+	config.backup = hasTOMLComment(string(data))
 	return config, nil
+}
+
+// hasTOMLComment reports a comment in valid TOML. A '#' inside a string isn't
+// one, and must not replace a commented backup with a copy that has none.
+// https://toml.io/en/v1.0.0#string
+func hasTOMLComment(text string) bool {
+	for i := 0; i < len(text); i++ {
+		quote := text[i]
+		if quote == '#' {
+			return true
+		}
+		if quote != '"' && quote != '\'' {
+			continue
+		}
+		end := text[i : i+1]
+		if triple := strings.Repeat(end, 3); strings.HasPrefix(text[i:], triple) {
+			end = triple
+		}
+		for i += len(end); i < len(text) && !strings.HasPrefix(text[i:], end); i++ {
+			if quote == '"' && text[i] == '\\' {
+				i++
+			}
+		}
+		i += len(end) - 1
+		// Up to two quotes may stand right before the closing three.
+		for len(end) == 3 && i+1 < len(text) && text[i+1] == quote {
+			i++
+		}
+	}
+	return false
 }
 
 func (c *codexConfig) server(name string) map[string]any {
