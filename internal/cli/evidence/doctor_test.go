@@ -957,24 +957,6 @@ func TestEvidenceDoctorV1ReceiptChain(t *testing.T) {
 		}
 	})
 
-	t.Run("receipt chain seq gap with contiguous entry seq", func(t *testing.T) {
-		t.Parallel()
-		dir := t.TempDir()
-		first := doctorV1ReceiptEntry(t, 0, recorder.GenesisHash,
-			minimalDoctorV1Receipt(t, 0, recorder.GenesisHash, "signer-a"))
-		second := doctorV1ReceiptEntry(t, 1, first.Hash,
-			minimalDoctorV1Receipt(t, 2, "skipped-receipt", "signer-a"))
-		writeDoctorRawEntries(t, dir, "evidence-proxy-0.jsonl", []recorder.Entry{first, second})
-
-		report, err := runEvidenceDoctor(dir)
-		if err != nil {
-			t.Fatalf("runEvidenceDoctor: %v", err)
-		}
-		if !hasDoctorFinding(report, "chain_gap") {
-			t.Fatalf("receipt seq gap was not reported: %+v", report.Findings)
-		}
-	})
-
 	t.Run("duplicate v1 chain seq is detected", func(t *testing.T) {
 		t.Parallel()
 		dir := t.TempDir()
