@@ -45,6 +45,7 @@ type responseVerdictCache struct {
 	order    list.List
 	bytes    int
 	flights  map[responseVerdictKey]*responseVerdictFlight
+	screen   responseScreenHandle
 }
 
 func (c *responseVerdictCache) key(body []byte, target string, suppress []config.SuppressEntry) (responseVerdictKey, bool) {
