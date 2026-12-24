@@ -118,8 +118,16 @@ func TestScanExplainEvent_CorrelatedEvents(t *testing.T) {
 			wantNoteParts: []string{"none recorded a block (3 with unknown outcome); reporting the first by log order"},
 		},
 		{
-			name:          "known outcomes without a block",
+			name:          "a flagged event is reported over an earlier allow",
 			lines:         []string{`{"event":"allowed","request_id":"req-multi"}`, `{"event":"response_scan","request_id":"req-multi","action":"warn"}`},
+			wantOutcome:   explainEventOutcomeWarned,
+			wantTotal:     2,
+			wantPrimary:   2,
+			wantNoteParts: []string{"none were blocked; reporting the first flagged event (sequence 2)"},
+		},
+		{
+			name:          "known outcomes without a block or finding",
+			lines:         []string{`{"event":"allowed","request_id":"req-multi"}`, `{"event":"allowed","request_id":"req-multi"}`},
 			wantOutcome:   explainEventOutcomeAllowed,
 			wantTotal:     2,
 			wantPrimary:   1,
@@ -281,6 +289,8 @@ func TestExplainEventCmd_SingleEventReport(t *testing.T) {
 	want := strings.Join([]string{
 		"Pipelock Explain Event",
 		"======================",
+		"Pipelock stopped a request to https://api.vendor.example: address contains random-looking text.",
+		"",
 		"ID:      req-single (request_id)",
 		"Config:  (built-in defaults)",
 		"Log:     " + logPath,
@@ -297,6 +307,9 @@ func TestExplainEventCmd_SingleEventReport(t *testing.T) {
 		"Remediation:",
 		"  Add a narrow query entropy exemption.",
 		"note: 1 malformed audit log line(s) skipped",
+		"",
+		"This report comes from the audit log, which is not signed. For a signed record of",
+		"this one decision that someone else can check, add:  --save-receipt event.json",
 		"",
 	}, "\n")
 	if out != want {
@@ -326,7 +339,8 @@ func TestExplainEventCmd_SingleEventReport(t *testing.T) {
   "remediation_hint": "Add a narrow query entropy exemption.",
   "notes": [
     "1 malformed audit log line(s) skipped"
-  ]
+  ],
+  "summary": "Pipelock stopped a request to https://api.vendor.example: address contains random-looking text."
 }
 `, logPath, cliutil.Version)
 	if jsonOut != wantJSON {
@@ -647,5 +661,12 @@ func TestExplainEventCmd_HelpStatesBlockListingCap(t *testing.T) {
 	want := fmt.Sprintf("at most %d", explainEventMaxCorrelatedBlocks)
 	if !strings.Contains(long, want) {
 		t.Fatalf("help missing %q:\n%s", want, long)
+	}
+}
+
+func TestExplainEventCmd_HelpStatesWhenUpstreamTimingIsSelected(t *testing.T) {
+	long := explainEventCmd().Long
+	if !strings.Contains(long, "only if the first event is a tunnel or TLS interception") {
+		t.Fatalf("help omits when an event with upstream timing is selected:\n%s", long)
 	}
 }

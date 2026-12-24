@@ -286,7 +286,77 @@ func (m *decodingMemo) payloadSource(text string) *assembledPayload {
 // the bounded entry count prevents them growing per distinct decoded view.
 var assembledReplayMetadataBytes = int(reflect.TypeFor[assembledPayload]().Size()*2 + reflect.TypeFor[assembledDecodeRecipe]().Size() + reflect.TypeFor[assembledPayloadKey]().Size() + reflect.TypeFor[[]*assembledPayload]().Size() + reflect.TypeFor[*assembledPayload]().Size())
 
+// assembledOrigins holds what a later transform needs from descriptors that a
+// trim dropped: whether those bytes came from text or from a decoder.
+//
+// A text origin is only a fingerprint. A collision can only mark another view
+// as text, which inspects it with more patterns, never fewer. A decoder origin
+// narrows inspection, so it matches the SHA-256 of the exact bytes.
+type assembledOrigins struct {
+	text    map[uint64]struct{}
+	decoder map[assembledPayloadKey][sha256.Size]byte
+}
+
+// Go map overhead stays outside the charge, as it does for descriptors.
+var (
+	assembledTextOriginBytes    = int(reflect.TypeFor[uint64]().Size())
+	assembledDecoderOriginBytes = int(reflect.TypeFor[assembledPayloadKey]().Size()) + sha256.Size
+)
+
+func (o *assembledOrigins) bytes() int {
+	return len(o.text)*assembledTextOriginBytes + len(o.decoder)*assembledDecoderOriginBytes
+}
+
+func (o *assembledOrigins) remember(key assembledPayloadKey, p *assembledPayload) {
+	if p.kind.textual() {
+		if o.text == nil {
+			o.text = make(map[uint64]struct{})
+		}
+		o.text[key.hash] = struct{}{}
+		return
+	}
+	// On a fingerprint collision the first record stays. The other view then
+	// has no recorded origin, which counts as text.
+	if _, taken := o.decoder[key]; taken {
+		return
+	}
+	if o.decoder == nil {
+		o.decoder = make(map[assembledPayloadKey][sha256.Size]byte)
+	}
+	o.decoder[key] = p.digest
+}
+
+func (o *assembledOrigins) lookup(text string) (assembledViewKind, bool) {
+	if len(o.text) == 0 && len(o.decoder) == 0 {
+		return 0, false
+	}
+	key := assembledPayloadFingerprint(text)
+	if _, ok := o.text[key.hash]; ok {
+		return assembledTextView, true
+	}
+	if digest, ok := o.decoder[key]; ok && digest == sum256String(text) {
+		return assembledDecoderView, true
+	}
+	return 0, false
+}
+
+// belowTerminal reports a view too short for any lane or nested admission
+// (see reassemblyObserveView). It is never inspected, so it needs no replay
+// descriptor or recorded origin. Without a recorded origin its derived views
+// count as text, which admits every pattern. Keyword proximity reads ancestry
+// through short views, so plans with keywords keep all of them.
+func (m *decodingMemo) belowTerminal(text string) bool {
+	return m.reassemblyPlan != nil && !m.reassemblyPlan.keywords && len(text) < m.reassemblyPlan.assembled.nestedMinimum
+}
+
+func (m *decodingMemo) replayMetadataFull() bool {
+	return m.reassemblyReplayPayloadCount >= (maxDecodeTotalBytes-m.reassemblyOrigins.bytes())/assembledReplayMetadataBytes
+}
+
 func (m *decodingMemo) addReplayPayload(text string, payload *assembledPayload) *assembledPayload {
+	if m.belowTerminal(text) {
+		return nil
+	}
 	if _, ok := m.reassemblySeen[text]; ok {
 		return nil
 	}
@@ -296,10 +366,10 @@ func (m *decodingMemo) addReplayPayload(text string, payload *assembledPayload) 
 	// Replay descriptors are scan metadata, not another unbounded cache.
 	// The existing decode byte limit bounds descriptors and their recipes.
 	// Reaching it must retain the ordinary directional incomplete policy.
-	if !m.reassemblyIncomplete && m.reassemblyReplayPayloadCount >= maxDecodeTotalBytes/assembledReplayMetadataBytes {
+	if !m.reassemblyIncomplete && m.replayMetadataFull() {
 		m.trimReplayPayloads(payload)
 	}
-	if m.reassemblyIncomplete || m.reassemblyReplayPayloadCount >= maxDecodeTotalBytes/assembledReplayMetadataBytes {
+	if m.reassemblyIncomplete || m.replayMetadataFull() {
 		m.markIncomplete()
 		m.reassemblyIncomplete = true
 		return nil
@@ -313,7 +383,7 @@ func (m *decodingMemo) addReplayPayload(text string, payload *assembledPayload) 
 	// Lookups switch to the descriptor once it exists. Carry over ancestry
 	// already recorded for these bytes so a later decoder label cannot
 	// replace an established textual kind or text root.
-	if kind, known := m.reassemblyViewKinds[text]; known && (!payload.known || kind < payload.kind) {
+	if kind, known := m.recordedKind(text); known && (!payload.known || kind < payload.kind) {
 		payload.kind, payload.known = kind, true
 	}
 	if m.reassemblyTextRoots[text] {
@@ -425,12 +495,15 @@ func (m *decodingMemo) trimReplayPayloads(incoming *assembledPayload) {
 			visit(incoming.decode.source)
 		}
 	}
+	// Without keywords an origin is one fact, so an otherwise unused descriptor
+	// leaves only that fact behind. Binary data yields tens of thousands.
+	compact := m.reassemblyPlan != nil && !m.reassemblyPlan.keywords
 	for _, bucket := range m.reassemblyReplayPayloads {
 		for _, p := range bucket {
 			// A caller-owned borrow needs its descriptor until observation
 			// ends. Known origin state can also be needed by a later transform,
 			// even when these bytes have no terminal admission of their own.
-			if p.current != "" || p.known {
+			if p.current != "" || p.known && !compact {
 				visit(p)
 			}
 		}
@@ -440,6 +513,8 @@ func (m *decodingMemo) trimReplayPayloads(incoming *assembledPayload) {
 		for _, p := range bucket {
 			if live[p] {
 				kept = append(kept, p)
+			} else if p.known {
+				m.reassemblyOrigins.remember(key, p)
 			}
 		}
 		clear(bucket[len(kept):])
@@ -581,7 +656,18 @@ func (m *decodingMemo) viewKind(text string) (assembledViewKind, bool) {
 	if payload := m.replayPayload(text); payload != nil {
 		return payload.kind, payload.known
 	}
+	return m.recordedKind(text)
+}
+
+// recordedKind is the origin of a view that has no replay descriptor.
+func (m *decodingMemo) recordedKind(text string) (assembledViewKind, bool) {
 	kind, known := m.reassemblyViewKinds[text]
+	if known && kind.textual() {
+		return kind, true
+	}
+	if origin, ok := m.reassemblyOrigins.lookup(text); ok {
+		return origin, true
+	}
 	return kind, known
 }
 

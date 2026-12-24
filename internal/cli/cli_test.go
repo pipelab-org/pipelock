@@ -661,6 +661,13 @@ func TestGenerateCmd_OutputToFile(t *testing.T) {
 }
 
 func TestLogsCmd_MissingFile(t *testing.T) {
+	// A saved config that writes no audit file, so the developer's own config
+	// can never supply one.
+	cfgPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(cfgPath, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PIPELOCK_CONFIG", cfgPath)
 	cmd := rootCmd()
 	cmd.SetArgs([]string{"logs"})
 
