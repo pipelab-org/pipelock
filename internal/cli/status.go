@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -288,8 +289,9 @@ func printStatusReport(w io.Writer, report statusReport) {
 	_, _ = fmt.Fprintf(w, "Mode:    %s\n", terminalDisplay(report.Mode))
 	_, _ = fmt.Fprintf(w, "Enforce: %t\n", report.Enforce)
 	if last := report.LastRequest; last != nil {
-		_, _ = fmt.Fprintf(w, "Last request: %s %s %s (list more: pipelock explain event)\n", terminalDisplay(recentEventTime(last.Time)),
-			terminalDisplay(recentEventLabel(*last)), terminalDisplay(recentEventRequest(*last)))
+		_, _ = fmt.Fprintf(w, "Last request: %s %s %s (list more: pipelock explain event --config %s)\n", terminalDisplay(recentEventTime(last.Time)),
+			terminalDisplay(recentEventLabel(*last)), terminalDisplay(recentEventRequest(*last)),
+			terminalDisplay(cliutil.QuoteCommandArg(report.ConfigFile, runtime.GOOS)))
 	} else if report.LastRequestNote != "" {
 		_, _ = fmt.Fprintf(w, "Last request: %s\n", terminalDisplay(report.LastRequestNote))
 	}

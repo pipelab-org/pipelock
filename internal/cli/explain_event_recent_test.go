@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -450,6 +451,10 @@ func TestReadOnlyCommandsDescribeSavedConfig(t *testing.T) {
 			t.Errorf("status missing %q:\n%s", want, out)
 		}
 	}
+	out, err = runStatusCmd(t, "--config", fx.cfgPath)
+	if want := "pipelock explain event --config " + cliutil.QuoteCommandArg(fx.cfgPath, runtime.GOOS); err != nil || !strings.Contains(out, want) {
+		t.Fatalf("status follow-up must use the named config: %v\n%s", err, out)
+	}
 	if out, err := runExplainCmd(t, "event"); err != nil || !strings.Contains(out, "req-ok") {
 		t.Fatalf("explain event: %v\n%s", err, out)
 	}
@@ -579,23 +584,51 @@ func TestExplainEventRecent_InspectedRequestReadsAsSent(t *testing.T) {
 	}
 }
 
-type failingFile struct{ writeErr, closeErr error }
-
-func (f failingFile) Write(p []byte) (int, error) { return len(p) / 2, f.writeErr }
-func (f failingFile) Close() error                { return f.closeErr }
-
-func TestFinishNewFile_RemovesPartialFile(t *testing.T) {
-	full := errors.New("no space left")
-	for name, f := range map[string]failingFile{"write": {writeErr: full}, "close": {closeErr: full}} {
-		path := filepath.Join(t.TempDir(), "event.json")
-		if err := os.WriteFile(path, []byte("partial"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := finishNewFile(f, path, []byte("data")); !errors.Is(err, full) {
-			t.Errorf("%s: err = %v", name, err)
-		}
-		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
-			t.Errorf("%s failure left a partial record: %v", name, err)
+func TestExplainEventRecent_InvalidTimingIsNotSent(t *testing.T) {
+	for _, timing := range []string{"null", `"1"`, "-1"} {
+		log := writeAuditLines(t, `{"event":"intercept_http","request_id":"r","upstream_ms":`+timing+"}")
+		report := recentJSON(t, "--log", log)
+		if len(report.Events) != 1 || report.Events[0].Sent || report.Events[0].Outcome != explainEventOutcomeUnknown {
+			t.Errorf("upstream_ms=%s: %+v", timing, report.Events)
 		}
 	}
+}
+
+type changingAuditLog struct {
+	*strings.Reader
+	next string
+}
+
+func (r *changingAuditLog) Seek(offset int64, whence int) (int64, error) {
+	if offset == 0 && whence == io.SeekStart {
+		r.Reset(r.next)
+	}
+	return r.Reader.Seek(offset, whence)
+}
+
+func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
+	old := recentBlockedLine + "\n"
+	newLine := recentAllowedLine + "\n"
+	sanitizer, err := newExplainEventSanitizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("append", func(t *testing.T) {
+		r := &changingAuditLog{strings.NewReader(old), old + newLine}
+		events, _, err := scanRecentEvents(r, 2, false, sanitizer)
+		if err != nil || len(events) != 1 || events[0].Outcome != explainEventOutcomeBlocked {
+			t.Fatalf("events=%+v err=%v", events, err)
+		}
+	})
+	t.Run("rewrite with same ID", func(t *testing.T) {
+		replacement := strings.Replace(newLine, "req-ok", "req-no", 1)
+		// Preserve the original length so a size check alone cannot detect it.
+		replacement = strings.TrimSpace(replacement)
+		replacement += strings.Repeat(" ", len(old)-len(replacement)-1) + "\n"
+		r := &changingAuditLog{strings.NewReader(old), replacement}
+		events, _, err := scanRecentEvents(r, 2, true, sanitizer)
+		if err == nil || !strings.Contains(err.Error(), "audit log changed") || len(events) != 0 {
+			t.Fatalf("events=%+v err=%v", events, err)
+		}
+	})
 }

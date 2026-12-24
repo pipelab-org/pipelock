@@ -116,6 +116,7 @@ type explainEventReport struct {
 	// traffic reached a destination or a redirect was followed.
 	inspectedInside bool
 	mayHaveSent     bool
+	interceptSent   bool
 
 	// Correlation fields are set only when more than one audit event carries
 	// the requested request_id. A single-event report omits all of them.
@@ -392,9 +393,10 @@ func scanExplainEventWithSanitizer(r io.Reader, id string, sanitizer explainEven
 // summarized with their own remediation. Blocks past that cap stay in the
 // counts and in an omission note.
 type explainEventCorrelation struct {
-	total   int
-	blocked int
-	unknown int
+	primaryOnly bool
+	total       int
+	blocked     int
+	unknown     int
 
 	first        explainEventReport
 	block        explainEventReport
@@ -418,11 +420,17 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	c.total++
 	seq := c.total
 	eventName := eventFieldString(raw, "event")
+	// The audit producer writes a nonnegative JSON number only when it
+	// observed an upstream write or response. Zero milliseconds is valid.
+	upstreamMS, hasUpstreamTiming := raw["upstream_ms"].(float64)
+	interceptSent := eventName == string(audit.EventInterceptHTTP) && hasUpstreamTiming && upstreamMS >= 0
 	switch eventName {
 	case string(audit.EventInterceptHTTP):
 		c.inspectedInside = true
-		_, sent := raw["upstream_ms"]
-		c.mayHaveSent = c.mayHaveSent || sent
+		// An invalid field is not proof either way. Only use it to
+		// suppress an assertion that nothing was sent.
+		_, timingPresent := raw["upstream_ms"]
+		c.mayHaveSent = c.mayHaveSent || timingPresent
 	case string(audit.EventRedirect), string(audit.EventAllowed), string(audit.EventForwardHTTP), string(audit.EventWSOpen), string(audit.EventResponseScan):
 		c.mayHaveSent = true
 	}
@@ -440,8 +448,10 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	// The first flagged line is kept too: a finding must not turn into an allow
 	// because it came late in a long connection.
 	firstWarn := c.warned == nil && explainEventOutcome(eventName, explainEventVerdict(raw), raw) == explainEventOutcomeWarned
-	_, reached := raw["upstream_ms"]
-	firstDelivered := reached && eventName == string(audit.EventInterceptHTTP) && c.delivered == nil
+	firstDelivered := interceptSent && c.delivered == nil
+	if c.primaryOnly && seq != 1 && !firstBlock && !firstWarn && !firstDelivered {
+		return
+	}
 	if len(c.events) >= explainEventMaxCorrelated {
 		if !isBlock && !firstWarn && !firstDelivered {
 			c.truncated = true
@@ -455,6 +465,7 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	}
 
 	report := buildExplainEventReport(raw, id, explainEventIDRequest, sanitizer)
+	report.interceptSent = interceptSent
 	summary := explainEventCorrelatedEvent{
 		Sequence: seq,
 		Time:     report.Time,
@@ -486,7 +497,9 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 		c.block = report
 		c.blockSummary = summary
 	}
-	c.events = append(c.events, summary)
+	if !c.primaryOnly {
+		c.events = append(c.events, summary)
+	}
 }
 
 // finish returns the primary event's report with the correlation fields added.
@@ -522,10 +535,13 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
 		report, primary = *c.delivered, c.deliveredSummary
 	}
+	report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
+	if c.primaryOnly {
+		return report
+	}
 	if primary.Sequence > 0 {
 		primarySeq = primary.Sequence
 	}
-	report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
 	events := append([]explainEventCorrelatedEvent(nil), c.events...)
 	marked := false
 	for i := range events {

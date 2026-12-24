@@ -7,10 +7,9 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
-	"os"
 	"path/filepath"
 
+	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -78,25 +77,10 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 		return nil, fmt.Errorf("encode signed record: %w", err)
 	}
 	clean := filepath.Clean(out)
-	f, err := os.OpenFile(clean, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return nil, fmt.Errorf("--save-receipt: %w", err)
-	}
-	if err := finishNewFile(f, clean, append(data, '\n')); err != nil {
+	if err := atomicfile.WriteNew(clean, append(data, '\n'), 0o600); err != nil {
 		return nil, fmt.Errorf("--save-receipt: %w", err)
 	}
 	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex}, nil
-}
-
-// finishNewFile fills a file this run just created. On failure it removes the
-// file, so a partial record is never left behind to be mistaken for proof or to
-// block a retry.
-func finishNewFile(f io.WriteCloser, path string, data []byte) error {
-	_, err := f.Write(data)
-	if err = errors.Join(err, f.Close()); err != nil {
-		return errors.Join(err, os.Remove(path))
-	}
-	return nil
 }
 
 // findEventReceipts returns the distinct decision receipts for one audit event.

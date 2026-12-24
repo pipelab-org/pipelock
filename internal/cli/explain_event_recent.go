@@ -5,6 +5,8 @@ package cli
 
 import (
 	"bufio"
+	"bytes"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -131,10 +133,11 @@ func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string,
 
 // scanRecentEvents reads the log twice. The first pass chooses requests with
 // bounded memory. The second gives every line of the chosen requests to the
-// correlation a single lookup uses, so the list and the lookup always agree.
+// correlation a single lookup uses. Both passes must see the same file prefix.
 func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
 	requests := map[string]*recentRequest{}
-	skipped, err := eachAuditRequestLine(r, func(raw map[string]any, id string, seq int) {
+	checksum := sha256.New()
+	skipped, err := eachAuditRequestLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
 		req := requests[id]
 		if req == nil {
 			req = &recentRequest{id: id, first: seq}
@@ -148,6 +151,11 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 	if err != nil {
 		return nil, skipped, err
 	}
+	prefixSize, err := r.Seek(0, io.SeekCurrent)
+	if err != nil {
+		return nil, skipped, fmt.Errorf("measure audit log prefix: %w", err)
+	}
+	prefixChecksum := checksum.Sum(nil)
 	var picked []*recentRequest
 	for _, req := range requests {
 		if req.decided && (!blockedOnly || req.blocked) {
@@ -163,12 +171,15 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 	chosen := make(map[string]*recentRequest, len(picked))
 	for _, req := range picked {
 		req.first = 0
+		req.corr.primaryOnly = true
 		chosen[req.id] = req
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, skipped, fmt.Errorf("reread audit log: %w", err)
 	}
-	if _, err := eachAuditRequestLine(r, func(raw map[string]any, id string, seq int) {
+	checksum.Reset()
+	prefix := &io.LimitedReader{R: r, N: prefixSize}
+	if _, err := eachAuditRequestLine(io.TeeReader(prefix, checksum), func(raw map[string]any, id string, seq int) {
 		req := chosen[id]
 		if req == nil {
 			return
@@ -180,13 +191,13 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 	}); err != nil {
 		return nil, skipped, err
 	}
+	if prefix.N != 0 || !bytes.Equal(prefixChecksum, checksum.Sum(nil)) {
+		return nil, skipped, errors.New("the audit log changed while it was being read; run the command again")
+	}
 	slices.SortFunc(picked, newestFirst)
 
 	events := make([]recentEvent, 0, len(picked))
 	for _, req := range picked {
-		if req.corr.total == 0 {
-			return nil, skipped, errors.New("the audit log changed while it was being read; run the command again")
-		}
 		report := req.corr.finish()
 		outcome := report.Outcome
 		if outcome == "" {
@@ -205,11 +216,10 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 	return events, skipped, nil
 }
 
-// explainEventSentWithoutDecision reports an intercepted request that reached
-// its destination and has no recorded decision. The log proves the sending; it
-// does not prove the reply was let through.
+// explainEventSentWithoutDecision reports a recorded upstream send for the
+// primary intercepted request when there is no recorded final decision.
 func explainEventSentWithoutDecision(report explainEventReport) bool {
-	return report.Outcome == "" && report.Event == string(audit.EventInterceptHTTP) && report.mayHaveSent
+	return report.Outcome == "" && report.interceptSent
 }
 
 // recentEventLabel is the one-word result shown to a person.
