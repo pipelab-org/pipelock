@@ -537,7 +537,7 @@ func TestEvidenceDoctorRefusesInvalidRunID(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim), nativeRead: make(map[string]os.FileInfo)}
+			d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim), nativeRead: make(map[string]nativeSight)}
 			d.noteNativeRun(session, signed)
 			d.detectNativeRunDamage()
 			if !d.structuralDamage || len(d.nativeRuns) != 0 || len(d.findings) != 1 || d.findings[0].Kind != "session_control_invalid" {
@@ -608,6 +608,225 @@ func TestEvidenceDoctorStaysConclusiveWhileProxyRuns(t *testing.T) {
 	})
 	if err != nil || report.Damaged() || !report.Conclusive() {
 		t.Fatalf("live proxy: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+}
+
+// An in-place rewrite that keeps the inode, mode, size and mtime used to pass
+// the metadata comparison. The change time still moves, so the audit is not
+// conclusive.
+func TestEvidenceDoctorSameSizeNativeRewriteWithRestoredMtimeIsInconclusive(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	completeDoctorRun(t, dir)
+	report, err := runEvidenceDoctorSnapshot(dir, func() {
+		rewriteSameLengthRestoredMtime(t, oneNativePath(t, dir, "recorders", "pipelock.jsonl"))
+	})
+	if err != nil || report.Conclusive() || report.Damaged() {
+		t.Fatalf("rewritten native log: err %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+}
+
+// VerifyRun also trusts the manifest, the published key and the directories
+// that contain them. A change to any of those after the read must not stay
+// healthy, including a same-length rewrite with the mtime put back.
+func TestEvidenceDoctorNativeLayoutChangedAfterReadIsInconclusive(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mutate func(t *testing.T, dir string)
+	}{
+		{name: "manifest", mutate: func(t *testing.T, dir string) {
+			rewriteSameLengthRestoredMtime(t, oneNativePath(t, dir, "manifest.json"))
+		}},
+		{name: "published key", mutate: func(t *testing.T, dir string) {
+			rewriteSameLengthRestoredMtime(t, oneNativePath(t, dir, "keys", "*.pub"))
+		}},
+		{name: "keys directory", mutate: func(t *testing.T, dir string) {
+			path := oneNativePath(t, dir, "keys")
+			info, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, err := recorder.EvidenceMetadataIdentity(path, info)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(path, info.Mode().Perm()^0o007); err != nil {
+				t.Fatal(err)
+			}
+			afterInfo, err := os.Lstat(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			after, err := recorder.EvidenceMetadataIdentity(path, afterInfo)
+			if err != nil || after == before || !os.SameFile(info, afterInfo) {
+				t.Fatalf("directory identity did not change: %v before %s after %s", err, before, after)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			completeDoctorRun(t, dir)
+			report, err := runEvidenceDoctorSnapshot(dir, func() {
+				tc.mutate(t, dir)
+			})
+			if err != nil || report.Conclusive() || report.Damaged() {
+				t.Fatalf("%s: err %v conclusive %v damaged %v %+v", tc.name, err, report.Conclusive(), report.Damaged(), report.Findings)
+			}
+		})
+	}
+}
+
+// A stat or identity error other than absence has to leave the result
+// inconclusive. Skipping it let a later successful verify read healthy with
+// nothing recorded to compare.
+func TestEvidenceDoctorNativeStatErrorIsNotHealthy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	completeDoctorRun(t, dir)
+	run := oneNativePath(t, dir)
+	info, err := os.Lstat(run)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(run, 0); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(run, info.Mode().Perm()) })
+	runs, err := os.ReadDir(filepath.Join(dir, "ael"))
+	if err != nil || len(runs) != 1 {
+		t.Fatalf("runs: %v %v", runs, err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var signer string
+	for _, entry := range entries {
+		if entry.Type != "action_receipt" {
+			continue
+		}
+		var parsed receipt.Receipt
+		if json.Unmarshal(entry.RawDetail, &parsed) != nil || parsed.SignerKey == "" {
+			continue
+		}
+		signer = parsed.SignerKey
+		break
+	}
+	if signer == "" {
+		t.Fatal("no signer")
+	}
+	d := &evidenceDoctor{dir: dir, nativeRead: make(map[string]nativeSight)}
+	d.rememberNativeConsumed(runs[0].Name(), signer)
+	report := evidenceDoctorReport{ReadIncomplete: d.readIncomplete, StructuralDamage: d.structuralDamage, Findings: d.findings}
+	if d.readIncomplete != true || report.Conclusive() || report.Damaged() {
+		t.Fatalf("stat error: incomplete %v conclusive %v damaged %v %+v", d.readIncomplete, report.Conclusive(), report.Damaged(), d.findings)
+	}
+}
+
+// The first receipt to name a run binds it. An attacker's receipt sorted
+// ahead of the real session must not leave that run healthy.
+func TestEvidenceDoctorAttackerFirstBindingIsNotHealthy(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	completeDoctorRun(t, dir)
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open recorder.Entry
+	found := false
+	for _, entry := range entries {
+		if entry.Type != "action_receipt" {
+			continue
+		}
+		var parsed receipt.Receipt
+		if err := json.Unmarshal(entry.RawDetail, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		ctrl := parsed.ActionRecord.SessionControl
+		if ctrl == nil || ctrl.Kind != receipt.SessionControlOpen || ctrl.Open == nil {
+			continue
+		}
+		signed, err := receipt.Sign(parsed.ActionRecord, doctorKey(t))
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := receipt.Marshal(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		open = entry
+		open.RawDetail = raw
+		open.SessionID = "0"
+		open.Sequence = 0
+		open.PrevHash = recorder.GenesisHash
+		found = true
+		break
+	}
+	if !found {
+		t.Fatal("no session open receipt")
+	}
+	rewriteDoctorEntries(t, filepath.Join(dir, "evidence-0-0.jsonl"), []recorder.Entry{open}, 0)
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || !report.Damaged() || !report.Conclusive() || !hasDoctorFinding(report, "session_control_invalid") {
+		t.Fatalf("attacker first: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+}
+
+func oneNativePath(t *testing.T, dir string, rel ...string) string {
+	t.Helper()
+	pattern := filepath.Join(append([]string{dir, "ael", "*"}, rel...)...)
+	matches, err := filepath.Glob(pattern)
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native path %s: %v %v", pattern, matches, err)
+	}
+	return matches[0]
+}
+
+func rewriteSameLengthRestoredMtime(t *testing.T, path string) {
+	t.Helper()
+	info, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	before, err := recorder.EvidenceMetadataIdentity(path, info)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(path)
+	if err != nil || len(raw) == 0 {
+		t.Fatalf("read %s: %v len %d", path, err, len(raw))
+	}
+	raw[len(raw)/2] ^= 0x01
+	if err := os.WriteFile(path, raw, info.Mode().Perm()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(path, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	afterInfo, err := os.Lstat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	after, err := recorder.EvidenceMetadataIdentity(path, afterInfo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(info, afterInfo) || info.Mode() != afterInfo.Mode() || info.Size() != afterInfo.Size() || !info.ModTime().Equal(afterInfo.ModTime()) {
+		t.Fatalf("rewrite changed the metadata the old comparison used: mode %v/%v size %d/%d mtime %v/%v", info.Mode(), afterInfo.Mode(), info.Size(), afterInfo.Size(), info.ModTime(), afterInfo.ModTime())
+	}
+	if after == before {
+		t.Fatal("rewrite left the metadata identity unchanged, so the doctor cannot see it")
 	}
 }
 

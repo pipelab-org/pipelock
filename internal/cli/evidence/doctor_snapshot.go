@@ -6,8 +6,10 @@ package evidence
 import (
 	"bytes"
 	"crypto/sha256"
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -165,13 +167,32 @@ func (inv doctorInventory) stableWith(after doctorInventory) bool {
 	return true
 }
 
-// nativeStreamsUnchanged reports whether every native log the audit read is
-// still the same file with the same metadata. Only finished runs are audited
-// and those never change, so the live run's growing log is not in the list.
-func nativeStreamsUnchanged(read map[string]os.FileInfo) bool {
+// nativeSight is one path VerifyRun consumed, as first seen. identity is
+// recorder.EvidenceMetadataIdentity. absent means the path was not there.
+type nativeSight struct {
+	identity string
+	absent   bool
+}
+
+// nativeStreamsUnchanged reports whether every path the native audit consumed
+// still has the identity recorded at first sight. Only finished runs are
+// audited, so a live run's growing log is not in the list. An error or a
+// different identity means the tree changed. A recorded absence still matches
+// when the path is gone.
+func nativeStreamsUnchanged(read map[string]nativeSight) bool {
 	for path, before := range read {
-		after, err := os.Lstat(path)
-		if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+		info, err := os.Lstat(path)
+		if before.absent {
+			if errors.Is(err, fs.ErrNotExist) {
+				continue
+			}
+			return false
+		}
+		if err != nil {
+			return false
+		}
+		after, idErr := recorder.EvidenceMetadataIdentity(path, info)
+		if idErr != nil || after != before.identity {
 			return false
 		}
 	}

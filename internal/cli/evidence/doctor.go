@@ -5,6 +5,8 @@ package evidence
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -197,7 +199,7 @@ type evidenceDoctor struct {
 	filesRead        int
 	findings         []evidenceDoctorFinding
 	nativeRuns       map[string]doctorNativeClaim
-	nativeRead       map[string]os.FileInfo // native logs audited, as first seen
+	nativeRead       map[string]nativeSight // paths VerifyRun consumed, as first seen
 	truncated        bool
 	scanTruncated    bool
 	readIncomplete   bool
@@ -362,7 +364,7 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 	if err != nil {
 		return inconclusiveDoctorReport(cleanDir, err), nil
 	}
-	nativeRead := make(map[string]os.FileInfo)
+	nativeRead := make(map[string]nativeSight)
 	report, scanErr := scanEvidenceDoctorLocations(cleanDir, locations, nativeRead)
 	if afterScan != nil {
 		afterScan()
@@ -379,7 +381,7 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 	return report, scanErr
 }
 
-func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceLocation, nativeRead map[string]os.FileInfo) (evidenceDoctorReport, error) {
+func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceLocation, nativeRead map[string]nativeSight) (evidenceDoctorReport, error) {
 	if len(locations) == 0 {
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
@@ -886,11 +888,9 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 		// A live or unprobeable writer may still be closing; no lock file means no
 		// writer. Probe before reading, so a stopped writer's bytes are final. A
 		// log that verifies has its signed close, so it needs no such proof.
+		// The snapshot is what catches a rewrite after that verify returns.
 		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
-		stream := filepath.Join(d.dir, "ael", run, "recorders", "pipelock.jsonl")
-		if info, statErr := os.Lstat(stream); statErr == nil {
-			d.nativeRead[stream] = info
-		}
+		d.rememberNativeConsumed(run, claim.signer)
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
 		if err == nil {
 			continue
@@ -938,6 +938,64 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 	}
 	if older != 0 {
 		d.addFinding("native_run_absent", fmt.Sprintf("%d closed run(s) have no native evidence directory, which is normal only for runs recorded before native evidence existed", older))
+	}
+}
+
+// nativeConsumedPaths lists every file and directory VerifyRun reads for one
+// finished run. The published key path is included only when signer is the
+// lowercase hex key VerifyRun will accept; otherwise VerifyRun rejects the
+// signer before trusting a key file.
+func nativeConsumedPaths(dir, run, signerHex string) []string {
+	clean := filepath.Clean(dir)
+	runDir := filepath.Join(clean, "ael", run)
+	paths := []string{
+		filepath.Join(clean, "ael"),
+		runDir,
+		filepath.Join(runDir, "keys"),
+		filepath.Join(runDir, "recorders"),
+		filepath.Join(runDir, "manifest.json"),
+		filepath.Join(runDir, "recorders", "pipelock.jsonl"),
+	}
+	pub, err := hex.DecodeString(signerHex)
+	if err != nil || len(pub) != ed25519.PublicKeySize || strings.ToLower(signerHex) != signerHex {
+		return paths
+	}
+	sum := sha256.Sum256(pub)
+	return append(paths, filepath.Join(runDir, "keys", hex.EncodeToString(sum[:])+".pub"))
+}
+
+// rememberNativeConsumed records the identity of each path VerifyRun consumes.
+// The first sight wins. A missing path stays a recorded absence so a file that
+// appears later is a change. Any other stat or identity error means the audit
+// cannot end healthy.
+func (d *evidenceDoctor) rememberNativeConsumed(run, signer string) {
+	if d.nativeRead == nil {
+		d.readIncomplete = true
+		return
+	}
+	for _, path := range nativeConsumedPaths(d.dir, run, signer) {
+		if _, seen := d.nativeRead[path]; seen {
+			continue
+		}
+		info, err := os.Lstat(path)
+		if errors.Is(err, fs.ErrNotExist) {
+			d.nativeRead[path] = nativeSight{absent: true}
+			continue
+		}
+		label := path
+		if rel, relErr := filepath.Rel(d.dir, path); relErr == nil {
+			label = rel
+		}
+		if err != nil {
+			d.addIncompleteRead(label, err)
+			continue
+		}
+		identity, err := recorder.EvidenceMetadataIdentity(path, info)
+		if err != nil {
+			d.addIncompleteRead(label, err)
+			continue
+		}
+		d.nativeRead[path] = nativeSight{identity: identity}
 	}
 }
 
