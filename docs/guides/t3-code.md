@@ -235,7 +235,8 @@ Send scanner-specific MCP probes through the wrapper and check the results:
 - To deliver wording matches with a warning instead (v3.8.0 and later), set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
   in the configuration passed to the wrapper with `--config`. This changes
-  all wording checks, including those on tool arguments and descriptions.
+  the wording checks on tool arguments and descriptions too, and from v3.9.0 on
+  tool parameter names.
   Repeat the probe and confirm the content arrives and the match is logged.
   Credential checks are unchanged. For example, Pipelock still refuses
   a tool result containing a private key header.
