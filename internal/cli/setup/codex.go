@@ -666,12 +666,15 @@ func runCodexRemove(cmd *cobra.Command, dryRun bool, codexPathOverride string) e
 	if err != nil {
 		return err
 	}
-	for _, p := range plans {
+	var left []string
+	for i, p := range plans {
 		if p.Action != codexActionUnwrapStdio && p.Action != codexActionUnwrapURL {
 			continue
 		}
 		if reason := config.unwritableReason(p.Server, p.Original); reason != "" {
-			return fmt.Errorf("unwrapping %q: %s", p.Server, reason)
+			plans[i].Action, plans[i].Reason = codexActionSkipNotWrapped, "still wrapped: "+reason
+			left = append(left, fmt.Sprintf("%q: %s", p.Server, reason))
+			continue
 		}
 		if err := validateCodexEnv(p.Original); err != nil {
 			return fmt.Errorf("unwrapping %q: %w", p.Server, err)
@@ -716,6 +719,9 @@ func runCodexRemove(cmd *cobra.Command, dryRun bool, codexPathOverride string) e
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Plan: %d to unwrap, %d skipped (dry-run, no changes made)\n", unwrapped, skipped)
 	} else {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Unwrapped %d server(s), skipped %d.\n", unwrapped, skipped)
+	}
+	if len(left) > 0 {
+		return fmt.Errorf("some servers are still wrapped: %s", strings.Join(left, "; "))
 	}
 	return nil
 }

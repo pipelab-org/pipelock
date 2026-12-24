@@ -179,6 +179,23 @@ func TestCodexLeavesServersFromOtherFiles(t *testing.T) {
 	})
 }
 
+// One wrapper setup can't reach must not keep the user from unwrapping the rest.
+func TestCodexRemoveUnwrapsWhatItCan(t *testing.T) {
+	wrapped := `"command":"/usr/local/bin/pipelock","args":["mcp","proxy","--","node"]`
+	config := "[mcp_servers.mine]\ncommand = \"/usr/local/bin/pipelock\"\nargs = [\"mcp\", \"proxy\", \"--\", \"node\"]\n"
+	bin, _ := useCodexConfig(t, config, `[{"name":"elsewhere","transport":{"type":"stdio",`+wrapped+`}},{"name":"mine","transport":{"type":"stdio",`+wrapped+`}}]`)
+	output, err := executeCodexRepair(t, bin, "remove")
+	if err == nil || !strings.Contains(err.Error(), `"elsewhere": not in your config.toml`) || strings.Contains(err.Error(), `"mine"`) {
+		t.Fatalf("remove error = %v", err)
+	}
+	if !strings.Contains(output, "unwrapped mine") || !strings.Contains(output, "skip elsewhere (still wrapped") {
+		t.Errorf("output = %s", output)
+	}
+	if entry := codexEntry(t, "mine"); entry["command"] != "node" {
+		t.Errorf("mine wasn't unwrapped: %v", entry)
+	}
+}
+
 func TestCodexKeepsCopyOfComments(t *testing.T) {
 	original := "# why this server exists\nmodel = 'example#1'\n[mcp_servers.example]\ncommand = \"node\"\n"
 	bin, path := useCodexConfig(t, original, `[{"name":"example","transport":{"type":"stdio","command":"node"}}]`)
