@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Breaking Changes / Upgrade Notes
+
+- **Built-in prompt-injection wording rules are opt-in.** They no longer run unless `prompt_injection_detection.enabled` is true, or `prompt_injection_detection.action` is `warn` or `block` with `enabled` unset. A missing or empty section leaves them off and leaves rules you wrote on. `enabled: false` turns both off. This covers response phrases, the same phrases in outgoing requests and MCP arguments, the former core wording floor, MCP tool-description phrases and `<IMPORTANT>`-style tags, MCP parameter-name phrases, Browser Shield's hidden-trap words, and wording rules in official `pipelock-*` bundles. Exact copies that `pipelock init` or a preset wrote, same name and regex through 3.9.0, don't run unless you opt in. A renamed or edited copy still runs. `pipelock check` says how many copies were left out. `kind: prompt_injection` returns `kind_disabled` when no wording rule is on. `tool_call` still runs, with `assessment.status` `off`. `pipelock verify-install` reports the injection probe as inactive, not failed, when the built-in rules are off. Clean-request recovery needs an inspection that finished with no finding, not a wording check. The canonical policy hash changes. Secret detection, destination blocking, tool policy, changed-tool detection, and the kill switch stay on. The feature release after this one removes the built-in rules, and a config that still asks for them will refuse to start. [Upgrading wording rules](docs/guides/upgrading-wording-rules.md).
+
 ### Added
 
 - **Preview builds.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. They are test builds, labelled as Previews in the release title, file name, `pipelock version` and `pipelock update`. A Preview install updates to the next Preview or Stable release. Stable installs never download a Preview through `pipelock update`.

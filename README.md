@@ -32,7 +32,7 @@
   <img src="assets/demo.gif" alt="Pipelock blocking a live secret-exfiltration attempt from an AI agent" width="900">
 </div>
 
-Pipelock sits between AI agents and the network. It inspects mediated HTTP, WebSocket, MCP, and A2A traffic, plus CONNECT tunnel contents when TLS interception is enabled, for secret exfiltration, prompt injection, SSRF, tool poisoning, and risky tool-call chains. Plain CONNECT without interception is scanned at the hostname and URL level. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
+Pipelock sits between AI agents and the network. It checks agent traffic routed through it for secret leaks, blocked destinations, and tool rules you set. It limits what an agent that was tricked can leak or reach. It doesn't detect prompt injection in general. Mediated HTTP, WebSocket, MCP, and A2A traffic, plus CONNECT tunnel contents when TLS interception is enabled, are checked for those leaks, for SSRF, for changed tools, and for risky tool-call chains. Plain CONNECT without interception is scanned at the hostname and URL level. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked. Opt-in phrase rules are described in [upgrading wording rules](docs/guides/upgrading-wording-rules.md).
 
 Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/action-receipt-spec/) over content-aware boundary decisions, so a reviewer can verify what Pipelock decided outside the agent runtime. The public [agent-egress-bench](https://github.com/pipelab-org/agent-egress-bench) corpus exercises the detections. The [Gauntlet](https://github.com/pipelab-org/pipelock/actions/workflows/continuous-gauntlet.yaml) workflow is the product's scheduled candidate exam against a pinned corpus commit; it does not auto-publish a public score. Learn more: [Open-source AI firewall](https://pipelab.org/learn/open-source-ai-firewall/).
 
@@ -237,7 +237,7 @@ The free single-session evidence viewer shown above is separate. It needs no lic
 
 ### Measured against a public, reproducible benchmark
 
-[**agent-egress-bench**](https://github.com/pipelab-org/agent-egress-bench) runs a corpus of agent-exfiltration and prompt-injection attacks against Pipelock, or against any other tool. The numbers come from a run anyone can repeat, not a claim.
+[**agent-egress-bench**](https://github.com/pipelab-org/agent-egress-bench) runs a corpus of agent-exfiltration attacks, including attacks that try to trick the agent, against Pipelock or against any other tool. The numbers come from a run anyone can repeat, not a claim. Pipelock doesn't detect prompt injection in general.
 
 [**See the live results**](https://pipelab.org/gauntlet/results/) · [**Run it yourself**](https://github.com/pipelab-org/agent-egress-bench)
 
@@ -274,8 +274,8 @@ Strict limits requests to allowlisted destinations; data can still leave through
 |---|---|---|---|---|
 | Secret exfiltration prevention | Destination limits and content checks; coverage varies | Partial (proxy mode) | Partial (domain-level) | Yes |
 | DLP + entropy analysis | Yes | No | No | Partial |
-| Prompt injection detection | Yes | Yes | No | No |
-| MCP scanning (bidirectional + tool poisoning) | Yes | Yes | No | No |
+| Prompt injection detection | No. Opt-in phrase rules match words you ask for | Yes | No | No |
+| MCP scanning (secrets, tool rules, changed tools) | Yes | Yes | No | No |
 | WebSocket proxy (frame scanning) | Yes | No | No | No |
 | MCP HTTP transport (Streamable HTTP) | Yes | No | No | No |
 | Emergency kill switch (7 sources) | Yes | No | No | No |
@@ -292,12 +292,12 @@ Canonical comparison hub: [AI runtime security comparison](https://pipelab.org/c
 
 | Threat | Coverage |
 |--------|----------|
-| ASI01 Agent Goal Hijack | **Strong:** bidirectional MCP + response scanning |
+| ASI01 Agent Goal Hijack | **Partial:** tool policy and session taint limit what a tricked agent can do. Phrase rules are opt-in and don't detect prompt injection |
 | ASI02 Tool Misuse | **Partial:** proxy as controlled tool, MCP scanning |
 | ASI03 Identity & Privilege Abuse | **Strong:** capability separation + SSRF protection; configured MCP upstreams allow local/private servers but still block cloud metadata endpoints |
 | ASI04 Supply Chain Vulnerabilities | **Partial:** integrity monitoring + MCP scanning |
 | ASI05 Unexpected Code Execution | **Moderate:** tool policy, sandbox containment, fail-closed defaults |
-| ASI06 Memory & Context Poisoning | **Moderate:** injection detection + session taint propagation |
+| ASI06 Memory & Context Poisoning | **Partial:** session taint from where content came from. Phrase rules are opt-in and don't detect prompt injection |
 | ASI07 Insecure Inter-Agent Communication | **Partial:** MCP/A2A scanning, agent ID, integrity, signing |
 | ASI08 Cascading Failures | **Moderate:** fail-closed architecture, rate limiting |
 | ASI09 Human-Agent Trust Exploitation | **Partial:** kill switch, operator task grants, opt-in MCP defer, audit logging |
@@ -317,10 +317,10 @@ Pipelock is an [AI egress proxy](https://pipelab.org/learn/ai-egress-proxy/) and
 
 - **Ordered URL scanner pipeline:** URL length and parsing checks, scheme validation, CRLF and path-traversal detection, allowlist and blocklist policy, immutable literal-IP SSRF and core-DLP floors, configured DLP, path, query and subdomain entropy analysis, nested URL destinations in query parameters, DNS SSRF and rebinding protection, per-domain rate limits, data budgets, and final context checks. DLP runs before DNS resolution, so secrets are caught before a DNS query leaves the proxy. See [docs/bypass-resistance.md](docs/bypass-resistance.md).
 - **DLP:** 74 built-in patterns for API keys, tokens, credentials, cryptocurrency keys, environment secrets, and financial identifiers with checksum validation. BIP-39 seed phrase detection uses dictionary lookup, sliding windows, and SHA-256 checksum validation.
-- **Response scanning:** 32 built-in prompt-injection and state/control poisoning patterns, plus 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`).
-- **Wording policy:** `prompt_injection_detection` controls supported regex wording checks separately from DLP and independent security controls. Omitted configuration retains existing behavior; off and warn-only reduce coverage as described in the [configuration contract](docs/configuration.md#prompt-injection-wording-detection).
+- **Response scanning:** your wording rules, plus 32 built-in phrase rules when you opt in, with 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`). Pipelock doesn't detect prompt injection in general.
+- **Wording policy:** the built-in phrase rules are off unless `prompt_injection_detection` asks for them. A missing section leaves your own rules on. `enabled: false` turns both off. See the [configuration contract](docs/configuration.md#prompt-injection-wording-detection) and [upgrading wording rules](docs/guides/upgrading-wording-rules.md).
 - **Large JSON responses:** forward HTTP, intercepted HTTPS and reverse proxy paths can inspect oversized complete JSON within bounded memory budgets. This is explicitly partial field and adjacent-pair inspection, with its limits recorded in evidence. See [response scanning](docs/configuration.md#response-scanning).
-- **Streaming SSE:** `text/event-stream` responses from LLM gateways and MCP HTTP/SSE flow token by token with per-event and rolling cross-event DLP and injection scanning. A detection terminates the stream fail-closed. See [SSE streaming guide](docs/guides/sse-streaming.md).
+- **Streaming SSE:** `text/event-stream` responses from LLM gateways and MCP HTTP/SSE flow token by token with per-event and rolling cross-event secret checks, and with wording rules when one is on. A finding terminates the stream when that rule's action is block. See [SSE streaming guide](docs/guides/sse-streaming.md).
 - **Request body scanning:** headers and bodies are scanned before they leave the protected path across JSON, form data, raw text, reverse proxy requests, TLS-intercepted CONNECT traffic, and outbound WebSocket client frames.
 - **Request redaction:** optional JSON rewriting replaces matched secret values with typed placeholders such as `<pl:aws-access-key:1>` across HTTP, WebSocket, and MCP `tools/call` arguments. Receipts record the active profile and per-class counts instead of plaintext secrets.
 - **Address protection:** ETH, BTC, SOL, and BNB address validation catches lookalike destination swaps using prefix/suffix fingerprinting and an operator allowlist.
@@ -343,7 +343,7 @@ pipelock mcp proxy --upstream http://localhost:8080/mcp
 pipelock run --config pipelock.yaml --mcp-listen 127.0.0.1:8889 --mcp-upstream http://localhost:3000/mcp
 ```
 
-- **Input scanning:** MCP client requests are checked for DLP leaks and injection in tool arguments.
+- **Input scanning:** MCP client requests are checked for secret leaks and, when a wording rule is on, for those phrases in tool arguments.
 - **Response scanning:** server responses are scanned before the agent sees them.
 - **Tool poisoning:** `tools/list` descriptions are checked for hidden instructions and mid-session rug-pull changes.
 - **Tool policy:** 30 built-in rules block destructive file deletes, credential access, reverse shells, persistence mechanisms, encoded command execution, and related high-risk tool calls before execution.
@@ -407,7 +407,7 @@ The released 3.7.0 binary completed **1,000,000 requests with zero missing recei
 ### Operability
 
 - **Kill switch:** seven independent activation sources in `pipelock run`: config file, remote API, SIGUSR1, sentinel file, Conductor remote kill, stale-bundle detection, and uncertain Conductor apply. Any one active source blocks traffic. Standalone `pipelock mcp proxy` wires configuration and sentinel-file activation; it doesn't run the kill switch API, signal toggling, Conductor producers or most session administration routes. With `session_profiling.enabled`, `kill_switch.api_listen` and an API token, it serves session listing and task routes. With `defer.enabled`, `kill_switch.api_listen` and an API token configured, supported MCP modes can run the authenticated deferred operator API at `/api/v1/deferred`. Endpoint and IP exemptions apply only to HTTP requests, never to MCP transports, the reverse proxy or established relays, and the IP allowlist is ignored during uncertain Conductor apply.
-- **Scan API:** programmatic scanning for `url`, `dlp`, `prompt_injection`, and `tool_call` verdicts with bearer token auth, per-token rate limiting, structured findings, and Prometheus metrics. See [docs/scan-api.md](docs/scan-api.md).
+- **Scan API:** programmatic scanning for `url`, `dlp`, `prompt_injection`, and `tool_call` verdicts with bearer token auth, per-token rate limiting, structured findings, and Prometheus metrics. `prompt_injection` returns `kind_disabled` when no wording rule is on. See [docs/scan-api.md](docs/scan-api.md).
 - **Filesystem sentinel:** watches agent working directories for secrets written to disk and attributes writes to the MCP subprocess lineage on Linux. See [docs/guides/filesystem-sentinel.md](docs/guides/filesystem-sentinel.md).
 - **Event emission:** forwards audit events to SIEMs, webhook receivers, syslog, CEF, OTLP, and metrics outputs without blocking the proxy hot path. See [docs/guides/siem-integration.md](docs/guides/siem-integration.md).
 - **Security assessment:** `pipelock assess init`, `pipelock assess run`, and `pipelock assess finalize` orchestrate attack simulation, config scoring, install verification, and MCP discovery into a reproducible evidence bundle. Critical exposures such as unprotected MCP servers cap the grade regardless of numeric score. Every finalized assessment is Ed25519-signed by default, licensed or not, so the finalized run directory can be checked with `pipelock assess verify`, which hashes the manifest-listed artifacts and verifies the detached manifest signature. Pass `--unsigned` to `assess finalize` to skip signing. The free summary shows your grade, section scores, top findings, and compliance coverage counts; a license unlocks the full report with server-specific findings, remediation commands, and the detached attestation and badge.
@@ -420,7 +420,7 @@ The released 3.7.0 binary completed **1,000,000 requests with zero missing recei
 | **Audit Reports** | `pipelock report --input events.jsonl` generates HTML/JSON/bundle reports with risk rating, timeline, and evidence appendix. Ed25519 signing with `--sign`. ([Sample report](examples/sample-report.html)) |
 | **Diagnose** | `pipelock diagnose` runs 7 local checks to verify your config end to end with no network. |
 | **Enforcement Doctor** (v2.5) | `pipelock doctor` reports configured-vs-enforceable status for proxying, TLS interception, request-body scanning, Browser Shield, MCP wrapping, MCP binary integrity, tool provenance, file_sentry, Sentry, and deployment-boundary signals. |
-| **Request Body Scanning** (v2.5) | Request-body prompt-injection wording follows `request_body_scanning.action` (`block` refuses with `X-Pipelock-Block-Reason: prompt_injection`; `warn` logs and forwards), while immutable core DLP findings hard-block every destination except a provider credential sent to its compiled issuing audience on a permitted carrier, or a credential the redactor fully rewrote on a `request_body_scanning.trusted_hosts` host, across forward, reverse, TLS-intercept, and WebSocket transports, with block-reason headers for operator-visible diagnosis. |
+| **Request Body Scanning** (v2.5) | When a wording rule is on, request-body phrase matches follow `request_body_scanning.action` (`block` refuses with `X-Pipelock-Block-Reason: prompt_injection`; `warn` logs and forwards). Built-in phrase rules are off unless you opt in. Immutable core DLP findings hard-block every destination except a provider credential sent to its compiled issuing audience on a permitted carrier, or a credential the redactor fully rewrote on a `request_body_scanning.trusted_hosts` host, across forward, reverse, TLS-intercept, and WebSocket transports, with block-reason headers for operator-visible diagnosis. |
 | **Request Policy** (v2.6) | Allow-by-default deny/warn rails on outbound API operations: match route plus GraphQL operation predicates, recurse into JSON `$batch` envelopes, fail closed on unparseable or opaque bodies, and run before the contract gate. See the [request policy guide](docs/guides/request-policy.md). |
 | **TLS Interception** | Optional CONNECT tunnel MITM: decrypt, scan bodies/headers/responses, re-encrypt. `pipelock tls init` generates a CA, then `pipelock tls install-ca` prints platform trust-store install steps. |
 | **Block Hints** | Opt-in `explain_blocks: true` adds fix suggestions to blocked responses. |
@@ -466,7 +466,7 @@ All detection, enforcement, containment, receipt verification, and the free sing
 
 | Capability | Free | Pro | Enterprise |
 |---|:--:|:--:|:--:|
-| Scanning and detection (ordered URL pipeline, DLP, injection, SSRF, streaming SSE, redaction, address protection) | Yes | Yes | Yes |
+| Scanning and detection (ordered URL pipeline, DLP, SSRF, streaming SSE, redaction, address protection; phrase rules only if you opt in) | Yes | Yes | Yes |
 | MCP and A2A scanning (input, response, tool policy, tool chain, poisoning, integrity, authenticated listeners; configured upstreams allow local/private servers and still block cloud metadata) | Yes | Yes | Yes |
 | Containment, sandbox, host `contain`, 7-source kill switch | Yes | Yes | Yes |
 | Action receipts, flight recorder, anchors, free evidence viewer, `verify-cert`, standalone verifier | Yes | Yes | Yes |
@@ -490,9 +490,9 @@ Pipelock uses **capability separation**: in an enforced deployment, the agent pr
 
 Three HTTP proxy modes (same port), plus a dedicated MCP proxy and A2A inspection on the forward and MCP paths:
 
-- **Fetch proxy** (`/fetch?url=...`): Fetches the URL, extracts text, scans for injection, returns clean content.
+- **Fetch proxy** (`/fetch?url=...`): Fetches the URL, extracts text, checks it for secrets and for wording rules that are on, returns the content policy allows.
 - **Forward proxy** (`HTTPS_PROXY`): Standard HTTP CONNECT tunneling without application code changes. Proxy configuration is still required. Optional TLS interception enables payload scanning.
-- **WebSocket proxy** (`/ws?url=ws://...`): Scans client-to-server text frames for DLP and prompt injection, and server-to-client text frames for prompt injection.
+- **WebSocket proxy** (`/ws?url=ws://...`): Scans client-to-server text frames for secrets and for wording rules that are on, and server-to-client text frames for those wording rules.
 - **MCP proxy** (`pipelock mcp proxy`): Wraps stdio or HTTP MCP servers with bidirectional scanning.
 - **A2A inspection**: Inspects Google Agent-to-Agent protocol traffic as it crosses the forward and MCP paths.
 
@@ -518,7 +518,7 @@ Three HTTP proxy modes (same port), plus a dedicated MCP proxy and A2A inspectio
 │ Pipelock Agent Firewall                                  │
 │ - Destination: URL, SSRF, and DNS checks                 │
 │ - Data: DLP, secret detection, and budgets               │
-│ - Content: prompt injection and tool poisoning           │
+│ - Content: secrets, tool rules, changed tools            │
 │ - Policy: allow, block, or redact                        │
 │ - Sensitive values in memory for leak detection          │
 └────────────────────────────┬─────────────────────────────┘
@@ -626,7 +626,7 @@ The action downloads a pre-built binary, runs `pipelock audit`, scans the PR dif
 
 ### Runnable Demo: Tool-Response Injection
 
-The [`examples/tool-response-injection/`](examples/tool-response-injection/) harness runs an end-to-end demo where an MCP tool with a harmless name and description hides a prompt-injection payload in its response. Pipelock blocks the response before it reaches the agent and emits signed action receipts that a third party can verify. The same demo runs against three transports with one shared signing key:
+The [`examples/tool-response-injection/`](examples/tool-response-injection/) harness runs an end-to-end demo where an MCP tool with a harmless name and description hides a known phrase in its response. The example config asks for the built-in wording rules. Pipelock blocks that phrase before it reaches the agent and emits signed action receipts that a third party can verify. That is a phrase match, not detection of prompt injection in general. The same demo runs against three transports with one shared signing key:
 
 - MCP stdio
 - MCP HTTP upstream
@@ -647,7 +647,7 @@ python3 demo.py    # needs python3 + cryptography + pipelock on PATH
 
 </div>
 
-Pipelock's built-in DLP, injection, and tool-poison detection is strong out of the box. Community rule bundles let you go further: add your own patterns for the exfiltration shapes, secret formats, and injection tricks your stack sees, sign them, and ship them on a cadence you control instead of waiting for a release.
+Pipelock's built-in secret detection is on by default. Phrase rules are opt-in, and official `pipelock-*` bundles don't add their wording rules unless you opt in. Community rule bundles from other publishers still add the rules you install: your own patterns for the exfiltration shapes, secret formats, and phrases your stack sees, signed and shipped on a cadence you control.
 
 Install the official bundle in one line:
 
@@ -665,7 +665,7 @@ pipelock rules verify                  # confirm signatures against the trusted 
 pipelock rules remove pipelock-community
 ```
 
-**Write your own.** A rule is a small YAML entry with a name, a category (DLP, injection, or tool-poison), and a pattern. Sign it with your key, drop it in a bundle, and every Pipelock instance you run picks it up. Share it with the community and it protects everyone else too.
+**Write your own.** A rule is a small YAML entry with a name, a category (DLP, injection, or tool-poison), and a pattern. An injection or tool-poison rule is a phrase you chose. Sign it with your key, drop it in a bundle, and every Pipelock instance you run picks it up. A bundle you publish is not an official `pipelock-*` bundle, so its wording rules run without the built-in opt-in.
 
 Contribute a rule to the public [pipelock-rules](https://github.com/pipelab-org/pipelock-rules) bundle, or read [docs/rules.md](docs/rules.md) to build and sign your own.
 
@@ -677,6 +677,7 @@ Full docs directory: [docs/](docs/)
 
 | Document | What's In It |
 |----------|-------------|
+| [Upgrading wording rules](docs/guides/upgrading-wording-rules.md) | Built-in phrase rules are opt-in, how to tell if a config is affected, and how to keep one phrase |
 | [Upgrading to 3.9](docs/guides/upgrading-to-3.9.md) | Removed built-in wording patterns, outbound wording and taint changes, integrity manifests, chart memory and receipt v3 readers |
 | [Upgrading to 3.8](docs/guides/upgrading-to-3.8.md) | Metrics listener, registry migration, exception expiry, effective policy, containment and evidence consumers |
 | [Upgrading to 3.7](docs/guides/upgrading-to-3.7.md) | Earlier receipt completion, containment restart and verifier compatibility changes |
@@ -755,10 +756,10 @@ internal/
     session/           `pipelock session`, `pipelock adaptive`, and `pipelock baseline` operator CLIs
     setup/             `pipelock init sidecar`: companion-proxy manifest generation (K8s)
   config/              YAML config, validation, defaults, hot-reload (fsnotify)
-  scanner/             Ordered URL scanning pipeline + response injection detection
+  scanner/             Ordered URL scanning pipeline + opt-in wording rules
   audit/               Structured JSON logging (zerolog) + event emission dispatch
   proxy/               HTTP proxy: fetch, forward (CONNECT), WebSocket, DNS pinning, TLS
-  mcp/                 MCP proxy + bidirectional scanning + tool poisoning + chains
+  mcp/                 MCP proxy + bidirectional scanning + changed tools + chains
     integrity/         MCP binary/script integrity manifests and trust workflow
   discover/            IDE/agent config discovery (Claude Code, Cursor, VS Code, JetBrains)
   killswitch/          Emergency deny-all (7 sources) + port-isolated API

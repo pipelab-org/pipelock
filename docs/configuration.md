@@ -735,7 +735,7 @@ The reverse proxy rejects a declared `Content-Length` above `request_body_scanni
 
 Request-side redaction runs before content parsing. If it refuses a malformed JSON or non-JSON body first, the block uses `redaction_failure` with the `redaction` layer instead. This also refuses forwarding without implying a secret match. Correct malformed JSON; the non-JSON exceptions under [Redaction](#redaction) don't permit malformed JSON declared as JSON. Redaction has its own size and depth limits under `redaction.limits`.
 
-A scanner failure also blocks with `parse_error`, but uses the `context` layer instead of `parser`. Its reason records the scan failure rather than a content finding. Prompt-injection inspection that reaches its decoding bound is one of these failures, with the reason `injection inspection incomplete: decoding limit reached`. Nesting depth (up to 5 levels) is tracked per byte from exact decoder spans so separate escapes in different parts of a body don't stack toward the depth cap, while queued views (4096 max), deeper-view retained memory (8 MiB first pass plus 8 MiB second pass, with deferred parents stored as indices only), and outbound decoded work (32 MiB) remain bounded; [Bypass Resistance](bypass-resistance.md#prompt-injection-evasion) lists the full bounds.
+A scanner failure also blocks with `parse_error`, but uses the `context` layer instead of `parser`. Its reason records the scan failure rather than a content finding. Prompt-injection inspection that reaches its decoding bound is one of these failures, with the reason `injection inspection incomplete: decoding limit reached`. Nesting depth (up to 5 levels) is tracked per byte from exact decoder spans so separate escapes in different parts of a body don't stack toward the depth cap, while queued views (4096 max), deeper-view retained memory (8 MiB first pass plus 8 MiB second pass, with deferred parents stored as indices only), and outbound decoded work (32 MiB) remain bounded; [Bypass Resistance](bypass-resistance.md#wording-rule-evasion) lists the full bounds.
 
 **Fail-closed behaviors** (always blocked regardless of `action` setting):
 - Bodies exceeding `max_body_bytes`
@@ -1400,70 +1400,63 @@ Recommended rollout flow:
 
 ## Prompt-injection wording detection
 
-Regex wording detection is enabled by default. The global
-`prompt_injection_detection` setting applies to core wording rules, configured
-response patterns, request bodies, MCP responses and inputs, MCP tool
-descriptions, A2A, and browser response wording scans across mediated transports.
-It does not change the existing per-surface actions unless you select warn-only.
+Pipelock doesn't detect prompt injection in general. The built-in wording rules match known phrases. A match shows that the words appeared. It doesn't show that the text is an attack, and an attacker can reword it. In our tests on 6,742 public attack samples the built-in rules caught 28%, and 98% of those catches came from one phrase, "ignore previous instructions". See [Upgrading wording rules](guides/upgrading-wording-rules.md).
 
-To disable the wording family:
+The built-in rules are off unless this section asks for them. That covers response phrases (web pages, event streams, WebSocket, MCP results, A2A), the same phrases in outgoing requests and MCP arguments, the former core wording floor, MCP tool-description phrases and `<IMPORTANT>`-style tags, MCP parameter-name phrases, Browser Shield's hidden-trap words, and the wording rules in official `pipelock-*` rule bundles.
+
+| Config | Built-in rules | Rules you wrote |
+|---|---|---|
+| Section missing or empty, including `enabled` missing, null, or blank with no `action` | Off | On |
+| `enabled: true` | On | On |
+| `action: warn` or `action: block`, and `enabled` unset | On | On |
+| `enabled: false` | Off | Off |
+
+`enabled: false` wins over `action`. It also turns off Browser Shield hidden-trap word stripping. Your rules under `response_scanning.patterns` keep their actions in every other row, and so do rules from bundles by other publishers. `action: warn` logs wording matches, including matches of your own rules, and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action. The action accepts only `block` and `warn`.
+
+Ask for the built-in rules until the next feature release removes them:
 
 ```yaml
 prompt_injection_detection:
-  enabled: false
+  enabled: true
 ```
 
-To log wording matches without blocking or stripping:
+Log matches without blocking or stripping:
 
 ```yaml
 prompt_injection_detection:
   action: warn
 ```
 
-Omitting the section, leaving it empty, or using `enabled: true` with `action: block` preserves the
-existing per-surface policy. A missing, blank, or null `enabled` value means true.
-The action accepts `block` and `warn`; `block` preserves the existing surface
-action rather than forcing every surface to block. `enabled: false` takes
-precedence over the action.
+Turn wording off, including rules you wrote:
 
-Wording alone preserves the source's session taint level in every mode. On local stdio MCP servers, disabling wording detection also removes wording-based response refusals and warnings. DLP, including the core credential floor, and destination controls still protect traffic leaving the machine through Pipelock. SSRF, tool policy, tool drift and structural checks, contracts, action limits, and the kill switch retain their existing behavior.
+```yaml
+prompt_injection_detection:
+  enabled: false
+```
 
-`prompt_injection_detection` is the one control for every check that decides by matching words. It reaches the core and configured response wording rules, MCP tool-description wording rules, MCP parameter-name rules, rule-bundle `tool-poison` rules whichever field they read (description or tool name), and the words Browser Shield looks for when it strips hidden traps. With `enabled: false` none of them runs and nothing is logged for them. With `action: warn` each one logs a warning and the content is delivered unchanged. In `block` mode they keep the action their own section sets.
+Exact copies of rules that `pipelock init` or a preset wrote, same name and regex as a release through 3.9.0, don't run unless you opt in. A renamed or edited copy is your rule and runs. Startup and `pipelock check` say how many copies were left out. `pipelock init` and the presets no longer write the built-in rules.
 
-A phrase match is suspicion, not proof of tampering. A wording match in content an upstream sent (a response, a tool listing, a web page or a WebSocket frame) does not add adaptive score and does not latch hostile taint, so it never restricts a later unrelated call. The same holds for wording in what the agent sends: a request body, WebSocket client frame, A2A message or MCP tool call refused only for wording is still refused, but it does not add adaptive score or reset clean-request recovery, so quoting an attack phrase can't lock or prolong restrictions on later unrelated calls. A request that also carries a secret, a blocked URL, an entropy finding, incomplete inspection or another independent finding keeps its existing scoring. A tool description that says it runs commands or scripts is no longer a finding on its own: whether a tool may run is decided by `mcp_tool_policy`. The two capability phrasings (running local files, scripts or commands; downloading then running a result) remain a cue only for verified tool drift, where the changed definition digest is the evidence.
+A config that already asks for the built-in rules keeps them. Startup and `pipelock check` say they are on because this section asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them. To keep a phrase after that, add it under `response_scanning.patterns` with a name of your own.
 
-These are not wording checks and stay on in every mode: DLP and the core credential floor, destination and SSRF controls, `mcp_tool_policy`, tool-definition drift and confusable-name collisions, acknowledgment bindings, contracts, action limits, attempt and sequence policy, and the kill switch. Browser Shield's structural rewrites (extension probes, tracking pixels, SVG active content, the fingerprint shim) also stay on; only the hidden-trap word stripping follows `prompt_injection_detection`, and `browser_shield.strip_hidden_traps: false` still turns it off for Browser Shield alone.
+These are not wording checks and stay on in every row: secret detection, including the core credential floor, on the way out and the way in; private-address and destination blocking; `mcp_tool_policy`; changed-tool detection and lookalike tool names; signatures; size and encoding limits; taint from where content came from; shell and path holds; acknowledgment bindings; contracts; action limits; attempt and sequence policy; containment; and the kill switch. Changed-tool detection still reads the text a verified change added. Browser Shield's structural rewrites (extension probes, tracking pixels, SVG active content, the fingerprint shim) also stay on. `browser_shield.strip_hidden_traps: false` still turns hidden-trap stripping off for Browser Shield alone.
 
-Adaptive enforcement grants traffic-based score reduction only after a response or MCP message that the wording checker assessed and found clean. With wording detection disabled, or with `response_scanning.enabled: false`, clean traffic no longer lowers the score or counts toward `clean_requests_to_deescalate`, and adaptive recovery uses the timers described in [Adaptive Enforcement](#adaptive-enforcement). Those timers also expire residual scores at normal level. Warn-only keeps clean-request recovery for traffic with no wording match.
+A wording match doesn't add adaptive score and doesn't latch hostile taint. A request that also carries a secret, a blocked URL, an entropy finding, incomplete inspection, or another independent finding keeps its existing scoring. A tool description that says it runs commands or scripts is not a finding on its own. `mcp_tool_policy` decides whether a tool may run. The two capability phrasings (running local files, scripts, or commands; downloading then running a result) remain a cue only for verified tool drift, where the changed definition digest is the evidence.
 
-Startup logs, `pipelock doctor`, and `pipelock explain` disclose the selected
-coverage reduction. Audit logs record the selected policy and warn-only pattern
-names without matched content. Action receipts include the wording policy in
-existing signed reason fields. Hot reload updates the
-scanner snapshot; strict-mode security downgrade checks still apply, so a
-weakening rejected on reload requires an explicit restart with the new config.
+Clean-request recovery doesn't need a wording check. It needs an inspection that finished with no finding. Failed, incomplete, blank, and missing inspection don't qualify, and findings from other controls still withhold credit. The timers in [Adaptive Enforcement](#adaptive-enforcement) still step a session down. A `tools/list` response earns no adaptive clean credit when its descriptions weren't checked. The tool scanner reports description assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an inspection limit stops the inventory scan, it reports `incomplete`.
 
-Warn-only observations carry the available destination, agent label, transport, and MCP server name. Audit destinations use the same content redaction as other response-scan events. Scans without request context omit unavailable attribution. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
+With `enabled: false`, validation of an existing credential acknowledgment still checks for the bound request and emits no wording finding. An invalid or stale acknowledgment can still refuse the listing.
 
-A `tools/list` response earns no adaptive clean credit: in default mode the
-inventory envelope is not wording-assessed, and in header-contract-only mode
-tool descriptions are not wording-assessed, so the combined assessment is never
-benign. The tool scanner reports description
-assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an
-inspection limit stops the inventory scan, it reports `incomplete`.
+Startup logs, `pipelock doctor`, and `pipelock explain` repeat the wording notice. Audit logs record warn-only pattern names without matched content. The canonical policy hash includes whether the built-in rules are on and which wording action is in effect, so this change moves the hash. Hot reload updates the scanner snapshot. A weakening that strict mode or required receipts reject stays on the previous policy until you restart with the new config.
 
-With `prompt_injection_detection.enabled: false`, validation of an existing
-credential acknowledgment still checks for the bound request. This validation emits
-no wording finding. An invalid or stale acknowledgment can still refuse the listing.
+Warn-only observations carry the available destination, agent label, transport, and MCP server name. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
 
-Pipelock 3.9 accepts the global `enabled` and `action` settings from 3.8.
-Configurations with the preview `prompt_injection_detection.checkers` or
-`prompt_injection_detection.surfaces` keys fail validation. Remove both
-preview keys and choose the global wording setting you want to apply.
+The feature release after the next one removes the built-in rules. A config that still asks for them will then refuse to start, and the message names this setting.
+
+Pipelock 3.9 accepts `enabled` and `action`. Configurations with the preview `prompt_injection_detection.checkers` or `prompt_injection_detection.surfaces` keys fail validation. Remove both preview keys.
 
 ## Response Scanning
 
-Scans fetched content for prompt injection before returning to the agent. Uses a 6-pass normalization pipeline: zero-width stripping, word boundary reconstruction, leetspeak folding, optional-whitespace matching, vowel folding, and encoding detection. Unicode Tags are also decoded to printable ASCII and checked beside the stripped view, including in mixed visible text. Tag presence alone does not trigger a finding.
+Scans fetched content with your wording rules, and with the built-in wording rules when [`prompt_injection_detection`](#prompt-injection-wording-detection) asks for them, before returning it to the agent. Uses a 6-pass normalization pipeline: zero-width stripping, word boundary reconstruction, leetspeak folding, optional-whitespace matching, vowel folding, and encoding detection. Unicode Tags are also decoded to printable ASCII and checked beside the stripped view, including in mixed visible text. Tag presence alone does not trigger a finding. Pipelock doesn't detect prompt injection in general.
 
 Response scanning evaluates each HTTP response on its own. Forward, TLS-intercepted, and reverse proxy traffic refuses every partial (`206`) and not-modified (`304`) response with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. Fetch can return partial responses when its response policies permit them. A fetch client that joins partial responses should treat the completed document as untrusted and scan it before use, because content whose meaning appears only in the combined text may not be detected.
 
@@ -1475,7 +1468,7 @@ response_scanning:
   action: warn                  # block, strip, or warn (legacy ask is deprecated and fails closed as block)
   ask_timeout_seconds: 30       # deprecated (ignored; interactive traffic approval is retired)
   include_defaults: true
-  exempt_domains:               # skip injection scanning for these hosts
+  exempt_domains:               # skip wording rules for these hosts
     - "api.vendor.example"
     - "*.vendor.example"
   size_exempt_domains:          # trusted large-download hosts; scan cap only
@@ -1499,7 +1492,7 @@ response_scanning:
   core_observe_exceptions:      # declared, expiring observe valve on the immutable floor.
     - host: "docs.vendor.example"
       pattern: "Prompt Injection"
-      reason: "vendor prompt-injection guide read during rule authoring"
+      reason: "vendor wording guide read during rule authoring"
       owner: "security-team"
       expires: "<date within 30 days>" # replace with a future date within the maximum; see the note below
   patterns:
@@ -1509,11 +1502,11 @@ response_scanning:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `enabled` | `true` | Enable the configurable response-scanning layer. With `false`, the immutable core response patterns still run on fetch, forward, CONNECT, reverse, WebSocket and agent hooks, and their findings block unless a `core_observe_exceptions` entry covers that host and pattern. |
+| `enabled` | `true` | Enable the configurable response-scanning layer. With `false`, your listed wording rules don't run. The built-in core wording patterns still run on fetch, forward, CONNECT, reverse, WebSocket and agent hooks only when the config asks for the built-in rules, and their findings block unless a `core_observe_exceptions` entry covers that host and pattern. |
 | `action` | `"warn"` | `block`, `strip`, or `warn` (legacy `ask` is accepted with a deprecation warning and deterministically fails closed as `block`) |
 | `ask_timeout_seconds` | `30` | Deprecated no-op retained for backward-compatible config loading; interactive traffic approval is retired |
-| `include_defaults` | `true` | Merge with 32 built-in patterns |
-| `exempt_domains` | `[]` | Hosts to skip injection scanning for (DLP still applies on outbound). Supports `*.example.com` wildcards (also matches the apex `example.com`). |
+| `include_defaults` | `true` | When the config asks for the built-in wording rules, merge those 32 patterns (user patterns override by name). When it doesn't, this field adds none of them. `false` keeps only the patterns in this file. |
+| `exempt_domains` | `[]` | Hosts to skip wording rules for (DLP still applies on outbound). Supports `*.example.com` wildcards (also matches the apex `example.com`). |
 | `size_exempt_domains` | `[]` | Trusted hosts whose oversized forward-proxy, TLS-intercepted, or reverse-proxy responses use the larger bounded whole-buffer scan ceiling instead of failing the normal scan cap. Browser Shield also uses that bounded ceiling for whole-body rewriting. |
 | `size_exempt_scan_max_bytes` | `67108864` | Maximum buffered bytes for an over-cap response admitted by structured JSON inspection or a `size_exempt_domains` entry. Exceeding this ceiling blocks fail-closed with no upstream bytes delivered. |
 | `size_exempt_scan_limits` | `[]` | Expiring exact-host overrides for the bounded, fully scanned ceiling. Each entry requires `host`, `max_bytes`, `owner`, `reason`, `added`, and `expires`. The host must already match `size_exempt_domains`; wildcards and duplicate hosts are refused. `max_bytes` must be at least the shared per-response ceiling and at most the existing aggregate in-flight budget. `added` and `expires` are RFC 3339 timestamps with an explicit timezone; the grant applies from `added` up to, but excluding, `expires`, for at most 90 days. Startup and reload reject active grants beyond that horizon. A response keeps the ceiling admitted before its body read through Browser Shield processing. Expired entries remain loadable with a warning and revert to the shared ceiling without a reload. Forward HTTP, intercepted TLS, reverse proxy, and their Browser Shield paths use the same selector. Fetch retains its ordinary cap. Every existing scanner and receipt requirement still applies. No host receives a grant by default. |
@@ -1521,10 +1514,10 @@ response_scanning:
 | `unscannable_passthrough` | `[]` | Structured allowlist for deliberately unscannable opaque artifact responses. Matching entries stream unscanned and emit an audit warning plus an allow receipt on every use. Requires `host`, exact `paths`, non-textual `content_types`, `reason`, and non-expired `expires`; optional `added` documents the entry. The `expires` date may be no more than 90 days ahead; shorten it, or use a scanned delivery path or authenticated artifact for a permanent need. The host must also match `size_exempt_domains`, the response must exceed the normal scan cap, include a positive `Content-Length`, and declare `Content-Disposition: attachment`. Every RFC 9239 JavaScript media type and alias (`text/javascript`, `application/javascript`, `application/ecmascript`, `application/x-javascript`, `application/x-ecmascript`, `text/ecmascript`, and the rest of the section-6 list) is refused as a `content_types` entry, matching what the browser shield already treats as JavaScript, so an opaque-download exception cannot admit an equivalent script response under a less common alias. |
 | `authenticated_artifacts` | `[]` | Exact official signed rules artifacts which the forward proxy and decrypted CONNECT interceptor buffer and verify before bypassing only response prompt-injection matching. Each entry requires exact `host`, canonical non-root `path`, and signed `bundle_name`; no wildcard, prefix, query, userinfo, or non-default port matches. The proxy fetches the sidecar signature without forwarding caller credentials, refuses every redirect, verifies an embedded official Ed25519 key and the bundle identity, then records an audit event and artifact-labelled allow receipt. Any mismatch, redirect, oversized body, invalid signer/signature, or wrong bundle name blocks before upstream bytes reach the client. Request DLP, authority, SSRF, budgets, Browser Shield, and media policy remain active. Upgrade binaries before adding this field: older binaries reject unknown config fields. |
 | `mcp_servers` | `[]` | Per-MCP-server response trust classes keyed by the server name: the `pipelock mcp proxy --server-name` operator label, or the registered name when the launch matches an `mcp_identities` entry. The label is a name the operator chose, not proof of which server answers. A server that is omitted, missing, or does not match an entry is treated as `untrusted` and blocks response-injection findings. A malformed entry is not a fallback: an unknown trust value, an invalid server name, or a duplicate entry fails config validation, so the configuration does not load. `reasoning` permits warn-and-forward only when `response_scanning.action` is `warn`; a stricter section action still applies. |
-| `core_observe_exceptions` | `[]` | Declared, expiring per-host observe entries for ONE named core response pattern. The scan still runs and still matches; only the block is withheld, and the finding is recorded and emitted as evidence under the `core_observed` reason. Requires exact `host` (wildcards refused), a `pattern` naming one of the 13 core response pattern names (case-insensitive; the error lists them), `reason`, `owner`, and a non-expired `expires` no more than 30 days ahead. `host` must be a valid ASCII hostname; for MCP it is the server name. `reason` and `owner` are at most 200 characters with no control characters. A second entry for the same host and pattern is refused. An expired or malformed entry blocks again without waiting for a reload. Adding an entry takes effect on hot reload and is not itself refused in strict mode or under `require_receipts`, unlike adding an `exempt_domains` host. |
-| `patterns` | 32 built-in | Injection and state/control poisoning patterns |
+| `core_observe_exceptions` | `[]` | Declared, expiring per-host observe entries for ONE named core wording pattern, used only while the built-in wording rules are on. The scan still runs and still matches; only the block is withheld, and the finding is recorded and emitted as evidence under the `core_observed` reason. Requires exact `host` (wildcards refused), a `pattern` naming one of the 13 core wording pattern names (case-insensitive; the error lists them), `reason`, `owner`, and a non-expired `expires` no more than 30 days ahead. `host` must be a valid ASCII hostname; for MCP it is the server name. `reason` and `owner` are at most 200 characters with no control characters. A second entry for the same host and pattern is refused. An expired or malformed entry blocks again without waiting for a reload. Adding an entry takes effect on hot reload and is not itself refused in strict mode or under `require_receipts`, unlike adding an `exempt_domains` host. The core credential floor is separate and is not observed here. |
+| `patterns` | none until you opt in | Your wording rules. The 32 built-in rules join this list only when [`prompt_injection_detection`](#prompt-injection-wording-detection) asks for them and `include_defaults` is not `false`. |
 
-**Built-in patterns (32):** Prompt-injection and state/control poisoning coverage includes jailbreak phrases, system overrides, role overrides, instruction manipulation, encoded payloads, tool invocation commands, authority escalation, credential solicitation, credential path directives, auth material requirements, preference poisoning, covert-action directives, silent credential handling, and CJK-language override patterns. None of the shipped defaults set the `(?s)` DOTALL flag, so `.` in a pattern stops at a line break, while `\s` between words matches one; the core injection pattern still matches a phrase split across lines.
+**Built-in patterns (32, opt-in):** Phrase lists for jailbreak wording, system overrides, role overrides, instruction manipulation, encoded payloads, tool invocation commands, authority escalation, credential solicitation, credential path directives, auth material requirements, preference poisoning, covert-action directives, silent credential handling, and CJK-language override phrases. None of the shipped rules set the `(?s)` DOTALL flag, so `.` in a pattern stops at a line break, while `\s` between words matches one. The "Prompt Injection" phrase still matches when it is split across lines. These rules run only when the config asks for them.
 
 **Actions:**
 - **block:** reject the response entirely, agent gets an error
@@ -1544,7 +1537,7 @@ mcp_tool_scanning:
 
 **Exempt domains:** Trusted response APIs can return instruction-like text as part of normal operation, which can trigger false positives. Use `exempt_domains` to skip injection scanning for trusted providers. DLP scanning on the outbound request still runs, and only the response injection scan is skipped; this list never loosens a request-side control. To let a destination's fully redacted critical credentials follow the configured action instead of the request-side hard block, use `request_body_scanning.trusted_hosts`. Applies to fetch proxy, forward proxy, CONNECT (TLS intercept), WebSocket, and reverse proxy. Forward, TLS-intercepted, and reverse proxy traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. On forward proxy and CONNECT (TLS intercept), when `response_scanning.enabled` is true and the response is not declared SVG, an exempt host's complete response streams byte-intact with no scan and no size cap, so it is also the way to carry a trusted artifact larger than `size_exempt_scan_max_bytes`; every body that streams past the scan ceiling this way is logged as a `response_scan_exempt` warning, counted in `pipelock_response_scan_exempt_overcap_unscanned_total`, and, on TLS intercept, recorded in the outcome receipt with `reason=exempt_over_cap_unscanned`. Reverse proxy still buffers exempt responses and enforces its fixed ceiling. Does not affect MCP response scanning; MCP uses `response_scanning.mcp_servers`, and a reasoning-model MCP server can warn only when the enclosing response action is also `warn`.
 
-**Observing one core pattern on one host:** the core response patterns are the immutable floor: they cannot be disabled, removed, or suppressed, and `patterns[].exempt_domains` does not reach them. While `response_scanning.enabled` is `true` a core match follows `response_scanning.action`, so under `warn` the finding is logged and the response is forwarded; with `enabled: false` the floor still runs and a core match blocks whatever `action` says. Before this valve the only configuration that let a blocked page through was `exempt_domains`, which stops injection scanning for the whole host. `core_observe_exceptions` is the narrow alternative: it names one host, one core pattern, why, who authorized it, and when it ends.
+**Observing one core pattern on one host:** the core wording patterns run only when the config asks for the built-in wording rules. While they run they can't be removed or suppressed, and `patterns[].exempt_domains` doesn't reach them. While `response_scanning.enabled` is `true` a core match follows `response_scanning.action`, so under `warn` the finding is logged and the response is forwarded; with `enabled: false` those core wording patterns still run when the built-in rules are on, and a core match blocks whatever `action` says. `exempt_domains` skips wording rules for the whole host. `core_observe_exceptions` is the narrow alternative while the built-in rules are on: it names one host, one core pattern, why, who authorized it, and when it ends. The core credential floor stays on either way.
 
 Use a separate `suppress` entry for a configured pattern on its exact path, while the core exception observes only the named built-in pattern on the named host:
 
@@ -1583,7 +1576,7 @@ response_scanning:
 
 `reasoning` maps to `warn`; `untrusted` maps to `block`. Pipelock applies the stricter of that mapping and `response_scanning.action`, so `block`, `ask`, and `strip` still apply to a reasoning server. Unknown trust values fail config validation, duplicate server entries fail validation, and entries are surfaced as warnings when `response_scanning.enabled` is false. The trust decision applies to MCP stdio, stdio-to-HTTP, reverse Streamable HTTP/SSE, and WebSocket surfaces because they share the MCP response scan gate. Operator logs name the server, matched pattern, and trust class. JSON-RPC errors report the finding type.
 
-For built-in wording checks on tool results, set `action: warn` or `enabled: false` under [`prompt_injection_detection`](#prompt-injection-wording-detection). The MCP proxy startup line shows the effective settings, for example `response=block (dlp/trust), wording=warn`. An unnamed server still blocks inbound DLP findings when wording checks warn or are off.
+Built-in wording checks on tool results run only when [`prompt_injection_detection`](#prompt-injection-wording-detection) asks for them. Set `action: warn` there to log those matches, or `enabled: false` to turn wording off, including rules you wrote. The MCP proxy startup line shows the effective settings, for example `response=block (dlp/trust), wording=warn`. An unnamed server still blocks inbound DLP findings when wording checks warn or are off.
 
 Response trust does not make a server trusted for taint propagation. If a reasoning server is also an operator-trusted source whose responses should not raise source-based taint, add the same `--server-name` value (or the registered `mcp_identities` name) under `taint.trusted_mcp_servers`. Independent findings such as DLP, tool drift and confusable tool-name collisions can still raise hostile taint; a phrase match in a tool listing is wording.
 
@@ -1655,7 +1648,7 @@ See [`docs/guides/sse-streaming.md`](guides/sse-streaming.md) for the full guide
 
 ## MCP Input Scanning
 
-Scans JSON-RPC requests from agent to MCP server for DLP leaks and injection in tool arguments.
+Scans JSON-RPC requests from agent to MCP server for DLP leaks and, when a wording rule is on, for those phrases in tool arguments.
 
 MCP blocked audit events distinguish `mcp_input_dlp`, `mcp_input_injection`,
 and `mcp_input_inspection`. The first two point to the MCP input controls below;
@@ -1704,7 +1697,7 @@ For explicit MCP or sandbox child environment overrides, see [child environment 
 
 ## MCP Tool Scanning
 
-Scans `tools/list` responses for poisoned tool definitions and detects mid-session description changes (rug pulls). Extracts text from all schema fields that an LLM might ingest: `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through composition keywords (`allOf`, `anyOf`, `oneOf`, `$defs`, `if`/`then`/`else`) and extracts string leaves from nested objects and arrays.
+Scans `tools/list` responses for changed tool definitions (rug pulls), lookalike names, and, when the built-in wording rules are on, phrase rules in tool descriptions and parameter names. Extracts text from all schema fields that an LLM might ingest: `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through composition keywords (`allOf`, `anyOf`, `oneOf`, `$defs`, `if`/`then`/`else`) and extracts string leaves from nested objects and arrays.
 
 When tool scanning is enabled, schemas, annotations, `_meta` and extension values share the tool-definition depth bound: 62 levels from the field root, derived from the envelope extractor's 64-level limit. A deeper field refuses the entire list; nothing admitted at this gate is silently truncated by the later envelope scan. Tool-list shape and canonical-key validation also fail closed under both warn and block actions.
 
@@ -2651,7 +2644,7 @@ When a session is at a `block_all` level, blocked retries do not refresh the ses
 
 Adaptive state belongs to the proxy's session identity, rather than a client conversation window. MCP stdio keeps state for the wrapped proxy invocation. A shared MCP HTTP proxy keeps separate state for its authenticated principals; multiple conversations using the same identity can share state. Restarting the proxy creates fresh in-memory sessions. Do not use a client-controlled name as an authenticated identity.
 
-Unchanged and unrelated configuration reloads retain existing security state. Disabling adaptive enforcement stops adaptive upgrades immediately; it does not turn off explicit scanner blocks or immutable floors. Re-enabling it can reuse retained session state. Changing a scanner from block to warn stops new warning points but does not erase prior enforced evidence. Sessions already elevated before an upgrade recover through the configured timers, opt-in clean streak, or an operator session reset; scores are not retroactively attributed to old warning findings.
+Unchanged and unrelated configuration reloads retain existing security state. Disabling adaptive enforcement stops adaptive upgrades immediately; it does not turn off explicit scanner blocks or immutable floors. Re-enabling it can reuse retained session state. Changing a scanner from block to warn stops new warning points but does not erase prior enforced evidence. Sessions already elevated before an upgrade recover through the configured timers, opt-in clean streak, or an operator session reset; scores are not retroactively attributed to old warning findings. Clean-request score decay needs an inspection that finished with no finding. It doesn't need a wording check.
 
 ### Block diagnostics
 
@@ -3873,7 +3866,7 @@ scan_api:
 | `kinds.prompt_injection` | `true` | Enable `prompt_injection` scan kind. |
 | `kinds.tool_call` | `true` | Enable `tool_call` scan kind. |
 
-All kinds are enabled by default. Set any to `false` to disable. `tool_call` DLP and prompt-injection scanning run on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
+All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
 
 ## Address Protection
 
@@ -4895,7 +4888,7 @@ browser_shield:
 | `oversize_action` | string | `scan_head` | Oversize behavior: `block`, `scan_head`, or `warn`; `warn` is only valid with `strictness: minimal` |
 | `exempt_domains` | []string | challenge providers plus common developer documentation/browser IDE hosts | Hostnames that skip Browser Shield rewriting only; other response policies still apply, and forward, TLS-intercepted, and reverse traffic still refuses incomplete responses |
 | `strip_extension_probing` | bool | `true` | Remove browser-extension URLs outside existing scripts. No script is injected: replacing the page's `fetch` or `XMLHttpRequest` is what bot-verification services such as Cloudflare test for, so a shielded browser would be challenged on ordinary navigation |
-| `strip_hidden_traps` | bool | `true` | Remove hidden prompt-trap content. A CSS-hidden or `aria-hidden="true"` `div`, `span` or `p` whose text, read with tags removed and character references decoded, carries an instruction word such as "ignore" or "disregard" is removed whole. When it holds interface markup (a form, input, button, link, image, list, table or similar) it is an application view waiting to be shown, so its markup stays and only the text carrying those words is removed. An `aria-hidden="true"` element of another tag whose own text carries such a word, and an HTML comment that does, are also removed. Markup is read with the HTML tokenizer, so text inside a comment, an attribute value, or a `script`, `style`, `textarea` or `title` body is never treated as an element. Which words count follows `prompt_injection_detection`: with it off nothing is stripped, with `action: warn` the content is delivered unchanged and one warning is logged, and a hidden-trap strip never adds adaptive score. Response scanning is a separate control: it can be disabled independently, its default action is `warn`, and its patterns are narrower than these words |
+| `strip_hidden_traps` | bool | `true` | Remove hidden prompt-trap content. A CSS-hidden or `aria-hidden="true"` `div`, `span` or `p` whose text, read with tags removed and character references decoded, carries an instruction word such as "ignore" or "disregard" is removed whole. When it holds interface markup (a form, input, button, link, image, list, table or similar) it is an application view waiting to be shown, so its markup stays and only the text carrying those words is removed. An `aria-hidden="true"` element of another tag whose own text carries such a word, and an HTML comment that does, are also removed. Markup is read with the HTML tokenizer, so text inside a comment, an attribute value, or a `script`, `style`, `textarea` or `title` body is never treated as an element. Which words count follows the built-in wording rules. With those rules off, nothing is stripped for those words. With `prompt_injection_detection.action: warn`, the content is delivered unchanged and one warning is logged. `prompt_injection_detection.enabled: false` turns this word pass off. A hidden-trap strip never adds adaptive score. Response scanning is a separate control: it can be disabled independently, its default action is `warn`, and its patterns are narrower than these words |
 | `strip_tracking_pixels` | bool | `true` | Remove 1x1 tracking images and prefetch links outside existing scripts |
 | `inject_fingerprint_shims` | bool | `false` | Inject an HTML browser-fingerprinting shim where supported; the shim suppresses `sendBeacon` at runtime but doesn't rewrite the page's JavaScript. The shim returns fixed canvas and WebGL values, which bot-verification services such as Cloudflare Turnstile read as a tampered browser, so leave it off for a browser that must pass those checks |
 | `tracking_domains` | []string | `[]` | Additional tracking hostnames for the shield engine. Exact hostnames only: entries are matched literally, so a wildcard is refused at load rather than accepted and silently never matched. |
