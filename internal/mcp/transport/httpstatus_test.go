@@ -441,7 +441,7 @@ func TestAuthRefusalUsesChallengePresenceOnly(t *testing.T) {
 	if got == nil || !strings.Contains(got.Error(), "other permissions") || strings.Contains(got.Error(), realm) {
 		t.Fatalf("later challenge = %v", got)
 	}
-	blank := authRefusal(&http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"WWW-Authenticate": {" \t"}}})
+	blank := authRefusal(&http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Www-Authenticate": {" \t"}}})
 	if blank != nil {
 		t.Fatalf("blank challenge = %v", blank)
 	}

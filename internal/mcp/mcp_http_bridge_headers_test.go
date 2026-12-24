@@ -278,6 +278,33 @@ func TestHTTPBridgeHeaderDiscoveryRefuses(t *testing.T) {
 	}
 }
 
+// A sign-in that expires mid-session can be refused on the tool lookup that comes
+// before the call, so that refusal is explained too.
+func TestHTTPBridgeHeaderDiscoveryExplainsRefusedSignIn(t *testing.T) {
+	const marker = "upstream-fixture-text"
+	for _, contentType := range []string{"text/plain", "application/json"} {
+		t.Run(contentType, func(t *testing.T) {
+			var calls atomic.Int32
+			up := bridgeHeaderUpstream(t, func(w http.ResponseWriter, _ *http.Request, _ MCPFrame) {
+				w.Header().Set("Content-Type", contentType)
+				w.Header().Set("WWW-Authenticate", `Bearer realm="`+marker+`"`)
+				w.WriteHeader(http.StatusUnauthorized)
+				_, _ = io.WriteString(w, `{"error":"`+marker+`"}`)
+			}, func(http.ResponseWriter, *http.Request, MCPFrame) { calls.Add(1) })
+			out, logs := runBridgeHeaderInput(t, up.URL, bridgeHeaderCall(`{"region":"body"}`), nil, bridgeHeaderOpts(t))
+			if calls.Load() != 0 || !strings.Contains(out, `"code":-32020`) {
+				t.Fatalf("call wasn't refused: calls=%d out=%s", calls.Load(), out)
+			}
+			if !strings.Contains(out, "--header-file") || !strings.Contains(logs, "--header-file") {
+				t.Errorf("refusal not explained: out=%s logs=%s", out, logs)
+			}
+			if strings.Contains(out+logs, marker) {
+				t.Errorf("upstream text reached the client or the log: out=%s logs=%s", out, logs)
+			}
+		})
+	}
+}
+
 func TestHTTPBridgeHeaderLegacyAndUnannotated(t *testing.T) {
 	for _, version := range []string{"2025-11-25", currentMCPVersion} {
 		t.Run(version, func(t *testing.T) {

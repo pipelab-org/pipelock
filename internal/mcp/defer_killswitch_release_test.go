@@ -658,10 +658,15 @@ func TestDeferredHTTPReleaseExplainsRefusedSignIn(t *testing.T) {
 			if err := <-done; err != nil {
 				t.Fatal(err)
 			}
-			for name, text := range map[string]string{"client": stdout.String(), "log": stderr.String()} {
-				if !strings.Contains(text, "--header-file") {
-					t.Errorf("%s not told why: %s", name, text)
-				}
+			var reply struct {
+				ID    int                      `json:"id"`
+				Error struct{ Message string } `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(stdout.String()), &reply); err != nil || reply.ID != 1 || !strings.Contains(reply.Error.Message, "--header-file") {
+				t.Errorf("client reply = %s: %v", stdout.String(), err)
+			}
+			if n := strings.Count(stderr.String(), "--header-file"); n != 1 {
+				t.Errorf("refusal logged %d times: %s", n, stderr.String())
 			}
 		})
 	}
