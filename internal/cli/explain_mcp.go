@@ -392,6 +392,12 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		report.Scanner = explainMCPResponseScanner
 	}
 	report.Action = effectiveMCPExplainAction(verdict)
+	resolved := ""
+	if !a2aActive && (report.Action == config.ActionBlock || report.Action == config.ActionStrip) {
+		if resolved, _ = mcp.ResolveReceivedValues(line, verdict, sc, scanOpts); resolved != "" {
+			report.Action = resolved
+		}
+	}
 	if kinds := mcp.ResponseTaintFindingKinds(verdict); len(kinds) > 0 {
 		report.Notes = append(report.Notes, "Response finding kinds: "+session.DescribeFindingKinds(kinds)+".")
 		if session.OnlyWordingFindings(kinds) {
@@ -402,7 +408,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	if views := scanner.TextDLPMatchViews(verdict.DLPMatches); len(views) > 0 {
 		report.Notes = append(report.Notes, "DLP match views: "+strings.Join(views, ", ")+".")
 	}
-	report.Allowed = report.Action == config.ActionWarn
+	report.Allowed = report.Action == config.ActionWarn || resolved != ""
 	if limit := firstInspectionLimitPattern(verdict.DLPMatches); limit != "" {
 		report.Notes = append(report.Notes, scanner.OperatorHintForPatterns(scanner.ScannerBodyDLP, []string{limit}))
 	} else if a2aActive {
@@ -421,10 +427,16 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 			}
 		}
 	}
-	if !a2aActive && len(verdict.DLPMatches) > 0 && !scanner.HasInspectionLimit(verdict.DLPMatches) {
+	switch resolved {
+	case config.ActionWarn:
+		report.Notes = append(report.Notes, "every inbound DLP finding is a public identifier, so runtime forwards the response and logs the match.")
+	case config.ActionStrip:
+		report.Notes = append(report.Notes, "response_scanning.action is strip, so runtime forwards the response with the matched values removed.")
+	}
+	if resolved == "" && !a2aActive && len(verdict.DLPMatches) > 0 && !scanner.HasInspectionLimit(verdict.DLPMatches) {
 		report.Notes = append(report.Notes, "inbound DLP findings cannot be suppressed through response_scanning; Pipelock blocks them when this server's trust action is block.")
 	}
-	if report.Allowed && !a2aActive {
+	if report.Allowed && !a2aActive && resolved == "" {
 		report.Notes = append(report.Notes, "MCP response trust class "+trust+" maps this finding to warn; runtime forwards the response and logs the match.")
 	}
 	// Only worth saying when a suppress entry could actually match: for an
@@ -439,9 +451,9 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	return report, nil
 }
 
-// effectiveMCPExplainAction matches inbound DLP enforcement: stripping a
-// response cannot safely remove every credential representation, so strip
-// becomes a block when DLP matched.
+// effectiveMCPExplainAction matches inbound DLP enforcement: strip becomes a
+// block when DLP matched, unless mcp.ResolveReceivedValues can remove every
+// matched value.
 func effectiveMCPExplainAction(verdict jsonrpc.ScanVerdict) string {
 	if len(verdict.DLPMatches) > 0 && verdict.Action == config.ActionStrip {
 		return config.ActionBlock

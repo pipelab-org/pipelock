@@ -534,6 +534,9 @@ type compiledPattern struct {
 	// shipped Credit Card Number rule so operator-configured rules with
 	// identical fields never receive numeric card-join relief.
 	builtInCreditCard bool
+	// receivedValue says whether the match is the whole value, so removing it
+	// from received text leaves no part of the value behind.
+	receivedValue receivedValueKind
 	// wifOverlapRetry is restricted to the canonical, fixed-width WIF grammar.
 	wifOverlapRetry bool
 	// validateAt judges a candidate in the view it was found in, with the view
@@ -836,6 +839,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		if opts.ToolCommandEnvLookups && p.Regex == config.URLKeywordAssignmentRegex {
 			cp.validateAt = toolCommandCredentialInURLCandidate
 		}
+		cp.receivedValue = classifyReceivedValue(p, cp.builtInCreditCard)
 		cp.prepareASCIIFoldedRegexp()
 		s.dlpPatterns = append(s.dlpPatterns, cp)
 		s.keywordPatterns = s.keywordPatterns || keywords != nil

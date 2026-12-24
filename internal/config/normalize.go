@@ -1104,6 +1104,27 @@ func RestoreBuiltInCreditCard(includeDefaults *bool, patterns []DLPPattern) {
 	markBuiltInCreditCard(includeDefaults, patterns)
 }
 
+// IsUnmodifiedShippedDLPPattern reports whether p is exactly a shipped rule: the
+// same name, regex, severity, action and scope, and not from a rule bundle. A
+// preset that raises a rule's severity has changed it.
+func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
+	if p.Bundle != "" {
+		return false
+	}
+	for _, builtIn := range defaultDLPPatternSet {
+		if p.Name == builtIn.Name {
+			return p.Regex == builtIn.Regex &&
+				p.Severity == builtIn.Severity &&
+				p.Validator == builtIn.Validator &&
+				p.Action == builtIn.Action &&
+				len(p.Keywords) == 0 &&
+				p.KeywordWindow == nil &&
+				sameStrings(p.ExemptDomains, builtIn.ExemptDomains)
+		}
+	}
+	return false
+}
+
 // mergeResponsePatterns merges default response scanning patterns with user-defined patterns.
 // Same semantics as mergeDLPPatterns: nil/true merges by name, false uses user only.
 func mergeResponsePatterns(includeDefaults *bool, user, defaults []ResponseScanPattern) []ResponseScanPattern {

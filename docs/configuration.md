@@ -1585,6 +1585,22 @@ Response trust does not make a server trusted for taint propagation. If a reason
 
 Launch MCP proxies with a stable server name so the entry can match (the name is an operator label unless the upstream is registered under `mcp_identities`): use `pipelock mcp proxy --server-name analysis-server ...` for per-server wrappers, or `pipelock run --mcp-listen ... --mcp-upstream ... --mcp-server-name analysis-server` for the long-lived MCP listener.
 
+**Received card numbers, tokens and client IDs**
+
+A tool result that contains a credential or a card number is refused whole, under every `action`, unless the server is `reasoning` and the action is `warn`. Two cases are narrower:
+
+- **A Google OAuth client ID is delivered unchanged and logged.** [OAuth 2.0](https://www.rfc-editor.org/rfc/rfc6749#section-2.2) defines a client identifier as not a secret, and ordinary sign-in pages carry one. Sending one out is still scanned as before.
+- **With `action: strip`, card numbers and JWTs are removed and the rest is delivered.** Each value is replaced by a label such as `[pipelock withheld: JWT Token]`. A number that only looks like a card is removed too. This also applies to unnamed and `untrusted` servers. Their prompt-injection findings still refuse the whole result.
+
+```yaml
+response_scanning:
+  action: strip
+```
+
+Pipelock rescans the message without those values and refuses it if any finding remains. The refusal therefore stands when the result also holds another credential or injection wording, and when the value is encoded, split, or outside the text blocks and error text that `strip` rewrites (`structuredContent` and `_meta`, for example). Only the unmodified built-in rules qualify: a custom rule, a rule bundle, or a preset that raises the severity, such as `hostile-model`, keeps refusing. Text beside a removed value, such as a card's expiry date, is delivered.
+
+From `block`, `strip` is a weaker action for the whole section: HTTP responses with injection wording are then rewritten instead of refused.
+
 **Partial network results for a local MCP subprocess**
 
 By default, an enforcing inbound DLP finding blocks the whole network listing. To let a named stdio server return an incomplete listing when Pipelock can withhold a single flagged frame request, set the following options and launch the child with `--server-name browser`. Restart the subprocess proxy after changing this policy.
