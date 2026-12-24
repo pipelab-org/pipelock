@@ -13,14 +13,14 @@ fetch_proxy:
 dlp:
   include_defaults: true
 
-# The inject demo matches a built-in phrase. Those rules are off unless asked for.
-prompt_injection_detection:
-  enabled: true
-
 response_scanning:
   enabled: true
   action: block
-  include_defaults: true
+  # The demo's own rule. Pipelock doesn't decide that text is an attack; it
+  # matches the phrase this config lists.
+  patterns:
+    - name: "Example Known Phrase"
+      regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
 
 # Disable DNS-based SSRF for offline checks. Core literal-IP SSRF floor remains.
 internal: []

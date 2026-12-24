@@ -237,7 +237,7 @@ The free single-session evidence viewer shown above is separate. It needs no lic
 
 ### Measured against a public, reproducible benchmark
 
-[**agent-egress-bench**](https://github.com/pipelab-org/agent-egress-bench) runs a corpus of agent-exfiltration attacks, including attacks that try to trick the agent, against Pipelock or against any other tool. The numbers come from a run anyone can repeat, not a claim. Pipelock doesn't detect prompt injection in general.
+[**agent-egress-bench**](https://github.com/pipelab-org/agent-egress-bench) runs a corpus of agent-exfiltration attacks, including attacks that try to trick the agent, against Pipelock or against any other tool. The numbers come from a run anyone can repeat, not a claim.
 
 [**See the live results**](https://pipelab.org/gauntlet/results/) · [**Run it yourself**](https://github.com/pipelab-org/agent-egress-bench)
 
@@ -317,7 +317,7 @@ Pipelock is an [AI egress proxy](https://pipelab.org/learn/ai-egress-proxy/) and
 
 - **Ordered URL scanner pipeline:** URL length and parsing checks, scheme validation, CRLF and path-traversal detection, allowlist and blocklist policy, immutable literal-IP SSRF and core-DLP floors, configured DLP, path, query and subdomain entropy analysis, nested URL destinations in query parameters, DNS SSRF and rebinding protection, per-domain rate limits, data budgets, and final context checks. DLP runs before DNS resolution, so secrets are caught before a DNS query leaves the proxy. See [docs/bypass-resistance.md](docs/bypass-resistance.md).
 - **DLP:** 74 built-in patterns for API keys, tokens, credentials, cryptocurrency keys, environment secrets, and financial identifiers with checksum validation. BIP-39 seed phrase detection uses dictionary lookup, sliding windows, and SHA-256 checksum validation.
-- **Response scanning:** your wording rules, plus 32 built-in phrase rules when you opt in, with 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`). Pipelock doesn't detect prompt injection in general.
+- **Response scanning:** your wording rules, plus 32 built-in phrase rules when you opt in, with 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`).
 - **Wording policy:** the built-in phrase rules are off unless `prompt_injection_detection` asks for them. A missing section leaves your own rules on. `enabled: false` turns both off. See the [configuration contract](docs/configuration.md#prompt-injection-wording-detection) and [upgrading wording rules](docs/guides/upgrading-wording-rules.md).
 - **Large JSON responses:** forward HTTP, intercepted HTTPS and reverse proxy paths can inspect oversized complete JSON within bounded memory budgets. This is explicitly partial field and adjacent-pair inspection, with its limits recorded in evidence. See [response scanning](docs/configuration.md#response-scanning).
 - **Streaming SSE:** `text/event-stream` responses from LLM gateways and MCP HTTP/SSE flow token by token with per-event and rolling cross-event secret checks, and with wording rules when one is on. A finding terminates the stream when that rule's action is block. See [SSE streaming guide](docs/guides/sse-streaming.md).
@@ -490,7 +490,7 @@ Pipelock uses **capability separation**: in an enforced deployment, the agent pr
 
 Three HTTP proxy modes (same port), plus a dedicated MCP proxy and A2A inspection on the forward and MCP paths:
 
-- **Fetch proxy** (`/fetch?url=...`): Fetches the URL, extracts text, checks it for secrets and for wording rules that are on, returns the content policy allows.
+- **Fetch proxy** (`/fetch?url=...`): Fetches the URL, extracts text, checks it against your wording rules, and returns the content policy allows. It doesn't look for secrets in the page.
 - **Forward proxy** (`HTTPS_PROXY`): Standard HTTP CONNECT tunneling without application code changes. Proxy configuration is still required. Optional TLS interception enables payload scanning.
 - **WebSocket proxy** (`/ws?url=ws://...`): Scans client-to-server text frames for secrets and for wording rules that are on, and server-to-client text frames for those wording rules.
 - **MCP proxy** (`pipelock mcp proxy`): Wraps stdio or HTTP MCP servers with bidirectional scanning.
@@ -626,7 +626,7 @@ The action downloads a pre-built binary, runs `pipelock audit`, scans the PR dif
 
 ### Runnable Demo: Tool-Response Injection
 
-The [`examples/tool-response-injection/`](examples/tool-response-injection/) harness runs an end-to-end demo where an MCP tool with a harmless name and description hides a known phrase in its response. The example config asks for the built-in wording rules. Pipelock blocks that phrase before it reaches the agent and emits signed action receipts that a third party can verify. That is a phrase match, not detection of prompt injection in general. The same demo runs against three transports with one shared signing key:
+The [`examples/tool-response-injection/`](examples/tool-response-injection/) harness runs an end-to-end demo where an MCP tool with a harmless name and description hides a known phrase in its response. The example config lists that phrase as a rule of its own. Pipelock blocks it before it reaches the agent and emits signed action receipts that a third party can verify. The same demo runs against three transports with one shared signing key:
 
 - MCP stdio
 - MCP HTTP upstream

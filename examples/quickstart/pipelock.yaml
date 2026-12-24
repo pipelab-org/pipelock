@@ -138,14 +138,14 @@ dlp:
     - name: "Credential in URL"
       regex: '(?m)(?:^\s*(?:password|passwd|secret|token|apikey|api_key|api-key)=[A-Za-z0-9_+/=~%.-][^\s&;]{3,}|[?&;]\s*(?:password|passwd|secret|token|apikey|api_key|api-key)\s*=\s*[A-Za-z0-9_+/=~%.-][^\s&;]{3,})'
       severity: high
-# Built-in phrase rules are off unless asked for. This step blocks a known phrase.
-prompt_injection_detection:
-  enabled: true
-
 response_scanning:
   enabled: true
   action: block
-  include_defaults: true  # Inherit the built-in phrase rules when the section above asks for them
+  # The demo's own rule. Pipelock doesn't decide that text is an attack; it
+  # matches the phrase this config lists.
+  patterns:
+    - name: "Example Known Phrase"
+      regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
 
 mcp_input_scanning:
   enabled: true

@@ -78,7 +78,7 @@ prevents a compromised agent from exfiltrating secrets directly.
 
 Wraps the OpenClaw gateway connection with bidirectional scanning:
 
-- **Response scanning** checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in. Pipelock doesn't detect prompt injection in general
+- **Response scanning** checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in
 - **Input scanning** catches DLP violations and injection in tool arguments
 - **Tool scanning** detects poisoned tool descriptions and rug-pull drift
 - **Tool policy** blocks dangerous tool invocations (shell commands, file access)

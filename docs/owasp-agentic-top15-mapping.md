@@ -131,7 +131,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 - **MCP response scanning:** `pipelock mcp proxy` checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
 - **MCP input scanning:** client requests are scanned for DLP leaks and for wording rules that are on in tool arguments.
 - **MCP tool scanning:** `tools/list` responses are scanned for poisoned descriptions. SHA256 baseline per session detects rug-pull definition changes.
-- **Response scanning:** fetched web content is checked for secrets and for wording rules that are on.
+- **Response scanning:** fetched web content is checked against wording rules that are on. It isn't checked for secrets.
 - **Configurable actions:** response scanning supports `block` (reject), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`. Input/tool scanning supports `block` or `warn`.
 
 **Coverage: Partial.** MCP traffic is scanned for secrets, tool policy, and changed tools. Phrase rules are opt-in. Pipelock doesn't detect prompt injection in general.

@@ -29,7 +29,7 @@ See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-c
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content is checked for secrets and for wording rules that are on. Built-in phrase rules are off unless the config asks for them. Actions for a rule that is on: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
+- **Response scanning:** fetched web content is checked against wording rules that are on. It isn't checked for secrets. Built-in phrase rules are off unless the config asks for them. Actions for a rule that is on: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
 - **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
 - **MCP input scanning:** client requests are scanned for secrets in tool arguments before reaching the MCP server, and for wording rules that are on. Actions: `block` or `warn`.
 - **What still limits a hijack:** tool policy, destination blocking, and session taint. Phrase rules don't detect prompt injection.

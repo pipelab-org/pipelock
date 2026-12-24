@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Upgrading wording rules
 
-In the next feature release, Pipelock's built-in prompt-injection wording rules no longer run unless your config asks for them. This page is how to tell whether that changes your deployment, and how to keep a phrase if you still want it.
+In the next feature release, Pipelock's built-in prompt-injection wording rules no longer run unless your config asks for them. This page helps you tell whether that affects you, and shows how to keep a phrase you want.
 
 A phrase match shows that words appeared. It doesn't show that the text is an attack, and an attacker can reword it. The rules also refused documents that quote an attack. In our tests on 6,742 public attack samples the built-in rules caught 28%, and 98% of those catches came from one phrase, "ignore previous instructions". They were also most of the time spent scanning a web page.
 
@@ -23,7 +23,7 @@ Unless you opt in, these stop:
 - Browser Shield's hidden-trap words.
 - Wording rules in official `pipelock-*` rule bundles.
 
-These keep running: secret detection on the way out and the way in, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added.
+These keep running: secret detection on everything the agent sends and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. With no wording rule on, the content of an ordinary web page isn't checked at all: Pipelock doesn't look for secrets in pages it fetches, before or after this change.
 
 Rules you write under `response_scanning.patterns` keep their actions. So do rules from bundles by other publishers. `prompt_injection_detection.enabled: false` turns your rules off as well, including hidden-trap word stripping.
 
@@ -89,7 +89,7 @@ response_scanning:
   action: block
   patterns:
     - name: Ignore Previous Instructions
-      regex: '(?i)ignore previous instructions'
+      regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
 ```
 
 That rule runs with `response_scanning` even when `prompt_injection_detection` is missing. It does not turn the rest of the built-in list back on.
