@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 )
@@ -25,9 +26,16 @@ type injectionEmptyViews struct {
 	unmatched func(string) bool
 	// known holds the views decided before. A later copy of one adds nothing,
 	// however deep it is: like the views in the queue, it was visited.
-	known map[string]struct{}
+	known map[injectionEmptyView]struct{}
 	// unchecked counts the bytes read since the scan was last seen to go on.
 	unchecked int
+}
+
+// injectionEmptyView is a view that adds nothing. The text of its markup is taken
+// once in a lineage, so a copy that can still lose its markup is another view.
+type injectionEmptyView struct {
+	text     string
+	stripped bool
 }
 
 const (
@@ -57,8 +65,12 @@ func (e *injectionEmptyViews) addsNothing(parent, view injectionDecodeView) bool
 }
 
 func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
-	if _, ok := e.known[view.text]; ok {
+	this := injectionEmptyView{view.text, strings.Contains(view.applied, injectionHTMLTextLabel)}
+	if _, ok := e.known[this]; ok {
 		return true
+	}
+	if _, ok := e.known[injectionEmptyView{text: view.text}]; ok {
+		return true // with the text of its markup, too
 	}
 	if view.depth > responseDecodeMaxDepth || len(view.text) > *work || fileinspect.PrefixKind([]byte(view.text)) != "" {
 		return false
@@ -84,9 +96,9 @@ func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
 	}
 	if len(e.known) < maxDecodeCandidates {
 		if e.known == nil {
-			e.known = make(map[string]struct{})
+			e.known = make(map[injectionEmptyView]struct{})
 		}
-		e.known[view.text] = struct{}{}
+		e.known[this] = struct{}{}
 	}
 	return true
 }
