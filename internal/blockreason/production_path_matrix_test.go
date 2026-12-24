@@ -105,13 +105,6 @@ var nonProductionEmitReasons = map[blockreason.Reason]string{
 	// alongside real blocks without forking into observed-vs-blocking.
 	blockreason.ContractObservedOnly: "shadow/capture mode annotation; never emitted on a block path",
 
-	// Timeout is reserved for fail-closed timeouts on scanner / HITL
-	// surfaces. Today the timeout paths return ParseError or do not
-	// surface a header at all (HITL has no HTTP response surface). The
-	// reason stays in the canonical allowlist so the spec doc can
-	// describe it once a transport wires the dedicated emit site.
-	blockreason.Timeout: "vocabulary placeholder; timeout block paths today return ParseError or have no HTTP surface",
-
 	// ToolPolicyDeny and SessionBinding are MCP-layer reasons. The MCP
 	// proxy emits its block as a JSON-RPC error in the response stream,
 	// not as an HTTP response - same shape as ToolPoisoning and

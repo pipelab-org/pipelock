@@ -235,7 +235,7 @@ func TestBufferedResponseClientCancelOutcome(t *testing.T) {
 					if len(auditEventsNamed(t, path, auditEventRequestCanceled)) != 1 {
 						t.Fatal("missing cancellation log")
 					}
-					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="anonymous",result="blocked"} 1`)
+					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="_default",result="blocked"} 1`)
 				} else if surface != "fetch" && w.Code != http.StatusForbidden {
 					t.Fatalf("status = %d", w.Code)
 				} else if surface == "fetch" && w.Code != http.StatusBadGateway {
@@ -598,7 +598,7 @@ func TestBufferedCanceledBestEffortReceipt(t *testing.T) {
 					if len(auditEventsNamed(t, path, auditEventRequestCanceled)) != 1 {
 						t.Fatal("missing cancellation log")
 					}
-					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="anonymous",result="blocked"} 1`)
+					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="_default",result="blocked"} 1`)
 				} else if surface != "fetch" && w.Code != http.StatusForbidden {
 					t.Fatalf("status = %d", w.Code)
 				} else if surface == "fetch" && w.Code != http.StatusBadGateway {
@@ -828,7 +828,7 @@ func TestCanceledRoundTripOutcome(t *testing.T) {
 					if len(auditEventsNamed(t, path, auditEventRequestCanceled)) != 1 {
 						t.Fatal("missing cancellation log")
 					}
-					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="anonymous",result="blocked"} 1`)
+					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="_default",result="blocked"} 1`)
 				} else if w.Code != http.StatusBadGateway {
 					t.Fatalf("status = %d", w.Code)
 				}
@@ -935,7 +935,7 @@ func TestCanceledRoundTripBestEffortReceipt(t *testing.T) {
 					if len(auditEventsNamed(t, path, auditEventRequestCanceled)) != 1 {
 						t.Fatal("missing cancellation log")
 					}
-					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="anonymous",result="blocked"} 1`)
+					assertMetricsNotContain(t, m, `pipelock_requests_total{agent="_default",result="blocked"} 1`)
 				} else if w.Code != http.StatusBadGateway {
 					t.Fatalf("status = %d", w.Code)
 				}
