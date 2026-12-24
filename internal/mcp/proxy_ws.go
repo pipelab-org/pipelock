@@ -416,6 +416,9 @@ func RunWSProxy(
 			if streamAdmission.NativeLease.Stopping() {
 				return ael.ErrCapacity
 			}
+			if err := mcpLostReply(replyCtx); err != nil {
+				return err
+			}
 			if stdinErr != nil {
 				return stdinErr
 			}
@@ -632,7 +635,7 @@ func RunWSProxy(
 	if streamAdmission.NativeLease.Stopping() {
 		return ael.ErrCapacity
 	}
-	if err := context.Cause(replyCtx); errors.Is(err, errMCPV3ReplyAdmission) {
+	if err := mcpLostReply(replyCtx); err != nil {
 		return err
 	}
 	if stdinErr != nil {
