@@ -47,8 +47,11 @@ type responseMatchMemo struct {
 	poolUsed    [matchingVowel + 1]bool
 	curKind     matchingTransform
 	curKindSet  bool
-	// undecodable is the last text a decode pass found no view in.
+	// undecodable is the last text a decode pass found no view in that still
+	// needed matching.
 	undecodable *responseDecodeVisit
+	screened    *responseScreenVerdict
+	screenWork  *responseScreenWork
 }
 
 func (m *responseMatchMemo) outboundError() error {
@@ -78,6 +81,9 @@ type responseNormalizedView struct {
 func (m *responseMatchMemo) normalize(text string, kind matchingTransform) string {
 	if m == nil {
 		return normalizeResponseMatchingView(text, kind)
+	}
+	if m.screenedText(text) {
+		return m.screened.primary()
 	}
 	view := &m.normalized[kind]
 	if view.ready && view.source == text {
@@ -219,10 +225,16 @@ func (m *responseMatchMemo) matchingView(kind matchingTransform, text string, pr
 }
 
 func (m *responseMatchMemo) matchTransformed(pf *responsePreFilter, patterns []*compiledPattern, content string, program *matchingLiterals, kind matchingTransform) []ResponseMatch {
+	if m.screenedText(content) {
+		return nil
+	}
 	// A short decoded view can borrow normalization without enabling
 	// indexed matching or exporting proofs, even if its text expands.
 	if m != nil && m.views == nil && m.outboundMatch == nil {
 		m = nil
+	}
+	if m != nil && m.views != nil {
+		m.seedScreened(kind, content)
 	}
 	var delta *responseDeltaView
 	if m != nil && m.deltaParent != nil {

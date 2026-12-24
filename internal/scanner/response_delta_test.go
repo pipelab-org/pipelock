@@ -141,14 +141,22 @@ func TestResponseDeltaWalkParity(t *testing.T) {
 		// delta or negative-proof reuse, so normalized children are matched
 		// from scratch and cannot share a wrong projection with the scanner.
 		responsePassPureReference(full)
+		// The screen proves most of these views, so also take the matcher's own
+		// path, which outbound and rolling scans and open patterns still use.
+		ordinary := MustNew(cfg)
+		ordinary.responseVerdicts.screen.off = true
 		t.Cleanup(sc.Close)
 		t.Cleanup(full.Close)
+		t.Cleanup(ordinary.Close)
 		for _, tt := range corpus {
 			t.Run(mode+"/"+tt.name, func(t *testing.T) {
 				want := full.ScanResponseWithSuppress(t.Context(), tt.input, target, tt.suppress)
 				got := sc.ScanResponseWithSuppress(t.Context(), tt.input, target, tt.suppress)
 				if !reflect.DeepEqual(got, want) {
 					t.Fatalf("delta = %+v, full = %+v", got, want)
+				}
+				if unscreened := ordinary.ScanResponseWithSuppress(t.Context(), tt.input, target, tt.suppress); !reflect.DeepEqual(unscreened, want) {
+					t.Fatalf("unscreened delta = %+v, full = %+v", unscreened, want)
 				}
 				if found := len(got.Matches)+len(got.WarnedMatches)+len(got.SuppressedMatches)+len(got.ObservedCoreMatches) > 0; found != tt.wantFinding {
 					t.Fatalf("finding present = %t, want %t", found, tt.wantFinding)

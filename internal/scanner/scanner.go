@@ -392,7 +392,6 @@ type Scanner struct {
 	cardBareAction             string
 	minEnvSecretLen            int // minimum env var length for leak detection
 	responseMatchingLiterals   *matchingLiterals
-	responseStream             *responseStreamPlan
 	responsePatterns           []*compiledPattern
 	responseOptSpacePatterns   []*compiledPattern // \s+ → \s* variants for ZW-stripped pass
 	responseVowelFoldPatterns  []*compiledPattern // vowel-folded variants for confusable vowel attacks
@@ -1070,12 +1069,6 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	s.responseMatchingLiterals = responseMatchingProgram(
 		s.core.responsePreFilter, s.core.responseOptSpacePreFilter, s.core.responseVowelFoldPreFilter,
 		s.responsePreFilter, s.responseOptSpacePreFilter, s.responseVowelFoldPreFilter,
-	)
-	s.responseStream = newResponseStreamPlan(
-		s.core, s.responseEnabled,
-		s.responsePatterns, s.responsePreFilter,
-		s.responseOptSpacePatterns, s.responseOptSpacePreFilter,
-		s.responseVowelFoldPatterns, s.responseVowelFoldPreFilter,
 	)
 
 	// Build address protection checker if enabled.

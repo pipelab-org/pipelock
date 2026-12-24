@@ -60,6 +60,7 @@ type compressionWalk struct {
 	source          *compressionSourceRef
 	sourceSensitive bool
 	touched         bool
+	probing         bool // only note in touched that there is something to read
 	ctx             context.Context
 	used            int
 	boundaryScans   int
@@ -136,6 +137,9 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 		return fileinspect.Result{}
 	}
 	w.touched = true
+	if w.probing {
+		return fileinspect.Result{}
+	}
 	markCleanScanCompressionTouched(w.ctx)
 	key := sum256String(string(raw))
 	if _, seen := w.attempted[key]; seen {
