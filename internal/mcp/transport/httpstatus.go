@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
@@ -23,6 +24,41 @@ const MaxClientErrorBodySize = 64 << 10
 // faithfully: too large, in an encoding that cannot be decoded, or not UTF-8
 // text the response scanner reads the same way the client will.
 var ErrClientErrorNotRelayable = errors.New("upstream error reply cannot be relayed")
+
+// AuthRefusalError is a fixed explanation of an upstream's authentication refusal.
+// It holds nothing the upstream sent, so it's safe to show a client.
+type AuthRefusalError string
+
+func (r AuthRefusalError) Error() string { return string(r) }
+
+const (
+	errUpstreamSignIn     AuthRefusalError = "HTTP 401: the upstream server wants a sign-in, or didn't accept the one it was sent. Pipelock can send a token from --header-file, but it can't do a browser sign-in"
+	errUpstreamPermission AuthRefusalError = "HTTP 403: the upstream server refused this sign-in, which may need other permissions"
+)
+
+// authRefusal returns nil unless resp refuses the request's credentials. A 403
+// counts only with a challenge: without one it can mean anything. The challenge
+// value is not returned; only its presence is.
+func authRefusal(resp *http.Response) error {
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return errUpstreamSignIn
+	case resp.StatusCode == http.StatusForbidden && hasAuthChallenge(resp.Header):
+		return errUpstreamPermission
+	}
+	return nil
+}
+
+// hasAuthChallenge reports whether any WWW-Authenticate value is more than
+// whitespace. A blank value is not a challenge, and a later value still is.
+func hasAuthChallenge(header http.Header) bool {
+	for _, value := range header.Values("WWW-Authenticate") {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
+}
 
 // AcceptedWithoutBody reports whether resp is a successful reply that carries
 // no JSON-RPC message, which is how an MCP server acknowledges a notification
