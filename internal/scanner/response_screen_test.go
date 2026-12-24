@@ -552,9 +552,6 @@ func TestResponseScreenScanParity(t *testing.T) {
 
 // Decode limits depend on the views a scan admits, not on how it matches them.
 func TestResponseScreenKeepsDecodeLimits(t *testing.T) {
-	if raceEnabled {
-		t.Skip("thousands of decoded views on one goroutine")
-	}
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	screened, ordinary := MustNew(cfg), MustNew(cfg)
@@ -571,7 +568,11 @@ func TestResponseScreenKeepsDecodeLimits(t *testing.T) {
 		tokens.WriteString(base64.StdEncoding.EncodeToString(raw) + "\n")
 	}
 	incomplete := 0
-	for _, text := range []string{tokens.String(), nestedLayers("the queue is empty now", responseDecodeMaxDepth+2), mixedEscapeText(120)} {
+	texts := []string{nestedLayers("the queue is empty now", responseDecodeMaxDepth+2), mixedEscapeText(120), tokens.String()}
+	if raceEnabled {
+		texts = texts[:1] // the others are thousands of decoded views on one goroutine
+	}
+	for _, text := range texts {
 		got := screened.ScanResponseBodyWithSuppress(t.Context(), []byte(text), "", nil)
 		want := ordinary.ScanResponseBodyWithSuppress(t.Context(), []byte(text), "", nil)
 		if !reflect.DeepEqual(got, want) {

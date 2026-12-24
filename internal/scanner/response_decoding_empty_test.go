@@ -293,20 +293,24 @@ func TestOutboundWalkParity(t *testing.T) {
 
 // Leaving out empty views must not make the limits looser for other text.
 func TestOutboundWalkKeepsItsLimits(t *testing.T) {
-	if raceEnabled {
-		t.Skip("thousands of decoded views on one goroutine")
-	}
 	scanner, ordinary := emptyViewScanners(t)
 	rnd := rand.New(rand.NewSource(74)) // #nosec G404 -- deterministic property corpus.
-	var archives strings.Builder
-	for i := range maxDecodeCandidates + 50 {
-		fmt.Fprintf(&archives, "part %s\n", gzipCarrier(t, fmt.Sprintf("ordinary note %d", i)))
+	size := 300 << 10
+	if raceEnabled {
+		size = 8 << 10
 	}
-	log := settingsLog(rnd, 300<<10)
-	for name, text := range map[string]string{
-		"compressed": archives.String(),
-		"depth":      log + nestedLayers("the status report is attached", responseDecodeMaxDepth+2) + "\n" + log,
-	} {
+	log := settingsLog(rnd, size)
+	texts := map[string]string{
+		"depth": log + nestedLayers("the status report is attached", responseDecodeMaxDepth+2) + "\n" + log,
+	}
+	if !raceEnabled { // thousands of decoded views on one goroutine
+		var archives strings.Builder
+		for i := range maxDecodeCandidates + 50 {
+			fmt.Fprintf(&archives, "part %s\n", gzipCarrier(t, fmt.Sprintf("ordinary note %d", i)))
+		}
+		texts["compressed"] = archives.String()
+	}
+	for name, text := range texts {
 		got := scanner.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), text)
 		want := ordinary.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), text)
 		if !want.Failed() || !got.Failed() || !got.InspectionIncomplete {
