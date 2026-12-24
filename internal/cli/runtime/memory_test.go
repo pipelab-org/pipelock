@@ -51,6 +51,9 @@ func TestCgroupMemoryPartialMount(t *testing.T) {
 		{"at mount", "0::/box", "memory.max", "/box", 512},
 		{"legacy", "4:memory:/box/worker", "memory.limit_in_bytes", "/box", 256},
 		{"escaped name", `0::/box\x2da/worker`, "memory.max", `/box\134x2da`, 256},
+		{"name with space", "0::/box a/worker", "memory.max", `/box\040a`, 256},
+		{"name with tab", "0::/box\ta/worker", "memory.max", `/box\011a`, 256},
+		{"escaped digits", `0::/box\040a/worker`, "memory.max", `/box\134040a`, 256},
 		{"similar name", "0::/boxer/worker", "memory.max", "/box", 512},
 		{"whole tree", "0::/worker", "memory.max", "/", 256},
 	} {

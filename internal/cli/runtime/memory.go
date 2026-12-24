@@ -89,9 +89,10 @@ func belowMount(group, mounts, mountPoint string) string {
 	top := "/"
 	for line := range strings.Lines(mounts) {
 		// https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html:
-		// field 4 is the mount's root, field 5 its mount point.
+		// field 4 is the mount's root, field 5 its mount point. The kernel writes
+		// space, tab, newline and backslash there as octal escapes.
 		if fields := strings.Fields(line); len(fields) > 4 && fields[4] == mountPoint {
-			top = strings.ReplaceAll(fields[3], `\134`, `\`)
+			top = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[3])
 		}
 	}
 	if below, ok := strings.CutPrefix(group+"/", strings.TrimSuffix(top, "/")+"/"); ok {
