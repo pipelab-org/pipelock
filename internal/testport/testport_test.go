@@ -66,6 +66,19 @@ func TestAddrIsUnusedDistinctAndOutsideTheEphemeralRange(t *testing.T) {
 	_ = ln.Close()
 }
 
+func TestListenContextCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	ln, err := ListenContext(ctx, "127.0.0.1")
+	if ln != nil {
+		_ = ln.Close()
+		t.Fatal("opened a listener after cancellation")
+	}
+	if !errors.Is(err, context.Canceled) {
+		t.Fatalf("listen error = %v, want cancellation", err)
+	}
+}
+
 func TestPortPoolStopsWhenExhausted(t *testing.T) {
 	p := &portPool{first: 100, limit: 105, used: map[int]bool{}}
 	seen := map[int]bool{}

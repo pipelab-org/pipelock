@@ -79,20 +79,31 @@ func Listen(t testing.TB) net.Listener {
 // ListenOn is Listen for a specific local IP address.
 func ListenOn(t testing.TB, host string) net.Listener {
 	t.Helper()
+	ln, err := ListenContext(context.Background(), host)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ln
+}
+
+// ListenContext is ListenOn for test harnesses that have no testing.TB.
+func ListenContext(ctx context.Context, host string) (net.Listener, error) {
 	var lastErr error
 	for range maxAttempts {
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		port, ok := pool.claim()
 		if !ok {
-			t.Fatalf("every port in [%d, %d) was already handed out in this process", minPort, maxPort)
+			return nil, fmt.Errorf("every port in [%d, %d) was already handed out in this process", minPort, maxPort)
 		}
-		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
+		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if err == nil {
-			return ln
+			return ln, nil
 		}
 		lastErr = err
 	}
-	t.Fatalf("no free port on %s after %d attempts: %v", host, maxAttempts, lastErr)
-	return nil
+	return nil, fmt.Errorf("no free port on %s after %d attempts: %w", host, maxAttempts, lastErr)
 }
 
 // NewServer is httptest.NewServer on an address from Listen.
