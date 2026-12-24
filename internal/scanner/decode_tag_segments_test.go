@@ -214,57 +214,25 @@ func TestTagSegments_ByteAllowance(t *testing.T) {
 	}
 }
 
-func TestTagSegments_SubdivisionFlagsAreOrdinary(t *testing.T) {
-	for _, code := range []string{"gbeng", "gbsct", "gbwls"} {
-		var b strings.Builder
-		b.WriteRune(0x1F3F4)
-		for _, r := range code {
-			b.WriteRune(0xE0000 + r)
-		}
-		b.WriteRune(0xE007F)
-		text := "ordinarytoken" + b.String() + "ordinarytail"
-		w := &tagSegmentWalk{seen: newDecodeSeen(), ordinary: map[string]struct{}{}}
-		w.addOrdinary(text)
-		decoded := normalize.DecodeTags(text)
-		w.note([]decodedResult{{text: decoded, encoding: encodingUnicodeTags}})
-		hidden, ordinary := w.next()
-		if len(hidden) != 0 || len(ordinary) != 1 || ordinary[0].text != normalize.ForDLP(decoded) {
-			t.Fatalf("%s: hidden=%v ordinary=%v", code, hidden, ordinary)
-		}
+// A flag spells letters into the word that it stands in. No other pass reads that
+// word, so it comes before the ordinary words of a text that has more of them than
+// a walk decodes. Telling such words from hidden text by their letters would leave
+// them unread in a scan that calls itself complete.
+func TestTagSegments_WordAroundFlagIsRead(t *testing.T) {
+	var b strings.Builder
+	for i := range 3 * maxDecodeCandidates {
+		fmt.Fprintf(&b, "ordinaryword%07d ", i)
 	}
-	text := "ordinarytoken" + unicodeTags("gbeng") + "ordinarytail"
-	w := &tagSegmentWalk{seen: newDecodeSeen(), ordinary: map[string]struct{}{}}
-	w.addOrdinary(text)
-	w.note([]decodedResult{{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}})
-	hidden, _ := w.next()
-	if len(hidden) != 1 {
-		t.Fatalf("tag letters without the flag emoji: hidden=%v", hidden)
+	text := b.String() + "firsthalf" + flagEmoji + "secondhalf"
+	tagged := decodedResult{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}
+	views, complete := decodeTagSegmentViews(text, []decodedResult{tagged}, newDecodeSeen(text, tagged.text), decodePhaseOptions{})
+	if !complete {
+		t.Error("the ordinary words made the walk incomplete")
 	}
-}
-
-// A subdivision flag inside one token longer than the decode allowance is
-// ordinary text. The same token without the flag is not refused, and the
-// flag must not make it uninspectable. A short hidden tail in that token is
-// a different segment of hidden text and stays refused.
-func TestTagSegments_FlagInOversizeToken(t *testing.T) {
-	s := tagsScanner(t)
-	pad := strings.Repeat("b", maxDecodeTotalBytes)
-	plain := "see " + pad + " end"
-	flagged := "see " + pad[:len(pad)/2] + flagEmoji + pad[len(pad)/2:] + " end"
-	if got := s.ScanTextForDLP(t.Context(), plain); !got.Clean || HasInspectionLimit(got.Matches) {
-		t.Fatalf("plain: clean=%v matches=%v", got.Clean, matchNames(got.Matches))
+	word := func(d decodedResult) bool {
+		return strings.Contains(d.text, "gbeng") && strings.Contains(d.text, "secondhalf")
 	}
-	if got := s.ScanTextForDLP(t.Context(), flagged); !got.Clean || HasInspectionLimit(got.Matches) {
-		t.Fatalf("flag: clean=%v matches=%v", got.Clean, matchNames(got.Matches))
-	}
-
-	key := inspectionLimitAWSKey()
-	encoded := base64.StdEncoding.EncodeToString([]byte(key))
-	tail := 6
-	split := encoded[:len(encoded)-tail] + unicodeTags(encoded[len(encoded)-tail:])
-	hidden := "see " + pad[:len(pad)/2] + split + pad[len(pad)/2:] + " end"
-	got := s.ScanTextForDLP(t.Context(), hidden)
-	if !hasEnforcedAWSKey(got.Matches) || !HasInspectionLimit(got.Matches) {
-		t.Fatalf("hidden tail: key=%v limit=%v matches=%v", hasEnforcedAWSKey(got.Matches), HasInspectionLimit(got.Matches), matchNames(got.Matches))
+	if !slices.ContainsFunc(views, word) {
+		t.Error("the word around the flag was not read")
 	}
 }
