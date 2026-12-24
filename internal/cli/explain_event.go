@@ -169,9 +169,9 @@ audit event's remediation_hint when present and falls back to the same scanner
 remediation table used by pipelock explain.
 
 When several events share one request_id, the report describes the first
-blocking event. When none blocked, it describes the first flagged event, then
-the first request with upstream timing, then the first event. It lists
-the correlated events. The list keeps that first blocking event and at most %d
+blocking event. When none blocked, it describes the first flagged event. Without
+one, a request inside an inspected connection is described when it has upstream
+timing, and otherwise the first event is. It lists the correlated events. The list keeps that first blocking event and at most %d
 blocking events in total, and states how many later blocking events were left off.
 Malformed lines anywhere in the log are counted in the report; they may belong
 to the requested event.

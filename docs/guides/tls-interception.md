@@ -23,7 +23,7 @@ Enable interception (below) to scan HTTPS content, or accept tunnel-level-only H
 
 ## Quick Start
 
-For a new setup, let `init` do it. It creates a new CA in `pipelock-ca` beside the config and turns inspection on. If that folder already exists, `init` stops rather than reuse or replace it. `pipelock exec` offers the CA to the program it starts, but a program can ignore the setting and then fail to open HTTPS sites. The system trust store isn't changed:
+For a new setup, let `init` do it. It creates a new CA in its own `pipelock-ca-…` folder beside the config and turns inspection on. It never uses a CA that is already there, and it never deletes one. `pipelock exec` offers the CA to the program it starts, but a program can ignore the setting and then fail to open HTTPS sites. The system trust store isn't changed:
 
 ```bash
 pipelock init --inspect-https --output ./pipelock.yaml

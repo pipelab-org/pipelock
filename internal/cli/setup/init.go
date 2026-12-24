@@ -303,7 +303,6 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 				"--inspect-https applies to a new config, and %s already exists; use --force to replace it or --output to write another", configPath))
 		}
 		cfg.TLSInterception.Enabled = true
-		cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath = initCAPaths(configPath)
 	}
 
 	result.Setup = &initSetupResult{
@@ -335,15 +334,15 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
 			}
 			if opts.inspectHTTPS {
-				if err := createInitCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath); err != nil {
+				certPath, keyPath, err := createInitCA(configPath)
+				if err != nil {
 					return cliutil.ExitCodeError(initExitError, fmt.Errorf("preparing HTTPS inspection: %w", err))
 				}
+				cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath = certPath, keyPath
 			}
 			if err := writeConfig(cfg, configPath, opts.preset); err != nil {
 				if opts.inspectHTTPS {
-					// This run created it, so a failed setup must not leave it
-					// behind to block the next attempt.
-					err = errors.Join(err, removeInitCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath))
+					err = fmt.Errorf("%w (an unused certificate authority was left in %s)", err, filepath.Dir(cfg.TLSInterception.CACertPath))
 				}
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("writing config: %w", err))
 			}

@@ -4,10 +4,8 @@
 package setup
 
 import (
-	"errors"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -23,52 +21,30 @@ const (
 	initCAValidity = 10 * 365 * 24 * time.Hour
 )
 
-// initCADir is created by init and used for nothing else.
-const initCADir = "pipelock-ca"
-
-// initCAPaths places the certificate authority beside the generated config, so
-// this setup never shares or replaces a CA another Pipelock already uses.
-func initCAPaths(configPath string) (certPath, keyPath string) {
-	dir := filepath.Join(filepath.Dir(configPath), initCADir)
-	return filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
-}
-
-// createInitCA makes a new CA in a directory that must not exist yet. The
-// config may sit in a project folder whose contents came from someone else, and
-// adopting a CA found there would make the agent trust a key they hold. Nor is
-// one replaced: the operator may still need it. Mkdir refuses files, symlinks
-// and directories alike, so nothing already in place is read or followed.
-func createInitCA(certPath, keyPath string) error {
-	dir := filepath.Dir(certPath)
-	if err := os.MkdirAll(filepath.Dir(dir), 0o750); err != nil {
-		return fmt.Errorf("creating directory %s: %w", filepath.Dir(dir), err)
-	}
-	if err := os.Mkdir(dir, 0o700); err != nil {
-		if errors.Is(err, fs.ErrExist) {
-			return fmt.Errorf("%s already exists, and init does not reuse or replace a certificate authority; move it aside and run init again, or name its files under tls_interception in a config you write", dir)
-		}
-		return fmt.Errorf("creating directory %s: %w", dir, err)
+// createInitCA makes a new CA in a new, uniquely named directory beside the
+// config, and returns its file paths. The config may sit in a project folder
+// whose contents came from someone else, so nothing already there is adopted:
+// a CA found there could make the agent trust a key its author holds. Nothing
+// is replaced or deleted either. A setup that fails later leaves an unused CA
+// that no program trusts, and a retry makes its own.
+func createInitCA(configPath string) (certPath, keyPath string, err error) {
+	parent := filepath.Dir(configPath)
+	if err := os.MkdirAll(parent, 0o750); err != nil {
+		return "", "", fmt.Errorf("creating directory %s: %w", parent, err)
 	}
 	ca, key, _, err := certgen.GenerateCA(initCAOrg, initCAValidity)
-	if err == nil {
-		err = certgen.SaveCA(certPath, keyPath, ca, key)
-	}
 	if err != nil {
-		return errors.Join(fmt.Errorf("create certificate authority: %w", err), removeInitCA(certPath, keyPath))
+		return "", "", fmt.Errorf("generate certificate authority: %w", err)
 	}
-	return nil
-}
-
-// removeInitCA undoes createInitCA after a failed setup. It removes only the two
-// files init writes and then the empty directory, never anything else in it.
-func removeInitCA(certPath, keyPath string) error {
-	var errs []error
-	for _, path := range []string{certPath, keyPath, filepath.Dir(certPath)} {
-		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
-			errs = append(errs, err)
-		}
+	dir, err := os.MkdirTemp(parent, "pipelock-ca-")
+	if err != nil {
+		return "", "", fmt.Errorf("creating certificate authority directory: %w", err)
 	}
-	return errors.Join(errs...)
+	certPath, keyPath = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
+	if err := certgen.SaveCA(certPath, keyPath, ca, key); err != nil {
+		return "", "", fmt.Errorf("save certificate authority in %s: %w", dir, err)
+	}
+	return certPath, keyPath, nil
 }
 
 // printInitCoverage states what the config checks and what it does not, from
