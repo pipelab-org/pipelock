@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"context"
+	"encoding/base64"
 	"fmt"
 	"math/rand/v2"
 	"strings"
@@ -99,5 +101,41 @@ func TestDecodedSecretSearchLabelsSource(t *testing.T) {
 		if d.views[i] != want[i] {
 			t.Errorf("view %d: %+v, want %+v", i, d.views[i], want[i])
 		}
+	}
+}
+
+// A stop late in the search must not lose a secret an earlier batch found.
+func TestDecodedSecretSearchKeepsMatchWhenStopped(t *testing.T) {
+	secret := "Zq7vKp2mXw9" + "tRb4nLs6yHd3" + "fGj8cAe5uQo1"
+	t.Setenv("STOPPED_SEARCH_VALUE", secret)
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = true
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	encode := func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
+	var text strings.Builder
+	text.WriteString(encode(encode(secret))) // one layer is found without decoding
+	for i := range 2 * decodedSecretBatchViews {
+		text.WriteString(" " + encode(fmt.Sprintf("ordinary words for item %06d", i)))
+	}
+	roots := newKnownSecretRoots(text.String())
+	search := func(calls int) (found, stopped bool, left int) {
+		inner, stop := context.WithCancel(t.Context())
+		defer stop()
+		ctx := &stopAfter{Context: inner, stop: stop, calls: calls}
+		matches := s.checkSecretsInRoots([]string{secret}, roots, "Environment Variable Leak", "env", &decodingMemo{scanCtx: ctx, scanStop: true})
+		return len(matches) == 1, ctx.calls < 0, ctx.calls
+	}
+	const plenty = 1 << 30
+	found, _, left := search(plenty)
+	if !found {
+		t.Fatal("the full search found nothing")
+	}
+	if found, stopped, _ := search(plenty - left - 1); !found || !stopped {
+		t.Errorf("stopped at its last check: stopped %v, found %v", stopped, found)
+	}
+	if found, stopped, _ := search(1); found || !stopped {
+		t.Errorf("stopped before it searched: stopped %v, found %v", stopped, found)
 	}
 }

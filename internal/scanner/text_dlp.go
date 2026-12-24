@@ -2553,7 +2553,8 @@ func (s *Scanner) checkSecretsInRoots(secrets []string, roots knownSecretRoots, 
 		s.visitDecodedKnownSecretViews(percent, decodes, walked, search.addFrom("percent_decoded"))
 	}
 	search.flush()
-	if decodes.stopRequested() || !search.matched {
+	// A stopped search may have missed a better match, but this one is real.
+	if !search.matched {
 		return nil
 	}
 	return found(search.match, search.start, search.end, search.viewLabel)
