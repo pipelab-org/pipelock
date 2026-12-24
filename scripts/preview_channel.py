@@ -245,11 +245,12 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if newer:
         raise Refused(f"{newer[0]} came out first; {tag} is not needed any more")
     passed_first_time(gh, sha)   # someone may have run CI again since plan, or since the draft
+    labels = {"name": f"Preview {tag[1:]} (test build, not a Stable release)", "body": notes}
     if mine:
         draft = mine[0]
     else:
         draft = gh.send("POST", "releases", {
-            "tag_name": tag, "target_commitish": sha, "name": tag, "body": notes,
+            "tag_name": tag, "target_commitish": sha, **labels,
             "draft": True, "prerelease": True, "make_latest": "false"})
     if draft.get("target_commitish") != sha:
         raise Refused(f"the draft for {tag} is for {draft.get('target_commitish')}")
@@ -263,7 +264,7 @@ def publish(gh: GitHub, sha: str, tag: str, dist: Path, notes: str, wait: Callab
     if problem:
         raise Refused(f"the draft does not hold exactly the signed files: {problem}")
     try:
-        gh.send("PATCH", path, {"draft": False, "prerelease": True, "make_latest": "false"})
+        gh.send("PATCH", path, {**labels, "draft": False, "prerelease": True, "make_latest": "false"})
         now = gh.get(path)
         after = verify_public(gh, path, now, tag, sha, before)
     except Refused:

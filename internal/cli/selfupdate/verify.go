@@ -19,6 +19,8 @@ import (
 	"path"
 	"path/filepath"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 // parseChecksums maps filename -> sha256 hex from a GoReleaser checksums.txt.
@@ -70,7 +72,7 @@ func (o *Options) verifyPublisherSignature(ctx context.Context, dir, tagName str
 // releaseWorkflowIdentities lists the exact signer identities accepted for tag.
 // A Preview and a release never accept each other's workflow.
 func releaseWorkflowIdentities(tagName string) []string {
-	if isPreviewVersion(tagName) {
+	if cliutil.IsPreviewVersion(tagName) {
 		return []string{previewWorkflowIdentity}
 	}
 	return []string{
@@ -346,7 +348,7 @@ func copyFile(src, dst string) error {
 // enforces that). The Preview key may sign only Previews: whoever holds it must
 // not be able to hand a Preview user something labelled as a Stable release.
 func (o *Options) keyringFor(tag string) string {
-	if !isPreviewVersion(o.CurrentVersion) || isPreviewVersion(tag) {
+	if !cliutil.IsPreviewVersion(o.CurrentVersion) || cliutil.IsPreviewVersion(tag) {
 		return o.ReleaseKeyringHex
 	}
 	first, stable, _ := strings.Cut(o.ReleaseKeyringHex, ",")

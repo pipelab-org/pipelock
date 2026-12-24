@@ -387,8 +387,15 @@ jobs:
           TAG: ${{ needs.plan.outputs.tag }}
         run: |
           set -euo pipefail
-          printf '%s\n\n%s\n' \
-            "Preview build of main at $GITHUB_SHA. It passed the same CI, platform runs and receipt check as a release, but it is not a Stable release and may change or break." \
-            "It is signed with the Preview key, so Stable installs won't take it. See docs/guides/preview-builds.md to try it or go back." > notes.md
+          guide="https://github.com/$GITHUB_REPOSITORY/blob/$GITHUB_SHA/docs/guides/preview-builds.md"
+          cat > notes.md <<NOTES
+          **This is a Preview: a test build of \`main\`, not a Stable release. It may change or break.**
+
+          - **Try it:** [install it beside your Stable copy]($guide#try-one). A Stable install won't download a Preview.
+          - **Go back:** [use your Stable copy again, or move this one to a Stable release]($guide#go-back).
+          - **Want Stable?** Use the [latest release](https://github.com/$GITHUB_REPOSITORY/releases/latest).
+
+          Built from $GITHUB_SHA after the same CI, platform runs and receipt check as a release, and signed with the separate Preview key.
+          NOTES
           python3 scripts/preview_channel.py publish --repo "$GITHUB_REPOSITORY" --sha "$GITHUB_SHA" \
             --tag "$TAG" --dist dist --notes notes.md | tee -a "$GITHUB_STEP_SUMMARY"
