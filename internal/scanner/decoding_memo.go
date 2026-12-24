@@ -2253,7 +2253,7 @@ func (m *decodingMemo) matchDecodedFor(sc *Scanner, text, encoding string, patte
 }
 
 func (m *decodingMemo) matchDecodedForWithNormalization(sc *Scanner, text, encoding string, patterns textDLPPatternSet, run *normalizationRun) []TextDLPMatch {
-	full := decodedMatchKey{scanner: sc, text: text, encoding: encoding, cardSource: m != nil && m.cardSource}
+	full := decodedMatchKey{scanner: sc, text: text, encoding: encoding, cardSource: m != nil && m.cardSource, received: m.receivedText()}
 	if patterns != textDLPCardPatterns {
 		return patterns.selectMatches(m.matchDecodedKeyWithNormalization(full, run))
 	}
