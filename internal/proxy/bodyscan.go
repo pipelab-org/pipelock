@@ -1049,7 +1049,8 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		}
 	}()
 	defer func() {
-		if endTurn != nil && errors.Is(context.Cause(ctx), errRequestMemory) {
+		// A redaction refusal stands by itself: more memory would not lift it.
+		if endTurn != nil && final.RedactionBlockReason == "" && errors.Is(context.Cause(ctx), errRequestMemory) {
 			replay, final = nil, requestMemoryResult(final)
 			dlpFinished = false
 		}

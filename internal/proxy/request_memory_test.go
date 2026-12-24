@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"math/rand/v2"
 	"slices"
@@ -15,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -286,6 +288,25 @@ func TestScanRequestBodyStoppedByMemory(t *testing.T) {
 				t.Error("the stopped scan kept its turn")
 			}
 		})
+	}
+}
+
+// Redaction refuses this body by itself, so the refusal must keep saying so.
+func TestScanRequestBodyRedactionRefusalOutlivesMemoryStop(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	useRequestScans(t, testRequestScans(func() (uint64, uint64) { return 1 << 40, 3 }))
+	random := make([]byte, largeBody)
+	_, _ = rand.NewChaCha8([32]byte{3}).Read(random)
+	body := `{"file":"` + base64.StdEncoding.EncodeToString(random) + `","a":1,"a":2}`
+	_, result := scanRequestBody(t.Context(), BodyScanRequest{
+		Body: strings.NewReader(body), ContentType: "application/json", MaxBytes: 2 * largeBody,
+		Scanner: sc, Action: config.ActionBlock, RedactMatcher: redact.NewDefaultMatcher(), RedactionRequired: true,
+	})
+	if result.Clean || result.RedactionBlockReason != redact.ReasonDuplicateKey || strings.Contains(result.Reason, scanner.RequestMemoryReason) {
+		t.Fatalf("clean=%v redaction=%q reason=%q", result.Clean, result.RedactionBlockReason, result.Reason)
 	}
 }
 
