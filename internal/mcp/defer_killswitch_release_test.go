@@ -623,3 +623,58 @@ func TestDeferredHTTPReleaseSeesPromotionThatDeniesUpstream(t *testing.T) {
 	assertTerminalJournal(t, run.manager, held.DeferID, deferred.StateResolvedBlock, deferred.SourceUpstreamContract)
 	run.stop(t)
 }
+
+// A call that waited for approval gets the same explanation as any other when
+// the upstream then refuses the sign-in, and so does the log.
+func TestDeferredHTTPReleaseExplainsRefusedSignIn(t *testing.T) {
+	const marker = "upstream-fixture-text"
+	for _, contentType := range []string{"text/plain", "application/json"} {
+		t.Run(contentType, func(t *testing.T) {
+			upstream := newUpstreamStatusServer(t, upstreamStatusReply{
+				status: http.StatusUnauthorized, header: http.Header{"Content-Type": {contentType}}, body: []byte(`{"error":"` + marker + `"}`),
+			})
+			manager := newDeferKillManager(t)
+			emitter, _, _, _ := newReceiptTestHarness(t)
+			policyCfg := deferApprovalPolicy(config.DeferResolverProfile{})
+			policyCfg.Rules[0].ResolutionPolicy.ResolverProfile = ""
+			input, feed := io.Pipe()
+			var stdout, stderr syncBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- RunHTTPProxy(t.Context(), input, &stdout, &stderr, upstream.URL, nil, MCPProxyOpts{
+					Scanner: testInputScanner(t), PolicyCfg: policyCfg, DeferManager: manager,
+					ReceiptEmitter: emitter, KillSwitch: deferKillTestController(),
+				})
+			}()
+			if _, err := io.WriteString(feed, deferKillTestCall); err != nil {
+				t.Fatal(err)
+			}
+			testwait.For(t, 5*time.Second, func() bool { return len(manager.Snapshot()) == 1 }, "deferred HTTP hold")
+			if err := manager.Resolve(manager.Snapshot()[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+				t.Fatal(err)
+			}
+			if err := feed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				ID    int `json:"id"`
+				Error struct {
+					Code    int
+					Message string
+				} `json:"error"`
+			}
+			if err := json.Unmarshal([]byte(stdout.String()), &reply); err != nil || reply.ID != 1 || reply.Error.Code != -32003 || !strings.Contains(reply.Error.Message, "--header-file") {
+				t.Errorf("client reply = %s: %v", stdout.String(), err)
+			}
+			if n := strings.Count(stderr.String(), "--header-file"); n != 1 {
+				t.Errorf("refusal logged %d times: %s", n, stderr.String())
+			}
+			if strings.Contains(stdout.String()+stderr.String(), marker) {
+				t.Errorf("upstream text reached the client or the log: %s%s", stdout.String(), stderr.String())
+			}
+		})
+	}
+}
