@@ -673,6 +673,17 @@ The verifier's **Anchor** line reports signed checkpoints in the recorder. The o
 
 Keep the session ID and the relevant sequence numbers together. They locate the receipts in that run. If several calls fit, a nearby time or adjacent row can't identify yours. If nothing fits, say “I couldn't verify that request.” A missing match doesn't tell you whether it ran. Don't repeat an action to prove an earlier one.
 
+## Save one decision for someone else
+
+When you only need to prove one event, skip the full report. List recent requests, then save the signed record of the one you want:
+
+```bash
+pipelock explain event --config ./pipelock.yaml
+pipelock explain event REQUEST_ID --config ./pipelock.yaml --save-receipt event.json
+```
+
+The second command checks the record's signature, writes it to a new file, and prints the `pipelock verify-receipt` command to check it offline. See [`pipelock explain event`](../cli/explain.md#save-one-event-as-proof) for when it refuses to save.
+
 ## Session Querying
 
 Query evidence for a specific session:

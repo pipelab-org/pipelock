@@ -1,0 +1,972 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package cli
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/signing"
+)
+
+func writeAuditLines(t *testing.T, lines ...string) string {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "audit.jsonl")
+	if err := os.WriteFile(path, []byte(strings.Join(lines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatalf("write audit log: %v", err)
+	}
+	return path
+}
+
+func recentJSON(t *testing.T, args ...string) recentEventsReport {
+	t.Helper()
+	out, err := runExplainCmd(t, append([]string{"event", "--json"}, args...)...)
+	if err != nil {
+		t.Fatalf("explain event %v: %v\n%s", args, err, out)
+	}
+	var report recentEventsReport
+	if err := json.Unmarshal([]byte(out), &report); err != nil {
+		t.Fatalf("decode: %v\n%s", err, out)
+	}
+	return report
+}
+
+const (
+	recentAllowedLine = `{"event":"forward_http","method":"GET","url":"http://docs.vendor.example","request_id":"req-ok","time":"2026-07-06T01:00:00Z"}`
+	recentBlockedLine = `{"event":"blocked","method":"GET","url":"http://docs.vendor.example/[redacted]","request_id":"req-no","action_id":"act-no","scanner":"core_dlp","reason":"core DLP match: AWS Access ID (critical)","time":"2026-07-06T01:01:00Z"}`
+)
+
+func TestExplainEventRecent_ListsRequestsNewestFirst(t *testing.T) {
+	log := writeAuditLines(t,
+		`{"event":"startup","time":"2026-07-06T00:59:00Z"}`,
+		recentAllowedLine,
+		recentBlockedLine,
+		`not json`,
+		`{"event":"tunnel_open","target":"api.vendor.example:443","request_id":"req-tun","time":"2026-07-06T01:02:00Z"}`,
+		`{"event":"tunnel_close","target":"api.vendor.example:443","request_id":"req-tun","time":"2026-07-06T01:03:00Z"}`,
+		`{"event":"tunnel_close","target":"old.vendor.example:443","request_id":"req-old","time":"2026-07-06T01:04:00Z"}`,
+	)
+	report := recentJSON(t, "--log", log)
+	var got []string
+	for _, ev := range report.Events {
+		got = append(got, ev.ID+"="+ev.Outcome)
+	}
+	if want := "req-tun=allowed req-no=blocked req-ok=allowed"; strings.Join(got, " ") != want {
+		t.Fatalf("events = %v, want %s", got, want)
+	}
+	if report.SkippedLines != 1 {
+		t.Fatalf("skipped = %d, want 1", report.SkippedLines)
+	}
+	if s := report.Events[0].Summary; !strings.Contains(s, "not covered") {
+		t.Fatalf("an uninspected tunnel must say its contents are not covered: %q", s)
+	}
+	if blocked := recentJSON(t, "--log", log, "--blocked"); len(blocked.Events) != 1 || blocked.Events[0].ID != "req-no" {
+		t.Fatalf("--blocked = %+v", blocked.Events)
+	}
+
+	text, err := runExplainCmd(t, "event", "--log", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"BLOCKED", "AWS Access ID", "req-no", "web requests that went through Pipelock"} {
+		if !strings.Contains(text, want) {
+			t.Errorf("text missing %q:\n%s", want, text)
+		}
+	}
+}
+
+func TestExplainEventRecent_RefusalSurvivesLaterTraffic(t *testing.T) {
+	lines := []string{recentBlockedLine}
+	for i := range 500 {
+		lines = append(lines, fmt.Sprintf(`{"event":"forward_http","method":"GET","url":"http://docs.vendor.example","request_id":"req-%d"}`, i))
+	}
+	log := writeAuditLines(t, lines...)
+	if got := recentJSON(t, "--log", log, "--blocked", "--limit", "2"); len(got.Events) != 1 || got.Events[0].ID != "req-no" {
+		t.Fatalf("refusal lost behind later traffic: %+v", got.Events)
+	}
+	if got := recentJSON(t, "--log", log, "--limit", "2"); len(got.Events) != 2 || got.Events[0].ID != "req-499" {
+		t.Fatalf("latest = %+v", got.Events)
+	}
+}
+
+func TestExplainEventRecent_BlockPastLineCapStillReported(t *testing.T) {
+	lines := []string{`{"event":"tunnel_open","target":"api.vendor.example:443","request_id":"req-long"}`}
+	for range 500 {
+		lines = append(lines, `{"event":"intercept_http","request_id":"req-long"}`)
+	}
+	lines = append(lines, `{"event":"blocked","url":"https://api.vendor.example","scanner":"core_dlp","reason":"x","request_id":"req-long"}`)
+	got := recentJSON(t, "--log", writeAuditLines(t, lines...))
+	if len(got.Events) != 1 || got.Events[0].Outcome != explainEventOutcomeBlocked {
+		t.Fatalf("a late block must not read as allowed: %+v", got.Events)
+	}
+}
+
+func TestExplainEvent_LateWarningIsNotReportedAsAllowed(t *testing.T) {
+	lines := []string{`{"event":"tunnel_open","target":"api.vendor.example:443","request_id":"req-long"}`}
+	for range 500 {
+		lines = append(lines, `{"event":"intercept_http","request_id":"req-long","upstream_ms":1}`)
+	}
+	lines = append(lines, `{"event":"body_dlp","action":"warn","url":"https://api.vendor.example","request_id":"req-long"}`)
+	log := writeAuditLines(t, lines...)
+	if got := recentJSON(t, "--log", log).Events; len(got) != 1 || got[0].Outcome != explainEventOutcomeWarned {
+		t.Fatalf("list = %+v", got)
+	}
+	out, err := runExplainCmd(t, "event", "req-long", "--log", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Verdict: WARNED") || !strings.Contains(out, "* "+fmt.Sprint(len(lines))+". WARNED") {
+		t.Fatalf("late warning not reported and marked:\n%s", out)
+	}
+}
+
+func TestExplainEvent_BodySecretReasonShownOnlyForKnownPatterns(t *testing.T) {
+	for reason, want := range map[string]string{
+		"request body contains secret: AWS Access ID":          "Why:     request body contains secret: AWS Access ID\n",
+		"request body contains secret: hunter2":                "Why:     [redacted]\n",
+		"request body contains secret: AWS Access ID, hunter2": "Why:     [redacted]\n",
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, reason)
+		out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, line))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, want) || strings.Contains(out, "hunter2") {
+			t.Errorf("reason %q: want %q in\n%s", reason, want, out)
+		}
+	}
+}
+
+func TestExplainEventRecent_EmptyIsNotHealthy(t *testing.T) {
+	out, err := runExplainCmd(t, "event", "--log", writeAuditLines(t, `{"event":"startup"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "none recorded") || !strings.Contains(out, "do not assume Pipelock checked them") {
+		t.Fatalf("empty log output:\n%s", out)
+	}
+}
+
+// With allowed requests left out of the log, an empty list says nothing about
+// whether the agent is connected, so neither command may claim it does.
+func TestRecentActivity_AllowedRequestsNotLogged(t *testing.T) {
+	fx := newReceiptFixture(t, nil)
+	data, err := os.ReadFile(fx.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := strings.Replace(string(data), "logging:\n", "logging:\n  include_allowed: false\n", 1)
+	if err := os.WriteFile(fx.cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, run := range []func() (string, error){
+		func() (string, error) { return runExplainCmd(t, "event", "--config", fx.cfgPath) },
+		func() (string, error) { return runStatusCmd(t, "--config", fx.cfgPath) },
+	} {
+		out, err := run()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "does not record allowed requests") || strings.Contains(out, "do not assume") {
+			t.Errorf("claimed routing from a log that omits allowed requests:\n%s", out)
+		}
+	}
+}
+
+func TestExplainEventRecent_RedactsUntrustedLogText(t *testing.T) {
+	secret := "AKIA" + strings.Repeat("Q", 16)
+	line := fmt.Sprintf(`{"event":"blocked","url":"http://docs.vendor.example/?k=%s","request_id":"req-\u001b[31m","reason":"saw %s","scanner":"custom"}`, secret, secret)
+	out, err := runExplainCmd(t, "event", "--log", writeAuditLines(t, line))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, secret) || strings.Contains(out, "\x1b") {
+		t.Fatalf("raw log content reached the terminal:\n%q", out)
+	}
+}
+
+func TestExplainEvent_FlagCombinations(t *testing.T) {
+	log := writeAuditLines(t, recentBlockedLine)
+	for _, args := range [][]string{
+		{"event", "req-no", "--blocked"},
+		{"event", "req-no", "--limit", "3"},
+		{"event", "--save-receipt", "x.json"},
+		{"event", "--limit", "0"},
+		{"event", "--limit", "1001"},
+		{"event", "a", "b"},
+	} {
+		if out, err := runExplainCmd(t, append(args, "--log", log)...); err == nil {
+			t.Errorf("%v succeeded:\n%s", args, out)
+		}
+	}
+}
+
+// Only a refusal made on the request address, with nothing delivered under the
+// same id, supports "refused before being sent".
+func TestExplainEvent_NotSentClaim(t *testing.T) {
+	block := func(extra string) string {
+		return `{"event":"blocked","method":"GET","request_id":"r",` + extra + `}`
+	}
+	urlBlock := block(`"url":"http://a.vendor.example","scanner":"core_dlp","reason":"core DLP match: X (critical)"`)
+	for _, tc := range []struct {
+		name  string
+		lines []string
+		want  bool
+	}{
+		{"address refusal", []string{urlBlock}, true},
+		{"refusal inside an inspected tunnel", []string{`{"event":"tunnel_open","request_id":"r"}`, urlBlock, `{"event":"intercept_http","request_id":"r"}`}, true},
+		{"connect refusal", []string{`{"event":"blocked","method":"CONNECT","target":"10.0.0.1:443","request_id":"r","scanner":"core_ssrf","reason":"x"}`}, true},
+		{"request body refusal", []string{block(`"url":"https://a.vendor.example","scanner":"body_dlp","reason":"request body contains secret: AWS Access ID"`)}, true},
+		{"websocket body refusal", []string{block(`"url":"wss://a.vendor.example","scanner":"body_dlp","reason":"request body contains secret: AWS Access ID"`)}, false},
+		{"redirect replay body refusal", []string{block(`"url":"https://a.vendor.example","scanner":"body_dlp","reason":"redirect replay changes destination authority"`)}, false},
+		{"redirect hop", []string{block(`"url":"http://b.vendor.example","scanner":"ssrf","reason":"redirect from http://a.vendor.example blocked: x"`)}, false},
+		{"after a followed redirect", []string{`{"event":"redirect","request_id":"r"}`, urlBlock}, false},
+		{"after an intercepted request was sent", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":0}`, urlBlock}, false},
+		{"after delivered traffic", []string{`{"event":"forward_http","url":"http://a.vendor.example","request_id":"r"}`, urlBlock}, false},
+		{"response finding", []string{block(`"url":"http://a.vendor.example","scanner":"response_scan","reason":"x"`)}, false},
+		{"tool call", []string{block(`"tool":"send","scanner":"core_dlp","reason":"x"`)}, false},
+		{"warning", []string{`{"event":"anomaly","action":"warn","url":"http://a.vendor.example","scanner":"dlp","request_id":"r"}`}, false},
+		{"allowed", []string{`{"event":"allowed","url":"http://a.vendor.example","request_id":"r"}`}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, tc.lines...))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(out, "refused before being sent"); got != tc.want {
+				t.Fatalf("not-sent claim = %t, want %t:\n%s", got, tc.want, out)
+			}
+		})
+	}
+}
+
+func TestExplainEvent_InterceptTimingLineIsNotAnAllow(t *testing.T) {
+	out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, `{"event":"intercept_http","url":"https://a.vendor.example","status_code":403,"request_id":"r"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out, "Pipelock allowed") {
+		t.Fatalf("a timing line written on every exit path read as an allow:\n%s", out)
+	}
+}
+
+func TestExplainEvent_InspectedConnections(t *testing.T) {
+	const opened = `{"event":"anomaly","method":"CONNECT","target":"[redacted-url]","scanner":"tls_intercept","reason":"TLS MITM interception active","request_id":"r"}`
+	inner := func(extra string) string {
+		return `{"event":"intercept_http","method":"GET","url":"https://a.vendor.example","request_id":"r"` + extra + `}`
+	}
+	warn := `{"event":"body_dlp","action":"warn","method":"POST","url":"https://a.vendor.example","patterns":["AWS Access ID"],"request_id":"r"}`
+	for _, tc := range []struct {
+		name    string
+		lines   []string
+		outcome string
+		summary string
+	}{
+		{"sent upstream", []string{opened, inner(`,"upstream_ms":0.5`)}, explainEventOutcomeUnknown, "no final decision"},
+		{"response refusal omitted from log", []string{opened, inner(`,"status_code":403,"upstream_ms":0.5`)}, explainEventOutcomeUnknown, "no final decision"},
+		{"no upstream timing", []string{opened, inner(`,"status_code":502`)}, explainEventOutcomeUnknown, "no final decision"},
+		{"client rejected the certificate", []string{opened}, explainEventOutcomeUnknown, "may not trust Pipelock's certificate"},
+		{"flagged and let through", []string{opened, warn, inner(`,"upstream_ms":0.5`)}, explainEventOutcomeWarned, ""},
+		{"flagged after a plain tunnel", []string{`{"event":"tunnel_open","target":"a.vendor.example:443","request_id":"r"}`, warn}, explainEventOutcomeWarned, ""},
+		{"stopped after another request succeeded", []string{opened, inner(`,"upstream_ms":0.5`), `{"event":"blocked","method":"POST","url":"https://a.vendor.example","scanner":"body_dlp","reason":"request body contains secret: AWS Access ID","request_id":"r"}`}, explainEventOutcomeBlocked, "secret: AWS Access ID"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := recentJSON(t, "--log", writeAuditLines(t, tc.lines...)).Events
+			if len(got) != 1 || got[0].Outcome != tc.outcome || !strings.Contains(got[0].Summary, tc.summary) {
+				t.Fatalf("got %+v, want %s / %q", got, tc.outcome, tc.summary)
+			}
+		})
+	}
+}
+
+type receiptFixture struct {
+	cfgPath, logPath, dir, keyHex string
+}
+
+// newReceiptFixture records real signed decisions and matching audit lines.
+func newReceiptFixture(t *testing.T, emits []receipt.EmitOpts, auditLines ...string) receiptFixture {
+	t.Helper()
+	root := t.TempDir()
+	pub, priv, err := signing.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPath := filepath.Join(root, "recorder.key")
+	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.SavePublicKeyHexFromPrivateKey(priv, keyPath+".pub", 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dir := filepath.Join(root, "recorder")
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: priv, ConfigHash: "cfg"})
+	for _, opts := range emits {
+		opts.Transport, opts.Method, opts.Target = "forward", "GET", "http://docs.vendor.example"
+		if err := emitter.Emit(opts); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	logPath := filepath.Join(root, "audit.jsonl")
+	if err := os.WriteFile(logPath, []byte(strings.Join(auditLines, "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(root, "pipelock.yaml")
+	body := fmt.Sprintf("mode: balanced\nlogging:\n  output: both\n  file: %q\nflight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", logPath, dir, keyPath)
+	if err := os.WriteFile(cfgPath, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return receiptFixture{cfgPath: cfgPath, logPath: logPath, dir: dir, keyHex: fmt.Sprintf("%x", []byte(pub))}
+}
+
+func TestExplainEvent_SaveReceiptRoundTrip(t *testing.T) {
+	fx := newReceiptFixture(t, []receipt.EmitOpts{
+		{ActionID: "act-other", RequestID: "req-other", Verdict: config.ActionAllow},
+		{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"},
+	}, recentBlockedLine)
+	out := filepath.Join(t.TempDir(), "event.json")
+	text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
+	if err != nil {
+		t.Fatalf("%v\n%s", err, text)
+	}
+	if want := "pipelock verify-receipt " + cliutil.QuoteCommandArg(out, "linux") + " --key " + fx.keyHex; !strings.Contains(text, want) {
+		t.Fatalf("missing check command %q:\n%s", want, text)
+	}
+	data, err := os.ReadFile(filepath.Clean(out))
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved, err := receipt.Unmarshal(data)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if saved.ActionRecord.ActionID != "act-no" {
+		t.Fatalf("saved %s", saved.ActionRecord.ActionID)
+	}
+	if err := receipt.VerifyWithKey(saved, fx.keyHex); err != nil {
+		t.Fatal(err)
+	}
+	saved.ActionRecord.Verdict = config.ActionAllow
+	if receipt.VerifyWithKey(saved, fx.keyHex) == nil {
+		t.Fatal("altered record verified")
+	}
+	// An existing file is evidence someone kept; never overwrite it.
+	if _, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("second save err = %v, want exists", err)
+	}
+}
+
+func TestExplainEvent_SaveReceiptRefusals(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	noAction := strings.Replace(recentBlockedLine, `"action_id":"act-no",`, "", 1)
+	for _, tc := range []struct {
+		name  string
+		emits []receipt.EmitOpts
+		line  string
+		setup func(*testing.T, receiptFixture)
+		want  string
+	}{
+		{name: "no signed record", emits: []receipt.EmitOpts{{ActionID: "act-x", RequestID: "req-x", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
+		{name: "action id never falls back to request id", emits: []receipt.EmitOpts{{ActionID: "act-x", RequestID: "req-no", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
+		{name: "several decisions share the id", emits: []receipt.EmitOpts{block, {ActionID: "act-2", RequestID: "req-no", Verdict: config.ActionBlock}}, line: noAction, want: "2 signed decisions"},
+		{name: "record disagrees with the log", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionAllow}}, line: recentBlockedLine, want: "nothing was saved"},
+		{name: "signed action belongs to a different request", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-other", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
+		{name: "timing is not a verdict", emits: []receipt.EmitOpts{{ActionID: "act-yes", RequestID: "req-no", Verdict: config.ActionAllow}}, line: `{"event":"intercept_http","url":"https://a.vendor.example","request_id":"req-no","upstream_ms":0}`, want: "no final audit decision"},
+		{name: "different signer", emits: []receipt.EmitOpts{block}, line: recentBlockedLine, want: "does not verify", setup: func(t *testing.T, fx receiptFixture) {
+			_, priv, err := signing.GenerateKeyPair()
+			if err != nil {
+				t.Fatal(err)
+			}
+			pubPath := filepath.Join(filepath.Dir(fx.cfgPath), "recorder.key.pub")
+			if err := os.Remove(pubPath); err != nil {
+				t.Fatal(err)
+			}
+			if err := signing.SavePublicKeyHexFromPrivateKey(priv, pubPath, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "public key missing", emits: []receipt.EmitOpts{block}, line: recentBlockedLine, want: "public key", setup: func(t *testing.T, fx receiptFixture) {
+			if err := os.Remove(filepath.Join(filepath.Dir(fx.cfgPath), "recorder.key.pub")); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newReceiptFixture(t, tc.emits, tc.line)
+			if tc.setup != nil {
+				tc.setup(t, fx)
+			}
+			out := filepath.Join(t.TempDir(), "event.json")
+			text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, text)
+			}
+			if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("a refused export left a file: %v", statErr)
+			}
+		})
+	}
+	if _, err := runExplainCmd(t, "event", "req-no", "--log", writeAuditLines(t, recentBlockedLine), "--save-receipt", filepath.Join(t.TempDir(), "x")); err == nil || !strings.Contains(err.Error(), "no flight_recorder") {
+		t.Fatalf("recorder off: err = %v", err)
+	}
+}
+
+func TestReadOnlyCommandsDescribeSavedConfig(t *testing.T) {
+	fx := newReceiptFixture(t, nil, recentAllowedLine)
+	prev := resolveInspectionConfig
+	t.Cleanup(func() { resolveInspectionConfig = prev })
+	resolveInspectionConfig = func(path string) (string, error) {
+		if path != "" {
+			return path, nil
+		}
+		return fx.cfgPath, nil
+	}
+	out, err := runStatusCmd(t)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{"Config:  " + fx.cfgPath, "Last request: ", "ALLOWED GET http://docs.vendor.example", "does not check that Pipelock is running"} {
+		if !strings.Contains(out, want) {
+			t.Errorf("status missing %q:\n%s", want, out)
+		}
+	}
+	out, err = runStatusCmd(t, "--config", fx.cfgPath)
+	if want := "pipelock explain event --config " + cliutil.QuoteCommandArg(fx.cfgPath, runtime.GOOS); err != nil || !strings.Contains(out, want) {
+		t.Fatalf("status follow-up must use the named config: %v\n%s", err, out)
+	}
+	if out, err := runExplainCmd(t, "event"); err != nil || !strings.Contains(out, "req-ok") {
+		t.Fatalf("explain event: %v\n%s", err, out)
+	}
+
+	if err := os.WriteFile(fx.logPath, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runStatusCmd(t); err != nil || !strings.Contains(out, "none recorded") {
+		t.Fatalf("status with an empty log: %v\n%s", err, out)
+	}
+
+	// An unusable saved config must not turn into a built-in defaults report.
+	resolveInspectionConfig = func(string) (string, error) { return "", errors.New("cannot be read") }
+	if out, err := runStatusCmd(t); err == nil {
+		t.Fatalf("status hid an unusable saved config:\n%s", out)
+	}
+	if out, err := runExplainCmd(t, "event"); err == nil {
+		t.Fatalf("explain event hid an unusable saved config:\n%s", out)
+	}
+	// Naming the log is enough to read it, with a notice about the config.
+	log := writeAuditLines(t, recentBlockedLine)
+	for _, args := range [][]string{{"event", "--log", log}, {"event", "req-no", "--log", log}, {"event", "--json", "--log", log}, {"event", "req-no", "--json", "--log", log}} {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") || !strings.Contains(out, "only the built-in redaction rules were applied to this log") {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+	if out, err := runExplainCmd(t, "event", "req-no", "--log", log, "--save-receipt", filepath.Join(t.TempDir(), "x")); err == nil {
+		t.Fatalf("exported a receipt without the config that names the recorder:\n%s", out)
+	}
+}
+
+func TestExplainEventRecent_ExplicitLogInFollowUpCommands(t *testing.T) {
+	log := writeAuditLines(t, recentAllowedLine)
+	out, err := runExplainCmd(t, "event", "--log", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"pipelock explain event ID", "pipelock explain event --blocked"} {
+		want := command + " --log " + cliutil.QuoteCommandArg(log, runtime.GOOS)
+		if !strings.Contains(out, want) {
+			t.Errorf("missing follow-up command %q", want)
+		}
+	}
+}
+
+func TestExplainEvent_ProducerTimingWithBlockLoggingOff(t *testing.T) {
+	var log bytes.Buffer
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, false, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect, err := audit.NewConnectLogContext("api.vendor.example:443", "192.0.2.1", "req-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "req-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogAnomaly(connect, "tls_intercept", "TLS MITM interception active", 0)
+	logger.LogBlocked(request, "tls_response_blocked", "response could not be scanned")
+	logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusForbidden, ReachedUpstream: true})
+
+	report := recentJSON(t, "--log", writeAuditLines(t, log.String()))
+	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeUnknown ||
+		!strings.Contains(report.Events[0].Summary, "request sent upstream; no final decision recorded") {
+		t.Fatalf("unexpected recent events: %+v", report.Events)
+	}
+}
+
+func TestExplainEvent_PlainWebSocketConnection(t *testing.T) {
+	log := writeAuditLines(t, `{"event":"ws_open","target":"ws://api.vendor.example","request_id":"req-ws"}`)
+	report := recentJSON(t, "--log", log)
+	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeAllowed ||
+		strings.Contains(report.Events[0].Summary, "encrypted") {
+		t.Fatalf("incorrect WebSocket summary: %+v", report.Events)
+	}
+	out, err := runExplainCmd(t, "event", "req-ws", "--log", log)
+	if err != nil || !strings.Contains(out, "Pipelock allowed a WebSocket connection") {
+		t.Fatalf("incorrect WebSocket report: %v\n%s", err, out)
+	}
+}
+
+// A long connection can fall out of the first pass and return with one late
+// line. The list must still show the finding the full lookup shows.
+func TestExplainEventRecent_AgreesWithLookupAfterEviction(t *testing.T) {
+	for _, tc := range []struct{ name, finding, want string }{
+		{"stopped", `{"event":"blocked","url":"https://api.vendor.example","scanner":"core_dlp","reason":"x","request_id":"req-long"}`, explainEventOutcomeBlocked},
+		{"flagged", `{"event":"body_dlp","action":"warn","url":"https://api.vendor.example","request_id":"req-long"}`, explainEventOutcomeWarned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{tc.finding}
+			for i := range 200 {
+				lines = append(lines, fmt.Sprintf(`{"event":"forward_http","method":"GET","url":"http://docs.vendor.example","request_id":"req-%d"}`, i))
+			}
+			lines = append(lines, `{"event":"intercept_http","url":"https://api.vendor.example","upstream_ms":1,"request_id":"req-long"}`)
+			log := writeAuditLines(t, lines...)
+			found := false
+			for _, ev := range recentJSON(t, "--log", log, "--limit", "2").Events {
+				if ev.ID == "req-long" {
+					found = true
+					if ev.Outcome != tc.want {
+						t.Errorf("list outcome = %s, want %s", ev.Outcome, tc.want)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("the request that just returned is not listed, so the case is not exercised")
+			}
+			out, err := runExplainCmd(t, "event", "req-long", "--log", log)
+			if err != nil || !strings.Contains(out, "Verdict: "+strings.ToUpper(tc.want)) {
+				t.Fatalf("lookup: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestExplainEventRecent_InspectedRequestReadsAsSent(t *testing.T) {
+	log := writeAuditLines(t, `{"event":"anomaly","scanner":"tls_intercept","reason":"x","request_id":"r"}`, `{"event":"intercept_http","method":"GET","url":"https://a.vendor.example","upstream_ms":1,"request_id":"r"}`)
+	list, err := runExplainCmd(t, "event", "--log", log)
+	if err != nil || !strings.Contains(list, "SENT ") || strings.Contains(list, "ALLOWED") {
+		t.Fatalf("list: %v\n%s", err, list)
+	}
+	one, err := runExplainCmd(t, "event", "r", "--log", log)
+	if err != nil || !strings.Contains(one, "Pipelock sent a request to https://a.vendor.example. The log records no final decision") {
+		t.Fatalf("lookup: %v\n%s", err, one)
+	}
+}
+
+func TestExplainEventRecent_InvalidTimingIsNotSent(t *testing.T) {
+	for _, timing := range []string{"null", `"1"`, "-1"} {
+		log := writeAuditLines(t, `{"event":"intercept_http","request_id":"r","upstream_ms":`+timing+"}")
+		report := recentJSON(t, "--log", log)
+		if len(report.Events) != 1 || report.Events[0].Sent || report.Events[0].Outcome != explainEventOutcomeUnknown {
+			t.Errorf("upstream_ms=%s: %+v", timing, report.Events)
+		}
+	}
+}
+
+type changingAuditLog struct {
+	*strings.Reader
+	next string
+}
+
+func (r *changingAuditLog) Seek(offset int64, whence int) (int64, error) {
+	if offset == 0 && whence == io.SeekStart {
+		r.Reset(r.next)
+	}
+	return r.Reader.Seek(offset, whence)
+}
+
+func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
+	old := recentBlockedLine + "\n"
+	newLine := recentAllowedLine + "\n"
+	sanitizer, err := newExplainEventSanitizer(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("append", func(t *testing.T) {
+		r := &changingAuditLog{strings.NewReader(old), old + newLine}
+		events, _, err := scanRecentEvents(r, 2, false, sanitizer)
+		if err != nil || len(events) != 1 || events[0].Outcome != explainEventOutcomeBlocked {
+			t.Fatalf("events=%+v err=%v", events, err)
+		}
+	})
+	t.Run("rewrite with same ID", func(t *testing.T) {
+		replacement := strings.Replace(newLine, "req-ok", "req-no", 1)
+		// Preserve the original length so a size check alone cannot detect it.
+		replacement = strings.TrimSpace(replacement)
+		replacement += strings.Repeat(" ", len(old)-len(replacement)-1) + "\n"
+		r := &changingAuditLog{strings.NewReader(old), replacement}
+		events, _, err := scanRecentEvents(r, 2, true, sanitizer)
+		if err == nil || !strings.Contains(err.Error(), "audit log changed") || len(events) != 0 {
+			t.Fatalf("events=%+v err=%v", events, err)
+		}
+	})
+}
+
+// Selection and trimming use one rule: the latest refusal with --blocked, and
+// the latest activity otherwise. Later unrelated lines must not displace them.
+func TestExplainEventRecent_RanksByLatestRelevantLine(t *testing.T) {
+	block := func(id string) string {
+		return fmt.Sprintf(`{"event":"blocked","url":"https://a.vendor.example","scanner":"core_dlp","reason":"x","request_id":%q}`, id)
+	}
+	lines := []string{
+		block("a"), block("b"), block("c"),
+		`{"event":"tunnel_close","request_id":"a"}`, `{"event":"intercept_http","upstream_ms":1,"request_id":"b"}`,
+	}
+	for i := range 100 {
+		lines = append(lines, fmt.Sprintf(`{"event":"forward_http","url":"http://docs.vendor.example","request_id":"req-%d"}`, i))
+	}
+	lines = append(lines, `{"event":"tunnel_close","request_id":"a"}`)
+	log := writeAuditLines(t, lines...)
+	ids := func(args ...string) string {
+		var got []string
+		for _, ev := range recentJSON(t, append([]string{"--log", log}, args...)...).Events {
+			got = append(got, ev.ID)
+		}
+		return strings.Join(got, " ")
+	}
+	if got := ids("--blocked", "--limit", "1"); got != "c" {
+		t.Errorf("latest refusal = %q, want c", got)
+	}
+	if got := ids("--blocked", "--limit", "3"); got != "c b a" {
+		t.Errorf("refusals = %q, want c b a", got)
+	}
+	if got := ids("--limit", "2"); got != "req-99 req-98" {
+		t.Errorf("latest = %q, want req-99 req-98", got)
+	}
+
+	// A new refusal on an old id makes it the latest again.
+	log = writeAuditLines(t, append(lines, block("a"))...)
+	if got := ids("--blocked", "--limit", "2"); got != "a c" {
+		t.Errorf("after a new refusal = %q, want a c", got)
+	}
+}
+
+func TestStatus_ReportsUnreadableAuditLines(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lines []string
+		want  string
+	}{
+		"nothing readable": {[]string{"{broken", "also broken"}, "Last request: unknown; 2 audit log line(s) could not be read"},
+		"some readable":    {[]string{recentAllowedLine, "{broken"}, "note: 1 audit log line(s) could not be read, so a newer request may be missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newReceiptFixture(t, nil, tc.lines...)
+			out, err := runStatusCmd(t, "--config", fx.cfgPath)
+			if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, "none recorded") {
+				t.Fatalf("err = %v, want %q in\n%s", err, tc.want, out)
+			}
+			// JSON readers get the same warning as the text.
+			out, err = runStatusCmd(t, "--config", fx.cfgPath, "--json")
+			var report statusReport
+			if err != nil || json.Unmarshal([]byte(out), &report) != nil || !strings.Contains(tc.want, report.LastRequestNote) || report.LastRequestNote == "" ||
+				strings.Contains(tc.want, "may be missing") != strings.Contains(report.LastRequestNote, "may be missing") {
+				t.Fatalf("err = %v, JSON note = %q, want the note in %q", err, report.LastRequestNote, tc.want)
+			}
+		})
+	}
+}
+
+func TestExplainEventRecent_UnreadableLogIsNotEmpty(t *testing.T) {
+	out, err := runExplainCmd(t, "event", "--log", writeAuditLines(t, "{broken"))
+	if err != nil || strings.Contains(out, "none recorded") || !strings.Contains(out, "unknown; nothing readable") {
+		t.Fatalf("err = %v\n%s", err, out)
+	}
+}
+
+// An action id lookup reads one line, so it must not claim nothing was sent,
+// whether or not the request had already been delivered.
+func TestExplainEvent_ActionIDLookupMakesNoSendClaim(t *testing.T) {
+	block := `{"event":"blocked","method":"GET","url":"http://a.vendor.example","scanner":"core_dlp","reason":"x","request_id":"r","action_id":"act","event_id":"ev"}`
+	log := writeAuditLines(t, `{"event":"forward_http","url":"http://a.vendor.example","request_id":"r"}`, block)
+	for _, id := range []string{"act", "ev", "r"} {
+		out, err := runExplainCmd(t, "event", id, "--log", log)
+		if err != nil || strings.Contains(out, "refused before being sent") {
+			t.Errorf("%s: err = %v\n%s", id, err, out)
+		}
+	}
+}
+
+// On a shared install the config can name a license the caller cannot read.
+// Looking up an event does not need it; status reports on it, so it stops.
+func TestSavedConfigWithUnreadableLicense(t *testing.T) {
+	fx := newReceiptFixture(t, []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock}}, recentBlockedLine)
+	data, err := os.ReadFile(fx.cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	data = append(data, []byte("license_file: "+filepath.Join(t.TempDir(), "service-owned.token")+"\n")...)
+	if err := os.WriteFile(fx.cfgPath, data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := resolveInspectionConfig
+	t.Cleanup(func() { resolveInspectionConfig = prev })
+	resolveInspectionConfig = func(path string) (string, error) {
+		if path != "" {
+			return path, nil
+		}
+		return fx.cfgPath, nil
+	}
+	for _, args := range [][]string{{"event"}, {"event", "req-no", "--save-receipt", filepath.Join(t.TempDir(), "e.json")}} {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
+	}
+	if out, err := runStatusCmd(t); err == nil || !strings.Contains(err.Error(), "pass --config") || !strings.Contains(err.Error(), fx.cfgPath) {
+		t.Errorf("status err = %v\n%s", err, out)
+	}
+	if _, err := runStatusCmd(t, "--config", fx.cfgPath); err == nil || strings.Contains(err.Error(), "was found") {
+		t.Errorf("status with a named config: err = %v", err)
+	}
+}
+
+// A saved config that does not parse must not stop someone reading a log they
+// named, but naming that config or exporting a record still fails.
+func TestExplainEvent_ExplicitLogWithBrokenSavedConfig(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "pipelock.yaml")
+	const invalidConfigValue = "sample7"
+	if err := os.WriteFile(broken, []byte("enforce: "+invalidConfigValue+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := resolveInspectionConfig
+	t.Cleanup(func() { resolveInspectionConfig = prev })
+	resolveInspectionConfig = func(path string) (string, error) {
+		if path != "" {
+			return path, nil
+		}
+		return broken, nil
+	}
+	log := writeAuditLines(t, recentBlockedLine)
+	for _, args := range [][]string{{"event", "req-no", "--log", log}, {"event", "--json", "--log", log}} {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "only the built-in redaction rules") || strings.Contains(out, invalidConfigValue) {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
+	}
+	for _, args := range [][]string{
+		{"event"},
+		{"event", "req-no", "--log", log, "--config", broken},
+		{"event", "req-no", "--log", log, "--save-receipt", filepath.Join(t.TempDir(), "x")},
+	} {
+		if out, err := runExplainCmd(t, args...); err == nil {
+			t.Errorf("%v hid a broken config:\n%s", args, out)
+		}
+	}
+}
+
+// A proxy killed mid-write leaves a torn session behind. It must not stop the
+// export of a record found elsewhere by its own action id.
+func TestExplainEvent_SaveReceiptWithDamagedOtherSession(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	noAction := strings.Replace(recentBlockedLine, `"action_id":"act-no",`, "", 1)
+	missing := strings.Replace(recentBlockedLine, "act-no", "act-gone", 1)
+	for _, tc := range []struct{ name, line, want string }{
+		{"action id finds its record", recentBlockedLine, ""},
+		{"request id alone cannot rule out another decision", noAction, "read recorder session"},
+		{"a record that is not found says what was unread", missing, "could not be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newReceiptFixture(t, []receipt.EmitOpts{block}, tc.line)
+			shards, err := filepath.Glob(filepath.Join(fx.dir, "evidence-*.jsonl"))
+			if err != nil || len(shards) == 0 {
+				t.Fatalf("shards = %v, err = %v", shards, err)
+			}
+			data, err := os.ReadFile(filepath.Clean(shards[0]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			torn := data[:len(data)-len(data)/8]
+			if err := os.WriteFile(filepath.Join(fx.dir, "evidence-proxy.run."+strings.Repeat("a", 32)+"-0.jsonl"), torn, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(t.TempDir(), "e.json")
+			text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
+			if tc.want == "" {
+				if err != nil || !strings.Contains(text, "1 other recorder session(s) could not be read") {
+					t.Fatalf("err = %v\n%s", err, text)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, text)
+			}
+			if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+				t.Error("a refused export left a file")
+			}
+		})
+	}
+}
+
+// A running proxy keeps writing while an operator exports one record.
+func TestExplainEvent_SaveReceiptWhileProxyWrites(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	noAction := strings.Replace(recentBlockedLine, `"action_id":"act-no",`, "", 1)
+	for _, tc := range []struct {
+		name, line string
+		// otherWrites is how many session reads are followed by a write to
+		// another session; ownChanges is how many reads find their own changed.
+		otherWrites, ownChanges int
+		want                    string
+	}{
+		{"another session never stops changing", recentBlockedLine, 1000, 0, ""},
+		{"own session changes once", recentBlockedLine, 0, 1, ""},
+		{"own session never stops changing", recentBlockedLine, 0, 1000, "try again"},
+		{"request id alone, one write", noAction, 1, 0, ""},
+		{"request id alone, never stops changing", noAction, 1000, 0, "try again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newReceiptFixture(t, []receipt.EmitOpts{block}, tc.line)
+			prev := extractSessionReceipts
+			t.Cleanup(func() { extractSessionReceipts = prev })
+			reads := 0
+			extractSessionReceipts = func(dir, session string) ([]receipt.Receipt, error) {
+				reads++
+				if reads <= tc.ownChanges {
+					return nil, fmt.Errorf("read: %w", recorder.ErrEvidenceChanged)
+				}
+				receipts, err := prev(dir, session)
+				if reads <= tc.otherWrites {
+					// An empty shard is a new session that has no entries yet.
+					name := fmt.Sprintf("evidence-proxy.run.%032x-0.jsonl", reads)
+					if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return receipts, err
+			}
+			out := filepath.Join(t.TempDir(), "e.json")
+			text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("%v\n%s", err, text)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, text)
+			}
+			if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+				t.Error("a refused export left a file")
+			}
+		})
+	}
+}
+
+// The printed check command must work for every name the export accepts.
+func TestExplainEvent_SaveReceiptOutputNames(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	fx := newReceiptFixture(t, []receipt.EmitOpts{block}, recentBlockedLine)
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"event.jsonl", "event.JSONL"} {
+		if _, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", name); err == nil || !strings.Contains(err.Error(), "whole chain") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: a refused export left a file", name)
+		}
+	}
+	text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt=-e.json")
+	want := "verify-receipt " + cliutil.QuoteCommandArg("."+string(filepath.Separator)+"-e.json", runtime.GOOS)
+	if err != nil || !strings.Contains(text, want) {
+		t.Errorf("err = %v, want %q\n%s", err, want, text)
+	}
+}
+
+func TestExplainEvent_RejectsUnsafeDLPSecretsFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows uses ACLs rather than permission bits")
+	}
+	dir := t.TempDir()
+	secrets := filepath.Join(dir, "secrets.txt")
+	if err := os.WriteFile(secrets, []byte("local-test-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "pipelock.yaml")
+	if err := os.WriteFile(cfg, []byte("dlp:\n  secrets_file: secrets.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := writeAuditLines(t, recentBlockedLine)
+	args := []string{"event", "req-no", "--log", log, "--config", cfg}
+	if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") {
+		t.Fatalf("with private secrets file: err = %v\n%s", err, out)
+	}
+	worldReadableMode := os.FileMode(0o600 | 0o044)
+	if err := os.Chmod(secrets, worldReadableMode); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runExplainCmd(t, args...); err == nil || !strings.Contains(err.Error(), "unsafe permissions") || out != "" {
+		t.Fatalf("with unsafe secrets file: err = %v\n%s", err, out)
+	}
+}
+
+// The config supplies the redaction rules, so a lookup must refuse any setting
+// the proxy would refuse, not only the ones checked by hand.
+func TestExplainEvent_RejectsInvalidRedactionSettings(t *testing.T) {
+	log := writeAuditLines(t, recentBlockedLine)
+	for name, body := range map[string]string{
+		"seed detector length no phrase has": "seed_phrase_detection:\n  enabled: true\n  min_words: 30\n",
+		"unknown mode":                       "mode: not-a-mode\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := runExplainCmd(t, "event", "req-no", "--log", log, "--config", cfg); err == nil || out != "" {
+				t.Fatalf("read a log with invalid settings: err = %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestExplainEvent_PlainReasons(t *testing.T) {
+	for scannerName, want := range map[string]string{
+		"ssrf_metadata":     "cloud credential service address",
+		"ssrf":              "private or internal network address",
+		"core_ssrf":         "private or internal network address",
+		"blocklist":         "destination is on the blocklist",
+		"allowlist":         "destination is not on the allowlist",
+		"ratelimit":         "too many requests in a short time",
+		"subdomain_entropy": "address contains random-looking text",
+		"some_new_scanner":  "why it was refused",
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","method":"GET","url":"http://a.vendor.example","scanner":%q,"reason":"why it was refused","request_id":"r"}`, scannerName)
+		if got := recentJSON(t, "--log", writeAuditLines(t, line)).Events; len(got) != 1 || got[0].Summary != want {
+			t.Errorf("%s: %+v, want %q", scannerName, got, want)
+		}
+	}
+	line := `{"event":"blocked","request_id":"r"}`
+	out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, line))
+	if err != nil || !strings.Contains(out, "Pipelock stopped a request to an unrecorded destination: no reason recorded.") {
+		t.Errorf("sparse record: %v\n%s", err, out)
+	}
+}

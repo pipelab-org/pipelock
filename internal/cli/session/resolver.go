@@ -9,7 +9,9 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
@@ -127,7 +129,7 @@ func resolveEndpoint(flags *rootFlags, deps resolverDeps) (endpoint, error) {
 
 // resolveConfigPath returns the best-effort path to the active pipelock
 // config file. Checks (in order): explicit flag, PIPELOCK_CONFIG env,
-// ~/.config/pipelock/pipelock.yaml, /etc/pipelock/pipelock.yaml.
+// ~/.config/pipelock/pipelock.yaml, /etc/pipelock/pipelock.yaml (not on Windows).
 // Returns empty string when no candidate exists - the caller decides
 // whether that is an error.
 func resolveConfigPath(explicit string, userHomeDir func() (string, error), stat func(string) (os.FileInfo, error), getenv func(string) string) string {
@@ -145,9 +147,10 @@ func resolveConfigPath(explicit string, userHomeDir func() (string, error), stat
 			}
 		}
 	}
-	const systemWide = "/etc/pipelock/pipelock.yaml"
-	if _, err := stat(systemWide); err == nil {
-		return systemWide
+	if systemWide := cliutil.SystemConfigPath(runtime.GOOS); systemWide != "" {
+		if _, err := stat(systemWide); err == nil {
+			return systemWide
+		}
 	}
 	return ""
 }
