@@ -188,8 +188,11 @@ func (f *sizeExemptResponseReadError) Error() string {
 	return f.Reason
 }
 
+// sizeExemptScanBudget retains the per-handler immediate exemption quota.
+// Buffered reads across all handlers draw from the same process allowance.
 type sizeExemptScanBudget struct {
 	inflightBytes atomic.Int64
+	responses     *responseQueue
 }
 
 type readCloserWithClose struct {
@@ -268,6 +271,11 @@ func (b *sizeExemptScanBudget) reserveSizeExemptScanBytes(bytesToReserve, limit 
 			return true
 		}
 	}
+}
+
+// hasQuota reports whether size more bytes fit right now, without holding them.
+func (b *sizeExemptScanBudget) hasQuota(size int64, inflightMaxBytes int) bool {
+	return b.inflightBytes.Load() <= sizeExemptScanInflightLimit(inflightMaxBytes)-size
 }
 
 func (b *sizeExemptScanBudget) releaseSizeExemptScanBytes(bytesToRelease int64) {

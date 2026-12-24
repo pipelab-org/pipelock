@@ -2884,11 +2884,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// A scanned SSE stream records "complete" on success. Its failed final
 	// flush keeps the SSE cancellation reason a mid-stream departure records.
 	sseDelivered := false
+	bufferedFlushed := false
 	defer func() {
 		aborted := recover()
 		var flushErr error
 		if p.legacyReceiptsRequired(cfg) && aborted == nil {
-			flushErr = flushResponseBeforeOutcome(w, r, cfg)
+			if !bufferedFlushed {
+				flushErr = flushResponseBeforeOutcome(w, r, cfg)
+			}
 			if flushErr != nil && outcomeReasonClaimsDelivery(outcomeReason, config.ActionAllow) {
 				outcomeReason, outcomeBytes = flushFailureReason(outcomeReason), -1
 				if sseDelivered {
@@ -3308,7 +3311,25 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		// truncated-then-forwarded: that would emit an apparently-successful,
 		// scanned response that is not the upstream response (corrupted JSON /
 		// HTML / model output), which violates fail-closed in spirit.
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1))
+		var memory responseLease
+		defer memory.release()
+		refuseResponseMemory := func() {
+			p.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+			p.metrics.RecordBlocked(fwdRespHost, responseMemoryLayer, time.Since(start), agentLabel)
+			emitForwardReceipt(withForwardRedaction(forwardBlockReceiptOpts(ForwardBlockReceiptInput{
+				ActionID: actionID, RequestID: requestID, Agent: agent, Method: r.Method,
+				Target: targetURL, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Taint: forwardTaint,
+			})))
+			info := responseMemoryInfo(r.Method).WithRequestID(requestID)
+			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
+			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+			outcomeReason = responseMemoryLayer
+		}
+		respBody, readErr := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			refuseResponseMemory()
+			return
+		}
 		bufferedBudgetTruncated := false
 		if readErr != nil {
 			logRequestFailure(r.Context(), p.logger, actx, readErr)
@@ -3330,7 +3351,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxBytes && !budgetLimited && !structuredEncodingBlocked && !fwdRespSizeExempt {
-			full, inspection, release := p.sizeExemptScanBudget.readStructuredResponse(r.Context(), respBody, resp.Body, cfg, maxBytes)
+			full, inspection, release, admissionErr := p.sizeExemptScanBudget.readStructuredAdmitted(r.Context(), respBody, resp.Body, cfg, maxBytes, &memory)
+			if errors.Is(admissionErr, errResponseMemory) {
+				refuseResponseMemory()
+				return
+			}
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), p.logger, actx, r.Context().Err())
 				if !p.v3ReceiptsEnabled() {
@@ -3369,6 +3394,21 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				// the post-write budget_truncated anomaly log fire as before.
 				respBody = respBody[:maxBytes]
 				bufferedBudgetTruncated = true
+				if err := memory.scan(r.Context(), maxBytes); err != nil {
+					if requestClientCanceled(r.Context()) {
+						logRequestFailure(r.Context(), p.logger, actx, err)
+						if !p.v3ReceiptsEnabled() {
+							emitForwardAllowReceipt()
+						}
+						writeClientCanceled(w)
+						outcomeStatus = strconv.Itoa(resp.StatusCode)
+						outcomeBytes = -1
+						outcomeReason = httpstream.Cancelled
+						return
+					}
+					refuseResponseMemory()
+					return
+				}
 			} else {
 				// Could not fully inspect the response within the configured
 				// scan cap - block fail-closed, matching intercept/reverse.
@@ -3413,7 +3453,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						}
 						copyResponseHeaders(w.Header(), resp.Header)
 						w.WriteHeader(resp.StatusCode)
-						written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
+						written, copyErr := httpstream.Copy(memory.deliver(w, r, cfg), memory.passthrough(respBody, resp.Body))
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = written
 						if copyErr != nil {
@@ -3453,8 +3493,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 					}
 					var scanFailure *sizeExemptResponseReadError
 					var releaseSizeExemptScan sizeExemptScanRelease
-					respBody, releaseSizeExemptScan, scanFailure = p.sizeExemptScanBudget.readBoundedSizeExemptResponse(fwdRespHost, respBody, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(cfg, resp.Header, false))
+					respBody, releaseSizeExemptScan, scanFailure = p.sizeExemptScanBudget.readSizeExemptAdmitted(r.Context(), fwdRespHost, respBody, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(cfg, resp.Header, false), &memory)
 					if scanFailure != nil {
+						if errors.Is(scanFailure.Err, errResponseMemory) {
+							refuseResponseMemory()
+							return
+						}
 						if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 							logRequestFailure(r.Context(), p.logger, actx, scanFailure.Err)
 							if !p.v3ReceiptsEnabled() {
@@ -3928,6 +3972,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 		} // end ResponseScanningEnabled
 
+		delivery := memory.deliver(w, r, cfg)
 		// Scan passed - now copy upstream headers and write response.
 		copyResponseHeaders(w.Header(), resp.Header)
 		// The final buffered representation has a known length (including any
@@ -3942,11 +3987,38 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(respBody)))
 		}
 		w.WriteHeader(resp.StatusCode)
-		n, _ := w.Write(respBody)
+		n, deliveryErr := delivery.Write(respBody)
 		written := int64(n)
 
 		sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 		_ = resolved.Budget.RecordBytes(written)
+
+		outcomeStatus = strconv.Itoa(resp.StatusCode)
+		outcomeBytes = written
+		if memory.held > 0 {
+			// A successful Write may leave bytes buffered in net/http.
+			// Observe the flush before releasing the body or awarding clean credit.
+			if deliveryErr == nil {
+				deliveryErr = memory.flush(w, r, cfg)
+				bufferedFlushed = deliveryErr == nil
+			}
+			if deliveryErr != nil {
+				outcomeBytes = -1 // some of it may still sit in net/http's buffer
+				// The request was allowed and sent, whatever the client received.
+				duration := time.Since(start)
+				p.metrics.RecordAllowed(duration, agentLabel)
+				p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
+				if !p.v3ReceiptsEnabled() {
+					emitForwardAllowReceipt()
+				}
+				outcomeReason = httpstream.Cancelled
+				if isNativeCapacityStop(context.Cause(r.Context())) {
+					outcomeReason = finishDownloadError(deliveryErr)
+				}
+				_ = httpstream.Abort(r.Context(), deliveryErr)
+				return
+			}
+		}
 
 		if budgetRemaining >= 0 && written >= budgetRemaining {
 			reason := fmt.Sprintf("response truncated at byte budget: %d bytes written", written)
@@ -3958,8 +4030,6 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
-		outcomeStatus = strconv.Itoa(resp.StatusCode)
-		outcomeBytes = written
 		outcomeReason = "complete"
 		if responseBudgetTruncated {
 			outcomeReason = "budget_truncated"
