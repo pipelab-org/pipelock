@@ -56,6 +56,10 @@ type largeText struct {
 	next      int // first view not proved yet
 	facts     *largeTextFacts
 
+	upload     *uploadCompression // the caller's record, if the text is of an upload
+	reads      *uploadCompression // the proof's own, booked there at the end
+	compressed bool               // the proof met compressed data, or what looks like it
+
 	cardsOnly bool   // prove the card class alone
 	why       string // the check that declined, for tests
 }
@@ -110,6 +114,8 @@ const (
 	largeLeaf
 	// largeCards: for the card class alone.
 	largeCards
+	// largeCompressed: proved in a text with compressed data, for largeTextFacts.
+	largeCompressed
 )
 
 const (
@@ -220,10 +226,12 @@ type largeTextFacts struct {
 
 	verdicts *inertVerdicts // of segments; locks itself
 
-	mu        sync.RWMutex
-	views     map[largeKey]largeRole // proved together with everything derived from them
-	urls      map[string]struct{}
-	stretches stretchReads
+	mu         sync.RWMutex
+	views      map[largeKey]largeRole // proved together with everything derived from them
+	compressed bool                   // some are largeCompressed
+	upload     *uploadCompression     // the record their reads are booked in, if any
+	urls       map[string]struct{}
+	stretches  stretchReads
 }
 
 const (
@@ -232,7 +240,7 @@ const (
 	largeFactsMaxStretches = 1 << 15
 	largeFactsMaxReads     = 8 // of one stretch
 	largeStreamBytes       = 1 << 19
-	largeStreamReadCost    = 512 // of one reading, besides its text
+	largeStreamReadCost    = 512 // of one reading, besides its text and hits
 )
 
 // largeTextFacts returns the store of the body, message or stream being scanned,
@@ -278,24 +286,38 @@ func (s *Scanner) factsIn(proofs *map[cleanTextPolicy]*largeTextFacts, policy cl
 
 // learn records what a finished proof established. A view is only proved once
 // every text derived from it is, so nothing is recorded before the end.
+//
+// Every scan of compressed data has to be seen to read it: each upload has a limit
+// to charge, and no clean result with such data in it is kept for later. So of a
+// proof that met any, only this body learns, and only which texts are proved.
 func (f *largeTextFacts) learn(t *largeText) {
-	if f == nil {
+	if f == nil || t.compressed && f.stream {
 		return
 	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	for _, field := range t.fields {
-		if !slices.Contains(f.fields[:], field) {
-			f.fields[f.next] = field
-			f.next = (f.next + 1) % len(f.fields)
+	met := largeRole(0)
+	if t.compressed {
+		if f.compressed && f.upload != t.upload {
+			return
 		}
+		f.compressed, f.upload, met = true, t.upload, largeCompressed
 	}
 	for _, view := range t.views {
 		if f.stream || len(f.views) >= largeFactsMaxViews {
 			break
 		}
 		if known, ok := f.views[view.key]; !ok || !known.covers(view.role) {
-			f.views[view.key] = view.role
+			f.views[view.key] = view.role | met
+		}
+	}
+	if t.compressed {
+		return
+	}
+	for _, field := range t.fields {
+		if !slices.Contains(f.fields[:], field) {
+			f.fields[f.next] = field
+			f.next = (f.next + 1) % len(f.fields)
 		}
 	}
 	for token := range t.urls {
@@ -332,7 +354,7 @@ func (f *largeTextFacts) keepStretch(text stretchText, read stretchRead) bool {
 		return false
 	}
 	if f.stream {
-		if cost := len(text.text) + largeStreamReadCost; f.bytes+cost > largeStreamBytes {
+		if cost := len(text.text) + largeStreamReadCost + read.facts.hitBytes(); f.bytes+cost > largeStreamBytes {
 			f.older, f.stretches, f.bytes = f.stretches, make(stretchReads), cost
 		} else {
 			f.bytes += cost
@@ -381,14 +403,23 @@ func (f *largeTextFacts) knowsField(field largeField) bool {
 	return slices.Contains(f.fields[:], field) || field.cardsOnly && slices.Contains(f.fields[:], largeField{text: field.text})
 }
 
-func (f *largeTextFacts) knowsView(key largeKey, role largeRole) bool {
-	if f == nil {
+// knownView reports whether this body's proofs cover a derived text.
+func (t *largeText) knownView(key largeKey, role largeRole) bool {
+	if t.facts == nil {
 		return false
 	}
-	f.mu.RLock()
-	defer f.mu.RUnlock()
-	known, ok := f.views[key]
-	return ok && known.covers(role)
+	t.facts.mu.RLock()
+	known, ok := t.facts.views[key]
+	booked := t.facts.upload == t.upload
+	t.facts.mu.RUnlock()
+	if !ok || !known.covers(role) || known&largeCompressed != 0 && !booked {
+		return false
+	}
+	if known&largeCompressed != 0 {
+		t.compressed, t.pending = true, true
+		markCleanScanCompressionTouched(t.caller)
+	}
+	return true
 }
 
 func (f *largeTextFacts) knowsURL(token string) bool {
@@ -410,13 +441,16 @@ func (r largeRole) covers(want largeRole) bool {
 
 func newLargeText(ctx context.Context, v *inertVerdicts, policy cleanTextPolicy, size int) *largeText {
 	v.c.prepare()
-	if httpUploadCompressionFrom(ctx) != nil {
-		// The scan of an upload also records an attachment it could not read. The
-		// proof declines on one, so that record is always the full scan's to
-		// make, and the proof must not make one itself.
-		ctx = context.WithValue(ctx, uploadCompressionKey{}, (*uploadCompression)(nil))
+	t := &largeText{v: v, c: v.c, caller: ctx, policy: policy, bound: largeTextGrowth*size + largeTextSlack}
+	if t.upload = httpUploadCompressionFrom(ctx); t.upload != nil {
+		// The full scan records what it read of an upload's attachments and what it
+		// could not read. The proof reads with a record of its own, which has room
+		// for words that look like a file by chance and for nothing larger.
+		t.reads = &uploadCompression{remaining: zlibConfirmBytes}
+		ctx = context.WithValue(ctx, uploadCompressionKey{}, t.reads)
 	}
-	return &largeText{v: v, c: v.c, caller: ctx, ctx: &sparseContext{Context: ctx}, policy: policy, bound: largeTextGrowth*size + largeTextSlack}
+	t.ctx = &sparseContext{Context: ctx}
+	return t
 }
 
 // sparseContext asks its parent for an error on the first call and then on every
@@ -439,9 +473,16 @@ func (c *sparseContext) Err() error {
 	return nil
 }
 
-// cleanField proves text for every detector and then cards for the card class.
-// The two mostly derive the same texts, which are proved once.
+// cleanField proves a field. In an upload it also books what it read of anything
+// that looks compressed. When that is a real file, or does not fit the upload's
+// limit, the field is left to the full scan.
 func (t *largeText) cleanField(text, cards string) bool {
+	return t.cleanTexts(text, cards) && (t.upload == nil || t.upload.adopt(t.reads) || t.decline("attachment"))
+}
+
+// cleanTexts proves text for every detector and then cards for the card class.
+// The two mostly derive the same texts, which are proved once.
+func (t *largeText) cleanTexts(text, cards string) bool {
 	if text == "" || !t.clean(text) {
 		return false
 	}
@@ -542,7 +583,7 @@ func (t *largeText) add(text string, role largeRole) bool {
 		role |= largeCards
 	}
 	key := largeKeyOf(text)
-	if t.facts.knowsView(key, role) {
+	if t.knownView(key, role) {
 		return true
 	}
 	t.pending = true
@@ -881,13 +922,14 @@ func (t *largeText) addWrapped(view string) bool {
 	for _, origin := range origins {
 		walk := compressionWalk{ctx: t.ctx}
 		walk.remember(view, origin)
-		for _, d := range walk.expandDLP(nil, view, 0, 0) {
+		found := walk.expandDLP(nil, view, 0, 0)
+		if !t.readCompressed(&walk) {
+			return false
+		}
+		for _, d := range found {
 			if !t.add(d.text, largeMatched) {
 				return false
 			}
-		}
-		if walk.issue.kind != "" {
-			return false
 		}
 	}
 	return t.ctx.Err() == nil
@@ -900,8 +942,9 @@ func (t *largeText) addFalseHeader(view string) bool {
 	if fileinspect.PrefixKind([]byte(view)) != "zlib" {
 		return false
 	}
-	read := fileinspect.InspectPrefix(t.ctx, []byte(view), fileinspect.Limits{MaxBytes: zlibConfirmBytes, MaxDepth: 1}, 0, extract.MaxExtractDepth)
-	if read.Recognized || read.Limited || t.ctx.Err() != nil {
+	walk := compressionWalk{ctx: t.ctx}
+	read := walk.inspect([]byte(view), 0, maxDecodeTotalBytes-zlibConfirmBytes, 0)
+	if !t.readCompressed(&walk) || read.Recognized || read.Limited || t.ctx.Err() != nil {
 		return false
 	}
 	for _, text := range read.Texts {
@@ -910,6 +953,16 @@ func (t *largeText) addFalseHeader(view string) bool {
 		}
 	}
 	return true
+}
+
+// readCompressed notes that walk may have met compressed data. It reports false for
+// data walk could not read to the end.
+func (t *largeText) readCompressed(walk *compressionWalk) bool {
+	if walk.touched {
+		// A stretch that led here is as good as one with texts still to be proved.
+		t.compressed, t.pending = true, true
+	}
+	return walk.issue.kind == ""
 }
 
 // cleanSplitHex proves the decodes of neighbouring hex pieces joined together.

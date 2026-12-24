@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
@@ -95,6 +96,15 @@ type stretchFacts struct {
 	differs [stretchReadings]bool // from the plain reading
 	open    stretchOpen           // checks left to the whole view
 	census  textCensus
+}
+
+// hitBytes bounds what the hits take up.
+func (f *stretchFacts) hitBytes() int {
+	size := 0
+	for _, hits := range f.hits {
+		size += cap(hits) * int(unsafe.Sizeof(screenHit{}))
+	}
+	return size
 }
 
 const (
@@ -359,6 +369,10 @@ type requesterStretches struct {
 // megabytes of text.
 const requesterStretchLimit = 1 << 12
 
+// requesterStretchHitBytes bounds the hits of each, which would otherwise grow with
+// the length of the stretch. Text rarely has more than ten in one.
+const requesterStretchHitBytes = 1 << 10
+
 func (r *requesterStretches) key(text stretchText, role largeRole, in stretchState) cleanScanKey {
 	state := make([]byte, 0, 160)
 	state = append(state, text.skip, byte(role), in.seeds)
@@ -387,7 +401,7 @@ func (r *requesterStretches) recall(text stretchText, role largeRole, in stretch
 }
 
 func (r *requesterStretches) remember(text stretchText, read stretchRead) {
-	if r != nil {
+	if r != nil && read.facts.hitBytes() <= requesterStretchHitBytes {
 		r.memo.remember(r.key(text, read.role, read.in), read.facts)
 	}
 }

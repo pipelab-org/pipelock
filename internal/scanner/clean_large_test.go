@@ -14,7 +14,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"math/rand/v2"
-	"os"
 	"reflect"
 	"runtime"
 	"slices"
@@ -138,16 +137,7 @@ var largeTextShapes = []string{"prose", "json", "log", "code", "html", "unicode"
 
 func largeTextRounds(t *testing.T, rounds int) (int, uint64) {
 	t.Helper()
-	if raceEnabled {
-		rounds /= 10
-	}
-	if v, err := strconv.Atoi(os.Getenv("PIPELOCK_INERT_ROUNDS")); err == nil {
-		rounds = v
-	}
-	seed := uint64(1)
-	if v, err := strconv.ParseUint(os.Getenv("PIPELOCK_INERT_SEED"), 10, 64); err == nil {
-		seed = v
-	}
+	seed, rounds := parseInertSeedAndRounds(rounds, rounds/10, 1)
 	return rounds, seed
 }
 
@@ -177,6 +167,7 @@ func TestLargeTextMatchesScan(t *testing.T) {
 			rng := testrand.New(seed, 77)
 			ordinary, provedOrdinary := map[string]int{}, map[string]int{}
 			proved, dirty, missed, reasons := 0, 0, 0, map[string]int{}
+			booked := 0
 			defer denseStretches(false)
 			for round := range rounds {
 				denseStretches(round%2 == 1)
@@ -192,19 +183,31 @@ func TestLargeTextMatchesScan(t *testing.T) {
 				inbound := rng.IntN(4) == 0
 				opts := textDLPOptions{scanSecretLeak: !inbound}
 				// Request bodies are scanned under a context that also reports
-				// attachments the scan could not read.
-				ctx, unread := t.Context(), func() string { return "" }
+				// attachments the scan could not read, within a limit of its own.
+				ctx, unread, fullCtx := t.Context(), func() string { return "" }, t.Context()
 				if rng.IntN(2) == 0 {
-					ctx, unread = WithHTTPUploadCompression(ctx, maxDecodeTotalBytes)
+					limit := []int{0, 1 + rng.IntN(1<<8), 1 << 12, maxDecodeTotalBytes}[rng.IntN(4)]
+					ctx, _ = WithHTTPUploadCompression(ctx, limit)
+					fullCtx, unread = WithHTTPUploadCompression(fullCtx, limit)
 				}
 				verdicts, policy := &inertVerdicts{c: screened.inertSegmentsFor("")}, cleanTextPolicy{inbound: inbound}
 				clean := newLargeText(ctx, verdicts, policy, len(text)).cleanField(text, text)
-				if reason := unread(); reason != "" {
-					t.Fatalf("the proof reported an attachment: %s\n%q", reason, text)
-				}
-				want := plain.scanTextDLPViewsFull(ctx, text, text, opts, &assembledAllowance{})
+				want := plain.scanTextDLPViewsFull(fullCtx, text, text, opts, &assembledAllowance{})
 				if reason := unread(); clean && reason != "" {
 					t.Fatalf("proved a text clean that has an unreadable attachment: %s\n%q", reason, text)
+				}
+				if got, full := httpUploadCompressionFrom(ctx), httpUploadCompressionFrom(fullCtx); got != nil {
+					if got.unread.kind != "" || !clean && len(got.reads) != 0 {
+						t.Fatalf("the proof left something in the upload's record: %+v\n%q", got.unread, text)
+					}
+					// The proof also reads words the scan can tell are parts of longer
+					// ones, a few bytes each. It must not book less than the scan.
+					if spent := full.remaining - got.remaining; clean && !onlyRanOut(want) && (spent < 0 || spent > zlibConfirmBytes) {
+						t.Fatalf("the proof books %d reads and leaves %d bytes, the scan %d and %d\n%q", len(got.reads), got.remaining, len(full.reads), full.remaining, text)
+					}
+					if clean && len(got.reads) != 0 {
+						booked++
+					}
 				}
 				wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
 				if clean && !wantClean {
@@ -228,7 +231,7 @@ func TestLargeTextMatchesScan(t *testing.T) {
 					}
 				}
 			}
-			t.Logf("proved=%d dirty=%d missed=%d %v ordinary=%v proved=%v", proved, dirty, missed, reasons, ordinary, provedOrdinary)
+			t.Logf("proved=%d dirty=%d missed=%d %v ordinary=%v proved=%v booked=%d", proved, dirty, missed, reasons, ordinary, provedOrdinary, booked)
 			if proved < rounds/5 || dirty < rounds/10 {
 				t.Fatalf("vacuous corpus: proved=%d dirty=%d", proved, dirty)
 			}

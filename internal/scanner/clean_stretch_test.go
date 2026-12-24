@@ -7,6 +7,7 @@ import (
 	"context"
 	"math/rand/v2"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -345,5 +346,62 @@ func TestBoundRequesterKeepsItsStretches(t *testing.T) {
 		if len(store.current)+len(store.previous) > 2*requesterStretchLimit {
 			t.Fatal("a requester's store has outgrown its bound")
 		}
+	}
+}
+
+// TestStretchHitsAreBounded reads texts whose long runs without a space hold a hit
+// every few bytes. What outlives the text must not grow with those runs.
+func TestStretchHitsAreBounded(t *testing.T) {
+	s := inertTestScanner(t, false)
+	words := strings.Repeat("each page holds up to fifty records, ", 20)
+	textOf := func(i int) string {
+		run := strings.Repeat("AKIA!", 4000) + strconv.Itoa(i)
+		return words + run + " " + words + run + "z " + words
+	}
+	largest := func(stores ...map[cleanScanDigest]*stretchFacts) (size, kept int) {
+		for _, store := range stores {
+			for _, facts := range store {
+				size, kept = max(size, facts.hitBytes()), kept+1
+			}
+		}
+		return size, kept
+	}
+	agent := WithCleanScanScope(t.Context(), "agent")
+	stream, _, release := WithStreamSharedDecodes(t.Context())
+	defer release()
+	dense := 0
+	for i := range 12 {
+		for _, ctx := range []context.Context{s.WithBodyFieldMemo(agent), stream} {
+			text := textOf(i)
+			if !s.cleanLargeField(ctx, text, text, cleanTextPolicy{}) {
+				t.Fatal("the proof does not apply, so the case tests nothing")
+			}
+			facts := s.largeTextFacts(ctx, cleanTextPolicy{})
+			stored := 0
+			for _, reads := range facts.stretches {
+				for _, read := range reads {
+					dense = max(dense, read.facts.hitBytes())
+					stored += read.facts.hitBytes()
+				}
+			}
+			if facts.stream && stored > largeStreamBytes && len(facts.stretches) > 1 {
+				t.Fatalf("a stream keeps %d bytes of hits", stored)
+			}
+		}
+	}
+	if dense < 16*requesterStretchHitBytes {
+		t.Fatalf("no stretch has more than %d bytes of hits, so the case tests nothing", dense)
+	}
+	s.cleanStretches.mu.Lock()
+	defer s.cleanStretches.mu.Unlock()
+	kept := 0
+	for _, store := range s.cleanStretches.scopes {
+		size, n := largest(store.current, store.previous)
+		if kept += n; size > requesterStretchHitBytes {
+			t.Fatalf("a stretch of an earlier body keeps %d bytes of hits", size)
+		}
+	}
+	if kept == 0 {
+		t.Fatal("nothing was kept of ordinary stretches")
 	}
 }

@@ -222,17 +222,7 @@ func checkSegmentScreen(t *testing.T, s *Scanner, screen *segmentScreen, segment
 }
 
 func segmentTestRounds(rounds int) (uint64, int) {
-	if raceEnabled {
-		rounds /= 10
-	}
-	if v, err := strconv.Atoi(os.Getenv("PIPELOCK_INERT_ROUNDS")); err == nil {
-		rounds = v
-	}
-	seed := uint64(11)
-	if v, err := strconv.ParseUint(os.Getenv("PIPELOCK_INERT_SEED"), 10, 64); err == nil {
-		seed = v
-	}
-	return seed, rounds
+	return parseInertSeedAndRounds(rounds, rounds/10, 11)
 }
 
 // TestSegmentScreenMatchesScan holds the fast proof of a segment to the general
