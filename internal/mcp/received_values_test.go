@@ -287,7 +287,7 @@ func TestReceivedValuesReasoningServerUnderStrip(t *testing.T) {
 // the same result must not release it.
 func TestReceivedValuesAgentCardShapeStaysRefused(t *testing.T) {
 	for name, text := range map[string]string{"client ID": rvClientID, "token": rvJWT} {
-		for _, cfg := range map[string]*config.A2AScanning{"signature required": requireSignedBlockCfg(t), "unsigned allowed": enabledA2ACfg()} {
+		for policy, cfg := range map[string]*config.A2AScanning{"signature required": requireSignedBlockCfg(t), "unsigned allowed": enabledA2ACfg(), "A2A scanning off": nil} {
 			var msg struct {
 				JSONRPC string                     `json:"jsonrpc"`
 				ID      json.RawMessage            `json:"id"`
@@ -312,7 +312,7 @@ func TestReceivedValuesAgentCardShapeStaysRefused(t *testing.T) {
 				A2ACfg:                 cfg,
 				ResponseActionOverride: config.ActionBlock,
 			}, tracker)
-			t.Run(name, func(t *testing.T) { assertMCPResponseBlocked(t, out, logs, found) })
+			t.Run(name+", "+policy, func(t *testing.T) { assertMCPResponseBlocked(t, out, logs, found) })
 		}
 	}
 }
