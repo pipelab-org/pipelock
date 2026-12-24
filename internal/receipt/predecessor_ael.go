@@ -142,6 +142,8 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 			}
 			if absent == "" {
 				absent = "has no signed native close"
+			} else {
+				absent += ", and has no signed native close"
 			}
 			continue
 		}

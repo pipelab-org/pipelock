@@ -17,6 +17,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 
@@ -176,11 +177,20 @@ type doctorChainRef struct {
 	Label    string
 }
 
+// doctorNativeClaim is one signed receipt run the doctor may check for a
+// native close. signer and session come from the receipts themselves.
+type doctorNativeClaim struct {
+	signer  string
+	session string
+	closed  bool
+}
+
 type evidenceDoctor struct {
 	dir              string
 	location         recorder.EvidenceLocation
 	filesRead        int
 	findings         []evidenceDoctorFinding
+	nativeRuns       map[string]doctorNativeClaim
 	truncated        bool
 	scanTruncated    bool
 	readIncomplete   bool
@@ -202,7 +212,8 @@ func doctorCmd() *cobra.Command {
 
 The doctor reports duplicate sequence numbers, forked prev_hash values,
 receipt-chain sequence collisions, raw-escrow sidecar collisions, chain gaps,
-and missing genesis records. It exits nonzero when damage is found so operators
+missing genesis records, and a receipt run that closed without its signed
+native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
 
 Restart continuity is reported separately. Each process run writes its own
@@ -376,6 +387,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			sidecarFiles: make(map[string]struct{}),
 			receiptRefs:  make(map[string][]doctorChainRef),
 			escrowRefs:   make(map[string][]doctorEntryRef),
+			nativeRuns:   make(map[string]doctorNativeClaim),
 		}
 		d.scan()
 		report.Continuity = append(report.Continuity, d.continuity...)
@@ -472,6 +484,7 @@ func (d *evidenceDoctor) scanFiles() {
 	d.detectRecorderDamage()
 	d.detectEscrowCollisions()
 	d.detectReceiptDamage()
+	d.detectMissingNativeClose()
 }
 
 func readEvidenceDoctorDir(location recorder.EvidenceLocation) ([]os.DirEntry, int, error) {
@@ -632,6 +645,7 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Hash:     hash,
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
+		d.noteNativeRun(entry.SessionID, r)
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -743,6 +757,63 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 			"raw escrow sidecar evidence-%s-%d.raw.enc can hold only one payload but %d entries claim that session/seq: %s",
 			filepath.Base(refs[0].Session), refs[0].Seq, len(refs), formatEntryRefs(refs),
 		))
+	}
+}
+
+// noteNativeRun records the receipt run a signed open or close names. The
+// native close check uses only those signed fields.
+func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
+	ctrl := r.ActionRecord.SessionControl
+	if ctrl == nil || d.nativeRuns == nil {
+		return
+	}
+	switch ctrl.Kind {
+	case receipt.SessionControlOpen:
+		if ctrl.Open == nil || ctrl.Open.RunNonce == "" {
+			return
+		}
+		claim := d.nativeRuns[ctrl.Open.RunNonce]
+		claim.signer = r.SignerKey
+		claim.session = session
+		d.nativeRuns[ctrl.Open.RunNonce] = claim
+	case receipt.SessionControlClose:
+		if ctrl.Close == nil || ctrl.Close.RunNonce == "" {
+			return
+		}
+		claim := d.nativeRuns[ctrl.Close.RunNonce]
+		claim.closed = true
+		if claim.session == "" {
+			claim.session = session
+		}
+		if claim.signer == "" {
+			claim.signer = r.SignerKey
+		}
+		d.nativeRuns[ctrl.Close.RunNonce] = claim
+	}
+}
+
+// detectMissingNativeClose reports a receipt run whose signed close is present
+// but whose native evidence run has no signed close. Receipt-chain verification
+// does not read that file. Other native faults still refuse startup; this is
+// the absence startup warns about and then leaves on disk.
+func (d *evidenceDoctor) detectMissingNativeClose() {
+	if len(d.nativeRuns) == 0 {
+		return
+	}
+	runs := make([]string, 0, len(d.nativeRuns))
+	for run, claim := range d.nativeRuns {
+		if claim.closed && claim.signer != "" {
+			runs = append(runs, run)
+		}
+	}
+	sort.Strings(runs)
+	for _, run := range runs {
+		claim := d.nativeRuns[run]
+		_, err := ael.VerifyRun(d.dir, run, claim.signer)
+		if !errors.Is(err, ael.ErrNoSignedClose) {
+			continue
+		}
+		d.addFinding("native_close_missing", fmt.Sprintf("session %s run %s has a signed receipt close and no signed native close", claim.session, run))
 	}
 }
 

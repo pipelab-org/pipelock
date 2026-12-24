@@ -6,12 +6,14 @@ package receipt
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -107,9 +109,9 @@ func TestVerifyPredecessorAELRefusesOversizedSealedRun(t *testing.T) {
 // gappedPredecessor stops a run that lost one receipt the way production does:
 // another writer holds the directory's append lock past the bounded wait, after
 // the receipt position was already used.
-func gappedPredecessor(t *testing.T, heartbeat bool) (dir, session string) {
+func gappedPredecessor(t *testing.T, heartbeat bool) (dir, session string, key ed25519.PrivateKey) {
 	t.Helper()
-	_, key := generateTestKey(t)
+	_, key = generateTestKey(t)
 	dir = t.TempDir()
 	rec := newTestRecorder(t, dir, key)
 	t.Cleanup(func() { _ = rec.Close() })
@@ -146,7 +148,7 @@ func gappedPredecessor(t *testing.T, heartbeat bool) (dir, session string) {
 	if err := errors.Join(emitter.EmitSessionClose("fixture complete"), emitter.EmitTranscriptRoot(session), rec.Close()); err != nil {
 		t.Fatal(err)
 	}
-	return dir, session
+	return dir, session, key
 }
 
 // rewriteReceipts edits a stopped run's receipts and rebuilds the outer entry
@@ -179,7 +181,7 @@ func rewriteReceipts(t *testing.T, dir, session string, edit func([]recorder.Ent
 }
 
 func TestVerifyPredecessorAELStartsPastMissingReceipt(t *testing.T) {
-	dir, session := gappedPredecessor(t, false)
+	dir, session, _ := gappedPredecessor(t, false)
 	receipts, err := ExtractReceipts(filepath.Join(dir, "evidence-"+session+"-0.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -197,7 +199,7 @@ func TestVerifyPredecessorAELStartsPastMissingReceipt(t *testing.T) {
 }
 
 func TestVerifyPredecessorAELLostHeartbeat(t *testing.T) {
-	dir, session := gappedPredecessor(t, true)
+	dir, session, _ := gappedPredecessor(t, true)
 	var notice bytes.Buffer
 	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil || !strings.Contains(notice.String(), session+" is missing 1 receipt(s)") {
 		t.Fatalf("lost heartbeat: %v, notice %q", err, notice.String())
@@ -269,6 +271,123 @@ func TestVerifyPredecessorAELStartsPastMissingNativeClose(t *testing.T) {
 	}
 }
 
+func rewriteReceiptDetail(t *testing.T, entries []recorder.Entry, at int, edit func(*Receipt)) []recorder.Entry {
+	t.Helper()
+	r, err := receiptFromEntry(entries[at])
+	if err != nil {
+		t.Fatal(err)
+	}
+	edit(r)
+	raw, err := Marshal(*r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	entries[at].Detail = json.RawMessage(raw)
+	return entries
+}
+
+func TestVerifyPredecessorAELNamesGapAndMissingNativeClose(t *testing.T) {
+	dir, session, _ := gappedPredecessor(t, true)
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("native lines = %d", len(lines))
+	}
+	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var notice bytes.Buffer
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil {
+		t.Fatalf("gap plus missing native close: %v", err)
+	}
+	got := notice.String()
+	if !strings.Contains(got, session+" is missing 1 receipt(s)") || !strings.Contains(got, "has no signed native close") {
+		t.Fatalf("notice = %q", got)
+	}
+}
+
+func TestVerifyPredecessorAELRefusesResignedBrokenLink(t *testing.T) {
+	dir, session, key := gappedPredecessor(t, false)
+	rewriteReceipts(t, dir, session, func(entries []recorder.Entry) []recorder.Entry {
+		at := 0
+		n := 0
+		for i, e := range entries {
+			if e.Type != recorderEntryType {
+				continue
+			}
+			n++
+			if n == 4 {
+				at = i
+			}
+		}
+		r, err := receiptFromEntry(entries[at])
+		if err != nil {
+			t.Fatal(err)
+		}
+		r.ActionRecord.ChainPrevHash = strings.Repeat("ab", 32)
+		signed, err := Sign(r.ActionRecord, key)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := Marshal(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[at].Detail = json.RawMessage(raw)
+		return entries
+	})
+	err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil)
+	if err == nil || !strings.Contains(err.Error(), "chain_prev_hash") {
+		t.Fatalf("resigned broken link: %v", err)
+	}
+}
+
+func TestGappedPredecessorLinkNamesTailAndChainStaysBroken(t *testing.T) {
+	dir, session, _ := gappedPredecessor(t, false)
+	_, key := generateTestKey(t)
+	rec := newTestRecorder(t, dir, key)
+	t.Cleanup(func() { _ = rec.Close() })
+	self, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var notice bytes.Buffer
+	link, err := publishPredecessorLink(linkRequest{
+		dir: dir, base: recorder.DefaultSessionBase, self: self, privKey: key, now: time.Now().UTC(), notice: &notice,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link == nil || link.PredecessorSession != session {
+		t.Fatalf("link = %+v, notice %q", link, notice.String())
+	}
+	receipts, err := ExtractReceipts(filepath.Join(dir, "evidence-"+session+"-0.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if result := VerifyChain(receipts, ""); result.Valid || !strings.Contains(result.Error, "seq gap") {
+		t.Fatalf("linked predecessor no longer reports the gap: %+v", result)
+	}
+	tail, err := sessionReceiptTail([]string{filepath.Join(dir, "evidence-"+session+"-0.jsonl")})
+	if err != nil || tail == nil {
+		t.Fatalf("tail: %v", err)
+	}
+	hash, err := ReceiptHash(*tail)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if link.PredecessorTailSeq != tail.ActionRecord.ChainSeq || link.PredecessorTailHash != hash {
+		t.Fatalf("link tail seq %d hash %s, receipt seq %d hash %s", link.PredecessorTailSeq, link.PredecessorTailHash, tail.ActionRecord.ChainSeq, hash)
+	}
+}
+
 func TestVerifyPredecessorAELRefusesDamageBeyondMissingReceipts(t *testing.T) {
 	receipts := func(entries []recorder.Entry) (at []int) {
 		for i, e := range entries {
@@ -318,9 +437,24 @@ func TestVerifyPredecessorAELRefusesDamageBeyondMissingReceipts(t *testing.T) {
 			e[at].Detail = json.RawMessage(raw)
 			return e
 		}, "signature"},
+		"key transition after the gap": {func(t *testing.T, e []recorder.Entry) []recorder.Entry {
+			return rewriteReceiptDetail(t, e, receipts(e)[3], func(r *Receipt) {
+				r.ActionRecord.KeyTransition = &KeyTransition{PriorSignerKey: r.SignerKey, PriorChainSeq: 1, PriorChainHash: "anchor"}
+			})
+		}, "session or signer change"},
+		"session open after the gap": {func(t *testing.T, e []recorder.Entry) []recorder.Entry {
+			return rewriteReceiptDetail(t, e, receipts(e)[3], func(r *Receipt) {
+				r.ActionRecord.SessionControl = &SessionControl{Kind: SessionControlOpen, Open: &SessionOpen{RunNonce: "other-run", RecorderSession: "other"}}
+			})
+		}, "session or signer change"},
+		"run nonce changed after the gap": {func(t *testing.T, e []recorder.Entry) []recorder.Entry {
+			return rewriteReceiptDetail(t, e, receipts(e)[3], func(r *Receipt) {
+				r.ActionRecord.RunNonce = "not-the-active-run"
+			})
+		}, "no matching active run_nonce"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir, session := gappedPredecessor(t, false)
+			dir, session, _ := gappedPredecessor(t, false)
 			rewriteReceipts(t, dir, session, func(e []recorder.Entry) []recorder.Entry { return tc.edit(t, e) })
 			err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {

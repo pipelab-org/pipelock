@@ -14,7 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **One request ending early no longer stops signed egress evidence for the rest.** A record that has started is now finished and confirmed whatever happens to the request it came from. Before, that could stop recording for the whole traffic scope and, with `flight_recorder.require_receipts` on, refuse later requests that carried a finding until a reload or restart. A real signing or storage failure still stops recording, and Pipelock now prints a `CRITICAL` line when it does.
-- **An incomplete earlier receipt log no longer stops Pipelock from starting.** With a signing key configured, 3.9.0 refused every later start when a previous run had lost one receipt to a slow disk, or had been killed while closing. Pipelock now checks everything that is there, prints a `WARNING`, and starts; the log stays on disk and `pipelock verify-receipt` still reports what is missing. Altered or wrongly signed records still refuse the start.
+- **An incomplete earlier receipt log no longer stops Pipelock from starting.** With a signing key and one receipt chain, 3.9.0 refused every later start when a previous run had lost one receipt to a slow disk, or had been killed while closing. Pipelock now checks everything that is there, prints a `WARNING`, and starts. The log stays on disk. `pipelock verify-receipt` still reports a missing receipt. `pipelock evidence doctor` reports that gap and a missing native close. Altered or wrongly signed records still refuse the start. A receipt group or a v3 stream keeps its own startup check.
 
 ## [3.9.0] - 2026-12-21
 
