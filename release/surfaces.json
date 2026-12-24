@@ -328,7 +328,7 @@
       "path": "README.md",
       "pattern": "(?P<value>(?<![A-Za-z0-9.])v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9]|\\.[0-9]))",
       "expected": "source:product",
-      "count": 12,
+      "count": 14,
       "reason": "Current installation, health output, chart metadata or action binary input; follows chart appVersion and the release tag.",
       "format": "version"
     },
