@@ -2867,6 +2867,57 @@ func TestServer_BundleServedWhenConcurrentDownloadReleasesSession(t *testing.T) 
 	}
 }
 
+// A kit download can find its session, then lose the VM to a raw download that
+// cached the bundle and released it. The kit must come from the cached bundle.
+func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
+	for _, tc := range []struct {
+		name, want string
+		cache      bool
+		status     int
+	}{
+		{"raw bundle cached", "kit-linux-", true, http.StatusOK},
+		{"nothing cached", "session proxy unavailable", false, http.StatusBadGateway},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newFakeVM(t, "late-release-token")
+			srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
+			status, session := postBrokerSession(t, ts)
+			if status != http.StatusOK {
+				t.Fatalf("session status = %d, want 200", status)
+			}
+			target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + "&os=linux"
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+
+			// Hold the fetch lock so the request stops after its session lookup.
+			key := artifactCacheKey{token: session.Token}
+			fm := srv.bundleFetchLock(key)
+			unlock := sync.OnceFunc(func() { srv.bundleFetchUnlock(key, fm) })
+			defer unlock()
+			go func() {
+				defer close(done)
+				srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+			}()
+			entered := func() bool {
+				srv.mu.Lock()
+				defer srv.mu.Unlock()
+				return srv.bundleInflight[session.Token] == 1
+			}
+			testwait.For(t, 5*time.Second, entered, "the request to pass its session lookup")
+			if tc.cache {
+				srv.bundleCache.put(key, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
+			}
+			vm.server.Close()
+			unlock()
+			<-done
+
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)
+			}
+		})
+	}
+}
+
 // TestArtifactCache_ByteAccounting proves the cache tracks total bytes across
 // put/overwrite/expire so the byte budget can bound worst-case memory.
 func TestArtifactCache_ByteAccounting(t *testing.T) {
