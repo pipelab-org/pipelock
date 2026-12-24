@@ -663,3 +663,10 @@ func TestExplainEventCmd_HelpStatesBlockListingCap(t *testing.T) {
 		t.Fatalf("help missing %q:\n%s", want, long)
 	}
 }
+
+func TestExplainEventCmd_HelpStatesWhenUpstreamTimingIsSelected(t *testing.T) {
+	long := explainEventCmd().Long
+	if !strings.Contains(long, "only if the first event is a tunnel or TLS interception") {
+		t.Fatalf("help omits when an event with upstream timing is selected:\n%s", long)
+	}
+}
