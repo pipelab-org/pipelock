@@ -6,6 +6,7 @@ package proxy
 import (
 	"context"
 	"errors"
+	"math/rand/v2"
 	"strings"
 	"testing"
 	"time"
@@ -185,7 +186,10 @@ func TestScanRequestBodyStoppedByMemory(t *testing.T) {
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
-	body := strings.Repeat("ordinary words about the quarterly report. ", largeBody/43)
+	// Random bytes take seconds to scan, so the stop always comes first.
+	random := make([]byte, largeBody)
+	_, _ = rand.NewChaCha8([32]byte{3}).Read(random)
+	body := string(random)
 	for _, tc := range []struct {
 		name  string
 		audit bool
@@ -194,7 +198,7 @@ func TestScanRequestBodyStoppedByMemory(t *testing.T) {
 			q := testRequestScans(func() (uint64, uint64) { return 1 << 40, 3 })
 			useRequestScans(t, q)
 			replay, result := scanRequestBody(t.Context(), BodyScanRequest{
-				Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 2 * largeBody,
+				Body: strings.NewReader(body), ContentType: "application/octet-stream", MaxBytes: 2 * largeBody,
 				Scanner: sc, Action: config.ActionWarn, AuditMode: tc.audit,
 			})
 			if replay != nil || result.Clean || !isFailClosedBodyResult(result, replay) {
@@ -292,7 +296,7 @@ func TestSetResponseMemoryLimitCoversRequests(t *testing.T) {
 	t.Cleanup(func() { processResponses.Store(responses); processRequests.Store(requests) })
 	SetResponseMemoryLimit(192 << 20)
 	q := processRequests.Load()
-	if q == nil || q.limit != 198<<20 || q.large.size+q.ordinary.size > (192<<20)-requestIdle {
+	if q == nil || q.limit != 192<<20 || q.large.size+q.ordinary.size > (192<<20)-requestIdle {
 		t.Fatalf("request scans: %+v", q)
 	}
 }

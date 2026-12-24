@@ -34,18 +34,16 @@ var (
 
 // requestScans makes request body scans take turns under a Go memory limit. A
 // quarter of the allowance is only for ordinary bodies, at least two at a time,
-// so uploads don't hold up small requests. A large scan runs even when its estimate exceeds the
-// allowance, because the estimate is an average. If live memory then really
-// passes the limit, that scan is stopped and its request refused, instead of
-// the kernel killing the proxy and every other connection with it.
+// so uploads don't hold up small requests. A large scan runs even when its
+// estimate exceeds the allowance, because the estimate is an average. If live
+// memory then really nears the limit, that scan is stopped and its request
+// refused, instead of the kernel killing the proxy and every other connection
+// with it.
 type requestScans struct {
 	live func() (bytes, cycle uint64)
 
-	mu sync.Mutex
-	// limit is a little above the Go memory limit, which is soft. The run
-	// command leaves at least 10% of the container's memory beyond it, and a
-	// scan that needs only part of that can still finish.
-	limit    uint64
+	mu       sync.Mutex
+	limit    uint64 // the Go memory limit
 	ordinary scanLane
 	large    scanLane
 	running  []*requestScan // large scans
@@ -67,7 +65,7 @@ func newRequestScans(limit int64) *requestScans {
 	allowance := max(0, limit-requestIdle)
 	return &requestScans{
 		live:     liveMemory,
-		limit:    uint64(max(0, limit+limit/32)),
+		limit:    uint64(max(0, limit)),
 		ordinary: scanLane{size: max(allowance/4, responsePrefix*requestScanCost)},
 		large:    scanLane{size: max(allowance/4*3, 1)}, // always one at a time, at least
 	}

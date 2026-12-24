@@ -887,9 +887,16 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 }
 
 func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
+	live := !scanContextDone(ctx)
 	if !s.textProofsOff && !opts.receiptCards && allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() &&
 		s.cleanAnyField(ctx, text, cardView, cleanTextPolicy{inbound: !opts.scanSecretLeak || inboundDirection(ctx)}) {
 		return TextDLPResult{Clean: true}
+	}
+	if live && len(text) >= largeTextMinBytes && scanContextDone(ctx) {
+		// The stop came during the proof. The full scan would take it for one that
+		// was there from the start, which it ignores, and read everything. That is
+		// quick for a short text, and can find something.
+		return TextDLPResult{Incomplete: true}
 	}
 	return s.scanTextDLPViewsFull(ctx, text, cardView, opts, allowance)
 }
@@ -3165,8 +3172,11 @@ func rot13ASCII(s string) string {
 // lone '%' only, and the '%' with up to two following bytes. Each view is one
 // linear pass.
 func invalidPercentEscapeViews(text string) []string {
-	return []string{dropInvalidPercent(text, 0), dropInvalidPercentEscapes(text)}
+	return []string{dropInvalidPercent(text, invalidPercentExtras[0]), dropInvalidPercent(text, invalidPercentExtras[1])}
 }
+
+// invalidPercentExtras is how many bytes after the '%' each of those views drops.
+var invalidPercentExtras = [...]int{0, 2}
 
 // dropInvalidPercentEscapes removes each '%' that does not start a valid
 // two-digit hex escape, together with the up to two bytes that follow it.
