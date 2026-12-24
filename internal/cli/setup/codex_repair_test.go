@@ -137,26 +137,15 @@ func TestCodexBatchPreflightBeforeMutation(t *testing.T) {
 
 func TestCodexDiagnosticsWithholdChildOutput(t *testing.T) {
 	value := "test-" + "only-parser-value"
-	for _, operation := range []string{"list", "add", "remove"} {
-		t.Run(operation, func(t *testing.T) {
+	for _, action := range []string{"install", "remove"} {
+		t.Run(action, func(t *testing.T) {
 			bin, _ := fakeCodex(t, `[{"name":"example","transport":{"type":"stdio","command":"node"}}]`)
-			list := filepath.Join(filepath.Dir(bin), "list.json")
-			script := fmt.Sprintf(`#!/bin/sh
-if [ "$2" = %q ]; then
- printf '%%s' %q
- printf '%%s' %q >&2
- exit 7
-fi
-if [ "$2" = "list" ]; then cat %q; fi
-`, operation, value, "env = { API_KEY = \""+value+"\" BROKEN }", list)
-			writeShellScript(t, bin, script)
-			var data []byte
-			var err error
-			if operation == "list" {
-				data, err = runCodexMCPListCommand(t.Context(), bin)
-			} else {
-				data, err = runCodexCommand(t.Context(), bin, "mcp", operation, "example")
-			}
+			writeShellScript(t, bin, fmt.Sprintf(`#!/bin/sh
+printf '%%s' %q
+printf '%%s' %q >&2
+exit 7
+`, value, "env = { API_KEY = \""+value+"\" BROKEN }"))
+			data, err := runCodexMCPListCommand(t.Context(), bin)
 			if err == nil {
 				t.Fatal("expected command failure")
 			}
@@ -167,13 +156,6 @@ if [ "$2" = "list" ]; then cat %q; fi
 				t.Errorf("missing safe failure detail: %v", err)
 			}
 			// Exercise the same failure through operator-facing install/remove.
-			action := "install"
-			if operation == "remove" {
-				action = "remove"
-				if err := os.WriteFile(list, []byte(`[{"name":"example","transport":{"type":"stdio","command":"/usr/local/bin/pipelock","args":["mcp","proxy","--","node"]}}]`), 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
 			output, err := executeCodexRepair(t, bin, action)
 			if err == nil {
 				t.Fatal("expected setup failure")
@@ -295,7 +277,7 @@ func TestCodexNonLocalEnvironmentSourceSkipsOnlyItsServer(t *testing.T) {
 				`{"name":"remote","transport":{"type":"stdio","command":"node","args":[],"env_vars":%s}}]`, plainCommand, plainArgs, remoteJSON)
 			bin, log := fakeCodex(t, list)
 			path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
-			seed := fmt.Sprintf("[mcp_servers.plain]\ncommand = %q\nargs = %s\n\n[mcp_servers.remote]\ncommand = \"node\"\nargs = []\n%s\n", plainCommand, plainArgs, remoteTOML)
+			seed := fmt.Sprintf("[mcp_servers.plain]\ncommand = %q\nargs = %s\nenv_vars = [\"EXAMPLE_LOCAL\"]\n\n[mcp_servers.remote]\ncommand = \"node\"\nargs = []\n%s\n", plainCommand, plainArgs, remoteTOML)
 			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -303,16 +285,7 @@ func TestCodexNonLocalEnvironmentSourceSkipsOnlyItsServer(t *testing.T) {
 			if err != nil {
 				t.Fatalf("one server with a non-local source blocked %s: %v; %s", action, err, output)
 			}
-			invocations, err := os.ReadFile(filepath.Clean(log))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if !strings.Contains(string(invocations), "mcp add plain") {
-				t.Fatalf("plain server was not processed: %s", invocations)
-			}
-			if strings.Contains(string(invocations), "mcp remove remote") || strings.Contains(string(invocations), "mcp add remote") {
-				t.Fatalf("non-local server was mutated: %s", invocations)
-			}
+			assertCodexOnlyListed(t, log)
 			if action == "install" && !strings.Contains(output, "skip remote ("+codexNonLocalEnvReason+")") {
 				t.Fatalf("non-local server skip was not reported: %s", output)
 			}
@@ -324,6 +297,10 @@ func TestCodexNonLocalEnvironmentSourceSkipsOnlyItsServer(t *testing.T) {
 			}
 			if _, err := toml.DecodeFile(path, &document); err != nil {
 				t.Fatal(err)
+			}
+			wrapped := strings.Contains(strings.Join(codexEntryArgs(t, "plain"), " "), "mcp proxy")
+			if wrapped != (action == "install") {
+				t.Fatalf("plain server was not processed: %v", codexEntry(t, "plain"))
 			}
 			if plain := document.Servers["plain"]; plain.Env != nil || !reflect.DeepEqual(plain.EnvVars, []any{"EXAMPLE_LOCAL"}) {
 				t.Fatalf("plain server names = %v", plain.EnvVars)
