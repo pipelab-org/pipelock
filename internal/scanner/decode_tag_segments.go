@@ -23,12 +23,13 @@ type tagSegment struct {
 // decide whether the walk is complete. Otherwise the ordinary words of a long text
 // would use up the allowance, and one flag emoji would have it refused.
 type tagSegmentWalk struct {
-	seen     *decodeSeen
-	opts     decodePhaseOptions
-	out      []decodedResult
-	consumed int
-	tagged   []string            // tag views whose segments are not listed yet
-	ordinary map[string]struct{} // segments of the texts without their tags
+	seen      *decodeSeen
+	opts      decodePhaseOptions
+	out       []decodedResult
+	consumed  int
+	tagged    []string            // tag views whose segments are not listed yet
+	ordinary  map[string]struct{} // segments of the texts without their tags
+	hiddenCut bool                // a tag view was dropped because it did not fit
 }
 
 // decodeTagSegmentViews discovers segments in every tag view of s, including tags
@@ -55,14 +56,35 @@ func decodeTagSegmentViews(s string, prior []decodedResult, seen *decodeSeen, op
 			}
 		}
 	}
-	// The rest is read as far as the allowance goes.
-	for i := 0; i < len(rest) && w.expand(rest[i]); i++ {
-		for len(w.tagged) > 0 {
-			hidden, ordinary := w.next()
-			rest = append(append(rest, hidden...), ordinary...)
+	// The rest is read as far as the allowance goes. Hidden text that turns up
+	// while an ordinary segment is decoded is not ordinary: it is read now, and
+	// the walk is incomplete when it does not fit. Leaving it queued behind the
+	// remaining ordinary segments would drop it and still report the walk complete.
+	for i := 0; i < len(rest); i++ {
+		ok := w.expand(rest[i])
+		if w.hiddenCut || !w.takeHidden(&rest) {
+			return w.out, false
+		}
+		if !ok {
+			return w.out, true
 		}
 	}
 	return w.out, true
+}
+
+// takeHidden decodes the hidden segments of tag views queued by the expansion
+// just finished, and appends the ordinary segments of those views to rest.
+func (w *tagSegmentWalk) takeHidden(rest *[]tagSegment) bool {
+	for len(w.tagged) > 0 {
+		hidden, ordinary := w.next()
+		*rest = append(*rest, ordinary...)
+		for _, segment := range hidden {
+			if !w.expand(segment) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // note queues the tag views among views and lists the ordinary segments of the
@@ -134,7 +156,13 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
 	for i := before; i < len(w.out); i++ {
 		if len(w.out[i].text) > maxDecodeTotalBytes-w.consumed {
+			// The view that does not fit is unread. A tag view here is hidden
+			// text, including one produced while decoding an ordinary segment.
+			if w.out[i].encoding == encodingUnicodeTags {
+				w.hiddenCut = true
+			}
 			w.out = w.out[:i]
+			w.note(w.out[before:])
 			return false
 		}
 		w.consumed += len(w.out[i].text)

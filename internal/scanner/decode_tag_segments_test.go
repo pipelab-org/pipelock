@@ -140,6 +140,26 @@ func TestTagSegments_HiddenTextInsideSegments(t *testing.T) {
 	}
 }
 
+// Hidden text revealed while an ordinary segment is decoded still has to be
+// read. A later ordinary segment that does not fit is not a reason to drop
+// the hidden text and call the walk complete.
+func TestTagSegments_HiddenTextFoundWhileReadingOrdinary(t *testing.T) {
+	key := inspectionLimitAWSKey()
+	inner := base64.StdEncoding.EncodeToString([]byte(key))
+	// The tag view is not itself an encoding. Only its middle segment is.
+	special := base64.StdEncoding.EncodeToString([]byte(unicodeTags("noise " + inner + " tail")))
+	huge := strings.Repeat("q", maxDecodeTotalBytes)
+	text := special + "," + huge + "," + flagEmoji
+	tagged := decodedResult{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}
+	views, complete := decodeTagSegmentViews(text, []decodedResult{tagged}, newDecodeSeen(text, tagged.text), decodePhaseOptions{})
+	if !slices.ContainsFunc(views, func(d decodedResult) bool { return strings.Contains(d.text, key) }) || !complete {
+		t.Fatalf("complete=%v, hidden value missing from %d views", complete, len(views))
+	}
+	if got := tagsScanner(t).ScanTextForDLP(t.Context(), text); got.Clean || !hasEnforcedAWSKey(got.Matches) {
+		t.Fatalf("clean=%v incomplete=%v matches=%v", got.Clean, got.Incomplete, matchNames(got.Matches))
+	}
+}
+
 // Hidden segments past the byte allowance leave the walk incomplete. Ordinary ones
 // past it do not.
 func TestTagSegments_ByteAllowance(t *testing.T) {
