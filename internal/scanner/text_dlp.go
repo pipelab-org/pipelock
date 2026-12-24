@@ -24,7 +24,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
-	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
 )
 
 // textURLTokenRe matches URL tokens (http/https/ws/wss/ftp) so their hostnames
@@ -1388,55 +1387,15 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// instead of ForDLP() (strips whitespace, destroying word boundaries).
 	if s.seedEnabled && opts.patterns != textDLPCardPatterns {
 		seedText := normalize.ForMatching(text)
-		type seedCandidate struct {
-			text      string
-			encoded   string
-			viewLabel string
-		}
-		// Detection depends only on candidate text, and the first matching
-		// candidate wins. A repeated text was already judged at an earlier
-		// position, so it is listed once; repeated decodes of the same token
-		// otherwise rerun tokenization and normalization for no new verdict.
-		candidates := []seedCandidate{{seedText, "", ViewForMatching}}
-		listed := map[string]struct{}{seedText: {}}
-		addSeedCandidate := func(c seedCandidate) {
-			if _, ok := listed[c.text]; ok {
-				return
-			}
-			listed[c.text] = struct{}{}
-			candidates = append(candidates, c)
-		}
-		spacedFrom := make(map[string]struct{})
-		appendInvisibleSpacedSeedCandidate := func(candidateText, encoded, viewLabel string) {
-			// The spaced view is a function of candidateText alone.
-			if _, ok := spacedFrom[candidateText]; ok {
-				return
-			}
-			spacedFrom[candidateText] = struct{}{}
-			// Invisible-separator reassembly: ForMatching STRIPS zero-width chars, so
-			// a seed whose inter-word spaces are zero-width (U+200B, U+1160, U+3164)
-			// collapses to one merged token with no word boundaries and evades
-			// DetectSpans. Replace invisibles with spaces FIRST to restore the
-			// boundaries. Mirrors scanCoreResponse's spaced pass. (Space-LIKE
-			// separators such as NBSP/en-dash survive ForMatching already; this
-			// covers the zero-width class they do not.) Compatibility folding can
-			// also produce an invisible separator, so the check covers both.
-			if !normalize.ContainsInvisible(candidateText) {
-				return
-			}
-			matching := normalize.ForMatching(candidateText)
-			spaced := normalize.ForMatchingSpaced(candidateText)
-			if spaced != matching {
-				addSeedCandidate(seedCandidate{spaced, encoded, spanViewLabel("invisible_spaced", viewLabel)})
-			}
-		}
-		appendInvisibleSpacedSeedCandidate(text, "", ViewForMatching)
+		search := newSeedSearch(s.seedMinWords, s.seedVerifyChecksum)
+		search.add(seedText, "", ViewForMatching)
+		search.addSpaced(text, "", ViewForMatching)
 		// Character-code lists and fully escaped quoted-printable text can
 		// lose their word boundaries when split into individual segments.
 		for _, view := range appendTextEncodingViews(nil, text) {
 			label := spanViewLabel(view.encoding+"_decoded", ViewForMatching)
-			addSeedCandidate(seedCandidate{view.text, view.encoding, label})
-			appendInvisibleSpacedSeedCandidate(view.text, view.encoding, label)
+			search.add(view.text, view.encoding, label)
+			search.addSpaced(view.text, view.encoding, label)
 			if view.encoding == encodingQuotedPrintable {
 				// Binary padding must not attach to a phrase's first or last
 				// word. Keep each decoded text run separate; joining across a
@@ -1445,15 +1404,15 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 					return !isPrintableResponseRune(r, 1)
 				}) {
 					runLabel := spanViewLabel(label, "text_run")
-					addSeedCandidate(seedCandidate{run, view.encoding, runLabel})
-					appendInvisibleSpacedSeedCandidate(run, view.encoding, runLabel)
+					search.add(run, view.encoding, runLabel)
+					search.addSpaced(run, view.encoding, runLabel)
 				}
 			}
 		}
 		// URL-decoded variant
 		if decoded := IterativeDecode(seedText); decoded != seedText {
-			addSeedCandidate(seedCandidate{decoded, "url", spanViewLabel("url_decoded", ViewForMatching)})
-			appendInvisibleSpacedSeedCandidate(decoded, "url", spanViewLabel("url_decoded", ViewForMatching))
+			search.add(decoded, "url", spanViewLabel("url_decoded", ViewForMatching))
+			search.addSpaced(decoded, "url", spanViewLabel("url_decoded", ViewForMatching))
 		}
 		// Base64-decoded variant
 		for _, enc := range []*base64.Encoding{
@@ -1462,21 +1421,21 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		} {
 			if decoded, err := enc.DecodeString(strings.TrimSpace(seedText)); err == nil && len(decoded) > 0 {
 				decodedText := string(decoded)
-				addSeedCandidate(seedCandidate{decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching)})
-				appendInvisibleSpacedSeedCandidate(decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching))
+				search.add(decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching))
+				search.addSpaced(decodedText, "base64", spanViewLabel("base64_decoded", ViewForMatching))
 			}
 		}
 		// Hex-decoded variant
 		if decoded, err := hex.DecodeString(strings.TrimSpace(seedText)); err == nil && len(decoded) > 0 {
 			decodedText := string(decoded)
-			addSeedCandidate(seedCandidate{decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching)})
-			appendInvisibleSpacedSeedCandidate(decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching))
+			search.add(decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching))
+			search.addSpaced(decodedText, "hex", spanViewLabel("hex_decoded", ViewForMatching))
 		}
 		// Base32-decoded variant. Same alphabets and case fold as decodeEncodings:
 		// RFC 4648 base32 and base32hex, padded or not, any ASCII case.
 		for _, decodedText := range decodeBase32Strings(seedText) {
-			addSeedCandidate(seedCandidate{decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching)})
-			appendInvisibleSpacedSeedCandidate(decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching))
+			search.add(decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching))
+			search.addSpaced(decodedText, "base32", spanViewLabel("base32_decoded", ViewForMatching))
 		}
 		// Segment-level decoding: use the shared text-encoding delimiters
 		// to maintain parity. Catches encoded seed phrases embedded in URLs within
@@ -1504,8 +1463,8 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				if !hadTags && normalize.ContainsTags(d.text) {
 					hadTags = true
 				}
-				addSeedCandidate(seedCandidate{d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment")})
-				appendInvisibleSpacedSeedCandidate(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
+				search.add(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
+				search.addSpaced(d.text, d.encoding, spanViewLabel(d.encoding+"_decoded", "text_segment"))
 			}
 			if seedClean != nil && !hadTags {
 				segCleanCheck = append(segCleanCheck, seg)
@@ -1528,44 +1487,22 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 					label = ViewUnicodeTagsDecoded
 					for _, segment := range textDLPSegments(d.text) {
 						for _, nested := range decodes.decode(segment, true) {
-							addSeedCandidate(seedCandidate{normalize.ForMatching(nested.text), nested.encoding, spanViewLabel(nested.encoding+"_decoded", "text_segment")})
+							search.add(normalize.ForMatching(nested.text), nested.encoding, spanViewLabel(nested.encoding+"_decoded", "text_segment"))
 						}
 					}
 				}
-				addSeedCandidate(seedCandidate{normalize.ForMatching(d.text), d.encoding, label})
-				appendInvisibleSpacedSeedCandidate(d.text, d.encoding, label)
+				search.add(normalize.ForMatching(d.text), d.encoding, label)
+				search.addSpaced(d.text, d.encoding, label)
 			}
 		}
 		appendTagSeedCandidates(text)
-		for _, candidate := range candidates {
-			appendTagSeedCandidates(candidate.text)
+		for _, tagged := range search.takeTagged() {
+			appendTagSeedCandidates(tagged)
 		}
-		seedFound := false
-		for _, c := range candidates {
-			if seedMatches := seedprotect.DetectSpans(c.text, s.seedMinWords, s.seedVerifyChecksum); len(seedMatches) > 0 {
-				seedFound = true
-				span := seedMatches[0]
-				matches = append(matches, TextDLPMatch{
-					PatternName: "BIP-39 Seed Phrase",
-					Severity:    "critical",
-					Encoded:     c.encoded,
-					span: newMatchSpan(
-						span.Start,
-						span.End,
-						c.viewLabel,
-						"BIP-39 Seed Phrase",
-						"",
-						"",
-					),
-					// Distinct phrases need distinct identities, or drop
-					// accounting collapses two phrases into one finding.
-					valueIdentity:    sha256.Sum256([]byte(c.text[span.Start:span.End])),
-					hasValueIdentity: true,
-				})
-				break // one seed match per scan is sufficient
-			}
+		if search.found != nil {
+			matches = append(matches, *search.found) // one seed match per scan is sufficient
 		}
-		if !seedFound && len(segCleanCheck) > 0 && !decodes.terminalCanceled() {
+		if search.found == nil && len(segCleanCheck) > 0 && !decodes.terminalCanceled() {
 			for _, seg := range segCleanCheck {
 				seedClean.addSeedCleanSeg(seg, s.seedMinWords, s.seedVerifyChecksum)
 			}
