@@ -875,7 +875,13 @@ func (h *inventoryHarness) mcpRows(t *testing.T, cfg *config.Config, base decisi
 			emitter := obs.receiptEmitter(t, cfg)
 			found, err = mcp.ForwardScanned(transport.NewStdioReader(strings.NewReader(tc.message+"\n")),
 				transport.NewStdioWriter(&out), &log, nil,
-				mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg, CaptureObs: obs, ReceiptEmitter: emitter, Transport: "mcp_stdio"})
+				mcp.MCPProxyOpts{
+					Scanner: sc, ToolCfg: toolCfg, CaptureObs: obs, ReceiptEmitter: emitter, Transport: "mcp_stdio",
+					// The runtime always resolves these for a launched server.
+					// An unnamed server is untrusted.
+					ResponseTrustClass:     config.ResponseTrustUntrusted,
+					ResponseActionOverride: cfg.MCPResponseActionForServer(""),
+				})
 		} else {
 			found, _, err = mcp.ScanStreamResult(strings.NewReader(tc.message+"\n"), &out, sc, true, toolCfg)
 			if err == nil {

@@ -1,5 +1,7 @@
 # Pipelock config — audit preset
 # Logs ordinary findings; explicit tool rules, core, and transport safety still block.
+# MCP tool results and streamed (SSE) responses that match injection wording are refused too;
+# to only log those matches, set prompt_injection_detection.action: warn.
 # Malformed MCP messages are refused (mcp_input_scanning.on_parse_error: block).
 # Binary WebSocket frames are refused (websocket_proxy.allow_binary_frames: false).
 #
