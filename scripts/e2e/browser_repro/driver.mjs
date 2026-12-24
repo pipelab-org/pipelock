@@ -169,7 +169,8 @@ class Browser {
     const wasRunning=!this.exited;let closeError=null;let forced=false;let acknowledged=false;
     try{if(wasRunning){await this.call('Browser.close',{},null);acknowledged=true;}}
     catch(error){closeError=error.message;}
-    await Promise.race([this.closed,pause(2000)]);
+    // A loaded machine needs seconds to flush a profile; a hung browser still fails.
+    await Promise.race([this.closed,pause(10000)]);
     if(!this.exited){forced=true;this.child.kill('SIGTERM');await Promise.race([this.closed,pause(1000)]);}
     if(!this.exited){forced=true;this.child.kill('SIGKILL');await Promise.race([this.closed,pause(2000)]);}
     const drained=this.streamsEnded.stdout&&this.streamsEnded.stderr;

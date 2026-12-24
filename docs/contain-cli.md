@@ -395,7 +395,7 @@ The namespace listener check is shared with `contain doctor` check 8. It reads `
 
 ## Filesystem confinement
 
-`containment.filesystem.mode` is `off` or `enforce`. A config that parses and omits the key stays off. A fresh `contain install` writes `enforce`. Upgrading an existing config does not turn the profile on. A missing or unreadable config file is an error: `contain run` refuses the launch, and the installed wrapper stops because its property helper exits non-zero.
+`containment.filesystem.mode` is `off` or `enforce`. A config that parses and omits the key stays off. A fresh `contain install` writes `enforce`. Upgrading an existing config does not turn the profile on. Replacing an installed config that enforces it with one that omits the key keeps `enforce` and says so; set `off` in the new config to turn it off. A missing or unreadable config file is an error: `contain run` refuses the launch, and the installed wrapper stops because its property helper exits non-zero.
 
 `off` retains host filesystem visibility except for private `/tmp` and `/var/tmp`, the runtime-directory masks described above, and the configured display bind when a display is enabled. It does not claim the host filesystem is hidden.
 

@@ -61,3 +61,42 @@ func TestApplyFreshFilesystemDefault(t *testing.T) {
 		t.Fatalf("stat failure = %v", err)
 	}
 }
+
+// A new config that says nothing about confinement must not switch it off.
+func TestReplacingConfigKeepsFilesystemEnforcement(t *testing.T) {
+	const enforced = "containment:\n  filesystem:\n    mode: enforce\n"
+	for _, tc := range []struct {
+		name, installed, candidate string
+		wantEnforce, wantErr       bool
+	}{
+		{name: "omitted", installed: enforced, candidate: "tls_interception:\n  enabled: true\n", wantEnforce: true},
+		{name: "null section, as init writes it", installed: enforced, candidate: "containment:\n  filesystem: null\n", wantEnforce: true},
+		{name: "installed through an alias", installed: "x: &m enforce\ncontainment:\n  filesystem:\n    mode: *m\n", candidate: "mode: strict\n", wantEnforce: true},
+		{name: "explicit off", installed: enforced, candidate: "containment:\n  filesystem:\n    mode: off\n"},
+		{name: "never enforced", installed: "mode: balanced\n", candidate: "mode: strict\n"},
+		{name: "installed config unreadable as YAML", installed: "mode: [\n", candidate: "mode: strict\n", wantErr: true},
+		{name: "unreadable but the new config decides", installed: "mode: [\n", candidate: enforced, wantEnforce: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, _, out := newFakeEnv(t)
+			mustWriteFile(t, managedPipelockConfigPath(env), tc.installed)
+			got, err := applyFreshFilesystemDefault(env, []byte(tc.candidate))
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v", err)
+			}
+			if tc.wantErr {
+				if !strings.Contains(err.Error(), "set that key in --config") {
+					t.Fatalf("refusal names no remedy: %v", err)
+				}
+				return
+			}
+			if strings.Contains(string(got), "mode: enforce") != tc.wantEnforce {
+				t.Fatalf("config = %q, want enforce = %v", got, tc.wantEnforce)
+			}
+			carried := tc.wantEnforce && !strings.Contains(tc.candidate, "enforce")
+			if strings.Contains(out.String(), "keeping containment.filesystem.mode") != carried {
+				t.Fatalf("notice = %q, want carried = %v", out.String(), carried)
+			}
+		})
+	}
+}

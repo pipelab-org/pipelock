@@ -165,6 +165,7 @@ type installEnv struct {
 	// inventory a later attempt needs.
 	preserveContainmentRecords bool
 	evidenceACLInvPath         string // operator evidence-read ACL inventory
+	previousBrowserCA          []byte // Pipelock CA this attempt replaced in the agent's browser store
 	viewerAccountMarkerPath    string // records whether install created pipelock-viewer
 	// evidenceACLPreexisting records that the operator evidence ACL recorded
 	// in the inventory already covered this install's operator and dirs before

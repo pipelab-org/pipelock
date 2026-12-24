@@ -150,15 +150,15 @@ The steps, in order. Each must pass before the next one runs:
 
 | Check | What has to happen |
 |---|---|
-| `installed` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer |
-| `containment_before` | Every `contain verify` probe passes, with none skipped |
+| `installed_first` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer. Every `contain verify` probe passes, with none skipped or off |
+| `installed_again` | The same with a new CA, replacing the first one. Every probe still passes |
 | `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
 | `browser_https` | The same browser over inspected HTTPS and HTTP/2, trusting only the certificate `contain install` gave it. Declared resources load; altered, secret-bearing or undeclared requests are refused |
 | `operator_view_only` | `pipelock contain view` shows the page. A click and a key sent through it never reach the page |
 | `operator_control` | With `--control`, both reach the page, and a second controller is refused |
 | `operator_reconnect` | Control works again after a disconnect |
 | `viewer_refuses_other_users` | Root, another account and the contained agent can't attach |
-| `containment_after` | Every `contain verify` probe still passes |
+| `containment_after` | Every probe still passes after all of that |
 | `evidence` | The audit log names the refused secret, refusals and allowances match what the browser and the fixture saw, and the sealed receipt chain verifies offline |
 | `removed` | `contain rollback --keep-data=false` leaves no account, service or file behind |
 

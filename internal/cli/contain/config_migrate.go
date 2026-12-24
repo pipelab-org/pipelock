@@ -526,9 +526,12 @@ func documentMapping(root *yaml.Node) *yaml.Node {
 	return root
 }
 
-// applyFreshFilesystemDefault writes containment.filesystem.mode enforce only
-// when the managed config does not exist yet and the candidate never set the
-// key. An explicit off, enforce, null, or blank value is left as written.
+// applyFreshFilesystemDefault writes containment.filesystem.mode enforce when
+// the candidate never set the key and either no managed config exists yet or the
+// one being replaced enforces it. Without the second case, installing a new
+// config, for example to turn on HTTPS inspection, silently dropped confinement
+// the first install had turned on. An installed config that doesn't enforce it is
+// not upgraded. An explicit off, enforce, null, or blank value is left as written.
 // A stat error other than absence fails closed instead of guessing fresh.
 func applyFreshFilesystemDefault(env *installEnv, data []byte) ([]byte, error) {
 	if env == nil || env.stat == nil {
@@ -537,11 +540,43 @@ func applyFreshFilesystemDefault(env *installEnv, data []byte) ([]byte, error) {
 	dst := managedPipelockConfigPath(env)
 	_, err := env.stat(dst)
 	if err == nil {
-		return data, nil
+		return keepFilesystemEnforcement(env, dst, data)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat managed config %s: %w", dst, err)
 	}
+	return injectFreshFilesystemMode(data)
+}
+
+var filesystemModePath = []string{"containment", "filesystem", "mode"}
+
+func keepFilesystemEnforcement(env *installEnv, dst string, data []byte) ([]byte, error) {
+	candidate, err := parseSingleYAMLDocument(data)
+	if err != nil {
+		return nil, err
+	}
+	if getMappingPath(documentMapping(candidate), filesystemModePath) != nil {
+		return data, nil
+	}
+	installedData, err := env.readFile(dst)
+	if err != nil {
+		return nil, fmt.Errorf("read managed config %s: %w", dst, err)
+	}
+	var installed struct {
+		Containment struct {
+			Filesystem struct {
+				Mode string `yaml:"mode"`
+			} `yaml:"filesystem"`
+		} `yaml:"containment"`
+	}
+	if err := yaml.Unmarshal(installedData, &installed); err != nil {
+		return nil, fmt.Errorf("managed config %s can't be parsed, so its containment.filesystem.mode is unknown; set that key in --config and rerun: %w", dst, err)
+	}
+	if strings.TrimSpace(installed.Containment.Filesystem.Mode) != config.ContainmentFilesystemModeEnforce {
+		return data, nil
+	}
+	_, _ = fmt.Fprintf(env.out, "  [INFO] keeping containment.filesystem.mode: %s from the installed config; set it to %s in --config to turn it off\n",
+		config.ContainmentFilesystemModeEnforce, config.ContainmentFilesystemModeOff)
 	return injectFreshFilesystemMode(data)
 }
 
@@ -554,7 +589,7 @@ func injectFreshFilesystemMode(data []byte) ([]byte, error) {
 	if mapping == nil {
 		return nil, errors.New("pipelock config must be a YAML mapping")
 	}
-	if getMappingPath(mapping, []string{"containment", "filesystem", "mode"}) != nil {
+	if getMappingPath(mapping, filesystemModePath) != nil {
 		return data, nil
 	}
 	containment, err := ensureYAMLMapping(mapping, "containment")

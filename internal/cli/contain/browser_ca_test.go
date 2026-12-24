@@ -874,6 +874,97 @@ func TestBrowserCAStepRollbackRemovesOnlyManagedTrust(t *testing.T) {
 	}
 }
 
+// Turning on HTTPS inspection replaces the CA that a plain install generated.
+func TestBrowserCAReplacesOnlyTheCertificatePipelockInstalled(t *testing.T) {
+	fingerprintOf := func(t *testing.T, data string) string {
+		t.Helper()
+		fingerprint, err := firstCertFingerprint([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fingerprint
+	}
+	setup := func(t *testing.T) (*installEnv, *fakeNSS, string, string) {
+		t.Helper()
+		env, nss := newBrowserCAEnv(t)
+		if _, err := stepEstablishBrowserCATrust().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		oldCA, newCA := nss.entries[browserCANSSNickname].pem, testPEMCA(t)
+		if err := os.WriteFile(env.caExportPath, []byte(newCA), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return env, nss, oldCA, newCA
+	}
+	marker := func(t *testing.T, env *installEnv, nss *fakeNSS, ca string) bool {
+		t.Helper()
+		data, err := os.ReadFile(browserCAMarkerPath(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data) == string(browserCAMarkerBody(nss.db, fingerprintOf(t, ca)))
+	}
+
+	t.Run("its own earlier CA", func(t *testing.T) {
+		env, nss, _, newCA := setup(t)
+		changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env)
+		if err != nil || !changed {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if entry := nss.entries[browserCANSSNickname]; fingerprintOf(t, entry.pem) != fingerprintOf(t, newCA) || entry.trust != browserCATrustArgs || len(nss.entries) != 1 {
+			t.Fatalf("store does not hold exactly the new CA: %v", nss.entries)
+		}
+		if !marker(t, env, nss, newCA) {
+			t.Fatal("ownership marker does not name the new CA")
+		}
+	})
+
+	t.Run("a later step fails", func(t *testing.T) {
+		for _, addWorks := range []bool{true, false} {
+			env, nss, oldCA, _ := setup(t)
+			step := stepEstablishBrowserCATrust()
+			nss.ignoreAdd = !addWorks
+			if _, err := step.apply(t.Context(), env); (err == nil) != addWorks {
+				t.Fatalf("addWorks=%v err=%v", addWorks, err)
+			}
+			nss.ignoreAdd = false
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatalf("undo: %v", err)
+			}
+			if fingerprintOf(t, nss.entries[browserCANSSNickname].pem) != fingerprintOf(t, oldCA) || !marker(t, env, nss, oldCA) {
+				t.Fatal("the previous install's browser trust was not restored")
+			}
+			if leftovers, _ := filepath.Glob(browserCAMarkerPath(env) + ".*.pem"); len(leftovers) != 0 {
+				t.Fatalf("undo left %v", leftovers)
+			}
+		}
+	})
+
+	t.Run("a certificate somebody else put there", func(t *testing.T) {
+		env, nss, _, _ := setup(t)
+		operators := distinctTestCA(t)
+		nss.entries[browserCANSSNickname] = fakeNSSEntry{trust: browserCATrustArgs, pem: operators}
+		changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env)
+		if changed || err == nil || !strings.Contains(err.Error(), "refusing to overwrite operator-managed trust") {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if nss.entries[browserCANSSNickname].pem != operators {
+			t.Fatal("operator certificate was replaced")
+		}
+	})
+
+	t.Run("the new CA is already there under another name", func(t *testing.T) {
+		env, nss, oldCA, newCA := setup(t)
+		nss.entries["my own name"] = fakeNSSEntry{trust: browserCATrustArgs, pem: newCA}
+		if changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env); changed || err == nil {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if nss.entries[browserCANSSNickname].pem != oldCA {
+			t.Fatal("working trust was removed before the refusal")
+		}
+	})
+}
+
 func TestProbeBrowserCATrustRefusalStates(t *testing.T) {
 	env, nss := newBrowserCAEnv(t)
 	probe := &probeEnv{

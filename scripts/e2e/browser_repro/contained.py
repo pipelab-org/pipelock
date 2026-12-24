@@ -98,20 +98,27 @@ class Runner:
         return ["runuser", "-u", self.operator.pw_name, "--", *command]
 
     def install(self, upstream_ca):
-        # Generate keys the way an operator has them: owned by them, in their home.
-        # Install copies them into its own locations.
-        keys = self.keys
-        for name, *command in (("keygen", "keygen", "recorder", "--keystore", str(keys)),
-                               ("tls-init", "tls", "init", "--out", str(keys / "ca"))):
-            self.command(name, self.as_operator(str(self.args.pipelock), *command))
+        """Install, then install again with a new CA, as an operator who changes it would.
+
+        Only a first install checks files the proxy account doesn't own yet, and
+        only a later one has an earlier CA and earlier settings to replace.
+        """
         (CONFIG_DIR / "contain").mkdir(mode=0o755, parents=True)
         tools = CONFIG_DIR / "contain" / "tools.list"
         tools.write_text(f"{TOOL}\t{self.args.node}\n")
         tools.chmod(0o644)
-        candidate = self.output / "pipelock.json"
-        write_json(candidate, configuration(keys / "agents/recorder/id_ed25519", keys / "ca", self.operator.pw_name))
-        self.command("install", [self.args.pipelock, "contain", "install", "--config", candidate, "--pipelock-binary",
-                                 self.args.pipelock, "--operator-user", self.operator.pw_name], timeout=180)
+        # Generate keys the way an operator has them: owned by them, in their home.
+        # Install copies them into its own locations.
+        pipelock, signer = str(self.args.pipelock), self.keys / "signer"
+        self.command("keygen", self.as_operator(pipelock, "keygen", "recorder", "--keystore", str(signer)))
+        for name in ("first", "again"):
+            authority = self.keys / f"ca-{name}"
+            self.command(f"tls-init-{name}", self.as_operator(pipelock, "tls", "init", "--out", str(authority)))
+            candidate = self.output / f"pipelock-{name}.json"
+            write_json(candidate, configuration(signer / "agents/recorder/id_ed25519", authority, self.operator.pw_name))
+            self.command(f"install-{name}", [self.args.pipelock, "contain", "install", "--config", candidate, "--pipelock-binary",
+                                             self.args.pipelock, "--operator-user", self.operator.pw_name], timeout=180)
+            self.verify(f"installed_{name}")
         # Only the proxy service learns to trust the generated origin's authority.
         bundle = CONFIG_DIR / "browser-check-upstream.pem"
         bundle.write_bytes((CONFIG_DIR / "combined-ca.pem").read_bytes() + upstream_ca.read_bytes())
@@ -120,13 +127,13 @@ class Runner:
         DROP_IN.write_text(f"[Service]\nEnvironment=SSL_CERT_FILE={bundle}\n")
         self.command("reload-units", ["systemctl", "daemon-reload"])
         self.command("restart-proxy", ["systemctl", "restart", "pipelock.service"], timeout=120)
-        self.record("installed")
 
     def verify(self, name):
         done = self.command(name, [BINARY, "contain", "verify"], timeout=120)
-        result = re.search(r"Result: (\d+) PASS / 0 FAIL / 0 SKIP", done.stdout)
+        result = re.search(r"(?m)^Result: (\d+) PASS / 0 FAIL / 0 SKIP \S+ exit 0$", done.stdout)
         if not result:
-            raise CheckFailed(f"{name}: contain verify was not fully passing: {done.stdout[-400:]}")
+            raise CheckFailed(f"{name}: a containment probe did not pass, or a protection is off: "
+                              f"{[line for line in done.stdout.splitlines() if '[PASS]' not in line][-6:]}")
         self.record(name, {"probes": int(result[1])})
 
     def stage(self, name, settings):
@@ -322,7 +329,6 @@ class Runner:
                     self.install(upstream["ca"])
                     WORK_ROOT.mkdir(mode=0o755)
                     self.command("grant", [BINARY, "contain", "grant-workspace", WORK_ROOT, "--mode", "read-write"])
-                    self.verify("containment_before")
                     self.browse("browser", {"port": fixture.port})
                     tls = self.browse("browser_https", {
                         "scenario": "tls-resource", "port": tls_fixture.port,
