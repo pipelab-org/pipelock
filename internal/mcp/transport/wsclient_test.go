@@ -684,9 +684,12 @@ func TestWSClient_DialReportsSignIn(t *testing.T) {
 			defer srv.Close()
 			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Second))
 			defer cancel()
+			start := time.Now()
 			_, err := NewWSClient(ctx, "ws"+strings.TrimPrefix(srv.URL, "http"))
-			if ctx.Err() != nil {
-				t.Fatalf("dial waited for the refusal body: %v", ctx.Err())
+			// A read of the body would block until the header wait runs out, which
+			// a deadline scaled for CI can outlast.
+			if elapsed := time.Since(start); ctx.Err() != nil || elapsed >= wsRefusalHeaderWait {
+				t.Fatalf("dial waited %s for the refusal body: %v", elapsed, ctx.Err())
 			}
 			if err == nil || errors.Is(err, errWSUpstreamSignIn) != tc.want {
 				t.Fatalf("sign-in reported = %t: %v", !tc.want, err)

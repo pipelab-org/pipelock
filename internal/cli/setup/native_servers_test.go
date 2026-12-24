@@ -606,3 +606,51 @@ func TestZedInstallFollowsFolderLinkBeforeParent(t *testing.T) {
 		}
 	}
 }
+
+// Leaving a server native also drops the sandbox its wrapper ran it in, which
+// the notice about scanning doesn't cover.
+func TestSkipServerNamesLostSandbox(t *testing.T) {
+	const lost = `Server "docs" also loses the sandbox`
+	for _, tc := range []struct {
+		name string
+		wrap []string
+		want bool
+	}{
+		{"sandboxed", []string{"--sandbox"}, true},
+		{"not sandboxed", nil, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Chdir(t.TempDir())
+			t.Setenv("HOME", t.TempDir())
+			path := filepath.Join(".junie", "mcp", "mcp.json")
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			// The server's own option of the same name isn't Pipelock's.
+			if err := os.WriteFile(path, []byte(`{"mcpServers":{"docs":{"command":"docs-server","args":["--sandbox"]}}}`), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			install := func(args ...string) string {
+				t.Helper()
+				cmd := JetbrainsCmd()
+				var out bytes.Buffer
+				cmd.SetOut(&out)
+				cmd.SetErr(&out)
+				cmd.SetArgs(append([]string{"install", "--project"}, args...))
+				if err := cmd.Execute(); err != nil {
+					t.Fatalf("%v: %v\n%s", args, err, out.String())
+				}
+				return out.String()
+			}
+			install(tc.wrap...)
+			for _, args := range [][]string{{"--skip-server", "docs", "--dry-run"}, {"--skip-server", "docs"}} {
+				if out := install(args...); strings.Contains(out, lost) != tc.want {
+					t.Errorf("%v: lost sandbox named = %t, want %t:\n%s", args, !tc.want, tc.want, out)
+				}
+			}
+			if out := install("--skip-server", "docs"); strings.Contains(out, lost) {
+				t.Errorf("a server that was already native lost nothing:\n%s", out)
+			}
+		})
+	}
+}

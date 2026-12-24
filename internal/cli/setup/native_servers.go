@@ -23,11 +23,12 @@ type nativeServers struct {
 	available     map[string]bool
 	wrappedRemote bool
 	committed     []string // servers already restored, for a later failure to name
+	unsandboxed   map[string]bool
 }
 
 func newNativeServers(cmd *cobra.Command) *nativeServers {
 	names, _ := cmd.Flags().GetStringArray(skipServerFlag)
-	s := &nativeServers{requested: make(map[string]bool), available: make(map[string]bool)}
+	s := &nativeServers{requested: make(map[string]bool), available: make(map[string]bool), unsandboxed: make(map[string]bool)}
 	for _, name := range names {
 		s.requested[name] = true
 	}
@@ -75,6 +76,9 @@ func (s *nativeServers) report(cmd *cobra.Command, dryRun bool) {
 		} else {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Server %q left native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", name)
 		}
+		if s.unsandboxed[name] {
+			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Server %q also loses the sandbox its wrapper ran it in.\n", name)
+		}
 	}
 	if s.wrappedRemote {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "If a remote server uses the client's own sign-in, rerun install with --%s NAME.\n", skipServerFlag)
@@ -101,6 +105,9 @@ func restoreNamedServers(s *nativeServers, servers map[string]map[string]interfa
 		if err != nil {
 			return nil, false, fmt.Errorf("restoring server %q: %w", name, err)
 		}
+		if wrapperSandboxed(server) {
+			s.unsandboxed[name] = true
+		}
 		servers[name] = restored
 		changed = true
 		if op != nil {
@@ -108,6 +115,21 @@ func restoreNamedServers(s *nativeServers, servers map[string]map[string]interfa
 		}
 	}
 	return cleanup, changed, nil
+}
+
+// wrapperSandboxed reports whether a wrapper's own options, before the wrapped
+// command, start the server in Pipelock's sandbox.
+func wrapperSandboxed(server map[string]interface{}) bool {
+	args, _ := server[mcpFieldArgs].([]interface{})
+	for _, arg := range args {
+		switch arg {
+		case "--sandbox":
+			return true
+		case "--":
+			return false
+		}
+	}
+	return false
 }
 
 func shouldRestoreNativeServer(name string, server map[string]interface{}) (bool, error) {
