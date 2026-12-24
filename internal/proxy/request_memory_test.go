@@ -7,19 +7,21 @@ import (
 	"context"
 	"errors"
 	"math/rand/v2"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // Large enough that its estimate exceeds the ordinary share below.
 const largeBody = 4 << 20
 
 func testRequestScans(live func() (uint64, uint64)) *requestScans {
-	q := newRequestScans(256 << 20)
+	q := newRequestScans(256<<20, 256<<20)
 	q.live = live
 	return q
 }
@@ -42,7 +44,7 @@ func admitAsync(ctx context.Context, q *requestScans, size int64) <-chan func() 
 
 func waitQueued(t *testing.T, q *requestScans, lane *scanLane, want int) {
 	t.Helper()
-	for deadline := time.Now().Add(5 * time.Second); ; {
+	for deadline := time.Now().Add(testwait.Deadline(5 * time.Second)); ; {
 		q.mu.Lock()
 		got := len(lane.waiting)
 		q.mu.Unlock()
@@ -64,7 +66,7 @@ func receiveDone(t *testing.T, granted <-chan func()) func() {
 			t.Fatal("admission failed")
 		}
 		return done
-	case <-time.After(5 * time.Second):
+	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("scan was never admitted")
 		return nil
 	}
@@ -115,7 +117,7 @@ func TestRequestScansWaitEndsWithCaller(t *testing.T) {
 }
 
 func TestRequestScansTinyLimit(t *testing.T) {
-	q := newRequestScans(requestIdle / 2)
+	q := newRequestScans(requestIdle/2, 0)
 	q.live = quietMemory
 	_, first, err := q.admit(t.Context(), largeBody)
 	if err != nil {
@@ -137,7 +139,7 @@ func TestRequestScansWithoutLimit(t *testing.T) {
 
 func TestRequestScansStopLargest(t *testing.T) {
 	live, cycle := uint64(0), uint64(5)
-	q := newRequestScans(1 << 30) // room for both
+	q := newRequestScans(1<<30, 2<<30) // room for both
 	q.live = func() (uint64, uint64) { return live, cycle }
 	start := func(size int64) *requestScan {
 		_, stop := context.WithCancelCause(t.Context())
@@ -154,17 +156,48 @@ func TestRequestScansStopLargest(t *testing.T) {
 			}
 		}
 	}
-	live = q.limit
+	live = q.safe
 	q.check()
 	if len(stopped) != 0 {
-		t.Fatalf("stopped %v while memory was within the limit", stopped)
+		t.Fatalf("stopped %v while memory was within the safe amount", stopped)
 	}
-	live = q.limit + 1
+	live = q.safe + 1
 	q.check()
 	cycle++
 	q.check() // the stopped scan's memory hasn't been collected yet
 	if len(stopped) != 1 || stopped[2*largeBody] != 1 {
 		t.Fatalf("stopped %v, want only the largest, once", stopped)
+	}
+	cycle += 5
+	q.check() // the stopped scan is still ending
+	if len(stopped) != 1 {
+		t.Fatalf("stopped %v for memory the first one still holds", stopped)
+	}
+	q.running = slices.DeleteFunc(q.running, func(s *requestScan) bool { return s.size == 2*largeBody })
+	cycle++
+	q.check() // it ended, but its memory hasn't been collected yet
+	if len(stopped) != 1 {
+		t.Fatalf("stopped %v before the memory was collected", stopped)
+	}
+	cycle++
+	q.check()
+	if len(stopped) != 2 || stopped[largeBody] != 1 {
+		t.Fatalf("stopped %v, want the next largest", stopped)
+	}
+}
+
+// GOMEMLIMIT is a target Go may exceed, so alone it never refuses an upload.
+func TestRequestScansSoftLimitNeverStops(t *testing.T) {
+	q := newRequestScans(1<<20, 0)
+	q.live = func() (uint64, uint64) { return 1 << 40, 5 }
+	ctx, done, err := q.admit(t.Context(), largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	q.check()
+	if ctx.Err() != nil {
+		t.Fatalf("stopped: %v", context.Cause(ctx))
 	}
 }
 
@@ -291,12 +324,12 @@ func TestRequestMemoryResultKeepsFindings(t *testing.T) {
 	}
 }
 
-func TestSetResponseMemoryLimitCoversRequests(t *testing.T) {
+func TestSetMemoryLimitsCoversRequests(t *testing.T) {
 	responses, requests := processResponses.Load(), processRequests.Load()
 	t.Cleanup(func() { processResponses.Store(responses); processRequests.Store(requests) })
-	SetResponseMemoryLimit(192 << 20)
+	SetMemoryLimits(192<<20, 200<<20)
 	q := processRequests.Load()
-	if q == nil || q.limit != 192<<20 || q.large.size+q.ordinary.size > (192<<20)-requestIdle {
+	if q == nil || q.safe != 200<<20 || q.large.size+q.ordinary.size > (192<<20)-requestIdle {
 		t.Fatalf("request scans: %+v", q)
 	}
 }

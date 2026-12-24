@@ -101,6 +101,13 @@ const UnscannedEncodingSuffix = "compressed bodies cannot be scanned for secrets
 // because it needed more memory than the process may use.
 const RequestMemoryReason = "request body is too large to scan within the proxy's memory limit"
 
+func requestMemoryGuidance() RemediationGuidance {
+	return RemediationGuidance{
+		OperatorKnob: "Give the proxy more memory: raise the memory limit of its container or service. Or send the content in smaller requests. `request_body_scanning.action` doesn't change this refusal, because the scan never finished.",
+		AgentReason:  protectiveCeilingAgentReason,
+	}
+}
+
 // IsUnreadBodyReason reports a body Pipelock withheld because it could not read
 // it, not because a finding matched. Both share the parse_error block reason.
 func IsUnreadBodyReason(reason string) bool {
@@ -126,16 +133,25 @@ const (
 )
 
 // findingAndUnread is the finding a request-body reason names before an
-// unread upload, with that finding's own operator and agent sentences.
+// unread upload or a scan that ran out of memory, with that finding's own operator and agent sentences.
 type findingAndUnread struct {
 	agent, knob string
 	immutable   bool
 }
 
-// guidance appends the unread-file sentences to the finding's own.
-func (f findingAndUnread) guidance() RemediationGuidance {
-	file := incompleteFileHoldGuidance()
-	return RemediationGuidance{OperatorKnob: f.knob + " " + file.OperatorKnob, AgentReason: f.agent + " " + file.AgentReason, Immutable: f.immutable}
+// guidance appends the sentences for the unread part of reason to the finding's own.
+func (f findingAndUnread) guidance(reason string) RemediationGuidance {
+	unread := incompleteFileHoldGuidance()
+	if ranOutOfMemory(reason) {
+		unread = requestMemoryGuidance()
+	}
+	return RemediationGuidance{OperatorKnob: f.knob + " " + unread.OperatorKnob, AgentReason: f.agent + " " + unread.AgentReason, Immutable: f.immutable}
+}
+
+// ranOutOfMemory reports a reason that names a finding and then a scan stopped
+// for memory.
+func ranOutOfMemory(reason string) bool {
+	return strings.Contains(reason, "; "+RequestMemoryReason)
 }
 
 // inspectionLimitBeforeUnread is a fixed JSON inspection limit named before an
@@ -153,7 +169,7 @@ func decodeLimitBeforeUnread() findingAndUnread {
 }
 
 func findingBeforeUnread(reason string) (findingAndUnread, bool) {
-	if !strings.Contains(reason, IncompleteFileGovernedSuffix) {
+	if !strings.Contains(reason, IncompleteFileGovernedSuffix) && !ranOutOfMemory(reason) {
 		return findingAndUnread{}, false
 	}
 	switch {
@@ -188,7 +204,7 @@ func FindingAndUnreadAgentReason(reason string) (string, bool) {
 	if !ok {
 		return "", false
 	}
-	return f.agent + " " + incompleteFileHoldGuidance().AgentReason, true
+	return f.guidance(reason).AgentReason, true
 }
 
 const (
@@ -615,13 +631,13 @@ func GuidanceForResultWithPatterns(label, reason string, patterns []string) (Rem
 				return guidance, true
 			}
 			if _, combined := findingBeforeUnread(stripped); combined {
-				return decodeLimitBeforeUnread().guidance(), true
+				return decodeLimitBeforeUnread().guidance(stripped), true
 			}
 			return decodeInspectionLimitGuidance(), true
 		}
 		if (TextDLPMatch{PatternName: pattern}).IsInspectionLimit() {
 			if _, combined := findingBeforeUnread(stripped); combined {
-				return inspectionLimitBeforeUnread().guidance(), true
+				return inspectionLimitBeforeUnread().guidance(stripped), true
 			}
 			return jsonInspectionLimitGuidance(), true
 		}
@@ -951,7 +967,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	// branch only replaces the operator and agent sentences. A reason that
 	// also names a secret keeps that finding first.
 	if f, ok := findingBeforeUnread(reason); ok {
-		return f.guidance(), true
+		return f.guidance(reason), true
 	}
 	if strings.HasSuffix(reason, IncompleteFileGovernedSuffix) {
 		return incompleteFileHoldGuidance(), true
@@ -1047,10 +1063,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			}, true
 		}
 		if reason == RequestMemoryReason {
-			return RemediationGuidance{
-				OperatorKnob: "Give the proxy more memory: raise its container limit, or `GOMEMLIMIT` if you set it. Or send the content in smaller requests. `request_body_scanning.action` doesn't change this refusal, because the scan never finished.",
-				AgentReason:  protectiveCeilingAgentReason,
-			}, true
+			return requestMemoryGuidance(), true
 		}
 		return GuidanceFor(label)
 	case ScannerSubdomainEntropy:

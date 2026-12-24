@@ -36,14 +36,14 @@ var (
 // quarter of the allowance is only for ordinary bodies, at least two at a time,
 // so uploads don't hold up small requests. A large scan runs even when its
 // estimate exceeds the allowance, because the estimate is an average. If live
-// memory then really nears the limit, that scan is stopped and its request
-// refused, instead of the kernel killing the proxy and every other connection
+// memory then really nears the limit the kernel enforces, that scan is stopped
+// and its request refused, instead of the kernel killing the proxy and every other connection
 // with it.
 type requestScans struct {
 	live func() (bytes, cycle uint64)
 
 	mu       sync.Mutex
-	limit    uint64 // the Go memory limit
+	safe     uint64 // what Go may use before the kernel kills the proxy, 0 if unlimited
 	ordinary scanLane
 	large    scanLane
 	running  []*requestScan // large scans
@@ -61,11 +61,11 @@ type requestScan struct {
 	ready        chan struct{}
 }
 
-func newRequestScans(limit int64) *requestScans {
+func newRequestScans(limit, safe int64) *requestScans {
 	allowance := max(0, limit-requestIdle)
 	return &requestScans{
 		live:     liveMemory,
-		limit:    uint64(max(0, limit)),
+		safe:     uint64(max(0, safe)),
 		ordinary: scanLane{size: max(allowance/4, responsePrefix*requestScanCost)},
 		large:    scanLane{size: max(allowance/4*3, 1)}, // always one at a time, at least
 	}
@@ -141,13 +141,19 @@ func (q *requestScans) watch(ctx context.Context) {
 }
 
 // check stops the largest running scan when collecting garbage can no longer
-// bring memory under the limit. Garbage alone never counts. The next stop waits for
-// two more collections, so the memory a stopped scan held is gone by then.
+// bring memory under the safe amount. A lower GOMEMLIMIT only makes scans take
+// turns: Go may exceed it, so it is no reason to refuse. Garbage alone never
+// counts. A stopped scan stays the largest until it ends, and the next stop then
+// waits for two more collections, so no other scan is stopped for memory that is
+// about to be free.
 func (q *requestScans) check() {
+	if q.safe == 0 {
+		return
+	}
 	live, cycle := q.live()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if live <= q.limit || len(q.running) == 0 || q.stopped != 0 && cycle < q.stopped+2 {
+	if live <= q.safe || len(q.running) == 0 || q.stopped != 0 && cycle < q.stopped+2 {
 		return
 	}
 	largest := slices.MaxFunc(q.running, func(a, b *requestScan) int { return int(a.size - b.size) })

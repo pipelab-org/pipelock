@@ -285,7 +285,8 @@ wc -c < pipelock
 Scanning a request body holds roughly 15 to 80 times its size while it runs, depending on the content. Under a memory limit, `pipelock run` therefore makes large request bodies take turns too. They have their own line, so an upload never holds up a response, and a quarter of the room is kept for ordinary requests.
 
 - Bodies up to 64 KiB never wait. Others wait until there is room or the client gives up.
-- When collecting garbage can no longer bring memory under the limit, the proxy stops the largest scan and refuses that request with a 403 and the reason `request body is too large to scan within the proxy's memory limit`. The body isn't forwarded, in audit mode either. Before this change the kernel could kill the whole proxy.
+- When collecting garbage can no longer bring memory under the cgroup limit less the same room, the proxy stops the largest scan and refuses that request with a 403 and the reason `request body is too large to scan within the proxy's memory limit`. The body isn't forwarded, in audit mode either. Before this change the kernel could kill the whole proxy.
+- A lower `GOMEMLIMIT` makes bodies take turns sooner but never refuses one. Go treats it as a target and may use more.
 - Without a memory limit nothing changes.
 
 Measured December 24, 2026 on a build of this change, on a shared 12-thread workstation, one run per row unless noted. Without this change, the first, second and fourth of these rows ended with the proxy killed. One proxy with the balanced preset ran in a real cgroup, with random (incompressible) images and videos:
@@ -299,7 +300,7 @@ Measured December 24, 2026 on a build of this change, on a shared 12-thread work
 | Three 4.9 MB videos at once, twelve runs | 256 MiB | refused | 243 MiB |
 | One 4.9 MB video | 512 MiB | delivered | 446 MiB |
 
-While uploads were in progress, 100 KB requests kept being answered, the slowest in 1.4 seconds. This is a safety net and not a guarantee: Go's limit is soft, and a stopped scan can still grow for a moment. To scan bodies near the default 5 MB `request_body_scanning.max_body_bytes`, give the proxy at least 512 MiB. Large scans are also slow: a 2 MB video took 15 to 20 seconds on the test machine, so several at once can outlast a client's timeout.
+While uploads were in progress, 100 KB requests kept being answered, the slowest in 1.4 seconds. This is a safety net and not a guarantee: Go's limit is soft, and a stopped scan can still grow for a moment. Bodies are also read into memory before they wait for a turn: twenty 4.9 MB videos at once left the proxy running at 256 MiB, but 45 at once, about 220 MB of uploads, got it killed with or without this change. To scan bodies near the default 5 MB `request_body_scanning.max_body_bytes`, give the proxy at least 512 MiB. Large scans are also slow: a 2 MB video took 15 to 20 seconds on the test machine, so several at once can outlast a client's timeout.
 
 ## Design Decisions That Affect Performance
 
