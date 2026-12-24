@@ -53,26 +53,30 @@ func writeQuickstart(w io.Writer, goos string) {
 	p("   checks that it loads:")
 	p("   pipelock init --output ./%s", quickstartConfig)
 	p("")
-	p("2. Start the local proxy with that config:")
+	p("2. Start the local proxy with that config (Ctrl+C stops it):")
 	p("   pipelock run --config ./%s", quickstartConfig)
 	p("")
-	p("3. Route HTTPS-aware tools through the proxy:")
+	p("3. In a second window, start your agent through the proxy:")
+	p("   pipelock exec --config ./%s -- YOUR-AGENT", quickstartConfig)
+	p("   Or set the variables yourself in the window you start it from:")
 	for _, line := range proxyEnvLines(goos) {
 		p("   %s", line)
 	}
 	p("")
-	p("4. Wrap an MCP server. Point it at one directory you make for the agent")
+	p("4. See what your agent did, what was stopped, and why:")
+	p("   pipelock explain event --config ./%s", quickstartConfig)
+	p("   Add an id from that list to explain one request. If you cannot find a web")
+	p("   request there, do not assume Pipelock checked it.")
+	p("")
+	p("5. Wrap an MCP server. Point it at one directory you make for the agent")
 	p("   rather than at your whole disk:")
 	p("   pipelock mcp proxy --config ./%s -- npx -y @modelcontextprotocol/server-filesystem ./%s",
 		quickstartConfig, quickstartWorkspace)
 	p("")
-	p("5. Verify the configuration and inspect a sample verdict:")
+	p("6. Verify the configuration and inspect a sample verdict:")
 	p("   pipelock doctor --config ./%s", quickstartConfig)
-	p("   pipelock explain --config ./%s https://api.vendor.example/v1/models", quickstartConfig)
-	p("")
-	p("6. Tune with the narrowest command that names the relevant knob:")
-	p("   pipelock explain event req-001 --config ./%s --log ./audit.log", quickstartConfig)
 	p("   pipelock status --config ./%s", quickstartConfig)
+	p("   pipelock explain --config ./%s https://api.vendor.example/v1/models", quickstartConfig)
 
 	if line := systemInstallLine(goos); line != "" {
 		p("")
@@ -100,9 +104,11 @@ func proxyEnvLines(goos string) []string {
 			`  $env:HTTP_PROXY = "` + addr + `"`,
 		}
 	}
+	// curl reads plain-HTTP proxy settings only from the lowercase name, so an
+	// uppercase-only export would send http:// requests around the proxy.
 	return []string{
-		"export HTTPS_PROXY=" + addr,
-		"export HTTP_PROXY=" + addr,
+		"export HTTPS_PROXY=" + addr + " https_proxy=" + addr,
+		"export HTTP_PROXY=" + addr + " http_proxy=" + addr,
 	}
 }
 
