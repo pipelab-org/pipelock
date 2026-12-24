@@ -6,7 +6,6 @@ package scanner
 import (
 	"context"
 	"strings"
-	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -18,9 +17,6 @@ const (
 	// opaqueFieldWindow is the size of one section when a binary request field
 	// is too large to scan for injection in one piece.
 	opaqueFieldWindow = 128 << 10
-	// opaqueFieldParallelBytes is the size from which the sections are scanned
-	// beside the whole field instead of after it.
-	opaqueFieldParallelBytes = 1 << 20
 	// opaqueFieldOverlap is shared by neighboring sections. It is far wider
 	// than the bounded gaps of the response patterns.
 	opaqueFieldOverlap = 16 << 10
@@ -177,82 +173,18 @@ func opaqueRuneBytes(text string, n int) int {
 // other field. Only when that reaches the decode limit, usually on megabytes of
 // compressed samples, do overlapping sections decide instead of a refusal.
 func (s *Scanner) scanOpaqueFieldForInjection(ctx context.Context, text string) ResponseScanResult {
-	if ctx == nil {
-		ctx = context.Background()
-	}
-	return opaqueFieldResult(ctx, len(text) > opaqueFieldParallelBytes,
-		func(ctx context.Context) ResponseScanResult { return s.ScanResponseOutbound(ctx, text) },
-		func(ctx context.Context) ResponseScanResult { return s.scanOpaqueFieldSections(ctx, text) })
+	return opaqueFieldResult(s.ScanResponseOutbound(ctx, text), func() ResponseScanResult {
+		return s.scanOpaqueFieldSections(ctx, text)
+	})
 }
 
-// opaqueFieldResult returns whole's result unless whole reached the decode
-// limit. With early set, sections runs beside it, because the two in a row
-// could outlast a client. An unused sections scan is canceled and its warnings
-// are dropped; it always ends before the caller continues.
-func opaqueFieldResult(ctx context.Context, early bool, whole, sections func(context.Context) ResponseScanResult) ResponseScanResult {
-	var wg sync.WaitGroup
-	defer wg.Wait()
-	sectionsCtx, cancel := context.WithCancel(ctx)
-	defer cancel()
-	// The section scan shares this call's context, including its upload
-	// allowance. Give it a copy so its reads cannot change the whole-field result.
-	sectionsCtx = opaqueSectionContext(sectionsCtx)
-	sectionsCtx, replayWarnings := BufferScanWarnings(sectionsCtx)
-	// OnceValue raises a panic again for the caller, which owns recovery.
-	run := sync.OnceValue(func() ResponseScanResult { return sections(sectionsCtx) })
-	if early {
-		wg.Go(func() {
-			defer func() { _ = recover() }()
-			run()
-		})
+// opaqueFieldResult returns whole unless it reached the decode limit. Sections
+// run after it, not beside it: they share its upload allowance and warnings.
+func opaqueFieldResult(whole ResponseScanResult, sections func() ResponseScanResult) ResponseScanResult {
+	if whole.ScanError != injectionDecodeLimitReason {
+		return whole
 	}
-	if result := whole(ctx); result.ScanError != injectionDecodeLimitReason {
-		return result
-	}
-	result := run()
-	adoptSectionUploadRefusal(ctx, sectionsCtx)
-	replayWarnings()
-	return result
-}
-
-// opaqueSectionContext gives a section scan its own upload allowance and stops
-// it from marking the caller's clean-scan observer. Cached reads are copied so
-// a section does not pay again for an attachment this request already opened.
-func opaqueSectionContext(ctx context.Context) context.Context {
-	ctx = context.WithValue(ctx, cleanScanCompressionObserverKey{}, nil)
-	parent := httpUploadCompressionFrom(ctx)
-	if parent == nil {
-		return ctx
-	}
-	parent.mu.Lock()
-	clone := &uploadCompression{remaining: parent.remaining}
-	if len(parent.reads) > 0 {
-		clone.reads = make(map[uploadCompressionRead]fileinspect.Result, len(parent.reads))
-		for key, read := range parent.reads {
-			clone.reads[key] = read
-		}
-	}
-	parent.mu.Unlock()
-	return context.WithValue(ctx, uploadCompressionKey{}, clone)
-}
-
-// adoptSectionUploadRefusal records an attachment the deciding section scan
-// could not read on the request allowance the caller checks after the scan.
-func adoptSectionUploadRefusal(parent, section context.Context) {
-	from := httpUploadCompressionFrom(section)
-	to := httpUploadCompressionFrom(parent)
-	if from == nil || to == nil || from == to {
-		return
-	}
-	from.mu.Lock()
-	issue := from.unread
-	from.mu.Unlock()
-	if issue.kind == "" {
-		return
-	}
-	to.mu.Lock()
-	to.unread.record(issue)
-	to.mu.Unlock()
+	return sections()
 }
 
 // scanOpaqueFieldSections scans every byte of a field in overlapping sections.
