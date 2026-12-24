@@ -387,7 +387,8 @@ traffic in both directions without certificates.
 | `generic-agent` | warn (default) | Agent-specific tuning (`--preset generic-agent`) |
 | `claude-code` | block (default) | Unattended coding agents (`--preset claude-code`) |
 
-Start with `balanced` to log detections without blocking. Review the logs,
+Start with `balanced`. It logs many findings without blocking, but still refuses
+matching MCP tool results and credentials (see [False positives](#false-positives)). Review the logs,
 tune thresholds, then switch to `strict` for production.
 
 ## Troubleshooting
@@ -420,13 +421,16 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | \
 Switch to `warn` mode to see what's being flagged without blocking:
 
 ```yaml
-response_scanning:
-  action: warn
-mcp_input_scanning:
-  action: warn
-mcp_tool_scanning:
+prompt_injection_detection:
   action: warn
 ```
+
+This one setting is enough. `response_scanning.action: warn` alone doesn't
+deliver a refused MCP result, because a server without a
+[trust class](../configuration.md#response-scanning) is `untrusted`. The setting
+applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
+including those on outgoing tool arguments and tool descriptions. Credential checks
+are unchanged: an untrusted server's tool results that contain one are still refused.
 
 Review stderr output, then tighten thresholds.
 
