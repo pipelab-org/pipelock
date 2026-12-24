@@ -275,16 +275,36 @@ func TestOpaqueFieldSectionsDoNotSpendUploadBudget(t *testing.T) {
 	}
 }
 
+// An attachment only the section scan could not read refuses the request when
+// the sections decide, and not when the whole field was read.
 func TestSectionUploadRefusalReachesTheRequest(t *testing.T) {
-	parent, reason := WithHTTPUploadCompression(t.Context(), 100)
-	section, _ := WithHTTPUploadCompression(t.Context(), 100)
-	httpUploadCompressionFrom(section).unread.record(compressionIssue{kind: "gzip", limited: true})
-	adoptSectionUploadRefusal(parent, section)
-	if reason() == "" {
-		t.Fatal("section refusal was not recorded on the request")
+	limited := ResponseScanResult{ScanError: injectionDecodeLimitReason, InspectionIncomplete: true}
+	for _, tt := range []struct {
+		name    string
+		whole   ResponseScanResult
+		refused bool
+	}{
+		{"sections decide", limited, true},
+		{"whole field decides", ResponseScanResult{Clean: true}, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctx, reason := WithHTTPUploadCompression(t.Context(), 100)
+			recorded := make(chan struct{})
+			opaqueFieldResult(ctx, true,
+				func(context.Context) ResponseScanResult {
+					<-recorded
+					return tt.whole
+				},
+				func(ctx context.Context) ResponseScanResult {
+					defer close(recorded)
+					httpUploadCompressionFrom(ctx).unread.record(compressionIssue{kind: "gzip", limited: true})
+					return ResponseScanResult{Clean: true}
+				})
+			if got := reason(); (got != "") != tt.refused {
+				t.Fatalf("request refusal %q, want refused=%v", got, tt.refused)
+			}
+		})
 	}
-	adoptSectionUploadRefusal(parent, parent)
-	adoptSectionUploadRefusal(parent, t.Context())
 }
 
 func TestLargeOpaqueFieldStopsOnCancel(t *testing.T) {
