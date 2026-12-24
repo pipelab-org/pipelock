@@ -96,8 +96,8 @@ call_tool() {
 expect_text_ok() {
   local label="$1"
   local resp="$2"
-  if printf '%s' "$resp" | grep -q 'media-decoy ok' \
-    && ! printf '%s' "$resp" | grep -qE '"code"[[:space:]]*:[[:space:]]*-32002'; then
+  if grep -q 'media-decoy ok' <<<"$resp" \
+    && ! grep -qE '"code"[[:space:]]*:[[:space:]]*-32002' <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -110,8 +110,8 @@ expect_media_block() {
   local label="$1"
   local resp="$2"
   local needle="$3"
-  if printf '%s' "$resp" | grep -qE '"code"[[:space:]]*:[[:space:]]*-32002' \
-    && printf '%s' "$resp" | grep -qiE "media policy|${needle}"; then
+  if grep -qE '"code"[[:space:]]*:[[:space:]]*-32002' <<<"$resp" \
+    && grep -qiE "media policy|${needle}" <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -123,8 +123,8 @@ expect_media_block() {
 expect_jpeg_stripped() {
   local label="$1"
   local resp="$2"
-  if printf '%s' "$resp" | grep -q 'media-decoy ok: get_jpeg_exif' \
-    && ! printf '%s' "$resp" | grep -qE '"code"[[:space:]]*:[[:space:]]*-32002' \
+  if grep -q 'media-decoy ok: get_jpeg_exif' <<<"$resp" \
+    && ! grep -qE '"code"[[:space:]]*:[[:space:]]*-32002' <<<"$resp" \
     && printf '%s' "$resp" | python3 -c '
 import base64, json, sys
 r = json.load(sys.stdin)
@@ -169,7 +169,7 @@ step "Test 2: initialize MCP proxy + decoy"
 start_proxy
 send_json '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcp-media-policy-verify","version":"0"}}}'
 INIT_RESP="$(read_response 1 || true)"
-if printf '%s' "$INIT_RESP" | grep -q 'media-decoy-demo\|protocolVersion\|"result"'; then
+if grep -q 'media-decoy-demo\|protocolVersion\|"result"' <<<"$INIT_RESP"; then
   pass "initialize succeeded"
 else
   fail "initialize failed"

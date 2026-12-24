@@ -37,14 +37,14 @@ run_check() {
   local rc=0
   out="$("$PIPELOCK" check --config "$CONFIG" --url "$url" 2>&1)" || rc=$?
   if [ "$want_blocked" = "yes" ]; then
-    if [ "$rc" -ne 0 ] && printf '%s' "$out" | grep -q 'Canary Token'; then
+    if [ "$rc" -ne 0 ] && grep -q 'Canary Token' <<<"$out"; then
       pass "$label"
     else
       fail "$label (expected canary block, rc=$rc)"
       printf '%s\n' "$out" >&2
     fi
   else
-    if [ "$rc" -eq 0 ] && printf '%s' "$out" | grep -q 'ALLOWED'; then
+    if [ "$rc" -eq 0 ] && grep -q 'ALLOWED' <<<"$out"; then
       pass "$label"
     else
       fail "$label (expected allow, rc=$rc)"
@@ -92,9 +92,9 @@ write_config
 # -- Test 1: canary CLI emits snippet -----------------------------------------
 step "Test 1: pipelock canary prints config snippet"
 CANARY_SNIPPET="$("$PIPELOCK" canary --name demo_canary --literal 2>/dev/null)"
-if printf '%s' "$CANARY_SNIPPET" | grep -q 'canary_tokens:' \
-  && printf '%s' "$CANARY_SNIPPET" | grep -q 'demo_canary' \
-  && printf '%s' "$CANARY_SNIPPET" | grep -q 'value:'; then
+if grep -q 'canary_tokens:' <<<"$CANARY_SNIPPET" \
+  && grep -q 'demo_canary' <<<"$CANARY_SNIPPET" \
+  && grep -q 'value:' <<<"$CANARY_SNIPPET"; then
   pass "canary snippet has expected structure"
 else
   fail "canary snippet missing expected fields"

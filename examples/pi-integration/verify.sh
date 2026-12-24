@@ -58,7 +58,7 @@ pass "pipelock pi available ($PIPELOCK)"
 # -- Test 1 -------------------------------------------------------------------
 step "Test 1: install --dry-run does not write"
 DRY_OUT="$(run_pi install --config "$YAML" --profile pi --proxy "$PROXY" --dry-run 2>&1)"
-if printf '%s' "$DRY_OUT" | grep -q 'httpProxy' && printf '%s' "$DRY_OUT" | grep -q 'Would set'; then
+if grep -q 'httpProxy' <<<"$DRY_OUT" && grep -q 'Would set' <<<"$DRY_OUT"; then
   pass "dry-run mentions httpProxy"
 else
   fail "dry-run missing expected output"
@@ -75,7 +75,7 @@ step "Test 2: install writes only httpProxy"
 printf '%s\n' '{"theme":"keep-me"}' >"$SETTINGS"
 chmod 600 "$SETTINGS"
 INSTALL_OUT="$(run_pi install --config "$YAML" --profile pi --proxy "$PROXY" 2>&1)"
-if printf '%s' "$INSTALL_OUT" | grep -q 'Configured Pi'; then
+if grep -q 'Configured Pi' <<<"$INSTALL_OUT"; then
   pass "install reported configuration"
 else
   fail "install did not report configuration"
@@ -96,7 +96,7 @@ pass "settings kept theme and set httpProxy"
 # -- Test 3 -------------------------------------------------------------------
 step "Test 3: second install is idempotent"
 AGAIN_OUT="$(run_pi install --config "$YAML" --profile pi --proxy "$PROXY" 2>&1)"
-if printf '%s' "$AGAIN_OUT" | grep -q 'already routes'; then
+if grep -q 'already routes' <<<"$AGAIN_OUT"; then
   pass "second install reported already configured"
 else
   fail "second install was not idempotent"
@@ -106,7 +106,7 @@ fi
 # -- Test 4 -------------------------------------------------------------------
 step "Test 4: remove --dry-run does not restore yet"
 REMOVE_DRY="$(run_pi remove --dry-run 2>&1)"
-if printf '%s' "$REMOVE_DRY" | grep -q 'Would remove httpProxy from'; then
+if grep -q 'Would remove httpProxy from' <<<"$REMOVE_DRY"; then
   pass "remove dry-run says it would remove the proxy it added"
 else
   fail "remove dry-run missing expected output"
@@ -124,7 +124,7 @@ pass "remove dry-run left httpProxy in place"
 # -- Test 5 -------------------------------------------------------------------
 step "Test 5: remove restores other settings"
 REMOVE_OUT="$(run_pi remove 2>&1)"
-if printf '%s' "$REMOVE_OUT" | grep -q 'Removed the Pipelock HTTP proxy setting'; then
+if grep -q 'Removed the Pipelock HTTP proxy setting' <<<"$REMOVE_OUT"; then
   pass "remove reported removing the proxy it added"
 else
   fail "remove did not report removing the proxy it added"
@@ -148,7 +148,7 @@ printf '%s\n' "{\"theme\":\"keep-me\",\"httpProxy\":\"$PRIOR_PROXY\"}" >"$SETTIN
 chmod 600 "$SETTINGS"
 run_pi install --config "$YAML" --profile pi --proxy "$PROXY" >/dev/null
 REMOVE_PRIOR="$(run_pi remove 2>&1)"
-if printf '%s' "$REMOVE_PRIOR" | grep -q 'Restored Pi'; then
+if grep -q 'Restored Pi' <<<"$REMOVE_PRIOR"; then
   pass "remove reported restore of prior proxy"
 else
   fail "remove did not report restore of prior proxy"
@@ -170,7 +170,7 @@ step "Test 7: remove deletes a newly created settings file"
 rm -f "$SETTINGS" "$SETTINGS.pipelock-pi-state.json"
 run_pi install --config "$YAML" --profile pi --proxy "$PROXY" >/dev/null
 REMOVE_NEW="$(run_pi remove 2>&1)"
-if printf '%s' "$REMOVE_NEW" | grep -q 'which pipelock pi install created'; then
+if grep -q 'which pipelock pi install created' <<<"$REMOVE_NEW"; then
   pass "remove reported deleting the settings file it created"
 else
   fail "remove did not report deleting the settings file it created"

@@ -141,8 +141,8 @@ learn_sample() {
   fi
   local resp
   resp="$(call_tool $((id + 1)) echo '{"text":"learn"}' || true)"
-  if printf '%s' "$resp" | grep -q 'baseline-decoy ok: echo' \
-    && ! printf '%s' "$resp" | grep -qE '"code": *(-32001|-32002)'; then
+  if grep -q 'baseline-decoy ok: echo' <<<"$resp" \
+    && ! grep -qE '"code": *(-32001|-32002)' <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -160,8 +160,8 @@ learn_sample() {
 expect_allow() {
   local label="$1"
   local resp="$2"
-  if printf '%s' "$resp" | grep -q 'baseline-decoy ok' \
-    && ! printf '%s' "$resp" | grep -qE '"code": *(-32001|-32002)'; then
+  if grep -q 'baseline-decoy ok' <<<"$resp" \
+    && ! grep -qE '"code": *(-32001|-32002)' <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -173,8 +173,8 @@ expect_allow() {
 expect_baseline_deny() {
   local label="$1"
   local resp="$2"
-  if printf '%s' "$resp" | grep -qE '"code": *-32001|baseline deviation|behavioral baseline' \
-    && ! printf '%s' "$resp" | grep -qE '"code": *-32002|tool call policy'; then
+  if grep -qE '"code": *-32001|baseline deviation|behavioral baseline' <<<"$resp" \
+    && ! grep -qE '"code": *-32002|tool call policy' <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -264,7 +264,7 @@ SHELL_RESP="$(call_tool 12 run_shell '{"command":"id"}' || true)"
 expect_baseline_deny "novel run_shell denied by baseline" "$SHELL_RESP"
 
 # Distinction: must not look like static tool policy.
-if printf '%s' "$SHELL_RESP" | grep -qE '"code": *-32002|tool call policy'; then
+if grep -qE '"code": *-32002|tool call policy' <<<"$SHELL_RESP"; then
   fail "deny looked like mcp_tool_policy (-32002) instead of baseline"
 else
   pass "deny is baseline (not mcp_tool_policy)"

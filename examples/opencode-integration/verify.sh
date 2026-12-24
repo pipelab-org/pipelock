@@ -94,9 +94,9 @@ pass "pipelock opencode available ($PIPELOCK)"
 # -- Test 1 -------------------------------------------------------------------
 step "Test 1: install --dry-run does not write"
 DRY_OUT="$(run_install --dry-run 2>&1)"
-if printf '%s' "$DRY_OUT" | grep -q 'Would write' \
-  && printf '%s' "$DRY_OUT" | grep -q 'mcp' \
-  && printf '%s' "$DRY_OUT" | grep -q 'proxy'; then
+if grep -q 'Would write' <<<"$DRY_OUT" \
+  && grep -q 'mcp' <<<"$DRY_OUT" \
+  && grep -q 'proxy' <<<"$DRY_OUT"; then
   pass "dry-run mentions wrap plan"
 else
   fail "dry-run missing expected output"
@@ -111,7 +111,7 @@ fi
 # -- Test 2 -------------------------------------------------------------------
 step "Test 2: install wraps local and remote MCP servers"
 INSTALL_OUT="$(run_install 2>&1)"
-if printf '%s' "$INSTALL_OUT" | grep -qE 'Wrapped [0-9]+ server'; then
+if grep -qE 'Wrapped [0-9]+ server' <<<"$INSTALL_OUT"; then
   pass "install reported wrapped servers"
 else
   fail "install did not report wraps"
@@ -173,7 +173,7 @@ step "Test 3: install is idempotent"
 BEFORE="$(python3 -c 'import json; print(json.dumps(json.load(open("'"$CONFIG"'")), sort_keys=True))')"
 IDEM_OUT="$(run_install 2>&1)"
 AFTER="$(python3 -c 'import json; print(json.dumps(json.load(open("'"$CONFIG"'")), sort_keys=True))')"
-if [ "$BEFORE" = "$AFTER" ] && printf '%s' "$IDEM_OUT" | grep -qiE 'already wrapped|Wrapped 0'; then
+if [ "$BEFORE" = "$AFTER" ] && grep -qiE 'already wrapped|Wrapped 0' <<<"$IDEM_OUT"; then
   pass "second install left config unchanged"
 else
   fail "install not idempotent"
@@ -184,7 +184,7 @@ fi
 step "Test 4: remove restores seed and deletes sidecar"
 HF_BEFORE="$(python3 -c 'import json; c=json.load(open("'"$CONFIG"'")); print(c["mcp"]["fixture-remote"]["command"][c["mcp"]["fixture-remote"]["command"].index("--header-file")+1])')"
 REMOVE_OUT="$(run_remove 2>&1)"
-if printf '%s' "$REMOVE_OUT" | grep -qiE 'Unwrapped [12]'; then
+if grep -qiE 'Unwrapped [12]' <<<"$REMOVE_OUT"; then
   pass "remove reported unwrap"
 else
   fail "remove missing unwrap message"

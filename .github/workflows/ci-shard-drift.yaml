@@ -110,12 +110,12 @@ jobs:
               --allow-failed-packages --max-test-seconds "$EARLY_CEILING_SECONDS" < "$file")" || rc=$?
             if [ "$rc" -eq 3 ]; then
               # Keep only the per-test annotations, which name each test.
-              printf '%s\n' "$out" | grep '^::error' || true
+              grep '^::error' <<<"$out" || true
               status=1
             elif [ "$rc" -ne 0 ]; then
               echo "::error title=Timing file unreadable::$file could not be summarized (exit $rc)"
               status=1
-            elif ! printf '%s\n' "$out" | grep -Eq '^packages: [1-9][0-9]*;'; then
+            elif ! grep -Eq '^packages: [1-9][0-9]*;' <<<"$out"; then
               echo "::error title=Timing file empty::$file recorded zero completed packages; an empty scan must not pass"
               status=1
             fi
