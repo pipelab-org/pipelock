@@ -5,6 +5,7 @@ package evidence
 
 import (
 	"bytes"
+	"crypto/ed25519"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -547,6 +548,273 @@ func TestEvidenceDoctorRefusesInvalidRunID(t *testing.T) {
 	}
 	if checked != 8 {
 		t.Fatalf("checked %d altered records, want 8", checked)
+	}
+}
+
+// A finished native log is not health while the writer lock is still held:
+// the close is stored before the process releases the run.
+func TestEvidenceDoctorCompleteNativeLogStillHeldIsInconclusive(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("held")); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Damaged() || report.Conclusive() || hasDoctorFinding(report, "native_close_missing") {
+		t.Fatalf("held writer: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+	out, cmdErr := runDoctorCmd(t, dir)
+	if cmdErr == nil || !strings.Contains(cmdErr.Error(), "incomplete") || !strings.Contains(out, "evidence doctor: inconclusive") {
+		t.Fatalf("held writer exit: %v\n%s", cmdErr, out)
+	}
+}
+
+// Bytes appended to a native log after it verified must not stay a conclusive
+// healthy result. The corpus inventory has to see those files.
+func TestEvidenceDoctorNativeLogChangedAfterReadIsInconclusive(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	completeDoctorRun(t, dir)
+	control, err := runEvidenceDoctor(dir)
+	if err != nil || control.Damaged() || !control.Conclusive() {
+		t.Fatalf("control: err %v damaged %v conclusive %v %+v", err, control.Damaged(), control.Conclusive(), control.Findings)
+	}
+	report, err := runEvidenceDoctorSnapshot(dir, func() {
+		matches, globErr := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+		if globErr != nil || len(matches) != 1 {
+			t.Fatalf("native stream: %v %v", matches, globErr)
+		}
+		f, openErr := os.OpenFile(matches[0], os.O_WRONLY|os.O_APPEND, 0)
+		if openErr != nil {
+			t.Fatal(openErr)
+		}
+		if _, writeErr := f.Write([]byte("x")); writeErr != nil {
+			_ = f.Close()
+			t.Fatal(writeErr)
+		}
+		if closeErr := f.Close(); closeErr != nil {
+			t.Fatal(closeErr)
+		}
+	})
+	if err != nil || report.Conclusive() || report.Damaged() {
+		t.Fatalf("changed native log: err %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+}
+
+// An open or close that verifies but does not name an emitter run id must be
+// damage. Skipping it leaves a missing native close unexamined and healthy.
+func TestEvidenceDoctorOddSessionCloseCannotHideMissingNativeLog(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		name   string
+		mutate func(*receipt.Receipt)
+	}{
+		{name: "empty run id", mutate: func(r *receipt.Receipt) {
+			r.ActionRecord.RunNonce = ""
+			r.ActionRecord.SessionControl.Close.RunNonce = ""
+		}},
+		{name: "kind and payload disagree", mutate: func(r *receipt.Receipt) {
+			ctrl := r.ActionRecord.SessionControl
+			r.ActionRecord.SessionControl = &receipt.SessionControl{Kind: receipt.SessionControlOpen, Close: ctrl.Close}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			priv := doctorKey(t)
+			session := doctorRunWithKey(t, dir, priv)
+			stripNativeClose(t, dir)
+			resignClose(t, dir, priv, tc.mutate)
+			report, err := runEvidenceDoctor(dir)
+			if err != nil || !report.Damaged() || !report.Conclusive() || !hasDoctorFinding(report, "session_control_invalid") {
+				t.Fatalf("odd close: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+			}
+			out, cmdErr := runDoctorCmd(t, dir)
+			if cmdErr == nil || !strings.Contains(out, "evidence doctor: damaged") || strings.Contains(out, "evidence doctor: healthy") {
+				t.Fatalf("odd close exit session %s: %v\n%s", session, cmdErr, out)
+			}
+		})
+	}
+}
+
+// A second session claiming the same run must not move the writer probe onto
+// a lock that does not exist. That made a live writer's missing close damage.
+func TestEvidenceDoctorSecondSessionClaimDoesNotCondemnLiveRun(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("live")); err != nil {
+		t.Fatal(err)
+	}
+	stripNativeClose(t, dir)
+	copyOpenAsOtherSession(t, dir)
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Conclusive() || hasDoctorFinding(report, "native_close_missing") || !hasDoctorFinding(report, "session_control_invalid") {
+		t.Fatalf("second session: err %v conclusive %v %+v", err, report.Conclusive(), report.Findings)
+	}
+}
+
+func doctorRunWithKey(t *testing.T, dir string, priv ed25519.PrivateKey) string {
+	t.Helper()
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("doctor native close"), rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func stripNativeClose(t *testing.T, dir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("native lines = %d", len(lines))
+	}
+	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func resignClose(t *testing.T, dir string, priv ed25519.PrivateKey, mutate func(*receipt.Receipt)) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := -1
+	for i := range entries {
+		if entries[i].Type != "action_receipt" {
+			continue
+		}
+		var parsed receipt.Receipt
+		if err := json.Unmarshal(entries[i].RawDetail, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		ctrl := parsed.ActionRecord.SessionControl
+		if ctrl == nil || ctrl.Kind != receipt.SessionControlClose || ctrl.Close == nil {
+			continue
+		}
+		mutate(&parsed)
+		signed, err := receipt.Sign(parsed.ActionRecord, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw, err := receipt.Marshal(signed)
+		if err != nil {
+			t.Fatal(err)
+		}
+		entries[i].RawDetail = raw
+		found = i
+		break
+	}
+	if found < 0 {
+		t.Fatal("no session close receipt")
+	}
+	rewriteDoctorEntries(t, matches[0], entries, found)
+}
+
+func copyOpenAsOtherSession(t *testing.T, dir string) {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	var open recorder.Entry
+	found := false
+	for _, entry := range entries {
+		if entry.Type != "action_receipt" {
+			continue
+		}
+		var parsed receipt.Receipt
+		if err := json.Unmarshal(entry.RawDetail, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		ctrl := parsed.ActionRecord.SessionControl
+		if ctrl == nil || ctrl.Kind != receipt.SessionControlOpen || ctrl.Open == nil {
+			continue
+		}
+		open = entry
+		found = true
+		break
+	}
+	if !found {
+		t.Fatal("no session open receipt")
+	}
+	open.SessionID = "zzz"
+	open.Sequence = 0
+	open.PrevHash = recorder.GenesisHash
+	rewriteDoctorEntries(t, filepath.Join(dir, "evidence-zzz-0.jsonl"), []recorder.Entry{open}, 0)
+}
+
+func rewriteDoctorEntries(t *testing.T, path string, entries []recorder.Entry, from int) {
+	t.Helper()
+	for j := from; j < len(entries); j++ {
+		if j > 0 {
+			entries[j].PrevHash = entries[j-1].Hash
+		}
+		entries[j].Hash = recorder.ComputeHash(entries[j])
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	for _, entry := range entries {
+		entry.Detail = json.RawMessage(append([]byte(nil), entry.RawDetail...))
+		if err := enc.Encode(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(path, buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
 	}
 }
 

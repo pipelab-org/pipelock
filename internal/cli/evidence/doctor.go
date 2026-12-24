@@ -180,12 +180,15 @@ type doctorChainRef struct {
 }
 
 // doctorNativeClaim is one signed receipt run the doctor may check for a
-// native close. signer and session come from the receipts themselves.
+// native close. signer and session come from the first receipt that names
+// the run. A later receipt that names a different session or signer sets
+// conflict and does not replace that binding: the writer lock is per session.
 type doctorNativeClaim struct {
-	signer  string
-	session string
-	opened  time.Time // signed; zero when no open was read
-	closed  bool
+	signer   string
+	session  string
+	opened   time.Time // signed; zero when no open was read
+	closed   bool
+	conflict bool
 }
 
 type evidenceDoctor struct {
@@ -779,22 +782,30 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
 		return
 	}
-	var run string
-	if ctrl.Kind == receipt.SessionControlOpen && ctrl.Open != nil {
-		run = ctrl.Open.RunNonce
-	} else if ctrl.Kind == receipt.SessionControlClose && ctrl.Close != nil {
-		run = ctrl.Close.RunNonce
-	}
-	if run == "" {
+	run, shapeErr := nativeControlRun(ctrl)
+	if shapeErr != nil {
+		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, shapeErr))
 		return
 	}
-	// The run ID becomes a directory name. Any other form would look in the
-	// wrong place and could pass for a run from before native evidence.
-	if !ael.ValidRunID(run) {
+	// The run ID becomes a directory name. Any other form, including an empty
+	// one, would skip the audit or look in the wrong place and could pass for
+	// a run from before native evidence.
+	if r.ActionRecord.RunNonce != run || !ael.ValidRunID(run) {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: invalid run_nonce %q", session, r.ActionRecord.ChainSeq, run))
 		return
 	}
 	claim := d.nativeRuns[run]
+	if nativeClaimDisagrees(claim, ctrl.Kind, session, r) {
+		if !claim.conflict {
+			claim.conflict = true
+			d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: run %s is claimed by more than one session or signer", session, r.ActionRecord.ChainSeq, run))
+		}
+		if ctrl.Kind == receipt.SessionControlClose {
+			claim.closed = true
+		}
+		d.nativeRuns[run] = claim
+		return
+	}
 	switch ctrl.Kind {
 	case receipt.SessionControlOpen:
 		claim.signer = r.SignerKey
@@ -810,6 +821,38 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		}
 	}
 	d.nativeRuns[run] = claim
+}
+
+// nativeControlRun returns the run id from the one payload that matches kind.
+// A mismatched or missing payload is not a run the doctor may skip.
+func nativeControlRun(ctrl *receipt.SessionControl) (string, error) {
+	if ctrl == nil {
+		return "", errors.New("missing session control")
+	}
+	switch ctrl.Kind {
+	case receipt.SessionControlOpen:
+		if ctrl.Open == nil || ctrl.Heartbeat != nil || ctrl.Close != nil {
+			return "", errors.New("session_open payload does not match kind")
+		}
+		return ctrl.Open.RunNonce, nil
+	case receipt.SessionControlClose:
+		if ctrl.Close == nil || ctrl.Open != nil || ctrl.Heartbeat != nil {
+			return "", errors.New("session_close payload does not match kind")
+		}
+		return ctrl.Close.RunNonce, nil
+	default:
+		return "", errors.New("unsupported session control kind")
+	}
+}
+
+func nativeClaimDisagrees(claim doctorNativeClaim, kind receipt.SessionControlKind, session string, r receipt.Receipt) bool {
+	if claim.signer != "" && claim.signer != r.SignerKey {
+		return true
+	}
+	if claim.session != "" && claim.session != session {
+		return true
+	}
+	return kind == receipt.SessionControlOpen && !claim.opened.IsZero() && !claim.opened.Equal(r.ActionRecord.Timestamp)
 }
 
 // detectNativeRunDamage checks the native evidence of every run whose signed
@@ -838,14 +881,19 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			continue
 		}
 		// A live or unprobeable writer may still be closing; no lock file means no
-		// writer. Probe before reading, so a stopped writer's bytes are final.
+		// writer. A log that already verifies is not health while that is true:
+		// the writer can still append. Probe before reading, so a stopped
+		// writer's bytes are final.
 		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
-		if err == nil {
+		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
+			if err == nil {
+				err = errors.New("writer may still be closing")
+			}
+			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
 			continue
 		}
-		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
-			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
+		if err == nil {
 			continue
 		}
 		switch {
