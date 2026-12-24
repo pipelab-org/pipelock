@@ -12,6 +12,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -931,7 +932,7 @@ func TestPathSnapshotBoundedReadErrorsAndPathReplacement(t *testing.T) {
 		_, err = readPathSnapshotWithOpen(path, 2, func(string) (*os.File, os.FileInfo, error) {
 			return actual, info, nil
 		})
-		if err == nil || !strings.Contains(err.Error(), "cannot read bounded") {
+		if err == nil || (!strings.Contains(err.Error(), "cannot read bounded") && !changedAtOpen(err)) {
 			t.Fatalf("snapshot error=%v", err)
 		}
 	})
@@ -962,10 +963,16 @@ func TestPathSnapshotBoundedReadErrorsAndPathReplacement(t *testing.T) {
 			}
 			return f, info, nil
 		})
-		if err == nil || !strings.Contains(err.Error(), "changed while reading") {
+		if err == nil || (!strings.Contains(err.Error(), "changed while reading") && !changedAtOpen(err)) {
 			t.Fatalf("snapshot error=%v", err)
 		}
 	})
+}
+
+// changedAtOpen reports the earlier refusal Windows gives: its identity check
+// reopens the path, so it sees a swapped file before the read starts.
+func changedAtOpen(err error) bool {
+	return runtime.GOOS == "windows" && errors.Is(err, recorder.ErrEvidenceChanged)
 }
 
 func TestRunVerifierErrorIsSticky(t *testing.T) {
@@ -1042,7 +1049,7 @@ func TestRunVerifierConcurrentAppendUsesFixedPrefix(t *testing.T) {
 			head, err := verifier.Advance(mode == "final_append")
 			verifier.fileOps.open = original
 			if mode == "final_append" {
-				if err == nil || err.Error() != "native AEL stream changed during verification" {
+				if err == nil || !errors.Is(err, recorder.ErrEvidenceChanged) {
 					t.Fatalf("final append error=%v, want changed during verification", err)
 				}
 				return
