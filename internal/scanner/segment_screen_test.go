@@ -197,7 +197,7 @@ func checkSegmentScreen(t *testing.T, s *Scanner, screen *segmentScreen, segment
 	}
 	if normalize.ContainsTags(segment) || !cleanRootMatched(text, normalize.ForDLP(segment), segment) ||
 		c.hasSecrets && (!c.plan.secretPlan.cleanText(segment) || !c.plan.secretPlan.cleanText(normalize.ForDLP(segment)) || !text.cleanLeadingRun(segment) || len(text.views) != 0) ||
-		s.seedEnabled && s.textRunsHaveSeed(segment) || !text.cleanSplitHex(segment) || !text.cleanSeedPieces(segment) {
+		s.seedEnabled && s.textRunsHaveSeed(segment) || !text.cleanSplitHex(segment) || !text.cleanSeedPieces(segment, false) {
 		return true, inert, false
 	}
 	// Known values are also looked for in the segments of its URL decodes.

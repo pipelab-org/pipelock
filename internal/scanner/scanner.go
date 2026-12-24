@@ -349,6 +349,7 @@ type Scanner struct {
 	inboundCleanViews         inboundCleanViews
 	cleanFieldDLP             cleanScanMemo[uint8]
 	cleanFieldInjection       cleanScanMemo[cleanInjectionField]
+	cleanStretches            cleanScanMemo[*stretchFacts]
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string
@@ -698,6 +699,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		now = time.Now
 	}
 	s := &Scanner{
+		cleanStretches:              cleanScanMemo[*stretchFacts]{limit: requesterStretchLimit},
 		now:                         now,
 		core:                        initCoreScanner(cfg),
 		allowlist:                   allowlist,

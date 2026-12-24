@@ -860,8 +860,8 @@ func TestBodyFieldMemo(t *testing.T) {
 	if next.body == scope.body {
 		t.Fatal("reused a previous request")
 	}
-	bound := cleanMemoContext()
-	if s.WithBodyFieldMemo(bound) != bound {
+	bound, _ := cleanScanContext(s.WithBodyFieldMemo(cleanMemoContext()))
+	if want, _ := cleanScanContext(cleanMemoContext()); bound.body != nil || bound.requester != want.requester || want.requester == "" || bound.passes == nil {
 		t.Fatal("replaced bound scope")
 	}
 	canceled, cancel := context.WithCancel(ctx)

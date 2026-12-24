@@ -152,6 +152,10 @@ type largeTextFacts struct {
 	bytes  int          // in stretches, for a stream
 	older  stretchReads // for a stream
 
+	// known holds the stretches of a bound requester's earlier bodies, by digest.
+	// An agent sends its whole conversation again with every model call.
+	known *requesterStretches
+
 	// fields are the last few texts proved whole. A caller may scan two windows
 	// of a stream with one and the same card text.
 	fields [8]largeField
@@ -177,10 +181,14 @@ const (
 // largeTextFacts returns the store of the body, message or stream being scanned,
 // if any.
 func (s *Scanner) largeTextFacts(ctx context.Context, policy cleanTextPolicy) *largeTextFacts {
-	if scope, ok := cleanScanContext(ctx); ok && scope.body != nil && scope.body.owner == s {
-		scope.body.mu.Lock()
-		defer scope.body.mu.Unlock()
-		return s.factsIn(&scope.body.proofs, policy, false)
+	if scope, ok := cleanScanContext(ctx); ok && scope.passes != nil && scope.passes.owner == s {
+		scope.passes.mu.Lock()
+		defer scope.passes.mu.Unlock()
+		facts := s.factsIn(&scope.passes.facts, policy, false)
+		if scope.body == nil && facts.known == nil {
+			facts.known = &requesterStretches{memo: &s.cleanStretches, requester: scope.requester, policy: policy}
+		}
+		return facts
 	}
 	shared := contextDecodes(ctx, true)
 	if shared == nil {
@@ -241,7 +249,9 @@ func (f *largeTextFacts) learn(t *largeText) {
 	}
 	for text, reads := range t.stretches {
 		for _, read := range reads {
-			f.keepStretch(text, read)
+			if f.keepStretch(text, read) {
+				f.known.remember(text, read)
+			}
 		}
 	}
 }
@@ -252,13 +262,17 @@ func (f *largeTextFacts) learnStretch(text stretchText, read stretchRead) {
 		return
 	}
 	f.mu.Lock()
-	defer f.mu.Unlock()
-	f.keepStretch(text, read)
+	kept := f.keepStretch(text, read)
+	f.mu.Unlock()
+	if kept {
+		f.known.remember(text, read)
+	}
 }
 
-func (f *largeTextFacts) keepStretch(text stretchText, read stretchRead) {
+// keepStretch reports whether the stretch was new to f.
+func (f *largeTextFacts) keepStretch(text stretchText, read stretchRead) bool {
 	if len(f.stretches) >= largeFactsMaxStretches || len(f.stretches[text]) >= largeFactsMaxReads || f.stretches.find(text, read.role, read.in) != nil {
-		return
+		return false
 	}
 	if f.stream {
 		if cost := len(text.text) + largeStreamReadCost; f.bytes+cost > largeStreamBytes {
@@ -269,6 +283,7 @@ func (f *largeTextFacts) keepStretch(text stretchText, read stretchRead) {
 		text.text = strings.Clone(text.text)
 	}
 	f.stretches[text] = append(f.stretches[text], read)
+	return true
 }
 
 func (f *largeTextFacts) stretch(text stretchText, role largeRole, in stretchState) *stretchFacts {
@@ -287,8 +302,17 @@ func (f *largeTextFacts) stretch(text stretchText, role largeRole, in stretchSta
 		return facts
 	}
 	f.mu.RLock()
-	defer f.mu.RUnlock()
-	return f.stretches.find(text, role, in)
+	facts := f.stretches.find(text, role, in)
+	f.mu.RUnlock()
+	if facts != nil || f.known == nil {
+		return facts
+	}
+	if facts = f.known.recall(text, role, in); facts != nil {
+		f.mu.Lock()
+		f.keepStretch(text, stretchRead{role, in, facts})
+		f.mu.Unlock()
+	}
+	return facts
 }
 
 func (f *largeTextFacts) knowsField(field largeField) bool {
@@ -904,18 +928,25 @@ func (t *largeText) cleanAlone(piece string) bool {
 	return result.Clean && !result.Incomplete && len(result.InformationalMatches) == 0
 }
 
-// cleanSeedPieces proves that no segment of the raw text decodes to a seed
-// phrase. A phrase needs seedPieceMinLen characters even in the widest codec.
-func (t *largeText) cleanSeedPieces(text string) bool {
+// cleanSeedPieces proves that no segment of the raw text decodes to a seed phrase. A
+// phrase needs seedPieceMinLen characters even in the widest codec. An inert
+// segment decodes to nothing any detector finds, and cleanWhole proves the decodes
+// of a text that is one segment.
+func (t *largeText) cleanSeedPieces(text string, whole bool) bool {
 	if !t.c.s.seedEnabled || t.cardsOnly {
 		return true
 	}
 	clean := true
+	screen := t.c.segmentScreen()
+	if screen != nil {
+		defer t.c.segments.Put(screen)
+	}
 	walkTextDLPSegments(normalize.ForMatching(text), func(piece string, _ int) bool {
-		if len(piece) >= seedPieceMinLen {
-			for _, d := range decodeEncodings(piece) {
-				clean = clean && !t.c.s.textRunsHaveSeed(d.text)
-			}
+		if len(piece) < seedPieceMinLen || whole && piece == text || t.inertPiece(screen, piece) {
+			return t.ctx.Err() == nil
+		}
+		for _, d := range decodeEncodings(piece) {
+			clean = clean && !t.c.s.textRunsHaveSeed(d.text)
 		}
 		return clean && t.ctx.Err() == nil
 	})

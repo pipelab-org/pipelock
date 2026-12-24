@@ -51,7 +51,7 @@ const (
 type stretchState struct {
 	patterns [stretchReadings]screenState
 	known    [2]knownValueState // in the normalized text and in the text itself
-	seeds    int8               // neighbouring seed words read so far
+	seeds    uint8              // neighbouring seed words read so far
 }
 
 // stretchText is a stretch as it is read.
@@ -343,6 +343,50 @@ func (r stretchRead) covers(want largeRole, in stretchState) bool {
 		(r.role&largeCards == 0 || want&largeCards != 0) && want.reads(r.in) == in
 }
 
+// requesterStretches is one bound requester's part of Scanner.cleanStretches. See
+// cleanScanMemo for whom it answers and for how long. It holds salted digests of
+// stretches, not their text.
+type requesterStretches struct {
+	memo      *cleanScanMemo[*stretchFacts]
+	requester string
+	policy    cleanTextPolicy
+}
+
+// requesterStretchLimit is how many stretches one generation holds, about three
+// megabytes of text.
+const requesterStretchLimit = 1 << 12
+
+func (r *requesterStretches) key(text stretchText, role largeRole, in stretchState) cleanScanKey {
+	state := make([]byte, 0, 160)
+	state = append(state, text.skip, byte(role), in.seeds)
+	if r.policy.inbound {
+		state[2] |= 0x80
+	}
+	for _, reading := range in.patterns {
+		state = binary.LittleEndian.AppendUint32(state, reading.literals)
+		for _, at := range reading.loose {
+			state = binary.LittleEndian.AppendUint32(state, at)
+		}
+	}
+	for _, known := range in.known {
+		for _, at := range known {
+			state = binary.LittleEndian.AppendUint32(state, at)
+		}
+	}
+	return r.memo.key(cleanScanStretch, r.requester, text.text, string(state))
+}
+
+func (r *requesterStretches) recall(text stretchText, role largeRole, in stretchState) *stretchFacts {
+	facts, _ := r.memo.lookup(r.key(text, role, in))
+	return facts
+}
+
+func (r *requesterStretches) remember(text stretchText, read stretchRead) {
+	if r != nil {
+		r.memo.remember(r.key(text, read.role, read.in), read.facts)
+	}
+}
+
 func (s stretchReads) find(text stretchText, role largeRole, in stretchState) *stretchFacts {
 	for _, read := range s[text] {
 		if read.covers(role, in) {
@@ -441,12 +485,12 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		}
 		if c.s.seedEnabled {
 			words, possible := seedprotect.Resume(text[skip:], c.s.seedMinWords, int(in.seeds))
-			if facts.out.seeds = int8(words & 0x7f); possible {
+			if facts.out.seeds = uint8(words & 0x7f); possible {
 				facts.out.seeds = 0
 				facts.open |= openSeeds
 			}
 		}
-		if role&largeRaw != 0 && !t.cleanSeedPieces(text) {
+		if role&largeRaw != 0 && !t.cleanSeedPieces(text, whole) {
 			t.decline("split hex or encoded seed phrase")
 			return nil
 		}

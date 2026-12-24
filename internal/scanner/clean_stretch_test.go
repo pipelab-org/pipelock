@@ -282,3 +282,66 @@ func TestStreamKeepsItsStretches(t *testing.T) {
 		t.Fatal("a new stream starts with another one's stretches")
 	}
 }
+
+// TestBoundRequesterKeepsItsStretches sends a conversation that grows with each
+// request. A bound requester's later request must know most stretches already. No
+// one else may, and a value must be found wherever it arrives.
+func TestBoundRequesterKeepsItsStretches(t *testing.T) {
+	s := inertTestScanner(t, false)
+	rng := testrand.New(21, 1)
+	read := func(s *Scanner, ctx context.Context, text string) (fresh int, clean bool) {
+		ctx = s.WithBodyFieldMemo(ctx)
+		before := s.cleanStretches.size()
+		clean = s.cleanLargeField(ctx, text, text, cleanTextPolicy{})
+		if facts := s.largeTextFacts(ctx, cleanTextPolicy{}); facts == nil || len(facts.stretches) == 0 {
+			t.Fatal("the passes of this body share nothing")
+		}
+		return s.cleanStretches.size() - before, clean
+	}
+	agent, other := WithCleanScanScope(t.Context(), "agent one"), WithCleanScanScope(t.Context(), "agent two")
+	talk := ordinaryText(rng, "json", 40000)
+	first, clean := read(s, agent, talk)
+	if !clean || first < 20 {
+		t.Fatalf("clean=%v, %d stretches kept", clean, first)
+	}
+	next := talk + ordinaryText(rng, "json", 3000) // no escapes, which would make new texts of it all
+	if fresh, clean := read(s, agent, next); !clean || fresh == 0 || fresh > first/3 {
+		t.Fatalf("clean=%v: %d stretches were new after %d", clean, fresh, first)
+	}
+	if fresh, _ := read(s, agent, next); fresh != 0 {
+		t.Fatalf("%d stretches of a known text were new", fresh)
+	}
+	if fresh, _ := read(s, other, talk); fresh != first {
+		t.Fatalf("another requester kept %d stretches, not %d of its own", fresh, first)
+	}
+	if fresh, _ := read(s, t.Context(), talk); fresh != 0 {
+		t.Fatal("a request without a bound requester left something behind")
+	}
+	if fresh, _ := read(inertTestScanner(t, false), agent, talk); fresh != first {
+		t.Fatal("a new scanner knows stretches of the one before")
+	}
+	// The inbound policy checks URLs differently, so it has its own.
+	inbound := s.WithBodyFieldMemo(agent)
+	if facts := s.largeTextFacts(inbound, cleanTextPolicy{inbound: true}); facts.known.policy == (cleanTextPolicy{}) {
+		t.Fatal("two policies share their stretches")
+	}
+	key := "AKIA" + "QZ7RNP4XWM2KTJ8L"
+	for _, at := range []int{0, 1, len(talk) / 3, len(talk) - 1, len(talk)} {
+		text := talk[:at] + " " + key + " " + talk[at:]
+		if s.cleanLargeField(s.WithBodyFieldMemo(agent), text, text, cleanTextPolicy{}) {
+			t.Fatalf("a value at %d of a known text was missed", at)
+		}
+		text = talk[:at] + key + talk[at:]
+		if !s.ScanTextForDLP(t.Context(), text).Clean && s.cleanLargeField(s.WithBodyFieldMemo(agent), text, text, cleanTextPolicy{}) {
+			t.Fatalf("a value without spaces around it at %d was missed", at)
+		}
+	}
+	// What is kept holds no text.
+	s.cleanStretches.mu.Lock()
+	defer s.cleanStretches.mu.Unlock()
+	for _, store := range s.cleanStretches.scopes {
+		if len(store.current)+len(store.previous) > 2*requesterStretchLimit {
+			t.Fatal("a requester's store has outgrown its bound")
+		}
+	}
+}
