@@ -60,7 +60,11 @@ func TestTagSegments_HiddenTextInLongText(t *testing.T) {
 		"tags inside tags": unicodeTags(base64.StdEncoding.EncodeToString([]byte(unicodeTags(hexed)))),
 	} {
 		t.Run(name, func(t *testing.T) {
-			for _, text := range []string{hidden + "," + long, long[:middle] + hidden + "," + long[middle:], long + hidden, flagEmoji + long + hidden} {
+			texts := []string{long + hidden, hidden + "," + long, long[:middle] + hidden + "," + long[middle:], flagEmoji + long + hidden}
+			if raceEnabled {
+				texts = texts[:1] // the place in the text changes no concurrency
+			}
+			for _, text := range texts {
 				if got := s.ScanTextForDLP(t.Context(), text); got.Clean || !hasEnforcedAWSKey(got.Matches) {
 					t.Fatalf("clean=%v matches=%v", got.Clean, matchNames(got.Matches))
 				}
@@ -154,6 +158,9 @@ func TestTagSegments_HiddenTextFoundWhileReadingOrdinary(t *testing.T) {
 	views, complete := decodeTagSegmentViews(text, []decodedResult{tagged}, newDecodeSeen(text, tagged.text), decodePhaseOptions{})
 	if !slices.ContainsFunc(views, func(d decodedResult) bool { return strings.Contains(d.text, key) }) || !complete {
 		t.Fatalf("complete=%v, hidden value missing from %d views", complete, len(views))
+	}
+	if raceEnabled {
+		return // the whole scan of this text takes a minute and a half there
 	}
 	if got := tagsScanner(t).ScanTextForDLP(t.Context(), text); got.Clean || !hasEnforcedAWSKey(got.Matches) {
 		t.Fatalf("clean=%v incomplete=%v matches=%v", got.Clean, got.Incomplete, matchNames(got.Matches))
