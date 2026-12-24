@@ -134,11 +134,11 @@ pipelock run --config ./pipelock.yaml
 # In a second window, start your agent through it
 pipelock exec --config ./pipelock.yaml -- YOUR-AGENT
 
-# Explain one blocked request, using its request_id from Pipelock's log
+# Find a blocked request's request_id in audit.jsonl, then explain it
 pipelock explain event REQUEST-ID --config ./pipelock.yaml
 ```
 
-By default Pipelock checks only the site name on HTTPS connections, not what is sent or received inside them. To check content too, run `pipelock tls init`, then change `enabled: false` to `enabled: true` under `tls_interception:` in `pipelock.yaml`, and restart Pipelock. `pipelock exec` offers the new certificate authority to the program it starts. A program that ignores that setting may fail to open HTTPS sites. See the [TLS interception guide](docs/guides/tls-interception.md).
+By default Pipelock checks only the site name on HTTPS connections, not what is sent or received inside them. To check content too, run `pipelock tls init`, then change `enabled: false` to `enabled: true` under `tls_interception:` in `pipelock.yaml`, and restart Pipelock. `pipelock exec` offers the new certificate authority to the program it starts. A program that ignores that setting may fail to open HTTPS sites. None of this changes your system trust store. See the [v3.9.0 TLS interception guide](https://github.com/pipelab-org/pipelock/blob/v3.9.0/docs/guides/tls-interception.md).
 
 <details>
 <summary>Other install methods</summary>
