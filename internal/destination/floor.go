@@ -28,9 +28,10 @@ var metadataHosts = map[string]struct{}{
 }
 
 // IsCloudMetadataHost reports whether host is the published name of a cloud
-// instance-metadata endpoint. Case and a trailing root dot don't matter.
+// instance-metadata endpoint. Case, a trailing root dot and Unicode spellings
+// that IDNA maps to the name don't matter.
 func IsCloudMetadataHost(host string) bool {
-	_, ok := metadataHosts[strings.TrimSuffix(strings.ToLower(host), ".")]
+	_, ok := metadataHosts[strings.TrimSuffix(strings.ToLower(canonicalDomainForMatch(host)), ".")]
 	return ok
 }
 

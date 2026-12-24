@@ -11,6 +11,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -996,37 +997,6 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 	return urls, false
 }
 
-// scriptTextHost returns the host in text cut from a script, JSON or prose. A
-// quote, angle bracket or escaped line break ends it, because no client accepts
-// one in a name. A quote inside a name is dropped, the way a shell joins
-// "a"b.example. An escape that stands for a character, such as \x2e or \u002e, is
-// kept, so the scan refuses a host it can't read.
-func scriptTextHost(host string) string {
-	var b strings.Builder
-	for i := 0; i < len(host); i++ {
-		switch c := host[i]; c {
-		case '<', '>':
-			return b.String()
-		case '\'', '"':
-			if i+1 == len(host) || !isHostByte(host[i+1]) {
-				return b.String()
-			}
-		case '\\':
-			if i+1 == len(host) || !strings.ContainsRune("xuU01234567", rune(host[i+1])) {
-				return b.String()
-			}
-			b.WriteByte(c)
-		default:
-			b.WriteByte(c)
-		}
-	}
-	return b.String()
-}
-
-func isHostByte(c byte) bool {
-	return c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
-}
-
 func addDestination(urls []string, seen map[string]struct{}, raw string) ([]string, bool) {
 	if raw == "" {
 		return urls, false
@@ -1102,7 +1072,7 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 			// branches below add only hosts curl would connect to.
 			urlLike := wasAmbiguous && !isOptionWord(word) && (hasLeadingScheme(word) || strings.Contains(word, "@"))
 			if !urlLike && (!wasAmbiguous || !isOptionWord(word)) {
-				if wasAmbiguous && looksLikeHostOperand(word) && scanner.ParseIPLiteral(operandHost(word)) != nil && add(word) {
+				if wasAmbiguous && looksLikeHostOperand(word) && literalOrMetadataHost(operandHost(word)) && add(word) {
 					return nil, true
 				}
 				continue
@@ -1171,7 +1141,7 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 // "$" does not stay behind as a separator.
 var rawQuoteStripper = strings.NewReplacer("$'", "", "$\"", "", "'", "", "\"", "", "\\", "")
 
-// rawMetadataLiterals returns every cloud-metadata address literal in text,
+// rawMetadataLiterals returns every cloud-metadata address or name in text,
 // in any spelling ParseIPLiteral accepts, bracketed when IPv6. It is the
 // fallback when the command cannot be split into words.
 func rawMetadataLiterals(text string) []string {
@@ -1196,7 +1166,23 @@ func rawMetadataLiterals(text string) []string {
 			break
 		}
 	}
+	// A published metadata name counts the same as its address.
+	for _, name := range dottedNameRe.FindAllString(text, -1) {
+		if _, dup := seen[name]; !dup && destination.IsCloudMetadataHost(name) {
+			seen[name] = struct{}{}
+			out = append(out, name)
+		}
+	}
 	return out
+}
+
+// dottedNameRe matches a dotted host name inside other text.
+var dottedNameRe = regexp.MustCompile(`[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?`)
+
+// literalOrMetadataHost reports whether host is an IP literal or a published
+// metadata name, so a word that could be an option's value is still scanned.
+func literalOrMetadataHost(host string) bool {
+	return scanner.ParseIPLiteral(host) != nil || destination.IsCloudMetadataHost(host)
 }
 
 // ipLiteralRune reports whether r can appear in an IP literal in any spelling

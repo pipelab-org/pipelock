@@ -302,9 +302,9 @@ func decideWebFetch(ctx context.Context, cfg *config.Config, sc *scanner.Scanner
 // the mapped HTTP form. Every other destination takes the same URL pipeline
 // as WebFetch.
 //
-// Text that is not a URL as written is judged by the destinations that can be
-// read in it. Strict mode refuses it, because text the shell has yet to expand
-// can't be compared with the allowlist.
+// Text that is not a URL as written is judged by the host it names when it has
+// one of the shapes readableDestinations knows. Strict mode refuses it, because
+// text the shell has yet to expand can't be compared with the allowlist.
 func shellDestinationEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, rawURL string) []Evidence {
 	if _, err := url.Parse(rawURL); err != nil && cfg.Mode != config.ModeStrict {
 		if readable, ok := readableDestinations(rawURL); ok {

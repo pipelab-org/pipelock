@@ -456,6 +456,8 @@ func TestIsCloudMetadataHost(t *testing.T) {
 	for host, want := range map[string]bool{
 		"metadata.google.internal":              true,
 		"Metadata.Google.Internal.":             true,
+		"metadata\u3002google\u3002internal":    true,
+		"\uff4detadata.google.internal":         true,
 		"metadata.google.internal.example":      false,
 		"metadata.google.internal.vendor.local": false,
 		"docs.metadata.google.internal":         false,

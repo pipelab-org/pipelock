@@ -28,7 +28,7 @@ See the [MCP development listener guide](mcp-inspector-front.md) for a reverse p
 
 ## Shell command text
 
-On the shell hooks, a URL named in a command goes through the same URL checks as WebFetch. Text that isn't a URL as written, such as `http://localhost:${PORT}/health` or a link inside JSON, is judged by the destinations that can still be read in it: a metadata address, a blocked host or a credential is refused, and the unexpanded text alone isn't. The hook doesn't expand variables. In strict mode, which allows listed hosts only, that text is still refused, and so is a brace list such as `https://{a,b}.vendor.example/` in every mode.
+On the shell hooks, a URL named in a command goes through the same URL checks as WebFetch. The hook doesn't expand variables. Some text isn't a valid URL until the shell or another program finishes it. The hook reads these common shapes and checks the host they name: a variable port (`http://localhost:${PORT}/health`), a variable host or `{name}` placeholder, a variable in the user part, a format verb in the path, `${BASE_URL:-https://api.vendor.example}`, and a link inside JSON, Markdown or a `sed` expression. It refuses other text that isn't a valid URL, including brace lists such as `https://{a,b}.vendor.example/`. In strict mode, which allows listed hosts only, all such text is refused.
 
 The shipped destructive-Git and reverse-shell patterns require a command-word start, so names such as `stack::push` and `async` do not match `push` or `nc`. Path-qualified commands remain covered.
 

@@ -15,9 +15,13 @@ import (
 func TestDecide_MetadataNameRefused(t *testing.T) {
 	const target = "http://metadata.google.internal/computeMetadata/v1/"
 	for name, action := range map[string]Action{
-		"shell":     {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl -H 'Metadata-Flavor: Google' " + target}},
-		"shell arg": {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata.google.internal/computeMetadata/v1/"}},
-		"webfetch":  {Source: "test", Kind: EventWebFetch, WebFetch: &WebFetchPayload{URL: target}},
+		"shell":                {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl -H 'Metadata-Flavor: Google' " + target}},
+		"shell arg":            {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata.google.internal/computeMetadata/v1/"}},
+		"shell root dot":       {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl http://Metadata.Google.Internal./"}},
+		"shell fullwidth":      {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl http://metadata\u3002google\u3002internal/"}},
+		"shell unsplittable":   {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata.google.internal/x # it's"}},
+		"shell unknown option": {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl --not-a-real-option metadata.google.internal/x"}},
+		"webfetch":             {Source: "test", Kind: EventWebFetch, WebFetch: &WebFetchPayload{URL: target}},
 	} {
 		for mode, enforce := range map[string]bool{"enforce": true, "audit": false} {
 			t.Run(name+" "+mode, func(t *testing.T) {
