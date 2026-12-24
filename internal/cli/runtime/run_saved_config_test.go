@@ -7,8 +7,11 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	goruntime "runtime"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 // run keeps using built-in defaults when no config is named. It must say so
@@ -38,7 +41,7 @@ func TestRunCmd_SaysWhenSavedConfigIsNotUsed(t *testing.T) {
 			if err := cmd.Execute(); err == nil {
 				t.Fatal("run started with an invalid mode")
 			}
-			got := strings.Contains(stderr.String(), "not your saved config") && strings.Contains(stderr.String(), "pipelock run --config "+saved)
+			got := strings.Contains(stderr.String(), "not your saved config") && strings.Contains(stderr.String(), "pipelock run --config "+cliutil.QuoteCommandArg(saved, goruntime.GOOS))
 			if got != tc.want {
 				t.Fatalf("notice = %t, want %t:\n%s", got, tc.want, stderr.String())
 			}

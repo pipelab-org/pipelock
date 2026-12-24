@@ -749,3 +749,76 @@ func TestSavedConfigWithUnreadableLicense(t *testing.T) {
 		t.Errorf("status with a named config: err = %v", err)
 	}
 }
+
+// A saved config that does not parse must not stop someone reading a log they
+// named, but naming that config or exporting a record still fails.
+func TestExplainEvent_ExplicitLogWithBrokenSavedConfig(t *testing.T) {
+	broken := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(broken, []byte("mode: [broken\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	prev := resolveInspectionConfig
+	t.Cleanup(func() { resolveInspectionConfig = prev })
+	resolveInspectionConfig = func(path string) (string, error) {
+		if path != "" {
+			return path, nil
+		}
+		return broken, nil
+	}
+	log := writeAuditLines(t, recentBlockedLine)
+	if out, err := runExplainCmd(t, "event", "req-no", "--log", log); err != nil || !strings.Contains(out, "only the built-in redaction rules") {
+		t.Errorf("named log: %v\n%s", err, out)
+	}
+	for _, args := range [][]string{
+		{"event"},
+		{"event", "req-no", "--log", log, "--config", broken},
+		{"event", "req-no", "--log", log, "--save-receipt", filepath.Join(t.TempDir(), "x")},
+	} {
+		if out, err := runExplainCmd(t, args...); err == nil {
+			t.Errorf("%v hid a broken config:\n%s", args, out)
+		}
+	}
+}
+
+// A proxy killed mid-write leaves a torn session behind. It must not stop the
+// export of a record found elsewhere by its own action id.
+func TestExplainEvent_SaveReceiptWithDamagedOtherSession(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	noAction := strings.Replace(recentBlockedLine, `"action_id":"act-no",`, "", 1)
+	missing := strings.Replace(recentBlockedLine, "act-no", "act-gone", 1)
+	for _, tc := range []struct{ name, line, want string }{
+		{"action id finds its record", recentBlockedLine, ""},
+		{"request id alone cannot rule out another decision", noAction, "read recorder session"},
+		{"a record that is not found says what was unread", missing, "could not be read"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newReceiptFixture(t, []receipt.EmitOpts{block}, tc.line)
+			shards, err := filepath.Glob(filepath.Join(fx.dir, "evidence-*.jsonl"))
+			if err != nil || len(shards) == 0 {
+				t.Fatalf("shards = %v, err = %v", shards, err)
+			}
+			data, err := os.ReadFile(filepath.Clean(shards[0]))
+			if err != nil {
+				t.Fatal(err)
+			}
+			torn := data[:len(data)-len(data)/8]
+			if err := os.WriteFile(filepath.Join(fx.dir, "evidence-proxy.run."+strings.Repeat("a", 32)+"-0.jsonl"), torn, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out := filepath.Join(t.TempDir(), "e.json")
+			text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
+			if tc.want == "" {
+				if err != nil || !strings.Contains(text, "1 other recorder session(s) could not be read") {
+					t.Fatalf("err = %v\n%s", err, text)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, text)
+			}
+			if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+				t.Error("a refused export left a file")
+			}
+		})
+	}
+}

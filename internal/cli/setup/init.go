@@ -340,7 +340,11 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 				}
 				cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath = certPath, keyPath
 			}
-			if err := writeConfig(cfg, configPath, opts.preset); err != nil {
+			write := writeNewConfig
+			if opts.force {
+				write = writeConfig
+			}
+			if err := write(cfg, configPath, opts.preset); err != nil {
 				if opts.inspectHTTPS {
 					err = fmt.Errorf("%w (an unused certificate authority was left in %s)", err, filepath.Dir(cfg.TLSInterception.CACertPath))
 				}
@@ -658,7 +662,19 @@ func buildConfigFromPreset(cfg *config.Config, report *discover.Report) (*config
 	return cfg, nil
 }
 
+// writeConfig saves the config, replacing a file that is already there.
 func writeConfig(cfg *config.Config, configPath, preset string) error {
+	return saveConfig(cfg, configPath, preset, os.O_TRUNC)
+}
+
+// writeNewConfig saves the config only if no file is there. Two setups started
+// together must not end with one config naming the other's certificate
+// authority.
+func writeNewConfig(cfg *config.Config, configPath, preset string) error {
+	return saveConfig(cfg, configPath, preset, os.O_EXCL)
+}
+
+func saveConfig(cfg *config.Config, configPath, preset string, openFlag int) error {
 	dir := filepath.Dir(configPath)
 	if err := os.MkdirAll(dir, 0o750); err != nil {
 		return fmt.Errorf("creating directory %s: %w", dir, err)
@@ -690,7 +706,12 @@ func writeConfig(cfg *config.Config, configPath, preset string) error {
 		return err
 	}
 
-	if err := os.WriteFile(configPath, []byte(header+string(data)), 0o600); err != nil {
+	f, err := os.OpenFile(filepath.Clean(configPath), os.O_WRONLY|os.O_CREATE|openFlag, 0o600)
+	if err != nil {
+		return fmt.Errorf("writing %s: %w", configPath, err)
+	}
+	_, err = f.WriteString(header + string(data))
+	if err = errors.Join(err, f.Close()); err != nil {
 		return fmt.Errorf("writing %s: %w", configPath, err)
 	}
 

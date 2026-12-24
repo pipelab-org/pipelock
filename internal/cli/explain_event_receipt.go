@@ -22,6 +22,8 @@ type savedEventReceipt struct {
 	ActionID  string `json:"action_id"`
 	Verdict   string `json:"verdict"`
 	SignerKey string `json:"signer_key"`
+	// UnreadSessions counts damaged recorder sessions that were passed over.
+	UnreadSessions int `json:"unread_sessions,omitempty"`
 }
 
 // saveEventReceipt writes the signed decision record behind one audit event to
@@ -54,7 +56,7 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if err := receiptinput.Refuse(fr.Dir, "explain event --save-receipt", "the single-receipt export"); err != nil {
 		return nil, err
 	}
-	found, err := findEventReceipts(fr.Dir, report)
+	found, unread, err := findEventReceipts(fr.Dir, report)
 	if err != nil {
 		return nil, err
 	}
@@ -80,19 +82,29 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if err := atomicfile.WriteNew(clean, append(data, '\n'), 0o600); err != nil {
 		return nil, fmt.Errorf("--save-receipt: %w", err)
 	}
-	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex}, nil
+	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex, UnreadSessions: unread}, nil
 }
 
 // findEventReceipts returns the distinct decision receipts for one audit event.
 // The audit event's own action id is exact. Without one, the request id is used
 // and may match several decisions, which the caller must not choose between.
-func findEventReceipts(dir string, report explainEventReport) ([]receipt.Receipt, error) {
-	var found []receipt.Receipt
+//
+// An action id is generated per decision, so a damaged session elsewhere, such
+// as the torn tail a killed proxy leaves, cannot hold a competing record and is
+// counted instead of failing the search. A request id can cover several
+// decisions, so without an action id every session must be readable.
+func findEventReceipts(dir string, report explainEventReport) (found []receipt.Receipt, unread int, err error) {
+	var damaged []error
 	seen := map[string]bool{}
-	err := recorder.WalkHistorySessions(filepath.Clean(dir), func(session string) error {
+	err = recorder.WalkHistorySessions(filepath.Clean(dir), func(session string) error {
 		receipts, err := receipt.ExtractReceiptsFromSessionDir(dir, session)
 		if err != nil {
-			return fmt.Errorf("read recorder session %s: %w", session, err)
+			err = fmt.Errorf("read recorder session %s: %w", session, err)
+			if report.actionID == "" {
+				return err
+			}
+			damaged = append(damaged, err)
+			return nil
 		}
 		for _, rec := range receipts {
 			ar := rec.ActionRecord
@@ -108,7 +120,10 @@ func findEventReceipts(dir string, report explainEventReport) ([]receipt.Receipt
 		return nil
 	})
 	if err != nil {
-		return nil, fmt.Errorf("search signed records: %w", err)
+		return nil, 0, fmt.Errorf("search signed records: %w", err)
 	}
-	return found, nil
+	if len(found) == 0 && len(damaged) > 0 {
+		return nil, 0, fmt.Errorf("the signed record was not found, and part of the recorder could not be read: %w", errors.Join(damaged...))
+	}
+	return found, len(damaged), nil
 }

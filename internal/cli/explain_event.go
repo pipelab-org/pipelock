@@ -197,18 +197,23 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			}
 			var redactionNote string
 			resolved, err := resolveInspectionConfig(configFile)
+			var cfg *config.Config
+			var cfgLabel string
+			if err == nil {
+				cfg, cfgLabel, err = explainLoadLookupConfig(resolved)
+				err = cliutil.DiscoveredConfigError(configFile, resolved, err)
+			}
 			if err != nil {
 				if configFile != "" || auditLog == "" || receiptOut != "" {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
-				// The user named the log, so the config supplies only extra
+				// The user named the log, so a saved config supplies only extra
 				// redaction rules. Continue, and say those are missing.
 				redactionNote = fmt.Sprintf("only the built-in redaction rules were applied to this log: %v", err)
 				resolved = ""
-			}
-			cfg, cfgLabel, err := explainLoadLookupConfig(resolved)
-			if err != nil {
-				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				if cfg, cfgLabel, err = explainLoadConfig(""); err != nil {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				}
 			}
 			logPath, err := resolveExplainEventLogPath(cfg, auditLog, resolved != "")
 			if err != nil {
@@ -1174,6 +1179,9 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 	}
 	_, _ = fmt.Fprintln(w)
 	if saved := report.SavedReceipt; saved != nil {
+		if saved.UnreadSessions > 0 {
+			_, _ = fmt.Fprintf(w, "note: %d other recorder session(s) could not be read; this event's own record was found and checked\n", saved.UnreadSessions)
+		}
 		_, _ = fmt.Fprintf(w, "Signed record saved to %s (%s). Its signature was checked.\n", terminalDisplay(saved.Path), terminalDisplay(saved.Verdict))
 		_, _ = fmt.Fprintln(w, "Anyone with Pipelock can check that file, offline, with:")
 		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", terminalDisplay(cliutil.QuoteCommandArg(saved.Path, runtime.GOOS)), saved.SignerKey)

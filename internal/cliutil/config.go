@@ -11,6 +11,7 @@ import (
 	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/secperm"
 )
 
 var defaultSystemConfigPath = "/etc/pipelock/pipelock.yaml"
@@ -119,7 +120,7 @@ func WriteInstallConfigProvenance(w io.Writer, surface string, resolved InstallC
 }
 
 // ConfigPathIsSecure verifies that a discovered config file is safe to trust.
-// It rejects group/other-writable files and files not owned by root, the
+// On Unix it rejects group/other-writable files and files not owned by root, the
 // invoking user, or Pipelock's dedicated service account. The contain-managed
 // /etc/pipelock path is service-owned on installed systems, while the contained
 // agent remains a separate UID and must not be able to mutate it.
@@ -131,7 +132,7 @@ func ConfigPathIsSecure(path string) error {
 	if !info.Mode().IsRegular() {
 		return fmt.Errorf("config %q is not a regular file", path)
 	}
-	if info.Mode().Perm()&0o022 != 0 {
+	if secperm.TooPermissive(info.Mode().Perm(), 0o022) {
 		return fmt.Errorf("config %q is writable by group or other", path)
 	}
 	ownerUID, ok := configPathOwnerUID(info)

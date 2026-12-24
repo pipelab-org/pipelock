@@ -83,8 +83,8 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 	}
 	p("  For web requests that go through this proxy:")
 	p("    Web address    %s", address)
-	p("    Data sent      %s", initScanPhrase(cfg, cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action))
-	p("    Data received  %s", initScanPhrase(cfg, cfg.ResponseScanning.Enabled, cfg.ResponseScanning.Action))
+	p("    Data sent      %s", initScanPhrase(cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action, cfg.EnforceEnabled()))
+	p("    Data received  %s", initScanPhrase(cfg.ResponseScanning.Enabled, cfg.ResponseScanning.Action, true))
 	if exempt := len(cfg.TLSInterception.PassthroughDomains); cfg.TLSInterception.Enabled && exempt > 0 {
 		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate, except the %d configured passthrough entries", exempt)
 	} else if cfg.TLSInterception.Enabled {
@@ -114,11 +114,15 @@ func initInspectCommand(result *initResult) string {
 	return command + " --output " + initCommandQuote(result.Setup.ConfigPath, runtime.GOOS)
 }
 
-func initScanPhrase(cfg *config.Config, enabled bool, action string) string {
+// initScanPhrase describes a scanner's action. blockApplies is false when the
+// block action does not stop traffic: enforce gates it for request bodies, but
+// response scanning applies its action whatever enforce says. An ask action has
+// no approver and always stops.
+func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 	switch {
 	case !enabled:
 		return "not checked"
-	case (action == config.ActionBlock || action == config.ActionAsk) && cfg.EnforceEnabled(): // ask has no approver and stops
+	case action == config.ActionAsk || (action == config.ActionBlock && blockApplies):
 		return "checked; problems are stopped"
 	case action == config.ActionStrip:
 		return "checked; problems are removed"
@@ -134,7 +138,7 @@ func printInitNextSteps(w io.Writer, result *initResult, cfg *config.Config) {
 	// The lookup commands find this file on their own when it is in a standard
 	// place. A PIPELOCK_CONFIG set in this window may not be set in the next.
 	lookupArg := " --config " + pathArg
-	if os.Getenv("PIPELOCK_CONFIG") == "" && cliutil.DiscoverConfigPath() == configPath {
+	if found, err := cliutil.DiscoverConfigPathStrict(); os.Getenv("PIPELOCK_CONFIG") == "" && err == nil && found == configPath {
 		lookupArg = ""
 	}
 

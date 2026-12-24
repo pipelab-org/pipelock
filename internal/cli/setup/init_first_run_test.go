@@ -5,6 +5,7 @@ package setup
 
 import (
 	"bytes"
+	"errors"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -196,9 +197,10 @@ func TestInitCoverageFollowsConfig(t *testing.T) {
 			address: addrOn, sent: stopped, recv: stopped, https: httpsName,
 		},
 		{
+			// Response scanning applies its action even when enforce is off.
 			name:    "enforce off",
 			mutate:  func(c *config.Config) { c.Enforce = &off },
-			address: addrOff, sent: recorded, recv: recorded, https: httpsName,
+			address: addrOff, sent: recorded, recv: stopped, https: httpsName,
 		},
 		{
 			name: "scanning disabled",
@@ -520,5 +522,44 @@ func TestWriteInitCA_KeepsFilesAlreadyThere(t *testing.T) {
 				t.Fatalf("existing file = %q", got)
 			}
 		})
+	}
+}
+
+func TestWriteNewConfig_DoesNotReplace(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("first"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := config.Defaults()
+	if err := writeNewConfig(cfg, path, config.ModeBalanced); !errors.Is(err, os.ErrExist) {
+		t.Fatalf("err = %v, want the existing config to be kept", err)
+	}
+	if got := readFirstRunFile(t, path); string(got) != "first" {
+		t.Fatalf("config = %q", got)
+	}
+	if err := writeConfig(cfg, path, config.ModeBalanced); err != nil {
+		t.Fatalf("--force path: %v", err)
+	}
+	if got := readFirstRunFile(t, path); strings.Contains(string(got), "first") {
+		t.Fatal("--force path left the old config")
+	}
+}
+
+// The lookup command stops at an unusable config it finds earlier, so the
+// printed step must name the new config in that case.
+func TestInitExplainStepUsesTheResolverLookupUses(t *testing.T) {
+	home, xdg := t.TempDir(), t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("USERPROFILE", home)
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	t.Setenv("PIPELOCK_CONFIG", "")
+	// A directory where the config file belongs is found first and refused.
+	if err := os.MkdirAll(filepath.Join(xdg, "pipelock", "pipelock.yaml"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	configPath := filepath.Join(home, ".config", "pipelock", "pipelock.yaml")
+	out, err := runFirstRunInit(t, configPath)
+	if err != nil || !strings.Contains(out, "pipelock explain event --config "+initCommandQuote(configPath, runtime.GOOS)+"\n") {
+		t.Fatalf("err = %v\n%s", err, out)
 	}
 }
