@@ -713,6 +713,26 @@ func TestLargeTextBoundsDerivedTexts(t *testing.T) {
 	}
 }
 
+// TestLargeKeyReadsTheTextInPlace covers the digest that stands for a derived text. A
+// copy to hash would cost as much memory as the text that the proof lets go of.
+func TestLargeKeyReadsTheTextInPlace(t *testing.T) {
+	const size, runs = 1 << 20, 8
+	text := strings.Repeat("a", size)
+	seen := map[largeKey]bool{largeKeyOf(text): true}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for range runs {
+		seen[largeKeyOf(text)] = true
+	}
+	runtime.ReadMemStats(&after)
+	if allocated := after.TotalAlloc - before.TotalAlloc; allocated > size {
+		t.Fatalf("%d digests of a %d byte text allocated %d bytes", runs, size, allocated)
+	}
+	if other := largeKeyOf(text[1:] + "b"); len(seen) != 1 || seen[other] || other.text != "" {
+		t.Fatal("texts are not told apart by their digests")
+	}
+}
+
 // TestLargeTextWithoutRoomForStretches covers a proof that may keep no more stretches
 // of the texts it lets go of. It reads them again and proves the same.
 func TestLargeTextWithoutRoomForStretches(t *testing.T) {

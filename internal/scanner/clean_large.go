@@ -86,7 +86,7 @@ func largeKeyOf(text string) largeKey {
 	if len(text) <= largeKeyBytes {
 		return largeKey{text: text}
 	}
-	return largeKey{digest: sha256.Sum256([]byte(text))}
+	return largeKey{digest: sum256String(text)}
 }
 
 // largeRole says which checks the scan applies to a text.
