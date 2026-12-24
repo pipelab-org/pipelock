@@ -16,6 +16,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"reflect"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -332,6 +333,12 @@ func TestLargeTextSplitHexKeepsCardDelimiters(t *testing.T) {
 // configuration the short proofs are held to: presets, rule bundles, custom
 // patterns, replaced card rules, known values and seed settings.
 func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
+	// With these every large text gets the full scan. Any other configuration that
+	// ends up there has lost the proof.
+	fullScan := []string{
+		"custom_short_2", "custom_non_ascii_literal", "custom_non_ascii_greek", "custom_keywords", "card_replaced_luhn",
+		"custom_extra_luhn", "custom_empty_optional", "custom_empty_star", "secrets_file_short_zero_nibble", "secrets_file_non_ascii",
+	}
 	seed, rounds := parseInertSeedAndRounds(12, 6, 11)
 	for idx, tc := range cleanProofConfigCases() {
 		if skipConfigUnderRace(idx) {
@@ -368,6 +375,9 @@ func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
 				}
 			}
 			t.Logf("eligible=%v proved=%d dirty=%d missed=%d", eligible, proved, dirty, missed)
+			if rounds >= 6 && (proved == 0) != slices.Contains(fullScan, tc.name) {
+				t.Fatalf("proved %d of %d large texts", proved, rounds)
+			}
 		})
 	}
 }

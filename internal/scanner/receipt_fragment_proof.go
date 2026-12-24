@@ -137,6 +137,7 @@ type receiptSecretPhase0Plan struct {
 
 type receiptFragmentPlan struct {
 	eligible bool
+	noGraphs bool // the run classes below do not fit: single texts can be proved, fragments not
 
 	// Plaintext, dotless, and whitespace-compacted literal prefilter covering
 	// all dlpDelta.core + dlpDelta.configured prefixes plus data:image/ and
@@ -561,9 +562,11 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		plan.reassemblyKind0Out[codec] = flags
 	}
 
-	addClass := func(members *[256]bool, required int) bool {
+	// Only the proof of fragments reads the classes, so only it stops without them.
+	addClass := func(members *[256]bool, required int) {
 		if required <= 0 || plan.reassemblyClassCount >= 8 {
-			return false
+			plan.noGraphs = true
+			return
 		}
 		bit := uint8(1) << uint(plan.reassemblyClassCount)
 		for b := range 256 {
@@ -573,16 +576,14 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		}
 		plan.reassemblyClassReq[plan.reassemblyClassCount] = uint16(min(required, maxReassembledTokenLen))
 		plan.reassemblyClassCount++
-		return true
 	}
 	for _, sh := range ap.shapes {
 		req := min(sh.minimum, maxReassembledTokenLen)
-		if !addClass(&sh.members, req) {
-			return plan
-		}
+		addClass(&sh.members, req)
 		if s.reassemblyPlan.patterns[sh.id].genericCard {
 			if plan.cardClassCount >= 8 || req <= 0 || req > 0xffff {
-				return plan
+				plan.noGraphs = true
+				continue
 			}
 			cbit := uint8(1) << uint(plan.cardClassCount)
 			for b := range 256 {
@@ -631,9 +632,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		for _, b := range []byte("\u017f\u212a") {
 			discordM[b] = true
 		}
-		if !addClass(&discordM, 23) {
-			return plan
-		}
+		addClass(&discordM, 23)
 	}
 	if hasKind2 {
 		var twilioM [256]bool
@@ -646,9 +645,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		for c := byte('A'); c <= 'F'; c++ {
 			twilioM[c] = true
 		}
-		if !addClass(&twilioM, 32) {
-			return plan
-		}
+		addClass(&twilioM, 32)
 	}
 
 	// 4. Precompute phase-0 known-secret Aho-Corasick automata if any secrets exist.
@@ -1510,7 +1507,7 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 		return false
 	}
 	plan := s.getReceiptFragmentPlan()
-	if !plan.eligible || plan.canaries != nil {
+	if !plan.eligible || plan.noGraphs || plan.canaries != nil {
 		return false
 	}
 	g, ok := buildReceiptProofGraph(in)
