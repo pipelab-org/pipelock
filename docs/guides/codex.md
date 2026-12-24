@@ -289,7 +289,7 @@ pipelock codex remove
 
 Re-running install after upgrading Pipelock also recovers and re-wraps an older Pipelock-authored registration using the current binary's invocation shape; a registration it cannot safely normalize is refused with a message naming it, and nothing is changed.
 
-Install and remove build the whole new `config.toml` first and write it in one step, so if either stops with an error, your old file is still in place. What to do depends on the message:
+Install and remove build the whole new `config.toml` first and write it in one step, so a failure before that step leaves your old file in place. The one error that comes after a successful write is remove saying that some servers are still wrapped. What to do depends on the message:
 
 - **`config.toml changed during setup`**: another program saved the file while setup was running. Run the command again.
 - **A server that is not in your `config.toml`, or doesn't match what Codex lists**: its settings come from another Codex config file, such as a project's `.codex/config.toml`. Change it there. Remove still unwraps your other servers, then exits with an error that names the ones it left wrapped.

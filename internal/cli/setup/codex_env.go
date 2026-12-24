@@ -287,9 +287,14 @@ func (c *codexConfig) save(out io.Writer, dryRun bool) error {
 			return fmt.Errorf("placing backup %s: %w", c.path+".bak", err)
 		}
 		published = true
+	}
+	if err := vscodeAtomicWrite(c.path, output, filepath.Dir(c.path)); err != nil {
+		return err
+	}
+	if published {
 		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
 	}
-	return vscodeAtomicWrite(c.path, output, filepath.Dir(c.path))
+	return nil
 }
 
 // encodeCodexConfig re-encodes the whole document and refuses unless decoding
