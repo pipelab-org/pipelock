@@ -46,11 +46,11 @@ func limitUntilHeaders(limit time.Duration, stop context.CancelCauseFunc) func()
 }
 
 // lockdownOutcomeReason names the kill switch or airlock as the reason a
-// response ended early when guardLongResponse stopped it. A completed response
-// or a scan finding keeps its own reason.
+// response ended early when guardLongResponse stopped it. A completed response,
+// a scan finding or a scanner failure keeps its own reason.
 func lockdownOutcomeReason(ctx context.Context, reason string) string {
 	switch reason {
-	case httpstream.Incomplete, httpstream.Cancelled, receiptReasonSSEStreamCancelled, "response_read_error", "response_scan_error":
+	case httpstream.Incomplete, httpstream.Cancelled, receiptReasonSSEStreamCancelled, "response_read_error", string(sizeExemptReadFailureReadError):
 	default:
 		return reason
 	}

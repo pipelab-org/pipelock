@@ -137,6 +137,25 @@ func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
 	}
 }
 
+func TestLockdownOutcomeReason(t *testing.T) {
+	ctx, stop := context.WithCancelCause(t.Context())
+	stop(errAirlockTerminated)
+	for reason, want := range map[string]string{
+		"response_read_error":                  "airlock",
+		string(sizeExemptReadFailureReadError): "airlock",
+		receiptReasonSSEStreamCancelled:        "airlock",
+		"complete":                             "complete",
+		"response_scan_error":                  "response_scan_error",
+	} {
+		if got := lockdownOutcomeReason(ctx, reason); got != want {
+			t.Errorf("%s: got %q, want %q", reason, got, want)
+		}
+		if got := lockdownOutcomeReason(t.Context(), reason); got != reason {
+			t.Errorf("%s without a lockdown: got %q", reason, got)
+		}
+	}
+}
+
 // An upstream that never finishes reading the request is cut off too. The
 // transport's header timeout doesn't cover that, so the stand-in ignores it.
 func TestForwardUnreadRequestIsRefused(t *testing.T) {
