@@ -482,7 +482,7 @@ const (
 	// Bumped for the two Microsoft Graph drive ID slots.
 	// Re-bumped for the forwarded-header ignore defaults: three end-to-end
 	// carriers now receive full inspection in all mode.
-	goldenHashDefaults = "1b104ff4861c9f184e1831b2ff1ea148dda2588e59a94d59d3766ffeb7f9a41c"
+	goldenHashDefaults = "a9454484b7d68d3ccd6cac103166368ac4796cd147d2efeb995eadc2b85704a5"
 
 	// goldenHashRichConfig pins the hash for goldenRichYAML loaded via
 	// config.Load, post-ApplyDefaults + Validate. Covers a broad,
@@ -740,7 +740,7 @@ const (
 	// Re-bumped with goldenHashDefaults when Instruction Downgrade left the
 	// default response patterns. The rich fixture inherits that set.
 	// Re-bumped with goldenHashDefaults for the forwarded-header ignore defaults.
-	goldenHashRichConfig = "264948309bf4bfcc1f7724559ab40bc9c166088327f30d683c29eebdb0a274e1"
+	goldenHashRichConfig = "e80c2ba336366ffe353e590b8d74f2f3cd716085d23fcab63a9bc38d083dfb5b"
 )
 
 // goldenRichYAML is the canonical fixture for goldenHashRichConfig. It
@@ -1326,8 +1326,8 @@ func TestCanonicalPolicyHash_NewToolAdmissionVocabularyGolden(t *testing.T) {
 		// Rebaselined when the memory-persistence response patterns left the
 		// default corpus. These fixtures inherit that corpus.
 		// Re-bumped when Instruction Downgrade left the default response patterns.
-		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "6d4ae8d080f504b4579acb9fe8c57c9fe7d9a2f2520425023acacbaae360d7ee"},
-		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "53832c0fec2548820e738ed01791f0b0ac2e35158909cb3e0aaa0646113f8b51"},
+		{name: "admit remains warn", admission: NewToolAdmit, wantHash: "8626028236a430de811495fe9f5d77437a9a0c68069d358d346430069aab7f4e"},
+		{name: "withhold remains block", admission: NewToolWithhold, wantHash: "8250ec640f04ca4b98cc496130932850b4d3a57d35100c30fb6fdc1c670bd509"},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {

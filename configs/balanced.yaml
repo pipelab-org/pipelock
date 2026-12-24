@@ -352,7 +352,7 @@ response_scanning:
   # proxy", for the entry shape and what it does and does not relax.
   enabled: true
   action: warn
-  include_defaults: true  # Inherit current built-in protections alongside preset patterns
+  include_defaults: true  # Only matters with prompt_injection_detection on
 mcp_input_scanning:
   enabled: true
   action: block

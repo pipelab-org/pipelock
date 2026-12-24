@@ -379,21 +379,8 @@ func (c *Config) ApplyDefaults() {
 	// Merge default response scanning patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).
-	// The built-in rules take part only when the config asks for them. Otherwise
-	// copies written by an earlier release or preset are left out as well.
-	if !c.BuiltInLanguageRulesRequested() {
-		var inactive []string
-		c.ResponseScanning.Patterns, inactive = splitShippedLanguageRules(c.ResponseScanning.Patterns)
-		if len(inactive) > 0 {
-			c.inactiveLanguageRules = inactive
-		}
-	} else if c.ResponseScanning.Enabled {
-		c.ResponseScanning.Patterns = mergeResponsePatterns(
-			c.ResponseScanning.IncludeDefaults,
-			c.ResponseScanning.Patterns,
-			BuiltInLanguageRules(),
-		)
-	}
+	// Both apply only when the config asks for the built-in rules.
+	c.applyLanguageRuleChoice()
 	// Merge default DLP patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).

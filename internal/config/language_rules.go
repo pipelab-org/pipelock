@@ -62,6 +62,28 @@ func splitShippedLanguageRules(patterns []ResponseScanPattern) (operator []Respo
 	return operator, shipped
 }
 
+// applyLanguageRuleChoice makes response_scanning.patterns match the config's
+// choice: the built-in rules join it when the config asks for them, and
+// otherwise copies written by an earlier release or preset are left out.
+func (c *Config) applyLanguageRuleChoice() {
+	if !c.BuiltInLanguageRulesRequested() {
+		var inactive []string
+		c.ResponseScanning.Patterns, inactive = splitShippedLanguageRules(c.ResponseScanning.Patterns)
+		if len(inactive) > 0 {
+			c.inactiveLanguageRules = inactive
+		}
+		return
+	}
+	c.inactiveLanguageRules = nil
+	if c.ResponseScanning.Enabled {
+		c.ResponseScanning.Patterns = mergeResponsePatterns(
+			c.ResponseScanning.IncludeDefaults,
+			c.ResponseScanning.Patterns,
+			BuiltInLanguageRules(),
+		)
+	}
+}
+
 // BuiltInLanguageRules returns the response wording rules compiled into this
 // release. They join a config only when it asks for them.
 func BuiltInLanguageRules() []ResponseScanPattern {

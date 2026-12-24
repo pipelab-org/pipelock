@@ -282,14 +282,7 @@ func (c *Config) Clone() *Config {
 			clone.RequestPolicy.Rules[i].Except = &except
 		}
 	}
-	if c.PromptInjectionDetection != nil {
-		p := *c.PromptInjectionDetection
-		if p.Enabled != nil {
-			enabled := *p.Enabled
-			p.Enabled = &enabled
-		}
-		clone.PromptInjectionDetection = &p
-	}
+	clone.PromptInjectionDetection = clonePromptInjectionDetection(c.PromptInjectionDetection)
 	clone.inactiveLanguageRules = slices.Clone(c.inactiveLanguageRules)
 	clone.lapsedScannerExceptions = slices.Clone(c.lapsedScannerExceptions)
 	clone.ForwardProxy.ConnectPorts = slices.Clone(c.ForwardProxy.ConnectPorts)

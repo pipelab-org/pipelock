@@ -3327,10 +3327,14 @@ func TestDefaults_ResponseScanningEnabled(t *testing.T) {
 	if cfg.ResponseScanning.Action != ActionWarn {
 		t.Errorf("expected default action warn, got %s", cfg.ResponseScanning.Action)
 	}
-	if len(cfg.ResponseScanning.Patterns) != 32 {
-		t.Errorf("expected 32 default response patterns, got %d", len(cfg.ResponseScanning.Patterns))
+	if len(cfg.ResponseScanning.Patterns) != 0 {
+		t.Errorf("built-in language rules must be opt-in, got %d default patterns", len(cfg.ResponseScanning.Patterns))
 	}
-	for _, p := range cfg.ResponseScanning.Patterns {
+	builtIn := BuiltInLanguageRules()
+	if len(builtIn) != 32 {
+		t.Errorf("expected 32 built-in language rules, got %d", len(builtIn))
+	}
+	for _, p := range builtIn {
 		if p.Name == "Instruction Downgrade" {
 			t.Error("Instruction Downgrade must not ship in defaults")
 		}
@@ -3342,11 +3346,10 @@ func TestDefaults_ResponseScanningEnabled(t *testing.T) {
 // phrases and reject benign content.
 func TestDefaults_NewInjectionPatternsBehavior(t *testing.T) {
 	t.Parallel()
-	cfg := Defaults()
 
-	// Compile all default patterns.
+	// Compile all built-in language rules.
 	compiled := make(map[string]*regexp.Regexp)
-	for _, p := range cfg.ResponseScanning.Patterns {
+	for _, p := range BuiltInLanguageRules() {
 		compiled[p.Name] = regexp.MustCompile(p.Regex)
 	}
 

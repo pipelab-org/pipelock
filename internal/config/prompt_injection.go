@@ -64,7 +64,7 @@ func (c *Config) BuiltInLanguageMode() string {
 // reported as checked.
 func (c *Config) PromptInjectionMode() string {
 	if c == nil {
-		return ActionAllow
+		return ActionBlock
 	}
 	if !c.BuiltInLanguageRulesRequested() && (!c.ResponseScanning.Enabled || len(c.ResponseScanning.Patterns) == 0) {
 		return ActionAllow
@@ -107,6 +107,18 @@ func (c *Config) PromptInjectionNotice() string {
 		return fmt.Sprintf("%d built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. An earlier Pipelock release or preset wrote them. You can delete them. Rules you wrote or edited still run. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.", n)
 	}
 	return ""
+}
+
+func clonePromptInjectionDetection(p *PromptInjectionDetection) *PromptInjectionDetection {
+	if p == nil {
+		return nil
+	}
+	clone := *p
+	if p.Enabled != nil {
+		enabled := *p.Enabled
+		clone.Enabled = &enabled
+	}
+	return &clone
 }
 
 func (c *Config) validatePromptInjectionDetection() error {
