@@ -340,9 +340,12 @@ func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
 	// With these every large text gets the full scan. Any other configuration that
 	// ends up there has lost the proof.
 	fullScan := []string{
-		"custom_short_2", "custom_non_ascii_literal", "custom_non_ascii_greek", "custom_keywords", "card_replaced_luhn",
+		"custom_short_2", "custom_keywords", "card_replaced_luhn",
 		"custom_extra_luhn", "custom_empty_optional", "custom_empty_star", "secrets_file_short_zero_nibble", "secrets_file_non_ascii",
 	}
+	// These name one character outside ASCII. A text with any other gets the full
+	// scan, so how many are proved depends on the texts drawn.
+	oneCharacter := []string{"custom_non_ascii_literal", "custom_non_ascii_greek", "custom_foreign_letter"}
 	seed, rounds := parseInertSeedAndRounds(12, 6, 11)
 	for idx, tc := range cleanProofConfigCases() {
 		if skipConfigUnderRace(idx) {
@@ -379,7 +382,7 @@ func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
 				}
 			}
 			t.Logf("eligible=%v proved=%d dirty=%d missed=%d", eligible, proved, dirty, missed)
-			if rounds >= 6 && (proved == 0) != slices.Contains(fullScan, tc.name) {
+			if rounds >= 6 && (proved == 0) != slices.Contains(fullScan, tc.name) && !slices.Contains(oneCharacter, tc.name) {
 				t.Fatalf("proved %d of %d large texts", proved, rounds)
 			}
 		})

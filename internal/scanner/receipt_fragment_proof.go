@@ -163,7 +163,7 @@ type receiptFragmentPlan struct {
 
 	// Exact lower bound on contiguous printable-ASCII bytes (0x20..0x7E) in
 	// normalize.ForDLP(decoded) needed for any core/configured pattern, card,
-	// seed, or known secret to match (0 if any pattern can match non-ASCII).
+	// seed, or known secret to match (0 if a pattern can match without any).
 	minNormalizedMatchLen int
 	// Shortest printable-ASCII run in normalize.ForDLP output that any pattern
 	// needs, counting prefixed patterns too. Shorter runs need no automaton.
@@ -469,19 +469,9 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			if p == nil || p.re == nil || minLen == 0 {
 				continue
 			}
-			if ml, asciiOnly := minPrintableASCIIBytes(p.re.String()); !asciiOnly || ml <= 0 {
-				minLen = 0
-				return
-			} else if ml < minLen {
-				minLen = ml
-			}
+			minLen = min(minLen, printableRunFloor(p.re.String()))
 			if p.withoutLeftBoundary != nil {
-				if ml, asciiOnly := minPrintableASCIIBytes(p.withoutLeftBoundary.String()); !asciiOnly || ml <= 0 {
-					minLen = 0
-					return
-				} else if ml < minLen {
-					minLen = ml
-				}
+				minLen = min(minLen, printableRunFloor(p.withoutLeftBoundary.String()))
 			}
 		}
 	}
@@ -2203,107 +2193,10 @@ func proveBase58RunBelow(g *receiptProofGraph, chunks []string, threshold int) b
 	return true
 }
 
-// minPrintableASCIIBytes returns a provable lower bound on the contiguous
-// printable-ASCII (0x20..0x7E) byte count of any match of expr, and whether
-// every matched rune is guaranteed printable ASCII (no wildcards/non-ASCII).
-func minPrintableASCIIBytes(expr string) (int, bool) {
-	re, err := syntax.Parse(expr, syntax.Perl)
-	if err != nil {
-		return 0, false
-	}
-	var walk func(r *syntax.Regexp) (int, bool)
-	walk = func(r *syntax.Regexp) (int, bool) {
-		switch r.Op {
-		case syntax.OpNoMatch:
-			return 0, false
-		case syntax.OpEmptyMatch, syntax.OpBeginLine, syntax.OpEndLine,
-			syntax.OpBeginText, syntax.OpEndText, syntax.OpWordBoundary, syntax.OpNoWordBoundary:
-			return 0, true
-		case syntax.OpLiteral:
-			for _, c := range r.Rune {
-				if c < 0x20 || c > 0x7e {
-					return 0, false
-				}
-			}
-			return len(r.Rune), true
-		case syntax.OpCharClass:
-			if len(r.Rune) == 0 {
-				return 0, false
-			}
-			for i := 0; i < len(r.Rune); i += 2 {
-				lo, hi := r.Rune[i], r.Rune[i+1]
-				// Go (?i) adds Unicode simple-fold runes U+017F (ſ) and U+212A (K)
-				// which normalize.ForDLP folds to ASCII 's' and 'k'.
-				if (lo == 0x017f && hi == 0x017f) || (lo == 0x212a && hi == 0x212a) {
-					continue
-				}
-				if lo < 0x20 || hi > 0x7e {
-					return 0, false
-				}
-			}
-			return 1, true
-		case syntax.OpAnyCharNotNL, syntax.OpAnyChar:
-			return 0, false
-		case syntax.OpCapture:
-			if len(r.Sub) != 1 {
-				return 0, false
-			}
-			return walk(r.Sub[0])
-		case syntax.OpStar, syntax.OpQuest:
-			if len(r.Sub) != 1 {
-				return 0, false
-			}
-			_, ok := walk(r.Sub[0])
-			return 0, ok
-		case syntax.OpPlus:
-			if len(r.Sub) != 1 {
-				return 0, false
-			}
-			return walk(r.Sub[0])
-		case syntax.OpRepeat:
-			if len(r.Sub) != 1 {
-				return 0, false
-			}
-			m, ok := walk(r.Sub[0])
-			if !ok {
-				return 0, false
-			}
-			return r.Min * m, true
-		case syntax.OpConcat:
-			total := 0
-			for _, sub := range r.Sub {
-				m, ok := walk(sub)
-				if !ok {
-					return 0, false
-				}
-				total += m
-			}
-			return total, true
-		case syntax.OpAlternate:
-			if len(r.Sub) == 0 {
-				return 0, false
-			}
-			best := -1
-			for _, sub := range r.Sub {
-				m, ok := walk(sub)
-				if !ok {
-					return 0, false
-				}
-				if best < 0 || m < best {
-					best = m
-				}
-			}
-			return best, true
-		default:
-			return 0, false
-		}
-	}
-	return walk(re.Simplify())
-}
-
 // printableRunFloor returns a lower bound on the longest contiguous
 // printable-ASCII run in any match of expr against ForDLP output, or zero.
-// ForDLP folds the two runes outside ASCII that (?i) adds to 's' and 'k'.
+// ForDLP folds the two runes outside ASCII that (?i) adds to 's' and 'k', and
+// strips the control characters, so that \s can only match a space.
 func printableRunFloor(expr string) int {
 	re, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
@@ -2352,7 +2245,7 @@ func printableRunFloor(expr string) int {
 		case syntax.OpCharClass:
 			for i := 0; i < len(r.Rune); i += 2 {
 				lo, hi := r.Rune[i], r.Rune[i+1]
-				if (lo < 0x20 || hi > 0x7e) && (lo != hi || lo != 0x017f && lo != 0x212a) {
+				if hi > 0x7e && (lo != hi || lo != 0x017f && lo != 0x212a) {
 					return piece{}
 				}
 			}

@@ -456,6 +456,9 @@ func segmentShapeOf(re *syntax.Regexp) (segmentShape, bool) {
 // start at some symbol and may leave out the last bytes, so a match can start or
 // end inside a run of the lane where its boundaries do not hold. loose matches
 // there too.
+//
+// It fails for a pattern that can match anything but printable characters: the
+// screen looks for a match in one printable run at a time.
 func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 	var loose []string
 	expressions := []string{p.re.String()}
@@ -464,7 +467,7 @@ func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 	}
 	for i, expr := range expressions {
 		re, err := syntax.Parse(expr, syntax.Perl)
-		if err != nil {
+		if err != nil || !segmentPrintableOnly(re) {
 			return needs, false
 		}
 		if body := laneUnasserted(re).String(); !slices.Contains(loose, body) {
@@ -489,6 +492,26 @@ func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 	}
 	needs.loose = &receiptPatternProof{pattern: &compiledPattern{name: p.name, re: re}}
 	return needs, true
+}
+
+// segmentPrintableOnly reports that every character of a match is printable ASCII.
+// It leaves out U+017F and U+212A, which (?i) adds and foldInert looks for.
+func segmentPrintableOnly(re *syntax.Regexp) bool {
+	switch re.Op {
+	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
+		return false
+	case syntax.OpLiteral:
+		if slices.ContainsFunc(re.Rune, func(r rune) bool { return r < 0x20 || r > 0x7e }) {
+			return false
+		}
+	case syntax.OpCharClass:
+		for i := 0; i < len(re.Rune); i += 2 {
+			if lo, hi := re.Rune[i], re.Rune[i+1]; (lo < 0x20 || hi > 0x7e) && (lo != hi || lo != 0x017f && lo != 0x212a) {
+				return false
+			}
+		}
+	}
+	return !slices.ContainsFunc(re.Sub, func(sub *syntax.Regexp) bool { return !segmentPrintableOnly(sub) })
 }
 
 // segmentHexRun is a lower bound on the longest run of hex digits in a match:
