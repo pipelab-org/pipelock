@@ -261,6 +261,10 @@ func (v *RunVerifier) verifyPrefixUnchanged(complete bool) error {
 		return err
 	}
 	defer func() { _ = f.Close() }()
+	beforeIdentity, err := captureEvidenceIdentity(v.streamPath, before)
+	if err != nil {
+		return err
+	}
 	if before.Size() > maxVerifyStreamBytes {
 		return ErrStreamTooLarge
 	}
@@ -282,7 +286,7 @@ func (v *RunVerifier) verifyPrefixUnchanged(complete bool) error {
 	if err == nil && after.Size() > maxVerifyStreamBytes {
 		return ErrStreamTooLarge
 	}
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || complete && after.Size() != v.verifiedOffset {
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(v.streamPath, beforeIdentity, after) || complete && after.Size() != v.verifiedOffset {
 		return errors.New("native AEL stream changed during final verification")
 	}
 	if err := v.verifyLayout(); err != nil {
@@ -324,6 +328,10 @@ func readPathSnapshotWithOpen(path string, limit int64, open func(string) (*os.F
 		return pathSnapshot{}, err
 	}
 	defer func() { _ = f.Close() }()
+	beforeIdentity, err := captureEvidenceIdentity(path, before)
+	if err != nil {
+		return pathSnapshot{}, err
+	}
 	if before.Size() > limit {
 		return pathSnapshot{}, fmt.Errorf("native AEL file %q exceeds limit", path)
 	}
@@ -333,7 +341,7 @@ func readPathSnapshotWithOpen(path string, limit int64, open func(string) (*os.F
 	}
 	after, err := f.Stat()
 	pathInfo, pathErr := os.Lstat(path)
-	if err != nil || pathErr != nil || !os.SameFile(before, after) || !os.SameFile(before, pathInfo) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if err != nil || pathErr != nil || !os.SameFile(before, after) || !os.SameFile(before, pathInfo) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(path, beforeIdentity, after) || evidenceIdentityChanged(path, beforeIdentity, pathInfo) {
 		return pathSnapshot{}, fmt.Errorf("native AEL file %q changed while reading", path)
 	}
 	return pathSnapshot{path: path, info: before, content: content}, nil

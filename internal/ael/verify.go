@@ -104,6 +104,10 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		return VerifiedHead{}, err
 	}
 	defer func() { _ = f.Close() }()
+	beforeIdentity, err := captureEvidenceIdentity(path, before)
+	if err != nil {
+		return VerifiedHead{}, err
+	}
 	if before.Size() > maxVerifyStreamBytes {
 		return VerifiedHead{}, ErrStreamTooLarge
 	}
@@ -152,7 +156,7 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 	if err == nil && after.Size() > maxVerifyStreamBytes {
 		return VerifiedHead{}, ErrStreamTooLarge
 	}
-	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) || evidenceIdentityChanged(path, beforeIdentity, after) {
 		return VerifiedHead{}, errors.New("native AEL stream changed during verification")
 	}
 	if requireClose && (!closed || count < 2) {
@@ -236,6 +240,20 @@ func readBoundedAELLine(r *bufio.Reader, total *int64, limit int64) ([]byte, err
 
 func openRegularAEL(path string) (*os.File, os.FileInfo, error) {
 	return recorder.OpenEvidenceFile(path)
+}
+
+// captureEvidenceIdentity records the metadata identity of info as it was
+// statted. A later call can see a rewrite that put the modification time back.
+func captureEvidenceIdentity(path string, info os.FileInfo) (string, error) {
+	if info == nil {
+		return "", errors.New("native AEL file has no metadata")
+	}
+	return recorder.EvidenceMetadataIdentity(path, info)
+}
+
+func evidenceIdentityChanged(path, before string, info os.FileInfo) bool {
+	after, err := captureEvidenceIdentity(path, info)
+	return err != nil || after != before
 }
 
 func verifyRunManifest(dir, run, keyID string, pub []byte) error {
