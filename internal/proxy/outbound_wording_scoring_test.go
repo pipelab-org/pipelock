@@ -7,8 +7,10 @@ import (
 	"bufio"
 	"context"
 	"crypto/tls"
+	"encoding/base64"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -18,6 +20,7 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 
+	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -34,6 +37,14 @@ func outboundSecretBody() string {
 	return `{"text":"token ` + "gh" + "p_" + strings.Repeat("aB3c", 9) + `"}`
 }
 
+// outboundTooLargeBody is ordinary text that takes long enough to scan that a
+// memory stop always comes first.
+func outboundTooLargeBody() string {
+	random := make([]byte, 700<<10)
+	_, _ = rand.NewChaCha8([32]byte{3}).Read(random)
+	return `{"file":"` + base64.StdEncoding.EncodeToString(random) + `"}`
+}
+
 func TestWebSocketOutboundWordingRefusalAddsNoScore(t *testing.T) {
 	for _, tc := range []struct {
 		name      string
@@ -42,8 +53,12 @@ func TestWebSocketOutboundWordingRefusalAddsNoScore(t *testing.T) {
 	}{
 		{"wording only", outboundQuotedInjection, false},
 		{"secret", outboundSecretBody(), true},
+		{"memory stop", outboundTooLargeBody(), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.body) > responsePrefix {
+				useRequestScans(t, testRequestScans(func() (uint64, uint64) { return 1 << 40, 3 }))
+			}
 			backendAddr, backendCleanup := wsEchoServer(t)
 			defer backendCleanup()
 			proxyAddr, p, cleanup := setupWSProxyDefaultWithProxy(t, func(cfg *config.Config) {
@@ -80,8 +95,12 @@ func TestInterceptOutboundWordingRefusalAddsNoScore(t *testing.T) {
 	}{
 		{"wording only", outboundQuotedInjection, 0},
 		{"secret", outboundSecretBody(), session.SignalPoints[session.SignalBlock]},
+		{"memory stop", outboundTooLargeBody(), 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
+			if len(tc.body) > responsePrefix {
+				useRequestScans(t, testRequestScans(func() (uint64, uint64) { return 1 << 40, 3 }))
+			}
 			upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = fmt.Fprint(w, "ok")
 			}))
@@ -328,6 +347,30 @@ func TestInterceptAuditUpgradeA2ARescanKeepsNonWordingReset(t *testing.T) {
 	}
 }
 
+// A reverse-proxy memory stop keeps informational matches on the result. Those
+// matches must not raise the session score; a secret found before the stop must.
+func TestReverseInformationalMemoryStopAddsNoScore(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.SessionProfiling.Enabled = true
+	cfg.AdaptiveEnforcement.Enabled = true
+	cfg.AdaptiveEnforcement.EscalationThreshold = 1000
+	rp, p, upstreamURL := newReverseParityHarness(t, cfg, nil)
+	const clientHost = "10.0.3.8"
+	sess := p.SessionMgrPtr().Load().GetOrCreate(sessionKeyFor(nil, "", clientHost, envelope.ActorAuthUnknown))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://reverse.example/z", nil)
+	scope := adaptiveScopeForHost(upstreamURL.Hostname())
+	info := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "Example", Warn: true}}})
+	rp.recordBodyBlockSignal(req, cfg, info, reverseBlockReceiptInput{}, clientHost, "req-info", "dlp", info.Reason)
+	if got := sess.ScopedThreatScore(scope); got != 0 {
+		t.Fatalf("informational memory stop scored %.2f", got)
+	}
+	secret := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}})
+	rp.recordBodyBlockSignal(req, cfg, secret, reverseBlockReceiptInput{}, clientHost, "req-secret", "dlp", secret.Reason)
+	if got := sess.ScopedThreatScore(scope); got == 0 {
+		t.Fatal("a secret found before the memory stop added no score")
+	}
+}
+
 // A reverse-proxy body refused only for wording adds no adaptive points but is
 // still recorded as session activity, so request, burst, baseline and event
 // accounting keep seeing it, including with adaptive enforcement off.
@@ -401,13 +444,23 @@ func TestBodyRefusalSignal(t *testing.T) {
 	if got := bodyRefusalSignal(BodyScanResult{InjectionMatches: wording}, session.SignalBlock); got != session.WordingRefusalSignal() {
 		t.Fatalf("wording-only body signal = %v, want the wording refusal signal", got)
 	}
+	stopped := requestMemoryResult(BodyScanResult{})
+	if got := bodyRefusalSignal(stopped, session.SignalBlock); got != session.WordingRefusalSignal() {
+		t.Fatalf("memory stop without a finding: signal = %v", got)
+	}
+	informational := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "Example", Warn: true}}})
+	if got := bodyRefusalSignal(informational, session.SignalBlock); got != session.WordingRefusalSignal() {
+		t.Fatalf("memory stop after an informational match: signal = %v", got)
+	}
 	for name, r := range map[string]BodyScanResult{
-		"secret":         {InjectionMatches: wording, DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}},
-		"entropy":        {InjectionMatches: wording, EntropyFinding: &ContentEntropyFinding{}},
-		"unscanned":      {InjectionMatches: wording, UnscannedEncoding: true},
-		"scan error":     {InjectionMatches: wording, ScanError: "x"},
-		"no wording":     {},
-		"redaction gate": {InjectionMatches: wording, RedactionBlockReason: "x"},
+		"memory stop after a secret":   requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}}),
+		"memory stop after an address": requestMemoryResult(BodyScanResult{AddressFindings: make([]addressprotect.Finding, 1)}),
+		"secret":                       {InjectionMatches: wording, DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}},
+		"entropy":                      {InjectionMatches: wording, EntropyFinding: &ContentEntropyFinding{}},
+		"unscanned":                    {InjectionMatches: wording, UnscannedEncoding: true},
+		"scan error":                   {InjectionMatches: wording, ScanError: "x"},
+		"no wording":                   {},
+		"redaction gate":               {InjectionMatches: wording, RedactionBlockReason: "x"},
 	} {
 		if got := bodyRefusalSignal(r, session.SignalBlock); got != session.SignalBlock {
 			t.Fatalf("%s: signal = %v, want SignalBlock", name, got)

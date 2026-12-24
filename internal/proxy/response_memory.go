@@ -34,12 +34,15 @@ var (
 	errResponseMemory = errors.New(responseMemoryReason)
 )
 
-// SetResponseMemoryLimit installs the shared allowance once at run startup.
+// SetMemoryLimits installs the shared allowances once at run startup. Bodies
+// take turns under limit, the Go memory limit. safe is what Go may use before
+// the kernel kills the process, or 0 if nothing enforces a limit.
 // Reload changes individual read caps without replacing outstanding charges.
-func SetResponseMemoryLimit(limit int64) {
+func SetMemoryLimits(limit, safe int64) {
 	allowance := max(0, limit-responseBaseline)
 	reads := max(responseReadFloor, allowance/4)
 	processResponses.Store(&responseQueue{readLimit: reads, scanLimit: max(0, allowance-reads)})
+	processRequests.Store(newRequestScans(limit, safe))
 }
 
 // responseQueue bounds buffered responses with two separate allowances. A body
