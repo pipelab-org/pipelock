@@ -26,8 +26,9 @@ const (
 // Built-in pattern names - referenced in pattern definitions, tests, and
 // red-team assertions so the canonical spelling lives in one place.
 const (
-	patternNameAWSAccessID     = "AWS Access ID"
-	patternNamePromptInjection = "Prompt Injection"
+	patternNameAWSAccessID         = "AWS Access ID"
+	patternNameGoogleOAuthClientID = "Google OAuth Client ID"
+	patternNamePromptInjection     = "Prompt Injection"
 )
 
 // CoreDLPCount returns the number of immutable core DLP patterns.
