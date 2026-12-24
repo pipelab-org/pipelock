@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -141,5 +142,66 @@ func TestEvidenceDoctorNativeCloseStillBeingWritten(t *testing.T) {
 	report, err := runEvidenceDoctor(dir)
 	if err != nil || report.Damaged() || report.Conclusive() {
 		t.Fatalf("live run: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+}
+
+// A run that opened after another run had native evidence should have its own,
+// so a missing directory there is not reported as healthy.
+func TestEvidenceDoctorNativeDirectoryMissingAfterEarlierRun(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	closedRun := func() string {
+		t.Helper()
+		before, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitter := receipt.NewEmitter(receipt.EmitterConfig{
+			Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+		})
+		if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("done"), rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		after, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range after {
+			if !slices.Contains(before, run) {
+				return run
+			}
+		}
+		t.Fatal("run has no native evidence directory")
+		return ""
+	}
+	first, second := closedRun(), closedRun()
+	move := func(from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aside := filepath.Join(t.TempDir(), "run")
+
+	move(second, aside)
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Conclusive() || report.Damaged() {
+		t.Fatalf("later run without native evidence: %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+	move(aside, second)
+
+	move(first, aside)
+	report, err = runEvidenceDoctor(dir)
+	if err != nil || !hasDoctorFinding(report, "native_run_absent") || !report.Conclusive() || report.Damaged() {
+		t.Fatalf("older run without native evidence: %v %+v", err, report.Findings)
 	}
 }

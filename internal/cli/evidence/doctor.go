@@ -183,6 +183,7 @@ type doctorChainRef struct {
 type doctorNativeClaim struct {
 	signer  string
 	session string
+	opened  time.Time // signed; zero when no open was read
 	closed  bool
 }
 
@@ -776,6 +777,7 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		claim := d.nativeRuns[ctrl.Open.RunNonce]
 		claim.signer = r.SignerKey
 		claim.session = session
+		claim.opened = r.ActionRecord.Timestamp
 		d.nativeRuns[ctrl.Open.RunNonce] = claim
 	case receipt.SessionControlClose:
 		if ctrl.Close == nil || ctrl.Close.RunNonce == "" {
@@ -807,26 +809,30 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 		}
 	}
 	sort.Strings(runs)
-	absent := 0
+	var absent []string
+	var firstNative time.Time
 	for _, run := range runs {
 		claim := d.nativeRuns[run]
 		where := fmt.Sprintf("session %s run %s", claim.session, run)
 		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); errors.Is(err, fs.ErrNotExist) {
-			// Runs from before native evidence never had one, and nothing
-			// signed tells them from a removed one, so it is only reported.
-			absent++
+			absent = append(absent, run)
 			continue
 		} else if err != nil {
 			d.addIncompleteRead(where+" native evidence", err)
 			continue
 		}
+		if !claim.opened.IsZero() && (firstNative.IsZero() || claim.opened.Before(firstNative)) {
+			firstNative = claim.opened
+		}
+		// The receipt close is stored first, so a run still closing has no
+		// native close yet. That is neither damage nor health. Probe before
+		// reading: once the writer is gone, what is read is final.
+		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
 		if err == nil {
 			continue
 		}
-		// The receipt close is stored first, so a run still closing has no
-		// native close yet. That is neither damage nor health.
-		if gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session); probeErr == nil && !gone {
+		if probeErr == nil && !gone {
 			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
 			continue
 		}
@@ -839,8 +845,20 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			d.addFinding("native_run_invalid", fmt.Sprintf("%s native evidence does not verify: %v", where, err))
 		}
 	}
-	if absent != 0 {
-		d.addFinding("native_run_absent", fmt.Sprintf("%d closed run(s) have no native evidence directory, which is normal only for runs recorded before native evidence existed", absent))
+	// Runs from before native evidence never had a directory. One that opened
+	// after another run already had native evidence should have its own, unless
+	// an older binary wrote it, so it is neither damage nor health.
+	older := 0
+	for _, run := range absent {
+		claim := d.nativeRuns[run]
+		if firstNative.IsZero() || !claim.opened.After(firstNative) {
+			older++
+			continue
+		}
+		d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), errors.New("directory is missing, though an earlier run has one"))
+	}
+	if older != 0 {
+		d.addFinding("native_run_absent", fmt.Sprintf("%d closed run(s) have no native evidence directory, which is normal only for runs recorded before native evidence existed", older))
 	}
 }
 
