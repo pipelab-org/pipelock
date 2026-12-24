@@ -633,8 +633,9 @@ def collect_tls_evidence(work, output, args, env, cancellation, report, fixture,
         failures.append("proxy stdout evidence was truncated; block and allowance counts are not complete")
     verification = {"signers": signer, "valid": False}
     if len(signer) == 1:
+        public_key = work / "keystore" / "agents" / "recorder" / "id_ed25519.pub"
         process = Process([str(args.pipelock), "verify-receipt", "--chain", str(copied),
-                           "--whole-recorder", "--require-seal", "--key", signer[0], "--json"],
+                           "--whole-recorder", "--require-seal", "--key", str(public_key), "--json"],
                           output / "verify-receipts", env, work, cancellation)
         try:
             verification_exit = process.wait(timeout=30)

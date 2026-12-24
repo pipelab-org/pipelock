@@ -13,17 +13,23 @@ on:
     branches: [main]
     paths:
       - '.github/workflows/browser-acceptance.yaml'
-      - 'internal/certgen/**'
-      - 'internal/cli/contain/**'
-      - 'internal/serviceenv/**'
+      - 'Makefile'
+      - 'cmd/pipelock/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/**'
+      - 'scripts/ci-apt-install.sh'
       - 'scripts/ci_process_supervisor.py'
       - 'scripts/e2e/browser_repro/**'
   pull_request:
     paths:
       - '.github/workflows/browser-acceptance.yaml'
-      - 'internal/certgen/**'
-      - 'internal/cli/contain/**'
-      - 'internal/serviceenv/**'
+      - 'Makefile'
+      - 'cmd/pipelock/**'
+      - 'go.mod'
+      - 'go.sum'
+      - 'internal/**'
+      - 'scripts/ci-apt-install.sh'
       - 'scripts/ci_process_supervisor.py'
       - 'scripts/e2e/browser_repro/**'
 
@@ -56,10 +62,7 @@ jobs:
           node-version: '24'
 
       - name: Install the display, certificate and firewall tools
-        run: |
-          set -euo pipefail
-          sudo apt-get update -q
-          sudo DEBIAN_FRONTEND=noninteractive apt-get install -y -q acl libnss3-tools nftables tigervnc-standalone-server
+        run: bash scripts/ci-apt-install.sh acl libnss3-tools nftables tigervnc-standalone-server
 
       # The contained account can't read the runner's home, so everything it runs
       # goes under /opt.

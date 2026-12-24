@@ -125,9 +125,7 @@ can an agent use an ordinary browser inside `pipelock contain`, and can its
 operator see and control that browser, without weakening containment? It takes
 about a minute, and needs root because it performs a real installation.
 
-Run it only on a machine that exists for this test, such as a fresh VM or a
-hosted CI runner. It refuses to start when it finds any Pipelock account, file or
-service, and removes its own installation when it finishes.
+Run it only on a fresh disposable VM or hosted CI runner. It checks common Pipelock paths and account names before it starts, then rolls back its installation when it finishes.
 
 ```bash
 make build
@@ -146,21 +144,21 @@ or not Pipelock is installed. The Google Chrome package ships one. See the
 [Chromium instructions](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md).
 Never answer that error with `--no-sandbox`.
 
-The steps, in order. Each must pass before the next one runs:
+The runner requires each of these observations.
 
 | Check | What has to happen |
 |---|---|
 | `installed_first` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer. Every `contain verify` probe passes, with none skipped or off |
 | `installed_again` | The same with a new CA, replacing the first one. Every probe still passes |
 | `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
-| `browser_https` | The same browser over inspected HTTPS and HTTP/2, trusting only the certificate `contain install` gave it. Declared resources load; altered, secret-bearing or undeclared requests are refused |
-| `operator_view_only` | `pipelock contain view` shows the page. A click and a key sent through it never reach the page |
+| `browser_https` | The same browser uses the installed Pipelock CA for inspected HTTPS over HTTP/2. Declared resources load. Altered, secret-bearing or undeclared requests are refused |
+| `operator_view_only` | `pipelock contain view` shows the page. The fixture records no click or key from the view-only connection during the observation window |
 | `operator_control` | With `--control`, both reach the page, and a second controller is refused |
 | `operator_reconnect` | Control works again after a disconnect |
 | `viewer_refuses_other_users` | Root, another account and the contained agent can't attach |
 | `containment_after` | Every probe still passes after all of that |
-| `evidence` | The audit log names the refused secret, refusals and allowances match what the browser and the fixture saw, and the sealed receipt chain verifies offline |
-| `removed` | `contain rollback --keep-data=false` leaves no account, service or file behind |
+| `evidence` | The audit log records the canary refusal, browser results match the fixture and proxy evidence, and the sealed receipt chain verifies offline against the public key saved at setup |
+| `removed` | `contain rollback --keep-data=false` succeeds and the checked installation paths and accounts are gone |
 
 The fixture's own arrival counts decide input and refusal results, so neither a
 viewer client nor a browser can vouch for itself. `summary.json` holds the result,

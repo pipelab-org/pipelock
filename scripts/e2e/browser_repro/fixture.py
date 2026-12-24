@@ -63,8 +63,8 @@ OPERATOR = """<!doctype html><meta charset="utf-8"><title>Operator view fixture<
 window.fixture={state:'waiting'};
 const send=kind=>fetch('/operator-event?kind='+kind,{cache:'no-store'});
 document.body.focus();
-addEventListener('mousedown',()=>send('click'));
-addEventListener('keydown',event=>send(event.key==='a'?'key':'other'));
+addEventListener('mousedown',event=>send(event.clientX<innerWidth/2?'view-click':'click'));
+addEventListener('keydown',event=>send(event.key==='a'?'key':event.key==='v'?'view-key':'other'));
 send('ready');
 </script>""" % OPERATOR_RGB
 
@@ -296,7 +296,7 @@ class Fixture:
                     elif route == "/operator-event":
                         kind = parse_qs(parsed.query).get("kind", [""])[0]
                         with fixture.lock:
-                            fixture.operator_counts[kind if kind in {"ready", "click", "key"} else "other"] += 1
+                            fixture.operator_counts[kind if kind in {"ready", "click", "key", "view-click", "view-key"} else "other"] += 1
                         self.reply(200, b"seen")
                     elif route == "/health":
                         self.reply(200, b"fixture-ready")
