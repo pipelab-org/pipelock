@@ -1,10 +1,9 @@
 # SSE Streaming and Inline Response Scanning
 
 Pipelock streams Server-Sent Event (SSE) responses inline while scanning
-each event and a bounded rolling cross-event tail for DLP patterns,
-prompt injection, and other response-layer threats. Clean events flush
-immediately so token-by-token LLM chat UX is preserved; a detection
-terminates the stream fail-closed.
+each event and a bounded rolling cross-event tail for DLP patterns and for
+wording rules that are on. Clean events flush immediately so token-by-token
+LLM chat UX is preserved. A blocking finding terminates the stream.
 
 Before v2.3.0, only A2A streams received inline scanning. Generic
 `text/event-stream` responses (OpenAI chat completions, Anthropic
@@ -21,10 +20,10 @@ runs on the canonical event text, which includes the `data:` payload
 plus the `event:`, `id:`, and `retry:` metadata fields:
 
 - DLP patterns (same set used for non-streaming response scanning)
-- Prompt injection detectors (jailbreak phrases, instruction override,
-  credential solicitation, covert action directives, CJK instruction
-  overrides)
-- Cross-event DLP and prompt-injection payloads split across sequential
+- Wording rules that are on. The built-in phrase list (jailbreak phrases,
+  instruction overrides, credential solicitation, covert action directives,
+  CJK phrases) is off unless the config asks for it
+- Cross-event DLP, and wording rules that are on, split across sequential
   `data:` events
 - Response-address protection and CEE taint propagation when enabled
 

@@ -169,13 +169,15 @@ The current container and pod probes cannot affirm containment. When all
 direct connections fail, they report unknown and exit 2, even if network
 policy is correctly enforcing containment.
 
-Without --config, uses built-in defaults with all protections enabled. With
---config, verifies the provided config as-is. A core control the config turns
-off (forward proxy, MCP input scanning, response scanning, tool policy) is
-reported as a failure. An opt-in control the config leaves off (WebSocket
-proxy, Browser Shield, file_sentry, MCP binary integrity, MCP tool provenance),
-or injection detection set to warn only, is reported as inactive: it is not a
-failure, it is not verified, and the summary says so.
+Without --config, uses built-in defaults. Built-in prompt-injection wording
+rules are off unless the config asks for them, and that probe is inactive
+rather than failed. With --config, verifies the provided config as-is. A core
+control the config turns off (forward proxy, MCP input scanning, response
+scanning, tool policy) is reported as a failure. An opt-in control the config
+leaves off (WebSocket proxy, Browser Shield, file_sentry, MCP binary integrity,
+MCP tool provenance), built-in wording rules left off, or wording set to warn
+only, is reported as inactive: it is not a failure, it is not verified, and
+the summary says so.
 
 Exit codes:
   0  No check failed (host-mode not_applicable containment checks and inactive

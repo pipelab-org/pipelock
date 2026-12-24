@@ -1,8 +1,9 @@
 # Fetch Proxy + SSRF Example
 
 Runnable walkthrough for Pipelock’s `/fetch?url=...` transport: URL scanning
-(core SSRF literal-IP floor), plus response scanning that blocks prompt-injection
-payloads in fetched content.
+(core SSRF literal-IP floor), plus response scanning that blocks a known phrase
+when this example's config opts in. Pipelock doesn't detect prompt injection
+in general.
 
 This example is fully local. A tiny HTTP echo/inject server and pipelock both
 bind on `127.0.0.1`. No external network access is required.
@@ -14,7 +15,7 @@ bind on `127.0.0.1`. No external network access is required.
 | Clean `/fetch` | Local echo page returns content with `blocked: false` |
 | Metadata SSRF | `http://169.254.169.254/...` is blocked before dial |
 | Private IP SSRF | `http://10.0.0.1/` is blocked by the core literal floor |
-| Response injection | Local page with injection text is blocked on `/fetch` |
+| Known phrase | Local page that uses a built-in phrase is blocked on `/fetch` because this config opts in |
 
 ## Prerequisites
 

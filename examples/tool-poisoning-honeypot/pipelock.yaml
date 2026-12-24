@@ -23,6 +23,10 @@ dlp:
   scan_env: false
   include_defaults: false
 
+# Description phrases are built-in wording rules. They are off unless asked for.
+prompt_injection_detection:
+  enabled: true
+
 response_scanning:
   enabled: true
   action: block

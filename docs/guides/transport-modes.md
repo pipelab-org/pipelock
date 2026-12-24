@@ -32,10 +32,10 @@ The highest-protection mode. Designed for AI agents that need web content.
 - `request_policy` route and operation checks, including followed redirect hops
 - Hidden-content scan built from the HTML parse tree: comments, `style` and `noscript` bodies, non-executable data `<script>` bodies, and text inside elements hidden by the `hidden` attribute or inline `display:none`/`visibility:hidden` (executable JavaScript bodies are not scanned as hidden text)
 - Readability text extraction (strips HTML, returns clean text)
-- Response injection detection on extracted content
+- Wording rules that are on, applied to extracted content. Built-in phrase rules are off unless you opt in
 - Redirect chain: each hop traverses the ordered URL scanner pipeline
 
-**What the agent receives:** Extracted text content, not raw HTML. Hidden injection is detected even though the agent never sees it.
+**What the agent receives:** Extracted text content, not raw HTML. Hidden text is still checked for wording rules that are on, even though the agent never sees the markup.
 
 **Use when:** Your agent fetches web pages and you want both URL scanning and content inspection.
 
@@ -135,14 +135,14 @@ Bidirectional WebSocket proxy with frame-level scanning.
 - Ordered URL scan on the target URL
 - `request_policy` route-only checks on the upgrade and per-frame operation checks on reassembled text frames
 - DLP scanning on WebSocket upgrade request headers
-- Client-to-server text frames: DLP and prompt injection scanning (prompt injection governed by `request_body_scanning`)
-- Server-to-client text frames: prompt injection scanning; no DLP scanning in this direction
-- Content split across messages is scanned joined (DLP for client messages, prompt injection for server messages): raw text, and per JSON string field for JSON messages
+- Client-to-server text frames: DLP, and wording rules that are on (those phrases follow `request_body_scanning`)
+- Server-to-client text frames: wording rules that are on; no DLP scanning in this direction
+- Content split across messages is scanned joined (DLP for client messages, wording rules for server messages): raw text, and per JSON string field for JSON messages
 - Fragment reassembly for multi-frame messages
 - Compression rejection (RSV1 bit check prevents deflate-based DLP bypass)
 - Data budget tracking per domain
 
-**Learn-and-lock contracts:** WebSocket handshakes use HTTP GET semantics. A signed GET rule for `https://api.example.com/stream` also authorizes a `/ws?url=wss://api.example.com/stream` handshake; frame-level DLP and injection scanning still run after the connection is established.
+**Learn-and-lock contracts:** WebSocket handshakes use HTTP GET semantics. A signed GET rule for `https://api.example.com/stream` also authorizes a `/ws?url=wss://api.example.com/stream` handshake; frame-level DLP and wording rules that are on still run after the connection is established.
 
 **What the agent receives:** WebSocket frames, scanned in both directions.
 
@@ -158,8 +158,8 @@ ws://localhost:8888/ws?url=wss://api.example.com/stream
 Wraps a local MCP server process with full bidirectional message scanning.
 
 **Scanning:**
-- Response scanning: injection detection in tool results
-- Input scanning: DLP + injection in tool arguments (when `mcp_input_scanning` enabled)
+- Response scanning: secrets, and wording rules that are on, in tool results
+- Input scanning: DLP, and wording rules that are on, in tool arguments (when `mcp_input_scanning` enabled)
 - Tool scanning: poisoned description detection + rug-pull drift detection (when `mcp_tool_scanning` enabled)
 - Tool policy: pre-execution allow/deny rules with shell obfuscation detection (when `mcp_tool_policy` enabled); it reads the command text, so values that only exist at run time aren't resolved ([limits](../bypass-resistance.md#architectural-limits))
 - Chain detection: suspicious tool call sequence patterns (when `tool_chain_detection` enabled)

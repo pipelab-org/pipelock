@@ -1,8 +1,9 @@
 # Using Pipelock with LangGraph
 
-Pipelock wraps LangGraph's MCP servers as a stdio proxy, scanning every request
-and response for credential leaks, prompt injection, and tool description
-poisoning. This guide covers `langchain-mcp-adapters` integration and Docker
+Pipelock wraps LangGraph's MCP servers as a stdio proxy. It checks requests
+and responses for credential leaks and for wording rules that are on, and it
+checks tool definitions for changes. Built-in phrase rules are off unless you
+opt in. This guide covers `langchain-mcp-adapters` integration and Docker
 deployment.
 
 ## Quick Start
@@ -65,7 +66,7 @@ LangGraph Agent  <-->  pipelock mcp proxy  <-->  MCP Server
 Pipelock scans three things:
 
 1. **Outbound requests.** Catches credentials leaking through tool arguments.
-2. **Inbound responses.** Catches prompt injection in tool results.
+2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
 3. **Tool descriptions.** Catches poisoned definitions and mid-session changes.
 
 ## Integration Patterns
@@ -359,8 +360,8 @@ pipelock generate docker-compose --agent generic
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 
@@ -423,7 +424,7 @@ prompt_injection_detection:
   action: warn
 ```
 
-This one setting is enough. `response_scanning.action: warn` alone doesn't
+By default the built-in wording rules are off, so they refuse nothing. Use this only if you opted in, or if a rule you wrote is matching. `action: warn` with `enabled` unset also turns the built-in rules on and logs matches instead of refusing them. `response_scanning.action: warn` alone doesn't
 deliver a refused MCP result, because a server without a
 [trust class](../configuration.md#response-scanning) is `untrusted`. The setting
 applies to every [wording check](../configuration.md#prompt-injection-wording-detection),

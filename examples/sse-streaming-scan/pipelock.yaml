@@ -28,6 +28,10 @@ dlp:
   scan_env: false
   include_defaults: false
 
+# The inject event matches a built-in phrase. Those rules are off unless asked for.
+prompt_injection_detection:
+  enabled: true
+
 response_scanning:
   enabled: true
   action: block

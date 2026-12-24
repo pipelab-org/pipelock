@@ -12,7 +12,7 @@ The directories below contain `verify.sh`. A script's presence means a check is 
 | [Docker forward proxy](docker-compose-proxy/README.md) | Route HTTP through a proxy to a Compose-local upstream | Docker Engine, Compose v2, `curl`, Python 3; builds a local image |
 | [Fetch proxy and SSRF](fetch-proxy-ssrf/README.md) | Check clean fetches, private/metadata destination blocks, and response scanning | Local binary, Python HTTP fixture, `curl` |
 | [WebSocket proxy](websocket-proxy/README.md) | Check clean text, secret detection, and binary-frame rejection | Local binary, Go helper programs, Python 3, `curl` |
-| [SSE streaming scan](sse-streaming-scan/README.md) | Forward clean server-sent events and terminate an injection-bearing stream | Local binary, Python upstream, `curl`; reverse-proxy transport |
+| [SSE streaming scan](sse-streaming-scan/README.md) | Forward clean server-sent events and terminate a stream that matches an opted-in phrase rule | Local binary, Python upstream, `curl`; reverse-proxy transport |
 | [GraphQL request policy](request-policy-graphql/README.md) | Allow queries and deny protected mutations or malformed operations | Local binary, Python stub, `curl`; HTTP forward proxy |
 | [Canary tokens](canary-tokens/README.md) | Detect synthetic canaries in URL forms | Offline `pipelock check`; no running proxy |
 | [Kill switch](kill-switch/README.md) | Activate and clear a sentinel-file traffic stop while health stays available | Local binary, Python HTTP fixture, `curl` |

@@ -138,10 +138,14 @@ dlp:
     - name: "Credential in URL"
       regex: '(?m)(?:^\s*(?:password|passwd|secret|token|apikey|api_key|api-key)=[A-Za-z0-9_+/=~%.-][^\s&;]{3,}|[?&;]\s*(?:password|passwd|secret|token|apikey|api_key|api-key)\s*=\s*[A-Za-z0-9_+/=~%.-][^\s&;]{3,})'
       severity: high
+# Built-in phrase rules are off unless asked for. This step blocks a known phrase.
+prompt_injection_detection:
+  enabled: true
+
 response_scanning:
   enabled: true
   action: block
-  include_defaults: true  # Inherit current built-in protections alongside preset patterns
+  include_defaults: true  # Inherit the built-in phrase rules when the section above asks for them
 
 mcp_input_scanning:
   enabled: true

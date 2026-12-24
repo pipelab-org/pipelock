@@ -1,8 +1,10 @@
 # SSE Streaming Scan Example
 
 Runnable walkthrough for Pipelock **response_scanning.sse_streaming** on the
-**reverse proxy**: clean `text/event-stream` events flush through; a prompt-
-injection event terminates the stream so later events never reach the client.
+**reverse proxy**: clean `text/event-stream` events flush through. This config
+opts in to the built-in wording rules, so an event that matches one of those
+phrases terminates the stream and later events never reach the client. That
+isn't detection of prompt injection in general.
 
 Distinct from buffered `/fetch` response scanning (which is not the SSE
 inline path) and from A2A-specific streaming.
@@ -14,7 +16,7 @@ Fully offline: local Python SSE upstream + `pipelock run`.
 | Check | What it proves |
 |-------|----------------|
 | Clean SSE | Both benign events reach the client |
-| Injection truncate | After injection, `"never reached"` is absent |
+| Phrase truncate | After a built-in phrase, `"never reached"` is absent |
 
 ## Prerequisites
 
