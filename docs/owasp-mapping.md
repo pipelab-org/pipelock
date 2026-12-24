@@ -5,15 +5,17 @@ How Pipelock addresses the [OWASP Top 10 for Agentic Applications (2026)](https:
 See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-coverage/) for Pipelock's coverage against the AIVSS v0.8 scoring framework (all 10 Agentic AI Core Security Risks).
 
 > **Note:** Coverage levels reflect architectural capabilities against known attack patterns, not guarantees of threat prevention. "Strong" means the feature addresses the threat effectively for known techniques. "Partial" means it contributes but is not sufficient alone. No security tool prevents all instances of any threat class. This mapping is for informational purposes and does not constitute compliance certification.
+>
+> Pipelock doesn't detect prompt injection in general. Built-in phrase rules are opt-in and match known words. What still applies below is secret detection, destination blocking, tool policy, changed-tool detection, and session taint. See [upgrading wording rules](guides/upgrading-wording-rules.md).
 
 | Threat | Coverage | Status |
 |--------|----------|--------|
-| ASI01 Agent Goal Hijack | Strong | Shipped |
+| ASI01 Agent Goal Hijack | Partial | Shipped |
 | ASI02 Tool Misuse | Partial | Shipped |
 | ASI03 Identity & Privilege Abuse | Strong | Shipped |
 | ASI04 Supply Chain Vulnerabilities | Partial | Shipped |
 | ASI05 Unexpected Code Execution | Moderate | Shipped |
-| ASI06 Memory & Context Poisoning | Moderate | Shipped |
+| ASI06 Memory & Context Poisoning | Partial | Shipped |
 | ASI07 Insecure Inter-Agent Communication | Partial | Shipped |
 | ASI08 Cascading Failures | Moderate | Shipped |
 | ASI09 Human-Agent Trust Exploitation | Partial | Shipped |
@@ -27,26 +29,26 @@ See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-c
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content is scanned for prompt injection patterns before reaching the agent. Actions: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
-- **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and scans JSON-RPC tool results through the same injection detector. Text is concatenated across content blocks, catching injection split across multiple blocks.
-- **MCP input scanning:** client requests are scanned for injection patterns in tool arguments before reaching the MCP server. Catches injection payloads being sent *to* tools, not just returned *from* them. Actions: `block` or `warn`.
-- **Pattern matching:** detects "ignore previous instructions," system/role overrides, jailbreak templates (DAN, developer mode), and multi-language variants.
+- **Response scanning:** fetched web content is checked for secrets and for wording rules that are on. Built-in phrase rules are off unless the config asks for them. Actions for a rule that is on: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
+- **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
+- **MCP input scanning:** client requests are scanned for secrets in tool arguments before reaching the MCP server, and for wording rules that are on. Actions: `block` or `warn`.
+- **What still limits a hijack:** tool policy, destination blocking, and session taint. Phrase rules don't detect prompt injection.
+
+**Coverage: Partial.**
 
 **Configuration:**
 ```yaml
 response_scanning:
   enabled: true
   action: block  # block, strip, or warn (legacy ask is deprecated and blocks)
-  # 32 patterns ship by default (prompt injection, system override,
-  # role override, jailbreak, credential solicitation, etc). Example:
+  # Built-in phrase rules stay off unless you opt in. This entry is your own
+  # rule: the regex is not the shipped one, so it runs without that opt-in.
   patterns:
-    - name: "Prompt Injection"
+    - name: "Quoted Ignore Phrase"
       regex: '(?i)(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules|context)'
 ```
 
-Use `pipelock generate config --preset balanced` for the complete default pattern set.
-
-**Gap:** Regex-based detection can miss novel injection patterns. Future: classifier-based detection (see roadmap).
+**Gap:** Pipelock doesn't detect prompt injection. A phrase you list can be reworded, and quoting an attack can match a rule you turned on.
 
 ---
 

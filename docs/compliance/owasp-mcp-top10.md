@@ -75,7 +75,7 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation and cross-tool command directives. These are phrase-only signals governed by `prompt_injection_detection`; a description that says a tool runs commands is not itself a finding, and `mcp_tool_policy` decides whether such a tool may be called.
+- **Tool description scanning:** `mcp_tool_scanning` can match phrase rules in tool definitions, including `<IMPORTANT>`-style tags, when the built-in wording rules are on. Those rules are off by default. A description that says a tool runs commands is not itself a finding, and `mcp_tool_policy` decides whether such a tool may be called. Changed-tool detection stays on.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
 - **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes after initial registration (per invocation on stdio; listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients). When a tool's description or schema changes, a drift alert fires.
 - **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.
@@ -126,15 +126,15 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Response scanning:** 6-pass normalization pipeline (NFKC + zero-width stripping, invisible char replacement, leetspeak, optional-whitespace, vowel folding, base64/hex decode) with default patterns covering prompt injection, jailbreak templates, role/behavior overrides, credential solicitation, and CJK-language instruction overrides.
-- **MCP response scanning:** tool results are scanned through the same pipeline before reaching the agent.
-- **State/control poisoning patterns:** detect credential solicitation ("provide your API key"), preference poisoning ("from now on, always use this tool"), and silent credential handling.
+- **Response scanning:** 6-pass normalization (NFKC, zero-width stripping, invisible character replacement, leetspeak, optional whitespace, vowel folding, base64/hex decode) applies to wording rules that are on. The built-in phrase list, including jailbreak templates and CJK phrases, is off unless the config asks for it.
+- **MCP response scanning:** tool results go through the same check before reaching the agent. With no wording rule on, a phrase is not a finding. Secrets still are.
+- **State/control phrase rules:** credential solicitation, preference poisoning, and silent credential handling are part of the built-in list and are off unless you opt in. Rules you write still run.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. Detected wording follows `request_body_scanning.action`: with `action: block` (default on the `strict`, `claude-code`, `cursor`, and `hostile-model` presets), payloads return 403 with `BR=prompt_injection` before the request reaches the upstream; with `action: warn` (default on built-in defaults, `balanced`, `generic-agent`, and `audit`), they are logged and forwarded. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
+- **Request-body wording (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes when a wording rule is on. A match follows `request_body_scanning.action`. Built-in phrase rules are off unless you opt in, so a preset's `block` or `warn` action doesn't refuse those phrases by itself. Secrets in the body still follow DLP.
 
 **Configuration:** `response_scanning`, `request_body_scanning`
 
-**Gap:** Pipelock uses deterministic pattern matching, not ML-based classification. Novel injection phrasing not matching any pattern variant will pass through. Pattern coverage is continuously expanded based on adversarial testing.
+**Gap:** Pipelock doesn't detect prompt injection. What still applies is secret detection, tool policy, and destination blocking. A phrase you opt into can be reworded.
 
 ---
 
