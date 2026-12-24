@@ -702,9 +702,9 @@ func TestLargeTextBoundsDerivedTexts(t *testing.T) {
 		proof.cleanField(text, text)
 		return proof
 	}
-	stacked := prove(stackedEscapes(linesWithCuts, 1<<16, 60))
+	stacked := prove(stackedEscapes(linesWithCuts, 1<<16, 120))
 	if stacked.why != "too many derived texts" && stacked.why != "escapes" || stacked.bytes > stacked.bound {
-		t.Fatalf("60 layers: declined by %q after %d of %d bytes", stacked.why, stacked.bytes, stacked.bound)
+		t.Fatalf("120 layers: declined by %q after %d of %d bytes", stacked.why, stacked.bytes, stacked.bound)
 	}
 	nested := strings.Repeat("each page holds up to fifty records, then the next one starts.\n\tlevel=info path=C:\\\\tmp\\\\run ", 1<<10)
 	for range 5 {
@@ -716,6 +716,21 @@ func TestLargeTextBoundsDerivedTexts(t *testing.T) {
 	}
 	if proof := prove(nested); proof.why != "" || proof.bytes > proof.bound*3/4 {
 		t.Fatalf("JSON in JSON: declined by %q after %d of %d bytes", proof.why, proof.bytes, proof.bound)
+	}
+	// Each of these alone takes little. Together, their escapes are undone in many
+	// orders, and a joined conversation is one text without a card view.
+	page := "\tif path == \"\" {\n\t\treturn fmt.Errorf(\"no path for %s\\n\", name)\n\t}\n" +
+		"<p class=\"lead\">Pages &amp; records &lt;fifty&gt; each&nbsp;day.</p>\n" +
+		"see https://docs.vendor.example/a%20b/list?q=page%26size&amp;sort=up for more\n" +
+		"Subject: =?utf-8?Q?notes?= width=3D100 soft=\nbreak here\n"
+	encoded, err := json.Marshal(map[string]string{"content": strings.Repeat(page, 1<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := string(encoded)
+	proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(mixed))
+	if !proof.cleanField(mixed, "") || proof.bytes > proof.bound*3/4 {
+		t.Fatalf("code, markup, links and mail: declined by %q after %d of %d bytes", proof.why, proof.bytes, proof.bound)
 	}
 }
 

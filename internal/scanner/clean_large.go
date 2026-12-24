@@ -125,9 +125,10 @@ const (
 	// largeTextGrowth bounds what one text can derive, as a multiple of its size.
 	// Each derived text costs its length and largeTextViewCost, so many tiny ones
 	// are bounded too: a log line can spell several. Logs, forms, source code and
-	// JSON inside JSON derive up to eleven times their size.
+	// JSON inside JSON derive up to eleven times their size, and a conversation with
+	// files of many kinds up to 25 times, for each order in which escapes are undone.
 	largeTextViewCost = 64
-	largeTextGrowth   = 16
+	largeTextGrowth   = 32
 	largeTextSlack    = 1 << 18 // for short texts
 	// largeKeyBytes is the longest derived text that is kept as it is.
 	largeKeyBytes = 1 << 10
