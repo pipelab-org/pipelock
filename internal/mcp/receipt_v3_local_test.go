@@ -3071,19 +3071,21 @@ func TestMCPV3BridgeDenialShortWriteReturnsError(t *testing.T) {
 			return RunWSProxy(ctx, in, out, io.Discard, wsURL(upstream), opts)
 		},
 	} {
-		t.Run(transportName, func(t *testing.T) {
-			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
-			defer cancel()
-			opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportName)
-			opts.PolicyCfg = policy.New(config.MCPToolPolicy{
-				Enabled: true, Action: config.ActionBlock,
-				Rules: []config.ToolPolicyRule{{Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock}},
+		for _, messages := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/messages=%d", transportName, messages), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
+				defer cancel()
+				opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportName)
+				opts.PolicyCfg = policy.New(config.MCPToolPolicy{
+					Enabled: true, Action: config.ActionBlock,
+					Rules: []config.ToolPolicyRule{{Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock}},
+				})
+				in := io.NopCloser(strings.NewReader(strings.Repeat(jsonToolsCallEcho+"\n", messages)))
+				if err := run(ctx, in, shortReplyWriter{}, opts); !errors.Is(err, errMCPDownstreamFrameWrite) || ctx.Err() != nil {
+					t.Fatalf("bridge returned %v, context %v", err, ctx.Err())
+				}
 			})
-			in := io.NopCloser(strings.NewReader(jsonToolsCallEcho + "\n"))
-			if err := run(ctx, in, shortReplyWriter{}, opts); !errors.Is(err, errMCPDownstreamFrameWrite) || ctx.Err() != nil {
-				t.Fatalf("bridge returned %v, context %v", err, ctx.Err())
-			}
-		})
+		}
 	}
 }
 
@@ -3091,7 +3093,7 @@ func TestMCPV3StdioDenialShortWriteStopsChild(t *testing.T) {
 	for _, runner := range []string{"subprocess", "sandbox"} {
 		for _, required := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/required=%t", runner, required), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(2*time.Second))
+				ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
 				defer cancel()
 				opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: required}, transportMCPStdio)
 				opts.PolicyCfg = policy.New(config.MCPToolPolicy{

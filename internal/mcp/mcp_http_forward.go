@@ -1228,7 +1228,7 @@ func RunHTTPProxy(
 	if err := opts.nativeCapacityStopError(); err != nil {
 		return err
 	}
-	if err := context.Cause(ctx); errors.Is(err, errMCPV3ReplyAdmission) || errors.Is(err, errMCPDownstreamFrameWrite) {
+	if err := mcpLostReply(ctx); err != nil {
 		return err
 	}
 	return lastScanErr
