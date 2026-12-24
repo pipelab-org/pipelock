@@ -278,3 +278,35 @@ func TestTagSegments_CallerSeesDecodedTexts(t *testing.T) {
 		}
 	}
 }
+
+// Wherever the allowance ends, the caller's set gains only texts that the walk
+// returned with all their decodings. A resumed decode reads the others.
+func TestTagSegments_CallerSkipsOnlyWhatWasRead(t *testing.T) {
+	unread := 0
+	for _, size := range []int{3 << 17, 3 << 18, 3 << 19} { // no padding
+		var values, words []string
+		for _, letter := range []string{"k", "m", "w"} {
+			values = append(values, strings.Repeat(letter+" ", size))
+			words = append(words, base64.StdEncoding.EncodeToString([]byte(values[len(values)-1])))
+		}
+		text := `"` + strings.Join(words, `","`) + `"` + flagEmoji
+		tagged := decodedResult{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}
+		seen := newDecodeSeen(text, tagged.text)
+		views, complete := decodeTagSegmentViews(text, []decodedResult{tagged}, seen, decodePhaseOptions{})
+		if !complete {
+			t.Errorf("%d: ordinary text past the allowance made the walk incomplete", size)
+		}
+		for i, word := range words {
+			read := slices.ContainsFunc(views, func(d decodedResult) bool { return d.text == values[i] })
+			if seen.has(word) && !read {
+				t.Errorf("%d: a resumed decode would skip word %d, whose value was not read", size, i)
+			}
+			if !read && slices.ContainsFunc(views, func(d decodedResult) bool { return d.text == word }) {
+				unread++
+			}
+		}
+	}
+	if unread == 0 {
+		t.Error("the allowance never ended between a word and its value")
+	}
+}
