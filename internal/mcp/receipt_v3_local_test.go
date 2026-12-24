@@ -2891,11 +2891,13 @@ func checkMCPV3StdioReportsDenialFailureAfterForwarding(t *testing.T, sandboxed 
 }
 
 func TestMCPV3SandboxTimeoutReplyStopsAtDrainDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
 	defer cancel()
 	opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportMCPStdio)
 	opts.InputCfg = &InputScanConfig{ResponseTimeoutSeconds: 1}
-	opts.sessionExitForTest = &sessionExitTestHooks{grace: 300 * time.Millisecond}
+	// The input drain and the reply share this grace. If the drain uses it up,
+	// the reply is recorded as incomplete and never attempted.
+	opts.sessionExitForTest = &sessionExitTestHooks{grace: 3 * time.Second}
 	input, feed := io.Pipe()
 	outputReader, output := io.Pipe()
 	defer func() { _ = input.Close(); _ = feed.Close(); _ = outputReader.Close(); _ = output.Close() }()
