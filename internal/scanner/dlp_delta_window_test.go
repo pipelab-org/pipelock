@@ -19,7 +19,7 @@ func TestDLPDelta_RandomStreamWindowsMatchFullScan(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	s := MustNew(cfg)
+	s := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(s.Close)
 
 	streams := 12
@@ -70,7 +70,7 @@ func TestDLPDelta_RandomStreamWindowsMatchFullScan(t *testing.T) {
 func TestDLPDelta_MissingPrefixRecordIsNotProof(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.DLP.ScanEnv = false
-	s := MustNew(cfg)
+	s := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(s.Close)
 	parent := strings.Repeat("ordinary words ", 90)
 	text := parent[15:] + "more words"
