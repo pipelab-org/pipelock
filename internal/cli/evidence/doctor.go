@@ -197,6 +197,7 @@ type evidenceDoctor struct {
 	filesRead        int
 	findings         []evidenceDoctorFinding
 	nativeRuns       map[string]doctorNativeClaim
+	nativeRead       map[string]os.FileInfo // native logs audited, as first seen
 	truncated        bool
 	scanTruncated    bool
 	readIncomplete   bool
@@ -361,7 +362,8 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 	if err != nil {
 		return inconclusiveDoctorReport(cleanDir, err), nil
 	}
-	report, scanErr := scanEvidenceDoctorLocations(cleanDir, locations)
+	nativeRead := make(map[string]os.FileInfo)
+	report, scanErr := scanEvidenceDoctorLocations(cleanDir, locations, nativeRead)
 	if afterScan != nil {
 		afterScan()
 	}
@@ -371,13 +373,13 @@ func runEvidenceDoctorSnapshot(dir string, afterScan func()) (evidenceDoctorRepo
 	}
 	afterRoot, rootErr := os.Stat(cleanDir)
 	after, inventoryErr := doctorCorpusInventory(afterLocations)
-	if discoverErr != nil || rootErr != nil || !os.SameFile(info, afterRoot) || inventoryErr != nil || !before.stableWith(after) {
+	if discoverErr != nil || rootErr != nil || !os.SameFile(info, afterRoot) || inventoryErr != nil || !before.stableWith(after) || !nativeStreamsUnchanged(nativeRead) {
 		return inconclusiveDoctorReport(cleanDir, recorder.ErrEvidenceChanged), nil
 	}
 	return report, scanErr
 }
 
-func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceLocation) (evidenceDoctorReport, error) {
+func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceLocation, nativeRead map[string]os.FileInfo) (evidenceDoctorReport, error) {
 	if len(locations) == 0 {
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
@@ -394,6 +396,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			receiptRefs:  make(map[string][]doctorChainRef),
 			escrowRefs:   make(map[string][]doctorEntryRef),
 			nativeRuns:   make(map[string]doctorNativeClaim),
+			nativeRead:   nativeRead,
 		}
 		d.scan()
 		report.Continuity = append(report.Continuity, d.continuity...)
@@ -881,19 +884,19 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			continue
 		}
 		// A live or unprobeable writer may still be closing; no lock file means no
-		// writer. A log that already verifies is not health while that is true:
-		// the writer can still append. Probe before reading, so a stopped
-		// writer's bytes are final.
+		// writer. Probe before reading, so a stopped writer's bytes are final. A
+		// log that verifies has its signed close, so it needs no such proof.
 		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
+		stream := filepath.Join(d.dir, "ael", run, "recorders", "pipelock.jsonl")
+		if info, statErr := os.Lstat(stream); statErr == nil {
+			d.nativeRead[stream] = info
+		}
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
-		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
-			if err == nil {
-				err = errors.New("writer may still be closing")
-			}
-			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
+		if err == nil {
 			continue
 		}
-		if err == nil {
+		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
+			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
 			continue
 		}
 		switch {

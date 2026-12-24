@@ -8,7 +8,6 @@ import (
 	"crypto/sha256"
 	"fmt"
 	"io"
-	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
@@ -59,17 +58,14 @@ func doctorCorpusInventory(locations []recorder.EvidenceLocation) (doctorInvento
 			if err != nil {
 				return nil, err
 			}
-			if err := rememberDoctorInventory(inv, location, name, path, info); err != nil {
+			identity, err := recorder.EvidenceMetadataIdentity(path, info)
+			if err != nil {
 				return nil, err
 			}
-			// A native log lives under ael/<run>/, not in the evidence root.
-			// Its bytes can change without moving the ael directory entry, so
-			// the stability check has to name the files themselves.
-			if name == "ael" && info.IsDir() && info.Mode()&os.ModeSymlink == 0 {
-				if err := rememberNativeEvidenceInventory(inv, location, path); err != nil {
-					return nil, err
-				}
-			}
+			record := doctorInventoryRecord{location: location.ID, info: info, identity: identity, mode: info.Mode(), size: info.Size(), mtime: info.ModTime().UnixNano()}
+			record.session, record.seq, record.jsonl = parseDoctorEvidenceName(name, ".jsonl")
+			record.path = path
+			inv[fmt.Sprintf("%q %q", location.ID, name)] = record
 		}
 	}
 	for key := range inv.activeShards() {
@@ -90,46 +86,6 @@ func doctorCorpusInventory(locations []recorder.EvidenceLocation) (doctorInvento
 		inv[key] = record
 	}
 	return inv, nil
-}
-
-func rememberDoctorInventory(inv doctorInventory, location recorder.EvidenceLocation, name, path string, info os.FileInfo) error {
-	identity, err := recorder.EvidenceMetadataIdentity(path, info)
-	if err != nil {
-		return err
-	}
-	record := doctorInventoryRecord{location: location.ID, info: info, identity: identity, mode: info.Mode(), size: info.Size(), mtime: info.ModTime().UnixNano()}
-	record.session, record.seq, record.jsonl = parseDoctorEvidenceName(name, ".jsonl")
-	record.path = path
-	inv[fmt.Sprintf("%q %q", location.ID, name)] = record
-	return nil
-}
-
-// rememberNativeEvidenceInventory records each entry under ael without
-// following a symlink. A walk that cannot be finished, or that passes the
-// directory ceiling, is an error so the audit stays inconclusive.
-func rememberNativeEvidenceInventory(inv doctorInventory, location recorder.EvidenceLocation, aelPath string) error {
-	seen := 0
-	return filepath.WalkDir(aelPath, func(path string, entry fs.DirEntry, err error) error {
-		if err != nil {
-			return err
-		}
-		if path == aelPath {
-			return nil
-		}
-		seen++
-		if seen > 16*recorder.MaxEvidenceReadDirectoryEntries {
-			return fmt.Errorf("%w: native evidence inventory exceeds %d entries", recorder.ErrEvidenceReadLimitExceeded, 16*recorder.MaxEvidenceReadDirectoryEntries)
-		}
-		info, err := entry.Info()
-		if err != nil {
-			return err
-		}
-		rel, err := filepath.Rel(location.Dir, path)
-		if err != nil {
-			return err
-		}
-		return rememberDoctorInventory(inv, location, rel, path, info)
-	})
 }
 
 // activeShards names the highest-sequence JSONL shard of each session in
@@ -205,6 +161,19 @@ func (inv doctorInventory) stableWith(after doctorInventory) bool {
 			}
 		}
 		return false
+	}
+	return true
+}
+
+// nativeStreamsUnchanged reports whether every native log the audit read is
+// still the same file with the same metadata. Only finished runs are audited
+// and those never change, so the live run's growing log is not in the list.
+func nativeStreamsUnchanged(read map[string]os.FileInfo) bool {
+	for path, before := range read {
+		after, err := os.Lstat(path)
+		if err != nil || !os.SameFile(before, after) || before.Mode() != after.Mode() || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
+			return false
+		}
 	}
 	return true
 }

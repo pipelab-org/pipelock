@@ -537,7 +537,7 @@ func TestEvidenceDoctorRefusesInvalidRunID(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim)}
+			d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim), nativeRead: make(map[string]os.FileInfo)}
 			d.noteNativeRun(session, signed)
 			d.detectNativeRunDamage()
 			if !d.structuralDamage || len(d.nativeRuns) != 0 || len(d.findings) != 1 || d.findings[0].Kind != "session_control_invalid" {
@@ -551,9 +551,10 @@ func TestEvidenceDoctorRefusesInvalidRunID(t *testing.T) {
 	}
 }
 
-// A finished native log is not health while the writer lock is still held:
-// the close is stored before the process releases the run.
-func TestEvidenceDoctorCompleteNativeLogStillHeldIsInconclusive(t *testing.T) {
+// A native log that verifies has its signed close, so a held or unprobeable
+// writer lock doesn't cast doubt on it. The lock file outlives a clean run, and
+// Windows can't probe it, so doubting it there would fail every healthy run.
+func TestEvidenceDoctorCompleteNativeLogNeedsNoWriterProof(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
 	priv := doctorKey(t)
@@ -573,17 +574,45 @@ func TestEvidenceDoctorCompleteNativeLogStillHeldIsInconclusive(t *testing.T) {
 		t.Fatal(err)
 	}
 	report, err := runEvidenceDoctor(dir)
-	if err != nil || report.Damaged() || report.Conclusive() || hasDoctorFinding(report, "native_close_missing") {
-		t.Fatalf("held writer: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	if err != nil || report.Damaged() || !report.Conclusive() {
+		t.Fatalf("complete log, held writer: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
 	}
-	out, cmdErr := runDoctorCmd(t, dir)
-	if cmdErr == nil || !strings.Contains(cmdErr.Error(), "incomplete") || !strings.Contains(out, "evidence doctor: inconclusive") {
-		t.Fatalf("held writer exit: %v\n%s", cmdErr, out)
+}
+
+// A running proxy appends to its own native log during the audit. That run is
+// not finished, so the audit of the others stays conclusive.
+func TestEvidenceDoctorStaysConclusiveWhileProxyRuns(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	completeDoctorRun(t, dir)
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := emitter.EmitSessionOpen(); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctorSnapshot(dir, func() {
+		if err := emitter.EmitHeartbeat(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if err != nil || report.Damaged() || !report.Conclusive() {
+		t.Fatalf("live proxy: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
 	}
 }
 
 // Bytes appended to a native log after it verified must not stay a conclusive
-// healthy result. The corpus inventory has to see those files.
+// healthy result.
 func TestEvidenceDoctorNativeLogChangedAfterReadIsInconclusive(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
