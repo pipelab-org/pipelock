@@ -500,3 +500,21 @@ func TestInitCoverageDescribesRetainedConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestWriteInitCA_KeepsFilesAlreadyThere(t *testing.T) {
+	for _, name := range []string{"ca.pem", "ca-key.pem"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			if err := os.WriteFile(path, []byte("not ours"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := writeInitCA(dir, []byte("cert"), []byte("key")); err == nil {
+				t.Fatal("wrote a CA over an existing file")
+			}
+			if got := readFirstRunFile(t, path); string(got) != "not ours" {
+				t.Fatalf("existing file = %q", got)
+			}
+		})
+	}
+}

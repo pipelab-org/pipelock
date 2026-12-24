@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -36,13 +37,30 @@ func createInitCA(configPath string) (certPath, keyPath string, err error) {
 	if err != nil {
 		return "", "", fmt.Errorf("generate certificate authority: %w", err)
 	}
+	certPEM, keyPEM, err := certgen.EncodeCA(ca, key)
+	if err != nil {
+		return "", "", err
+	}
 	dir, err := os.MkdirTemp(parent, "pipelock-ca-")
 	if err != nil {
 		return "", "", fmt.Errorf("creating certificate authority directory: %w", err)
 	}
-	certPath, keyPath = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
-	if err := certgen.SaveCA(certPath, keyPath, ca, key); err != nil {
+	certPath, keyPath, err = writeInitCA(dir, certPEM, keyPEM)
+	if err != nil {
 		return "", "", fmt.Errorf("save certificate authority in %s: %w", dir, err)
+	}
+	return certPath, keyPath, nil
+}
+
+// writeInitCA creates both files without replacing or removing anything, so an
+// error leaves whatever is in dir as it is.
+func writeInitCA(dir string, certPEM, keyPEM []byte) (certPath, keyPath string, err error) {
+	certPath, keyPath = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
+	if err := atomicfile.WriteNew(keyPath, keyPEM, 0o600); err != nil {
+		return "", "", fmt.Errorf("write CA key: %w", err)
+	}
+	if err := atomicfile.WriteNew(certPath, certPEM, 0o600); err != nil {
+		return "", "", fmt.Errorf("write CA cert: %w", err)
 	}
 	return certPath, keyPath, nil
 }
