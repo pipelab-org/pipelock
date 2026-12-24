@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -17,6 +18,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 
@@ -176,11 +178,21 @@ type doctorChainRef struct {
 	Label    string
 }
 
+// doctorNativeClaim is one signed receipt run the doctor may check for a
+// native close. signer and session come from the receipts themselves.
+type doctorNativeClaim struct {
+	signer  string
+	session string
+	opened  time.Time // signed; zero when no open was read
+	closed  bool
+}
+
 type evidenceDoctor struct {
 	dir              string
 	location         recorder.EvidenceLocation
 	filesRead        int
 	findings         []evidenceDoctorFinding
+	nativeRuns       map[string]doctorNativeClaim
 	truncated        bool
 	scanTruncated    bool
 	readIncomplete   bool
@@ -202,7 +214,8 @@ func doctorCmd() *cobra.Command {
 
 The doctor reports duplicate sequence numbers, forked prev_hash values,
 receipt-chain sequence collisions, raw-escrow sidecar collisions, chain gaps,
-and missing genesis records. It exits nonzero when damage is found so operators
+missing genesis records, and a receipt run that closed without its signed
+native evidence close. It exits nonzero when damage is found so operators
 can use it in CI.
 
 Restart continuity is reported separately. Each process run writes its own
@@ -376,6 +389,7 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			sidecarFiles: make(map[string]struct{}),
 			receiptRefs:  make(map[string][]doctorChainRef),
 			escrowRefs:   make(map[string][]doctorEntryRef),
+			nativeRuns:   make(map[string]doctorNativeClaim),
 		}
 		d.scan()
 		report.Continuity = append(report.Continuity, d.continuity...)
@@ -472,6 +486,7 @@ func (d *evidenceDoctor) scanFiles() {
 	d.detectRecorderDamage()
 	d.detectEscrowCollisions()
 	d.detectReceiptDamage()
+	d.detectNativeRunDamage()
 }
 
 func readEvidenceDoctorDir(location recorder.EvidenceLocation) ([]os.DirEntry, int, error) {
@@ -632,6 +647,7 @@ func (d *evidenceDoctor) scanReceiptEntry(path string, entry recorder.Entry) {
 			Hash:     hash,
 			Label:    "action_receipt signer=" + shortDoctorHash(r.SignerKey),
 		})
+		d.noteNativeRun(entry.SessionID, r)
 	case "evidence_receipt":
 		raw, ok := rawEntryDetail(entry)
 		if !ok {
@@ -746,6 +762,126 @@ func (d *evidenceDoctor) detectEscrowCollisions() {
 	}
 }
 
+// noteNativeRun records the run an open or close names after that receipt
+// passes VerifyInternalConsistencyOnly. The doctor holds no pinned keys, so a
+// receipt re-signed with a different key is not caught here; use verify-receipt
+// with a trusted key.
+func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
+	ctrl := r.ActionRecord.SessionControl
+	if ctrl == nil || d.nativeRuns == nil {
+		return
+	}
+	if ctrl.Kind != receipt.SessionControlOpen && ctrl.Kind != receipt.SessionControlClose {
+		return
+	}
+	if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
+		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
+		return
+	}
+	switch ctrl.Kind {
+	case receipt.SessionControlOpen:
+		if ctrl.Open == nil || ctrl.Open.RunNonce == "" {
+			return
+		}
+		claim := d.nativeRuns[ctrl.Open.RunNonce]
+		claim.signer = r.SignerKey
+		claim.session = session
+		claim.opened = r.ActionRecord.Timestamp
+		d.nativeRuns[ctrl.Open.RunNonce] = claim
+	case receipt.SessionControlClose:
+		if ctrl.Close == nil || ctrl.Close.RunNonce == "" {
+			return
+		}
+		claim := d.nativeRuns[ctrl.Close.RunNonce]
+		claim.closed = true
+		if claim.session == "" {
+			claim.session = session
+		}
+		if claim.signer == "" {
+			claim.signer = r.SignerKey
+		}
+		d.nativeRuns[ctrl.Close.RunNonce] = claim
+	}
+}
+
+// detectNativeRunDamage checks the native evidence of every run whose signed
+// receipt close is present. Receipt-chain verification does not read that file,
+// so a missing close or an invalid record is reported here.
+func (d *evidenceDoctor) detectNativeRunDamage() {
+	if len(d.nativeRuns) == 0 {
+		return
+	}
+	runs := make([]string, 0, len(d.nativeRuns))
+	for run, claim := range d.nativeRuns {
+		if claim.closed && claim.signer != "" {
+			runs = append(runs, run)
+		}
+	}
+	sort.Strings(runs)
+	var absent []string
+	for _, run := range runs {
+		claim := d.nativeRuns[run]
+		where := fmt.Sprintf("session %s run %s", claim.session, run)
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); errors.Is(err, fs.ErrNotExist) {
+			absent = append(absent, run)
+			continue
+		} else if err != nil {
+			d.addIncompleteRead(where+" native evidence", err)
+			continue
+		}
+		// A live or unprobeable writer may still be closing; no lock file means no
+		// writer. Probe before reading, so a stopped writer's bytes are final.
+		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
+		_, err := ael.VerifyRun(d.dir, run, claim.signer)
+		if err == nil {
+			continue
+		}
+		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
+			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
+			continue
+		}
+		switch {
+		case errors.Is(err, ael.ErrNoSignedClose):
+			d.addFinding("native_close_missing", where+" has a signed receipt close and no signed native close")
+		case errors.Is(err, fs.ErrPermission), errors.Is(err, ael.ErrStreamTooLarge):
+			d.addIncompleteRead(where+" native evidence", err)
+		default:
+			d.addFinding("native_run_invalid", fmt.Sprintf("%s native evidence does not verify: %v", where, err))
+		}
+	}
+	// Runs from before native evidence never had a directory. One that opened
+	// after another run already had native evidence should have its own, unless
+	// an older binary wrote it, so it is neither damage nor health. The earlier
+	// run may have crashed before its receipt close; its directory still counts.
+	var firstNative time.Time
+	for run, claim := range d.nativeRuns {
+		if claim.opened.IsZero() {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), err)
+			}
+			continue
+		}
+		if firstNative.IsZero() || claim.opened.Before(firstNative) {
+			firstNative = claim.opened
+		}
+	}
+	older := 0
+	for _, run := range absent {
+		claim := d.nativeRuns[run]
+		if firstNative.IsZero() || !claim.opened.After(firstNative) {
+			older++
+			continue
+		}
+		d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), errors.New("directory is missing, though an earlier run has one"))
+	}
+	if older != 0 {
+		d.addFinding("native_run_absent", fmt.Sprintf("%d closed run(s) have no native evidence directory, which is normal only for runs recorded before native evidence existed", older))
+	}
+}
+
 func (d *evidenceDoctor) detectReceiptDamage() {
 	for chain, refs := range d.receiptRefs {
 		bySeq := make(map[uint64][]doctorChainRef)
@@ -835,7 +971,7 @@ func (d *evidenceDoctor) addFinding(kind, message string) {
 
 func doctorFindingDamaged(kind string) bool {
 	switch kind {
-	case "file_read_limit", "file_read_unavailable", "directory_read_error", "group_verification_required":
+	case "file_read_limit", "file_read_unavailable", "directory_read_error", "group_verification_required", "native_run_absent":
 		return false
 	default:
 		return true

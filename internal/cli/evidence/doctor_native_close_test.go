@@ -1,0 +1,495 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package evidence
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
+)
+
+func TestEvidenceDoctorReportsMissingNativeClose(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := emitter.EmitSessionOpen(); err != nil {
+		t.Fatal(err)
+	}
+	if err := emitter.EmitSessionClose("doctor native close"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	closed, err := runEvidenceDoctor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hasDoctorFinding(closed, "native_close_missing") {
+		t.Fatalf("complete native close reported missing: %+v", closed.Findings)
+	}
+
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("native lines = %d", len(lines))
+	}
+	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctor(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !hasDoctorFinding(report, "native_close_missing") {
+		t.Fatalf("missing native close was not reported: %+v", report.Findings)
+	}
+	last := lines[len(lines)-1]
+	altered := bytes.Clone(raw)
+	altered[len(lines[0])/2] ^= 1
+	for _, tc := range []struct {
+		name, want string
+		content    []byte
+		conclusive bool
+	}{
+		{"torn close", "native_close_missing", append(bytes.Join(lines[:len(lines)-1], nil), last[:len(last)/2]...), true},
+		{"altered record", "native_run_invalid", altered, true},
+	} {
+		if err := os.WriteFile(matches[0], tc.content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report, err := runEvidenceDoctor(dir)
+		if err != nil || !hasDoctorFinding(report, tc.want) || !report.Damaged() || report.Conclusive() != tc.conclusive {
+			t.Fatalf("%s: %v %+v", tc.name, err, report.Findings)
+		}
+	}
+	runDir := filepath.Dir(filepath.Dir(matches[0]))
+	if err := os.RemoveAll(filepath.Join(runDir, "recorders")); err != nil {
+		t.Fatal(err)
+	}
+	report, err = runEvidenceDoctor(dir)
+	if err != nil || !hasDoctorFinding(report, "native_run_invalid") || !report.Damaged() {
+		t.Fatalf("emptied native run: %v %+v", err, report.Findings)
+	}
+	if err := os.RemoveAll(runDir); err != nil {
+		t.Fatal(err)
+	}
+	report, err = runEvidenceDoctor(dir)
+	if err != nil || !hasDoctorFinding(report, "native_run_absent") || report.Damaged() {
+		t.Fatalf("run without native evidence: %v %+v", err, report.Findings)
+	}
+}
+
+// A close whose run nonce no longer matches its signature must not choose
+// which native log is checked. Rebuilt recorder hashes keep the outer chain intact.
+func TestEvidenceDoctorInconsistentSessionClose(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	session := completeDoctorRun(t, dir)
+	chainSeq := alterCloseRunNonce(t, dir)
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || !report.Damaged() || !report.Conclusive() || !hasDoctorFinding(report, "session_control_invalid") {
+		t.Fatalf("inconsistent close: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+	want := fmt.Sprintf("session %s chain_seq %d", session, chainSeq)
+	for _, finding := range report.Findings {
+		if finding.Kind == "session_control_invalid" && strings.Contains(finding.Message, want) {
+			return
+		}
+	}
+	t.Fatalf("finding did not name %s: %+v", want, report.Findings)
+}
+
+// A directory the doctor cannot search is an incomplete read, not damage.
+func TestEvidenceDoctorUnsearchableNativeRun(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("directory search permission is not enforced here")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory without the execute bit")
+	}
+	dir := t.TempDir()
+	completeDoctorRun(t, dir)
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	runDir := filepath.Dir(filepath.Dir(matches[0]))
+	info, err := os.Lstat(runDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runDir, info.Mode().Perm()&^0o111); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runDir, info.Mode().Perm()) })
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Damaged() || report.Conclusive() || hasDoctorFinding(report, "native_run_invalid") {
+		t.Fatalf("unsearchable run: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+}
+
+func completeDoctorRun(t *testing.T, dir string) string {
+	t.Helper()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("doctor native close"), rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	return session
+}
+
+func alterCloseRunNonce(t *testing.T, dir string) uint64 {
+	t.Helper()
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := -1
+	var chainSeq uint64
+	for i := range entries {
+		if entries[i].Type != "action_receipt" {
+			continue
+		}
+		var parsed receipt.Receipt
+		if err := json.Unmarshal(entries[i].RawDetail, &parsed); err != nil {
+			t.Fatal(err)
+		}
+		ctrl := parsed.ActionRecord.SessionControl
+		if ctrl == nil || ctrl.Kind != receipt.SessionControlClose || ctrl.Close == nil {
+			continue
+		}
+		old := ctrl.Close.RunNonce
+		if len(old) < 2 {
+			t.Fatalf("close run nonce %q", old)
+		}
+		replaced := []byte(old)
+		if replaced[0] == 'a' {
+			replaced[0] = 'b'
+		} else {
+			replaced[0] = 'a'
+		}
+		from := []byte(`"run_nonce":"` + old + `"`)
+		to := []byte(`"run_nonce":"` + string(replaced) + `"`)
+		raw := bytes.ReplaceAll(entries[i].RawDetail, from, to)
+		if bytes.Equal(raw, entries[i].RawDetail) {
+			t.Fatalf("close run nonce was not rewritten: %s", entries[i].RawDetail)
+		}
+		entries[i].RawDetail = raw
+		chainSeq = parsed.ActionRecord.ChainSeq
+		found = i
+		break
+	}
+	if found < 0 {
+		t.Fatal("no session close receipt")
+	}
+	for j := found; j < len(entries); j++ {
+		if j > 0 {
+			entries[j].PrevHash = entries[j-1].Hash
+		}
+		entries[j].Hash = recorder.ComputeHash(entries[j])
+	}
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	for _, entry := range entries {
+		entry.Detail = json.RawMessage(append([]byte(nil), entry.RawDetail...))
+		if err := enc.Encode(entry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !bytes.HasSuffix(buf.Bytes(), []byte("\n")) {
+		t.Fatal("rewritten evidence is not newline-terminated")
+	}
+	if err := os.WriteFile(matches[0], buf.Bytes(), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return chainSeq
+}
+
+// A stopped run with no native close is damage only when the writer lock can be
+// probed, or is absent. An unreadable lock leaves liveness unknown.
+func TestEvidenceDoctorUnprobeableWriterLock(t *testing.T) {
+	t.Parallel()
+	if runtime.GOOS == "windows" {
+		t.Skip("unix socket lock is not available here")
+	}
+	// The socket path has to fit in sockaddr_un, and t.TempDir includes the test name.
+	dir, err := os.MkdirTemp("/tmp", "pl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	lock := stoppedRunWithoutNativeClose(t, dir)
+
+	t.Run("unprobeable lock is inconclusive", func(t *testing.T) {
+		// A symlink in the evidence root is refused while discovering locations,
+		// before the writer probe. A socket is a regular directory entry whose
+		// no-follow open fails for every user, including root.
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", lock)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		defer func() { _ = ln.Close() }()
+		report, err := runEvidenceDoctor(dir)
+		if err != nil || report.Damaged() || report.Conclusive() || hasDoctorFinding(report, "native_close_missing") {
+			t.Fatalf("unprobeable writer: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+		}
+		if !hasDoctorFinding(report, "file_read_unavailable") {
+			t.Fatalf("unprobeable writer was not left inconclusive: %+v", report.Findings)
+		}
+	})
+
+	t.Run("missing lock is native close damage", func(t *testing.T) {
+		if err := os.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		report, err := runEvidenceDoctor(dir)
+		if err != nil || !hasDoctorFinding(report, "native_close_missing") || !report.Damaged() || !report.Conclusive() {
+			t.Fatalf("missing lock: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+		}
+	})
+}
+
+func stoppedRunWithoutNativeClose(t *testing.T, dir string) (lock string) {
+	t.Helper()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("doctor native close"), rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("native lines = %d", len(lines))
+	}
+	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock = filepath.Join(dir, recorder.RunWriterLockPrefix+session+recorder.RunWriterLockSuffix)
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatal(err)
+	}
+	return lock
+}
+
+// The receipt close is stored before the native close, so a run whose writer is
+// still alive is neither damaged nor healthy yet.
+func TestEvidenceDoctorNativeCloseStillBeingWritten(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("still closing")); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := bytes.LastIndexByte(bytes.TrimSuffix(raw, []byte("\n")), '\n') + 1
+	if err := os.WriteFile(matches[0], raw[:cut], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Damaged() || report.Conclusive() {
+		t.Fatalf("live run: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+	}
+}
+
+// A run that opened after another run had native evidence should have its own,
+// so a missing directory there is not reported as healthy.
+func TestEvidenceDoctorNativeDirectoryMissingAfterEarlierRun(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	closedRun := func() string {
+		t.Helper()
+		before, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitter := receipt.NewEmitter(receipt.EmitterConfig{
+			Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+		})
+		if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("done"), rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		after, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, run := range after {
+			if !slices.Contains(before, run) {
+				return run
+			}
+		}
+		t.Fatal("run has no native evidence directory")
+		return ""
+	}
+	first, second := closedRun(), closedRun()
+	move := func(from, to string) {
+		t.Helper()
+		if err := os.Rename(from, to); err != nil {
+			t.Fatal(err)
+		}
+	}
+	aside := filepath.Join(t.TempDir(), "run")
+
+	move(second, aside)
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Conclusive() || report.Damaged() {
+		t.Fatalf("later run without native evidence: %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+	move(aside, second)
+
+	move(first, aside)
+	report, err = runEvidenceDoctor(dir)
+	if err != nil || !hasDoctorFinding(report, "native_run_absent") || !report.Conclusive() || report.Damaged() {
+		t.Fatalf("older run without native evidence: %v %+v", err, report.Findings)
+	}
+}
+
+// A crashed run has native evidence and no receipt close. That directory still
+// starts native evidence, so a later closed run whose directory was removed is
+// not a run from before native evidence existed.
+func TestEvidenceDoctorMissingDirectoryAfterUnclosedNativeRun(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	run := func(closeReceipt bool) string {
+		t.Helper()
+		before, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitter := receipt.NewEmitter(receipt.EmitterConfig{
+			Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+		})
+		err = emitter.EmitSessionOpen()
+		if closeReceipt {
+			err = errors.Join(err, emitter.EmitSessionClose("done"))
+		}
+		if err = errors.Join(err, rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		after, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range after {
+			if !slices.Contains(before, path) {
+				return path
+			}
+		}
+		t.Fatal("run has no native evidence directory")
+		return ""
+	}
+	run(false)
+	second := run(true)
+	if err := os.RemoveAll(second); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Conclusive() || report.Damaged() || hasDoctorFinding(report, "native_run_absent") {
+		t.Fatalf("later closed run removed after an unclosed native run: err %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+}

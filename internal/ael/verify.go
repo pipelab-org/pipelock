@@ -88,7 +88,10 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 	dir := filepath.Join(filepath.Clean(recorderDir), "ael", run)
 	for _, path := range []string{filepath.Join(filepath.Clean(recorderDir), "ael"), dir, filepath.Join(dir, "keys"), filepath.Join(dir, "recorders")} {
 		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err != nil {
+			return VerifiedHead{}, fmt.Errorf("native AEL directory %q is missing or redirected: %w", path, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return VerifiedHead{}, fmt.Errorf("native AEL directory %q is missing or redirected", path)
 		}
 	}

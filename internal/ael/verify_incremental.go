@@ -102,7 +102,10 @@ func newRunVerifierWithSnapshot(recorderDir, run, signerHex string, snapshot fun
 	}
 	for _, path := range paths {
 		info, err := os.Lstat(path)
-		if err != nil || !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
+		if err != nil {
+			return nil, fmt.Errorf("native AEL directory %q is missing or redirected: %w", path, err)
+		}
+		if !info.IsDir() || info.Mode()&os.ModeSymlink != 0 {
 			return nil, fmt.Errorf("native AEL directory %q is missing or redirected", path)
 		}
 		verifier.directories = append(verifier.directories, pathSnapshot{path: path, info: info})
