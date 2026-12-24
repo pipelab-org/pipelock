@@ -8,6 +8,7 @@ import (
 	"compress/gzip"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -1147,5 +1148,78 @@ func TestUpstreamClientErrorScanClassifiesWordingOnly(t *testing.T) {
 				t.Fatalf("wordingOnly = %v, want %v", wordingOnly, tc.wantWording)
 			}
 		})
+	}
+}
+
+// A stdio client never sees the upstream's status, so the bridge says when a
+// refusal is about signing in, in words that hold nothing the upstream sent.
+func TestHTTPBridgeExplainsRefusedSignIn(t *testing.T) {
+	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/list"}`
+	const relayed = `{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Access refused"}}`
+	const generic = "upstream HTTP request failed"
+	fakeKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	challenge := `Bearer realm="` + fakeKey + `"`
+	for _, tc := range []struct {
+		name, contentType, challenge, body, want string
+		status                                   int
+	}{
+		{"401 text", "text/plain", "", upstreamStatusInjection, "--header-file", http.StatusUnauthorized},
+		{"401 challenge", "text/plain", challenge, upstreamStatusInjection, "--header-file", http.StatusUnauthorized},
+		{"401 unusable JSON", "application/json", challenge, `{"error":"` + upstreamStatusInjection + `"}`, "--header-file", http.StatusUnauthorized},
+		{"401 JSON-RPC error", "application/json", challenge, relayed, "Access refused", http.StatusUnauthorized},
+		{"403 challenge", "text/plain", challenge, upstreamStatusInjection, "other permissions", http.StatusForbidden},
+		{"403 challenge, unusable JSON", "application/json", challenge, `{}`, "other permissions", http.StatusForbidden},
+		{"403 blank challenge", "text/plain", "  ", upstreamStatusInjection, generic, http.StatusForbidden},
+		{"403 alone", "text/plain", "", upstreamStatusInjection, generic, http.StatusForbidden},
+		{"404", "text/plain", challenge, upstreamStatusInjection, generic, http.StatusNotFound},
+		{"500", "text/plain", challenge, upstreamStatusInjection, generic, http.StatusInternalServerError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			header := http.Header{"Content-Type": {tc.contentType}}
+			if tc.challenge != "" {
+				header.Set("WWW-Authenticate", tc.challenge)
+			}
+			upstream := newUpstreamStatusServer(t, upstreamStatusReply{status: tc.status, header: header, body: []byte(tc.body)})
+			var out, log bytes.Buffer
+			err := RunHTTPProxy(t.Context(), strings.NewReader(request+"\n"), &out, &log, upstream.URL, nil, MCPProxyOpts{Scanner: testScannerForHTTP(t)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var reply struct {
+				ID    int `json:"id"`
+				Error struct {
+					Code    int    `json:"code"`
+					Message string `json:"message"`
+				} `json:"error"`
+			}
+			if err := json.Unmarshal(out.Bytes(), &reply); err != nil || reply.ID != 1 || !strings.Contains(reply.Error.Message, tc.want) {
+				t.Fatalf("reply %q, want %q: %v", out.String(), tc.want, err)
+			}
+			if tc.want != "Access refused" && reply.Error.Code != -32003 {
+				t.Errorf("code = %d", reply.Error.Code)
+			}
+			for _, upstreamText := range []string{fakeKey, upstreamStatusInjection} {
+				if strings.Contains(out.String()+log.String(), upstreamText) {
+					t.Errorf("upstream content reached the client or the log: %s%s", out.String(), log.String())
+				}
+			}
+			explains := tc.want == "--header-file" || tc.want == "other permissions"
+			if explains && !strings.Contains(log.String(), tc.want) {
+				t.Errorf("log %q does not explain the refusal", log.String())
+			}
+			if !explains && (strings.Contains(log.String(), "--header-file") || strings.Contains(log.String(), "other permissions")) {
+				t.Errorf("log explained a different refusal: %s", log.String())
+			}
+		})
+	}
+}
+
+func TestUpstreamRequestErrorHidesOtherCauses(t *testing.T) {
+	if got := upstreamRequestError(errors.New("dial tcp 10.0.0.1: secret")).Error(); got != "upstream HTTP request failed" {
+		t.Errorf("got %q", got)
+	}
+	refusal := transport.AuthRefusalError("fixed text")
+	if got := upstreamRequestError(fmt.Errorf("send: %w", refusal)); !errors.Is(got, refusal) || got.Error() != "fixed text" {
+		t.Errorf("got %v", got)
 	}
 }
