@@ -21,6 +21,7 @@ func TestLoadForAuditLookup_MatchesDaemonValidation(t *testing.T) {
 		"unreadable license":    {"license_file: " + missing + "\n", false, true},
 		"seed detector length":  {"seed_phrase_detection:\n  enabled: true\n  min_words: 30\n", false, false},
 		"cross-request action":  {"cross_request_detection:\n  enabled: true\n  action: nope\n", false, false},
+		"named agent sandbox":   {"agents:\n  worker:\n    sandbox:\n      best_effort: true\n", false, false},
 		"license and bad value": {"license_file: " + missing + "\nmode: nope\n", false, false},
 	} {
 		t.Run(name, func(t *testing.T) {

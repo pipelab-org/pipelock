@@ -418,6 +418,32 @@ func TestInitInspectHTTPSDryRunWritesNothing(t *testing.T) {
 	if !strings.Contains(out, "What the proposed settings would protect:") || strings.Contains(out, "This describes the saved settings.") {
 		t.Fatalf("dry run did not describe coverage as proposed:\n%s", out)
 	}
+	const skipped = "Not checked: the HTTPS inspection settings."
+	if !strings.Contains(out, skipped) {
+		t.Fatalf("dry run hid the check it skipped:\n%s", out)
+	}
+	if out, err := runFirstRunInit(t, filepath.Join(dir, "p.yaml"), "--dry-run"); err != nil || strings.Contains(out, skipped) {
+		t.Fatalf("plain dry run: err = %v\n%s", err, out)
+	}
+}
+
+func TestFillConfigFile_RemovesOnlyItsOwnPartialFile(t *testing.T) {
+	for _, created := range []bool{true, false} {
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, []byte("mode: bal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.Open(filepath.Clean(path)) // read-only, so the write fails
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := fillConfigFile(f, "mode: balanced\n", created); err == nil {
+			t.Fatal("failed write was not reported")
+		}
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) != created {
+			t.Errorf("created=%t: stat after failed write = %v", created, err)
+		}
+	}
 }
 
 func TestInitWithoutInspectHTTPSCreatesNoCA(t *testing.T) {

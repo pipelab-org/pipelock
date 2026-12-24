@@ -67,7 +67,7 @@ Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user confi
 
 ### Save one event as proof
 
-The audit log isn't signed, so the report above is an explanation and not proof. `--save-receipt FILE` writes the signed record of that one decision and prints a `pipelock verify-receipt` command to check it offline. Give the other person the key separately from the file, because a key that travels with the file proves nothing about who signed it.
+The audit log isn't signed, so the report above is an explanation and not proof. `--save-receipt FILE` writes the signed record of that one decision to a new file, which can't end in `.jsonl`, and prints a `pipelock verify-receipt` command to check it offline. Give the other person the key separately from the file, because a key that travels with the file proves nothing about who signed it.
 
 Choose a new file on a filesystem that supports hard links. This lets Pipelock publish the complete receipt without overwriting an existing file.
 

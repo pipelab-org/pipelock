@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -16,6 +17,14 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
+
+// extractSessionReceipts is a seam so a test can write to the recorder between
+// session reads, as a running proxy does.
+var extractSessionReceipts = receipt.ExtractReceiptsFromSessionDir
+
+// evidenceReadAttempts bounds how often a read is repeated when a running proxy
+// wrote to the same evidence while it was being read.
+const evidenceReadAttempts = 5
 
 type savedEventReceipt struct {
 	Path      string `json:"path"`
@@ -31,6 +40,11 @@ type savedEventReceipt struct {
 // signing key before anything is written, and it must agree with the audit
 // event it is offered as proof of.
 func saveEventReceipt(cfg *config.Config, report explainEventReport, out string) (*savedEventReceipt, error) {
+	// verify-receipt reads a .jsonl file as a whole recorder chain, so the check
+	// command printed for a single record under that name would fail.
+	if strings.EqualFold(filepath.Ext(out), ".jsonl") {
+		return nil, errors.New("--save-receipt writes one record, and verify-receipt reads a .jsonl file as a whole chain; use a name ending in .json")
+	}
 	fr := cfg.FlightRecorder
 	if fr.Dir == "" || fr.SigningKeyPath == "" {
 		return nil, errors.New("no signed record: this config has no flight_recorder directory and signing key")
@@ -82,6 +96,9 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if err := atomicfile.WriteNew(clean, append(data, '\n'), 0o600); err != nil {
 		return nil, fmt.Errorf("--save-receipt: %w", err)
 	}
+	if strings.HasPrefix(clean, "-") {
+		clean = "." + string(filepath.Separator) + clean // not a flag in the printed command
+	}
 	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex, UnreadSessions: unread}, nil
 }
 
@@ -89,41 +106,89 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 // The audit event's own action id is exact. Without one, the request id is used
 // and may match several decisions, which the caller must not choose between.
 //
-// An action id is generated per decision, so a damaged session elsewhere, such
-// as the torn tail a killed proxy leaves, cannot hold a competing record and is
-// counted instead of failing the search. A request id can cover several
-// decisions, so without an action id every session must be readable.
+// An action id is generated per decision, so a session that is damaged or still
+// being written elsewhere cannot hold a competing record. It is counted instead
+// of failing the search, and only the session holding the record must stay
+// unchanged while it is read. A request id can cover several decisions, so
+// without an action id every session must be readable and the whole recorder
+// must stay unchanged during the search.
 func findEventReceipts(dir string, report explainEventReport) (found []receipt.Receipt, unread int, err error) {
-	var damaged []error
-	seen := map[string]bool{}
-	err = recorder.WalkHistorySessions(filepath.Clean(dir), func(session string) error {
-		receipts, err := receipt.ExtractReceiptsFromSessionDir(dir, session)
+	dir = filepath.Clean(dir)
+	if report.actionID == "" {
+		err = retryChangedEvidence(func() error {
+			found = nil
+			seen := map[string]bool{}
+			return recorder.WalkHistorySessions(dir, func(session string) error {
+				receipts, err := extractSessionReceipts(dir, session)
+				if err != nil {
+					return fmt.Errorf("read recorder session %s: %w", session, err)
+				}
+				found = appendEventReceipts(found, seen, receipts, report)
+				return nil
+			})
+		})
 		if err != nil {
-			err = fmt.Errorf("read recorder session %s: %w", session, err)
-			if report.actionID == "" {
-				return err
-			}
-			damaged = append(damaged, err)
+			return nil, 0, fmt.Errorf("search signed records: %w", err)
+		}
+		return found, 0, nil
+	}
+
+	var sessions []string
+	err = retryChangedEvidence(func() error {
+		sessions = nil
+		return recorder.WalkHistorySessions(dir, func(session string) error {
+			sessions = append(sessions, session)
 			return nil
-		}
-		for _, rec := range receipts {
-			ar := rec.ActionRecord
-			match := (report.requestID != "" || report.actionID != "") &&
-				(report.requestID == "" || ar.RequestID == report.requestID) &&
-				(report.actionID == "" || ar.ActionID == report.actionID)
-			if !match || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
-				continue
-			}
-			seen[ar.ActionID] = true
-			found = append(found, rec)
-		}
-		return nil
+		})
 	})
 	if err != nil {
 		return nil, 0, fmt.Errorf("search signed records: %w", err)
+	}
+	var damaged []error
+	seen := map[string]bool{}
+	for _, session := range sessions {
+		var receipts []receipt.Receipt
+		err := retryChangedEvidence(func() (err error) {
+			receipts, err = extractSessionReceipts(dir, session)
+			return err
+		})
+		if err != nil {
+			damaged = append(damaged, fmt.Errorf("read recorder session %s: %w", session, err))
+			continue
+		}
+		found = appendEventReceipts(found, seen, receipts, report)
 	}
 	if len(found) == 0 && len(damaged) > 0 {
 		return nil, 0, fmt.Errorf("the signed record was not found, and part of the recorder could not be read: %w", errors.Join(damaged...))
 	}
 	return found, len(damaged), nil
+}
+
+// appendEventReceipts adds the decision receipts that match the event and have
+// not been seen before.
+func appendEventReceipts(found []receipt.Receipt, seen map[string]bool, receipts []receipt.Receipt, report explainEventReport) []receipt.Receipt {
+	for _, rec := range receipts {
+		ar := rec.ActionRecord
+		match := (report.requestID != "" || report.actionID != "") &&
+			(report.requestID == "" || ar.RequestID == report.requestID) &&
+			(report.actionID == "" || ar.ActionID == report.actionID)
+		if !match || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
+			continue
+		}
+		seen[ar.ActionID] = true
+		found = append(found, rec)
+	}
+	return found
+}
+
+// retryChangedEvidence repeats a read that reached no verdict because the
+// evidence changed underneath it. Any other error is final.
+func retryChangedEvidence(read func() error) error {
+	var err error
+	for range evidenceReadAttempts {
+		if err = read(); !errors.Is(err, recorder.ErrEvidenceChanged) {
+			return err
+		}
+	}
+	return fmt.Errorf("a running proxy kept writing to the recorder; try again: %w", err)
 }

@@ -826,6 +826,81 @@ func TestExplainEvent_SaveReceiptWithDamagedOtherSession(t *testing.T) {
 	}
 }
 
+// A running proxy keeps writing while an operator exports one record.
+func TestExplainEvent_SaveReceiptWhileProxyWrites(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	noAction := strings.Replace(recentBlockedLine, `"action_id":"act-no",`, "", 1)
+	for _, tc := range []struct {
+		name, line string
+		// otherWrites is how many session reads are followed by a write to
+		// another session; ownChanges is how many reads find their own changed.
+		otherWrites, ownChanges int
+		want                    string
+	}{
+		{"another session never stops changing", recentBlockedLine, 1000, 0, ""},
+		{"own session changes once", recentBlockedLine, 0, 1, ""},
+		{"own session never stops changing", recentBlockedLine, 0, 1000, "try again"},
+		{"request id alone, one write", noAction, 1, 0, ""},
+		{"request id alone, never stops changing", noAction, 1000, 0, "try again"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fx := newReceiptFixture(t, []receipt.EmitOpts{block}, tc.line)
+			prev := extractSessionReceipts
+			t.Cleanup(func() { extractSessionReceipts = prev })
+			reads := 0
+			extractSessionReceipts = func(dir, session string) ([]receipt.Receipt, error) {
+				reads++
+				if reads <= tc.ownChanges {
+					return nil, fmt.Errorf("read: %w", recorder.ErrEvidenceChanged)
+				}
+				receipts, err := prev(dir, session)
+				if reads <= tc.otherWrites {
+					// An empty shard is a new session that has no entries yet.
+					name := fmt.Sprintf("evidence-proxy.run.%032x-0.jsonl", reads)
+					if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return receipts, err
+			}
+			out := filepath.Join(t.TempDir(), "e.json")
+			text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", out)
+			if tc.want == "" {
+				if err != nil {
+					t.Fatalf("%v\n%s", err, text)
+				}
+				return
+			}
+			if err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q\n%s", err, tc.want, text)
+			}
+			if _, statErr := os.Stat(out); !errors.Is(statErr, os.ErrNotExist) {
+				t.Error("a refused export left a file")
+			}
+		})
+	}
+}
+
+// The printed check command must work for every name the export accepts.
+func TestExplainEvent_SaveReceiptOutputNames(t *testing.T) {
+	block := receipt.EmitOpts{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionBlock, Layer: "core_dlp"}
+	fx := newReceiptFixture(t, []receipt.EmitOpts{block}, recentBlockedLine)
+	t.Chdir(t.TempDir())
+	for _, name := range []string{"event.jsonl", "event.JSONL"} {
+		if _, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt", name); err == nil || !strings.Contains(err.Error(), "whole chain") {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if _, err := os.Stat(name); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s: a refused export left a file", name)
+		}
+	}
+	text, err := runExplainCmd(t, "event", "req-no", "--config", fx.cfgPath, "--save-receipt=-e.json")
+	want := "verify-receipt " + cliutil.QuoteCommandArg("."+string(filepath.Separator)+"-e.json", runtime.GOOS)
+	if err != nil || !strings.Contains(text, want) {
+		t.Errorf("err = %v, want %q\n%s", err, want, text)
+	}
+}
+
 func TestExplainEvent_RejectsUnsafeDLPSecretsFile(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("Windows uses ACLs rather than permission bits")

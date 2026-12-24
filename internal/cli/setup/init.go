@@ -405,6 +405,9 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			vr = &initVerifyResult{Failed: 1, Detail: fmt.Sprintf("loading config %q: %v", configPath, configLoadErr)}
 		} else {
 			vr = runInitVerify(checkCfg)
+			if opts.dryRun && opts.inspectHTTPS && vr.Detail == "" {
+				vr.Detail = "Not checked: the HTTPS inspection settings. Their certificate authority is created only by a real run."
+			}
 		}
 		result.Verify = vr
 		if !opts.jsonOutput {
@@ -710,12 +713,21 @@ func saveConfig(cfg *config.Config, configPath, preset string, openFlag int) err
 	if err != nil {
 		return fmt.Errorf("writing %s: %w", configPath, err)
 	}
-	_, err = f.WriteString(header + string(data))
-	if err = errors.Join(err, f.Close()); err != nil {
-		return fmt.Errorf("writing %s: %w", configPath, err)
-	}
+	return fillConfigFile(f, header+string(data), openFlag&os.O_EXCL != 0)
+}
 
-	return nil
+// fillConfigFile writes and closes f. If that fails for a file this call
+// created, the partial file is removed so that rerunning init starts clean. A
+// file that was already there is never removed.
+func fillConfigFile(f *os.File, content string, created bool) error {
+	_, err := f.WriteString(content)
+	if err = errors.Join(err, f.Close()); err == nil {
+		return nil
+	}
+	if created {
+		err = errors.Join(err, os.Remove(f.Name()))
+	}
+	return fmt.Errorf("writing %s: %w", f.Name(), err)
 }
 
 // prepareInitAuditFile makes sure the audit log init points at is a private
