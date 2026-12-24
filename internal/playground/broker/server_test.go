@@ -2871,12 +2871,13 @@ func TestServer_BundleServedWhenConcurrentDownloadReleasesSession(t *testing.T) 
 // cached the bundle and released it. The kit must come from the cached bundle.
 func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
 	for _, tc := range []struct {
-		name, want string
-		cache      bool
-		status     int
+		name, want     string
+		cache, release bool
+		status         int
 	}{
-		{"raw bundle cached", "kit-linux-", true, http.StatusOK},
-		{"nothing cached", "session proxy unavailable", false, http.StatusBadGateway},
+		{"released with raw bundle cached", "kit-linux-raw-bundle", true, true, http.StatusOK},
+		{"released with nothing cached", "session proxy unavailable", false, true, http.StatusBadGateway},
+		{"live lease with raw bundle cached", "session proxy unavailable", true, false, http.StatusBadGateway},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vm := newFakeVM(t, "late-release-token")
@@ -2907,9 +2908,22 @@ func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
 			if tc.cache {
 				srv.bundleCache.put(key, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
 			}
+			if tc.release {
+				srv.releaseToken(t.Context(), session.Token)
+			} else {
+				// A sibling sealed the raw artifact while this request was in flight.
+				srv.bundleSeal(session.Token)
+			}
 			vm.server.Close()
 			unlock()
-			<-done
+			select {
+			case <-done:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("bundle handler did not finish")
+			}
+			if !tc.release && srv.cfg.Leases.ActiveLeases() != 1 {
+				t.Error("failed fetch did not retain the live lease for retry")
+			}
 
 			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
 				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)

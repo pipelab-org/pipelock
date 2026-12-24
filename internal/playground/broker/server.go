@@ -896,7 +896,8 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	cacheKey := artifactCacheKey{token: queryToken, os: osParam}
 	fetchKey := artifactCacheKey{token: queryToken}
 	fm := s.bundleFetchLock(fetchKey)
-	defer s.bundleFetchUnlock(fetchKey, fm)
+	unlockFetch := sync.OnceFunc(func() { s.bundleFetchUnlock(fetchKey, fm) })
+	defer unlockFetch()
 	if cached := s.bundleCache.get(cacheKey); cached != nil {
 		w.Header().Set("Content-Type", cached.contentType)
 		w.Header().Set("Content-Disposition", cached.contentDisposition)
@@ -915,10 +916,13 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	// Fetch the requested artifact variant from the VM.
 	fetched, fetchErr := s.fetchVMArtifact(fetchCtx, binding.lease, queryToken, osParam)
 	if fetchErr != nil {
-		// The session can also be released after the lookup above, by a download
-		// that cached another variant. The cache can still answer then.
-		if s.serveCachedBundle(w, r, queryToken, osParam) {
-			return
+		// A concurrent download can cache the raw bundle and release this
+		// binding before the fetch. Cache-only recovery needs no fetch lock.
+		if s.lookupToken(queryToken) != binding {
+			unlockFetch()
+			if s.serveCachedBundle(w, r, queryToken, osParam) {
+				return
+			}
 		}
 		// Propagate without sealing so the VM is retained for retry.
 		s.bundleMarkFailed(queryToken)
