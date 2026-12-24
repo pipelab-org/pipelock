@@ -260,3 +260,18 @@ func TestReceivedPublicIdentifierDoesNotCarryAToken(t *testing.T) {
 		}
 	}
 }
+
+// A reasoning server under strip resolves to strip itself, not to block.
+func TestReceivedValuesReasoningServerUnderStrip(t *testing.T) {
+	cfg := rvConfig(config.ActionStrip)
+	cfg.ResponseScanning.MCPServers = []config.MCPResponseServerTrust{{Server: "browser", Trust: config.ResponseTrustReasoning}}
+	if got := cfg.MCPResponseActionForServer("browser"); got != config.ActionStrip {
+		t.Fatalf("control: server action = %q, want strip", got)
+	}
+	if got := rvForward(t, cfg, makeResponse(1, "a "+rvJWT+" b")); rvText(t, got) != "a "+rvJWTLabel+" b" {
+		t.Errorf("token not removed: %s", got)
+	}
+	if got := rvForward(t, cfg, makeResponse(1, rvJWT+" "+rvAccessKey)); strings.Contains(got, `"result"`) {
+		t.Errorf("must stay refused, got %s", got)
+	}
+}
