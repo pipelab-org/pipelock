@@ -838,6 +838,22 @@ func TestXvncPackageForOSRelease(t *testing.T) {
 	}
 }
 
+// Rollback after an install that never created the agent has nothing to clean.
+func TestRemoveViewerTraverseACLWithoutAgentAccount(t *testing.T) {
+	missing := func(string) (*user.User, error) { return nil, user.UnknownUserError("pipelock-agent") }
+	home := filepath.Join(t.TempDir(), "agent")
+	env := &installEnv{agentHome: home, agentUserName: "pipelock-agent", lookupUser: missing}
+	if err := removeViewerTraverseACL(context.Background(), env); err != nil {
+		t.Fatalf("missing home and account: %v", err)
+	}
+	if err := os.Mkdir(home, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeViewerTraverseACL(context.Background(), env); err == nil {
+		t.Fatal("accepted a remaining home whose owner cannot be identified")
+	}
+}
+
 func TestXvncViewerUnitAndTraverseRevocation(t *testing.T) {
 	yes := true
 	env, runner, _ := newFakeEnv(t)

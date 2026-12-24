@@ -307,7 +307,12 @@ func installCAForOS(w io.Writer, certPath, goos string) error {
 		_, _ = fmt.Fprintf(w, "  sudo update-ca-certificates\n\n")
 		_, _ = fmt.Fprintf(w, "  # RHEL/Fedora:\n")
 		_, _ = fmt.Fprintf(w, "  sudo cp %q /etc/pki/ca-trust/source/anchors/pipelock-ca.crt\n", certPath)
-		_, _ = fmt.Fprintf(w, "  sudo update-ca-trust extract\n")
+		_, _ = fmt.Fprintf(w, "  sudo update-ca-trust extract\n\n")
+		_, _ = fmt.Fprintf(w, "Chrome and Chromium ignore that store and the CA environment variables. For the\n")
+		_, _ = fmt.Fprintf(w, "account that runs the browser, also run (certutil is in libnss3-tools, nss-tools or nss):\n\n")
+		_, _ = fmt.Fprintf(w, "  mkdir -p \"$HOME/.pki/nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  certutil -d \"sql:$HOME/.pki/nssdb\" -A -t C,, -n \"Pipelock CA\" -i %q\n\n", certPath)
+		_, _ = fmt.Fprintf(w, "Then restart the browser. pipelock contain install does this for the contained agent.\n")
 	case "darwin":
 		_, _ = fmt.Fprintf(w, "Installing CA certificate on macOS...\n\n")
 		_, _ = fmt.Fprintf(w, "Run (requires admin password):\n\n")

@@ -118,10 +118,13 @@ func rollbackActions(opts rollbackOpts) []step {
 		actionPreserve("preflight (no-op for rollback)"),
 		actionMaybeDeleteUser(opts, true),  // proxy
 		actionMaybeDeleteUser(opts, false), // agent
-		actionMaybeDeleteViewerUser(opts),
 		actionMaybeRemoveDir(opts, "config", func(e *installEnv) string { return e.configDir }),
 		actionMaybeRemoveDir(opts, "data", func(e *installEnv) string { return e.dataDir }),
 		actionMaybeRemoveDir(opts, "control-audit", func(e *installEnv) string { return e.controlAuditDir }),
+		// Runs before the directory removals: the record that install created
+		// this account lives in the config directory, and without it the
+		// account looks like the operator's own and is kept.
+		actionMaybeDeleteViewerUser(opts),
 		// Revoke MUST execute (in reverse walk: first) before the agent
 		// user is deleted AND before the config dir removal wipes the
 		// inventory file. List position controls reverse-walk priority,

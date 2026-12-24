@@ -11,6 +11,7 @@ import (
 	"os"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -520,6 +521,34 @@ func TestRollbackActions_DropDataWhenKeepDataFalse(t *testing.T) {
 	}
 	if _, err := os.Stat(env.dataDir); err == nil {
 		t.Errorf("dataDir survived --keep-data=false")
+	}
+}
+
+func TestRollbackDropDataDeletesTheViewerAccountItCreated(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	env.controlAuditDir = filepath.Join(t.TempDir(), "control-audit")
+	env.viewerAccountMarkerPath = filepath.Join(env.configDir, "contain", "viewer-user.created")
+	mustWriteFile(t, env.viewerAccountMarkerPath, "994\n")
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == viewerUserName {
+			return &user.User{Uid: "994", Gid: "979", Username: name}, nil
+		}
+		return origLookup(name)
+	}
+	actions := rollbackActions(rollbackOpts{keepData: false})
+	for i := len(actions) - 1; i >= 0; i-- {
+		if name := actions[i].name; name == "delete-viewer-user" || strings.HasPrefix(name, "remove-dir-") {
+			if err := actions[i].undo(context.Background(), env); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+	}
+	deleted := slices.ContainsFunc(runner.calls, func(call fakeCall) bool {
+		return call.name == "userdel" && slices.Contains(call.args, viewerUserName)
+	})
+	if !deleted {
+		t.Fatalf("viewer account created by install was left behind: %v", runner.calls)
 	}
 }
 

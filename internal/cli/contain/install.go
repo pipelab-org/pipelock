@@ -1669,6 +1669,20 @@ func stepStagePipelockConfig(opts installOpts) step {
 			if err != nil {
 				return cleanup(fmt.Errorf("read file_sentry paths for service sandbox: %w", err))
 			}
+			// The next step checks this config as the proxy account. Migrated
+			// directories are private, so that account must own them by then or
+			// it can't even see the CA key it is asked to validate.
+			if len(migrated) > 0 {
+				uid, gid, err := uidGidFor(env, env.proxyUserName)
+				if err != nil {
+					return cleanup(err)
+				}
+				for _, artifact := range migrated {
+					if err := env.chown(artifact.path, uid, gid); err != nil {
+						return cleanup(fmt.Errorf("give migrated %s to %s: %w", artifact.path, env.proxyUserName, err))
+					}
+				}
+			}
 			if err := env.writeFile(stagedPipelockConfigPath(env), data, modeConfigSecret); err != nil {
 				return cleanup(fmt.Errorf("stage config candidate: %w", err))
 			}
@@ -1832,7 +1846,11 @@ func stepPreflightPipelockConfig(opts installOpts) step {
 		name: "preflight-pipelock-config",
 		desc: "preflight: selected pipelock binary accepts the managed config",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			if err := preflightPipelockConfig(ctx, env, opts, false); err != nil {
+			// Check a reinstall against the unit and drop-ins now on disk, which
+			// are what the service will start with.
+			if err := withReloadedUnits(ctx, env, func() error {
+				return preflightPipelockConfig(ctx, env, opts, false)
+			}); err != nil {
 				return false, err
 			}
 			// The check ran and passed; report it like stepPreflight so the
@@ -1841,6 +1859,24 @@ func stepPreflightPipelockConfig(opts installOpts) step {
 		},
 		undo: nil,
 	}
+}
+
+// withReloadedUnits reloads systemd and runs a check that needs the unit files on
+// disk to be the loaded ones. Package managers and network setup also change
+// unit files, mostly just after boot, so a reload can be out of date by the time
+// the check asks. Try again then, but never accept a stale answer.
+func withReloadedUnits(ctx context.Context, env *installEnv, check func() error) error {
+	const attempts = 3
+	var err error
+	for range attempts {
+		if reloadErr := runOrErr(ctx, env, "systemctl", "daemon-reload"); reloadErr != nil {
+			return reloadErr
+		}
+		if err = check(); !errors.Is(err, serviceenv.ErrStaleDefinitions) {
+			return err
+		}
+	}
+	return err
 }
 
 type pipelockConfigPreflightTarget struct {
@@ -1896,6 +1932,10 @@ func preflightPipelockConfig(ctx context.Context, env *installEnv, opts installO
 	}); err != nil {
 		if dryRun && errors.Is(err, serviceenv.ErrUnavailable) {
 			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] service environment validation unavailable; configuration not validated. The privileged install must validate after creating the service identity and again before service start.")
+			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
+		}
+		if dryRun && errors.Is(err, serviceenv.ErrStaleDefinitions) {
+			_, _ = fmt.Fprintln(env.out, "  [DEFERRED] systemd has not loaded the current unit files, and a dry run does not reload them; configuration not validated. The install reloads them and then validates.")
 			return requireContainForwardProxy(env, target.checkPath, target.unitPath, pathCheckOpts)
 		}
 		return fmt.Errorf("contain install config preflight failed for %s using selected binary %s: %w. "+
@@ -2472,13 +2512,12 @@ func stepEnableSystemUnit() step {
 		name: "enable-system-pipelock",
 		desc: "systemctl daemon-reload + enable --now pipelock.service",
 		apply: func(ctx context.Context, env *installEnv) (bool, error) {
-			if err := runOrErr(ctx, env, "systemctl", "daemon-reload"); err != nil {
-				return false, err
-			}
 			// This is the prospective unit after its replacement and reload.
 			// Checking the previous unit's environment before writing it cannot
 			// prove that an upgrade will still resolve its configuration inputs.
-			if err := validateProspectivePipelockConfig(ctx, env); err != nil {
+			if err := withReloadedUnits(ctx, env, func() error {
+				return validateProspectivePipelockConfig(ctx, env)
+			}); err != nil {
 				return false, err
 			}
 			activeOut, _, _ := env.runCmd(ctx, "systemctl", "is-active", "pipelock")

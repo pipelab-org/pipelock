@@ -131,6 +131,14 @@ certutil -addstore -f "ROOT" %USERPROFILE%\.pipelock\ca.pem
 
 Some tools ignore the system trust store. Set the CA path explicitly:
 
+**Chrome and Chromium on Linux**, including the browsers that agents, Playwright and Puppeteer start:
+```bash
+mkdir -p "$HOME/.pki/nssdb"
+certutil -d "sql:$HOME/.pki/nssdb" -A -t C,, -n "Pipelock CA" -i ~/.pipelock/ca.pem
+```
+
+These browsers read trust from this store, not from the system store or the environment variables below. Without it, every intercepted HTTPS page fails with `ERR_CERT_AUTHORITY_INVALID`. Run it as the account that runs the browser, then restart the browser. `certutil` is in `libnss3-tools` on Debian and Ubuntu, `nss-tools` on Red Hat-family distributions, and `nss` on Arch. `pipelock contain install` does this for the contained agent.
+
 **Node.js / npm:**
 ```bash
 export NODE_EXTRA_CA_CERTS=~/.pipelock/ca.pem

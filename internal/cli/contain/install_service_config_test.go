@@ -43,9 +43,8 @@ func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 		t.Fatal("both validation phases did not run")
 	}
 	early, prospective := observed[0], observed[1]
-	// Independent contracts: config/containment.go defines the managed marker,
-	// TestRenderSystemUnit_StateHomeIsWritable owns writable state placement,
-	// and scripts/e2e/browser_repro/managed.py checks the exact managed argv.
+	// Independent contracts: config/containment.go defines the managed marker, and
+	// TestRenderSystemUnit_StateHomeIsWritable owns writable state placement.
 	wantEnvironment := []string{"PIPELOCK_CONTAINMENT_MANAGED=1", "XDG_STATE_HOME=" + filepath.Join(env.dataDir, "state")}
 	wantArgv := []string{env.pipelockTarget, "run", "--config", filepath.Join(env.configDir, "pipelock.yaml"), "--capture-output", filepath.Join(env.dataDir, "captures")}
 	if !slices.Equal(early.PlannedEnvironment, wantEnvironment) {
@@ -357,6 +356,106 @@ func TestInstallDryRunUnavailableValidationBoundary(t *testing.T) {
 			}
 			assertNoServiceOrNFTMutationAfterPreflightFailure(t, runner)
 		})
+	}
+}
+
+func TestInstallRetriesValidationOnlyWhileUnitFilesAreStale(t *testing.T) {
+	reload := argvFor("systemctl", "daemon-reload")
+	other := errors.New("invalid config")
+	for _, tc := range []struct {
+		name        string
+		results     []error
+		reloadFails bool
+		want        error
+		wantChecks  int
+	}{
+		{name: "current", results: []error{nil}, wantChecks: 1},
+		{name: "changed once by something else", results: []error{serviceenv.ErrStaleDefinitions, nil}, wantChecks: 2},
+		{name: "never settles", results: []error{serviceenv.ErrStaleDefinitions, serviceenv.ErrStaleDefinitions, serviceenv.ErrStaleDefinitions}, want: serviceenv.ErrStaleDefinitions, wantChecks: 3},
+		{name: "real refusal", results: []error{other}, want: other, wantChecks: 1},
+		{name: "reload fails", reloadFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newPreflightInstallEnv(t)
+			seedManagedConfig(t, env)
+			if tc.reloadFails {
+				runner.on(reload, "", 1, nil)
+			}
+			checks := 0
+			env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error {
+				if last := runner.calls[len(runner.calls)-1]; argvFor(last.name, last.args...) != reload {
+					t.Fatal("check did not follow a reload")
+				}
+				checks++
+				return tc.results[checks-1]
+			}
+			_, err := stepPreflightPipelockConfig(installOpts{}).apply(t.Context(), env)
+			if (err != nil) != (tc.want != nil || tc.reloadFails) || tc.want != nil && !errors.Is(err, tc.want) || checks != tc.wantChecks {
+				t.Fatalf("err=%v checks=%d, want err=%v checks=%d", err, checks, tc.want, tc.wantChecks)
+			}
+		})
+	}
+}
+
+// The check runs as the proxy account, which can't read root's private copies.
+func TestInstallGivesMigratedFilesToProxyBeforeValidation(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca.pem"), "CA\n")
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
+	src := filepath.Join(home, "pipelock.yaml")
+	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
+	proxyUID, _, err := uidGidFor(env, env.proxyUserName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := map[string]int{}
+	env.chown = func(path string, uid, _ int) error {
+		owner[path] = uid
+		return nil
+	}
+	opts := installOpts{configSource: src}
+	if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	tlsDir := filepath.Join(env.configDir, "tls")
+	for _, path := range []string{tlsDir, filepath.Join(tlsDir, "ca.pem"), filepath.Join(tlsDir, "ca-key.pem")} {
+		if uid, ok := owner[path]; !ok || uid != proxyUID {
+			t.Errorf("%s is not the proxy account's before its config is checked (chowned=%v uid=%d)", path, ok, uid)
+		}
+	}
+
+	env.chown = func(string, int, int) error { return errors.New("chown failed") }
+	if err := os.RemoveAll(tlsDir); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err == nil {
+		t.Fatal("staged a config the proxy account can't validate")
+	}
+	if _, err := os.Stat(tlsDir); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("failed staging left key material behind: %v", err)
+	}
+}
+
+func TestInstallDryRunDefersStaleUnitFilesWithoutReloading(t *testing.T) {
+	env, runner, out := newPreflightInstallEnv(t)
+	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
+	env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return serviceenv.ErrStaleDefinitions }
+	if err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: src}, true); err != nil {
+		t.Fatalf("dry run refused what the install repairs: %v", err)
+	}
+	if !strings.Contains(out.String(), "[DEFERRED]") || !strings.Contains(out.String(), "configuration not validated") {
+		t.Fatalf("dry run did not say validation was deferred: %q", out.String())
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("dry run changed host state: %v", runner.calls)
 	}
 }
 
