@@ -1,7 +1,7 @@
 // Copyright 2026 Josh Waldrep
 // SPDX-License-Identifier: Apache-2.0
 
-// Package testport hands tests TCP addresses that nothing else will take.
+// Package testport assigns test TCP addresses outside default ephemeral port ranges.
 //
 // Some tests need a concrete address before anything listens on it: a server
 // that binds from its config, or an upstream that must refuse connections.
@@ -14,8 +14,9 @@
 //
 // Addresses from this package avoid the kernel's choices instead of retrying
 // after losing to them. Ports come from below the ephemeral range, and on Linux
-// and Windows the host is a random loopback address, so parallel test processes
-// don't share one either. A process never returns the same port twice.
+// and Windows the host is a random loopback address, reducing collisions
+// between test processes. A process never returns the same port twice. An
+// explicitly bound port or a customized ephemeral range can still collide.
 //
 // A listener that can stay open doesn't need this package. Bind "127.0.0.1:0"
 // and read the address back.
@@ -54,8 +55,7 @@ type portPool struct {
 
 var pool = &portPool{first: minPort, limit: maxPort, used: map[int]bool{}}
 
-// Addr returns a loopback address with no listener. It stays unused until the
-// test binds it.
+// Addr binds and releases a loopback address before returning it.
 func Addr(t testing.TB) string {
 	t.Helper()
 	return AddrOn(t, loopbackHost())
@@ -69,8 +69,8 @@ func AddrOn(t testing.TB, host string) string {
 	return ln.Addr().String()
 }
 
-// Listen returns a listener whose address no other listener receives after it
-// closes. Use it for a peer that a test shuts down and then expects to be gone.
+// Listen returns a listener whose port this process will not allocate again.
+// Use it for a peer that a test shuts down and then expects to be gone.
 func Listen(t testing.TB) net.Listener {
 	t.Helper()
 	return ListenOn(t, loopbackHost())
