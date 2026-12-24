@@ -256,6 +256,28 @@ func TestFieldTailsIndexOnlyInsideStreamedArrays(t *testing.T) {
 	}
 }
 
+func TestFieldTailKeyKeepsEverySegment(t *testing.T) {
+	t.Parallel()
+	payloads := map[string][]byte{
+		"$/choices/0/index":                    []byte("2"),
+		"$/choices/0/delta/tool_calls/0/index": []byte("7"),
+	}
+	for path, want := range map[string]string{
+		"$":                         "$",
+		"$/id":                      "$/id",
+		"$#0/content":               "$#0/content",
+		"$/delta/content":           "$/delta/~t",
+		"$/choices/0/delta/content": "$/choices/~i2/delta/~t",
+		"$/choices/1/delta/content": "$/choices/1/delta/~t",
+		"$/choices/0/delta/role":    "$/choices/~i2/delta/role",
+		"$/choices/0/delta/tool_calls/0/function/arguments": "$/choices/~i2/delta/tool_calls/~i7/function/arguments",
+	} {
+		if got := fieldTailKey(path, payloads); got != want {
+			t.Errorf("fieldTailKey(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
 func TestFieldTailsStreamTextJoinsAcrossIndexAndMember(t *testing.T) {
 	t.Parallel()
 	for name, frames := range map[string][2]string{
