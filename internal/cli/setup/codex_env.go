@@ -259,18 +259,20 @@ func (c *codexConfig) save(out io.Writer, dryRun bool) error {
 	if err != nil || dryRun {
 		return err
 	}
+	if c.backup {
+		if err := writeInstallerBackup(c.path, c.data); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
+	}
+	// Last, so the window for losing another program's edit is as small as a
+	// rename allows.
 	current, err := os.ReadFile(filepath.Clean(c.path))
 	if err != nil {
 		return fmt.Errorf("rechecking Codex config: %w", err)
 	}
 	if !bytes.Equal(current, c.data) {
 		return errors.New("config.toml changed during setup; retry with the updated file")
-	}
-	if c.backup {
-		if err := writeInstallerBackup(c.path, c.data); err != nil {
-			return err
-		}
-		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
 	}
 	return vscodeAtomicWrite(c.path, output, filepath.Dir(c.path))
 }
