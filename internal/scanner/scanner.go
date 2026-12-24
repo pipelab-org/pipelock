@@ -7457,10 +7457,10 @@ func unsafeDatabaseURIQueryValueResult(value string) (Result, bool) {
 		}
 		return Result{Allowed: false, Reason: reason, Scanner: scannerLabel, Score: 1.0}, true
 	}
-	if host == "metadata.google.internal" {
+	if destination.IsCloudMetadataHost(host) {
 		return Result{
 			Allowed: false,
-			Reason:  "database URI query value points to cloud metadata hostname metadata.google.internal",
+			Reason:  "database URI query value points to cloud metadata hostname " + host,
 			Scanner: ScannerSSRFMetadata,
 			Score:   1.0,
 		}, true
@@ -7557,8 +7557,7 @@ func isLowRiskDatabaseURIHost(host string, threshold float64) bool {
 	if destination.ParseIPLiteral(host) != nil {
 		return false
 	}
-	switch host {
-	case "metadata.google.internal":
+	if destination.IsCloudMetadataHost(host) {
 		return false
 	}
 	for _, label := range strings.Split(host, ".") {

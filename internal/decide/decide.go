@@ -12,6 +12,7 @@ import (
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -308,8 +309,8 @@ func shellDestinationEvidence(ctx context.Context, cfg *config.Config, sc *scann
 	if _, err := url.Parse(rawURL); err != nil && cfg.Mode != config.ModeStrict {
 		if readable, ok := readableDestinations(rawURL); ok {
 			evidence := coreFloorEvidence(sc, rawURL)
-			for _, destination := range readable {
-				evidence = append(evidence, shellDestinationEvidence(ctx, cfg, sc, destination)...)
+			for _, target := range readable {
+				evidence = append(evidence, shellDestinationEvidence(ctx, cfg, sc, target)...)
 			}
 			return evidence
 		}
@@ -317,6 +318,15 @@ func shellDestinationEvidence(ctx context.Context, cfg *config.Config, sc *scann
 	host := shellDestinationHost(rawURL)
 	if ip := scanner.ParseIPLiteral(host); ip != nil && shellHookMetadataOrLinkLocal(ip) {
 		return shellHookFloorEvidence(host, ip)
+	}
+	if destination.IsCloudMetadataHost(host) {
+		return []Evidence{{
+			Scanner:  scanner.ScannerSSRFMetadata,
+			Pattern:  "SSRF blocked: " + host + " is a cloud metadata endpoint",
+			Severity: config.SeverityCritical,
+			Action:   config.ActionBlock,
+			core:     true,
+		}}
 	}
 	floorURL := rawURL
 	var result scanner.Result

@@ -148,6 +148,7 @@ func TestMetadataSafeDialContext_BlocksEmbeddedAndDirectMetadata(t *testing.T) {
 		"169.254.169.254:80",
 		"168.63.129.16:80",
 		"100.100.100.200:80",
+		"192.0.0.192:80",
 	}
 	for _, tc := range []struct {
 		name    string
