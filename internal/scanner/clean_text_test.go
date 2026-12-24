@@ -378,3 +378,33 @@ func TestCleanTextMatchesScanOnSeedPhrases(t *testing.T) {
 		t.Fatalf("vacuous corpus: proved=%d dirty=%d", proved, dirty)
 	}
 }
+
+// TestJoinedWordsAreReadAsOneText covers a text that is a single segment without its
+// spaces, in which the scan finds an encoded run that no part of the text has.
+func TestJoinedWordsAreReadAsOneText(t *testing.T) {
+	// The header that Unix gzip writes. Go's own spells a '/', which gives the run a
+	// segment to itself.
+	coded := base64.StdEncoding.EncodeToString([]byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00"))
+	for _, secret := range []bool{false, true} {
+		full, proofs := inertTestScanner(t, secret), inertTestScanner(t, secret)
+		full.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+		verdicts := &inertVerdicts{c: proofs.inertSegmentsFor("")}
+		tested := 0
+		for at := 1; at < len(coded)-2; at++ {
+			for _, between := range []string{" ", "  ", "\t", "\n"} {
+				for _, text := range []string{"note ." + coded[:at] + between + coded[at:], "a." + coded[:at] + between + coded[at:] + " that", "one or two." + coded[:at] + between + coded[at:]} {
+					if full.ScanTextForDLP(t.Context(), text).Clean {
+						continue
+					}
+					tested++
+					if verdicts.cleanField(t.Context(), text, text, cleanTextPolicy{}) || proofs.ScanTextForDLP(t.Context(), text).Clean || proofs.scansClean(t.Context(), text) {
+						t.Errorf("secret=%v: cleared %q", secret, text)
+					}
+				}
+			}
+		}
+		if tested < 50 {
+			t.Errorf("the scan refuses only %d of these texts", tested)
+		}
+	}
+}

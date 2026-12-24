@@ -241,8 +241,8 @@ func (v *inertVerdicts) cleanView(ctx context.Context, view string, policy clean
 	}
 	// Binary decodes: of the whole view, then of each piece between encoding
 	// delimiters.
-	if !v.cleanWhole(ctx, view, matched || folded) || !cleanSplitHex(view) || !v.cleanPieces(ctx, view) ||
-		spaced && !v.cleanPieces(ctx, compact) {
+	if !v.cleanWhole(ctx, view, matched || folded) || !cleanSplitHex(view) || !v.cleanPieces(ctx, view, len(view)) ||
+		spaced && !v.cleanPieces(ctx, compact, -1) {
 		return false
 	}
 	return !matched || !has[':'] || !strings.Contains(view, textURLTokenSeparator) || v.cleanURLs(ctx, view, policy)
@@ -344,11 +344,13 @@ func (v *inertViewScan) provesWhole(view string) bool {
 	return v.leadingRunsInert(view, triggers) && v.inertSymbols(raw, symbols, triggers, 0)
 }
 
-// cleanPieces proves the decodes of every segment of view.
-func (v *inertVerdicts) cleanPieces(ctx context.Context, view string) bool {
+// cleanPieces proves the decodes of every segment of view, except one of length
+// whole, which cleanWhole has proved. A text without its whitespace has none: it
+// can be one segment and hold encoded runs that no text with whitespace has.
+func (v *inertVerdicts) cleanPieces(ctx context.Context, view string, whole int) bool {
 	clean := true
 	walkTextDLPSegments(view, func(piece string, _ int) bool {
-		if len(piece) == len(view) || len(piece) < dlpMinSegmentLen && len(piece) < v.c.s.minEnvSecretLen {
+		if len(piece) == whole || len(piece) < dlpMinSegmentLen && len(piece) < v.c.s.minEnvSecretLen {
 			return true
 		}
 		// Compaction can form a single token larger than a decoded
