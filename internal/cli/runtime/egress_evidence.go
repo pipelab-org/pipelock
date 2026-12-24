@@ -786,7 +786,10 @@ func (m *egressEvidenceManager) observeIntervalBounded(ctx context.Context, end 
 		g.run.Interrupt()
 		return
 	}
-	m.observeGeneration(g, end.UTC(), healthy, false, egressevidence.CoverageReasonWriterUnavailable)
+	// A probe that timed out proves nothing: a record may be waiting for the
+	// append lock with the recorder held. Leave the interval unobserved, which
+	// keeps the report unverified, and let the write limit decide the run.
+	m.observeGenerationWithInterrupt(g, end.UTC(), healthy, false, !healthy && !stalled, egressevidence.CoverageReasonWriterUnavailable)
 }
 
 func (m *egressEvidenceManager) observeGeneration(
@@ -794,6 +797,17 @@ func (m *egressEvidenceManager) observeGeneration(
 	end time.Time,
 	healthy bool,
 	final bool,
+	failReason egressevidence.CoverageReason,
+) {
+	m.observeGenerationWithInterrupt(g, end, healthy, final, !healthy, failReason)
+}
+
+func (m *egressEvidenceManager) observeGenerationWithInterrupt(
+	g *egressGeneration,
+	end time.Time,
+	healthy bool,
+	final bool,
+	interrupt bool,
 	failReason egressevidence.CoverageReason,
 ) {
 	if !m.evidenceHealthEnabled || g == nil || g.run == nil {
@@ -810,7 +824,7 @@ func (m *egressEvidenceManager) observeGeneration(
 	if !end.After(g.cursor) {
 		return
 	}
-	if !healthy {
+	if interrupt {
 		g.run.Interrupt()
 	}
 	scope := g.run.Scope()
