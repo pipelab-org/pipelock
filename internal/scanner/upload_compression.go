@@ -99,8 +99,8 @@ func (u *uploadCompression) read(ctx context.Context, key uploadCompressionRead,
 
 // adopt books the reads of a finished proof, as if the scan had made them: a later
 // read of the same bytes is free, and a later attachment finds as much of the limit
-// left. It reports false and books nothing when one of them is a real file, or when
-// they may not fit.
+// left. It reports false and books nothing when one of them is a real file, was cut
+// short by the upload's limit before, or may not fit.
 func (u *uploadCompression) adopt(proof *uploadCompression) bool {
 	if len(proof.reads) == 0 {
 		return true
@@ -112,7 +112,11 @@ func (u *uploadCompression) adopt(proof *uploadCompression) bool {
 		if read.Recognized {
 			return false
 		}
-		if _, known := u.reads[key]; !known {
+		booked, known := u.reads[key]
+		if known && (booked.Recognized || booked.Limited) {
+			return false // the scan would refuse by that read
+		}
+		if !known {
 			spent += read.ReadBytes
 			added++
 		}

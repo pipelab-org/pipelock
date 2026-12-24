@@ -205,3 +205,38 @@ func TestLargeTextReadsShortPiecesApart(t *testing.T) {
 		})
 	}
 }
+
+// TestLargeTextKeepsLimitedReads scans two texts with one word that looks compressed
+// after the upload's limit left no room to tell whether it is. The full scan refuses
+// both, and what a proof could read with room of its own must not change that.
+func TestLargeTextKeepsLimitedReads(t *testing.T) {
+	s, full := inertTestScanner(t, false), inertTestScanner(t, false)
+	full.textProofsOff = true
+	s.inertSegmentsFor("").offered.Store(largeTextPayoff)
+	rng := testrand.New(2, 9)
+	header := chanceHeader(t)
+	for _, size := range []int{1 << 10, 6 << 10} { // a short text and a large one
+		texts := []string{uploadText(rng, size, " "+header), uploadText(rng, size, " "+header)}
+		refused, limits := 0, []int{0, 1, 2, 4, 5, 6, 64, zlibConfirmBytes}
+		for _, limit := range limits {
+			scan := func(s *Scanner) (clean [2]bool, left int) {
+				ctx, _ := WithHTTPUploadCompression(s.WithBodyFieldMemo(t.Context()), limit)
+				for i, text := range texts {
+					clean[i] = s.ScanTextForDLP(ctx, text).Clean
+				}
+				return clean, httpUploadCompressionFrom(ctx).remaining
+			}
+			got, left := scan(s)
+			want, wantLeft := scan(full)
+			if got != want || left != wantLeft {
+				t.Errorf("%d bytes, limit %d: with the proof %v and %d bytes left, without it %v and %d", size, limit, got, left, want, wantLeft)
+			}
+			if !want[1] {
+				refused++
+			}
+		}
+		if refused == 0 || refused == len(limits) {
+			t.Fatalf("%d bytes: the full scan refused %d of %d limits: one-sided", size, refused, len(limits))
+		}
+	}
+}
