@@ -477,7 +477,7 @@ func TestReadOnlyCommandsDescribeSavedConfig(t *testing.T) {
 	// Naming the log is enough to read it, with a notice about the config.
 	log := writeAuditLines(t, recentBlockedLine)
 	for _, args := range [][]string{{"event", "--log", log}, {"event", "req-no", "--log", log}, {"event", "--json", "--log", log}, {"event", "req-no", "--json", "--log", log}} {
-		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") || !strings.Contains(out, "only the built-in redaction rules were applied to this log: cannot be read") {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") || !strings.Contains(out, "only the built-in redaction rules were applied to this log") {
 			t.Fatalf("%v: %v\n%s", args, err, out)
 		}
 	}
@@ -754,7 +754,8 @@ func TestSavedConfigWithUnreadableLicense(t *testing.T) {
 // named, but naming that config or exporting a record still fails.
 func TestExplainEvent_ExplicitLogWithBrokenSavedConfig(t *testing.T) {
 	broken := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(broken, []byte("mode: [broken\n"), 0o600); err != nil {
+	const invalidConfigValue = "sample7"
+	if err := os.WriteFile(broken, []byte("enforce: "+invalidConfigValue+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	prev := resolveInspectionConfig
@@ -766,8 +767,10 @@ func TestExplainEvent_ExplicitLogWithBrokenSavedConfig(t *testing.T) {
 		return broken, nil
 	}
 	log := writeAuditLines(t, recentBlockedLine)
-	if out, err := runExplainCmd(t, "event", "req-no", "--log", log); err != nil || !strings.Contains(out, "only the built-in redaction rules") {
-		t.Errorf("named log: %v\n%s", err, out)
+	for _, args := range [][]string{{"event", "req-no", "--log", log}, {"event", "--json", "--log", log}} {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "only the built-in redaction rules") || strings.Contains(out, invalidConfigValue) {
+			t.Errorf("%v: %v\n%s", args, err, out)
+		}
 	}
 	for _, args := range [][]string{
 		{"event"},
@@ -820,5 +823,32 @@ func TestExplainEvent_SaveReceiptWithDamagedOtherSession(t *testing.T) {
 				t.Error("a refused export left a file")
 			}
 		})
+	}
+}
+
+func TestExplainEvent_RejectsUnsafeDLPSecretsFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows uses ACLs rather than permission bits")
+	}
+	dir := t.TempDir()
+	secrets := filepath.Join(dir, "secrets.txt")
+	if err := os.WriteFile(secrets, []byte("local-test-value\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(dir, "pipelock.yaml")
+	if err := os.WriteFile(cfg, []byte("dlp:\n  secrets_file: secrets.txt\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	log := writeAuditLines(t, recentBlockedLine)
+	args := []string{"event", "req-no", "--log", log, "--config", cfg}
+	if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") {
+		t.Fatalf("with private secrets file: err = %v\n%s", err, out)
+	}
+	worldReadableMode := os.FileMode(0o600 | 0o044)
+	if err := os.Chmod(secrets, worldReadableMode); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runExplainCmd(t, args...); err == nil || !strings.Contains(err.Error(), "unsafe permissions") || out != "" {
+		t.Fatalf("with unsafe secrets file: err = %v\n%s", err, out)
 	}
 }

@@ -209,7 +209,9 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 				}
 				// The user named the log, so a saved config supplies only extra
 				// redaction rules. Continue, and say those are missing.
-				redactionNote = fmt.Sprintf("only the built-in redaction rules were applied to this log: %v", err)
+				// Config parse errors can quote values from the YAML. Keep them
+				// out of the report, which the operator may share.
+				redactionNote = "the saved config could not be used; only the built-in redaction rules were applied to this log"
 				resolved = ""
 				if cfg, cfgLabel, err = explainLoadConfig(""); err != nil {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
@@ -220,6 +222,11 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
 
+			if resolved != "" {
+				if err := cfg.ValidateDLPForInspection(); err != nil {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("invalid redaction settings in %s: %w", resolved, err))
+				}
+			}
 			sanitizer, err := newExplainEventSanitizer(cfg)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)

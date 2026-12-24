@@ -1613,6 +1613,12 @@ func (c *Config) validateLogging() error {
 	return nil
 }
 
+// ValidateDLPForInspection checks the DLP settings used to redact audit output
+// before an inspection command builds a scanner from a partially loaded config.
+func (c *Config) ValidateDLPForInspection() error {
+	return c.validateDLP(nil)
+}
+
 func (c *Config) validateDLP(warnings *[]Warning) error {
 	if c.DLP.CardBareAction != ActionBlock && c.DLP.CardBareAction != ActionWarn {
 		return fmt.Errorf("dlp.card_bare_action must be block or warn, got %q", c.DLP.CardBareAction)
