@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -21,7 +20,6 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
-	"github.com/luckyPipewrench/pipelock/internal/evidence/display"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 
@@ -930,6 +928,12 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 	older := 0
 	for _, run := range absent {
 		claim := d.nativeRuns[run]
+		if claim.opened.IsZero() {
+			// Without its signed open nothing dates the run, so it can't be
+			// called older than native evidence.
+			d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), errors.New("directory is missing, and no signed open says when the run started"))
+			continue
+		}
 		if firstNative.IsZero() || !claim.opened.After(firstNative) {
 			older++
 			continue
@@ -1102,91 +1106,6 @@ func (d *evidenceDoctor) addIncompleteRead(name string, err error) {
 		return
 	}
 	d.addFinding("file_read_unavailable", fmt.Sprintf("%s: evidence unavailable; restore access or stop the writer and retry: %v", name, err))
-}
-
-// terminalSafe keeps text read from evidence from controlling the terminal.
-func terminalSafe(s string) string { return display.Sanitize(s).Safe }
-
-func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) {
-	out := cmd.OutOrStdout()
-
-	verdict := "healthy"
-	switch {
-	case !report.Conclusive():
-		// Absence of findings over a partial scan is not health.
-		verdict = "inconclusive"
-	case report.Damaged():
-		verdict = "damaged"
-	}
-	_, _ = fmt.Fprintf(out, "evidence doctor: %s (%s, %d JSONL file(s) read)\n", verdict, report.Dir, report.FilesRead)
-	if report.ScanTruncated {
-		_, _ = fmt.Fprintf(out,
-			"scan incomplete: skipped %d file(s) beyond the %d-file budget; absence of damage is NOT confirmed\n",
-			report.FilesSkipped, maxEvidenceDoctorFiles)
-	} else if report.ReadIncomplete {
-		_, _ = fmt.Fprintln(out, "scan incomplete: evidence was unavailable, exceeded the diagnostic read budget, or requires signed group verification; absence of damage is NOT confirmed")
-	} else if len(report.Findings) == 0 {
-		_, _ = fmt.Fprintln(out, "structure: no damage found")
-	} else {
-		_, _ = fmt.Fprintf(out, "structure: %d finding(s)\n", len(report.Findings))
-	}
-	printDoctorContinuity(out, report.Continuity)
-	if len(report.Findings) == 0 {
-		return
-	}
-
-	// Summary first. On a badly forked directory the per-finding detail runs to
-	// hundreds of lines, and an operator needs the shape before the specifics.
-	counts := make(map[string]int, len(report.Findings))
-	kinds := make([]string, 0, len(report.Findings))
-	for _, finding := range report.Findings {
-		if _, seen := counts[finding.Kind]; !seen {
-			kinds = append(kinds, finding.Kind)
-		}
-		counts[finding.Kind]++
-	}
-	sort.Strings(kinds)
-	_, _ = fmt.Fprintf(out, "summary: %d finding(s) across %d kind(s)\n", len(report.Findings), len(kinds))
-	for _, kind := range kinds {
-		_, _ = fmt.Fprintf(out, "  %s: %d\n", kind, counts[kind])
-	}
-
-	_, _ = fmt.Fprintln(out, "details:")
-	for _, finding := range report.Findings {
-		_, _ = fmt.Fprintf(out, "- %s: %s\n", finding.Kind, terminalSafe(finding.Message))
-	}
-	if report.Truncated {
-		_, _ = fmt.Fprintf(out, "- output_truncated: showing first %d findings; more damage exists\n", maxEvidenceDoctorFindings)
-	}
-}
-
-// printDoctorContinuity prints restart continuity apart from structure. It
-// always states the limit, because a clean structural result is the easiest
-// thing to misread as proof that no run's evidence went missing.
-func printDoctorContinuity(out io.Writer, results []doctorContinuity) {
-	if len(results) == 0 {
-		return
-	}
-	_, _ = fmt.Fprintln(out, "restart continuity:")
-	for _, c := range results {
-		if c.Err != "" {
-			_, _ = fmt.Fprintf(out, "  %s: check incomplete: %s\n", terminalSafe(c.Dir), terminalSafe(c.Err))
-			continue
-		}
-		_, _ = fmt.Fprintf(out, "  base %q in %s: %d chain(s), %d linked, %d unlinked, %d link finding(s)\n",
-			c.Base, terminalSafe(c.Dir), c.Chains, c.Linked, len(c.Unlinked), len(c.Findings))
-		for _, s := range c.Unlinked {
-			_, _ = fmt.Fprintf(out, "    unlinked: %s\n", terminalSafe(s))
-		}
-		for _, s := range c.Discontinuities {
-			_, _ = fmt.Fprintf(out, "    linked across attested discontinuity: %s (damage remains)\n", terminalSafe(s))
-		}
-		for _, f := range c.Findings {
-			_, _ = fmt.Fprintf(out, "    - %s: %s: %s\n", f.Kind, terminalSafe(f.Session), terminalSafe(f.Detail))
-		}
-	}
-	_, _ = fmt.Fprintln(out, "  note: an unlinked run claims no predecessor. That is normal for a first run or concurrent runs,")
-	_, _ = fmt.Fprintln(out, "  and it is also what a deleted link file looks like: structural checks do not establish restart continuity.")
 }
 
 // summarizeDoctorRefs renders at most maxDoctorRefsPerFinding references and

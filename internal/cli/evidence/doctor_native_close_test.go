@@ -1086,3 +1086,19 @@ func TestEvidenceDoctorReportIsTerminalSafe(t *testing.T) {
 		t.Fatalf("report lost the finding: %q", out.String())
 	}
 }
+
+// A close with no surviving open can't show the run is older than native
+// evidence, so its missing directory is unknown, not a healthy old run.
+func TestEvidenceDoctorUndatedRunWithoutNativeEvidence(t *testing.T) {
+	t.Parallel()
+	const run = "0123456789abcdef0123456789abcdef"
+	d := &evidenceDoctor{
+		dir:        t.TempDir(),
+		nativeRuns: map[string]doctorNativeClaim{run: {signer: strings.Repeat("ab", 32), session: "proxy", closed: true}},
+		nativeRead: make(map[string]nativeSight),
+	}
+	d.detectNativeRunDamage()
+	if !d.readIncomplete || d.structuralDamage || len(d.findings) != 1 || d.findings[0].Kind != "file_read_unavailable" {
+		t.Fatalf("undated run: incomplete %v damaged %v %+v", d.readIncomplete, d.structuralDamage, d.findings)
+	}
+}

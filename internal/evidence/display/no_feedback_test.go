@@ -21,6 +21,7 @@ func TestDisplayDoesNotFeedVerificationPaths(t *testing.T) {
 		filepath.Join("internal", "evidence", "display"),
 		filepath.Join("internal", "report", "render.go"),
 		filepath.Join("internal", "report", "render_test.go"),
+		filepath.Join("internal", "cli", "evidence", "doctor_render.go"),
 		filepath.Join("internal", "cli", "explain.go"),
 		filepath.Join("internal", "cli", "explain_test.go"),
 		filepath.Join("internal", "cli", "signing", "receipt.go"),
