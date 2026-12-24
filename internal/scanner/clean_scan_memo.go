@@ -28,6 +28,7 @@ const (
 	cleanScanFieldDLP byte = iota + 1
 	cleanScanFieldDLPInbound
 	cleanScanFieldInjection
+	cleanScanStretch
 )
 
 // Bits recording which result slices were nil, so a remembered result is
@@ -67,8 +68,9 @@ type cleanScanKey struct {
 // Keys are salted SHA-256 digests: request text is not retained, and the
 // per-Scanner salt keeps a digest from being computed outside the process.
 type cleanScanMemo[V any] struct {
-	once sync.Once
-	salt [sha256.Size]byte
+	once  sync.Once
+	salt  [sha256.Size]byte
+	limit int // entries in a generation, cleanScanGeneration when zero
 
 	mu     sync.Mutex
 	now    func() time.Time
@@ -161,7 +163,7 @@ func (m *cleanScanMemo[V]) lookup(key cleanScanKey) (V, bool) {
 	if ok {
 		// A field still in use moves to the current generation, so it
 		// outlives the fields of conversations that have ended.
-		store.storeLocked(key.field, value)
+		store.storeLocked(key.field, value, m.limit)
 	}
 	return value, ok
 }
@@ -191,11 +193,14 @@ func (m *cleanScanMemo[V]) remember(key cleanScanKey, value V) {
 	if _, ok := store.current[key.field]; ok {
 		return
 	}
-	store.storeLocked(key.field, value)
+	store.storeLocked(key.field, value, m.limit)
 }
 
-func (m *cleanScanStore[V]) storeLocked(key cleanScanDigest, value V) {
-	if m.current == nil || len(m.current) >= cleanScanGeneration {
+func (m *cleanScanStore[V]) storeLocked(key cleanScanDigest, value V, limit int) {
+	if limit == 0 {
+		limit = cleanScanGeneration
+	}
+	if m.current == nil || len(m.current) >= limit {
 		m.previous = m.current
 		m.current = make(map[cleanScanDigest]V)
 	}
@@ -207,6 +212,15 @@ type cleanScanScopeKey struct{}
 type cleanScanScope struct {
 	requester string
 	body      *bodyFieldMemo
+	passes    *bodyProofs
+}
+
+// bodyProofs holds what the passes over one body proved about its texts
+// (largeTextFacts). A bound requester's body has one too.
+type bodyProofs struct {
+	owner *Scanner
+	mu    sync.Mutex
+	facts map[cleanTextPolicy]*largeTextFacts
 }
 
 const (
@@ -236,15 +250,16 @@ type bodyDLPKey struct {
 // guard both stores: an identical field with an empty complete result
 // cannot add findings. Raw documents and joins never use these lookups.
 func (s *Scanner) WithBodyFieldMemo(ctx context.Context) context.Context {
+	passes := &bodyProofs{owner: s}
 	if scope, ok := cleanScanContext(ctx); ok && scope.body == nil {
-		return ctx
+		return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{requester: scope.requester, passes: passes})
 	}
 	body := &bodyFieldMemo{
 		owner:     s,
 		dlp:       make(map[bodyDLPKey]uint8),
 		injection: make(map[string]cleanInjectionField),
 	}
-	return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{body: body})
+	return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{body: body, passes: passes})
 }
 
 type cleanScanCompressionObserverKey struct{}

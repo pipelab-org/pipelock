@@ -56,6 +56,27 @@ func withCustomPattern(p config.DLPPattern) func(t *testing.T) *config.Config {
 	}
 }
 
+// manyCustomPatterns have no literal to look for and differ in their characters, as
+// the identifiers of a rule bundle do. Each needs a run class of its own.
+func manyCustomPatterns() []config.DLPPattern {
+	var patterns []config.DLPPattern
+	for i, regex := range []string{
+		`\b[A-Z]{2}[0-9]{7}\b`,
+		`\b[0-9]{4}-[A-Z]{5}\b`,
+		`\b[a-z]{2}[0-9]{3}-[0-9]{2}-[0-9]{4}\b`,
+		`\b[QX][0-9]{5}[YZ]\b`,
+		`\b(?:[0-9][A-Z][0-9]{2}){3}\b`,
+	} {
+		patterns = append(patterns, config.DLPPattern{Name: fmt.Sprintf("Record Number %d", i+1), Regex: regex, Severity: config.SeverityHigh})
+	}
+	return patterns
+}
+
+// manyCustomValues has one value for each of manyCustomPatterns.
+func manyCustomValues() []string {
+	return []string{"XQ" + "4821907", "7316" + "-" + "KDWPA", "vm" + "302" + "-" + "88" + "-" + "4417", "Q" + "59031" + "Z", "8K" + "31" + "7F" + "26" + "9B" + "44"}
+}
+
 func loadPresetConfig(name string) func(t *testing.T) *config.Config {
 	return func(t *testing.T) *config.Config {
 		t.Helper()
@@ -250,6 +271,16 @@ func cleanProofConfigCases() []cleanProofConfigCase {
 				Name: "Non-ASCII Greek Literal", Regex: `μ_secret_[0-9]{6}`, Severity: config.SeverityHigh,
 			}),
 			planted: []string{"μ_secret_" + "405060", awsSample},
+		},
+		{
+			name: "custom_many",
+			build: func(t *testing.T) *config.Config {
+				t.Helper()
+				cfg := defaultCleanProofConfig()
+				cfg.DLP.Patterns = append(append([]config.DLPPattern(nil), cfg.DLP.Patterns...), manyCustomPatterns()...)
+				return cfg
+			},
+			planted: manyCustomValues(),
 		},
 		{
 			name: "custom_validator_aba",
@@ -605,6 +636,11 @@ func cleanProofConfigCases() []cleanProofConfigCase {
 			},
 			planted: []string{awsSample, ssnSample, cardSample},
 		},
+		{
+			name:    "canary_tokens",
+			build:   func(*testing.T) *config.Config { return canaryTestConfig(canaryTestPlain, canaryTestSeparated) },
+			planted: []string{canaryTestPlain, canaryTestSeparated, canaryTestPlain[4:21], awsSample},
+		},
 	}
 
 	return cases
@@ -626,6 +662,36 @@ func buildScannerPair(t *testing.T, cfg *config.Config) (plain, screened *Scanne
 	}
 	t.Cleanup(screened.Close)
 	return plain, screened
+}
+
+// plantedInCarrier encodes value between other bytes and adds symbols on both sides.
+// Decoders then start at any symbol and leave out any part of the last group, so the
+// value starts and ends inside a longer row of decoded characters.
+func plantedInCarrier(rng *rand.Rand, value string) string {
+	const beside = " .-ab7Z_:\x01\xff"
+	pick := func(from string, count int) string {
+		out := make([]byte, count)
+		for i := range out {
+			out[i] = from[rng.IntN(len(from))]
+		}
+		return string(out)
+	}
+	inner := []byte(pick(beside, rng.IntN(9)) + value + pick(beside, rng.IntN(2)*rng.IntN(4)))
+	const letters, digits = "ABCDEFGHIJKLMNOPQRSTUVWXYZ", "0123456789"
+	var text, symbols string
+	switch rng.IntN(5) {
+	case 0:
+		text, symbols = hex.EncodeToString(inner), digits+"abcdef"
+	case 1:
+		text, symbols = base64.RawStdEncoding.EncodeToString(inner), letters+strings.ToLower(letters)+digits
+	case 2:
+		text, symbols = base64.RawURLEncoding.EncodeToString(inner), letters+strings.ToLower(letters)+digits+"-_"
+	case 3:
+		text, symbols = base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString(inner), letters+digits[2:8]
+	default:
+		text, symbols = base32.HexEncoding.WithPadding(base32.NoPadding).EncodeToString(inner), digits+letters[:22]
+	}
+	return pick(symbols, rng.IntN(2)*rng.IntN(9)) + text + pick(symbols, rng.IntN(2)*rng.IntN(9))
 }
 
 // transformPlanted applies whole, split, or one of the required encodings
@@ -676,7 +742,7 @@ func transformPlanted(rng *rand.Rand, value string) string {
 		return b.String()
 	}
 
-	switch rng.IntN(13) {
+	switch rng.IntN(15) {
 	case 0: // whole
 		return value
 	case 1: // split at a random place
@@ -716,6 +782,8 @@ func transformPlanted(rng *rand.Rand, value string) string {
 			return "https://api.vendor.example/x?a=" + url.QueryEscape(value[:cut]) + "&b=" + url.QueryEscape(value[cut:])
 		}
 		return "https://api.vendor.example/x?k=" + url.QueryEscape(value)
+	case 12, 13:
+		return plantedInCarrier(rng, value)
 	default: // HTML entities with mixed decimal/hex
 		return encodeHTML(value)
 	}
@@ -914,10 +982,10 @@ func TestPathProofAndFragmentsAcrossConfigs(t *testing.T) {
 			plain, screened := buildScannerPair(t, cfg)
 			plan := screened.getReceiptFragmentPlan()
 			eligible := screened.inertSegmentsFor("x") != nil
-			canProvePath := eligible && plan.minNormalizedMatchLen > 0 && !tc.expectDecline &&
+			provesFragments := eligible && !plan.noGraphs && plan.canaries == nil && !tc.expectDecline
+			canProvePath := provesFragments && plan.minNormalizedMatchLen > 0 &&
 				screened.reassemblyPlan != nil && screened.reassemblyPlan.assembled != nil &&
 				screened.reassemblyPlan.assembled.quiet != nil && screened.reassemblyPlan.assembled.quiet.run <= 11
-			canProveFrag := eligible && !tc.expectDecline
 
 			rng := testrand.New(seed+uint64(idx&0xffff)*2027, 919)
 
@@ -1032,7 +1100,10 @@ func TestPathProofAndFragmentsAcrossConfigs(t *testing.T) {
 			if canProvePath && (pathProved == 0 || pathDirty == 0) {
 				t.Fatalf("config=%s vacuous path corpus: pathProved=%d pathDirty=%d", tc.name, pathProved, pathDirty)
 			}
-			if canProveFrag && (fragProved == 0 && plan.minNormalizedMatchLen > 0 || fragDeclined == 0) {
+			if plan.noGraphs != (tc.name == "custom_many") || plan.noGraphs && fragProved != 0 {
+				t.Fatalf("config=%s noGraphs=%v fragProved=%d", tc.name, plan.noGraphs, fragProved)
+			}
+			if provesFragments && (fragProved == 0 && plan.minNormalizedMatchLen > 0 || fragDeclined == 0) {
 				t.Fatalf("config=%s vacuous fragment corpus: fragProved=%d fragDeclined=%d", tc.name, fragProved, fragDeclined)
 			}
 		})

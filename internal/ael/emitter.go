@@ -31,6 +31,10 @@ const (
 
 var runIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
 
+// ValidRunID reports whether run has the only form an emitter writes. Check a
+// run ID read from evidence before using it in a path.
+func ValidRunID(run string) bool { return runIDPattern.MatchString(run) }
+
 type Activity struct{ Class, ID, Direction string }
 
 type manifest struct {

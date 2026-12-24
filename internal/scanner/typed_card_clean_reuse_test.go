@@ -57,7 +57,7 @@ func TestTypedCardViewCleanReuseParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	awsKey := strings.Join([]string{"AK", "IA", "IOSFODNN7", "EXAMPLE"}, "")
@@ -166,7 +166,7 @@ func TestTypedCardViewCleanReuseRespectsAllowance(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	// Only the card pass finds this card: the value is an encoded string, so
@@ -202,7 +202,7 @@ func TestTypedCardViewCleanReuseCanceled(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	joined, card := typedCardRollingViews(typedCardProse(strings.Fields("quiet rivers and open fields"), 700), map[int]bool{5: true})

@@ -26,7 +26,7 @@ func TestDLPDelta_DifferentialAndAdversarialEdges(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.SecretsFile = secretsPath
-	s, err := New(cfg)
+	s, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -219,7 +219,7 @@ func TestDLPDelta_CardTextCompactionWithRemovedControlsParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	ctx, nextEvent, release := WithStreamSharedDecodes(context.Background())

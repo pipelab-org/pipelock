@@ -605,7 +605,7 @@ func (c *bodyScanCheckpointContext) Err() error {
 func TestRequestBodyCancellationAtSuccessiveScanCheckpoints(t *testing.T) {
 	sc := scanner.MustNew(testScannerConfig())
 	defer sc.Close()
-	const maxCheckpoint = 64
+	const maxCheckpoint = 128
 	cancelledCheckpoints := 0
 	ended := false
 	for checkpoint := int32(1); checkpoint <= maxCheckpoint; checkpoint++ {

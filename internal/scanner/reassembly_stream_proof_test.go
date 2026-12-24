@@ -170,7 +170,7 @@ func testBundledPrefixExpansion(t *testing.T) {
 		}
 		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: tc.name, Regex: tc.expr + tail, Severity: config.SeverityHigh, Action: config.ActionBlock})
 	}
-	sc, fresh := MustNew(cfg), MustNew(cfg)
+	sc, fresh := WithoutTextProofs(MustNew(cfg)), WithoutTextProofs(MustNew(cfg))
 	defer sc.Close()
 	defer fresh.Close()
 	for _, tc := range cases {
@@ -202,7 +202,7 @@ func testBundledGroups(t *testing.T) {
 				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: fmt.Sprintf("Marker %d", i), Regex: pat, Severity: config.SeverityHigh, Action: config.ActionBlock})
 				fmt.Fprintf(&raw, " XY%d%s ", i, strings.Repeat("3", 7))
 			}
-			sc, fresh := MustNew(cfg), MustNew(cfg)
+			sc, fresh := WithoutTextProofs(MustNew(cfg)), WithoutTextProofs(MustNew(cfg))
 			defer sc.Close()
 			defer fresh.Close()
 			const codec = 3
@@ -267,6 +267,7 @@ func testBundledLaneWindows(t *testing.T) {
 	plain := strings.Repeat("~", 9600) + "-" + strings.Repeat("~", 2399)
 	encoded := base64.StdEncoding.EncodeToString([]byte(plain))
 	SyncStreamWindow(ctx, sc, "lane", encoded, "")
+	indexStreamWindows(ctx, t)
 	win, ok := shared.lookupArenaWindowFor(encoded, sc.reassemblyPlan)
 	if !ok {
 		t.Fatal("missing encoded window")
@@ -514,7 +515,7 @@ func testBundledDenseRuns(t *testing.T) {
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = []config.DLPPattern{{Name: "Short run", Regex: `[0-3]{3}`, Severity: config.SeverityHigh, Action: config.ActionBlock}}
-	sc, fresh := MustNew(cfg), MustNew(cfg)
+	sc, fresh := WithoutTextProofs(MustNew(cfg)), WithoutTextProofs(MustNew(cfg))
 	defer sc.Close()
 	defer fresh.Close()
 	ctx, advance, release := WithStreamSharedDecodes(WithInboundDirection(context.Background()))
