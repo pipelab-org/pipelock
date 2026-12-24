@@ -1283,8 +1283,10 @@ class McpScopeRegressionTests(unittest.TestCase):
         self.assertEqual(a & b, {"TestExtractText_SingleTextBlock"})
         self.assertEqual(a | b, set(tree_test_names(root)))
         durations = load_durations()
-        for tree, names in (("mcp", a), ("mcpsub", b)):
-            self.assertLessEqual(set(durations[tree]), names)
+        for tree, names, other in (("mcp", a, b), ("mcpsub", b, a)):
+            # A deleted or renamed test may leave its old weight behind until the
+            # next refresh; a weight from the other scope means misfiled timings.
+            self.assertEqual(set(durations[tree]) & (other - names), set())
             self.assertIn("TestExtractText_SingleTextBlock", durations[tree])
             for lane, count, selector in (("race", TEST_SPLITS[tree], shard_selector),
                                            ("unit", ci_test_packages.UNIT_SPLITS[tree], ci_test_packages.unit_shard_selector)):
