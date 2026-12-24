@@ -4,6 +4,7 @@
 package runtime
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -914,4 +915,48 @@ func TestMCPEgressEvidenceRotationRegistration(t *testing.T) {
 			t.Fatal("rotation started a recorder build after close")
 		}
 	})
+}
+
+// A standalone MCP proxy has no reload, so its stop notice must reach the
+// command's output, name the transport and offer only a restart.
+func TestMCPEgressWriterFaultReachesOperator(t *testing.T) {
+	mode := egressevidence.TransportMCPHTTPListener
+	m := testMCPEvidenceManager(t, mode, t.TempDir())
+	var out bytes.Buffer
+	m.faultW = &out
+	m.active.rec.SetSyncForTest(func(*os.File) error { return errors.New("private storage detail") })
+	site, ok := m.active.reg.Lookup(egressevidence.SiteID(string(mode) + ".tool_dispatch.tool_arguments.normalized.arguments"))
+	if !ok {
+		t.Fatal("arguments site is not registered")
+	}
+	_, err := m.RunPtr().Load().BeforeRotatable(t.Context(), egressevidence.Decision{
+		Version:            egressevidence.ContractVersion,
+		ActionID:           "01990000-0000-7000-8000-000000000011",
+		DecisionID:         "01990000-0000-7000-8000-000000000012",
+		SiteID:             site.ID,
+		Plane:              site.Plane,
+		Transport:          site.Transport,
+		Location:           site.Location,
+		View:               site.View,
+		Boundary:           site.Boundary,
+		Phase:              egressevidence.PhaseIntent,
+		DestinationKind:    egressevidence.DestinationNetwork,
+		DestinationRef:     m.ref,
+		PatternClass:       egressevidence.PatternConfigured,
+		RuleID:             "dlp.examplemarker",
+		FindingDisposition: egressevidence.FindingObserve,
+		PlannedByteForm:    egressevidence.ByteFormOriginal,
+		Authorization:      egressevidence.Authorization{Kind: egressevidence.AuthorizationNone},
+	})
+	if err != nil {
+		t.Fatalf("best-effort admission = %v, want no error", err)
+	}
+	m.awaitFaultReport(time.After(testwait.Deadline(5 * time.Second)))
+	got := out.String()
+	if strings.Count(got, "CRITICAL") != 1 || !strings.Contains(got, string(mode)) || !strings.Contains(got, "no longer recorded") {
+		t.Fatalf("operator output %q, want one notice naming %s", got, mode)
+	}
+	if strings.Contains(got, "reload") || strings.Contains(got, "private") {
+		t.Fatalf("operator output %q offers a reload or leaks storage detail", got)
+	}
 }

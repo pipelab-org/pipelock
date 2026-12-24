@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"maps"
 	"net/http"
 	"net/url"
 	"sort"
@@ -274,6 +275,12 @@ type mcpFinding struct {
 type mcpPending struct {
 	ticket *egresswriter.Pending
 	form   ee.ByteForm
+	run    *egresswriter.Run
+}
+
+type intentResult struct {
+	ticket *egresswriter.Pending
+	err    error
 }
 
 // A tracker belongs to one message or to its deferred release callback.
@@ -289,8 +296,9 @@ type mcpEgressTracker struct {
 	findings                                            []mcpFinding
 	pending                                             []mcpPending
 	incomplete, transformed, redacted, admitted, closed bool
-	// cancelled is set when admit refused only because the caller ended
-	// before any durable append began. It is not an evidence failure.
+	// A cancelled send may still have one intent settling on the writer's
+	// budget. Keep its run pinned until any late ticket is closed unsent.
+	late      <-chan intentResult
 	cancelled bool
 }
 
@@ -608,12 +616,31 @@ func (t *mcpEgressTracker) before(ctx context.Context, d ee.Decision, cancelSafe
 			err    error
 		)
 		if cancelSafe {
-			ticket, err = t.run.BeforeRotatableCancelable(ctx, d)
+			if ctx == nil || ctx.Done() == nil {
+				ticket, err = t.run.BeforeRotatableCancelable(ctx, d)
+			} else {
+				run := t.run
+				done := make(chan intentResult, 1)
+				go func() {
+					p, e := run.BeforeRotatableCancelable(ctx, d)
+					done <- intentResult{p, e}
+				}()
+				select {
+				case res := <-done:
+					ticket, err = res.ticket, res.err
+				case <-ctx.Done():
+					t.late = done
+					return false, true
+				}
+			}
 		} else {
 			ticket, err = t.run.BeforeRotatable(ctx, d)
 		}
 		if ticket != nil && err == nil {
-			t.pending = append(t.pending, mcpPending{ticket, d.PlannedByteForm})
+			t.pending = append(t.pending, mcpPending{ticket, d.PlannedByteForm, t.run})
+			if cancelSafe && ctx != nil && ctx.Err() != nil {
+				return false, true
+			}
 			return true, false
 		}
 		if cancelSafe && err != nil && ctx != nil && ctx.Err() != nil && errors.Is(err, ctx.Err()) {
@@ -748,12 +775,30 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 			r.Interrupt()
 		}
 	}
-	pending := t.pending
-	releases := make([]func(), 0, len(t.pins))
-	for _, release := range t.pins {
-		releases = append(releases, release)
-	}
+	pending, late := t.pending, t.late
+	pins, lateRun := maps.Clone(t.pins), t.run
 	finalize := func() {
+		// Intents settle oldest run first, and each run is released once its
+		// own are settled. A replacement can't hold back the run it replaced.
+		left := make(map[*egresswriter.Run]int, len(pins))
+		for _, p := range pending {
+			left[p.run]++
+		}
+		if late != nil {
+			left[lateRun]++
+		}
+		settled := func(run *egresswriter.Run) {
+			left[run]--
+			if release := pins[run]; release != nil && left[run] <= 0 {
+				delete(pins, run)
+				release()
+			}
+		}
+		for run := range pins {
+			if left[run] == 0 {
+				settled(run)
+			}
+		}
 		for _, p := range pending {
 			out := ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone}
 			if written {
@@ -764,10 +809,21 @@ func (t *mcpEgressTracker) finishWithin(wait <-chan struct{}, attempted, written
 				out.ByteForm = ee.ByteFormUnknown
 			}
 			_ = p.ticket.Finish(context.Background(), out)
+			settled(p.run)
 		}
-		for _, release := range releases {
-			release()
+		if late == nil {
+			return
 		}
+		if res := <-late; res.ticket != nil {
+			_ = res.ticket.Finish(context.Background(), ee.Outcome{Release: ee.ReleaseNone, ByteForm: ee.ByteFormNone})
+		}
+		settled(lateRun)
+	}
+	if late != nil || t.cancelled {
+		// The caller is gone and nothing was sent. Settle in the background;
+		// the run stays pinned until every outcome is written.
+		go finalize()
+		return
 	}
 	if wait == nil || len(pending) == 0 {
 		finalize()

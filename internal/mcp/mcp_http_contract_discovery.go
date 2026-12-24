@@ -342,9 +342,8 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		}
 		if !discEvidence.outgoingHeaders(req, discScanner) {
 			if discEvidence.cancelled {
-				// The acquisition ended before any evidence append began. That
-				// is the caller's deadline or cancellation, not a persistence
-				// failure, so report it as such. Nothing was sent.
+				// The acquisition ended before dispatch. A late intent settles
+				// as unsent. Report the acquisition error.
 				if err := ctx.Err(); err != nil {
 					return nil, err
 				}

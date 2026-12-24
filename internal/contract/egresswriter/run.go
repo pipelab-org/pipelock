@@ -271,11 +271,11 @@ func (r *Run) BeforeRotatable(ctx context.Context, d egressevidence.Decision) (*
 // cancelled before the writer's append execution starts, while the call still
 // waits for admission. A writer queue timeout always interrupts the run, even
 // when the caller cancels later. Once Writer.Write has started its background
-// append (authorization, signing and storage), cancellation still quarantines
-// the writer and interrupts the run, because the writer allows a single
-// in-flight append and cannot tell whether that record became durable. Callers
-// must still refuse the protected action on any non-nil error, or call
-// Interrupt if they proceed without a receipt.
+// append (authorization, signing and storage), cancellation no longer applies:
+// the call waits for the append, bounded by the writer's timeout, and returns a
+// ticket when the record is confirmed. Callers must still refuse the protected
+// action on any non-nil error, or call Interrupt if they proceed without a
+// receipt.
 func (r *Run) BeforeRotatableCancelable(ctx context.Context, d egressevidence.Decision) (*Pending, error) {
 	return r.before(ctx, d, beforeOptions{interruptOnCapacity: false, interruptOnCancel: false})
 }
@@ -347,8 +347,9 @@ func queueExpiry(ctx, wait context.Context) error {
 }
 
 // Queue admission and durable confirmation each have a bounded wait.
-// The caller's deadline still caps both. Writer.Write starts its own timer
-// only after admission, so contention cannot consume its storage budget.
+// The caller's deadline still caps the queue wait, but not an append that has
+// started. Writer.Write starts its own timer only after admission, so
+// contention cannot consume its storage budget.
 func (r *Run) write(ctx context.Context, d egressevidence.Decision) error {
 	if ctx == nil {
 		return ErrWriterUnavailable
