@@ -1,0 +1,92 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"context"
+
+	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
+)
+
+// injectionEmptyViews finds the decoded views that add nothing to an outbound
+// walk. "status=204" contains an escape, so a long log decodes into thousands
+// of short runs. Each would take one of the walk's candidate slots, although
+// decoding it further gives nothing and no pattern matches it.
+//
+// A view adds nothing when no pattern matches it or any view decoded from it, and
+// the walk would inspect them all. That is decided by the walk's own expansion
+// step, so it holds whatever slots are left. A view that reaches any limit of the
+// walk or may hold compressed data is not decided here. It is admitted, charged
+// and refused as before.
+type injectionEmptyViews struct {
+	ctx context.Context
+	// unmatched proves that no pattern matches a text.
+	unmatched func(string) bool
+	// known holds the views decided before. A later copy of one adds nothing,
+	// however deep it is: like the views in the queue, it was visited.
+	known map[string]struct{}
+	// unchecked counts the bytes read since the scan was last seen to go on.
+	unchecked int
+}
+
+const (
+	// Longer views share their lines with later ones in the walk's storage,
+	// which its byte charge depends on, so they always take part in it.
+	injectionEmptyMaxView = injectionLineMinView
+	// injectionEmptyWork bounds the bytes one proof expands, as a multiple of
+	// the view. An ordinary run ends after one or two steps.
+	injectionEmptyWork = 8
+)
+
+// addsNothing reports that a view decoded from parent need not be admitted.
+func (e *injectionEmptyViews) addsNothing(parent, view injectionDecodeView) bool {
+	if len(view.text) >= injectionEmptyMaxView {
+		return false
+	}
+	// The walk looks between the views it admits. A long text may have
+	// thousands of others in between.
+	if e.unchecked += len(view.text); e.unchecked >= responseBodyContextCheckBytes {
+		if e.ctx.Err() != nil {
+			return false
+		}
+		e.unchecked = 0
+	}
+	work := injectionEmptyWork * len(view.text)
+	return e.empty(view.childOf(parent), &work)
+}
+
+func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
+	if _, ok := e.known[view.text]; ok {
+		return true
+	}
+	if view.depth > responseDecodeMaxDepth || len(view.text) > *work || fileinspect.PrefixKind([]byte(view.text)) != "" {
+		return false
+	}
+	*work -= len(view.text)
+	// This includes a view the pass before this walk has matched: a copy with
+	// another label may follow, whose finding is reported under that label.
+	if !e.unmatched(view.text) {
+		return false
+	}
+	// Whether a compressed carrier is read depends on the text around it.
+	probe := compressionWalk{ctx: context.Background(), source: &compressionSourceRef{text: view.text}}
+	children, outcome := expandResponseDecodeStep(context.Background(), view.text, responseDecodeStepOptions{
+		applied: view.applied, additionalInjection: true, recoverQP: true, compression: &probe,
+	})
+	if outcome.Truncated || probe.touched || probe.issue.kind != "" {
+		return false
+	}
+	for _, child := range children {
+		if child.text != "" && !e.empty(child.childOf(view), work) {
+			return false
+		}
+	}
+	if len(e.known) < maxDecodeCandidates {
+		if e.known == nil {
+			e.known = make(map[string]struct{})
+		}
+		e.known[view.text] = struct{}{}
+	}
+	return true
+}

@@ -180,6 +180,9 @@ type responseDecodeStepOptions struct {
 	includeMatchingUnicode bool
 	recoverQP              bool
 	withSpans              bool
+	// addsNothing reports a legacy view the caller has no use for. It takes
+	// none of the step's allowance.
+	addsNothing func(injectionDecodeView) bool
 }
 
 type responseDecodeStepOutcome struct {
@@ -212,7 +215,11 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 		if _, exists := seen[view.text]; view.text == "" || exists {
 			return
 		}
-		if len(views)-firstLegacy >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes-used {
+		full := len(views)-firstLegacy >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes-used
+		if full && legacyTruncated || options.addsNothing != nil && options.addsNothing(view) {
+			return
+		}
+		if full {
 			legacyTruncated = true
 			return
 		}

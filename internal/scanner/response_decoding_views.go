@@ -67,6 +67,24 @@ type injectionDecodeView struct {
 	proof       responseDeltaProof
 }
 
+// childOf places a view the expansion of parent produced within its lineage.
+func (v injectionDecodeView) childOf(parent injectionDecodeView) injectionDecodeView {
+	v.depth = parent.depth + 1
+	if v.label == "" {
+		// A legacy payload is new text. Transforms run again; the
+		// inherited label is provenance for the coordinates only.
+		v.applied = ""
+		v.label = parent.label
+		if v.label == "" && v.depth > responseDecodeMaxDepth {
+			v.label = injectionDeepLegacyLabel
+		}
+	} else {
+		v.applied = spanViewLabel(v.label, parent.applied)
+		v.label = spanViewLabel(v.label, parent.label)
+	}
+	return v
+}
+
 // coveredByLegacyPass reports whether the historical depth-first pass already
 // inspected this view directly. Only all-legacy lineages within its depth cap
 // are covered; deeper admitted views must be inspected by the visitor.
@@ -96,6 +114,9 @@ type injectionWalkOptions struct {
 	screen               *responseScreenWork
 	includeLegacyCovered bool
 	onNestingDerive      func(index, bytes int)
+	// unmatched proves that no pattern matches a text. With it, the walk
+	// leaves out the short views that add nothing.
+	unmatched func(string) bool
 }
 
 func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, options injectionWalkOptions) (out ResponseScanResult) {
@@ -152,6 +173,12 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		}
 	}()
 	var err error
+	if outbound && screen.screen != nil && !IsBlankInjectionView(content) {
+		options.unmatched = func(text string) bool {
+			verdict := screen.verdict(exciseVerifiedImageDataURLs(text), false)
+			return verdict.clean()
+		}
+	}
 	walk, err = runInjectionWalk(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
 		// A previous warning must not end outbound inspection before the
 		// walk discovers a wrapper that cannot be read.
@@ -260,6 +287,9 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
 	}
+	if options.unmatched != nil {
+		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
+	}
 	if stop, err := w.expand(ctx, 0, false); stop || err != nil {
 		w.incomplete = w.incomplete || w.pending > 0
 		return w, err
@@ -288,6 +318,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 
 type injectionWalk struct {
 	compression          compressionWalk
+	empty                *injectionEmptyViews // nil admits every view
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -442,10 +473,14 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	// charge every round against the walk's nesting-work cap.
 	// The queue owns ordinary cancellation checkpoints. Only the wrapper
 	// reader gets the live context during expansion.
-	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
+	options := responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true,
 		compression: &w.compression, workSpent: w.expanded, usedSlots: len(w.queue.views),
-	})
+	}
+	if w.empty != nil {
+		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
+	}
+	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, options)
 	w.incomplete = w.incomplete || outcome.Truncated
 	var parentNest injectionParentNesting
 	for i, view := range views {
@@ -631,19 +666,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		// matcher can still skip unchanged bytes against a proven parent.
 		alignment, aligned = queue.align(head, parent, view), true
 	}
-	view.depth = parent.depth + 1
-	if view.label == "" {
-		// A legacy payload is new text. Transforms run again; the
-		// inherited label is provenance for the coordinates only.
-		view.applied = ""
-		view.label = parent.label
-		if view.label == "" && view.depth > responseDecodeMaxDepth {
-			view.label = injectionDeepLegacyLabel
-		}
-	} else {
-		view.applied = spanViewLabel(view.label, parent.applied)
-		view.label = spanViewLabel(view.label, parent.label)
-	}
+	view = view.childOf(parent)
 	stored.lineage = head
 	queue.add(stored, view, digest)
 	if charge {
