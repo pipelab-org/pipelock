@@ -1098,6 +1098,11 @@ func TestFragmentBuffer_SinglePassAndCardWhitespaceParity(t *testing.T) {
 	})
 
 	t.Run("double_base64_split_card_detected_end_to_end", func(t *testing.T) {
+		// The odd last character makes this invalid base64. Only recovery for known
+		// values decodes it, so the scanner needs to know one.
+		t.Setenv("FRAGMENT_TEST_KNOWN_VALUE", "Zq7Rk2"+"Vw9Lm4Xc8Tb3Nd6")
+		sc := testFragmentScanner()
+		t.Cleanup(sc.Close)
 		fb := NewFragmentBuffer(65536, 1000, testWindowSecs)
 		t.Cleanup(fb.Close)
 		inner := base64.StdEncoding.EncodeToString([]byte(card))
