@@ -39,7 +39,7 @@ The full chain checks:
 
 Exit code 0 = every check passed. Non-zero = at least one check failed.`,
 		Args: exactOneArg,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			verify := playground.VerifyRun
 			if archive {
 				verify = playground.VerifyArchivedReplay
@@ -84,7 +84,7 @@ Exit code 0 = every check passed. Non-zero = at least one check failed.`,
 				return nil
 			}
 			return cliutil.ExitCodeError(1, fmt.Errorf("VERIFY FAILED: one or more checks did not pass"))
-		},
+		}),
 	}
 	cmd.Flags().StringVar(&orchKey, "orchestrator-key", playground.PublishedOrchestratorPubKeyHex, "hex-encoded orchestrator Ed25519 public key (trust root)")
 	cmd.Flags().BoolVar(&jsonMode, "json", false, "emit machine-readable JSON output")

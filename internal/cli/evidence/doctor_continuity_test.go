@@ -180,3 +180,17 @@ func TestEvidenceDoctorContinuityIncompleteIsNotHealthy(t *testing.T) {
 		t.Fatalf("an unreadable directory must yield an incomplete continuity result: %+v", got)
 	}
 }
+
+func TestEvidenceDoctorAcceptsTheWorkingDirectory(t *testing.T) {
+	dir := t.TempDir()
+	runDoctorChain(t, dir, doctorKey(t), 2)
+	t.Chdir(dir)
+	want, err := runDoctorCmd(t, dir)
+	if err != nil {
+		t.Fatalf("full path: %v\n%s", err, want)
+	}
+	got, err := runDoctorCmd(t, ".")
+	if err != nil || got != want {
+		t.Fatalf("working directory: %v\ngot  %s\nwant %s", err, got, want)
+	}
+}

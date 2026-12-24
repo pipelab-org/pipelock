@@ -141,7 +141,7 @@ Examples:
 			}
 			return validateReceiptSourceArgs(args, chainDir)
 		},
-		RunE: func(cmd *cobra.Command, args []string) (retErr error) {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) (retErr error) {
 			if chainDir == "" && locationID != "" {
 				return configError(errors.New("--location requires --chain"))
 			}
@@ -422,7 +422,7 @@ Examples:
 			// Single receipt JSON file: a lone receipt has no chain to walk,
 			// so it verifies against the first supplied key (or its own).
 			return outputResult(out, verifySingleReceiptDetailed(out, path, firstOrEmpty(trustedKeys), verifyOpts))
-		},
+		}),
 	}
 
 	cmd.Flags().StringArrayVar(&expectedKeys, "key", nil, "trusted signer public key (hex or file path); repeat for rotated chains")
@@ -2385,7 +2385,7 @@ Examples:
 		Args: func(_ *cobra.Command, args []string) error {
 			return validateReceiptSourceArgs(args, chainDir)
 		},
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			if len(expectedKeys) == 0 {
 				return fmt.Errorf("--key is required: transcript roots must be verified against a trusted signer key")
 			}
@@ -2400,6 +2400,7 @@ Examples:
 			var label string
 			var receipts []receipt.Receipt
 			if chainDir != "" {
+				chainDir = cliutil.OperatorPath(chainDir)
 				if err := refuseTranscriptRootV3(chainDir, true); err != nil {
 					return err
 				}
@@ -2460,7 +2461,7 @@ Examples:
 			_, _ = fmt.Fprintf(out, "  Start:         %s\n", root.StartTime.Format("2006-01-02T15:04:05Z"))
 			_, _ = fmt.Fprintf(out, "  End:           %s\n", root.EndTime.Format("2006-01-02T15:04:05Z"))
 			return outputResult(out, nil)
-		},
+		}),
 	}
 
 	cmd.Flags().StringArrayVar(&expectedKeys, "key", nil, "trusted signer public key (hex or file path); repeat for rotated chains")

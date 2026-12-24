@@ -23,14 +23,14 @@ func newV3Cmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "v3 [flags] PATH...",
 		Short: "Verify v3 receipt evidence and write canonical JSON",
-		RunE: func(cmd *cobra.Command, paths []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, paths []string) error {
 			err := runV3(cmd, paths, caller, claims, output)
 			var status *cliutil.ExitError
 			if errors.As(err, &status) {
 				return status
 			}
 			return cliutil.ExitCodeError(cliutil.ExitConfig, err)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(func(_ *cobra.Command, err error) error {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, err)
