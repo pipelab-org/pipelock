@@ -251,7 +251,11 @@ func TestHTTPClient_SendMessage_ClientErrorReply(t *testing.T) {
 			}
 			want := tt.body
 			if !tt.wantReply {
-				want = string(sanitizedClientErrorReply(json.RawMessage(requestIDOf(tt.request))))
+				message := UpstreamRequestFailedMessage
+				if tt.status == http.StatusUnauthorized {
+					message = "pipelock: upstream error: " + string(errUpstreamSignIn)
+				}
+				want = string(sanitizedClientErrorReply(json.RawMessage(requestIDOf(tt.request)), message))
 			}
 			if string(msg) != want {
 				t.Fatalf("reply = %q, want %q", msg, want)
@@ -394,16 +398,22 @@ func TestSanitizedClientErrorReplyMatchesEncoder(t *testing.T) {
 				Code    int    `json:"code"`
 				Message string `json:"message"`
 			}
-			want, err := json.Marshal(struct {
-				JSONRPC string          `json:"jsonrpc"`
-				ID      json.RawMessage `json:"id"`
-				Error   rpcErr          `json:"error"`
-			}{"2.0", json.RawMessage(id), rpcErr{-32003, UpstreamRequestFailedMessage}})
-			if err != nil {
-				t.Fatal(err)
-			}
-			if got := sanitizedClientErrorReply(json.RawMessage(id)); string(got) != string(want) {
-				t.Fatalf("composed %s, encoder %s", got, want)
+			for _, message := range []string{
+				UpstreamRequestFailedMessage,
+				"pipelock: upstream error: " + string(errUpstreamSignIn),
+				"pipelock: upstream error: " + string(errUpstreamPermission),
+			} {
+				want, err := json.Marshal(struct {
+					JSONRPC string          `json:"jsonrpc"`
+					ID      json.RawMessage `json:"id"`
+					Error   rpcErr          `json:"error"`
+				}{"2.0", json.RawMessage(id), rpcErr{-32003, message}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if got := sanitizedClientErrorReply(json.RawMessage(id), message); string(got) != string(want) {
+					t.Fatalf("composed %s, encoder %s", got, want)
+				}
 			}
 		})
 	}
@@ -419,5 +429,83 @@ func TestClientErrorReaderReportsBrokenReadAsIncomplete(t *testing.T) {
 	msg, err := r.ReadMessage()
 	if !errors.Is(err, ErrIncompleteResponse) || msg != nil {
 		t.Fatalf("ReadMessage = (%q, %v), want ErrIncompleteResponse and no message", msg, err)
+	}
+}
+
+func TestAuthRefusalUsesChallengePresenceOnly(t *testing.T) {
+	realm := "secret-realm"
+	header := http.Header{}
+	header.Add("WWW-Authenticate", " \t")
+	header.Add("WWW-Authenticate", `Bearer realm="`+realm+`"`)
+	got := authRefusal(&http.Response{StatusCode: http.StatusForbidden, Header: header})
+	if got == nil || !strings.Contains(got.Error(), "other permissions") || strings.Contains(got.Error(), realm) {
+		t.Fatalf("later challenge = %v", got)
+	}
+	blank := authRefusal(&http.Response{StatusCode: http.StatusForbidden, Header: http.Header{"Www-Authenticate": {" \t"}}})
+	if blank != nil {
+		t.Fatalf("blank challenge = %v", blank)
+	}
+	signIn := authRefusal(&http.Response{StatusCode: http.StatusUnauthorized, Header: header})
+	if signIn == nil || !strings.Contains(signIn.Error(), "--header-file") || strings.Contains(signIn.Error(), realm) {
+		t.Fatalf("401 = %v", signIn)
+	}
+}
+
+func TestHTTPClient_OnAuthRefusalSeesOnlyFixedText(t *testing.T) {
+	const leak = "upstream-body-must-stay-out"
+	relayed := `{"jsonrpc":"2.0","id":7,"error":{"code":-32601,"message":"` + leak + `"}}`
+	tests := []struct {
+		name, contentType, body string
+		status                  int
+		challenge, relay        bool
+		want                    string
+	}{
+		{name: "401 unusable JSON", contentType: "application/json", body: `{"error":"` + leak + `"}`, status: http.StatusUnauthorized, challenge: true, want: string(errUpstreamSignIn)},
+		{name: "403 unusable JSON", contentType: "application/json", body: `{}`, status: http.StatusForbidden, challenge: true, want: string(errUpstreamPermission)},
+		{name: "401 relayed JSON-RPC", contentType: "application/json", body: relayed, status: http.StatusUnauthorized, challenge: true, relay: true},
+		{name: "400 unusable JSON", contentType: "application/json", body: `{"error":"` + leak + `"}`, status: http.StatusBadRequest},
+		{name: "401 plain text", contentType: "text/plain", body: leak, status: http.StatusUnauthorized, want: string(errUpstreamSignIn)},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", tt.contentType)
+				if tt.challenge {
+					w.Header().Set("WWW-Authenticate", `Bearer realm="`+leak+`"`)
+				}
+				w.WriteHeader(tt.status)
+				_, _ = w.Write([]byte(tt.body))
+			}))
+			defer srv.Close()
+			var noted []string
+			reader, err := NewHTTPClient(srv.URL, nil).SendMessageWithOptions(context.Background(), []byte(`{"jsonrpc":"2.0","id":7,"method":"tools/list"}`), HTTPMessageOptions{
+				OnAuthRefusal: func(explanation string) { noted = append(noted, explanation) },
+			})
+			if tt.contentType != "application/json" {
+				if err == nil || err.Error() != tt.want || len(noted) != 0 || strings.Contains(err.Error(), leak) {
+					t.Fatalf("error = %v, noted = %q", err, noted)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("SendMessage: %v", err)
+			}
+			msg, readErr := reader.ReadMessage()
+			if readErr != nil {
+				t.Fatalf("ReadMessage: %v", readErr)
+			}
+			if !tt.relay && strings.Contains(string(msg), leak) {
+				t.Fatalf("upstream body reached the reply: %s", msg)
+			}
+			if tt.relay && !strings.Contains(string(msg), leak) {
+				t.Fatalf("JSON-RPC error was replaced: %s", msg)
+			}
+			switch {
+			case tt.want == "" && len(noted) != 0:
+				t.Fatalf("noted %q for a reply that keeps the upstream body or a generic error", noted)
+			case tt.want != "" && (len(noted) != 1 || noted[0] != tt.want || strings.Contains(noted[0], leak)):
+				t.Fatalf("noted %q, want %q", noted, tt.want)
+			}
+		})
 	}
 }

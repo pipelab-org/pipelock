@@ -16,14 +16,20 @@ import (
 // it is an empty regular file, so it can never carry evidence bytes).
 const AppendLockFileName = ".append.lock"
 
+// defaultAppendLockWait keeps a request from waiting long on another writer.
+const defaultAppendLockWait = time.Second
+
 var errAppendLockBusy = errors.New("evidence append lock busy")
 
 // ErrAppendLockTimeout means receipt persistence could not acquire its append
 // lock within the bounded wait. Callers must handle it as a persistence failure.
 var ErrAppendLockTimeout = errors.New("evidence append lock timed out")
 
-func waitAppendLock(f *os.File) error {
-	timer := time.NewTimer(time.Second)
+func waitAppendLock(f *os.File, wait time.Duration) error {
+	if wait <= 0 {
+		wait = defaultAppendLockWait
+	}
+	timer := time.NewTimer(wait)
 	defer timer.Stop()
 	ticker := time.NewTicker(5 * time.Millisecond)
 	defer ticker.Stop()
@@ -46,7 +52,7 @@ func waitAppendLock(f *os.File) error {
 // This lock contains no evidence or recovery metadata.
 // One stable inode per directory bounds lock files across run sessions and
 // rotations. Never unlink on unlock: waiters must lock the same inode.
-func acquireAppendLock(dir string) (func(), error) {
+func acquireAppendLock(dir string, wait time.Duration) (func(), error) {
 	path := filepath.Join(filepath.Clean(dir), AppendLockFileName)
 	f, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_RDWR|evidenceReadNoFollowFlag, filePermissions)
 	if err != nil {
@@ -61,7 +67,7 @@ func acquireAppendLock(dir string) (func(), error) {
 		_ = f.Close()
 		return nil, fmt.Errorf("evidence append lock is not a regular file")
 	}
-	if err := waitAppendLock(f); err != nil {
+	if err := waitAppendLock(f, wait); err != nil {
 		_ = f.Close()
 		return nil, fmt.Errorf("acquire evidence append lock: %w", err)
 	}
@@ -82,7 +88,7 @@ func (r *Recorder) InspectSession(_ string, inspect func() error) error {
 	}
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	unlock, err := acquireAppendLock(r.cfg.Dir)
+	unlock, err := acquireAppendLock(r.cfg.Dir, r.cfg.AppendLockWait)
 	if err != nil {
 		return err
 	}

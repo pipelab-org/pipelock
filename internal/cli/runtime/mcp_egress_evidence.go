@@ -248,6 +248,7 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		SignCheckpoints:   m.signCheckpoints,
 		MaxEntriesPerFile: m.maxEntries,
 		FileMode:          m.fileMode,
+		AppendLockWait:    egressLockWait(cfg.FlightRecorder.RequireReceipts),
 	}
 	rec, err := recorder.NewWithScanner(recCfg, sc, m.privKey)
 	if err != nil {
