@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/binary"
+	"fmt"
 	"hash/crc32"
 	"math/rand/v2"
 	"mime/multipart"
@@ -163,57 +164,71 @@ func TestMediaUploadStillFindsCredentials(t *testing.T) {
 	}
 }
 
-func TestBodyDLPJoinView(t *testing.T) {
-	noise := string(mediaMP4(8 * bodyDLPJoinEdgeBytes))
-	run := strings.Repeat("QUJD", bodyDLPJoinEdgeBytes/2)
-	for _, tt := range []struct {
-		name, text string
-		whole      bool
-	}{
-		{"text stays whole", strings.Repeat("ordinary prose. ", bodyDLPJoinEdgeBytes), true},
-		{"small binary stays whole", noise[:4*bodyDLPJoinEdgeBytes], true},
-		{"large binary keeps its edges", noise, false},
-		{"encoded runs at the edges stay whole", run + noise + run, false},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			got := bodyDLPJoinView(tt.text)
-			if (got == tt.text) != tt.whole {
-				t.Fatalf("kept %d of %d bytes, want whole=%v", len(got), len(tt.text), tt.whole)
-			}
-			if tt.whole {
-				return
-			}
-			if !strings.HasPrefix(tt.text, got[:bodyDLPJoinEdgeBytes]) || !strings.HasSuffix(tt.text, got[len(got)-bodyDLPJoinEdgeBytes:]) {
-				t.Fatal("an edge changed")
-			}
-			if strings.HasPrefix(tt.text, run) && (!strings.HasPrefix(got, run) || !strings.HasSuffix(got, run)) {
-				t.Fatal("an encoded run at an edge was divided")
-			}
-		})
-	}
-}
-
-// A value split between a form field and the start or end of a large file is
-// still joined, although the file's interior is left out of that view.
-func TestMediaUploadJoinFindsSplitCredential(t *testing.T) {
-	cfg := mediaUploadConfig(t, "balanced.yaml")
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
+// A value or phrase split between a form field and the start or end of a large
+// file is found through the production joins, although the file's interior is
+// left out of those views.
+func TestMediaUploadFindsSplitsAcrossFields(t *testing.T) {
 	key := "AKIA" + "Q3EGRZ7NWPXK5T2M"
-	noise := string(mediaSamples(6*bodyDLPJoinEdgeBytes, 3))
-	// The joined view sorts fields, so the prefix decides which comes first.
-	fields := []string{" " + key[:12], key[12:] + "\x80" + noise}
-	if !slices.IsSorted(fields) {
-		t.Fatal("fixture fields are not in join order")
-	}
-	view := bodyDLPJoinView(fields[1])
-	if view == fields[1] {
-		t.Fatal("fixture field was not reduced")
-	}
-	whole := sc.ScanTextForDLP(t.Context(), strings.Join(fields, bodyDLPJoinSeparator))
-	reduced := sc.ScanTextForDLP(t.Context(), strings.Join([]string{fields[0], view}, bodyDLPJoinSeparator))
-	if got, want := dlpMatchNames(reduced.Matches), dlpMatchNames(whole.Matches); len(want) == 0 || !slices.Equal(got, want) {
-		t.Fatalf("reduced join found %v, whole join %v", got, want)
+	words := strings.SplitAfterN(testInjectionPayload, " ", 3)
+	first, rest := words[0]+words[1], words[2]
+	noise := string(mediaSamples(400<<10, 3))
+	sigV4Route := []config.RequestBodySigV4CredentialRoute{{
+		Host: "files.vendor.example", Path: "/upload", Methods: []string{http.MethodPost}, ContentTypes: []string{"multipart/form-data"},
+		Owner: "test", Reason: "test", Expires: "2099-01-01",
+	}}
+	for _, tt := range []struct {
+		name          string
+		before, after string
+		file          string
+		injection     bool
+	}{
+		// The joined DLP view sorts fields, so leading bytes set the order.
+		{name: "key into the file", before: "\x01 " + key[:12], file: key[12:] + "\x80" + noise},
+		{name: "key out of the file", file: "\x01" + noise + " " + key[:12], after: key[12:]},
+		{name: "phrase into the file", before: first, file: rest + "\x80" + noise, injection: true},
+		{name: "phrase out of the file", file: "\x01" + noise + "\x00 " + first, after: rest, injection: true},
+	} {
+		for _, routed := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/sigv4 route %v", tt.name, routed), func(t *testing.T) {
+				t.Parallel()
+				cfg := mediaUploadConfig(t, "balanced.yaml")
+				sc := scanner.MustNew(cfg)
+				t.Cleanup(sc.Close)
+				var body bytes.Buffer
+				w := multipart.NewWriter(&body)
+				write := func(name, value string) {
+					if value == "" {
+						return
+					}
+					if err := w.WriteField(name, value); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// Names sort last, so none falls between the two halves.
+				write("z1", tt.before)
+				write("z2", tt.file)
+				write("z3", tt.after)
+				if err := w.Close(); err != nil {
+					t.Fatal(err)
+				}
+				req := BodyScanRequest{
+					Body: &body, Method: http.MethodPost, Scheme: "https", ContentType: w.FormDataContentType(),
+					MaxBytes: cfg.RequestBodyScanning.MaxBodyBytes, Scanner: sc, Host: "files.vendor.example",
+					Path: "/upload", EntropyRoutePath: "/upload", Action: config.ActionBlock,
+				}
+				if routed {
+					req.SigV4CredentialRoutes = sigV4Route
+				}
+				_, result := scanRequestBody(t.Context(), req)
+				found := len(result.InjectionMatches) > 0
+				if !tt.injection {
+					found = slices.ContainsFunc(result.DLPMatches, func(m scanner.TextDLPMatch) bool { return !m.IsInspectionLimit() })
+				}
+				if result.Clean || !found {
+					t.Fatalf("split value not found: clean=%v dlp=%v injection=%v error=%q", result.Clean, dlpMatchNames(result.DLPMatches), responseMatchNames(result.InjectionMatches), result.ScanError)
+				}
+			})
+		}
 	}
 }
 

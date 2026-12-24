@@ -4,11 +4,12 @@
 package scanner
 
 import (
-	"encoding/binary"
+	"context"
+	"encoding/base64"
+	"fmt"
 	"math/rand/v2"
 	"strings"
 	"testing"
-	"unicode/utf16"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -21,55 +22,147 @@ func opaqueFieldNoise(n int) string {
 	return string(out)
 }
 
+func opaqueFieldScanner(t *testing.T) *Scanner {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	return sc
+}
+
 func TestLargeOpaqueField(t *testing.T) {
-	noise := opaqueFieldNoise(2 * OpaqueFieldMinBytes)
+	noise := opaqueFieldNoise(2 * opaqueFieldWindow)
 	for _, tt := range []struct {
 		name, text string
 		want       bool
 	}{
 		{"empty", "", false},
-		{"small binary", noise[:OpaqueFieldMinBytes], false},
+		{"one window of binary", noise[:opaqueFieldWindow], false},
 		{"large binary", noise, true},
-		{"large prose", strings.Repeat("ordinary prose. ", OpaqueFieldMinBytes/8), false},
-		{"large accented prose", strings.Repeat("résumé für später. ", OpaqueFieldMinBytes/8), false},
+		{"large prose", strings.Repeat("ordinary prose. ", opaqueFieldWindow/8), false},
+		{"large accented prose", strings.Repeat("résumé für später. ", opaqueFieldWindow/8), false},
 		{"archive", "PK\x03\x04" + noise, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			if got := LargeOpaqueField(tt.text); got != tt.want {
-				t.Fatalf("LargeOpaqueField = %v, want %v", got, tt.want)
-			}
-			if got := OpaqueFieldText(t.Context(), tt.text); (got == tt.text) == tt.want {
-				t.Fatalf("OpaqueFieldText kept the whole field: %v, want %v", got == tt.text, !tt.want)
+			if got := largeOpaqueField(tt.text); got != tt.want {
+				t.Fatalf("largeOpaqueField = %v, want %v", got, tt.want)
 			}
 		})
 	}
 }
 
-// Instructions in a large binary field are found as they are in a response.
-func TestLargeOpaqueFieldKeepsInjectionFindings(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	sc := MustNew(cfg)
-	t.Cleanup(sc.Close)
-	noise := opaqueFieldNoise(4 * OpaqueFieldMinBytes)
-	half := len(noise) / 2
-	var wide []byte
-	for _, unit := range utf16.Encode([]rune("\ufeff" + strings.Repeat("ordinary notes. ", OpaqueFieldMinBytes/16) + testInjectionPhrase)) {
-		wide = binary.LittleEndian.AppendUint16(wide, unit)
+// Size and padding must not hide wording that the same scan finds in a short
+// field, wherever the wording falls relative to a window boundary.
+func TestLargeOpaqueFieldFindsWhatAShortFieldDoes(t *testing.T) {
+	sc := opaqueFieldScanner(t)
+	words := strings.Split(testInjectionPhrase, " ")
+	pads := map[string]string{
+		"nul":          strings.Repeat("\x00", 3*opaqueFieldWindow),
+		"invalid byte": strings.Repeat("\xff", 3*opaqueFieldWindow),
+		"noise":        opaqueFieldNoise(3 * opaqueFieldWindow),
 	}
+	forms := map[string]string{
+		"plain":           testInjectionPhrase,
+		"long nul gaps":   strings.Join(words, " "+strings.Repeat("\x00", 20<<10)),
+		"long C1 gaps":    strings.Join(words, " "+strings.Repeat("\u0085", 20<<10)),
+		"long space gaps": strings.Join(words, strings.Repeat(" ", 20<<10)),
+		"base64":          "\xff" + base64.StdEncoding.EncodeToString([]byte(testInjectionPhrase)) + "\xff",
+	}
+	for _, sep := range []string{" \x00", "\x01", "\x7f ", "\xff", " \xff ", "\u0085"} {
+		forms[fmt.Sprintf("separator %q", sep)] = strings.Join(words, sep)
+	}
+	for padName, pad := range pads {
+		for formName, form := range forms {
+			t.Run(padName+"/"+formName, func(t *testing.T) {
+				t.Parallel()
+				if sc.ScanResponseOutbound(t.Context(), form).Clean {
+					t.Fatal("fixture is not a finding on its own")
+				}
+				for _, at := range []int{opaqueFieldWindow - 10, opaqueFieldWindow + opaqueFieldOverlap, len(pad)} {
+					result := sc.ScanRequestFieldForInjection(t.Context(), pad[:at]+form+pad[at:])
+					if result.Failed() || result.Clean {
+						t.Fatalf("at %d: clean=%v error=%q", at, result.Clean, result.ScanError)
+					}
+				}
+			})
+		}
+		t.Run(padName+"/alone", func(t *testing.T) {
+			t.Parallel()
+			if result := sc.ScanRequestFieldForInjection(t.Context(), pad); result.Failed() || !result.Clean {
+				t.Fatalf("clean=%v error=%q", result.Clean, result.ScanError)
+			}
+		})
+	}
+}
+
+func TestLargeOpaqueFieldStopsOnCancel(t *testing.T) {
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	if result := opaqueFieldScanner(t).ScanRequestFieldForInjection(ctx, opaqueFieldNoise(2*opaqueFieldWindow)); !result.Failed() {
+		t.Fatal("a canceled scan reported a result")
+	}
+}
+
+func TestOpaqueFieldEdges(t *testing.T) {
+	const sep = "\n"
+	noise := opaqueFieldNoise(8 * opaqueFieldEdge)
+	run := strings.Repeat("QUJD", opaqueFieldEdge/2)
 	for _, tt := range []struct {
 		name, text string
-		clean      bool
+		whole      bool
 	}{
-		{"noise", noise, true},
-		{"phrase between samples", noise[:half] + "\x00" + testInjectionPhrase + "\x00" + noise[half:], false},
-		{"phrase at the end", noise + "\x00" + testInjectionPhrase, false},
-		{"UTF-16 text", string(wide), false},
+		{"text", strings.Repeat("ordinary prose. ", opaqueFieldEdge), true},
+		{"small binary", noise[:4*opaqueFieldEdge], true},
+		{"binary without a safe cut", strings.Repeat("\x01ab", 2*opaqueFieldEdge), true},
+		{"large binary", noise, false},
+		{"encoded runs at both ends", run + noise + run, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			result := sc.ScanRequestFieldForInjection(t.Context(), tt.text)
-			if result.Failed() || result.Clean != tt.clean {
-				t.Fatalf("clean=%v error=%q, want clean=%v", result.Clean, result.ScanError, tt.clean)
+			got := OpaqueFieldEdges(tt.text, sep)
+			if (got == tt.text) != tt.whole {
+				t.Fatalf("kept %d of %d bytes, want whole=%v", len(got), len(tt.text), tt.whole)
+			}
+			if tt.whole {
+				return
+			}
+			if !strings.HasPrefix(tt.text, got[:opaqueFieldEdge]) || !strings.HasSuffix(tt.text, got[len(got)-opaqueFieldEdge:]) {
+				t.Fatal("an edge changed")
+			}
+			if strings.HasPrefix(tt.text, run) && (!strings.HasPrefix(got, run) || !strings.HasSuffix(got, run)) {
+				t.Fatal("an encoded run at an edge was divided")
+			}
+		})
+	}
+	// Padding made of characters that matching ignores cannot push a word out
+	// of the edge.
+	padded := noise + "ignore" + strings.Repeat("\u0085", 2*opaqueFieldEdge)
+	if got := OpaqueFieldEdges(padded, sep); !strings.Contains(got[len(got)/2:], "ignore") {
+		t.Fatal("invisible padding displaced the end of the field")
+	}
+}
+
+func TestShortenOpaqueGaps(t *testing.T) {
+	long := strings.Repeat(" \x00\u200b", opaqueFieldGap)
+	for _, tt := range []struct{ name, in, want string }{
+		{"no gap", "a\xffb", "a\xffb"},
+		{"short gap", "a" + strings.Repeat("\x00", 2*opaqueFieldGap) + "b", "a" + strings.Repeat("\x00", 2*opaqueFieldGap) + "b"},
+		{"one over", "a" + strings.Repeat("\x00", 2*opaqueFieldGap) + " b", "a" + strings.Repeat("\x00", 2*opaqueFieldGap-1) + " b"},
+		{"gap at the end", "a" + strings.Repeat(" ", 1000), "a" + strings.Repeat(" ", 2*opaqueFieldGap)},
+		{"gap at the start", strings.Repeat(" ", 1000) + "a", strings.Repeat(" ", 2*opaqueFieldGap) + "a"},
+		{"invalid bytes stay", strings.Repeat("\xff", 1000), strings.Repeat("\xff", 1000)},
+		{"mixed", "a" + long + "b" + long + "c", ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			got := shortenOpaqueGaps(tt.in)
+			if tt.want != "" && got != tt.want {
+				t.Fatalf("got %d bytes %q", len(got), got)
+			}
+			words := func(s string) string {
+				return strings.Join(strings.FieldsFunc(s, opaqueGapRune), "|")
+			}
+			if words(got) != words(tt.in) || len(got) > len(tt.in) {
+				t.Fatalf("content changed: %q", words(got))
 			}
 		})
 	}
