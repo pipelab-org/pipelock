@@ -1590,7 +1590,7 @@ Launch MCP proxies with a stable server name so the entry can match (the name is
 A tool result that contains a credential or a card number is refused whole, under every `action`, unless the server is `reasoning` and the action is `warn`. Two cases are narrower:
 
 - **A Google OAuth client ID is delivered unchanged and logged.** [OAuth 2.0](https://www.rfc-editor.org/rfc/rfc6749#section-2.2) defines a client identifier as not a secret, and ordinary sign-in pages carry one. Sending one out is still scanned as before.
-- **With `action: strip`, card numbers and JWTs are removed and the rest is delivered.** Each value is replaced by a label such as `[pipelock withheld: JWT Token]`. A number that only looks like a card is removed too. With `dlp.card_bare_action: warn`, a bare card number is only a warning, so it is forwarded unchanged. This also applies to unnamed and `untrusted` servers. Their prompt-injection findings still refuse the whole result.
+- **With `action: strip`, card numbers and JWTs are removed and the rest is delivered.** Each value is replaced by a label such as `[pipelock withheld: JWT Token]`. A number that only looks like a card is removed too. With `dlp.card_bare_action: warn`, a bare card number is only a warning: it is forwarded unchanged unless another finding in the result triggers removal. This also applies to unnamed and `untrusted` servers. Their prompt-injection findings still refuse the whole result.
 
 ```yaml
 response_scanning:
