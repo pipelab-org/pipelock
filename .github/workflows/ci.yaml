@@ -566,10 +566,12 @@ jobs:
           }
           stop_pair() {
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
-            # so drain for at most 5s, then force-kill what is left.
+            # so drain for at most 5s, then force-kill what is left. Bound the
+            # elapsed time, not the polls: each poll takes longer on a busy
+            # runner.
+            local deadline=$((SECONDS + 5))
             signal_pair TERM
-            for _ in $(seq 10); do
-              pair_alive || break
+            while [ "$SECONDS" -lt "$deadline" ] && pair_alive; do
               sleep 0.5
             done
             signal_pair KILL
@@ -1113,10 +1115,12 @@ jobs:
           }
           stop_pair() {
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
-            # so drain for at most 5s, then force-kill what is left.
+            # so drain for at most 5s, then force-kill what is left. Bound the
+            # elapsed time, not the polls: each poll takes longer on a busy
+            # runner.
+            local deadline=$((SECONDS + 5))
             signal_pair TERM
-            for _ in $(seq 10); do
-              pair_alive || break
+            while [ "$SECONDS" -lt "$deadline" ] && pair_alive; do
               sleep 0.5
             done
             signal_pair KILL
