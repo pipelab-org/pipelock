@@ -52,8 +52,8 @@ func createInitCA(configPath string) (certPath, keyPath string, err error) {
 	return certPath, keyPath, nil
 }
 
-// writeInitCA creates both files without replacing or removing anything, so an
-// error leaves whatever is in dir as it is.
+// writeInitCA preserves any existing files. If the key is created but writing
+// the certificate fails, the new key stays in dir.
 func writeInitCA(dir string, certPEM, keyPEM []byte) (certPath, keyPath string, err error) {
 	certPath, keyPath = filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
 	if err := atomicfile.WriteNew(keyPath, keyPEM, 0o600); err != nil {
@@ -73,8 +73,13 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 	if !cfg.EnforceEnabled() {
 		address = "problems are recorded, but most are not stopped (enforce is off)"
 	}
-	p("What is protected:")
-	p("  This describes the saved settings. Setup does not confirm that any program uses them.")
+	if result.Setup != nil && result.Setup.Source == "proposed" {
+		p("What the proposed settings would protect:")
+		p("  These settings have not been saved or applied.")
+	} else {
+		p("What is protected:")
+		p("  This describes the saved settings. Setup does not confirm that any program uses them.")
+	}
 	p("  For web requests that go through this proxy:")
 	p("    Web address    %s", address)
 	p("    Data sent      %s", initScanPhrase(cfg, cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action))

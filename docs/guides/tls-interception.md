@@ -31,6 +31,8 @@ pipelock run --config ./pipelock.yaml
 pipelock exec --config ./pipelock.yaml -- YOUR-AGENT    # in a second window
 ```
 
+The config directory must be on a filesystem that supports hard links. If CA creation fails because the filesystem doesn't support them, use `--output` to choose another location. A failed setup can leave an unused CA directory behind.
+
 To add inspection to an existing config, or to trust the CA system-wide, follow the manual steps. If the config already has a `tls_interception` section, edit that section instead of appending another one:
 
 ```bash

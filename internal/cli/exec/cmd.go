@@ -97,9 +97,9 @@ Examples:
 				}
 				return printEnvironment(cmd.OutOrStdout(), format, os.Environ(), vars)
 			}
-			// The launched program sees a refusal only as an HTTP 403. Tell the
-			// person, on their own terminal, where the reason is. It names no
-			// policy detail, and scripts and captured output never receive it.
+			// Show the operator where to look up a possible refusal when
+			// standard error appears interactive. The hint carries no policy
+			// details.
 			if resolved.lookupCommand != "" && deps.terminal != nil && deps.terminal() {
 				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: if a request fails with \"403 Forbidden\", Pipelock may have stopped it. To see why:\n  %s\n", resolved.lookupCommand)
 			}

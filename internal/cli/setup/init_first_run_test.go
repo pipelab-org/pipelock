@@ -412,6 +412,9 @@ func TestInitInspectHTTPSDryRunWritesNothing(t *testing.T) {
 	if err != nil {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
+	if !strings.Contains(out, "What the proposed settings would protect:") || strings.Contains(out, "This describes the saved settings.") {
+		t.Fatalf("dry run did not describe coverage as proposed:\n%s", out)
+	}
 }
 
 func TestInitWithoutInspectHTTPSCreatesNoCA(t *testing.T) {
