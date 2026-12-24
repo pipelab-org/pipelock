@@ -207,7 +207,7 @@ func (v *inertVerdicts) cleanView(ctx context.Context, view string, policy clean
 			return false
 		}
 	}
-	if c.hasSecrets && !plan.secretPlan.cleanText(view) || c.s.seedEnabled && c.s.textRunsHaveSeed(view) {
+	if c.hasSecrets && !plan.secretPlan.cleanText(view) || !plan.canaries.clean(view) || c.s.seedEnabled && c.s.textRunsHaveSeed(view) {
 		return false
 	}
 	// Escapes: every textual decoder the scan applies, using the decoder.

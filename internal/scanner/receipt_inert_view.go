@@ -39,6 +39,7 @@ type inertViewScan struct {
 	hasSecrets bool
 	knownMin   int
 	checkSeed  bool
+	canaries   *canaryScreen // with hasSecrets only
 
 	// views and bytes bound the candidates and bytes of the decode walks a
 	// proof stands for. pending bounds the views that also reach terminal
@@ -96,7 +97,11 @@ const (
 )
 
 func (s *Scanner) newInertViewScan(plan *receiptFragmentPlan, hasSecrets bool, knownMin int, checkSeed bool) *inertViewScan {
-	return &inertViewScan{s: s, plan: plan, hasSecrets: hasSecrets, knownMin: knownMin, checkSeed: checkSeed}
+	v := &inertViewScan{s: s, plan: plan, hasSecrets: hasSecrets, knownMin: knownMin, checkSeed: checkSeed}
+	if hasSecrets {
+		v.canaries = plan.canaries
+	}
+	return v
 }
 
 // proves runs the screen on one view with fresh counters.
@@ -470,7 +475,9 @@ func (v *inertViewScan) inert(view []byte, depth int) bool {
 	if !ok || seen.symbols > inertTokenMaxSymbols || v.hasSecrets && seen.asciiRun >= v.knownMin {
 		return false
 	}
-	if seen.anyDigits >= minDecimalCodeRun && (hasUniformByteGlueRun(string(view)) || hasCharacterCodeRun(string(view))) ||
+	// A canary token itself is a run too long for the checks below, even where
+	// lowercasing makes a letter of it.
+	if seen.anyDigits >= minDecimalCodeRun && (hasUniformByteGlueRun(string(view)) || hasCharacterCodeRun(string(view)) || !v.canaries.codesClean(string(view))) ||
 		seen.symbolRun >= inertCarrierRun && !v.inertCarriers(string(view), seen.symbolRun) {
 		return false
 	}

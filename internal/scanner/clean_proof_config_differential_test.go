@@ -605,6 +605,11 @@ func cleanProofConfigCases() []cleanProofConfigCase {
 			},
 			planted: []string{awsSample, ssnSample, cardSample},
 		},
+		{
+			name:    "canary_tokens",
+			build:   func(*testing.T) *config.Config { return canaryTestConfig(canaryTestPlain, canaryTestSeparated) },
+			planted: []string{canaryTestPlain, canaryTestSeparated, canaryTestPlain[4:21], awsSample},
+		},
 	}
 
 	return cases
@@ -914,10 +919,10 @@ func TestPathProofAndFragmentsAcrossConfigs(t *testing.T) {
 			plain, screened := buildScannerPair(t, cfg)
 			plan := screened.getReceiptFragmentPlan()
 			eligible := screened.inertSegmentsFor("x") != nil
-			canProvePath := eligible && plan.minNormalizedMatchLen > 0 && !tc.expectDecline &&
+			canProvePath := eligible && plan.canaries == nil && plan.minNormalizedMatchLen > 0 && !tc.expectDecline &&
 				screened.reassemblyPlan != nil && screened.reassemblyPlan.assembled != nil &&
 				screened.reassemblyPlan.assembled.quiet != nil && screened.reassemblyPlan.assembled.quiet.run <= 11
-			canProveFrag := eligible && !tc.expectDecline
+			canProveFrag := eligible && plan.canaries == nil && !tc.expectDecline
 
 			rng := testrand.New(seed+uint64(idx&0xffff)*2027, 919)
 

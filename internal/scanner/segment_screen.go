@@ -356,7 +356,8 @@ func (q *segmentScreen) spacedInert(segment string, tally uint64, seen uint32, c
 	if c.s.seedEnabled && phrase >= inertSeedWords && c.s.textRunsHaveSeed(string(text)) {
 		return false
 	}
-	return !q.p.hasSecrets || c.plan.secretPlan.cleanText(string(text)) && q.leadingInert(string(text))
+	return !q.p.hasSecrets || c.plan.secretPlan.cleanText(string(text)) && q.leadingInert(string(text)) &&
+		(digits < minDecimalCodeRun || c.plan.canaries.codesClean(string(text)))
 }
 
 // segmentSpaced is a view as form decoding reads it.
@@ -809,7 +810,7 @@ func (q *segmentScreen) knownFree(view []byte, seen uint32) bool {
 		encoded = (encoded + 1) * symbol
 		most = max(most, encoded)
 	}
-	if most*6/8 >= q.p.knownMin {
+	if most*6/8 >= q.p.knownMin || q.p.c.plan.canaries != nil && canaryFolds(string(view)) {
 		return false
 	}
 	known := q.p.c.plan.secretPlan
@@ -823,6 +824,9 @@ func (q *segmentScreen) countsInert(view, symbols []byte, seen uint32, digits, r
 	if digits >= minDecimalCodeRun {
 		text := string(view)
 		if hasUniformByteGlueRun(text) || hasCharacterCodeRun(text) || seen&segPlus != 0 && hasCharacterCodeRun(segmentSpaced(view)) {
+			return false
+		}
+		if canaries := q.p.c.plan.canaries; !canaries.codesClean(text) || seen&segPlus != 0 && !canaries.codesClean(segmentSpaced(view)) {
 			return false
 		}
 	}

@@ -73,7 +73,7 @@ type inertVerdictKey struct {
 // scanner or text does not qualify.
 func (s *Scanner) newInertVerdicts(text string, receipt bool, message *sharedDecodes) *inertVerdicts {
 	c := s.inertSegmentsFor(text)
-	if c == nil {
+	if c == nil || receipt && c.plan.canaries != nil {
 		return nil
 	}
 	if receipt {
@@ -170,9 +170,10 @@ func (s *Scanner) inertSegmentsFor(text string) *inertSegments {
 }
 
 // knownSecretMinimum reports whether known secrets are loaded and the shortest
-// decoded prefix that known-value recovery keeps, or zero when it is off.
+// decoded prefix that known-value recovery keeps, or zero when it is off. The proofs
+// take canary tokens for known secrets, which are looked for in more places.
 func (s *Scanner) knownSecretMinimum() (hasSecrets bool, minimum int) {
-	if len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 {
+	if len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 && len(s.canaryTokens) == 0 {
 		return false, 0
 	}
 	minimum = min(minKnownSecretSubstringLen, s.minEnvSecretLen)

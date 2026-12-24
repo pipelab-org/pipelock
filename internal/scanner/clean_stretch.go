@@ -30,8 +30,9 @@ import (
 // (normalize.segmentTable), so the normalized text is what its stretches
 // normalize to. TestStretchCuts checks each of these properties.
 //
-// Three things do go on: a literal or expression read halfway, a known value,
-// whose encoded form may have anything in between, and a phrase of seed words.
+// Four things do go on: a literal or expression read halfway, a known value,
+// whose encoded form may have anything in between, a canary token, which is also
+// read without separators and from character codes, and a phrase of seed words.
 // Their automata are resumed. What is kept about a stretch therefore belongs to
 // the state it was entered in, and says in what state it was left.
 //
@@ -51,6 +52,8 @@ const (
 type stretchState struct {
 	patterns [stretchReadings]screenState
 	known    [2]knownValueState // in the normalized text and in the text itself
+	canary   uint32             // in the text without separators
+	codes    uint32             // and in what its character codes spell
 	seeds    uint8              // neighbouring seed words read so far
 }
 
@@ -330,7 +333,7 @@ func (r largeRole) reads(state stretchState) stretchState {
 		state.patterns[reading] = screenState{}
 	}
 	if r.unmatched() {
-		state.known[0] = knownValueState{}
+		state.known[0], state.canary, state.codes = knownValueState{}, 0, 0
 	}
 	return state
 }
@@ -373,6 +376,8 @@ func (r *requesterStretches) key(text stretchText, role largeRole, in stretchSta
 			state = binary.LittleEndian.AppendUint32(state, at)
 		}
 	}
+	state = binary.LittleEndian.AppendUint32(state, in.canary)
+	state = binary.LittleEndian.AppendUint32(state, in.codes)
 	return r.memo.key(cleanScanStretch, r.requester, text.text, string(state))
 }
 
@@ -476,12 +481,9 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		}
 	}
 	if !t.cardsOnly {
-		if c.hasSecrets {
-			known := &facts.out.known
-			if !role.unmatched() && !c.plan.secretPlan.resume(&known[0], plain[skip:]) || !c.plan.secretPlan.resume(&known[1], text[skip:]) {
-				t.decline("known value")
-				return nil
-			}
+		if c.hasSecrets && !t.readKnown(&facts.out, plain[skip:], text[skip:], role) {
+			t.decline("known value")
+			return nil
 		}
 		if c.s.seedEnabled {
 			words, possible := seedprotect.Resume(text[skip:], c.s.seedMinWords, int(in.seeds))
@@ -502,6 +504,27 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		facts.open |= openWrapper
 	}
 	return facts
+}
+
+// readKnown reads known values on both spellings of a stretch, or once where they
+// are the same, and canary tokens. The scan looks for those in the text it derived,
+// which it normalizes at the root only.
+func (t *largeText) readKnown(out *stretchState, plain, text string, role largeRole) bool {
+	in, secrets, canaries := *out, t.c.plan.secretPlan, t.c.plan.canaries
+	if !secrets.resume(&out.known[1], text) {
+		return false
+	}
+	if role.unmatched() {
+		return true
+	}
+	if canaries != nil && (!canaries.resume(&out.canary, text) || !canaries.resumeCodes(&out.codes, text)) {
+		return false
+	}
+	if plain == text && in.known[0] == in.known[1] {
+		out.known[0] = out.known[1]
+		return true
+	}
+	return secrets.resume(&out.known[0], plain)
 }
 
 // matchStretch reads the patterns on every reading of a stretch.

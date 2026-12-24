@@ -186,7 +186,11 @@ type receiptFragmentPlan struct {
 	kind0PatternMin []uint16
 
 	// Phase-0 known-secret Aho-Corasick automata (nil when no secrets exist).
+	// Canary tokens are in its first automaton too, for the screens of decoded text.
 	secretPlan *receiptSecretPhase0Plan
+	// canaries is nil when no canary tokens are configured. The receipt provers do
+	// not cover them and decline when it is set.
+	canaries *canaryScreen
 
 	// Generation-local keyed-digest cache of verified clean concrete decode
 	// candidates (segments and frozen prefixes). Retains only 16-byte keyed
@@ -332,7 +336,7 @@ func (s *Scanner) getReceiptFragmentPlan() *receiptFragmentPlan {
 
 func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	plan := &receiptFragmentPlan{}
-	if !textDLPSinglePass || s.hasDLPKeywords() || len(s.canaryTokens) > 0 || s.dlpDelta == nil || s.core == nil {
+	if !textDLPSinglePass || s.hasDLPKeywords() || s.dlpDelta == nil || s.core == nil {
 		return plan
 	}
 	if s.reassemblyPlan == nil || s.reassemblyPlan.assembled == nil || len(s.reassemblyPlan.assembled.unscreened) > 0 {
@@ -450,7 +454,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	// detection runs before this screen so non-ASCII separators are never
 	// skipped).
 	minLen := carddlp.MinDigits
-	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 {
+	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 || len(s.canaryTokens) > 0 {
 		secMin := min(minKnownSecretSubstringLen, s.minEnvSecretLen)
 		if secMin > 0 {
 			minLen = min(minLen, secMin)
@@ -648,7 +652,12 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 	}
 
 	// 4. Precompute phase-0 known-secret Aho-Corasick automata if any secrets exist.
-	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 {
+	if len(s.canaryTokens) > 0 {
+		if plan.canaries = newCanaryScreen(s.canaryTokens, min(minKnownSecretSubstringLen, s.minEnvSecretLen)); plan.canaries == nil {
+			return plan
+		}
+	}
+	if len(s.envSecrets) > 0 || len(s.fileSecrets) > 0 || plan.canaries != nil {
 		sp := s.compileReceiptSecretPhase0Plan(receiptProofMaxSecretACBytes)
 		if sp.unsupported {
 			return plan
@@ -988,6 +997,11 @@ func (s *Scanner) compileReceiptSecretPhase0Plan(maxACBytes int) *receiptSecretP
 	}
 	if !processList(s.envSecrets) || !processList(s.fileSecrets) {
 		return &receiptSecretPhase0Plan{unsupported: true}
+	}
+	for _, literal := range canaryLiterals(s.canaryTokens) {
+		if !addDirect(literal) {
+			return &receiptSecretPhase0Plan{unsupported: true}
+		}
 	}
 	if sp.hasDirect {
 		sp.directAC.build()
@@ -1497,7 +1511,7 @@ func (s *Scanner) ProveReceiptFragmentsClean(ctx context.Context, in ReceiptFrag
 		return false
 	}
 	plan := s.getReceiptFragmentPlan()
-	if !plan.eligible {
+	if !plan.eligible || plan.canaries != nil {
 		return false
 	}
 	g, ok := buildReceiptProofGraph(in)
@@ -4215,6 +4229,9 @@ func (s *Scanner) verifyDecodedViewSliceClean(ctx context.Context, plan *receipt
 					return 0, 0, 0, false
 				}
 			}
+		}
+		if plan.canaries != nil && (len(s.matchCanaryTokens(d.text, "", false, "")) != 0 || len(s.matchCanaryDecimalView(d.text, "")) != 0) {
+			return 0, 0, 0, false
 		}
 		// Seed-phrase detection supports non-ASCII Unicode separators (e.g. Pd
 		// dashes, U+2022, U+00B7, Unicode spaces), so run it BEFORE the
