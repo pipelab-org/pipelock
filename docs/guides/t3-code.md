@@ -232,7 +232,7 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   rule is refused, and the provider receives an error instead of the content.
   Setting `response_scanning.action: warn` doesn't change this, because a server
   without a [trust class](../configuration.md#response-scanning) is `untrusted`.
-- To deliver wording matches with a warning instead, set
+- To deliver wording matches with a warning instead (v3.8.0 and later), set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
   in the configuration passed to the wrapper with `--config`. This changes
   all wording checks, including those on tool arguments and descriptions.
