@@ -280,6 +280,27 @@ file pipelock
 wc -c < pipelock
 ```
 
+### Large request bodies
+
+Scanning a request body holds roughly 15 to 80 times its size while it runs, depending on the content. Under a memory limit, `pipelock run` therefore makes large request bodies take turns too. They have their own line, so an upload never holds up a response, and a quarter of the room is kept for ordinary requests.
+
+- Bodies up to 64 KiB never wait. Others wait until there is room or the client gives up.
+- When collecting garbage can no longer bring memory close to the limit, the proxy stops the largest scan and refuses that request with a 403 and the reason `request body is too large to scan within the proxy's memory limit`. The body isn't forwarded, in audit mode either. Before this change the kernel could kill the whole proxy.
+- Without a memory limit nothing changes.
+
+Measured December 24, 2026 on a build of this change, on a shared 12-thread workstation, one run per row unless noted. One proxy with the balanced preset ran in a real cgroup, with random (incompressible) images and videos:
+
+| Upload | Memory limit | Result | Peak |
+|---|---|---|---|
+| Eight 380 KB images at once | 256 MiB | delivered | 219 MiB |
+| Four 1 MB JSON bodies at once | 256 MiB | delivered | 193 MiB |
+| One 2 MB video, six runs | 256 MiB | delivered | 229 MiB |
+| One 4.9 MB video | 256 MiB | refused | 246 MiB |
+| Three 4.9 MB videos at once, six runs | 256 MiB | refused | 256 MiB |
+| One 4.9 MB video | 512 MiB | delivered | 447 MiB |
+
+While uploads were in progress, 100 KB requests kept being answered, the slowest in 7 seconds. This is a safety net and not a guarantee: Go's limit is soft, and one run with three videos reached the container's limit without being killed. To scan bodies near the default 5 MB `request_body_scanning.max_body_bytes`, give the proxy at least 512 MiB. Large scans are also slow: a 2 MB video took 30 to 70 seconds on the busy test machine, so several at once can outlast a client's timeout.
+
 ## Design Decisions That Affect Performance
 
 **Early exit on block.** Blocked URLs short-circuit at the first failing layer. Blocklist hits measured ~2.6μs in the v3.6.0 run. DLP matches exit before DNS resolution.

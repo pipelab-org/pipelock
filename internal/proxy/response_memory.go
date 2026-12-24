@@ -34,12 +34,13 @@ var (
 	errResponseMemory = errors.New(responseMemoryReason)
 )
 
-// SetResponseMemoryLimit installs the shared allowance once at run startup.
+// SetResponseMemoryLimit installs the shared allowances once at run startup.
 // Reload changes individual read caps without replacing outstanding charges.
 func SetResponseMemoryLimit(limit int64) {
 	allowance := max(0, limit-responseBaseline)
 	reads := max(responseReadFloor, allowance/4)
 	processResponses.Store(&responseQueue{readLimit: reads, scanLimit: max(0, allowance-reads)})
+	processRequests.Store(newRequestScans(limit))
 }
 
 // responseQueue bounds buffered responses with two separate allowances. A body

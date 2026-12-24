@@ -1,0 +1,298 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"context"
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+// Large enough that its estimate exceeds the ordinary share below.
+const largeBody = 4 << 20
+
+func testRequestScans(live func() (uint64, uint64)) *requestScans {
+	q := newRequestScans(256 << 20)
+	q.live = live
+	return q
+}
+
+func quietMemory() (uint64, uint64) { return 0, 1 }
+
+// admitAsync reports the admission's outcome once it has one.
+func admitAsync(ctx context.Context, q *requestScans, size int64) <-chan func() {
+	granted := make(chan func(), 1)
+	go func() {
+		_, done, err := q.admit(ctx, size)
+		if err != nil {
+			close(granted)
+			return
+		}
+		granted <- done
+	}()
+	return granted
+}
+
+func waitQueued(t *testing.T, q *requestScans, lane *scanLane, want int) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); ; {
+		q.mu.Lock()
+		got := len(lane.waiting)
+		q.mu.Unlock()
+		if got == want {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d scans waiting, want %d", got, want)
+		}
+		<-time.After(time.Millisecond)
+	}
+}
+
+func receiveDone(t *testing.T, granted <-chan func()) func() {
+	t.Helper()
+	select {
+	case done, ok := <-granted:
+		if !ok {
+			t.Fatal("admission failed")
+		}
+		return done
+	case <-time.After(5 * time.Second):
+		t.Fatal("scan was never admitted")
+		return nil
+	}
+}
+
+func TestRequestScansTakeTurns(t *testing.T) {
+	q := testRequestScans(quietMemory)
+	_, first, err := q.admit(t.Context(), largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := admitAsync(t.Context(), q, largeBody)
+	waitQueued(t, q, &q.large, 1)
+
+	// Ordinary bodies don't wait for either upload, or for each other.
+	for range 2 {
+		ordinary := receiveDone(t, admitAsync(t.Context(), q, 200<<10))
+		defer ordinary()
+	}
+
+	first()
+	receiveDone(t, second)()
+	if q.large.used != 0 || len(q.running) != 0 {
+		t.Fatalf("charges left behind: large %d, running %d", q.large.used, len(q.running))
+	}
+}
+
+func TestRequestScansWaitEndsWithCaller(t *testing.T) {
+	q := testRequestScans(quietMemory)
+	_, first, err := q.admit(t.Context(), largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	gone := admitAsync(ctx, q, largeBody)
+	waitQueued(t, q, &q.large, 1)
+	next := admitAsync(t.Context(), q, largeBody)
+	waitQueued(t, q, &q.large, 2)
+	cancel()
+	if _, ok := <-gone; ok {
+		t.Fatal("a cancelled caller was admitted")
+	}
+	first()
+	receiveDone(t, next)()
+	if q.large.used != 0 {
+		t.Fatalf("%d bytes still charged", q.large.used)
+	}
+}
+
+func TestRequestScansTinyLimit(t *testing.T) {
+	q := newRequestScans(requestIdle / 2)
+	q.live = quietMemory
+	_, first, err := q.admit(t.Context(), largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := admitAsync(t.Context(), q, largeBody)
+	waitQueued(t, q, &q.large, 1)
+	first()
+	receiveDone(t, second)()
+}
+
+func TestRequestScansWithoutLimit(t *testing.T) {
+	var q *requestScans
+	ctx, done, err := q.admit(t.Context(), largeBody)
+	if err != nil || done != nil || ctx != t.Context() {
+		t.Fatalf("a proxy without a memory limit must scan as before: %v", err)
+	}
+}
+
+func TestRequestScansStopLargest(t *testing.T) {
+	live, cycle := uint64(0), uint64(5)
+	q := newRequestScans(1 << 30) // room for both
+	q.live = func() (uint64, uint64) { return live, cycle }
+	start := func(size int64) *requestScan {
+		_, stop := context.WithCancelCause(t.Context())
+		s := &requestScan{size: size, stop: stop}
+		q.running = append(q.running, s)
+		return s
+	}
+	stopped := map[int64]int{}
+	for _, size := range []int64{largeBody, 2 * largeBody, largeBody / 2} {
+		s := start(size)
+		s.stop = func(cause error) {
+			if errors.Is(cause, errRequestMemory) {
+				stopped[size]++
+			}
+		}
+	}
+	live = q.limit
+	q.check()
+	if len(stopped) != 0 {
+		t.Fatalf("stopped %v while memory was within the limit", stopped)
+	}
+	live = q.limit + 1
+	q.check()
+	cycle++
+	q.check() // the stopped scan's memory hasn't been collected yet
+	if len(stopped) != 1 || stopped[2*largeBody] != 1 {
+		t.Fatalf("stopped %v, want only the largest, once", stopped)
+	}
+}
+
+func TestLiveMemoryReadsRuntime(t *testing.T) {
+	if live, cycle := liveMemory(); live == 0 && cycle != 0 {
+		t.Fatalf("live %d after %d collections", live, cycle)
+	}
+}
+
+// Not parallel: these install the process-wide queue.
+func useRequestScans(t *testing.T, q *requestScans) {
+	t.Helper()
+	processRequests.Store(q)
+	t.Cleanup(func() { processRequests.Store(nil) })
+}
+
+func TestScanRequestBodyStoppedByMemory(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	body := strings.Repeat("ordinary words about the quarterly report. ", largeBody/43)
+	for _, tc := range []struct {
+		name  string
+		audit bool
+	}{{"enforce", false}, {"audit", true}} {
+		t.Run(tc.name, func(t *testing.T) {
+			q := testRequestScans(func() (uint64, uint64) { return 1 << 40, 3 })
+			useRequestScans(t, q)
+			replay, result := scanRequestBody(t.Context(), BodyScanRequest{
+				Body: strings.NewReader(body), ContentType: "text/plain", MaxBytes: 2 * largeBody,
+				Scanner: sc, Action: config.ActionWarn, AuditMode: tc.audit,
+			})
+			if replay != nil || result.Clean || !isFailClosedBodyResult(result, replay) {
+				t.Fatalf("an unfinished scan must not be forwarded: clean=%v body=%d bytes", result.Clean, len(replay))
+			}
+			if result.Reason != scanner.RequestMemoryReason || result.Action != config.ActionBlock {
+				t.Fatalf("reason %q, action %q", result.Reason, result.Action)
+			}
+			if !result.observed.incomplete {
+				t.Error("the scan must be recorded as incomplete")
+			}
+			if layer := bodyFailureLayer(result, replay); layer != scanner.ScannerParser {
+				t.Errorf("layer %q", layer)
+			}
+			if q.large.used != 0 || len(q.running) != 0 {
+				t.Error("the stopped scan kept its turn")
+			}
+		})
+	}
+}
+
+func TestScanRequestBodyWithinMemory(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	q := testRequestScans(quietMemory)
+	useRequestScans(t, q)
+	secret := "AKIA" + "IOSFODNN7" + "EXAMPLQ"
+	words := strings.Repeat("ordinary words about the report. ", 8000)
+	for name, tc := range map[string]struct {
+		body  string
+		clean bool
+	}{"clean": {words, true}, "secret": {words + secret, false}} {
+		t.Run(name, func(t *testing.T) {
+			replay, result := scanRequestBody(t.Context(), BodyScanRequest{
+				Body: strings.NewReader(tc.body), ContentType: "text/plain", MaxBytes: largeBody,
+				Scanner: sc, Action: config.ActionBlock,
+			})
+			if result.Clean != tc.clean || string(replay) != tc.body {
+				t.Fatalf("clean=%v, %d bytes back, reason %q", result.Clean, len(replay), result.Reason)
+			}
+			if result.observed.incomplete {
+				t.Error("a finished scan was recorded as incomplete")
+			}
+			if q.ordinary.used != 0 {
+				t.Error("the finished scan kept its turn")
+			}
+		})
+	}
+}
+
+func TestScanRequestBodyCallerLeavesQueue(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	q := testRequestScans(quietMemory)
+	useRequestScans(t, q)
+	_, done, err := q.admit(t.Context(), largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer done()
+	ctx, cancel := context.WithCancel(t.Context())
+	results := make(chan BodyScanResult, 1)
+	go func() {
+		replay, result := scanRequestBody(ctx, BodyScanRequest{
+			Body: strings.NewReader(strings.Repeat("words ", largeBody/6)), ContentType: "text/plain", MaxBytes: largeBody,
+			Scanner: sc, Action: config.ActionBlock,
+		})
+		result.Clean = result.Clean || replay != nil
+		results <- result
+	}()
+	waitQueued(t, q, &q.large, 1)
+	cancel()
+	if result := <-results; result.Clean || result.ScanError != context.Canceled.Error() {
+		t.Fatalf("clean=%v scan error %q", result.Clean, result.ScanError)
+	}
+}
+
+func TestRequestMemoryResultKeepsFindings(t *testing.T) {
+	got := requestMemoryResult(BodyScanResult{Clean: true, DLPMatches: []scanner.TextDLPMatch{{PatternName: "Example Key"}}})
+	if got.Clean || len(got.DLPMatches) != 1 || got.Reason != "request body contains secret: Example Key; "+scanner.RequestMemoryReason {
+		t.Errorf("DLP: %+v", got)
+	}
+	got = requestMemoryResult(BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "Example Phrase"}}})
+	if len(got.InjectionMatches) != 1 || got.Reason != "request body contains prompt injection: Example Phrase; "+scanner.RequestMemoryReason {
+		t.Errorf("injection: %+v", got)
+	}
+}
+
+func TestSetResponseMemoryLimitCoversRequests(t *testing.T) {
+	responses, requests := processResponses.Load(), processRequests.Load()
+	t.Cleanup(func() { processResponses.Store(responses); processRequests.Store(requests) })
+	SetResponseMemoryLimit(192 << 20)
+	q := processRequests.Load()
+	if q == nil || q.limit != 198<<20 || q.large.size+q.ordinary.size > (192<<20)-requestIdle {
+		t.Fatalf("request scans: %+v", q)
+	}
+}

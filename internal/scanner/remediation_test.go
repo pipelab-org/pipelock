@@ -1150,6 +1150,10 @@ func TestParserBodySizeGuidance(t *testing.T) {
 			}
 		})
 	}
+	if got, ok := GuidanceForResult(ScannerParser, RequestMemoryReason); !ok || !IsUnreadBodyReason(RequestMemoryReason) ||
+		!strings.Contains(got.OperatorKnob, "`GOMEMLIMIT`") || got.AgentReason != protectiveCeilingAgentReason {
+		t.Fatalf("memory guidance = %#v, found %v", got, ok)
+	}
 	for _, reason := range []string{
 		"invalid JSON request body",
 		"error reading request body: request body exceeds max_body_bytes (1024)",

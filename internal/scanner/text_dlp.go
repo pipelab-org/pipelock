@@ -1286,6 +1286,11 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	if decodes != nil && decodes.cardText && decodes.arenaAllowed && decodes.shared != nil && cleaned != text && len(cleaned) >= 2048 {
 		decodes.shared.syncMatchingArenaHeld(s, "__card_norm__", 2, cleaned)
 	}
+	// A stopped scan ends here or at a later stage with what it has found. The
+	// caller marks it incomplete.
+	if decodes.stopRequested() {
+		return TextDLPResult{}
+	}
 	positions = newMatchingView(cleaned, s.dlpMatchingLiterals)
 	if decodes != nil {
 		priorKeywordUnit, priorKeywordInput := decodes.keywordUnit, decodes.keywordInput
@@ -1305,6 +1310,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		}
 		return views
 	}
+	if decodes.stopRequested() {
+		return TextDLPResult{}
+	}
 	segmentViews := segmentViewsFor(cleaned)
 	segmentDecodeViews := segmentViews
 	// Decode before normalization can erase the tag alphabet. Segment the
@@ -1315,6 +1323,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 				segmentDecodeViews = appendUniqueTextDLPViews(segmentDecodeViews, segmentViewsFor(decodes.normalize(d.text))...)
 			}
 		}
+	}
+	if decodes.stopRequested() {
+		return TextDLPResult{}
 	}
 	htmlDecoded := decodes.decodeHTML(cleaned)
 	if htmlDecoded != cleaned {
@@ -1337,6 +1348,10 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	var userinfoMatches []TextDLPMatch
 	if !opts.skipURLUserinfo {
 		userinfoMatches = s.textURLUserinfoMatches(ctx, text, decodes, opts)
+	}
+	if decodes.stopRequested() {
+		enforced, informational := finishTextDLPMatches(userinfoMatches, coreMatches, nil)
+		return TextDLPResult{Matches: enforced, InformationalMatches: informational}
 	}
 	if !opts.receiptCards && len(s.dlpPatterns) == 0 &&
 		len(s.canaryTokens) == 0 &&
@@ -1379,6 +1394,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		}
 		spacedFrom := make(map[string]struct{})
 		appendInvisibleSpacedSeedCandidate := func(candidateText, encoded, viewLabel string) {
+			if decodes.stopRequested() {
+				return
+			}
 			// The spaced view is a function of candidateText alone.
 			if _, ok := spacedFrom[candidateText]; ok {
 				return
@@ -1461,6 +1479,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		// message's decodes keep the same record.
 		seedClean := decodes.seedCleanStore()
 		seedVisit := func(seg string, _ int) bool {
+			if decodes.stopRequested() {
+				return false
+			}
 			if len(seg) < 20 { // seed phrases are long; skip short segments
 				return true
 			}
@@ -1513,6 +1534,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		}
 		seedFound := false
 		for _, c := range candidates {
+			if decodes.stopRequested() {
+				break
+			}
 			if seedMatches := seedprotect.DetectSpans(c.text, s.seedMinWords, s.seedVerifyChecksum); len(seedMatches) > 0 {
 				seedFound = true
 				span := seedMatches[0]
@@ -1548,6 +1572,10 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// Must match response scanning depth - otherwise attackers use homoglyphs
 	// in key prefixes (e.g., sk-օnt-... with Armenian օ U+0585 for 'a').
 	var canaryMatches []TextDLPMatch
+	if decodes.stopRequested() {
+		enforced, informational := finishTextDLPMatches(matches, coreMatches, nil)
+		return TextDLPResult{Matches: enforced, InformationalMatches: informational}
+	}
 	if opts.patterns != textDLPCardPatterns {
 		canaryMatches = s.scanCanaryTextWithDecodes(text, decodes)
 		matches = append(matches, canaryMatches...)
@@ -2436,68 +2464,61 @@ func (s *Scanner) checkSecretsInRoots(secrets []string, roots knownSecretRoots, 
 		lowerTexts = append(lowerTexts, spanTextView{text: strings.ToLower(percent), viewLabel: lowerViewLabel(percentLabel)})
 	}
 
-	for phase := range 2 {
+	found := func(match knownSecretMatch, start, end int, viewLabel string) []TextDLPMatch {
+		m := TextDLPMatch{PatternName: patternName, Severity: "critical", PartialLen: match.partialLen, Encoded: encodedOverride}
+		if encodedOverride == "" {
+			m.Encoded = match.encoding
+			// A decoded view's source names where the text came from, not an
+			// encoding.
+			for _, source := range []string{"url_decoded:", "percent_decoded:"} {
+				m.Encoded = strings.TrimPrefix(m.Encoded, source)
+			}
+		}
+		m.span = newMatchSpan(start, end, viewLabel, patternName, "", "")
+		return []TextDLPMatch{m}
+	}
+	if decodes.stopRequested() {
+		return nil
+	}
+	hits := newKnownValueWindowHits(texts)
+	if len(secrets) >= 16 && len(s.knownSecretEncodings) != 0 {
+		hits.projection = newKnownTextProjection(texts, lowerTexts)
+	}
+	for _, secret := range secrets {
 		if decodes.stopRequested() {
 			return nil
 		}
-		if phase == 1 {
-			// The roots below differ in a few bytes, so most of their
-			// segments repeat; each repeated input is walked once per list.
-			walked := make(knownViewInputs)
-			texts = s.decodedKnownSecretViewsAfter(text, decodes, walked)
-			if original != text && (hasTextEncoding(original) || normalize.ContainsTags(original)) {
-				texts = append(texts, s.decodedKnownSecretViewsAfter(original, decodes, walked)...)
-			}
-			// URL serialization can escape a separator into path data. Split
-			// the decoded view too, as known-value URL scanning already does.
-			if decoded != text {
-				texts = append(texts, relabelKnownSecretViews(s.decodedKnownSecretViewsAfter(decoded, decodes, walked), "url_decoded")...)
-			}
-			// Form decoding turns an escaped '+' into a space; the RFC 3986
-			// view keeps it as data.
-			if percent != text && percent != decoded {
-				texts = append(texts, relabelKnownSecretViews(s.decodedKnownSecretViewsAfter(percent, decodes, walked), "percent_decoded")...)
-			}
-		}
-
-		hits := newKnownValueWindowHits(texts)
-		if phase == 0 && len(secrets) >= 16 && len(s.knownSecretEncodings) != 0 {
-			hits.projection = newKnownTextProjection(texts, lowerTexts)
-		}
-		for _, secret := range secrets {
-			if decodes.stopRequested() {
-				return nil
-			}
-			var match knownSecretMatch
-			var start, end int
-			var viewLabel string
-			var matched bool
-			if phase == 0 {
-				match, start, end, viewLabel, matched = matchSecretEncodingSpanWithHits(secret, s.knownSecretWindows[secret], s.knownSecretEncodings[secret], texts, lowerTexts, hits)
-			} else {
-				match, start, end, viewLabel, matched = matchDecodedKnownSecret(secret, s.knownSecretWindows[secret], texts, hits)
-			}
-			if matched {
-				m := TextDLPMatch{PatternName: patternName, Severity: "critical", PartialLen: match.partialLen}
-				if encodedOverride != "" {
-					m.Encoded = encodedOverride
-				} else {
-					m.Encoded = match.encoding
-					if m.Encoded == "" && phase == 1 {
-						m.Encoded = strings.TrimPrefix(viewLabel, ViewDLPNormalized+":")
-					}
-					// The view's source names where the text came from, not
-					// an encoding.
-					for _, source := range []string{"url_decoded:", "percent_decoded:"} {
-						m.Encoded = strings.TrimPrefix(m.Encoded, source)
-					}
-				}
-				m.span = newMatchSpan(start, end, viewLabel, patternName, "", "")
-				return []TextDLPMatch{m}
-			}
+		if match, start, end, viewLabel, ok := matchSecretEncodingSpanWithHits(secret, s.knownSecretWindows[secret], s.knownSecretEncodings[secret], texts, lowerTexts, hits); ok {
+			return found(match, start, end, viewLabel)
 		}
 	}
-	return nil
+
+	if decodes.stopRequested() {
+		return nil
+	}
+	search := &decodedSecretSearch{scanner: s, secrets: secrets, decodes: decodes}
+	// The roots below differ in a few bytes, so most of their segments
+	// repeat; each repeated input is walked once.
+	walked := make(knownViewInputs)
+	s.visitDecodedKnownSecretViews(text, decodes, walked, search.add)
+	if original != text && (hasTextEncoding(original) || normalize.ContainsTags(original)) {
+		s.visitDecodedKnownSecretViews(original, decodes, walked, search.add)
+	}
+	// URL serialization can escape a separator into path data. Split the
+	// decoded view too, as known-value URL scanning already does.
+	if decoded != text {
+		s.visitDecodedKnownSecretViews(decoded, decodes, walked, search.addFrom("url_decoded"))
+	}
+	// Form decoding turns an escaped '+' into a space; the RFC 3986 view keeps
+	// it as data.
+	if percent != text && percent != decoded {
+		s.visitDecodedKnownSecretViews(percent, decodes, walked, search.addFrom("percent_decoded"))
+	}
+	search.flush()
+	if decodes.stopRequested() || !search.matched {
+		return nil
+	}
+	return found(search.match, search.start, search.end, search.viewLabel)
 }
 
 // deduplicateMatches removes duplicate matches with the same pattern name and

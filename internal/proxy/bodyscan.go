@@ -1028,12 +1028,22 @@ func requestFieldContext(ctx context.Context, agent, clientIP string, auth envel
 // BodyScanResult.InspectedBody is the decoded view that was scanned.
 // Fail-closed: oversized bodies, unsupported codings, and bodies that cannot
 // be decoded completely are always blocked.
-func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final BodyScanResult) {
+func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, final BodyScanResult) {
 	var observed httpEgressObservation
 	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
 	dlpFinished := false
+	var endTurn func()
 	defer func() {
+		if endTurn != nil {
+			endTurn() // after the check below, since it ends ctx
+		}
+	}()
+	defer func() {
+		if endTurn != nil && errors.Is(context.Cause(ctx), errRequestMemory) {
+			replay, final = nil, requestMemoryResult(final)
+			dlpFinished = false
+		}
 		// Early returns can skip the final DLP context check. A cancellation
 		// during later processing cannot undo a completed DLP inspection.
 		if !dlpFinished && ctx.Err() != nil {
@@ -1166,6 +1176,16 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		}
 		return finish(scanned, BodyScanResult{Clean: true})
 	}
+
+	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
+	if err != nil {
+		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error()}
+		if requestClientCanceled(ctx) {
+			result.ScanError = context.Canceled.Error()
+		}
+		return nil, result
+	}
+	ctx, endTurn = admitted, done
 
 	if websocketFrame {
 		var invalid bool

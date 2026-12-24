@@ -153,7 +153,7 @@ func (m *decodingMemo) reassemblyObserve(text string) {
 }
 
 func (m *decodingMemo) reassemblyObserveView(text string, kind assembledViewKind) {
-	if m == nil {
+	if m == nil || m.stopRequested() {
 		return
 	}
 	if !m.reassemblyDeferred && (m.reassemblyPlan == nil || m.incomplete && !m.inbound) {

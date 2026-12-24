@@ -97,10 +97,14 @@ const IncompleteFileGovernedSuffix = "governed by request_body_scanning.action=b
 // encoding name is quoted earlier in the reason and can't supply this clause.
 const UnscannedEncodingSuffix = "compressed bodies cannot be scanned for secrets"
 
+// RequestMemoryReason is the reason for a request body whose scan was stopped
+// because it needed more memory than the process may use.
+const RequestMemoryReason = "request body is too large to scan within the proxy's memory limit"
+
 // IsUnreadBodyReason reports a body Pipelock withheld because it could not read
 // it, not because a finding matched. Both share the parse_error block reason.
 func IsUnreadBodyReason(reason string) bool {
-	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason)
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || reason == RequestMemoryReason
 }
 
 // isBodySizeLimitReason recognizes the size refusals emitted by request-body inspection.
@@ -1039,6 +1043,12 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		if isBodySizeLimitReason(reason) {
 			return RemediationGuidance{
 				OperatorKnob: "Reduce the request body size, or raise `request_body_scanning.max_body_bytes` only to the largest verified body this route needs. Bodies over this ceiling block regardless of `request_body_scanning.action`.",
+				AgentReason:  protectiveCeilingAgentReason,
+			}, true
+		}
+		if reason == RequestMemoryReason {
+			return RemediationGuidance{
+				OperatorKnob: "Give the proxy more memory: raise its container limit, or `GOMEMLIMIT` if you set it. Or send the content in smaller requests. `request_body_scanning.action` doesn't change this refusal, because the scan never finished.",
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
 		}
