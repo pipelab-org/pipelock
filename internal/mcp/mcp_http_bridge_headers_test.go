@@ -295,7 +295,7 @@ func TestHTTPBridgeHeaderDiscoveryExplainsRefusedSignIn(t *testing.T) {
 			if calls.Load() != 0 || !strings.Contains(out, `"code":-32020`) {
 				t.Fatalf("call wasn't refused: calls=%d out=%s", calls.Load(), out)
 			}
-			if !strings.Contains(out, "--header-file") || !strings.Contains(logs, "--header-file") {
+			if !strings.Contains(out, "--header-file") || strings.Count(logs, "--header-file") != 1 {
 				t.Errorf("refusal not explained: out=%s logs=%s", out, logs)
 			}
 			if strings.Contains(out+logs, marker) {

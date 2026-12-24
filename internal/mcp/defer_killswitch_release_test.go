@@ -627,10 +627,11 @@ func TestDeferredHTTPReleaseSeesPromotionThatDeniesUpstream(t *testing.T) {
 // A call that waited for approval gets the same explanation as any other when
 // the upstream then refuses the sign-in, and so does the log.
 func TestDeferredHTTPReleaseExplainsRefusedSignIn(t *testing.T) {
+	const marker = "upstream-fixture-text"
 	for _, contentType := range []string{"text/plain", "application/json"} {
 		t.Run(contentType, func(t *testing.T) {
 			upstream := newUpstreamStatusServer(t, upstreamStatusReply{
-				status: http.StatusUnauthorized, header: http.Header{"Content-Type": {contentType}}, body: []byte(`{}`),
+				status: http.StatusUnauthorized, header: http.Header{"Content-Type": {contentType}}, body: []byte(`{"error":"` + marker + `"}`),
 			})
 			manager := newDeferKillManager(t)
 			emitter, _, _, _ := newReceiptTestHarness(t)
@@ -659,14 +660,20 @@ func TestDeferredHTTPReleaseExplainsRefusedSignIn(t *testing.T) {
 				t.Fatal(err)
 			}
 			var reply struct {
-				ID    int                      `json:"id"`
-				Error struct{ Message string } `json:"error"`
+				ID    int `json:"id"`
+				Error struct {
+					Code    int
+					Message string
+				} `json:"error"`
 			}
-			if err := json.Unmarshal([]byte(stdout.String()), &reply); err != nil || reply.ID != 1 || !strings.Contains(reply.Error.Message, "--header-file") {
+			if err := json.Unmarshal([]byte(stdout.String()), &reply); err != nil || reply.ID != 1 || reply.Error.Code != -32003 || !strings.Contains(reply.Error.Message, "--header-file") {
 				t.Errorf("client reply = %s: %v", stdout.String(), err)
 			}
 			if n := strings.Count(stderr.String(), "--header-file"); n != 1 {
 				t.Errorf("refusal logged %d times: %s", n, stderr.String())
+			}
+			if strings.Contains(stdout.String()+stderr.String(), marker) {
+				t.Errorf("upstream text reached the client or the log: %s%s", stdout.String(), stderr.String())
 			}
 		})
 	}
