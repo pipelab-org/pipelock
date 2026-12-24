@@ -90,6 +90,9 @@ type Config struct {
 	RawEscrow          bool
 	EscrowPublicKey    string
 	Metrics            MetricsSink
+	// AppendLockWait bounds the wait for the directory's shared append lock. A
+	// timeout loses the entry. Zero means defaultAppendLockWait.
+	AppendLockWait time.Duration
 }
 
 func safeEvidenceFileMode(mode os.FileMode) bool {
@@ -1830,7 +1833,7 @@ func (r *Recorder) writeEntryBounded(e Entry, notify bool, advance func()) error
 	if err := r.ensureFile(e.SessionID, e.Sequence); err != nil {
 		return fmt.Errorf("opening evidence file: %w", err)
 	}
-	unlock, err := acquireAppendLock(r.cfg.Dir)
+	unlock, err := acquireAppendLock(r.cfg.Dir, r.cfg.AppendLockWait)
 	if err != nil {
 		return err
 	}
