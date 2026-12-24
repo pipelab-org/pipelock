@@ -145,7 +145,7 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 		return false
 	}
 	w.seen.add(segment.text)
-	before := len(w.out)
+	before, opened := len(w.out), w.opts.mode.compression.attempts()
 	root := decodedResult{text: segment.text, encoding: encodingUnicodeTags}
 	if sources := w.opts.sources; sources != nil {
 		sources.add(segment.tagged, segment.view, "projection")
@@ -161,12 +161,14 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	}
 	if walked = walked && fits == len(w.out); !walked {
 		w.hiddenCut = w.hiddenCut || slices.ContainsFunc(w.out[before:], func(d decodedResult) bool { return normalize.ContainsTags(d.text) })
-		// A resumed decode skips every text in the set. These views were not
-		// finished, and an ordinary segment can still leave the walk complete,
-		// so remembering them would leave the rest unread.
+		// A resumed decode skips every text in the set and every compressed text
+		// opened before. These views were not finished, and an ordinary segment
+		// can still leave the walk complete, so remembering them would leave the
+		// rest unread.
 		for _, d := range w.out[before:] {
 			w.seen.remove(d.text)
 		}
+		w.opts.mode.compression.forgetSince(opened)
 	}
 	w.out = w.out[:fits]
 	w.note(w.out[before:])

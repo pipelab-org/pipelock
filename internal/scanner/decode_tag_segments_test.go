@@ -270,6 +270,33 @@ func TestTagSegments_PartialOrdinaryDecodeIsNotRemembered(t *testing.T) {
 	}
 }
 
+// The same holds for compressed text, which a scan opens only once.
+func TestTagSegments_UnreadCompressedTextIsOpenedAgain(t *testing.T) {
+	child := strings.Repeat("compressed words ", 40)
+	carrier := base64.StdEncoding.EncodeToString(gzipBytes(t, child))
+	opened := func(views []decodedResult) bool {
+		return slices.ContainsFunc(views, func(d decodedResult) bool { return d.text == child })
+	}
+	for _, fits := range []bool{true, false} {
+		compression := &compressionWalk{ctx: t.Context(), source: &compressionSourceRef{text: carrier}}
+		w := &tagSegmentWalk{
+			seen:     *newDecodeSeen(),
+			ordinary: map[string]struct{}{carrier: {}},
+			opts:     decodePhaseOptions{mode: decodeBudgetMode{ctx: t.Context(), compression: compression}},
+		}
+		if !fits {
+			w.consumed = maxDecodeTotalBytes - len(carrier) - len(child)/2
+		}
+		if walked := w.expand(tagSegment{text: carrier, view: carrier, tagged: carrier}); walked != fits || opened(w.out) != fits || w.hiddenCut {
+			t.Fatalf("fits=%v: walked=%v opened=%v hidden=%v", fits, walked, opened(w.out), w.hiddenCut)
+		}
+		again, _ := decodeEncodingsOnceInto(nil, carrier, decodeStepOptions{compression: compression})
+		if opened(again) == fits {
+			t.Errorf("fits=%v: a resumed decode opens the text: %v", fits, opened(again))
+		}
+	}
+}
+
 // The caller may go on decoding with the set after a pause.
 func TestTagSegments_CallerSeesDecodedTexts(t *testing.T) {
 	hidden := "hiddenvalue12345"
