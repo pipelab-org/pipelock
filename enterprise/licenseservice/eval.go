@@ -219,9 +219,14 @@ func (h *WebhookHandler) HandleOrderPaidEvent(ctx context.Context, event *PolarW
 // order (full OR partial refund — conservative) and records the refund/revocation
 // on the eval order, even when no license was minted yet (refund-before-paid).
 func (h *WebhookHandler) HandleOrderRefundEvent(ctx context.Context, event *PolarWebhookEvent, msgID string) error {
-	order0, err := extractOrderData(event.Data)
-	if err != nil {
+	var order0 struct {
+		ID string `json:"id"`
+	}
+	if err := decodeVendorJSON(event.Data, &order0); err != nil {
 		return fmt.Errorf("extract order data: %w", err)
+	}
+	if order0.ID == "" {
+		return errors.New("order ID is empty in event data")
 	}
 	_ = h.ledger.LogWebhookReceived(event.Type, order0.ID)
 
@@ -233,7 +238,7 @@ func (h *WebhookHandler) HandleOrderRefundEvent(ctx context.Context, event *Pola
 		return nil
 	}
 
-	order, err := h.polar.GetOrder(ctx, order0.ID)
+	order, err := h.polar.getRefundOrder(ctx, order0.ID)
 	if err != nil {
 		_ = h.ledger.LogError(order0.ID, "fetch order from polar", err)
 		return fmt.Errorf("fetch order from polar: %w", err)
@@ -277,6 +282,11 @@ func (h *WebhookHandler) handleOrderRefundEventLocked(ctx context.Context, event
 		}
 		if trialEntitlement != nil && isRefundableOneTimeTrial(trialEntitlement) {
 			return h.revokeOneTimeTrialForOrder(ctx, trialEntitlement, order, refundState, msgID, event.Type)
+		}
+		if order.refundTierError != nil {
+			// No stored order or allowlist match. Keep the delivery retryable
+			// instead of acknowledging a possible refund before payment.
+			return order.refundTierError
 		}
 		if isTrialTier(order.Product.Metadata["pipelock_tier"]) {
 			return h.recordPendingOneTimeTrialRefund(ctx, order, refundState, msgID, event.Type)

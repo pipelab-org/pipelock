@@ -97,6 +97,9 @@ type Config struct {
 	// ProviderSuccessWindow is the maximum age of a successful Polar API read
 	// before the readiness endpoint reports the service unavailable.
 	ProviderSuccessWindow time.Duration
+	// ProbePolarWhenIdle enables an authenticated read after any refresh cycle
+	// that made no successful provider read of its own.
+	ProbePolarWhenIdle bool
 
 	// EvalProductIDs is the allowlist of Polar product IDs that fulfill the
 	// Enterprise Eval. An order only mints an eval token if its product ID is in
@@ -205,6 +208,15 @@ func LoadConfig() (*Config, error) {
 		return nil, fmt.Errorf("PROVIDER_SUCCESS_WINDOW must be positive, got %s", providerSuccessWindow)
 	}
 	cfg.ProviderSuccessWindow = providerSuccessWindow
+	cfg.ProbePolarWhenIdle, err = strconv.ParseBool(envOrDefault("PROBE_POLAR_WHEN_IDLE", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("parse PROBE_POLAR_WHEN_IDLE: %w", err)
+	}
+	// Reserve a third interval for scheduling, renewal work and request latency.
+	const minProbeWindow = 3 * cronCheckInterval
+	if cfg.ProbePolarWhenIdle && providerSuccessWindow < minProbeWindow {
+		return nil, fmt.Errorf("PROVIDER_SUCCESS_WINDOW must be at least %s when PROBE_POLAR_WHEN_IDLE is enabled", minProbeWindow)
+	}
 
 	// Parse founding pro cap.
 	capStr := envOrDefault("FOUNDING_PRO_CAP", strconv.Itoa(defaultFoundingProCap))

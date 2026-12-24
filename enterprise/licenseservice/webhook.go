@@ -60,6 +60,8 @@ const (
 	statusUnpaid   = "unpaid"
 )
 
+const tierUnmapped = "unmapped"
+
 // Tier constants for Pipelock subscription levels.
 const (
 	tierFoundingPro     = "founding_pro"
@@ -277,15 +279,20 @@ func (h *WebhookHandler) processSubscription(ctx context.Context, sub *PolarSubs
 }
 
 func (h *WebhookHandler) processSubscriptionDelivery(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
-	return h.db.withTrialSupportLock(ctx, func() error {
+	return h.withSubscriptionLock(ctx, func() error {
 		return h.processSubscriptionDeliveryLocked(ctx, sub, eventType, msgID)
 	})
 }
 
-func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
-	h.processMu.Lock()
-	defer h.processMu.Unlock()
+func (h *WebhookHandler) withSubscriptionLock(ctx context.Context, fn func() error) error {
+	return h.db.withTrialSupportLock(ctx, func() error {
+		h.processMu.Lock()
+		defer h.processMu.Unlock()
+		return fn()
+	})
+}
 
+func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, sub *PolarSubscription, eventType, msgID string) error {
 	ent, err := h.subscriptionToEntitlement(sub)
 	if err != nil {
 		// Refusing to GRANT on a product we cannot map is correct. Refusing to
@@ -304,15 +311,20 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 				terminal.Status = sub.Status
 				return h.handleEnded(ctx, &terminal, existing, eventType, msgID)
 			}
+			// Store terminal state even if an older active delivery is still
+			// waiting on the lock. Never invent grant data from invalid metadata.
+			if sub.ID != "" {
+				const detail = "untracked terminal subscription with unmappable product"
+				h.log.Warn().Str("subscription_id", sub.ID).Str("status", sub.Status).Msg(detail)
+				if auditErr := h.ledger.LogError(sub.ID, detail+": "+sub.Status, errLicensingMetadata); auditErr != nil {
+					return fmt.Errorf("audit untracked terminal subscription: %w", auditErr)
+				}
+				terminal := &Entitlement{SubscriptionID: sub.ID, Status: sub.Status, Tier: tierUnmapped, Features: "[]"}
+				return h.persistEnded(ctx, terminal, eventType, msgID)
+			}
 		}
 		_ = h.ledger.LogError(sub.ID, "map subscription to entitlement", err)
 		return fmt.Errorf("map subscription: %w", err)
-	}
-
-	if ent.Founding {
-		if err := h.checkFoundingCap(ctx, ent); err != nil {
-			return err
-		}
 	}
 
 	existing, err := h.db.GetBySubscriptionID(ctx, sub.ID)
@@ -320,8 +332,18 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		return fmt.Errorf("load existing entitlement: %w", err)
 	}
 
+	// A delivery can have been fetched before another handler committed
+	// termination. Check before any write, including founding reservation.
+	if existing != nil && isTerminalEntitlementStatus(existing.Status) && !isTerminalSubscriptionStatus(sub.Status) {
+		return h.ignoreStaleDelivery(existing, sub.Status)
+	}
 	switch sub.Status {
 	case statusActive:
+		if ent.Founding {
+			if err := h.checkFoundingCap(ctx, ent); err != nil {
+				return err
+			}
+		}
 		return h.handleActiveDelivery(ctx, ent, existing, eventType, msgID)
 	case statusCanceled, statusRevoked, statusUnpaid:
 		return h.handleEnded(ctx, ent, existing, eventType, msgID)
@@ -333,6 +355,12 @@ func (h *WebhookHandler) processSubscriptionDeliveryLocked(ctx context.Context, 
 		// Preserve existing license state so an unknown status doesn't
 		// wipe previously-tracked fields (LastLicense*, NextRefreshAt, etc.).
 		if existing != nil {
+			// Retries reconstruct the signed recipient from these fields.
+			// Only an active grant can replace it with a new issuance.
+			if existing.LastLicenseID != "" {
+				ent.CustomerEmail = existing.CustomerEmail
+				ent.Org = existing.Org
+			}
 			ent.LastLicenseID = existing.LastLicenseID
 			ent.LastLicenseIssuedAt = existing.LastLicenseIssuedAt
 			ent.LastLicenseExpiresAt = existing.LastLicenseExpiresAt
@@ -358,15 +386,18 @@ func (h *WebhookHandler) handleActive(ctx context.Context, ent *Entitlement, exi
 	return h.handleActiveDelivery(ctx, ent, existing, "", "")
 }
 
+func (h *WebhookHandler) ignoreStaleDelivery(existing *Entitlement, incoming string) error {
+	err := fmt.Errorf("%w: subscription %s status %s", ErrTerminalEntitlement, existing.SubscriptionID, existing.Status)
+	h.log.Warn().Err(err).Str("subscription_id", existing.SubscriptionID).Str("incoming_status", incoming).Str("stored_tier", existing.Tier).Msg("ignored stale subscription state after terminal entitlement")
+	if auditErr := h.ledger.LogError(existing.SubscriptionID, "ignore stale "+incoming+" subscription after terminal entitlement", err); auditErr != nil {
+		h.log.Error().Err(auditErr).Msg("audit stale subscription discard failed")
+	}
+	return nil
+}
+
 func (h *WebhookHandler) handleActiveDelivery(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string) error {
 	if existing != nil && isTerminalEntitlementStatus(existing.Status) {
-		err := fmt.Errorf("%w: subscription %s status %s", ErrTerminalEntitlement, ent.SubscriptionID, existing.Status)
-		h.log.Warn().
-			Err(err).
-			Str("subscription_id", ent.SubscriptionID).
-			Msg("stale active subscription state ignored after terminal entitlement")
-		_ = h.ledger.LogError(ent.SubscriptionID, "ignore stale active subscription after terminal entitlement", err)
-		return nil
+		return h.ignoreStaleDelivery(existing, ent.Status)
 	}
 
 	// Idempotency check: compare the full set of fields that affect the
@@ -844,13 +875,11 @@ func (h *WebhookHandler) regenerateToken(ent *Entitlement) (string, error) {
 // handleEnded processes a canceled/revoked/unpaid subscription. The terminal
 // entitlement state, revocations, and delivery marker are persisted together.
 func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, existing *Entitlement, eventType, msgID string) error {
-	// Clear the refresh schedule.
-	ent.NextRefreshAt = nil
-
 	// Preserve license state from existing entitlement so the upsert
 	// doesn't wipe last-issued license fields (needed for support
 	// lookups, email retry, and the cancellation email below).
 	if existing != nil {
+		ent.FoundingReservedAt = existing.FoundingReservedAt
 		ent.LastLicenseID = existing.LastLicenseID
 		ent.LastLicenseIssuedAt = existing.LastLicenseIssuedAt
 		ent.LastLicenseExpiresAt = existing.LastLicenseExpiresAt
@@ -862,18 +891,8 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 		ent.LastDeliveryAttemptAt = existing.LastDeliveryAttemptAt
 	}
 
-	lastLicenseID := ""
-	if existing != nil {
-		lastLicenseID = existing.LastLicenseID
-	}
-	revoked, err := h.db.endWithWebhook(ctx, ent, msgID, eventType, lastLicenseID, time.Now().UTC())
-	if err != nil {
-		if !errors.Is(err, ErrWebhookAlreadyCommitted) {
-			return fmt.Errorf("persist ended entitlement and revocations: %w", err)
-		}
-	}
-	for _, id := range revoked {
-		_ = h.ledger.LogLicenseRevoked(ent.SubscriptionID, ent.CustomerEmail, id, "subscription_"+ent.Status)
+	if err := h.persistEnded(ctx, ent, eventType, msgID); err != nil {
+		return err
 	}
 
 	// Send cancellation email if we have a last-issued license.
@@ -887,18 +906,47 @@ func (h *WebhookHandler) handleEnded(ctx context.Context, ent *Entitlement, exis
 		}
 	}
 
+	h.log.Info().
+		Str("subscription_id", ent.SubscriptionID).
+		Str("status", ent.Status).
+		Msg("subscription ended")
+
+	return nil
+}
+
+// persistEnded commits terminal state, revocations and any delivery ID together.
+func (h *WebhookHandler) persistEnded(ctx context.Context, ent *Entitlement, eventType, msgID string) error {
+	// Count mapped founding subscriptions regardless of delivery order.
+	// Commit any first reservation in the same transaction as revocation.
+	reserve := ent.Founding && ent.FoundingReservedAt == nil
+	if reserve {
+		now := time.Now().UTC()
+		ent.FoundingReservedAt = &now
+	}
+	ent.NextRefreshAt = nil
+	revoked, err := h.db.endWithWebhook(ctx, ent, msgID, eventType, ent.LastLicenseID, time.Now().UTC())
+	if err != nil {
+		if errors.Is(err, ErrWebhookAlreadyCommitted) {
+			return nil
+		}
+		return fmt.Errorf("persist ended entitlement and revocations: %w", err)
+	}
+	for _, id := range revoked {
+		_ = h.ledger.LogLicenseRevoked(ent.SubscriptionID, ent.CustomerEmail, id, "subscription_"+ent.Status)
+	}
+
+	detail := ent.Status
+	if reserve {
+		detail += " (terminal founding reservation)"
+		h.recordTerminalFoundingCount(ctx, ent)
+	}
 	_ = h.ledger.Log(AuditEntry{
 		Event:          AuditSubscriptionEnd,
 		SubscriptionID: ent.SubscriptionID,
 		CustomerEmail:  ent.CustomerEmail,
 		Tier:           ent.Tier,
-		Detail:         ent.Status,
+		Detail:         detail,
 	})
-
-	h.log.Info().
-		Str("subscription_id", ent.SubscriptionID).
-		Str("status", ent.Status).
-		Msg("subscription ended")
 
 	return nil
 }
@@ -1389,6 +1437,26 @@ func (h *WebhookHandler) tokenLifetimeForTier(tier string) time.Duration {
 		return policy.lifetime
 	}
 	return tokenLifetime
+}
+
+// A committed termination must not depend on the advisory cap check.
+func (h *WebhookHandler) recordTerminalFoundingCount(ctx context.Context, ent *Entitlement) {
+	h.foundingMu.Lock()
+	defer h.foundingMu.Unlock()
+	count, err := h.db.CountFounding(ctx)
+	if err != nil {
+		h.log.Error().Err(err).Msg("count founding slots after termination")
+		return
+	}
+	h.foundingCount = count
+	// The new reservation is already included in the count.
+	if count > h.cfg.FoundingProCap {
+		_ = h.ledger.Log(AuditEntry{
+			Event:          AuditFoundingCapHit,
+			SubscriptionID: ent.SubscriptionID,
+			Detail:         fmt.Sprintf("terminal subscription exceeded founding cap (%d/%d)", count, h.cfg.FoundingProCap),
+		})
+	}
 }
 
 // checkFoundingCap verifies that the Founding Pro cap has not been reached.

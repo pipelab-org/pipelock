@@ -7,6 +7,8 @@
 package licenseservice
 
 import (
+	"errors"
+	"strconv"
 	"testing"
 	"time"
 )
@@ -15,6 +17,7 @@ import (
 // Split credential-like values at runtime to avoid gosec G101.
 func setRequiredConfigEnv(t *testing.T) {
 	t.Helper()
+	t.Setenv("PROBE_POLAR_WHEN_IDLE", "false")
 	t.Setenv("POLAR_WEBHOOK_SECRET", "whsec_"+"dGVzdA==")
 	t.Setenv("POLAR_API_TOKEN", "polar_"+"test")
 	t.Setenv("PIPELOCK_LICENSE_KEY_PATH", "/tmp/test.key")
@@ -371,7 +374,7 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 		want    string
 		wantErr bool
 	}{
-		{name: "omitted uses the pinned default", env: "", want: defaultPolarAPIVersion},
+		{name: "omitted uses the pinned default", env: "", want: "2026-04"},
 		{name: "explicit version is honored", env: "2026-10", want: "2026-10"},
 		{name: "not a date is refused", env: "latest", wantErr: true},
 		{name: "month out of range is refused", env: "2026-13", wantErr: true},
@@ -383,9 +386,7 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			setRequiredConfigEnv(t)
-			if tt.env != "" {
-				t.Setenv("POLAR_API_VERSION", tt.env)
-			}
+			t.Setenv("POLAR_API_VERSION", tt.env)
 
 			cfg, err := LoadConfig()
 			if tt.wantErr {
@@ -401,5 +402,33 @@ func TestLoadConfig_PolarAPIVersion(t *testing.T) {
 				t.Errorf("PolarAPIVersion = %q, want %q", cfg.PolarAPIVersion, tt.want)
 			}
 		})
+	}
+}
+
+func TestIdleProbeConfig(t *testing.T) {
+	for _, tt := range []struct {
+		flag, window     string
+		enabled, invalid bool
+	}{
+		{"", "15m", false, false},
+		{"true", "15m", true, false},
+		{"false", "1m", false, false},
+		{"true", "5m", false, true},
+		{"true", "8m", false, true},
+		{"true", "10m14s", false, true},
+		{"true", "10m15s", false, true},
+		{"true", "14m59s", false, true},
+		{"typo", "15m", false, true},
+	} {
+		setRequiredConfigEnv(t)
+		t.Setenv("PROBE_POLAR_WHEN_IDLE", tt.flag)
+		t.Setenv("PROVIDER_SUCCESS_WINDOW", tt.window)
+		cfg, err := LoadConfig()
+		if tt.flag == "typo" && !errors.Is(err, strconv.ErrSyntax) {
+			t.Errorf("missing parse error: %v", err)
+		}
+		if (err != nil) != tt.invalid || (err == nil && cfg.ProbePolarWhenIdle != tt.enabled) {
+			t.Errorf("unexpected result for %q / %q: %v", tt.flag, tt.window, err)
+		}
 	}
 }

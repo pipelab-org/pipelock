@@ -7,6 +7,7 @@
 package licenseservice
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
@@ -437,7 +438,7 @@ func TestPolarClient_GetSubscription(t *testing.T) {
 func TestPolarClient_LastProviderSuccess(t *testing.T) {
 	success := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
-		_, _ = w.Write([]byte(`{"id":"sub_test123"}`))
+		_, _ = w.Write([]byte(`{"id":"sub_test123","status":"active"}`))
 	}))
 	t.Cleanup(success.Close)
 
@@ -733,5 +734,259 @@ func TestPolarClient_404NamesVersionPin(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "POLAR_API_VERSION") {
 		t.Errorf("500 error should not suggest the version pin: %q", err.Error())
+	}
+}
+
+func TestPolarScalarMetadata(t *testing.T) {
+	const body = `{"customer":{"metadata":{"org":"example","flag":true}},"product":{"metadata":{"pipelock_tier":"pro","count":2,"ratio":1.25}}}`
+	var o PolarOrder
+	var sub PolarSubscription
+	for _, target := range []any{&o, &sub} {
+		if err := decodeVendorJSON([]byte(body), target); err != nil {
+			t.Fatal(err)
+		}
+		for _, bad := range []string{`"pipelock_tier":2`, `"pipelock_tier":null`, `"x":[]`, `"x":{}`, `"x":1,"x":2`} {
+			if err := decodeVendorJSON([]byte(`{"product":{"metadata":{`+bad+`}}}`), target); err == nil {
+				t.Errorf("accepted %s", bad)
+			}
+		}
+	}
+	if o.Product.Metadata["pipelock_tier"] != "pro" || sub.Product.Metadata["pipelock_tier"] != "pro" || o.Customer.Metadata["org"] != "example" || sub.Customer.Metadata["org"] != "example" {
+		t.Fatal("lost licensing metadata")
+	}
+}
+
+func TestUnrelatedNullDoesNotBlockRevocation(t *testing.T) {
+	order, err := extractOrderData([]byte(`{"id":"ord_refund","status":"refunded","customer":{"metadata":{"note":null}}}`))
+	if err != nil || order.Status != "refunded" {
+		t.Fatalf("refunded order rejected: %v", err)
+	}
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	if err := ts.db.Upsert(ctx, testEntitlement(testSubscriptionID)); err != nil {
+		t.Fatal(err)
+	}
+	var sub PolarSubscription
+	if err := decodeVendorJSON([]byte(`{"id":"`+testSubscriptionID+`","status":"revoked","customer":{"metadata":{"org":null}},"product":{"metadata":{"note":null,"pipelock_tier":null}}}`), &sub); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.handler.processSubscription(ctx, &sub); err != nil {
+		t.Fatal(err)
+	}
+	ent, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+	if err != nil || ent == nil || ent.Status != statusRevoked {
+		t.Fatalf("revocation not recorded: %v", err)
+	}
+}
+
+func TestRevocationReadBoundaries(t *testing.T) {
+	for _, tc := range []struct{ name, body string }{
+		{"boolean org", `{"id":"expected","status":"active","customer":{"metadata":{"org":true}}}`},
+		{"null tier", `{"id":"expected","status":"active","product":{"metadata":{"pipelock_tier":null}}}`},
+		{"different record", `{"id":"other","status":"revoked","customer":{"metadata":{"org":false}}}`},
+		{"ambiguous state", `{"id":"expected","status":"active","Status":"revoked","customer":{"metadata":{"org":null}}}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { _, _ = w.Write([]byte(tc.body)) }))
+			defer mock.Close()
+			c := NewPolarClient("fixture", mock.URL, "")
+			if _, err := c.GetSubscription(t.Context(), "expected"); err == nil {
+				t.Fatal("accepted invalid subscription")
+			}
+			if _, err := c.GetOrder(t.Context(), "expected"); err == nil {
+				t.Fatal("accepted invalid grant order")
+			}
+			if tc.name == "different record" || tc.name == "ambiguous state" {
+				if _, err := c.getRefundOrder(t.Context(), "expected"); err == nil {
+					t.Fatal("accepted wrong or ambiguous refund")
+				}
+			}
+		})
+	}
+}
+
+func TestRefundTierExactKey(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"id":"trial","product":{"metadata":{"pipelock_tier":"trial","PIPELOCK_TIER":"enterprise_eval"}}}`))
+	}))
+	defer mock.Close()
+	c := NewPolarClient("fixture", mock.URL, "")
+	order, err := c.getRefundOrder(t.Context(), "trial")
+	if err != nil || order.Product.Metadata["pipelock_tier"] != "trial" {
+		t.Fatalf("wrong refund classification: %v", err)
+	}
+}
+
+func TestOptionalNullOrganization(t *testing.T) {
+	const data = `{"customer":{"metadata":{"org":null,"pipelock_tier":null}},"product":{"metadata":{"pipelock_tier":"pro"}}}`
+	var sub PolarSubscription
+	var order PolarOrder
+	for _, out := range []any{&sub, &order} {
+		if err := decodeVendorJSON([]byte(data), out); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if sub.Customer.Metadata["org"] != "" || order.Customer.Metadata["org"] != "" || sub.Product.Metadata["pipelock_tier"] != "pro" || order.Product.Metadata["pipelock_tier"] != "pro" {
+		t.Fatal("null organization changed licensing fields")
+	}
+}
+
+func TestUntrackedTerminalDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name, metadata string
+	}{
+		{"missing tier", `{}`},
+		{"unknown tier", `{"pipelock_tier":"unknown"}`},
+		{"null tier", `{"pipelock_tier":null}`},
+		{"valid tier", `{"pipelock_tier":"pro"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			srv := newTestServer(t)
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprintf(w, `{"id":%q,"status":"revoked","customer":{"email":%q,"metadata":{"org":null}},"product":{"id":%q,"metadata":%s}}`, testSubscriptionID, testCustomerEmail, testProductID, tc.metadata)
+			}))
+			defer mock.Close()
+			srv.handler.polar.baseURL = mock.URL
+			body := fmt.Sprintf(`{"type":"subscription.revoked","data":{"id":%q}}`, testSubscriptionID)
+			for range 2 {
+				w := httptest.NewRecorder()
+				srv.mux.ServeHTTP(w, signedWebhookRequest(t, srv, body))
+				if w.Code != http.StatusOK {
+					t.Fatalf("webhook returned %d", w.Code)
+				}
+			}
+			committed, err := srv.handler.db.WebhookCommitted(t.Context(), testWebhookMsgID)
+			if err != nil || !committed {
+				t.Fatalf("delivery not recorded: %v", err)
+			}
+			// The active response was fetched first, but its handler got the lock last.
+			active := testActiveSubscription(testProductID, tierPro)
+			active.CurrentPeriodEnd = time.Now().Add(24 * time.Hour)
+			if err := srv.handler.processSubscriptionDelivery(t.Context(), active, EventSubscriptionCreated, "earlier-active"); err != nil {
+				t.Fatal(err)
+			}
+			if countLicenseIssuances(t, srv.handler.db, testSubscriptionID) != 0 {
+				t.Fatal("issued after acknowledged termination")
+			}
+			ent, err := srv.handler.db.GetBySubscriptionID(t.Context(), testSubscriptionID)
+			if err != nil || ent == nil || ent.Status != statusRevoked {
+				t.Fatalf("wrong terminal record: %v", err)
+			}
+			if tc.name != "valid tier" && (ent.Tier != "unmapped" || validTiers[ent.Tier] || ent.Features != "[]") {
+				t.Fatal("missing explicit non-granting terminal marker")
+			}
+		})
+	}
+}
+
+func TestTerminalFallbackRevokesOutstandingLicense(t *testing.T) {
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	now := time.Now().UTC()
+	if err := ts.db.InsertLicenseIssuance(ctx, LicenseIssuance{LicenseID: "lic_untracked", SubscriptionID: testSubscriptionID, IssuedAt: now, ExpiresAt: now.Add(time.Hour)}); err != nil {
+		t.Fatal(err)
+	}
+	sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked}
+	if err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID); err != nil {
+		t.Fatal(err)
+	}
+	if rows, err := ts.db.ListLicenseRevocations(ctx); err != nil || len(rows) != 1 || rows[0].LicenseID != "lic_untracked" {
+		t.Fatalf("missing revocation: %v %v", rows, err)
+	}
+	if committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID); err != nil || !committed {
+		t.Fatalf("expected committed delivery: %v", err)
+	}
+}
+
+func TestNullDeliveryTierUsesFetchedOrder(t *testing.T) {
+	ctx := t.Context()
+	s := newEvalTestSetup(t)
+	event := evalPaidEvent()
+	event.Data = json.RawMessage(fmt.Sprintf(`{"id":%q,"product":{"metadata":{"pipelock_tier":null}}}`, testEvalOrderID))
+	if err := s.handler.HandleOrderPaidEvent(ctx, event, "paid-null"); err != nil {
+		t.Error(err)
+	}
+	if countLicenseIssuances(t, s.db, testEvalOrderID) != 1 {
+		t.Error("missing eval issuance")
+	}
+	ts := newTestSetup(t)
+	trial := &PolarWebhookEvent{Type: EventOrderCreated, Data: json.RawMessage(`{"id":"order_enterprise_trial_first","billing_reason":"purchase","product":{"metadata":{"pipelock_tier":null}}}`)}
+	if err := ts.handler.HandleOrderEvent(ctx, trial); err != nil {
+		t.Error(err)
+	}
+	if countLicenseIssuances(t, ts.db, "order_enterprise_trial_first") != 1 {
+		t.Error("missing trial issuance")
+	}
+}
+
+func TestProviderSuccessRequiresValidatedRead(t *testing.T) {
+	for _, tc := range []struct{ kind, body string }{
+		{"subscription", `{}`},
+		{"subscription", `{"id":"expected","status":" "}`},
+		{"subscription", `{"id":"other","status":"active"}`},
+		{"order", `{}`},
+		{"order", `{"id":"other"}`},
+		{"refund", `{"id":"other"}`},
+		{"refund", `{"id":"expected","product":{"metadata":{"pipelock_tier":false}}}`},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_, _ = fmt.Fprint(w, tc.body)
+			}))
+			defer mock.Close()
+			client := NewPolarClient(testPolarAPIToken, mock.URL, defaultPolarAPIVersion)
+			for _, prior := range []time.Time{{}, time.Now().UTC().Add(-time.Hour)} {
+				client.lastProviderSuccess = prior
+				var err error
+				switch tc.kind {
+				case "subscription":
+					_, err = client.GetSubscription(t.Context(), "expected")
+				case "order":
+					_, err = client.GetOrder(t.Context(), "expected")
+				case "refund":
+					_, err = client.getRefundOrder(t.Context(), "expected")
+				}
+				if err == nil || !client.ProviderAttempted() || !client.LastProviderSuccess().Equal(prior) {
+					t.Fatalf("invalid %s response changed readiness or returned success: %v", tc.kind, err)
+				}
+			}
+		})
+	}
+}
+
+func TestValidatedOrderReadsAdvanceReadiness(t *testing.T) {
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = fmt.Fprintf(w, `{"id":%q,"status":"paid"}`, testOrderID)
+	}))
+	defer mock.Close()
+	client := NewPolarClient(testPolarAPIToken, mock.URL, defaultPolarAPIVersion)
+	for _, read := range []func(context.Context, string) (*PolarOrder, error){client.GetOrder, client.getRefundOrder} {
+		client.lastProviderSuccess = time.Time{}
+		if _, err := read(t.Context(), testOrderID); err != nil || client.LastProviderSuccess().IsZero() {
+			t.Fatalf("valid order read did not advance readiness: %v", err)
+		}
+	}
+}
+
+func TestNestedLicensingMetadataOnlyAllowsTermination(t *testing.T) {
+	for _, field := range []string{`"product":{"metadata":{"pipelock_tier":%s}}`, `"customer":{"metadata":{"org":%s}}`} {
+		for _, value := range []string{"{}", "[]"} {
+			for _, status := range []string{statusRevoked, statusActive} {
+				body := fmt.Sprintf(`{"id":"expected","status":%q,%s}`, status, fmt.Sprintf(field, value))
+				var sub PolarSubscription
+				err := decodeVendorJSON([]byte(body), &sub)
+				if status == statusRevoked {
+					if err != nil || sub.ID != "expected" || sub.Status != statusRevoked {
+						t.Errorf("lost termination for %s: %v", body, err)
+					}
+				} else if err == nil {
+					t.Errorf("accepted invalid grant for %s", body)
+				}
+			}
+		}
+	}
+	var sub PolarSubscription
+	if err := decodeVendorJSON([]byte(`{"id":"expected","status":"revoked","product":{"metadata":{"note":[]}}}`), &sub); err == nil {
+		t.Fatal("unexpected fallback for unrelated nested metadata")
 	}
 }
