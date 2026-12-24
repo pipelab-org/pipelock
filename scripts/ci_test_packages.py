@@ -482,6 +482,7 @@ def module_path() -> str:
 # clear of that with room for the flag prefix; fail here instead of at exec if
 # even the compact selector outgrows the limit.
 MAX_SELECTOR_BYTES = 120_000
+MIN_MEASURED_RATIO = 0.9
 SELECTOR_WARN_RATIO = 0.80
 
 # Top-level functions `go test` runs under -run/-skip. Matching is deliberately
@@ -801,6 +802,27 @@ def unit_shard_selector(shard: str, names: list[str] | None = None) -> str:
         return ""
     tree, index, count = located
     return tree_selector(tree, index, count, names, None, "UNIT_SPLITS")
+
+
+def check_measured(durations: dict | None = None) -> int:
+    """Fail when too few tests have a checked-in measurement.
+
+    An unmeasured test is charged the median, so new tests still balance, but
+    most names must be measured for the budget prediction to mean anything.
+    """
+    durations = load_durations() if durations is None else durations
+    status = 0
+    for tree, root in HEAVY_TREES.items():
+        if tree not in TEST_SPLITS:
+            continue
+        names = set(tree_test_names(ROOT / root, TREE_SCOPE.get(tree, "tree")))
+        measured = len(names & set(durations.get(tree, {})))
+        print(f"{tree}: {measured} of {len(names)} tests measured")
+        if not names or measured < MIN_MEASURED_RATIO * len(names):
+            print(f"::error title=Shard measurements are stale::{tree} has measurements for {measured} of "
+                  f"{len(names)} tests; commit a refreshed scripts/ci_test_durations.json")
+            status = 1
+    return status
 
 
 def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree=None, weights_by_tree=None) -> int:
@@ -1857,6 +1879,7 @@ def main() -> int:
         action="store_true",
         help="fail when the checked-in measurements predict any shard over the budget",
     )
+    parser.add_argument("--check-measured", action="store_true", help="fail when too few tests have a checked-in measurement")
     parser.add_argument("--check-selectors", action="store_true", help="check selector byte headroom")
     parser.add_argument("--verbose", action="store_true", help="print selector sizes")
     parser.add_argument(
@@ -1917,6 +1940,8 @@ def main() -> int:
                 overrides = partial_overrides(args.measurement_json)
             budget_status = check_budget(args.tags, args.budget_seconds, overrides)
             return max(budget_status, check_selectors())
+        if args.check_measured:
+            return check_measured()
         if args.check_selectors:
             return check_selectors(verbose=args.verbose)
         if args.check_partition:
