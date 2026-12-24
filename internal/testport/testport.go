@@ -1,105 +1,134 @@
 // Copyright 2026 Josh Waldrep
 // SPDX-License-Identifier: Apache-2.0
 
-// Package testport provides TOCTOU-tolerant TCP port selection for tests that
-// must hand a concrete listen address to a server they then start.
+// Package testport hands tests TCP addresses that nothing else will take.
 //
-// Servers like `pipelock run` bind from an address string rather than an
-// inherited listener fd, so a test cannot pass an already-open listener; it
-// must pick a free port, close it, and let the server re-bind it. That
-// close-then-rebind window is an unavoidable TOCTOU: another process — or a
-// sibling test under `go test -count=N` or parallel packages — can grab the
-// port in between. WithRetry tolerates that by re-running the attempt with a
-// fresh port whenever the server reports the address is already in use.
+// Some tests need a concrete address before anything listens on it: a server
+// that binds from its config, or an upstream that must refuse connections.
+// Opening "127.0.0.1:0", closing it and keeping the address looks right but
+// gives the port back to the kernel, which can hand it to the next listener or
+// outgoing connection in this process or any other. A server then fails to
+// bind, or a "dead" upstream answers. In the worst case the proxy under test
+// receives the port of its own dead upstream and calls itself until the machine
+// runs out of ports, which fails unrelated tests for the next minute.
 //
-// For listeners the test never dials, prefer "127.0.0.1:0" directly: the
-// server binds an ephemeral port itself and there is no window to lose.
+// Addresses from this package avoid the kernel's choices instead of retrying
+// after losing to them. Ports come from below the ephemeral range, and on Linux
+// and Windows the host is a random loopback address, so parallel test processes
+// don't share one either. A process never returns the same port twice.
+//
+// A listener that can stay open doesn't need this package. Bind "127.0.0.1:0"
+// and read the address back.
 package testport
 
 import (
 	"context"
-	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
-	"strings"
-	"syscall"
+	"net/http"
+	"net/http/httptest"
+	"runtime"
+	"strconv"
+	"sync"
 	"testing"
 )
 
-// maxAttempts bounds the retry loop. A genuine collision is rare and clears
-// within one retry; a persistent bind failure (e.g. the ephemeral range
-// exhausted) should surface quickly rather than spin, so the ceiling stays low.
-const maxAttempts = 5
+// Ports are drawn from [minPort, maxPort). Linux assigns ephemeral ports from
+// 32768 by default, macOS and Windows from 49152.
+const (
+	minPort = 10240
+	maxPort = 32768
 
-// listenAddrs returns count distinct free loopback TCP addresses. All listeners
-// are opened simultaneously so the returned addresses are guaranteed distinct
-// from each other, then closed before returning so the caller can rebind them.
-//
-// It stays unexported so a test cannot reserve a port and hand it to a server
-// without WithRetry. A listener the test never dials should use "127.0.0.1:0"
-// and let the server bind an ephemeral port itself.
-func listenAddrs(t testing.TB, count int) []string {
+	// maxAttempts bounds the search when other services occupy fixed ports.
+	maxAttempts = 100
+)
+
+var used = struct {
+	sync.Mutex
+	ports map[int]bool
+}{ports: map[int]bool{}}
+
+// Addr returns a loopback address with no listener. It stays unused until the
+// test binds it.
+func Addr(t testing.TB) string {
 	t.Helper()
-	if count < 0 {
-		t.Fatalf("listen address count must be non-negative, got %d", count)
-	}
-
-	lc := net.ListenConfig{}
-	listeners := make([]net.Listener, 0, count)
-	defer func() {
-		for _, ln := range listeners {
-			_ = ln.Close()
-		}
-	}()
-
-	addrs := make([]string, 0, count)
-	for range count {
-		ln, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatalf("listen: %v", err)
-		}
-		listeners = append(listeners, ln)
-		addrs = append(addrs, ln.Addr().String())
-	}
-	return addrs
+	return AddrOn(t, loopbackHost())
 }
 
-// IsBindCollision reports whether err is an "address already in use" bind
-// failure — the only error WithRetry retries. It checks both the typed syscall
-// errno and the string form, since the error is usually wrapped through several
-// layers (cmd.Execute, the wait helper) before reaching the test.
-func IsBindCollision(err error) bool {
-	return err != nil && (errors.Is(err, syscall.EADDRINUSE) ||
-		strings.Contains(err.Error(), "address already in use"))
-}
-
-// WithRetry runs fn with portCount fresh addresses, retrying up to maxAttempts
-// times when fn returns a bind-collision error. Any other error fails the test
-// immediately so real bugs (config errors, genuine startup timeouts) surface
-// fast instead of being masked as a retryable collision. Exhausting the retries
-// also fails the test.
-func WithRetry(t testing.TB, portCount int, fn func(addrs []string) error) {
+// AddrOn is Addr for a specific local IP address.
+func AddrOn(t testing.TB, host string) string {
 	t.Helper()
-	if err := retry(func() []string { return listenAddrs(t, portCount) }, fn); err != nil {
-		t.Fatalf("%v", err)
-	}
+	ln := ListenOn(t, host)
+	defer func() { _ = ln.Close() }()
+	return ln.Addr().String()
 }
 
-// retry holds the pure retry policy so it is unit-testable without a real
-// *testing.T: testing.TB cannot be faked (it has an unexported method), so the
-// loop is separated from the t.Fatalf wrapper above. addrs supplies a fresh
-// address set per attempt.
-func retry(addrs func() []string, fn func(addrs []string) error) error {
+// Listen returns a listener whose address no other listener receives after it
+// closes. Use it for a peer that a test shuts down and then expects to be gone.
+func Listen(t testing.TB) net.Listener {
+	t.Helper()
+	return ListenOn(t, loopbackHost())
+}
+
+// ListenOn is Listen for a specific local IP address.
+func ListenOn(t testing.TB, host string) net.Listener {
+	t.Helper()
 	var lastErr error
 	for range maxAttempts {
-		err := fn(addrs())
+		port := claimPort()
+		ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(host, strconv.Itoa(port)))
 		if err == nil {
-			return nil
-		}
-		if !IsBindCollision(err) {
-			return fmt.Errorf("test run failed: %w", err)
+			return ln
 		}
 		lastErr = err
 	}
-	return fmt.Errorf("hit port bind collisions after %d attempts: %w", maxAttempts, lastErr)
+	t.Fatalf("no free port on %s after %d attempts: %v", host, maxAttempts, lastErr)
+	return nil
+}
+
+// NewServer is httptest.NewServer on an address from Listen.
+func NewServer(t testing.TB, handler http.Handler) *httptest.Server {
+	t.Helper()
+	srv := httptest.NewUnstartedServer(handler)
+	_ = srv.Listener.Close()
+	srv.Listener = Listen(t)
+	srv.Start()
+	return srv
+}
+
+// WithAddrs calls fn with count addresses, all with different ports, and fails
+// the test if fn returns an error.
+func WithAddrs(t testing.TB, count int, fn func(addrs []string) error) {
+	t.Helper()
+	addrs := make([]string, count)
+	for i := range addrs {
+		addrs[i] = Addr(t)
+	}
+	if err := fn(addrs); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// loopbackHost picks a random address in 127.64.0.0/10 where the whole
+// 127.0.0.0/8 block is local, and 127.0.0.1 elsewhere.
+func loopbackHost() string {
+	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
+		return "127.0.0.1"
+	}
+	//nolint:gosec // G404: spreads test addresses; nothing depends on secrecy.
+	return fmt.Sprintf("127.%d.%d.%d", 64+rand.IntN(64), rand.IntN(256), 1+rand.IntN(254))
+}
+
+func claimPort() int {
+	used.Lock()
+	defer used.Unlock()
+	for {
+		//nolint:gosec // G404: spreads test ports; nothing depends on secrecy.
+		port := minPort + rand.IntN(maxPort-minPort)
+		if !used.ports[port] {
+			used.ports[port] = true
+			return port
+		}
+	}
 }

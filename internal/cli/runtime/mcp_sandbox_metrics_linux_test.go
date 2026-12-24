@@ -51,7 +51,7 @@ func TestMCPSandboxMetricsDialUsesBoundAddress(t *testing.T) {
 		return
 	}
 	skipChildWithoutSandboxLaunch(t)
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		return runMCPSandboxMetricsDial(t, addrs[0])
 	})
 }
@@ -97,9 +97,6 @@ done
 	cmd.SetArgs(args)
 	runErr := cmd.ExecuteContext(ctx)
 	stderr := output.String()
-	if testport.IsBindCollision(runErr) {
-		return runErr
-	}
 	if !strings.Contains(stderr, "metrics listening on "+boundAddr) {
 		return fmt.Errorf("metrics listener did not bind %s: %w\nstderr:\n%s", boundAddr, runErr, stderr)
 	}

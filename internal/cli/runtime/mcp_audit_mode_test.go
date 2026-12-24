@@ -49,7 +49,7 @@ func TestMCPProxyCmdAuditModeStartupWarning(t *testing.T) {
 }
 
 func TestServerMCPListenerAuditModeReloads(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) (runErr error) {
+	testport.WithAddrs(t, 2, func(addrs []string) (runErr error) {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		var hits atomic.Int32
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -98,7 +98,7 @@ logging:
 				runErr = fmt.Errorf("listener stop: %w", stopErr)
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 		if !buf.contains(mcpRequestAuditModeWarning) {

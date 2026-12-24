@@ -11,7 +11,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +21,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
@@ -571,16 +572,8 @@ func TestMCPEgressEvidenceMetricsListen(t *testing.T) {
 	// as such instead of being handed to the bind step verbatim. The config
 	// starts with a non-empty listener, so only the flag can disable it: an
 	// ignored override would either keep that address or fail its validation.
-	// Config validation rejects port 0, so take a free port from the kernel
-	// and release it before the command runs.
-	probe, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	configuredListen := probe.Addr().String()
-	if err := probe.Close(); err != nil {
-		t.Fatal(err)
-	}
+	// Config validation rejects port 0.
+	configuredListen := testport.Addr(t)
 	blankCfgPath := filepath.Join(t.TempDir(), "metrics-listen.yaml")
 	if err := os.WriteFile(blankCfgPath, []byte("mode: balanced\ndlp:\n  scan_env: false\nmetrics_listen: \""+configuredListen+"\"\n"), 0o600); err != nil {
 		t.Fatal(err)

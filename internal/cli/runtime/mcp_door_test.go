@@ -478,7 +478,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		writeDoorTools(w)
 	}))
 	defer upstream.Close()
-	testport.WithRetry(t, 1, func(addrs []string) (runErr error) {
+	testport.WithAddrs(t, 1, func(addrs []string) (runErr error) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cmd := McpCmd()
@@ -519,8 +519,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 			_ = resp.Body.Close()
 			return resp.StatusCode == http.StatusOK
 		}
-		// A bind collision makes the command exit before it is ready; return that
-		// error so WithRetry can try another port instead of waiting out the deadline.
+		// Report an early exit instead of waiting out the deadline.
 		deadline := time.After(testwait.Deadline(10 * time.Second))
 		for !ready() {
 			select {

@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -739,16 +741,9 @@ func TestNewSyslogSink_InvalidAddress(t *testing.T) {
 }
 
 func TestNewSyslogSink_DialFailure(t *testing.T) {
-	// Bind a TCP port, then close it - guarantees nothing is listening.
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
+	addr := testport.Addr(t)
 
-	_, err = NewSyslogSink("tcp://" + addr)
+	_, err := NewSyslogSink("tcp://" + addr)
 	if err == nil {
 		t.Error("expected error for unreachable address")
 	}

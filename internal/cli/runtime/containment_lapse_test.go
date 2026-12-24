@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -46,7 +48,7 @@ func newLapseTestServer(t *testing.T, body string) (*Server, *syncBuffer, error)
 	buf := &syncBuffer{}
 	s, err := NewServer(ServerOpts{
 		ConfigFile:                        writeServerTestConfig(t, body),
-		Listen:                            reserveTCPAddress(t, "127.0.0.1"),
+		Listen:                            testport.Addr(t),
 		ListenChanged:                     true,
 		Stdout:                            buf,
 		Stderr:                            buf,

@@ -198,7 +198,7 @@ curl --max-time 5 --noproxy '*' --fail -s "$HTTP_PROXY/fetch?url=$1" > origin-re
 				}
 				return
 			}
-			testport.WithRetry(t, 1, func(addrs []string) error {
+			testport.WithAddrs(t, 1, func(addrs []string) error {
 				return run(addrs[0])
 			})
 		})

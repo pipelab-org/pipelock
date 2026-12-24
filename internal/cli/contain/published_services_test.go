@@ -15,6 +15,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -1162,10 +1164,7 @@ func TestAgentNamespaceListensRealProcTable(t *testing.T) {
 	if _, err := os.Stat("/proc/self/net/tcp"); err != nil {
 		t.Skip("no /proc socket table on this platform")
 	}
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := testport.ListenOn(t, "127.0.0.1") // looked up below after it closes
 	port := ln.Addr().(*net.TCPAddr).Port
 	env := &probeEnv{readFile: os.ReadFile}
 	got, err := agentNamespaceListens(env, os.Getpid(), "127.0.0.1", port)

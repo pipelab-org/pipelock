@@ -111,8 +111,6 @@ func TestServer_ContainmentMetricsCleanupWaitsForStart(t *testing.T) {
 
 // containmentProxyReady waits for s to bind its listeners before polling the
 // proxy health URL, and returns Start's error when the server exits first.
-// Waiting on startupNotified prevents a port thief already serving /health from
-// masking Start's EADDRINUSE inside testport.WithRetry.
 func containmentProxyReady(s *Server, client *http.Client, addr string, done <-chan error, timeout time.Duration) error {
 	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(timeout))
 	defer cancel()
@@ -163,7 +161,7 @@ func TestServer_StartContainmentUnsafeMetricsSkipsBlockedListener(t *testing.T) 
 	defer func() { _ = metricsBlocker.Close() }()
 	metricsPort := metricsBlocker.Addr().(*net.TCPAddr).Port
 	metricsListen := net.JoinHostPort("0.0.0.0", strconv.Itoa(metricsPort))
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		fetchListen := addrs[0]
 		s, _ := newContainmentMetricsTestServerWithFetch(t, metricsListen, "", fetchListen)
 
