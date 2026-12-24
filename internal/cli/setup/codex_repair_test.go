@@ -277,7 +277,7 @@ func TestCodexNonLocalEnvironmentSourceSkipsOnlyItsServer(t *testing.T) {
 				`{"name":"remote","transport":{"type":"stdio","command":"node","args":[],"env_vars":%s}}]`, plainCommand, plainArgs, remoteJSON)
 			bin, log := fakeCodex(t, list)
 			path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
-			seed := fmt.Sprintf("[mcp_servers.plain]\ncommand = %q\nargs = %s\n\n[mcp_servers.remote]\ncommand = \"node\"\nargs = []\n%s\n", plainCommand, plainArgs, remoteTOML)
+			seed := fmt.Sprintf("[mcp_servers.plain]\ncommand = %q\nargs = %s\nenv_vars = [\"EXAMPLE_LOCAL\"]\n\n[mcp_servers.remote]\ncommand = \"node\"\nargs = []\n%s\n", plainCommand, plainArgs, remoteTOML)
 			if err := os.WriteFile(path, []byte(seed), 0o600); err != nil {
 				t.Fatal(err)
 			}

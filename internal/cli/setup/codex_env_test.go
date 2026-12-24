@@ -56,6 +56,12 @@ func seedCodexTestConfig(t *testing.T, listJSON string) {
 		if server.Transport.URL != "" {
 			entry = map[string]any{"url": server.Transport.URL}
 		}
+		if len(server.Transport.Env) > 0 {
+			entry["env"] = server.Transport.Env
+		}
+		if len(server.Transport.EnvVars) > 0 {
+			entry["env_vars"] = server.Transport.EnvVars
+		}
 		entries[server.Name] = entry
 		for key, value := range server.Transport.Env {
 			if key != "" && !strings.ContainsAny(key, "=\x00") {

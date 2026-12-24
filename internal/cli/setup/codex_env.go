@@ -137,6 +137,7 @@ type codexConfig struct {
 	data     []byte
 	document map[string]any
 	changed  bool
+	backup   bool
 }
 
 // readCodexConfig returns an empty config when there is no file: any servers
@@ -167,6 +168,12 @@ func readCodexConfig() (*codexConfig, error) {
 		// TOML errors can quote a line containing credentials.
 		return nil, errors.New("cannot parse Codex config; repair config.toml before retrying (parser details withheld to protect environment values)")
 	}
+	// A quoted '#' survives normalization. Never replace the commented
+	// backup just because a value in our own output contains one.
+	if bytes.Contains(data, []byte("#")) {
+		normalized, err := encodeCodexConfig(config.document)
+		config.backup = err != nil || !bytes.Equal(data, normalized)
+	}
 	return config, nil
 }
 
@@ -196,7 +203,12 @@ func (c *codexConfig) unwritableReason(name string, listed codexMCPTransport) st
 	}
 	command, _ := server["command"].(string)
 	url, _ := server["url"].(string)
-	if command != listed.Command || url != listed.URL || !slices.Equal(args, listed.Args) {
+	// Decode both local env_vars forms with the same rules as the CLI list.
+	raw, err := json.Marshal(map[string]any{"env": server["env"], "env_vars": server["env_vars"]})
+	var local codexMCPTransport
+	if command != listed.Command || url != listed.URL || !slices.Equal(args, listed.Args) ||
+		err != nil || json.Unmarshal(raw, &local) != nil || local.EnvVarsNonLocal ||
+		!maps.Equal(local.Env, listed.Env) || !slices.Equal(local.EnvVars, listed.EnvVars) {
 		return "config.toml doesn't match what Codex lists for it; another Codex config file may override it, or it just changed"
 	}
 	for _, key := range codexURLOnlySettings {
@@ -247,9 +259,14 @@ func (c *codexConfig) save(out io.Writer, dryRun bool) error {
 	if err != nil || dryRun {
 		return err
 	}
-	// Comments don't survive the rewrite. Later runs find none, so the copy with
-	// them isn't replaced.
-	if bytes.Contains(c.data, []byte("#")) {
+	current, err := os.ReadFile(filepath.Clean(c.path))
+	if err != nil {
+		return fmt.Errorf("rechecking Codex config: %w", err)
+	}
+	if !bytes.Equal(current, c.data) {
+		return errors.New("config.toml changed during setup; retry with the updated file")
+	}
+	if c.backup {
 		if err := writeInstallerBackup(c.path, c.data); err != nil {
 			return err
 		}

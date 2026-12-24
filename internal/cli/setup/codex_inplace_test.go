@@ -180,7 +180,7 @@ func TestCodexLeavesServersFromOtherFiles(t *testing.T) {
 }
 
 func TestCodexKeepsCopyOfComments(t *testing.T) {
-	original := "# why this server exists\n[mcp_servers.example]\ncommand = \"node\"\n"
+	original := "# why this server exists\nmodel = 'example#1'\n[mcp_servers.example]\ncommand = \"node\"\n"
 	bin, path := useCodexConfig(t, original, `[{"name":"example","transport":{"type":"stdio","command":"node"}}]`)
 	output, err := executeCodexRepair(t, bin, "install")
 	if err != nil || !strings.Contains(output, path+".bak") && !strings.Contains(output, "config.toml.bak") {
@@ -207,5 +207,45 @@ func TestCodexURLUnwrapRefusesWorkingDirectory(t *testing.T) {
 	}
 	if got := readCodexFile(t, path); !bytes.Equal([]byte(got), []byte(config)) {
 		t.Fatal("refusal changed the config")
+	}
+}
+
+func TestCodexChangedEnvironment(t *testing.T) {
+	for _, action := range []string{"install", "remove"} {
+		for _, setting := range []string{`env = { MODE = "blue" }`, `env_vars = ["MODE"]`} {
+			t.Run(action+"/"+setting, func(t *testing.T) {
+				command, args := "node", "[]"
+				if action == "remove" {
+					command = pipelockBin
+					args = `["mcp","proxy","--","node"]`
+				}
+				config := fmt.Sprintf("[mcp_servers.example]\ncommand = %q\nargs = %s\n%s\n", command, args, setting)
+				bin, path := useCodexConfig(t, config, fmt.Sprintf(`[{"name":"example","transport":{"type":"stdio","command":%q,"args":%s}}]`, command, args))
+				output, err := executeCodexRepair(t, bin, action)
+				if action == "install" && (err != nil || !strings.Contains(output, "doesn't match")) ||
+					action == "remove" && (err == nil || !strings.Contains(err.Error(), "doesn't match")) {
+					t.Fatalf("expected mismatch: %v %s", err, output)
+				}
+				if readCodexFile(t, path) != config {
+					t.Fatal("changed environment overwritten")
+				}
+			})
+		}
+	}
+}
+
+func TestCodexSaveAfterEdit(t *testing.T) {
+	_, path := useCodexConfig(t, "model = 'before'\n", "[]")
+	c, err := readCodexConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.changed = true
+	const edited = "model = 'after'\n"
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.save(&bytes.Buffer{}, false); err == nil || readCodexFile(t, path) != edited {
+		t.Fatal("save did not protect a concurrent edit")
 	}
 }
