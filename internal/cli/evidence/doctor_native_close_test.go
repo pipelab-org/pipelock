@@ -6,8 +6,10 @@ package evidence
 import (
 	"bytes"
 	"errors"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 
@@ -104,6 +106,93 @@ func TestEvidenceDoctorReportsMissingNativeClose(t *testing.T) {
 	if err != nil || !hasDoctorFinding(report, "native_run_absent") || report.Damaged() {
 		t.Fatalf("run without native evidence: %v %+v", err, report.Findings)
 	}
+}
+
+// A stopped run with no native close is damage only when the writer lock can be
+// probed, or is absent. An unreadable lock leaves liveness unknown.
+func TestEvidenceDoctorUnprobeableWriterLock(t *testing.T) {
+	t.Parallel()
+	// The socket path has to fit in sockaddr_un, and t.TempDir includes the test name.
+	dir, err := os.MkdirTemp("/tmp", "pl")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(dir) })
+	lock := stoppedRunWithoutNativeClose(t, dir)
+
+	t.Run("unprobeable lock is inconclusive", func(t *testing.T) {
+		// A symlink in the evidence root is refused while discovering locations,
+		// before the writer probe. A socket is a regular directory entry whose
+		// no-follow open fails for every user, including root.
+		if err := os.Remove(lock); err != nil {
+			t.Fatal(err)
+		}
+		ln, err := net.Listen("unix", lock)
+		if err != nil {
+			if runtime.GOOS == "windows" {
+				t.Skip("unix socket lock is not available here")
+			}
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = ln.Close() })
+		defer func() { _ = ln.Close() }()
+		report, err := runEvidenceDoctor(dir)
+		if err != nil || report.Damaged() || report.Conclusive() || hasDoctorFinding(report, "native_close_missing") {
+			t.Fatalf("unprobeable writer: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+		}
+		if !hasDoctorFinding(report, "file_read_unavailable") {
+			t.Fatalf("unprobeable writer was not left inconclusive: %+v", report.Findings)
+		}
+	})
+
+	t.Run("missing lock is native close damage", func(t *testing.T) {
+		if err := os.Remove(lock); err != nil && !errors.Is(err, os.ErrNotExist) {
+			t.Fatal(err)
+		}
+		report, err := runEvidenceDoctor(dir)
+		if err != nil || !hasDoctorFinding(report, "native_close_missing") || !report.Damaged() || !report.Conclusive() {
+			t.Fatalf("missing lock: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
+		}
+	})
+}
+
+func stoppedRunWithoutNativeClose(t *testing.T, dir string) (lock string) {
+	t.Helper()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("doctor native close"), rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(bytes.TrimSuffix(raw, []byte("\n")), []byte("\n"))
+	if len(lines) < 2 {
+		t.Fatalf("native lines = %d", len(lines))
+	}
+	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	lock = filepath.Join(dir, recorder.RunWriterLockPrefix+session+recorder.RunWriterLockSuffix)
+	if _, err := os.Lstat(lock); err != nil {
+		t.Fatal(err)
+	}
+	return lock
 }
 
 // The receipt close is stored before the native close, so a run whose writer is

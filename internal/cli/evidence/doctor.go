@@ -820,15 +820,13 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			d.addIncompleteRead(where+" native evidence", err)
 			continue
 		}
-		// The receipt close is stored first, so a run still closing has no
-		// native close yet. That is neither damage nor health. Probe before
-		// reading: once the writer is gone, what is read is final.
+		// A live or unprobeable writer may still be closing; a missing lock is final.
 		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
 		if err == nil {
 			continue
 		}
-		if probeErr == nil && !gone {
+		if (probeErr != nil && !errors.Is(probeErr, fs.ErrNotExist)) || (probeErr == nil && !gone) {
 			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
 			continue
 		}
