@@ -33,7 +33,43 @@ func TestCgroupMemory(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			if got := cgroupMemory(tc.group, root); got != tc.want {
+			if got := cgroupMemory(tc.group, "", root); got != tc.want {
+				t.Fatalf("got %d want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+// A container can mount only its own part of the cgroup tree and still see its
+// membership from the top.
+func TestCgroupMemoryPartialMount(t *testing.T) {
+	for _, tc := range []struct {
+		name, group, file, top string
+		want                   int64
+	}{
+		{"below mount", "0::/box/worker", "memory.max", "/box", 256},
+		{"at mount", "0::/box", "memory.max", "/box", 512},
+		{"legacy", "4:memory:/box/worker", "memory.limit_in_bytes", "/box", 256},
+		{"escaped name", `0::/box\x2da/worker`, "memory.max", `/box\134x2da`, 256},
+		{"similar name", "0::/boxer/worker", "memory.max", "/box", 512},
+		{"whole tree", "0::/worker", "memory.max", "/", 256},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			base := root
+			if tc.name == "legacy" {
+				base = filepath.Join(root, "memory")
+			}
+			for dir, value := range map[string]string{"": "512", "worker": "256"} {
+				if err := os.MkdirAll(filepath.Join(base, dir), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.WriteFile(filepath.Join(base, dir, tc.file), []byte(value), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			mounts := "24 1 0:22 / /proc rw - proc proc rw\n30 24 0:26 " + tc.top + " " + base + " ro - cgroup2 cgroup2 rw\n"
+			if got := cgroupMemory(tc.group, mounts, root); got != tc.want {
 				t.Fatalf("got %d want %d", got, tc.want)
 			}
 		})

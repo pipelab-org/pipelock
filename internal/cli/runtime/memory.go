@@ -22,7 +22,8 @@ func configureResponseMemory(out io.Writer) {
 	source := "GOMEMLIMIT"
 	if !memoryLimitChosen() && runtime.GOOS == "linux" {
 		if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
-			if hard := cgroupMemory(string(data), "/sys/fs/cgroup"); hard > 0 {
+			mounts, _ := os.ReadFile("/proc/self/mountinfo")
+			if hard := cgroupMemory(string(data), string(mounts), "/sys/fs/cgroup"); hard > 0 {
 				limit = hard - memoryHeadroom(hard)
 				debug.SetMemoryLimit(limit)
 				source = "cgroup memory limit less headroom"
@@ -50,7 +51,9 @@ func memoryHeadroom(hard int64) int64 {
 	return max(hard/10, min(64<<20, hard/4))
 }
 
-func cgroupMemory(membership, root string) int64 {
+// cgroupMemory returns the smallest limit on the process's cgroup and the
+// parents visible under root, or 0 if there is none.
+func cgroupMemory(membership, mounts, root string) int64 {
 	var smallest int64
 	for line := range strings.Lines(membership) {
 		fields := strings.SplitN(strings.TrimSpace(line), ":", 3)
@@ -64,7 +67,7 @@ func cgroupMemory(membership, root string) int64 {
 			}
 			base, name = filepath.Join(root, "memory"), "memory.limit_in_bytes"
 		}
-		for dir := filepath.Join(base, filepath.Clean("/"+fields[2])); ; dir = filepath.Dir(dir) {
+		for dir := filepath.Join(base, filepath.Clean("/"+belowMount(fields[2], mounts, base))); ; dir = filepath.Dir(dir) {
 			data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, name)))
 			if err == nil {
 				v, e := strconv.ParseInt(strings.TrimSpace(string(data)), 10, 64)
@@ -78,4 +81,21 @@ func cgroupMemory(membership, root string) int64 {
 		}
 	}
 	return smallest
+}
+
+// belowMount returns where group sits under mountPoint. Membership is given
+// from the top of the hierarchy, but a container may mount only part of it.
+func belowMount(group, mounts, mountPoint string) string {
+	top := "/"
+	for line := range strings.Lines(mounts) {
+		// https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html:
+		// field 4 is the mount's root, field 5 its mount point.
+		if fields := strings.Fields(line); len(fields) > 4 && fields[4] == mountPoint {
+			top = strings.ReplaceAll(fields[3], `\134`, `\`)
+		}
+	}
+	if below, ok := strings.CutPrefix(group+"/", strings.TrimSuffix(top, "/")+"/"); ok {
+		return below
+	}
+	return group
 }
