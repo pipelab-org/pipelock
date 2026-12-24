@@ -2939,11 +2939,13 @@ func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
 func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
 	const token = "release-during-fetch"
 	for _, tc := range []struct {
-		name, want  string
-		interrupted bool
+		name, want         string
+		interrupted, cache bool
+		status             int
 	}{
-		{"fetch interrupted with raw bundle cached", "kit-linux-raw-bundle", true},
-		{"fetch finished with nothing cached", "kit-linux-" + token, false},
+		{"fetch interrupted with raw bundle cached", "kit-linux-raw-bundle", true, true, http.StatusOK},
+		{"fetch interrupted with nothing cached", "session proxy unavailable", true, false, http.StatusBadGateway},
+		{"fetch finished with nothing cached", "kit-linux-" + token, false, false, http.StatusOK},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			vm := newFakeVM(t, token)
@@ -2972,7 +2974,7 @@ func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
 			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("kit fetch did not start")
 			}
-			if tc.interrupted {
+			if tc.cache {
 				srv.bundleCache.put(artifactCacheKey{token: session.Token}, &artifactCacheEntry{body: []byte("raw-bundle"), insertedAt: time.Now()})
 			}
 			srv.releaseToken(t.Context(), session.Token)
@@ -2986,8 +2988,8 @@ func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
 			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("kit download did not finish")
 			}
-			if rec.Code != http.StatusOK || rec.Body.String() != tc.want {
-				t.Fatalf("status = %d body = %q, want 200 and %q", rec.Code, rec.Body.String(), tc.want)
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)
 			}
 			// The VM stays reachable, so a raw request after release would count.
 			if got := vm.bundleHits.Load(); got != 1 {
