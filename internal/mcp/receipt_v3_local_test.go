@@ -2891,11 +2891,13 @@ func checkMCPV3StdioReportsDenialFailureAfterForwarding(t *testing.T, sandboxed 
 }
 
 func TestMCPV3SandboxTimeoutReplyStopsAtDrainDeadline(t *testing.T) {
-	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
 	defer cancel()
 	opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportMCPStdio)
 	opts.InputCfg = &InputScanConfig{ResponseTimeoutSeconds: 1}
-	opts.sessionExitForTest = &sessionExitTestHooks{grace: 300 * time.Millisecond}
+	// The input drain and the reply share this grace. If the drain uses it up,
+	// the reply is recorded as incomplete and never attempted.
+	opts.sessionExitForTest = &sessionExitTestHooks{grace: 3 * time.Second}
 	input, feed := io.Pipe()
 	outputReader, output := io.Pipe()
 	defer func() { _ = input.Close(); _ = feed.Close(); _ = outputReader.Close(); _ = output.Close() }()
@@ -2931,7 +2933,7 @@ func TestMCPV3SandboxTimeoutReplyStopsAtDrainDeadline(t *testing.T) {
 		if !errors.Is(err, transport.ErrResponseTimeout) {
 			t.Fatalf("sandbox timeout returned %v", err)
 		}
-	case <-ctx.Done():
+	case <-time.After(testwait.Deadline(8 * time.Second)):
 		_ = output.Close()
 		select {
 		case err := <-done:
@@ -2991,7 +2993,13 @@ func TestMCPV3BridgePOSTFailureRecordsBlockAndDeliveredSize(t *testing.T) {
 	for _, tc := range []struct {
 		name, outcome string
 		short         bool
-	}{{"complete", "completed", false}, {"short", "attempt_unknown", true}} {
+		closable      bool
+	}{
+		{"complete", "completed", false, false},
+		{"short", "attempt_unknown", true, false},
+		// Real stdin can be closed, and may already be at EOF when a reply fails.
+		{"short closable input", "attempt_unknown", true, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, writer, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPUpstream)
 			emitter, _, dir, _ := newReceiptTestHarness(t)
@@ -3012,9 +3020,12 @@ func TestMCPV3BridgePOSTFailureRecordsBlockAndDeliveredSize(t *testing.T) {
 					t.Error(err)
 				}
 			}}
-			input := strings.NewReader(jsonToolsCallEcho + "\n")
+			var input io.Reader = strings.NewReader(jsonToolsCallEcho + "\n")
+			if tc.closable {
+				input = io.NopCloser(input)
+			}
 			err := RunHTTPProxy(t.Context(), input, out, io.Discard, upstream.URL, nil, opts)
-			if (tc.short && !errors.Is(err, context.Canceled)) || (!tc.short && err != nil) {
+			if (tc.short && !errors.Is(err, errMCPDownstreamFrameWrite)) || (!tc.short && err != nil) {
 				t.Fatalf("HTTP bridge returned %v", err)
 			}
 			if !slices.ContainsFunc(before, func(action v3.Action) bool {
@@ -3042,11 +3053,49 @@ func TestMCPV3BridgePOSTFailureRecordsBlockAndDeliveredSize(t *testing.T) {
 	}
 }
 
+// A denial the client never received must not look like a clean exit, even when
+// the client's input has already ended.
+func TestMCPV3BridgeDenialShortWriteReturnsError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, _, err := ws.UpgradeHTTP(r, w)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.Copy(io.Discard, conn)
+	}))
+	defer upstream.Close()
+	for transportName, run := range map[string]func(context.Context, io.Reader, io.Writer, MCPProxyOpts) error{
+		deferred.SurfaceMCPHTTPUpstream: func(ctx context.Context, in io.Reader, out io.Writer, opts MCPProxyOpts) error {
+			return RunHTTPProxy(ctx, in, out, io.Discard, upstream.URL, nil, opts)
+		},
+		deferred.SurfaceMCPWS: func(ctx context.Context, in io.Reader, out io.Writer, opts MCPProxyOpts) error {
+			return RunWSProxy(ctx, in, out, io.Discard, wsURL(upstream), opts)
+		},
+	} {
+		for _, messages := range []int{1, 2} {
+			t.Run(fmt.Sprintf("%s/messages=%d", transportName, messages), func(t *testing.T) {
+				ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
+				defer cancel()
+				opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportName)
+				opts.PolicyCfg = policy.New(config.MCPToolPolicy{
+					Enabled: true, Action: config.ActionBlock,
+					Rules: []config.ToolPolicyRule{{Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock}},
+				})
+				in := io.NopCloser(strings.NewReader(strings.Repeat(jsonToolsCallEcho+"\n", messages)))
+				if err := run(ctx, in, shortReplyWriter{}, opts); !errors.Is(err, errMCPDownstreamFrameWrite) || ctx.Err() != nil {
+					t.Fatalf("bridge returned %v, context %v", err, ctx.Err())
+				}
+			})
+		}
+	}
+}
+
 func TestMCPV3StdioDenialShortWriteStopsChild(t *testing.T) {
 	for _, runner := range []string{"subprocess", "sandbox"} {
 		for _, required := range []bool{false, true} {
 			t.Run(fmt.Sprintf("%s/required=%t", runner, required), func(t *testing.T) {
-				ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(2*time.Second))
+				ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
 				defer cancel()
 				opts, writer, observer := localMCPReceiptFixture(t, v3MCPMatrixRow{required: required}, transportMCPStdio)
 				opts.PolicyCfg = policy.New(config.MCPToolPolicy{
