@@ -24,8 +24,9 @@ package testport
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
-	"math/rand/v2"
+	"math/big"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -137,8 +138,15 @@ func loopbackHost() string {
 	if runtime.GOOS != "linux" && runtime.GOOS != "windows" {
 		return "127.0.0.1"
 	}
-	//nolint:gosec // G404: spreads test addresses; nothing depends on secrecy.
-	return fmt.Sprintf("127.%d.%d.%d", 64+rand.IntN(64), rand.IntN(256), 1+rand.IntN(254))
+	return fmt.Sprintf("127.%d.%d.%d", 64+randomOffset(64), randomOffset(256), 1+randomOffset(254))
+}
+
+func randomOffset(limit int) int {
+	n, err := rand.Int(rand.Reader, big.NewInt(int64(limit)))
+	if err != nil {
+		panic(err)
+	}
+	return int(n.Int64())
 }
 
 // claim returns a port it has not returned before, or false when none is left.
@@ -146,8 +154,7 @@ func (p *portPool) claim() (int, bool) {
 	p.mu.Lock()
 	defer p.mu.Unlock()
 	size := p.limit - p.first
-	//nolint:gosec // G404: spreads test ports; nothing depends on secrecy.
-	start := rand.IntN(size)
+	start := randomOffset(size)
 	for i := range size {
 		port := p.first + (start+i)%size
 		if !p.used[port] {
