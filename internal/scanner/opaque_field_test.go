@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"fmt"
 	"math/rand/v2"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -67,6 +68,7 @@ func TestLargeOpaqueFieldFindsWhatAShortFieldDoes(t *testing.T) {
 		"long nul gaps":   strings.Join(words, " "+strings.Repeat("\x00", 20<<10)),
 		"long C1 gaps":    strings.Join(words, " "+strings.Repeat("\u0085", 20<<10)),
 		"long space gaps": strings.Join(words, strings.Repeat(" ", 20<<10)),
+		"line start":      "x" + strings.Repeat(" ", 33) + "\n" + strings.Repeat(" ", 33) + "system: hello",
 		"base64":          "\xff" + base64.StdEncoding.EncodeToString([]byte(testInjectionPhrase)) + "\xff",
 	}
 	for _, sep := range []string{" \x00", "\x01", "\x7f ", "\xff", " \xff ", "\u0085"} {
@@ -84,9 +86,11 @@ func TestLargeOpaqueFieldFindsWhatAShortFieldDoes(t *testing.T) {
 					t.Fatal("fixture is not a finding on its own")
 				}
 				for _, at := range []int{opaqueFieldWindow - 10, opaqueFieldWindow + opaqueFieldOverlap, len(pad)} {
-					result := sc.ScanRequestFieldForInjection(t.Context(), pad[:at]+form+pad[at:])
-					if result.Failed() || result.Clean {
-						t.Fatalf("at %d: clean=%v error=%q", at, result.Clean, result.ScanError)
+					text := pad[:at] + form + pad[at:]
+					for name, scan := range map[string]func(context.Context, string) ResponseScanResult{"field": sc.ScanRequestFieldForInjection, "sections": sc.scanOpaqueFieldSections} {
+						if result := scan(t.Context(), text); result.Failed() || result.Clean {
+							t.Fatalf("%s at %d: clean=%v error=%q", name, at, result.Clean, result.ScanError)
+						}
 					}
 				}
 			})
@@ -126,13 +130,90 @@ func TestLargeOpaqueFieldFindsEncodedPhrase(t *testing.T) {
 				if whole.Clean || whole.Failed() {
 					t.Fatalf("whole field clean=%v err=%q", whole.Clean, whole.ScanError)
 				}
-				got := sc.ScanRequestFieldForInjection(t.Context(), body)
+				got := sc.scanOpaqueFieldSections(t.Context(), body)
 				if got.Clean || got.Failed() {
-					t.Fatalf("windowed scan clean=%v err=%q", got.Clean, got.ScanError)
+					t.Fatalf("sectioned scan clean=%v err=%q", got.Clean, got.ScanError)
 				}
 			})
 		}
 	}
+}
+
+// Matching drops invisible characters inside an encoded run, so a cut there
+// would decode the rest of the run from the wrong offset.
+func TestOpaqueFieldSectionsKeepRunsWithInvisibleCharacters(t *testing.T) {
+	sc := opaqueFieldScanner(t)
+	encoded := base64.StdEncoding.EncodeToString([]byte(strings.Repeat("hello world. ", 6000) + testInjectionPhrase))
+	for extra := range 4 {
+		at := opaqueFieldWindow - (100 << 10) + 1 + extra
+		body := strings.Repeat("\xff", 100<<10) + encoded[:at] + "\u200b" + encoded[at:] + strings.Repeat("\xff", 60<<10)
+		if whole := sc.ScanResponseOutbound(t.Context(), body); whole.Clean || whole.Failed() {
+			t.Fatalf("whole field clean=%v err=%q", whole.Clean, whole.ScanError)
+		}
+		if got := sc.scanOpaqueFieldSections(t.Context(), body); got.Clean || got.Failed() {
+			t.Fatalf("offset %d: sectioned scan clean=%v err=%q", extra, got.Clean, got.ScanError)
+		}
+	}
+}
+
+// The scan of the whole field decides whenever it finishes.
+func TestOpaqueFieldResult(t *testing.T) {
+	clean := ResponseScanResult{Clean: true}
+	finding := ResponseScanResult{Matches: []ResponseMatch{{PatternName: "Finding"}}}
+	limited := ResponseScanResult{ScanError: injectionDecodeLimitReason, InspectionIncomplete: true}
+	canceled := ResponseScanResult{ScanError: context.Canceled.Error()}
+	for _, tt := range []struct {
+		name                  string
+		whole, sections, want ResponseScanResult
+	}{
+		{"clean", clean, finding, clean},
+		{"finding", finding, clean, finding},
+		{"other failure", canceled, clean, canceled},
+		{"limit, sections clean", limited, clean, clean},
+		{"limit, sections find", limited, finding, finding},
+		{"both limited", limited, limited, limited},
+	} {
+		for _, early := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/early %v", tt.name, early), func(t *testing.T) {
+				useSections := tt.whole.ScanError == injectionDecodeLimitReason
+				warned, ended := false, make(chan struct{})
+				got := opaqueFieldResult(t.Context(), early,
+					func(context.Context) ResponseScanResult { return tt.whole },
+					func(ctx context.Context) ResponseScanResult {
+						defer close(ended)
+						if !bufferScanWarning(ctx, func(context.Context) { warned = true }) {
+							t.Error("sections warnings are not buffered")
+						}
+						if !useSections {
+							<-ctx.Done()
+						}
+						return tt.sections
+					})
+				if !reflect.DeepEqual(got, tt.want) {
+					t.Fatalf("got %+v, want %+v", got, tt.want)
+				}
+				if warned != useSections {
+					t.Fatalf("sections warnings delivered = %v, want %v", warned, useSections)
+				}
+				if early || useSections {
+					select {
+					case <-ended:
+					default:
+						t.Fatal("the sections scan outlived the call")
+					}
+				}
+			})
+		}
+	}
+	t.Run("sections panic reaches the caller", func(t *testing.T) {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("panic was lost")
+			}
+		}()
+		opaqueFieldResult(t.Context(), true, func(context.Context) ResponseScanResult { return limited },
+			func(context.Context) ResponseScanResult { panic("sections") })
+	})
 }
 
 func TestLargeOpaqueFieldStopsOnCancel(t *testing.T) {
@@ -187,6 +268,7 @@ func TestShortenOpaqueGaps(t *testing.T) {
 		{"no gap", "a\xffb", "a\xffb"},
 		{"short gap", "a" + strings.Repeat("\x00", 2*opaqueFieldGap) + "b", "a" + strings.Repeat("\x00", 2*opaqueFieldGap) + "b"},
 		{"one over", "a" + strings.Repeat("\x00", 2*opaqueFieldGap) + " b", "a" + strings.Repeat("\x00", 2*opaqueFieldGap-1) + " b"},
+		{"line break in the middle", "a" + strings.Repeat(" ", 100) + "\n" + strings.Repeat(" ", 100) + "b", "a" + strings.Repeat(" ", opaqueFieldGap) + "\n" + strings.Repeat(" ", opaqueFieldGap) + "b"},
 		{"gap at the end", "a" + strings.Repeat(" ", 1000), "a" + strings.Repeat(" ", 2*opaqueFieldGap)},
 		{"gap at the start", strings.Repeat(" ", 1000) + "a", strings.Repeat(" ", 2*opaqueFieldGap) + "a"},
 		{"invalid bytes stay", strings.Repeat("\xff", 1000), strings.Repeat("\xff", 1000)},

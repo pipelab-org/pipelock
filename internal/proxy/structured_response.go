@@ -369,7 +369,7 @@ func scanStructuredViews(ctx context.Context, sc *scanner.Scanner, cfg *config.C
 	var next atomic.Int64
 	work := func() {
 		for i := int(next.Add(1)) - 1; i < len(views); i = int(next.Add(1)) - 1 {
-			viewCtx, replay := scanner.BufferInjectionWarnings(ctx)
+			viewCtx, replay := scanner.BufferScanWarnings(ctx)
 			scans[i] = structuredViewScan{result: sc.ScanResponseWithSuppress(viewCtx, views[i], target, cfg.Suppress), replayWarnings: replay}
 		}
 	}

@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
@@ -14,11 +15,13 @@ import (
 )
 
 const (
-	// opaqueFieldWindow is the size of one injection scan of a binary request
-	// field. Fields up to this size are scanned in one piece. One piece of a
-	// whole media file spends the decode allowance on its noise.
+	// opaqueFieldWindow is the size of one section when a binary request field
+	// is too large to scan for injection in one piece.
 	opaqueFieldWindow = 128 << 10
-	// opaqueFieldOverlap is shared by neighboring windows. It is far wider
+	// opaqueFieldParallelBytes is the size from which the sections are scanned
+	// beside the whole field instead of after it.
+	opaqueFieldParallelBytes = 1 << 20
+	// opaqueFieldOverlap is shared by neighboring sections. It is far wider
 	// than the bounded gaps of the response patterns.
 	opaqueFieldOverlap = 16 << 10
 	// opaqueFieldEdge is kept at each end of a large binary field in a view
@@ -30,7 +33,7 @@ const (
 	opaqueFieldGap = 32
 )
 
-// largeOpaqueField reports a request field over one window that is binary by
+// largeOpaqueField reports a request field over one section that is binary by
 // the same printable-text rule as response bodies. The bytes decide; a
 // declared media type is never consulted. Archives and compressed streams are
 // excluded because their readers need the original bytes in one piece.
@@ -49,8 +52,8 @@ func largeOpaqueField(text string) bool {
 // OpaqueFieldEdges returns the part of a field that can complete a value or a
 // phrase with a neighboring field. Only large binary fields are reduced; the
 // scan of each field alone covers its interior. Each cut moves inward to a
-// byte outside ASCII, which no text encoding uses, so an encoded run reaching
-// an edge is never divided. A field without such a byte keeps its whole length.
+// character that ends every encoded run, so an encoded run reaching
+// an edge is never divided. A field without one keeps its whole length.
 func OpaqueFieldEdges(text, separator string) string {
 	if len(text) <= 4*opaqueFieldEdge || !largeOpaqueField(text) {
 		return text
@@ -60,9 +63,13 @@ func OpaqueFieldEdges(text, separator string) string {
 		return text
 	}
 	head := opaqueCutAfter(text, opaqueFieldEdge)
-	tail := len(text) - opaqueFieldEdge
-	for tail > head && text[tail-1] < utf8.RuneSelf {
-		tail--
+	tail := opaqueRuneStart(text, len(text)-opaqueFieldEdge)
+	for tail > head {
+		r, size := utf8.DecodeLastRuneInString(text[:tail])
+		if opaqueCutRune(r, size) {
+			break
+		}
+		tail -= size
 	}
 	if tail <= head {
 		return text
@@ -70,11 +77,32 @@ func OpaqueFieldEdges(text, separator string) string {
 	return text[:head] + separator + text[tail:]
 }
 
-// opaqueCutAfter returns the first offset at or after at where a non-ASCII
-// byte starts, or the length of text.
+// opaqueCutAfter returns the first offset near or after at where text can be
+// cut, or the length of text.
 func opaqueCutAfter(text string, at int) int {
-	for at < len(text) && text[at] < utf8.RuneSelf {
-		at++
+	at = opaqueRuneStart(text, at)
+	for at < len(text) {
+		r, size := utf8.DecodeRuneInString(text[at:])
+		if opaqueCutRune(r, size) {
+			break
+		}
+		at += size
+	}
+	return at
+}
+
+// opaqueCutRune reports a character that ends every encoded run. Invisible
+// characters do not: matching drops them, which joins the text around them.
+func opaqueCutRune(r rune, size int) bool {
+	return size > 0 && (r == utf8.RuneError && size == 1 || r >= utf8.RuneSelf && !opaqueGapRune(r))
+}
+
+// opaqueRuneStart moves at back to the start of the character it falls in.
+func opaqueRuneStart(text string, at int) int {
+	for back := 1; back < utf8.UTFMax && back <= at && at < len(text); back++ {
+		if _, size := utf8.DecodeRuneInString(text[at-back:]); size > back {
+			return at - back
+		}
 	}
 	return at
 }
@@ -82,7 +110,8 @@ func opaqueCutAfter(text string, at int) int {
 func opaqueGapRune(r rune) bool { return unicode.IsSpace(r) || normalize.IsControlOrInvisible(r) }
 
 // shortenOpaqueGaps cuts the middle out of long runs of spaces, controls and
-// invisible characters. All other bytes stay as they are.
+// invisible characters, and keeps a line break that the middle held. All other
+// bytes stay as they are.
 func shortenOpaqueGaps(text string) string {
 	var out strings.Builder
 	kept, runStart, runes := 0, -1, 0
@@ -90,8 +119,12 @@ func shortenOpaqueGaps(text string) string {
 	flush := func(end int) {
 		if runStart >= 0 && runes > 2*opaqueFieldGap {
 			// ends is a ring; its oldest entry starts the tail that stays.
-			out.WriteString(text[kept : runStart+opaqueRuneBytes(text[runStart:end], opaqueFieldGap)])
+			cut := runStart + opaqueRuneBytes(text[runStart:end], opaqueFieldGap)
+			out.WriteString(text[kept:cut])
 			kept = ends[runes%opaqueFieldGap]
+			if strings.IndexByte(text[cut:kept], '\n') >= 0 {
+				out.WriteByte('\n')
+			}
 		}
 		runStart, runes = -1, 0
 	}
@@ -126,16 +159,53 @@ func opaqueRuneBytes(text string, n int) int {
 	return len(text)
 }
 
-// scanOpaqueFieldForInjection scans every byte of a large binary field in
-// overlapping windows. Each window has its own work limit and refuses the field
-// when it reaches one.
+// scanOpaqueFieldForInjection scans a large binary field in one piece, as any
+// other field. Only when that reaches the decode limit, usually on megabytes of
+// compressed samples, do overlapping sections decide instead of a refusal.
 func (s *Scanner) scanOpaqueFieldForInjection(ctx context.Context, text string) ResponseScanResult {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	return opaqueFieldResult(ctx, len(text) > opaqueFieldParallelBytes,
+		func(ctx context.Context) ResponseScanResult { return s.ScanResponseOutbound(ctx, text) },
+		func(ctx context.Context) ResponseScanResult { return s.scanOpaqueFieldSections(ctx, text) })
+}
+
+// opaqueFieldResult returns whole's result unless whole reached the decode
+// limit. With early set, sections runs beside it, because the two in a row
+// could outlast a client. An unused sections scan is canceled and its warnings
+// are dropped; it always ends before the caller continues.
+func opaqueFieldResult(ctx context.Context, early bool, whole, sections func(context.Context) ResponseScanResult) ResponseScanResult {
+	var wg sync.WaitGroup
+	defer wg.Wait()
+	sectionsCtx, cancel := context.WithCancel(ctx)
+	defer cancel()
+	sectionsCtx, replayWarnings := BufferScanWarnings(sectionsCtx)
+	// OnceValue raises a panic again for the caller, which owns recovery.
+	run := sync.OnceValue(func() ResponseScanResult { return sections(sectionsCtx) })
+	if early {
+		wg.Go(func() {
+			defer func() { _ = recover() }()
+			run()
+		})
+	}
+	if result := whole(ctx); result.ScanError != injectionDecodeLimitReason {
+		return result
+	}
+	result := run()
+	replayWarnings()
+	return result
+}
+
+// scanOpaqueFieldSections scans every byte of a field in overlapping sections.
+// Each has its own work limit and refuses the field when it reaches one.
+func (s *Scanner) scanOpaqueFieldSections(ctx context.Context, text string) ResponseScanResult {
 	text = shortenOpaqueGaps(text)
 	var merged ResponseScanResult
 	for start := 0; ; {
 		// Extend through an ASCII run so a base64 or hex payload keeps the
 		// alignment it has in a scan of the whole field. A fixed cap splits
-		// that run, and the next window decodes the tail from the wrong offset.
+		// that run, and the next section decodes the tail from the wrong offset.
 		end := opaqueCutAfter(text, min(start+opaqueFieldWindow, len(text)))
 		result := s.ScanResponseOutbound(ctx, text[start:end])
 		result.InspectionIncomplete = result.InspectionIncomplete || merged.InspectionIncomplete
