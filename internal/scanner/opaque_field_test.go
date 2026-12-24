@@ -96,6 +96,88 @@ func TestLargeOpaqueFieldFindsWhatAShortFieldDoes(t *testing.T) {
 	}
 }
 
+// A phrase encoded past the first window must survive every base64 alignment.
+// The bytes before the alphabet run decide that alignment.
+func TestLargeOpaqueFieldFindsEncodedPhrase(t *testing.T) {
+	sc := opaqueFieldScanner(t)
+	phrase := testInjectionPhrase
+	plain := strings.Repeat("hello world. ", 12000) + phrase
+	carriers := []struct {
+		name string
+		text string
+	}{
+		{"base64", base64.StdEncoding.EncodeToString([]byte(plain))},
+		{"hex", fmt.Sprintf("%x", plain)},
+	}
+	for _, carrier := range carriers {
+		for extra := range 4 {
+			t.Run(fmt.Sprintf("%s/mod%d", carrier.name, extra), func(t *testing.T) {
+				body := strings.Repeat("\xff", (400<<10)+extra) + carrier.text + strings.Repeat("\xff", len(carrier.text))
+				whole := sc.ScanResponseOutbound(t.Context(), body)
+				if whole.Clean || whole.Failed() {
+					t.Fatalf("whole field clean=%v err=%q", whole.Clean, whole.ScanError)
+				}
+				got := sc.ScanRequestFieldForInjection(t.Context(), body)
+				if got.Clean || got.Failed() {
+					t.Fatalf("windowed scan clean=%v err=%q", got.Clean, got.ScanError)
+				}
+			})
+		}
+	}
+}
+
+// An operator pattern wider than the overlap still matches when its two ends
+// sit in one ASCII run. Cutting that run to a fixed size drops the match.
+func TestLargeOpaqueFieldFindsWideRun(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
+		Name:  "Span witness",
+		Regex: "BEGIN witness" + strings.Repeat(`[\s\S]{0,1000}`, 20) + "END witness",
+	})
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	const prefix = 200 << 10
+	body := make([]byte, prefix+(300<<10))
+	for i := range prefix {
+		body[i] = 0xff
+	}
+	for i := prefix; i < len(body); i++ {
+		body[i] = 'A'
+	}
+	// This is the cut a two-window cap would make inside the ASCII run.
+	// The markers sit on either side of it, further apart than the overlap.
+	text := string(body)
+	cut := 0
+	for start := 0; start < len(text); {
+		nominal := min(start+opaqueFieldWindow, len(text))
+		end := min(opaqueCutAfter(text, nominal), start+2*opaqueFieldWindow)
+		if end < len(text) && end-start == 2*opaqueFieldWindow {
+			cut = end
+			break
+		}
+		if end == len(text) {
+			break
+		}
+		start = end - opaqueFieldOverlap
+	}
+	if cut == 0 {
+		t.Fatal("fixture did not locate a capped cut")
+	}
+	beginAt := cut - (opaqueFieldOverlap + 1000)
+	copy(body[beginAt:], "BEGIN witness")
+	copy(body[cut+1:], "END witness")
+	text = string(body)
+	whole := sc.ScanResponseOutbound(t.Context(), text)
+	if whole.Clean || whole.Failed() {
+		t.Fatalf("whole field clean=%v err=%q", whole.Clean, whole.ScanError)
+	}
+	got := sc.ScanRequestFieldForInjection(t.Context(), text)
+	if got.Clean || got.Failed() {
+		t.Fatalf("windowed scan clean=%v err=%q", got.Clean, got.ScanError)
+	}
+}
+
 func TestLargeOpaqueFieldStopsOnCancel(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

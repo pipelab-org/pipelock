@@ -145,22 +145,30 @@ func TestMediaUploadStillFindsCredentials(t *testing.T) {
 		{"plain", " " + key + " "},
 		{"base64", " " + base64.StdEncoding.EncodeToString([]byte("id="+key+";")) + " "},
 	} {
-		t.Run(tt.name, func(t *testing.T) {
-			t.Parallel()
-			data := mediaMP4(384 << 10)
-			data = append(data, tt.carrier...)
-			result := scanMediaUpload(t, mediaUploadConfig(t, "balanced.yaml"), "clip.mp4", "video/mp4", data)
-			if result.Clean {
-				t.Fatal("credential in a media upload was forwarded")
-			}
-			found := false
-			for _, match := range result.DLPMatches {
-				found = found || !match.IsInspectionLimit()
-			}
-			if !found {
-				t.Fatalf("refused only for an inspection limit, not the credential: %+v", result.DLPMatches)
-			}
-		})
+		for _, where := range []string{"end", "middle"} {
+			t.Run(tt.name+"/"+where, func(t *testing.T) {
+				t.Parallel()
+				data := mediaMP4(384 << 10)
+				carrier := []byte(tt.carrier)
+				if where == "middle" {
+					mid := len(data) / 2
+					data = append(data[:mid], append(carrier, data[mid:]...)...)
+				} else {
+					data = append(data, carrier...)
+				}
+				result := scanMediaUpload(t, mediaUploadConfig(t, "balanced.yaml"), "clip.mp4", "video/mp4", data)
+				if result.Clean {
+					t.Fatal("credential in a media upload was forwarded")
+				}
+				found := false
+				for _, match := range result.DLPMatches {
+					found = found || !match.IsInspectionLimit()
+				}
+				if !found {
+					t.Fatalf("refused only for an inspection limit, not the credential: %+v", result.DLPMatches)
+				}
+			})
+		}
 	}
 }
 

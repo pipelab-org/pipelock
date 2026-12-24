@@ -133,8 +133,10 @@ func (s *Scanner) scanOpaqueFieldForInjection(ctx context.Context, text string) 
 	text = shortenOpaqueGaps(text)
 	var merged ResponseScanResult
 	for start := 0; ; {
-		// An encoded run stays in one window unless it is longer than two.
-		end := min(opaqueCutAfter(text, min(start+opaqueFieldWindow, len(text))), start+2*opaqueFieldWindow)
+		// Extend through an ASCII run so a base64 or hex payload keeps the
+		// alignment it has in a scan of the whole field. A fixed cap splits
+		// that run, and the next window decodes the tail from the wrong offset.
+		end := opaqueCutAfter(text, min(start+opaqueFieldWindow, len(text)))
 		result := s.ScanResponseOutbound(ctx, text[start:end])
 		result.InspectionIncomplete = result.InspectionIncomplete || merged.InspectionIncomplete
 		mergeResponseBodyEvidence(&result, &merged)
