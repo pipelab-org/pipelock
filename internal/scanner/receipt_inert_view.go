@@ -680,12 +680,8 @@ func (v *inertViewScan) inertSymbols(view, symbols []byte, triggers inertTrigger
 	switch {
 	case hexDigits < 2:
 	case hexMarker || bytes.IndexByte(symbols, '=') >= 0:
-		// Radix prefixes change which digits survive; ask the normalizer.
-		if token := normalizeHex(string(view)); token != "" {
-			decoded, err := hex.DecodeString(token)
-			if err != nil || len(decoded) > inertViewMaxBytes || !v.inertDecoded(decoded, true, inertHexGroup, depth) {
-				return false
-			}
+		if !v.inertMarkedHex(string(view), depth) {
+			return false
 		}
 	case hexDigits%2 == 0:
 		values, _ := v.inertValues(symbols, inertHex, depth)
@@ -705,6 +701,17 @@ func (v *inertViewScan) inertSymbols(view, symbols []byte, triggers inertTrigger
 		}
 	}
 	return true
+}
+
+// inertMarkedHex proves the hex decode of a view that may have radix prefixes. They
+// change which digits survive, so it asks the normalizer.
+func (v *inertViewScan) inertMarkedHex(view string, depth int) bool {
+	token := normalizeHex(view)
+	if token == "" {
+		return true
+	}
+	decoded, err := hex.DecodeString(token)
+	return err == nil && len(decoded) <= inertViewMaxBytes && v.inertDecoded(decoded, true, inertHexGroup, depth)
 }
 
 // inertCodec is one separator-stripped token alphabet.

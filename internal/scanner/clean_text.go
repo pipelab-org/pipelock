@@ -252,8 +252,8 @@ func (v *inertVerdicts) cleanView(ctx context.Context, view string, policy clean
 //
 // The stripped decodes and terminal lanes read codec symbols only. symbols is
 // false for a view whose normalized form, proved separately, has the same ones.
-// Only what depends on the other bytes is then checked: a wrapper's first bytes
-// and the runs a raw decoder reads.
+// Only what depends on the other bytes is then checked: a wrapper's first bytes,
+// the runs a raw decoder reads and the digits behind a radix prefix.
 func (v *inertVerdicts) cleanWhole(ctx context.Context, view string, symbols bool) bool {
 	c := v.c
 	screen, _ := c.screens.Get().(*inertViewScan)
@@ -296,7 +296,14 @@ func (v *inertViewScan) provesRuns(view string) bool {
 	if v.hasSecrets && !fitsCleanRoot(view, inertTokenMaxSymbols) || decodedViewIsWrapper(raw) || !v.carriesNoWrapper(view) {
 		return false
 	}
-	return v.leadingRunsInert(view, inertTriggers{plusSlash: true, dashUnder: true})
+	return v.leadingRunsInert(view, inertTriggers{plusSlash: true, dashUnder: true}) && v.provesPrefixedHex(view)
+}
+
+// provesPrefixedHex proves the hex decode of a view that holds radix prefixes. Its
+// normalized form can keep other digits: "0x4\nf" reads as 04f, and without the
+// line break as 4f.
+func (v *inertViewScan) provesPrefixedHex(view string) bool {
+	return !strings.ContainsAny(view, "xX") || v.inertMarkedHex(view, 0)
 }
 
 // provesWhole is provesCarrier for a view whose textual escapes the caller

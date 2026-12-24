@@ -1160,32 +1160,41 @@ func (q *segmentScreen) decodesInert(symbols []byte, seen uint32, tally uint64, 
 	// Base64: the standard token, the URL-safe one, and both alphabets mixed,
 	// where they differ. Each may be read again without '+'.
 	marks := seen & (segPlus | segSlash | segDash)
+	// Alphabets that read the same token can still differ in what they skip behind
+	// the padding. The token fails only if each of them finds data there.
+	standard, safe, mixed := uint8(1<<segmentStd64), uint8(1<<segmentURL64), uint8(1<<segmentUnpadded)
+	if marks&segPlus == 0 {
+		standard, mixed = standard|1<<segmentStd64Spaced, mixed|1<<segmentMixedSpaced
+	} else if marks == segPlus {
+		safe |= 1 << segmentStd64Spaced
+	}
+	fails := func(alphabets uint8) bool { return after&alphabets == alphabets }
 	if marks == 0 {
-		return q.base64Inert(symbols, after>>segmentStd64&1 != 0, lanes, segmentStd64, depth) && q.base32Inert(symbols, seen, segmentTally(tally, segmentTallyHex32), lanes, depth)
+		return q.base64Inert(symbols, fails(standard|safe), lanes, segmentStd64, depth) && q.base32Inert(symbols, seen, segmentTally(tally, segmentTallyHex32), lanes, depth)
 	}
 	token := symbols
 	if marks&segDash != 0 {
 		token = segmentToken(level, symbols, segmentStd64)
 	}
-	if !q.base64Inert(token, after>>segmentStd64&1 != 0, lanes, segmentStd64, depth) {
+	if !q.base64Inert(token, fails(standard), lanes, segmentStd64, depth) {
 		return false
 	}
 	token = symbols
 	if marks&(segPlus|segSlash) != 0 {
 		token = segmentToken(level, symbols, segmentURL64)
 	}
-	if !q.base64Inert(token, after>>segmentURL64&1 != 0, lanes, segmentURL64, depth) {
+	if !q.base64Inert(token, fails(safe), lanes, segmentURL64, depth) {
 		return false
 	}
-	if marks&(segPlus|segSlash) != 0 && marks&segDash != 0 && !q.base64Inert(symbols, after>>segmentUnpadded&1 != 0, false, segmentStd64, depth) {
+	if marks&(segPlus|segSlash) != 0 && marks&segDash != 0 && !q.base64Inert(symbols, fails(mixed), false, segmentStd64, depth) {
 		return false
 	}
 	if marks&segPlus != 0 && marks != segPlus {
-		if !q.base64Inert(segmentToken(level, symbols, segmentStd64Spaced), after>>segmentStd64Spaced&1 != 0, lanes, segmentStd64, depth) {
+		if !q.base64Inert(segmentToken(level, symbols, segmentStd64Spaced), fails(1<<segmentStd64Spaced), lanes, segmentStd64, depth) {
 			return false
 		}
 		if marks == segPlus|segSlash|segDash &&
-			!q.base64Inert(segmentToken(level, symbols, segmentMixedSpaced), after>>segmentMixedSpaced&1 != 0, false, segmentStd64, depth) {
+			!q.base64Inert(segmentToken(level, symbols, segmentMixedSpaced), fails(1<<segmentMixedSpaced), false, segmentStd64, depth) {
 			return false
 		}
 	}

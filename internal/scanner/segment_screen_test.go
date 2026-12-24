@@ -479,6 +479,121 @@ func TestSegmentViewsMatchDecoder(t *testing.T) {
 	}
 }
 
+// segmentMarkedText hides "://", which no proof accepts in a view, under up to three
+// layers of encoding with stray bytes around them and separators inside.
+func segmentMarkedText(rng *rand.Rand) string {
+	pick := func(items ...string) string { return items[rng.IntN(len(items))] }
+	encoders := []func([]byte) string{
+		base64.StdEncoding.EncodeToString, base64.RawStdEncoding.EncodeToString, base64.URLEncoding.EncodeToString,
+		rawBase32Standard.EncodeToString, rawBase32Hex.EncodeToString, hex.EncodeToString,
+	}
+	stray := func() string {
+		var b strings.Builder
+		for range rng.IntN(5) {
+			b.WriteString(pick(string([]byte{byte(rng.IntN(256) & 0xff)}), pick("a", "Z", "7", "x", "+", "/", "=", "-", "_"),
+				pick(".", ",", ";", "&", "%", "\n", "\u00e9"), pick("&lt", "%41", "=E9", "&#9;")))
+		}
+		return b.String()
+	}
+	text := stray() + pick("k9", "", "Tw4", "page") + pick("://", "://", "=3A//", "&#58;//", "%3A//", ":=2F/") + pick("k9", "", "Tw4", "page") + stray()
+	for range 1 + rng.IntN(3) {
+		coded := encoders[rng.IntN(len(encoders))]([]byte(text))
+		if rng.IntN(3) == 0 {
+			size, between := 1+rng.IntN(8), pick("\n", "-", ".", "\t", "\u00e9", "+", "=")
+			var b strings.Builder
+			for i := range len(coded) {
+				if i > 0 && i%size == 0 {
+					b.WriteString(between)
+				}
+				b.WriteByte(coded[i])
+			}
+			coded = b.String()
+		}
+		text = stray() + coded + stray()
+	}
+	return text
+}
+
+// TestProofsSkipNoDecode asks the scan's own decoder for every view of a proved
+// segment. A comparison of findings shows a skipped view only when a finding happens
+// to lie in it; here every view that matters is marked.
+func TestProofsSkipNoDecode(t *testing.T) {
+	seed, rounds := parseInertSeedAndRounds(4000, 400, 7)
+	for _, secret := range []bool{false, true} {
+		s := inertTestScanner(t, secret)
+		c := s.inertSegmentsFor("")
+		screen, carrier := c.segmentScreen(), s.newInertViewScan(c.plan, secret, c.knownMin, s.seedEnabled)
+		rng := testrand.New(seed, 8)
+		proved, marked := 0, 0
+		for range rounds {
+			walkTextDLPSegments(segmentMarkedText(rng), func(piece string, _ int) bool {
+				bySegment, byCarrier := screen.proves(piece), carrier.provesCarrier(piece)
+				memo := textDecodingMemo(nil, false, &assembledAllowance{}, s.reassemblyPlan.kindInsensitive)
+				defer memo.releaseTextDecodingMemo()
+				memo.scanCtx, memo.reassemblyPlan = t.Context(), s.reassemblyPlan
+				memo.reassemblyPatterns, memo.reassemblyPatternSelected = textDLPAllPatterns, true
+				var run, known decodedRun
+				views := memo.decodeWithRun(piece, true, &run)
+				if secret {
+					memo.knownPrefixMinimum = uint8(c.knownMin & 0xff)
+					views = append(slices.Clone(views), memo.decodeKnownSecretRunAfterBase(piece, c.knownMin, views, &known, &run)...)
+				}
+				if bySegment {
+					proved++
+				}
+				// The mark alone is too short to hold anything, and one proof allows it.
+				hidden := func(d decodedResult) bool {
+					return len(d.text) > len(textURLTokenSeparator) && strings.Contains(d.text, textURLTokenSeparator)
+				}
+				if at := slices.IndexFunc(views, hidden); at >= 0 {
+					marked++
+					if bySegment || byCarrier {
+						t.Errorf("secret=%v: proved %q (segment=%v carrier=%v), whose %s decode is %q", secret, piece, bySegment, byCarrier, views[at].encoding, views[at].text)
+					}
+				}
+				return true
+			})
+		}
+		if proved < rounds/2 || marked < rounds/8 {
+			t.Errorf("vacuous corpus: secret=%v proved=%d marked=%d of %d", secret, proved, marked, rounds)
+		}
+	}
+}
+
+// TestPaddingEndsOneAlphabetOnly covers a character behind the padding that only one
+// base64 alphabet has. The other skips it and decodes what stands before.
+func TestPaddingEndsOneAlphabetOnly(t *testing.T) {
+	key := "ghp_" + strings.Repeat("Ab3dE6", 6)
+	bodies := map[string]string{"base64": base64.StdEncoding.EncodeToString([]byte(key)), "base32": rawBase32Standard.EncodeToString([]byte(key)), "entity": "&#103;" + key[1:]}
+	full, proofs := inertTestScanner(t, false), inertTestScanner(t, false)
+	full.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+	screen := proofs.inertSegmentsFor("").segmentScreen()
+	for name, body := range bodies {
+		for _, behind := range []string{"/", "+", "-", "_", "+-", "./", ".+", ".-", "\x01+-", "\xff/", "\xff_"} {
+			tested := 0
+			for front := range 3 {
+				for alphabet, encoding := range map[string]*base64.Encoding{"standard": base64.StdEncoding, "URL-safe": base64.URLEncoding} {
+					inner := encoding.EncodeToString([]byte("+?~"[:front] + body))
+					if !strings.HasSuffix(inner, "=") {
+						continue
+					}
+					text := base64.RawStdEncoding.EncodeToString([]byte(inner + behind))
+					if full.ScanTextForDLP(t.Context(), text).Clean {
+						continue
+					}
+					tested++
+					if proved, scan := screen.proves(text), proofs.ScanTextForDLP(t.Context(), "note "+text+" ends"); proved || scan.Clean {
+						t.Errorf("%s, %s alphabet, %q behind the padding: proved=%v clean=%v", name, alphabet, behind, proved, scan.Clean)
+					}
+				}
+			}
+			if tested == 0 {
+				t.Errorf("%s: the scan refuses nothing with %q behind the padding", name, behind)
+			}
+		}
+	}
+}
+
 // literalFreeValues has a value for each kind of built-in check that has no literal
 // to look for, apart from seed phrases.
 func literalFreeValues() []string {
