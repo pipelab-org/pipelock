@@ -114,6 +114,7 @@ func TestStreamResponseEventRetainsFindings(t *testing.T) {
 func TestStreamAdditionalViewPreparation(t *testing.T) {
 	sc := MustNew(config.Defaults())
 	t.Cleanup(sc.Close)
+	sc.responseVerdicts.screen.off = true // a screened view needs no preparation
 	text := strings.Repeat(" gardens rivers lights greens quietly mornings windows smaller clearly stories blues warmly roads fields clouds", 42)
 	var rolling RollingResponse
 	var event ResponseEvent
