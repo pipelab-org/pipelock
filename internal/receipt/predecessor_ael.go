@@ -154,11 +154,11 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 			return "", fmt.Errorf("run %s: %w", claim.run, err)
 		}
 		// A failed receipt write stores no native record, so extra native
-		// records mean a receipt was stored and later removed. The receipt close
-		// is synced before the native close is written, so a native close alone
-		// means the same. A run with neither close is not judged: a crash can
+		// records mean a receipt was stored and later removed. A signer change
+		// closes the native run without a receipt close, so only the count
+		// decides. A run whose native log is open is not judged: a crash can
 		// lose receipts from its end.
-		if want := claim.beforeClose + 1; gapped && head.Closed && (!claim.receiptClosed || head.RecordCount > want) {
+		if want := claim.beforeClose + 1; gapped && head.Closed && head.RecordCount > want {
 			return "", fmt.Errorf("run %s: %w: got %d native records for %d receipts", claim.run, errReceiptRemoved, head.RecordCount, want)
 		}
 	}

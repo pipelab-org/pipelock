@@ -109,7 +109,7 @@ func TestVerifyPredecessorAELRefusesOversizedSealedRun(t *testing.T) {
 // gappedPredecessor stops a run that lost one receipt the way production does:
 // another writer holds the directory's append lock past the bounded wait, after
 // the receipt position was already used.
-func gappedPredecessor(t *testing.T, heartbeat bool) (dir, session string, key ed25519.PrivateKey) {
+func gappedPredecessor(t *testing.T, heartbeat bool, finish ...func(*Emitter) error) (dir, session string, key ed25519.PrivateKey) {
 	t.Helper()
 	_, key = generateTestKey(t)
 	dir = t.TempDir()
@@ -144,6 +144,12 @@ func gappedPredecessor(t *testing.T, heartbeat bool) (dir, session string, key e
 		if err := errors.Join(emit(), emit()); err != nil {
 			t.Fatal(err)
 		}
+	}
+	if len(finish) != 0 {
+		if err := errors.Join(finish[0](emitter), rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		return dir, session, key
 	}
 	if err := errors.Join(emitter.EmitSessionClose("fixture complete"), emitter.EmitTranscriptRoot(session), rec.Close()); err != nil {
 		t.Fatal(err)
@@ -218,6 +224,16 @@ func TestVerifyPredecessorAELLostHeartbeat(t *testing.T) {
 	}
 	if _, err := missingReceipts(dir, other, verification.Options{}); err == nil || !strings.Contains(err.Error(), "recorder_session") {
 		t.Fatalf("wrong session: %v", err)
+	}
+}
+
+// A signer change closes the native run without a receipt close, so stopping
+// before the replacement opens is not a removed receipt.
+func TestVerifyPredecessorAELStartsPastGapInRetiredRun(t *testing.T) {
+	dir, session, _ := gappedPredecessor(t, false, func(e *Emitter) error { return e.RetireNativeAEL() })
+	var notice bytes.Buffer
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil || !strings.Contains(notice.String(), session+" is missing 1 receipt(s)") {
+		t.Fatalf("retired run with a lost receipt: %v, notice %q", err, notice.String())
 	}
 }
 
