@@ -462,7 +462,7 @@ func TestEmptyViewsOfOneTextInTwoLineages(t *testing.T) {
 // written in so many ways, that views of different lineages often coincide.
 func TestEmptyViewsMatchOrdinaryWalkOnRepeatedTexts(t *testing.T) {
 	scanner, ordinary := emptyViewScanners(t)
-	rnd := rand.New(rand.NewSource(7))
+	rnd := rand.New(rand.NewSource(7)) // #nosec G404 -- a repeatable corpus.
 	marks := []string{
 		"", " ", "<i>", "<<b>i>", "&lt;i&gt;", "<&lt;i>", "%3Ci%3E", "%253Ci%253E", `\u003ci\u003e`, "&#60;i&#62;", "=3Ci=3E", "+", "<!-- -->", "<<!-- -->i>", "%26lt%3Bi%26gt%3B",
 	}
