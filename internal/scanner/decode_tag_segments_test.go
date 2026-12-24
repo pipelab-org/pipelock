@@ -236,3 +236,19 @@ func TestTagSegments_WordAroundFlagIsRead(t *testing.T) {
 		t.Error("the word around the flag was not read")
 	}
 }
+
+// The caller may go on decoding with the set after a pause.
+func TestTagSegments_CallerSeesDecodedTexts(t *testing.T) {
+	hidden := "hiddenvalue12345"
+	text := `"ordinaryvalue1","` + unicodeTags(hidden) + `"`
+	tagged := decodedResult{text: `"ordinaryvalue1","` + hidden + `"`, encoding: encodingUnicodeTags}
+	seen := newDecodeSeen(text, tagged.text)
+	if _, complete := decodeTagSegmentViews(text, []decodedResult{tagged}, seen, decodePhaseOptions{}); !complete {
+		t.Fatal("the walk did not finish")
+	}
+	for _, want := range []string{hidden, "ordinaryvalue1"} {
+		if !seen.has(want) {
+			t.Errorf("a resumed walk would decode %q again", want)
+		}
+	}
+}

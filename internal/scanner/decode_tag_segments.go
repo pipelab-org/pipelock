@@ -23,7 +23,7 @@ type tagSegment struct {
 // decide whether the walk is complete. Otherwise the ordinary words of a long text
 // would use up the allowance, and one flag emoji would have it refused.
 type tagSegmentWalk struct {
-	seen      decodeSeen // a copy, so that the caller's set can stay on its stack
+	seen      decodeSeen // the caller's set by value, so that it can stay on its stack
 	opts      decodePhaseOptions
 	out       []decodedResult
 	consumed  int
@@ -37,7 +37,7 @@ type tagSegmentWalk struct {
 // holds the views of s. The walk is iterative; each distinct segment and decoded
 // result spends the existing candidate and byte budgets before it contributes
 // another expansion. With keyword sources, each segment keeps its edge back to the
-// tag view. seen holds the texts already decoded and need not be current afterward.
+// tag view.
 func decodeTagSegmentViews(s string, prior []decodedResult, seen *decodeSeen, opts decodePhaseOptions) ([]decodedResult, bool) {
 	if !slices.ContainsFunc(prior, func(d decodedResult) bool { return d.encoding == encodingUnicodeTags }) {
 		return nil, true
@@ -47,6 +47,7 @@ func decodeTagSegmentViews(s string, prior []decodedResult, seen *decodeSeen, op
 	w.note(prior)
 
 	complete := w.finish()
+	*seen = w.seen
 	return w.out, complete
 }
 
