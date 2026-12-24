@@ -8,6 +8,8 @@ package licenseservice
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"time"
 
 	"github.com/rs/zerolog"
@@ -67,6 +69,13 @@ func (c *RefreshCron) Run(ctx context.Context) {
 // issues fresh tokens for each.
 func (c *RefreshCron) tick(ctx context.Context) {
 	now := time.Now()
+	if c.handler.cfg.ProbePolarWhenIdle {
+		defer func() {
+			if c.handler.polar.LastProviderSuccess().Before(now) {
+				c.probeProvider(ctx)
+			}
+		}()
+	}
 
 	due, err := c.db.ListDueForRefresh(ctx, now)
 	if err != nil {
@@ -104,27 +113,77 @@ func (c *RefreshCron) refreshOne(ctx context.Context, ent *Entitlement) error {
 		return err
 	}
 
-	if sub.Status != statusActive {
-		c.log.Info().
-			Str("subscription_id", ent.SubscriptionID).
-			Str("status", sub.Status).
-			Msg("subscription no longer active, skipping refresh")
-
-		// Update the local entitlement status and clear refresh schedule.
-		ent.Status = sub.Status
-		ent.NextRefreshAt = nil
-		return c.db.Upsert(ctx, ent)
-	}
-
-	_ = c.ledger.Log(AuditEntry{
-		Event:          AuditRefreshIssued,
-		SubscriptionID: ent.SubscriptionID,
-		CustomerEmail:  ent.CustomerEmail,
-		Tier:           ent.Tier,
-		Detail:         "cron refresh",
+	// Keep the provider request outside the locks, then compare the due
+	// snapshot and apply the result without letting a webhook interleave.
+	return c.handler.withSubscriptionLock(ctx, func() error {
+		current, err := c.db.GetBySubscriptionID(ctx, ent.SubscriptionID)
+		if err != nil {
+			return fmt.Errorf("load subscription for refresh: %w", err)
+		}
+		if current == nil {
+			return fmt.Errorf("missing subscription %s during refresh", ent.SubscriptionID)
+		}
+		if isTerminalEntitlementStatus(current.Status) {
+			return nil
+		}
+		// A terminal response must revoke even a newly issued license.
+		if isTerminalSubscriptionStatus(sub.Status) {
+			current.Status = sub.Status
+			return c.handler.persistEnded(ctx, current, "", "")
+		}
+		if !sameSubscriptionSnapshot(current, ent) {
+			return nil
+		}
+		if sub.Status != statusActive {
+			current.Status = sub.Status
+			current.NextRefreshAt = nil
+			return c.db.Upsert(ctx, current)
+		}
+		_ = c.ledger.Log(AuditEntry{
+			Event:          AuditRefreshIssued,
+			SubscriptionID: ent.SubscriptionID,
+			CustomerEmail:  ent.CustomerEmail,
+			Tier:           ent.Tier,
+			Detail:         "cron refresh",
+		})
+		return c.handler.processSubscriptionDeliveryLocked(ctx, sub, "", "")
 	})
+}
 
-	// Use the shared processing path directly, avoiding a redundant
-	// Polar API fetch that HandleEvent would perform.
-	return c.handler.processSubscription(ctx, sub)
+func sameSubscriptionSnapshot(current, due *Entitlement) bool {
+	if current == nil || due == nil {
+		return current == due
+	}
+	if current.Status != due.Status || current.LastLicenseID != due.LastLicenseID ||
+		current.CustomerEmail != due.CustomerEmail || current.Tier != due.Tier ||
+		current.ProductID != due.ProductID || current.BillingInterval != due.BillingInterval ||
+		current.Org != due.Org || !current.CurrentPeriodEnd.Equal(due.CurrentPeriodEnd) {
+		return false
+	}
+	if current.NextRefreshAt == nil || due.NextRefreshAt == nil {
+		return current.NextRefreshAt == due.NextRefreshAt
+	}
+	return current.NextRefreshAt.Equal(*due.NextRefreshAt)
+}
+
+func (c *RefreshCron) probeProvider(ctx context.Context) {
+	err := c.handler.polar.probe(ctx)
+	if err == nil {
+		return
+	}
+	event := c.log.Warn()
+	var statusErr *polarStatusError
+	switch {
+	case errors.As(err, &statusErr):
+		event = event.Int("http_status", statusErr.code)
+	case errors.Is(err, errInvalidProbeResponse):
+		event = event.Str("reason", "invalid_response")
+	case errors.Is(err, context.DeadlineExceeded):
+		event = event.Str("reason", "timeout")
+	case errors.Is(err, context.Canceled):
+		event = event.Str("reason", "canceled")
+	default:
+		event = event.Str("reason", "transport")
+	}
+	event.Msg("idle Polar readiness read failed")
 }
