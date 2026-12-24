@@ -29,7 +29,7 @@ type tagSegmentWalk struct {
 	consumed  int
 	tagged    []string            // tag views whose segments are not listed yet
 	ordinary  map[string]struct{} // segments of the texts without their tags
-	hiddenCut bool                // a tag view did not fit
+	hiddenCut bool                // the allowance ended in a segment with tags inside
 }
 
 // decodeTagSegmentViews discovers segments in every tag view of s, including tags
@@ -39,7 +39,7 @@ type tagSegmentWalk struct {
 // another expansion. With keyword sources, each segment keeps its edge back to the
 // tag view.
 func decodeTagSegmentViews(s string, prior []decodedResult, seen *decodeSeen, opts decodePhaseOptions) ([]decodedResult, bool) {
-	if !slices.ContainsFunc(prior, isTagView) {
+	if !slices.ContainsFunc(prior, func(d decodedResult) bool { return d.encoding == encodingUnicodeTags }) {
 		return nil, true
 	}
 	w := &tagSegmentWalk{seen: seen, opts: opts, ordinary: make(map[string]struct{})}
@@ -60,11 +60,11 @@ func (w *tagSegmentWalk) finish() bool {
 	// The rest is read as far as the allowance goes. Decoding an ordinary segment
 	// can turn up hidden text, which is read before the next one.
 	for i := 0; i < len(rest); i++ {
-		fits := w.expand(rest[i])
+		walked := w.expand(rest[i])
 		if w.hiddenCut || !w.readHidden(&rest) {
 			return false
 		}
-		if !fits {
+		if !walked {
 			break
 		}
 	}
@@ -90,15 +90,13 @@ func (w *tagSegmentWalk) readHidden(rest *[]tagSegment) bool {
 // texts they come from. A tag view is no such text: its hidden text is in the open.
 func (w *tagSegmentWalk) note(views []decodedResult) {
 	for _, d := range views {
-		if isTagView(d) {
+		if d.encoding == encodingUnicodeTags {
 			w.tagged = append(w.tagged, d.text)
 		} else {
 			w.addOrdinary(d.text)
 		}
 	}
 }
-
-func isTagView(d decodedResult) bool { return d.encoding == encodingUnicodeTags }
 
 func (w *tagSegmentWalk) shortest() int { return max(w.opts.minPrefix, 10) }
 
@@ -155,15 +153,15 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	w.out = append(w.out, root)
 	var walked bool
 	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
-	for i := before; i < len(w.out); i++ {
-		if len(w.out[i].text) > maxDecodeTotalBytes-w.consumed {
-			w.hiddenCut = w.hiddenCut || slices.ContainsFunc(w.out[i:], isTagView)
-			w.out = w.out[:i]
-			w.note(w.out[before:])
-			return false
-		}
-		w.consumed += len(w.out[i].text)
+	fits := before
+	for fits < len(w.out) && len(w.out[fits].text) <= maxDecodeTotalBytes-w.consumed {
+		w.consumed += len(w.out[fits].text)
+		fits++
 	}
+	if walked = walked && fits == len(w.out); !walked {
+		w.hiddenCut = w.hiddenCut || slices.ContainsFunc(w.out[before:], func(d decodedResult) bool { return normalize.ContainsTags(d.text) })
+	}
+	w.out = w.out[:fits]
 	w.note(w.out[before:])
 	return walked
 }

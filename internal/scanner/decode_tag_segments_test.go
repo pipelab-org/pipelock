@@ -160,21 +160,35 @@ func TestTagSegments_HiddenTextFoundWhileReadingOrdinary(t *testing.T) {
 	}
 }
 
-// The text around hidden text can be what does not fit. The hidden text behind it
-// is dropped with it, so the walk is incomplete then too.
-func TestTagSegments_HiddenTextDroppedWithItsText(t *testing.T) {
+// The allowance can end in an ordinary segment once its hidden text has turned up:
+// at the text around it, or before the hidden text is a view of its own.
+func TestTagSegments_AllowanceEndsAtHiddenText(t *testing.T) {
 	inner := base64.StdEncoding.EncodeToString([]byte(inspectionLimitAWSKey()))
-	special := base64.StdEncoding.EncodeToString([]byte("plain words " + unicodeTags("noise "+inner+" tail")))
-	text := special + "," + flagEmoji
-	// Leave room for the segment, and for little of what it decodes to.
-	w := &tagSegmentWalk{seen: newDecodeSeen(text), ordinary: make(map[string]struct{}), consumed: maxDecodeTotalBytes - len(special) - 16}
-	w.addOrdinary(text)
-	w.note([]decodedResult{{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}})
-	if w.finish() {
-		t.Fatal("the walk dropped hidden text and is complete")
-	}
-	if !slices.ContainsFunc(w.out, func(d decodedResult) bool { return strings.TrimRight(d.text, "=") == strings.TrimRight(special, "=") }) {
-		t.Fatal("the segment with the hidden text was not reached")
+	special := strings.TrimRight(base64.StdEncoding.EncodeToString([]byte("plain words "+unicodeTags("noise "+inner+" tail"))), "=")
+	ordinary := base64.RawStdEncoding.EncodeToString([]byte("plain words and nothing else, however long they may go on"))
+	for _, tc := range []struct {
+		name     string
+		consumed func(segment string) int
+		views    int
+	}{
+		{"bytes", func(segment string) int { return maxDecodeTotalBytes - len(segment) - 16 }, 0},
+		{"views", func(string) int { return 0 }, maxDecodeCandidates - 2},
+	} {
+		for segment, want := range map[string]bool{special: false, ordinary: true} {
+			text := segment + "," + flagEmoji
+			w := &tagSegmentWalk{
+				seen: newDecodeSeen(text), ordinary: make(map[string]struct{}),
+				out: make([]decodedResult, tc.views), consumed: tc.consumed(segment),
+			}
+			w.addOrdinary(text)
+			w.note([]decodedResult{{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}})
+			if complete := w.finish(); complete != want {
+				t.Errorf("%s: complete=%v for %q", tc.name, complete, segment)
+			}
+			if !slices.ContainsFunc(w.out, func(d decodedResult) bool { return d.text == segment }) {
+				t.Errorf("%s: %q was not reached", tc.name, segment)
+			}
+		}
 	}
 }
 
