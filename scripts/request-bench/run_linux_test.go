@@ -9,6 +9,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -130,5 +131,23 @@ func TestExecuteRefusesUnusableArguments(t *testing.T) {
 				t.Fatalf("error %v, want %q", err, tc.want)
 			}
 		})
+	}
+}
+
+// The port is free again before the proxy binds it. On a shared IP another proxy
+// could take it and answer this one's client.
+func TestProxiesUseSeparateAddresses(t *testing.T) {
+	var hosts [2]string
+	for i := range hosts {
+		addr, err := freeAddress(t.Context())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if hosts[i], _, err = net.SplitHostPort(addr); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if hosts[0] == hosts[1] {
+		t.Fatalf("both proxies were given %s", hosts[0])
 	}
 }
