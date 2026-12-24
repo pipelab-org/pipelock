@@ -138,7 +138,7 @@ The installers above are not uniform in how they carry a remote (`url`-based) MC
 | OpenCode | Same sidecar mechanism as VS Code. | Same as VS Code. |
 | JetBrains | Rejected: a remote server with a `headers` block is skipped with a warning rather than wrapped, because this installer has no sidecar mechanism. | Same as VS Code. |
 | Continue | Rejected: a remote server with a nonempty `headers` block is refused before any config file is written, including a `headers` field left on an entry an older installer already wrapped. Wrap it by hand with `pipelock mcp proxy --upstream <url> --header-file <path>`. | Same as VS Code. |
-| Codex | Rejected: a remote server with HTTP auth/header settings is left un-wrapped (`codex mcp add` has no header passthrough). | The literal value is written into the `codex mcp add --env KEY=VALUE` invocation, because Codex's own storage is not a config file Pipelock rewrites — it is reached only through that CLI call. |
+| Codex | Rejected: a remote server with HTTP auth or header settings, or one the user signed in to through Codex, is left un-wrapped with a reason, so its MCP traffic isn't scanned. | Only the name is written to `config.toml`, in `env_vars`. The value must be exported where Codex starts; install refuses a literal `env` entry whose exported value doesn't match. |
 
 ## Cluster MCP clients that ignore the launcher contract
 

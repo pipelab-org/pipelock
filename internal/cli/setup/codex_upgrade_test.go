@@ -7,11 +7,10 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
-	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcpwrap"
@@ -43,15 +42,8 @@ func TestCodexInstallForeignUpgradeAndRefusal(t *testing.T) {
 				t.Fatal(err)
 			}
 			bin, logPath := fakeCodex(t, string(list))
-			// Preserve argv boundaries and separate invocations, including empty args.
-			script := fmt.Sprintf(`#!/bin/sh
-case "$1 $2" in
-"mcp list") cat %q; exit 0 ;;
-esac
-printf '%%s\000' "$@" >> %q
-printf '\000' >> %q
-`, filepath.Join(filepath.Dir(bin), "list.json"), logPath, logPath)
-			writeShellScript(t, bin, script)
+			before := codexEntry(t, "upgrading")
+			freshBefore := codexEntry(t, "fresh")
 
 			cfgPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 			if err := os.WriteFile(cfgPath, []byte("version: 1\nmode: balanced\n"), 0o600); err != nil {
@@ -63,27 +55,25 @@ printf '\000' >> %q
 			cmd.SetOut(&output)
 			cmd.SetErr(&output)
 			installErr := cmd.Execute()
-			logData, err := os.ReadFile(filepath.Clean(logPath))
-			if err != nil && !os.IsNotExist(err) {
-				t.Fatal(err)
+			assertCodexOnlyListed(t, logPath)
+			if !reflect.DeepEqual(freshBefore, codexEntry(t, "fresh")) {
+				t.Fatal("already wrapped server changed")
 			}
 			if tc.refuse {
 				if !errors.Is(installErr, mcpwrap.ErrCannotNormalize) {
 					t.Fatalf("install error = %v, want refusal; output: %s", installErr, output.String())
 				}
-				if len(bytes.TrimSpace(logData)) != 0 {
-					t.Fatalf("refusal modified a server: %s", logData)
+				if !reflect.DeepEqual(before, codexEntry(t, "upgrading")) {
+					t.Fatal("refusal modified a server")
 				}
 				return
 			}
 			if installErr != nil {
 				t.Fatal(installErr)
 			}
-			wantAdd := []string{"mcp", "add", "upgrading", "--", exe, "mcp", "proxy", "--config", cfgPath}
-			wantAdd = append(wantAdd, tc.want...)
-			wantLog := strings.Join([]string{"mcp", "remove", "upgrading"}, "\x00") + "\x00\x00" + strings.Join(wantAdd, "\x00") + "\x00\x00"
-			if !slices.Equal(logData, []byte(wantLog)) {
-				t.Fatalf("upgrade invocations = %q, want %q (fresh server must remain untouched)", logData, wantLog)
+			want := append([]string{"mcp", "proxy", "--config", cfgPath}, tc.want...)
+			if got := codexEntryArgs(t, "upgrading"); codexEntry(t, "upgrading")["command"] != exe || !slices.Equal(got, want) {
+				t.Fatalf("upgraded args = %q, want %q", got, want)
 			}
 		})
 	}
