@@ -152,3 +152,53 @@ func TestNativeStreamsUnchangedSeesFilesComeAndGo(t *testing.T) {
 		t.Fatal("a file removed during the audit went unnoticed")
 	}
 }
+
+// A record that calls itself a heartbeat but carries a close must not hide the
+// close, and a real heartbeat is not a run to audit.
+func TestEvidenceDoctorHeartbeatCannotHideClose(t *testing.T) {
+	t.Parallel()
+	beat := &receipt.SessionHeartbeat{}
+	for _, tc := range []struct {
+		name    string
+		mutate  func(*receipt.SessionControl)
+		damaged bool
+	}{
+		{name: "close under heartbeat kind", damaged: true, mutate: func(c *receipt.SessionControl) { c.Kind = receipt.SessionControlHeartbeat }},
+		{name: "close beside a heartbeat", damaged: true, mutate: func(c *receipt.SessionControl) {
+			c.Kind, c.Heartbeat = receipt.SessionControlHeartbeat, beat
+		}},
+		{name: "unknown kind", damaged: true, mutate: func(c *receipt.SessionControl) { c.Kind = "other" }},
+		{name: "real heartbeat", mutate: func(c *receipt.SessionControl) {
+			c.Kind, c.Heartbeat, c.Close = receipt.SessionControlHeartbeat, beat, nil
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			dir := t.TempDir()
+			priv := doctorKey(t)
+			session := doctorRunWithKey(t, dir, priv)
+			resignClose(t, dir, priv, func(r *receipt.Receipt) { tc.mutate(r.ActionRecord.SessionControl) })
+			d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim), nativeRead: make(map[string]nativeSight)}
+			matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+			if err != nil || len(matches) != 1 {
+				t.Fatalf("evidence files: %v %v", matches, err)
+			}
+			entries, err := recorder.ReadEntries(matches[0])
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, entry := range entries {
+				var r receipt.Receipt
+				if entry.Type == "action_receipt" && json.Unmarshal(entry.RawDetail, &r) == nil {
+					d.noteNativeRun(session, r)
+				}
+			}
+			if d.structuralDamage != tc.damaged || (len(d.findings) != 0) != tc.damaged {
+				t.Fatalf("damaged %v findings %+v", d.structuralDamage, d.findings)
+			}
+			if tc.damaged && d.findings[0].Kind != "session_control_invalid" {
+				t.Fatalf("finding %+v", d.findings[0])
+			}
+		})
+	}
+}

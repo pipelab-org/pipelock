@@ -16,6 +16,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/spf13/cobra"
 
@@ -653,7 +654,12 @@ func TestEvidenceDoctorNativeLayoutChangedAfterReadIsInconclusive(t *testing.T) 
 			if err != nil {
 				t.Fatal(err)
 			}
-			if err := os.Chmod(path, info.Mode().Perm()^0o007); err != nil {
+			// Windows keeps only a read-only bit, so change the time there.
+			change := func() error { return os.Chmod(path, info.Mode().Perm()^0o007) }
+			if runtime.GOOS == "windows" {
+				change = func() error { return os.Chtimes(path, time.Time{}, info.ModTime().Add(time.Hour)) }
+			}
+			if err := change(); err != nil {
 				t.Fatal(err)
 			}
 			afterInfo, err := os.Lstat(path)

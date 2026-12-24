@@ -778,7 +778,9 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 	if ctrl == nil || d.nativeRuns == nil {
 		return
 	}
-	if ctrl.Kind != receipt.SessionControlOpen && ctrl.Kind != receipt.SessionControlClose {
+	// A heartbeat names no run to audit. One that carries another payload does,
+	// and must not hide it behind its kind.
+	if ctrl.Kind == receipt.SessionControlHeartbeat && ctrl.Heartbeat != nil && ctrl.Open == nil && ctrl.Close == nil {
 		return
 	}
 	if err := receipt.VerifyInternalConsistencyOnly(r); err != nil {
@@ -843,6 +845,8 @@ func nativeControlRun(ctrl *receipt.SessionControl) (string, error) {
 			return "", errors.New("session_close payload does not match kind")
 		}
 		return ctrl.Close.RunNonce, nil
+	case receipt.SessionControlHeartbeat:
+		return "", errors.New("heartbeat payload does not match kind")
 	default:
 		return "", errors.New("unsupported session control kind")
 	}
@@ -883,10 +887,12 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			d.addIncompleteRead(where+" native evidence", err)
 			continue
 		}
-		// A live or unprobeable writer may still be closing; no lock file means no
-		// writer. Probe before reading, so a stopped writer's bytes are final. A
-		// log that verifies has its signed close, so it needs no such proof.
-		// The snapshot is what catches a rewrite after that verify returns.
+		// A live or unprobeable writer may still be closing. A missing lock file is
+		// taken as no writer: a writer keeps its lock file, copied evidence has none,
+		// and Windows can't probe one that is present. Probe before reading, so a
+		// stopped writer's bytes are final. A log that verifies has its signed close, so
+		// it needs no such proof. The snapshot is what catches a rewrite after that
+		// verify returns.
 		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
 		d.rememberNativeConsumed(run, claim.signer)
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
