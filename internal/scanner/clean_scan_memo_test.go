@@ -262,8 +262,8 @@ func TestCleanScanMemo_ContextReaders(t *testing.T) {
 		"oauthAuthorizationAllowanceKey":           {"cleanScanContext", "nativeOAuthNestedTarget", "nativeOAuthQueryAllowed", "scanContextCarriesAllowance"},
 		"oauthAuthorizationMethodKey":              {"nativeOAuthAuthorization", "scanContextCarriesAllowance"},
 		"oauthAuthorizationPolicyKey":              {"nativeOAuthAuthorization", "scanContextCarriesAllowance"},
-		"outboundInjectionContextKey":              {"buildStreamParent", "runInjectionWalk", "scanResponseWithSuppressMemo", "tryStreamDelta", "walkAdditionalInjectionViews"},
-		"outboundMatchWorkKey":                     {"scanResponseMatchesWithOptions", "tryStreamDelta"},
+		"outboundInjectionContextKey":              {"runInjectionWalk", "scanResponseWithSuppressMemo", "walkAdditionalInjectionViews"},
+		"outboundMatchWorkKey":                     {"scanResponseMatchesWithOptions"},
 		"sharedDecodesKey":                         {"contextDecodes"},
 		"uploadCompressionKey":                     {"httpUploadCompressionFrom"},
 	}

@@ -103,11 +103,11 @@ func withNativePredecessorRestartHint(err error) error {
 	return fmt.Errorf("%s: %w", nativePredecessorRestartHint, err)
 }
 
-func verifyPredecessorAEL(rec *recorder.Recorder, options verification.Options) error {
+func verifyPredecessorAEL(rec *recorder.Recorder, options verification.Options, notice io.Writer) error {
 	if rec.IsNop() {
 		return nil
 	}
-	return withNativePredecessorRestartHint(receipt.VerifyPredecessorAEL(rec.Dir(), recorder.DefaultSessionBase, options))
+	return withNativePredecessorRestartHint(receipt.VerifyPredecessorAEL(rec.Dir(), recorder.DefaultSessionBase, options, notice))
 }
 
 // recorderSessionOf returns the session rec is bound to, falling back to the

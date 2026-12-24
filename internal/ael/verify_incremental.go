@@ -211,7 +211,7 @@ func (v *RunVerifier) Advance(requireClose bool) (VerifiedHead, error) {
 		return v.fail(err)
 	}
 	if requireClose && (!v.closed || v.count < 2) {
-		return v.fail(errors.New("native AEL run has no signed close"))
+		return v.fail(ErrNoSignedClose)
 	}
 	if requireClose {
 		v.finalized = true
@@ -363,5 +363,5 @@ func (v *RunVerifier) head() VerifiedHead {
 	if v.count > 0 {
 		finalSeq = v.count - 1
 	}
-	return VerifiedHead{FinalSeq: finalSeq, FinalHash: v.prev, RecordCount: v.count}
+	return VerifiedHead{FinalSeq: finalSeq, FinalHash: v.prev, RecordCount: v.count, Closed: v.closed}
 }

@@ -254,3 +254,34 @@ func TestReverseAirlockRetainsRequestRecorder(t *testing.T) {
 		})
 	}
 }
+
+// Idle expiry must not drop a session that an open connection still depends
+// on: a later airlock would apply to a new session and miss that connection.
+func TestIdleExpiryKeepsSessionWithOpenConnection(t *testing.T) {
+	cfg := testSessionConfig()
+	cfg.SessionTTLMinutes = 1
+	sm := NewSessionManager(cfg, nil, nil)
+	defer sm.Close()
+	sm.UpdateConfig(cfg, nil, &config.Airlock{Enabled: true})
+	sess := sm.GetOrCreate(testClientIP)
+	cut := false
+	closed := sess.registerAirlockCancel("", func() { cut = true })
+	idle := func() {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		sess.lastActivity = time.Now().Add(-2 * time.Minute)
+	}
+	idle()
+	sm.cleanup()
+	sm.GetOrCreate(testClientIP).ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+	if !cut {
+		t.Fatal("the airlock missed a connection opened before the session went idle")
+	}
+	sess.ForceSetAirlockTierAllScopes(config.AirlockTierNone, "test", airlockSourceAdminAPI)
+	closed()
+	idle()
+	sm.cleanup()
+	if sm.Len() != 0 {
+		t.Fatal("an idle session with no open connection was kept")
+	}
+}

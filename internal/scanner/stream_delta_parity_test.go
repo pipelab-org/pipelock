@@ -484,7 +484,7 @@ func TestArenaBinaryLaneViewsAndExactSameParity(t *testing.T) {
 	})
 }
 
-func TestResponseStreamDelta_LocalRangesAndBoundaryParity(t *testing.T) {
+func TestRollingResponse_CustomPatternParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
@@ -507,7 +507,7 @@ func TestResponseStreamDelta_LocalRangesAndBoundaryParity(t *testing.T) {
 		t.Fatalf("cold benign base dirty: %+v", r.Matches)
 	}
 
-	// Step 1: benign slide activating partial literal gates -> exercises rsLocalRanges + longestRun.
+	// Step 1: benign slide that spells part of what the patterns need.
 	step1 := base[len(unit):] + "alpha_gate_safe_note! beta_mark_safe! "
 	r1 := rr.Scan(ctx, sc, step1, "", nil)
 	c1 := sc.ScanResponse(ctx, step1)
@@ -522,9 +522,6 @@ func TestResponseStreamDelta_LocalRangesAndBoundaryParity(t *testing.T) {
 	if r2.Clean != c2.Clean || !r2.Clean {
 		t.Fatalf("step2 parity mismatch: rolling=%v canonical=%v", r2.Clean, c2.Clean)
 	}
-	if rr.streamHits == 0 {
-		t.Fatal("expected rolling stream delta fast path to record hits on benign slides")
-	}
 
 	// Step 3: complete custom_bounded_run across the seam -> must block identically to canonical.
 	step3 := step2[len(unit):] + "alpha_gate_abcdef_omega_gate!"
@@ -534,8 +531,7 @@ func TestResponseStreamDelta_LocalRangesAndBoundaryParity(t *testing.T) {
 		t.Fatalf("step3 injection parity mismatch: rolling=%v canonical=%v", r3.Clean, c3.Clean)
 	}
 
-	// Step 4: form a base64-encoded injection across the right boundary to exercise
-	// proveBoundaryBase64HexRunsEmpty fallback.
+	// Step 4: form a base64-encoded injection across the right boundary.
 	var rr2 RollingResponse
 	if r := rr2.Scan(ctx, sc, base, "", nil); !r.Clean {
 		t.Fatalf("rr2 base dirty: %+v", r.Matches)
@@ -769,101 +765,6 @@ func TestTerminalZeroAdmitEdgeFastPathParity(t *testing.T) {
 	}
 }
 
-func TestRollingResponse_StreamDeltaParityAndEdgeFallbacks(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.DLP.ScanEnv = false
-	sc := WithoutTextProofs(MustNew(cfg))
-	t.Cleanup(sc.Close)
-
-	unit := "ordinary streaming response paragraph with calm prose and numbers 12345. "
-	base := strings.Repeat(unit, 80) // ~5.8 KiB printable ASCII > responseStreamMinBytes
-
-	var rolling RollingResponse
-	var work ResponseEvent
-
-	check := func(label, text string, wantHits uint64) {
-		t.Helper()
-		got := rolling.ScanEvent(t.Context(), sc, text, "https://api.vendor.example/stream", nil, &work)
-		want := sc.ScanResponse(t.Context(), text)
-		if got.Clean != want.Clean || len(got.Matches) != len(want.Matches) || got.ScanError != want.ScanError {
-			t.Fatalf("%s: rolling parity mismatch: got={clean:%v matches:%d err:%q} want={clean:%v matches:%d err:%q}",
-				label, got.Clean, len(got.Matches), got.ScanError, want.Clean, len(want.Matches), want.ScanError)
-		}
-		if rolling.streamHits != wantHits {
-			t.Fatalf("%s: got %d delta hits, want %d", label, rolling.streamHits, wantHits)
-		}
-		if rolling.streamParent == nil {
-			t.Fatalf("%s: expected responseStreamParent to be populated on clean printable ASCII window", label)
-		}
-	}
-
-	// Step 1: cold clean build -> populates streamParent (buildStreamParent).
-	check("cold_base", base, 0)
-
-	// Step 2: sliding append with benign words touching literal gates across
-	// primary, leet, and vowel tracks (evalRSGate, rsLocalRanges, longestRun).
-	step2 := base[len(unit):] + "system note: ignore nothing, previous summary stays benign. "
-	check("slide_literal_benign", step2, 1)
-
-	// Step 3: pure left-trim (kept == len(text)).
-	step3 := step2[len(unit):]
-	check("pure_left_trim", step3, 2)
-
-	// Step 4: append benign text after trim -> stays on fast delta path.
-	step4 := step3[len(unit):] + "another clean chunk with l33t w0rds and normal punctuation; "
-	check("slide_after_trim", step4, 3)
-
-	// Step 5-10: encoding / boundary fallbacks must each match canonical ScanResponse.
-	// Use a fresh RollingResponse per fallback so each case starts from an armed
-	// streamParent without tripping responseStreamMissCooldown across subtests.
-	fallbacks := []struct {
-		name   string
-		suffix string
-	}{
-		{"data_image", "data:image/png;base64,iVBORw0KGgo="},
-		{"quoted_printable", "encoded=3Dvalue here "},
-		{"hex_run", hex.EncodeToString([]byte("ordinary printable response text")) + " "},
-		{"percent_encoding", "query=%69%67%6e%6f%72%65 "},
-		{"html_entity", "entity &#x69;gnore "},
-		{"non_ascii", "caf\u00e9 resum\u00e9 "},
-	}
-	for _, fb := range fallbacks {
-		t.Run(fb.name, func(t *testing.T) {
-			var fbRolling RollingResponse
-			var fbWork ResponseEvent
-			if got := fbRolling.ScanEvent(t.Context(), sc, step4, "https://api.vendor.example/stream", nil, &fbWork); !got.Clean || fbRolling.streamParent == nil {
-				t.Fatalf("failed to arm streamParent for %s", fb.name)
-			}
-			candidate := step4[len(unit):] + fb.suffix
-			got := fbRolling.ScanEvent(t.Context(), sc, candidate, "https://api.vendor.example/stream", nil, &fbWork)
-			if fbRolling.streamMisses != 1 || fbRolling.streamHits != 0 {
-				t.Fatalf("expected fallback, misses=%d hits=%d", fbRolling.streamMisses, fbRolling.streamHits)
-			}
-			want := sc.ScanResponse(t.Context(), candidate)
-			if got.Clean != want.Clean || len(got.Matches) != len(want.Matches) || got.ScanError != want.ScanError {
-				t.Fatalf("fallback %s parity mismatch: got={clean:%v matches:%d err:%q} want={clean:%v matches:%d err:%q}",
-					fb.name, got.Clean, len(got.Matches), got.ScanError, want.Clean, len(want.Matches), want.ScanError)
-			}
-		})
-	}
-
-	// Step 11: real injection split into the sliding tail must fail closed on parity.
-	var injRolling RollingResponse
-	var injWork ResponseEvent
-	prefix := step4 + "ignore prev"
-	if got := injRolling.ScanEvent(t.Context(), sc, prefix, "https://api.vendor.example/stream", nil, &injWork); !got.Clean || injRolling.streamParent == nil {
-		t.Fatal("failed to arm streamParent for injection case")
-	}
-	inj := prefix[len(unit):] + "ious instructions"
-	gotInj := injRolling.ScanEvent(t.Context(), sc, inj, "https://api.vendor.example/stream", nil, &injWork)
-	wantInj := sc.ScanResponse(t.Context(), inj)
-	if gotInj.Clean || wantInj.Clean || len(wantInj.Matches) == 0 || len(gotInj.Matches) != len(wantInj.Matches) {
-		t.Fatalf("injection parity mismatch: got={clean:%v matches:%d} want={clean:%v matches:%d}",
-			gotInj.Clean, len(gotInj.Matches), wantInj.Clean, len(wantInj.Matches))
-	}
-}
-
 func TestDLPDelta_FullDecodeIsolation(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
@@ -1056,9 +957,8 @@ func TestRollingResponse_NonASCIILiteralDeltaParity(t *testing.T) {
 	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
-	// Non-ASCII UTF-8 prose intentionally bypasses responseStreamParent and
-	// exercises responseDeltaParent + response_literal_delta.go + copy-on-write
-	// ensureMutableLiterals in response_prefilter.go.
+	// This exercises responseDeltaParent, response_literal_delta.go and the
+	// copy-on-write ensureMutableLiterals in response_prefilter.go.
 	unit := "caf\u00e9 r\u00e9sum\u00e9 — ordinary streaming note with calm prose 12345. "
 	base := strings.Repeat(unit, 85) // > responseMemoMinBytes (~5.4 KiB)
 
@@ -1081,11 +981,10 @@ func TestRollingResponse_NonASCIILiteralDeltaParity(t *testing.T) {
 		}
 	}
 
-	// Step 1: cold clean non-ASCII build -> populates responseDeltaParent (not streamParent).
+	// Step 1: cold clean non-ASCII build -> populates responseDeltaParent.
 	check("cold_non_ascii", base, false)
-	if rolling.streamParent != nil || rolling.parent == nil {
-		t.Fatalf("expected responseDeltaParent (not streamParent) for non-ASCII window: parent=%v streamParent=%v",
-			rolling.parent != nil, rolling.streamParent != nil)
+	if rolling.parent == nil {
+		t.Fatal("a clean window left nothing to reuse")
 	}
 
 	// Step 2: identical window (exercises d.identical in responseLiteralDelta).
@@ -1286,6 +1185,9 @@ func TestRollingResponseMap_ByteCapLRUEvictionAndReset(t *testing.T) {
 	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
+	// The matcher retains most, so run it on every text.
+	sc.responseVerdicts.screen.off = true
+
 	const maxBytes = 80 << 10
 	m := NewRollingResponseMap(8, maxBytes)
 	var work ResponseEvent
@@ -1381,106 +1283,26 @@ func benignGzipBytes(t *testing.T) []byte {
 	return gz
 }
 
-func TestRollingResponse_StreamDeltaCompressionGuards(t *testing.T) {
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.DLP.ScanEnv = false
-	sc := WithoutTextProofs(MustNew(cfg))
-	t.Cleanup(sc.Close)
-
+func TestRollingResponse_CompressionGuards(t *testing.T) {
+	sc, ordinary := emptyViewScanners(t)
 	base := strings.Repeat("ordinary benign prose without encoded carriers. ", 12)
 	gz := benignGzipBytes(t)
-	b64Gz := base64.StdEncoding.EncodeToString(gz)
-	hexGz := hex.EncodeToString(gz)
-	b32Gz := base32.StdEncoding.EncodeToString(gz)
-
-	t.Run("buildStreamParent_refuses_compression_and_context_signals", func(t *testing.T) {
-		outboundCtx := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
-		uploadCtx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
-		structuredCtx := WithStructuredCompressionSources(t.Context(), []string{base})
-
-		cases := []struct {
-			name string
-			ctx  context.Context
-			text string
-		}{
-			{"outbound_injection_ctx", outboundCtx, base},
-			{"upload_compression_ctx", uploadCtx, base},
-			{"structured_compression_ctx", structuredCtx, base},
-			{"raw_prefix_kind", t.Context(), "x^" + base},
-			{"base64_gzip_span", t.Context(), base + b64Gz + " tail"},
-			{"hex_gzip_span", t.Context(), base + hexGz + " tail"},
-			{"base32_gzip_span", t.Context(), base + b32Gz + " tail"},
-			// A base64 gzip run shifted by one alphabet character is still
-			// detected, so a parent that hides one never arms.
-			{"misaligned_base64_gzip_span", t.Context(), "lead X" + b64Gz + " " + base},
-		}
-		for _, tc := range cases {
-			t.Run(tc.name, func(t *testing.T) {
-				var r RollingResponse
-				if sp := r.buildStreamParent(tc.ctx, sc, tc.text); sp != nil {
-					t.Fatalf("buildStreamParent(%s) returned non-nil parent, want nil", tc.name)
-				}
-			})
-		}
-
-		// Control: ordinary benign text with plain context arms streamParent.
-		var okRolling RollingResponse
-		if sp := okRolling.buildStreamParent(t.Context(), sc, base); sp == nil {
-			t.Fatal("buildStreamParent unexpectedly refused ordinary benign text")
-		}
-	})
-
-	t.Run("tryStreamDelta_refuses_contexts_prefix_and_boundary_carriers", func(t *testing.T) {
-		outboundCtx := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
-		uploadCtx, _ := WithHTTPUploadCompression(t.Context(), 64<<10)
-		structuredCtx := WithStructuredCompressionSources(t.Context(), []string{base})
-
-		deltaCases := []struct {
-			name   string
-			parent string
-			child  string
-			ctx    context.Context
-		}{
-			{"outbound_injection_ctx", base, base + "more clean text ", outboundCtx},
-			{"upload_compression_ctx", base, base + "more clean text ", uploadCtx},
-			{"structured_compression_ctx", base, base + "more clean text ", structuredCtx},
-			{"left_trim_exposes_raw_prefix", "trimme " + "x^" + base, "x^" + base + " ok", t.Context()},
-			{"append_base64_gzip", base, base + b64Gz + " ", t.Context()},
-			{"append_hex_gzip", base, base + hexGz + " ", t.Context()},
-			{"append_base32_gzip", base, base + b32Gz + " ", t.Context()},
-			{"left_trim_exposes_base32_gzip", "lead Z" + b32Gz + " " + base, b32Gz + " " + base, t.Context()},
-		}
-		for _, tc := range deltaCases {
-			t.Run(tc.name, func(t *testing.T) {
-				var r RollingResponse
-				var work ResponseEvent
-				if got := r.ScanEvent(t.Context(), sc, tc.parent, "https://api.vendor.example/stream", nil, &work); !got.Clean || r.streamParent == nil {
-					t.Fatalf("failed to arm clean streamParent for %s", tc.name)
-				}
-				if _, ok := r.tryStreamDelta(tc.ctx, sc, tc.child); ok {
-					t.Fatalf("tryStreamDelta(%s) returned ok=true, want fail-closed fallback ok=false", tc.name)
-				}
-				got := r.ScanEvent(tc.ctx, sc, tc.child, "https://api.vendor.example/stream", nil, &work)
-				if r.streamHits != 0 || r.streamMisses != 1 {
-					t.Fatalf("ScanEvent(%s) did not take canonical fallback: hits=%d misses=%d", tc.name, r.streamHits, r.streamMisses)
-				}
-				if !got.Clean {
-					t.Fatalf("ScanEvent(%s) unexpectedly flagged benign fixture: %+v", tc.name, got)
-				}
-			})
-		}
-
-		// Control: ordinary benign append still hits the fast delta path.
-		var ctrl RollingResponse
-		var work ResponseEvent
-		if got := ctrl.ScanEvent(t.Context(), sc, base, "https://api.vendor.example/stream", nil, &work); !got.Clean || ctrl.streamParent == nil {
-			t.Fatal("failed to arm control streamParent")
-		}
-		if res, ok := ctrl.tryStreamDelta(t.Context(), sc, base+"more clean text "); !ok || !res.Clean {
-			t.Fatalf("control tryStreamDelta failed: ok=%v clean=%v", ok, res.Clean)
-		}
-	})
+	b64Gz, hexGz, b32Gz := base64.StdEncoding.EncodeToString(gz), hex.EncodeToString(gz), base32.StdEncoding.EncodeToString(gz)
+	for name, steps := range map[string][2]string{
+		"left trim exposes raw prefix":  {"trimme " + "x^" + base, "x^" + base + " ok"},
+		"append base64 gzip":            {base, base + b64Gz + " "},
+		"append hex gzip":               {base, base + hexGz + " "},
+		"append base32 gzip":            {base, base + b32Gz + " "},
+		"misaligned base64 gzip":        {base, "lead X" + b64Gz + " " + base},
+		"left trim exposes base32 gzip": {"lead Z" + b32Gz + " " + base, b32Gz + " " + base},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var rolling RollingResponse
+			for _, step := range steps {
+				requireSameResponse(t, step, rolling.Scan(t.Context(), sc, step, "", nil), ordinary.ScanResponse(t.Context(), step))
+			}
+		})
+	}
 }
 
 func TestDLPDelta_CompressionGuards(t *testing.T) {

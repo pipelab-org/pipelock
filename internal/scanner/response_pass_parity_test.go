@@ -40,6 +40,7 @@ func responsePassReference(s *Scanner) {
 		*target = nil
 	}
 	s.responseMatchingLiterals = nil
+	s.responseVerdicts.screen.off = true
 }
 
 func TestResponsePassSampleParity(t *testing.T) {

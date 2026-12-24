@@ -6,6 +6,7 @@ package receipt
 import (
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -15,7 +16,14 @@ import (
 // VerifyPredecessorAEL authenticates the native run of each stopped session
 // that standalone chain linking could select. Existing links and live
 // writers belong to their own branches of history.
-func VerifyPredecessorAEL(dir, base string, options verification.Options) error {
+//
+// A receipt whose write failed leaves a gap in its run by design, and a process
+// killed while closing can leave its native run without the signed close. Those
+// absences alone do not refuse the start: notice gets one line and the log stays
+// on disk. A stored receipt also gets a native record, so in a closed run a
+// receipt that was stored and later removed still refuses, as does other damage.
+func VerifyPredecessorAEL(dir, base string, options verification.Options, notice io.Writer) error {
+	incomplete, example := 0, ""
 	candidates, err := priorChainCandidates(dir, base, "")
 	if err != nil {
 		return err
@@ -34,17 +42,30 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options) error 
 			// failure alone must not become a native startup refusal.
 			continue
 		}
-		if err := verifySessionAEL(dir, candidate.session, options); err != nil {
+		absent, err := verifySessionAEL(dir, candidate.session, options)
+		if err != nil {
 			return fmt.Errorf("verify predecessor session %q native AEL: %w", candidate.session, err)
 		}
+		if absent != "" {
+			if incomplete == 0 {
+				example = candidate.session + " " + absent
+			}
+			incomplete++
+		}
+	}
+	if incomplete != 0 && notice != nil {
+		_, _ = fmt.Fprintf(notice, "pipelock: WARNING %d earlier receipt log(s) are incomplete (%s); starting anyway, the logs are left on disk. To list missing receipts: pipelock verify-receipt --chain %q\n", incomplete, example, dir)
 	}
 	return nil
 }
 
-func verifySessionAEL(dir, session string, options verification.Options) error {
+// verifySessionAEL describes what is absent from an otherwise authentic session,
+// or returns "" when nothing is.
+func verifySessionAEL(dir, session string, options verification.Options) (string, error) {
 	type claim struct {
-		run, signer string
-		complete    bool
+		run, signer             string
+		complete, receiptClosed bool
+		beforeClose             uint64
 	}
 	var claims []claim
 	whole := new(WholeRecorderWalker)
@@ -65,6 +86,9 @@ func verifySessionAEL(dir, session string, options verification.Options) error {
 		}
 		chain.Add(r)
 		control := r.ActionRecord.SessionControl
+		if len(claims) != 0 && sessionOpen(control) == nil && sessionClose(control) == nil {
+			claims[len(claims)-1].beforeClose++
+		}
 		if control == nil {
 			return nil
 		}
@@ -76,35 +100,128 @@ func verifySessionAEL(dir, session string, options verification.Options) error {
 				claims[len(claims)-1].complete = true
 			}
 			if control.Open != nil && control.Open.RunNonce != "" {
-				claims = append(claims, claim{run: control.Open.RunNonce, signer: r.SignerKey})
+				claims = append(claims, claim{run: control.Open.RunNonce, signer: r.SignerKey, beforeClose: 1})
 			}
 		case SessionControlClose:
 			if len(claims) != 0 {
 				claims[len(claims)-1].complete = true
+				claims[len(claims)-1].receiptClosed = true
 			}
 		}
 		return nil
 	})
 	if errors.Is(err, errGroupedPredecessor) {
-		return nil // The receipt group owns verification of its shards.
+		return "", nil // The receipt group owns verification of its shards.
 	}
 	if err != nil && !errors.Is(err, recorder.ErrTornTail) {
-		return err
+		return "", err
 	}
+	var absent string
+	gapped := false
 	if len(claims) != 0 {
 		// Standalone continuity already accepts an internally verified
 		// predecessor signed by an older key. The v1 walk authenticates
 		// the claims and their transitions before trusting any AEL signer.
 		if result := chain.Result(); !result.Valid {
-			return fmt.Errorf("invalid predecessor receipt chain: %s", result.Error)
+			missing, gapErr := missingReceipts(dir, session, options)
+			if gapErr != nil {
+				return "", fmt.Errorf("invalid predecessor receipt chain: %s: %w", result.Error, gapErr)
+			}
+			gapped = true
+			absent = fmt.Sprintf("is missing %d receipt(s)", missing)
 		}
 	}
 	for _, claim := range claims {
-		if _, err := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, claim.complete, options); err != nil {
-			return fmt.Errorf("run %s: %w", claim.run, err)
+		head, err := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, claim.complete, options)
+		if errors.Is(err, ael.ErrNoSignedClose) && claim.receiptClosed {
+			// Each persisted receipt before close requires a native record,
+			// including the signed open. A failed receipt write contributes none.
+			head, prefixErr := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, false, options)
+			if prefixErr != nil {
+				return "", fmt.Errorf("run %s: %w", claim.run, prefixErr)
+			}
+			if head.RecordCount != claim.beforeClose {
+				return "", fmt.Errorf("run %s: %w: got %d native records, want %d before close", claim.run, err, head.RecordCount, claim.beforeClose)
+			}
+			if absent == "" {
+				absent = "has no signed native close"
+			} else {
+				absent += ", and has no signed native close"
+			}
+			continue
+		}
+		if err != nil {
+			return "", fmt.Errorf("run %s: %w", claim.run, err)
+		}
+		// A failed receipt write stores no native record, so extra native
+		// records mean a receipt was stored and later removed. A signer change
+		// closes the native run without a receipt close, so only the count
+		// decides. A run whose native log is open is not judged: a crash can
+		// lose receipts from its end.
+		if want := claim.beforeClose + 1; gapped && head.Closed && head.RecordCount > want {
+			return "", fmt.Errorf("run %s: %w: got %d native records for %d receipts", claim.run, errReceiptRemoved, head.RecordCount, want)
 		}
 	}
-	return nil
+	return absent, nil
 }
 
-var errGroupedPredecessor = errors.New("receipt group owns predecessor")
+var (
+	errGroupedPredecessor = errors.New("receipt group owns predecessor")
+	errReceiptRemoved     = errors.New("a stored receipt was removed")
+)
+
+// missingReceipts counts the receipts absent from a session whose chain did
+// not verify. It succeeds only when absence is the whole problem: every receipt
+// present is signed by the session's one key, positions only move forward, and
+// each receipt that follows its direct predecessor still links to it.
+func missingReceipts(dir, session string, options verification.Options) (uint64, error) {
+	var next, missing uint64
+	v := chainVerifier{runNonces: make(map[string]string), closedRuns: make(map[string]bool)}
+	err := recorder.WalkSessionHistoryWithOptions(dir, session, options, func(entry recorder.Entry) error {
+		if entry.Type != recorderEntryType {
+			return nil
+		}
+		r, err := receiptFromEntry(entry)
+		if err != nil {
+			return err
+		}
+		ar := r.ActionRecord
+		seq := ar.ChainSeq
+		if next == 0 {
+			open := sessionOpen(ar.SessionControl)
+			if seq != 0 || open == nil || open.RecorderSession != session {
+				return errors.New("expected session_open for this recorder_session")
+			}
+		} else {
+			if seq < next {
+				return fmt.Errorf("seq %d: repeated position, expected %d", seq, next)
+			}
+			if ar.KeyTransition != nil || sessionOpen(ar.SessionControl) != nil {
+				return errors.New("cannot verify a gapped chain across a session or signer change")
+			}
+			if ar.RunNonce == "" || ar.RunNonce != v.activeRun {
+				return fmt.Errorf("seq %d: no matching active run_nonce", seq)
+			}
+			if seq > next {
+				// The emitter consumes positions before persisting. The signed
+				// close counts those positions too. Only the link across the
+				// gap lacks an independently available predecessor hash.
+				missing += seq - next
+				v.curSeg.Count += seq - next
+				v.prevHash = ar.ChainPrevHash
+			}
+		}
+		if result, ok := v.add(*r, seq); !ok {
+			return errors.New(result.Error)
+		}
+		next = seq + 1
+		return nil
+	})
+	if err != nil && !errors.Is(err, recorder.ErrTornTail) {
+		return 0, err
+	}
+	if missing == 0 {
+		return 0, errors.New("no receipt is missing")
+	}
+	return missing, nil
+}

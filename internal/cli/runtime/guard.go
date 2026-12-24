@@ -432,7 +432,7 @@ func newGuardEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scann
 	var runSession string
 	if cfg.FlightRecorder.ReceiptChainCount() == 1 {
 		if len(privateKey) != 0 {
-			if err := verifyPredecessorAEL(rec, verification.Options{Context: ctx}); err != nil {
+			if err := verifyPredecessorAEL(rec, verification.Options{Context: ctx}, stderr); err != nil {
 				evidence.close()
 				return nil, err
 			}

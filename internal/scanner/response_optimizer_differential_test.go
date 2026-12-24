@@ -317,15 +317,17 @@ func TestResponseOptimizerScanDifferential(t *testing.T) {
 	for i, expression := range optimizerDifferentialExpressions {
 		cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "Optimizer " + strconv.Itoa(i), Regex: expression})
 	}
-	type pair struct{ sc, reference *Scanner }
+	type pair struct{ sc, ordinary, reference *Scanner }
 	pairs := map[string]pair{}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
-		sc, reference := MustNew(cfg), MustNew(cfg)
+		sc, ordinary, reference := MustNew(cfg), MustNew(cfg), MustNew(cfg)
+		ordinary.responseVerdicts.screen.off = true // the matcher's own path
 		t.Cleanup(sc.Close)
+		t.Cleanup(ordinary.Close)
 		t.Cleanup(reference.Close)
 		responsePassReference(reference)
-		pairs[mode] = pair{sc, reference}
+		pairs[mode] = pair{sc, ordinary, reference}
 	}
 	encoders := []func(string) string{
 		func(s string) string { return s },
@@ -388,6 +390,9 @@ func TestResponseOptimizerScanDifferential(t *testing.T) {
 				t.Fatalf("iteration %d mode %s:\n got clean=%t incomplete=%t err=%q matches=%v warned=%v\nwant clean=%t incomplete=%t err=%q matches=%v warned=%v",
 					i, mode, got.Clean, got.InspectionIncomplete, got.ScanError, got.Matches, got.WarnedMatches,
 					want.Clean, want.InspectionIncomplete, want.ScanError, want.Matches, want.WarnedMatches)
+			}
+			if unscreened := pairs[mode].ordinary.ScanResponse(t.Context(), text); !reflect.DeepEqual(unscreened, want) {
+				t.Fatalf("iteration %d mode %s: unscreened scan = %+v, want %+v", i, mode, unscreened, want)
 			}
 			if len(got.Matches)+len(got.WarnedMatches) > 0 {
 				findings++

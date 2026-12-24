@@ -3307,8 +3307,9 @@ func (sm *SessionManager) cleanup() {
 		delivering := len(sess.heldExposure) > 0
 		// Keep the eligibility check and removal atomic with the first
 		// exposure hold, as capacity eviction does. Quarantined sessions
-		// are also exempt so idle expiry cannot discard enforcement.
-		evict := idle && !quarantined && !delivering
+		// are also exempt so idle expiry cannot discard enforcement, and so is
+		// one with an open connection: a later airlock must still reach it.
+		evict := idle && !quarantined && !delivering && len(sess.airlockConnections) == 0
 		if evict {
 			if sm.beforeIdleRemoval != nil {
 				sm.beforeIdleRemoval(sess)
