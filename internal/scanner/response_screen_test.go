@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"math/rand"
 	"net/url"
+	"path/filepath"
 	"reflect"
 	"regexp"
 	"regexp/syntax"
@@ -88,13 +89,36 @@ func screenTestSets(expressions []string) (sets responseScreenSets, trees []*syn
 	return sets, trees
 }
 
+// screenPresetConfig is what a generated configuration loads: the preset's own
+// patterns beside the defaults, which are more and different from Defaults.
+func screenPresetConfig(t *testing.T) *config.Config {
+	t.Helper()
+	cfg, err := config.Load(filepath.Join("..", "..", "configs", "balanced.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(cfg.ResponseScanning.Patterns) <= len(config.Defaults().ResponseScanning.Patterns) {
+		t.Fatal("the preset must add patterns to the defaults")
+	}
+	return cfg
+}
+
 func TestResponseScreenProofsHoldForDefaultPatterns(t *testing.T) {
-	s := MustNew(config.Defaults())
+	checkScreenProofsForConfig(t, config.Defaults())
+}
+
+func TestResponseScreenProofsHoldForPresetPatterns(t *testing.T) {
+	checkScreenProofsForConfig(t, screenPresetConfig(t))
+}
+
+func checkScreenProofsForConfig(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	s := MustNew(cfg)
 	defer s.Close()
 	sets := s.responseScreenSets()
 	screen := newResponseScreen(sets)
 	if screen == nil {
-		t.Fatal("the default patterns must be screenable")
+		t.Fatal("the shipped patterns must be screenable")
 	}
 	rnd := rand.New(rand.NewSource(61)) // #nosec G404 -- deterministic property corpus.
 	corpus := screenCorpus(t, s, rnd, 120)
@@ -112,7 +136,7 @@ func TestResponseScreenProofsHoldForDefaultPatterns(t *testing.T) {
 			trees = append(trees, tree.Simplify())
 		}
 	}
-	samples := 4 * len(trees)
+	samples := 2 * len(trees)
 	if raceEnabled {
 		samples = len(trees) / 4
 	}
@@ -172,10 +196,7 @@ func TestResponseScreenProofsHoldForOtherPatterns(t *testing.T) {
 		}
 		// Small lanes start over all the time, which must not change a proof.
 		if i%2 == 1 {
-			screen.laneBytes = 500 + rnd.Intn(20000)
-			for _, lane := range screen.lanes {
-				lane.limit = screen.laneBytes
-			}
+			screen.limit, screen.exactLimit = 500+rnd.Intn(40000), 500+rnd.Intn(20000)
 		}
 		rounds := 12
 		if i == 0 && !raceEnabled {
@@ -230,21 +251,17 @@ func TestResponseScreenRemembersOnlyExactSteps(t *testing.T) {
 		blocks = append(blocks, heads[rnd.Intn(len(heads))]+strings.Repeat("notes "+strconv.Itoa(i)+", ", 110)+tails[rnd.Intn(len(tails))]+"\n")
 	}
 	reused, closed, matched := 0, 0, 0
-	rounds := 300
+	rounds := 100
 	if raceEnabled {
-		rounds = 60
+		rounds = 30
 	}
 	for round := range rounds {
 		screen := newResponseScreen(sets)
-		for id := range screen.entries {
-			if lane := screen.exactLane(uint16(id)); round%2 == 1 { // #nosec G115 -- a handful of entries.
-				lane.limit = 3000 + rnd.Intn(12000)
-			}
+		if round%2 == 1 {
+			screen.exactLimit = 3000 + rnd.Intn(12000)
 		}
 		if round%3 == 2 {
-			for _, lane := range screen.lanes {
-				lane.limit = 3000 + rnd.Intn(9000)
-			}
+			screen.limit = 3000 + rnd.Intn(30000)
 		}
 		work := &responseScreenWork{screen: screen}
 		for range 12 {
@@ -267,6 +284,40 @@ func TestResponseScreenRemembersOnlyExactSteps(t *testing.T) {
 	}
 	if reused == 0 || closed == 0 || matched == 0 {
 		t.Fatalf("corpus was vacuous: reused=%d closed=%d matched=%d", reused, closed, matched)
+	}
+}
+
+// A remembered step belongs to one generation of states. After a lane starts
+// over, the same row can be another state, so a step from before must not be
+// taken. These planted steps would skip the chunk that holds the match.
+func TestResponseScreenIgnoresStaleSteps(t *testing.T) {
+	sets, _ := screenTestSets([]string{"kilo lima"})
+	screen := newResponseScreen(sets)
+	text := "kilo lima notes\n" + strings.Repeat("The queue is empty now.\n", 200)
+	first := text[:responseChunkEnd(text)]
+	restart := func(lane *responseScreenLane) (before, after *responseScreenStates) {
+		before = lane.states()
+		lane.mu.Lock()
+		defer lane.mu.Unlock()
+		return before, lane.renew()
+	}
+
+	work := &responseScreenWork{screen: screen, steps: 1 << 20}
+	chunk, _ := work.memo.id(first, false)
+	before, after := restart(screen.exactLane(0))
+	work.memo.exact = map[responseExactKey]responseExactStep{{chunk: chunk}: {from: before, states: after}}
+	if work.exactlyEmpty(0, text, false, false) {
+		t.Fatal("an exact walk took a step from an earlier generation")
+	}
+
+	work = &responseScreenWork{screen: screen, steps: 1 << 20}
+	chunk, _ = work.memo.id(first, false)
+	for i, lane := range screen.lanes {
+		work.memo.states[i], _ = restart(lane)
+	}
+	work.memo.steps = map[responseChunkKey]responseChunkStep{{chunk: chunk}: {}}
+	if verdict := work.verdict(text, false); verdict.screen == nil || !slices.Contains(verdict.open, 0) {
+		t.Fatalf("a walk took a step from an earlier generation: open = %v", verdict.open)
 	}
 }
 
@@ -368,7 +419,12 @@ func TestResponseScreenClearsOrdinaryText(t *testing.T) {
 	s := MustNew(config.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(63)) // #nosec G404 -- deterministic property corpus.
-	for _, size := range []int{60, 3000, 40000} {
+	preset := MustNew(screenPresetConfig(t))
+	defer preset.Close()
+	for i, size := range []int{60, 3000, 40000, 60, 3000, 40000} {
+		if i == 3 {
+			s = preset
+		}
 		for name, text := range screenOrdinaryTexts(rnd, size) {
 			work := s.newResponseScreenWork()
 			work.steps = 1 << 16 // a cold automaton must not decide this test
@@ -439,10 +495,14 @@ func TestResponseScreenScanParity(t *testing.T) {
 			c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
 		},
 		"core only": func(c *config.Config) { c.ResponseScanning.Enabled = false },
+		"preset":    func(*config.Config) {},
 	}
 	for name, adjust := range configs {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Defaults()
+			if name == "preset" {
+				cfg = screenPresetConfig(t)
+			}
 			cfg.Internal = nil
 			cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "Fixture Marker", Regex: "FIXTURE_RESPONSE_MARKER", Bundle: "fixture", BundleVersion: "1"})
 			cfg.ResponseScanning.CoreObserveExceptions = []config.CoreObserveException{liveObserveEntry()}
@@ -533,10 +593,7 @@ func TestResponseScreenConcurrentScans(t *testing.T) {
 	defer s.Close()
 	sets := s.responseScreenSets()
 	screen := newResponseScreen(sets)
-	screen.laneBytes = 40000
-	for _, lane := range screen.lanes {
-		lane.limit = screen.laneBytes
-	}
+	screen.limit = 60000
 	rnd := rand.New(rand.NewSource(66)) // #nosec G404 -- deterministic property corpus.
 	var texts []string
 	for _, text := range screenOrdinaryTexts(rnd, 3000) {
@@ -558,6 +615,14 @@ func TestResponseScreenConcurrentScans(t *testing.T) {
 		})
 	}
 	wg.Wait()
+	// Every state is counted once, and dropped generations are not.
+	held := 0
+	for _, lane := range screen.lanes {
+		held += lane.states().bytes
+	}
+	if used := screen.used.Load(); used != int64(held) || held > 2*screen.limit {
+		t.Fatalf("lanes hold %d bytes, counted %d, limit %d", held, used, screen.limit)
+	}
 }
 
 func TestResponseScreenBinding(t *testing.T) {

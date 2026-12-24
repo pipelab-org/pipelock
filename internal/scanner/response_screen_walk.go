@@ -21,11 +21,13 @@ const (
 )
 
 const (
-	// responseScreenLaneBytes is about what one lane may retain. A lane that
-	// fills up starts over; ordinary text settles far below this.
-	responseScreenLaneBytes = 2 << 20
-	responseScreenNodeBytes = 128 // a state's own bookkeeping
-	responseScreenFirstRows = 32
+	// The lanes of a screen share one limit, because how many states each
+	// needs depends on its patterns and on the text. Once it is reached, a lane
+	// that holds a fair part of it starts over when it needs another state.
+	responseScreenBytes      = 16 << 20
+	responseScreenExactBytes = 512 << 10
+	responseScreenNodeBytes  = 128 // a state's own bookkeeping
+	responseScreenFirstRows  = 32
 	// responseScreenMaxReports bounds the accepting positions one text visits
 	// off the fast path, and responseScreenMaxOpen the entries it reports. Text
 	// beyond either is dense in pattern words and goes to the ordinary matcher.
@@ -62,7 +64,7 @@ type responseScreenInst struct {
 // numbers only, never input bytes.
 type responseScreenLane struct {
 	screen *responseScreen
-	limit  int // retained bytes
+	exact  bool
 	insts  []responseScreenInst
 	starts []uint32
 
@@ -105,8 +107,8 @@ type responseScreenNode struct {
 	pcs      []uint32
 }
 
-func newResponseScreenLane(s *responseScreen, limit int) *responseScreenLane {
-	return &responseScreenLane{screen: s, limit: limit}
+func newResponseScreenLane(s *responseScreen, exact bool) *responseScreenLane {
+	return &responseScreenLane{screen: s, exact: exact}
 }
 
 // finish groups the classes into columns once every program is added.
@@ -183,7 +185,18 @@ func (l *responseScreenLane) states() *responseScreenStates {
 	return l.renew()
 }
 
+// full reports whether the lane must start over to keep another state.
+func (l *responseScreenLane) full(states *responseScreenStates) bool {
+	if l.exact {
+		return states.bytes >= l.screen.exactLimit
+	}
+	return l.screen.used.Load() >= int64(l.screen.limit) && states.bytes >= l.screen.limit/(2*responseScreenLanes)
+}
+
 func (l *responseScreenLane) renew() *responseScreenStates {
+	if old := l.current.Load(); old != nil && !l.exact {
+		l.screen.used.Add(-int64(old.bytes))
+	}
 	states := &responseScreenStates{ids: make(map[string]uint32), reports: make(map[uint32][]uint16)}
 	rows := make([]uint32, responseScreenFirstRows<<l.shift)
 	states.rows.Store(&rows)
@@ -264,9 +277,10 @@ func (l *responseScreenLane) step(states *responseScreenStates, row uint32, clas
 		neighbor := l.screen.context[class]
 		id, known := l.lookup(states, neighbor)
 		if !known {
-			if states.bytes >= l.limit {
-				// Leave the old generation to the walks still holding it.
-				if states = l.current.Load(); states.bytes >= l.limit {
+			if current := l.current.Load(); states != current || l.full(current) {
+				// Leave the old generation to the walks still holding it. Only
+				// the current one grows, so the limit counts every state once.
+				if states = current; l.full(states) {
 					states = l.renew()
 				}
 				id, known = l.lookup(states, neighbor)
@@ -303,8 +317,12 @@ func (l *responseScreenLane) lookup(states *responseScreenStates, neighbor uint8
 }
 
 func (l *responseScreenLane) intern(states *responseScreenStates, neighbor uint8, pcs []uint32) uint32 {
-	id := uint32(len(states.nodes)) // #nosec G115 -- bounded by the lane's byte limit.
-	states.bytes += 4<<l.shift + 8*len(pcs) + responseScreenNodeBytes
+	id := uint32(len(states.nodes)) // #nosec G115 -- bounded by the byte limits.
+	size := 4<<l.shift + 8*len(pcs) + responseScreenNodeBytes
+	states.bytes += size
+	if !l.exact {
+		l.screen.used.Add(int64(size))
+	}
 	l.key = append(l.key[:0], neighbor)
 	for _, pc := range pcs {
 		l.key = binary.LittleEndian.AppendUint32(l.key, pc)

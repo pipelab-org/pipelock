@@ -10,6 +10,7 @@ import (
 	"regexp/syntax"
 	"slices"
 	"sync"
+	"sync/atomic"
 	"unicode"
 	"unicode/utf8"
 
@@ -54,10 +55,11 @@ type responseScreen struct {
 	entries   []responseScreenEntry
 	keys      [responseScreenForms][]responseScreenKey
 	negatives [responseScreenForms]map[responseNegativeKey]struct{}
-	// laneBytes bounds what one lane retains. An exact lane, which only a few
-	// texts need, gets a quarter of it.
-	laneBytes int
-	lanes     [responseScreenLanes]*responseScreenLane
+	// limit is about what all lanes together retain, and used what they do.
+	// An exact lane, which only a few texts need, has its own limit.
+	limit, exactLimit int
+	used              atomic.Int64
+	lanes             [responseScreenLanes]*responseScreenLane
 }
 
 type responseScreenForm uint8
@@ -74,7 +76,9 @@ const (
 	responseScreenLanes      = 8
 	responseScreenMaxClasses = 255
 	responseScreenWideEnd    = 0x10000
-	responseScreenMaxInst    = 1 << 17
+	// The CJK blocks start here.
+	responseScreenCJKStart = 0x2e80
+	responseScreenMaxInst  = 1 << 17
 )
 
 // An entry is one distinct relaxed expression with the expressions it covers.
@@ -198,7 +202,7 @@ func newResponseScreen(sets responseScreenSets) *responseScreen {
 	if !responseScreenByteMaps {
 		return nil
 	}
-	s := &responseScreen{matchers: make(map[string]*responseScreenMatcher), laneBytes: responseScreenLaneBytes}
+	s := &responseScreen{matchers: make(map[string]*responseScreenMatcher), limit: responseScreenBytes, exactLimit: responseScreenExactBytes}
 	type entryKey struct {
 		form       responseScreenForm
 		expression string
@@ -268,8 +272,8 @@ func newResponseScreen(sets responseScreenSets) *responseScreen {
 	if !s.buildClasses() {
 		return nil
 	}
-	for lane, ids := range s.assignLanes(programs) {
-		builder := newResponseScreenLane(s, s.laneBytes)
+	for lane, ids := range s.assignLanes(relaxed) {
+		builder := newResponseScreenLane(s, false)
 		for _, id := range ids {
 			if !builder.add(programs[id], s.entries[id].form, id) {
 				return nil
@@ -485,35 +489,73 @@ func (s *responseScreen) class(r rune) uint8 {
 	return s.above[at].class
 }
 
-// assignLanes spreads the pattern families over the lanes. States multiply
-// when independent expressions share an automaton and only add up when they do
-// not, so the largest families go to different lanes.
-func (s *responseScreen) assignLanes(programs []*syntax.Prog) (lanes [responseScreenLanes][]uint16) {
+// assignLanes spreads the pattern families over the lanes. Expressions that
+// wait through long gaps multiply the states of whatever shares their
+// automaton, so they are spread by how many literal characters they can be in
+// the middle of. The others only add up, and take the first lane together with
+// the CJK expressions, which need columns nothing else does.
+func (s *responseScreen) assignLanes(relaxed []*syntax.Regexp) (lanes [responseScreenLanes][]uint16) {
 	type family struct {
-		ids  []uint16
-		size int
+		ids    []uint16
+		weight int
 	}
 	byName := make(map[string]int)
 	var families []family
-	for id := range s.entries {
+	for id, tree := range relaxed {
+		entry := uint16(id) // #nosec G115 -- bounded by newResponseScreen.
+		gaps, literals := responseScreenGaps(tree)
+		if gaps == 0 || responseScreenCJK(tree) {
+			lanes[0] = append(lanes[0], entry)
+			continue
+		}
 		at, ok := byName[s.entries[id].family]
 		if !ok {
 			at = len(families)
 			byName[s.entries[id].family] = at
 			families = append(families, family{})
 		}
-		families[at].ids = append(families[at].ids, uint16(id)) // #nosec G115 -- bounded by newResponseScreen.
-		families[at].size = max(families[at].size, len(programs[id].Inst))
+		families[at].ids = append(families[at].ids, entry)
+		families[at].weight = max(families[at].weight, literals)
 	}
-	slices.SortStableFunc(families, func(a, b family) int { return b.size - a.size })
-	for i, f := range families {
-		lane := i % (2 * responseScreenLanes)
-		if lane >= responseScreenLanes {
-			lane = 2*responseScreenLanes - 1 - lane
+	slices.SortStableFunc(families, func(a, b family) int { return b.weight - a.weight })
+	var load [responseScreenLanes]int
+	for _, f := range families {
+		lane := 1
+		for i := 2; i < len(load); i++ {
+			if load[i] < load[lane] {
+				lane = i
+			}
 		}
 		lanes[lane] = append(lanes[lane], f.ids...)
+		load[lane] += f.weight
 	}
 	return lanes
+}
+
+// responseScreenGaps counts the repetitions of a tree that most ASCII bytes
+// continue, and its literal characters.
+func responseScreenGaps(re *syntax.Regexp) (gaps, literals int) {
+	switch re.Op {
+	case syntax.OpLiteral:
+		literals = len(re.Rune)
+	case syntax.OpStar, syntax.OpPlus:
+		barriers := responseRepeatBarriers(re.Sub[0])
+		if bits.OnesCount64(barriers[0])+bits.OnesCount64(barriers[1]) < utf8.RuneSelf/2 {
+			gaps = 1
+		}
+	}
+	for _, sub := range re.Sub {
+		g, l := responseScreenGaps(sub)
+		gaps, literals = gaps+g, literals+l
+	}
+	return gaps, literals
+}
+
+func responseScreenCJK(re *syntax.Regexp) bool {
+	if re.Op == syntax.OpLiteral && slices.ContainsFunc(re.Rune, func(r rune) bool { return r >= responseScreenCJKStart }) {
+		return true
+	}
+	return slices.ContainsFunc(re.Sub, responseScreenCJK)
 }
 
 // exactLane builds the automaton of an entry's unrelaxed expressions on first
@@ -521,7 +563,7 @@ func (s *responseScreen) assignLanes(programs []*syntax.Prog) (lanes [responseSc
 func (s *responseScreen) exactLane(id uint16) *responseScreenLane {
 	entry := &s.entries[id]
 	entry.once.Do(func() {
-		lane := newResponseScreenLane(s, s.laneBytes/4)
+		lane := newResponseScreenLane(s, true)
 		for _, tree := range entry.exact {
 			program, err := syntax.Compile(tree.Simplify())
 			if err != nil || len(lane.insts)+len(program.Inst) > responseScreenMaxInst || !lane.add(program, entry.form, id) {
