@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"runtime"
 	"sort"
 	"strings"
 	"time"
@@ -35,6 +36,8 @@ type statusReport struct {
 	License             statusLicense          `json:"license"`
 	KillSwitch          statusKillSwitchReport `json:"kill_switch"`
 	Warnings            []string               `json:"warnings,omitempty"`
+	LastRequest         *recentEvent           `json:"last_request,omitempty"`
+	LastRequestNote     string                 `json:"last_request_note,omitempty"`
 }
 
 type statusListener struct {
@@ -82,14 +85,19 @@ other fields describe the local configuration, not loaded runtime state.`,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, cfgLabel, err := explainLoadConfig(configFile)
+			resolved, err := resolveInspectionConfig(configFile)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+			}
+			cfg, cfgLabel, err := explainLoadConfig(resolved)
+			if err != nil {
+				return cliutil.ExitCodeError(cliutil.ExitConfig, cliutil.DiscoveredConfigError(configFile, resolved, err))
 			}
 			if identityAgent != "" && identityURL == "" {
 				return errors.New("--identity-agent requires --identity-url")
 			}
 			report := buildStatusReport(cfg, cfgLabel)
+			report.LastRequest, report.LastRequestNote = statusLastRequest(cfg)
 			if identityURL != "" {
 				ctx, cancel := context.WithTimeout(cmd.Context(), 3*time.Second)
 				defer cancel()
@@ -116,7 +124,7 @@ other fields describe the local configuration, not loaded runtime state.`,
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: built-in defaults)")
+	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
 	cmd.Flags().StringVar(&identityURL, "identity-url", "", "probe live caller identity at this HTTP(S) listener origin")
 	cmd.Flags().StringVar(&identityAgent, "identity-agent", "", "optional self-declared X-Pipelock-Agent header for the live probe")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
@@ -242,6 +250,43 @@ func killSwitchDetail(cfg *config.Config) string {
 	return strings.Join(parts, ", ")
 }
 
+// statusLastRequest reads the newest request from the configured audit log. It
+// is the only evidence status has that a client's traffic reaches Pipelock, so
+// an empty or unreadable log is reported as such and never as healthy.
+func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
+	logPath, err := resolveExplainEventLogPath(cfg, "", true)
+	if err != nil {
+		return nil, "unknown; this config writes no audit log file"
+	}
+	sanitizer, err := newExplainEventSanitizer(cfg)
+	if err != nil {
+		return nil, "unknown; " + err.Error()
+	}
+	events, skipped, err := readRecentEvents(logPath, 1, false, sanitizer)
+	if err != nil {
+		return nil, "unknown; " + err.Error()
+	}
+	// An unreadable line may be the newest request, so it is never passed over
+	// in silence.
+	unread := ""
+	if skipped > 0 {
+		unread = fmt.Sprintf("%d audit log line(s) could not be read", skipped)
+	}
+	if len(events) == 0 && unread != "" {
+		return nil, "unknown; " + unread
+	}
+	if len(events) == 0 && !cfg.Logging.IncludeAllowed {
+		return nil, "none recorded; this config does not record allowed requests"
+	}
+	if len(events) == 0 {
+		return nil, "none recorded in this config's audit log"
+	}
+	if unread != "" {
+		unread += ", so a newer request may be missing"
+	}
+	return &events[0], unread
+}
+
 func printStatusReport(w io.Writer, report statusReport) {
 	_, _ = fmt.Fprintln(w, "Pipelock Status")
 	if report.Identity != nil {
@@ -255,8 +300,18 @@ func printStatusReport(w io.Writer, report statusReport) {
 	_, _ = fmt.Fprintf(w, "Config:  %s\n", terminalDisplay(report.ConfigFile))
 	_, _ = fmt.Fprintf(w, "Mode:    %s\n", terminalDisplay(report.Mode))
 	_, _ = fmt.Fprintf(w, "Enforce: %t\n", report.Enforce)
+	if last := report.LastRequest; last != nil {
+		_, _ = fmt.Fprintf(w, "Last request: %s %s %s (list more: pipelock explain event --config %s)\n", terminalDisplay(recentEventTime(last.Time)),
+			terminalDisplay(recentEventLabel(*last)), terminalDisplay(recentEventRequest(*last)),
+			terminalDisplay(cliutil.QuoteCommandArg(report.ConfigFile, runtime.GOOS)))
+		if report.LastRequestNote != "" {
+			_, _ = fmt.Fprintf(w, "  note: %s\n", terminalDisplay(report.LastRequestNote))
+		}
+	} else if report.LastRequestNote != "" {
+		_, _ = fmt.Fprintf(w, "Last request: %s\n", terminalDisplay(report.LastRequestNote))
+	}
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Listeners:")
+	_, _ = fmt.Fprintln(w, "Listeners (from the config; this does not check that Pipelock is running):")
 	for _, l := range report.Listeners {
 		_, _ = fmt.Fprintf(w, "  %-18s %-8s %s", terminalDisplay(l.Name), onOff(l.Enabled), terminalDisplay(l.Listen))
 		if l.Detail != "" {

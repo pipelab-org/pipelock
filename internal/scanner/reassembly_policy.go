@@ -28,6 +28,9 @@ func (m *decodingMemo) reassemblySetKind(text string, kind assembledViewKind) bo
 	if m.reassemblyKindInsensitive {
 		return true
 	}
+	if m.belowTerminal(text) {
+		return true
+	}
 	text = m.canonicalPayload(text)
 	if payload := m.replayPayload(text); payload != nil {
 		previous, known := payload.kind, payload.known
@@ -45,7 +48,7 @@ func (m *decodingMemo) reassemblySetKind(text string, kind assembledViewKind) bo
 	if m.reassemblyViewKinds == nil {
 		m.reassemblyViewKinds = make(map[string]assembledViewKind)
 	}
-	previous, known := m.reassemblyViewKinds[text]
+	previous, known := m.recordedKind(text)
 	if !known || kind < previous {
 		m.reassemblyViewKinds[text] = kind
 		if known && !previous.textual() && kind.textual() && !m.reassemblyDeferred {

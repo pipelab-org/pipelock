@@ -155,7 +155,7 @@ func fieldTailKey(path string, payloads map[string][]byte) string {
 		return path
 	}
 	segments := strings.Split(path, "/")
-	out := make([]string, 0, len(segments)+1)
+	out := make([]string, 0, len(segments))
 	prefix := segments[0]
 	out = append(out, segments[0])
 	for i := 1; i < len(segments); i++ {

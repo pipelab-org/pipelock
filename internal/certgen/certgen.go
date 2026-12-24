@@ -186,7 +186,23 @@ func SaveCAForce(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.Pr
 	return writeCAFiles(filepath.Clean(certPath), filepath.Clean(keyPath), cert, key)
 }
 
+// EncodeCA returns the PEM forms of a CA certificate and key, as LoadCA reads
+// them, for a caller that publishes the files itself.
+func EncodeCA(cert *x509.Certificate, key *ecdsa.PrivateKey) (certPEM, keyPEM []byte, err error) {
+	keyDER, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		return nil, nil, fmt.Errorf("marshal CA key: %w", err)
+	}
+	certPEM = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
+	keyPEM = pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
+	return certPEM, keyPEM, nil
+}
+
 func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.PrivateKey) error {
+	certPEM, keyPEM, err := EncodeCA(cert, key)
+	if err != nil {
+		return err
+	}
 	if err := os.MkdirAll(filepath.Dir(certPath), 0o750); err != nil {
 		return fmt.Errorf("create cert directory: %w", err)
 	}
@@ -194,16 +210,10 @@ func writeCAFiles(certPath, keyPath string, cert *x509.Certificate, key *ecdsa.P
 		return fmt.Errorf("create key directory: %w", err)
 	}
 
-	certPEM := pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: cert.Raw})
 	if err := os.WriteFile(certPath, certPEM, 0o600); err != nil {
 		return fmt.Errorf("write CA cert: %w", err)
 	}
 
-	keyDER, err := x509.MarshalECPrivateKey(key)
-	if err != nil {
-		return fmt.Errorf("marshal CA key: %w", err)
-	}
-	keyPEM := pem.EncodeToMemory(&pem.Block{Type: "EC PRIVATE KEY", Bytes: keyDER})
 	if err := os.WriteFile(keyPath, keyPEM, 0o600); err != nil {
 		_ = os.Remove(certPath) // clean up cert if key write fails
 		return fmt.Errorf("write CA key: %w", err)

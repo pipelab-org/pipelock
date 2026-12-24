@@ -24,6 +24,8 @@ type loadOptions struct {
 	resolveLicense            bool
 	resolveRuntimeCredentials bool
 	skipValidate              bool
+	// fullValidate runs the daemon's validation without resolving the license.
+	fullValidate              bool
 	skipRuntimePathResolution bool
 	policyBundle              bool
 }
@@ -64,12 +66,22 @@ func LoadPolicyBundleBytes(data []byte) (*Config, error) {
 }
 
 // LoadForRules reads config for rules subcommands. It preserves strict YAML
-// parsing, defaults, path resolution, and validation, but intentionally skips
-// license_file resolution because rules operations only need rules/trusted-key
-// policy and may run as an unprivileged operator while runtime license material
-// is service-owned.
+// parsing, defaults, path resolution, and the checks rules operations need. That
+// is validateForRules and not the daemon's full validation. It intentionally
+// skips license_file resolution because rules operations only need rules and
+// trusted-key policy and may run as an unprivileged operator while runtime
+// license material is service-owned.
 func LoadForRules(path string) (*Config, error) {
 	return load(path, loadOptions{resolveLicense: false})
+}
+
+// LoadForAuditLookup reads config for looking up past events. The redaction
+// rules come from it, so it runs every check the daemon runs: a detector setting
+// the daemon would refuse could otherwise let a secret through. It skips only
+// license resolution, because the person reading a log on a shared install often
+// cannot read the service's license.
+func LoadForAuditLookup(path string) (*Config, error) {
+	return load(path, loadOptions{resolveLicense: false, fullValidate: true})
 }
 
 // LoadForInspection reads config for read-only inspection surfaces (e.g. the
@@ -193,7 +205,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	// Validate named-agent sandbox overrides before the enterprise license gate
 	// can strip named profiles. A configuration must not become valid merely
 	// because its currently unavailable edition would ignore the bad profile.
-	if !opts.skipValidate && (opts.resolveLicense || opts.policyBundle) {
+	if !opts.skipValidate && (opts.resolveLicense || opts.policyBundle || opts.fullValidate) {
 		if err := cfg.validateAgentSandboxOverrides(time.Now()); err != nil {
 			return nil, fmt.Errorf("invalid config: %w", err)
 		}
@@ -290,7 +302,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 	}
 
 	if !opts.skipValidate {
-		if opts.resolveLicense || opts.policyBundle {
+		if opts.resolveLicense || opts.policyBundle || opts.fullValidate {
 			if err := cfg.Validate(); err != nil {
 				return nil, fmt.Errorf("invalid config: %w", err)
 			}
