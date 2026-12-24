@@ -389,11 +389,31 @@ func (q *segmentScreen) leadingInert(segment string) bool {
 		token := &q.levels[0].token
 		copy(token[:], segment[:run])
 		packSegment(&q.levels[1].view, token[:run], codec)
-		if !q.viewInert(&q.levels[1].view, size, 1, false) {
+		if !q.recoveredInert(&q.levels[1].view, size, segmentGroups[codec&7], 1, false) {
 			return false
 		}
 	}
 	return true
+}
+
+// recoveredInert proves both views that known-value recovery reads of a decode
+// of size bytes: all of it, and what a padded decoder leaves, which is whole
+// groups. The shorter one needs a proof of its own. A carrier, or the digits of
+// a hex token, can be complete there and not in the longer view. Without a codec
+// symbol in the bytes between them, both views decode to the same things.
+func (q *segmentScreen) recoveredInert(view *segmentBuffer, size, group, depth int, laned bool) bool {
+	whole := size - size%group
+	return q.viewInert(view, size, depth, laned) &&
+		(whole < q.p.knownMin || !segmentHasSymbol(view[whole:size]) || q.viewInert(view, whole, depth, laned))
+}
+
+func segmentHasSymbol(view []byte) bool {
+	for _, b := range view {
+		if segmentTallies[b]&1 != 0 {
+			return true
+		}
+	}
+	return false
 }
 
 // viewInert proves one decoded view of n bytes and everything derived from it.
@@ -1006,7 +1026,12 @@ func (q *segmentScreen) pairInert(token []byte, codec, size int, lanes bool) boo
 	return segmentPairQuiet(first, second, size)
 }
 
-var segmentWidths = [8]int{4, 6, 6, 5, 5}
+// segmentWidths has the bits of a codec's symbols, segmentGroups the bytes of a
+// group of them.
+var (
+	segmentWidths = [8]int{4, 6, 6, 5, 5}
+	segmentGroups = [8]int{inertHexGroup, inertBase64Group, inertBase64Group, inertBase32Group, inertBase32Group, 1, 1, 1}
+)
 
 // segmentDead reports that no decode of so few symbols matters: three bytes at
 // most, of which the general proof refuses only "://" and the start of a Unicode
@@ -1190,7 +1215,10 @@ func (q *segmentScreen) base64Inert(token []byte, interior, lanes bool, codec, d
 	if lanes && !q.lanesInert(view, len(token)*6, laneStarts[codec]) {
 		return false
 	}
-	return !ordinary && !recovered || q.viewInert(view, size, depth+1, lanes)
+	if recovered {
+		return q.recoveredInert(view, size, segmentGroups[codec&7], depth+1, lanes)
+	}
+	return !ordinary || q.viewInert(view, size, depth+1, lanes)
 }
 
 // base32Inert proves the base32 decodes. Unlike base64, the decoder accepts a
@@ -1248,10 +1276,10 @@ func (q *segmentScreen) token32Inert(token []byte, codec int, failed, lanes bool
 	if lanes && !q.lanesInert(view, len(token)*5, laneStarts[codec]) {
 		return false
 	}
-	if !failed && !q.viewInert(view, complete, depth+1, lanes) {
-		return false
+	if !failed && (!recovered || complete < q.p.knownMin) && !q.viewInert(view, complete, depth+1, lanes) {
+		return false // else complete is one of the views recovery reads
 	}
-	return !recovered || !failed && complete == size || q.viewInert(view, size, depth+1, lanes)
+	return !recovered || q.recoveredInert(view, size, segmentGroups[codec&7], depth+1, lanes)
 }
 
 // packSegment packs symbols, most significant bit first, and clears what lies

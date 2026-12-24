@@ -111,40 +111,75 @@ func TestKnownPrefixDeltaParity(t *testing.T) {
 // partial decode recovers. The base walk never saw it, so the incremental walk must
 // leave it to the canonical one, which refuses a file it cannot read to the end.
 func TestKnownPrefixDeltaReadsCompressedPrefixes(t *testing.T) {
-	file := gzipText(strings.Repeat("each page holds up to fifty records. ", 4))[:15]
-	inner := base64.RawStdEncoding.EncodeToString([]byte("by  " + base64.StdEncoding.EncodeToString(file) + "ab"))
-	split := inner[:15] + "-" + inner[15:] // one alphabet ends here and the other goes on
-	line := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(split[:35]))
-
 	const minimum = minKnownSecretSubstringLen
-	memo := &decodingMemo{knownPrefixMinimum: minimum}
-	base, baseRun := memo.decodeOnce(line)
-	key := decodingMemoKey{text: line, includeURL: true, minPrefix: minimum, knownCredit: maxDecodeCandidates - len(base)}
-	if memo.inspectionIncomplete() || !baseRun.complete {
-		t.Fatal("the ordinary walk sees the file already, so the case tests nothing")
-	}
-	if _, reused := decodeKnownPrefixDelta(key, baseRun); reused {
-		t.Error("the incremental walk passed over a file")
-	}
-	canonical := &decodingMemo{}
-	var canonicalRun, gotRun decodedRun
-	want := canonical.decodeKnownSecretRun(line, minimum, base, &canonicalRun)
-	got := memo.decodeKnownSecretRunAfterBase(line, minimum, base, &gotRun, &baseRun)
-	if !slices.Equal(got, want) || memo.compressionIssue != canonical.compressionIssue || memo.compressionIssue.kind != "gzip" {
-		t.Errorf("walks differ: %+v, canonical %+v", memo.compressionIssue, canonical.compressionIssue)
-	}
-
 	plain, proofs := inertTestScanner(t, true), inertTestScanner(t, true)
 	plain.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
 	proofs.inertSegmentsFor("").offered.Store(largeTextPayoff)
 	filler := strings.Repeat("each page holds up to fifty records. ", 80)
-	for _, text := range []string{line, "note " + line + " ends", filler + line + " " + filler} {
-		if plain.ScanTextForDLP(t.Context(), text).Clean {
-			t.Fatal("the scan without proofs reads the file, so the case tests nothing")
+	file := gzipText(filler[:148])
+	carrier := base64.StdEncoding.EncodeToString(file[:15])
+	short := base64.StdEncoding.EncodeToString(file[:10])
+	for name, text := range map[string]string{
+		"in a sentence":  "by  " + carrier,
+		"with a break":   short[:2] + "\r\n" + short[2:],
+		"with two lines": short[:3] + "\n" + short[3:5] + "\n" + short[5:],
+	} {
+		t.Run(name, func(t *testing.T) {
+			inner := base64.RawStdEncoding.EncodeToString([]byte(text + "ab"))
+			split := inner[:15] + "-" + inner[15:] // one alphabet ends here and the other goes on
+			line := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(split[:min(35, len(split))]))
+
+			memo := &decodingMemo{knownPrefixMinimum: minimum}
+			base, baseRun := memo.decodeOnce(line)
+			key := decodingMemoKey{text: line, includeURL: true, minPrefix: minimum, knownCredit: maxDecodeCandidates - len(base)}
+			if memo.inspectionIncomplete() || !baseRun.complete {
+				t.Fatal("the ordinary walk sees the file already, so the case tests nothing")
+			}
+			if _, reused := decodeKnownPrefixDelta(key, baseRun); reused {
+				t.Error("the incremental walk passed over a file")
+			}
+			canonical := &decodingMemo{}
+			var canonicalRun, gotRun decodedRun
+			want := canonical.decodeKnownSecretRun(line, minimum, base, &canonicalRun)
+			got := memo.decodeKnownSecretRunAfterBase(line, minimum, base, &gotRun, &baseRun)
+			if !slices.Equal(got, want) || memo.compressionIssue != canonical.compressionIssue || memo.compressionIssue.kind != "gzip" {
+				t.Errorf("walks differ: %+v, canonical %+v", memo.compressionIssue, canonical.compressionIssue)
+			}
+			for _, text := range []string{line, "note " + line + " ends", filler + line + " " + filler} {
+				if plain.ScanTextForDLP(t.Context(), text).Clean {
+					t.Fatal("the scan without proofs reads the file, so the case tests nothing")
+				}
+				if proofs.ScanTextForDLP(t.Context(), text).Clean {
+					t.Errorf("a text of %d bytes was cleared although it holds a file that cannot be read", len(text))
+				}
+			}
+		})
+	}
+}
+
+// TestCarriesNoWrapperTriesWhatTheWalkTries compares the shared check with the walk
+// it stands for, on whole carriers of every length with a line break anywhere.
+func TestCarriesNoWrapperTriesWhatTheWalkTries(t *testing.T) {
+	file := gzipText("each page holds up to fifty records")
+	found := 0
+	for n := 2; n <= len(file); n += 1 + n/12 {
+		for _, encode := range []func([]byte) string{base64.StdEncoding.EncodeToString, base64.RawURLEncoding.EncodeToString, base32.StdEncoding.EncodeToString, hex.EncodeToString} {
+			coded := encode(file[:n])
+			for at := range len(coded) {
+				for _, text := range []string{coded, coded[:at] + "\n" + coded[at:], " " + coded[:at] + "\r\n" + coded[at:] + "\n", "a " + coded[:at] + "\n" + coded[at:]} {
+					walk := compressionWalk{ctx: t.Context()}
+					walk.expandDLP(nil, text, 0, 0)
+					if walk.touched {
+						if found++; carriesNoWrapper(text) {
+							t.Fatalf("the walk reads a file in %q", text)
+						}
+					}
+				}
+			}
 		}
-		if proofs.ScanTextForDLP(t.Context(), text).Clean {
-			t.Errorf("a text of %d bytes was cleared although it holds a file that cannot be read", len(text))
-		}
+	}
+	if found < 100 {
+		t.Fatalf("the walk read only %d files", found)
 	}
 }
 

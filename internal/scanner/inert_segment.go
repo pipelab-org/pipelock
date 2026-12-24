@@ -285,7 +285,7 @@ func (v *inertViewScan) leadingRunsInert(segment string, triggers inertTriggers)
 			// Whole even tokens decode completely and inertSymbols proves them.
 			if len(values) < len(segment) || len(values)%2 != 0 {
 				view := v.scratch[0].view[:]
-				if n := packSymbols(view, values, 4); n >= v.knownMin && !v.inertDecoded(view[:n], false, 0) {
+				if n := packSymbols(view, values, 4); n >= v.knownMin && !v.inertDecoded(view[:n], false, inertHexGroup, 0) {
 					return false
 				}
 			}
