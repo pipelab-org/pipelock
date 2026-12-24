@@ -441,7 +441,10 @@ func seedWordRoom(view []byte) int {
 }
 
 // inert proves view and everything derived from it.
-func (v *inertViewScan) inert(view []byte, depth int) bool {
+func (v *inertViewScan) inert(view []byte, depth int) bool { return v.textInert(view, depth, true) }
+
+// textInert proves view, and its binary decodes only if asked.
+func (v *inertViewScan) textInert(view []byte, depth int, decodes bool) bool {
 	n := len(view)
 	if n == 0 {
 		return true
@@ -468,7 +471,7 @@ func (v *inertViewScan) inert(view []byte, depth int) bool {
 		symbolStore = make([]byte, n)
 	}
 	if v.cardsOnly {
-		if ok, settled := v.cardInert(view, symbolStore, depth); settled {
+		if ok, settled := v.cardInert(view, symbolStore, depth, decodes); settled {
 			return ok
 		}
 	}
@@ -488,7 +491,7 @@ func (v *inertViewScan) inert(view []byte, depth int) bool {
 	if v.checkSeed && seen.letters >= inertSeedWords*inertSeedWordLetters && seedWordRoom(view) >= inertSeedWords && v.s.decodedViewHasSeed(string(view)) {
 		return false
 	}
-	if seen.triggers.plus && !v.inertSpaced(view, depth) {
+	if seen.triggers.plus && !v.inertSpaced(view, depth, decodes) {
 		return false
 	}
 	if seen.symbols < 2 {
@@ -507,13 +510,13 @@ func (v *inertViewScan) inert(view []byte, depth int) bool {
 			return false
 		}
 	}
-	return v.inertSymbols(view, symbols, seen.triggers, depth)
+	return !decodes || v.inertSymbols(view, symbols, seen.triggers, depth)
 }
 
 // cardInert is inert for the card class. Outside ASCII a rune normalizes to at
 // most three characters if it has two bytes, and to few enough digits if it has
 // more that inert's exact count decides. settled is false when it should.
-func (v *inertViewScan) cardInert(view, symbols []byte, depth int) (ok, settled bool) {
+func (v *inertViewScan) cardInert(view, symbols []byte, depth int, decodes bool) (ok, settled bool) {
 	digits, count, run, longest := 0, 0, 0, 0
 	var triggers inertTriggers
 	for i := 0; i < len(view); i++ {
@@ -541,7 +544,7 @@ func (v *inertViewScan) cardInert(view, symbols []byte, depth int) (ok, settled 
 	if digits >= minDecimalCodeRun && (digits >= carddlp.MinDigits || hasUniformByteGlueRun(string(view)) || hasCharacterCodeRun(string(view))) || count > inertTokenMaxSymbols {
 		return false, false
 	}
-	if longest >= inertCarrierRun && !v.inertCarriers(string(view), longest) || triggers.plus && !v.inertSpaced(view, depth) {
+	if longest >= inertCarrierRun && !v.inertCarriers(string(view), longest) || triggers.plus && !v.inertSpaced(view, depth, decodes) {
 		return false, true
 	}
 	if count < 2 {
@@ -551,7 +554,7 @@ func (v *inertViewScan) cardInert(view, symbols []byte, depth int) (ok, settled 
 	if count >= v.s.reassemblyPlan.assembled.nestedMinimum && !v.s.reassemblyPlan.terminalQuiet(string(symbols), textDLPCardPatterns) {
 		return false, false
 	}
-	return v.inertSymbols(view, symbols, triggers, depth), true
+	return !decodes || v.inertSymbols(view, symbols, triggers, depth), true
 }
 
 // admits reports whether terminal reassembly would inspect view for the
@@ -641,7 +644,7 @@ func inertRuneSeedRoom(size int) int {
 }
 
 // inertSpaced proves the form-decoded view, where '+' reads as a space.
-func (v *inertViewScan) inertSpaced(view []byte, depth int) bool {
+func (v *inertViewScan) inertSpaced(view []byte, depth int, decodes bool) bool {
 	spaced := v.scratch[depth].view[:]
 	if len(view) > len(spaced) {
 		spaced = make([]byte, len(view))
@@ -657,7 +660,7 @@ func (v *inertViewScan) inertSpaced(view []byte, depth int) bool {
 		v.views++ // The known-value walk reports this view again.
 		v.bytes += len(view)
 	}
-	return v.inert(spaced, depth+1)
+	return v.textInert(spaced, depth+1, decodes)
 }
 
 // inertSymbols proves every codec output of view, given its codec symbols in
@@ -895,7 +898,7 @@ func (v *inertViewScan) inertDecoded(decoded []byte, ordinary bool, group, depth
 	if !ordinary && !recovered {
 		return true
 	}
-	screened := v.decodeScreened(decoded, depth)
+	screened := v.decodeScreened(decoded, depth, true)
 	if !screened && !v.decodeConcrete(decoded, depth) {
 		return false
 	}
@@ -903,19 +906,18 @@ func (v *inertViewScan) inertDecoded(decoded []byte, ordinary bool, group, depth
 	if !recovered || whole == len(decoded) || whole < v.knownMin {
 		return true
 	}
-	// The shorter view needs a proof of its own. A carrier, or the digits of a hex
-	// token, can be complete there and not in the longer view. Without a codec symbol
-	// in the bytes between them, both views decode to the same things, which settles
-	// it for this screen. The scan itself opens no file in a view that is not valid
-	// UTF-8, as only the longer one may be.
-	if screened && !segmentHasSymbol(decoded[whole:]) {
-		return true
-	}
-	return v.decodeScreened(decoded[:whole], depth) || v.decodeConcrete(decoded[:whole], depth)
+	// The shorter view needs a proof of its own. A carrier, an escape or the digits
+	// of a hex token can be complete there and not in the longer view. Without a codec
+	// symbol in the bytes between them, both have the same decodes, which this screen
+	// has then proved. The scan itself has not: it opens no file in a view that is not
+	// valid UTF-8, as only the longer one may be.
+	decodes := !screened || segmentHasSymbol(decoded[whole:])
+	return v.decodeScreened(decoded[:whole], depth, decodes) || v.decodeConcrete(decoded[:whole], depth)
 }
 
-func (v *inertViewScan) decodeScreened(decoded []byte, depth int) bool {
-	return v.inertTiny(decoded) || v.inert(decoded, depth+1)
+// decodeScreened proves one decode, and its own binary decodes only if asked.
+func (v *inertViewScan) decodeScreened(decoded []byte, depth int, decodes bool) bool {
+	return v.inertTiny(decoded) || v.textInert(decoded, depth+1, decodes)
 }
 
 // decodeConcrete proves a first decode with the scan's own decoder, if allowed.

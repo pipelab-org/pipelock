@@ -305,8 +305,8 @@ func TestInertTinyMatchesDecoder(t *testing.T) {
 
 // TestProofsReadTheShorterDecode covers what only one of the two views shows that
 // known-value recovery reads of a decode. A padded decoder leaves out the last group
-// of symbols when it is incomplete. A compressed file, or the hex digits of a known
-// value, can be complete in what is left and not in the longer view.
+// of symbols when it is incomplete. A compressed file, the hex digits of a known value
+// or a text with escapes can be complete in what is left and not in the longer view.
 func TestProofsReadTheShorterDecode(t *testing.T) {
 	file := gzipText(strings.Repeat("each page holds up to fifty records. ", 4))
 	spaced := func(text string, size int, between string) string {
@@ -320,6 +320,7 @@ func TestProofsReadTheShorterDecode(t *testing.T) {
 		return b.String()
 	}
 	std, value := base64.StdEncoding.EncodeToString, hex.EncodeToString([]byte(inertTestSecret))
+	coded := std([]byte(inertTestSecret))
 	views := map[string]string{
 		"file":                     "a, b: " + std(file[:9]),
 		"file in base32":           "a, b: " + rawBase32Standard.EncodeToString(file[:10]),
@@ -330,6 +331,8 @@ func TestProofsReadTheShorterDecode(t *testing.T) {
 		"value":                    spaced(value, 2, " "),
 		"value with dashes":        spaced(value, 4, "-"),
 		"value on lines":           " " + spaced(value, 8, "\r\n"),
+		"value behind an escape":   "=B9" + spaced(rawBase32Hex.EncodeToString([]byte(inertTestSecret)), 1, "."),
+		"value around an escape":   spaced(coded[:11], 1, ".") + ".=E9" + spaced(coded[11:], 1, "."),
 	}
 	wraps := map[string]func([]byte) string{
 		"base64":    base64.RawStdEncoding.EncodeToString,

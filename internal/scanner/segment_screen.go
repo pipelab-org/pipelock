@@ -398,13 +398,18 @@ func (q *segmentScreen) leadingInert(segment string) bool {
 
 // recoveredInert proves both views that known-value recovery reads of a decode
 // of size bytes: all of it, and what a padded decoder leaves, which is whole
-// groups. The shorter one needs a proof of its own. A carrier, or the digits of
-// a hex token, can be complete there and not in the longer view. Without a codec
-// symbol in the bytes between them, both views decode to the same things.
+// groups. The shorter one needs a proof of its own. A carrier, an escape or the
+// digits of a hex token can be complete there and not in the longer view. Without
+// a codec symbol in the bytes between them, both have the same decodes.
 func (q *segmentScreen) recoveredInert(view *segmentBuffer, size, group, depth int, laned bool) bool {
+	if !q.viewInert(view, size, depth, laned) {
+		return false
+	}
 	whole := size - size%group
-	return q.viewInert(view, size, depth, laned) &&
-		(whole < q.p.knownMin || !segmentHasSymbol(view[whole:size]) || q.viewInert(view, whole, depth, laned))
+	if whole == size || whole < q.p.knownMin {
+		return true
+	}
+	return q.viewTextInert(view, whole, depth, laned, segmentHasSymbol(view[whole:size]))
 }
 
 func segmentHasSymbol(view []byte) bool {
@@ -419,6 +424,11 @@ func segmentHasSymbol(view []byte) bool {
 // viewInert proves one decoded view of n bytes and everything derived from it.
 // laned means that lanesInert has read the token behind the view.
 func (q *segmentScreen) viewInert(view *segmentBuffer, n, depth int, laned bool) bool {
+	return q.viewTextInert(view, n, depth, laned, true)
+}
+
+// viewTextInert proves a view, and its binary decodes only if asked.
+func (q *segmentScreen) viewTextInert(view *segmentBuffer, n, depth int, laned, decodes bool) bool {
 	if n < 2 {
 		return true
 	}
@@ -486,7 +496,7 @@ func (q *segmentScreen) viewInert(view *segmentBuffer, n, depth int, laned bool)
 		!q.countsInert(view[:n], symbols[:count], seen, digits, roomDigits, letters+roomLetters) {
 		return false
 	}
-	return q.decodesInert(symbols[:count], seen, tally, depth)
+	return !decodes || q.decodesInert(symbols[:count], seen, tally, depth)
 }
 
 // segmentMasks classifies the bytes of a view, with one empty mask behind them,
