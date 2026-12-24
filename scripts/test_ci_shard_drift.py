@@ -4,6 +4,8 @@
 """Require complete producer evidence for the scheduled timing refresh."""
 
 import json
+import os
+import subprocess
 import tempfile
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
@@ -130,6 +132,27 @@ class ShardDriftTest(unittest.TestCase):
         for later in ("Download main's shard timings", "Refresh weights and check the budget", "Upload refreshed weights"):
             self.assertGreater(names.index(later), check)
             self.assertEqual(steps[names.index(later)]["if"], "${{ !cancelled() }}")
+
+    def test_workflow_reports_attached_weights_that_stay_incomplete(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci-shard-drift.yaml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["drift"]["steps"]
+        names = [step.get("name") for step in steps]
+        check = names.index("Check that the attached weights cover most tests")
+        self.assertGreater(check, names.index("Refresh weights and check the budget"))
+        self.assertLess(check, names.index("Upload refreshed weights"))
+        self.assertEqual(steps[check]["if"], "${{ !cancelled() }}")
+        for status in (0, 1):
+            with self.subTest(status=status), tempfile.TemporaryDirectory() as directory:
+                stub = Path(directory) / "python3"
+                stub.write_text(f"#!/bin/sh\necho 'mcp: 1 of 2 tests measured'\necho '::error title=x::commit it'\nexit {status}\n",
+                                encoding="utf-8")
+                stub.chmod(0o700)
+                result = subprocess.run(
+                    ["bash", "-e", "-c", steps[check]["run"]], capture_output=True, text=True, timeout=60, check=False,
+                    env={**os.environ, "RUNNER_TEMP": directory, "PATH": f"{directory}{os.pathsep}{os.environ['PATH']}"})
+                self.assertEqual(result.returncode, status, result.stderr)
+                self.assertEqual("title=Attached weights are incomplete::" in result.stdout, status == 1)
+                self.assertNotIn("commit it", result.stdout)
 
 
 if __name__ == "__main__":

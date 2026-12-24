@@ -85,6 +85,17 @@ jobs:
           fi
           exit "$status"
 
+      - name: Check that the attached weights cover most tests
+        # The latest successful main run can predate the unmeasured tests, so
+        # say when committing the attachment would not clear the check above.
+        if: ${{ !cancelled() }}
+        run: |
+          if ! python3 scripts/ci_test_packages.py --check-measured > "$RUNNER_TEMP/coverage.txt"; then
+            grep -v '^::error ' "$RUNNER_TEMP/coverage.txt" || true
+            echo "::error title=Attached weights are incomplete::the attached ci_test_durations.json still misses too many tests; rerun this job after a main run that measured them"
+            exit 1
+          fi
+
       - name: Find tests nearing the per-test ceiling
         # CI fails any top-level race test over 300s (TEST_CEILING_SECONDS in
         # ci.yaml), and a test that crept past it turned main red. Flag one at
