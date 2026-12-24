@@ -161,6 +161,11 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 		TierKeyMapping:       buildTierKeyMapping(cfg.Rules.TrustedKeys),
 	})
 
+	builtInLanguage := cfg.BuiltInLanguageRulesRequested()
+	if !builtInLanguage {
+		result.dropOfficialLanguageRules()
+	}
+
 	// Fail closed on a bundle LOAD failure. A bundle that failed to load
 	// (signature, lockfile, min-version, or filesystem error) is NOT in the
 	// resolved sets built below, so proceeding would strip previously-validated
@@ -238,7 +243,7 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 
 	// Response subsystem.
 	cfg.ResponseScanning.Patterns = removeBundleResponse(cfg.ResponseScanning.Patterns)
-	if responseDefaultsDisabled {
+	if responseDefaultsDisabled || !builtInLanguage {
 		result.StandardResponse = StandardSourceNone
 	} else if standardResponseLoaded {
 		cfg.ResponseScanning.Patterns = removeStandardTierResponse(cfg.ResponseScanning.Patterns)
@@ -254,6 +259,18 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, otherInj...)
 
 	return result
+}
+
+// dropOfficialLanguageRules leaves out the wording rules of official bundles.
+// They are the same kind of rule as the ones compiled in, so they follow the
+// same choice. A bundle from any other publisher is one the operator chose,
+// and its rules are the operator's. Official DLP rules always stay.
+func (r *LoadResult) dropOfficialLanguageRules() {
+	official := func(bundle string) bool { return strings.HasPrefix(bundle, reservedBundlePrefix) }
+	total := len(r.Injection) + len(r.ToolPoison)
+	r.Injection = slices.DeleteFunc(r.Injection, func(p config.ResponseScanPattern) bool { return official(p.Bundle) })
+	r.ToolPoison = slices.DeleteFunc(r.ToolPoison, func(p CompiledToolPoisonRule) bool { return official(p.Bundle) })
+	r.InactiveLanguageRules += total - len(r.Injection) - len(r.ToolPoison)
 }
 
 // removeBundlePatterns drops every bundle-sourced pattern (Bundle != "") so a
@@ -351,7 +368,7 @@ func restoreCompiledStandardDLP(patterns []config.DLPPattern) []config.DLPPatter
 }
 
 func restoreCompiledStandardResponse(patterns []config.ResponseScanPattern) []config.ResponseScanPattern {
-	return restoreCompiledStandardPatterns(patterns, config.Defaults().ResponseScanning.Patterns,
+	return restoreCompiledStandardPatterns(patterns, config.BuiltInLanguageRules(),
 		func(p config.ResponseScanPattern) string { return p.Name },
 		func(p config.ResponseScanPattern) bool { return p.Compiled },
 		compiledStandardResponseNames)

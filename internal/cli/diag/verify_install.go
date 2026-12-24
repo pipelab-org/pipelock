@@ -581,6 +581,11 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 	if !env.Cfg.ResponseScanning.Enabled {
 		return VerifyResult{Status: verifyStatusFail, Detail: "response_scanning is disabled in config"}
 	}
+	// The probe is a phrase the built-in rules know. Without them there is
+	// nothing for it to verify, and an operator's own rules match other text.
+	if env.Cfg.BuiltInLanguageMode() == config.ActionAllow {
+		return inactiveControl("built-in prompt-injection wording rules are optional", "prompt_injection_detection.enabled: true")
+	}
 	action := decide.Action{
 		Source: "verify",
 		Kind:   decide.EventShellExecution,
@@ -679,7 +684,7 @@ func checkBrowserShield(env *VerifyEnv) VerifyResult {
 		return inactiveControl("browser_shield is disabled", "browser_shield.enabled: true")
 	}
 
-	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains).WithTrapMode(shield.TrapModeForWording(env.Cfg.PromptInjectionMode()))
+	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains).WithTrapMode(shield.TrapModeForWording(env.Cfg.BuiltInLanguageMode()))
 	// The extension probe sits in markup rather than inside a <script>. The
 	// shield no longer edits JavaScript, so a probe written in inline script is
 	// deliberately left alone; checking for it here would assert a capability

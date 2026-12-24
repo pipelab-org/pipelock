@@ -144,7 +144,11 @@ func (c *Config) ResolveRuntime(opts RuntimeResolveOpts) (*Config, ResolveRuntim
 		// would leave tool responses unscanned. Runs before MergeBundles
 		// because this replaces the entire struct, which would otherwise
 		// wipe bundle-appended patterns.
+		// An operator's own rules stay with the rest of their disabled section.
 		clone.ResponseScanning = Defaults().ResponseScanning
+		if clone.BuiltInLanguageRulesRequested() {
+			clone.ResponseScanning.Patterns = BuiltInLanguageRules()
+		}
 		info.ResponseScanningFallback = true
 	}
 
@@ -286,6 +290,7 @@ func (c *Config) Clone() *Config {
 		}
 		clone.PromptInjectionDetection = &p
 	}
+	clone.inactiveLanguageRules = slices.Clone(c.inactiveLanguageRules)
 	clone.lapsedScannerExceptions = slices.Clone(c.lapsedScannerExceptions)
 	clone.ForwardProxy.ConnectPorts = slices.Clone(c.ForwardProxy.ConnectPorts)
 	clone.FetchProxy.Monitoring.PathEntropyExclusions = slices.Clone(c.FetchProxy.Monitoring.PathEntropyExclusions)

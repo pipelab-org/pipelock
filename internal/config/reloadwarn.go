@@ -52,6 +52,12 @@ func defaultMCPResponseTrust(trust string, existed bool) string {
 	return trust
 }
 
+// languageModeWeakened reports a move from block to warn or off, or from warn
+// to off.
+func languageModeWeakened(old, updated string) bool {
+	return old == ActionBlock && updated != ActionBlock || old == ActionWarn && updated == ActionAllow
+}
+
 // ValidateReload compares old and new configs and returns warnings for
 // potential security downgrades. Warnings don't block the reload.
 func ValidateReload(old, updated *Config) []ReloadWarning {
@@ -62,8 +68,12 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	if old.DLP.CardBareAction != ActionWarn && updated.DLP.CardBareAction == ActionWarn {
 		warnings = append(warnings, ReloadWarning{Field: "dlp.card_bare_action", Message: "possible card numbers (uncorroborated bare digit runs that pass the card checksum) in non-URL text changed from block to warn"})
 	}
-	if (old.PromptInjectionMode() == ActionBlock && updated.PromptInjectionMode() != ActionBlock) || (old.PromptInjectionMode() == ActionWarn && updated.PromptInjectionMode() == ActionAllow) {
-		warnings = append(warnings, ReloadWarning{Field: "prompt_injection_detection", Message: updated.PromptInjectionNotice()})
+	if languageModeWeakened(old.BuiltInLanguageMode(), updated.BuiltInLanguageMode()) || languageModeWeakened(old.OperatorLanguageMode(), updated.OperatorLanguageMode()) {
+		message := updated.PromptInjectionNotice()
+		if !updated.BuiltInLanguageRulesRequested() && updated.OperatorLanguageMode() != ActionAllow {
+			message = "built-in prompt-injection wording rules turned off"
+		}
+		warnings = append(warnings, ReloadWarning{Field: "prompt_injection_detection", Message: message})
 	}
 
 	// Mode downgrade: strict → balanced → audit

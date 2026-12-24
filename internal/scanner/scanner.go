@@ -402,6 +402,8 @@ type Scanner struct {
 	responseVowelFoldPreFilter *responsePreFilter // keyword candidate gate for vowel-fold pass
 	responseVerdicts           responseVerdictCache
 	injectionMode              string
+	builtInLanguageMode        string // policy for the wording rules compiled into Pipelock
+	operatorLanguageMode       string // policy for wording rules the operator supplied
 	injectionWarnHook          atomic.Pointer[InjectionWarnHook]
 	responseAction             string
 	responseEnabled            bool
@@ -974,6 +976,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	s.dlpDelta = newDLPDeltaPlan(s.core, s.dlpPatterns, s.dlpPreFilter, s.envSecrets, s.fileSecrets, s.knownSecretEncodings)
 
 	s.injectionMode = cfg.PromptInjectionMode()
+	s.builtInLanguageMode = cfg.BuiltInLanguageMode()
+	s.operatorLanguageMode = cfg.OperatorLanguageMode()
 
 	// Declared core-floor observe exceptions are read OUTSIDE the
 	// response_scanning.enabled branch on purpose: the core response floor runs

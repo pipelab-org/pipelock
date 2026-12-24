@@ -39,6 +39,9 @@ type ResponseScanResult struct {
 	// InspectionIncomplete records a decoding bound reached without a content
 	// finding. Inbound delivery warns; outbound delivery refuses.
 	InspectionIncomplete bool
+	// blankUnassessed marks text with no wording in it, scanned while no
+	// wording rule was on. Delivering nothing earns no clean-request recovery.
+	blankUnassessed bool
 	// ScanError records why scanning could not complete. It is deliberately
 	// separate from Matches: an incomplete scan must fail closed, but it is not
 	// evidence that response content matched a prompt-injection pattern.
@@ -151,6 +154,8 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 			Clean:         true,
 			StegoDensity:  density,
 			StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
+
+			blankUnassessed: IsBlankInjectionView(string(body)),
 		}
 	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)
@@ -726,7 +731,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	}
 
 	if s.PromptInjectionMode() == config.ActionAllow {
-		return ResponseScanResult{Clean: true}
+		return ResponseScanResult{Clean: true, blankUnassessed: IsBlankInjectionView(content)}
 	}
 
 	if options.decodeOnly {
@@ -2106,15 +2111,11 @@ func (s *Scanner) matchDecodedResponseViews(decoded, decodedViewLabel string, su
 	return responseMatchSet{}
 }
 
-// ResponseScanningEnabled returns whether response scanning is active.
-// Core patterns keep the response pipeline available even when the optional
-// layer or global wording detection is disabled. Structural scan failures
-// still need the pipeline; the wording policy is applied inside the matcher.
+// ResponseScanningEnabled returns whether responses go through inspection.
+// It never depends on wording rules: size limits, encodings that can't be
+// decoded, event streams and inbound DLP need the pipeline when none run.
 func (s *Scanner) ResponseScanningEnabled() bool {
-	if s.core != nil && len(s.core.responsePatterns) > 0 {
-		return true
-	}
-	return s.responseEnabled
+	return s.core != nil || s.responseEnabled
 }
 
 // ResponseLayerEnabled reports whether the operator enabled the optional
@@ -2126,10 +2127,9 @@ func (s *Scanner) ResponseLayerEnabled() bool {
 }
 
 // ResponseAction returns the configured response scanning action (strip, warn, block).
-// When main response scanning is disabled but core patterns are active,
-// defaults to block. The global wording cap is applied inside the matcher.
+// When main response scanning is disabled, defaults to block. The global wording cap is applied inside the matcher.
 func (s *Scanner) ResponseAction() string {
-	if s.responseAction == "" && s.core != nil && len(s.core.responsePatterns) > 0 {
+	if s.responseAction == "" && s.core != nil {
 		return config.ActionBlock
 	}
 	return s.responseAction

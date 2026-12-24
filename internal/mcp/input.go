@@ -84,7 +84,7 @@ func tryRecoverSession(rec session.Recorder, adaptiveCfg *config.AdaptiveEnforce
 }
 
 func recordCleanSession(rec session.Recorder, adaptiveCfg *config.AdaptiveEnforcement, eligibleForCleanRecovery bool, ctx adaptiveRecoveryContext) {
-	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !ctx.assessment.IsBenign() {
+	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !ctx.assessment.InspectionCompleted() {
 		return
 	}
 	if !eligibleForCleanRecovery {

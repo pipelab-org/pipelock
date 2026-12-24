@@ -4338,7 +4338,7 @@ type adaptiveRecoveryContext struct {
 // benign. A benign assessment of a truncated or exempt response describes only
 // part of what the agent received, so it earns no score reduction either.
 func recordCleanForAdaptiveScope(rec session.Recorder, scope string, adaptiveCfg *config.AdaptiveEnforcement, eligibleForCleanRecovery bool, ctx adaptiveRecoveryContext) {
-	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !eligibleForCleanRecovery || !ctx.assessment.IsBenign() {
+	if rec == nil || adaptiveCfg == nil || !adaptiveCfg.Enabled || !eligibleForCleanRecovery || !ctx.assessment.InspectionCompleted() {
 		return
 	}
 	scope = normalizeAdaptiveScope(scope)

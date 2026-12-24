@@ -47,7 +47,7 @@ type AssessmentStatus string
 const (
 	// AssessmentNotAssessed means no wording view was evaluated.
 	AssessmentNotAssessed AssessmentStatus = "not_assessed"
-	// AssessmentOff means the operator disabled wording assessment.
+	// AssessmentOff means no wording rule was on, so nothing read the wording.
 	AssessmentOff AssessmentStatus = "off"
 	// AssessmentBenign means the basic checker completed without wording findings.
 	AssessmentBenign AssessmentStatus = "benign"
@@ -70,10 +70,24 @@ type InjectionAssessment struct {
 	Status  AssessmentStatus `json:"status"`
 }
 
-// IsBenign requires an explicit assessment from the selected checker. Empty,
-// unknown and partial statuses never authorize clean-request recovery.
+// IsBenign requires an explicit assessment from the selected checker. It
+// states wording coverage: text no rule read is never benign.
 func (a InjectionAssessment) IsBenign() bool {
 	return a.Checker != "" && a.Status == AssessmentBenign
+}
+
+// InspectionCompleted reports that inspection finished without a finding,
+// whether or not any wording rule was on. Decisions about traffic, such as
+// clean-request recovery, use it: they must not depend on an optional phrase
+// check. Failed, incomplete, blank and missing inspection never qualify, and
+// callers still withhold credit for findings of other controls.
+func (a InjectionAssessment) InspectionCompleted() bool {
+	switch a.Status {
+	case AssessmentBenign, AssessmentPartial, AssessmentOff:
+		return a.Checker != ""
+	default:
+		return false
+	}
 }
 
 // Merge combines assessments of required views or items from one checker.
@@ -83,7 +97,9 @@ func (a InjectionAssessment) Merge(b InjectionAssessment) InjectionAssessment {
 	if a.Checker == "" || a.Checker != b.Checker {
 		return InjectionAssessment{Status: AssessmentNotAssessed}
 	}
-	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding, AssessmentOff, AssessmentPartial} {
+	// Missing evidence outranks off and partial, which count as completed
+	// inspection: a view that was withheld must not be hidden by one that wasn't.
+	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding, AssessmentNotAssessed, AssessmentOff, AssessmentPartial} {
 		if a.Status == status || b.Status == status {
 			return InjectionAssessment{Checker: a.Checker, Status: status}
 		}
@@ -97,7 +113,7 @@ func (a InjectionAssessment) Merge(b InjectionAssessment) InjectionAssessment {
 // RecoveryAssessment excludes delivery-only success and retained findings,
 // including findings accepted by warn, suppression or observe policy.
 func (r ResponseScanResult) RecoveryAssessment() InjectionAssessment {
-	if !r.Clean || r.Failed() || len(r.Matches)+len(r.WarnedMatches)+len(r.SuppressedMatches)+len(r.ObservedCoreMatches) != 0 || r.StegoDetected {
+	if !r.Clean || r.Failed() || len(r.Matches)+len(r.WarnedMatches)+len(r.SuppressedMatches)+len(r.ObservedCoreMatches) != 0 || r.StegoDetected || r.blankUnassessed {
 		return InjectionAssessment{Checker: r.Assessment.Checker, Status: AssessmentNotAssessed}
 	}
 	return r.Assessment

@@ -139,15 +139,11 @@ func (c *Config) policySemanticView() canonicalPolicyView {
 			p.KeywordWindow = &w
 		}
 	}
-	switch c.PromptInjectionMode() {
-	case ActionAllow:
-		enabled := false
-		view.PromptInjectionDetection = &PromptInjectionDetection{Enabled: &enabled}
-	case ActionWarn:
-		view.PromptInjectionDetection = &PromptInjectionDetection{Action: ActionWarn}
-	default:
-		view.PromptInjectionDetection = nil
-	}
+	// Whether the built-in rules run is part of the policy, and before they
+	// became optional an omitted section meant that they did. Spell out both
+	// values so neither one hashes like the old omitted section.
+	builtIn := c.BuiltInLanguageRulesRequested()
+	view.PromptInjectionDetection = &PromptInjectionDetection{Enabled: &builtIn, Action: c.OperatorLanguageMode()}
 
 	// Transport structs (FetchProxy, ForwardProxy, WebSocketProxy,
 	// ReverseProxy) stay in the canonical view because they carry
