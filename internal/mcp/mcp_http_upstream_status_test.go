@@ -1169,6 +1169,7 @@ func TestHTTPBridgeExplainsRefusedSignIn(t *testing.T) {
 		{"401 JSON-RPC error", "application/json", challenge, relayed, "Access refused", http.StatusUnauthorized},
 		{"403 challenge", "text/plain", challenge, upstreamStatusInjection, "other permissions", http.StatusForbidden},
 		{"403 challenge, unusable JSON", "application/json", challenge, `{}`, "other permissions", http.StatusForbidden},
+		{"403 blank challenge", "text/plain", "  ", upstreamStatusInjection, generic, http.StatusForbidden},
 		{"403 alone", "text/plain", "", upstreamStatusInjection, generic, http.StatusForbidden},
 		{"404", "text/plain", challenge, upstreamStatusInjection, generic, http.StatusNotFound},
 		{"500", "text/plain", challenge, upstreamStatusInjection, generic, http.StatusInternalServerError},
@@ -1201,6 +1202,13 @@ func TestHTTPBridgeExplainsRefusedSignIn(t *testing.T) {
 				if strings.Contains(out.String()+log.String(), upstreamText) {
 					t.Errorf("upstream content reached the client or the log: %s%s", out.String(), log.String())
 				}
+			}
+			explains := tc.want == "--header-file" || tc.want == "other permissions"
+			if explains && !strings.Contains(log.String(), tc.want) {
+				t.Errorf("log %q does not explain the refusal", log.String())
+			}
+			if !explains && (strings.Contains(log.String(), "--header-file") || strings.Contains(log.String(), "other permissions")) {
+				t.Errorf("log explained a different refusal: %s", log.String())
 			}
 		})
 	}

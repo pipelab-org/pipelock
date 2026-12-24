@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
@@ -36,15 +37,27 @@ const (
 )
 
 // authRefusal returns nil unless resp refuses the request's credentials. A 403
-// counts only with a challenge: without one it can mean anything.
+// counts only with a challenge: without one it can mean anything. The challenge
+// value is not returned; only its presence is.
 func authRefusal(resp *http.Response) error {
 	switch {
 	case resp.StatusCode == http.StatusUnauthorized:
 		return errUpstreamSignIn
-	case resp.StatusCode == http.StatusForbidden && resp.Header.Get("WWW-Authenticate") != "":
+	case resp.StatusCode == http.StatusForbidden && hasAuthChallenge(resp.Header):
 		return errUpstreamPermission
 	}
 	return nil
+}
+
+// hasAuthChallenge reports whether any WWW-Authenticate value is more than
+// whitespace. A blank value is not a challenge, and a later value still is.
+func hasAuthChallenge(header http.Header) bool {
+	for _, value := range header.Values("WWW-Authenticate") {
+		if strings.TrimSpace(value) != "" {
+			return true
+		}
+	}
+	return false
 }
 
 // AcceptedWithoutBody reports whether resp is a successful reply that carries

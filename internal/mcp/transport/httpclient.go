@@ -177,6 +177,10 @@ type HTTPMessageOptions struct {
 	// ObserveRoundTrip receives the transport result before HTTP status handling
 	// or error sanitization.
 	ObserveRoundTrip func(error)
+	// OnAuthRefusal receives our fixed explanation when a 4xx body is replaced
+	// by that explanation. It is not called when the upstream's own JSON-RPC
+	// error is returned, and the text holds nothing the upstream sent.
+	OnAuthRefusal func(explanation string)
 }
 
 // SendMessage POSTs msg as a JSON-RPC 2.0 request and returns a MessageReader
@@ -318,7 +322,7 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 				// The body is read on the first ReadMessage, not here, so the
 				// caller's per-response timeout bounds a refusal that sends
 				// headers and then stalls, exactly as it bounds a 200 body.
-				return &clientErrorReader{resp: resp, requestID: requestID}, nil
+				return &clientErrorReader{resp: resp, requestID: requestID, onAuthRefusal: opts.OnAuthRefusal}, nil
 			}
 		}
 		_ = resp.Body.Close()
@@ -506,9 +510,10 @@ const UpstreamRequestFailedMessage = "pipelock: upstream error: upstream HTTP re
 // caller is answered without any upstream bytes. A notification never gets
 // here: it has no ID to answer.
 type clientErrorReader struct {
-	resp      *http.Response
-	requestID json.RawMessage
-	done      bool
+	resp          *http.Response
+	requestID     json.RawMessage
+	onAuthRefusal func(string)
+	done          bool
 }
 
 func (r *clientErrorReader) ReadMessage() ([]byte, error) {
@@ -529,6 +534,9 @@ func (r *clientErrorReader) ReadMessage() ([]byte, error) {
 	message := UpstreamRequestFailedMessage
 	if refusal := authRefusal(r.resp); refusal != nil {
 		message = "pipelock: upstream error: " + refusal.Error()
+		if r.onAuthRefusal != nil {
+			r.onAuthRefusal(refusal.Error())
+		}
 	}
 	return sanitizedClientErrorReply(r.requestID, message), nil
 }

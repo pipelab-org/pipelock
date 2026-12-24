@@ -691,7 +691,7 @@ func RunHTTPProxy(
 						}
 						releaseCtx := heldOpts.warnContext()
 						releaseOpts := heldOpts
-						messageOpts := transport.HTTPMessageOptions{Headers: releaseHeaders}
+						messageOpts := transport.HTTPMessageOptions{Headers: releaseHeaders, OnAuthRefusal: logAuthRefusal(safeLogW)}
 						var exchange *mcpV3Exchange
 						// localReply links a held call's local error reply to its
 						// upstream send, as the non-held path does.
@@ -760,6 +760,7 @@ func RunHTTPProxy(
 							if finishDeniedRelease != nil {
 								finishDeniedRelease()
 							}
+							logUpstreamSendError(safeLogW, sendErr)
 							if !deferredReq.IsNotification {
 								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, upstreamRequestError(sendErr)))
 							}
@@ -1006,7 +1007,7 @@ func RunHTTPProxy(
 		// POST to upstream.
 		awaitReply := isTrackableRequest(decision.ForwardMessage, frame.ID)
 		sendCtx := ctx
-		messageOpts := transport.HTTPMessageOptions{Headers: requestHeaders}
+		messageOpts := transport.HTTPMessageOptions{Headers: requestHeaders, OnAuthRefusal: logAuthRefusal(safeLogW)}
 		var roundTripConfirmed bool
 		var wroteOneWay func() bool
 		messageOpts.ObserveRoundTrip = func(err error) { roundTripConfirmed = err == nil }
@@ -1095,7 +1096,7 @@ func RunHTTPProxy(
 			// SendMessage returns context cancellation/deadline errors as-is
 			// and sanitizes upstream request failures/status errors so raw
 			// upstream bytes cannot cross this logging boundary.
-			_, _ = fmt.Fprintf(safeLogW, "pipelock: upstream error: %v\n", err)
+			logUpstreamSendError(safeLogW, err)
 			warnTransportAdmission(safeLogW, fwdOpts, decision.admission, "upstream_error")
 			// One-way messages are never tracked and receive no JSON-RPC reply.
 			// Close any legacy intent from the input decision directly.
@@ -1242,6 +1243,20 @@ func upstreamRequestError(err error) error {
 		return refusal
 	}
 	return errors.New("upstream HTTP request failed")
+}
+
+// logUpstreamSendError records a send that returned before a response body.
+// err is already limited to a status or our own refusal text.
+func logUpstreamSendError(logW io.Writer, err error) {
+	_, _ = fmt.Fprintf(logW, "pipelock: upstream error: %v\n", err)
+}
+
+// logAuthRefusal records the same fixed text when the refusal was delivered as
+// a sanitized JSON-RPC error instead of a send error.
+func logAuthRefusal(logW io.Writer) func(string) {
+	return func(explanation string) {
+		_, _ = fmt.Fprintf(logW, "pipelock: upstream error: %s\n", explanation)
+	}
 }
 
 func emitBridgeHeaderContractRefusal(logW io.Writer, outcome TrackedRequestOutcome, reason string, opts MCPProxyOpts) {
