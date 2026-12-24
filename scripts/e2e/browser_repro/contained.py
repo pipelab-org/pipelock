@@ -241,18 +241,24 @@ class Runner:
             case["name"]: round(case["navigation_to_ready_ms"]) for case in result["cases"] if "navigation_to_ready_ms" in case}})
         return result
 
+    @contextlib.contextmanager
     def viewer(self, control):
-        """Start ``contain view`` as the operator and return it with its socket."""
+        """Run ``contain view`` as the operator and yield its socket."""
         path = self.runtime / ("control.sock" if control else "view.sock")
-        log = open(self.output / f"view-{'control' if control else 'only'}.log", "ab")
-        process = subprocess.Popen(self.as_operator(str(BINARY), "contain", "view", "--socket", str(path),
-                                                    *(["--control"] if control else [])),
-                                   stdin=subprocess.DEVNULL, stdout=log, stderr=log)
-        log.close()
-        self.until(lambda: path.is_socket() or process.poll() is not None, "the viewer to open its socket")
-        if process.poll() is not None:
-            raise CheckFailed(f"contain view exited {process.returncode}; see {log.name}")
-        return process, path
+        log = self.output / f"view-{'control' if control else 'only'}.log"
+        with log.open("ab") as stream:
+            process = subprocess.Popen(self.as_operator(str(BINARY), "contain", "view", "--socket", str(path),
+                                                        *(["--control"] if control else [])),
+                                       stdin=subprocess.DEVNULL, stdout=stream, stderr=stream)
+        try:
+            self.until(lambda: path.is_socket() or process.poll() is not None, "the viewer to open its socket")
+            if process.poll() is not None:
+                raise CheckFailed(f"contain view exited {process.returncode}; see {log}")
+            yield path
+        finally:
+            if process.poll() is None:
+                process.terminate()
+            process.wait(timeout=10)
 
     def connect(self, path):
         """Open the viewer socket with the operator's identity, as their VNC client would."""
@@ -295,15 +301,14 @@ class Runner:
         log = self.output / "operator-driver.log"
         with log.open("wb") as stream:
             driver = subprocess.Popen([str(item) for item in command], stdin=subprocess.DEVNULL, stdout=stream, stderr=stream)
-        viewers = []
+        viewers = contextlib.ExitStack()
         counts = lambda: fixture.evidence()["operator_counts"]
         try:
             self.until(lambda: counts().get("ready") or driver.poll() is not None, "the contained page to load", 60)
             if driver.poll() is not None:
                 raise CheckFailed(f"the contained browser exited {driver.returncode} before its page loaded: "
                                   f"{log.read_text(errors='replace')[-1500:].strip()}")
-            process, path = self.viewer(control=False)
-            viewers.append(process)
+            path = viewers.enter_context(self.viewer(control=False))
             with self.connect(path) as view:
                 control_target = (2 * view.width // 3, view.height // 2)
                 share = self.until(lambda: (seen := view.share(OPERATOR_RGB)) > 0.5 and seen, "the page to be visible")
@@ -311,8 +316,7 @@ class Runner:
                 view.key(ord("v"))
                 view.frame()
 
-            process, path = self.viewer(control=True)
-            viewers.append(process)
+            path = viewers.enter_context(self.viewer(control=True))
             with self.connect(path) as control:
                 control.click(*control_target)
                 self.until(lambda: counts().get("click"), "the operator's click to reach the page")
@@ -346,14 +350,15 @@ class Runner:
                     raise CheckFailed(f"{name} was not refused the operator's viewer: {denied.stderr[-400:]}")
             self.record("viewer_refuses_other_users")
         finally:
-            for process in viewers:
-                process.terminate()
-            release.touch(exist_ok=False)
             try:
-                code = driver.wait(timeout=60)
-            except subprocess.TimeoutExpired:
-                driver.terminate()
-                code = driver.wait(timeout=30)
+                viewers.close()
+            finally:
+                release.touch(exist_ok=False)
+                try:
+                    code = driver.wait(timeout=60)
+                except subprocess.TimeoutExpired:
+                    driver.terminate()
+                    code = driver.wait(timeout=30)
         report = self.collect("operator", work, code, log.read_text(errors="replace"))
         if any(counts().get(kind) for kind in ("view-click", "view-key", "other")):
             raise CheckFailed(f"view-only input reached the contained browser: {counts()}")

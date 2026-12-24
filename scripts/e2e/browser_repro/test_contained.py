@@ -148,6 +148,19 @@ class GuardTests(unittest.TestCase):
             self.assertEqual(Path(settings["release"]).parent, staged)
             self.assertEqual(staged.stat().st_mode & 0o022, 0)
 
+    def test_viewer_startup_timeout_reaps_the_process(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            runner = object.__new__(contained.Runner)
+            runner.output = runner.runtime = Path(temporary)
+            runner.operator = SimpleNamespace(pw_name="operator")
+            with patch("contained.subprocess.Popen") as popen, \
+                    patch.object(runner, "until", side_effect=contained.CheckFailed("socket timeout")):
+                popen.return_value.poll.return_value = None
+                with self.assertRaisesRegex(contained.CheckFailed, "socket timeout"), runner.viewer(control=False):
+                    self.fail("a viewer with no socket was returned")
+            popen.return_value.terminate.assert_called_once_with()
+            popen.return_value.wait.assert_called_once_with(timeout=10)
+
     def test_workspace_is_sticky_before_the_agent_gets_access(self):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary) / "workspace"
