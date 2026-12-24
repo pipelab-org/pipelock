@@ -24,6 +24,29 @@ const MaxClientErrorBodySize = 64 << 10
 // text the response scanner reads the same way the client will.
 var ErrClientErrorNotRelayable = errors.New("upstream error reply cannot be relayed")
 
+// AuthRefusalError is a fixed explanation of an upstream's authentication refusal.
+// It holds nothing the upstream sent, so it's safe to show a client.
+type AuthRefusalError string
+
+func (r AuthRefusalError) Error() string { return string(r) }
+
+const (
+	errUpstreamSignIn     AuthRefusalError = "HTTP 401: the upstream server wants a sign-in, or didn't accept the one it was sent. Pipelock can send a token from --header-file, but it can't do a browser sign-in"
+	errUpstreamPermission AuthRefusalError = "HTTP 403: the upstream server refused this sign-in, which may need other permissions"
+)
+
+// authRefusal returns nil unless resp refuses the request's credentials. A 403
+// counts only with a challenge: without one it can mean anything.
+func authRefusal(resp *http.Response) error {
+	switch {
+	case resp.StatusCode == http.StatusUnauthorized:
+		return errUpstreamSignIn
+	case resp.StatusCode == http.StatusForbidden && resp.Header.Get("WWW-Authenticate") != "":
+		return errUpstreamPermission
+	}
+	return nil
+}
+
 // AcceptedWithoutBody reports whether resp is a successful reply that carries
 // no JSON-RPC message, which is how an MCP server acknowledges a notification
 // or a client response. The specification asks for 202 Accepted, but servers

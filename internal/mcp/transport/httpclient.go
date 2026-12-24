@@ -322,6 +322,9 @@ func (c *HTTPClient) SendMessageWithOptions(ctx context.Context, msg []byte, opt
 			}
 		}
 		_ = resp.Body.Close()
+		if refusal := authRefusal(resp); refusal != nil {
+			return nil, refusal
+		}
 		return nil, fmt.Errorf("HTTP %d", resp.StatusCode)
 	}
 
@@ -523,7 +526,11 @@ func (r *clientErrorReader) ReadMessage() ([]byte, error) {
 	if err == nil && IsClientErrorReply(body, r.requestID) {
 		return body, nil
 	}
-	return sanitizedClientErrorReply(r.requestID), nil
+	message := UpstreamRequestFailedMessage
+	if refusal := authRefusal(r.resp); refusal != nil {
+		message = "pipelock: upstream error: " + refusal.Error()
+	}
+	return sanitizedClientErrorReply(r.requestID, message), nil
 }
 
 // Close releases the body so a caller can abort a read that stalls.
@@ -532,10 +539,10 @@ func (r *clientErrorReader) Close() error {
 }
 
 // sanitizedClientErrorReply is composed directly rather than encoded: id is a
-// JSON string or number already accepted by httpRPCID, and the rest is
-// constant, so the bytes are exactly what an encoder would produce.
-func sanitizedClientErrorReply(id json.RawMessage) []byte {
-	return []byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"error":{"code":-32003,"message":"` + UpstreamRequestFailedMessage + `"}}`)
+// JSON string or number already accepted by httpRPCID, and message is one of our
+// constants, so the bytes are exactly what an encoder would produce.
+func sanitizedClientErrorReply(id json.RawMessage, message string) []byte {
+	return []byte(`{"jsonrpc":"2.0","id":` + string(id) + `,"error":{"code":-32003,"message":"` + message + `"}}`)
 }
 
 // IsClientErrorReply reports whether body is a JSON-RPC error answering id.

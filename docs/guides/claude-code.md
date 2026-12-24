@@ -155,7 +155,7 @@ applying the same bidirectional scanning as subprocess mode. Session IDs are
 tracked automatically, and a GET SSE stream is opened for server-initiated
 messages when the server supports it.
 
-If the server accepts a static bearer token you supply, add `--header-file` with the path to a private file containing one `Authorization: Bearer <token>` line. On Unix, set the file mode to `0600`.
+If the server accepts a static bearer token you supply, add `--header-file` with the path to a private file containing one `Authorization: Bearer <token>` line. On Unix, set the file mode to `0600`. When the server answers 401, the client gets an error that says so and names this option. The error never repeats the server's own text.
 
 #### Remote MCP servers that use the client's own sign-in
 

@@ -251,7 +251,11 @@ func TestHTTPClient_SendMessage_ClientErrorReply(t *testing.T) {
 			}
 			want := tt.body
 			if !tt.wantReply {
-				want = string(sanitizedClientErrorReply(json.RawMessage(requestIDOf(tt.request))))
+				message := UpstreamRequestFailedMessage
+				if tt.status == http.StatusUnauthorized {
+					message = "pipelock: upstream error: " + string(errUpstreamSignIn)
+				}
+				want = string(sanitizedClientErrorReply(json.RawMessage(requestIDOf(tt.request)), message))
 			}
 			if string(msg) != want {
 				t.Fatalf("reply = %q, want %q", msg, want)
@@ -402,7 +406,7 @@ func TestSanitizedClientErrorReplyMatchesEncoder(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := sanitizedClientErrorReply(json.RawMessage(id)); string(got) != string(want) {
+			if got := sanitizedClientErrorReply(json.RawMessage(id), UpstreamRequestFailedMessage); string(got) != string(want) {
 				t.Fatalf("composed %s, encoder %s", got, want)
 			}
 		})

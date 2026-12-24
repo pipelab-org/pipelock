@@ -761,7 +761,7 @@ func RunHTTPProxy(
 								finishDeniedRelease()
 							}
 							if !deferredReq.IsNotification {
-								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, fmt.Errorf("upstream HTTP request failed")))
+								_ = localReply.WriteMessage(upstreamErrorResponse(deferredReq.ID, upstreamRequestError(sendErr)))
 							}
 							return
 						}
@@ -1108,7 +1108,7 @@ func RunHTTPProxy(
 			// Send sanitized error to client - don't include upstream body content
 			// which could contain prompt injection payloads.
 			rpcID := frame.ID
-			errResp := upstreamErrorResponse(rpcID, fmt.Errorf("upstream HTTP request failed"))
+			errResp := upstreamErrorResponse(rpcID, upstreamRequestError(err))
 			size := int64(len(errResp))
 			var writeErr error
 			if fwdOpts.receiptEffects.enabled {
@@ -1232,6 +1232,16 @@ func RunHTTPProxy(
 		return err
 	}
 	return lastScanErr
+}
+
+// upstreamRequestError is what a client may be told about a failed send: our own
+// wording for a refused sign-in, and otherwise nothing about the cause.
+func upstreamRequestError(err error) error {
+	var refusal transport.AuthRefusalError
+	if errors.As(err, &refusal) {
+		return refusal
+	}
+	return errors.New("upstream HTTP request failed")
 }
 
 func emitBridgeHeaderContractRefusal(logW io.Writer, outcome TrackedRequestOutcome, reason string, opts MCPProxyOpts) {
