@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"slices"
 	"strings"
 	"testing"
 
@@ -92,5 +93,48 @@ func TestReassembledClientIDEnforcesOnlyWhenSent(t *testing.T) {
 		if got := sc.ScanTextForDLPInbound(ctx, text); got.Clean || !HasEnforcingMatch(got.Matches) {
 			t.Fatalf("received beside a key: clean=%v findings=%+v, want enforcing", got.Clean, got.Findings())
 		}
+	}
+}
+
+// Retained-request rescans run on the outbound scanner. An informational
+// received client ID must not erase a secret that crosses those requests, and
+// a client ID the agent sends must still complete across them.
+func TestFragmentRescanKeepsSentClientIDAndSecretBesideIt(t *testing.T) {
+	sc := rescanScanner(t)
+	owner := testCEEIdentity(testSessionA)
+	stream := testCEEStream(testSessionA)
+	clientID := "123456789012-" + strings.Repeat("ab3d", 8) + ".apps.googleusercontent.com"
+	prefix, suffix := clientID[:20], clientID[20:]
+	keyHead, keyTail := "AKIA", testAWSKeySuffix
+	fb := NewFragmentBuffer(65536, 10, testWindowSecs)
+	scan := func(ctx context.Context, pieces ...string) []DLPMatch {
+		t.Helper()
+		var matches []DLPMatch
+		for _, piece := range pieces {
+			_, batch := fb.AppendAndScanOwnedBatch(ctx, owner, []FragmentAppend{{
+				Group: stream, Stream: stream, Payload: []byte(piece),
+			}}, sc)
+			if len(batch) > 0 {
+				matches = append(matches, batch[0]...)
+			}
+		}
+		return matches
+	}
+	names := func(matches []DLPMatch) []string {
+		out := make([]string, len(matches))
+		for i, match := range matches {
+			out[i] = match.PatternName
+		}
+		return out
+	}
+	if got := names(scan(context.Background(), prefix, suffix)); !slices.Contains(got, patternNameGoogleOAuthClientID) {
+		t.Fatalf("sent client ID split across requests: %v", got)
+	}
+	fb = NewFragmentBuffer(65536, 10, testWindowSecs)
+	if got := names(scan(WithInboundDirection(context.Background()), clientID+" "+keyHead, keyTail)); !slices.Contains(got, patternNameAWSAccessID) {
+		t.Fatalf("secret beside a received client ID: %v", got)
+	}
+	if got := names(scan(WithInboundDirection(context.Background()), prefix, suffix)); slices.Contains(got, patternNameGoogleOAuthClientID) {
+		t.Fatalf("received client ID enforced across requests: %v", got)
 	}
 }
