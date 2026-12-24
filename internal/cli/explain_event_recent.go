@@ -250,6 +250,9 @@ func explainEventShortReason(report explainEventReport) string {
 	}
 	switch report.Outcome {
 	case explainEventOutcomeAllowed:
+		if report.Event == string(audit.EventWSOpen) {
+			return "WebSocket connection allowed; messages not covered by this record"
+		}
 		if explainEventIsTunnel(report) {
 			return "encrypted connection allowed; contents not covered by this record"
 		}
@@ -311,6 +314,9 @@ func explainEventPlainSummary(report explainEventReport) string {
 	case explainEventOutcomeWarned:
 		return fmt.Sprintf("Pipelock recorded a warning for a request to %s: %s.", where, explainEventShortReason(report))
 	case explainEventOutcomeAllowed:
+		if report.Event == string(audit.EventWSOpen) {
+			return fmt.Sprintf("Pipelock allowed a WebSocket connection to %s. This record does not cover the messages sent inside it.", where)
+		}
 		if explainEventIsTunnel(report) {
 			return fmt.Sprintf("Pipelock allowed an encrypted connection to %s. This record does not cover what was sent inside it.", where)
 		}

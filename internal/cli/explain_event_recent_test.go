@@ -519,3 +519,16 @@ func TestExplainEvent_ProducerTimingWithBlockLoggingOff(t *testing.T) {
 		t.Fatalf("unexpected recent events: %+v", report.Events)
 	}
 }
+
+func TestExplainEvent_PlainWebSocketConnection(t *testing.T) {
+	log := writeAuditLines(t, `{"event":"ws_open","target":"ws://api.vendor.example","request_id":"req-ws"}`)
+	report := recentJSON(t, "--log", log)
+	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeAllowed ||
+		strings.Contains(report.Events[0].Summary, "encrypted") {
+		t.Fatalf("incorrect WebSocket summary: %+v", report.Events)
+	}
+	out, err := runExplainCmd(t, "event", "req-ws", "--log", log)
+	if err != nil || !strings.Contains(out, "Pipelock allowed a WebSocket connection") {
+		t.Fatalf("incorrect WebSocket report: %v\n%s", err, out)
+	}
+}
