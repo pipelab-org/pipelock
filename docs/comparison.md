@@ -89,7 +89,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 ### Use AIP when:
 - You prefer **native OS dialog HITL** (Pipelock returns deterministic proxy decisions without inline user prompts; AIP uses OS-level dialogs)
 - You're focused specifically on **MCP server security** (AIP is an MCP-native proxy)
-- You want **per-argument regex validation** on MCP tool calls (AIP validates argument schemas; Pipelock scans argument content for DLP/injection patterns)
+- You want **per-argument regex validation** on MCP tool calls (AIP validates argument schemas; Pipelock scans argument content for DLP and for wording rules that are on)
 
 ### Use agentsh when:
 - You need **eBPF-based enforcement** and "steering" to redirect denied operations to safe alternatives

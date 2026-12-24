@@ -44,7 +44,7 @@ Claude Code  <-->  pipelock mcp proxy --upstream  <-->  Remote MCP Server
 1. Pipelock starts the MCP server as a child process (or connects to `--upstream` URL)
 2. Client requests (stdin) are scanned for DLP patterns, env leaks, and injection
 3. Clean requests are forwarded; flagged requests are blocked or warned per config
-4. Server responses (stdout) are scanned line-by-line for injection patterns
+4. Server responses (stdout) are scanned line-by-line for secrets and for wording rules that are on
 5. Clean responses are forwarded; threats trigger the configured action
 6. Server stderr is forwarded to pipelock's stderr for diagnostics
 
@@ -374,9 +374,9 @@ Use an absolute path in `.mcp.json` if the relative path doesn't resolve:
 
 ### Input scanning and injection patterns
 
-MCP input scanning reuses your `response_scanning.patterns` for injection
-detection in tool arguments. If you configure custom injection patterns, they
-apply to both directions. DLP patterns work independently.
+MCP input scanning reuses your `response_scanning.patterns` for wording
+checks in tool arguments. A rule you write applies in both directions.
+Built-in phrase rules do not, unless you opt in. DLP patterns work independently.
 
 ### False positives
 

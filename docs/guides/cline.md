@@ -35,8 +35,8 @@ pipelock cline install
 
 | Direction | What | Scanning |
 |---|---|---|
-| Cline → MCP server | Tool call arguments (`tools/call` `params.arguments`) | DLP (secrets, credentials, env-leak), input injection patterns, tool-policy allow/deny/redirect rules |
-| MCP server → Cline | Tool results, error messages | Response injection patterns with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped) |
+| Cline → MCP server | Tool call arguments (`tools/call` `params.arguments`) | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy allow/deny/redirect rules |
+| MCP server → Cline | Tool results, error messages | Secrets, and wording rules that are on, with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped). Built-in phrase rules are off unless you opt in |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift across sessions |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, persist-then-callback, etc.) |
 | Session inventory | First-seen tool set | Inventory pinning so a malicious mid-session server can't add new tools silently |

@@ -179,7 +179,7 @@ args = [
 
 | Direction | What | Scanning |
 |---|---|---|
-| Grok → MCP server | Tool call arguments | DLP, injection patterns, tool-policy rules |
+| Grok → MCP server | Tool call arguments | DLP, wording rules that are on, tool-policy rules |
 | MCP server → Grok | Tool results, descriptions | Prompt injection (response pipeline) |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
 | Tool sequences | Multi-call patterns | Chain detection |

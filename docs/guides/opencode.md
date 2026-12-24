@@ -51,8 +51,8 @@ MCP connection.
 
 | Direction | What | Scanning |
 |---|---|---|
-| OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), input injection patterns, tool-policy rules |
-| MCP server → OpenCode | Tool results, error responses | Response injection patterns with 6-pass normalisation |
+| OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy rules |
+| MCP server → OpenCode | Tool results, error responses | Secrets, and wording rules that are on, with 6-pass normalisation. Built-in phrase rules are off unless you opt in |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, etc.) |
 | Session inventory | First-seen tool set | Inventory pinning across the session |

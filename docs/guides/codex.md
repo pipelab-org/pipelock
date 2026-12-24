@@ -136,7 +136,7 @@ args = [
 
 | Direction | What | Scanning |
 |-----------|------|----------|
-| Codex → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), injection patterns |
+| Codex → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), wording rules that are on |
 | MCP server → Codex | Tool results, descriptions | Prompt injection (6-pass normalization) |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
 | Tool sequences | Multi-call patterns | Chain detection (read-then-exfil, persist-then-callback) |
