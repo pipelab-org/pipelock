@@ -1,7 +1,7 @@
 // Copyright 2026 Pipelock contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//go:build unix
+//go:build unix && !aix
 
 package runtime
 
@@ -30,7 +30,7 @@ func TestEgressEvidenceOutlastsBusyAppendLock(t *testing.T) {
 		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 			t.Fatal(err)
 		}
-		err = holdAppendLock(lock, 1500*time.Millisecond, func() error {
+		err = holdAppendLock(t, lock, func() error {
 			return m.active.rec.InspectSession("", func() error { return nil })
 		})
 		if err != nil {
@@ -59,7 +59,7 @@ func TestMCPEgressEvidenceOutlastsBusyAppendLock(t *testing.T) {
 		if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 			t.Fatal(err)
 		}
-		err = holdAppendLock(lock, 1500*time.Millisecond, func() error {
+		err = holdAppendLock(t, lock, func() error {
 			return m.active.rec.InspectSession("", func() error { return nil })
 		})
 		if err != nil {
@@ -68,19 +68,26 @@ func TestMCPEgressEvidenceOutlastsBusyAppendLock(t *testing.T) {
 	}
 }
 
-// holdAppendLock runs fn while an exclusive flock is released after wait.
+// holdAppendLock runs fn while another holder keeps the append lock for longer
+// than the recorder's old one-second limit, and fails if fn waited less.
 // The unlock callback and Close must not overlap on the file descriptor.
-func holdAppendLock(lock *os.File, wait time.Duration, fn func() error) error {
+func holdAppendLock(t *testing.T, lock *os.File, fn func() error) error {
+	t.Helper()
 	done := make(chan struct{})
-	timer := time.AfterFunc(wait, func() {
+	timer := time.AfterFunc(1500*time.Millisecond, func() {
 		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
 		close(done)
 	})
+	started := time.Now()
 	err := fn()
+	waited := time.Since(started)
 	if !timer.Stop() {
 		<-done
 	}
 	_ = lock.Close()
+	if err == nil && waited < 1250*time.Millisecond {
+		t.Fatalf("the record waited only %s, so this run proves nothing", waited)
+	}
 	return err
 }
 
