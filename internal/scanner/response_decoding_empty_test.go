@@ -13,6 +13,7 @@ import (
 	"math/rand"
 	"net/url"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -399,6 +400,37 @@ func TestInjectionEmptyViewWork(t *testing.T) {
 	}
 	if e.addsNothing(injectionDecodeView{text: "source"}, injectionDecodeView{text: inner}) {
 		t.Fatal("a canceled scan proved views again")
+	}
+}
+
+// The walk reads an archive once and counts that work. Views that hold the same one
+// beside other text must not have it read again only to find that they hold one.
+func TestInjectionEmptyViewLeavesArchivesUnread(t *testing.T) {
+	const plain, views = 1 << 20, 50
+	var archive bytes.Buffer
+	w := gzip.NewWriter(&archive)
+	if _, err := w.Write(bytes.Repeat([]byte(" "), plain)); err != nil {
+		t.Fatal(err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatal(err)
+	}
+	carrier := base64.StdEncoding.EncodeToString(archive.Bytes())
+	e := &injectionEmptyViews{ctx: t.Context(), unmatched: func(string) bool { return true }}
+	var before, after runtime.MemStats
+	runtime.ReadMemStats(&before)
+	for i := range views {
+		view := fmt.Sprintf("row %d %s", i, carrier)
+		if len(view) >= injectionEmptyMaxView {
+			t.Fatal("the view is too long to be looked at")
+		}
+		if e.addsNothing(injectionDecodeView{text: "source"}, injectionDecodeView{text: view}) {
+			t.Fatal("proved a view that holds an archive")
+		}
+	}
+	runtime.ReadMemStats(&after)
+	if read := after.TotalAlloc - before.TotalAlloc; read > views*plain/4 {
+		t.Fatalf("allocated %d bytes for %d views, so their archives were read", read, views)
 	}
 }
 

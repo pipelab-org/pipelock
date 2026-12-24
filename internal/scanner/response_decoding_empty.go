@@ -81,8 +81,9 @@ func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
 	if !e.unmatched(view.text) {
 		return false
 	}
-	// Whether a compressed carrier is read depends on the text around it.
-	probe := compressionWalk{ctx: context.Background(), source: &compressionSourceRef{text: view.text}}
+	// Whether a compressed carrier is read depends on the text around it, and
+	// reading one takes work that only the walk counts. So this only looks for one.
+	probe := compressionWalk{ctx: context.Background(), probing: true, source: &compressionSourceRef{text: view.text}}
 	children, outcome := expandResponseDecodeStep(context.Background(), view.text, responseDecodeStepOptions{
 		applied: view.applied, additionalInjection: true, recoverQP: true, compression: &probe,
 	})
