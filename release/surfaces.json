@@ -790,10 +790,28 @@
     {
       "id": "docs-guides-claude-code.md-1",
       "path": "docs/guides/claude-code.md",
-      "pattern": "(?P<value>(?<![A-Za-z0-9.])v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?(?![A-Za-z0-9]|\\.[0-9]))",
+      "pattern": "git clone --branch (?P<value>v?[0-9]+\\.[0-9]+\\.[0-9]+(?:-[0-9A-Za-z-]+(?:\\.[0-9A-Za-z-]+)*)?) --depth",
       "expected": "source:product",
       "count": 1,
       "reason": "Current installation, health output, chart metadata or action binary input; follows chart appVersion and the release tag.",
+      "format": "version"
+    },
+    {
+      "id": "claude-code-hook-failure-minimum-guide",
+      "path": "docs/guides/claude-code.md",
+      "pattern": "Claude Code (?P<value>v?2\\.1\\.295)(?![A-Za-z0-9]|\\.[0-9])",
+      "expected": "2.1.295",
+      "count": 1,
+      "reason": "Minimum Claude Code version supporting the onFailure field for command hooks.",
+      "format": "version"
+    },
+    {
+      "id": "claude-code-hook-failure-minimum-unsupported",
+      "path": "docs/security/current-unsupported-paths.md",
+      "pattern": "Claude Code versions before (?P<value>v?2\\.1\\.295)(?![A-Za-z0-9]|\\.[0-9])",
+      "expected": "2.1.295",
+      "count": 1,
+      "reason": "Minimum Claude Code version supporting the onFailure field for command hooks.",
       "format": "version"
     },
     {

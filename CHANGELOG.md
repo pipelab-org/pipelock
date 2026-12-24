@@ -9,7 +9,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
-- **Preview builds, not switched on yet.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. A Preview install updates to the next Preview or Stable release. Stable installs are never offered one and refuse one named with `--version`.
+- **Preview builds.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. They are test builds, labelled as Previews in the release title, file name, `pipelock version` and `pipelock update`. A Preview install updates to the next Preview or Stable release. Stable installs never download a Preview through `pipelock update`.
+
+### Fixed
+
+- **One request ending early no longer stops signed egress evidence for the rest.** A record that has started is now finished and confirmed whatever happens to the request it came from. Before, that could stop recording for the whole traffic scope and, with `flight_recorder.require_receipts` on, refuse later requests that carried a finding until a reload or restart. A real signing or storage failure still stops recording, and Pipelock now prints a `CRITICAL` line when it does.
 
 ## [3.9.0] - 2026-12-21
 

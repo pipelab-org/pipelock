@@ -616,3 +616,22 @@ cosign() {
 		})
 	}
 }
+
+func TestIsPreviewVersion(t *testing.T) {
+	for version, want := range map[string]bool{
+		"v3.9.1-preview.202612220100": true,
+		" 3.9.1-preview.0 ":           true,
+		"":                            false,
+		"3.9.1":                       false,
+		"3.9.1-rc.1":                  false,
+		"3.9.1-preview.":              false,
+		"3.9.1-preview.01":            false,
+		"3.9.1-preview.1-rc":          false,
+		"3.9.1-preview.1.2":           false,
+		"3.9.1-preview.1+local":       false,
+	} {
+		if got := IsPreviewVersion(version); got != want {
+			t.Errorf("IsPreviewVersion(%q) = %v, want %v", version, got, want)
+		}
+	}
+}

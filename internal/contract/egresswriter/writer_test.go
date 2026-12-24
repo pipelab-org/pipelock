@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -198,8 +199,10 @@ func TestLimits(t *testing.T) {
 func TestHeldConfirmation(t *testing.T) {
 	cfg, d := fixture(t, t.TempDir())
 	entered, release := make(chan struct{}), make(chan struct{})
-	cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
-	defer close(release)
+	enter := sync.OnceFunc(func() { close(entered) })
+	unblock := sync.OnceFunc(func() { close(release) })
+	cfg.Recorder.SetSyncForTest(func(f *os.File) error { enter(); <-release; return f.Sync() })
+	defer unblock()
 	w := openWriter(t, cfg)
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
@@ -218,17 +221,25 @@ func TestHeldConfirmation(t *testing.T) {
 	if _, _, _, err := w.Checkpoint(); err == nil {
 		t.Fatal("unconfirmed checkpoint")
 	}
+	// The caller leaving doesn't settle the record: Write waits for storage,
+	// then confirms it.
 	cancel()
 	select {
 	case err := <-result:
-		if !errors.Is(err, ErrWriterUnavailable) {
-			t.Fatalf("unconfirmed write: %v", err)
+		t.Fatalf("returned before the record was durable: %v", err)
+	case <-time.After(20 * time.Millisecond):
+	}
+	unblock()
+	select {
+	case err := <-result:
+		if err != nil {
+			t.Fatalf("held write: %v", err)
 		}
 	case <-time.After(testwait.Deadline(5 * time.Second)):
-		t.Fatal("cancellation ignored")
+		t.Fatal("held write did not settle")
 	}
-	if !errors.Is(w.HealthError(), ErrWriterUnavailable) || !errors.Is(w.Write(t.Context(), d), ErrWriterUnavailable) {
-		t.Fatal("uncertain writer reused")
+	if _, n, _, err := w.Checkpoint(); err != nil || n != 1 || w.HealthError() != nil {
+		t.Fatalf("checkpoint count %d: %v, health %v", n, err, w.HealthError())
 	}
 }
 
@@ -276,6 +287,8 @@ func TestUnconfirmedWriteQuarantinesSession(t *testing.T) {
 			change(&cfg)
 			attempts := 0
 			cfg.Authorize = func(egressevidence.Decision) bool { attempts++; return true }
+			var reasons []string
+			cfg.OnUnavailable = func(reason string) { reasons = append(reasons, reason) }
 			w := openWriter(t, cfg)
 			for range 2 {
 				if err := w.Write(t.Context(), d); !errors.Is(err, ErrWriterUnavailable) || strings.Contains(err.Error(), "private") {
@@ -284,6 +297,9 @@ func TestUnconfirmedWriteQuarantinesSession(t *testing.T) {
 			}
 			if !errors.Is(w.HealthError(), ErrWriterUnavailable) || attempts != 1 {
 				t.Fatalf("quarantine missing: %d attempts", attempts)
+			}
+			if len(reasons) != 1 || reasons[0] != reasonAppendUnconfirmed {
+				t.Fatalf("fault reports %q, want one fixed reason", reasons)
 			}
 			if _, _, _, err := w.Checkpoint(); err == nil {
 				t.Fatal("issued checkpoint")
@@ -298,6 +314,8 @@ func TestWriterDeadline(t *testing.T) {
 	defer close(release)
 	cfg.Authorize = func(egressevidence.Decision) bool { <-release; return true }
 	cfg.Timeout = 100 * time.Millisecond
+	reported := make(chan string, 2)
+	cfg.OnUnavailable = func(reason string) { reported <- reason }
 	w := openWriter(t, cfg)
 	result := make(chan error, 1)
 	go func() { result <- w.Write(t.Context(), d) }()
@@ -306,9 +324,99 @@ func TestWriterDeadline(t *testing.T) {
 		if !errors.Is(err, ErrWriterUnavailable) || !errors.Is(w.HealthError(), ErrWriterUnavailable) {
 			t.Fatal("unconfirmed writer not quarantined")
 		}
+		if len(reported) != 1 || <-reported != reasonAppendTimeout {
+			t.Fatal("timed-out append was not reported once")
+		}
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("writer hung past its deadline")
 	}
+}
+
+// A caller that goes away after its append has started must not cost later
+// callers the writer: the append still finishes and is confirmed.
+func TestCallerCancelDuringAppendKeepsWriter(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change func(*WriterConfig, func())
+	}{
+		"cancelled while authorizing": {change: func(c *WriterConfig, stop func()) {
+			c.Authorize = func(egressevidence.Decision) bool { stop(); return true }
+		}},
+		"cancelled while syncing": {change: func(c *WriterConfig, stop func()) {
+			c.Recorder.SetSyncForTest(func(f *os.File) error { stop(); return f.Sync() })
+		}},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg, d := fixture(t, t.TempDir())
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			cfg.Authorize = func(egressevidence.Decision) bool { return true }
+			tc.change(&cfg, cancel)
+			w := openWriter(t, cfg)
+			if err := w.Write(ctx, d); err != nil {
+				t.Fatalf("append that completed after cancellation: %v", err)
+			}
+			if ctx.Err() == nil {
+				t.Fatal("caller was not cancelled during the append")
+			}
+			if err := w.HealthError(); err != nil {
+				t.Fatalf("caller cancellation disabled the writer: %v", err)
+			}
+			d.Phase = egressevidence.PhaseOutcome
+			d.Outcome = &egressevidence.Outcome{Release: egressevidence.ReleaseNone, ByteForm: egressevidence.ByteFormNone}
+			if err := w.Write(t.Context(), d); err != nil {
+				t.Fatalf("next append: %v", err)
+			}
+			if _, n, _, err := w.Checkpoint(); err != nil || n != 2 {
+				t.Fatalf("checkpoint count %d: %v", n, err)
+			}
+		})
+	}
+}
+
+// Cancellation must not hide a real storage fault, extend the writer's own
+// time limit, or let a cancelled caller start an append.
+func TestCallerCancelStillFailsClosed(t *testing.T) {
+	t.Run("storage fault", func(t *testing.T) {
+		cfg, d := fixture(t, t.TempDir())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		cfg.Authorize = func(egressevidence.Decision) bool { cancel(); return true }
+		cfg.Recorder.SetSyncForTest(func(*os.File) error { return errors.New("sync failed") })
+		w := openWriter(t, cfg)
+		if !errors.Is(w.Write(ctx, d), ErrWriterUnavailable) || !errors.Is(w.HealthError(), ErrWriterUnavailable) {
+			t.Fatal("storage fault did not disable the writer")
+		}
+	})
+	t.Run("stalled storage", func(t *testing.T) {
+		cfg, d := fixture(t, t.TempDir())
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		release := make(chan struct{})
+		defer close(release)
+		cfg.Authorize = func(egressevidence.Decision) bool { cancel(); <-release; return true }
+		cfg.Timeout = 100 * time.Millisecond
+		w := openWriter(t, cfg)
+		result := make(chan error, 1)
+		go func() { result <- w.Write(ctx, d) }()
+		select {
+		case err := <-result:
+			if !errors.Is(err, ErrWriterUnavailable) || !errors.Is(w.HealthError(), ErrWriterUnavailable) {
+				t.Fatal("stalled append did not disable the writer")
+			}
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			t.Fatal("cancelled caller outlived the writer's time limit")
+		}
+	})
+	t.Run("already cancelled", func(t *testing.T) {
+		cfg, d := fixture(t, t.TempDir())
+		cfg.Authorize = func(egressevidence.Decision) bool { t.Error("append started"); return true }
+		w := openWriter(t, cfg)
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		if !errors.Is(w.Write(ctx, d), ErrWriterUnavailable) || w.HealthError() != nil {
+			t.Fatal("cancelled caller was admitted or damaged the writer")
+		}
+	})
 }
 
 type failedSigner struct{}

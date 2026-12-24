@@ -895,6 +895,8 @@ Key-free evidence capture:
   'pipelock run --capture-output'. Captured tool arguments are DLP-redacted
   unless flight_recorder.redact is set to false.`,
 		RunE: func(cmd *cobra.Command, args []string) (runErr error) {
+			// Background diagnostics and transport logs share this writer.
+			cmd.SetErr(&stderrSyncWriter{w: cmd.ErrOrStderr()})
 			dashIdx := cmd.ArgsLenAtDash()
 			hasSubprocess := dashIdx >= 0 && dashIdx < len(args)
 			hasUpstream := upstreamURL != ""
@@ -1552,6 +1554,7 @@ Key-free evidence capture:
 						})
 					} else {
 						evidence = mgr
+						evidence.faultW = cmd.ErrOrStderr()
 						// Standalone MCP has no server evidence-health monitor. Probe
 						// the primary recorder directly alongside the dedicated writer.
 						evidence.healthCheckFn = func() bool { return !rec.DurabilityFailed() && !mcpMetrics.RecorderFaultObserved() }

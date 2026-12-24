@@ -963,14 +963,9 @@ func newInterceptHandler(
 		// Settle an empty unknown-length HTTP/2 body before taint classifies it.
 		r = settleUnknownLengthHandshakeBody(r, unknownLengthBodyWait, ic.confirmedSlackQuery(r))
 
-		// Airlock classification of the inner request method. Read the
-		// DESTINATION-SCOPED tier of the adaptive session the airlock
-		// writer raised, via airlockTierForScope - the scoped read that fetch,
-		// forward, opaque CONNECT, and WebSocket already use - NOT the
-		// session-wide Airlock().Tier(). AirlockForScope returns a distinct
-		// per-destination state, so a normal scoped drain leaves the global
-		// tier at none; reading the global tier here would admit every
-		// intercepted inner request under a scoped quarantine (fail-open).
+		// Classify the inner request with the same destination airlock lookup
+		// as the outer CONNECT. A scoped quarantine can coexist with a
+		// normal session-wide tier.
 		if interceptSess, ok := ic.Recorder.(*SessionState); ok && interceptSess != nil {
 			tier := airlockTierForScope(interceptSess, adaptiveScopeForHost(ic.TargetHost))
 			if tier != config.AirlockTierNone {

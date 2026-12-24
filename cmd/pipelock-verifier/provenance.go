@@ -101,9 +101,9 @@ func newProvenanceCmd() *cobra.Command {
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			return runProvenance(cmd.OutOrStdout(), args[0], allowIncomplete)
-		},
+		}),
 	}
 	cmd.Flags().BoolVar(&allowIncomplete, "allow-incomplete", false, "return success for an incomplete fixture inspection")
 	return cmd

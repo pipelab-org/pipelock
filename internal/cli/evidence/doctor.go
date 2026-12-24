@@ -218,7 +218,7 @@ signed recovery seal. A valid seal is reported as an attested discontinuity:
 the damage stays a finding and the doctor still exits nonzero. A seal records
 what Pipelock observed; it does not prove the damage was accidental.`,
 		Args: cobra.ExactArgs(1),
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			report, err := runEvidenceDoctor(args[0])
 			if err != nil {
 				if writeErr := writeEvidenceCorpusMetric(prometheusTextfile, false); writeErr != nil {
@@ -243,7 +243,7 @@ what Pipelock observed; it does not prove the damage was accidental.`,
 				return cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New("evidence doctor found restart-continuity link findings"))
 			}
 			return nil
-		},
+		}),
 	}
 	cmd.Flags().StringVar(&prometheusTextfile, "prometheus-textfile", "", "write the corpus-integrity result in Prometheus textfile format")
 	return cmd

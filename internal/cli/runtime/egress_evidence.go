@@ -11,6 +11,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -272,6 +273,10 @@ type egressEvidenceManager struct {
 	closeTimeout          time.Duration
 	probeTimeout          time.Duration
 	metrics               *metrics.Metrics
+	faultW                io.Writer // set before serving; nil stays silent
+	faultMu               sync.Mutex
+	faultQueue            []func()      // stop notices not yet written, oldest first
+	faultIdle             chan struct{} // closed when the writing goroutine ends
 	healthCheckFn         func() bool
 	closeRecFn            func(*recorder.Recorder) error
 	writeReportFn         func(string, []byte, os.FileMode) error
@@ -604,7 +609,8 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 	} else {
 		authorize = proxy.AuthorizeReverseEgressDecision(reg, cfg, sc, m.upstreamURL)
 	}
-	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+	var run *egresswriter.Run
+	run, err = egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
 		Session:      m.sessionName(),
@@ -616,6 +622,9 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		Timeout:      egressWriteTimeout,
 		MaxDecisions: maxDec,
 		Authorize:    authorize,
+		OnUnavailable: func(reason string) {
+			m.reportFault(run, m.scopeName(), reason, cfg.FlightRecorder.RequireReceipts)
+		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
 		_ = rec.Close()
@@ -631,6 +640,79 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		policyHash: policyHash,
 		cursor:     run.Start(),
 	}, nil
+}
+
+// reportFault queues a stopped-run notice and returns at once: a stalled stderr
+// must not hold the append slot or delay a refusal. Notices are written in
+// order. A run stops only once, so the queue holds at most one per run.
+func (m *egressEvidenceManager) reportFault(run *egresswriter.Run, scope, reason string, required bool) {
+	if m.faultW == nil {
+		return
+	}
+	m.faultMu.Lock()
+	defer m.faultMu.Unlock()
+	m.faultQueue = append(m.faultQueue, func() {
+		// A request can still be finishing on a run that was already replaced.
+		// Its failure doesn't stop the current run, so don't say it did.
+		if m.activeRunPtr.Load() != run {
+			_, _ = fmt.Fprintf(m.faultW, "CRITICAL: signed egress evidence for %s is incomplete for an earlier run (%s): %s; that run was already replaced or closed\n", scope, run.Session(), reason)
+			return
+		}
+		reportEgressWriterFault(m.faultW, scope, run.Session(), reason, required)
+	})
+	if m.faultIdle != nil {
+		return
+	}
+	idle := make(chan struct{})
+	m.faultIdle = idle
+	go func() {
+		defer close(idle)
+		for {
+			m.faultMu.Lock()
+			if len(m.faultQueue) == 0 {
+				m.faultQueue, m.faultIdle = nil, nil
+				m.faultMu.Unlock()
+				return
+			}
+			next := m.faultQueue[0]
+			m.faultQueue[0] = nil
+			m.faultQueue = m.faultQueue[1:]
+			m.faultMu.Unlock()
+			next()
+		}
+	}()
+}
+
+// awaitFaultReport lets queued notices finish at shutdown. A stalled
+// stderr stops the wait at the caller's deadline and isn't a cleanup failure.
+func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
+	m.faultMu.Lock()
+	idle := m.faultIdle
+	m.faultMu.Unlock()
+	if idle == nil {
+		return
+	}
+	select {
+	case <-idle:
+	case <-deadline:
+	}
+}
+
+// reportEgressWriterFault tells the operator that a run stopped accepting
+// records. Without it the only sign is the refusals themselves.
+func reportEgressWriterFault(w io.Writer, scope, session, reason string, required bool) {
+	if w == nil {
+		return
+	}
+	effect := "decisions in this scope are no longer recorded"
+	if required {
+		effect = "requests in this scope that need a signed record are refused"
+	}
+	recovery := "the configuration is reloaded or Pipelock restarts"
+	if strings.HasPrefix(scope, "mcp_") {
+		recovery = "Pipelock restarts"
+	}
+	_, _ = fmt.Fprintf(w, "CRITICAL: signed egress evidence stopped for %s (run %s): %s; %s until %s\n", scope, session, reason, effect, recovery)
 }
 
 // RunPtr returns the atomic pointer published to ReverseProxyHandler.
@@ -1110,6 +1192,7 @@ func (m *egressEvidenceManager) FinishClose(retired *egressGeneration, drainInco
 	defer timer.Stop()
 	select {
 	case <-waitDone:
+		m.awaitFaultReport(timer.C)
 		return err
 	case <-timer.C:
 		return errors.Join(err, fmt.Errorf("egress evidence shutdown cleanup timed out after %s", waitBudget))

@@ -264,7 +264,8 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		DestinationID: m.destinationID,
 	}
 	policyHash := cfg.CanonicalPolicyHash()
-	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
+	var run *egresswriter.Run
+	run, err = egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
 		Session:      egressEvidenceSession + "-" + string(m.mode),
@@ -276,6 +277,9 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 		Timeout:      egressWriteTimeout,
 		MaxDecisions: maxDec,
 		Authorize:    mcp.AuthorizeMCPEgressDecision(reg, cfg, sc, m.mode, m.ref, m.hidden, m.upstreamURL),
+		OnUnavailable: func(reason string) {
+			m.reportFault(run, string(m.mode), reason, cfg.FlightRecorder.RequireReceipts)
+		},
 	}, scope, cfg.FlightRecorder.RequireReceipts)
 	if err != nil {
 		_ = rec.Close()
@@ -684,6 +688,7 @@ func (m *mcpEgressEvidenceManager) FinishClose(retired *egressGeneration, drainI
 	defer timer.Stop()
 	select {
 	case <-waitDone:
+		m.awaitFaultReport(timer.C)
 		return err
 	case <-timer.C:
 		return errors.Join(err, fmt.Errorf("egress evidence shutdown cleanup timed out after %s", waitBudget))

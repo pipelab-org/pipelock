@@ -371,9 +371,9 @@ func TestMapProductToTier(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			sub := &PolarSubscription{
 				Product: struct {
-					ID       string            `json:"id"`
-					Name     string            `json:"name"`
-					Metadata map[string]string `json:"metadata"`
+					ID       string        `json:"id"`
+					Name     string        `json:"name"`
+					Metadata polarMetadata `json:"metadata"`
 				}{
 					ID:       testProductID,
 					Name:     testProductName,
@@ -4158,11 +4158,21 @@ func TestHandleOrderRefund_RevokesMintedEnterpriseTrial(t *testing.T) {
 		t.Fatalf("seed enterprise trial: %v", err)
 	}
 
-	event := &PolarWebhookEvent{Type: EventOrderRefunded, Data: json.RawMessage(`{"id":"order_enterprise_trial_refunded"}`)}
+	mock := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/v1/orders/"+entitlement.SubscriptionID {
+			t.Error("unexpected refund lookup")
+		}
+		_, _ = w.Write([]byte(`{"id":"order_enterprise_trial_refunded","status":"refunded","refunded_amount":1,"customer":{"metadata":{"org":null}},"product":{"metadata":{"PIPELOCK_TIER":"enterprise_eval"}}}`))
+	}))
+	defer mock.Close()
+	originalURL := ts.handler.polar.baseURL
+	ts.handler.polar.baseURL = mock.URL
+	event := &PolarWebhookEvent{Type: EventOrderRefunded, Data: json.RawMessage(`{"id":"order_enterprise_trial_refunded","customer":{"metadata":{"org":null}}}`)}
 	if err := ts.handler.HandleOrderRefundEvent(ctx, event, "msg_enterprise_trial_refund"); err != nil {
 		t.Fatalf("HandleOrderRefundEvent: %v", err)
 	}
 
+	ts.handler.polar.baseURL = originalURL
 	refunded, err := ts.db.GetBySubscriptionID(ctx, entitlement.SubscriptionID)
 	if err != nil {
 		t.Fatalf("GetBySubscriptionID refunded: %v", err)
@@ -4963,5 +4973,151 @@ func TestHandleActive_UncanonicalizableTrialEmailIsDenied(t *testing.T) {
 	}
 	if got != nil {
 		t.Fatalf("trial with an uncanonicalizable email was persisted: %+v", got)
+	}
+}
+
+func TestTerminalOnlyAuditBeforeAcknowledgement(t *testing.T) {
+	for _, closed := range []bool{false, true} {
+		t.Run(fmt.Sprintf("closed=%t", closed), func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			var logs bytes.Buffer
+			ts.handler.log = zerolog.New(&logs)
+			if closed {
+				if err := ts.ledger.Close(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			sub := &PolarSubscription{ID: testSubscriptionID, Status: statusRevoked}
+			err := ts.handler.processSubscriptionDelivery(ctx, sub, EventSubscriptionRevoked, testWebhookMsgID)
+			if (err != nil) != closed {
+				t.Fatalf("delivery error = %v, ledger closed = %v", err, closed)
+			}
+			committed, err := ts.db.WebhookCommitted(ctx, testWebhookMsgID)
+			if err != nil || committed == closed {
+				t.Fatalf("committed=%t err=%v", committed, err)
+			}
+			if closed {
+				return
+			}
+			if !strings.Contains(logs.String(), `"level":"warn"`) || !strings.Contains(logs.String(), testSubscriptionID) {
+				t.Fatal("missing untracked subscription warning")
+			}
+			data, err := os.ReadFile(ts.ledger.path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var entry AuditEntry
+			if err := json.Unmarshal(bytes.SplitN(data, []byte("\n"), 2)[0], &entry); err != nil {
+				t.Fatal(err)
+			}
+			if entry.Event != AuditError || entry.SubscriptionID != testSubscriptionID || !strings.Contains(entry.Detail, "untracked terminal") || !strings.Contains(entry.Detail, statusRevoked) || entry.Error == "" {
+				t.Fatalf("missing terminal audit detail: %+v", entry)
+			}
+		})
+	}
+}
+
+func TestTerminalRecordSurvivesLateDelivery(t *testing.T) {
+	for _, tc := range []struct{ tier, status string }{{tierFoundingPro, statusActive}, {tierPro, "past_due"}, {tierFoundingPro, "past_due"}} {
+		t.Run(tc.tier+"-"+tc.status, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			prior := testEntitlement(testSubscriptionID)
+			prior.Status = statusUnpaid
+			prior.Tier = "unmapped"
+			if err := ts.db.Upsert(ctx, prior); err != nil {
+				t.Fatal(err)
+			}
+			sub := testActiveSubscription(testProductID, tc.tier)
+			sub.CurrentPeriodEnd = time.Now().Add(time.Hour)
+			sub.Status = tc.status
+			if err := ts.handler.processSubscription(ctx, sub); err != nil {
+				t.Fatal(err)
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+			if err != nil || got == nil || got.Status != statusUnpaid || got.FoundingReservedAt != nil || countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+				t.Fatalf("late %s changed terminal state: %v", tc.status, err)
+			}
+		})
+	}
+}
+
+func TestFirstTerminalFoundingReservation(t *testing.T) {
+	for _, status := range []string{statusCanceled, statusRevoked, statusUnpaid} {
+		t.Run(status, func(t *testing.T) {
+			ts := newTestSetup(t)
+			ctx := t.Context()
+			ts.cfg.FoundingProCap = 0
+			sub := testActiveSubscription(testProductID, tierFoundingPro)
+			sub.Status = status
+			for range 2 {
+				if err := ts.handler.processSubscription(ctx, sub); err != nil {
+					t.Fatal(err)
+				}
+			}
+			data, err := os.ReadFile(ts.ledger.path)
+			if err != nil || bytes.Count(data, []byte("terminal founding reservation")) != 1 || bytes.Count(data, []byte(AuditFoundingCapHit)) != 1 {
+				t.Fatalf("expected one reservation and one cap audit: %s %v", data, err)
+			}
+			if n, err := ts.db.CountFounding(ctx); err != nil || n != 1 {
+				t.Fatalf("founding count = %d, err = %v", n, err)
+			}
+			got, err := ts.db.GetBySubscriptionID(ctx, testSubscriptionID)
+			if err != nil || got == nil || got.Status != status || countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+				t.Fatalf("wrong terminal state: %v", err)
+			}
+		})
+	}
+}
+
+func TestStaleActiveDiscardWithUnavailableLedger(t *testing.T) {
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	ent := testEntitlement(testSubscriptionID)
+	ent.Status = statusRevoked
+	if err := ts.db.Upsert(ctx, ent); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.ledger.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if err := ts.handler.processSubscription(ctx, testActiveSubscription(testProductID, tierPro)); err != nil {
+		t.Fatal(err)
+	}
+	if countLicenseIssuances(t, ts.db, testSubscriptionID) != 0 {
+		t.Fatal("issued after revocation")
+	}
+}
+
+// The stored token is rebuilt from the stored recipient, so an intermediate
+// update must not replace it. The next active grant mints for the new one.
+func TestIntermediateUpdateKeepsSignedRecipient(t *testing.T) {
+	ts := newTestSetup(t)
+	ctx := t.Context()
+	sub := testActiveSubscription(testProductID, tierPro)
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	issued, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || issued == nil || issued.LastLicenseID == "" {
+		t.Fatalf("mint: %v", err)
+	}
+	sub.Customer.Email = testEmailNew
+	sub.Status = "past_due"
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.CustomerEmail != issued.CustomerEmail {
+		t.Fatalf("intermediate update replaced the signed recipient: %v", err)
+	}
+	sub.Status = statusActive
+	if err := ts.handler.processSubscription(ctx, sub); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ts.db.GetBySubscriptionID(ctx, sub.ID)
+	if err != nil || got == nil || got.CustomerEmail != testEmailNew || got.LastLicenseID == issued.LastLicenseID {
+		t.Fatalf("new recipient did not get a new license: %v", err)
 	}
 }

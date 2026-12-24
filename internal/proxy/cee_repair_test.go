@@ -60,13 +60,20 @@ func TestAdaptiveOverflowPrintableSnapshot(t *testing.T) {
 func TestAdaptiveOverflowAdmissionCancel(t *testing.T) {
 	s := &SessionState{airlock: *NewAirlockState()}
 	for i := 0; i < maxAdaptiveScopes; i++ {
-		s.AirlockForScope(adaptiveScopeForHost(fmt.Sprintf("host-%d.vendor.example", i)))
+		s.RecordScopedSignal(adaptiveScopeForHost(fmt.Sprintf("host-%d.vendor.example", i)), session.SignalBlock, 1)
 	}
 	scope := adaptiveScopeForHost("later.vendor.example")
 	cancelled := make(chan struct{})
-	s.AirlockForScope(scope).RegisterCancel(func() { close(cancelled) })
+	unregister := s.registerAirlockCancel(scope, func() { close(cancelled) })
+	defer unregister()
 	s.RecordScopedSignal(scope, session.SignalBlock, 1)
-	_, _, _ = s.AirlockForScope(scope).SetTier(config.AirlockTierDrain)
+	_, _, _ = s.escalateAirlockForScope(scope, config.AirlockTierDrain, "test")
+	if got := airlockTierForScope(s, " DESTINATION:LATER.VENDOR.EXAMPLE "); got != config.AirlockTierDrain {
+		t.Errorf("known overflow member tier = %q, want drain", got)
+	}
+	if got := airlockTierForScope(s, adaptiveScopeForHost("unseen.vendor.example")); got != config.AirlockTierDrain {
+		t.Errorf("over-cap admission tier = %q, want drain", got)
+	}
 	select {
 	case <-cancelled:
 	default:
