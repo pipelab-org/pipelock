@@ -478,7 +478,8 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		writeDoorTools(w)
 	}))
 	defer upstream.Close()
-	testport.WithAddrs(t, 1, func(addrs []string) (runErr error) {
+	port := testport.Port(t)
+	run := func() (runErr error) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cmd := McpCmd()
@@ -486,7 +487,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		cmd.SetOut(io.Discard)
 		var stderr syncBuffer
 		cmd.SetErr(&stderr)
-		cmd.SetArgs([]string{"proxy", "--listen", strings.Replace(addrs[0], "127.0.0.1", "0.0.0.0", 1), "--upstream", upstream.URL, "--config", path})
+		cmd.SetArgs([]string{"proxy", "--listen", net.JoinHostPort("0.0.0.0", port), "--upstream", upstream.URL, "--config", path})
 		done := make(chan error, 1)
 		go func() { done <- cmd.Execute() }()
 		exited := false
@@ -506,7 +507,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 				}
 			}
 		}()
-		base := "http://" + addrs[0]
+		base := "http://" + net.JoinHostPort("127.0.0.1", port)
 		ready := func() bool {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
 			if err != nil {
@@ -545,7 +546,10 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 			t.Fatalf("backend calls %d want 1", calls.Load())
 		}
 		return nil
-	})
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMCPDoorCommandPolicyIsStartupOnly(t *testing.T) {

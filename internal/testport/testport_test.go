@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"runtime"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 )
@@ -77,6 +78,86 @@ func TestListenContextCanceled(t *testing.T) {
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("listen error = %v, want cancellation", err)
 	}
+}
+
+func TestListenContextReportsEmptyPool(t *testing.T) {
+	usePool(t, &portPool{first: 20000, limit: 20001, used: map[int]bool{20000: true}})
+	ln, err := ListenContext(t.Context(), "127.0.0.1")
+	if ln != nil {
+		_ = ln.Close()
+		t.Fatal("opened a listener without a port to use")
+	}
+	if err == nil || !strings.Contains(err.Error(), "already handed out") {
+		t.Fatalf("listen error = %v, want an empty pool", err)
+	}
+}
+
+func TestListenContextStopsAfterFailedBinds(t *testing.T) {
+	p := &portPool{first: minPort, limit: maxPort, used: map[int]bool{}}
+	usePool(t, p)
+	// 192.0.2.0/24 is reserved for documentation, so no interface has it.
+	ln, err := ListenContext(t.Context(), "192.0.2.1")
+	if ln != nil {
+		_ = ln.Close()
+		t.Fatal("bound an address this host does not have")
+	}
+	var bindErr *net.OpError
+	if !errors.As(err, &bindErr) || bindErr.Op != "listen" {
+		t.Fatalf("listen error = %v, want the bind error", err)
+	}
+	if len(p.used) != 100 {
+		t.Fatalf("tried %d ports, want 100", len(p.used))
+	}
+}
+
+func TestPortIsFreeOnEveryAddress(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("other systems let a wildcard listener share a port with a specific address")
+	}
+	held := ListenOn(t, "127.0.0.2")
+	defer func() { _ = held.Close() }()
+	taken := held.Addr().(*net.TCPAddr).Port
+	usePool(t, &portPool{first: taken, limit: taken + 1, used: map[int]bool{}})
+	refused := &fatalRecorder{TB: t}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		Port(refused)
+	}()
+	<-done
+	if !refused.failed {
+		t.Fatalf("port %d counts as free while 127.0.0.2 holds it", taken)
+	}
+
+	usePool(t, &portPool{first: minPort, limit: maxPort, used: map[int]bool{taken: true}})
+	port := Port(t)
+	for _, host := range []string{"127.0.0.1", "127.0.0.2", "0.0.0.0"} {
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", net.JoinHostPort(host, port))
+		if err != nil {
+			t.Fatalf("port is not free on %s: %v", host, err)
+		}
+		_ = ln.Close()
+	}
+}
+
+// fatalRecorder notes a Fatal call instead of failing the test. Fatal ends the
+// calling goroutine, as it does on a real test.
+type fatalRecorder struct {
+	testing.TB
+	failed bool
+}
+
+func (r *fatalRecorder) Fatal(...any) {
+	r.failed = true
+	runtime.Goexit()
+}
+
+// usePool replaces the process-wide pool until the test ends.
+func usePool(t *testing.T, p *portPool) {
+	t.Helper()
+	previous := pool
+	pool = p
+	t.Cleanup(func() { pool = previous })
 }
 
 func TestPortPoolStopsWhenExhausted(t *testing.T) {

@@ -70,6 +70,19 @@ func AddrOn(t testing.TB, host string) string {
 	return ln.Addr().String()
 }
 
+// Port returns a port that is free on every local IPv4 address. Use it when a
+// test joins the port to an address of its own, such as 0.0.0.0 or 127.0.0.2.
+// The host from Addr is random, so its port may be taken on other addresses.
+// Only Linux reliably refuses a wildcard bind when one address is in use.
+func Port(t testing.TB) string {
+	t.Helper()
+	_, port, err := net.SplitHostPort(AddrOn(t, "0.0.0.0"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return port
+}
+
 // Listen returns a listener whose port this process will not allocate again.
 // Use it for a peer that a test shuts down and then expects to be gone.
 func Listen(t testing.TB) net.Listener {

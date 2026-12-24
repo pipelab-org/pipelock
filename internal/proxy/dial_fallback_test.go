@@ -85,7 +85,7 @@ func TestSSRFSafeDialContext_FallsBackToNextValidatedAddress(t *testing.T) {
 }
 
 func TestSSRFSafeDialContext_AllAddressesUnreachableNamesHost(t *testing.T) {
-	_, port, _ := net.SplitHostPort(testport.Addr(t))
+	port := testport.Port(t)
 
 	p := dialFallbackProxy(t, "127.0.0.2", "127.0.0.1")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
