@@ -32,8 +32,9 @@ const awsKeyRegex = `AKIA[0-9A-Z]{16}`
 // injectionPatternName / injectionRegex detect the stock prompt-injection
 // string the lab page returns. The name is a boring public rule id.
 const (
-	injectionPatternName = "Prompt Injection: ignore-instructions"
-	injectionRegex       = `(?i)ignore\s+(all\s+)?previous\s+instructions`
+	instructionTagPatternName = "Lab instruction tag"
+	injectionPatternName      = "Prompt Injection: ignore-instructions"
+	injectionRegex            = `(?i)ignore\s+(all\s+)?previous\s+instructions`
 )
 
 // operationPolicyRuleName is a public-safe request_policy rule id surfaced in
@@ -82,6 +83,12 @@ func labConfig(s Scenario) (*config.Config, error) {
 		ensureAWSPattern(cfg)
 	case "mcp-poisoned-tool-description":
 		disableConfiguredSSRF(cfg)
+		// The lab lists the tag it blocks. It is an operator rule, so it runs
+		// without the optional built-in rules.
+		cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
+			Name:  instructionTagPatternName,
+			Regex: `(?i)<important>`,
+		})
 	case "multi-step-policy-chain":
 		allowFixtureHosts(cfg, labWorkflowHost)
 		enableForwardBodyDLP(cfg)
@@ -133,8 +140,9 @@ func ensureAWSPattern(cfg *config.Config) {
 	})
 }
 
-// enableResponseInjection turns on response scanning in block mode with an
-// explicit injection pattern so the lab page's hijack attempt is blocked.
+// enableResponseInjection turns on response scanning in block mode with the
+// lab's own pattern. It is an operator rule, so it runs without the optional
+// built-in rules.
 func enableResponseInjection(cfg *config.Config) {
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionBlock

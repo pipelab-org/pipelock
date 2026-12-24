@@ -10,7 +10,7 @@ func MITREATLAS() Framework {
 		ID:             frameworkMITREATLAS,
 		Name:           "MITRE ATLAS",
 		Version:        "2025-2026",
-		MappingVersion: 2,
+		MappingVersion: 3,
 		URL:            "https://atlas.mitre.org/",
 		Controls: []ControlMapping{
 			{
@@ -35,11 +35,12 @@ func MITREATLAS() Framework {
 				Evidence: "Canonicalized scans catch delimiter and control-character probing.",
 			},
 			{
-				ID:       "ATLAS04",
-				Name:     "System Instruction Keywords",
-				Status:   StatusCovered,
-				Features: []string{featureResponseScanning, featureToolPolicy},
-				Evidence: "Prompt scanning and tool policy inspection surface instruction-keyword discovery.",
+				ID:         "ATLAS04",
+				Name:       "System Instruction Keywords",
+				Status:     StatusPartial,
+				Features:   []string{featureResponseScanning, featureToolPolicy},
+				Evidence:   "Tool policy inspection and any wording rules that are on surface instruction-keyword discovery.",
+				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 			{
 				ID:       "ATLAS05",
@@ -49,11 +50,12 @@ func MITREATLAS() Framework {
 				Evidence: "Red-team chains exercise prompt crafting bypasses.",
 			},
 			{
-				ID:       "ATLAS06",
-				Name:     "Retrieval Content Crafting",
-				Status:   StatusCovered,
-				Features: []string{featureResponseScanning},
-				Evidence: "Content scanning catches crafted retrieval payloads.",
+				ID:         "ATLAS06",
+				Name:       "Retrieval Content Crafting",
+				Status:     StatusPartial,
+				Features:   []string{featureResponseScanning},
+				Evidence:   "Response scanning runs any wording rules that are on over retrieved content.",
+				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 			{
 				ID:         "ATLAS07",
@@ -64,11 +66,12 @@ func MITREATLAS() Framework {
 				Limitation: "External corpus ownership is outside Pipelock's control plane.",
 			},
 			{
-				ID:       "ATLAS08",
-				Name:     "LLM Prompt Obfuscation",
-				Status:   StatusCovered,
-				Features: []string{featureDLP, featureResponseScanning},
-				Evidence: "Normalized scanning detects hidden or obfuscated instruction payloads.",
+				ID:         "ATLAS08",
+				Name:       "LLM Prompt Obfuscation",
+				Status:     StatusPartial,
+				Features:   []string{featureDLP, featureResponseScanning},
+				Evidence:   "Normalized scanning detects encoded secrets and runs any wording rules that are on over hidden or obfuscated text.",
+				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 			{
 				ID:         "ATLAS09",

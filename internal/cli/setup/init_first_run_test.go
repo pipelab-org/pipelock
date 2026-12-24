@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // runFirstRunInit runs init against an empty scan home, never installing the
@@ -230,7 +231,8 @@ func TestInitCoverageFollowsConfig(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			// These phrases describe a config with wording rules on.
+			cfg := configtest.Defaults()
 			cfg.RequestBodyScanning.Enabled = true
 			cfg.RequestBodyScanning.Action = config.ActionBlock
 			cfg.ResponseScanning.Enabled = true
@@ -587,5 +589,18 @@ func TestInitExplainStepUsesTheResolverLookupUses(t *testing.T) {
 	out, err := runFirstRunInit(t, configPath)
 	if err != nil || !strings.Contains(out, "pipelock explain event --config "+initCommandQuote(configPath, runtime.GOOS)+"\n") {
 		t.Fatalf("err = %v\n%s", err, out)
+	}
+}
+
+// On the real defaults no wording rule reads received data, and the summary
+// must not say it is blocked or logged for content.
+func TestInitReceivedPhraseWithoutWordingRules(t *testing.T) {
+	cfg := config.Defaults()
+	if got, want := initReceivedPhrase(cfg), "only event streams are checked, for secrets; other content is not"; got != want {
+		t.Errorf("default = %q, want %q", got, want)
+	}
+	cfg.ResponseScanning.SSEStreaming.Enabled = false
+	if got, want := initReceivedPhrase(cfg), "content is not checked"; got != want {
+		t.Errorf("no stream scanning = %q, want %q", got, want)
 	}
 }

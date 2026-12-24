@@ -4,10 +4,13 @@
 package audit
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"strings"
 	"testing"
+
+	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
@@ -88,8 +91,34 @@ func TestSimulateCmd_JSON(t *testing.T) {
 	}
 }
 
-func TestBuildScenarios_DefaultConfig(t *testing.T) {
+// The wording scenarios leave the run and the score when their rules are off.
+func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
 	cfg := config.Defaults()
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+
+	scenarios := BuildSimScenarios(cfg, sc)
+	for _, s := range scenarios {
+		if s.category == catInjection || s.category == catPoison {
+			t.Errorf("wording scenario %q runs with the built-in rules off", s.name)
+		}
+	}
+	result := RunSimulation(scenarios, "", cfg.Mode)
+	result.NoteOptionalOff(cfg)
+	if result.Total != len(scenarios) || result.OptionalOff != optionalWordingOff {
+		t.Errorf("total = %d, optional = %q", result.Total, result.OptionalOff)
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	printSimulation(cmd, result)
+	if strings.Count(out.String(), optionalWordingOff) != 1 {
+		t.Errorf("output = %s", out.String())
+	}
+}
+
+func TestBuildScenarios_DefaultConfig(t *testing.T) {
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 

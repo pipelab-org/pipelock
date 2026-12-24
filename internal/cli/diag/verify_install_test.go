@@ -62,16 +62,16 @@ func TestVerifyInstallCmd_AllPass(t *testing.T) {
 	out := buf.String()
 
 	// All scanning and local proof checks should pass.
-	if !strings.Contains(out, "Scanning: verified") {
-		t.Errorf("expected 'Scanning: verified' in output:\n%s", out)
+	if !strings.Contains(out, "Scanning: partial") {
+		t.Errorf("expected 'Scanning: partial' in output:\n%s", out)
 	}
 
 	if ctx == cliutil.RunContextHost {
 		if !strings.Contains(out, "Containment: unknown") {
 			t.Errorf("expected 'Containment: unknown' in output:\n%s", out)
 		}
-		if !strings.Contains(out, "12/15 passed") {
-			t.Errorf("expected '12/15 passed' in output:\n%s", out)
+		if !strings.Contains(out, "11/15 passed") {
+			t.Errorf("expected '11/15 passed' in output:\n%s", out)
 		}
 		if !strings.Contains(out, "3 not applicable") {
 			t.Errorf("expected '3 not applicable' in output:\n%s", out)
@@ -112,17 +112,20 @@ func TestVerifyInstallCmd_JSON(t *testing.T) {
 		t.Errorf("expected 15 checks, got %d", len(report.Checks))
 	}
 
-	// Scanning should always be verified with defaults.
-	if report.Summary.Scanning != verifyScanningVerified {
-		t.Errorf("expected scanning=verified, got %s", report.Summary.Scanning)
+	// The optional wording probe is inactive by default: partial, not failed.
+	if report.Summary.Inactive != 1 {
+		t.Errorf("expected 1 inactive, got %d", report.Summary.Inactive)
+	}
+	if report.Summary.Scanning != verifyScanningPartial {
+		t.Errorf("expected scanning=partial, got %s", report.Summary.Scanning)
 	}
 	if ctx == cliutil.RunContextHost && report.Summary.Failed != 0 {
 		t.Errorf("expected 0 failed, got %d", report.Summary.Failed)
 	}
 
 	if ctx == cliutil.RunContextHost {
-		if report.Summary.Passed != 12 {
-			t.Errorf("expected 12 passed on host, got %d", report.Summary.Passed)
+		if report.Summary.Passed != 11 {
+			t.Errorf("expected 11 passed on host, got %d", report.Summary.Passed)
 		}
 		if report.Summary.NotApplicable != 3 {
 			t.Errorf("expected 3 not_applicable on host, got %d", report.Summary.NotApplicable)

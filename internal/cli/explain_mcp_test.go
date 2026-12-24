@@ -177,7 +177,7 @@ func TestBuildMCPExplainReport_IncludesResponseInjectionScope(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			report, err := buildMCPExplainReport(cfg, "code-assistant", []byte(tt.input))
 			if err != nil {
 				t.Fatalf("buildMCPExplainReport: %v", err)
@@ -319,6 +319,7 @@ func TestExplainMCPResponseCmd_TextAndJSON(t *testing.T) {
 			wantOut: []string{"ERROR"},
 		},
 	}
+	optedInConfig := writeConfig(t, "prompt_injection_detection:\n  enabled: true\n")
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			cmd := explainMCPResponseCmd()
@@ -326,7 +327,7 @@ func TestExplainMCPResponseCmd_TextAndJSON(t *testing.T) {
 			cmd.SetOut(&out)
 			cmd.SetErr(&out)
 			cmd.SetIn(strings.NewReader(tc.stdin))
-			cmd.SetArgs(tc.args)
+			cmd.SetArgs(append([]string{"--config", optedInConfig}, tc.args...))
 			err := cmd.Execute()
 			if (err != nil) != tc.wantErr {
 				t.Fatalf("err=%v wantErr=%v; out=%s", err, tc.wantErr, out.String())
@@ -352,7 +353,7 @@ func TestExplainMCPResponseBlockUsesResponseSentinel(t *testing.T) {
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 	cmd.SetIn(strings.NewReader(payload))
-	cmd.SetArgs([]string{"--server-name", "api.vendor.example"})
+	cmd.SetArgs([]string{"--config", writeConfig(t, "prompt_injection_detection:\n  enabled: true\n"), "--server-name", "api.vendor.example"})
 
 	err := cmd.Execute()
 	if err == nil {

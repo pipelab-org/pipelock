@@ -2548,8 +2548,8 @@ func TestDemoCmd_Basic(t *testing.T) {
 		t.Fatal(err)
 	}
 	output := buf.String()
-	if !strings.Contains(output, "7/7 attacks blocked") {
-		t.Errorf("expected all 7 attacks blocked, got: %s", output)
+	if !strings.Contains(output, "4/4 attacks blocked") {
+		t.Errorf("expected all 4 attacks blocked, got: %s", output)
 	}
 }
 

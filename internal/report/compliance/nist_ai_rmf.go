@@ -15,7 +15,7 @@ func NISTAIRMF() Framework {
 		ID:             frameworkNISTAIRMF,
 		Name:           "NIST AI RMF",
 		Version:        "1.0",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://www.nist.gov/itl/ai-risk-management-framework",
 		Controls: []ControlMapping{
 			{
@@ -56,11 +56,12 @@ func NISTAIRMF() Framework {
 				Evidence: "Class-preserving redaction protects PII/PHI in provider payloads; DLP, request-body scanning, and address/seed-phrase detectors prevent inadvertent disclosure to upstream models.",
 			},
 			{
-				ID:       "GENAI_INTEGRITY",
-				Name:     "Generative AI: Information Integrity",
-				Status:   StatusCovered,
-				Features: []string{featureResponseScanning, featureMCPToolScanning, featureBrowserShield, featureMCPSessionBinding, featureToolChainDetection},
-				Evidence: "Response scanning catches prompt injection in tool results; MCP tool scanning + session binding detect poisoned descriptions and rug-pull drift; browser shield strips DOM traps from fetched pages.",
+				ID:         "GENAI_INTEGRITY",
+				Name:       "Generative AI: Information Integrity",
+				Status:     StatusPartial,
+				Features:   []string{featureResponseScanning, featureMCPToolScanning, featureBrowserShield, featureMCPSessionBinding, featureToolChainDetection},
+				Evidence:   "MCP tool scanning and session binding detect rug-pull drift; response scanning runs any wording rules that are on.",
+				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 			{
 				ID:         "GENAI_PROVENANCE",

@@ -9,7 +9,7 @@ func OWASPMCPTop10() Framework {
 		ID:             frameworkOWASPMCPTop10,
 		Name:           "OWASP MCP Top 10",
 		Version:        "2025",
-		MappingVersion: 1,
+		MappingVersion: 2,
 		URL:            "https://owasp.org/www-project-mcp-top-10/",
 		Controls: []ControlMapping{
 			{
@@ -48,11 +48,12 @@ func OWASPMCPTop10() Framework {
 				Evidence: "Tool policy blocks dangerous tool calls, sandbox contains subprocess execution.",
 			},
 			{
-				ID:       "MCP06",
-				Name:     "Prompt Injection via Contextual Payloads",
-				Status:   StatusCovered,
-				Features: []string{featureResponseScanning, featureMCPInputScanning},
-				Evidence: "Bidirectional MCP scanning with 6-pass normalization detects injection in responses and tool args.",
+				ID:         "MCP06",
+				Name:       "Prompt Injection via Contextual Payloads",
+				Status:     StatusPartial,
+				Features:   []string{featureResponseScanning, featureMCPInputScanning},
+				Evidence:   "Bidirectional MCP scanning runs secret checks and any wording rules that are on over responses and tool args.",
+				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 			{
 				ID:         "MCP07",
@@ -78,11 +79,12 @@ func OWASPMCPTop10() Framework {
 				Limitation: "Org-wide registry and approval workflow for MCP servers is not enforced by the proxy.",
 			},
 			{
-				ID:       "MCP10",
-				Name:     "Context Injection & Over-Sharing",
-				Status:   StatusCovered,
-				Features: []string{featureResponseScanning, featureMCPInputScanning, featureFlightRecorder},
-				Evidence: "Bidirectional scanning detects context injection, flight recorder provides forensic evidence.",
+				ID:         "MCP10",
+				Name:       "Context Injection & Over-Sharing",
+				Status:     StatusPartial,
+				Features:   []string{featureResponseScanning, featureMCPInputScanning, featureFlightRecorder},
+				Evidence:   "Bidirectional secret scanning limits what shared context can leak; flight recorder provides forensic evidence.",
+				Limitation: "Prompt injection is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 		},
 	}

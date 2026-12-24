@@ -328,6 +328,7 @@ func TestReplayResponseVerdict(t *testing.T) {
 	cfg.ResponseScanning.Action = config.ActionBlock
 
 	sc := newTestScanner(t, func(c *config.Config) {
+		configtest.EnableBuiltInLanguageRules(c)
 		c.ResponseScanning.Enabled = true
 		c.ResponseScanning.Action = config.ActionBlock
 	})

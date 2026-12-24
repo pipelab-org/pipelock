@@ -692,6 +692,8 @@ func TestTestCmd_CleanAllowlistDenialsAreSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Run every vector so only the allowlist skips anything.
+	configtest.EnableBuiltInLanguageRules(cfg)
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 
@@ -906,5 +908,21 @@ func TestTestCmd_AuditSuggestedEntropy(t *testing.T) {
 				t.Fatal("path entropy vector missing")
 			}
 		})
+	}
+}
+
+// Wording vectors run only when their rules do; skipping them is not a gap.
+func TestTestCmd_OptionalWordingVectors(t *testing.T) {
+	optedIn := configtest.Defaults()
+	for _, v := range buildTestVectors(nil) {
+		if !v.BuiltInPhrase && !v.NeedsWording {
+			continue
+		}
+		if optionalWordingSkip(config.Defaults(), v) == "" {
+			t.Errorf("%s runs with the built-in rules off", v.Name)
+		}
+		if reason := optionalWordingSkip(optedIn, v); reason != "" {
+			t.Errorf("%s skipped when opted in: %s", v.Name, reason)
+		}
 	}
 }
