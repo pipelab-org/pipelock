@@ -2933,7 +2933,7 @@ func TestMCPV3SandboxTimeoutReplyStopsAtDrainDeadline(t *testing.T) {
 		if !errors.Is(err, transport.ErrResponseTimeout) {
 			t.Fatalf("sandbox timeout returned %v", err)
 		}
-	case <-ctx.Done():
+	case <-time.After(testwait.Deadline(8 * time.Second)):
 		_ = output.Close()
 		select {
 		case err := <-done:
