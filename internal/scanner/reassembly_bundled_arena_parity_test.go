@@ -55,7 +55,7 @@ func newBundledShapeTestScanner(t *testing.T) *Scanner {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, testBundledShapePatterns()...)
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 	return sc
 }

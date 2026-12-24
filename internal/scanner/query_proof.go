@@ -26,7 +26,7 @@ func (s *Scanner) queryProof(raw string, values []string, m *decodingMemo, coreO
 	if m.inert == nil || m.inert.c.s != s {
 		m.inert = s.newInertVerdicts(raw, false, m.shared)
 	}
-	if m.inert == nil || len(raw) >= inertSegmentTextLimit {
+	if m.inert == nil || m.inert.c.plan.canaries != nil || len(raw) >= inertSegmentTextLimit {
 		return false
 	}
 	c := m.inert.c
