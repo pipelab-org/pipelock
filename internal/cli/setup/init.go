@@ -163,8 +163,9 @@ Examples:
   pipelock init --inspect-https
 
 --inspect-https also lets Pipelock check what is inside HTTPS requests. It
-creates a certificate authority beside the config. Only programs you start with
-pipelock exec trust it; the system trust store is not changed.`,
+creates a certificate authority beside the config. pipelock exec offers it to the
+program it starts, and a program that ignores that setting may fail to open HTTPS
+sites. The system trust store is not changed.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, initOptions{
@@ -334,11 +335,16 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
 			}
 			if opts.inspectHTTPS {
-				if err := ensureInitCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath); err != nil {
+				if err := createInitCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath); err != nil {
 					return cliutil.ExitCodeError(initExitError, fmt.Errorf("preparing HTTPS inspection: %w", err))
 				}
 			}
 			if err := writeConfig(cfg, configPath, opts.preset); err != nil {
+				if opts.inspectHTTPS {
+					// This run created it, so a failed setup must not leave it
+					// behind to block the next attempt.
+					err = errors.Join(err, os.RemoveAll(filepath.Dir(cfg.TLSInterception.CACertPath)))
+				}
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("writing config: %w", err))
 			}
 			result.Setup.Written = true

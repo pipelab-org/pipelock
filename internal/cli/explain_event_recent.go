@@ -54,7 +54,8 @@ type recentEventsReport struct {
 	SkippedLines int           `json:"skipped_lines,omitempty"`
 	// AllowedNotLogged is set when the config leaves allowed requests out of
 	// the log, so a missing request says nothing about routing.
-	AllowedNotLogged bool `json:"allowed_not_logged,omitempty"`
+	AllowedNotLogged bool   `json:"allowed_not_logged,omitempty"`
+	Note             string `json:"note,omitempty"`
 }
 
 // recentRequest holds the raw audit lines of one request until the scan ends.
@@ -347,6 +348,7 @@ type recentEventsOptions struct {
 	blockedOnly bool
 	jsonOutput  bool
 	allowedOff  bool
+	note        string
 	sanitizer   explainEventSanitizer
 }
 
@@ -357,7 +359,7 @@ func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
 	}
 	report := recentEventsReport{
 		ConfigFile: opts.configLabel, AuditLog: opts.logPath, Version: cliutil.Version,
-		BlockedOnly: opts.blockedOnly, Events: events, SkippedLines: skipped, AllowedNotLogged: opts.allowedOff,
+		BlockedOnly: opts.blockedOnly, Events: events, SkippedLines: skipped, AllowedNotLogged: opts.allowedOff, Note: opts.note,
 	}
 	if opts.jsonOutput {
 		enc := json.NewEncoder(cmd.OutOrStdout())
@@ -407,9 +409,9 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg string,
 		switch {
 		case report.BlockedOnly:
 		case report.AllowedNotLogged:
-			_, _ = fmt.Fprintln(w, "This config does not record allowed requests, so the list cannot show whether your agent is connected.")
+			_, _ = fmt.Fprintln(w, "This config does not record allowed requests, so the list cannot show them.")
 		default:
-			_, _ = fmt.Fprintln(w, "If your agent has already made web requests, they did not go through this Pipelock.")
+			_, _ = fmt.Fprintln(w, "If your agent has already made web requests, do not assume Pipelock checked them.")
 			_, _ = fmt.Fprintf(w, "To send a program's traffic through it:  pipelock exec%s -- YOUR-AGENT\n", configArg)
 		}
 	} else {
@@ -427,6 +429,9 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg string,
 			_, _ = fmt.Fprintln(w, "This config does not record allowed requests.")
 		}
 		_, _ = fmt.Fprintln(w, "This list covers web requests that went through Pipelock. Some MCP tool calls have no id and are not listed.")
+	}
+	if report.Note != "" {
+		_, _ = fmt.Fprintf(w, "note: %s\n", terminalDisplay(report.Note))
 	}
 	if report.SkippedLines > 0 {
 		_, _ = fmt.Fprintf(w, "note: %d malformed audit log line(s) skipped\n", report.SkippedLines)

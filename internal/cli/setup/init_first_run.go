@@ -16,7 +16,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/launchcontract"
 )
 
 const (
@@ -24,37 +23,40 @@ const (
 	initCAValidity = 10 * 365 * 24 * time.Hour
 )
 
+// initCADir is created by init and used for nothing else.
+const initCADir = "pipelock-ca"
+
 // initCAPaths places the certificate authority beside the generated config, so
 // this setup never shares or replaces a CA another Pipelock already uses.
 func initCAPaths(configPath string) (certPath, keyPath string) {
-	dir := filepath.Join(filepath.Dir(configPath), "tls")
+	dir := filepath.Join(filepath.Dir(configPath), initCADir)
 	return filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
 }
 
-// ensureInitCA creates the CA, or reuses a complete, loadable pair. A partial
-// or unreadable pair is an error: replacing it would break clients that already
-// trust the old certificate.
-func ensureInitCA(certPath, keyPath string) error {
-	_, certErr := os.Stat(certPath)
-	_, keyErr := os.Stat(keyPath)
-	if !errors.Is(certErr, fs.ErrNotExist) || !errors.Is(keyErr, fs.ErrNotExist) {
-		if _, _, err := certgen.LoadCA(certPath, keyPath); err != nil {
-			return fmt.Errorf("existing certificate authority in %s cannot be used; move that folder aside and run init again: %w", filepath.Dir(certPath), err)
+// createInitCA makes a new CA in a directory that must not exist yet. The
+// config may sit in a project folder whose contents came from someone else, and
+// adopting a CA found there would make the agent trust a key they hold. Nor is
+// one replaced: the operator may still need it. Mkdir refuses files, symlinks
+// and directories alike, so nothing already in place is read or followed.
+func createInitCA(certPath, keyPath string) error {
+	dir := filepath.Dir(certPath)
+	if err := os.MkdirAll(filepath.Dir(dir), 0o750); err != nil {
+		return fmt.Errorf("creating directory %s: %w", filepath.Dir(dir), err)
+	}
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		if errors.Is(err, fs.ErrExist) {
+			return fmt.Errorf("%s already exists, and init does not reuse or replace a certificate authority; move it aside and run init again, or name its files under tls_interception in a config you write", dir)
 		}
-		data, err := os.ReadFile(filepath.Clean(certPath))
-		if err == nil {
-			err = launchcontract.ValidateCA(data, time.Now())
-		}
-		if err != nil {
-			return fmt.Errorf("existing certificate authority %s cannot be used by pipelock exec; move its folder aside and run init again: %w", certPath, err)
-		}
-		return nil
+		return fmt.Errorf("creating directory %s: %w", dir, err)
 	}
 	ca, key, _, err := certgen.GenerateCA(initCAOrg, initCAValidity)
-	if err != nil {
-		return fmt.Errorf("generate certificate authority: %w", err)
+	if err == nil {
+		err = certgen.SaveCA(certPath, keyPath, ca, key)
 	}
-	return certgen.SaveCA(certPath, keyPath, ca, key)
+	if err != nil {
+		return errors.Join(fmt.Errorf("create certificate authority: %w", err), os.RemoveAll(dir))
+	}
+	return nil
 }
 
 // printInitCoverage states what the config checks and what it does not, from
@@ -72,9 +74,9 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 	p("    Data sent      %s", initScanPhrase(cfg, cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action))
 	p("    Data received  %s", initScanPhrase(cfg, cfg.ResponseScanning.Enabled, cfg.ResponseScanning.Action))
 	if exempt := len(cfg.TLSInterception.PassthroughDomains); cfg.TLSInterception.Enabled && exempt > 0 {
-		p("    HTTPS sites    same checks as above, except %d site(s) this config exempts", exempt)
+		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate, except %d site(s) this config exempts", exempt)
 	} else if cfg.TLSInterception.Enabled {
-		p("    HTTPS sites    same checks as above")
+		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate")
 	} else {
 		p("    HTTPS sites    ONLY THE SITE NAME is checked. Most sites use HTTPS, and what is sent to or")
 		p("                   received from them is NOT checked.")
@@ -137,9 +139,7 @@ func printInitNextSteps(w io.Writer, result *initResult, cfg *config.Config) {
 	p("       pipelock exec --config %s -- YOUR-AGENT", pathArg)
 	p("  3. See what your agent did and what was stopped, now or later:")
 	p("       pipelock explain event%s", lookupArg)
-	if cfg.Logging.IncludeAllowed {
-		p("     If a web request is missing from that list, it did not go through this Pipelock.")
-	}
+	p("     If you cannot find a web request there, do not assume Pipelock checked it.")
 	p("")
 	p("Checks of the setup itself (these do not prove a real client is routed):")
 	p("  pipelock check --config %s --url %s", pathArg, initCommandQuote(initCanaryURL(cfg), runtime.GOOS))

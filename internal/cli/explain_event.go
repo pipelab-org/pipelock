@@ -193,9 +193,16 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if limit < 1 || limit > recentEventsMaxLimit {
 				return fmt.Errorf("--limit must be between 1 and %d", recentEventsMaxLimit)
 			}
+			var redactionNote string
 			resolved, err := resolveInspectionConfig(configFile)
 			if err != nil {
-				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				if auditLog == "" || receiptOut != "" {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				}
+				// The user named the log, so the config supplies only extra
+				// redaction rules. Continue, and say those are missing.
+				redactionNote = fmt.Sprintf("only the built-in redaction rules were applied to this log: %v", err)
+				resolved = ""
 			}
 			cfg, cfgLabel, err := explainLoadConfig(resolved)
 			if err != nil {
@@ -213,7 +220,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			if len(args) == 0 {
 				return runRecentEvents(cmd, recentEventsOptions{
 					logPath: logPath, configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
-					limit: limit, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, sanitizer: sanitizer,
+					limit: limit, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
 				})
 			}
 			lookup, err := lookupExplainEvent(logPath, args[0], sanitizer)
@@ -229,6 +236,9 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			report.Version = cliutil.Version
 			if lookup.skippedLines > 0 {
 				report.Notes = append(report.Notes, fmt.Sprintf("%d malformed audit log line(s) skipped", lookup.skippedLines))
+			}
+			if redactionNote != "" {
+				report.Notes = append(report.Notes, redactionNote)
 			}
 			report.Summary = explainEventPlainSummary(report)
 			report.NotSent = explainEventNotSent(report)

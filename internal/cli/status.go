@@ -269,7 +269,7 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 		return nil, "none recorded; this config does not record allowed requests"
 	}
 	if len(events) == 0 {
-		return nil, "none recorded; no web request has gone through Pipelock with this config"
+		return nil, "none recorded in this config's audit log"
 	}
 	return &events[0], ""
 }

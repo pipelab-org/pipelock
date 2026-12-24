@@ -138,7 +138,7 @@ pipelock exec --config ./pipelock.yaml -- YOUR-AGENT
 pipelock explain event --config ./pipelock.yaml
 ```
 
-By default Pipelock checks only the site name on HTTPS connections, not what is sent or received inside them. `pipelock init --inspect-https` turns on content checks. It creates a certificate authority beside the config, and only programs started with `pipelock exec` trust it. Your system trust store isn't changed.
+By default Pipelock checks only the site name on HTTPS connections, not what is sent or received inside them. `pipelock init --inspect-https` turns on content checks. It creates a certificate authority beside the config, and `pipelock exec` offers it to the program it starts. A program that ignores that setting may fail to open HTTPS sites. Your system trust store isn't changed.
 
 <details>
 <summary>Other install methods</summary>

@@ -152,7 +152,7 @@ func TestExplainEventRecent_EmptyIsNotHealthy(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if !strings.Contains(out, "none recorded") || !strings.Contains(out, "did not go through this Pipelock") {
+	if !strings.Contains(out, "none recorded") || !strings.Contains(out, "do not assume Pipelock checked them") {
 		t.Fatalf("empty log output:\n%s", out)
 	}
 }
@@ -177,7 +177,7 @@ func TestRecentActivity_AllowedRequestsNotLogged(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(out, "does not record allowed requests") || strings.Contains(out, "did not go through") || strings.Contains(out, "has gone through") {
+		if !strings.Contains(out, "does not record allowed requests") || strings.Contains(out, "do not assume") {
 			t.Errorf("claimed routing from a log that omits allowed requests:\n%s", out)
 		}
 	}
@@ -449,7 +449,7 @@ func TestReadOnlyCommandsDescribeSavedConfig(t *testing.T) {
 	if err := os.WriteFile(fx.logPath, nil, 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := runStatusCmd(t); err != nil || !strings.Contains(out, "no web request has gone through") {
+	if out, err := runStatusCmd(t); err != nil || !strings.Contains(out, "none recorded") {
 		t.Fatalf("status with an empty log: %v\n%s", err, out)
 	}
 
@@ -460,5 +460,15 @@ func TestReadOnlyCommandsDescribeSavedConfig(t *testing.T) {
 	}
 	if out, err := runExplainCmd(t, "event"); err == nil {
 		t.Fatalf("explain event hid an unusable saved config:\n%s", out)
+	}
+	// Naming the log is enough to read it, with a notice about the config.
+	log := writeAuditLines(t, recentBlockedLine)
+	for _, args := range [][]string{{"event", "--log", log}, {"event", "req-no", "--log", log}, {"event", "--json", "--log", log}, {"event", "req-no", "--json", "--log", log}} {
+		if out, err := runExplainCmd(t, args...); err != nil || !strings.Contains(out, "AWS Access ID") || !strings.Contains(out, "only the built-in redaction rules were applied to this log: cannot be read") {
+			t.Fatalf("%v: %v\n%s", args, err, out)
+		}
+	}
+	if out, err := runExplainCmd(t, "event", "req-no", "--log", log, "--save-receipt", filepath.Join(t.TempDir(), "x")); err == nil {
+		t.Fatalf("exported a receipt without the config that names the recorder:\n%s", out)
 	}
 }

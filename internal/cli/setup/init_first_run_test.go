@@ -159,25 +159,6 @@ func TestInitExplainStepNamesConfigWhenLookupWouldNotFindIt(t *testing.T) {
 	}
 }
 
-func TestInitInspectHTTPSRefusesExpiredCA(t *testing.T) {
-	dir := t.TempDir()
-	configPath := filepath.Join(dir, "pipelock.yaml")
-	certPath, keyPath := initCAPaths(configPath)
-	ca, key, _, err := certgen.GenerateCA("Old", time.Nanosecond)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := certgen.SaveCA(certPath, keyPath, ca, key); err != nil {
-		t.Fatal(err)
-	}
-	if out, err := runFirstRunInit(t, configPath, "--inspect-https"); err == nil {
-		t.Fatalf("reused an expired CA that pipelock exec would reject:\n%s", out)
-	}
-	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("a refused setup wrote a config: %v", err)
-	}
-}
-
 func TestInitCoverageUnknownWhenRetainedConfigDoesNotLoad(t *testing.T) {
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 	if err := os.WriteFile(configPath, []byte("mode: [broken\n"), 0o600); err != nil {
@@ -276,11 +257,11 @@ func TestInitCoverageFollowsConfig(t *testing.T) {
 	}
 }
 
-func TestInitInspectHTTPSCreatesAndReusesCA(t *testing.T) {
+func TestInitInspectHTTPSCreatesCA(t *testing.T) {
 	dir := t.TempDir()
 	configPath := filepath.Join(dir, "pipelock.yaml")
-	certPath := filepath.Join(dir, "tls", "ca.pem")
-	keyPath := filepath.Join(dir, "tls", "ca-key.pem")
+	certPath := filepath.Join(dir, initCADir, "ca.pem")
+	keyPath := filepath.Join(dir, initCADir, "ca-key.pem")
 
 	out, err := runFirstRunInit(t, configPath, "--inspect-https")
 	if err != nil {
@@ -312,91 +293,107 @@ func TestInitInspectHTTPSCreatesAndReusesCA(t *testing.T) {
 	if !strings.Contains(out, "same checks as above") {
 		t.Errorf("coverage does not report HTTPS inspection\n%s", out)
 	}
-
-	cert, key := readFirstRunFile(t, certPath), readFirstRunFile(t, keyPath)
-	out, err = runFirstRunInit(t, configPath, "--inspect-https", "--force")
-	if err != nil {
-		t.Fatalf("rerun: %v\n%s", err, out)
-	}
-	if !bytes.Equal(cert, readFirstRunFile(t, certPath)) || !bytes.Equal(key, readFirstRunFile(t, keyPath)) {
-		t.Error("rerun replaced a CA that clients may already trust")
-	}
 }
 
-func TestInitInspectHTTPSUnusableCA(t *testing.T) {
-	// A real pair to take halves from, and a second to build a mismatch.
-	newPair := func(t *testing.T) (cert, key []byte) {
+// The config may be written into a folder whose contents came from someone else.
+// A CA found there must never become one the launched agent trusts, whatever
+// form it takes, and must be left as it was.
+func TestInitInspectHTTPSNeverAdoptsAnExistingCA(t *testing.T) {
+	plantPair := func(t *testing.T, dir string) {
 		t.Helper()
-		dir := t.TempDir()
-		certPath, keyPath := filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem")
-		if err := ensureInitCA(certPath, keyPath); err != nil {
+		ca, key, _, err := certgen.GenerateCA("Planted", time.Hour)
+		if err != nil {
 			t.Fatal(err)
 		}
-		return readFirstRunFile(t, certPath), readFirstRunFile(t, keyPath)
+		if err := certgen.SaveCA(filepath.Join(dir, "ca.pem"), filepath.Join(dir, "ca-key.pem"), ca, key); err != nil {
+			t.Fatal(err)
+		}
 	}
-	cert, key := newPair(t)
-	_, otherKey := newPair(t)
-	garbage := []byte("not a certificate")
-
 	for _, tc := range []struct {
-		name      string
-		cert, key []byte // nil means the file is absent
+		name  string
+		plant func(t *testing.T, caDir string)
 	}{
-		{name: "cert only", cert: cert},
-		{name: "key only", key: key},
-		{name: "garbage pair", cert: garbage, key: garbage},
-		{name: "mismatched pair", cert: cert, key: otherKey},
+		{"valid private pair", plantPair},
+		{"empty directory", func(t *testing.T, caDir string) {
+			if err := os.Mkdir(caDir, 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"symlink to a valid pair", func(t *testing.T, caDir string) {
+			elsewhere := t.TempDir()
+			plantPair(t, elsewhere)
+			if err := os.Symlink(elsewhere, caDir); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+		}},
+		{"dangling symlink", func(t *testing.T, caDir string) {
+			if err := os.Symlink(filepath.Join(t.TempDir(), "missing"), caDir); err != nil {
+				t.Skipf("symlink: %v", err)
+			}
+		}},
+		{"plain file", func(t *testing.T, caDir string) {
+			if err := os.WriteFile(caDir, []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
 	} {
-		for _, existing := range []bool{false, true} {
+		for _, force := range []bool{false, true} {
 			name := tc.name
-			if existing {
+			if force {
 				name += " with --force over a config"
 			}
 			t.Run(name, func(t *testing.T) {
 				dir := t.TempDir()
 				configPath := filepath.Join(dir, "pipelock.yaml")
-				certPath := filepath.Join(dir, "tls", "ca.pem")
-				keyPath := filepath.Join(dir, "tls", "ca-key.pem")
-				if err := os.MkdirAll(filepath.Dir(certPath), 0o750); err != nil {
-					t.Fatal(err)
-				}
-				leftovers := map[string][]byte{certPath: tc.cert, keyPath: tc.key}
-				for path, data := range leftovers {
-					if data != nil {
-						if err := os.WriteFile(path, data, 0o600); err != nil {
-							t.Fatal(err)
-						}
-					}
-				}
+				tc.plant(t, filepath.Join(dir, initCADir))
 				previous := []byte("mode: balanced\n")
-				extra := []string{"--inspect-https"}
-				if existing {
+				args := []string{"--inspect-https"}
+				if force {
 					if err := os.WriteFile(configPath, previous, 0o600); err != nil {
 						t.Fatal(err)
 					}
-					extra = append(extra, "--force")
+					args = append(args, "--force")
 				}
-
-				out, err := runFirstRunInit(t, configPath, extra...)
-				if err == nil || !strings.Contains(err.Error(), "existing certificate authority") {
-					t.Fatalf("error = %v, want the unusable CA to be refused\n%s", err, out)
+				before, statErr := os.ReadFile(filepath.Clean(filepath.Join(dir, initCADir, "ca.pem")))
+				out, err := runFirstRunInit(t, configPath, args...)
+				if err == nil || !strings.Contains(err.Error(), "does not reuse or replace") {
+					t.Fatalf("err = %v, want refusal\n%s", err, out)
 				}
-				if existing {
+				if force {
 					if !bytes.Equal(previous, readFirstRunFile(t, configPath)) {
-						t.Error("existing config changed despite the error")
+						t.Error("the refused setup changed the existing config")
 					}
-				} else {
-					assertAbsent(t, configPath)
+				} else if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("the refused setup wrote a config: %v", err)
 				}
-				for path, data := range leftovers {
-					if data == nil {
-						assertAbsent(t, path)
-					} else if !bytes.Equal(data, readFirstRunFile(t, path)) {
-						t.Errorf("%s was overwritten", path)
-					}
+				after, afterErr := os.ReadFile(filepath.Clean(filepath.Join(dir, initCADir, "ca.pem")))
+				if !bytes.Equal(before, after) || (statErr == nil) != (afterErr == nil) {
+					t.Error("the refused setup changed what was there")
 				}
 			})
 		}
+	}
+}
+
+// A setup that fails after creating its own CA must not block the next try.
+func TestInitInspectHTTPSFailedWriteLeavesNoCA(t *testing.T) {
+	dir := t.TempDir()
+	configPath := filepath.Join(dir, "pipelock.yaml")
+	auditPath := filepath.Join(dir, initAuditLogFile)
+	if err := os.Mkdir(auditPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runFirstRunInit(t, configPath, "--inspect-https"); err == nil {
+		t.Fatalf("init accepted a directory as its audit log:\n%s", out)
+	}
+	if _, err := os.Lstat(filepath.Join(dir, initCADir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("a failed setup left its CA behind: %v", err)
+	}
+	if err := os.Remove(auditPath); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := runFirstRunInit(t, configPath, "--inspect-https"); err != nil {
+		t.Fatalf("retry: %v\n%s", err, out)
 	}
 }
 
@@ -460,7 +457,7 @@ func TestInitWithoutInspectHTTPSCreatesNoCA(t *testing.T) {
 			if cfg.TLSInterception.Enabled {
 				t.Error("tls_interception.enabled = true without --inspect-https")
 			}
-			assertAbsent(t, filepath.Join(dir, "tls"))
+			assertAbsent(t, filepath.Join(dir, initCADir))
 		})
 	}
 }
@@ -484,7 +481,7 @@ func TestInitInspectHTTPSStaysInTheOutputDirectory(t *testing.T) {
 		t.Errorf("init wrote outside the output directory: %q", got)
 	}
 	got := filesUnder(t, outDir)
-	for _, want := range []string{"pipelock.yaml", "tls/ca.pem", "tls/ca-key.pem"} {
+	for _, want := range []string{"pipelock.yaml", initCADir + "/ca.pem", initCADir + "/ca-key.pem"} {
 		if !slices.Contains(got, want) {
 			t.Errorf("files = %q, want %q", got, want)
 		}
