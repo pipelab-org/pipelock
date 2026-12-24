@@ -14,11 +14,13 @@ import (
 	"reflect"
 	"regexp"
 	"regexp/syntax"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
 	"sync"
 	"testing"
+	"weak"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
@@ -295,17 +297,17 @@ func TestResponseScreenIgnoresStaleSteps(t *testing.T) {
 	screen := newResponseScreen(sets)
 	text := "kilo lima notes\n" + strings.Repeat("The queue is empty now.\n", 200)
 	first := text[:responseChunkEnd(text)]
-	restart := func(lane *responseScreenLane) (before, after *responseScreenStates) {
+	restart := func(lane *responseScreenLane) (before *responseScreenStates) {
 		before = lane.states()
 		lane.mu.Lock()
 		defer lane.mu.Unlock()
-		return before, lane.renew()
+		lane.renew()
+		return before
 	}
 
 	work := &responseScreenWork{screen: screen, steps: 1 << 20}
 	chunk, _ := work.memo.id(first, false)
-	before, after := restart(screen.exactLane(0))
-	work.memo.exact = map[responseExactKey]responseExactStep{{chunk: chunk}: {from: before, states: after}}
+	work.memo.keepExact(responseExactKey{chunk: chunk}, restart(screen.exactLane(0)), 0)
 	if work.exactlyEmpty(0, text, false, false) {
 		t.Fatal("an exact walk took a step from an earlier generation")
 	}
@@ -313,12 +315,48 @@ func TestResponseScreenIgnoresStaleSteps(t *testing.T) {
 	work = &responseScreenWork{screen: screen, steps: 1 << 20}
 	chunk, _ = work.memo.id(first, false)
 	for i, lane := range screen.lanes {
-		work.memo.states[i], _ = restart(lane)
+		work.memo.states[i] = restart(lane)
 	}
 	work.memo.steps = map[responseChunkKey]responseChunkStep{{chunk: chunk}: {}}
 	if verdict := work.verdict(text, false); verdict.screen == nil || !slices.Contains(verdict.open, 0) {
 		t.Fatalf("a walk took a step from an earlier generation: open = %v", verdict.open)
 	}
+}
+
+// A long text can fill the lane of an entry many times. The scan's notes must not
+// keep the states of every time alive until it ends.
+func TestResponseScreenReleasesFullExactLanes(t *testing.T) {
+	sets, _ := screenTestSets([]string{"kilo .{0,60}lima"})
+	screen := newResponseScreen(sets)
+	screen.exactLimit = 16 << 10
+	lane := screen.exactLane(0)
+	rnd := rand.New(rand.NewSource(3)) // #nosec G404 -- a repeatable corpus.
+	work := &responseScreenWork{screen: screen, steps: 1 << 20}
+	seen := make(map[weak.Pointer[responseScreenStates]]struct{})
+	for range 60 {
+		var b strings.Builder
+		for b.Len() < 2*responseChunkMinText {
+			b.WriteString([]string{"kilo ", "queue ", "row ", "a "}[rnd.Intn(4)])
+		}
+		if !work.exactlyEmpty(0, b.String(), false, false) {
+			t.Fatal("an ordinary text was not proved")
+		}
+		seen[weak.Make(lane.states())] = struct{}{}
+	}
+	runtime.GC()
+	live := 0
+	for states := range seen {
+		if states.Value() != nil {
+			live++
+		}
+	}
+	if len(seen) < 10 || live > 2 {
+		t.Fatalf("%d of %d generations are alive", live, len(seen))
+	}
+	if len(work.memo.exact) == 0 {
+		t.Fatal("nothing was remembered")
+	}
+	runtime.KeepAlive(work)
 }
 
 // The spaced form can hold the only match. A later view that reuses every

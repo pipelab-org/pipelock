@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"crypto/sha256"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -239,8 +240,13 @@ type responseChunkMemo struct {
 	chunks map[string]uint32 // each distinct chunk is kept once
 	states [responseScreenLanes]*responseScreenStates
 	steps  map[responseChunkKey]responseChunkStep
-	exact  map[responseExactKey]responseExactStep
 	bytes  int
+
+	// exact holds where the walks of single entries went, in the generation of
+	// their lane that lanes names. Steps of an earlier one would keep it alive,
+	// and a long text may fill a lane many times.
+	exact map[responseExactKey]uint32
+	lanes map[uint16]*responseScreenStates
 }
 
 type responseChunkKey struct {
@@ -284,13 +290,6 @@ type responseExactKey struct {
 	entry  uint16
 	spaced bool
 	row    uint32
-}
-
-// A responseExactStep names its generation of states, since a lane that filled
-// up reuses the same rows for other states.
-type responseExactStep struct {
-	from, states *responseScreenStates
-	row          uint32
 }
 
 const (
@@ -381,6 +380,20 @@ func (w *responseScreenWork) chunk(run *responseScreenRun, text string, remember
 	return run.report.merge(&part.report)
 }
 
+// keepExact remembers where a walk of one entry went within a generation of states.
+func (m *responseChunkMemo) keepExact(key responseExactKey, states *responseScreenStates, row uint32) {
+	if m.exact == nil {
+		m.exact, m.lanes = make(map[responseExactKey]uint32), make(map[uint16]*responseScreenStates)
+	}
+	if m.lanes[key.entry] != states {
+		maps.DeleteFunc(m.exact, func(old responseExactKey, _ uint32) bool { return old.entry == key.entry })
+		m.lanes[key.entry] = states
+	}
+	if len(m.exact) < responseChunkMaxSteps {
+		m.exact[key] = row
+	}
+}
+
 // exactlyEmpty walks text through the automaton of an entry's unrelaxed
 // expressions and reports whether that proves them absent from its normalized
 // or spaced form.
@@ -402,17 +415,14 @@ func (w *responseScreenWork) exactlyEmpty(id uint16, text string, spaced, lastin
 		chunk, known := memo.id(rest[:n], lasting)
 		key := responseExactKey{chunk: chunk, entry: id, spaced: spaced, row: walk.row}
 		from := walk.states
-		if step, ok := memo.exact[key]; known && ok && step.from == from {
-			walk.states, walk.row = step.states, step.row
+		if row, ok := memo.exact[key]; known && ok && memo.lanes[id] == from {
+			walk.row = row
 		} else {
 			if !walk.normalized(rest[:n], spaced) {
 				return false
 			}
-			if memo.exact == nil {
-				memo.exact = make(map[responseExactKey]responseExactStep)
-			}
-			if known && len(memo.exact) < responseChunkMaxSteps {
-				memo.exact[key] = responseExactStep{from: from, states: walk.states, row: walk.row}
+			if known && walk.states == from {
+				memo.keepExact(key, from, walk.row)
 			}
 		}
 		rest = rest[n:]

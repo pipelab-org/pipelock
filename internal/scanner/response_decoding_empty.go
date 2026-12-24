@@ -27,12 +27,16 @@ type injectionEmptyViews struct {
 	// known holds the views decided before. A later copy of one adds nothing,
 	// however deep it is: like the views in the queue, it was visited.
 	known map[injectionEmptyView]struct{}
+	// unread counts the views whose markup stayed, because it was taken once
+	// already in their lineage.
+	unread int
 	// unchecked counts the bytes read since the scan was last seen to go on.
 	unchecked int
 }
 
 // injectionEmptyView is a view that adds nothing. The text of its markup is taken
-// once in a lineage, so a copy that can still lose its markup is another view.
+// once in a lineage, so a copy that can still lose its markup is another view. That
+// makes a difference only if the view, or one decoded from it, has markup left.
 type injectionEmptyView struct {
 	text     string
 	stripped bool
@@ -64,24 +68,28 @@ func (e *injectionEmptyViews) addsNothing(parent, view injectionDecodeView) bool
 	return e.empty(view.childOf(parent), &work)
 }
 
-// leftOut reports that a copy of text was left out. Another one that the walk has no
-// room for is then no gap: with the first in the queue, it would be a duplicate.
-func (e *injectionEmptyViews) leftOut(text string) bool {
-	if e == nil || len(text) >= injectionEmptyMaxView {
+// leftOut reports that a copy of a view was left out. Another one that the walk has no
+// room for is then no gap: with the first in the queue, it would be a duplicate. A copy
+// that had already lost its markup says nothing about one that has not.
+func (e *injectionEmptyViews) leftOut(parent, view injectionDecodeView) bool {
+	if e == nil || len(view.text) >= injectionEmptyMaxView {
 		return false
 	}
-	_, whole := e.known[injectionEmptyView{text: text}]
-	_, stripped := e.known[injectionEmptyView{text, true}]
-	return whole || stripped
+	if _, whole := e.known[injectionEmptyView{text: view.text}]; whole {
+		return true
+	}
+	_, stripped := e.known[injectionEmptyView{view.text, true}]
+	return stripped && strings.Contains(view.childOf(parent).applied, injectionHTMLTextLabel)
 }
 
 func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
 	this := injectionEmptyView{view.text, strings.Contains(view.applied, injectionHTMLTextLabel)}
-	if _, ok := e.known[this]; ok {
+	if _, ok := e.known[injectionEmptyView{text: view.text}]; ok {
 		return true
 	}
-	if _, ok := e.known[injectionEmptyView{text: view.text}]; ok {
-		return true // with the text of its markup, too
+	if _, ok := e.known[this]; ok {
+		e.unread++
+		return true
 	}
 	if view.depth > responseDecodeMaxDepth || len(view.text) > *work || fileinspect.PrefixKind([]byte(view.text)) != "" {
 		return false
@@ -91,6 +99,10 @@ func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
 	// another label may follow, whose finding is reported under that label.
 	if !e.unmatched(view.text) {
 		return false
+	}
+	unread := e.unread
+	if this.stripped && strings.Contains(view.text, "<") {
+		e.unread++
 	}
 	// Whether a compressed carrier is read depends on the text around it, and
 	// reading one takes work that only the walk counts. So this only looks for one.
@@ -110,6 +122,7 @@ func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
 		if e.known == nil {
 			e.known = make(map[injectionEmptyView]struct{})
 		}
+		this.stripped = this.stripped && e.unread != unread
 		e.known[this] = struct{}{}
 	}
 	return true

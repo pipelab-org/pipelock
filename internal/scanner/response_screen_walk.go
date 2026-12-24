@@ -23,7 +23,8 @@ const (
 const (
 	// The lanes of a screen share one limit, because how many states each
 	// needs depends on its patterns and on the text. Once it is reached, a lane
-	// that holds a fair part of it starts over when it needs another state.
+	// that holds a fair part of it starts over when it needs another state. A scan
+	// in progress may keep one earlier generation of each lane until it ends.
 	responseScreenBytes      = 16 << 20
 	responseScreenExactBytes = 512 << 10
 	responseScreenNodeBytes  = 128 // a state's own bookkeeping

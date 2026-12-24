@@ -561,7 +561,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if duplicate {
 		return true
 	}
-	reported := viewReported(view) && !w.empty.leftOut(view.text)
+	reported := viewReported(view) && !w.empty.leftOut(parent, view)
 	// One transform of the scanned input, and HTML extraction of that
 	// transform, must not push each other out of the retained-byte
 	// budget. Charging them did: tag stripping was dropped on a page
