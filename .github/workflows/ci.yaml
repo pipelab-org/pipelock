@@ -1614,10 +1614,13 @@ jobs:
 
   # Race lane rollup for main. It does not run on pull requests, where the race
   # producers are skipped by design, so a skipped "race (1.26)" on a pull request
-  # means "not this lane's event", never "proven".
+  # means "not this lane's event", never "proven". A newer push cancels this whole
+  # run, and the rollup is skipped then: reporting it as a failure showed a red
+  # race lane on commits where no test failed. cancelled() is true only for a
+  # cancelled run, so a producer that times out still fails this gate.
   race-go126:
     needs: [security-scan, test-oss-go126, test-enterprise-go126]
-    if: ${{ always() && github.event_name == 'push' }}
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     name: race (1.26)
     timeout-minutes: 5
@@ -1721,6 +1724,9 @@ jobs:
           test "$RUNNER_ARCH" = "ARM64"
           test "$go_target" = "darwin/arm64"
 
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
       - name: Run sandbox tests (macOS seatbelt)
         run: go test -race -count=1 ./internal/sandbox/...
 
@@ -1752,6 +1758,9 @@ jobs:
           echo "Go target: $go_target"
           test "$RUNNER_ARCH" = "X64"
           test "$go_target" = "darwin/amd64"
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Run sandbox tests (macOS seatbelt)
         run: go test -race -count=1 ./internal/sandbox/...
@@ -1796,6 +1805,10 @@ jobs:
           Write-Output "Go target: $goTarget"
           if ($env:RUNNER_ARCH -ne "X64") { throw "expected X64 runner, got $env:RUNNER_ARCH" }
           if ($goTarget -ne "windows/amd64") { throw "expected windows/amd64 Go target, got $goTarget" }
+
+      - name: Download dependencies
+        shell: bash
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Verify Windows build (OSS + enterprise)
         run: |
@@ -1855,6 +1868,10 @@ jobs:
           Write-Output "Go target: $goTarget"
           if ($env:RUNNER_ARCH -ne "ARM64") { throw "expected ARM64 runner, got $env:RUNNER_ARCH" }
           if ($goTarget -ne "windows/arm64") { throw "expected windows/arm64 Go target, got $goTarget" }
+
+      - name: Download dependencies
+        shell: bash
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Verify Windows build (OSS + enterprise)
         run: |

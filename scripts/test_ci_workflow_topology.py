@@ -71,7 +71,7 @@ SKIP_CARVEOUT_CONDITION = (
 RACE_PRODUCERS = {"test-oss-go126", "test-enterprise-go126"}
 RACE_AGGREGATE = "race-go126"
 RACE_LANE_CONDITION = "${{ github.event_name == 'push' }}"
-RACE_AGGREGATE_CONDITION = "${{ always() && github.event_name == 'push' }}"
+RACE_AGGREGATE_CONDITION = "${{ !cancelled() && github.event_name == 'push' }}"
 # Concurrent-job cap per race matrix. The main race lane gets sixteen per build
 # variant, 32 of the 60-job GitHub Team limit; the Go 1.27 matrix, which runs
 # beside a pull request's own no-race lane, gets ten.

@@ -119,6 +119,18 @@ class ShardDriftTest(unittest.TestCase):
                     if step.get("name") == "Refresh weights and check the budget")
         self.assertIn('--write --ci-artifacts "$RUNNER_TEMP/timing" || exit $?', step["run"])
 
+    def test_workflow_checks_measurement_coverage_before_refreshing_it(self) -> None:
+        workflow = yaml.safe_load((ROOT / ".github/workflows/ci-shard-drift.yaml").read_text(encoding="utf-8"))
+        steps = workflow["jobs"]["drift"]["steps"]
+        names = [step.get("name") for step in steps]
+        check = names.index("Check that most tests have a measurement")
+        self.assertEqual(steps[check]["run"], "python3 scripts/ci_test_packages.py --check-measured")
+        self.assertNotIn("continue-on-error", steps[check])
+        # A stale file must still get refreshed and uploaded in the same run.
+        for later in ("Download main's shard timings", "Refresh weights and check the budget", "Upload refreshed weights"):
+            self.assertGreater(names.index(later), check)
+            self.assertEqual(steps[names.index(later)]["if"], "${{ !cancelled() }}")
+
 
 if __name__ == "__main__":
     unittest.main()

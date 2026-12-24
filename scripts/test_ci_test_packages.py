@@ -531,16 +531,19 @@ class TestPackageSharding(unittest.TestCase):
              patch.object(ci_test_packages, "tree_test_names", return_value=["TestA"]):
             self.assertGreater(predicted_loads("")["rest-0"], 0.0)
 
-    def test_checked_in_measurements_cover_every_split_tree(self) -> None:
-        durations = load_durations()
-        for tree in TEST_SPLITS:
-            with self.subTest(tree=tree):
-                names = set(tree_test_names(ci_test_packages.ROOT / HEAVY_TREES[tree], ci_test_packages.TREE_SCOPE.get(tree, "tree")))
-                measured = names & set(durations.get(tree, {}))
-                # An unmeasured name is charged the median, so a stale file
-                # still balances; most names must be measured for the budget
-                # prediction to mean anything.
-                self.assertGreater(len(measured), 0.9 * len(names), f"{tree} measurements are stale")
+    def test_check_measured_fails_when_a_split_tree_is_mostly_unmeasured(self) -> None:
+        # The weekly shard drift job runs this check on the checked-in file. A
+        # pull request that only adds tests must not fail it.
+        names = [f"Test{index}" for index in range(100)]
+        full = {tree: dict.fromkeys(names, 1.0) for tree in TEST_SPLITS}
+        first = next(iter(TEST_SPLITS))
+        with patch.object(ci_test_packages, "tree_test_names", return_value=names), redirect_stdout(io.StringIO()) as out:
+            self.assertEqual(ci_test_packages.check_measured(full), 0)
+            self.assertEqual(ci_test_packages.check_measured({**full, first: dict.fromkeys(names[:91], 1.0)}), 0)
+            self.assertNotIn("::error", out.getvalue())
+            for stale in ({**full, first: dict.fromkeys(names[:90], 1.0)}, {**full, first: {}}, {}):
+                self.assertEqual(ci_test_packages.check_measured(stale), 1)
+        self.assertIn(f"::error title=Shard measurements are stale::{first} ", out.getvalue())
 
     def test_real_package_weights_load_and_are_valid(self) -> None:
         weights = load_package_durations()

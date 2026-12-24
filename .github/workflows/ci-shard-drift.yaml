@@ -4,9 +4,10 @@ name: CI shard drift
 # tests land without anyone re-measuring the shards, which is how CI crept from
 # about fifteen minutes to over thirty before. This rebuilds the shard weights
 # from the latest successful main run's go test timings and fails when they
-# predict any shard over budget, attaching the refreshed weights file for the
-# rebalancing PR. It only reads: the repository token cannot push or open a PR
-# here, and a PR opened with it would not run CI anyway.
+# predict any shard over budget or when too few tests have a checked-in weight,
+# attaching the refreshed weights file for the rebalancing PR. It only reads:
+# the repository token cannot push or open a PR here, and a PR opened with it
+# would not run CI anyway.
 
 on:
   schedule:
@@ -32,7 +33,11 @@ jobs:
         with:
           go-version: '1.26'
 
+      - name: Check that most tests have a measurement
+        run: python3 scripts/ci_test_packages.py --check-measured
+
       - name: Download main's shard timings
+        if: ${{ !cancelled() }}
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -54,6 +59,7 @@ jobs:
           echo "downloaded $count timing files"
 
       - name: Refresh weights and check the budget
+        if: ${{ !cancelled() }}
         run: |
           set -uo pipefail
           python3 scripts/ci_test_durations.py --write --ci-artifacts "$RUNNER_TEMP/timing" || exit $?
