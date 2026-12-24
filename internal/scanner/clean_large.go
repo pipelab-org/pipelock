@@ -215,8 +215,9 @@ type largeTextFacts struct {
 	bytes  int          // in stretches, for a stream
 	older  stretchReads // for a stream
 
-	// known holds the stretches of a bound requester's earlier bodies, by digest.
-	// An agent sends its whole conversation again with every model call.
+	// known holds the stretches of a bound requester's earlier bodies, by digest,
+	// or those of an owner's request history. An agent sends its whole conversation
+	// again with every model call.
 	known *requesterStretches
 
 	// fields are the last few texts proved whole. A caller may scan two windows
@@ -252,6 +253,9 @@ func (s *Scanner) largeTextFacts(ctx context.Context, policy cleanTextPolicy) *l
 		facts := s.factsIn(&scope.passes.facts, policy, false)
 		if scope.body == nil && facts.known == nil {
 			facts.known = &requesterStretches{memo: &s.cleanStretches, requester: scope.requester, policy: policy}
+			if scope.history {
+				facts.known.memo = &s.historyStretches
+			}
 		}
 		return facts
 	}

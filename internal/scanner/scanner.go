@@ -350,7 +350,8 @@ type Scanner struct {
 	cleanFieldDLP             cleanScanMemo[uint8]
 	cleanFieldInjection       cleanScanMemo[cleanInjectionField]
 	cleanStretches            cleanScanMemo[*stretchFacts]
-	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
+	historyStretches          cleanScanMemo[*stretchFacts] // apart, so neither takes the other's scopes
+	core                      *compiledCoreScanner         // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string
 	dlpPatterns               []*compiledPattern
@@ -699,6 +700,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	}
 	s := &Scanner{
 		cleanStretches:              cleanScanMemo[*stretchFacts]{limit: requesterStretchLimit},
+		historyStretches:            cleanScanMemo[*stretchFacts]{limit: historyStretchLimit},
 		now:                         now,
 		core:                        initCoreScanner(cfg),
 		allowlist:                   allowlist,
