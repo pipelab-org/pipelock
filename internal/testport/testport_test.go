@@ -9,6 +9,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"runtime"
 	"strconv"
 	"testing"
 	"time"
@@ -17,6 +18,7 @@ import (
 func TestAddrIsUnusedDistinctAndOutsideTheEphemeralRange(t *testing.T) {
 	const count = 200
 	seen := make(map[int]bool, count)
+	hosts := make(map[string]bool, count)
 	for range count {
 		addr := Addr(t)
 		host, portText, err := net.SplitHostPort(addr)
@@ -27,16 +29,29 @@ func TestAddrIsUnusedDistinctAndOutsideTheEphemeralRange(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !net.ParseIP(host).IsLoopback() {
-			t.Fatalf("%s is not a loopback address", addr)
+		ip := net.ParseIP(host).To4()
+		if ip == nil || !ip.IsLoopback() {
+			t.Fatalf("%s is not an IPv4 loopback address", addr)
 		}
-		if port < minPort || port >= maxPort {
-			t.Fatalf("port %d is outside [%d, %d)", port, minPort, maxPort)
+		// Literals, not minPort/maxPort: those constants are the guard under test.
+		if port < 10240 || port >= 32768 {
+			t.Fatalf("port %d is outside [10240, 32768)", port)
+		}
+		if runtime.GOOS == "linux" || runtime.GOOS == "windows" {
+			if ip[0] != 127 || ip[1] < 64 || ip[1] > 127 {
+				t.Fatalf("%s is outside 127.64.0.0/10", addr)
+			}
+		} else if host != "127.0.0.1" {
+			t.Fatalf("%s is not 127.0.0.1", addr)
 		}
 		if seen[port] {
 			t.Fatalf("port %d returned twice", port)
 		}
 		seen[port] = true
+		hosts[host] = true
+	}
+	if (runtime.GOOS == "linux" || runtime.GOOS == "windows") && len(hosts) < 2 {
+		t.Fatalf("loopback hosts = %d, want addresses spread across 127.64.0.0/10", len(hosts))
 	}
 
 	addr := Addr(t)
