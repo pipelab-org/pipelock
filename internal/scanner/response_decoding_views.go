@@ -93,6 +93,7 @@ type injectionWalkOptions struct {
 	outboundWorkLimit    int
 	nestingWorkLimit     int
 	rootProof            responseDeltaProof
+	screen               *responseScreenWork
 	includeLegacyCovered bool
 	onNestingDerive      func(index, bytes int)
 }
@@ -102,6 +103,10 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		ctx = context.Background()
 	}
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
+	screen := options.screen
+	if screen == nil && !outbound {
+		screen = s.newResponseScreenWork()
+	}
 	chainWindows := &responseChainWindowMemo{}
 	var buffers responseMatchingBuffers
 	var alternateDeltaParent *responseDeltaParent
@@ -153,12 +158,18 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		if outbound && len(result.Matches)+len(result.WarnedMatches) > 0 {
 			return true
 		}
+		// Proving the view empty needs neither its parent's proofs nor the
+		// matcher's buffers.
+		var screened responseScreenVerdict
+		if !outbound && screen.screen != nil {
+			screened = screen.verdict(exciseVerifiedImageDataURLs(view.text), false)
+		}
 		memo := newResponseMatchMemo(len(view.text))
-		if memo != nil {
+		if memo != nil && !screened.clean() {
 			memo.chainWindows = chainWindows
 			memo.buffers = &buffers
 		}
-		if memo != nil && aligned {
+		if memo != nil && aligned && !screened.clean() {
 			switch {
 			case alignment.index != head && alignment.base.proof.hasNegatives():
 				if alignment.index != alternateDeltaIndex {
@@ -177,7 +188,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		// Only the pure transformations cross walks. Each visitor still
 		// owns its matching buffers, negative proofs and suppression state.
 		var prepared *responseMatchMemo
-		if !outbound && options.event != nil {
+		if !outbound && options.event != nil && !screened.clean() {
 			prepared = options.event.decoded(s, view.text)
 			if prepared != nil {
 				if memo == nil {
@@ -186,7 +197,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 				memo.normalized = prepared.normalized
 			}
 		}
-		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true}, memo)
+		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true, screened: &screened}, memo)
 		if prepared != nil {
 			prepared.normalized = memo.normalized
 		}

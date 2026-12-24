@@ -18,6 +18,9 @@ func (s *Scanner) decodeEventPass(content string, suppress coreResponseSuppresso
 	}
 	d := newResponseDecodeMemo(s, core, suppress)
 	d.event = memo.decodeEvent()
+	if memo != nil {
+		d.screen = memo.screenWork
+	}
 	set := d.recursiveMode(content, 0, recoverQP)
 	if d.decoded == 0 && memo != nil {
 		memo.undecodable = &responseDecodeVisit{content: content, recoverQP: recoverQP}
@@ -26,9 +29,10 @@ func (s *Scanner) decodeEventPass(content string, suppress coreResponseSuppresso
 }
 
 // decodesToNothing reports that an earlier pass of this scan walked the same
-// text without producing one decoded view. The walk depends on the pass only
-// through the matches of the views it decodes, so without a view the core and
-// configured passes take the same steps and both find nothing.
+// text and every decoded view it produced was proven empty for the core and
+// the configured patterns alike. The walk depends on the pass only through the
+// matches of the views it decodes, so both passes take the same steps and
+// find nothing.
 func (m *responseMatchMemo) decodesToNothing(content string, recoverQP bool) bool {
 	return m != nil && m.undecodable != nil && *m.undecodable == responseDecodeVisit{content: content, recoverQP: recoverQP}
 }
@@ -51,6 +55,7 @@ type responseDecodeMemo struct {
 	visitDecoded    func(string, string) bool
 	stopVisiting    bool
 	decoded         int // decoded views submitted for matching
+	screen          *responseScreenWork
 }
 
 type responseDecodeVisit struct {
@@ -74,7 +79,6 @@ func newResponseDecodeMemo(s *Scanner, core bool, suppress coreResponseSuppresso
 }
 
 func (m *responseDecodeMemo) normalized(content, label string) responseMatchSet {
-	m.decoded++
 	if _, ok := m.emptyNormalized[content]; ok {
 		return responseMatchSet{}
 	}
@@ -83,6 +87,14 @@ func (m *responseDecodeMemo) normalized(content, label string) responseMatchSet 
 		m.emptyNormalized[content] = struct{}{}
 		return responseMatchSet{}
 	}
+	if m.screen == nil {
+		m.screen = m.scanner.newResponseScreenWork()
+	}
+	if verdict := m.screen.verdict(content, false); verdict.clean() {
+		m.emptyNormalized[content] = struct{}{}
+		return responseMatchSet{}
+	}
+	m.decoded++
 	before := m.evidence
 	var set responseMatchSet
 	if m.core {

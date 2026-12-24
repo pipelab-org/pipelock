@@ -128,7 +128,8 @@ func TestResponsePassCustomPatternScanParity(t *testing.T) {
 			cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "fixture", Regex: expr})
 		}
 		cfg.ResponseScanning.Enabled = round%3 != 0
-		optimized, reference := MustNew(cfg), MustNew(cfg)
+		optimized, ordinary, reference := MustNew(cfg), MustNew(cfg), MustNew(cfg)
+		ordinary.responseVerdicts.screen.off = true // the matcher's own path
 		responsePassPureReference(reference)
 		for range 12 {
 			body := responsePassBody(rnd, trees)
@@ -141,8 +142,12 @@ func TestResponsePassCustomPatternScanParity(t *testing.T) {
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("round %d: optimized scan changed the result: got clean=%v n=%d want clean=%v n=%d", round, got.Clean, len(got.Matches), want.Clean, len(want.Matches))
 			}
+			if unscreened := ordinary.ScanResponseWithSuppress(t.Context(), body, "", nil); !reflect.DeepEqual(unscreened, want) {
+				t.Fatalf("round %d: unscreened scan changed the result: got clean=%v want clean=%v", round, unscreened.Clean, want.Clean)
+			}
 		}
 		optimized.Close()
+		ordinary.Close()
 		reference.Close()
 	}
 	if dirty < total/4 {
