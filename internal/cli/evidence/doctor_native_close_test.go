@@ -127,7 +127,7 @@ func TestEvidenceDoctorUnprobeableWriterLock(t *testing.T) {
 		if err := os.Remove(lock); err != nil {
 			t.Fatal(err)
 		}
-		ln, err := net.Listen("unix", lock)
+		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "unix", lock)
 		if err != nil {
 			if runtime.GOOS == "windows" {
 				t.Skip("unix socket lock is not available here")

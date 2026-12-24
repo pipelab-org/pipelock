@@ -820,7 +820,8 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 			d.addIncompleteRead(where+" native evidence", err)
 			continue
 		}
-		// A live or unprobeable writer may still be closing; a missing lock is final.
+		// A live or unprobeable writer may still be closing; no lock file means no
+		// writer. Probe before reading, so a stopped writer's bytes are final.
 		gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session)
 		_, err := ael.VerifyRun(d.dir, run, claim.signer)
 		if err == nil {
