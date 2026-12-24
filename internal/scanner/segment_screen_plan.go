@@ -33,6 +33,13 @@ type segmentPlan struct {
 	literals literalAutomaton[int]
 	triples  [segmentTripleWords]uint64
 
+	// run is how many bytes of a run every match has somewhere: segmentRun, or one
+	// fewer when a pattern matches as little as that.
+	run int
+	// pairBytes is the most bytes that segmentPairQuiet takes. A run of that many
+	// starts in its first word, whatever its bit offset.
+	pairBytes int
+
 	// solo is the shortest printable run that can match without a literal.
 	solo int
 	// needs holds what every match has, for each pattern without a literal.
@@ -48,9 +55,21 @@ type segmentPlan struct {
 	cardByte [256]bool
 }
 
+// segmentRunByte marks the characters of a run: printable ones and the control
+// characters that \s matches. A view has none of the latter left when patterns
+// are matched on it, but in a lane, which is matched as it is, they can stand
+// between a label and its value.
+var segmentRunByte = func() (in [256]bool) {
+	for b := range in {
+		in[b] = b >= 0x20 && b <= 0x7e || b == '\t' || b == '\n' || b == '\f' || b == '\r'
+	}
+	return in
+}()
+
 const (
-	// segmentRun is the printable run every match has somewhere, and that holds
-	// the pattern's literal if it has one. newSegmentPlan checks both.
+	// segmentRun is the length of the run that every match should have somewhere,
+	// and that holds the pattern's literal if it has one. newSegmentPlan checks
+	// both, and settles for one less if it must.
 	segmentRun         = 5
 	segmentTripleBits  = 15
 	segmentTripleWords = 1 << segmentTripleBits / 64
@@ -108,6 +127,10 @@ var segmentLiteralValues = func() (values [256]int16) {
 	return values
 }()
 
+// segmentRuneTexts are the runs of segmentRun-1 characters that a single rune can
+// normalize to (TestSegmentRuneBounds). The screen does not look for a rune alone.
+var segmentRuneTexts = strings.Fields("viii kcal a.m. p.m. (10) (11) (12) (13) (14) (15) (16) (17) (18) (19) (20)")
+
 func newSegmentPlan(c *inertSegments) *segmentPlan {
 	plan, reassembly := c.plan, c.s.reassemblyPlan
 	if reassembly == nil || reassembly.assembled == nil || reassembly.assembled.quiet == nil {
@@ -117,11 +140,13 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 	p := &segmentPlan{
 		c: c, hasSecrets: c.hasSecrets, knownMin: c.knownMin,
 		literals:    newLiteralAutomaton[int](utf8.RuneSelf),
+		run:         min(plan.minViewRun, segmentRun),
 		solo:        min(plan.minNormalizedMatchLen, lanes.quiet.run),
 		laneSymbols: lanes.nestedMinimum,
 		laneBytes:   lanes.nestedMinimum * 6 / 8,
 	}
-	if plan.minViewRun < segmentRun || p.solo < segmentRun || p.laneSymbols <= segmentDeadSymbols ||
+	p.pairBytes = p.run + 7
+	if p.run < segmentRun-1 || p.solo < segmentRun || p.laneSymbols <= segmentDeadSymbols ||
 		c.hasSecrets && (c.knownMin <= segmentDeadSymbols || plan.secretPlan == nil) {
 		return nil
 	}
@@ -137,8 +162,8 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 	short := map[string]bool{}
 	add := func(literal string) bool {
 		for i := range len(literal) {
-			if literal[i] < 0x20 || literal[i] > 0x7e {
-				literal = literal[:i] // its printable start is still necessary
+			if !segmentRunByte[literal[i]] {
+				literal = literal[:i] // the start of it is still necessary
 				break
 			}
 		}
@@ -146,9 +171,6 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 			return false
 		}
 		if len(literal) < segmentRun {
-			if strings.IndexByte(literal, ' ') >= 0 {
-				return false
-			}
 			short[strings.ToLower(literal)] = true
 		}
 		p.literals.add(literal, &segmentLiteralValues, 1)
@@ -186,6 +208,9 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 				return nil
 			}
 			p.needs = append(p.needs, needs)
+			if p.solo = min(p.solo, needs.length); p.solo < segmentRun {
+				return nil
+			}
 		}
 	}
 	for _, literal := range append([]string{"data:image/", officialAWSExampleKey, officialAWSExampleSecret}, lanes.cues...) {
@@ -194,6 +219,11 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 		}
 	}
 	p.literals.build()
+	for literal := range short {
+		if p.run < segmentRun && slices.ContainsFunc(segmentRuneTexts, func(text string) bool { return strings.Contains(text, literal) }) {
+			return nil
+		}
+	}
 	// A literal of segmentRun characters is such a run itself. A shorter one has
 	// to sit in a longer run of every match.
 	expressions := map[string]bool{}
@@ -209,7 +239,7 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 		}
 	}
 	for expr := range expressions {
-		if !segmentSpellsInRun(expr, short) {
+		if !segmentSpellsInRun(expr, short, p.run) {
 			return nil
 		}
 	}
@@ -221,9 +251,8 @@ func segmentTriple(triple uint32) uint32 {
 	return triple * 0x9e3779b1 >> (32 - segmentTripleBits)
 }
 
-// segmentPiece describes one stretch of printable characters other than spaces
-// in a match: how many it has at least and at most, which ones it may have, and
-// its text when that is fixed.
+// segmentPiece describes one run of a match: how many characters it has at least
+// and at most, which ones it may have, and its text when that is fixed.
 type segmentPiece struct {
 	low, high int
 	chars     [2]uint64
@@ -330,11 +359,10 @@ func (a segmentShape) repeated() segmentShape {
 }
 
 // segmentSpellsInRun proves that wherever a match of expr spells one of the
-// short literals, the printable run around it has at least segmentRun bytes.
-// Then a view or lane without such a run holds no match, and a literal only
-// needs to be looked for inside one. No short literal has a space, so ending
-// stretches at spaces only makes them shorter.
-func segmentSpellsInRun(expr string, short map[string]bool) bool {
+// short literals, the run around it has at least run bytes. Then a view or lane
+// without such a run holds no match, and a literal only needs to be looked for
+// inside one.
+func segmentSpellsInRun(expr string, short map[string]bool, run int) bool {
 	re, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
 		return false
@@ -344,7 +372,7 @@ func segmentSpellsInRun(expr string, short map[string]bool) bool {
 		return false
 	}
 	for _, piece := range slices.Concat(shape.whole, shape.first, shape.last, shape.inner) {
-		if piece.low >= segmentRun {
+		if piece.low >= run {
 			continue
 		}
 		for literal := range short {
@@ -369,7 +397,7 @@ func segmentShapeOf(re *syntax.Regexp) (segmentShape, bool) {
 		case 0x212a: // folds to 'k'
 			r = 'k'
 		}
-		if r <= 0x20 || r > 0x7e {
+		if r >= utf8.RuneSelf || !segmentRunByte[byte(r&0x7f)] {
 			return foreign
 		}
 		return segmentShape{whole: []segmentPiece{segmentCharacter(r)}}
@@ -386,8 +414,11 @@ func segmentShapeOf(re *syntax.Regexp) (segmentShape, bool) {
 		return out, true
 	case syntax.OpCharClass:
 		// Required literals are only ever taken from classes this small, so what
-		// a larger one spells does not matter beyond the length it adds.
-		if values, ok := smallCharClassAlternatives(re.Rune); ok {
+		// a larger one spells does not matter beyond the length it adds. Writing
+		// out a row of separators, as in [\s:]{1,4}, would take thousands of
+		// texts, so a class with whitespace is not spelled out either.
+		spaced := func(value string) bool { return strings.ContainsAny(value, " \t\n\f\r") }
+		if values, ok := smallCharClassAlternatives(re.Rune); ok && !slices.ContainsFunc(values, spaced) {
 			out := segmentShape{}
 			for _, value := range values {
 				for _, r := range value {
@@ -457,8 +488,9 @@ func segmentShapeOf(re *syntax.Regexp) (segmentShape, bool) {
 // end inside a run of the lane where its boundaries do not hold. loose matches
 // there too.
 //
-// It fails for a pattern that can match anything but printable characters: the
-// screen looks for a match in one printable run at a time.
+// The screen looks for a match in one run at a time. A match that may start or
+// end with other characters, like the one before a number, is looked for without
+// them. It fails for a pattern that may have them in the middle.
 func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 	var loose []string
 	expressions := []string{p.re.String()}
@@ -467,7 +499,10 @@ func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 	}
 	for i, expr := range expressions {
 		re, err := syntax.Parse(expr, syntax.Perl)
-		if err != nil || !segmentPrintableOnly(re) {
+		if err != nil {
+			return needs, false
+		}
+		if re = segmentRunPart(re); re == nil {
 			return needs, false
 		}
 		if body := laneUnasserted(re).String(); !slices.Contains(loose, body) {
@@ -494,24 +529,62 @@ func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 	return needs, true
 }
 
-// segmentPrintableOnly reports that every character of a match is printable ASCII.
-// It leaves out U+017F and U+212A, which (?i) adds and foldInert looks for.
-func segmentPrintableOnly(re *syntax.Regexp) bool {
+// segmentRunPart returns the part of re that is inside one run in every match: re
+// without the elements at its ends that may match other characters. It returns nil
+// when there is none.
+func segmentRunPart(re *syntax.Regexp) *syntax.Regexp {
+	if segmentRunOnly(re) {
+		return re
+	}
+	if re.Op != syntax.OpConcat {
+		return nil
+	}
+	parts := re.Sub
+	for len(parts) > 0 && !segmentRunOnly(parts[0]) {
+		parts = parts[1:]
+	}
+	for len(parts) > 0 && !segmentRunOnly(parts[len(parts)-1]) {
+		parts = parts[:len(parts)-1]
+	}
+	part := &syntax.Regexp{Op: syntax.OpConcat, Sub: parts, Flags: re.Flags}
+	if len(parts) == 0 || !segmentRunOnly(part) {
+		return nil
+	}
+	return part
+}
+
+// segmentRunOnly reports that every character of a match may stand in a run. It
+// leaves out U+017F and U+212A, which (?i) adds and foldInert looks for.
+func segmentRunOnly(re *syntax.Regexp) bool {
+	outside := func(lo, hi rune) bool {
+		if lo == hi && (lo == 0x017f || lo == 0x212a) {
+			return false
+		}
+		if hi >= utf8.RuneSelf {
+			return true
+		}
+		for r := lo; r <= hi; r++ {
+			if !segmentRunByte[byte(r&0x7f)] {
+				return true
+			}
+		}
+		return false
+	}
 	switch re.Op {
 	case syntax.OpAnyChar, syntax.OpAnyCharNotNL:
 		return false
 	case syntax.OpLiteral:
-		if slices.ContainsFunc(re.Rune, func(r rune) bool { return r < 0x20 || r > 0x7e }) {
+		if slices.ContainsFunc(re.Rune, func(r rune) bool { return outside(r, r) }) {
 			return false
 		}
 	case syntax.OpCharClass:
 		for i := 0; i < len(re.Rune); i += 2 {
-			if lo, hi := re.Rune[i], re.Rune[i+1]; (lo < 0x20 || hi > 0x7e) && (lo != hi || lo != 0x017f && lo != 0x212a) {
+			if outside(re.Rune[i], re.Rune[i+1]) {
 				return false
 			}
 		}
 	}
-	return !slices.ContainsFunc(re.Sub, func(sub *syntax.Regexp) bool { return !segmentPrintableOnly(sub) })
+	return !slices.ContainsFunc(re.Sub, func(sub *syntax.Regexp) bool { return !segmentRunOnly(sub) })
 }
 
 // segmentHexRun is a lower bound on the longest run of hex digits in a match:

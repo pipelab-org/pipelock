@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"bytes"
 	"regexp"
 	"testing"
 
@@ -55,16 +56,18 @@ func TestPrintableRunFloor(t *testing.T) {
 // written this way.
 func mixedRunRules() []mixedRunRule {
 	return []mixedRunRule{
-		{"spaced groups", `\b[1-8]\d{2}[\s\-](?:0[1-9]|[1-9]\d)[\s\-]\d{4}\b`, 11, []string{"219 " + "09 " + "9999", "219-" + "09-" + "9999"}},
-		{"any character before", `[^0-9][2-9]\d{2}[\s\-\.]\d{4}\b`, 8, []string{" 212-" + "0147", "\u0436" + "212-" + "0147", "\u6f22" + "212 " + "0147"}},
-		{"any character between", `\b[A-Z]{2}\d{6}[^0-9A-Z]\d{6}\b`, 8, []string{"QK482190" + "/" + "731628", "QK482190" + "\u00b7" + "731628", "QK482190" + "\u6f22" + "731628"}},
-		{"one letter before", `[\x{0429}\x{6f22}]\s?\d{7}`, 7, []string{"\u0429" + "4821907", "\u6f22 " + "7316284"}},
+		{"spaced groups", `\b[1-8]\d{2}[\s\-](?:0[1-9]|[1-9]\d)[\s\-]\d{4}\b`, 11, true, []string{"219 " + "09 " + "9999", "219-" + "09-" + "9999"}},
+		{"any character before", `[^0-9][2-9]\d{2}[\s\-\.]\d{4}\b`, 8, true, []string{" 212-" + "0147", "\u0436" + "212-" + "0147", "\u6f22" + "212 " + "0147"}},
+		{"any character between", `\b[A-Z]{2}\d{6}[^0-9A-Z]\d{6}\b`, 8, false, []string{"QK482190" + "/" + "731628", "QK482190" + "\u00b7" + "731628", "QK482190" + "\u6f22" + "731628"}},
+		{"one letter before", `[\x{0429}\x{6f22}]\s?\d{7}`, 7, true, []string{"\u0429" + "4821907", "\u6f22 " + "7316284"}},
+		{"a longer run before", `(?:[a-z]{8}\x{0429}){1,2}\d{6}`, 8, true, []string{"qvolmexa\u0429" + "482190", "qvolmexa\u0429" + "brintosk\u0429" + "731628"}},
 	}
 }
 
 type mixedRunRule struct {
 	name, regex string
-	run         int // the printable run in every match
+	run         int  // the printable run in every match
+	segments    bool // the segment screen covers it
 	values      []string
 }
 
@@ -112,20 +115,25 @@ func TestCleanTextFindsMixedRuns(t *testing.T) {
 	}
 }
 
-// TestSegmentScreenNeedsPrintableMatches: the screen looks at one printable run at a
-// time, so it must step aside for a rule whose match can cross the end of one.
-func TestSegmentScreenNeedsPrintableMatches(t *testing.T) {
+// TestSegmentScreenNeedsMatchesInRuns: the screen looks at one run at a time, so it
+// must step aside for a rule whose match can go across the end of one.
+func TestSegmentScreenNeedsMatchesInRuns(t *testing.T) {
 	for expr, want := range map[string]bool{
-		`\b[A-Z]{2}\d{7}\b`:          true,
-		`(?i)sk[- ]\d{9}`:            true, // folds to U+017F and U+212A
-		`[ -~]{12}`:                  true,
-		`\d{5}[\t ]\d{5}`:            false,
-		`\d{5}[\x7e\x7f]\d{5}`:       false,
-		`[a-z\x{0429}]\d{9}`:         false,
-		`\d{5}.\d{5}`:                false,
-		`\d{5}(?s:.)\d{5}`:           false,
-		`\x{0429}\d{9}`:              false,
-		`\d{9}(?:-\d(\t\d+|\d{2}))?`: false, // however deep, and whether or not it is needed
+		`\b[A-Z]{2}\d{7}\b`:             true,
+		`(?i)sk[- ]\d{9}`:               true, // folds to U+017F and U+212A
+		`[ -~]{12}`:                     true,
+		`\d{5}[\t ]\d{5}`:               true, // a run has whitespace
+		`\d{5}\s+\d{5}`:                 true,
+		`\d{5}[\x7e\x7f]\d{5}`:          false,
+		`\d{5}[\x07\t]\d{5}`:            false,
+		`[a-z\x{0429}]\d{9}`:            true, // looked for without its first character
+		`\x{0429}\d{9}.`:                true, // and without its last one
+		`(?:[^0-9]|^)\d{9}(?:\x07)?`:    true,
+		`(?:^|\x07)`:                    false, // nothing left
+		`\x07|\d{9}`:                    false,
+		`\d{5}.\d{5}`:                   false,
+		`\d{5}(?s:.)\d{5}`:              false,
+		`\d{9}(?:-\d(\x07\d+|\d{2}))?x`: false, // however deep, and whether or not it is needed
 	} {
 		pattern := &compiledPattern{name: "Probe", re: regexp.MustCompile(expr)}
 		if _, ok := segmentPatternNeeds(pattern); ok != want {
@@ -141,9 +149,42 @@ func TestSegmentScreenNeedsPrintableMatches(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if s.inertSegmentsFor("").segmentScreen() != nil {
-			t.Errorf("%s: the segment screen covers a rule that matches more than printable characters", rule.name)
+		if got := s.inertSegmentsFor("").segmentScreen() != nil; got != rule.segments {
+			t.Errorf("%s: covered by the segment screen: %v, want %v", rule.name, got, rule.segments)
 		}
 		s.Close()
+	}
+}
+
+// TestReceiptDFAReadsWhitespace compares the automata with the expressions they stand
+// for. A lane is matched as it is, so its text can hold any whitespace. No other
+// control character is expected there, and one that turns up proves nothing.
+func TestReceiptDFAReadsWhitespace(t *testing.T) {
+	_, rounds := segmentTestRounds(20000)
+	for _, expr := range []string{
+		`qx[\s:]{1,3}\d{2}`, `(?m)^qx\d`, `(?m)\dq$`, `x\t[^\n]1`, `\bq\b\W\d`, `q.x`, `(?s)q.x`,
+	} {
+		dfa, ok := compileReceiptAlwaysDFA("Probe", expr)
+		if !ok || len(dfa.states) == 0 {
+			t.Fatalf("%s has no automaton", expr)
+		}
+		re, rng := regexp.MustCompile(expr), testrand.New(1, 92)
+		matched := 0
+		for range rounds {
+			text := make([]byte, rng.IntN(9))
+			for i := range text {
+				text[i] = "qqxx112: \t\n\f\r\x0b\x07"[rng.IntN(15)]
+			}
+			want, unexpected := re.Match(text), bytes.ContainsAny(text, "\x0b\x07")
+			if want {
+				matched++
+			}
+			if got := dfa.rejects(string(text), &lazyDFAs{}); got && (want || unexpected) || !got && !want && !unexpected {
+				t.Fatalf("%s on %q: rejected %v, matches %v", expr, text, got, want)
+			}
+		}
+		if matched == 0 {
+			t.Fatalf("%s never matched", expr)
+		}
 	}
 }

@@ -768,9 +768,14 @@ func compileReceiptDFA(name, expr string, maxStates int) (receiptAlwaysDFA, bool
 		} else {
 			states[id][receiptDFAEnd] = receiptDFAStart
 		}
-		// Printable ASCII transitions (0x20..0x7E) and U+FFFD
-		for c := 0x20; c < receiptDFAColumns; c++ {
-			if c > 0x7e && c != receiptDFAReplace {
+		// The characters of a run and U+FFFD. No text has others when it is
+		// read, and if one does, nothing is known about it.
+		for c := range receiptDFAColumns {
+			if c == receiptDFAEnd {
+				continue
+			}
+			if c != receiptDFAReplace && !segmentRunByte[c] {
+				states[id][c] = receiptDFAMaybe
 				continue
 			}
 			if first := same[c]; first != c {
@@ -812,19 +817,21 @@ func compileReceiptDFA(name, expr string, maxStates int) (receiptAlwaysDFA, bool
 }
 
 // sameColumns gives each column the first one that every instruction of prog and
-// every word boundary treats the same.
+// every word or line boundary treats the same.
 func sameColumns(prog *syntax.Prog) (same [receiptDFAColumns]int) {
 	seen := make(map[string]int)
-	for c := 0x20; c < receiptDFAColumns; c++ {
+	for c := range receiptDFAColumns {
 		r := rune(c)
 		if c == receiptDFAReplace {
 			r = utf8.RuneError
-		} else if c > 0x7e {
+		} else if c == receiptDFAEnd || !segmentRunByte[c] {
 			continue
 		}
 		key := make([]byte, 1, len(prog.Inst)+1)
 		if syntax.IsWordChar(r) {
 			key[0] = 1
+		} else if r == '\n' {
+			key[0] = 2
 		}
 		for i := range prog.Inst {
 			if op := prog.Inst[i].Op; op == syntax.InstRune || op == syntax.InstRune1 {
