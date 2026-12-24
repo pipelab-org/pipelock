@@ -2995,6 +2995,12 @@ func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
 			if got := vm.bundleHits.Load(); got != 1 {
 				t.Fatalf("VM bundle requests = %d, want only the kit fetch", got)
 			}
+			srv.mu.Lock()
+			locks, inflight := len(srv.fetchMu), len(srv.bundleInflight)
+			srv.mu.Unlock()
+			if locks != 0 || inflight != 0 {
+				t.Fatalf("after the download: fetch locks = %d, in-flight entries = %d, want none", locks, inflight)
+			}
 		})
 	}
 }
