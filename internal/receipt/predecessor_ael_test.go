@@ -303,6 +303,26 @@ func TestVerifyPredecessorAELRefusesRemovedReceipt(t *testing.T) {
 	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, errReceiptRemoved) {
 		t.Fatalf("removed receipt: %v", err)
 	}
+	evidencePath := filepath.Join(dir, "evidence-"+session+"-0.jsonl")
+	withClose, err := os.ReadFile(filepath.Clean(evidencePath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	rewriteReceipts(t, dir, session, func(e []recorder.Entry) []recorder.Entry {
+		for i := range e {
+			if r, err := receiptFromEntry(e[i]); err == nil && sessionClose(r.ActionRecord.SessionControl) != nil {
+				return e[:i]
+			}
+		}
+		t.Fatal("fixture has no receipt close")
+		return nil
+	})
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, errReceiptRemoved) {
+		t.Fatalf("removed receipt and receipt close: %v", err)
+	}
+	if err := os.WriteFile(evidencePath, withClose, 0o600); err != nil {
+		t.Fatal(err)
+	}
 	path := filepath.Join(emitter.nativeAEL.Dir(), "recorders", "pipelock.jsonl")
 	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {

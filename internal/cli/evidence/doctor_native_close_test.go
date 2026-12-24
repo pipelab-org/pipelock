@@ -89,6 +89,13 @@ func TestEvidenceDoctorReportsMissingNativeClose(t *testing.T) {
 		}
 	}
 	runDir := filepath.Dir(filepath.Dir(matches[0]))
+	if err := os.RemoveAll(filepath.Join(runDir, "recorders")); err != nil {
+		t.Fatal(err)
+	}
+	report, err = runEvidenceDoctor(dir)
+	if err != nil || !hasDoctorFinding(report, "native_run_invalid") || !report.Damaged() {
+		t.Fatalf("emptied native run: %v %+v", err, report.Findings)
+	}
 	if err := os.RemoveAll(runDir); err != nil {
 		t.Fatal(err)
 	}

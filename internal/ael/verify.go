@@ -37,6 +37,7 @@ type VerifiedHead struct {
 	FinalSeq    uint64
 	FinalHash   string
 	RecordCount uint64
+	Closed      bool // The last record is the signed close.
 }
 
 // VerifyRun reads one native AEL run with constant memory and requires its
@@ -158,7 +159,7 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 	if count > 0 {
 		finalSeq = count - 1
 	}
-	return VerifiedHead{FinalSeq: finalSeq, FinalHash: prev, RecordCount: count}, nil
+	return VerifiedHead{FinalSeq: finalSeq, FinalHash: prev, RecordCount: count, Closed: closed}, nil
 }
 
 // verifyRunRecord checks one complete physical stream line and advances the

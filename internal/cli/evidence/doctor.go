@@ -811,8 +811,10 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 	for _, run := range runs {
 		claim := d.nativeRuns[run]
 		where := fmt.Sprintf("session %s run %s", claim.session, run)
-		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run, "recorders")); errors.Is(err, fs.ErrNotExist) {
-			absent++ // Runs from before native evidence never had one.
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); errors.Is(err, fs.ErrNotExist) {
+			// Runs from before native evidence never had one, and nothing
+			// signed tells them from a removed one, so it is only reported.
+			absent++
 			continue
 		} else if err != nil {
 			d.addIncompleteRead(where+" native evidence", err)
