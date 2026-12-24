@@ -20,20 +20,23 @@ import (
 func configureResponseMemory(out io.Writer) {
 	limit := debug.SetMemoryLimit(-1)
 	source := "GOMEMLIMIT"
-	if !memoryLimitChosen() && runtime.GOOS == "linux" {
+	var hard int64
+	if runtime.GOOS == "linux" {
 		if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
 			mounts, _ := os.ReadFile("/proc/self/mountinfo")
-			if hard := cgroupMemory(string(data), string(mounts), "/sys/fs/cgroup"); hard > 0 {
-				limit = hard - memoryHeadroom(hard)
-				debug.SetMemoryLimit(limit)
-				source = "cgroup memory limit less headroom"
-			}
+			hard = cgroupMemory(string(data), string(mounts), "/sys/fs/cgroup")
 		}
+	}
+	safe := hard - memoryHeadroom(hard) // 0 without a cgroup limit
+	if !memoryLimitChosen() && safe > 0 {
+		limit = safe
+		debug.SetMemoryLimit(limit)
+		source = "cgroup memory limit less headroom"
 	}
 	if limit == math.MaxInt64 {
 		return
 	}
-	proxy.SetResponseMemoryLimit(limit)
+	proxy.SetMemoryLimits(limit, safe)
 	_, _ = fmt.Fprintf(out, "Go memory limit: %d bytes (%s)\n", limit, source)
 }
 

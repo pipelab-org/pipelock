@@ -1800,9 +1800,9 @@ func newInterceptHandler(
 				if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(result, bodyBytes) || action == config.ActionAsk || (action == config.ActionBlock && ic.Config.EnforceEnabled()) {
 					evidence.body(result, true)
 					if !bodyAdaptiveExempt {
-						sig := session.SignalBlock
+						sig := bodyRefusalSignal(result, session.SignalBlock)
 						if !isFailClosedBodyResult(result, bodyBytes) {
-							sig = bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, sig))
+							sig = bodyRefusalSignal(result, decide.UpgradedWarningSignal(originalBodyAction, session.SignalBlock))
 							// The generic scan does not read A2A URL fields, and this
 							// refusal returns before the A2A scan below runs. A body
 							// it found only wording in keeps its score when the A2A

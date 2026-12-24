@@ -60,10 +60,18 @@ type knownViewInputs map[string]bool
 // pattern findings repeat earlier entries, which text DLP deduplicates before
 // reporting; callers that report each finding separately pass nil.
 func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMemo, walked knownViewInputs) []spanTextView {
+	var views []spanTextView
+	s.visitDecodedKnownSecretViews(text, decodes, walked, func(view spanTextView) { views = append(views, view) })
+	return views
+}
+
+// visitDecodedKnownSecretViews hands each view to visit as it is decoded, so a
+// caller can check it and let it go. A few megabytes of base64 make hundreds of
+// thousands of views.
+func (s *Scanner) visitDecodedKnownSecretViews(text string, decodes *decodingMemo, walked knownViewInputs, visit func(spanTextView)) {
 	// A root's decode run lives only for this call: the tag views below read
 	// the run add(text) holds. Later checks recompute through the memo, whose
 	// retained bytes stay charged, rather than holding graphs across checks.
-	var views []spanTextView
 	// The value records pattern coverage from a completed continuation. A
 	// known-only view from an ordinary walk is seen but not yet inspected.
 	seen := make(map[string]bool)
@@ -101,7 +109,7 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 			if _, exists := seen[decoded.text]; !exists {
 				seen[decoded.text] = false
 			}
-			views = append(views, spanTextView{text: decoded.text, viewLabel: dlpViewLabel(decoded.encoding)})
+			visit(spanTextView{text: decoded.text, viewLabel: dlpViewLabel(decoded.encoding)})
 		}
 		var knownRun decodedRun
 		if decodes.stopRequested() {
@@ -127,16 +135,16 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 			if exists {
 				continue
 			}
-			views = append(views, spanTextView{text: decoded.text, viewLabel: dlpViewLabel(decoded.encoding)})
+			visit(spanTextView{text: decoded.text, viewLabel: dlpViewLabel(decoded.encoding)})
 		}
 	}
 	add(text, true)
 	if decodes.stopRequested() {
-		return views
+		return
 	}
 	for _, decoded := range decodes.decodeAgain(text, rootRun) {
 		if decodes.stopRequested() {
-			return views
+			return
 		}
 		if decoded.encoding == encodingUnicodeTags {
 			for _, segment := range textDLPSegments(decodes.normalize(decoded.text)) {
@@ -161,7 +169,82 @@ func (s *Scanner) decodedKnownSecretViewsAfter(text string, decodes *decodingMem
 	}() {
 		walkTextDLPSegments(text, visitKnownSeg)
 	}
-	return views
+}
+
+// decodedSecretBatchViews and decodedSecretBatchBytes bound the decoded views a
+// known-secret check holds before it searches them.
+const (
+	decodedSecretBatchViews = 1024
+	decodedSecretBatchBytes = 1 << 20
+)
+
+// decodedSecretSearch finds the match a search of one complete view list would
+// return, a batch of views at a time: the first configured secret that any view
+// holds, its earliest whole match, or without one its earliest longest part.
+type decodedSecretSearch struct {
+	scanner *Scanner
+	secrets []string
+	decodes *decodingMemo
+	views   []spanTextView
+	bytes   int
+
+	matched    bool
+	index      int // the matched secret's position in secrets
+	match      knownSecretMatch
+	start, end int
+	viewLabel  string
+}
+
+func (d *decodedSecretSearch) add(view spanTextView) {
+	d.views = append(d.views, view)
+	d.bytes += len(view.text)
+	if len(d.views) >= decodedSecretBatchViews || d.bytes >= decodedSecretBatchBytes {
+		d.flush()
+	}
+}
+
+// addFrom is add for views of a derived text. Its label names that text, so a
+// span's label identifies the string its offsets index.
+func (d *decodedSecretSearch) addFrom(source string) func(spanTextView) {
+	labels := make(map[string]string)
+	return func(view spanTextView) {
+		label, ok := labels[view.viewLabel]
+		if !ok {
+			label = sourceViewLabel(view.viewLabel, source)
+			labels[view.viewLabel] = label
+		}
+		d.add(spanTextView{text: view.text, viewLabel: label})
+	}
+}
+
+func (d *decodedSecretSearch) flush() {
+	views := d.views
+	if len(views) == 0 {
+		return
+	}
+	hits := &knownValueWindowHits{views: views}
+	// Only an earlier secret, or a better match of the same one, can replace
+	// what an earlier batch found.
+	last := len(d.secrets) - 1
+	if d.matched {
+		last = d.index
+		if d.match.partialLen == 0 {
+			last--
+		}
+	}
+	for i := 0; i <= last && !d.decodes.stopRequested(); i++ {
+		secret := d.secrets[i]
+		match, start, end, label, ok := matchDecodedKnownSecret(secret, d.scanner.knownSecretWindows[secret], views, hits)
+		if !ok {
+			continue
+		}
+		if !d.matched || i < d.index || match.partialLen == 0 || match.partialLen > d.match.partialLen {
+			d.matched, d.index, d.match, d.start, d.end, d.viewLabel = true, i, match, start, end, label
+		}
+		break
+	}
+	clear(views) // let the decoded text go
+	d.views, d.bytes = views[:0], 0
 }
 
 // noteKnownPrefixPattern runs the ordinary pattern matchers on a completed
@@ -253,7 +336,11 @@ func queryDLPSecurityViews(rawQuery string) []string {
 // a span's label identifies the string its offsets index.
 func relabelKnownSecretViews(views []spanTextView, source string) []spanTextView {
 	for i := range views {
-		views[i].viewLabel = spanViewLabel(ViewDLPNormalized, source, strings.TrimPrefix(views[i].viewLabel, ViewDLPNormalized+":"))
+		views[i].viewLabel = sourceViewLabel(views[i].viewLabel, source)
 	}
 	return views
+}
+
+func sourceViewLabel(label, source string) string {
+	return spanViewLabel(ViewDLPNormalized, source, strings.TrimPrefix(label, ViewDLPNormalized+":"))
 }
