@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 import socket
+import stat
 import struct
 import subprocess
 import tempfile
@@ -98,6 +99,70 @@ class GuardTests(unittest.TestCase):
             install.assert_not_called()
             remove.assert_not_called()
             self.assertTrue((workspace / "keep").is_file())
+
+    def test_failed_drop_in_cleanup_still_attempts_rollback(self):
+        for leftover in ("drop-in", "upstream-bundle"):
+            with self.subTest(leftover=leftover), tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                workspace = root / "workspace"
+                workspace.mkdir()
+                drop_in_dir = root / "service.d"
+                drop_in_dir.mkdir()
+                paths = {name: drop_in_dir / name for name in ("drop-in", "upstream-bundle")}
+                for name, path in paths.items():
+                    if name == leftover:
+                        path.mkdir()  # Unlinking a directory fails even as root.
+                    else:
+                        path.touch()
+                runner = object.__new__(contained.Runner)
+                runner.args = SimpleNamespace(pipelock="/test/pipelock")
+                runner.created_drop_in_dir = runner.installed = True
+                with patch.multiple(contained, WORK_ROOT=workspace, DROP_IN=paths["drop-in"],
+                                    UPSTREAM_BUNDLE=paths["upstream-bundle"]), \
+                        patch("contained.existing_installation", return_value=[str(drop_in_dir)]), \
+                        patch("contained.existing_units", return_value=[]), \
+                        patch.object(runner, "command") as command, patch.object(runner, "record") as record:
+                    with self.assertRaisesRegex(contained.CheckFailed, "rollback left:"):
+                        runner.remove()
+                command.assert_called_once_with(
+                    "rollback", [runner.args.pipelock, "contain", "rollback", "--keep-data=false"], timeout=180)
+                record.assert_not_called()
+                self.assertFalse(workspace.exists())
+                self.assertEqual(list(drop_in_dir.iterdir()), [paths[leftover]])
+
+    def test_operator_release_marker_uses_the_runner_owned_directory(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            workspace = root / "workspace"
+            workspace.mkdir()
+            runner = object.__new__(contained.Runner)
+            runner.output = root
+            runner.args = SimpleNamespace(chromium="/test/chromium")
+            agent = SimpleNamespace(pw_uid=os.getuid(), pw_gid=os.getgid())
+            with patch("contained.WORK_ROOT", workspace), patch("contained.pwd.getpwnam", return_value=agent), \
+                    patch("contained.os.chown"), patch("contained.subprocess.Popen", side_effect=OSError("stop before launch")), \
+                    self.assertRaisesRegex(OSError, "stop before launch"):
+                runner.operate(SimpleNamespace(port=12345))
+            staged = workspace / "operator"
+            settings = json.loads((staged / "settings.json").read_text())
+            self.assertEqual(Path(settings["release"]).parent, staged)
+            self.assertEqual(staged.stat().st_mode & 0o022, 0)
+
+    def test_workspace_is_sticky_before_the_agent_gets_access(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            workspace = Path(temporary) / "workspace"
+            runner = object.__new__(contained.Runner)
+            runner.operator = SimpleNamespace(pw_dir=temporary, pw_uid=os.getuid(), pw_gid=os.getgid())
+            runner.args = SimpleNamespace(keep=True)
+            runner.output = Path(temporary)
+            with patch("contained.WORK_ROOT", workspace), patch("contained.os.chown"), patch("contained.Fixture"), \
+                    patch("contained.tls_resource.generate_upstream_pki", return_value={"ca": Path("/test/ca")}), \
+                    patch("contained.tls_resource.TLSResourceFixture"), patch("contained.write_json"), \
+                    patch.object(runner, "install"), \
+                    patch.object(runner, "command", side_effect=OSError("stop before grant")), \
+                    self.assertRaisesRegex(OSError, "stop before grant"):
+                runner.run()
+            self.assertTrue(workspace.stat().st_mode & stat.S_ISVTX)
 
     def test_policy_only_admits_generated_hosts_and_keeps_enforcement(self):
         config = contained.configuration(Path("/k"), Path("/ca"), "somebody")

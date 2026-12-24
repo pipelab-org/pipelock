@@ -286,7 +286,7 @@ class Runner:
 
     def operate(self, fixture):
         """View, then control, the contained browser as the operator would."""
-        release = WORK_ROOT / "operator" / "results" / "release"
+        release = WORK_ROOT / "operator" / "release"
         # Only the VNC client learns the word, so the agent can report it only by
         # reading what the operator typed. No "v": that key marks view-only input.
         agent_text, word = "agent wrote this, operator wrote ", "".join(secrets.choice("bcdefghjkmnp") for _ in range(10))
@@ -348,7 +348,7 @@ class Runner:
         finally:
             for process in viewers:
                 process.terminate()
-            release.touch()
+            release.touch(exist_ok=False)
             try:
                 code = driver.wait(timeout=60)
             except subprocess.TimeoutExpired:
@@ -400,9 +400,10 @@ class Runner:
     def remove(self):
         try:
             if self.created_drop_in_dir:
-                DROP_IN.unlink(missing_ok=True)
-                UPSTREAM_BUNDLE.unlink(missing_ok=True)
-                # Rollback matters more than a stray file here; the check below names it.
+                # Always attempt rollback. The final installation check reports a leftover directory.
+                for path in (DROP_IN, UPSTREAM_BUNDLE):
+                    with contextlib.suppress(OSError):
+                        path.unlink(missing_ok=True)
                 with contextlib.suppress(OSError):
                     DROP_IN.parent.rmdir()
             if self.installed:
@@ -429,7 +430,9 @@ class Runner:
                 os.chown(path, self.operator.pw_uid, self.operator.pw_gid)
             upstream = tls_resource.generate_upstream_pki(Path(scratch) / "upstream")
             with Fixture() as fixture, tls_resource.TLSResourceFixture(upstream) as tls_fixture:
-                WORK_ROOT.mkdir(mode=0o755)
+                # The read-write grant lets the agent write here. Keep runner-owned
+                # scenario directories from being replaced while they are in use.
+                WORK_ROOT.mkdir(mode=0o1755)
                 try:
                     self.install(upstream["ca"])
                     self.command("grant", [BINARY, "contain", "grant-workspace", WORK_ROOT, "--mode", "read-write"])

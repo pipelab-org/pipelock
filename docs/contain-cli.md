@@ -641,7 +641,7 @@ A login-shell script at `/etc/profile.d/pipelock-contain.sh` exports the same ma
 
 `containment.display.geometry` sets the display size as one `WxH` token (default `1280x1024`, width 320–32768, height 200–32768, at most 16,777,216 pixels). Rerun `contain install` after changing it.
 
-`pipelock contain view` starts a local Unix socket for a standard VNC client. Run it as the configured `operator_user`; add `--control` to allow keyboard and pointer input. The command prints the socket path and an SSH forwarding example. To use the browser from another computer, run that SSH command there and point any VNC program at `localhost:5901`; you see and drive the agent's own browser, and the agent's network restrictions don't change. The [contained browser check](browser-reproduction.md#contained-browser-check) tests this path.
+`pipelock contain view` starts a local Unix socket for a standard VNC client. Run it as the configured `operator_user`. Add `--control` to allow keyboard and pointer input. The command prints the socket path and an SSH forwarding example. To use the browser from another computer, run that SSH command there and point your VNC client at `localhost:5901`. You can drive the agent's browser while Pipelock continues to enforce its network restrictions. The [contained browser check](browser-reproduction.md#contained-browser-check) exercises the local viewer socket.
 
 ### Xvfb display authorization
 

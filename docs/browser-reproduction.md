@@ -161,10 +161,7 @@ The runner requires each of these observations.
 | `evidence` | The audit log records the canary refusal, browser results match the fixture and proxy evidence, and the sealed receipt chain verifies offline against the public key saved at setup |
 | `removed` | `contain rollback --keep-data=false` succeeds and the checked installation paths and accounts are gone |
 
-The fixture's own arrival counts decide input and refusal results, so neither a
-viewer client nor a browser can vouch for itself. `summary.json` holds the result,
-next to each command's output, screenshots, receipts and the browser reports.
-`--keep` leaves containment installed for debugging.
+The fixture counts the input events and requests that reach it. The browser driver reads the field from the page, and the runner compares it with the text it sent through the viewer. `summary.json` holds the result next to each command's output, screenshots, receipts and the browser reports. `--keep` leaves containment installed for debugging.
 
 The [Browser acceptance](../.github/workflows/browser-acceptance.yaml) workflow
 runs this check, and the proxy-only runs above, on a new hosted machine.
