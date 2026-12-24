@@ -83,11 +83,12 @@ func TestCgroupMemoryPartialMount(t *testing.T) {
 func TestCgroupMemoryLegacyMount(t *testing.T) {
 	for _, tc := range []struct {
 		name, dir, top, group string
-		usualToo              bool
+		decoy                 string
 	}{
-		{"shared mount", "cpu,memory", "/", "4:cpu,memory:/worker", false},
-		{"shared partial mount", "cpu,memory", "/box", "4:cpu,memory:/box/worker", false},
-		{"usual place preferred", "memory", "/", "4:memory:/worker", true},
+		{"shared mount", "cpu,memory", "/", "4:cpu,memory:/worker", ""},
+		{"shared partial mount", "cpu,memory", "/box", "4:cpu,memory:/box/worker", ""},
+		{"usual place preferred", "memory", "/", "4:memory:/worker", "/"},
+		{"other subtree skipped", "cpu,memory", "/box", "4:cpu,memory:/box/worker", "/other"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -99,8 +100,8 @@ func TestCgroupMemoryLegacyMount(t *testing.T) {
 				t.Fatal(err)
 			}
 			mounts := "31 24 0:27 / " + filepath.Join(root, "cpuset") + " rw - cgroup cgroup rw,cpuset\n"
-			if tc.usualToo {
-				mounts += "33 24 0:28 / " + filepath.Join(root, "copy") + " rw - cgroup cgroup rw,memory\n"
+			if tc.decoy != "" {
+				mounts += "33 24 0:28 " + tc.decoy + " " + filepath.Join(root, "copy") + " rw - cgroup cgroup rw,memory\n"
 			}
 			mounts += "32 24 0:28 " + tc.top + " " + base + " rw,nosuid shared:9 - cgroup cgroup rw," + tc.dir + "\n"
 			if got := cgroupMemory(tc.group, mounts, root); got != 256 {

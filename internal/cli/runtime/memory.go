@@ -65,7 +65,7 @@ func cgroupMemory(membership, mounts, root string) int64 {
 			if !strings.Contains(","+fields[1]+",", ",memory,") {
 				continue
 			}
-			base, name = legacyMemoryMount(mounts, filepath.Join(root, "memory")), "memory.limit_in_bytes"
+			base, name = legacyMemoryMount(fields[2], mounts, filepath.Join(root, "memory")), "memory.limit_in_bytes"
 		}
 		for dir := filepath.Join(base, filepath.Clean("/"+belowMount(fields[2], mounts, base))); ; dir = filepath.Dir(dir) {
 			data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, name)))
@@ -83,14 +83,17 @@ func cgroupMemory(membership, mounts, root string) int64 {
 	return smallest
 }
 
-// legacyMemoryMount returns where cgroup v1's memory controller is mounted. It
-// can share a mount with other controllers, such as "cpu,memory".
-func legacyMemoryMount(mounts, usual string) string {
+// legacyMemoryMount returns where cgroup v1's memory controller is mounted with
+// group in view. It can share a mount with others, such as "cpu,memory".
+func legacyMemoryMount(group, mounts, usual string) string {
 	found := ""
 	for line := range strings.Lines(mounts) {
 		mount, filesystem, _ := strings.Cut(line, " - ")
 		fields, kind := strings.Fields(mount), strings.Fields(filesystem)
 		if len(fields) < 5 || len(kind) < 3 || kind[0] != "cgroup" || !strings.Contains(","+kind[2]+",", ",memory,") {
+			continue
+		}
+		if _, ok := cutGroup(group, mountPath(fields[3])); !ok {
 			continue
 		}
 		if at := mountPath(fields[4]); found == "" || at == usual {
@@ -120,8 +123,13 @@ func belowMount(group, mounts, mountPoint string) string {
 			top = mountPath(fields[3])
 		}
 	}
-	if below, ok := strings.CutPrefix(group+"/", strings.TrimSuffix(top, "/")+"/"); ok {
+	if below, ok := cutGroup(group, top); ok {
 		return below
 	}
 	return group
+}
+
+// cutGroup returns the part of group below top, if group is there at all.
+func cutGroup(group, top string) (string, bool) {
+	return strings.CutPrefix(group+"/", strings.TrimSuffix(top, "/")+"/")
 }

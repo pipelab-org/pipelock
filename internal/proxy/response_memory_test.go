@@ -439,8 +439,8 @@ func TestResponseMemoryForwardDeliveryFailureOutcome(t *testing.T) {
 			if !strings.Contains(outcome.ActionRecord.Pattern, "reason=stream_cancelled") {
 				t.Fatalf("failed %s outcome = %q", failure, outcome.ActionRecord.Pattern)
 			}
-			if failure == "flush" && !strings.Contains(outcome.ActionRecord.Pattern, "bytes=unknown") {
-				t.Errorf("failed flush attested a byte count: %q", outcome.ActionRecord.Pattern)
+			if !strings.Contains(outcome.ActionRecord.Pattern, "bytes=unknown") {
+				t.Errorf("failed %s attested a byte count: %q", failure, outcome.ActionRecord.Pattern)
 			}
 			requireNoResponseCharges(t, q)
 			// The request went out, so it's counted and logged like any other.

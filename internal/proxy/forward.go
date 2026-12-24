@@ -4001,11 +4001,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if deliveryErr == nil {
 				deliveryErr = memory.flush(w, r, cfg)
 				bufferedFlushed = deliveryErr == nil
-				if !bufferedFlushed {
-					outcomeBytes = -1 // some of it may still sit in net/http's buffer
-				}
 			}
 			if deliveryErr != nil {
+				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				// The request was allowed and sent, whatever the client received.
 				duration := time.Since(start)
 				p.metrics.RecordAllowed(duration, agentLabel)
