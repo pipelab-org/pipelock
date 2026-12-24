@@ -32,7 +32,7 @@ type upstreamBodyStallTransport struct {
 func (t *upstreamBodyStallTransport) RoundTrip(req *http.Request) (*http.Response, error) {
 	ctx, cancel := context.WithCancel(req.Context())
 	resp, err := t.base.RoundTrip(req.WithContext(ctx))
-	if err != nil {
+	if err != nil || resp == nil {
 		cancel()
 		return resp, err
 	}
