@@ -440,7 +440,12 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 		what = "Recent stopped requests"
 	}
 	if len(report.Events) == 0 {
-		_, _ = fmt.Fprintf(w, "%s: none recorded in %s\n", what, terminalDisplay(report.AuditLog))
+		found := "none recorded"
+		if report.SkippedLines > 0 {
+			// The unreadable lines may be the requests, so this is not an empty log.
+			found = "unknown; nothing readable"
+		}
+		_, _ = fmt.Fprintf(w, "%s: %s in %s\n", what, found, terminalDisplay(report.AuditLog))
 		switch {
 		case report.BlockedOnly:
 		case report.AllowedNotLogged:

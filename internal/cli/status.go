@@ -281,6 +281,9 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	if len(events) == 0 {
 		return nil, "none recorded in this config's audit log"
 	}
+	if unread != "" {
+		unread += ", so a newer request may be missing"
+	}
 	return &events[0], unread
 }
 
@@ -302,7 +305,7 @@ func printStatusReport(w io.Writer, report statusReport) {
 			terminalDisplay(recentEventLabel(*last)), terminalDisplay(recentEventRequest(*last)),
 			terminalDisplay(cliutil.QuoteCommandArg(report.ConfigFile, runtime.GOOS)))
 		if report.LastRequestNote != "" {
-			_, _ = fmt.Fprintf(w, "  note: %s, so a newer request may be missing\n", terminalDisplay(report.LastRequestNote))
+			_, _ = fmt.Fprintf(w, "  note: %s\n", terminalDisplay(report.LastRequestNote))
 		}
 	} else if report.LastRequestNote != "" {
 		_, _ = fmt.Fprintf(w, "Last request: %s\n", terminalDisplay(report.LastRequestNote))

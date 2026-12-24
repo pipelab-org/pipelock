@@ -686,6 +686,20 @@ func TestStatus_ReportsUnreadableAuditLines(t *testing.T) {
 			if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, "none recorded") {
 				t.Fatalf("err = %v, want %q in\n%s", err, tc.want, out)
 			}
+			// JSON readers get the same warning as the text.
+			out, err = runStatusCmd(t, "--config", fx.cfgPath, "--json")
+			var report statusReport
+			if err != nil || json.Unmarshal([]byte(out), &report) != nil || !strings.Contains(tc.want, report.LastRequestNote) || report.LastRequestNote == "" ||
+				strings.Contains(tc.want, "may be missing") != strings.Contains(report.LastRequestNote, "may be missing") {
+				t.Fatalf("err = %v, JSON note = %q, want the note in %q", err, report.LastRequestNote, tc.want)
+			}
 		})
+	}
+}
+
+func TestExplainEventRecent_UnreadableLogIsNotEmpty(t *testing.T) {
+	out, err := runExplainCmd(t, "event", "--log", writeAuditLines(t, "{broken"))
+	if err != nil || strings.Contains(out, "none recorded") || !strings.Contains(out, "unknown; nothing readable") {
+		t.Fatalf("err = %v\n%s", err, out)
 	}
 }

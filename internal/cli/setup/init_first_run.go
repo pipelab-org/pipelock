@@ -78,6 +78,7 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 		p("  These settings have not been saved or applied.")
 	} else {
 		p("What is protected:")
+		p("  No program is covered until you start it through Pipelock (step 2 below).")
 		p("  This describes the saved settings. Setup does not confirm that any program uses them.")
 	}
 	p("  For web requests that go through this proxy:")

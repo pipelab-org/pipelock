@@ -87,6 +87,7 @@ func TestInitDefaultNextStepsAndCoverage(t *testing.T) {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
 	for _, want := range []string{
+		"No program is covered until you start it through Pipelock (step 2 below).",
 		"Setup does not confirm that any program uses them.",
 		"ONLY THE SITE NAME is checked",
 		"received from them is NOT checked.",
