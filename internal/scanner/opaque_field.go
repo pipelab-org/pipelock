@@ -5,7 +5,6 @@ package scanner
 
 import (
 	"context"
-	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -188,19 +187,25 @@ func (s *Scanner) scanOpaqueFieldForInjection(ctx context.Context, text string) 
 	})
 }
 
-// opaqueFieldResult returns whole unless it reached the decode limit. Sections
-// run after it, not beside it: they share its upload allowance and warnings.
+// opaqueFieldResult returns whole unless it reached the decode limit. Then the
+// field passes only if its sections hold no finding at all, not even one a
+// policy downgrades to a warning: a scan stops counting its own limit once it
+// has a finding. Otherwise the refusal stays and carries what was found.
+// Sections run after whole, not beside it: they share its upload allowance.
 func opaqueFieldResult(whole ResponseScanResult, sections func() ResponseScanResult) ResponseScanResult {
 	if whole.ScanError != injectionDecodeLimitReason {
 		return whole
 	}
-	return sections()
+	result := sections()
+	if !result.Failed() && (!result.Clean || len(result.WarnedMatches) > 0) {
+		result.Clean, result.InspectionIncomplete = false, true
+		result.ScanError = injectionDecodeLimitReason
+	}
+	return result
 }
 
 // scanOpaqueFieldSections scans every byte of a field in overlapping sections.
-// Each has its own work limit and refuses the field when it reaches one. A
-// finding does not end the scan: a caller that only warns about it must still
-// learn that a later section could not be read.
+// Each has its own work limit. The first finding or failure ends the scan.
 func (s *Scanner) scanOpaqueFieldSections(ctx context.Context, text string) ResponseScanResult {
 	text = shortenOpaqueGaps(text)
 	var merged ResponseScanResult
@@ -212,29 +217,9 @@ func (s *Scanner) scanOpaqueFieldSections(ctx context.Context, text string) Resp
 		result := s.ScanResponseOutbound(ctx, text[start:end])
 		result.InspectionIncomplete = result.InspectionIncomplete || merged.InspectionIncomplete
 		mergeResponseBodyEvidence(&result, &merged)
-		if result.Failed() {
-			return result
-		}
-		if start > 0 && !merged.Clean {
-			result.Clean, result.Assessment = false, merged.Assessment
-			result.Matches = appendNewMatches(merged.Matches, result.Matches)
-		}
-		if end == len(text) {
+		if !result.Clean || result.Failed() || end == len(text) {
 			return result
 		}
 		merged, start = result, end-opaqueFieldOverlap
 	}
-}
-
-// appendNewMatches adds the matches that found does not hold yet. Neighboring
-// sections both report a match in their overlap.
-func appendNewMatches(found, matches []ResponseMatch) []ResponseMatch {
-	for _, match := range matches {
-		if !slices.ContainsFunc(found, func(m ResponseMatch) bool {
-			return m.PatternName == match.PatternName && m.MatchText == match.MatchText
-		}) {
-			found = append(found, match)
-		}
-	}
-	return found
 }

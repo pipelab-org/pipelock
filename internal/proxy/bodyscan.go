@@ -1428,12 +1428,13 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			injOutcome.replayPerField = replayPerField
 			for _, text := range texts {
 				injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
+				// A failed scan can hold findings too; they name the refusal.
+				if !injectionResult.Clean {
+					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
+				}
 				if injectionResult.Failed() {
 					injOutcome.perFieldErr = injectionResult.ScanError
 					return
-				}
-				if !injectionResult.Clean {
-					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
 				}
 			}
 
@@ -1604,11 +1605,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
 			injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
-			if injectionResult.Failed() {
-				return stopIncompleteBodyScan(result, injectionResult.ScanError)
-			}
 			if !injectionResult.Clean {
 				result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
+			}
+			if injectionResult.Failed() {
+				return stopIncompleteBodyScan(result, injectionResult.ScanError)
 			}
 		}
 		var inOrderInjection, sortedInjection, fieldInjection []scanner.ResponseMatch

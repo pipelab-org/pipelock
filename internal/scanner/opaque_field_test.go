@@ -158,12 +158,17 @@ func TestOpaqueFieldSectionsKeepRunsWithInvisibleCharacters(t *testing.T) {
 }
 
 // The scan of the whole field decides whenever it finishes, and sections do not
-// even run then.
+// even run then. After the decode limit, only clean sections lift the refusal.
 func TestOpaqueFieldResult(t *testing.T) {
 	clean := ResponseScanResult{Clean: true}
 	finding := ResponseScanResult{Matches: []ResponseMatch{{PatternName: "Finding"}}}
 	limited := ResponseScanResult{ScanError: injectionDecodeLimitReason, InspectionIncomplete: true}
 	canceled := ResponseScanResult{ScanError: context.Canceled.Error()}
+	warned := ResponseScanResult{Clean: true, WarnedMatches: finding.Matches}
+	refused := limited
+	refused.Matches = finding.Matches
+	refusedWarned := limited
+	refusedWarned.WarnedMatches = finding.Matches
 	for _, tt := range []struct {
 		name                  string
 		whole, sections, want ResponseScanResult
@@ -172,7 +177,9 @@ func TestOpaqueFieldResult(t *testing.T) {
 		{"finding", finding, clean, finding},
 		{"other failure", canceled, clean, canceled},
 		{"limit, sections clean", limited, clean, clean},
-		{"limit, sections find", limited, finding, finding},
+		{"limit, sections find", limited, finding, refused},
+		{"limit, sections warn", limited, warned, refusedWarned},
+		{"limit, sections canceled", limited, canceled, canceled},
 		{"both limited", limited, limited, limited},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -325,23 +332,5 @@ func TestOpaqueCutRuneEndsEncodedRuns(t *testing.T) {
 		if opaqueCutRune(r, size) && !whole.Clean {
 			t.Errorf("%q is a cut, but a run continues across it", sep)
 		}
-	}
-}
-
-func TestOpaqueFieldSectionsReadPastAFinding(t *testing.T) {
-	sc := opaqueFieldScanner(t)
-	gap := strings.Repeat("\xff", 2*opaqueFieldWindow)
-	phrase := testInjectionPhrase + "\xff"
-	got := sc.scanOpaqueFieldSections(t.Context(), phrase+gap)
-	if got.Clean || got.Failed() || len(got.Matches) == 0 {
-		t.Fatalf("clean=%v err=%q matches=%d", got.Clean, got.ScanError, len(got.Matches))
-	}
-	again := sc.scanOpaqueFieldSections(t.Context(), phrase+gap+phrase)
-	if len(again.Matches) != len(got.Matches) {
-		t.Fatalf("a repeated phrase gave %d matches, want %d", len(again.Matches), len(got.Matches))
-	}
-	deep := "Archive note: " + nestedLayers("the status report is attached", responseDecodeMaxDepth+2) + "\n"
-	if got := sc.scanOpaqueFieldSections(t.Context(), phrase+gap+deep); got.ScanError != injectionDecodeLimitReason {
-		t.Fatalf("a later unread section was not reported: clean=%v err=%q", got.Clean, got.ScanError)
 	}
 }
