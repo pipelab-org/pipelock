@@ -262,9 +262,18 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	if err != nil {
 		return nil, "unknown; " + err.Error()
 	}
-	events, _, err := readRecentEvents(logPath, 1, false, sanitizer)
+	events, skipped, err := readRecentEvents(logPath, 1, false, sanitizer)
 	if err != nil {
 		return nil, "unknown; " + err.Error()
+	}
+	// An unreadable line may be the newest request, so it is never passed over
+	// in silence.
+	unread := ""
+	if skipped > 0 {
+		unread = fmt.Sprintf("%d audit log line(s) could not be read", skipped)
+	}
+	if len(events) == 0 && unread != "" {
+		return nil, "unknown; " + unread
 	}
 	if len(events) == 0 && !cfg.Logging.IncludeAllowed {
 		return nil, "none recorded; this config does not record allowed requests"
@@ -272,7 +281,7 @@ func statusLastRequest(cfg *config.Config) (*recentEvent, string) {
 	if len(events) == 0 {
 		return nil, "none recorded in this config's audit log"
 	}
-	return &events[0], ""
+	return &events[0], unread
 }
 
 func printStatusReport(w io.Writer, report statusReport) {
@@ -292,6 +301,9 @@ func printStatusReport(w io.Writer, report statusReport) {
 		_, _ = fmt.Fprintf(w, "Last request: %s %s %s (list more: pipelock explain event --config %s)\n", terminalDisplay(recentEventTime(last.Time)),
 			terminalDisplay(recentEventLabel(*last)), terminalDisplay(recentEventRequest(*last)),
 			terminalDisplay(cliutil.QuoteCommandArg(report.ConfigFile, runtime.GOOS)))
+		if report.LastRequestNote != "" {
+			_, _ = fmt.Fprintf(w, "  note: %s, so a newer request may be missing\n", terminalDisplay(report.LastRequestNote))
+		}
 	} else if report.LastRequestNote != "" {
 		_, _ = fmt.Fprintf(w, "Last request: %s\n", terminalDisplay(report.LastRequestNote))
 	}

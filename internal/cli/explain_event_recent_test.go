@@ -671,3 +671,21 @@ func TestExplainEventRecent_RanksByLatestRelevantLine(t *testing.T) {
 		t.Errorf("after a new refusal = %q, want a c", got)
 	}
 }
+
+func TestStatus_ReportsUnreadableAuditLines(t *testing.T) {
+	for name, tc := range map[string]struct {
+		lines []string
+		want  string
+	}{
+		"nothing readable": {[]string{"{broken", "also broken"}, "Last request: unknown; 2 audit log line(s) could not be read"},
+		"some readable":    {[]string{recentAllowedLine, "{broken"}, "note: 1 audit log line(s) could not be read, so a newer request may be missing"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			fx := newReceiptFixture(t, nil, tc.lines...)
+			out, err := runStatusCmd(t, "--config", fx.cfgPath)
+			if err != nil || !strings.Contains(out, tc.want) || strings.Contains(out, "none recorded") {
+				t.Fatalf("err = %v, want %q in\n%s", err, tc.want, out)
+			}
+		})
+	}
+}
