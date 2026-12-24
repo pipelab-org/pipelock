@@ -141,11 +141,12 @@ type findingAndUnread struct {
 
 // guidance appends the sentences for the unread part of reason to the finding's own.
 func (f findingAndUnread) guidance(reason string) RemediationGuidance {
-	unread := incompleteFileHoldGuidance()
+	unread, knob := incompleteFileHoldGuidance(), f.knob
 	if ranOutOfMemory(reason) {
 		unread = requestMemoryGuidance()
+		knob = strings.Replace(knob, "then an unread upload", "then a scan stopped for memory", 1)
 	}
-	return RemediationGuidance{OperatorKnob: f.knob + " " + unread.OperatorKnob, AgentReason: f.agent + " " + unread.AgentReason, Immutable: f.immutable}
+	return RemediationGuidance{OperatorKnob: knob + " " + unread.OperatorKnob, AgentReason: f.agent + " " + unread.AgentReason, Immutable: f.immutable}
 }
 
 // ranOutOfMemory reports a reason that names a finding and then a scan stopped

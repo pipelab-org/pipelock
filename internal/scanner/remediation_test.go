@@ -1162,7 +1162,8 @@ func TestParserBodySizeGuidance(t *testing.T) {
 	} {
 		reason := finding + "; " + RequestMemoryReason
 		got, ok := GuidanceForResult("body_dlp", reason)
-		if !ok || !strings.HasSuffix(got.OperatorKnob, " "+memory.OperatorKnob) || got.AgentReason != agent+" "+memory.AgentReason {
+		if !ok || !strings.HasSuffix(got.OperatorKnob, " "+memory.OperatorKnob) || !strings.Contains(got.OperatorKnob, "then a scan stopped for memory.") ||
+			strings.Contains(got.OperatorKnob, "upload") || got.AgentReason != agent+" "+memory.AgentReason {
 			t.Errorf("%q = %#v, found %v", reason, got, ok)
 		}
 		if hint, ok := FindingAndUnreadAgentReason(reason); !ok || hint != got.AgentReason {
