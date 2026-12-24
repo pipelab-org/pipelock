@@ -611,6 +611,13 @@ func TestZedInstallFollowsFolderLinkBeforeParent(t *testing.T) {
 // the notice about scanning doesn't cover.
 func TestSkipServerNamesLostSandbox(t *testing.T) {
 	const lost = `Server "docs" also loses the sandbox`
+	configWith := func(contents string) string {
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return path
+	}
 	for _, tc := range []struct {
 		name string
 		wrap []string
@@ -618,6 +625,8 @@ func TestSkipServerNamesLostSandbox(t *testing.T) {
 	}{
 		{"sandboxed", []string{"--sandbox"}, true},
 		{"not sandboxed", nil, false},
+		{"sandboxed by its config", []string{"--config", configWith("sandbox:\n  enabled: true\n")}, true},
+		{"config without a sandbox", []string{"--config", configWith("mode: balanced\n")}, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Chdir(t.TempDir())

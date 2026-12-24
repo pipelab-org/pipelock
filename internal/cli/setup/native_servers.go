@@ -10,6 +10,8 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
 const skipServerFlag = "skip-server"
@@ -117,19 +119,23 @@ func restoreNamedServers(s *nativeServers, servers map[string]map[string]interfa
 	return cleanup, changed, nil
 }
 
-// wrapperSandboxed reports whether a wrapper's own options, before the wrapped
-// command, start the server in Pipelock's sandbox.
+// wrapperSandboxed reports whether a wrapper starts its server in Pipelock's
+// sandbox, through its own options before the wrapped command or through the
+// config file they name. A config that no longer loads can't start the server.
 func wrapperSandboxed(server map[string]interface{}) bool {
-	args, _ := server[mcpFieldArgs].([]interface{})
-	for _, arg := range args {
-		switch arg {
-		case "--sandbox":
-			return true
-		case "--":
-			return false
-		}
+	args := interfaceSliceToStrings(server[mcpFieldArgs])
+	if i := slices.Index(args, "--"); i >= 0 {
+		args = args[:i]
 	}
-	return false
+	if slices.Contains(args, "--sandbox") {
+		return true
+	}
+	i := slices.Index(args, "--config")
+	if i < 0 || i+1 >= len(args) || slices.Contains(args, "--upstream") {
+		return false
+	}
+	cfg, err := config.Load(args[i+1])
+	return err == nil && cfg.Sandbox.Enabled
 }
 
 func shouldRestoreNativeServer(name string, server map[string]interface{}) (bool, error) {
