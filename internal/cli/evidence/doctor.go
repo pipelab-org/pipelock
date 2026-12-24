@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/display"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
 
@@ -778,21 +779,28 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: %v", session, r.ActionRecord.ChainSeq, err))
 		return
 	}
+	var run string
+	if ctrl.Kind == receipt.SessionControlOpen && ctrl.Open != nil {
+		run = ctrl.Open.RunNonce
+	} else if ctrl.Kind == receipt.SessionControlClose && ctrl.Close != nil {
+		run = ctrl.Close.RunNonce
+	}
+	if run == "" {
+		return
+	}
+	// The run ID becomes a directory name. Any other form would look in the
+	// wrong place and could pass for a run from before native evidence.
+	if !ael.ValidRunID(run) {
+		d.addFinding("session_control_invalid", fmt.Sprintf("session %s chain_seq %d: invalid run_nonce %q", session, r.ActionRecord.ChainSeq, run))
+		return
+	}
+	claim := d.nativeRuns[run]
 	switch ctrl.Kind {
 	case receipt.SessionControlOpen:
-		if ctrl.Open == nil || ctrl.Open.RunNonce == "" {
-			return
-		}
-		claim := d.nativeRuns[ctrl.Open.RunNonce]
 		claim.signer = r.SignerKey
 		claim.session = session
 		claim.opened = r.ActionRecord.Timestamp
-		d.nativeRuns[ctrl.Open.RunNonce] = claim
 	case receipt.SessionControlClose:
-		if ctrl.Close == nil || ctrl.Close.RunNonce == "" {
-			return
-		}
-		claim := d.nativeRuns[ctrl.Close.RunNonce]
 		claim.closed = true
 		if claim.session == "" {
 			claim.session = session
@@ -800,8 +808,8 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 		if claim.signer == "" {
 			claim.signer = r.SignerKey
 		}
-		d.nativeRuns[ctrl.Close.RunNonce] = claim
 	}
+	d.nativeRuns[run] = claim
 }
 
 // detectNativeRunDamage checks the native evidence of every run whose signed
@@ -987,6 +995,9 @@ func (d *evidenceDoctor) addIncompleteRead(name string, err error) {
 	d.addFinding("file_read_unavailable", fmt.Sprintf("%s: evidence unavailable; restore access or stop the writer and retry: %v", name, err))
 }
 
+// terminalSafe keeps text read from evidence from controlling the terminal.
+func terminalSafe(s string) string { return display.Sanitize(s).Safe }
+
 func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) {
 	out := cmd.OutOrStdout()
 
@@ -1033,7 +1044,7 @@ func printEvidenceDoctorReport(cmd *cobra.Command, report evidenceDoctorReport) 
 
 	_, _ = fmt.Fprintln(out, "details:")
 	for _, finding := range report.Findings {
-		_, _ = fmt.Fprintf(out, "- %s: %s\n", finding.Kind, finding.Message)
+		_, _ = fmt.Fprintf(out, "- %s: %s\n", finding.Kind, terminalSafe(finding.Message))
 	}
 	if report.Truncated {
 		_, _ = fmt.Fprintf(out, "- output_truncated: showing first %d findings; more damage exists\n", maxEvidenceDoctorFindings)
@@ -1050,19 +1061,19 @@ func printDoctorContinuity(out io.Writer, results []doctorContinuity) {
 	_, _ = fmt.Fprintln(out, "restart continuity:")
 	for _, c := range results {
 		if c.Err != "" {
-			_, _ = fmt.Fprintf(out, "  %s: check incomplete: %s\n", c.Dir, c.Err)
+			_, _ = fmt.Fprintf(out, "  %s: check incomplete: %s\n", terminalSafe(c.Dir), terminalSafe(c.Err))
 			continue
 		}
 		_, _ = fmt.Fprintf(out, "  base %q in %s: %d chain(s), %d linked, %d unlinked, %d link finding(s)\n",
-			c.Base, c.Dir, c.Chains, c.Linked, len(c.Unlinked), len(c.Findings))
+			c.Base, terminalSafe(c.Dir), c.Chains, c.Linked, len(c.Unlinked), len(c.Findings))
 		for _, s := range c.Unlinked {
-			_, _ = fmt.Fprintf(out, "    unlinked: %s\n", s)
+			_, _ = fmt.Fprintf(out, "    unlinked: %s\n", terminalSafe(s))
 		}
 		for _, s := range c.Discontinuities {
-			_, _ = fmt.Fprintf(out, "    linked across attested discontinuity: %s (damage remains)\n", s)
+			_, _ = fmt.Fprintf(out, "    linked across attested discontinuity: %s (damage remains)\n", terminalSafe(s))
 		}
 		for _, f := range c.Findings {
-			_, _ = fmt.Fprintf(out, "    - %s: %s: %s\n", f.Kind, f.Session, f.Detail)
+			_, _ = fmt.Fprintf(out, "    - %s: %s: %s\n", f.Kind, terminalSafe(f.Session), terminalSafe(f.Detail))
 		}
 	}
 	_, _ = fmt.Fprintln(out, "  note: an unlinked run claims no predecessor. That is normal for a first run or concurrent runs,")

@@ -16,6 +16,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -491,5 +493,80 @@ func TestEvidenceDoctorMissingDirectoryAfterUnclosedNativeRun(t *testing.T) {
 	report, err := runEvidenceDoctor(dir)
 	if err != nil || report.Conclusive() || report.Damaged() || hasDoctorFinding(report, "native_run_absent") {
 		t.Fatalf("later closed run removed after an unclosed native run: err %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+}
+
+// A run ID that is not one an emitter writes must not become a path, where it
+// could pass for a run recorded before native evidence.
+func TestEvidenceDoctorRefusesInvalidRunID(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	session := completeDoctorRun(t, dir)
+	matches, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("evidence files: %v %v", matches, err)
+	}
+	entries, err := recorder.ReadEntries(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	checked := 0
+	for _, entry := range entries {
+		var r receipt.Receipt
+		if entry.Type != "action_receipt" || json.Unmarshal(entry.RawDetail, &r) != nil || r.ActionRecord.SessionControl == nil {
+			continue
+		}
+		for _, run := range []string{"../../gone", ".", "\x1b[2J", strings.Repeat("A", 32)} {
+			altered := r.ActionRecord
+			control := *altered.SessionControl
+			switch {
+			case control.Open != nil:
+				open := *control.Open
+				open.RunNonce = run
+				control.Open = &open
+			case control.Close != nil:
+				closing := *control.Close
+				closing.RunNonce = run
+				control.Close = &closing
+			default:
+				continue
+			}
+			altered.SessionControl = &control
+			signed, err := receipt.Sign(altered, doctorKey(t))
+			if err != nil {
+				t.Fatal(err)
+			}
+			d := &evidenceDoctor{dir: dir, nativeRuns: make(map[string]doctorNativeClaim)}
+			d.noteNativeRun(session, signed)
+			d.detectNativeRunDamage()
+			if !d.structuralDamage || len(d.nativeRuns) != 0 || len(d.findings) != 1 || d.findings[0].Kind != "session_control_invalid" {
+				t.Fatalf("%s run %q: damaged %v runs %v findings %+v", control.Kind, run, d.structuralDamage, d.nativeRuns, d.findings)
+			}
+			checked++
+		}
+	}
+	if checked != 8 {
+		t.Fatalf("checked %d altered records, want 8", checked)
+	}
+}
+
+func TestEvidenceDoctorReportIsTerminalSafe(t *testing.T) {
+	t.Parallel()
+	const hostile = "run\x1b]0;owned\x07\u202e"
+	cmd := &cobra.Command{}
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	printEvidenceDoctorReport(cmd, evidenceDoctorReport{
+		Findings: []evidenceDoctorFinding{{Kind: "native_run_invalid", Message: hostile}},
+		Continuity: []doctorContinuity{
+			{Dir: hostile, Err: hostile},
+			{Dir: hostile, Base: hostile, Unlinked: []string{hostile}, Discontinuities: []string{hostile}},
+		},
+	})
+	if strings.ContainsAny(out.String(), "\x1b\x07\u202e") {
+		t.Fatalf("report can control the terminal: %q", out.String())
+	}
+	if !strings.Contains(out.String(), "native_run_invalid: run") {
+		t.Fatalf("report lost the finding: %q", out.String())
 	}
 }
