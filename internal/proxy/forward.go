@@ -3012,8 +3012,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		stopResponse(nil)
 	}()
 	outReq = outReq.WithContext(responseCtx)
-	p.guardLongResponse(responseCtx, p.client.Timeout, clientIP, adaptiveScopeForHost(r.URL.Hostname()),
+	release := p.guardLongResponse(responseCtx, p.client.Timeout, clientIP, adaptiveScopeForHost(r.URL.Hostname()),
 		retainAirlockSessions(nil, sr.recorder, forwardAirlockSess, p.airlockSessionForIdentity(cfg, agent, clientIP, id.Auth)), stopResponse)
+	defer release()
 	answered := limitUntilHeaders(p.client.Timeout, stopResponse)
 	resp, err := evidence.do(replay.forwardClient(boundBodyStall(p.client)), outReq)
 	answered()

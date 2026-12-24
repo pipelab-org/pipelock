@@ -65,10 +65,17 @@ func lockdownOutcomeReason(ctx context.Context, reason string) string {
 
 // guardLongResponse calls stop once a response has run longer than limit and
 // the kill switch or an airlock is active, then or later. Shorter responses
-// finish under the checks made at admission. The guard ends with ctx.
-func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clientIP, scope string, sessions []*SessionState, stop context.CancelCauseFunc) {
+// finish under the checks made at admission. The guard ends with ctx; the caller
+// calls the returned func when the request is done.
+func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clientIP, scope string, sessions []*SessionState, stop context.CancelCauseFunc) func() {
 	if limit <= 0 {
-		return
+		return func() {}
+	}
+	// Until the limit passes, this only keeps idle expiry from dropping the
+	// sessions, which would leave a later airlock on a different one.
+	kept := make([]func(), 0, len(sessions))
+	for _, sess := range sessions {
+		kept = append(kept, sess.registerAirlockCancel(scope, func() {}))
 	}
 	timer := time.AfterFunc(limit, func() {
 		if ctx.Err() != nil {
@@ -82,4 +89,9 @@ func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clie
 		}
 	})
 	context.AfterFunc(ctx, func() { timer.Stop() })
+	return func() {
+		for _, release := range kept {
+			release()
+		}
+	}
 }

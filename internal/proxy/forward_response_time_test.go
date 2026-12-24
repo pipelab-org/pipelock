@@ -137,6 +137,34 @@ func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
 	}
 }
 
+// A session must survive idle expiry before the guard arms, or a later
+// airlock lands on a new session and misses the response.
+func TestLongResponseGuardKeepsSessionBeforeLimit(t *testing.T) {
+	cfg := testSessionConfig()
+	cfg.SessionTTLMinutes = 1
+	sm := NewSessionManager(cfg, nil, nil)
+	defer sm.Close()
+	sess := sm.GetOrCreate(testClientIP)
+	ctx, stop := context.WithCancelCause(t.Context())
+	defer stop(nil)
+	release := (&Proxy{}).guardLongResponse(ctx, time.Hour, testClientIP, "", []*SessionState{sess}, stop)
+	idle := func() {
+		sess.mu.Lock()
+		defer sess.mu.Unlock()
+		sess.lastActivity = time.Now().Add(-2 * time.Minute)
+	}
+	idle()
+	sm.cleanup()
+	if sm.Len() != 1 {
+		t.Fatal("idle expiry dropped the session while its response was open")
+	}
+	release()
+	sm.cleanup()
+	if sm.Len() != 0 {
+		t.Fatal("a finished response kept its idle session")
+	}
+}
+
 func TestLockdownOutcomeReason(t *testing.T) {
 	ctx, stop := context.WithCancelCause(t.Context())
 	stop(errAirlockTerminated)
