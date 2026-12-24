@@ -337,3 +337,53 @@ func TestReceivedValuesKeepOtherScannersRefusal(t *testing.T) {
 		t.Errorf("a canceled request resolved to %q", action)
 	}
 }
+
+// rvRisingRecorder raises the session between the early gate and delivery, as a
+// concurrent request on the same session can.
+type rvRisingRecorder struct {
+	*mockRecorder
+	reads, from, to int
+}
+
+func (r *rvRisingRecorder) EscalationLevel() int {
+	if r.reads++; r.reads <= 2 {
+		return r.from
+	}
+	return r.to
+}
+
+// A stricter session level applies to the delivery, not only to the finding.
+func TestReceivedValuesFollowSessionLevel(t *testing.T) {
+	block, yes := config.ActionBlock, true
+	cfg := &config.AdaptiveEnforcement{Enabled: true, EscalationThreshold: 5}
+	cfg.Levels.Elevated.UpgradeWarn = &block
+	cfg.Levels.Critical.BlockAll = &yes
+	for name, tc := range map[string]struct {
+		text, value string
+		from, to    int
+		delivered   bool
+	}{
+		"client ID, normal session":   {rvClientID, rvClientID, 0, 0, true},
+		"client ID, elevated session": {rvClientID, rvClientID, 1, 1, false},
+		"client ID, session raised":   {rvClientID, rvClientID, 0, 3, false},
+		"token, normal session":       {rvJWT, rvJWTLabel, 0, 0, true},
+		"token, session raised":       {rvJWT, rvJWTLabel, 0, 3, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out, log bytes.Buffer
+			opts := buildTestOpts(testScannerWithAction(t, config.ActionStrip), withAdaptive(cfg),
+				withRec(&rvRisingRecorder{mockRecorder: &mockRecorder{}, from: tc.from, to: tc.to}))
+			opts.ResponseActionOverride = config.ActionBlock
+			line := makeResponse(1, tc.text)
+			if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")), transport.NewStdioWriter(&out), &log, nil, opts); err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Contains(out.String(), tc.value); got != tc.delivered {
+				t.Fatalf("delivered = %v, want %v: %s", got, tc.delivered, out.String())
+			}
+			if !tc.delivered && !strings.Contains(out.String(), `"error"`) {
+				t.Fatalf("no refusal: %s", out.String())
+			}
+		})
+	}
+}

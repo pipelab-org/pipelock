@@ -1413,7 +1413,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			lineNum, label, serverName, strings.Join(taintFindingLabels(kinds), ","), patterns, firstNonEmpty(views, "none"), trustClass, action)
 
 		resolveValues := func() (string, []byte) {
-			return ResolveReceivedValues(line, trackedMethod, verdict, sc, respScanOpts)
+			resolved, delivered := ResolveReceivedValues(line, trackedMethod, verdict, sc, respScanOpts)
+			// The upgrade above judged the block, not this delivery. Read the
+			// level again after the scans: a concurrent request can raise it.
+			if resolved != "" && rec != nil && decide.UpgradeAction(resolved, rec.EscalationLevel(), adaptiveCfg) != resolved {
+				return "", nil
+			}
+			return resolved, delivered
 		}
 
 		effectiveAction := action
@@ -2162,10 +2168,17 @@ func verifyStrippedResponse(out []byte, sc *scanner.Scanner, ctx context.Context
 	if verdict := ScanResponseOpts(out, sc, checkOpts); verdict.Error != "" || (!verdict.Clean && (len(verdict.Matches) > 0 || !scanner.OnlyInformational(verdict.DLPMatches))) {
 		return fmt.Errorf("stripped response is not clean")
 	}
-	if checked := sc.ScanResponseWithSuppress(ctx, string(out), opts.Target, opts.Suppress); !checked.Clean || checked.Failed() {
+	if !rawResponseClean(out, sc, ctx, opts) {
 		return fmt.Errorf("stripped response is not clean")
 	}
 	return nil
+}
+
+// rawResponseClean scans the whole message as one string for injection wording,
+// which also covers findings that span fields.
+func rawResponseClean(out []byte, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) bool {
+	checked := sc.ScanResponseWithSuppress(ctx, string(out), opts.Target, opts.Suppress)
+	return checked.Clean && !checked.Failed()
 }
 
 // stripResponseString rewrites only supported string fields. Object-valued

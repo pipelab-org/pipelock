@@ -68,7 +68,7 @@ func onlyPublicFindings(line []byte, sc *scanner.Scanner, opts ResponseScanOptio
 		return false
 	}
 	_, publicOnly := sc.ReceivedValuesRemovable(v.DLPMatches)
-	return v.Clean || publicOnly || scanner.OnlyInformational(v.DLPMatches)
+	return (v.Clean || publicOnly || scanner.OnlyInformational(v.DLPMatches)) && rawResponseClean(line, sc, opts.scanContext(), opts)
 }
 
 func cleanWithout(line []byte, sc *scanner.Scanner, opts ResponseScanOptions, which scanner.ReceivedValues) bool {
