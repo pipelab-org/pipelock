@@ -268,6 +268,15 @@ func stdioLocalReplyFailure(clientIn io.Reader, serverIn, serverOut io.Closer, s
 	}, failed
 }
 
+// mcpLostReply returns why a bridge's context ended when the client did not
+// receive a reply, so the bridge can't exit as if it had.
+func mcpLostReply(ctx context.Context) error {
+	if err := context.Cause(ctx); errors.Is(err, errMCPV3ReplyAdmission) || errors.Is(err, errMCPDownstreamFrameWrite) {
+		return err
+	}
+	return nil
+}
+
 func stdioReplyFailure(scanErr error, failed <-chan error) error {
 	select {
 	case err := <-failed:
