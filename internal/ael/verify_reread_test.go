@@ -70,3 +70,18 @@ func closedRunForReread(t *testing.T) (dir, run, signer string) {
 	}
 	return dir, run, hex.EncodeToString(pub)
 }
+
+func TestValidRunID(t *testing.T) {
+	for run, want := range map[string]bool{
+		"0123456789abcdef0123456789abcdef":  true,
+		"0123456789ABCDEF0123456789abcdef":  false,
+		"0123456789abcdef0123456789abcde":   false,
+		"0123456789abcdef0123456789abcdef0": false,
+		"../../../../../../../../../../etc": false,
+		"":                                  false,
+	} {
+		if ValidRunID(run) != want {
+			t.Errorf("ValidRunID(%q) = %v", run, !want)
+		}
+	}
+}
