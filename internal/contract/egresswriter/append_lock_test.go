@@ -35,12 +35,22 @@ func TestWriterOutlastsBusyAppendLock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer func() { _ = lock.Close() }()
 	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	released := time.AfterFunc(1500*time.Millisecond, func() { _ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN) })
-	defer released.Stop()
+	// Stop does not wait for a callback that already started, and that callback
+	// uses the file descriptor. Wait for it before Close.
+	done := make(chan struct{})
+	timer := time.AfterFunc(1500*time.Millisecond, func() {
+		_ = syscall.Flock(int(lock.Fd()), syscall.LOCK_UN)
+		close(done)
+	})
+	t.Cleanup(func() {
+		if !timer.Stop() {
+			<-done
+		}
+		_ = lock.Close()
+	})
 	ticket, err := run.Before(t.Context(), decision)
 	if err != nil || ticket == nil {
 		t.Fatalf("a busy append lock ended signed evidence: %v, writer health %v", err, run.WriterHealthError())
