@@ -1421,16 +1421,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s (server=%s kinds=%s patterns=%q views=%s trust=%s action=%s)\n",
 			lineNum, label, serverName, strings.Join(taintFindingLabels(kinds), ","), patterns, firstNonEmpty(views, "none"), trustClass, action)
 
-		resolveValues := func() (string, []byte) {
-			resolved, delivered := ResolveReceivedValues(line, trackedMethod, verdict, sc, respScanOpts)
-			// The upgrade above judged the block, not this delivery. Read the
-			// level again after the scans: a concurrent request can raise it.
-			if resolved != "" && rec != nil && decide.UpgradeAction(resolved, rec.EscalationLevel(), adaptiveCfg) != resolved {
-				return "", nil
-			}
-			return resolved, delivered
-		}
-
 		effectiveAction := action
 		var outbound []byte
 		var writeContext string
@@ -1447,10 +1437,6 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				writeContext = "writing partial network response"
 				label = "incomplete network listing (one request withheld)"
 				observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(kinds, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
-			} else if resolved, delivered := resolveValues(); resolved != "" {
-				effectiveAction, outbound = resolved, delivered
-				writeContext = "writing response with received values resolved"
-				observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(kinds, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
 			} else {
 				outbound = blockResponseForFinding(verdict)
 			}
@@ -1460,14 +1446,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			outbound = blockResponseForFinding(verdict)
 			writeContext = "writing block response"
 		case config.ActionStrip:
-			if resolved, delivered := resolveValues(); resolved != "" {
-				effectiveAction, outbound = resolved, delivered
-				writeContext = "writing response with received values resolved"
-				observeMCPResponseFindings(taintOpts, session.MergeFindingKinds(kinds, toolTaintFindingKinds(toolResult, toolPoisonDetected, toolAcknowledged)))
-			} else if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
-				// Only rules whose match is the whole value can be removed, and
-				// only from fields strip rewrites. Never forward an unredacted
-				// credential.
+			if len(verdict.DLPMatches) > 0 && !scanner.OnlyInformational(verdict.DLPMatches) {
+				// The injection stripper has no lossless DLP rewrite for arbitrary
+				// JSON-RPC result shapes. Never forward an unredacted credential.
 				effectiveAction = config.ActionBlock
 				outbound = blockResponseReason(verdict.ID, "inbound DLP finding cannot be safely stripped")
 				writeContext = "writing block response"
@@ -2008,7 +1989,7 @@ func responseFindingRemediation(verdict jsonrpc.ScanVerdict) string {
 	case scanner.HasInspectionLimit(verdict.DLPMatches):
 		return "MCP response inspection did not complete. Simplify the upstream response and use pipelock explain mcp-response to inspect it."
 	case scanner.HasEnforcingMatch(verdict.DLPMatches):
-		return "Inbound MCP DLP has no operator suppression. response_scanning.action: strip can deliver text results with card numbers and JWTs removed. Otherwise remove sensitive data at the source or use pipelock explain mcp-response to diagnose the match."
+		return "Inbound MCP DLP has no operator suppression. Remove sensitive data at the source or use pipelock explain mcp-response to diagnose the match."
 	case len(verdict.TaintFindingKinds) > 0 && !session.OnlyWordingFindings(ResponseTaintFindingKinds(verdict)):
 		return "Use pipelock explain mcp-response with the matching request context to inspect this finding."
 	default:
@@ -2158,36 +2139,22 @@ func stripResponseWithOptions(line []byte, sc *scanner.Scanner, ctx context.Cont
 	if err != nil {
 		return nil, err
 	}
-	if err := verifyStrippedResponse(out, sc, ctx, opts); err != nil {
-		return nil, err
-	}
-	return out, nil
-}
-
-// verifyStrippedResponse rescans the outgoing message with the response scan
-// that decided it, so every view that produced a finding (typed fields, decoded
-// media text, envelope strings and keys) must have no enforcing finding. The
-// raw view also covers findings that span fields. Observation callbacks already
-// fired for the original message and must not fire again for the candidate.
-func verifyStrippedResponse(out []byte, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) error {
+	// Rescan the outgoing message with the response scan that decided it, so
+	// every view that produced a finding (typed fields, decoded media text,
+	// envelope strings and keys) must have no enforcing finding. The raw view also covers
+	// findings that span fields. Observation callbacks already fired for the
+	// original message and must not fire again for the candidate.
 	checkOpts := opts
 	checkOpts.OnSuppressedResponse = nil
 	checkOpts.OnObservedCoreResponse = nil
 	checkOpts.OnDroppedDLP = nil
 	if verdict := ScanResponseOpts(out, sc, checkOpts); verdict.Error != "" || (!verdict.Clean && (len(verdict.Matches) > 0 || !scanner.OnlyInformational(verdict.DLPMatches))) {
-		return fmt.Errorf("stripped response is not clean")
+		return nil, fmt.Errorf("stripped response is not clean")
 	}
-	if !rawResponseClean(out, sc, ctx, opts) {
-		return fmt.Errorf("stripped response is not clean")
+	if checked := scan(string(out)); !checked.Clean || checked.Failed() {
+		return nil, fmt.Errorf("stripped response is not clean")
 	}
-	return nil
-}
-
-// rawResponseClean scans the whole message as one string for injection wording,
-// which also covers findings that span fields.
-func rawResponseClean(out []byte, sc *scanner.Scanner, ctx context.Context, opts ResponseScanOptions) bool {
-	checked := sc.ScanResponseWithSuppress(ctx, string(out), opts.Target, opts.Suppress)
-	return checked.Clean && !checked.Failed()
+	return out, nil
 }
 
 // stripResponseString rewrites only supported string fields. Object-valued

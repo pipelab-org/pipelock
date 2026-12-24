@@ -1823,6 +1823,10 @@ func decodeRunFeedsReassembly(complete, inbound, resumed bool) bool {
 	return (complete || inbound) && (!resumed || complete)
 }
 
+// receivedText reports a scan of text the agent receives. Without a memo the
+// direction is unknown and callers keep the outbound policy.
+func (m *decodingMemo) receivedText() bool { return m != nil && m.inbound && !m.receiptCards }
+
 // inspectionIncomplete reports whether any bound in this scan returned a
 // partial result.
 func (m *decodingMemo) inspectionIncomplete() bool {

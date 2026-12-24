@@ -18,15 +18,6 @@ func VisitText(text string, yield func(Candidate) bool) bool {
 	return visitMappedText(text, visitTextView, yield)
 }
 
-// VisitWritten yields only candidates whose own digits are written in text, with
-// their original spans. Unlike VisitText it never decodes or reassembles a URL,
-// so replacing a span leaves the rest of the URL in place.
-func VisitWritten(text string, yield func(Candidate) bool) bool {
-	return visitMappedText(text, func(view string, next func(Candidate) bool) bool {
-		return Visit(view, false, next)
-	}, yield)
-}
-
 // VisitTextWithKey retains ordinary redaction spans and adds candidates
 // corroborated by the enclosing JSON member name.
 func VisitTextWithKey(text, key string, yield func(Candidate) bool) bool {

@@ -1105,8 +1105,8 @@ func RestoreBuiltInCreditCard(includeDefaults *bool, patterns []DLPPattern) {
 }
 
 // IsUnmodifiedShippedDLPPattern reports whether p is exactly a shipped rule: the
-// same name, regex, severity, action and scope, and not from a rule bundle. A
-// preset that raises a rule's severity has changed it.
+// same name, regex, severity, validator, action, keywords and exempt domains,
+// and not from a rule bundle. A preset that raises a severity has changed it.
 func IsUnmodifiedShippedDLPPattern(p DLPPattern) bool {
 	if p.Bundle != "" {
 		return false

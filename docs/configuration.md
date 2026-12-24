@@ -1109,7 +1109,7 @@ There is no top-level `dlp.action` setting. DLP enforcement is transport-specifi
 - Ordinary URL/query block findings use `enforce`, which defaults to `true`, including with `mode: audit`. With `enforce: false`, ordinary findings are logged and forwarded unless an independent control blocks the request. Core credentials still block; SSRF, transport safety checks and configured adaptive escalation can also refuse traffic.
 - HTTP request body/header scanning uses `request_body_scanning.action`.
 - MCP input scanning uses `mcp_input_scanning.action`.
-- `response_scanning.action: strip` rewrites inbound prompt-injection findings. In MCP text results it also removes card numbers and JWTs, as described under [Response Scanning](#response-scanning). Any other DLP finding still refuses the result.
+- `response_scanning.action: strip` is for inbound prompt-injection response rewriting, not DLP.
 
 ### Card confidence and bare-number policy
 
@@ -1581,27 +1581,13 @@ response_scanning:
 
 `reasoning` maps to `warn`; `untrusted` maps to `block`. Pipelock applies the stricter of that mapping and `response_scanning.action`, so `block`, `ask`, and `strip` still apply to a reasoning server. Unknown trust values fail config validation, duplicate server entries fail validation, and entries are surfaced as warnings when `response_scanning.enabled` is false. The trust decision applies to MCP stdio, stdio-to-HTTP, reverse Streamable HTTP/SSE, and WebSocket surfaces because they share the MCP response scan gate. Operator logs name the server, matched pattern, and trust class. JSON-RPC errors report the finding type.
 
-For built-in wording checks on tool results, set `action: warn` or `enabled: false` under [`prompt_injection_detection`](#prompt-injection-wording-detection). The MCP proxy startup line shows the effective settings, for example `response=block (dlp/trust), wording=warn`. An unnamed server still blocks inbound DLP findings when wording checks warn or are off. The next section covers the two exceptions.
+For built-in wording checks on tool results, set `action: warn` or `enabled: false` under [`prompt_injection_detection`](#prompt-injection-wording-detection). The MCP proxy startup line shows the effective settings, for example `response=block (dlp/trust), wording=warn`. An unnamed server still blocks inbound DLP findings when wording checks warn or are off.
 
 Response trust does not make a server trusted for taint propagation. If a reasoning server is also an operator-trusted source whose responses should not raise source-based taint, add the same `--server-name` value (or the registered `mcp_identities` name) under `taint.trusted_mcp_servers`. Independent findings such as DLP, tool drift and confusable tool-name collisions can still raise hostile taint; a phrase match in a tool listing is wording.
 
 Launch MCP proxies with a stable server name so the entry can match (the name is an operator label unless the upstream is registered under `mcp_identities`): use `pipelock mcp proxy --server-name analysis-server ...` for per-server wrappers, or `pipelock run --mcp-listen ... --mcp-upstream ... --mcp-server-name analysis-server` for the long-lived MCP listener.
 
-**Received card numbers, tokens and client IDs**
-
-A tool result that contains a credential or a card number is refused whole, under every `action`, unless the server is `reasoning` and the action is `warn`. Two cases are narrower:
-
-- **A Google OAuth client ID is delivered unchanged and logged.** [OAuth 2.0](https://www.rfc-editor.org/rfc/rfc6749#section-2.2) defines a client identifier as not a secret, and ordinary sign-in pages carry one. Sending one out is still scanned as before.
-- **With `action: strip`, card numbers and JWTs are removed and the rest is delivered.** Each value is replaced by a label such as `[pipelock withheld: JWT Token]`. A number that only looks like a card is removed too. With `dlp.card_bare_action: warn`, a bare card number is only a warning: it is forwarded unchanged unless another finding in the result triggers removal. This also applies to unnamed and `untrusted` servers. Their prompt-injection findings still refuse the whole result.
-
-```yaml
-response_scanning:
-  action: strip
-```
-
-Pipelock rescans the message without those values and refuses it if any finding remains. The refusal therefore stands when the result also holds another credential or injection wording, and when the value is encoded, split, or outside the text blocks and error text that `strip` rewrites (`structuredContent` and `_meta`, for example). A `tools/list` result, a batch, and an A2A response also stay refused. Only the unmodified built-in rules qualify: a custom rule, a rule bundle, or a preset that raises the severity, such as `hostile-model`, keeps refusing. Text beside a removed value, such as a card's expiry date, is delivered.
-
-From `block`, `strip` is a weaker action for the whole section: HTTP responses with injection wording are then rewritten instead of refused.
+**Received Google OAuth client IDs:** A Google OAuth client ID in text the agent receives, such as an MCP tool result, is logged as a warning and doesn't refuse the text. [OAuth 2.0](https://www.rfc-editor.org/rfc/rfc6749#section-2.2) defines a client identifier as not a secret, and ordinary sign-in pages carry one. Any other finding in the same text still refuses it. Sending a client ID out is unchanged, including in a URL the agent opens. Only the unmodified built-in rule qualifies: a custom rule, a rule bundle, or a preset that raises the severity, such as `hostile-model`, keeps refusing.
 
 **Partial network results for a local MCP subprocess**
 
