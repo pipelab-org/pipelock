@@ -110,8 +110,9 @@ func opaqueRuneStart(text string, at int) int {
 func opaqueGapRune(r rune) bool { return unicode.IsSpace(r) || normalize.IsControlOrInvisible(r) }
 
 // shortenOpaqueGaps cuts the middle out of long runs of spaces, controls and
-// invisible characters, and keeps a line break that the middle held. All other
-// bytes stay as they are.
+// invisible characters, and keeps a line break that the middle held. A
+// carriage return is a line break for the same patterns as a line feed. All
+// other bytes stay as they are.
 func shortenOpaqueGaps(text string) string {
 	var out strings.Builder
 	kept, runStart, runes := 0, -1, 0
@@ -122,9 +123,7 @@ func shortenOpaqueGaps(text string) string {
 			cut := runStart + opaqueRuneBytes(text[runStart:end], opaqueFieldGap)
 			out.WriteString(text[kept:cut])
 			kept = ends[runes%opaqueFieldGap]
-			if strings.IndexByte(text[cut:kept], '\n') >= 0 {
-				out.WriteByte('\n')
-			}
+			out.WriteString(opaqueKeptBreak(text[cut:kept]))
 		}
 		runStart, runes = -1, 0
 	}
@@ -147,6 +146,21 @@ func shortenOpaqueGaps(text string) string {
 	}
 	out.WriteString(text[kept:])
 	return out.String()
+}
+
+// opaqueKeptBreak is the line break to put back when a gap's middle is removed.
+// A line feed also covers a following carriage return: wording patterns treat
+// either byte as the break. A carriage return alone still has to stay, because
+// those patterns match it and a line feed would move a caret anchor.
+func opaqueKeptBreak(middle string) string {
+	switch {
+	case strings.IndexByte(middle, '\n') >= 0:
+		return "\n"
+	case strings.IndexByte(middle, '\r') >= 0:
+		return "\r"
+	default:
+		return ""
+	}
 }
 
 func opaqueRuneBytes(text string, n int) int {
@@ -180,6 +194,9 @@ func opaqueFieldResult(ctx context.Context, early bool, whole, sections func(con
 	defer wg.Wait()
 	sectionsCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
+	// The section scan shares this call's context, including its upload
+	// allowance. Give it a copy so its reads cannot change the whole-field result.
+	sectionsCtx = opaqueSectionContext(sectionsCtx)
 	sectionsCtx, replayWarnings := BufferScanWarnings(sectionsCtx)
 	// OnceValue raises a panic again for the caller, which owns recovery.
 	run := sync.OnceValue(func() ResponseScanResult { return sections(sectionsCtx) })
@@ -193,8 +210,49 @@ func opaqueFieldResult(ctx context.Context, early bool, whole, sections func(con
 		return result
 	}
 	result := run()
+	adoptSectionUploadRefusal(ctx, sectionsCtx)
 	replayWarnings()
 	return result
+}
+
+// opaqueSectionContext gives a section scan its own upload allowance and stops
+// it from marking the caller's clean-scan observer. Cached reads are copied so
+// a section does not pay again for an attachment this request already opened.
+func opaqueSectionContext(ctx context.Context) context.Context {
+	ctx = context.WithValue(ctx, cleanScanCompressionObserverKey{}, nil)
+	parent := httpUploadCompressionFrom(ctx)
+	if parent == nil {
+		return ctx
+	}
+	parent.mu.Lock()
+	clone := &uploadCompression{remaining: parent.remaining}
+	if len(parent.reads) > 0 {
+		clone.reads = make(map[uploadCompressionRead]fileinspect.Result, len(parent.reads))
+		for key, read := range parent.reads {
+			clone.reads[key] = read
+		}
+	}
+	parent.mu.Unlock()
+	return context.WithValue(ctx, uploadCompressionKey{}, clone)
+}
+
+// adoptSectionUploadRefusal records an attachment the deciding section scan
+// could not read on the request allowance the caller checks after the scan.
+func adoptSectionUploadRefusal(parent, section context.Context) {
+	from := httpUploadCompressionFrom(section)
+	to := httpUploadCompressionFrom(parent)
+	if from == nil || to == nil || from == to {
+		return
+	}
+	from.mu.Lock()
+	issue := from.unread
+	from.mu.Unlock()
+	if issue.kind == "" {
+		return
+	}
+	to.mu.Lock()
+	to.unread.record(issue)
+	to.mu.Unlock()
 }
 
 // scanOpaqueFieldSections scans every byte of a field in overlapping sections.
