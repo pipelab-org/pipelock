@@ -31,7 +31,7 @@ Preserve a restricted copy of the configured flight recorder directory (`flight_
 
 ## 3. Find out what happened
 
-- `pipelock logs --file AUDIT_LOG --filter blocked` finds blocked entries in a JSONL audit log. For a historical request ID, use `pipelock explain event REQUEST_ID --config CONFIG --log AUDIT_LOG` to read the recorded outcome. A missing terminal event can leave the outcome unknown.
+- `pipelock explain event --blocked --config CONFIG` lists recent refusals with their IDs. `pipelock logs --file AUDIT_LOG --filter blocked` prints the raw blocked entries from a JSONL audit log. For a historical request ID, use `pipelock explain event REQUEST_ID --config CONFIG --log AUDIT_LOG` to read the recorded outcome. A missing terminal event can leave the outcome unknown.
 - `pipelock explain --config CONFIG URL` evaluates the URL against the offline scanning layers using the supplied config. It doesn't fetch the URL, resolve DNS or reproduce the historical decision. Without `--config` it uses built-in defaults. See [explain](../cli/explain.md).
 - `pipelock session list`, `pipelock session inspect KEY` and `pipelock session explain KEY` let the operator inspect current session enforcement and its recorded reasons. `pipelock adaptive status` shows current escalation state and requires session profiling. These use the authenticated admin API. Resolve its URL and token using protected configuration or the environment. See [session](../cli/session.md) and [adaptive](../cli/adaptive.md).
 

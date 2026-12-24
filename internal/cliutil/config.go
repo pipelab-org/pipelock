@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -25,6 +26,31 @@ func LoadConfigOrDefault(path string) (*config.Config, error) {
 		return cfg, nil
 	}
 	return config.Defaults(), nil
+}
+
+// ResolveConfigForInspection picks the config a read-only command describes. An
+// explicit path wins. Otherwise it returns the config Pipelock would discover,
+// so `pipelock status` after `pipelock init` describes the file init saved.
+// An empty path means none was found and built-in defaults apply. A config that
+// exists but is unsafe or unreadable is an error: describing built-in defaults
+// in its place would misreport the operator's protection.
+func ResolveConfigForInspection(path string) (string, error) {
+	if path != "" {
+		return path, nil
+	}
+	found, err := DiscoverConfigPathStrict()
+	if err != nil {
+		return "", fmt.Errorf("a saved config was found but cannot be used; pass --config to choose one: %w", err)
+	}
+	if found == "" {
+		return "", nil
+	}
+	f, err := os.Open(filepath.Clean(found))
+	if err != nil {
+		return "", fmt.Errorf("a saved config was found but cannot be read; pass --config to choose one: %w", err)
+	}
+	_ = f.Close()
+	return found, nil
 }
 
 // InstallConfigResolution records the config path embedded into an installed
@@ -119,7 +145,9 @@ func configOwnershipSecure(ownerUID, euid int) bool {
 //  1. $PIPELOCK_CONFIG (operator override)
 //  2. $XDG_CONFIG_HOME/pipelock/pipelock.yaml
 //  3. ~/.config/pipelock/pipelock.yaml
-//  4. /etc/pipelock/pipelock.yaml
+//  4. the platform config directory `pipelock init` writes to, when it differs
+//     (~/Library/Application Support on macOS, %AppData% on Windows)
+//  5. /etc/pipelock/pipelock.yaml
 //
 // Returns the absolute path on first hit and the empty string when nothing
 // is found. Callers decide how to react to the empty-string return - for
@@ -150,6 +178,13 @@ func configPathCandidates(systemPath string) []string {
 	}
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		candidates = append(candidates, filepath.Join(home, ".config", "pipelock", "pipelock.yaml"))
+	}
+	// `pipelock init` saves under the platform config directory, which is not
+	// ~/.config on macOS and Windows.
+	if dir, err := os.UserConfigDir(); err == nil && dir != "" {
+		if candidate := filepath.Join(dir, "pipelock", "pipelock.yaml"); !slices.Contains(candidates, candidate) {
+			candidates = append(candidates, candidate)
+		}
 	}
 	if systemPath != "" {
 		candidates = append(candidates, systemPath)

@@ -59,6 +59,10 @@ type doctorSummary struct {
 	Info     int `json:"info"`
 }
 
+// resolveInspectionConfig is a seam so tests never read the developer's own
+// saved config.
+var resolveInspectionConfig = cliutil.ResolveConfigForInspection
+
 type doctorReportCheck struct {
 	Name       string `json:"name"`
 	Surface    string `json:"surface"`
@@ -94,7 +98,11 @@ this" report.`,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			cfg, cfgLabel, err := loadTestConfig(configFile)
+			resolved, err := resolveInspectionConfig(configFile)
+			if err != nil {
+				return cliutil.ExitCodeError(2, err)
+			}
+			cfg, cfgLabel, err := loadTestConfig(resolved)
 			if err != nil {
 				return cliutil.ExitCodeError(2, err)
 			}
@@ -131,7 +139,7 @@ this" report.`,
 		},
 	}
 
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file (default: built-in defaults)")
+	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file (default: the saved config, else built-in defaults)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
 	cmd.Flags().BoolVar(&noColor, "no-color", false, "disable color output")
 	cmd.Flags().BoolVar(&checkPorts, "check-ports", false, "report which process holds each configured listener port (Linux /proc; run as root for cross-user visibility)")

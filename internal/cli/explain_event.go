@@ -15,6 +15,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"runtime"
 	"strconv"
 	"strings"
 	"unicode"
@@ -42,7 +43,12 @@ const (
 	explainEventOutcomeModified = "modified"
 	explainEventOutcomePartial  = "partial"
 	explainEventRedacted        = "[redacted]"
+	explainEventRedactedURL     = "[redacted-url]"
 	explainEventRedactedValue   = "[redacted-value]"
+
+	// explainEventScannerTLSIntercept labels the line written when Pipelock
+	// starts reading an encrypted connection. It is not a finding.
+	explainEventScannerTLSIntercept = "tls_intercept"
 
 	// explainEventOutcomeUnknown labels an event whose recorded outcome is
 	// empty in the correlated-event summary list.
@@ -70,6 +76,10 @@ var (
 	explainEventSecretAssignmentRe        = regexp.MustCompile(`(?i)\b(?:token|access_token|api_key|apikey|secret|password|passwd|client_secret)\b\s*[:=]\s*[^,\s;&]+`)
 )
 
+// resolveInspectionConfig is a seam so tests never read the developer's own
+// saved config.
+var resolveInspectionConfig = cliutil.ResolveConfigForInspection
+
 type explainEventReport struct {
 	ID              string   `json:"id"`
 	MatchedField    string   `json:"matched_field"`
@@ -90,6 +100,22 @@ type explainEventReport struct {
 	StatusCode      string   `json:"status_code,omitempty"`
 	RemediationHint string   `json:"remediation_hint,omitempty"`
 	Notes           []string `json:"notes,omitempty"`
+
+	// Summary is the plain-language answer. NotSent is set only when the
+	// record shows the request was refused before it went to its destination.
+	Summary      string             `json:"summary,omitempty"`
+	NotSent      bool               `json:"not_sent,omitempty"`
+	SavedReceipt *savedEventReceipt `json:"saved_receipt,omitempty"`
+
+	// actionID and requestID link the reported event to its signed record.
+	actionID  string
+	requestID string
+
+	// inspectedInside is set when requests inside an encrypted connection were
+	// inspected. mayHaveSent is set when another event under the same id shows
+	// traffic reached a destination or a redirect was followed.
+	inspectedInside bool
+	mayHaveSent     bool
 
 	// Correlation fields are set only when more than one audit event carries
 	// the requested request_id. A single-event report omits all of them.
@@ -124,31 +150,58 @@ func explainEventCmd() *cobra.Command {
 	var configFile string
 	var auditLog string
 	var jsonOutput bool
+	var blockedOnly bool
+	var limit int
+	var receiptOut string
 
 	cmd := &cobra.Command{
-		Use:   "event <id>",
-		Short: "Explain a past audit-log event by id",
-		Long: fmt.Sprintf(`Look up a past decision event in a Pipelock JSON audit log and explain
+		Use:   "event [id]",
+		Short: "Show what Pipelock recently did, or explain one event by id",
+		Long: fmt.Sprintf(`Without an id, list the most recent requests in the audit log, newest first,
+with each one's result, reason and id. Add --blocked to list only the ones
+Pipelock stopped.
+
+With an id, look up that past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
 and id for adjacent JSONL event streams. For blocks, the report uses the
 audit event's remediation_hint when present and falls back to the same scanner
 remediation table used by pipelock explain.
 
 When several events share one request_id, the report describes the first
-blocking event (or the first event when none blocked) and lists the
-correlated events. The list keeps that first blocking event and at most %d
+blocking event. When none blocked, it describes the first flagged event, then
+the first request that reached its destination, then the first event. It lists
+the correlated events. The list keeps that first blocking event and at most %d
 blocking events in total, and states how many later blocking events were left off.
 Malformed lines anywhere in the log are counted in the report; they may belong
-to the requested event.`, explainEventMaxCorrelatedBlocks),
+to the requested event.
+
+The audit log is not signed. --save-receipt writes the signed record of that one
+decision to a new file, after checking its signature, and prints the command
+anyone with Pipelock can use to check the file offline.
+
+Without --config, the saved Pipelock config is used when there is one.`, explainEventMaxCorrelatedBlocks),
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		Args:          cobra.ExactArgs(1),
+		Args:          cobra.MaximumNArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			cfg, cfgLabel, err := explainLoadConfig(configFile)
+			if len(args) == 1 && (cmd.Flags().Changed("blocked") || cmd.Flags().Changed("limit")) {
+				return errors.New("--blocked and --limit list recent requests; leave out the id to use them")
+			}
+			if len(args) == 0 && receiptOut != "" {
+				return errors.New("--save-receipt needs the id of one event; run 'pipelock explain event' to list ids")
+			}
+			if limit < 1 || limit > recentEventsMaxLimit {
+				return fmt.Errorf("--limit must be between 1 and %d", recentEventsMaxLimit)
+			}
+			resolved, err := resolveInspectionConfig(configFile)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
-			logPath, err := resolveExplainEventLogPath(cfg, auditLog, configFile != "")
+			cfg, cfgLabel, err := explainLoadConfig(resolved)
+			if err != nil {
+				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+			}
+			logPath, err := resolveExplainEventLogPath(cfg, auditLog, resolved != "")
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
@@ -156,6 +209,12 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 			sanitizer, err := newExplainEventSanitizer(cfg)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+			}
+			if len(args) == 0 {
+				return runRecentEvents(cmd, recentEventsOptions{
+					logPath: logPath, configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
+					limit: limit, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, sanitizer: sanitizer,
+				})
 			}
 			lookup, err := lookupExplainEvent(logPath, args[0], sanitizer)
 			if err != nil {
@@ -171,6 +230,14 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 			if lookup.skippedLines > 0 {
 				report.Notes = append(report.Notes, fmt.Sprintf("%d malformed audit log line(s) skipped", lookup.skippedLines))
 			}
+			report.Summary = explainEventPlainSummary(report)
+			report.NotSent = explainEventNotSent(report)
+			if receiptOut != "" {
+				report.SavedReceipt, err = saveEventReceipt(cfg, report, receiptOut)
+				if err != nil {
+					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
+				}
+			}
 
 			if jsonOutput {
 				enc := json.NewEncoder(cmd.OutOrStdout())
@@ -184,7 +251,10 @@ to the requested event.`, explainEventMaxCorrelatedBlocks),
 			return nil
 		},
 	}
-	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: built-in defaults)")
+	cmd.Flags().StringVarP(&configFile, "config", "c", "", "config file path (default: the saved config, else built-in defaults)")
+	cmd.Flags().BoolVar(&blockedOnly, "blocked", false, "list only recent requests that were stopped")
+	cmd.Flags().IntVar(&limit, "limit", recentEventsDefaultLimit, "how many recent requests to list")
+	cmd.Flags().StringVar(&receiptOut, "save-receipt", "", "write this event's signed record to a new file")
 	cmd.Flags().StringVar(&auditLog, "log", "", "audit JSONL log path (default: logging.file from config when output is file or both)")
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output report as JSON")
 	return cmd
@@ -323,12 +393,27 @@ type explainEventCorrelation struct {
 	events        []explainEventCorrelatedEvent
 	truncated     bool
 	omittedBlocks int
+
+	inspectedInside bool
+	mayHaveSent     bool
+
+	// warned is the first flagged event and delivered the first intercepted
+	// request that reached its destination. Either describes the request better
+	// than an opening line does, so a finding is never hidden behind an allow.
+	warned, delivered               *explainEventReport
+	warnedSummary, deliveredSummary explainEventCorrelatedEvent
 }
 
 func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer explainEventSanitizer) {
 	c.total++
 	seq := c.total
 	eventName := eventFieldString(raw, "event")
+	switch eventName {
+	case string(audit.EventInterceptHTTP):
+		c.inspectedInside = true
+	case string(audit.EventRedirect), string(audit.EventAllowed), string(audit.EventForwardHTTP), string(audit.EventWSOpen), string(audit.EventResponseScan):
+		c.mayHaveSent = true
+	}
 	isBlock := explainEventIsBlocking(eventName, explainEventVerdict(raw), raw)
 	firstBlock := false
 	if isBlock {
@@ -340,12 +425,15 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	// Non-blocking lines past the display bound are omitted. Blocking lines
 	// stay until explainEventMaxCorrelatedBlocks, and the first block is
 	// always kept. Past that cap a later block is counted and left off.
+	// The first flagged line is kept too: a finding must not turn into an allow
+	// because it came late in a long connection.
+	firstWarn := c.warned == nil && explainEventOutcome(eventName, explainEventVerdict(raw), raw) == explainEventOutcomeWarned
 	if len(c.events) >= explainEventMaxCorrelated {
-		if !isBlock {
+		if !isBlock && !firstWarn {
 			c.truncated = true
 			return
 		}
-		if c.blocked > explainEventMaxCorrelatedBlocks {
+		if isBlock && c.blocked > explainEventMaxCorrelatedBlocks {
 			c.truncated = true
 			c.omittedBlocks++
 			return
@@ -373,6 +461,12 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	}
 	if seq == 1 {
 		c.first = report
+	}
+	if firstWarn {
+		c.warned, c.warnedSummary = &report, summary
+	}
+	if _, reached := raw["upstream_ms"]; reached && eventName == string(audit.EventInterceptHTTP) && c.delivered == nil {
+		c.delivered, c.deliveredSummary = &report, summary
 	}
 	if firstBlock {
 		c.block = report
@@ -402,10 +496,22 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 	}
 	report := c.first
 	primarySeq := 1
-	if c.blocked > 0 {
+	var primary explainEventCorrelatedEvent
+	switch {
+	case c.blocked > 0:
 		report = explainEventPromoteDeny(c.block, true)
-		primarySeq = c.blockSummary.Sequence
+		primary = c.blockSummary
+	case c.warned != nil:
+		report, primary = *c.warned, c.warnedSummary
+	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
+		report, primary = *c.delivered, c.deliveredSummary
+		report.Outcome = explainEventOutcomeAllowed
+		report.Notes = withoutExplainEventUnknownOutcome(report.Notes)
 	}
+	if primary.Sequence > 0 {
+		primarySeq = primary.Sequence
+	}
+	report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
 	events := append([]explainEventCorrelatedEvent(nil), c.events...)
 	marked := false
 	for i := range events {
@@ -417,7 +523,6 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 	if !marked {
 		// The primary block fell past the listing bound. It stays listed so
 		// the reported event can always be found in the list.
-		primary := c.blockSummary
 		primary.Primary = true
 		events = append(events, primary)
 	}
@@ -430,14 +535,25 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 	return report
 }
 
+func (c *explainEventCorrelation) unblockedChoice(primarySeq int) string {
+	switch {
+	case primarySeq == 1:
+		return "the first by log order"
+	case c.warned != nil:
+		return fmt.Sprintf("the first flagged event (sequence %d)", primarySeq)
+	default:
+		return fmt.Sprintf("the first request that reached its destination (sequence %d)", primarySeq)
+	}
+}
+
 func (c *explainEventCorrelation) notes(primarySeq int) []string {
 	var notes []string
 	switch c.blocked {
 	case 0:
 		if c.unknown > 0 {
-			notes = append(notes, fmt.Sprintf("%d events share this request id; none recorded a block (%d with unknown outcome); reporting the first by log order", c.total, c.unknown))
+			notes = append(notes, fmt.Sprintf("%d events share this request id; none recorded a block (%d with unknown outcome); reporting %s", c.total, c.unknown, c.unblockedChoice(primarySeq)))
 		} else {
-			notes = append(notes, fmt.Sprintf("%d events share this request id and none were blocked; reporting the first by log order", c.total))
+			notes = append(notes, fmt.Sprintf("%d events share this request id and none were blocked; reporting %s", c.total, c.unblockedChoice(primarySeq)))
 		}
 	case 1:
 		one := fmt.Sprintf("%d events share this request id; reporting the blocking event (sequence %d)", c.total, primarySeq)
@@ -518,9 +634,11 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		Scanner:         sanitizer.field(scannerName),
 		Layer:           sanitizer.field(scannerName),
 		PatternName:     sanitizer.field(explainEventPatternName(raw)),
-		Reason:          sanitizer.field(reason),
+		Reason:          sanitizer.reason(reason),
 		StatusCode:      sanitizer.field(eventFieldString(raw, "status_code")),
 		RemediationHint: sanitizer.field(eventFieldString(raw, "remediation_hint")),
+		actionID:        eventFieldString(raw, "action_id"),
+		requestID:       eventFieldString(raw, explainEventIDRequest),
 	}
 	if report.RemediationHint == "" && scannerName != "" {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)
@@ -577,10 +695,25 @@ func explainEventOutcome(eventName, action string, raw map[string]any) string {
 		return explainEventOutcomeModified
 	case action == config.ActionWarn:
 		return explainEventOutcomeWarned
+	case action == "" && explainEventCompletedRequest(eventName):
+		return explainEventOutcomeAllowed
 	case eventName == explainEventOutcomeAllowed || action == config.ActionAllow || action == config.ActionForward || action == "ask:allow":
 		return explainEventOutcomeAllowed
 	default:
 		return ""
+	}
+}
+
+// explainEventCompletedRequest names the lines the proxy writes only after it
+// let a request or connection through. They carry no separate verdict field.
+// intercept_http is not one of them: it is a timing line, also written for
+// requests that were refused.
+func explainEventCompletedRequest(eventName string) bool {
+	switch eventName {
+	case string(audit.EventForwardHTTP), string(audit.EventTunnelOpen), string(audit.EventWSOpen):
+		return true
+	default:
+		return false
 	}
 }
 
@@ -788,6 +921,27 @@ func nestedEventBool(raw map[string]any, parent, field string) bool {
 
 type explainEventSanitizer struct {
 	scanner *scanner.Scanner
+	// patternNames are the credential pattern names this config knows.
+	patternNames map[string]bool
+}
+
+const explainEventBodySecretPrefix = "request body contains secret: "
+
+// reason renders a logged reason. Pipelock's own body refusal reads "contains
+// secret: NAME", which the redactor would otherwise take for a credential
+// assignment and hide. Log text is untrusted, so the phrase is shown only when
+// every name in it is a pattern this config knows.
+func (s explainEventSanitizer) reason(value string) string {
+	names, ok := strings.CutPrefix(value, explainEventBodySecretPrefix)
+	if !ok {
+		return s.field(value)
+	}
+	for name := range strings.SplitSeq(names, ", ") {
+		if !s.patternNames[name] {
+			return s.field(value)
+		}
+	}
+	return value
 }
 
 func newExplainEventSanitizer(cfg *config.Config) (explainEventSanitizer, error) {
@@ -798,7 +952,17 @@ func newExplainEventSanitizer(cfg *config.Config) (explainEventSanitizer, error)
 	if err != nil {
 		return explainEventSanitizer{}, fmt.Errorf("create scanner: %w", err)
 	}
-	return explainEventSanitizer{scanner: sc}, nil
+	names := map[string]bool{}
+	for _, name := range scanner.CoreDLPPatternNames() {
+		names[name] = true
+	}
+	for _, pattern := range cfg.DLP.Patterns {
+		// A configured name is operator text, so it still has to pass the redactor.
+		if name := pattern.Name; name != "" && escapeExplainEventTerminalControls(name) == name && sc.ScanTextForDLPQuiet(context.Background(), name).Clean {
+			names[name] = true
+		}
+	}
+	return explainEventSanitizer{scanner: sc, patternNames: names}, nil
 }
 
 func (s explainEventSanitizer) clean(value string) bool {
@@ -903,6 +1067,17 @@ func escapeExplainEventTerminalControls(value string) string {
 func printExplainEventReport(w io.Writer, report explainEventReport) {
 	_, _ = fmt.Fprintln(w, "Pipelock Explain Event")
 	_, _ = fmt.Fprintln(w, "======================")
+	if report.Summary != "" {
+		_, _ = fmt.Fprintln(w, terminalDisplay(report.Summary))
+		if report.NotSent {
+			_, _ = fmt.Fprintln(w, "It was refused before being sent to that destination.")
+		}
+		if report.Outcome == explainEventOutcomeBlocked && explainEventSecretName(report) != "" {
+			_, _ = fmt.Fprintln(w, "Trying again will not help. Remove the secret from what your agent sends. If it is")
+			_, _ = fmt.Fprintln(w, "real and may have been shared before, replace it with whoever issued it.")
+		}
+		_, _ = fmt.Fprintln(w)
+	}
 	_, _ = fmt.Fprintf(w, "ID:      %s (%s)\n", terminalDisplay(report.ID), terminalDisplay(report.MatchedField))
 	_, _ = fmt.Fprintf(w, "Config:  %s\n", terminalDisplay(report.ConfigFile))
 	_, _ = fmt.Fprintf(w, "Log:     %s\n", terminalDisplay(report.AuditLog))
@@ -951,6 +1126,17 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 	for _, note := range report.Notes {
 		_, _ = fmt.Fprintf(w, "note: %s\n", terminalDisplay(note))
 	}
+	_, _ = fmt.Fprintln(w)
+	if saved := report.SavedReceipt; saved != nil {
+		_, _ = fmt.Fprintf(w, "Signed record saved to %s (%s). Its signature was checked.\n", terminalDisplay(saved.Path), terminalDisplay(saved.Verdict))
+		_, _ = fmt.Fprintln(w, "Anyone with Pipelock can check that file, offline, with:")
+		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", cliutil.QuoteCommandArg(saved.Path, runtime.GOOS), saved.SignerKey)
+		_, _ = fmt.Fprintln(w, "The long value identifies this Pipelock. Give it to them separately from the file.")
+		_, _ = fmt.Fprintln(w, "The record shows what this Pipelock decided. It says nothing about traffic that went around it.")
+		return
+	}
+	_, _ = fmt.Fprintln(w, "This report comes from the audit log, which is not signed. For a signed record of")
+	_, _ = fmt.Fprintln(w, "this one decision that someone else can check, add:  --save-receipt event.json")
 }
 
 // printExplainEventCorrelated lists every event that shares the request id. It

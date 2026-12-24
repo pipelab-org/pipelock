@@ -59,6 +59,10 @@ type initResult struct {
 	Auditor  *initAuditorResult  `json:"evidence_corpus_auditor,omitempty"`
 	Verify   *initVerifyResult   `json:"verify,omitempty"`
 	Canary   *initCanaryResult   `json:"canary,omitempty"`
+
+	// coverageUnknown is set when the saved config could not be loaded, so the
+	// summary must not describe what it protects.
+	coverageUnknown bool
 }
 
 type initDiscoverResult struct {
@@ -132,6 +136,7 @@ func InitCmd() *cobra.Command {
 		jsonOutput   bool
 		scanHome     string
 		noAuditor    bool
+		inspectHTTPS bool
 	)
 
 	cmd := &cobra.Command{
@@ -154,7 +159,12 @@ Examples:
   pipelock init --dry-run
   pipelock init --output ./pipelock.yaml
   pipelock init --skip-canary --skip-validate
-  pipelock init --no-auditor`,
+  pipelock init --no-auditor
+  pipelock init --inspect-https
+
+--inspect-https also lets Pipelock check what is inside HTTPS requests. It
+creates a certificate authority beside the config. Only programs you start with
+pipelock exec trust it; the system trust store is not changed.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, initOptions{
@@ -167,6 +177,7 @@ Examples:
 				jsonOutput:   jsonOutput,
 				scanHome:     scanHome,
 				noAuditor:    noAuditor,
+				inspectHTTPS: inspectHTTPS,
 			})
 		},
 	}
@@ -180,6 +191,7 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "machine-readable JSON output")
 	cmd.Flags().StringVar(&scanHome, "scan-home", "", "override home directory for discovery (default: $HOME)")
 	cmd.Flags().BoolVar(&noAuditor, "no-auditor", false, "skip installing the evidence corpus auditor timer")
+	cmd.Flags().BoolVar(&inspectHTTPS, "inspect-https", false, "also inspect the contents of HTTPS requests from programs started with pipelock exec")
 
 	cmd.AddCommand(SidecarCmd())
 
@@ -196,6 +208,7 @@ type initOptions struct {
 	jsonOutput   bool
 	scanHome     string
 	noAuditor    bool
+	inspectHTTPS bool
 }
 
 func runInit(cmd *cobra.Command, opts initOptions) error {
@@ -281,6 +294,16 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	cfg.FlightRecorder.Dir = recorderDir
 	cfg.FlightRecorder.SigningKeyPath = signingKeyPath
 	applyInitAuditLog(cfg)
+	if opts.inspectHTTPS {
+		// A retained config would silently ignore the flag, leaving the
+		// operator believing HTTPS contents are inspected.
+		if _, statErr := os.Stat(configPath); statErr == nil && !opts.force && !opts.dryRun {
+			return cliutil.ExitCodeError(initExitError, fmt.Errorf(
+				"--inspect-https applies to a new config, and %s already exists; use --force to replace it or --output to write another", configPath))
+		}
+		cfg.TLSInterception.Enabled = true
+		cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath = initCAPaths(configPath)
+	}
 
 	result.Setup = &initSetupResult{
 		ConfigPath: configPath,
@@ -310,6 +333,11 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			if err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir); err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
 			}
+			if opts.inspectHTTPS {
+				if err := ensureInitCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath); err != nil {
+					return cliutil.ExitCodeError(initExitError, fmt.Errorf("preparing HTTPS inspection: %w", err))
+				}
+			}
 			if err := writeConfig(cfg, configPath, opts.preset); err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("writing config: %w", err))
 			}
@@ -332,8 +360,24 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	// Validate the bytes that subsequent commands will load, not an unused preset.
 	// Dry runs deliberately check the proposed config without reading the target.
 	var configLoadErr error
-	if !opts.dryRun && (!opts.skipValidate || !opts.skipCanary) {
+	switch {
+	case opts.dryRun:
+	case !opts.skipValidate || !opts.skipCanary:
 		cfg, configLoadErr = config.Load(configPath)
+	default:
+		// Both checks are skipped, so a load failure is not init's to report,
+		// but the summary must still describe the file and not the preset.
+		if loaded, err := config.Load(configPath); err == nil {
+			cfg = loaded
+		} else {
+			result.coverageUnknown = true
+		}
+	}
+	checkCfg := cfg
+	if opts.dryRun && opts.inspectHTTPS {
+		// The proposed CA files do not exist until a real run creates them.
+		checkCfg = cfg.Clone()
+		checkCfg.TLSInterception.Enabled = false
 	}
 
 	// Phase 3: Validate config
@@ -351,7 +395,7 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		if configLoadErr != nil {
 			vr = &initVerifyResult{Failed: 1, Detail: fmt.Sprintf("loading config %q: %v", configPath, configLoadErr)}
 		} else {
-			vr = runInitVerify(cfg)
+			vr = runInitVerify(checkCfg)
 		}
 		result.Verify = vr
 		if !opts.jsonOutput {
@@ -378,7 +422,7 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 		if configLoadErr != nil {
 			cr = &initCanaryResult{Skipped: true, Detail: "Canary not run: saved configuration could not be loaded."}
 		} else {
-			cr = runInitCanary(cfg)
+			cr = runInitCanary(checkCfg)
 		}
 		result.Canary = cr
 		if !opts.jsonOutput {
@@ -994,21 +1038,12 @@ func printProof(w interface{ Write([]byte) (int, error) }, result *initResult, c
 	}
 
 	_, _ = fmt.Fprintln(w)
-	_, _ = fmt.Fprintln(w, "Next steps:")
-	if !result.Setup.Written && !result.Setup.SkippedExsting {
-		_, _ = fmt.Fprintln(w, "  Dry run checked the proposed config only. Save it before running these commands.")
+	if !result.coverageUnknown {
+		printInitCoverage(w, result, cfg)
+	} else {
+		_, _ = fmt.Fprintf(w, "What is protected: unknown. The config could not be loaded; run pipelock doctor --config %s\n\n", initCommandQuote(result.Setup.ConfigPath, runtime.GOOS))
 	}
-	if runtime.GOOS == "windows" {
-		_, _ = fmt.Fprintln(w, "  Commands below use PowerShell quoting.")
-	}
-	pathArg := initCommandQuote(result.Setup.ConfigPath, runtime.GOOS)
-	_, _ = fmt.Fprintf(w, "  pipelock check --config %s --url %s\n", pathArg, initCommandQuote(initCanaryURL(cfg), runtime.GOOS))
-	_, _ = fmt.Fprintf(w, "  pipelock doctor --config %s\n", pathArg)
-	_, _ = fmt.Fprintf(w, "  pipelock verify-install --config %s     # temporary-proxy synthetic checks\n", pathArg)
-	_, _ = fmt.Fprintf(w, "  pipelock run --config %s\n", pathArg)
-	_, _ = fmt.Fprintln(w, "  pipelock discover --generate     # wrap unprotected MCP servers")
-	_, _ = fmt.Fprintln(w, "  These checks do not prove a real client is routed through Pipelock. Verify the client's wrapper/proxy configuration and a request from that client.")
-	_, _ = fmt.Fprintln(w)
+	printInitNextSteps(w, result, cfg)
 }
 
 // canaryToken returns a synthetic AWS access key ID used for DLP detection testing.
