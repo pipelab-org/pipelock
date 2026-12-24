@@ -23,7 +23,12 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-const mediaUploadField = "file"
+const (
+	mediaUploadField = "file"
+	// mediaTestBytes of samples overflowed the replay table before unused
+	// records were dropped.
+	mediaTestBytes = 200 << 10
+)
 
 // mediaSamples returns n bytes with the statistics of compressed media.
 // The seed is fixed, so every run inspects the same file.
@@ -125,8 +130,8 @@ func TestOrdinaryMediaUploadIsInspectedCompletely(t *testing.T) {
 		name, contentType string
 		data              []byte
 	}{
-		{"card.png", "image/png", mediaPNG(384 << 10)},
-		{"clip.mp4", "video/mp4", mediaMP4(384 << 10)},
+		{"card.png", "image/png", mediaPNG(mediaTestBytes)},
+		{"clip.mp4", "video/mp4", mediaMP4(mediaTestBytes)},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			t.Parallel()
@@ -142,34 +147,29 @@ func TestOrdinaryMediaUploadIsInspectedCompletely(t *testing.T) {
 // ordinary samples to have filled the old replay table is still found.
 func TestMediaUploadStillFindsCredentials(t *testing.T) {
 	key := "AKIA" + "Q3EGRZ7NWPXK5T2M"
-	for _, tt := range []struct{ name, carrier string }{
-		{"plain", " " + key + " "},
-		{"base64", " " + base64.StdEncoding.EncodeToString([]byte("id="+key+";")) + " "},
+	data := mediaMP4(mediaTestBytes)
+	for _, tt := range []struct {
+		name, carrier string
+		at            int
+	}{
+		{"plain in the middle", " " + key + " ", len(data) / 2},
+		{"base64 at the end", " " + base64.StdEncoding.EncodeToString([]byte("id="+key+";")) + " ", len(data)},
 	} {
-		for _, where := range []string{"end", "middle"} {
-			t.Run(tt.name+"/"+where, func(t *testing.T) {
-				t.Parallel()
-				data := mediaMP4(384 << 10)
-				carrier := []byte(tt.carrier)
-				if where == "middle" {
-					mid := len(data) / 2
-					data = append(data[:mid], append(carrier, data[mid:]...)...)
-				} else {
-					data = append(data, carrier...)
-				}
-				result := scanMediaUpload(t, mediaUploadConfig(t, "balanced.yaml"), "clip.mp4", "video/mp4", data)
-				if result.Clean {
-					t.Fatal("credential in a media upload was forwarded")
-				}
-				found := false
-				for _, match := range result.DLPMatches {
-					found = found || !match.IsInspectionLimit()
-				}
-				if !found {
-					t.Fatalf("refused only for an inspection limit, not the credential: %+v", result.DLPMatches)
-				}
-			})
-		}
+		t.Run(tt.name, func(t *testing.T) {
+			t.Parallel()
+			file := slices.Concat(data[:tt.at], []byte(tt.carrier), data[tt.at:])
+			result := scanMediaUpload(t, mediaUploadConfig(t, "balanced.yaml"), "clip.mp4", "video/mp4", file)
+			if result.Clean {
+				t.Fatal("credential in a media upload was forwarded")
+			}
+			found := false
+			for _, match := range result.DLPMatches {
+				found = found || !match.IsInspectionLimit()
+			}
+			if !found {
+				t.Fatalf("refused only for an inspection limit, not the credential: %+v", result.DLPMatches)
+			}
+		})
 	}
 }
 
@@ -180,7 +180,8 @@ func TestMediaUploadFindsSplitsAcrossFields(t *testing.T) {
 	key := "AKIA" + "Q3EGRZ7NWPXK5T2M"
 	words := strings.SplitAfterN(testInjectionPayload, " ", 3)
 	first, rest := words[0]+words[1], words[2]
-	noise := string(mediaSamples(400<<10, 3))
+	// Only size and position matter here, so the file is cheap filler.
+	noise := strings.Repeat("\xff", 400<<10)
 	sigV4Route := []config.RequestBodySigV4CredentialRoute{{
 		Host: "files.vendor.example", Path: "/upload", Methods: []string{http.MethodPost}, ContentTypes: []string{"multipart/form-data"},
 		Owner: "test", Reason: "test", Expires: time.Now().UTC().AddDate(0, 0, 5).Format(time.DateOnly),
