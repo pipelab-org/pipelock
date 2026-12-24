@@ -98,7 +98,6 @@ func TestEgressHealthTickDuringAppendLockWaitKeepsRun(t *testing.T) {
 					t.Fatal("a health check during the lock wait ended the run")
 				}
 			}
-			time.Sleep(time.Millisecond)
 			m.ObserveInterval(time.Now())
 			if run.Interrupted() || run.WriterHealthError() != nil {
 				t.Fatalf("run after the wait: interrupted %v, writer %v", run.Interrupted(), run.WriterHealthError())
@@ -156,7 +155,6 @@ func TestEgressUnhealthyTickStillInterrupts(t *testing.T) {
 	m, _, _, _ := newTestEgressManager(t, nil)
 	run := m.active.run
 	m.healthCheckFn = func() bool { return false }
-	time.Sleep(time.Millisecond)
 	m.ObserveInterval(time.Now())
 	if !run.Interrupted() {
 		t.Fatal("an unhealthy recorder did not end the run")
