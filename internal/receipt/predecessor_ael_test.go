@@ -162,11 +162,13 @@ func rewriteReceipts(t *testing.T, dir, session string, edit func([]recorder.Ent
 	}
 	var out bytes.Buffer
 	prev := recorder.GenesisHash
-	for i, e := range edit(entries) {
+	var seq uint64
+	for _, e := range edit(entries) {
 		if e.Type == "checkpoint" {
 			continue
 		}
-		e.Sequence, e.PrevHash, e.RawDetail = uint64(i), prev, nil //nolint:gosec // small test index
+		e.Sequence, e.PrevHash, e.RawDetail = seq, prev, nil
+		seq++
 		e.Hash = recorder.ComputeHash(e)
 		prev = e.Hash
 		line, err := json.Marshal(e)
@@ -193,7 +195,7 @@ func TestVerifyPredecessorAELStartsPastMissingReceipt(t *testing.T) {
 	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil {
 		t.Fatalf("one missing receipt blocked the next start: %v", err)
 	}
-	if got := notice.String(); !strings.Contains(got, session+" is missing 1 receipt(s)") || strings.Count(got, "\n") != 1 {
+	if got := notice.String(); !strings.Contains(got, session+" is missing 1 receipt(s)") || !strings.Contains(got, "verify-receipt --chain") || strings.Count(got, "\n") != 1 {
 		t.Fatalf("notice = %q", got)
 	}
 }
