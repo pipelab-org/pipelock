@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"runtime"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -2808,6 +2809,61 @@ func TestServer_BundleConcurrentIdenticalCoalesced(t *testing.T) {
 	// The kit and raw bundle were fetched once each. The follower read cache.
 	if got := vm.bundleHits.Load(); got != 2 {
 		t.Fatalf("VM bundle hits = %d, want 2 (coalesced)", got)
+	}
+}
+
+// A download can miss the cache, then find the session gone because a concurrent
+// download cached the artifact and released the session in between. It must get
+// the cached artifact, not "session not found".
+func TestServer_BundleServedWhenConcurrentDownloadReleasesSession(t *testing.T) {
+	const raw = "raw-bundle"
+	for _, tc := range []struct {
+		name, query, want string
+		cache             bool
+		status            int
+	}{
+		{"same artifact", "", raw, true, http.StatusOK},
+		{"kit built from the cached bundle", "&os=linux", "kit-linux-", true, http.StatusOK},
+		{"nothing cached", "", "session not found", false, http.StatusNotFound},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			vm := newFakeVM(t, "race-token")
+			srv, ts := newBrokerTestServer(t, &serverFakeProvider{targets: []string{vm.targetHost(t)}}, ServerConfig{})
+			status, session := postBrokerSession(t, ts)
+			if status != http.StatusOK {
+				t.Fatalf("session status = %d, want 200", status)
+			}
+			target := livechat.RouteBundle + "?token=" + url.QueryEscape(session.Token) + tc.query
+			rec := httptest.NewRecorder()
+			done := make(chan struct{})
+
+			// Hold the session lock so the request stops at its session lookup,
+			// after the cache miss. Then do what the other download does.
+			srv.mu.Lock()
+			unlock := sync.OnceFunc(srv.mu.Unlock)
+			defer unlock()
+			go func() {
+				defer close(done)
+				srv.handleBundle(rec, httptest.NewRequestWithContext(context.Background(), http.MethodGet, target, nil))
+			}()
+			stack := make([]byte, 1<<20)
+			blocked := func() bool {
+				return strings.Contains(string(stack[:runtime.Stack(stack, true)]), "(*Server).lookupToken(")
+			}
+			testwait.For(t, 5*time.Second, blocked, "the request to reach its session lookup")
+			if tc.cache {
+				srv.bundleCache.put(artifactCacheKey{token: session.Token}, &artifactCacheEntry{body: []byte(raw), insertedAt: time.Now()})
+			}
+			binding := srv.tokens[session.Token]
+			delete(srv.tokens, session.Token)
+			unlock()
+			<-done
+			srv.cfg.Leases.Release(context.Background(), binding.sessionKey)
+
+			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
+				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)
+			}
+		})
 	}
 }
 

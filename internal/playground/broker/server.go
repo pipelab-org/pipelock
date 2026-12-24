@@ -863,69 +863,19 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 		osParam = string(normalized)
 	}
 
-	// Cache HIT: serve the cached artifact without touching the VM. This
-	// makes re-downloads and kit-then-raw flows work after VM teardown.
-	cacheKey := artifactCacheKey{token: queryToken, os: osParam}
-	if cached := s.bundleCache.get(cacheKey); cached != nil {
-		w.Header().Set("Content-Type", cached.contentType)
-		w.Header().Set("Content-Disposition", cached.contentDisposition)
-		w.Header().Set("X-Content-Type-Options", "nosniff")
-		w.WriteHeader(http.StatusOK)
-		_, _ = w.Write(cached.body)
+	if s.serveCachedBundle(w, r, queryToken, osParam) {
 		return
-	}
-	// Browser verification requests the raw bundle before the user downloads
-	// an OS kit. Build that kit from the retained signed bundle on demand, so
-	// the visitor need not stay leased and unused kits consume no broker memory.
-	if osParam != "" {
-		if raw := s.bundleCache.get(artifactCacheKey{token: queryToken}); raw != nil {
-			if s.cfg.KitBuilder == nil {
-				writeBrokerErr(w, http.StatusServiceUnavailable, "verify kit is not available")
-				return
-			}
-			if r.Context().Err() != nil {
-				return
-			}
-			select {
-			case s.kitBuildQueue <- struct{}{}:
-			default:
-				writeBrokerErr(w, http.StatusServiceUnavailable, "verify kit is busy; retry shortly")
-				return
-			}
-			select {
-			case s.kitBuildSlots <- struct{}{}:
-			case <-r.Context().Done():
-				<-s.kitBuildQueue
-				return
-			}
-			if r.Context().Err() != nil {
-				<-s.kitBuildSlots
-				<-s.kitBuildQueue
-				return
-			}
-			kit, filename, err := s.cfg.KitBuilder(r.Context(), playground.VerifyKitOS(osParam), raw.body)
-			<-s.kitBuildSlots
-			<-s.kitBuildQueue
-			if r.Context().Err() != nil {
-				return
-			}
-			if err != nil {
-				writeBrokerErr(w, http.StatusServiceUnavailable, "verify kit is not available")
-				return
-			}
-			w.Header().Set("Content-Type", "application/zip")
-			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
-			w.Header().Set("X-Content-Type-Options", "nosniff")
-			w.WriteHeader(http.StatusOK)
-			_, _ = w.Write(kit)
-			return
-		}
 	}
 
 	// Cache MISS: the VM must still be alive to fetch the artifact.
 	binding := s.lookupToken(queryToken)
 	if binding == nil {
-		writeBrokerErr(w, http.StatusNotFound, "session not found")
+		// A concurrent download can finish between the cache check and this
+		// lookup. It caches the artifact before it releases the session, so
+		// look in the cache once more before reporting the session gone.
+		if !s.serveCachedBundle(w, r, queryToken, osParam) {
+			writeBrokerErr(w, http.StatusNotFound, "session not found")
+		}
 		return
 	}
 
@@ -943,6 +893,7 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 
 	// Fill a session's artifact family under one lock. Per-variant locks would
 	// deadlock when simultaneous raw and kit requests each prefetch the other.
+	cacheKey := artifactCacheKey{token: queryToken, os: osParam}
 	fetchKey := artifactCacheKey{token: queryToken}
 	fm := s.bundleFetchLock(fetchKey)
 	defer s.bundleFetchUnlock(fetchKey, fm)
@@ -1021,6 +972,70 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("X-Content-Type-Options", "nosniff")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(fetched.body)
+}
+
+// serveCachedBundle answers from the artifact cache and reports whether it did.
+// The cache outlives the session, so this works after the VM is gone.
+func (s *Server) serveCachedBundle(w http.ResponseWriter, r *http.Request, queryToken, osParam string) bool {
+	// Cache HIT: serve the cached artifact without touching the VM. This
+	// makes re-downloads and kit-then-raw flows work after VM teardown.
+	cacheKey := artifactCacheKey{token: queryToken, os: osParam}
+	if cached := s.bundleCache.get(cacheKey); cached != nil {
+		w.Header().Set("Content-Type", cached.contentType)
+		w.Header().Set("Content-Disposition", cached.contentDisposition)
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(cached.body)
+		return true
+	}
+	// Browser verification requests the raw bundle before the user downloads
+	// an OS kit. Build that kit from the retained signed bundle on demand, so
+	// the visitor need not stay leased and unused kits consume no broker memory.
+	if osParam != "" {
+		if raw := s.bundleCache.get(artifactCacheKey{token: queryToken}); raw != nil {
+			if s.cfg.KitBuilder == nil {
+				writeBrokerErr(w, http.StatusServiceUnavailable, "verify kit is not available")
+				return true
+			}
+			if r.Context().Err() != nil {
+				return true
+			}
+			select {
+			case s.kitBuildQueue <- struct{}{}:
+			default:
+				writeBrokerErr(w, http.StatusServiceUnavailable, "verify kit is busy; retry shortly")
+				return true
+			}
+			select {
+			case s.kitBuildSlots <- struct{}{}:
+			case <-r.Context().Done():
+				<-s.kitBuildQueue
+				return true
+			}
+			if r.Context().Err() != nil {
+				<-s.kitBuildSlots
+				<-s.kitBuildQueue
+				return true
+			}
+			kit, filename, err := s.cfg.KitBuilder(r.Context(), playground.VerifyKitOS(osParam), raw.body)
+			<-s.kitBuildSlots
+			<-s.kitBuildQueue
+			if r.Context().Err() != nil {
+				return true
+			}
+			if err != nil {
+				writeBrokerErr(w, http.StatusServiceUnavailable, "verify kit is not available")
+				return true
+			}
+			w.Header().Set("Content-Type", "application/zip")
+			w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", filename))
+			w.Header().Set("X-Content-Type-Options", "nosniff")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write(kit)
+			return true
+		}
+	}
+	return false
 }
 
 // bundleEnter records a handleBundle request as in-flight for the token so the
