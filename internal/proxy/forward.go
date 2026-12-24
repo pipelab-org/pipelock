@@ -3006,7 +3006,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if forwardTaint.Result.Reason == session.TaintTrustOverrideAfterHostile {
 		p.logger.LogTaintDecision(actx, forwardTaint.auditDecision())
 	}
-	resp, err := evidence.do(replay.forwardClient(p.client), outReq)
+	responseCtx, stopResponse := context.WithCancelCause(outReq.Context())
+	defer stopResponse(nil)
+	outReq = outReq.WithContext(responseCtx)
+	p.guardLongResponse(responseCtx, p.client.Timeout, clientIP, adaptiveScopeForHost(r.URL.Hostname()),
+		retainAirlockSessions(nil, sr.recorder, forwardAirlockSess, p.airlockSessionForIdentity(cfg, agent, clientIP, id.Auth)), stopResponse)
+	resp, err := evidence.do(replay.forwardClient(boundBodyStall(p.client)), outReq)
 	p.confirmObservedEffect(r.Context(), forwardAllowReceipt, upstreamEffect, resp != nil)
 	if resp != nil {
 		refusalBoundary = boundaryDownstreamDelivery

@@ -1,0 +1,143 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+)
+
+// A plain-HTTP response that keeps sending data must not be cut off at
+// fetch_proxy.timeout_seconds, which used to cover the whole body.
+func TestForwardResponseOutlivesTimeoutWhileProgressing(t *testing.T) {
+	const pieces = 8
+	for _, contentType := range []string{"text/event-stream", "text/plain"} {
+		t.Run(contentType, func(t *testing.T) {
+			t.Parallel()
+			backend := httptest.NewServer(tickHandler(contentType, pieces))
+			t.Cleanup(backend.Close)
+			addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) { cfg.FetchProxy.TimeoutSeconds = 1 })
+			t.Cleanup(cleanup)
+
+			resp := getVia(t, forwardProxyClient(t, addr, &http.Transport{}).Transport, backend.URL)
+			defer func() { _ = resp.Body.Close() }()
+			body, err := readWithin(t, resp.Body)
+			if err != nil || resp.StatusCode != http.StatusOK {
+				t.Fatalf("status %d, read error %v, body %q", resp.StatusCode, err, body)
+			}
+			if got := strings.Count(string(body), "data: tick"); got != pieces {
+				t.Fatalf("received %d of %d pieces", got, pieces)
+			}
+		})
+	}
+}
+
+// An upstream that never answers, or stops in the middle of a body, is still
+// cut off.
+func TestForwardResponseStalledUpstreamIsRefused(t *testing.T) {
+	for name, stall := range map[string]http.HandlerFunc{
+		"no headers": func(http.ResponseWriter, *http.Request) {},
+		"partial body": func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/plain")
+			w.Header().Set("Content-Length", "100")
+			_, _ = w.Write([]byte("partial"))
+			_ = http.NewResponseController(w).Flush()
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				stall(w, r)
+				<-r.Context().Done()
+			}))
+			t.Cleanup(backend.Close)
+			addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) { cfg.FetchProxy.TimeoutSeconds = 1 })
+			t.Cleanup(cleanup)
+
+			client := forwardProxyClient(t, addr, &http.Transport{})
+			client.Timeout = testBodyReadLimit
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, backend.URL, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			resp, err := client.Do(req)
+			if err != nil {
+				t.Fatalf("proxy did not answer a stalled upstream: %v", err)
+			}
+			defer func() { _ = resp.Body.Close() }()
+			body, _ := readWithin(t, resp.Body)
+			if resp.StatusCode == http.StatusOK || strings.Contains(string(body), "partial") {
+				t.Fatalf("status %d, body %q; want a refusal without the partial body", resp.StatusCode, body)
+			}
+		})
+	}
+}
+
+// A stream that outlives the timeout ends when the kill switch or an airlock
+// activates. Before, the timeout itself ended it.
+func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
+	for name, lock := range map[string]func(*testing.T, *Proxy){
+		"kill switch": func(_ *testing.T, p *Proxy) { p.ks.SetAPI(true) },
+		"airlock": func(t *testing.T, p *Proxy) {
+			sm := p.sessionMgrPtr.Load()
+			sessions := sm.Snapshot()
+			if len(sessions) == 0 {
+				t.Fatal("the stream has no session to lock")
+			}
+			for _, s := range sessions {
+				sm.GetOrCreate(s.Key).ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			backend := httptest.NewServer(tickHandler("text/event-stream", 1<<20))
+			t.Cleanup(backend.Close)
+			addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				cfg.FetchProxy.TimeoutSeconds = 1
+				cfg.SessionProfiling.Enabled = true
+				cfg.Airlock.Enabled = true
+			})
+			t.Cleanup(cleanup)
+			p.ks = killswitch.New(p.CurrentConfig())
+
+			resp := getVia(t, forwardProxyClient(t, addr, &http.Transport{}).Transport, backend.URL)
+			defer func() { _ = resp.Body.Close() }()
+			past := make([]byte, 10*len("data: tick 0\n\n")) // two seconds of stream
+			if _, err := io.ReadFull(resp.Body, past); err != nil {
+				t.Fatalf("stream ended before the lockdown: %v", err)
+			}
+			lock(t, p)
+			if _, err := readWithin(t, resp.Body); err == nil {
+				t.Fatal("stream ended as if complete")
+			}
+		})
+	}
+}
+
+// tickHandler sends a piece every 200 ms.
+func tickHandler(contentType string, pieces int) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", contentType)
+		ticker := time.NewTicker(200 * time.Millisecond)
+		defer ticker.Stop()
+		for i := range pieces {
+			_, _ = fmt.Fprintf(w, "data: tick %d\n\n", i)
+			_ = http.NewResponseController(w).Flush()
+			select {
+			case <-ticker.C:
+			case <-r.Context().Done():
+				return
+			}
+		}
+	}
+}
