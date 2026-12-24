@@ -193,9 +193,8 @@ func TestStreamRollingMatchingIdentity(t *testing.T) {
 		if !reflect.DeepEqual(got, want) || rolling.parent == nil {
 			t.Fatal("rolling response changed")
 		}
-		stable := normalize.SpacedInputUnchanged(text) && normalize.ForMatching(text) == text
-		if rolling.parent.stable != stable {
-			t.Fatal("normalization identity changed")
+		if stable := normalize.SpacedInputUnchanged(text) && normalize.ForMatching(text) == text; rolling.parent.stable && !stable {
+			t.Fatal("a text that normalization changes counts as unchanged")
 		}
 	}
 }

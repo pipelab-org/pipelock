@@ -516,11 +516,7 @@ func (s *Scanner) scanResponseWithSuppress(ctx context.Context, content, suppres
 
 func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, suppressTarget string, suppress []config.SuppressEntry, forceEncodedDecode bool, memo *responseMatchMemo) (out ResponseScanResult) {
 	outbound := ctx != nil && ctx.Value(outboundInjectionContextKey{}) == true
-	// A rolling scan reuses its own proofs from the preceding view.
-	screen := &responseScreenWork{}
-	if memo == nil || memo.event == nil && memo.literalPool == nil {
-		screen = s.newResponseScreenWork()
-	}
+	screen := s.newResponseScreenWork()
 	result := s.scanResponseMatchesWithOptions(ctx, content, suppressTarget, suppress, responseScanOptions{forceEncodedDecode: forceEncodedDecode, screen: screen}, memo)
 	if (outbound || result.Clean && len(result.WarnedMatches) == 0) && !result.Failed() && s.PromptInjectionMode() != config.ActionAllow {
 		var proof responseDeltaProof
