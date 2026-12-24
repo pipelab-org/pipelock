@@ -234,9 +234,11 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   without a [trust class](../configuration.md#response-scanning) is `untrusted`.
 - To deliver wording matches with a warning instead, set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
-  in the configuration passed to the wrapper with `--config`. Repeat the probe
-  and confirm the content arrives and the match is logged. Credential findings
-  are still refused.
+  in the configuration passed to the wrapper with `--config`. This changes
+  all wording checks, including those on tool arguments and descriptions.
+  Repeat the probe and confirm the content arrives and the match is logged.
+  Credential checks are unchanged. For example, Pipelock still refuses
+  a tool result containing a private key header.
 
 Use synthetic fixtures, never real credentials. Exercise tool-definition,
 tool-policy, and response probes against a disposable test MCP server through
