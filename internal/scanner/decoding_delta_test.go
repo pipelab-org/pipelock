@@ -25,7 +25,7 @@ func TestKnownPrefixDeltaParity(t *testing.T) {
 	t.Setenv("TEST_RECEIPT_DELTA_SECOND", second)
 	cfg := config.Defaults()
 	cfg.DLP.ScanEnv = true
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	payload := []byte("v=" + secret + " another=" + second)
@@ -241,7 +241,7 @@ func TestStreamSharedDecodesReleasesMatchBudget(t *testing.T) {
 // re-borrow it, and verify the released scan adds neither entries nor charges
 // to the store while still returning accurate matches.
 func TestStreamSharedDecodesConcurrentRelease(t *testing.T) {
-	sc := MustNew(testConfig())
+	sc := WithoutTextProofs(MustNew(testConfig()))
 	t.Cleanup(sc.Close)
 	// Keep the simulated reuse private to this test. A released pool
 	// entry could otherwise be in use by an unrelated parallel test.

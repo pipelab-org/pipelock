@@ -344,6 +344,7 @@ func IsCoreCriticalResult(r Result) bool {
 // Scanner checks URLs for suspicious content before fetching.
 type Scanner struct {
 	keywordPatterns           bool
+	textProofsOff             bool // for tests of the scan that runs when a text is not proved clean
 	now                       func() time.Time
 	inboundCleanViews         inboundCleanViews
 	cleanFieldDLP             cleanScanMemo[uint8]

@@ -1,0 +1,694 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package scanner
+
+import (
+	"bytes"
+	"compress/gzip"
+	"compress/zlib"
+	"context"
+	"encoding/base32"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"fmt"
+	"math/rand/v2"
+	"os"
+	"reflect"
+	"strconv"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/extract"
+	"github.com/luckyPipewrench/pipelock/internal/testrand"
+)
+
+var largeTextWords = strings.Fields(`the service returns a list of items for every account and each page
+holds up to fifty records sorted by creation date when a client asks for more the next cursor points at the
+following page teams keep their own copy of this data in a small table and refresh it every hour because
+reports are read in the morning weather traffic and shipping times change during the day so numbers can
+differ between two screens we recommend checking the summary first then opening details for one order
+support staff see the same view with a few extra columns such as region warehouse carrier and notes`)
+
+// ordinaryText returns n bytes of one everyday shape.
+func ordinaryText(rng *rand.Rand, shape string, n int) string {
+	word := func() string { return largeTextWords[rng.IntN(len(largeTextWords))] }
+	sentence := func() string {
+		words := make([]string, 6+rng.IntN(12))
+		for i := range words {
+			words[i] = word()
+		}
+		return strings.ToUpper(words[0][:1]) + strings.Join(words, " ")[1:] + "."
+	}
+	var b strings.Builder
+	for i := 0; b.Len() < n; i++ {
+		switch shape {
+		case "prose":
+			b.WriteString(sentence())
+			b.WriteString([]string{" ", " ", "\n", "\n\n"}[rng.IntN(4)])
+		case "json":
+			line, _ := json.Marshal(map[string]any{
+				"id": i, "name": word() + "-" + word(), "count": rng.IntN(100000), "price": float64(rng.IntN(100000)) / 100,
+				"at": fmt.Sprintf("2026-%02d-%02dT%02d:%02d:00Z", 1+rng.IntN(12), 1+rng.IntN(28), rng.IntN(24), rng.IntN(60)), "text": sentence(),
+			})
+			b.Write(line)
+			b.WriteByte('\n')
+		case "log":
+			_, _ = fmt.Fprintf(&b, "2026-12-%02dT%02d:%02d:%02d.%03dZ INFO %s/%s: %s took=%dms rows=%d\n", 1+rng.IntN(28),
+				rng.IntN(24), rng.IntN(60), rng.IntN(60), rng.IntN(1000), word(), word(), sentence(), rng.IntN(900), rng.IntN(5000))
+		case "code":
+			_, _ = fmt.Fprintf(&b, "func %s%d(%s []byte, n int) (%s string, err error) {\n\tif n > %d && len(%s) != 0 {\n\t\treturn fmt.Sprintf(\"%%s: %%d\\n\", %q, n+%d), nil // %s\n\t}\n}\n",
+				word(), i, word(), word(), rng.IntN(1<<20), word(), word(), rng.IntN(99), sentence())
+		case "html":
+			_, _ = fmt.Fprintf(&b, "<div class=\"card col-%d\"><h2 id=\"s%d\">%s</h2><p>%s &amp; %s</p><a href=\"https://www.vendor.example/items/%d?page=%d&amp;sort=%s\">%s</a></div>\n",
+				rng.IntN(12), i, word(), sentence(), word(), rng.IntN(9999), rng.IntN(40), word(), word())
+		case "unicode":
+			b.WriteString(sentence() + []string{" \u201cquoted\u201d ", " caf\u00e9 \u2014 ", " \u4f60\u597d\u4e16\u754c ", " \u2192 ", " \U0001f600 ", " \u043f\u0440\u0438\u0432\u0435\u0442 "}[rng.IntN(6)])
+		case "base64":
+			line := make([]byte, 57)
+			for at := range line {
+				line[at] = byte(rng.Uint32() & 0xff)
+			}
+			b.WriteString(base64.StdEncoding.EncodeToString(line) + "\n")
+		}
+	}
+	return b.String()[:n]
+}
+
+// plantSamples inserts a few samples, some of them cut by a character that one
+// reading of the text removes and another stops at.
+func plantSamples(rng *rand.Rand, text string) string {
+	breaks := []string{"\t", "\n", "\r\n", "\x01", "\v", "\u200b", "\u00ad", "\ufffd", "=\n", "#", ".", " ", "\"", "=", "/"}
+	for range 1 + rng.IntN(5) {
+		sample := cleanTextSample(rng)
+		if rng.IntN(6) == 0 {
+			var file bytes.Buffer
+			archive := gzip.NewWriter(&file)
+			_, _ = archive.Write([]byte(sample))
+			_ = archive.Close()
+			sample = " " + base64.StdEncoding.EncodeToString(file.Bytes()[:file.Len()-rng.IntN(3)*5]) + " "
+		}
+		for range rng.IntN(3) {
+			at := rng.IntN(len(sample) + 1)
+			sample = sample[:at] + breaks[rng.IntN(len(breaks))] + sample[at:]
+		}
+		// A check that reads bytes must step over a whole character beside a value.
+		if beside := []string{"\u03bb", "\u4f60", "\U0001f600", "\u017f", "\u00e9"}; rng.IntN(4) == 0 {
+			sample = beside[rng.IntN(len(beside))] + sample + beside[rng.IntN(len(beside))]
+		}
+		at := rng.IntN(len(text) + 1)
+		text = text[:at] + sample + text[at:]
+	}
+	return text
+}
+
+// layeredText encodes text up to three times and lays each result out in lines or
+// groups, as mail and certificates do. The whole text is then one value, however
+// long it is.
+func layeredText(rng *rand.Rand, text string) string {
+	encoders := []func([]byte) string{
+		base64.StdEncoding.EncodeToString, base64.RawURLEncoding.EncodeToString, base32.StdEncoding.EncodeToString,
+		base32.HexEncoding.EncodeToString, hex.EncodeToString,
+	}
+	gaps := []string{"", "", " ", " ", "\n", "\r\n", "\t", "  ", ", ", ".", "-", "\"", "/", ":"}
+	for range 1 + rng.IntN(3) {
+		if len(text) > 1<<14 {
+			break
+		}
+		coded, gap, width := encoders[rng.IntN(len(encoders))]([]byte(text)), gaps[rng.IntN(len(gaps))], 4+rng.IntN(90)
+		var b strings.Builder
+		for ; len(coded) > width; coded = coded[width:] {
+			b.WriteString(coded[:width] + gap)
+		}
+		text = b.String() + coded
+	}
+	return text
+}
+
+// denseStretches makes the proof cut a text wherever it may.
+func denseStretches(on bool) { largeTextDenseCuts = on }
+
+var largeTextShapes = []string{"prose", "json", "log", "code", "html", "unicode", "base64"}
+
+func largeTextRounds(t *testing.T, rounds int) (int, uint64) {
+	t.Helper()
+	if raceEnabled {
+		rounds /= 10
+	}
+	if v, err := strconv.Atoi(os.Getenv("PIPELOCK_INERT_ROUNDS")); err == nil {
+		rounds = v
+	}
+	seed := uint64(1)
+	if v, err := strconv.ParseUint(os.Getenv("PIPELOCK_INERT_SEED"), 10, 64); err == nil {
+		seed = v
+	}
+	return rounds, seed
+}
+
+// onlyRanOut reports that the full scan refused text only because it used up
+// its decode allowance, which the proof does not spend.
+func onlyRanOut(result TextDLPResult) bool {
+	if result.Incomplete || len(result.InformationalMatches) != 0 {
+		return false
+	}
+	for _, match := range result.Matches {
+		if match.PatternName != UninspectableEncodedContentPattern || match.InspectionDetail() != "" {
+			return false
+		}
+	}
+	return len(result.Matches) != 0
+}
+
+// TestLargeTextMatchesScan holds the proof for large texts to the scan it
+// replaces: ordinary text of every shape, with and without a value planted
+// whole, split, escaped or encoded somewhere in it.
+func TestLargeTextMatchesScan(t *testing.T) {
+	rounds, seed := largeTextRounds(t, 700)
+	for _, secret := range []bool{false, true} {
+		t.Run(fmt.Sprintf("secret=%v", secret), func(t *testing.T) {
+			plain, screened := inertTestScanner(t, secret), inertTestScanner(t, secret)
+			plain.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+			rng := testrand.New(seed, 77)
+			ordinary, provedOrdinary := map[string]int{}, map[string]int{}
+			proved, dirty, missed, reasons := 0, 0, 0, map[string]int{}
+			defer denseStretches(false)
+			for round := range rounds {
+				denseStretches(round%2 == 1)
+				shape := largeTextShapes[rng.IntN(len(largeTextShapes))]
+				text := ordinaryText(rng, shape, largeTextMinBytes+rng.IntN(1<<(10+rng.IntN(4))))
+				planted := rng.IntN(3) != 0
+				if planted {
+					text = plantSamples(rng, text)
+				}
+				if rng.IntN(6) == 0 {
+					text = layeredText(rng, text)
+				}
+				inbound := rng.IntN(4) == 0
+				opts := textDLPOptions{scanSecretLeak: !inbound}
+				// Request bodies are scanned under a context that also reports
+				// attachments the scan could not read.
+				ctx, unread := t.Context(), func() string { return "" }
+				if rng.IntN(2) == 0 {
+					ctx, unread = WithHTTPUploadCompression(ctx, maxDecodeTotalBytes)
+				}
+				verdicts, policy := &inertVerdicts{c: screened.inertSegmentsFor("")}, cleanTextPolicy{inbound: inbound}
+				clean := newLargeText(ctx, verdicts, policy, len(text)).cleanField(text, text)
+				if reason := unread(); reason != "" {
+					t.Fatalf("the proof reported an attachment: %s\n%q", reason, text)
+				}
+				want := plain.scanTextDLPViewsFull(ctx, text, text, opts, &assembledAllowance{})
+				if reason := unread(); clean && reason != "" {
+					t.Fatalf("proved a text clean that has an unreadable attachment: %s\n%q", reason, text)
+				}
+				wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
+				if clean && !wantClean {
+					t.Fatalf("proved a %s text clean, but the scan found %+v\n%q", shape, want, text)
+				}
+				switch {
+				case clean:
+					proved++
+				case wantClean:
+					missed++
+					proof := newLargeText(t.Context(), verdicts, policy, len(text))
+					proof.cleanField(text, text)
+					reasons[proof.why]++
+				default:
+					dirty++
+				}
+				if !planted && wantClean {
+					ordinary[shape]++
+					if clean {
+						provedOrdinary[shape]++
+					}
+				}
+			}
+			t.Logf("proved=%d dirty=%d missed=%d %v ordinary=%v proved=%v", proved, dirty, missed, reasons, ordinary, provedOrdinary)
+			if proved < rounds/5 || dirty < rounds/10 {
+				t.Fatalf("vacuous corpus: proved=%d dirty=%d", proved, dirty)
+			}
+		})
+	}
+}
+
+// TestLargeTextReadsRawSegments pins a miss the comparison above once found: a
+// soft line break makes the scan look for known values in the segments of the
+// text as it was before line breaks were removed.
+func TestLargeTextReadsRawSegments(t *testing.T) {
+	s := inertTestScanner(t, true)
+	carrier := base32.StdEncoding.EncodeToString([]byte(inertTestSecret))
+	filler := strings.Repeat("each page holds up to fifty records. ", 30)
+	text := filler + "s\n" + carrier[:len(carrier)-2] + "=\n" + filler
+	if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+		t.Fatal("proved a text with an encoded known value clean")
+	}
+	if result := s.ScanTextForDLP(t.Context(), text); result.Clean {
+		t.Fatal("the scan missed the known value")
+	}
+}
+
+// TestAutomataStepOverWholeCharacters covers a value right after a character of
+// two, three or four bytes, in the automata of every pattern that has one.
+func TestAutomataStepOverWholeCharacters(t *testing.T) {
+	s := inertTestScanner(t, false)
+	plan, lazy, tried := s.inertSegmentsFor("").plan, &lazyDFAs{}, 0
+	for _, value := range []string{"219-" + "09-" + "9999", "AKIA" + "QZ7RNP4XWM2KTJ8L", "ghp_" + strings.Repeat("aB3dE6gH9", 4)} {
+		for pattern, proof := range plan.proofs {
+			dfas := proof.automata()
+			for i := range dfas {
+				if dfas[i].rejects(value, lazy) || dfas[i].rejects(" "+value, lazy) {
+					continue
+				}
+				tried++
+				for _, before := range []string{"\u03bb", "\u4f60", "\U0001f600", "\ufffd"} {
+					if dfas[i].rejects(before+value, lazy) {
+						t.Errorf("%s: missed after %q", pattern.name, before)
+					}
+				}
+			}
+		}
+	}
+	if tried < 3 {
+		t.Fatalf("only %d automata accept a value", tried)
+	}
+}
+
+// TestLargeTextReadsJoinedWhole pins a miss found by reading: without its spaces
+// the whole text is one segment. The scan decodes it as such even where it is too
+// long to be decoded with the spaces in it.
+func TestLargeTextReadsJoinedWhole(t *testing.T) {
+	s := inertTestScanner(t, false)
+	rng := testrand.New(5, 5)
+	found := 0
+	for _, encode := range []func([]byte) string{base64.StdEncoding.EncodeToString, base64.RawURLEncoding.EncodeToString, base32.StdEncoding.EncodeToString, hex.EncodeToString} {
+		noise := make([]byte, 6000)
+		for i := range noise {
+			noise[i] = byte(rng.Uint32() & 0xff)
+		}
+		value := string(noise[:3000]) + " " + "AKIA" + "QZ7RNP4XWM2KTJ8L" + " " + string(noise[3000:])
+		coded := base64.RawURLEncoding.EncodeToString([]byte(encode([]byte(value))))
+		var text strings.Builder
+		for ; len(coded) > 60; coded = coded[60:] {
+			text.WriteString(coded[:60] + " ")
+		}
+		text.WriteString(coded)
+		if s.scanTextDLPViewsFull(t.Context(), text.String(), text.String(), textDLPOptions{scanSecretLeak: true}, &assembledAllowance{}).Clean {
+			continue
+		}
+		found++
+		if s.cleanLargeField(t.Context(), text.String(), text.String(), cleanTextPolicy{}) {
+			t.Error("proved a text with a doubly encoded value clean")
+		}
+	}
+	if found < 3 {
+		t.Fatalf("the scan finds only %d of the values", found)
+	}
+}
+
+// TestLargeTextSplitHexKeepsCardDelimiters covers a card in split hex whose line
+// breaks keep it apart from the digits beside it.
+func TestLargeTextSplitHexKeepsCardDelimiters(t *testing.T) {
+	s := inertTestScanner(t, false)
+	filler := strings.Repeat("each page holds up to fifty records. ", 30)
+	for _, delimiter := range []string{"\n", "\t", "\r\n"} {
+		for _, beside := range []string{"77", "1234", "98765432", "1234567890123", "55555555555555555555"} {
+			carrier := hex.EncodeToString([]byte(beside + delimiter + "4532" + "0151" + "1283" + "0366" + delimiter + beside))
+			text := filler + "\"" + carrier[:16] + "\",\"" + carrier[16:] + "\" " + filler
+			result := s.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+			if result.Clean && len(result.InformationalMatches) == 0 {
+				t.Fatalf("the scan missed the card between %q%q", beside, delimiter)
+			}
+			if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+				t.Fatalf("proved a split card between %q%q clean", beside, delimiter)
+			}
+		}
+	}
+}
+
+// TestLargeTextMatchesScanAcrossConfigs repeats the comparison for every
+// configuration the short proofs are held to: presets, rule bundles, custom
+// patterns, replaced card rules, known values and seed settings.
+func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
+	seed, rounds := parseInertSeedAndRounds(40, 6, 11)
+	for idx, tc := range cleanProofConfigCases() {
+		if skipConfigUnderRace(idx) {
+			continue
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			plain, screened := buildScannerPair(t, tc.build(t))
+			eligible := screened.inertSegmentsFor("") != nil
+			rng := testrand.New(seed+uint64(idx&0xffff)*7919, 83)
+			proved, dirty, missed := 0, 0, 0
+			defer denseStretches(false)
+			for round := range rounds {
+				denseStretches(round%2 == 1)
+				text := ordinaryText(rng, largeTextShapes[rng.IntN(len(largeTextShapes))], largeTextMinBytes+rng.IntN(3000))
+				if rng.IntN(3) != 0 {
+					for range 1 + rng.IntN(2) {
+						at := rng.IntN(len(text) + 1)
+						text = text[:at] + configSampleText(rng, tc.planted) + text[at:]
+					}
+				}
+				clean := screened.cleanLargeField(t.Context(), text, text, cleanTextPolicy{})
+				want := plain.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+				wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
+				if clean && !wantClean {
+					t.Fatalf("proved a text clean, but the scan found %+v\n%q", want, text)
+				}
+				switch {
+				case clean:
+					proved++
+				case wantClean:
+					missed++
+				default:
+					dirty++
+				}
+			}
+			t.Logf("eligible=%v proved=%d dirty=%d missed=%d", eligible, proved, dirty, missed)
+		})
+	}
+}
+
+// TestLargeTextReadsSegmentEdges pins misses the comparison once found.
+// Each value ends with its segment or, for the card in a URL, at a tab. In the
+// normalized whole text the next character runs on from it. The last one is a URL
+// that starts only in the raw text.
+func TestLargeTextReadsSegmentEdges(t *testing.T) {
+	s := inertTestScanner(t, false)
+	filler := strings.Repeat("each page holds up to fifty records. ", 30)
+	for _, carrier := range []string{"ZGQ2TGMR" + "QGE2TCMJ" + "SHAZTAMZWGY=2n", "e/f746f6b" + "656e3d4b" + "64383f", "http://#51#5256" + "98765432\tr", "\u0435http://.a"} {
+		text := filler + carrier + " " + filler
+		if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+			t.Fatalf("proved %q clean", carrier)
+		}
+		if s.ScanTextForDLP(t.Context(), text).Clean {
+			t.Fatalf("the scan missed the value in %q", carrier)
+		}
+	}
+}
+
+// TestLargeTextReadsSpacedCards writes a card number with every separator between
+// groups of every size, beside payment words and other digits.
+func TestLargeTextReadsSpacedCards(t *testing.T) {
+	s := inertTestScanner(t, false)
+	number := "4532" + "0151" + "1283" + "0366"
+	filler := strings.Repeat("each page holds up to fifty records. ", 40)
+	found, proved := 0, 0
+	for _, separator := range []string{"", ".", " ", "-", ", ", "/", "_", ":", "\n", "\t", "\"", "#"} {
+		for group := 1; group <= 8; group += 1 + group/4 {
+			var written strings.Builder
+			for i := 0; i < len(number); i += group {
+				if i > 0 {
+					written.WriteString(separator)
+				}
+				written.WriteString(number[i:min(i+group, len(number))])
+			}
+			for _, around := range [][2]string{{"", ""}, {"visa: ", " exp 12/27"}, {"1234567 ", " 98765432109876543210"}, {"0", ".5"}} {
+				text := filler + around[0] + written.String() + around[1] + " " + filler
+				clean := s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{})
+				result := s.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+				switch {
+				case !result.Clean || len(result.InformationalMatches) != 0:
+					if found++; clean {
+						t.Errorf("proved %q clean", around[0]+written.String()+around[1])
+					}
+				case clean:
+					proved++
+				}
+			}
+		}
+	}
+	if found < 30 || proved < 30 {
+		t.Fatalf("vacuous: found=%d proved=%d", found, proved)
+	}
+}
+
+// TestLargeTextReadsEncodedCardsInURLs covers cards a URL carries encoded, ended
+// by a line or column break that normalization removes.
+func TestLargeTextReadsEncodedCardsInURLs(t *testing.T) {
+	s := inertTestScanner(t, false)
+	filler := strings.Repeat("each page holds up to fifty records. ", 30)
+	card := []byte("4532" + "0151" + "1283" + "0366")
+	found := 0
+	for _, encoded := range []string{base64.StdEncoding.EncodeToString(card), base64.RawURLEncoding.EncodeToString(card), base32.StdEncoding.EncodeToString(card)} {
+		for _, place := range []string{"x?q=", "", "#"} {
+			for _, end := range []string{"\t", "\n", "\r\n"} {
+				text := filler + "https://api.vendor.example/" + place + encoded + end + "next " + filler
+				result := s.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+				if result.Clean && len(result.InformationalMatches) == 0 {
+					continue
+				}
+				found++
+				if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+					t.Errorf("proved a card encoded as %q%q%q clean", place, encoded, end)
+				}
+			}
+		}
+	}
+	if found < 9 {
+		t.Fatalf("the scan finds only %d of the cards", found)
+	}
+}
+
+// TestLargeTextMatchesScanOnTypedFields covers the joined fields of a JSON
+// request, whose card text is kept apart: typed, empty, or the text itself.
+//
+// Loaded presets carry patterns that make terminal reassembly keep a text's
+// kind, which the default configuration does not, so both are covered.
+func TestLargeTextMatchesScanOnTypedFields(t *testing.T) {
+	for name, build := range map[string]func(*testing.T) *config.Config{
+		"defaults": func(*testing.T) *config.Config { return defaultCleanProofConfig() },
+		"balanced": loadPresetConfig("balanced"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			plain, screened := buildScannerPair(t, build(t))
+			if insensitive := screened.reassemblyPlan.kindInsensitive; insensitive != (name == "defaults") {
+				t.Fatalf("kindInsensitive = %v: the two configurations no longer cover both cases", insensitive)
+			}
+			compareTypedFields(t, plain, screened)
+		})
+	}
+}
+
+func compareTypedFields(t *testing.T, plain, screened *Scanner) {
+	t.Helper()
+	rounds, seed := largeTextRounds(t, 300)
+	rng := testrand.New(seed, 91)
+	proved, dirty, missed := 0, 0, 0
+	defer denseStretches(false)
+	for round := range rounds {
+		denseStretches(round%2 == 1)
+		var fields []any
+		for range 3 + rng.IntN(8) {
+			switch rng.IntN(4) {
+			case 0:
+				fields = append(fields, json.Number(strconv.Itoa(rng.IntN(1<<30))))
+			case 1:
+				fields = append(fields, json.RawMessage(validOr(cleanDocumentSample(rng), "7")))
+			default:
+				text := ordinaryText(rng, largeTextShapes[rng.IntN(len(largeTextShapes))], 200+rng.IntN(900))
+				if rng.IntN(4) == 0 {
+					text = plantSamples(rng, text)
+				}
+				fields = append(fields, map[string]any{"role": "user", "content": text, "n": rng.IntN(1 << 20)})
+			}
+		}
+		body, err := json.Marshal(fields)
+		if err != nil {
+			t.Fatal(err)
+		}
+		extracted := extract.AllStringsFromJSONResult(body)
+		var texts []string
+		for _, atom := range extracted.Atoms {
+			texts = append(texts, atom.Text)
+		}
+		text, cards := strings.Join(texts, "."), extract.JoinCardAtoms(extracted.Atoms, ".")
+		opts := textDLPOptions{scanSecretLeak: true, typedCardView: true}
+		switch rng.IntN(4) {
+		case 0:
+			cards = ""
+		case 1:
+			text, cards, opts.typedCardView = string(body), "", false
+		}
+		if len(text) < largeTextMinBytes {
+			continue
+		}
+		// A body's fields and joins share what was proved about their parts.
+		ctx := screened.WithBodyFieldMemo(t.Context())
+		for _, field := range texts {
+			if len(field) >= largeTextMinBytes {
+				screened.cleanLargeField(ctx, field, field, cleanTextPolicy{})
+			}
+		}
+		clean := screened.cleanLargeField(ctx, text, cards, cleanTextPolicy{})
+		want := plain.scanTextDLPViewsFull(t.Context(), text, cards, opts, &assembledAllowance{})
+		wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
+		switch {
+		case clean && !wantClean:
+			t.Fatalf("proved fields clean, but the scan found %+v\ntext %q\ncards %q", want, text, cards)
+		case clean:
+			proved++
+		case wantClean:
+			missed++
+		default:
+			dirty++
+		}
+	}
+	t.Logf("proved=%d dirty=%d missed=%d", proved, dirty, missed)
+	if proved < rounds/6 || dirty < rounds/20 {
+		t.Fatalf("vacuous corpus: proved=%d dirty=%d", proved, dirty)
+	}
+}
+
+// TestLargeTextFactsStayWithTheirBody checks that passes of one body share what
+// they proved, that another body starts from nothing, and that shared facts do
+// not hide a value only one pass can see.
+func TestLargeTextFactsStayWithTheirBody(t *testing.T) {
+	s := inertTestScanner(t, false)
+	rng := testrand.New(5, 5)
+	text := ordinaryText(rng, "log", 6000)
+	body := s.WithBodyFieldMemo(t.Context())
+	if !s.cleanLargeField(body, text, text, cleanTextPolicy{}) {
+		t.Fatal("ordinary text was not proved")
+	}
+	if facts := s.largeTextFacts(body, cleanTextPolicy{}); len(facts.views) == 0 {
+		t.Fatal("the body kept no facts")
+	}
+	if facts := s.largeTextFacts(s.WithBodyFieldMemo(t.Context()), cleanTextPolicy{}); len(facts.views) != 0 {
+		t.Fatal("a new body started with another body's facts")
+	}
+	if s.largeTextFacts(t.Context(), cleanTextPolicy{}) != nil {
+		t.Fatal("a scan outside a body has a store")
+	}
+	value := "4532" + "0151" + "1283" + "0366"
+	half := len(value) / 2
+	first, second := text+" "+value[:half], value[half:]+" "+text
+	for _, part := range []string{first, second} {
+		if !s.cleanLargeField(body, part, part, cleanTextPolicy{}) {
+			t.Fatalf("half a card was not proved clean")
+		}
+	}
+	joined := first + second
+	if s.ScanTextForDLP(t.Context(), joined).Clean {
+		t.Fatal("the scan missed the card")
+	}
+	if s.cleanLargeField(body, joined, joined, cleanTextPolicy{}) {
+		t.Fatal("facts about the halves proved the whole card clean")
+	}
+}
+
+// TestLargeTextDeclinesWithoutRoom covers a queue the first text used up: what
+// no longer fits must decline the proof, not go unchecked.
+func TestLargeTextDeclinesWithoutRoom(t *testing.T) {
+	s := inertTestScanner(t, false)
+	text := strings.Repeat("each page holds up to fifty records. ", 30)
+	cards := text + "4532" + "0151" + "1283" + "0366"
+	proof := func() *largeText {
+		return newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(text))
+	}
+	if !proof().cleanField(text, text) {
+		t.Fatal("ordinary text was not proved")
+	}
+	full := proof()
+	if !full.clean(text) {
+		t.Fatal("ordinary text was not proved")
+	}
+	full.cardsOnly, full.bound = true, full.bytes // no bytes left
+	if full.clean(cards) {
+		t.Fatal("a card text that did not fit was called clean")
+	}
+	none := proof()
+	none.bound = 0
+	if none.clean(text) {
+		t.Fatal("a text that did not fit was called clean")
+	}
+}
+
+// TestLargeTextReadsChanceArchives covers ordinary words that spell a complete
+// compressed stream, and an archive whose contents are a finding.
+func TestLargeTextReadsChanceArchives(t *testing.T) {
+	s := inertTestScanner(t, false)
+	filler := strings.Repeat("each page holds up to fifty records. ", 30)
+	if text := filler + "528 slate become long" + " " + filler + "528slatebecomelong"; !s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+		t.Fatal("ordinary words were not proved")
+	}
+	var file bytes.Buffer
+	archive := gzip.NewWriter(&file)
+	_, _ = archive.Write([]byte("card 4532" + "0151" + "1283" + "0366 on file"))
+	_ = archive.Close()
+	for name, size := range map[string]int{"whole": file.Len(), "cut short": file.Len() - 12} {
+		text := filler + base64.StdEncoding.EncodeToString(file.Bytes()[:size]) + " " + filler
+		if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+			t.Fatalf("an archive (%s) with a card was proved clean", name)
+		}
+	}
+}
+
+// TestLargeTextReadsArchivesInsideDamagedStreams covers an archive with a finding
+// inside a damaged stream whose other contents are not text.
+func TestLargeTextReadsArchivesInsideDamagedStreams(t *testing.T) {
+	s := inertTestScanner(t, false)
+	filler := strings.Repeat("each page holds up to fifty records. ", 30)
+	pack := func(contents []byte) string {
+		var file bytes.Buffer
+		archive := gzip.NewWriter(&file)
+		_, _ = archive.Write(contents)
+		_ = archive.Close()
+		return base64.StdEncoding.EncodeToString(file.Bytes())
+	}
+	inner := pack([]byte("card 4532" + "0151" + "1283" + "0366 on file"))
+	found := 0
+	for _, beside := range []string{"", "\xff\xfe ", "plain "} {
+		for _, cut := range []int{0, 1, 4, 5, 8} {
+			var stream bytes.Buffer
+			writer, _ := zlib.NewWriterLevel(&stream, zlib.NoCompression)
+			_, _ = writer.Write([]byte(beside + inner + " " + beside))
+			_ = writer.Close()
+			carrier := base64.StdEncoding.EncodeToString(stream.Bytes()[:stream.Len()-cut])
+			text := filler + carrier + " " + filler
+			for _, ctx := range []context.Context{t.Context(), func() context.Context { c, _ := WithHTTPUploadCompression(t.Context(), maxDecodeTotalBytes); return c }()} {
+				result := s.scanTextDLPViewsFull(ctx, text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+				if result.Clean && len(result.InformationalMatches) == 0 {
+					continue
+				}
+				found++
+				if s.cleanLargeField(ctx, text, text, cleanTextPolicy{}) {
+					t.Errorf("beside %q, cut %d: proved clean, but the scan found %v", beside, cut, result.Matches)
+				}
+			}
+		}
+	}
+	if found < 10 {
+		t.Fatalf("the scan finds only %d of the archives", found)
+	}
+}
+
+// TestLargeTextProvesKeyValueLogs covers log lines in which "=20" and the like
+// read as quoted-printable, so that one text derives thousands of tiny ones.
+func TestLargeTextProvesKeyValueLogs(t *testing.T) {
+	rng := testrand.New(9, 9)
+	word := func() string { return largeTextWords[rng.IntN(len(largeTextWords))] }
+	var b strings.Builder
+	for b.Len() < 64<<10 {
+		_, _ = fmt.Fprintf(&b, "ts=2026-12-%02dT%02d:%02d:%02dZ level=info svc=%s op=%s count=%d took=%dms rows=%d id=%012x\n", 1+rng.IntN(28),
+			rng.IntN(24), rng.IntN(60), rng.IntN(60), word(), word(), rng.IntN(1000), rng.IntN(900), rng.IntN(5000), rng.Uint64()>>16)
+	}
+	_, s := buildScannerPair(t, loadPresetConfig("balanced")(t))
+	text := b.String()
+	if result := s.ScanTextForDLP(t.Context(), text); !result.Clean || len(result.InformationalMatches) != 0 {
+		t.Fatalf("an ordinary log was not clean: %+v", result.Matches)
+	}
+	at := strings.LastIndexByte(text[:len(text)/2], '\n') + 1
+	planted := text[:at] + "note=4532" + "0151" + "1283" + "0366 " + text[at:]
+	if s.cleanLargeField(t.Context(), planted, planted, cleanTextPolicy{}) {
+		t.Fatal("proved a log with a card clean")
+	}
+}
+
+func validOr(document, other string) string {
+	if json.Valid([]byte(document)) {
+		return document
+	}
+	return other
+}

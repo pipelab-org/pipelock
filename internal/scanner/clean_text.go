@@ -367,22 +367,25 @@ func (v *inertVerdicts) cleanPieces(ctx context.Context, view string) bool {
 // cleanURLs proves the hostname, userinfo and card checks of every embedded URL.
 func (v *inertVerdicts) cleanURLs(ctx context.Context, view string, policy cleanTextPolicy) bool {
 	for _, loc := range textURLTokens(view) {
-		token := view[loc.start:loc.end]
-		parsed, err := url.Parse(token)
-		if err != nil || parsed.User != nil {
-			return false
-		}
-		if host := parsed.Hostname(); host != "" && !v.remembered(ctx, inertHostCacheTag, host, func() bool {
-			return v.c.s.checkSubdomainEntropy(host).Allowed
-		}) {
-			return false
-		}
-		if len(v.c.s.dlpCardPatternIndices) != 0 && !v.cardFreeURL(ctx, token, parsed) &&
-			!v.cleanURLCards(ctx, token, policy.receipt, policy.inbound) {
+		if !v.cleanURL(ctx, view[loc.start:loc.end], policy) {
 			return false
 		}
 	}
 	return true
+}
+
+func (v *inertVerdicts) cleanURL(ctx context.Context, token string, policy cleanTextPolicy) bool {
+	parsed, err := url.Parse(token)
+	if err != nil || parsed.User != nil {
+		return false
+	}
+	if host := parsed.Hostname(); host != "" && !v.remembered(ctx, inertHostCacheTag, host, func() bool {
+		return v.c.s.checkSubdomainEntropy(host).Allowed
+	}) {
+		return false
+	}
+	return len(v.c.s.dlpCardPatternIndices) == 0 || v.cardFreeURL(ctx, token, parsed) ||
+		v.cleanURLCards(ctx, token, policy.receipt, policy.inbound)
 }
 
 // cardFreeURL proves that no target urlDLPTargets builds from one URL has
@@ -538,6 +541,20 @@ func (c *inertSegments) cleanPatterns(view string) bool {
 	return c.plan.cleanPatterns(view, lazy)
 }
 
+// matchesNothing is cleanPatterns for a view that holds a literal of some pattern.
+// The pattern screen tries each one where it stands, which is mostly enough.
+func (p *receiptFragmentPlan) matchesNothing(view string, lazy *lazyDFAs) bool {
+	if p.screen != nil {
+		state := p.screen.start()
+		hits := p.screen.read(view, &state)
+		if p.screen.clean(view, hits, p.screen.accepted(&state), func(*compiledPattern, int, int) bool { return true }, func(*compiledPattern) bool { return false }) &&
+			p.cleanWIF(view) && (!p.checkIBAN || cleanIBAN(view)) {
+			return true
+		}
+	}
+	return p.cleanPatterns(view, lazy)
+}
+
 // cleanPatterns reports that no pattern outside the card class matches view.
 func (p *receiptFragmentPlan) cleanPatterns(view string, lazy *lazyDFAs) bool {
 	var stored [16]*receiptPatternProof
@@ -588,17 +605,19 @@ func (p *receiptFragmentPlan) cleanPatterns(view string, lazy *lazyDFAs) bool {
 }
 
 // rejects reports that the automaton's pattern cannot match anywhere in view,
-// which holds only printable ASCII and U+FFFD.
+// which is normalized. Characters outside ASCII are all read as U+FFFD.
 func (d *receiptAlwaysDFA) rejects(view string, lazy *lazyDFAs) bool {
 	if len(d.states) == 0 {
 		return lazy.rejects(d.prog, view)
 	}
 	state := receiptDFAStart
-	for i := 0; i < len(view); i++ {
+	for i := range len(view) {
 		column := int(view[i])
 		if column >= utf8.RuneSelf {
+			if !utf8.RuneStart(view[i]) {
+				continue // read with the first byte of its character
+			}
 			column = receiptDFAReplace
-			i += len("\uFFFD") - 1
 		}
 		if state = d.states[state][column]; state == receiptDFAMaybe {
 			return false
@@ -654,11 +673,27 @@ func cleanIBAN(view string) bool {
 // separated by anything but letters may belong together, so each such run long
 // enough for a card is checked with every card rule.
 func (c *inertSegments) cleanCardRuns(view string) bool {
+	return cleanCardSpans(view, c.s.interiorCardSpanClean)
+}
+
+// cleanTrafficCards is cleanCardRuns without the rules that only receipts have,
+// which find a card number inside any longer row of digits. Every generic card rule
+// of an eligible plan enumerates candidates with carddlp and none matches its
+// expression (compileReceiptFragmentPlan). Payment words around a candidate only
+// admit more separators, so ask for those whatever the text says.
+func (c *inertSegments) cleanTrafficCards(view string) bool {
+	found := func(carddlp.Candidate) bool { return true }
+	return cleanCardSpans(view, func(span string) bool {
+		return !carddlp.Visit(span, false, found) && !carddlp.VisitWithKey(span, "card", found)
+	})
+}
+
+func cleanCardSpans(view string, clean func(span string) bool) bool {
 	digits, start := 0, 0
 	for i := range len(view) + 1 { // the last step ends the open run
 		switch {
 		case i == len(view) || isASCIIAlphaByte(view[i]):
-			if digits >= carddlp.MinDigits && !c.s.interiorCardSpanClean(view[start:i]) {
+			if digits >= carddlp.MinDigits && !clean(view[start:i]) {
 				return false
 			}
 			digits, start = 0, i+1
@@ -694,13 +729,22 @@ func cleanSplitHex(view string) bool {
 	return true
 }
 
+// knownValueState is where the automata for known values stand between two parts
+// of a text.
+type knownValueState [5]uint32
+
 // cleanText reports that view holds no known secret, whole, partial or encoded.
 func (sp *receiptSecretPhase0Plan) cleanText(view string) bool {
-	return (!sp.hasDirect || !automatonHits(&sp.directAC, &receiptLowerASCIIValues, view, nil)) &&
-		(!sp.hasStd64 || !automatonHits(&sp.std64AC, &receiptExactASCIIValues, view, &encodedTokenBytes[encodedTokenBase64Std])) &&
-		(!sp.hasURL64 || !automatonHits(&sp.url64AC, &receiptExactASCIIValues, view, &encodedTokenBytes[encodedTokenBase64URL])) &&
-		(!sp.hasStd32 || !automatonHits(&sp.std32AC, &receiptExactASCIIValues, view, &encodedTokenBytes[encodedTokenBase32])) &&
-		(!sp.hasHex || !automatonHits(&sp.hexNoZeroAC, &receiptLowerASCIIValues, view, &receiptHexNoZeroBytes))
+	return sp.resume(&knownValueState{}, view)
+}
+
+// resume continues over text and reports that no known secret ends in it.
+func (sp *receiptSecretPhase0Plan) resume(state *knownValueState, text string) bool {
+	return (!sp.hasDirect || !automatonHits(&sp.directAC, &receiptLowerASCIIValues, text, nil, &state[0])) &&
+		(!sp.hasStd64 || !automatonHits(&sp.std64AC, &receiptExactASCIIValues, text, &encodedTokenBytes[encodedTokenBase64Std], &state[1])) &&
+		(!sp.hasURL64 || !automatonHits(&sp.url64AC, &receiptExactASCIIValues, text, &encodedTokenBytes[encodedTokenBase64URL], &state[2])) &&
+		(!sp.hasStd32 || !automatonHits(&sp.std32AC, &receiptExactASCIIValues, text, &encodedTokenBytes[encodedTokenBase32], &state[3])) &&
+		(!sp.hasHex || !automatonHits(&sp.hexNoZeroAC, &receiptLowerASCIIValues, text, &receiptHexNoZeroBytes, &state[4]))
 }
 
 // receiptHexNoZeroBytes keeps the digits proveProjectedACGraphClean compares.
@@ -712,12 +756,12 @@ var receiptHexNoZeroBytes = func() (keep [256]bool) {
 	return keep
 }()
 
-// automatonHits reports whether ac reaches an output on view, reading only the
-// bytes in keep when it is set.
-func automatonHits(ac *literalAutomaton[int], values *[256]int16, view string, keep *[256]bool) bool {
-	state := uint32(0)
-	for i := range len(view) {
-		b := view[i]
+// automatonHits reports whether ac, continuing from state, reaches an output on
+// text, reading only the bytes in keep when it is set.
+func automatonHits(ac *literalAutomaton[int], values *[256]int16, text string, keep *[256]bool, state *uint32) bool {
+	at := *state
+	for i := range len(text) {
+		b := text[i]
 		if keep != nil && !keep[b] {
 			continue
 		}
@@ -725,9 +769,10 @@ func automatonHits(ac *literalAutomaton[int], values *[256]int16, view string, k
 		if value < 0 {
 			continue
 		}
-		if state = ac.step(state, value); state&literalAutomatonOutBit != 0 {
+		if at = ac.step(at, value); at&literalAutomatonOutBit != 0 {
 			return true
 		}
 	}
+	*state = at
 	return false
 }

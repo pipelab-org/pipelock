@@ -223,6 +223,7 @@ type bodyFieldMemo struct {
 	mu        sync.Mutex
 	dlp       map[bodyDLPKey]uint8
 	injection map[string]cleanInjectionField
+	proofs    map[cleanTextPolicy]*largeTextFacts
 }
 
 type bodyDLPKey struct {

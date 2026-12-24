@@ -600,7 +600,9 @@ func (v *inertViewScan) inertCarriers(text string, longest int) bool {
 	return !v.recovers(inertBase64Std, longest) && v.carriesNoWrapper(text)
 }
 
-func (v *inertViewScan) carriesNoWrapper(text string) bool {
+func (v *inertViewScan) carriesNoWrapper(text string) bool { return carriesNoWrapper(text) }
+
+func carriesNoWrapper(text string) bool {
 	clean := true
 	visitEncodedRunSpans(text, inertCarrierRun, func(run encodedRunSpan) bool {
 		for end := run.end; clean; end++ { // base32 padding may continue

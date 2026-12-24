@@ -20,7 +20,8 @@ func newRollingCardFixture(t *testing.T) (ctx context.Context, sc *scanner.Scann
 	sc = scanner.MustNew(config.Defaults())
 	t.Cleanup(sc.Close)
 	card = strings.Repeat("12345678 ", 500_000)
-	return scanner.WithInboundDirection(t.Context()), sc, "a few more words " + card[:rollingTailSize], card[rollingTailSize:], card
+	// A Unicode tag keeps the long text from being proved clean before its scan.
+	return scanner.WithInboundDirection(t.Context()), sc, "a few more words\U000e0020 " + card[:rollingTailSize], card[rollingTailSize:], card
 }
 
 func hasPartialCardScan(result scanner.TextDLPResult) bool {

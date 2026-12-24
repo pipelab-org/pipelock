@@ -177,7 +177,7 @@ func TestBoundaryCardRunsDelta_RepeatedCardAndSlidingParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -202,7 +202,7 @@ func TestBinarySeedCleanDelta_SlidingAndBoundaryDetectionParity(t *testing.T) {
 	cfg.SeedPhraseDetection.Enabled = ptrBool(true)
 	cfg.SeedPhraseDetection.MinWords = 12
 	cfg.SeedPhraseDetection.VerifyChecksum = ptrBool(true)
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -339,7 +339,7 @@ func TestArenaBinaryLaneViewsAndExactSameParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -493,7 +493,7 @@ func TestResponseStreamDelta_LocalRangesAndBoundaryParity(t *testing.T) {
 		config.ResponseScanPattern{Name: "custom_bounded_run", Regex: `(?i)alpha_gate_[a-z]+_omega_gate`},
 		config.ResponseScanPattern{Name: "custom_barrier_run", Regex: `(?i)beta_mark_[^!\n]+_end_mark`},
 	)
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -561,7 +561,7 @@ func TestDLPDelta_AnchoredRunAndBodyCleanParity(t *testing.T) {
 		config.DLPPattern{Name: "unanchored_bounded_run", Regex: `pref_[a-z]+_endtok`, Severity: config.SeverityHigh},
 		config.DLPPattern{Name: "anchored_center_run", Regex: `[a-z0-9]+@[a-z0-9]+\.secret-example`, Severity: config.SeverityHigh},
 	)
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -617,7 +617,7 @@ func TestProveBinaryExactSame_TransitionsAndRefusals(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -711,7 +711,7 @@ func TestTerminalZeroAdmitEdgeFastPathParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc, err := New(cfg)
+	sc, err := newWithoutTextProofs(cfg)
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -773,7 +773,7 @@ func TestRollingResponse_StreamDeltaParityAndEdgeFallbacks(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	unit := "ordinary streaming response paragraph with calm prose and numbers 12345. "
@@ -868,7 +868,7 @@ func TestDLPDelta_FullDecodeIsolation(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 	ctx, next, release := WithStreamSharedDecodes(t.Context())
 	defer release()
@@ -903,7 +903,7 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	plan := sc.reassemblyPlan
@@ -1053,7 +1053,7 @@ func TestRollingResponse_NonASCIILiteralDeltaParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	// Non-ASCII UTF-8 prose intentionally bypasses responseStreamParent and
@@ -1131,7 +1131,7 @@ func TestStreamPhaseArena_HexDecodeRawLaneAndSubWindow(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	var plainBuf strings.Builder
@@ -1148,6 +1148,7 @@ func TestStreamPhaseArena_HexDecodeRawLaneAndSubWindow(t *testing.T) {
 	// Sync a pure hex window and verify SubWindowLocate across suffix, prefix,
 	// middle, and absent substrings, plus RegisterStreamSubWindow.
 	SyncStreamWindow(ctx, sc, "hex-direct", hexPayload, "")
+	indexStreamWindows(ctx, t)
 	shared := sharedDecodesFrom(ctx)
 	if shared == nil {
 		t.Fatal("expected stream sharedDecodes")
@@ -1282,7 +1283,7 @@ func TestRollingResponseMap_ByteCapLRUEvictionAndReset(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = true
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	const maxBytes = 80 << 10
@@ -1384,7 +1385,7 @@ func TestRollingResponse_StreamDeltaCompressionGuards(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	base := strings.Repeat("ordinary benign prose without encoded carriers. ", 12)
@@ -1486,7 +1487,7 @@ func TestDLPDelta_CompressionGuards(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(sc.Close)
 
 	ctx, next, release := WithStreamSharedDecodes(t.Context())

@@ -147,11 +147,18 @@ type receiptFragmentPlan struct {
 	// literal. A literal alone is ordinary text ("api" in a hostname), so a hit
 	// asks for proof that none of those patterns can match.
 	prefixProofs []receiptPrefixProof
+	// proofs holds one entry for every pattern outside the card class.
+	proofs map[*compiledPattern]*receiptPatternProof
+	// foreignAlike reports that no pattern tells one character outside ASCII
+	// from another once ForDLP has folded the lookalikes.
+	foreignAlike bool
+	screen       *patternScreen // nil when a pattern does not fit it
 
 	// Individual immutable DFAs for core + configured alwaysRun regexes.
 	alwaysDFAs  []receiptAlwaysDFA
 	wifPatterns []*compiledPattern // canonical Bitcoin WIF, checksum validated
 	checkIBAN   bool
+	ibanRules   []*compiledPattern
 
 	// Exact lower bound on contiguous printable-ASCII bytes (0x20..0x7E) in
 	// normalize.ForDLP(decoded) needed for any core/configured pattern, card,
@@ -412,6 +419,7 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			if p.name == "IBAN" && p.re.String() == canonicalIBAN && p.withoutLeftBoundary == nil &&
 				!p.relaxSingleGluedBoundary && p.validate != nil && reflect.ValueOf(p.validate).Pointer() == mod97Ptr {
 				plan.checkIBAN = true
+				plan.ibanRules = append(plan.ibanRules, p)
 				continue
 			}
 			dfa, ok := compileReceiptAlwaysDFA(p.name, p.re.String())
@@ -648,12 +656,79 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 		plan.secretPlan = sp
 	}
 
+	plan.proofs = patternProofs
+	plan.foreignAlike = true
+	for _, patterns := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
+		for _, p := range patterns {
+			if patternProofs[p] == nil {
+				patternProofs[p] = &receiptPatternProof{pattern: p}
+			}
+			for _, re := range []*regexp.Regexp{p.re, p.withoutLeftBoundary} {
+				plan.foreignAlike = plan.foreignAlike && (re == nil || foreignRunesAlike(re.String()))
+			}
+		}
+	}
+	plan.screen = newPatternScreen(plan, s.core.dlpPatterns, s.dlpPatterns)
 	plan.decodeCache.init()
 	plan.eligible = true
 	return plan
 }
 
+// proofFor returns the automata of one core or configured pattern. The map is
+// complete and read-only once the plan is built.
+func (p *receiptFragmentPlan) proofFor(pattern *compiledPattern) *receiptPatternProof {
+	return p.proofs[pattern]
+}
+
+// foreignRunesAlike reports that every character class of expr holds either all
+// characters outside ASCII or none of them. Case-insensitive classes also treat
+// U+017F and U+212A as the letters s and k. ForDLP never emits those two, so a
+// class may differ on them.
+func foreignRunesAlike(expr string) bool {
+	tree, err := syntax.Parse(expr, syntax.Perl)
+	if err != nil {
+		return false
+	}
+	prog, err := syntax.Compile(tree.Simplify())
+	if err != nil {
+		return false
+	}
+	for i := range prog.Inst {
+		inst := &prog.Inst[i]
+		if inst.Op != syntax.InstRune && inst.Op != syntax.InstRune1 {
+			continue
+		}
+		if len(inst.Rune) == 1 {
+			if inst.Rune[0] >= utf8.RuneSelf {
+				return false
+			}
+			continue
+		}
+		held := 0
+		for at := 0; at+1 < len(inst.Rune); at += 2 {
+			if low, high := max(inst.Rune[at], utf8.RuneSelf), inst.Rune[at+1]; low <= high {
+				held += int(high-low) + 1
+				for _, fold := range [...]rune{'\u017f', '\u212a'} {
+					if low <= fold && fold <= high {
+						held--
+					}
+				}
+			}
+		}
+		if all := unicode.MaxRune - utf8.RuneSelf + 1 - 2; held != 0 && held != int(all) {
+			return false
+		}
+	}
+	return true
+}
+
 func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
+	return compileReceiptDFA(name, expr, receiptProofMaxAlwaysDFAStates)
+}
+
+// compileReceiptDFA builds the whole table, or only the program when it would
+// need more than maxStates states.
+func compileReceiptDFA(name, expr string, maxStates int) (receiptAlwaysDFA, bool) {
 	tree, err := syntax.Parse(expr, syntax.Perl)
 	if err != nil {
 		return receiptAlwaysDFA{}, false
@@ -688,6 +763,7 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 	nodes[receiptDFAStart] = node{prev: -1}
 	states := make([][receiptDFAColumns]uint16, receiptDFAStart+1)
 
+	same := sameColumns(prog)
 	overflow := false
 	for id := int(receiptDFAStart); id < len(nodes); id++ {
 		st := nodes[id]
@@ -700,6 +776,10 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 		// Printable ASCII transitions (0x20..0x7E) and U+FFFD
 		for c := 0x20; c < receiptDFAColumns; c++ {
 			if c > 0x7e && c != receiptDFAReplace {
+				continue
+			}
+			if first := same[c]; first != c {
+				states[id][c] = states[id][first]
 				continue
 			}
 			r := rune(c)
@@ -715,7 +795,7 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 			k := key{prev: nPrev, pcs: encodePCs(nextPCs)}
 			nid, ok := intern[k]
 			if !ok {
-				if len(nodes) >= receiptProofMaxAlwaysDFAStates {
+				if len(nodes) >= maxStates {
 					overflow = true
 					break
 				}
@@ -734,6 +814,40 @@ func compileReceiptAlwaysDFA(name, expr string) (receiptAlwaysDFA, bool) {
 		return receiptAlwaysDFA{name: name, prog: prog}, true
 	}
 	return receiptAlwaysDFA{name: name, states: states}, true
+}
+
+// sameColumns gives each column the first one that every instruction of prog and
+// every word boundary treats the same.
+func sameColumns(prog *syntax.Prog) (same [receiptDFAColumns]int) {
+	seen := make(map[string]int)
+	for c := 0x20; c < receiptDFAColumns; c++ {
+		r := rune(c)
+		if c == receiptDFAReplace {
+			r = utf8.RuneError
+		} else if c > 0x7e {
+			continue
+		}
+		key := make([]byte, 1, len(prog.Inst)+1)
+		if syntax.IsWordChar(r) {
+			key[0] = 1
+		}
+		for i := range prog.Inst {
+			if op := prog.Inst[i].Op; op == syntax.InstRune || op == syntax.InstRune1 {
+				held := byte(0)
+				if prog.Inst[i].MatchRune(r) {
+					held = 1
+				}
+				key = append(key, held)
+			}
+		}
+		first, ok := seen[string(key)]
+		if !ok {
+			first = c
+			seen[string(key)] = c
+		}
+		same[c] = first
+	}
+	return same
 }
 
 // receiptProofMaxSecretACBytes caps the combined dense transition-table
@@ -4236,7 +4350,7 @@ func decodedViewIsWrapper(view []byte) bool {
 // decodedViewHasSeed reports whether one decoded view holds a seed phrase, with
 // invisible characters read both as removed and as spaces.
 func (s *Scanner) decodedViewHasSeed(text string) bool {
-	if len(text) < 12 {
+	if len(text) < 12 || !seedprotect.MayContain(text, s.seedMinWords) {
 		return false
 	}
 	if len(seedprotect.DetectSpans(text, s.seedMinWords, s.seedVerifyChecksum)) > 0 ||
@@ -4251,6 +4365,9 @@ func (s *Scanner) decodedViewHasSeed(text string) bool {
 // for quoted-printable text: a stray byte beside a phrase otherwise attaches to
 // its first or last word.
 func (s *Scanner) textRunsHaveSeed(text string) bool {
+	if !seedprotect.MayContain(text, s.seedMinWords) {
+		return false
+	}
 	if s.decodedViewHasSeed(text) {
 		return true
 	}

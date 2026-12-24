@@ -28,6 +28,11 @@ type inertSegments struct {
 	screens    sync.Pool // of *inertViewScan
 	cards      sync.Pool // of *inertViewScan, for the card class alone
 	lazy       sync.Pool // of *lazyDFAs
+	lanes      laneStreamSet
+
+	segmentsOnce sync.Once
+	segmentPlan  *segmentPlan // nil when segmentScreen cannot cover this scanner
+	segments     sync.Pool    // of *segmentScreen
 }
 
 const (
@@ -56,6 +61,7 @@ type inertVerdicts struct {
 
 	mu    sync.Mutex
 	local map[inertVerdictKey]bool
+	limit int // inertVerdictLimit when zero
 }
 
 type inertVerdictKey struct {
@@ -133,7 +139,7 @@ func (v *inertVerdicts) remembered(ctx context.Context, tag byte, text string, p
 	if v.local == nil {
 		v.local = make(map[inertVerdictKey]bool)
 	}
-	if len(v.local) < inertVerdictLimit {
+	if len(v.local) < max(v.limit, inertVerdictLimit) {
 		v.local[key] = verdict
 	}
 	return verdict
@@ -187,16 +193,18 @@ func (v *inertVerdicts) inert(ctx context.Context, segment string) bool {
 	if v == nil || len(segment) > inertViewMaxBytes {
 		return false
 	}
-	return v.remembered(ctx, inertSegmentCacheTag, segment, func() bool {
-		c := v.c
-		screen, _ := c.screens.Get().(*inertViewScan)
-		inert := screen.provesCarrier(segment)
-		c.screens.Put(screen)
-		if !inert {
-			_, _, _, inert = c.s.verifyConcreteDecodeCandidateClean(ctx, c.plan, segment, c.hasSecrets, c.knownMin, c.s.seedEnabled)
-		}
-		return inert
-	})
+	return v.remembered(ctx, inertSegmentCacheTag, segment, func() bool { return v.proveInert(ctx, segment) })
+}
+
+func (v *inertVerdicts) proveInert(ctx context.Context, segment string) bool {
+	c := v.c
+	screen, _ := c.screens.Get().(*inertViewScan)
+	inert := screen.provesCarrier(segment)
+	c.screens.Put(screen)
+	if !inert {
+		_, _, _, inert = c.s.verifyConcreteDecodeCandidateClean(ctx, c.plan, segment, c.hasSecrets, c.knownMin, c.s.seedEnabled)
+	}
+	return inert
 }
 
 // provesCarrier proves that a segment of ordinary text has no decoded view to
