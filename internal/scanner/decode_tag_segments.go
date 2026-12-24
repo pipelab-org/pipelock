@@ -161,6 +161,12 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	}
 	if walked = walked && fits == len(w.out); !walked {
 		w.hiddenCut = w.hiddenCut || slices.ContainsFunc(w.out[before:], func(d decodedResult) bool { return normalize.ContainsTags(d.text) })
+		// A resumed decode skips every text in the set. These views were not
+		// finished, and an ordinary segment can still leave the walk complete,
+		// so remembering them would leave the rest unread.
+		for _, d := range w.out[before:] {
+			w.seen.remove(d.text)
+		}
 	}
 	w.out = w.out[:fits]
 	w.note(w.out[before:])

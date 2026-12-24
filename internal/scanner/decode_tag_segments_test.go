@@ -237,6 +237,32 @@ func TestTagSegments_WordAroundFlagIsRead(t *testing.T) {
 	}
 }
 
+// An ordinary segment can be admitted and then run out of room before its
+// decoding is kept. The walk still finishes. Remembering the segment would
+// make a resumed decode skip that decoding.
+func TestTagSegments_PartialOrdinaryDecodeIsNotRemembered(t *testing.T) {
+	child := strings.Repeat("m", 24)
+	encoded := base64.StdEncoding.EncodeToString([]byte(child))
+	w := &tagSegmentWalk{
+		seen:     *newDecodeSeen(),
+		ordinary: map[string]struct{}{encoded: {}},
+		consumed: maxDecodeTotalBytes - len(encoded),
+		opts:     decodePhaseOptions{},
+	}
+	if w.expand(tagSegment{text: encoded, view: encoded, tagged: encoded}) {
+		t.Fatal("the decoding fit in the remaining allowance")
+	}
+	if w.hiddenCut {
+		t.Fatal("the partial segment was treated as hidden text")
+	}
+	if w.seen.has(encoded) || w.seen.has(child) {
+		t.Fatal("a resumed decode would skip a text this walk did not finish")
+	}
+	if slices.ContainsFunc(w.out, func(d decodedResult) bool { return d.text == child }) {
+		t.Fatal("the decoding was kept, so the set may name it")
+	}
+}
+
 // The caller may go on decoding with the set after a pause.
 func TestTagSegments_CallerSeesDecodedTexts(t *testing.T) {
 	hidden := "hiddenvalue12345"

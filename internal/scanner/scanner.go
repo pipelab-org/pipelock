@@ -8249,6 +8249,24 @@ func (d *decodeSeen) add(text string) {
 	d.large[text] = struct{}{}
 }
 
+// remove drops a text this walk admitted and then did not finish. add refuses
+// a text the set already holds, so this cannot drop an older entry.
+func (d *decodeSeen) remove(text string) {
+	if d.large != nil {
+		delete(d.large, text)
+		return
+	}
+	for i, prior := range d.inline[:d.n] {
+		if prior != text {
+			continue
+		}
+		d.n--
+		d.inline[i] = d.inline[d.n]
+		d.inline[d.n] = ""
+		return
+	}
+}
+
 // base32FoldedDecodePossible reports whether base32PrefixPossible accepts
 // normalize.ASCIIUpper(s) for either base32 alphabet. Every byte the fold
 // writes for a non-ASCII input byte is at least 0x80 and never 0xff, so the
