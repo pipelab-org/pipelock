@@ -768,6 +768,8 @@ An entropy warning produced by `content_entropy_warn_routes` is not promoted bac
 
 Deploy binaries that understand these route fields across the fleet before publishing shared configuration that uses them. Config parsing rejects unknown fields, so an older process will refuse the new configuration instead of silently ignoring an exception.
 
+**Images, video and other binary uploads:** Every byte of a binary field gets the secret scan, whatever `Content-Type` says. For a field over 64 KiB that isn't an archive, two other checks read less of it. The prompt-injection check reads the same readable-text views as [opaque response bodies](#response-scanning), so instructions split into runs shorter than 16 bytes may not match. The check for values split across fields reads the start and end of the field, at least 64 KiB each. Scanning takes several seconds per MB of compressed media, so allow for that in the upload client's timeout.
+
 **Opaque content entropy (`content_entropy_*`):** DLP catches secrets that match a known pattern. A stolen canary-file value, an opaque token, or a hex-encoded blob has no signature, so a pattern scanner misses it. Content entropy closes that gap: a high-entropy value leaving in a request body, a WebSocket client-to-server frame, or an A2A message body to a destination that is not trusted is flagged, regardless of pattern. Destination trust comes from the parsed upstream authority (not a request-supplied `Host` header), and hosts in `trusted_domains` or `content_entropy_exclusions` are skipped. Entropy suppression never suppresses a DLP match in the same body. The shipped default is `warn` so the detector observes before it enforces; `strict` and `hostile-model` presets use `block`.
 
 Known limits, by design:
