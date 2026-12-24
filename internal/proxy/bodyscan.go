@@ -703,6 +703,9 @@ func bodyBlockCauseLabel(cause bodyBlockCause, current string) string {
 // or malformed input. These failures use the existing parser/parse_error labels.
 func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 	unread := !result.Clean && bodyBytes == nil || result.UnscannedEncoding || (result.FileInspectionBlock && result.FileInspectionIncomplete != "")
+	if unread && result.IsMemoryStopOnly() {
+		return true // informational matches may be kept
+	}
 	return unread && result.ScanError == "" && len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 &&
 		len(result.AddressFindings) == 0 && result.EntropyFinding == nil &&
 		result.RedactionBlockReason == ""
@@ -820,11 +823,10 @@ func (r BodyScanResult) IsWordingOnly() bool {
 }
 
 // IsMemoryStopOnly reports a scan stopped for memory before it found anything
-// that would score by itself. The proxy's own memory pressure says nothing about
+// that is a reason to refuse. The proxy's own memory pressure says nothing about
 // the session.
 func (r BodyScanResult) IsMemoryStopOnly() bool {
-	return strings.HasSuffix(r.Reason, scanner.RequestMemoryReason) && len(r.AddressFindings) == 0 &&
-		(len(r.DLPMatches) == 0 || scanner.OnlyInformational(r.DLPMatches))
+	return r.Reason == scanner.RequestMemoryReason
 }
 
 // bodyRefusalSignal keeps sig for a body refusal unless wording or a memory stop

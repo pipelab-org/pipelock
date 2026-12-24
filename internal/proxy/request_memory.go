@@ -190,11 +190,11 @@ func liveMemory() (bytes, cycle uint64) {
 }
 
 // requestMemoryResult refuses a body whose scan was stopped, and keeps what the
-// scan had already found. Callers get no body to forward, so they refuse it in
-// audit mode too.
+// scan had already found. Informational matches are kept but are not a reason to
+// refuse. Callers get no body to forward, so they refuse it in audit mode too.
 func requestMemoryResult(partial BodyScanResult) BodyScanResult {
 	reason := scanner.RequestMemoryReason
-	if len(partial.DLPMatches) > 0 {
+	if len(partial.DLPMatches) > 0 && !scanner.OnlyInformational(partial.DLPMatches) {
 		reason = appendUnreadUpload("request body contains secret: "+strings.Join(dlpMatchNames(partial.DLPMatches), ", "), reason)
 	} else if len(partial.InjectionMatches) > 0 {
 		reason = appendUnreadUpload("request body contains prompt injection: "+strings.Join(responseMatchNames(partial.InjectionMatches), ", "), reason)

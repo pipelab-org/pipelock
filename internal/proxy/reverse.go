@@ -827,7 +827,7 @@ func (rp *ReverseProxyHandler) recordRequestRefusal(r *http.Request, agent, clie
 // only informational DLP matches and no injection finding is skipped too: the
 // proxy ran out of memory, and those matches are not a secret.
 func (rp *ReverseProxyHandler) recordBodyBlockSignal(r *http.Request, cfg *config.Config, result BodyScanResult, in reverseBlockReceiptInput, clientIP, requestID, layer, reason string) {
-	if (result.IsMemoryStopOnly() && len(result.InjectionMatches) == 0) || (len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0) {
+	if result.IsMemoryStopOnly() || (len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0) {
 		return
 	}
 	rp.recordRequestRefusal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason, result.IsWordingOnly())

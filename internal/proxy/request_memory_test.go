@@ -375,6 +375,18 @@ func TestRequestMemoryResultKeepsFindings(t *testing.T) {
 	if got.Clean || len(got.DLPMatches) != 1 || got.Reason != "request body contains secret: Example Key; "+scanner.RequestMemoryReason {
 		t.Errorf("DLP: %+v", got)
 	}
+	informational := []scanner.TextDLPMatch{{PatternName: "Example Note", Warn: true}}
+	got = requestMemoryResult(BodyScanResult{DLPMatches: informational})
+	if len(got.DLPMatches) != 1 || got.Reason != scanner.RequestMemoryReason {
+		t.Errorf("informational: %+v", got)
+	}
+	if layer := bodyFailureLayer(got, nil); layer != scanner.ScannerParser {
+		t.Errorf("informational: layer %q", layer)
+	}
+	got = requestMemoryResult(BodyScanResult{DLPMatches: informational, AddressFindings: []addressprotect.Finding{{Explanation: "lookalike"}}})
+	if got.IsMemoryStopOnly() || !strings.HasPrefix(got.Reason, "address poisoning detected: lookalike; ") {
+		t.Errorf("informational and address: %+v", got)
+	}
 	got = requestMemoryResult(BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "Example Phrase"}}})
 	if len(got.InjectionMatches) != 1 || got.Reason != "request body contains prompt injection: Example Phrase; "+scanner.RequestMemoryReason {
 		t.Errorf("injection: %+v", got)
