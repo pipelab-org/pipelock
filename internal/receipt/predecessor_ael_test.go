@@ -107,7 +107,7 @@ func TestVerifyPredecessorAELRefusesOversizedSealedRun(t *testing.T) {
 // gappedPredecessor stops a run that lost one receipt the way production does:
 // another writer holds the directory's append lock past the bounded wait, after
 // the receipt position was already used.
-func gappedPredecessor(t *testing.T) (dir, session string) {
+func gappedPredecessor(t *testing.T, heartbeat bool) (dir, session string) {
 	t.Helper()
 	_, key := generateTestKey(t)
 	dir = t.TempDir()
@@ -127,14 +127,23 @@ func gappedPredecessor(t *testing.T) (dir, session string) {
 	other := newTestRecorder(t, dir, key)
 	t.Cleanup(func() { _ = other.Close() })
 	if err := other.InspectSession("", func() error {
-		if lost := emit(); !errors.Is(lost, recorder.ErrAppendLockTimeout) || !errors.Is(lost, ErrReceiptPostAdvance) {
+		lostEmit := emit
+		if heartbeat {
+			lostEmit = emitter.EmitHeartbeat
+		}
+		if lost := lostEmit(); !errors.Is(lost, recorder.ErrAppendLockTimeout) || !errors.Is(lost, ErrReceiptPostAdvance) {
 			t.Fatalf("lost receipt error = %v", lost)
 		}
 		return nil
 	}); err != nil {
 		t.Fatal(err)
 	}
-	if err := errors.Join(emit(), emit(), emitter.EmitSessionClose("fixture complete"), emitter.EmitTranscriptRoot(session), rec.Close()); err != nil {
+	if !heartbeat {
+		if err := errors.Join(emit(), emit()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := errors.Join(emitter.EmitSessionClose("fixture complete"), emitter.EmitTranscriptRoot(session), rec.Close()); err != nil {
 		t.Fatal(err)
 	}
 	return dir, session
@@ -170,7 +179,7 @@ func rewriteReceipts(t *testing.T, dir, session string, edit func([]recorder.Ent
 }
 
 func TestVerifyPredecessorAELStartsPastMissingReceipt(t *testing.T) {
-	dir, session := gappedPredecessor(t)
+	dir, session := gappedPredecessor(t, false)
 	receipts, err := ExtractReceipts(filepath.Join(dir, "evidence-"+session+"-0.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -187,6 +196,27 @@ func TestVerifyPredecessorAELStartsPastMissingReceipt(t *testing.T) {
 	}
 }
 
+func TestVerifyPredecessorAELLostHeartbeat(t *testing.T) {
+	dir, session := gappedPredecessor(t, true)
+	var notice bytes.Buffer
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil || !strings.Contains(notice.String(), session+" is missing 1 receipt(s)") {
+		t.Fatalf("lost heartbeat: %v, notice %q", err, notice.String())
+	}
+	other := session + "-other"
+	rewriteReceipts(t, dir, session, func(entries []recorder.Entry) []recorder.Entry {
+		for i := range entries {
+			entries[i].SessionID = other
+		}
+		return entries
+	})
+	if err := os.Rename(filepath.Join(dir, "evidence-"+session+"-0.jsonl"), filepath.Join(dir, "evidence-"+other+"-0.jsonl")); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := missingReceipts(dir, other, verification.Options{}); err == nil || !strings.Contains(err.Error(), "recorder_session") {
+		t.Fatalf("wrong session: %v", err)
+	}
+}
+
 // A client that kills its proxy during shutdown can land between the receipt
 // close and the native close.
 func TestVerifyPredecessorAELStartsPastMissingNativeClose(t *testing.T) {
@@ -199,7 +229,7 @@ func TestVerifyPredecessorAELStartsPastMissingNativeClose(t *testing.T) {
 		t.Fatal(err)
 	}
 	emitter := NewEmitter(EmitterConfig{Recorder: rec, PrivKey: key, Session: session})
-	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("fixture complete"), rec.Close()); err != nil {
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitHeartbeat(), emitter.EmitSessionClose("fixture complete"), rec.Close()); err != nil {
 		t.Fatal(err)
 	}
 	path := filepath.Join(emitter.nativeAEL.Dir(), "recorders", "pipelock.jsonl")
@@ -218,6 +248,16 @@ func TestVerifyPredecessorAELStartsPastMissingNativeClose(t *testing.T) {
 	}
 	if !strings.Contains(notice.String(), "has no signed native close") {
 		t.Fatalf("notice = %q", notice.String())
+	}
+	for name, short := range map[string][]byte{"empty": nil, "open only": lines[0]} {
+		t.Run(name, func(t *testing.T) {
+			if err := os.WriteFile(path, short, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, ael.ErrNoSignedClose) {
+				t.Fatalf("short native prefix: %v", err)
+			}
+		})
 	}
 	altered := bytes.Clone(prefix)
 	altered[len(altered)/2] ^= 1
@@ -280,7 +320,7 @@ func TestVerifyPredecessorAELRefusesDamageBeyondMissingReceipts(t *testing.T) {
 		}, "signature"},
 	} {
 		t.Run(name, func(t *testing.T) {
-			dir, session := gappedPredecessor(t)
+			dir, session := gappedPredecessor(t, false)
 			rewriteReceipts(t, dir, session, func(e []recorder.Entry) []recorder.Entry { return tc.edit(t, e) })
 			err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil)
 			if err == nil || !strings.Contains(err.Error(), tc.want) {

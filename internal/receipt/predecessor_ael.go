@@ -62,8 +62,9 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 // or returns "" when nothing is.
 func verifySessionAEL(dir, session string, options verification.Options) (string, error) {
 	type claim struct {
-		run, signer string
-		complete    bool
+		run, signer             string
+		complete, receiptClosed bool
+		beforeClose             uint64
 	}
 	var claims []claim
 	whole := new(WholeRecorderWalker)
@@ -84,6 +85,9 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 		}
 		chain.Add(r)
 		control := r.ActionRecord.SessionControl
+		if len(claims) != 0 && sessionOpen(control) == nil && sessionClose(control) == nil {
+			claims[len(claims)-1].beforeClose++
+		}
 		if control == nil {
 			return nil
 		}
@@ -95,11 +99,12 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 				claims[len(claims)-1].complete = true
 			}
 			if control.Open != nil && control.Open.RunNonce != "" {
-				claims = append(claims, claim{run: control.Open.RunNonce, signer: r.SignerKey})
+				claims = append(claims, claim{run: control.Open.RunNonce, signer: r.SignerKey, beforeClose: 1})
 			}
 		case SessionControlClose:
 			if len(claims) != 0 {
 				claims[len(claims)-1].complete = true
+				claims[len(claims)-1].receiptClosed = true
 			}
 		}
 		return nil
@@ -125,11 +130,20 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 	}
 	for _, claim := range claims {
 		_, err := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, claim.complete, options)
-		if errors.Is(err, ael.ErrNoSignedClose) {
-			// Every native record present verified as an open prefix.
-			if _, err = ael.VerifyRunWithOptions(dir, claim.run, claim.signer, false, options); err == nil && absent == "" {
+		if errors.Is(err, ael.ErrNoSignedClose) && claim.receiptClosed {
+			// Each persisted receipt before close requires a native record,
+			// including the signed open. A failed receipt write contributes none.
+			head, prefixErr := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, false, options)
+			if prefixErr != nil {
+				return "", fmt.Errorf("run %s: %w", claim.run, prefixErr)
+			}
+			if head.RecordCount != claim.beforeClose {
+				return "", fmt.Errorf("run %s: %w: got %d native records, want %d before close", claim.run, err, head.RecordCount, claim.beforeClose)
+			}
+			if absent == "" {
 				absent = "has no signed native close"
 			}
+			continue
 		}
 		if err != nil {
 			return "", fmt.Errorf("run %s: %w", claim.run, err)
@@ -146,7 +160,7 @@ var errGroupedPredecessor = errors.New("receipt group owns predecessor")
 // each receipt that follows its direct predecessor still links to it.
 func missingReceipts(dir, session string, options verification.Options) (uint64, error) {
 	var next, missing uint64
-	var signer, prevHash string
+	v := chainVerifier{runNonces: make(map[string]string), closedRuns: make(map[string]bool)}
 	err := recorder.WalkSessionHistoryWithOptions(dir, session, options, func(entry recorder.Entry) error {
 		if entry.Type != recorderEntryType {
 			return nil
@@ -155,31 +169,37 @@ func missingReceipts(dir, session string, options verification.Options) (uint64,
 		if err != nil {
 			return err
 		}
-		if signer == "" {
-			signer = r.SignerKey
-		}
-		if err := VerifyWithKey(*r, signer); err != nil {
-			return fmt.Errorf("seq %d: signature: %w", r.ActionRecord.ChainSeq, err)
-		}
-		seq := r.ActionRecord.ChainSeq
-		want := prevHash
-		if seq == 0 {
-			want = GenesisHash
-			if open := sessionOpen(r.ActionRecord.SessionControl); open != nil {
-				want = ComputeSessionOpenGenesis(*open)
+		ar := r.ActionRecord
+		seq := ar.ChainSeq
+		if next == 0 {
+			open := sessionOpen(ar.SessionControl)
+			if seq != 0 || open == nil || open.RecorderSession != session {
+				return errors.New("expected session_open for this recorder_session")
+			}
+		} else {
+			if seq < next {
+				return fmt.Errorf("seq %d: repeated position, expected %d", seq, next)
+			}
+			if ar.KeyTransition != nil || sessionOpen(ar.SessionControl) != nil {
+				return errors.New("cannot verify a gapped chain across a session or signer change")
+			}
+			if ar.RunNonce == "" || ar.RunNonce != v.activeRun {
+				return fmt.Errorf("seq %d: no matching active run_nonce", seq)
+			}
+			if seq > next {
+				// The emitter consumes positions before persisting. The signed
+				// close counts those positions too. Only the link across the
+				// gap lacks an independently available predecessor hash.
+				missing += seq - next
+				v.curSeg.Count += seq - next
+				v.prevHash = ar.ChainPrevHash
 			}
 		}
-		switch {
-		case seq < next:
-			return fmt.Errorf("seq %d: repeated position, expected %d", seq, next)
-		case seq > next:
-			missing += seq - next
-		case r.ActionRecord.ChainPrevHash != want:
-			return fmt.Errorf("seq %d: chain_prev_hash mismatch", seq)
+		if result, ok := v.add(*r, seq); !ok {
+			return errors.New(result.Error)
 		}
 		next = seq + 1
-		prevHash, err = ReceiptHash(*r)
-		return err
+		return nil
 	})
 	if err != nil && !errors.Is(err, recorder.ErrTornTail) {
 		return 0, err
