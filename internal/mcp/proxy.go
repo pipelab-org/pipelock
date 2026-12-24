@@ -1580,8 +1580,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 
 		// Upstream findings add no points. Use the final delivery verdict to
 		// distinguish a warning from a refusal or mitigation. Informational
-		// card warnings need no signal.
-		if adaptiveCfg != nil && adaptiveCfg.Enabled && !numberOnlyDecision {
+		// warnings need no signal, unless a failed receipt refused the response.
+		if adaptiveCfg != nil && adaptiveCfg.Enabled && (!numberOnlyDecision || receiptFailureBlock) {
 			ep := decide.EscalationParams{
 				Threshold:     adaptiveCfg.EscalationThreshold,
 				Logger:        opts.AuditLogger,

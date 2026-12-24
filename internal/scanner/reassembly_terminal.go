@@ -619,7 +619,7 @@ func (s *assembledScan) produce(id int, view string, begin, finish int) bool {
 	}
 	s.budget.produced[key] = struct{}{}
 	pattern := s.p.patterns[id]
-	informational := pattern.isPublicExample(view, begin, finish)
+	informational := pattern.isPublicExample(view, begin, finish) || pattern.publicIdentifier && s.budget.memo.receivedText()
 	s.result.findings = append(s.result.findings, pattern.textDLPFinding(view, s.encoding, begin, finish, informational))
 	s.result.findings[len(s.result.findings)-1].span.ViewLabel = s.viewLabel
 	return !informational && !pattern.warn

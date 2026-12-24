@@ -536,6 +536,10 @@ type compiledPattern struct {
 	// shipped Credit Card Number rule so operator-configured rules with
 	// identical fields never receive numeric card-join relief.
 	builtInCreditCard bool
+	// publicIdentifier marks a shipped rule whose match is a complete value its
+	// issuer documents as not secret. Receiving one is informational; sending
+	// one still enforces.
+	publicIdentifier bool
 	// wifOverlapRetry is restricted to the canonical, fixed-width WIF grammar.
 	wifOverlapRetry bool
 	// validateAt judges a candidate in the view it was found in, with the view
@@ -840,6 +844,9 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		if opts.ToolCommandEnvLookups && p.Regex == config.URLKeywordAssignmentRegex {
 			cp.validateAt = toolCommandCredentialInURLCandidate
 		}
+		// OAuth 2.0 defines a client identifier as not a secret:
+		// https://www.rfc-editor.org/rfc/rfc6749#section-2.2
+		cp.publicIdentifier = p.Name == patternNameGoogleOAuthClientID && config.IsUnmodifiedShippedDLPPattern(p)
 		cp.prepareASCIIFoldedRegexp()
 		s.dlpPatterns = append(s.dlpPatterns, cp)
 		s.keywordPatterns = s.keywordPatterns || keywords != nil
