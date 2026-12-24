@@ -810,7 +810,6 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 	}
 	sort.Strings(runs)
 	var absent []string
-	var firstNative time.Time
 	for _, run := range runs {
 		claim := d.nativeRuns[run]
 		where := fmt.Sprintf("session %s run %s", claim.session, run)
@@ -820,9 +819,6 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 		} else if err != nil {
 			d.addIncompleteRead(where+" native evidence", err)
 			continue
-		}
-		if !claim.opened.IsZero() && (firstNative.IsZero() || claim.opened.Before(firstNative)) {
-			firstNative = claim.opened
 		}
 		// The receipt close is stored first, so a run still closing has no
 		// native close yet. That is neither damage nor health. Probe before
@@ -847,7 +843,23 @@ func (d *evidenceDoctor) detectNativeRunDamage() {
 	}
 	// Runs from before native evidence never had a directory. One that opened
 	// after another run already had native evidence should have its own, unless
-	// an older binary wrote it, so it is neither damage nor health.
+	// an older binary wrote it, so it is neither damage nor health. The earlier
+	// run may have crashed before its receipt close; its directory still counts.
+	var firstNative time.Time
+	for run, claim := range d.nativeRuns {
+		if claim.opened.IsZero() {
+			continue
+		}
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run)); err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				d.addIncompleteRead(fmt.Sprintf("session %s run %s native evidence", claim.session, run), err)
+			}
+			continue
+		}
+		if firstNative.IsZero() || claim.opened.Before(firstNative) {
+			firstNative = claim.opened
+		}
+	}
 	older := 0
 	for _, run := range absent {
 		claim := d.nativeRuns[run]

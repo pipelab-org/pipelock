@@ -205,3 +205,57 @@ func TestEvidenceDoctorNativeDirectoryMissingAfterEarlierRun(t *testing.T) {
 		t.Fatalf("older run without native evidence: %v %+v", err, report.Findings)
 	}
 }
+
+// A crashed run has native evidence and no receipt close. That directory still
+// starts native evidence, so a later closed run whose directory was removed is
+// not a run from before native evidence existed.
+func TestEvidenceDoctorMissingDirectoryAfterUnclosedNativeRun(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	run := func(closeReceipt bool) string {
+		t.Helper()
+		before, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitter := receipt.NewEmitter(receipt.EmitterConfig{
+			Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+		})
+		err = emitter.EmitSessionOpen()
+		if closeReceipt {
+			err = errors.Join(err, emitter.EmitSessionClose("done"))
+		}
+		if err = errors.Join(err, rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		after, err := filepath.Glob(filepath.Join(dir, "ael", "*"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, path := range after {
+			if !slices.Contains(before, path) {
+				return path
+			}
+		}
+		t.Fatal("run has no native evidence directory")
+		return ""
+	}
+	run(false)
+	second := run(true)
+	if err := os.RemoveAll(second); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Conclusive() || report.Damaged() || hasDoctorFinding(report, "native_run_absent") {
+		t.Fatalf("later closed run removed after an unclosed native run: err %v conclusive %v damaged %v %+v", err, report.Conclusive(), report.Damaged(), report.Findings)
+	}
+}
