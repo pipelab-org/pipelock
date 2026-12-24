@@ -51,7 +51,7 @@ Claude Code  <-->  pipelock mcp proxy --upstream  <-->  Remote MCP Server
 
 | Action | Behavior | Use When |
 |--------|----------|----------|
-| `warn` | Log detection, forward response unchanged | Tuning patterns, low-risk environments |
+| `warn` | Log detection, forward response unchanged. Applies only to servers with the `reasoning` [trust class](../configuration.md#response-scanning); others still block | Tuning patterns, low-risk environments |
 | `block` | Replace response with JSON-RPC error (-32000) | Production, unattended agents |
 | `strip` | Redact matched patterns, forward modified response | When partial content is acceptable |
 | `ask` | Deprecated; interactive traffic approval is retired and fails closed as `block` | Legacy configs only (migrate to `block`, `strip`, or `warn`) |
@@ -383,9 +383,16 @@ If legitimate responses are being blocked, switch to `warn` mode first to see
 what's being flagged:
 
 ```yaml
-response_scanning:
-  action: warn  # log but don't block
+prompt_injection_detection:
+  action: warn
 ```
+
+This one setting is enough. `response_scanning.action: warn` alone doesn't
+deliver a refused MCP result, because a server without a
+[trust class](../configuration.md#response-scanning) is `untrusted`. The setting
+applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
+including those on outgoing tool arguments and tool descriptions. Credential checks
+are unchanged: an untrusted server's tool results that contain one are still refused.
 
 Check stderr output for detection logs, then adjust patterns or thresholds.
 
