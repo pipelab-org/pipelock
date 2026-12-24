@@ -17,6 +17,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -182,7 +183,7 @@ func TestMediaUploadFindsSplitsAcrossFields(t *testing.T) {
 	noise := string(mediaSamples(400<<10, 3))
 	sigV4Route := []config.RequestBodySigV4CredentialRoute{{
 		Host: "files.vendor.example", Path: "/upload", Methods: []string{http.MethodPost}, ContentTypes: []string{"multipart/form-data"},
-		Owner: "test", Reason: "test", Expires: "2099-01-01",
+		Owner: "test", Reason: "test", Expires: time.Now().UTC().AddDate(0, 0, 5).Format(time.DateOnly),
 	}}
 	for _, tt := range []struct {
 		name          string
