@@ -22,6 +22,11 @@ const responseScreenCacheSets = 2
 // Automata depend on pattern syntax only, so scanners with the same patterns
 // share them. Nothing derived from a text decides a result here: a state says
 // which instructions some text reached, and every text still walks them all.
+//
+// Which states exist does depend on the texts scanned so far, whoever sent them,
+// as it does for regexscreen.Screen. Unusual text takes longer the first time. That
+// tells that some text reached the same states, not which one, and unlike a
+// remembered verdict it never answers a scan (see cleanScanMemo).
 var responseScreenCache struct {
 	sync.Mutex
 	sets []responseScreenCached // most recently used first
