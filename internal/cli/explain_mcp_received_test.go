@@ -20,16 +20,20 @@ func TestExplainMCPResponseReceivedValues(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sectionAction, text, action, note string
 		allowed                           bool
+		a2a                               mcpExplainA2AContext
 	}{
-		"client id under block": {config.ActionBlock, clientID, config.ActionWarn, "public identifier", true},
-		"token under block":     {config.ActionBlock, token, config.ActionBlock, "cannot be suppressed", false},
-		"token under strip":     {config.ActionStrip, token, config.ActionStrip, "card numbers and JWTs removed", true},
+		"client id under block": {config.ActionBlock, clientID, config.ActionWarn, "public identifier", true, mcpExplainA2AContext{}},
+		"token under block":     {config.ActionBlock, token, config.ActionBlock, "cannot be suppressed", false, mcpExplainA2AContext{}},
+		"token under strip":     {config.ActionStrip, token, config.ActionStrip, "card numbers and JWTs removed", true, mcpExplainA2AContext{}},
+		// The proxy keeps an A2A refusal even when a2a_scanning is off.
+		"A2A token, scanning off": {config.ActionStrip, token, config.ActionBlock, "cannot be suppressed", false, mcpExplainA2AContext{Method: "SendMessage", Origin: "https://agent.vendor.example"}},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.ResponseScanning.Action = tc.sectionAction
+			cfg.A2AScanning.Enabled = false
 			line := []byte(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"` + tc.text + `"}]}}`)
-			report, err := buildMCPExplainReportWithA2AContext(cfg, "test", "browser", line, mcpExplainA2AContext{})
+			report, err := buildMCPExplainReportWithA2AContext(cfg, "test", "browser", line, tc.a2a)
 			if err != nil {
 				t.Fatal(err)
 			}

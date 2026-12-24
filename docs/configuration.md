@@ -1107,7 +1107,7 @@ There is no top-level `dlp.action` setting. DLP enforcement is transport-specifi
 - Ordinary URL/query block findings use `enforce`, which defaults to `true`, including with `mode: audit`. With `enforce: false`, ordinary findings are logged and forwarded unless an independent control blocks the request. Core credentials still block; SSRF, transport safety checks and configured adaptive escalation can also refuse traffic.
 - HTTP request body/header scanning uses `request_body_scanning.action`.
 - MCP input scanning uses `mcp_input_scanning.action`.
-- `response_scanning.action: strip` is for inbound prompt-injection response rewriting, not DLP.
+- `response_scanning.action: strip` rewrites inbound prompt-injection findings. In MCP text results it also removes card numbers and JWTs, as described under [Response Scanning](#response-scanning). Any other DLP finding still refuses the result.
 
 ### Card confidence and bare-number policy
 
@@ -1590,14 +1590,14 @@ Launch MCP proxies with a stable server name so the entry can match (the name is
 A tool result that contains a credential or a card number is refused whole, under every `action`, unless the server is `reasoning` and the action is `warn`. Two cases are narrower:
 
 - **A Google OAuth client ID is delivered unchanged and logged.** [OAuth 2.0](https://www.rfc-editor.org/rfc/rfc6749#section-2.2) defines a client identifier as not a secret, and ordinary sign-in pages carry one. Sending one out is still scanned as before.
-- **With `action: strip`, card numbers and JWTs are removed and the rest is delivered.** Each value is replaced by a label such as `[pipelock withheld: JWT Token]`. A number that only looks like a card is removed too. This also applies to unnamed and `untrusted` servers. Their prompt-injection findings still refuse the whole result.
+- **With `action: strip`, card numbers and JWTs are removed and the rest is delivered.** Each value is replaced by a label such as `[pipelock withheld: JWT Token]`. A number that only looks like a card is removed too. With `dlp.card_bare_action: warn`, a bare card number is only a warning, so it is forwarded unchanged. This also applies to unnamed and `untrusted` servers. Their prompt-injection findings still refuse the whole result.
 
 ```yaml
 response_scanning:
   action: strip
 ```
 
-Pipelock rescans the message without those values and refuses it if any finding remains. The refusal therefore stands when the result also holds another credential or injection wording, and when the value is encoded, split, or outside the text blocks and error text that `strip` rewrites (`structuredContent` and `_meta`, for example). Only the unmodified built-in rules qualify: a custom rule, a rule bundle, or a preset that raises the severity, such as `hostile-model`, keeps refusing. Text beside a removed value, such as a card's expiry date, is delivered.
+Pipelock rescans the message without those values and refuses it if any finding remains. The refusal therefore stands when the result also holds another credential or injection wording, and when the value is encoded, split, or outside the text blocks and error text that `strip` rewrites (`structuredContent` and `_meta`, for example). A `tools/list` result, a batch, and an A2A response also stay refused. Only the unmodified built-in rules qualify: a custom rule, a rule bundle, or a preset that raises the severity, such as `hostile-model`, keeps refusing. Text beside a removed value, such as a card's expiry date, is delivered.
 
 From `block`, `strip` is a weaker action for the whole section: HTTP responses with injection wording are then rewritten instead of refused.
 

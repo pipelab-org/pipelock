@@ -1412,13 +1412,8 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s (server=%s kinds=%s patterns=%q views=%s trust=%s action=%s)\n",
 			lineNum, label, serverName, strings.Join(taintFindingLabels(kinds), ","), patterns, firstNonEmpty(views, "none"), trustClass, action)
 
-		// The rescan behind this decision is the generic response scan, so an
-		// A2A verdict keeps its refusal.
 		resolveValues := func() (string, []byte) {
-			if IsA2AMethod(trackedMethod) {
-				return "", nil
-			}
-			return ResolveReceivedValues(line, verdict, sc, respScanOpts)
+			return ResolveReceivedValues(line, trackedMethod, verdict, sc, respScanOpts)
 		}
 
 		effectiveAction := action

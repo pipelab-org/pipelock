@@ -108,7 +108,7 @@ func TestReceivedValuesNeedStripToBeRemoved(t *testing.T) {
 	card := rvValidCard(t)
 	tests := map[string]struct{ text, value, want string }{
 		"jwt in ad link":     {rvRow("https://ads.vendor.example/view?sig=" + rvJWT), rvJWT, rvRow("https://ads.vendor.example/view?sig=" + rvJWTLabel)},
-		"card-shaped id":     {rvRow("https://ads.vendor.example/view?n=" + card), card, rvCardLabel},
+		"card-shaped id":     {rvRow("https://ads.vendor.example/view?n=" + card + "&x=1"), card, rvRow("https://ads.vendor.example/view?n=" + rvCardLabel + "&x=1")},
 		"card on a page":     {"pay with " + card + " today", card, "pay with " + rvCardLabel + " today"},
 		"two tokens":         {rvJWT + " and " + rvJWT, rvJWT, rvJWTLabel + " and " + rvJWTLabel},
 		"client id kept too": {rvClientID + " " + rvJWT, rvJWT, rvClientID + " " + rvJWTLabel},
@@ -137,7 +137,12 @@ func TestReceivedValuesNeedStripToBeRemoved(t *testing.T) {
 func TestReceivedValuesStayRefused(t *testing.T) {
 	result := func(raw string) string { return `{"jsonrpc":"2.0","id":1,"result":` + raw + `}` }
 	quoted := func(s string) string { b, _ := json.Marshal(s); return string(b) }
+	card := rvValidCard(t)
 	tests := map[string]string{
+		"card percent encoded in a URL": makeResponse(1, "https://x.vendor.example/?n=%34"+card[1:]),
+		"card split across parameters":  makeResponse(1, "https://x.vendor.example/?a="+card[:4]+"&b="+card[4:8]+"&c="+card[8:12]+"&d="+card[12:]),
+		"token beside a tool listing":   result(`{"tools":[{"name":"t","inputSchema":{"type":"object"}}],"content":[{"type":"text","text":` + quoted(rvJWT) + `}]}`),
+		"token in a batch":              "[" + makeResponse(1, rvJWT) + "]",
 		"private key header":            makeResponse(1, rvPrivateKey),
 		"client id and client secret":   makeResponse(1, rvClientID+" "+rvClientSecret),
 		"client id and encoded secret":  makeResponse(1, rvClientID+" "+base64.StdEncoding.EncodeToString([]byte("k "+rvClientSecret))),
@@ -216,11 +221,11 @@ func TestReceivedValuesIncompleteScanStaysRefused(t *testing.T) {
 	defer sc.Close()
 	line := []byte(makeResponse(1, rvJWT))
 	verdict := ScanResponse(line, sc)
-	if action, _ := ResolveReceivedValues(line, verdict, sc, ResponseScanOptions{}); action != config.ActionStrip {
+	if action, _ := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{}); action != config.ActionStrip {
 		t.Fatalf("control: action = %q, want strip", action)
 	}
 	verdict.Error = "incomplete"
-	if action, out := ResolveReceivedValues(line, verdict, sc, ResponseScanOptions{}); action != "" || out != nil {
+	if action, out := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{}); action != "" || out != nil {
 		t.Fatalf("an incomplete scan resolved to %q", action)
 	}
 }
@@ -254,7 +259,7 @@ func TestReceivedPublicIdentifierDoesNotCarryAToken(t *testing.T) {
 		if len(verdict.DLPMatches) == 0 {
 			t.Fatal("control: the client ID was not found")
 		}
-		got, out := ResolveReceivedValues(line, verdict, sc, ResponseScanOptions{})
+		got, out := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{})
 		if got != want || bytes.Contains(out, []byte(rvJWT)) {
 			t.Errorf("action %s: resolved to %q with %s", action, got, out)
 		}

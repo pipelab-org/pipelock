@@ -121,7 +121,7 @@ func (s *Scanner) RemoveReceivedValues(text string, which ReceivedValues) string
 		switch {
 		case !which.includes(p.receivedValue):
 		case p.builtInCreditCard:
-			carddlp.VisitText(text, func(c carddlp.Candidate) bool {
+			carddlp.VisitWritten(text, func(c carddlp.Candidate) bool {
 				if !c.PublicExample {
 					cuts = append(cuts, cut{c.Start, c.End, p.name})
 				}

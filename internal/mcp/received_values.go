@@ -23,7 +23,15 @@ import (
 // response scan that refused the original. Anything left over keeps the refusal:
 // another secret, injection wording, or a value outside the fields strip can
 // rewrite.
-func ResolveReceivedValues(line []byte, v jsonrpc.ScanVerdict, sc *scanner.Scanner, opts ResponseScanOptions) (string, []byte) {
+//
+// method is the correlated request method, if known. An A2A result keeps its
+// refusal because the rescan here is the generic response scan. So does a
+// tools/list result, whose delivery also commits the tool inventory, and a
+// batch, which can hold either.
+func ResolveReceivedValues(line []byte, method string, v jsonrpc.ScanVerdict, sc *scanner.Scanner, opts ResponseScanOptions) (string, []byte) {
+	if IsA2AMethod(method) || bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) || isToolsListResponse(line) {
+		return "", nil
+	}
 	if v.Error != "" || len(v.Matches)+len(v.Unscanned)+len(v.ToolFindings) != 0 {
 		return "", nil
 	}
@@ -39,12 +47,23 @@ func ResolveReceivedValues(line []byte, v jsonrpc.ScanVerdict, sc *scanner.Scann
 	if sc.ResponseAction() != config.ActionStrip || !cleanWithout(line, sc, opts, scanner.ReceivedPublic|scanner.ReceivedSensitive) {
 		return "", nil
 	}
-	// That scan cleared everything except the public identifiers kept here.
 	kept, err := removeReceivedValues(line, sc, scanner.ReceivedSensitive)
-	if err != nil || bytes.Equal(kept, line) {
+	if err != nil || bytes.Equal(kept, line) || !onlyPublicFindings(kept, sc, opts) {
 		return "", nil
 	}
 	return config.ActionStrip, kept
+}
+
+// onlyPublicFindings scans the message about to be delivered, which still holds
+// any public identifiers, and allows no other enforcing finding.
+func onlyPublicFindings(line []byte, sc *scanner.Scanner, opts ResponseScanOptions) bool {
+	opts.OnSuppressedResponse, opts.OnObservedCoreResponse, opts.OnDroppedDLP = nil, nil, nil
+	v := ScanResponseOpts(line, sc, opts)
+	if v.Error != "" || len(v.Matches)+len(v.Unscanned) != 0 {
+		return false
+	}
+	_, publicOnly := sc.ReceivedValuesRemovable(v.DLPMatches)
+	return v.Clean || publicOnly || scanner.OnlyInformational(v.DLPMatches)
 }
 
 func cleanWithout(line []byte, sc *scanner.Scanner, opts ResponseScanOptions, which scanner.ReceivedValues) bool {

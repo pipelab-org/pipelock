@@ -393,8 +393,8 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	}
 	report.Action = effectiveMCPExplainAction(verdict)
 	resolved := ""
-	if !a2aActive && (report.Action == config.ActionBlock || report.Action == config.ActionStrip) {
-		if resolved, _ = mcp.ResolveReceivedValues(line, verdict, sc, scanOpts); resolved != "" {
+	if report.Action == config.ActionBlock || report.Action == config.ActionStrip {
+		if resolved, _ = mcp.ResolveReceivedValues(line, a2aContext.Method, verdict, sc, scanOpts); resolved != "" {
 			report.Action = resolved
 		}
 	}
