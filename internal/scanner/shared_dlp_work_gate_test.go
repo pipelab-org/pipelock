@@ -14,7 +14,7 @@ func TestSharedDLPWorkOnNaturalBodies(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := scanner.MustNew(cfg)
+	sc := scanner.WithoutTextProofs(scanner.MustNew(cfg))
 	t.Cleanup(sc.Close)
 	const size = 64 << 10
 	// Baselines cover work at the shared decoder and normalizer boundaries.

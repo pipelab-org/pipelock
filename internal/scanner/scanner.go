@@ -344,10 +344,12 @@ func IsCoreCriticalResult(r Result) bool {
 // Scanner checks URLs for suspicious content before fetching.
 type Scanner struct {
 	keywordPatterns           bool
+	textProofsOff             bool // for tests of the scan that runs when a text is not proved clean
 	now                       func() time.Time
 	inboundCleanViews         inboundCleanViews
 	cleanFieldDLP             cleanScanMemo[uint8]
 	cleanFieldInjection       cleanScanMemo[cleanInjectionField]
+	cleanStretches            cleanScanMemo[*stretchFacts]
 	core                      *compiledCoreScanner // immutable safety floor - always runs, no config knobs
 	allowlist                 []string
 	blocklist                 []string
@@ -700,6 +702,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 		now = time.Now
 	}
 	s := &Scanner{
+		cleanStretches:              cleanScanMemo[*stretchFacts]{limit: requesterStretchLimit},
 		now:                         now,
 		core:                        initCoreScanner(cfg),
 		allowlist:                   allowlist,

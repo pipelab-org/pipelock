@@ -423,6 +423,7 @@ type sharedDecodes struct {
 	arenaScanner          *Scanner
 	arenas                map[string]*StreamPhaseArena
 	arenaWindows          []arenaWindowBinding
+	arenaPending          []arenaPendingWindow
 	laneViews             map[string]laneViewRef
 	dlpDeltaScanner       *Scanner
 	dlpDelta              []*dlpDeltaParent
@@ -448,8 +449,10 @@ type sharedDecodes struct {
 	nonCardCleanSkipUser bool
 	nonCardCleanAssemB   int
 	inertVerdicts        *inertVerdicts // this message's, never another borrower's
-	work                 *sharedDLPWork // set only on non-pooled stores used by tests
-	beforePublish        func()         // test hook run before cache publication
+	proofsScanner        *Scanner
+	proofs               map[cleanTextPolicy]*largeTextFacts // this message's or stream's
+	work                 *sharedDLPWork                      // set only on non-pooled stores used by tests
+	beforePublish        func()                              // test hook run before cache publication
 }
 
 type sharedDecodesKey struct{}
@@ -560,6 +563,7 @@ func WithStreamSharedDecodes(ctx context.Context) (context.Context, func(), func
 		shared.ephemeralNorms = shared.ephemeralNorms[:0]
 		clear(shared.arenaWindows)
 		shared.arenaWindows = shared.arenaWindows[:0]
+		shared.arenaPending = nil
 		clear(shared.laneViews)
 		shared.nonCardCleanScanner = nil
 		shared.nonCardCleanText = ""
@@ -611,6 +615,7 @@ func (s *sharedDecodes) clearAllLocked() {
 	s.ephemeralPayloadBytes = 0
 	clear(s.arenaWindows)
 	s.arenaWindows = s.arenaWindows[:0]
+	s.arenaPending = nil
 	clear(s.laneViews)
 	s.nonCardCleanScanner = nil
 	s.nonCardCleanText = ""
@@ -636,6 +641,7 @@ func (s *sharedDecodes) clearArenasLocked() {
 	clear(s.binarySeedClean[:])
 	s.binarySeedCleanNext = 0
 	s.binarySeedCleanCnt = 0
+	s.proofsScanner, s.proofs = nil, nil
 }
 
 func (s *sharedDecodes) recordNonCardClean(sc *Scanner, text string, inbound, scanSecretLeak, skipURLUserinfo bool, assemB int) {
@@ -1025,11 +1031,15 @@ func (s *sharedDecodes) tryAcquireArena() bool {
 		return false
 	}
 	s.mu.Lock()
-	ok := s.streamScoped
+	ok, pending := s.streamScoped, s.arenaPending
+	s.arenaPending = nil
 	s.mu.Unlock()
 	if !ok {
 		s.arenaMu.Unlock()
 		return false
+	}
+	for _, w := range pending {
+		s.syncArenaWindowHeld(w.scanner, w.slot, w.joined, w.fixedSuffix, w.retained)
 	}
 	return true
 }
@@ -1127,12 +1137,11 @@ func contextDecodes(ctx context.Context, pin bool) *sharedDecodes {
 	return s
 }
 
-func (s *sharedDecodes) syncArenaWindow(sc *Scanner, slot, joined, fixedSuffix string, retained int) {
-	if !s.arenaMu.TryLock() {
-		return
-	}
-	defer s.arenaMu.Unlock()
-	s.syncArenaWindowHeld(sc, slot, joined, fixedSuffix, retained)
+// arenaPendingWindow is a window of the current event that no scan has asked for.
+type arenaPendingWindow struct {
+	scanner                   *Scanner
+	slot, joined, fixedSuffix string
+	retained                  int
 }
 
 func (s *sharedDecodes) syncArenaWindowHeld(sc *Scanner, slot, joined, fixedSuffix string, retained int) {
