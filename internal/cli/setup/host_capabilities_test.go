@@ -448,14 +448,11 @@ func TestHostCapabilities_MatchRealWrapFunctions(t *testing.T) {
 		// Derive the name-only contract from registration and the persisted
 		// whitelist, with a positive control for the inner proxy flag.
 		bin, _ := fakeCodex(t, `[{"name":"example","transport":{"type":"stdio","command":"node","env":{"API_KEY":"test-only-value"}}}]`)
-		transport := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{"API_KEY": "test-only-value"}}
-		wrapped := transport
-		wrapped.Args = wrapCodexArgs("node", nil, transport.Env, "")
-		if err := codexReplaceServer(t.Context(), bin, "example", wrapped, transport); err != nil {
+		if _, err := executeCodexRepair(t, bin, "install"); err != nil {
 			t.Fatal(err)
 		}
 		assertCodexEnvNames(t, "example", []string{"API_KEY"})
-		observedEnv := deriveEnvCapabilityFromArgs(t, map[string]interface{}{mcpFieldArgs: wrapped.Args})
+		observedEnv := deriveEnvCapabilityFromArgs(t, map[string]interface{}{mcpFieldArgs: codexEntryArgs(t, "example")})
 		if observedEnv != declared.Env {
 			t.Errorf("host %q: declared env capability %q, observed %q", "codex", declared.Env, observedEnv)
 		}

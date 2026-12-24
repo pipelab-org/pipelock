@@ -71,7 +71,7 @@ SKIP_CARVEOUT_CONDITION = (
 RACE_PRODUCERS = {"test-oss-go126", "test-enterprise-go126"}
 RACE_AGGREGATE = "race-go126"
 RACE_LANE_CONDITION = "${{ github.event_name == 'push' }}"
-RACE_AGGREGATE_CONDITION = "${{ always() && github.event_name == 'push' }}"
+RACE_AGGREGATE_CONDITION = "${{ !cancelled() && github.event_name == 'push' }}"
 # Concurrent-job cap per race matrix. The main race lane gets sixteen per build
 # variant, 32 of the 60-job GitHub Team limit; the Go 1.27 matrix, which runs
 # beside a pull request's own no-race lane, gets ten.
@@ -535,7 +535,12 @@ def unit_cache_errors(unit: dict) -> list[str]:
     return errors
 
 
-def wait_until_gone(pid: int, deadline: float = 3.0) -> bool:
+# Stops a hung subprocess. Passing runs finish far sooner; a tighter value would
+# only fail tests on a busy machine.
+HANG_GUARD = 60
+
+
+def wait_until_gone(pid: int, deadline: float = HANG_GUARD) -> bool:
     """True once pid no longer exists; a killed process can linger briefly as a zombie."""
     end = time.monotonic() + deadline
     while time.monotonic() < end:
@@ -997,7 +1002,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                     result = subprocess.run(
                         ["bash", str(ROOT / "scripts/ci_race_shard.sh"), "--variant", variant,
                          "--shard", "proxy-0", "--session-file", tmp, "--json-out", "out.json"],
-                        cwd=tmp, capture_output=True, timeout=5,
+                        cwd=tmp, capture_output=True, timeout=HANG_GUARD,
                     )
                     self.assertFalse((Path(tmp) / "planned").exists(), result.stderr)
                     self.assertEqual(result.returncode, 3)
@@ -1012,7 +1017,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
             result = subprocess.run(
                 ["bash", str(ROOT / "scripts/ci_race_shard.sh"), "--variant", "oss",
                  "--shard", "proxy-0", "--session-file", str(Path(tmp) / "session"), "--json-out", "out.json"],
-                cwd=tmp, capture_output=True, timeout=5,
+                cwd=tmp, capture_output=True, timeout=HANG_GUARD,
             )
             self.assertEqual(result.returncode, 1, result.stderr)
 
@@ -1029,9 +1034,9 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                 (scripts / "ci_race_shard.sh").write_text(
                     'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
                     'echo "section $$" > "$GITHUB_STEP_SUMMARY"\n'
-                    'sleep 60 & echo $! > "$GITHUB_STEP_SUMMARY.child"\n'
-                    "bash -c 'trap \"\" TERM; sleep 60' & echo $! > \"$GITHUB_STEP_SUMMARY.stubborn\"\n"
-                    'trap \'echo stopped; exit 143\' TERM\necho ready\nsleep 4\n'
+                    'sleep 600 & echo $! > "$GITHUB_STEP_SUMMARY.child"\n'
+                    "bash -c 'trap \"\" TERM; sleep 600' & echo $! > \"$GITHUB_STEP_SUMMARY.stubborn\"\n"
+                    'trap \'echo stopped; exit 143\' TERM\necho ready\nsleep 600\n'
                 )
                 env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp,
                            RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
@@ -1041,13 +1046,10 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                 ) as proc:
                     try:
                         for _ in range(2):
-                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
                             self.assertEqual(proc.stdout.readline(), b"ready\n")
-                        started = time.monotonic()
                         proc.terminate()
-                        output, _ = proc.communicate(timeout=10)
-                        # GitHub sends SIGTERM 7.5s after SIGINT on cancellation.
-                        self.assertLess(time.monotonic() - started, 7.5)
+                        output, _ = proc.communicate(timeout=HANG_GUARD)
                         self.assertNotEqual(proc.returncode, 0)
                         self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
                         for shard in ("a", "b"):
@@ -1102,10 +1104,10 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                     ) as proc:
                         try:
                             for _ in range(2):
-                                self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                                self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
                                 self.assertEqual(proc.stdout.readline(), b"ready\n")
                             proc.terminate()
-                            output, _ = proc.communicate(timeout=10)
+                            output, _ = proc.communicate(timeout=HANG_GUARD)
                             self.assertNotEqual(proc.returncode, 0)
                             self.assertEqual(output.splitlines(), [b"stopped", b"stopped"])
                             sids = [
@@ -1154,12 +1156,10 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                 ) as proc:
                     try:
                         for _ in range(2):
-                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
                             self.assertEqual(proc.stdout.readline(), b"ready\n")
-                        started = time.monotonic()
                         proc.terminate()
-                        proc.communicate(timeout=10)
-                        self.assertLess(time.monotonic() - started, 7.5)
+                        proc.communicate(timeout=HANG_GUARD)
                         self.assertNotEqual(proc.returncode, 0)
                         for shard in ("a", "b"):
                             pid = int((Path(tmp) / "race" / shard / "summary.md.pid").read_text())
@@ -1197,12 +1197,10 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                 ) as proc:
                     try:
                         for _ in range(2):
-                            self.assertTrue(select.select([proc.stdout], [], [], 3)[0])
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
                             self.assertEqual(proc.stdout.readline(), b"ready\n")
-                        started = time.monotonic()
                         proc.terminate()
-                        proc.communicate(timeout=10)
-                        self.assertLess(time.monotonic() - started, 7.5)
+                        proc.communicate(timeout=HANG_GUARD)
                         self.assertNotEqual(proc.returncode, 0)
                         for shard in ("a", "b"):
                             base = Path(tmp) / "race" / shard
@@ -1216,6 +1214,54 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                         for pid_file in Path(tmp).glob("race/*/summary.md.pid"):
                             try:
                                 os.kill(int(pid_file.read_text()), signal.SIGKILL)
+                            except (ProcessLookupError, ValueError):
+                                pass
+
+    @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
+                         "pair cancellation needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
+    def test_pair_cancellation_drain_is_bounded_by_elapsed_time(self):
+        # Give the force-kill time to run before GitHub sends SIGTERM.
+        # Advance Bash's clock by a simulated second per poll to verify the
+        # five-second drain deadline without a wall-clock assertion.
+        for producer in sorted(RACE_PRODUCERS):
+            step = next(s for s in self.jobs[producer]["steps"] if "ci_race_shard.sh" in s.get("run", ""))
+            with self.subTest(producer=producer), tempfile.TemporaryDirectory() as tmp:
+                scripts = Path(tmp) / "scripts"
+                scripts.mkdir()
+                polls = Path(tmp) / "polls"
+                (scripts / "ci_race_shard.sh").write_text(
+                    'while [ "$#" -gt 0 ]; do [ "$1" = --session-file ] && echo "$$" > "$2"; shift; done\n'
+                    "trap '' TERM\necho ready\nsleep 600\n"
+                )
+                wrapper = (
+                    'sleep() {\n'
+                    '  [ "${FUNCNAME[1]:-}" = stop_pair ] || { command sleep "$@"; return; }\n'
+                    '  echo poll >> "$POLLS"; SECONDS=$((SECONDS + 1))\n'
+                    '}\n'
+                ) + step["run"]
+                env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp, POLLS=str(polls),
+                           RECEIPT_LOAD_EVIDENCE_DIR=tmp, GITHUB_STEP_SUMMARY=str(Path(tmp) / "step-summary.md"))
+                with subprocess.Popen(
+                    ["bash", "-e", "-c", wrapper], cwd=tmp, env=env,
+                    stdout=subprocess.PIPE, bufsize=0,
+                ) as proc:
+                    try:
+                        for _ in range(2):
+                            self.assertTrue(select.select([proc.stdout], [], [], HANG_GUARD)[0])
+                            self.assertEqual(proc.stdout.readline(), b"ready\n")
+                        proc.terminate()
+                        proc.communicate(timeout=HANG_GUARD)
+                        self.assertNotEqual(proc.returncode, 0)
+                        self.assertIn(len(polls.read_text().splitlines()), range(1, 6))
+                        for shard in ("a", "b"):
+                            leader = int((Path(tmp) / "race" / shard / "session").read_text())
+                            self.assertTrue(wait_until_gone(leader), f"{shard} survived the drain")
+                    finally:
+                        if proc.poll() is None:
+                            proc.kill()
+                        for record in Path(tmp).glob("race/*/session"):
+                            try:
+                                os.killpg(int(record.read_text()), signal.SIGKILL)
                             except (ProcessLookupError, ValueError):
                                 pass
 
@@ -1237,7 +1283,7 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         scripts = Path(tmp.name) / "scripts"
         scripts.mkdir()
         wait_ready = (
-            '  for _ in $(seq 1 100); do [ -f "$RUNNER_TEMP/b-ready" ] && break; sleep 0.05; done\n'
+            '  until [ -f "$RUNNER_TEMP/b-ready" ]; do sleep 0.05; done\n'
             if wait_for_partner_ready else ""
         )
         partner_body = (
@@ -1260,10 +1306,9 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         )
         env = dict(os.environ, SHARD="a", PARTNER="b", RUNNER_TEMP=tmp.name,
                    RECEIPT_LOAD_EVIDENCE_DIR=tmp.name, GITHUB_STEP_SUMMARY=str(Path(tmp.name) / "step-summary.md"))
-        started = time.monotonic()
         try:
             result = subprocess.run(["bash", "-e", "-u", "-c", step["run"]], cwd=tmp.name, env=env,
-                                    capture_output=True, timeout=partner_seconds + 10)
+                                    capture_output=True, timeout=partner_seconds + HANG_GUARD)
         finally:
             record = Path(tmp.name) / "race" / "b" / "session"
             if record.exists():
@@ -1273,16 +1318,15 @@ test "${{ needs.test-replay-go127.result }}" = "success"
                     pass
         summary_path = Path(tmp.name) / "race" / "b" / "summary.md"
         partner = summary_path.read_text().strip() if summary_path.exists() else ""
-        return result, time.monotonic() - started, partner
+        return result, partner
 
     @unittest.skipUnless(all(shutil.which(tool) for tool in ("setsid", "pkill", "pgrep")),
                          "pair step needs util-linux setsid and procps pkill/pgrep (GitHub's Ubuntu runners have them)")
     def test_pair_session_failure_stops_partner(self):
         for producer in sorted(RACE_PRODUCERS):
             with self.subTest(producer=producer):
-                result, elapsed, partner = self.run_pair_with_first_shard_status(producer, 3, 30)
+                result, partner = self.run_pair_with_first_shard_status(producer, 3, 30)
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertLess(elapsed, 7.5)
                 self.assertEqual(partner, "stopped")
                 self.assertIn(b"Race shard setup failed", result.stdout)
 
@@ -1291,17 +1335,16 @@ test "${{ needs.test-replay-go127.result }}" = "success"
     def test_pair_fast_completion_collects_every_shard_status(self):
         for producer in sorted(RACE_PRODUCERS):
             with self.subTest(producer=producer, case="both-pass-immediately"):
-                result, _, partner = self.run_pair_with_first_shard_status(
+                result, partner = self.run_pair_with_first_shard_status(
                     producer, 0, 1, wait_for_partner_ready=False, partner_status=0
                 )
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(partner, "finished")
             with self.subTest(producer=producer, case="immediate-session-failure-stops-partner"):
-                result, elapsed, partner = self.run_pair_with_first_shard_status(
+                result, partner = self.run_pair_with_first_shard_status(
                     producer, 3, 30, wait_for_partner_ready=False
                 )
                 self.assertEqual(result.returncode, 1, result.stderr)
-                self.assertLess(elapsed, 7.5)
                 self.assertIn(b"Race shard setup failed", result.stdout)
                 self.assertNotEqual(partner, "finished")
 
@@ -1311,12 +1354,12 @@ test "${{ needs.test-replay-go127.result }}" = "success"
         for producer in sorted(RACE_PRODUCERS):
             for first_status in (1, 2):
                 with self.subTest(producer=producer, first_status=first_status):
-                    result, _, partner = self.run_pair_with_first_shard_status(producer, first_status, 2)
+                    result, partner = self.run_pair_with_first_shard_status(producer, first_status, 2)
                     self.assertEqual(result.returncode, 1, result.stderr)
                     self.assertEqual(partner, "finished")
                     self.assertNotIn(b"Race shard setup failed", result.stdout)
             with self.subTest(producer=producer, first_status=0):
-                result, _, partner = self.run_pair_with_first_shard_status(producer, 0, 1)
+                result, partner = self.run_pair_with_first_shard_status(producer, 0, 1)
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(partner, "finished")
 
@@ -1709,7 +1752,7 @@ class ShardCountAndReleasePartitionTests(unittest.TestCase):
     def test_counts_and_release_partition_trees(self):
         from scripts.ci_test_packages import HEAVY_TREES
         self.assertEqual(len(SHARDS), 32)
-        self.assertEqual(len(UNIT_SHARDS), 13)
+        self.assertEqual(len(UNIT_SHARDS), 14)
         release = (ROOT / ".github/workflows/release-tests.yaml").read_text()
         loop = re.search(r"for shard in ([^;]+); do", release)
         self.assertIsNotNone(loop)

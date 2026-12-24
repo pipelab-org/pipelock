@@ -566,10 +566,12 @@ jobs:
           }
           stop_pair() {
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
-            # so drain for at most 5s, then force-kill what is left.
+            # so drain for at most 5s, then force-kill what is left. Bound the
+            # elapsed time, not the polls: each poll takes longer on a busy
+            # runner.
+            local deadline=$((SECONDS + 5))
             signal_pair TERM
-            for _ in $(seq 10); do
-              pair_alive || break
+            while [ "$SECONDS" -lt "$deadline" ] && pair_alive; do
               sleep 0.5
             done
             signal_pair KILL
@@ -717,7 +719,7 @@ jobs:
       matrix:
         variant: ['oss', 'enterprise']
         # Must equal scripts/ci_test_packages.py --list-unit-shards (UNIT_SPLITS).
-        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'scanner-0', 'scanner-1', 'mcp-0', 'mcp-1', 'mcpsub', 'runtime', 'rest-0', 'rest-1', 'rest-2']
+        shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'scanner-0', 'scanner-1', 'scanner-2', 'mcp-0', 'mcp-1', 'mcpsub', 'runtime', 'rest-0', 'rest-1', 'rest-2']
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
@@ -918,10 +920,10 @@ jobs:
       # Size for GitHub Team's 60 standard concurrent jobs:
       # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
       # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 22 unit shards and 23 companion jobs, plus up to 16 jobs in other
+      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
       # PR workflows. Those short jobs can queue initially; after they drain,
       # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~52 jobs) changes.
+      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
       max-parallel: 10
       matrix:
         shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
@@ -1113,10 +1115,12 @@ jobs:
           }
           stop_pair() {
             # GitHub allows about 7.5s after SIGINT before SIGTERM and SIGKILL,
-            # so drain for at most 5s, then force-kill what is left.
+            # so drain for at most 5s, then force-kill what is left. Bound the
+            # elapsed time, not the polls: each poll takes longer on a busy
+            # runner.
+            local deadline=$((SECONDS + 5))
             signal_pair TERM
-            for _ in $(seq 10); do
-              pair_alive || break
+            while [ "$SECONDS" -lt "$deadline" ] && pair_alive; do
               sleep 0.5
             done
             signal_pair KILL
@@ -1243,10 +1247,10 @@ jobs:
       # Size for GitHub Team's 60 standard concurrent jobs:
       # https://docs.github.com/en/actions/reference/limits#job-concurrency-limits-for-github-hosted-runners
       # Two 25-shard race matrices get 10 slots each (three waves). The PR also
-      # has 22 unit shards and 23 companion jobs, plus up to 16 jobs in other
+      # has 28 unit shards and 23 companion jobs, plus up to 16 jobs in other
       # PR workflows. Those short jobs can queue initially; after they drain,
       # the 20 race slots leave 40 for other PRs to make progress. Re-size if
-      # the plan limit, job counts, or ordinary PR workload (~52 jobs) changes.
+      # the plan limit, job counts, or ordinary PR workload (~58 jobs) changes.
       max-parallel: 10
       matrix:
         shard: ['proxy-0', 'proxy-1', 'proxy-2', 'proxy-3', 'proxy-4', 'proxy-5', 'proxy-6', 'proxy-7', 'proxy-8', 'scanner-0', 'scanner-1', 'scanner-2', 'scanner-3', 'scanner-4', 'mcp-0', 'mcp-1', 'mcp-2', 'mcp-3', 'mcp-4', 'mcp-5', 'mcpsub-0', 'mcpsub-1', 'runtime-0', 'runtime-1', 'rest-0', 'rest-1', 'rest-2', 'rest-3', 'rest-4', 'rest-5', 'rest-6', 'rest-7']
@@ -1614,10 +1618,13 @@ jobs:
 
   # Race lane rollup for main. It does not run on pull requests, where the race
   # producers are skipped by design, so a skipped "race (1.26)" on a pull request
-  # means "not this lane's event", never "proven".
+  # means "not this lane's event", never "proven". A newer push cancels this whole
+  # run, and the rollup is skipped then: reporting it as a failure showed a red
+  # race lane on commits where no test failed. cancelled() is true only for a
+  # cancelled run, so a producer that times out still fails this gate.
   race-go126:
     needs: [security-scan, test-oss-go126, test-enterprise-go126]
-    if: ${{ always() && github.event_name == 'push' }}
+    if: ${{ !cancelled() && github.event_name == 'push' }}
     runs-on: ubuntu-latest
     name: race (1.26)
     timeout-minutes: 5
@@ -1721,6 +1728,9 @@ jobs:
           test "$RUNNER_ARCH" = "ARM64"
           test "$go_target" = "darwin/arm64"
 
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
+
       - name: Run sandbox tests (macOS seatbelt)
         run: go test -race -count=1 ./internal/sandbox/...
 
@@ -1752,6 +1762,9 @@ jobs:
           echo "Go target: $go_target"
           test "$RUNNER_ARCH" = "X64"
           test "$go_target" = "darwin/amd64"
+
+      - name: Download dependencies
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Run sandbox tests (macOS seatbelt)
         run: go test -race -count=1 ./internal/sandbox/...
@@ -1796,6 +1809,10 @@ jobs:
           Write-Output "Go target: $goTarget"
           if ($env:RUNNER_ARCH -ne "X64") { throw "expected X64 runner, got $env:RUNNER_ARCH" }
           if ($goTarget -ne "windows/amd64") { throw "expected windows/amd64 Go target, got $goTarget" }
+
+      - name: Download dependencies
+        shell: bash
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Verify Windows build (OSS + enterprise)
         run: |
@@ -1855,6 +1872,10 @@ jobs:
           Write-Output "Go target: $goTarget"
           if ($env:RUNNER_ARCH -ne "ARM64") { throw "expected ARM64 runner, got $env:RUNNER_ARCH" }
           if ($goTarget -ne "windows/arm64") { throw "expected windows/arm64 Go target, got $goTarget" }
+
+      - name: Download dependencies
+        shell: bash
+        run: bash scripts/ci-retry.sh go mod download
 
       - name: Verify Windows build (OSS + enterprise)
         run: |

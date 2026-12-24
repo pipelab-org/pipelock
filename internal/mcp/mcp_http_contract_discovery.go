@@ -272,6 +272,7 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 	body, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "method": "tools/list", "params": params})
 	var reader transport.MessageReader
 	var budget *io.LimitedReader
+	var authRefusal string
 	if d.bridge != nil {
 		effect := mcpV3NetworkExchange{ctx: ctx, opts: d.opts, log: d.log}
 		if err := effect.admit(ParseMCPFrame(body), receipt.EmitOpts{}); err != nil {
@@ -288,6 +289,7 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 		effect.sent = true
 		reader, err = d.bridge.SendMessageWithOptions(ctx, body, transport.HTTPMessageOptions{
 			Headers: headers, ResponseByteBudget: remaining, PreserveSession: true,
+			OnAuthRefusal: func(explanation string) { authRefusal = explanation },
 			ObserveRoundTrip: func(err error) {
 				if err == nil {
 					effect.observe()
@@ -432,6 +434,9 @@ func (d mcpContractDiscoveryRequest) page(ctx context.Context, cursor *string, r
 			// response and would otherwise read as a refused inventory.
 			if err := ctx.Err(); err != nil {
 				return nil, err
+			}
+			if authRefusal != "" {
+				return nil, fmt.Errorf("upstream discovery request: %w", transport.AuthRefusalError(authRefusal))
 			}
 			return nil, discoveryRefusalError("discovery response was refused or is not a complete inspectable tools/list result")
 		}
