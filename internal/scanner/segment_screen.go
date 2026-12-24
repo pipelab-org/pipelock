@@ -302,6 +302,7 @@ func (q *segmentScreen) spacedInert(segment string, tally uint64, seen uint32, c
 	if seen&segOther != 0 {
 		return false // the text to match is another one
 	}
+	const plusToSpace = '+' - ' ' // the bits that differ: all of a space's are in '+'
 	n, buffer := len(segment), &q.text
 	copy(buffer[:], segment)
 	clear(buffer[n : n+8])
@@ -314,7 +315,7 @@ func (q *segmentScreen) spacedInert(segment string, tally uint64, seen uint32, c
 			// Every byte is ASCII, so none of the sums below carries.
 			plus := word ^ '+'*segmentOnes
 			space := ^(plus + 0x7f*segmentOnes) & segmentTops
-			word ^= space >> 7 * ('+' ^ ' ')
+			word ^= space >> 7 * plusToSpace
 			binary.LittleEndian.PutUint64(buffer[at:], word)
 			digit := ^((word ^ '0'*segmentOnes) + 0x76*segmentOnes) & segmentTops
 			folded := (word | 0x20*segmentOnes) ^ 0x60*segmentOnes

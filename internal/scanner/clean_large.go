@@ -105,6 +105,23 @@ const (
 	largeTextSlack    = 1 << 18 // for short texts
 )
 
+// largeTextPayoff is how much text a scanner sees before it builds the automata of
+// this proof. That takes tens of milliseconds, as much as the full scan of about
+// this much text costs more than the proof. So a process that scans one command and
+// ends never waits for them, and no process waits long.
+const largeTextPayoff = 1 << 14
+
+// paysOff counts a text and reports whether the scanner has seen enough of them.
+func (c *inertSegments) paysOff(size int) bool {
+	return c.offered.Load() >= largeTextPayoff || c.offered.Add(int64(size)) >= largeTextPayoff
+}
+
+// prepare builds what only this proof uses. Whoever reads plan.screen calls it
+// first.
+func (c *inertSegments) prepare() {
+	c.prepareOnce.Do(func() { c.plan.screen = newPatternScreen(c.plan, c.s.core.dlpPatterns, c.s.dlpPatterns) })
+}
+
 // cleanLargeField is cleanField without a size limit.
 func (s *Scanner) cleanLargeField(ctx context.Context, text, cards string, policy cleanTextPolicy) bool {
 	if policy.receipt || len(text) > maxDecodeTotalBytes || len(cards) > maxDecodeTotalBytes {
@@ -352,6 +369,7 @@ func (r largeRole) covers(want largeRole) bool {
 }
 
 func newLargeText(ctx context.Context, v *inertVerdicts, policy cleanTextPolicy, size int) *largeText {
+	v.c.prepare()
 	if httpUploadCompressionFrom(ctx) != nil {
 		// The scan of an upload also records an attachment it could not read. The
 		// proof declines on one, so that record is always the full scan's to
@@ -397,7 +415,7 @@ func (t *largeText) cleanField(text, cards string) bool {
 func (t *largeText) clean(text string) bool {
 	field := largeField{text, t.cardsOnly}
 	if t.facts.knowsField(field) {
-		return true
+		return t.caller.Err() == nil
 	}
 	t.fields = append(t.fields, field)
 	if normalize.ContainsTags(text) {

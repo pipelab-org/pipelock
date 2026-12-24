@@ -152,7 +152,7 @@ type receiptFragmentPlan struct {
 	// foreignAlike reports that no pattern tells one character outside ASCII
 	// from another once ForDLP has folded the lookalikes.
 	foreignAlike bool
-	screen       *patternScreen // nil when a pattern does not fit it
+	screen       *patternScreen // nil when a pattern does not fit it, and before inertSegments.prepare
 
 	// Individual immutable DFAs for core + configured alwaysRun regexes.
 	alwaysDFAs  []receiptAlwaysDFA
@@ -677,7 +677,6 @@ func (s *Scanner) compileReceiptFragmentPlan() *receiptFragmentPlan {
 			}
 		}
 	}
-	plan.screen = newPatternScreen(plan, s.core.dlpPatterns, s.dlpPatterns)
 	plan.decodeCache.init()
 	plan.eligible = true
 	return plan

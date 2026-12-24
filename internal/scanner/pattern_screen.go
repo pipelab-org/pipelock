@@ -4,10 +4,12 @@
 package scanner
 
 import (
+	"io"
 	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // patternScreen reads a normalized text once and names the patterns that could
@@ -62,6 +64,8 @@ const (
 	screenPatternStates = 400
 	screenMaxStates     = 4096
 	screenMaxLoose      = 6
+	// screenLeadSlack lets short views try a few places before settling.
+	screenLeadSlack = 1 << 10
 )
 
 // screenState is where the automata stand between two parts of a text.
@@ -329,9 +333,30 @@ func (s *patternScreen) accepted(state *screenState) (loose [screenMaxLoose]bool
 	return loose
 }
 
+// leadReader hands a text to an expression and counts what it reads. It ends early
+// when the pattern has used up its allowance.
+type leadReader struct {
+	text     string
+	at, stop int
+}
+
+func (r *leadReader) ReadRune() (rune, int, error) {
+	if r.at >= len(r.text) || r.at >= r.stop {
+		return 0, 0, io.EOF
+	}
+	c, size := utf8.DecodeRuneInString(r.text[r.at:])
+	r.at += size
+	return c, size, nil
+}
+
 // clean reports that nothing read found in view is a finding of a pattern.
 // finding judges one place where a leading pattern's expression matches; settle
 // judges a pattern over the whole view and is called at most once for each.
+//
+// An expression tried at one place mostly stops after a few characters, but it may
+// read to the end of the view, and a text may repeat such places without end. So
+// the tries of one pattern together read about one view. After that the pattern is
+// settled over the whole view, in one pass.
 func (s *patternScreen) clean(view string, hits []screenHit, loose [screenMaxLoose]bool, finding func(p *compiledPattern, start, end int) bool, settle func(p *compiledPattern) bool) bool {
 	var settled []*compiledPattern
 	once := func(p *compiledPattern) bool {
@@ -340,6 +365,22 @@ func (s *patternScreen) clean(view string, hits []screenHit, loose [screenMaxLoo
 		}
 		settled = append(settled, p)
 		return settle(p)
+	}
+	var reader leadReader
+	spent := make(map[*compiledPattern]int)
+	leads := func(p *compiledPattern, body *regexp.Regexp, start int) bool {
+		allowance := len(view) + screenLeadSlack - spent[p]
+		reader = leadReader{text: view[start:], stop: allowance}
+		loc := body.FindReaderIndex(&reader)
+		spent[p] += reader.at
+		if reader.at >= allowance {
+			return true // not decided here
+		}
+		if loc == nil {
+			return false
+		}
+		spent[p] += loc[1] // finding reads the match again
+		return finding(p, start, start+loc[1])
 	}
 	for _, hit := range hits {
 		n := &s.needles[hit.needle]
@@ -351,8 +392,7 @@ func (s *patternScreen) clean(view string, hits []screenHit, loose [screenMaxLoo
 			if slices.Contains(settled, lead.pattern) {
 				continue
 			}
-			loc := lead.body.FindStringIndex(view[start:])
-			if loc != nil && finding(lead.pattern, start, start+loc[1]) && !once(lead.pattern) {
+			if leads(lead.pattern, lead.body, start) && !once(lead.pattern) {
 				return false
 			}
 		}

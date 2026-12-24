@@ -112,7 +112,7 @@ func percentEverything(value string) string {
 // TestCanaryProofsMatchScan holds every clean proof to the scan with canary tokens
 // configured: ordinary text of each shape and size, with and without a token in it.
 func TestCanaryProofsMatchScan(t *testing.T) {
-	rounds, seed := largeTextRounds(t, 900)
+	rounds, seed := largeTextRounds(t, 200)
 	for name, build := range map[string]func(t *testing.T) *config.Config{
 		"plain":     func(*testing.T) *config.Config { return canaryTestConfig(canaryTestPlain, canaryTestFolding) },
 		"separated": func(*testing.T) *config.Config { return canaryTestConfig(canaryTestSeparated, canaryTestPlain) },

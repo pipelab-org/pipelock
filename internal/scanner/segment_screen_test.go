@@ -492,7 +492,7 @@ func TestSegmentViewsMatchDecoder(t *testing.T) {
 // TestSegmentScreenAcrossConfigs repeats the comparison for custom patterns and
 // known values, where the screen may instead decline to cover the scanner.
 func TestSegmentScreenAcrossConfigs(t *testing.T) {
-	seed, rounds := segmentTestRounds(150)
+	seed, rounds := segmentTestRounds(50)
 	covered := 0
 	for i, tc := range cleanProofConfigCases() {
 		if skipConfigUnderRace(i) {

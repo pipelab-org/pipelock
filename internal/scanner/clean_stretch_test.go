@@ -161,7 +161,9 @@ func TestStretchCutsFollowTheText(t *testing.T) {
 func TestStretchStatesResume(t *testing.T) {
 	defer denseStretches(false)
 	s := inertTestScanner(t, true)
-	plan := s.inertSegmentsFor("").plan
+	c := s.inertSegmentsFor("")
+	c.prepare()
+	plan := c.plan
 	rng := testrand.New(19, 1)
 	hits, known, seeds := 0, 0, 0
 	for round := range 2500 {

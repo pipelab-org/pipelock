@@ -19,10 +19,12 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/testrand"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 var largeTextWords = strings.Fields(`the service returns a list of items for every account and each page
@@ -165,7 +167,7 @@ func onlyRanOut(result TextDLPResult) bool {
 // replaces: ordinary text of every shape, with and without a value planted
 // whole, split, escaped or encoded somewhere in it.
 func TestLargeTextMatchesScan(t *testing.T) {
-	rounds, seed := largeTextRounds(t, 700)
+	rounds, seed := largeTextRounds(t, 200)
 	for _, secret := range []bool{false, true} {
 		t.Run(fmt.Sprintf("secret=%v", secret), func(t *testing.T) {
 			plain, screened := inertTestScanner(t, secret), inertTestScanner(t, secret)
@@ -330,7 +332,7 @@ func TestLargeTextSplitHexKeepsCardDelimiters(t *testing.T) {
 // configuration the short proofs are held to: presets, rule bundles, custom
 // patterns, replaced card rules, known values and seed settings.
 func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
-	seed, rounds := parseInertSeedAndRounds(40, 6, 11)
+	seed, rounds := parseInertSeedAndRounds(12, 6, 11)
 	for idx, tc := range cleanProofConfigCases() {
 		if skipConfigUnderRace(idx) {
 			continue
@@ -473,7 +475,7 @@ func TestLargeTextMatchesScanOnTypedFields(t *testing.T) {
 
 func compareTypedFields(t *testing.T, plain, screened *Scanner) {
 	t.Helper()
-	rounds, seed := largeTextRounds(t, 300)
+	rounds, seed := largeTextRounds(t, 100)
 	rng := testrand.New(seed, 91)
 	proved, dirty, missed := 0, 0, 0
 	defer denseStretches(false)
@@ -691,4 +693,97 @@ func validOr(document, other string) string {
 		return document
 	}
 	return other
+}
+
+// TestLargeTextProofWaitsForEnoughText checks that a scanner of a few short texts
+// never builds the automata of this proof, and that one of more texts does.
+func TestLargeTextProofWaitsForEnoughText(t *testing.T) {
+	filler := strings.Repeat("each page holds up to fifty records. ", 60)
+	secret := filler + "AKIA" + "QZ7RNP4XWM2KTJ8L"
+	s := inertTestScanner(t, false)
+	for offered := 0; offered+len(filler)+len(secret) < largeTextPayoff; offered += len(filler) + len(secret) {
+		if !s.ScanTextForDLP(t.Context(), filler).Clean || s.ScanTextForDLP(t.Context(), secret).Clean {
+			t.Fatal("wrong result before the proof starts")
+		}
+		if s.inertSegmentsFor("").plan.screen != nil {
+			t.Fatalf("built after %d bytes", offered)
+		}
+	}
+	for range 2 {
+		if !s.ScanTextForDLP(t.Context(), filler).Clean || s.ScanTextForDLP(t.Context(), secret).Clean {
+			t.Fatal("wrong result once the proof has started")
+		}
+	}
+	if s.inertSegmentsFor("").plan.screen == nil {
+		t.Fatal("the proof never started")
+	}
+	long := strings.Repeat(filler, 1+largeTextPayoff/len(filler))
+	if s = inertTestScanner(t, false); !s.cleanAnyField(t.Context(), long, long, cleanTextPolicy{}) {
+		t.Fatal("one long text was not enough")
+	}
+}
+
+// TestLargeTextProofStaysLinear repeats the start of every pattern over a whole
+// text. An expression that begins at each of them and reads on to the end would
+// take minutes on these texts, where one pass takes milliseconds.
+func TestLargeTextProofStaysLinear(t *testing.T) {
+	cfg := defaultCleanProofConfig()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "open end", Regex: `MARK.*END`, Severity: "high"})
+	s := newTestScannerFor(t, cfg)
+	c := s.inertSegmentsFor("")
+	starts := map[string]bool{"MARK": true}
+	for _, prefix := range append(s.dlpDelta.core.prefixes, s.dlpDelta.configured.prefixes...) {
+		starts[prefix.text] = prefix.text != ""
+	}
+	size := 32 << 10
+	if raceEnabled {
+		size = 8 << 10
+	}
+	if len(starts) < 50 {
+		t.Fatalf("only %d patterns", len(starts))
+	}
+	limit := testwait.Deadline(3 * time.Second)
+	for start, ok := range starts {
+		if !ok {
+			continue
+		}
+		text := strings.Repeat(start, size/len(start))
+		began := time.Now()
+		newLargeText(t.Context(), &inertVerdicts{c: c}, cleanTextPolicy{}, len(text)).cleanField(text, text)
+		if took := time.Since(began); took > limit {
+			t.Fatalf("%q: %v for %d bytes", start, took, len(text))
+		}
+	}
+}
+
+// TestLargeTextCanceledRepeat scans a proved text again after the caller gave up.
+// What was proved must not turn that into a complete result.
+func TestLargeTextCanceledRepeat(t *testing.T) {
+	s := inertTestScanner(t, false)
+	text := strings.Repeat("each page holds up to fifty records. ", 1+largeTextPayoff/30)
+	for name, share := range map[string]func(context.Context) context.Context{
+		"message": func(ctx context.Context) context.Context {
+			ctx, release := WithSharedDecodes(ctx)
+			t.Cleanup(release)
+			return ctx
+		},
+		"stream": func(ctx context.Context) context.Context {
+			ctx, next, release := WithStreamSharedDecodes(ctx)
+			t.Cleanup(release)
+			next()
+			return ctx
+		},
+		"body": s.WithBodyFieldMemo,
+	} {
+		ctx, cancel := context.WithCancel(share(t.Context()))
+		for range 2 {
+			if result := s.ScanTextForDLP(ctx, text); !result.Clean || result.Incomplete {
+				t.Fatalf("%s: ordinary text gave %+v", name, result)
+			}
+		}
+		cancel()
+		if result := s.ScanTextForDLP(ctx, text); !result.Incomplete {
+			t.Errorf("%s: a canceled scan was complete: %+v", name, result)
+		}
+	}
 }

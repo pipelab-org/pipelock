@@ -6,6 +6,7 @@ package scanner
 import (
 	"context"
 	"sync"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 )
@@ -29,6 +30,9 @@ type inertSegments struct {
 	cards      sync.Pool // of *inertViewScan, for the card class alone
 	lazy       sync.Pool // of *lazyDFAs
 	lanes      laneStreamSet
+
+	offered     atomic.Int64 // bytes of text offered to the proof for large texts
+	prepareOnce sync.Once
 
 	segmentsOnce sync.Once
 	segmentPlan  *segmentPlan // nil when segmentScreen cannot cover this scanner

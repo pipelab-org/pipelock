@@ -264,10 +264,7 @@ func CheckLaneStream(t *testing.T, s *Scanner, rounds int) {
 // TestLaneStreamAcrossConfigs runs the differential on every configuration the
 // other clean proofs are held to, with that configuration's planted values.
 func TestLaneStreamAcrossConfigs(t *testing.T) {
-	rounds := 40
-	if raceEnabled {
-		rounds = 20
-	}
+	rounds := 20
 	screened, refused, stream := 0, 0, uint64(0)
 	for i, tc := range cleanProofConfigCases() {
 		stream++

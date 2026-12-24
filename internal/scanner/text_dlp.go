@@ -896,7 +896,8 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 
 // cleanAnyField proves a text of any size. The proof for short texts is the cheaper
 // one where it applies. It does not cover the fields of a request body, which are
-// scanned with a record of the attachments in it.
+// scanned with a record of the attachments in it. The other one starts once the
+// scanner has seen enough text for it.
 func (s *Scanner) cleanAnyField(ctx context.Context, text, cards string, policy cleanTextPolicy) bool {
 	if len(text) < largeTextMinBytes && httpUploadCompressionFrom(ctx) == nil {
 		message := contextDecodes(ctx, true)
@@ -906,6 +907,9 @@ func (s *Scanner) cleanAnyField(ctx context.Context, text, cards string, policy 
 		if s.newInertVerdicts(text, false, message).cleanField(ctx, text, cards, policy) {
 			return true
 		}
+	}
+	if c := s.inertSegmentsFor(""); c == nil || !c.paysOff(len(text)) {
+		return false
 	}
 	return s.cleanLargeField(ctx, text, cards, policy)
 }
