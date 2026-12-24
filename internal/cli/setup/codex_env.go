@@ -259,20 +259,35 @@ func (c *codexConfig) save(out io.Writer, dryRun bool) error {
 	if err != nil || dryRun {
 		return err
 	}
+	// The backup bytes are written first, but into a temp file. A detected edit
+	// then leaves both the live config and the previous .bak alone. Publishing
+	// either file happens only after this check.
+	var staged string
+	published := false
 	if c.backup {
-		if err := writeInstallerBackup(c.path, c.data); err != nil {
+		staged, err = stageInstallerBackup(c.path, c.data)
+		if err != nil {
 			return err
 		}
-		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
+		defer func() {
+			if !published {
+				_ = os.Remove(staged)
+			}
+		}()
 	}
-	// Last, so the window for losing another program's edit is as small as a
-	// rename allows.
 	current, err := os.ReadFile(filepath.Clean(c.path))
 	if err != nil {
 		return fmt.Errorf("rechecking Codex config: %w", err)
 	}
 	if !bytes.Equal(current, c.data) {
 		return errors.New("config.toml changed during setup; retry with the updated file")
+	}
+	if staged != "" {
+		if err := os.Rename(staged, c.path+".bak"); err != nil {
+			return fmt.Errorf("placing backup %s: %w", c.path+".bak", err)
+		}
+		published = true
+		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
 	}
 	return vscodeAtomicWrite(c.path, output, filepath.Dir(c.path))
 }

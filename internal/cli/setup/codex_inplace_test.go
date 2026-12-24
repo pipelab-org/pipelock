@@ -249,3 +249,35 @@ func TestCodexSaveAfterEdit(t *testing.T) {
 		t.Fatal("save did not protect a concurrent edit")
 	}
 }
+
+func TestCodexConflictKeepsPreviousBackup(t *testing.T) {
+	original := "# keep\nmodel = 'before'\n[mcp_servers.example]\ncommand = 'node'\n"
+	_, path := useCodexConfig(t, original, "[]")
+	const previous = "previous backup\n"
+	if err := os.WriteFile(path+".bak", []byte(previous), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config, err := readCodexConfig()
+	if err != nil || !config.backup {
+		t.Fatalf("commented config was not staged for backup: %v", err)
+	}
+	config.changed = true
+	const edited = "model = 'after'\n"
+	if err := os.WriteFile(path, []byte(edited), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	err = config.save(&out, false)
+	if err == nil || !strings.Contains(err.Error(), "changed during setup") {
+		t.Fatalf("save error = %v", err)
+	}
+	if got := readCodexFile(t, path); got != edited {
+		t.Fatalf("live file = %q", got)
+	}
+	if got := readCodexFile(t, path+".bak"); got != previous {
+		t.Fatalf("previous backup replaced:\n%s", got)
+	}
+	if strings.Contains(out.String(), ".bak") {
+		t.Fatalf("conflict reported a backup save: %s", out.String())
+	}
+}
