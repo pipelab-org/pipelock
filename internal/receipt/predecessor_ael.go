@@ -20,7 +20,8 @@ import (
 // A receipt whose write failed leaves a gap in its run by design, and a process
 // killed while closing can leave its native run without the signed close. Those
 // absences alone do not refuse the start: notice gets one line and the log stays
-// on disk, where every verifier still reports it. Any other damage refuses.
+// on disk. A stored receipt also gets a native record, so in a closed run a
+// receipt that was stored and later removed still refuses, as does other damage.
 func VerifyPredecessorAEL(dir, base string, options verification.Options, notice io.Writer) error {
 	incomplete, example := 0, ""
 	candidates, err := priorChainCandidates(dir, base, "")
@@ -116,6 +117,7 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 		return "", err
 	}
 	var absent string
+	gapped := false
 	if len(claims) != 0 {
 		// Standalone continuity already accepts an internally verified
 		// predecessor signed by an older key. The v1 walk authenticates
@@ -125,11 +127,12 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 			if gapErr != nil {
 				return "", fmt.Errorf("invalid predecessor receipt chain: %s: %w", result.Error, gapErr)
 			}
+			gapped = true
 			absent = fmt.Sprintf("is missing %d receipt(s)", missing)
 		}
 	}
 	for _, claim := range claims {
-		_, err := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, claim.complete, options)
+		head, err := ael.VerifyRunWithOptions(dir, claim.run, claim.signer, claim.complete, options)
 		if errors.Is(err, ael.ErrNoSignedClose) && claim.receiptClosed {
 			// Each persisted receipt before close requires a native record,
 			// including the signed open. A failed receipt write contributes none.
@@ -150,11 +153,20 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 		if err != nil {
 			return "", fmt.Errorf("run %s: %w", claim.run, err)
 		}
+		// A failed receipt write stores no native record, so extra native
+		// records mean a receipt was stored and later removed. An unclosed run
+		// is not judged: a crash can lose receipts from its end.
+		if want := claim.beforeClose + 1; gapped && claim.receiptClosed && head.RecordCount > want {
+			return "", fmt.Errorf("run %s: %w: got %d native records for %d receipts", claim.run, errReceiptRemoved, head.RecordCount, want)
+		}
 	}
 	return absent, nil
 }
 
-var errGroupedPredecessor = errors.New("receipt group owns predecessor")
+var (
+	errGroupedPredecessor = errors.New("receipt group owns predecessor")
+	errReceiptRemoved     = errors.New("a stored receipt was removed")
+)
 
 // missingReceipts counts the receipts absent from a session whose chain did
 // not verify. It succeeds only when absence is the whole problem: every receipt

@@ -253,6 +253,14 @@ func TestVerifyPredecessorAELStartsPastMissingNativeClose(t *testing.T) {
 	if !strings.Contains(notice.String(), "has no signed native close") {
 		t.Fatalf("notice = %q", notice.String())
 	}
+	last := lines[len(lines)-1]
+	if err := os.WriteFile(path, append(bytes.Clone(prefix), last[:len(last)/2]...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	notice.Reset()
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, &notice); err != nil || !strings.Contains(notice.String(), "has no signed native close") {
+		t.Fatalf("a crash during the native close blocked the next start: %v, notice %q", err, notice.String())
+	}
 	for name, short := range map[string][]byte{"empty": nil, "open only": lines[0]} {
 		t.Run(name, func(t *testing.T) {
 			if err := os.WriteFile(path, short, 0o600); err != nil {
@@ -270,6 +278,42 @@ func TestVerifyPredecessorAELStartsPastMissingNativeClose(t *testing.T) {
 	}
 	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); err == nil {
 		t.Fatal("started past an altered native record")
+	}
+}
+
+// A stored receipt also has a native record, so removing it is not mistaken for
+// a failed write, whether or not the native close is there.
+func TestVerifyPredecessorAELRefusesRemovedReceipt(t *testing.T) {
+	_, key := generateTestKey(t)
+	dir := t.TempDir()
+	rec := newTestRecorder(t, dir, key)
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := NewEmitter(EmitterConfig{Recorder: rec, PrivKey: key, Session: session})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitHeartbeat(), emitter.EmitHeartbeat(), emitter.EmitSessionClose("fixture complete"), rec.Close()); err != nil {
+		t.Fatal(err)
+	}
+	rewriteReceipts(t, dir, session, func(e []recorder.Entry) []recorder.Entry { return append(e[:1:1], e[2:]...) })
+	if missing, err := missingReceipts(dir, session, verification.Options{}); err != nil || missing != 1 {
+		t.Fatalf("fixture gap = %d, %v", missing, err)
+	}
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, errReceiptRemoved) {
+		t.Fatalf("removed receipt: %v", err)
+	}
+	path := filepath.Join(emitter.nativeAEL.Dir(), "recorders", "pipelock.jsonl")
+	raw, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := bytes.LastIndexByte(bytes.TrimSuffix(raw, []byte("\n")), '\n') + 1
+	if err := os.WriteFile(path, raw[:cut], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, ael.ErrNoSignedClose) {
+		t.Fatalf("removed receipt and native close: %v", err)
 	}
 }
 

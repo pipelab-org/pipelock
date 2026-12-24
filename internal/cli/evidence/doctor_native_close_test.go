@@ -5,6 +5,7 @@ package evidence
 
 import (
 	"bytes"
+	"errors"
 	"os"
 	"path/filepath"
 	"testing"
@@ -67,5 +68,71 @@ func TestEvidenceDoctorReportsMissingNativeClose(t *testing.T) {
 	}
 	if !hasDoctorFinding(report, "native_close_missing") {
 		t.Fatalf("missing native close was not reported: %+v", report.Findings)
+	}
+	last := lines[len(lines)-1]
+	altered := bytes.Clone(raw)
+	altered[len(lines[0])/2] ^= 1
+	for _, tc := range []struct {
+		name, want string
+		content    []byte
+		conclusive bool
+	}{
+		{"torn close", "native_close_missing", append(bytes.Join(lines[:len(lines)-1], nil), last[:len(last)/2]...), true},
+		{"altered record", "native_run_invalid", altered, true},
+	} {
+		if err := os.WriteFile(matches[0], tc.content, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report, err := runEvidenceDoctor(dir)
+		if err != nil || !hasDoctorFinding(report, tc.want) || !report.Damaged() || report.Conclusive() != tc.conclusive {
+			t.Fatalf("%s: %v %+v", tc.name, err, report.Findings)
+		}
+	}
+	runDir := filepath.Dir(filepath.Dir(matches[0]))
+	if err := os.RemoveAll(runDir); err != nil {
+		t.Fatal(err)
+	}
+	report, err = runEvidenceDoctor(dir)
+	if err != nil || !hasDoctorFinding(report, "native_run_absent") || report.Damaged() {
+		t.Fatalf("run without native evidence: %v %+v", err, report.Findings)
+	}
+}
+
+// The receipt close is stored before the native close, so a run whose writer is
+// still alive is neither damaged nor healthy yet.
+func TestEvidenceDoctorNativeCloseStillBeingWritten(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	priv := doctorKey(t)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, CheckpointInterval: 1000}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	emitter := receipt.NewEmitter(receipt.EmitterConfig{
+		Recorder: rec, PrivKey: priv, Principal: "doctor-test", Actor: "doctor-test", Session: session,
+	})
+	if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("still closing")); err != nil {
+		t.Fatal(err)
+	}
+	matches, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(matches) != 1 {
+		t.Fatalf("native stream: %v %v", matches, err)
+	}
+	raw, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	cut := bytes.LastIndexByte(bytes.TrimSuffix(raw, []byte("\n")), '\n') + 1
+	if err := os.WriteFile(matches[0], raw[:cut], 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := runEvidenceDoctor(dir)
+	if err != nil || report.Damaged() || report.Conclusive() {
+		t.Fatalf("live run: err %v damaged %v conclusive %v %+v", err, report.Damaged(), report.Conclusive(), report.Findings)
 	}
 }

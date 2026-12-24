@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
@@ -484,7 +485,7 @@ func (d *evidenceDoctor) scanFiles() {
 	d.detectRecorderDamage()
 	d.detectEscrowCollisions()
 	d.detectReceiptDamage()
-	d.detectMissingNativeClose()
+	d.detectNativeRunDamage()
 }
 
 func readEvidenceDoctorDir(location recorder.EvidenceLocation) ([]os.DirEntry, int, error) {
@@ -792,11 +793,10 @@ func (d *evidenceDoctor) noteNativeRun(session string, r receipt.Receipt) {
 	}
 }
 
-// detectMissingNativeClose reports a receipt run whose signed close is present
-// but whose native evidence run has no signed close. Receipt-chain verification
-// does not read that file. Other native faults still refuse startup; this is
-// the absence startup warns about and then leaves on disk.
-func (d *evidenceDoctor) detectMissingNativeClose() {
+// detectNativeRunDamage checks the native evidence of every run whose signed
+// receipt close is present. Receipt-chain verification does not read that file,
+// so a missing close or an invalid record is reported here.
+func (d *evidenceDoctor) detectNativeRunDamage() {
 	if len(d.nativeRuns) == 0 {
 		return
 	}
@@ -807,13 +807,38 @@ func (d *evidenceDoctor) detectMissingNativeClose() {
 		}
 	}
 	sort.Strings(runs)
+	absent := 0
 	for _, run := range runs {
 		claim := d.nativeRuns[run]
-		_, err := ael.VerifyRun(d.dir, run, claim.signer)
-		if !errors.Is(err, ael.ErrNoSignedClose) {
+		where := fmt.Sprintf("session %s run %s", claim.session, run)
+		if _, err := os.Lstat(filepath.Join(d.dir, "ael", run, "recorders")); errors.Is(err, fs.ErrNotExist) {
+			absent++ // Runs from before native evidence never had one.
+			continue
+		} else if err != nil {
+			d.addIncompleteRead(where+" native evidence", err)
 			continue
 		}
-		d.addFinding("native_close_missing", fmt.Sprintf("session %s run %s has a signed receipt close and no signed native close", claim.session, run))
+		_, err := ael.VerifyRun(d.dir, run, claim.signer)
+		if err == nil {
+			continue
+		}
+		// The receipt close is stored first, so a run still closing has no
+		// native close yet. That is neither damage nor health.
+		if gone, probeErr := recorder.EvidenceRunWriterGone(d.dir, claim.session); probeErr == nil && !gone {
+			d.addIncompleteRead(where+" native evidence, whose writer may still be closing", err)
+			continue
+		}
+		switch {
+		case errors.Is(err, ael.ErrNoSignedClose):
+			d.addFinding("native_close_missing", where+" has a signed receipt close and no signed native close")
+		case errors.Is(err, fs.ErrPermission), errors.Is(err, ael.ErrStreamTooLarge):
+			d.addIncompleteRead(where+" native evidence", err)
+		default:
+			d.addFinding("native_run_invalid", fmt.Sprintf("%s native evidence does not verify: %v", where, err))
+		}
+	}
+	if absent != 0 {
+		d.addFinding("native_run_absent", fmt.Sprintf("%d closed run(s) have no native evidence directory, which is normal only for runs recorded before native evidence existed", absent))
 	}
 }
 
@@ -906,7 +931,7 @@ func (d *evidenceDoctor) addFinding(kind, message string) {
 
 func doctorFindingDamaged(kind string) bool {
 	switch kind {
-	case "file_read_limit", "file_read_unavailable", "directory_read_error", "group_verification_required":
+	case "file_read_limit", "file_read_unavailable", "directory_read_error", "group_verification_required", "native_run_absent":
 		return false
 	default:
 		return true
