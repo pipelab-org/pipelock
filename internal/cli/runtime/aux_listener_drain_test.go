@@ -203,11 +203,15 @@ func startDrainRequest(t *testing.T, address string, mcp bool) <-chan error {
 	return done
 }
 
+// drainWait outlasts a held handler, which uses up two 5-second grace periods
+// before shutdown gives up on it.
+const drainWait = 20 * time.Second
+
 func awaitDrainSignal(t *testing.T, signal <-chan struct{}, what string) {
 	t.Helper()
 	select {
 	case <-signal:
-	case <-time.After(testwait.Deadline(10 * time.Second)):
+	case <-time.After(testwait.Deadline(drainWait)):
 		t.Fatal("timed out waiting for " + what)
 	}
 }
@@ -217,7 +221,7 @@ func awaitDrainResult(t *testing.T, done <-chan error) error {
 	select {
 	case err := <-done:
 		return err
-	case <-time.After(testwait.Deadline(10 * time.Second)):
+	case <-time.After(testwait.Deadline(drainWait)):
 		t.Fatal("listener lifecycle did not return")
 		return nil
 	}

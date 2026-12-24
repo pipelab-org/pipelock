@@ -310,6 +310,14 @@ func (r *Run) before(ctx context.Context, d egressevidence.Decision, opts before
 		}
 		return r.failedIntent()
 	}
+	// The run can be sealed while the record waits for storage. It then takes
+	// no outcome, so the action would leave no account of what was released.
+	r.mu.Lock()
+	sealed := !r.end.IsZero()
+	r.mu.Unlock()
+	if sealed {
+		return r.failedIntent()
+	}
 	return &Pending{run: r, intent: copyDecision(d)}, nil
 }
 
