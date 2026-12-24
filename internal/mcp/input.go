@@ -177,6 +177,15 @@ func isRequiredReceiptHandshakeNotification(method string, id json.RawMessage) b
 // errPolicyBlocked is the error message returned when a tool call is denied by policy.
 const errPolicyBlocked = "pipelock: request blocked by tool call policy"
 
+// policyBlockedMessage is errPolicyBlocked with the reason and next step for the
+// matched built-in rules that have one.
+func policyBlockedMessage(verdict policy.Verdict) string {
+	if guidance := policy.RefusalGuidance(verdict.Rules); guidance != "" {
+		return errPolicyBlocked + ". " + guidance
+	}
+	return errPolicyBlocked
+}
+
 // patternUnknown is the fallback DLP pattern name when Matches is empty but Clean is false.
 const patternUnknown = "unknown"
 
@@ -1436,7 +1445,7 @@ func ForwardScannedInput(
 		errMsg := "" // default message
 		if isPolicyOnly {
 			errCode = -32002 // policy-specific error code
-			errMsg = errPolicyBlocked
+			errMsg = policyBlockedMessage(policyVerdict)
 		}
 
 		// Escalation upgrade: may promote warn/ask to block for elevated sessions.

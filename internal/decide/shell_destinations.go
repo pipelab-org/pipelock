@@ -985,7 +985,13 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 			if i := strings.IndexAny(full, " \t\n"); i >= 0 {
 				full = full[:i]
 			}
-			if h := authorityHost(full); h != "" && h != authorityHost(match) {
+			// A quote ends the host too: no client accepts one in a name, and
+			// in script or JSON text the URL stops there.
+			h := authorityHost(full)
+			if i := strings.IndexAny(h, `<>'"\`); i >= 0 {
+				h = h[:i]
+			}
+			if h != "" && h != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+h); over {
 					return nil, true
 				}

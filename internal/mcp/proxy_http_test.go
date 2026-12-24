@@ -7524,7 +7524,7 @@ func TestHTTPListener_PolicyCfgFn_HotReload(t *testing.T) {
 		Action: config.ActionBlock,
 		Rules: []*policy.CompiledRule{
 			{
-				Name:        "block-dangerous",
+				Name:        "Agent Control File Write",
 				ToolPattern: regexp.MustCompile(`dangerous_tool`),
 				Action:      config.ActionBlock,
 			},
@@ -7537,6 +7537,9 @@ func TestHTTPListener_PolicyCfgFn_HotReload(t *testing.T) {
 	}
 	if !strings.Contains(body, errPolicyBlocked) {
 		t.Fatalf("after reload: expected policy block body, got %s", body)
+	}
+	if !strings.Contains(body, "ask them to make it") {
+		t.Errorf("after reload: refusal has no next step: %s", body)
 	}
 	if got := upstreamCalls.Load(); got != 1 {
 		t.Fatalf("after reload: upstream calls=%d, want 1", got)

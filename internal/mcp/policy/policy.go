@@ -2124,7 +2124,7 @@ const (
 func DefaultToolPolicyRules() []config.ToolPolicyRule {
 	rules := []config.ToolPolicyRule{
 		{
-			Name:        "Destructive File Delete",
+			Name:        destructiveFileDeleteRule,
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
 			ArgPattern:  `(?i)\brm(?:\s+[^\s;|&]+)*?\s+(-[a-z]*[rf][a-z]*\b|--(?:recursive|force)\b)`,
 			Action:      config.ActionBlock,
@@ -2281,13 +2281,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// File tools that write or move an agent control file: Claude,
 			// Cursor, Gemini, Codex and OpenCode settings, MCP configuration,
 			// hooks, .envrc and Git hooks.
-			Name:        "Agent Control File Write",
+			Name:        agentControlFileWriteRule,
 			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
 			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
-			Name:        "Agent Control File Write",
+			Name:        agentControlFileWriteRule,
 			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
 			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
 			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
