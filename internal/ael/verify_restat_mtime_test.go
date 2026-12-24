@@ -39,7 +39,7 @@ func TestVerifyRunRejectsSameSizeRewriteWithRestoredMtime(t *testing.T) {
 		if err != nil {
 			return nil, err
 		}
-		raw, err := os.ReadFile(path)
+		raw, err := os.ReadFile(filepath.Clean(path))
 		if err != nil {
 			return nil, err
 		}

@@ -803,7 +803,7 @@ func rewriteSameLengthRestoredMtime(t *testing.T, path string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil || len(raw) == 0 {
 		t.Fatalf("read %s: %v len %d", path, err, len(raw))
 	}
