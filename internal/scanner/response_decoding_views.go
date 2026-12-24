@@ -104,7 +104,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	}
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
 	screen := options.screen
-	if screen == nil && !outbound {
+	if screen == nil {
 		screen = s.newResponseScreenWork()
 	}
 	chainWindows := &responseChainWindowMemo{}
@@ -161,7 +161,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		// Proving the view empty needs neither its parent's proofs nor the
 		// matcher's buffers.
 		var screened responseScreenVerdict
-		if !outbound && screen.screen != nil {
+		if screen.screen != nil {
 			screened = screen.verdict(exciseVerifiedImageDataURLs(view.text), false)
 		}
 		memo := newResponseMatchMemo(len(view.text))

@@ -521,7 +521,7 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 	if memo == nil || memo.event == nil && memo.literalPool == nil {
 		screen = s.newResponseScreenWork()
 	}
-	result := s.scanResponseMatchesWithOptions(ctx, content, suppressTarget, suppress, responseScanOptions{forceEncodedDecode: forceEncodedDecode, screen: screen, outbound: outbound}, memo)
+	result := s.scanResponseMatchesWithOptions(ctx, content, suppressTarget, suppress, responseScanOptions{forceEncodedDecode: forceEncodedDecode, screen: screen}, memo)
 	if (outbound || result.Clean && len(result.WarnedMatches) == 0) && !result.Failed() && s.PromptInjectionMode() != config.ActionAllow {
 		var proof responseDeltaProof
 		if result.Clean && memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {
@@ -612,7 +612,6 @@ type responseScanOptions struct {
 	decodeOnly         bool
 	skipEncodedDecode  bool
 	screen             *responseScreenWork
-	outbound           bool // the matcher charges the agent's text, so it runs
 	// screened is the verdict of a view the caller already screened.
 	screened *responseScreenVerdict
 }
@@ -744,7 +743,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 		return result
 	}
 
-	if options.screened == nil && options.screen != nil && !options.outbound && (memo == nil || memo.outboundMatch == nil) {
+	if options.screened == nil && options.screen != nil {
 		verdict := options.screen.verdict(content, true)
 		options.screened = &verdict
 	}
