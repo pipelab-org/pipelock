@@ -52,9 +52,9 @@ func atomicWriteFile(path string, data []byte, doBackup bool) error {
 // stop. Inspecting the path first and then writing it would leave a window
 // where the path could change between the two operations.
 func writeInstallerBackup(path string, data []byte) error {
-	staged, err := stageInstallerBackup(path, data)
+	staged, err := stageInstallerFile(path, data)
 	if err != nil {
-		return err
+		return fmt.Errorf("backing up %s: %w", path, err)
 	}
 	if err := os.Rename(staged, path+".bak"); err != nil {
 		_ = os.Remove(staged)
@@ -63,30 +63,23 @@ func writeInstallerBackup(path string, data []byte) error {
 	return nil
 }
 
-// stageInstallerBackup writes the backup bytes to a private temp file in the
-// same directory as path+".bak" and returns that temp path. The caller renames
-// it onto the backup path once it is ready to publish.
-func stageInstallerBackup(path string, data []byte) (string, error) {
-	backup := path + ".bak"
-	tmp, err := os.CreateTemp(filepath.Dir(backup), filepath.Base(backup)+".tmp-*")
+// stageInstallerFile writes data to a private temp file beside path and returns
+// its name. The caller renames it into place once it is ready to publish.
+func stageInstallerFile(path string, data []byte) (string, error) {
+	tmp, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".tmp-*")
 	if err != nil {
-		return "", fmt.Errorf("creating backup for %s: %w", path, err)
+		return "", fmt.Errorf("creating temp file: %w", err)
 	}
-	tmpName := tmp.Name()
-	cleanup := func() { _ = os.Remove(tmpName) }
-	if err := tmp.Chmod(0o600); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", fmt.Errorf("restricting backup for %s: %w", path, err)
+	err = tmp.Chmod(0o600)
+	if err == nil {
+		_, err = tmp.Write(data)
 	}
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", fmt.Errorf("writing backup for %s: %w", path, err)
+	if closeErr := tmp.Close(); err == nil {
+		err = closeErr
 	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return "", fmt.Errorf("closing backup for %s: %w", path, err)
+	if err != nil {
+		_ = os.Remove(tmp.Name())
+		return "", fmt.Errorf("writing temp file: %w", err)
 	}
-	return tmpName, nil
+	return tmp.Name(), nil
 }

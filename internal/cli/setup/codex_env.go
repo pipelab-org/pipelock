@@ -259,32 +259,21 @@ func (c *codexConfig) save(out io.Writer, dryRun bool) error {
 	if err != nil || dryRun {
 		return err
 	}
-	// Both replacements are staged as temp files first. A detected edit, or a
-	// failure to build the new config, leaves the live file and the previous
-	// backup alone. The backup is published only once the new config is ready,
-	// and only just before that config replaces the live file.
-	var stagedBackup, stagedConfig, heldBackup string
-	defer func() {
-		if stagedBackup != "" {
-			_ = os.Remove(stagedBackup)
-		}
-		if stagedConfig != "" {
-			_ = os.Remove(stagedConfig)
-		}
-		if heldBackup != "" {
-			_ = os.Remove(heldBackup)
-		}
-	}()
+	// Both files are staged as temp files first. A detected edit, or a failure to
+	// write either one, then leaves the live config and the previous .bak alone.
+	var backup string
 	if c.backup {
-		stagedBackup, err = stageInstallerBackup(c.path, c.data)
+		backup, err = stageInstallerFile(c.path, c.data)
 		if err != nil {
-			return err
+			return fmt.Errorf("backing up %s: %w", c.path, err)
 		}
+		defer func() { _ = os.Remove(backup) }() // already gone once renamed
 	}
-	stagedConfig, err = stageCodexReplacement(filepath.Dir(c.path), output)
+	staged, err := stageInstallerFile(c.path, output)
 	if err != nil {
-		return err
+		return fmt.Errorf("writing %s: %w", c.path, err)
 	}
+	defer func() { _ = os.Remove(staged) }()
 	current, err := os.ReadFile(filepath.Clean(c.path))
 	if err != nil {
 		return fmt.Errorf("rechecking Codex config: %w", err)
@@ -292,99 +281,18 @@ func (c *codexConfig) save(out io.Writer, dryRun bool) error {
 	if !bytes.Equal(current, c.data) {
 		return errors.New("config.toml changed during setup; retry with the updated file")
 	}
-	backupPath := c.path + ".bak"
-	if stagedBackup != "" {
-		heldBackup, err = holdPreviousBackup(backupPath)
-		if err != nil {
-			return err
+	if backup != "" {
+		if err := os.Rename(backup, c.path+".bak"); err != nil {
+			return fmt.Errorf("placing backup %s: %w", c.path+".bak", err)
 		}
-		if err := os.Rename(stagedBackup, backupPath); err != nil {
-			restoreHeldBackup(heldBackup, backupPath)
-			heldBackup = ""
-			return fmt.Errorf("placing backup %s: %w", backupPath, err)
-		}
-		stagedBackup = ""
 	}
-	if err := os.Rename(stagedConfig, c.path); err != nil {
-		if stagedBackup == "" && c.backup {
-			if heldBackup != "" {
-				restoreHeldBackup(heldBackup, backupPath)
-				heldBackup = ""
-			} else {
-				_ = os.Remove(backupPath)
-			}
-		}
-		return fmt.Errorf("renaming to %s: %w", c.path, err)
+	if err := os.Rename(staged, c.path); err != nil {
+		return fmt.Errorf("replacing %s: %w", c.path, err)
 	}
-	stagedConfig = ""
-	if c.backup {
+	if backup != "" {
 		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
 	}
 	return nil
-}
-
-// stageCodexReplacement writes the finished config to a private temp file in
-// dir. The caller renames it onto the live path once the backup is in place.
-func stageCodexReplacement(dir string, data []byte) (string, error) {
-	tmp, err := os.CreateTemp(dir, "mcp-*.json.tmp")
-	if err != nil {
-		return "", fmt.Errorf("creating temp file: %w", err)
-	}
-	name := tmp.Name()
-	cleanup := func() { _ = os.Remove(name) }
-	if _, err := tmp.Write(data); err != nil {
-		_ = tmp.Close()
-		cleanup()
-		return "", fmt.Errorf("writing temp file: %w", err)
-	}
-	if err := tmp.Close(); err != nil {
-		cleanup()
-		return "", fmt.Errorf("closing temp file: %w", err)
-	}
-	if err := os.Chmod(name, 0o600); err != nil {
-		cleanup()
-		return "", fmt.Errorf("setting permissions: %w", err)
-	}
-	return name, nil
-}
-
-// holdPreviousBackup moves an existing regular backup aside so a failed update
-// can put it back. A directory is left where it is: replacing it would hide
-// the operator's unwritable backup path, and the install stops instead.
-func holdPreviousBackup(path string) (string, error) {
-	info, err := os.Lstat(path)
-	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
-	}
-	if err != nil {
-		return "", fmt.Errorf("placing backup %s: %w", path, err)
-	}
-	if info.IsDir() {
-		return "", fmt.Errorf("placing backup %s: backup path is a directory", path)
-	}
-	held, err := os.CreateTemp(filepath.Dir(path), filepath.Base(path)+".held-*")
-	if err != nil {
-		return "", fmt.Errorf("placing backup %s: %w", path, err)
-	}
-	heldName := held.Name()
-	if err := held.Close(); err != nil {
-		_ = os.Remove(heldName)
-		return "", fmt.Errorf("placing backup %s: %w", path, err)
-	}
-	if err := os.Rename(path, heldName); err != nil {
-		_ = os.Remove(heldName)
-		return "", fmt.Errorf("placing backup %s: %w", path, err)
-	}
-	return heldName, nil
-}
-
-// restoreHeldBackup puts a displaced backup back. On failure the displaced
-// file is left in place rather than deleted.
-func restoreHeldBackup(held, path string) {
-	if held == "" {
-		return
-	}
-	_ = os.Rename(held, path)
 }
 
 // encodeCodexConfig re-encodes the whole document and refuses unless decoding

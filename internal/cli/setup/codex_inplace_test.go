@@ -313,3 +313,35 @@ func TestCodexConflictKeepsPreviousBackup(t *testing.T) {
 		t.Fatalf("conflict reported a backup save: %s", out.String())
 	}
 }
+
+func TestCodexSaveWithoutLiveConfig(t *testing.T) {
+	_, path := useCodexConfig(t, "# keep\nmodel = 'x'\n", `[]`)
+	config, err := readCodexConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.changed = true
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := config.save(&bytes.Buffer{}, false); err == nil || !strings.Contains(err.Error(), "rechecking") {
+		t.Fatalf("a config removed during setup was recreated: %v", err)
+	}
+	if left, err := os.ReadDir(filepath.Dir(path)); err != nil || len(left) != 0 {
+		t.Fatalf("files left behind: %v, %v", left, err)
+	}
+}
+
+func TestReadCodexConfigStates(t *testing.T) {
+	missing := filepath.Join(t.TempDir(), "none")
+	t.Setenv("CODEX_HOME", missing)
+	if config, err := readCodexConfig(); err != nil || config.path != "" {
+		t.Fatalf("no Codex home: %+v, %v", config, err)
+	}
+	if err := os.MkdirAll(filepath.Join(missing, "config.toml"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readCodexConfig(); err == nil || !strings.Contains(err.Error(), "reading Codex config") {
+		t.Fatalf("an unreadable config was treated as empty: %v", err)
+	}
+}
