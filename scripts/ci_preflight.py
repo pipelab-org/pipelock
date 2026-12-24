@@ -434,7 +434,6 @@ def check_required_tools(
     extra_tools: dict[str, tuple[str, ...]] = {
         "docs check": ("rg",),
         "config consumption policy": ("grep", "awk"),
-        "test stability policy": ("go",),
         "test deadline scaling policy": ("go",),
         "shard load budget (OSS)": ("go",),
         "shard load budget (enterprise)": ("go",),
