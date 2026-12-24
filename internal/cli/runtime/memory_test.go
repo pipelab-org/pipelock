@@ -48,3 +48,12 @@ func TestMemoryHeadroom(t *testing.T) {
 		}
 	}
 }
+
+func TestMemoryLimitChosen(t *testing.T) {
+	for value, want := range map[string]bool{"": false, "off": true, "128MiB": true} {
+		t.Setenv("GOMEMLIMIT", value)
+		if got := memoryLimitChosen(); got != want {
+			t.Errorf("GOMEMLIMIT=%q: got %v, want %v", value, got, want)
+		}
+	}
+}

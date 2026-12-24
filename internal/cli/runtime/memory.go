@@ -20,7 +20,7 @@ import (
 func configureResponseMemory(out io.Writer) {
 	limit := debug.SetMemoryLimit(-1)
 	source := "GOMEMLIMIT"
-	if _, set := os.LookupEnv(source); !set && runtime.GOOS == "linux" {
+	if !memoryLimitChosen() && runtime.GOOS == "linux" {
 		if data, err := os.ReadFile("/proc/self/cgroup"); err == nil {
 			if hard := cgroupMemory(string(data), "/sys/fs/cgroup"); hard > 0 {
 				limit = hard - memoryHeadroom(hard)
@@ -34,6 +34,12 @@ func configureResponseMemory(out io.Writer) {
 	}
 	proxy.SetResponseMemoryLimit(limit)
 	_, _ = fmt.Fprintf(out, "Go memory limit: %d bytes (%s)\n", limit, source)
+}
+
+// memoryLimitChosen reports whether the operator set GOMEMLIMIT, including to
+// "off". Go treats an empty value as unset.
+func memoryLimitChosen() bool {
+	return os.Getenv("GOMEMLIMIT") != ""
 }
 
 // memoryHeadroom is what a cgroup needs beyond the Go heap.
