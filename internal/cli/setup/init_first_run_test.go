@@ -88,11 +88,11 @@ func TestInitDefaultNextStepsAndCoverage(t *testing.T) {
 		t.Fatalf("init: %v\n%s", err, out)
 	}
 	for _, want := range []string{
-		"Nothing yet.",
+		"Setup does not confirm that any program uses them.",
 		"ONLY THE SITE NAME is checked",
 		"received from them is NOT checked.",
 		"To check it too: pipelock init --inspect-https --force --output " + initCommandQuote(configPath, runtime.GOOS) + "\n",
-		"Programs you start any other way",
+		"Traffic that goes around this proxy",
 	} {
 		if !strings.Contains(out, want) {
 			t.Errorf("output is missing %q\n%s", want, out)
@@ -239,8 +239,11 @@ func TestInitCoverageFollowsConfig(t *testing.T) {
 			printInitCoverage(&buf, &initResult{}, cfg)
 			got := map[string]string{}
 			for _, line := range strings.Split(buf.String(), "\n") {
-				for _, label := range []string{"Web address", "Data sent", "Data received", "HTTPS sites"} {
+				for _, label := range []string{"Web address", "Data sent", "Data received", "HTTPS sites", "HTTPS tunnels"} {
 					if value, ok := strings.CutPrefix(strings.TrimSpace(line), label); ok {
+						if label == "HTTPS tunnels" {
+							label = "HTTPS sites"
+						}
 						got[label] = strings.TrimSpace(value)
 					}
 				}

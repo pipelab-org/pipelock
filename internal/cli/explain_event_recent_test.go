@@ -4,14 +4,18 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -231,6 +235,7 @@ func TestExplainEvent_NotSentClaim(t *testing.T) {
 		{"redirect replay body refusal", []string{block(`"url":"https://a.vendor.example","scanner":"body_dlp","reason":"redirect replay changes destination authority"`)}, false},
 		{"redirect hop", []string{block(`"url":"http://b.vendor.example","scanner":"ssrf","reason":"redirect from http://a.vendor.example blocked: x"`)}, false},
 		{"after a followed redirect", []string{`{"event":"redirect","request_id":"r"}`, urlBlock}, false},
+		{"after an intercepted request was sent", []string{`{"event":"intercept_http","request_id":"r","upstream_ms":0}`, urlBlock}, false},
 		{"after delivered traffic", []string{`{"event":"forward_http","url":"http://a.vendor.example","request_id":"r"}`, urlBlock}, false},
 		{"response finding", []string{block(`"url":"http://a.vendor.example","scanner":"response_scan","reason":"x"`)}, false},
 		{"tool call", []string{block(`"tool":"send","scanner":"core_dlp","reason":"x"`)}, false},
@@ -271,8 +276,9 @@ func TestExplainEvent_InspectedConnections(t *testing.T) {
 		outcome string
 		summary string
 	}{
-		{"reached its destination", []string{opened, inner(`,"upstream_ms":0.5`)}, explainEventOutcomeAllowed, "no blocking finding"},
-		{"never reached it", []string{opened, inner(`,"status_code":502`)}, explainEventOutcomeUnknown, "no request was recorded"},
+		{"sent upstream", []string{opened, inner(`,"upstream_ms":0.5`)}, explainEventOutcomeUnknown, "no final decision"},
+		{"response refusal omitted from log", []string{opened, inner(`,"status_code":403,"upstream_ms":0.5`)}, explainEventOutcomeUnknown, "no final decision"},
+		{"no upstream timing", []string{opened, inner(`,"status_code":502`)}, explainEventOutcomeUnknown, "no final decision"},
 		{"client rejected the certificate", []string{opened}, explainEventOutcomeUnknown, "may not trust Pipelock's certificate"},
 		{"flagged and let through", []string{opened, warn, inner(`,"upstream_ms":0.5`)}, explainEventOutcomeWarned, ""},
 		{"flagged after a plain tunnel", []string{`{"event":"tunnel_open","target":"a.vendor.example:443","request_id":"r"}`, warn}, explainEventOutcomeWarned, ""},
@@ -384,6 +390,8 @@ func TestExplainEvent_SaveReceiptRefusals(t *testing.T) {
 		{name: "action id never falls back to request id", emits: []receipt.EmitOpts{{ActionID: "act-x", RequestID: "req-no", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
 		{name: "several decisions share the id", emits: []receipt.EmitOpts{block, {ActionID: "act-2", RequestID: "req-no", Verdict: config.ActionBlock}}, line: noAction, want: "2 signed decisions"},
 		{name: "record disagrees with the log", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-no", Verdict: config.ActionAllow}}, line: recentBlockedLine, want: "nothing was saved"},
+		{name: "signed action belongs to a different request", emits: []receipt.EmitOpts{{ActionID: "act-no", RequestID: "req-other", Verdict: config.ActionBlock}}, line: recentBlockedLine, want: "no signed record"},
+		{name: "timing is not a verdict", emits: []receipt.EmitOpts{{ActionID: "act-yes", RequestID: "req-no", Verdict: config.ActionAllow}}, line: `{"event":"intercept_http","url":"https://a.vendor.example","request_id":"req-no","upstream_ms":0}`, want: "no final audit decision"},
 		{name: "different signer", emits: []receipt.EmitOpts{block}, line: recentBlockedLine, want: "does not verify", setup: func(t *testing.T, fx receiptFixture) {
 			_, priv, err := signing.GenerateKeyPair()
 			if err != nil {
@@ -470,5 +478,44 @@ func TestReadOnlyCommandsDescribeSavedConfig(t *testing.T) {
 	}
 	if out, err := runExplainCmd(t, "event", "req-no", "--log", log, "--save-receipt", filepath.Join(t.TempDir(), "x")); err == nil {
 		t.Fatalf("exported a receipt without the config that names the recorder:\n%s", out)
+	}
+}
+
+func TestExplainEventRecent_ExplicitLogInFollowUpCommands(t *testing.T) {
+	log := writeAuditLines(t, recentAllowedLine)
+	out, err := runExplainCmd(t, "event", "--log", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"pipelock explain event ID", "pipelock explain event --blocked"} {
+		want := command + " --log " + cliutil.QuoteCommandArg(log, runtime.GOOS)
+		if !strings.Contains(out, want) {
+			t.Errorf("missing follow-up command %q", want)
+		}
+	}
+}
+
+func TestExplainEvent_ProducerTimingWithBlockLoggingOff(t *testing.T) {
+	var log bytes.Buffer
+	logger, err := audit.NewWithStream(config.DefaultLogFormat, config.DefaultLogOutput, "", true, false, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	connect, err := audit.NewConnectLogContext("api.vendor.example:443", "192.0.2.1", "req-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := audit.NewHTTPLogContext(http.MethodGet, "https://api.vendor.example", "192.0.2.1", "req-example", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogAnomaly(connect, "tls_intercept", "TLS MITM interception active", 0)
+	logger.LogBlocked(request, "tls_response_blocked", "response could not be scanned")
+	logger.LogInterceptHTTP(request, audit.InterceptTiming{StatusCode: http.StatusForbidden, ReachedUpstream: true})
+
+	report := recentJSON(t, "--log", writeAuditLines(t, log.String()))
+	if len(report.Events) != 1 || report.Events[0].Outcome != explainEventOutcomeUnknown ||
+		!strings.Contains(report.Events[0].Summary, "request sent upstream; no final decision recorded") {
+		t.Fatalf("unexpected recent events: %+v", report.Events)
 	}
 }

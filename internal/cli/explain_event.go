@@ -169,7 +169,7 @@ remediation table used by pipelock explain.
 
 When several events share one request_id, the report describes the first
 blocking event. When none blocked, it describes the first flagged event, then
-the first request that reached its destination, then the first event. It lists
+the first request with upstream timing, then the first event. It lists
 the correlated events. The list keeps that first blocking event and at most %d
 blocking events in total, and states how many later blocking events were left off.
 Malformed lines anywhere in the log are counted in the report; they may belong
@@ -196,7 +196,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			var redactionNote string
 			resolved, err := resolveInspectionConfig(configFile)
 			if err != nil {
-				if auditLog == "" || receiptOut != "" {
+				if configFile != "" || auditLog == "" || receiptOut != "" {
 					return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 				}
 				// The user named the log, so the config supplies only extra
@@ -219,7 +219,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 			}
 			if len(args) == 0 {
 				return runRecentEvents(cmd, recentEventsOptions{
-					logPath: logPath, configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
+					logPath: logPath, explicitLog: auditLog != "", configLabel: cfgLabel, configPath: resolved, discovered: configFile == "",
 					limit: limit, blockedOnly: blockedOnly, jsonOutput: jsonOutput, allowedOff: !cfg.Logging.IncludeAllowed, note: redactionNote, sanitizer: sanitizer,
 				})
 			}
@@ -241,7 +241,7 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 				report.Notes = append(report.Notes, redactionNote)
 			}
 			report.Summary = explainEventPlainSummary(report)
-			report.NotSent = explainEventNotSent(report)
+			report.NotSent = lookup.skippedLines == 0 && explainEventNotSent(report)
 			if receiptOut != "" {
 				report.SavedReceipt, err = saveEventReceipt(cfg, report, receiptOut)
 				if err != nil {
@@ -421,6 +421,8 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	switch eventName {
 	case string(audit.EventInterceptHTTP):
 		c.inspectedInside = true
+		_, sent := raw["upstream_ms"]
+		c.mayHaveSent = c.mayHaveSent || sent
 	case string(audit.EventRedirect), string(audit.EventAllowed), string(audit.EventForwardHTTP), string(audit.EventWSOpen), string(audit.EventResponseScan):
 		c.mayHaveSent = true
 	}
@@ -438,8 +440,10 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	// The first flagged line is kept too: a finding must not turn into an allow
 	// because it came late in a long connection.
 	firstWarn := c.warned == nil && explainEventOutcome(eventName, explainEventVerdict(raw), raw) == explainEventOutcomeWarned
+	_, reached := raw["upstream_ms"]
+	firstDelivered := reached && eventName == string(audit.EventInterceptHTTP) && c.delivered == nil
 	if len(c.events) >= explainEventMaxCorrelated {
-		if !isBlock && !firstWarn {
+		if !isBlock && !firstWarn && !firstDelivered {
 			c.truncated = true
 			return
 		}
@@ -475,7 +479,7 @@ func (c *explainEventCorrelation) add(raw map[string]any, id string, sanitizer e
 	if firstWarn {
 		c.warned, c.warnedSummary = &report, summary
 	}
-	if _, reached := raw["upstream_ms"]; reached && eventName == string(audit.EventInterceptHTTP) && c.delivered == nil {
+	if firstDelivered {
 		c.delivered, c.deliveredSummary = &report, summary
 	}
 	if firstBlock {
@@ -502,7 +506,9 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 		// A lone deny event such as kill_switch_deny carries no action
 		// field. It is the same denial as when it shares a request id, so
 		// it gets the same verdict.
-		return explainEventPromoteDeny(c.first, c.blocked > 0)
+		report := explainEventPromoteDeny(c.first, c.blocked > 0)
+		report.inspectedInside, report.mayHaveSent = c.inspectedInside, c.mayHaveSent
+		return report
 	}
 	report := c.first
 	primarySeq := 1
@@ -515,8 +521,6 @@ func (c *explainEventCorrelation) finish() explainEventReport {
 		report, primary = *c.warned, c.warnedSummary
 	case c.delivered != nil && (explainEventIsTunnel(c.first) || c.first.Scanner == explainEventScannerTLSIntercept):
 		report, primary = *c.delivered, c.deliveredSummary
-		report.Outcome = explainEventOutcomeAllowed
-		report.Notes = withoutExplainEventUnknownOutcome(report.Notes)
 	}
 	if primary.Sequence > 0 {
 		primarySeq = primary.Sequence
@@ -552,7 +556,7 @@ func (c *explainEventCorrelation) unblockedChoice(primarySeq int) string {
 	case c.warned != nil:
 		return fmt.Sprintf("the first flagged event (sequence %d)", primarySeq)
 	default:
-		return fmt.Sprintf("the first request that reached its destination (sequence %d)", primarySeq)
+		return fmt.Sprintf("the first request with upstream timing (sequence %d)", primarySeq)
 	}
 }
 
@@ -1140,7 +1144,7 @@ func printExplainEventReport(w io.Writer, report explainEventReport) {
 	if saved := report.SavedReceipt; saved != nil {
 		_, _ = fmt.Fprintf(w, "Signed record saved to %s (%s). Its signature was checked.\n", terminalDisplay(saved.Path), terminalDisplay(saved.Verdict))
 		_, _ = fmt.Fprintln(w, "Anyone with Pipelock can check that file, offline, with:")
-		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", cliutil.QuoteCommandArg(saved.Path, runtime.GOOS), saved.SignerKey)
+		_, _ = fmt.Fprintf(w, "  pipelock verify-receipt %s --key %s\n", terminalDisplay(cliutil.QuoteCommandArg(saved.Path, runtime.GOOS)), saved.SignerKey)
 		_, _ = fmt.Fprintln(w, "The long value identifies this Pipelock. Give it to them separately from the file.")
 		_, _ = fmt.Fprintln(w, "The record shows what this Pipelock decided. It says nothing about traffic that went around it.")
 		return

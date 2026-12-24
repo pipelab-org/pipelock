@@ -256,6 +256,12 @@ func explainEventShortReason(report explainEventReport) string {
 		return "no blocking finding"
 	case explainEventOutcomeBlocked, explainEventOutcomeWarned:
 	case "":
+		if report.Event == string(audit.EventInterceptHTTP) && report.mayHaveSent {
+			return "request sent upstream; no final decision recorded"
+		}
+		if report.inspectedInside {
+			return "request recorded inside the connection; no final decision recorded"
+		}
 		if report.Scanner == explainEventScannerTLSIntercept {
 			return "encrypted connection opened, but no request was recorded inside it; the program may not trust Pipelock's certificate (start it with pipelock exec)"
 		}
@@ -303,7 +309,7 @@ func explainEventPlainSummary(report explainEventReport) string {
 	case explainEventOutcomeBlocked:
 		return fmt.Sprintf("Pipelock stopped a request to %s: %s.", where, explainEventShortReason(report))
 	case explainEventOutcomeWarned:
-		return fmt.Sprintf("Pipelock flagged a request to %s but did not stop it: %s.", where, explainEventShortReason(report))
+		return fmt.Sprintf("Pipelock recorded a warning for a request to %s: %s.", where, explainEventShortReason(report))
 	case explainEventOutcomeAllowed:
 		if explainEventIsTunnel(report) {
 			return fmt.Sprintf("Pipelock allowed an encrypted connection to %s. This record does not cover what was sent inside it.", where)
@@ -341,6 +347,7 @@ func explainEventNotSent(report explainEventReport) bool {
 
 type recentEventsOptions struct {
 	logPath     string
+	explicitLog bool
 	configLabel string
 	configPath  string
 	discovered  bool
@@ -373,7 +380,14 @@ func runRecentEvents(cmd *cobra.Command, opts recentEventsOptions) error {
 	if opts.configPath != "" {
 		configArg = " --config " + cliutil.QuoteCommandArg(opts.configPath, runtime.GOOS)
 	}
-	printRecentEvents(cmd.OutOrStdout(), report, configArg, opts.discovered)
+	lookupArg := configArg
+	if opts.discovered {
+		lookupArg = ""
+	}
+	if opts.explicitLog {
+		lookupArg += " --log " + cliutil.QuoteCommandArg(opts.logPath, runtime.GOOS)
+	}
+	printRecentEvents(cmd.OutOrStdout(), report, terminalDisplay(configArg), terminalDisplay(lookupArg))
 	return nil
 }
 
@@ -395,11 +409,7 @@ func recentEventTime(raw string) string {
 // printRecentEvents lists the requests. exec does not look for a saved config,
 // so its command always names one; the lookup commands need it only when the
 // user had to.
-func printRecentEvents(w io.Writer, report recentEventsReport, configArg string, discovered bool) {
-	lookupArg := configArg
-	if discovered {
-		lookupArg = ""
-	}
+func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookupArg string) {
 	what := "Recent requests"
 	if report.BlockedOnly {
 		what = "Recent stopped requests"

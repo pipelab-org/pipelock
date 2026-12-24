@@ -33,6 +33,19 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if fr.Dir == "" || fr.SigningKeyPath == "" {
 		return nil, errors.New("no signed record: this config has no flight_recorder directory and signing key")
 	}
+	var verdict string
+	switch report.Outcome {
+	case explainEventOutcomeBlocked:
+		verdict = config.ActionBlock
+	case explainEventOutcomeAllowed:
+		verdict = config.ActionAllow
+	case explainEventOutcomeWarned:
+		verdict = config.ActionWarn
+	case explainEventOutcomeModified:
+		verdict = config.ActionStrip
+	default:
+		return nil, errors.New("no final audit decision to match to a signed record")
+	}
 	pub, err := signing.LoadPublicKey(fr.SigningKeyPath + ".pub")
 	if err != nil {
 		return nil, fmt.Errorf("read the recorder's public key: %w", err)
@@ -56,8 +69,7 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if err := receipt.VerifyWithKey(rec, keyHex); err != nil {
 		return nil, fmt.Errorf("the signed record for %s does not verify, so it was not saved: %w", report.ID, err)
 	}
-	blocked := report.Outcome == explainEventOutcomeBlocked
-	if (rec.ActionRecord.Verdict == config.ActionBlock) != blocked {
+	if rec.ActionRecord.Verdict != verdict {
 		return nil, fmt.Errorf("the signed record says %q but the audit log says %q; nothing was saved", rec.ActionRecord.Verdict, report.Outcome)
 	}
 	data, err := receipt.Marshal(rec)
@@ -92,10 +104,9 @@ func findEventReceipts(dir string, report explainEventReport) ([]receipt.Receipt
 		}
 		for _, rec := range receipts {
 			ar := rec.ActionRecord
-			match := report.actionID != "" && ar.ActionID == report.actionID
-			if report.actionID == "" {
-				match = report.requestID != "" && ar.RequestID == report.requestID
-			}
+			match := (report.requestID != "" || report.actionID != "") &&
+				(report.requestID == "" || ar.RequestID == report.requestID) &&
+				(report.actionID == "" || ar.ActionID == report.actionID)
 			if !match || ar.DecisionPhase == receipt.DecisionPhaseOutcome || seen[ar.ActionID] {
 				continue
 			}

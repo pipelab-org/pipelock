@@ -68,24 +68,24 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 		address = "problems are recorded, but most are not stopped (enforce is off)"
 	}
 	p("What is protected:")
-	p("  Nothing yet. Checks apply only to programs you start through Pipelock (steps below).")
-	p("  For those programs:")
+	p("  This describes the saved settings. Setup does not confirm that any program uses them.")
+	p("  For web requests that go through this proxy:")
 	p("    Web address    %s", address)
 	p("    Data sent      %s", initScanPhrase(cfg, cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action))
 	p("    Data received  %s", initScanPhrase(cfg, cfg.ResponseScanning.Enabled, cfg.ResponseScanning.Action))
 	if exempt := len(cfg.TLSInterception.PassthroughDomains); cfg.TLSInterception.Enabled && exempt > 0 {
-		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate, except %d site(s) this config exempts", exempt)
+		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate, except the %d configured passthrough entries", exempt)
 	} else if cfg.TLSInterception.Enabled {
 		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate")
 	} else {
-		p("    HTTPS sites    ONLY THE SITE NAME is checked. Most sites use HTTPS, and what is sent to or")
+		p("    HTTPS tunnels  ONLY THE SITE NAME is checked. Most sites use HTTPS, and what is sent to or")
 		p("                   received from them is NOT checked.")
 		if result.Setup != nil && result.Setup.Written {
 			p("                   To check it too: %s", initInspectCommand(result))
 		}
 	}
 	p("What is not protected:")
-	p("  Programs you start any other way, and programs that ignore their proxy settings.")
+	p("  Traffic that goes around this proxy, including from programs that ignore proxy settings.")
 	if result.Discover != nil && result.Discover.Unprotected > 0 {
 		p("  %d MCP tool server(s) found on this computer. To see how to wrap them: pipelock discover --generate", result.Discover.Unprotected)
 	}

@@ -290,7 +290,6 @@ func TestExplainEventCmd_SingleEventReport(t *testing.T) {
 		"Pipelock Explain Event",
 		"======================",
 		"Pipelock stopped a request to https://api.vendor.example: address contains random-looking text.",
-		"It was refused before being sent to that destination.",
 		"",
 		"ID:      req-single (request_id)",
 		"Config:  (built-in defaults)",
@@ -341,8 +340,7 @@ func TestExplainEventCmd_SingleEventReport(t *testing.T) {
   "notes": [
     "1 malformed audit log line(s) skipped"
   ],
-  "summary": "Pipelock stopped a request to https://api.vendor.example: address contains random-looking text.",
-  "not_sent": true
+  "summary": "Pipelock stopped a request to https://api.vendor.example: address contains random-looking text."
 }
 `, logPath, cliutil.Version)
 	if jsonOut != wantJSON {
