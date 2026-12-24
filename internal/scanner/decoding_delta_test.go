@@ -107,6 +107,47 @@ func TestKnownPrefixDeltaParity(t *testing.T) {
 	}
 }
 
+// TestKnownPrefixDeltaReadsCompressedPrefixes covers a file in text that only a
+// partial decode recovers. The base walk never saw it, so the incremental walk must
+// leave it to the canonical one, which refuses a file it cannot read to the end.
+func TestKnownPrefixDeltaReadsCompressedPrefixes(t *testing.T) {
+	file := gzipText(strings.Repeat("each page holds up to fifty records. ", 4))[:15]
+	inner := base64.RawStdEncoding.EncodeToString([]byte("by  " + base64.StdEncoding.EncodeToString(file) + "ab"))
+	split := inner[:15] + "-" + inner[15:] // one alphabet ends here and the other goes on
+	line := base32.StdEncoding.WithPadding(base32.NoPadding).EncodeToString([]byte(split[:35]))
+
+	const minimum = minKnownSecretSubstringLen
+	memo := &decodingMemo{knownPrefixMinimum: minimum}
+	base, baseRun := memo.decodeOnce(line)
+	key := decodingMemoKey{text: line, includeURL: true, minPrefix: minimum, knownCredit: maxDecodeCandidates - len(base)}
+	if memo.inspectionIncomplete() || !baseRun.complete {
+		t.Fatal("the ordinary walk sees the file already, so the case tests nothing")
+	}
+	if _, reused := decodeKnownPrefixDelta(key, baseRun); reused {
+		t.Error("the incremental walk passed over a file")
+	}
+	canonical := &decodingMemo{}
+	var canonicalRun, gotRun decodedRun
+	want := canonical.decodeKnownSecretRun(line, minimum, base, &canonicalRun)
+	got := memo.decodeKnownSecretRunAfterBase(line, minimum, base, &gotRun, &baseRun)
+	if !slices.Equal(got, want) || memo.compressionIssue != canonical.compressionIssue || memo.compressionIssue.kind != "gzip" {
+		t.Errorf("walks differ: %+v, canonical %+v", memo.compressionIssue, canonical.compressionIssue)
+	}
+
+	plain, proofs := inertTestScanner(t, true), inertTestScanner(t, true)
+	plain.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+	proofs.inertSegmentsFor("").offered.Store(largeTextPayoff)
+	filler := strings.Repeat("each page holds up to fifty records. ", 80)
+	for _, text := range []string{line, "note " + line + " ends", filler + line + " " + filler} {
+		if plain.ScanTextForDLP(t.Context(), text).Clean {
+			t.Fatal("the scan without proofs reads the file, so the case tests nothing")
+		}
+		if proofs.ScanTextForDLP(t.Context(), text).Clean {
+			t.Errorf("a text of %d bytes was cleared although it holds a file that cannot be read", len(text))
+		}
+	}
+}
+
 func TestKnownPrefixDeltaUntracedMemoEntry(t *testing.T) {
 	key := decodingMemoKey{text: "carrier", includeURL: true, knownMinimum: minKnownSecretSubstringLen}
 	memo := &decodingMemo{}
