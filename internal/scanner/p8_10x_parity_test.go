@@ -22,7 +22,7 @@ func TestDLPDeltaGroup_PromotedGenericCredentialAnchors(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	// Build secrets at runtime (avoids gosec G101 static literals).
@@ -127,7 +127,7 @@ func TestSameEventCardAndNonCardCleanReuse_Parity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE9"
@@ -186,7 +186,7 @@ func TestArenaStdBase32AsHexDecodes_DifferentialParity(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	// Pure-digit rolling window followed by a transition containing W-Z and a
@@ -227,7 +227,7 @@ func TestPhaseTape_ParityWithStreaming(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	awsKey := "AK" + "IA" + "IOSFODNN7EXAMPLE9"
@@ -306,7 +306,7 @@ func TestP8_10x_ArenaShapeInteriorCleanCacheParity(t *testing.T) {
 			Severity: config.SeverityHigh,
 		},
 	)
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	defer sc.Close()
 
 	plan := sc.reassemblyPlan
@@ -386,7 +386,7 @@ func TestP8_10x_WithStreamSharedDecodes_ConcurrentFanoutRace(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	defer sc.Close()
 
 	streamCtx, nextEvent, release := WithStreamSharedDecodes(t.Context())
