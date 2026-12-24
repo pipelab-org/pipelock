@@ -907,6 +907,16 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	// The session may have ended while we waited for the fetch lock.
+	// Never dial a released VM, even if the requested kit isn't cached.
+	if s.lookupToken(queryToken) != binding {
+		unlockFetch()
+		if !s.serveCachedBundle(w, r, queryToken, osParam) {
+			writeBrokerErr(w, http.StatusBadGateway, "session proxy unavailable")
+		}
+		return
+	}
+
 	// Detach the fetch from request cancellation so a client disconnect mid-fetch
 	// cannot abort populating the durable cache, but bound it with a hard timeout
 	// so a stalled VM cannot pin a goroutine or the in-flight counter forever.
@@ -916,8 +926,7 @@ func (s *Server) handleBundle(w http.ResponseWriter, r *http.Request) {
 	// Fetch the requested artifact variant from the VM.
 	fetched, fetchErr := s.fetchVMArtifact(fetchCtx, binding.lease, queryToken, osParam)
 	if fetchErr != nil {
-		// A concurrent download can cache the raw bundle and release this
-		// binding before the fetch. Cache-only recovery needs no fetch lock.
+		// The session can also end during the fetch.
 		if s.lookupToken(queryToken) != binding {
 			unlockFetch()
 			if s.serveCachedBundle(w, r, queryToken, osParam) {
