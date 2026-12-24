@@ -8,8 +8,10 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -110,5 +112,33 @@ func TestVerifyRunSignedHeadAndDamage(t *testing.T) {
 	}
 	if _, err := VerifyRun(dir, run, signer); err == nil {
 		t.Fatal("accepted symlinked native AEL keys directory")
+	}
+}
+
+func TestVerifyRunReportsUnsearchableDirectory(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("directory search permission is not enforced here")
+	}
+	if os.Geteuid() == 0 {
+		t.Skip("root can search a directory without the execute bit")
+	}
+	dir := t.TempDir()
+	const run = "0123456789abcdef0123456789abcdef"
+	runDir := filepath.Join(dir, "ael", run)
+	if err := os.MkdirAll(runDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(runDir, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(runDir, 0o750) }) // #nosec G302 -- restoring a directory to the repo-standard 0750
+	signer := strings.Repeat("ab", 32)
+	_, err := VerifyRun(dir, run, signer)
+	if err == nil || !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "is missing or redirected") {
+		t.Fatalf("VerifyRun: %v", err)
+	}
+	_, err = NewRunVerifier(dir, run, signer)
+	if err == nil || !errors.Is(err, os.ErrPermission) || !strings.Contains(err.Error(), "is missing or redirected") {
+		t.Fatalf("NewRunVerifier: %v", err)
 	}
 }

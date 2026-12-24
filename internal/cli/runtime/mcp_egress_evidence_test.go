@@ -34,7 +34,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
-func testMCPEvidenceManager(t *testing.T, mode egressevidence.Transport, dir string) *mcpEgressEvidenceManager {
+func testMCPEvidenceManager(t *testing.T, mode egressevidence.Transport, dir string, mut ...func(*config.Config)) *mcpEgressEvidenceManager {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.DLP.ScanEnv = false
@@ -50,6 +50,11 @@ func testMCPEvidenceManager(t *testing.T, mode egressevidence.Transport, dir str
 	cfg.RequestBodyScanning.Enabled = true
 	cfg.RequestBodyScanning.ScanHeaders = true
 	cfg.ApplyDefaults()
+	for _, fn := range mut {
+		if fn != nil {
+			fn(cfg)
+		}
+	}
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	_, key, err := ed25519.GenerateKey(rand.Reader)

@@ -54,7 +54,7 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 		}
 	}
 	if incomplete != 0 && notice != nil {
-		_, _ = fmt.Fprintf(notice, "pipelock: WARNING %d earlier receipt log(s) are incomplete (%s); starting anyway, the logs are left on disk. To list missing receipts: pipelock verify-receipt --chain %q\n", incomplete, example, dir)
+		_, _ = fmt.Fprintf(notice, "pipelock: WARNING %d earlier receipt log(s) are incomplete (%s); starting anyway, the logs are left on disk. To list missing receipts: pipelock verify-receipt --chain %q. To list missing native closes: pipelock evidence doctor %q\n", incomplete, example, dir, dir)
 	}
 	return nil
 }
