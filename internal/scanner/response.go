@@ -515,14 +515,15 @@ func (s *Scanner) scanResponseWithSuppress(ctx context.Context, content, suppres
 }
 
 func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, suppressTarget string, suppress []config.SuppressEntry, forceEncodedDecode bool, memo *responseMatchMemo) (out ResponseScanResult) {
-	result := s.scanResponseMatches(ctx, content, suppressTarget, suppress, forceEncodedDecode, memo)
 	outbound := ctx != nil && ctx.Value(outboundInjectionContextKey{}) == true
+	screen := s.newResponseScreenWork()
+	result := s.scanResponseMatchesWithOptions(ctx, content, suppressTarget, suppress, responseScanOptions{forceEncodedDecode: forceEncodedDecode, screen: screen}, memo)
 	if (outbound || result.Clean && len(result.WarnedMatches) == 0) && !result.Failed() && s.PromptInjectionMode() != config.ActionAllow {
 		var proof responseDeltaProof
 		if result.Clean && memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {
 			proof = memo.deltaProof
 		}
-		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent()})
+		result = s.walkAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result, injectionWalkOptions{outboundWorkLimit: outboundInjectionDecodeWorkBytes, rootProof: proof, event: memo.decodeEvent(), screen: screen})
 		s.setInjectionAssessment(&result, result.Assessment.Status != AssessmentNotAssessed)
 	}
 	if result.Clean || result.Failed() || s.responseAction != config.ActionStrip {
@@ -606,6 +607,12 @@ type responseScanOptions struct {
 	forceEncodedDecode bool
 	decodeOnly         bool
 	skipEncodedDecode  bool
+	screen             *responseScreenWork
+	// decoded marks a view whose steganography signal the caller replaces with
+	// that of the text it was decoded from.
+	decoded bool
+	// screened is the verdict of a view the caller already screened.
+	screened *responseScreenVerdict
 }
 
 func (s *Scanner) scanResponseMatches(ctx context.Context, content, suppressTarget string, suppress []config.SuppressEntry, forceEncodedDecode bool, memo *responseMatchMemo) (out ResponseScanResult) {
@@ -685,7 +692,12 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// matching passes already neutralize combining marks via
 	// StripCombiningMarks, so this is an exposure/provenance event, not a
 	// block trigger.
-	stegoDensity := normalize.ZalgoDensity(original)
+	//
+	// For a decoded view it only decides whether a blank one counts as covered.
+	stegoDensity := 0
+	if !options.decoded || !assessed || len(content) != len(original) {
+		stegoDensity = normalize.ZalgoDensity(original)
+	}
 	stegoDetected := stegoDensity >= normalize.ZalgoSuspiciousThreshold
 	defer func() {
 		out.SuppressedMatches = suppressedMatches
@@ -733,6 +745,24 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 			result = s.scanAdditionalInjectionViews(ctx, content, suppressTarget, suppress, result)
 		}
 		return result
+	}
+
+	if options.screened == nil && options.screen != nil {
+		verdict := options.screen.verdict(content, true)
+		options.screened = &verdict
+	}
+	if options.screened != nil {
+		memo = options.screened.apply(memo)
+		if options.screened.clean() && options.skipEncodedDecode {
+			// Every direct pass is proven empty and no decode pass follows.
+			if s.responseEnabled && ctx != nil && ctx.Err() != nil {
+				return ResponseScanResult{Clean: false, ScanError: ctx.Err().Error()}
+			}
+			return ResponseScanResult{Clean: true}
+		}
+	}
+	if memo != nil {
+		memo.screenWork = options.screen
 	}
 
 	// Core response patterns run first whenever the global wording policy
@@ -1752,8 +1782,13 @@ func isPrintableText(data []byte) bool {
 	if !utf8.Valid(data) {
 		return false
 	}
-	total := 0
-	printable := 0
+	return mostlyPrintable(countPrintableRunes(data))
+}
+
+// At least 80% printable runes to be considered text.
+func mostlyPrintable(printable, total int) bool { return printable*5 >= total*4 }
+
+func countPrintableRunes(data []byte) (printable, total int) {
 	for i := 0; i < len(data); {
 		if b := data[i]; b < utf8.RuneSelf {
 			total++
@@ -1768,8 +1803,7 @@ func isPrintableText(data []byte) bool {
 		}
 		i += size
 	}
-	// At least 80% printable runes to be considered text.
-	return printable*5 >= total*4
+	return printable, total
 }
 
 // isTextualResponseBody classifies bytes by what they contain, not by the
