@@ -88,9 +88,9 @@ checks under their documented conditions.`,
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			return runAuditPacket(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 

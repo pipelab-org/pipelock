@@ -195,7 +195,7 @@ var openProjection = receiptcontent.Register(receiptcontent.Schema{
 		"signer_key":                         receiptcontent.Generated,
 		"writer":                             receiptcontent.Content,
 		"writer.binary_digest":               receiptcontent.ComputedDigest,
-		"writer.instance":                    receiptcontent.Identity,
+		"writer.instance":                    receiptcontent.ProvenID,
 		"writer.product":                     receiptcontent.Identity,
 		"writer.version":                     receiptcontent.Identity,
 	},
