@@ -160,6 +160,24 @@ func TestTagSegments_HiddenTextFoundWhileReadingOrdinary(t *testing.T) {
 	}
 }
 
+// The text around hidden text can be what does not fit. The hidden text behind it
+// is dropped with it, so the walk is incomplete then too.
+func TestTagSegments_HiddenTextDroppedWithItsText(t *testing.T) {
+	inner := base64.StdEncoding.EncodeToString([]byte(inspectionLimitAWSKey()))
+	special := base64.StdEncoding.EncodeToString([]byte("plain words " + unicodeTags("noise "+inner+" tail")))
+	text := special + "," + flagEmoji
+	// Leave room for the segment, and for little of what it decodes to.
+	w := &tagSegmentWalk{seen: newDecodeSeen(text), ordinary: make(map[string]struct{}), consumed: maxDecodeTotalBytes - len(special) - 16}
+	w.addOrdinary(text)
+	w.note([]decodedResult{{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}})
+	if w.finish() {
+		t.Fatal("the walk dropped hidden text and is complete")
+	}
+	if !slices.ContainsFunc(w.out, func(d decodedResult) bool { return strings.TrimRight(d.text, "=") == strings.TrimRight(special, "=") }) {
+		t.Fatal("the segment with the hidden text was not reached")
+	}
+}
+
 // Hidden segments past the byte allowance leave the walk incomplete. Ordinary ones
 // past it do not.
 func TestTagSegments_ByteAllowance(t *testing.T) {

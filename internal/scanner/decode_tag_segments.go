@@ -29,7 +29,7 @@ type tagSegmentWalk struct {
 	consumed  int
 	tagged    []string            // tag views whose segments are not listed yet
 	ordinary  map[string]struct{} // segments of the texts without their tags
-	hiddenCut bool                // a tag view was dropped because it did not fit
+	hiddenCut bool                // a tag view did not fit
 }
 
 // decodeTagSegmentViews discovers segments in every tag view of s, including tags
@@ -39,42 +39,41 @@ type tagSegmentWalk struct {
 // another expansion. With keyword sources, each segment keeps its edge back to the
 // tag view.
 func decodeTagSegmentViews(s string, prior []decodedResult, seen *decodeSeen, opts decodePhaseOptions) ([]decodedResult, bool) {
-	if !slices.ContainsFunc(prior, func(d decodedResult) bool { return d.encoding == encodingUnicodeTags }) {
+	if !slices.ContainsFunc(prior, isTagView) {
 		return nil, true
 	}
 	w := &tagSegmentWalk{seen: seen, opts: opts, ordinary: make(map[string]struct{})}
 	w.addOrdinary(s)
 	w.note(prior)
 
-	var rest []tagSegment
-	for len(w.tagged) > 0 {
-		hidden, ordinary := w.next()
-		rest = append(rest, ordinary...)
-		for _, segment := range hidden {
-			if !w.expand(segment) {
-				return w.out, false
-			}
-		}
-	}
-	// The rest is read as far as the allowance goes. Hidden text that turns up
-	// while an ordinary segment is decoded is not ordinary: it is read now, and
-	// the walk is incomplete when it does not fit. Leaving it queued behind the
-	// remaining ordinary segments would drop it and still report the walk complete.
-	for i := 0; i < len(rest); i++ {
-		ok := w.expand(rest[i])
-		if w.hiddenCut || !w.takeHidden(&rest) {
-			return w.out, false
-		}
-		if !ok {
-			return w.out, true
-		}
-	}
-	return w.out, true
+	complete := w.finish()
+	return w.out, complete
 }
 
-// takeHidden decodes the hidden segments of tag views queued by the expansion
-// just finished, and appends the ordinary segments of those views to rest.
-func (w *tagSegmentWalk) takeHidden(rest *[]tagSegment) bool {
+// finish reads the queued tag views, those that turn up on the way included, and
+// reports whether it read all hidden text that it came across.
+func (w *tagSegmentWalk) finish() bool {
+	var rest []tagSegment
+	if !w.readHidden(&rest) {
+		return false
+	}
+	// The rest is read as far as the allowance goes. Decoding an ordinary segment
+	// can turn up hidden text, which is read before the next one.
+	for i := 0; i < len(rest); i++ {
+		fits := w.expand(rest[i])
+		if w.hiddenCut || !w.readHidden(&rest) {
+			return false
+		}
+		if !fits {
+			break
+		}
+	}
+	return true
+}
+
+// readHidden decodes the hidden segments of the queued tag views and adds the
+// ordinary ones to rest. It reports false when the allowance ends first.
+func (w *tagSegmentWalk) readHidden(rest *[]tagSegment) bool {
 	for len(w.tagged) > 0 {
 		hidden, ordinary := w.next()
 		*rest = append(*rest, ordinary...)
@@ -91,13 +90,15 @@ func (w *tagSegmentWalk) takeHidden(rest *[]tagSegment) bool {
 // texts they come from. A tag view is no such text: its hidden text is in the open.
 func (w *tagSegmentWalk) note(views []decodedResult) {
 	for _, d := range views {
-		if d.encoding == encodingUnicodeTags {
+		if isTagView(d) {
 			w.tagged = append(w.tagged, d.text)
 		} else {
 			w.addOrdinary(d.text)
 		}
 	}
 }
+
+func isTagView(d decodedResult) bool { return d.encoding == encodingUnicodeTags }
 
 func (w *tagSegmentWalk) shortest() int { return max(w.opts.minPrefix, 10) }
 
@@ -156,11 +157,7 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
 	for i := before; i < len(w.out); i++ {
 		if len(w.out[i].text) > maxDecodeTotalBytes-w.consumed {
-			// The view that does not fit is unread. A tag view here is hidden
-			// text, including one produced while decoding an ordinary segment.
-			if w.out[i].encoding == encodingUnicodeTags {
-				w.hiddenCut = true
-			}
+			w.hiddenCut = w.hiddenCut || slices.ContainsFunc(w.out[i:], isTagView)
 			w.out = w.out[:i]
 			w.note(w.out[before:])
 			return false
