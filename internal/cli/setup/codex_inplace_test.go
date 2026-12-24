@@ -198,6 +198,21 @@ func TestCodexKeepsCopyOfComments(t *testing.T) {
 	}
 }
 
+func TestCodexStopsWithoutBackup(t *testing.T) {
+	original := "# why this server exists\n[mcp_servers.example]\ncommand = \"node\"\n"
+	bin, path := useCodexConfig(t, original, `[{"name":"example","transport":{"type":"stdio","command":"node"}}]`)
+	if err := os.Mkdir(path+".bak", 0o750); err != nil {
+		t.Fatal(err)
+	}
+	output, err := executeCodexRepair(t, bin, "install")
+	if err == nil || strings.Contains(output, "wrapped example") {
+		t.Fatalf("install went on without a backup: %v; %s", err, output)
+	}
+	if readCodexFile(t, path) != original {
+		t.Fatal("config changed although its comments couldn't be saved")
+	}
+}
+
 func TestCodexURLUnwrapRefusesWorkingDirectory(t *testing.T) {
 	// Codex won't load a config with cwd on a URL server.
 	config := fmt.Sprintf("[mcp_servers.example]\ncommand = %q\nargs = [\"mcp\", \"proxy\", \"--upstream\", \"https://api.vendor.example/mcp\"]\ncwd = \"/srv\"\n", pipelockBin)

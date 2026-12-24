@@ -794,6 +794,8 @@ func TestRunCodexInstall_DryRun(t *testing.T) {
 		}
 	}]`
 	codexBin, invokeLog := fakeCodex(t, listJSON)
+	config := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	before := readCodexFile(t, config)
 
 	root := newCodexTestRoot()
 	root.SetArgs([]string{"codex", "install", "--dry-run", "--codex-path", codexBin})
@@ -822,6 +824,9 @@ func TestRunCodexInstall_DryRun(t *testing.T) {
 	// Dry-run must NOT have called codex mcp add or remove.
 	if data, err := os.ReadFile(filepath.Clean(invokeLog)); err == nil && len(bytes.TrimSpace(data)) > 0 {
 		t.Errorf("dry-run invoked codex: %s", data)
+	}
+	if readCodexFile(t, config) != before {
+		t.Error("dry-run changed config.toml")
 	}
 }
 
@@ -964,6 +969,8 @@ func TestRunCodexRemove_DryRun(t *testing.T) {
 		}
 	}]`
 	codexBin, invokeLog := fakeCodex(t, listJSON)
+	config := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
+	before := readCodexFile(t, config)
 
 	root := newCodexTestRoot()
 	root.SetArgs([]string{"codex", "remove", "--dry-run", "--codex-path", codexBin})
@@ -981,6 +988,9 @@ func TestRunCodexRemove_DryRun(t *testing.T) {
 	}
 	if data, err := os.ReadFile(filepath.Clean(invokeLog)); err == nil && len(bytes.TrimSpace(data)) > 0 {
 		t.Errorf("dry-run should not invoke codex: %s", data)
+	}
+	if readCodexFile(t, config) != before {
+		t.Error("dry-run changed config.toml")
 	}
 }
 
