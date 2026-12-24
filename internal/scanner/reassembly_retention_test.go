@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"reflect"
@@ -330,17 +331,19 @@ func TestReassemblyReplayLookupComparesRegisteredDigest(t *testing.T) {
 // replay its own bytes, and an out-of-order segment falls back to a full search.
 func TestReassemblySegmentObserveForwardCursor(t *testing.T) {
 	memo := &decodingMemo{reassemblyPlan: reassemblyMarkerPlan(t), reassemblyDeferred: true}
-	text := "alpha/beta/alpha/gamma"
+	// Segments must reach the terminal minimum to get a descriptor.
+	text := "alpha-alpha-alpha/beta-beta-beta-b/alpha-alpha-alpha/gamma-gamma-gamma"
+	alpha, beta, gamma := text[:17], text[18:34], text[53:]
 	root := memo.addReplayPayload(text, &assembledPayload{literal: text})
 	source := assembledSegmentSource{memo: memo, text: text, replay: root, kind: assembledTextView}
-	for i, seg := range []string{"alpha", "beta", "alpha", "gamma", "beta"} {
+	for i, seg := range []string{alpha, beta, alpha, gamma, beta} {
 		source.observe(seg)
-		want := []int{5, 10, 16, 22, 10}[i]
+		want := []int{17, 34, 52, 70, 34}[i]
 		if source.cursor != want {
 			t.Fatalf("segment %d cursor=%d want=%d", i, source.cursor, want)
 		}
 	}
-	for _, seg := range []string{"alpha", "beta", "gamma"} {
+	for _, seg := range []string{alpha, beta, gamma} {
 		payload := memo.replayPayload(seg)
 		if payload == nil {
 			t.Fatalf("segment %q not registered", seg)
@@ -355,5 +358,43 @@ func TestReassemblySegmentObserveForwardCursor(t *testing.T) {
 	source.observe("missing")
 	if !memo.reassemblyIncomplete {
 		t.Fatal("a segment absent from its source did not fail closed")
+	}
+}
+
+// A fingerprint collision may only move a view toward the text origin, which
+// admits every pattern. A decoder origin needs the exact bytes.
+func TestAssembledOriginsFailTowardText(t *testing.T) {
+	const text = "ordinary view of some length"
+	key := assembledPayloadFingerprint(text)
+	payload := func(content string, kind assembledViewKind) *assembledPayload {
+		return &assembledPayload{digest: sha256.Sum256([]byte(content)), kind: kind, known: true}
+	}
+	for _, tt := range []struct {
+		name  string
+		drop  []*assembledPayload
+		kind  assembledViewKind
+		known bool
+	}{
+		{"nothing dropped", nil, 0, false},
+		{"decoder origin", []*assembledPayload{payload(text, assembledDecoderView)}, assembledDecoderView, true},
+		{"text origin", []*assembledPayload{payload(text, assembledTextView)}, assembledTextView, true},
+		{"text after decoder", []*assembledPayload{payload(text, assembledDecoderView), payload(text, assembledTextView)}, assembledTextView, true},
+		{"decoder after text", []*assembledPayload{payload(text, assembledTextView), payload(text, assembledDecoderView)}, assembledTextView, true},
+		{"another view's decoder origin", []*assembledPayload{payload("colliding view", assembledDecoderView)}, 0, false},
+		{"first colliding decoder origin stays", []*assembledPayload{payload("colliding view", assembledDecoderView), payload(text, assembledDecoderView)}, 0, false},
+		{"another view's text origin", []*assembledPayload{payload("colliding view", assembledTextView)}, assembledTextView, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var origins assembledOrigins
+			for _, p := range tt.drop {
+				origins.remember(key, p)
+			}
+			if kind, known := origins.lookup(text); kind != tt.kind || known != tt.known {
+				t.Fatalf("origin = %d, %v, want %d, %v", kind, known, tt.kind, tt.known)
+			}
+			if (origins.bytes() > 0) != (len(tt.drop) > 0) {
+				t.Fatalf("charged %d bytes for %d records", origins.bytes(), len(tt.drop))
+			}
+		})
 	}
 }

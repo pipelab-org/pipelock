@@ -69,6 +69,7 @@ type decodingMemo struct {
 	issuedNumericRawParts        []string
 	reassemblyReplayPayloads     map[assembledPayloadKey][]*assembledPayload
 	reassemblyReplayPayloadCount int
+	reassemblyOrigins            assembledOrigins
 	reassemblyRecipeCache        *assembledRecipeCache
 	reassemblyPendingReplay      map[int]*assembledPayload
 	reassemblyReplayParents      map[string]*assembledPayload

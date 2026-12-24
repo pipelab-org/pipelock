@@ -78,7 +78,52 @@ func BufferDLPWarnings(ctx context.Context) (context.Context, func()) {
 	}
 }
 
+type scanWarnBufferKey struct{}
+
+type scanWarnBuffer struct {
+	mu    sync.Mutex
+	calls []func()
+}
+
+// BufferScanWarnings defers every warning hook of a scan, of either kind, until
+// replay runs them in the order the scan reported them. Unlike
+// BufferInjectionWarnings, a canceled context does not drop them: a serial scan
+// would already have run the hooks of a view that finished.
+func BufferScanWarnings(ctx context.Context) (context.Context, func()) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	buffer := &scanWarnBuffer{}
+	return context.WithValue(ctx, scanWarnBufferKey{}, buffer), func() {
+		buffer.mu.Lock()
+		calls := buffer.calls
+		buffer.calls = nil
+		buffer.mu.Unlock()
+		for _, call := range calls {
+			call()
+		}
+	}
+}
+
+func bufferScanWarning(ctx context.Context, call func(context.Context)) bool {
+	if ctx == nil {
+		return false
+	}
+	buffer, _ := ctx.Value(scanWarnBufferKey{}).(*scanWarnBuffer)
+	if buffer == nil {
+		return false
+	}
+	callbackCtx := context.WithValue(ctx, scanWarnBufferKey{}, (*scanWarnBuffer)(nil))
+	buffer.mu.Lock()
+	buffer.calls = append(buffer.calls, func() { call(callbackCtx) })
+	buffer.mu.Unlock()
+	return true
+}
+
 func bufferDLPWarning(ctx context.Context, hook func(context.Context, string, string), match WarnMatch) bool {
+	if bufferScanWarning(ctx, func(ctx context.Context) { hook(ctx, match.PatternName, match.Severity) }) {
+		return true
+	}
 	buffer, _ := ctx.Value(dlpWarnBufferKey{}).(*dlpWarnBuffer)
 	if buffer == nil {
 		return false
@@ -131,12 +176,15 @@ func bufferInjectionWarning(ctx context.Context, hook func(context.Context, []st
 	if ctx == nil {
 		return false
 	}
+	copied := append([]string(nil), names...)
+	if bufferScanWarning(ctx, func(ctx context.Context) { hook(ctx, copied) }) {
+		return true
+	}
 	buffer, _ := ctx.Value(injectionWarnBufferKey{}).(*injectionWarnBuffer)
 	if buffer == nil {
 		return false
 	}
 	callbackCtx := context.WithValue(ctx, injectionWarnBufferKey{}, (*injectionWarnBuffer)(nil))
-	copied := append([]string(nil), names...)
 	buffer.mu.Lock()
 	buffer.warnings = append(buffer.warnings, bufferedInjectionWarning{ctx: callbackCtx, hook: hook, names: copied})
 	buffer.mu.Unlock()

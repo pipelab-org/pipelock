@@ -144,3 +144,30 @@ func TestBufferInjectionWarningsDefersAndReplaysInOrder(t *testing.T) {
 		t.Fatalf("canceled replay invoked hook %d times, want 1", cancelSeen)
 	}
 }
+
+func TestBufferScanWarningsKeepsOrderAcrossKindsAndCancel(t *testing.T) {
+	t.Parallel()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+	var seen []string
+	sc.SetInjectionWarnHook(func(_ context.Context, names []string) { seen = append(seen, names...) })
+	sc.SetDLPWarnHook(func(_ context.Context, name, _ string) { seen = append(seen, name) })
+
+	parent, cancel := context.WithCancel(t.Context())
+	ctx, replay := BufferScanWarnings(parent)
+	sc.ReportInjectionWarnings(ctx, []string{"first"})
+	sc.emitDLPWarns(ctx, []WarnMatch{{PatternName: "second"}})
+	sc.ReportInjectionWarnings(ctx, []string{"third"})
+	if len(seen) != 0 {
+		t.Fatalf("warnings fired before replay: %v", seen)
+	}
+	cancel()
+	replay()
+	replay()
+	if want := []string{"first", "second", "third"}; !slices.Equal(seen, want) {
+		t.Fatalf("replayed %v, want %v", seen, want)
+	}
+}

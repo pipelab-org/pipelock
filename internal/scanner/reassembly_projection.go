@@ -142,6 +142,7 @@ func (m *decodingMemo) releaseProjection() {
 	m.reassemblyPendingReplay = nil
 	m.reassemblyReplayParents = nil
 	m.reassemblyReplayPayloadCount = 0
+	m.reassemblyOrigins = assembledOrigins{}
 	if storage := m.assembledProjectionStorage; storage != nil {
 		clear(m.assembledProjectionTable)
 		storage.table = m.assembledProjectionTable
