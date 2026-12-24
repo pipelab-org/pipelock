@@ -7,6 +7,7 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -41,8 +42,14 @@ func limitUntilHeaders(limit time.Duration, stop context.CancelCauseFunc) func()
 	if limit <= 0 {
 		return func() {}
 	}
-	timer := time.AfterFunc(limit, func() { stop(errForwardNoHeaders) })
-	return func() { timer.Stop() }
+	// Stop doesn't wait for a callback that has already started, so whichever
+	// comes first decides: late headers, or a body that is never cut by this.
+	var decided sync.Once
+	timer := time.AfterFunc(limit, func() { decided.Do(func() { stop(errForwardNoHeaders) }) })
+	return func() {
+		decided.Do(func() {})
+		timer.Stop()
+	}
 }
 
 // lockdownOutcomeReason names the kill switch or airlock as the reason a
@@ -64,18 +71,21 @@ func lockdownOutcomeReason(ctx context.Context, reason string) string {
 }
 
 // guardLongResponse calls stop once a response has run longer than limit and
-// the kill switch or an airlock is active, then or later. Shorter responses
-// finish under the checks made at admission. The guard ends with ctx; the caller
-// calls the returned func when the request is done.
+// the kill switch is active, or an airlock or session termination has cut the
+// session's connections since the request was sent, then or later. Shorter
+// responses finish under the checks made at admission. The caller calls the
+// returned func when the request is done.
 func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clientIP, scope string, sessions []*SessionState, stop context.CancelCauseFunc) func() {
 	if limit <= 0 {
 		return func() {}
 	}
-	// Until the limit passes, this only keeps idle expiry from dropping the
-	// sessions, which would leave a later airlock on a different one.
-	kept := make([]func(), 0, len(sessions))
+	// Registering now, not at the limit, also keeps idle expiry from dropping
+	// the sessions, which would leave a later airlock on a different one.
+	quarantined := make(chan struct{})
+	quarantine := sync.OnceFunc(func() { close(quarantined) })
+	release := make([]func(), 0, len(sessions)+1)
 	for _, sess := range sessions {
-		kept = append(kept, sess.registerAirlockCancel(scope, func() {}))
+		release = append(release, sess.registerAirlockCancel(scope, quarantine))
 	}
 	timer := time.AfterFunc(limit, func() {
 		if ctx.Err() != nil {
@@ -84,14 +94,16 @@ func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clie
 		if p.ks != nil {
 			watchEgressKillSwitch(ctx, p.ks, clientIP, p.childForwardIdentity != nil, func() { stop(errConnectKillSwitch) })
 		}
-		for _, sess := range sessions {
-			context.AfterFunc(ctx, sess.registerAirlockCancel(scope, func() { stop(errAirlockTerminated) }))
+		select {
+		case <-quarantined:
+			stop(errAirlockTerminated)
+		case <-ctx.Done():
 		}
 	})
-	context.AfterFunc(ctx, func() { timer.Stop() })
+	release = append(release, func() { timer.Stop() })
 	return func() {
-		for _, release := range kept {
-			release()
+		for _, f := range release {
+			f()
 		}
 	}
 }

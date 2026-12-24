@@ -10,6 +10,7 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"slices"
 	"strings"
 	"testing"
@@ -162,6 +163,70 @@ func TestLongResponseGuardKeepsSessionBeforeLimit(t *testing.T) {
 	sm.cleanup()
 	if sm.Len() != 0 {
 		t.Fatal("a finished response kept its idle session")
+	}
+}
+
+// An airlock released before the limit, or an operator ending the session, still
+// cuts the response once it outlives the limit.
+func TestLongResponseGuardRemembersEarlyCut(t *testing.T) {
+	for name, cut := range map[string]func(*SessionManager, *SessionState){
+		"airlock released": func(_ *SessionManager, s *SessionState) {
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierDrain, "test", airlockSourceAdminAPI)
+			s.ForceSetAirlockTierAllScopes(config.AirlockTierNone, "test", airlockSourceAdminAPI)
+		},
+		"session terminated": func(sm *SessionManager, _ *SessionState) {
+			if _, found, err := sm.SnapshotAndResetIfResettable(testClientIP); !found || err != nil {
+				t.Errorf("terminate: found=%v err=%v", found, err)
+			}
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := testSessionConfig()
+			sm := NewSessionManager(cfg, nil, nil)
+			defer sm.Close()
+			sm.UpdateConfig(cfg, nil, &config.Airlock{Enabled: true})
+			sess := sm.GetOrCreate(testClientIP)
+			guard := func(limit time.Duration) context.Context {
+				ctx, stop := context.WithCancelCause(t.Context())
+				t.Cleanup(func() { stop(nil) })
+				t.Cleanup((&Proxy{}).guardLongResponse(ctx, limit, testClientIP, "", []*SessionState{sess}, stop))
+				return ctx
+			}
+			within, past := guard(time.Hour), guard(500*time.Millisecond)
+			cut(sm, sess)
+			select {
+			case <-past.Done():
+			case <-time.After(testwait.Deadline(10 * time.Second)):
+				t.Fatal("the response outlived the limit and its cut")
+			}
+			if cause := context.Cause(past); !errors.Is(cause, errAirlockTerminated) {
+				t.Fatalf("ended by %v", cause)
+			}
+			if within.Err() != nil {
+				t.Fatal("a response inside the limit was cut")
+			}
+		})
+	}
+}
+
+// A header limit that fires as the headers arrive must not cut the body later.
+func TestHeaderLimitNeverCutsAnsweredResponse(t *testing.T) {
+	for range 3000 {
+		ctx, stop := context.WithCancelCause(t.Context())
+		answered := limitUntilHeaders(20*time.Microsecond, stop)
+		for start := time.Now(); time.Since(start) < 20*time.Microsecond; {
+			runtime.Gosched()
+		}
+		answered()
+		if ctx.Err() == nil {
+			for range 50 {
+				runtime.Gosched()
+			}
+			if ctx.Err() != nil {
+				t.Fatal("the header limit cut a response that had already answered")
+			}
+		}
+		stop(nil)
 	}
 }
 
