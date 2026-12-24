@@ -36,7 +36,7 @@ import (
 //     one word-parallel search for such runs covers a codec's lanes, and only
 //     the few runs found are read.
 //   - A run long enough for a pattern without a literal is settled with the
-//     exact automata instead of declined.
+//     automata of those patterns instead of declined.
 //   - '+' is common in base64. Form decoding reads it as a space, which gives
 //     one more text to match and one more token per codec that has '+'. Both
 //     are proved here.
@@ -672,9 +672,10 @@ func (q *segmentScreen) normalizedInert(view []byte) bool {
 	return true
 }
 
-// textInert proves that no match lies in one whole printable run or, for a
-// pattern with a literal, touches it. A pattern without one matches printable
-// characters only, so all of a match is in the run. Cards are the caller's.
+// textInert proves that no match lies in one whole printable run, wherever in it a
+// view starts or ends, or, for a pattern with a literal, touches it. A pattern
+// without one matches printable characters only, so all of a match is in the run.
+// Cards are the caller's.
 func (q *segmentScreen) textInert(run []byte) bool {
 	if q.p.spells(run) {
 		return false
@@ -688,14 +689,31 @@ func (q *segmentScreen) textInert(run []byte) bool {
 		seen |= segmentClasses[b]
 	}
 	digits, hexDigits := segmentTally(tally, segmentTallyDigits), segmentTally(tally, segmentTallyHex)
-	if q.p.c.plan.checkIBAN && digits >= 2 && !cleanIBAN(string(run)) || !q.settled(run, digits, hexDigits, seen) {
+	// An account number has no '+', so reading one as a space adds none.
+	if q.p.c.plan.checkIBAN && digits >= 2 && segmentHasAccount(run) || !q.settled(run, digits, hexDigits, seen) {
 		return false
 	}
-	if seen&segPlus == 0 {
-		return true
+	return seen&segPlus == 0 || q.settled([]byte(segmentSpaced(run)), digits, hexDigits, seen)
+}
+
+// segmentHasAccount reports a country code, two digits and as many letters and
+// digits as that country's account numbers have, wherever they stand.
+func segmentHasAccount(text []byte) bool {
+	word := 0 // letters and digits in a row, from the end
+	for i := len(text) - 1; i >= 0; i-- {
+		if !isASCIIAlphanumeric(text[i]) {
+			word = 0
+			continue
+		}
+		if word++; word < 4 || !isASCIIAlphaByte(text[i]) || !isASCIIAlphaByte(text[i+1]) || segmentClasses[text[i+2]]&segmentClasses[text[i+3]]&segDigit == 0 {
+			continue
+		}
+		country := [2]byte{asciiUpperByte(text[i]), asciiUpperByte(text[i+1])}
+		if length, known := ibanCountryLengths[string(country[:])]; known && word >= length {
+			return true
+		}
 	}
-	spaced := segmentSpaced(run)
-	return (!q.p.c.plan.checkIBAN || cleanIBAN(spaced)) && q.settled([]byte(spaced), digits, hexDigits, seen)
+	return false
 }
 
 // spells reports whether text may hold a pattern's literal. The first three
@@ -721,8 +739,8 @@ func (p *segmentPlan) spells(text []byte) bool {
 	return false
 }
 
-// settled reports that no pattern without a literal matches printable text,
-// apart from cards and account numbers. The counts may be too high.
+// settled reports that no pattern without a literal matches any part of printable
+// text, apart from cards and account numbers. The counts may be too high.
 func (q *segmentScreen) settled(text []byte, digits, hexDigits int, seen uint32) bool {
 	have := [segmentSets]int{segmentDigits: digits}
 	if seen&segDash != 0 {
@@ -746,7 +764,7 @@ func (q *segmentScreen) settled(text []byte, digits, hexDigits int, seen uint32)
 				continue
 			}
 		}
-		dfas := need.proof.automata()
+		dfas := need.loose.automata()
 		if len(dfas) == 0 {
 			return false
 		}
@@ -756,7 +774,7 @@ func (q *segmentScreen) settled(text []byte, digits, hexDigits int, seen uint32)
 			}
 		}
 	}
-	return !segmentHasBase58(text, bitcoinWIFMinLen) || q.p.c.plan.cleanWIF(string(text))
+	return len(q.p.c.plan.wifPatterns) == 0 || !segmentHasBase58(text, bitcoinWIFMinLen)
 }
 
 // segmentLongestHex returns the longest run of hex digits.

@@ -197,7 +197,7 @@ func checkSegmentScreen(t *testing.T, s *Scanner, screen *segmentScreen, segment
 	}
 	if normalize.ContainsTags(segment) || !cleanRootMatched(text, normalize.ForDLP(segment), segment) ||
 		c.hasSecrets && (!c.plan.secretPlan.cleanText(segment) || !c.plan.secretPlan.cleanText(normalize.ForDLP(segment)) || !text.cleanLeadingRun(segment) || len(text.views) != 0) ||
-		s.seedEnabled && s.textRunsHaveSeed(segment) || !text.cleanSplitHex(segment) || !text.cleanSeedPieces(segment, false) {
+		!c.plan.canaries.clean(segment) || s.seedEnabled && s.textRunsHaveSeed(segment) || !text.cleanSplitHex(segment) || !text.cleanSeedPieces(segment, false) {
 		return true, inert, false
 	}
 	// Known values are also looked for in the segments of its URL decodes.
@@ -485,6 +485,86 @@ func TestSegmentViewsMatchDecoder(t *testing.T) {
 		t.Logf("known=%v proved=%d refused by the decoder=%d of %d", secret, proved, refused, rounds)
 		if proved < rounds/4 || refused < rounds/10 {
 			t.Fatal("vacuous corpus")
+		}
+	}
+}
+
+// literalFreeValues has a value for each kind of built-in check that has no literal
+// to look for, apart from seed phrases.
+func literalFreeValues() []string {
+	return []string{
+		"219-" + "09-" + "9999",
+		"MT84" + "MALT" + "0110" + "0001" + "2345" + "MTLC" + "AST0" + "01S",
+		"S" + "K" + "0a1b2c3d4e5f60718293a4b5c6d7e8f9",
+		"vc" + "p_" + "aB3dE6gH9kL2mN5pQ8rS1tU4",
+		"0x" + "4c0883a69102937d6231471b5dbb6204fe5129617082792ae468d01a3f362318",
+		"5Hue" + "CGU8rMjxEXxiPuD5BDku4MkFqeZyd4dZ1jvhTVqvbTLvyTJ",
+		"4532" + "0151" + "1283" + "0366",
+	}
+}
+
+// TestCleanTextFindsValuesBesideOthers compares whole answers for such values and a
+// seed phrase among other encoded bytes, in one or more layers.
+func TestCleanTextFindsValuesBesideOthers(t *testing.T) {
+	cfg := defaultCleanProofConfig()
+	cfg.DLP.Patterns = append(append([]config.DLPPattern(nil), cfg.DLP.Patterns...), manyCustomPatterns()...)
+	plain, screened := buildScannerPair(t, cfg)
+	phrase := strings.Repeat("abandon ", 11) + "about"
+	seed, rounds := segmentTestRounds(150)
+	rng := testrand.New(seed, 81)
+	clean := 0
+	for _, value := range append(append(literalFreeValues(), phrase, strings.ReplaceAll(phrase, " ", ",")), manyCustomValues()...) {
+		for range rounds {
+			text := plantedInCarrier(rng, value)
+			for rng.IntN(3) == 0 {
+				text = plantedInCarrier(rng, text)
+			}
+			switch rng.IntN(16) {
+			case 0, 1, 2, 3:
+				text = "note " + text + " end"
+			case 4:
+				text = ordinaryText(rng, "prose", 6000) + " " + text + " " + ordinaryText(rng, "prose", 14000)
+			}
+			if !screened.ScanTextForDLPQuiet(t.Context(), text).Clean {
+				continue
+			}
+			clean++
+			if want := plain.ScanTextForDLPQuiet(t.Context(), text); !want.Clean && !onlyRanOut(want) {
+				t.Fatalf("clean, but the scan finds %q for %q in %q", want.Matches[0].PatternName, value, text)
+			}
+		}
+	}
+	if clean == 0 {
+		t.Fatal("no text was clean")
+	}
+}
+
+// TestSegmentScreenRefusesValuesAnywhere holds the screen to refusing every segment
+// that decodes to a value of a pattern without a literal, wherever a decoder starts
+// and stops. Whether the bytes beside the value fit the pattern's boundaries depends
+// on that, and the screen reads all of them in one row.
+func TestSegmentScreenRefusesValuesAnywhere(t *testing.T) {
+	cfg := defaultCleanProofConfig()
+	cfg.DLP.Patterns = append(append([]config.DLPPattern(nil), cfg.DLP.Patterns...), manyCustomPatterns()...)
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(s.Close)
+	screen := s.inertSegmentsFor("").segmentScreen()
+	if screen == nil {
+		t.Fatal("no segment plan")
+	}
+	seed, rounds := segmentTestRounds(400)
+	rng := testrand.New(seed, 79)
+	for _, value := range append(literalFreeValues(), manyCustomValues()...) {
+		if result := s.ScanTextForDLPQuiet(t.Context(), value); result.Clean {
+			t.Fatalf("%q is no value of any pattern", value)
+		}
+		for range rounds {
+			if segment := plantedInCarrier(rng, value); screen.proves(segment) {
+				t.Fatalf("proved %q, which decodes to %q", segment, value)
+			}
 		}
 	}
 }

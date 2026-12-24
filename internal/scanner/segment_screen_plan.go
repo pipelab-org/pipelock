@@ -4,6 +4,7 @@
 package scanner
 
 import (
+	"regexp"
 	"regexp/syntax"
 	"slices"
 	"strings"
@@ -69,7 +70,7 @@ const (
 )
 
 type segmentNeeds struct {
-	proof  *receiptPatternProof
+	loose  *receiptPatternProof // the pattern without its boundaries
 	length int
 	count  [segmentSets]int
 	hexRun int
@@ -181,7 +182,7 @@ func newSegmentPlan(c *inertSegments) *segmentPlan {
 				continue
 			}
 			needs, ok := segmentPatternNeeds(pattern)
-			if needs.proof = plan.proofFor(pattern); !ok || needs.proof == nil {
+			if !ok {
 				return nil
 			}
 			p.needs = append(p.needs, needs)
@@ -450,7 +451,13 @@ func segmentShapeOf(re *syntax.Regexp) (segmentShape, bool) {
 
 // segmentPatternNeeds counts what every match of a pattern has, with either of
 // its expressions.
+//
+// The screen reads a lane as one row of bytes. The views the scan decodes from it
+// start at some symbol and may leave out the last bytes, so a match can start or
+// end inside a run of the lane where its boundaries do not hold. loose matches
+// there too.
 func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
+	var loose []string
 	expressions := []string{p.re.String()}
 	if p.withoutLeftBoundary != nil {
 		expressions = append(expressions, p.withoutLeftBoundary.String())
@@ -459,6 +466,9 @@ func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 		re, err := syntax.Parse(expr, syntax.Perl)
 		if err != nil {
 			return needs, false
+		}
+		if body := laneUnasserted(re).String(); !slices.Contains(loose, body) {
+			loose = append(loose, body)
 		}
 		one := segmentNeeds{length: shapeMinLen(re), hexRun: segmentHexRun(re)}
 		for set := range segmentSets {
@@ -473,6 +483,11 @@ func segmentPatternNeeds(p *compiledPattern) (needs segmentNeeds, ok bool) {
 			needs.count[set] = min(needs.count[set], one.count[set])
 		}
 	}
+	re, err := regexp.Compile("(?:" + strings.Join(loose, ")|(?:") + ")")
+	if err != nil {
+		return needs, false
+	}
+	needs.loose = &receiptPatternProof{pattern: &compiledPattern{name: p.name, re: re}}
 	return needs, true
 }
 
