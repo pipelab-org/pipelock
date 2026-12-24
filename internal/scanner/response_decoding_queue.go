@@ -4,6 +4,8 @@
 package scanner
 
 import (
+	"encoding/binary"
+	"hash/maphash"
 	"sort"
 	"strings"
 )
@@ -127,6 +129,15 @@ func newInjectionDecodeQueue(root string, shareLines bool) injectionDecodeQueue 
 	return q
 }
 
+// injectionViewDigest groups packed views that may be equal. lookup compares the
+// texts themselves, so it need not be cryptographic, only unpredictable.
+func injectionViewDigest(text string) (digest [32]byte) {
+	binary.LittleEndian.PutUint64(digest[:], maphash.String(injectionViewSeed, text))
+	return digest
+}
+
+var injectionViewSeed = maphash.MakeSeed()
+
 func (q *injectionDecodeQueue) lookup(text string) (digest [32]byte, duplicate bool) {
 	if _, exists := q.flat[text]; exists || text == "" {
 		return digest, true
@@ -135,7 +146,7 @@ func (q *injectionDecodeQueue) lookup(text string) (digest [32]byte, duplicate b
 	if len(packed) == 0 {
 		return digest, false
 	}
-	digest = sum256String(text)
+	digest = injectionViewDigest(text)
 	for _, index := range packed[digest] {
 		if q.equalText(index, text) {
 			return digest, true
@@ -282,7 +293,7 @@ func (q *injectionDecodeQueue) add(stored storedInjectionView, view injectionDec
 		q.flat[view.text] = struct{}{}
 	} else {
 		if digest == ([32]byte{}) {
-			digest = sum256String(view.text)
+			digest = injectionViewDigest(view.text)
 		}
 		packed := q.packed[stored.size]
 		if packed == nil {

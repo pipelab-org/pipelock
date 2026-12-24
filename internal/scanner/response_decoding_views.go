@@ -67,6 +67,24 @@ type injectionDecodeView struct {
 	proof       responseDeltaProof
 }
 
+// childOf places a view the expansion of parent produced within its lineage.
+func (v injectionDecodeView) childOf(parent injectionDecodeView) injectionDecodeView {
+	v.depth = parent.depth + 1
+	if v.label == "" {
+		// A legacy payload is new text. Transforms run again; the
+		// inherited label is provenance for the coordinates only.
+		v.applied = ""
+		v.label = parent.label
+		if v.label == "" && v.depth > responseDecodeMaxDepth {
+			v.label = injectionDeepLegacyLabel
+		}
+	} else {
+		v.applied = spanViewLabel(v.label, parent.applied)
+		v.label = spanViewLabel(v.label, parent.label)
+	}
+	return v
+}
+
 // coveredByLegacyPass reports whether the historical depth-first pass already
 // inspected this view directly. Only all-legacy lineages within its depth cap
 // are covered; deeper admitted views must be inspected by the visitor.
@@ -93,8 +111,14 @@ type injectionWalkOptions struct {
 	outboundWorkLimit    int
 	nestingWorkLimit     int
 	rootProof            responseDeltaProof
+	screen               *responseScreenWork
 	includeLegacyCovered bool
 	onNestingDerive      func(index, bytes int)
+	// unmatched proves that no pattern matches a text. With it, the walk
+	// leaves out the short views that add nothing.
+	unmatched func(string) bool
+	// wholeViews decodes every view in full, for comparison in tests.
+	wholeViews bool
 }
 
 func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, options injectionWalkOptions) (out ResponseScanResult) {
@@ -102,6 +126,10 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		ctx = context.Background()
 	}
 	outbound, _ := ctx.Value(outboundInjectionContextKey{}).(bool)
+	screen := options.screen
+	if screen == nil {
+		screen = s.newResponseScreenWork()
+	}
 	chainWindows := &responseChainWindowMemo{}
 	var buffers responseMatchingBuffers
 	var alternateDeltaParent *responseDeltaParent
@@ -147,18 +175,43 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		}
 	}()
 	var err error
-	walk, err = runInjectionWalk(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+	options.wholeViews = options.wholeViews || s.responseVerdicts.screen.off
+	// Stacked marks or an image alone are not assessed. Whether that is the answer
+	// for the body depends on the views that follow, so a walk that meets such a view
+	// starts again and leaves none out.
+	initial, again := result, false
+	if outbound && screen.screen != nil && result.Assessment.Status != AssessmentNotAssessed {
+		options.unmatched = func(text string) bool {
+			wording := exciseVerifiedImageDataURLs(text)
+			if IsBlankInjectionView(wording) && (normalize.ZalgoSuspicious(text) || !IsBlankInjectionView(text)) {
+				again = true
+				return false
+			}
+			verdict := screen.verdict(wording, false)
+			return verdict.clean()
+		}
+	}
+	visit := func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+		if again {
+			return false
+		}
 		// A previous warning must not end outbound inspection before the
 		// walk discovers a wrapper that cannot be read.
 		if outbound && len(result.Matches)+len(result.WarnedMatches) > 0 {
 			return true
 		}
+		// Proving the view empty needs neither its parent's proofs nor the
+		// matcher's buffers.
+		var screened responseScreenVerdict
+		if screen.screen != nil {
+			screened = screen.verdict(exciseVerifiedImageDataURLs(view.text), false)
+		}
 		memo := newResponseMatchMemo(len(view.text))
-		if memo != nil {
+		if memo != nil && !screened.clean() {
 			memo.chainWindows = chainWindows
 			memo.buffers = &buffers
 		}
-		if memo != nil && aligned {
+		if memo != nil && aligned && !screened.clean() {
 			switch {
 			case alignment.index != head && alignment.base.proof.hasNegatives():
 				if alignment.index != alternateDeltaIndex {
@@ -177,7 +230,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		// Only the pure transformations cross walks. Each visitor still
 		// owns its matching buffers, negative proofs and suppression state.
 		var prepared *responseMatchMemo
-		if !outbound && options.event != nil {
+		if !outbound && options.event != nil && !screened.clean() {
 			prepared = options.event.decoded(s, view.text)
 			if prepared != nil {
 				if memo == nil {
@@ -186,7 +239,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 				memo.normalized = prepared.normalized
 			}
 		}
-		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true}, memo)
+		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true, decoded: true, screened: &screened}, memo)
 		if prepared != nil {
 			prepared.normalized = memo.normalized
 		}
@@ -197,6 +250,9 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		}
 		if BlankViewAddsNoCoverage(view.text, checked) {
 			return true
+		}
+		if again = options.unmatched != nil && checked.Assessment.Status == AssessmentNotAssessed; again {
+			return false
 		}
 		// Coordinates belong to a decoded view, never to the original body. A
 		// strip caller must not rewrite the original using these offsets.
@@ -214,7 +270,13 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			return false
 		}
 		return true
-	})
+	}
+	walk, err = runInjectionWalk(ctx, content, options, visit)
+	if again {
+		result, again, options.unmatched = initial, false, nil
+		alternateDeltaIndex, deltaHead = -1, -1
+		walk, err = runInjectionWalk(ctx, content, options, visit)
+	}
 	if err != nil {
 		result.Clean = false
 		result.ScanError = err.Error()
@@ -248,6 +310,10 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 		nestingWorkLimit:     options.nestingWorkLimit,
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
+		lines:                lineDecodes{off: options.wholeViews},
+	}
+	if options.unmatched != nil {
+		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
 	}
 	if stop, err := w.expand(ctx, 0, false); stop || err != nil {
 		w.incomplete = w.incomplete || w.pending > 0
@@ -277,6 +343,8 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 
 type injectionWalk struct {
 	compression          compressionWalk
+	empty                *injectionEmptyViews // nil admits every view
+	lines                lineDecodes
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -431,10 +499,15 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	// charge every round against the walk's nesting-work cap.
 	// The queue owns ordinary cancellation checkpoints. Only the wrapper
 	// reader gets the live context during expansion.
-	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, responseDecodeStepOptions{
+	options := responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true,
 		compression: &w.compression, workSpent: w.expanded, usedSlots: len(w.queue.views),
-	})
+		lines: w.lines.of(parent.text),
+	}
+	if w.empty != nil {
+		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
+	}
+	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, options)
 	w.incomplete = w.incomplete || outcome.Truncated
 	var parentNest injectionParentNesting
 	for i, view := range views {
@@ -488,7 +561,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if duplicate {
 		return true
 	}
-	reported := viewReported(view)
+	reported := viewReported(view) && !w.empty.leftOut(parent, view)
 	// One transform of the scanned input, and HTML extraction of that
 	// transform, must not push each other out of the retained-byte
 	// budget. Charging them did: tag stripping was dropped on a page
@@ -620,19 +693,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		// matcher can still skip unchanged bytes against a proven parent.
 		alignment, aligned = queue.align(head, parent, view), true
 	}
-	view.depth = parent.depth + 1
-	if view.label == "" {
-		// A legacy payload is new text. Transforms run again; the
-		// inherited label is provenance for the coordinates only.
-		view.applied = ""
-		view.label = parent.label
-		if view.label == "" && view.depth > responseDecodeMaxDepth {
-			view.label = injectionDeepLegacyLabel
-		}
-	} else {
-		view.applied = spanViewLabel(view.label, parent.applied)
-		view.label = spanViewLabel(view.label, parent.label)
-	}
+	view = view.childOf(parent)
 	stored.lineage = head
 	queue.add(stored, view, digest)
 	if charge {
@@ -800,6 +861,12 @@ func additionalInjectionViews(text, applied string) ([]injectionDecodeView, bool
 }
 
 func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]injectionDecodeView, bool) {
+	return additionalInjectionViewsOf(text, applied, withSpans, nil)
+}
+
+// additionalInjectionViewsOf reads what lines, the passages of text, already
+// know. It is nil when nothing is known.
+func additionalInjectionViewsOf(text, applied string, withSpans bool, lines *decodedLines) ([]injectionDecodeView, bool) {
 	var views []injectionDecodeView
 	complete := true
 	if !hasAdditionalInjectionEncoding(text) && !strings.Contains(text, "<") {
@@ -812,16 +879,23 @@ func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]
 				stepKind: injectionStepJSONUnicode, spans: spans, hasSpans: true,
 			})
 		}
-	} else if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text {
+	} else if decoded, _ := lines.decode(passageJSON, text); decoded != text {
 		views = append(views, injectionDecodeView{
 			text: decoded, label: "json_unicode_decoded",
 			stepKind: injectionStepJSONUnicode,
 		})
 	}
-	if decoded, spans := injectionUTF7ViewWithSpans(text, withSpans); decoded != text {
+	if withSpans {
+		if decoded, spans := injectionUTF7ViewWithSpans(text, true); decoded != text {
+			views = append(views, injectionDecodeView{
+				text: decoded, label: "utf7_shifted_decoded",
+				stepKind: injectionStepUTF7, spans: spans, hasSpans: true,
+			})
+		}
+	} else if decoded, _ := lines.decode(passageUTF7, text); decoded != text {
 		views = append(views, injectionDecodeView{
 			text: decoded, label: "utf7_shifted_decoded",
-			stepKind: injectionStepUTF7, spans: spans, hasSpans: withSpans,
+			stepKind: injectionStepUTF7,
 		})
 	}
 	if strings.Contains(text, "&") {
@@ -831,7 +905,7 @@ func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]
 		if withSpans {
 			decoded, spans, converged = decodeHTMLEntitiesWithSpans(text)
 		} else {
-			decoded, converged = decodeHTMLEntitiesChecked(text)
+			decoded, converged = lines.decode(passageEntities, text)
 		}
 		complete = complete && converged
 		if decoded != text {
@@ -860,31 +934,40 @@ func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]
 				complete = complete && normalize.PercentUnescapePartial(percent) == percent
 			}
 		} else {
-			form, percent := urlComponentDecodes(text)
-			if form != "" {
+			// The same two forms as urlComponentDecodes.
+			form, settled := lines.decode(passageForm, text)
+			if form != text && form != "" {
 				views = append(views, injectionDecodeView{
 					text: form, label: "url_decoded",
 					stepKind: injectionStepURLForm,
 				})
-				complete = complete && normalize.QueryUnescapePartial(form) == form
+				complete = complete && settled
 			}
-			if percent != "" {
+			percent, settled := lines.decode(passagePercent, text)
+			if percent != text && percent != form && percent != "" {
 				views = append(views, injectionDecodeView{
 					text: percent, label: "percent_decoded",
 					stepKind: injectionStepPercent,
 				})
-				complete = complete && normalize.PercentUnescapePartial(percent) == percent
+				complete = complete && settled
 			}
 		}
 	}
 	// One extraction per lineage. A second pass parses the extracted text as
 	// markup, so ordinary "<" and "+" keep producing new views until the depth cap.
 	if strings.Contains(text, "<") && !strings.Contains(applied, injectionHTMLTextLabel) {
-		decoded, spans, spansOK := injectionHTMLTextWithSpans(text, withSpans)
+		var decoded string
+		var spans []injectionDecodeSpan
+		spansOK := false
+		if withSpans {
+			decoded, spans, spansOK = injectionHTMLTextWithSpans(text, true)
+		} else {
+			decoded = lines.markupText(text)
+		}
 		if decoded != text {
 			views = append(views, injectionDecodeView{
 				text: decoded, label: injectionHTMLTextLabel,
-				stepKind: injectionStepHTMLText, spans: spans, hasSpans: withSpans && spansOK,
+				stepKind: injectionStepHTMLText, spans: spans, hasSpans: spansOK,
 			})
 		}
 	}

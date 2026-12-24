@@ -61,13 +61,14 @@ type responseChainBound struct {
 	extra          *syntax.Regexp
 	allowed        asciiByteSet
 	shape          responseChainGapShape
+	reach          *responseReach // what the part consumes, for one place
 }
 
 func responseChainTreeBound(tree *syntax.Regexp) responseChainBound {
 	general, ok := responseRegexpWidth(tree)
 	barriers := responseRepeatBarriers(tree)
 	allowed := asciiByteSet{^barriers[0], ^barriers[1]}
-	bound := responseChainBound{minimum: shapeMinLen(tree), allowed: allowed, shape: responseChainGapShapeFor(tree)}
+	bound := responseChainBound{minimum: shapeMinLen(tree), allowed: allowed, shape: responseChainGapShapeFor(tree), reach: newResponseReach(tree)}
 	if ok {
 		bound.general = general
 		bound.ascii, _ = responseRegexpWidthForBytes(tree, 1)
@@ -84,6 +85,7 @@ func (b responseChainBound) plus(c responseChainBound) responseChainBound {
 		general: responseWindowWidth{b.general.fixed + c.general.fixed, b.general.runs + c.general.runs},
 		extra:   responseChainExtra(syntax.OpConcat, b.extra, c.extra),
 		shape:   b.shape.plus(c.shape),
+		reach:   b.reach.then(c.reach),
 		allowed: asciiByteSet{b.allowed[0] | c.allowed[0], b.allowed[1] | c.allowed[1]},
 	}
 }
@@ -95,6 +97,7 @@ func (b responseChainBound) union(c responseChainBound) responseChainBound {
 		general: responseWindowWidth{max(b.general.fixed, c.general.fixed), max(b.general.runs, c.general.runs)},
 		extra:   responseChainExtra(syntax.OpAlternate, b.extra, c.extra),
 		shape:   responseChainGapShape{opaque: true},
+		reach:   b.reach.or(c.reach),
 		allowed: asciiByteSet{b.allowed[0] | c.allowed[0], b.allowed[1] | c.allowed[1]},
 	}
 }
@@ -308,6 +311,7 @@ func responseChainLeadingChoice(paths [][]responseChainPart) []responseChainPart
 		if at == len(path) {
 			return nil
 		}
+		at, head = responseChainStrongerLead(path, at, head)
 		lead := path[at]
 		first.literals = append(first.literals, lead.literals...)
 		if len(first.literals) > responseChainMaxChoices {
@@ -332,6 +336,35 @@ func responseChainLeadingChoice(paths [][]responseChainPart) []responseChainPart
 		parts = append(parts, responseChainPart{width: rest})
 	}
 	return parts
+}
+
+// responseChainStrongerLead moves a choice from a literal of a character or two
+// to a longer one shortly after it. Any compulsory literal can stand for its
+// path as long as head, the text in front of it, is counted.
+func responseChainStrongerLead(path []responseChainPart, at int, head responseChainBound) (int, responseChainBound) {
+	const weak, near = 2, 16
+	if responseChainShortest(path[at].literals) > weak {
+		return at, head
+	}
+	front := head
+	for i := at + 1; i < len(path); i++ {
+		front = front.plus(path[i-1].width)
+		if front.extra != nil || front.general.runs > 0 || front.general.fixed > near {
+			break
+		}
+		if len(path[i].literals) > 0 && responseChainShortest(path[i].literals) > weak {
+			return i, front
+		}
+	}
+	return at, head
+}
+
+func responseChainShortest(literals []responseChainLiteral) int {
+	shortest := len(literals[0].text)
+	for _, literal := range literals[1:] {
+		shortest = min(shortest, len(literal.text))
+	}
+	return shortest
 }
 
 // The shared automaton ignores ASCII case. Preserve non-ASCII simple-fold
@@ -550,6 +583,15 @@ type responseChainScratch struct {
 	current, next []responseChainHit
 	windows       []regexpWindowRange
 	folded        []byte
+	reach         *responseReachWalk
+}
+
+// reachWalk returns the walk over text. Patterns share the runs it has found.
+func (s *responseChainScratch) reachWalk(text string) *responseReachWalk {
+	if s.reach == nil || s.reach.text != text {
+		s.reach = newResponseReachWalk(text)
+	}
+	return s.reach
 }
 
 // One responseMatchMemo borrows these buffers at a time. Its literal
@@ -635,7 +677,9 @@ func (b responseChainBranch) completeStages(view *matchingView) ([]responseChain
 			gap = responseChainBound{}
 		}
 	}
-	result.suffix = result.suffix.plus(gap)
+	// The dropped stages stand between the last kept one and the suffix. A
+	// reach and a gap shape depend on the order of what they are made of.
+	result.suffix = gap.plus(result.suffix)
 	return stages, result, len(stages) > 0
 }
 
@@ -655,6 +699,7 @@ func (b responseChainBranch) candidates(view *matchingView, maxRun int, scratch 
 		next = responseChainListHits(tail.lists, next)
 	}
 	responseChainMaxEnds(next)
+	reach := scratch.reachWalk(view.text)
 	current := scratch.current[:0]
 	defer func() {
 		scratch.next, scratch.current = next, current
@@ -667,9 +712,21 @@ func (b responseChainBranch) candidates(view *matchingView, maxRun int, scratch 
 		}
 		current = current[:0]
 		hits := stages[i].hits(view)
+		var before responseChainBefore
+		if i > 0 {
+			within, ok := stages[i].gap.maximum(view, maxRun)
+			if !ok {
+				within = len(view.text)
+			}
+			before = newResponseChainBefore(stages[i-1].hits(view), hits, within)
+		}
 		for _, list := range hits.lists {
 			first := 0
+			before.restart()
 			for _, at := range list.starts {
+				if !before.reaches(at) {
+					continue
+				}
 				end := at + list.width
 				minimum := min(len(view.text)+1, end+gap.minimum)
 				for first < len(next) && next[first].start < minimum {
@@ -680,6 +737,9 @@ func (b responseChainBranch) candidates(view *matchingView, maxRun int, scratch 
 				}
 				upper := min(next[len(next)-1].start, end+maximum)
 				upper = gap.end(view.text, end, upper)
+				if near, known := reach.end(gap.reach, end, upper); known {
+					upper = near
+				}
 				if next[first].start <= upper {
 					last := first + sort.Search(len(next)-first, func(j int) bool { return next[first+j].start > upper }) - 1
 					current = append(current, responseChainHit{at, next[last].end})
@@ -697,6 +757,48 @@ func (b responseChainBranch) candidates(view *matchingView, maxRun int, scratch 
 	}
 	result.hits = next
 	return result, true
+}
+
+// responseChainBefore drops hits no hit of the stage before them can lead to.
+// A pattern often pairs a rare word with a very common one, and only the common
+// words near a rare one are worth following. It drops nothing when the earlier
+// stage is not much rarer.
+type responseChainBefore struct {
+	lists  []responseChainHitList
+	within int
+	next   [responseChainBeforeLists]int // by list, the first start not before the hit
+}
+
+const responseChainBeforeLists = 16
+
+func newResponseChainBefore(earlier, hits responseChainStageHits, within int) responseChainBefore {
+	if len(earlier.lists) > responseChainBeforeLists || 4*earlier.count() >= hits.count() {
+		return responseChainBefore{}
+	}
+	return responseChainBefore{lists: earlier.lists, within: within}
+}
+
+func (h responseChainStageHits) count() int {
+	count := 0
+	for _, list := range h.lists {
+		count += len(list.starts)
+	}
+	return count
+}
+
+// restart prepares for another ascending list of hits.
+func (b *responseChainBefore) restart() { b.next = [responseChainBeforeLists]int{} }
+
+func (b *responseChainBefore) reaches(at int) bool {
+	for i, list := range b.lists {
+		for b.next[i] < len(list.starts) && list.starts[b.next[i]] < at {
+			b.next[i]++
+		}
+		if last := b.next[i] - 1; last >= 0 && list.starts[last]+list.width+b.within >= at {
+			return true
+		}
+	}
+	return len(b.lists) == 0
 }
 
 func sortResponseChainHits(hits []responseChainHit) {
@@ -746,6 +848,8 @@ func responseChainWordBoundary(text string, at int) bool {
 
 func (p *responseLiteralChain) ranges(view *matchingView, maxRun int, delta *responseDeltaView, scratch *responseChainScratch) ([]regexpWindowRange, bool) {
 	windows := scratch.windows[:0]
+	reach := scratch.reachWalk(view.text)
+	reach.left = reach.allowance
 	defer func() {
 		if cap(windows) <= responseMatchingMaxHits {
 			scratch.windows = windows[:0]
@@ -763,19 +867,29 @@ func (p *responseLiteralChain) ranges(view *matchingView, maxRun int, delta *res
 		suffix, suffixOK := candidates.suffix.maximum(view, maxRun)
 		if !prefixOK || !suffixOK {
 			width, bounded := p.width.maximum(view, maxRun)
-			if !bounded {
+			switch {
+			case bounded:
+				if !prefixOK {
+					prefix = width
+				}
+				if !suffixOK {
+					suffix, suffixOK = width, true
+				}
+			case !prefixOK:
 				return nil, false
-			}
-			if !prefixOK {
-				prefix = width
-			}
-			if !suffixOK {
-				suffix = width
+			default:
+				// Only the reach from each hit can bound the suffix.
+				suffix = len(view.text)
 			}
 		}
 		for _, hit := range candidates.hits {
 			start := candidates.prefix.start(view.text, hit.start, max(0, hit.start-prefix))
 			end := candidates.suffix.end(view.text, hit.end, min(len(view.text), hit.end+suffix))
+			if near, known := reach.end(candidates.suffix.reach, hit.end, end); known {
+				end = near
+			} else if !suffixOK {
+				return nil, false
+			}
 			if delta == nil || delta.responseChainTouchesEdit(start, end) {
 				// Stop before a many-branch pattern can collect an unbounded
 				// candidate list; the caller then runs the full matcher.
