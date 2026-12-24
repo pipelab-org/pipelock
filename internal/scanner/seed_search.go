@@ -76,7 +76,7 @@ func (s *seedSearch) add(text, encoded, viewLabel string) {
 		),
 		// Distinct phrases need distinct identities, or drop accounting
 		// collapses two phrases into one finding.
-		valueIdentity:    sha256.Sum256([]byte(text[span.Start:span.End])),
+		valueIdentity:    sum256String(text[span.Start:span.End]),
 		hasValueIdentity: true,
 	}
 }
