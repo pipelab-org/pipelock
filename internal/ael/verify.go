@@ -37,6 +37,7 @@ type VerifiedHead struct {
 	FinalSeq    uint64
 	FinalHash   string
 	RecordCount uint64
+	Closed      bool // The last record is the signed close.
 }
 
 // VerifyRun reads one native AEL run with constant memory and requires its
@@ -52,6 +53,11 @@ func VerifyRun(recorderDir, run, signerHex string) (VerifiedHead, error) {
 func VerifyPresentRun(recorderDir, run, signerHex string) (VerifiedHead, error) {
 	return verifyRun(recorderDir, run, signerHex, false)
 }
+
+// ErrNoSignedClose means every complete record present verified, but the run was
+// required to end with a signed close and does not. An unfinished final line, as
+// a crash during the close leaves, counts as no close.
+var ErrNoSignedClose = errors.New("native AEL run has no signed close")
 
 // VerifyRunWithOptions preserves the complete/present run contracts while
 // reporting authenticated records and checking ceremony cancellation.
@@ -122,8 +128,8 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		if errors.Is(readErr, io.EOF) && len(line) == 0 {
 			break
 		}
-		if errors.Is(readErr, io.EOF) && !requireClose && !closed {
-			break // A live write may leave only its final line incomplete.
+		if errors.Is(readErr, io.EOF) && !closed {
+			break // A live or interrupted write may leave only its final line incomplete.
 		}
 		if readErr != nil || len(line) == 0 || line[len(line)-1] != '\n' || len(line) > maxVerifyRecordBytes {
 			return VerifiedHead{}, errors.New("native AEL stream has torn or oversized line")
@@ -139,9 +145,6 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		}
 		prev, count, closed = next.prev, next.count, next.closed
 	}
-	if requireClose && (!closed || count < 2) {
-		return VerifiedHead{}, errors.New("native AEL run has no signed close")
-	}
 	after, err := stat(f)
 	if err == nil && after.Size() > maxVerifyStreamBytes {
 		return VerifiedHead{}, ErrStreamTooLarge
@@ -149,11 +152,14 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 	if err != nil || !os.SameFile(before, after) || before.Size() != after.Size() || !before.ModTime().Equal(after.ModTime()) {
 		return VerifiedHead{}, errors.New("native AEL stream changed during verification")
 	}
+	if requireClose && (!closed || count < 2) {
+		return VerifiedHead{}, ErrNoSignedClose
+	}
 	finalSeq := uint64(0)
 	if count > 0 {
 		finalSeq = count - 1
 	}
-	return VerifiedHead{FinalSeq: finalSeq, FinalHash: prev, RecordCount: count}, nil
+	return VerifiedHead{FinalSeq: finalSeq, FinalHash: prev, RecordCount: count, Closed: closed}, nil
 }
 
 // verifyRunRecord checks one complete physical stream line and advances the
