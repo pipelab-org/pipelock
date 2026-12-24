@@ -1598,6 +1598,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 		return false
 	}
+	// Watch before the check, so no cut can fall between the two.
+	cuts := newSessionCuts(adaptiveScopeForHost(r.URL.Hostname()))
+	defer cuts.stop()
+	cuts.watch(sr.recorder, forwardAirlockSess, p.airlockSessionForIdentity(cfg, agent, clientIP, id.Auth))
 	if denyForwardAirlock() {
 		return
 	}
@@ -3009,7 +3013,18 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if forwardTaint.Result.Reason == session.TaintTrustOverrideAfterHostile {
 		p.logger.LogTaintDecision(actx, forwardTaint.auditDecision())
 	}
-	resp, err := evidence.do(replay.forwardClient(p.client), outReq)
+	responseCtx, stopResponse := context.WithCancelCause(outReq.Context())
+	defer func() {
+		outcomeReason = lockdownOutcomeReason(responseCtx, outcomeReason)
+		stopResponse(nil)
+	}()
+	outReq = outReq.WithContext(responseCtx)
+	// Eviction or a manager replacement may have moved the lookup since admission.
+	cuts.watch(p.airlockSessionForIdentity(cfg, agent, clientIP, id.Auth))
+	defer p.guardLongResponse(responseCtx, p.client.Timeout, clientIP, cuts, stopResponse)()
+	answered := limitUntilHeaders(p.client.Timeout, stopResponse)
+	resp, err := evidence.do(replay.forwardClient(boundBodyStall(p.client)), outReq)
+	answered()
 	p.confirmObservedEffect(r.Context(), forwardAllowReceipt, upstreamEffect, resp != nil)
 	if resp != nil {
 		refusalBoundary = boundaryDownstreamDelivery
