@@ -330,17 +330,19 @@ func TestReassemblyReplayLookupComparesRegisteredDigest(t *testing.T) {
 // replay its own bytes, and an out-of-order segment falls back to a full search.
 func TestReassemblySegmentObserveForwardCursor(t *testing.T) {
 	memo := &decodingMemo{reassemblyPlan: reassemblyMarkerPlan(t), reassemblyDeferred: true}
-	text := "alpha/beta/alpha/gamma"
+	// Segments must reach the terminal minimum to get a descriptor.
+	text := "alpha-alpha-alpha/beta-beta-beta-b/alpha-alpha-alpha/gamma-gamma-gamma"
+	alpha, beta, gamma := text[:17], text[18:34], text[53:]
 	root := memo.addReplayPayload(text, &assembledPayload{literal: text})
 	source := assembledSegmentSource{memo: memo, text: text, replay: root, kind: assembledTextView}
-	for i, seg := range []string{"alpha", "beta", "alpha", "gamma", "beta"} {
+	for i, seg := range []string{alpha, beta, alpha, gamma, beta} {
 		source.observe(seg)
-		want := []int{5, 10, 16, 22, 10}[i]
+		want := []int{17, 34, 52, 70, 34}[i]
 		if source.cursor != want {
 			t.Fatalf("segment %d cursor=%d want=%d", i, source.cursor, want)
 		}
 	}
-	for _, seg := range []string{"alpha", "beta", "gamma"} {
+	for _, seg := range []string{alpha, beta, gamma} {
 		payload := memo.replayPayload(seg)
 		if payload == nil {
 			t.Fatalf("segment %q not registered", seg)

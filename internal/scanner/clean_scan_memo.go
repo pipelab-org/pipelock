@@ -390,6 +390,9 @@ type cleanInjectionField struct {
 // scanned completely for the same scope, with no finding of any kind, is
 // answered without rescanning.
 func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string) ResponseScanResult {
+	if LargeOpaqueField(text) {
+		return s.scanOpaqueFieldForInjection(ctx, text)
+	}
 	scope, ok := cleanScanContext(ctx)
 	if !ok || (scope.body != nil && (scope.body.owner != s || len(text) > bodyFieldBytes)) {
 		return s.ScanResponseOutbound(ctx, text)
