@@ -36,8 +36,7 @@ func ResolveReceivedValues(line []byte, method string, v jsonrpc.ScanVerdict, sc
 	if IsA2AMethod(method) || isAgentCardResultShape(line) || isToolsListResponse(line) || bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) {
 		return "", nil
 	}
-	if v.Error != "" || len(v.Matches)+len(v.Unscanned)+len(v.ToolFindings)+len(v.TaintFindingKinds) != 0 ||
-		(opts.Context != nil && opts.Context.Err() != nil) {
+	if v.Error != "" || len(v.Matches)+len(v.Unscanned)+len(v.ToolFindings)+len(v.TaintFindingKinds) != 0 {
 		return "", nil
 	}
 	removable, publicOnly := sc.ReceivedValuesRemovable(v.DLPMatches)
@@ -46,17 +45,23 @@ func ResolveReceivedValues(line []byte, method string, v jsonrpc.ScanVerdict, sc
 	}
 	// Removing only the public identifiers leaves any card or JWT in place for
 	// the scan to find, so delivering the original can't carry one along.
-	if publicOnly && cleanWithout(line, sc, opts, scanner.ReceivedPublic) {
+	if publicOnly && cleanWithout(line, sc, opts, scanner.ReceivedPublic) && !requestCanceled(opts) {
 		return config.ActionWarn, line
 	}
 	if sc.ResponseAction() != config.ActionStrip || !cleanWithout(line, sc, opts, scanner.ReceivedPublic|scanner.ReceivedSensitive) {
 		return "", nil
 	}
 	kept, err := removeReceivedValues(line, sc, scanner.ReceivedSensitive)
-	if err != nil || bytes.Equal(kept, line) || !onlyPublicFindings(kept, sc, opts) {
+	if err != nil || bytes.Equal(kept, line) || !onlyPublicFindings(kept, sc, opts) || requestCanceled(opts) {
 		return "", nil
 	}
 	return config.ActionStrip, kept
+}
+
+// requestCanceled is read after the scans, which detach cancellation, so a
+// request canceled while they ran keeps its refusal.
+func requestCanceled(opts ResponseScanOptions) bool {
+	return opts.Context != nil && opts.Context.Err() != nil
 }
 
 // onlyPublicFindings scans the message about to be delivered, which still holds

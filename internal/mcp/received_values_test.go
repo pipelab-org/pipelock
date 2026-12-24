@@ -387,3 +387,30 @@ func TestReceivedValuesFollowSessionLevel(t *testing.T) {
 		})
 	}
 }
+
+// rvCancelDuringScan cancels its request the first time a scan reads the context.
+type rvCancelDuringScan struct {
+	context.Context
+	cancel context.CancelFunc
+}
+
+func (c rvCancelDuringScan) Value(key any) any {
+	c.cancel()
+	return c.Context.Value(key)
+}
+
+func TestReceivedValuesCanceledDuringScanStaysRefused(t *testing.T) {
+	sc := testScannerWithAction(t, config.ActionStrip)
+	for name, text := range map[string]string{"client ID": rvClientID, "token": rvJWT} {
+		line := []byte(makeResponse(1, text))
+		verdict := ScanResponse(line, sc)
+		ctx, cancel := context.WithCancel(t.Context())
+		action, out := ResolveReceivedValues(line, "", verdict, sc, ResponseScanOptions{Context: rvCancelDuringScan{ctx, cancel}})
+		if ctx.Err() == nil {
+			t.Fatalf("%s: control: the scan never read the context", name)
+		}
+		if action != "" || out != nil {
+			t.Errorf("%s: canceled request resolved to %q", name, action)
+		}
+	}
+}
