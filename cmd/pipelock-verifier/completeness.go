@@ -51,10 +51,10 @@ Exit-code contract:
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			opts.sessionExplicit = cmd.Flags().Changed("session")
 			return runCompleteness(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 	cmd.Flags().StringVar(&opts.signerKey, "key", "", "expected signer public key (hex, public-key text, or file path)")

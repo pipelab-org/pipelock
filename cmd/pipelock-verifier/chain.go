@@ -131,7 +131,7 @@ Results with accepted gaps may also exit 0. Invalid evidence exits 1.`,
 		},
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			opts.sessionExplicit = cmd.Flags().Changed("session")
 			paths := args
 			var dir string
@@ -174,7 +174,7 @@ Results with accepted gaps may also exit 0. Invalid evidence exits 1.`,
 				opts.expectFinalSeq = &opts.expectSeq
 			}
 			return runChain(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 

@@ -22,6 +22,9 @@ When building with plain "go build", default values are shown.`,
 		Args: cobra.NoArgs,
 		Run: func(cmd *cobra.Command, _ []string) {
 			cmd.Printf("pipelock version %s\n", cliutil.Version)
+			if cliutil.IsPreviewVersion(cliutil.Version) {
+				cmd.Println("  channel: Preview (a test build, not a Stable release; it may change or break)")
+			}
 			cmd.Printf("  build date: %s\n", cliutil.BuildDate)
 			cmd.Printf("  git commit: %s\n", cliutil.GitCommit)
 			cmd.Printf("  go version: %s\n", cliutil.GoVersion)

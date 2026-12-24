@@ -89,12 +89,12 @@ Otherwise the verdict is VALID PREFIX, END UNPROVEN with exit 3.
 		Args:          exactOneArg,
 		SilenceUsage:  true,
 		SilenceErrors: true,
-		RunE: func(cmd *cobra.Command, args []string) error {
+		RunE: cliutil.WithOperatorPaths(func(cmd *cobra.Command, args []string) error {
 			if cmd.Flags().Changed("expect-seq") {
 				opts.expectFinalSeq = &opts.expectSeq
 			}
 			return runAARP(cmd.OutOrStdout(), cmd.ErrOrStderr(), args[0], opts)
-		},
+		}),
 	}
 	cmd.SetFlagErrorFunc(usageFlagError)
 
