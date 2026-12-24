@@ -41,6 +41,8 @@ const (
 	wsEgressEvidenceSession    = "egress-ws"
 	httpEgressEvidenceSession  = "egress-http"
 	egressWriteTimeout         = 30 * time.Second
+	egressAppendLockWait       = 25 * time.Second // within egressWriteTimeout
+	egressBestEffortLockWait   = 5 * time.Second
 	egressDrainTimeout         = 5 * time.Second
 	egressCloseTimeout         = 5 * time.Second
 	egressMaxDecisions         = 10000
@@ -587,6 +589,7 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		SignCheckpoints:   m.signCheckpoints,
 		MaxEntriesPerFile: m.maxEntries,
 		FileMode:          m.fileMode,
+		AppendLockWait:    egressLockWait(cfg.FlightRecorder.RequireReceipts),
 	}
 	rec, err := recorder.NewWithScanner(recCfg, sc, m.privKey)
 	if err != nil {
@@ -696,6 +699,17 @@ func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
 	case <-idle:
 	case <-deadline:
 	}
+}
+
+// egressLockWait is how long one record may wait while another writer holds the
+// evidence directory's append lock. A lost record ends the run, so a stalled disk
+// must not cost one after a second. When receipts are optional the request
+// waits less.
+func egressLockWait(required bool) time.Duration {
+	if required {
+		return egressAppendLockWait
+	}
+	return egressBestEffortLockWait
 }
 
 // reportEgressWriterFault tells the operator that a run stopped accepting
