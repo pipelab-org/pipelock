@@ -650,12 +650,13 @@ func runCodexInstall(cmd *cobra.Command, dryRun bool, configFile, codexPathOverr
 		}
 	}
 	for _, p := range restores {
+		lostSandbox := native.noteSandbox(p.Server, p.Original.Args)
 		if err := applyCodexUnwrap(cmd, codexBin, p, dryRun); err != nil {
 			native.reportCommitted(cmd)
 			return err
 		}
 		if !dryRun {
-			native.committed = append(native.committed, strconv.Quote(p.Server))
+			native.committed = append(native.committed, restoredServer{entry: strconv.Quote(p.Server), unsandboxed: lostSandbox})
 		}
 	}
 	wrapped, skipped := 0, 0

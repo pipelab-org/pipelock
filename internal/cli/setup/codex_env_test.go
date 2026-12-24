@@ -384,7 +384,7 @@ func TestCodexFailedRollbackKeepsOriginalConfig(t *testing.T) {
 				if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
 					t.Fatal(err)
 				}
-				writeShellScript(t, bin, fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\n[ \"$2\" = add ] || exec sh -c ': > %s'\n%s\n", log, path, add))
+				writeShellScript(t, bin, fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\n[ \"$2\" = add ] || { : > %q; exit; }\n%s\n", log, path, add))
 			}
 			copies := func() []string {
 				t.Helper()

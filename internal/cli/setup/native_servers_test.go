@@ -663,3 +663,168 @@ func TestSkipServerNamesLostSandbox(t *testing.T) {
 		})
 	}
 }
+
+// Every installer says so, whatever shape its wrapper takes, and a config that
+// no longer loads doesn't stop the server going native.
+func TestEveryInstallerNamesLostSandbox(t *testing.T) {
+	const lost = `Server "docs" also loses the sandbox`
+	for _, tc := range []struct {
+		name, file, contents string
+		cmd                  func() *cobra.Command
+	}{
+		{"cline", ".cline/mcp.json", `{"mcpServers":{"docs":{"command":"docs-server"}}}`, ClineCmd},
+		{"continue", ".continue/config.yaml", "mcpServers:\n  - name: docs\n    command: docs-server\n", ContinueCmd},
+		{"jetbrains", ".junie/mcp/mcp.json", `{"mcpServers":{"docs":{"command":"docs-server"}}}`, JetbrainsCmd},
+		{"opencode", ".config/opencode/opencode.json", `{"mcp":{"docs":{"type":"local","command":["docs-server"]}}}`, OpenCodeCmd},
+		{"vscode", ".vscode/mcp.json", `{"servers":{"docs":{"type":"stdio","command":"docs-server"}}}`, VscodeCmd},
+		{"zed", ".zed/settings.json", `{"context_servers":{"docs":{"command":"docs-server"}}}`, ZedCmd},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := isolateHome(t)
+			t.Setenv("USERPROFILE", home) // Windows
+			t.Setenv("OPENCODE_CONFIG", "")
+			t.Chdir(home)
+			path := filepath.Join(home, filepath.FromSlash(tc.file))
+			if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			write := func(path string, contents []byte) {
+				t.Helper()
+				if err := os.WriteFile(path, contents, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			read := func() []byte {
+				t.Helper()
+				data, err := os.ReadFile(filepath.Clean(path))
+				if err != nil {
+					t.Fatal(err)
+				}
+				return data
+			}
+			install := func(args ...string) string {
+				t.Helper()
+				out, err := runInstall(tc.cmd(), append([]string{"install"}, args...)...)
+				if err != nil {
+					t.Fatalf("%v: %v\n%s", args, err, out)
+				}
+				return out
+			}
+			config := filepath.Join(home, "pipelock.yaml")
+			write(config, []byte("sandbox:\n  enabled: true\n"))
+			write(path, []byte(tc.contents))
+			install("--config", config)
+			wrapped := read()
+			for _, args := range [][]string{{"--skip-server", "docs", "--dry-run"}, {"--skip-server", "docs"}} {
+				if out := install(args...); !strings.Contains(out, lost) {
+					t.Errorf("%v: output is missing %q:\n%s", args, lost, out)
+				}
+			}
+			native := read()
+
+			write(path, wrapped)
+			if err := os.Remove(config); err != nil {
+				t.Fatal(err)
+			}
+			if out := install("--skip-server", "docs"); strings.Contains(out, lost) {
+				t.Errorf("a wrapper whose config is gone ran no sandbox:\n%s", out)
+			}
+			if got := read(); !bytes.Equal(got, native) || bytes.Contains(got, []byte("proxy")) {
+				t.Errorf("server not restored:\n%s", got)
+			}
+		})
+	}
+	t.Run("codex", func(t *testing.T) {
+		config := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(config, []byte("sandbox:\n  enabled: true\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		codexBin, _ := fakeCodex(t, fmt.Sprintf(`[{"name":"docs","enabled":true,"transport":{"type":"stdio","command":"/usr/local/bin/pipelock","args":["mcp","proxy","--config",%q,"--","docs-server"]}}]`, config))
+		for _, extra := range [][]string{{"--dry-run"}, nil} {
+			args := append([]string{"codex", "install", "--codex-path", codexBin, "--skip-server", "docs"}, extra...)
+			if out, err := runInstall(newCodexTestRoot(), args...); err != nil || !strings.Contains(out, lost) {
+				t.Errorf("%v: err %v, output is missing %q:\n%s", args, err, lost, out)
+			}
+		}
+	})
+}
+
+// When a later file fails, only a server already written is named, along with
+// the sandbox it lost.
+func TestFailedInstallNamesLostSandbox(t *testing.T) {
+	for _, tc := range []struct {
+		name, first, second string
+		contents            string
+		cmd                 func() *cobra.Command
+	}{
+		{"continue", ".continue/config.yaml", ".continue/mcpServers/local.yaml", "mcpServers:\n  - name: %s\n    command: server\n", ContinueCmd},
+		{"zed", ".zed/settings.json", "", `{"context_servers":{%q:{"command":"server"}}}`, ZedCmd},
+	} {
+		for _, blocked := range []string{"first", "second"} {
+			t.Run(tc.name+" "+blocked+" file fails", func(t *testing.T) {
+				home := isolateHome(t)
+				project := t.TempDir()
+				t.Chdir(project)
+				files := []string{filepath.Join(home, filepath.FromSlash(tc.first)), filepath.Join(home, filepath.FromSlash(tc.second))}
+				if tc.second == "" {
+					candidates, err := zedDefaultCandidates()
+					if err != nil {
+						t.Fatal(err)
+					}
+					i := slices.IndexFunc(candidates, func(p string) bool { return strings.HasPrefix(p, home) })
+					if i < 0 {
+						t.Skipf("no candidate under %s: %v", home, candidates)
+					}
+					files = []string{filepath.Join(project, filepath.FromSlash(tc.first)), candidates[i]}
+				}
+				for i, name := range []string{"docs", "local"} {
+					if err := os.MkdirAll(filepath.Dir(files[i]), 0o750); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(files[i], fmt.Appendf(nil, tc.contents, name), 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				config := filepath.Join(home, "pipelock.yaml")
+				if err := os.WriteFile(config, []byte("sandbox:\n  enabled: true\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if out, err := runInstall(tc.cmd(), "install", "--config", config); err != nil {
+					t.Fatalf("%v\n%s", err, out)
+				}
+				target := files[0]
+				if blocked == "second" {
+					target = files[1]
+				}
+				// A folder in the backup's place makes the file fail.
+				if err := os.RemoveAll(target + ".bak"); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.MkdirAll(filepath.Join(target+".bak", "x"), 0o750); err != nil {
+					t.Fatal(err)
+				}
+				out, err := runInstall(tc.cmd(), "install", "--skip-server", "docs", "--skip-server", "local")
+				if err == nil {
+					t.Fatalf("install succeeded:\n%s", out)
+				}
+				for _, notice := range []string{`Before the error, server "docs" in `, `Server "docs" in ` + files[0] + " also loses the sandbox"} {
+					if strings.Contains(out, notice) != (blocked == "second") {
+						t.Errorf("%q shown = %t:\n%s", notice, strings.Contains(out, notice), out)
+					}
+				}
+				if strings.Contains(out, `"local"`) {
+					t.Errorf("a server that wasn't written is named:\n%s", out)
+				}
+			})
+		}
+	}
+}
+
+func runInstall(cmd *cobra.Command, args ...string) (string, error) {
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs(args)
+	err := cmd.Execute()
+	return out.String(), err
+}

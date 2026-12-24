@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 
 	"github.com/spf13/cobra"
 )
@@ -393,13 +394,16 @@ type zedTarget struct {
 
 func installZedPath(cmd *cobra.Command, file zedTarget, exe, configFile string, dryRun bool, native *nativeServers) error {
 	targetPath, cfg, existingData := file.path, file.config, file.data
-	var restoring []string
+	var restoring []restoredServer
 	for name, server := range cfg.Servers {
 		if native.skip(name) && isRestorableWrapper(server) {
-			restoring = append(restoring, fmt.Sprintf("%q in %s", name, targetPath))
+			restoring = append(restoring, restoredServer{
+				entry:       fmt.Sprintf("%q in %s", name, targetPath),
+				unsandboxed: argsSandboxed(wrapperArgs(server)),
+			})
 		}
 	}
-	slices.Sort(restoring)
+	slices.SortFunc(restoring, func(a, b restoredServer) int { return strings.Compare(a.entry, b.entry) })
 	nativeCleanup, restoredNative, err := restoreNamedServers(native, cfg.Servers, targetPath, unwrapVscodeServer)
 	if err != nil {
 		return err

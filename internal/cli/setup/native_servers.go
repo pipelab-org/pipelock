@@ -24,8 +24,14 @@ type nativeServers struct {
 	requested     map[string]bool
 	available     map[string]bool
 	wrappedRemote bool
-	committed     []string // servers already restored, for a later failure to name
+	committed     []restoredServer // already written, for a later failure to name
 	unsandboxed   map[string]bool
+}
+
+// restoredServer is one server a file leaves native.
+type restoredServer struct {
+	entry       string
+	unsandboxed bool // its wrapper ran it in Pipelock's sandbox
 }
 
 func newNativeServers(cmd *cobra.Command) *nativeServers {
@@ -66,8 +72,11 @@ func (s *nativeServers) validate() error {
 
 // reportCommitted names what already changed when a later step failed.
 func (s *nativeServers) reportCommitted(cmd *cobra.Command) {
-	for _, entry := range s.committed {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Before the error, server %s was left native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", entry)
+	for _, restored := range s.committed {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Before the error, server %s was left native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", restored.entry)
+		if restored.unsandboxed {
+			reportLostSandbox(cmd, restored.entry)
+		}
 	}
 }
 
@@ -79,12 +88,26 @@ func (s *nativeServers) report(cmd *cobra.Command, dryRun bool) {
 			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Server %q left native. Pipelock does not scan its MCP traffic unless the client routes it through the proxy.\n", name)
 		}
 		if s.unsandboxed[name] {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Server %q also loses the sandbox its wrapper ran it in.\n", name)
+			reportLostSandbox(cmd, fmt.Sprintf("%q", name))
 		}
 	}
 	if s.wrappedRemote {
 		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "If a remote server uses the client's own sign-in, rerun install with --%s NAME.\n", skipServerFlag)
 	}
+}
+
+func reportLostSandbox(cmd *cobra.Command, entry string) {
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Server %s also loses the sandbox its wrapper ran it in.\n", entry)
+}
+
+// noteSandbox records a restored server whose wrapper, started with args, ran
+// it in Pipelock's sandbox.
+func (s *nativeServers) noteSandbox(name string, args []string) bool {
+	lost := argsSandboxed(args)
+	if lost {
+		s.unsandboxed[name] = true
+	}
+	return lost
 }
 
 type nativeServerUnwrap func(map[string]interface{}, string, string) (map[string]interface{}, *sidecarOp, error)
@@ -107,9 +130,7 @@ func restoreNamedServers(s *nativeServers, servers map[string]map[string]interfa
 		if err != nil {
 			return nil, false, fmt.Errorf("restoring server %q: %w", name, err)
 		}
-		if wrapperSandboxed(server) {
-			s.unsandboxed[name] = true
-		}
+		s.noteSandbox(name, wrapperArgs(server))
 		servers[name] = restored
 		changed = true
 		if op != nil {
@@ -119,11 +140,19 @@ func restoreNamedServers(s *nativeServers, servers map[string]map[string]interfa
 	return cleanup, changed, nil
 }
 
-// wrapperSandboxed reports whether a wrapper starts its server in Pipelock's
+// wrapperArgs returns a wrapper's arguments. OpenCode keeps the whole command
+// line in "command", which is a string for every other client.
+func wrapperArgs(server map[string]interface{}) []string {
+	if line := interfaceSliceToStrings(server[mcpFieldCommand]); len(line) > 0 {
+		return line
+	}
+	return interfaceSliceToStrings(server[mcpFieldArgs])
+}
+
+// argsSandboxed reports whether a wrapper starts its server in Pipelock's
 // sandbox, through its own options before the wrapped command or through the
 // config file they name. A config that no longer loads can't start the server.
-func wrapperSandboxed(server map[string]interface{}) bool {
-	args := interfaceSliceToStrings(server[mcpFieldArgs])
+func argsSandboxed(args []string) bool {
 	if i := slices.Index(args, "--"); i >= 0 {
 		args = args[:i]
 	}

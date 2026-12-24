@@ -174,7 +174,7 @@ type continuePlan struct {
 	original, output []byte
 	exists, changed  bool
 	warnings         string
-	restored         []string // named servers this file leaves native
+	restored         []restoredServer // named servers this file leaves native
 }
 
 type continueEntryRewrite struct {
@@ -214,7 +214,7 @@ func planContinueFile(path, exe, configFile string, remove bool, native *nativeS
 		return continuePlan{}, fmt.Errorf("parsing %s: %s must be a list", path, continueServersKey)
 	}
 	changed := false
-	var restored []string
+	var restored []restoredServer
 	var warnings bytes.Buffer
 	rewrites := make([]continueEntryRewrite, 0, len(serversNode.Content))
 	for i, serverNode := range serversNode.Content {
@@ -241,7 +241,10 @@ func planContinueFile(path, exe, configFile string, remove bool, native *nativeS
 				continue
 			}
 			result, err = unwrapMCPServer(server)
-			restored = append(restored, fmt.Sprintf("%q in %s", entryName, path))
+			restored = append(restored, restoredServer{
+				entry:       fmt.Sprintf("%q in %s", entryName, path),
+				unsandboxed: native.noteSandbox(entryName, wrapperArgs(server)),
+			})
 		case remove:
 			if !isRestorableWrapper(server) {
 				warnUnrestorableWrapper(&warnings, name, server)
