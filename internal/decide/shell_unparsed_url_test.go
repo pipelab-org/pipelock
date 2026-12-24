@@ -52,6 +52,7 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		"git commit -m 'Use `https://api.vendor.example` as the base'",
 		`echo '| docs | https://docs.vendor.example|' >> t.md`,
 		`echo "https://{tenant}.vendor.example/x"`,
+		`python3 -c "print(get('https://api.vendor.example').status)"`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example"); d.Outcome != Allow {
@@ -77,6 +78,17 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"second url after a separator", `echo 'https://a.vendor.example|https://x.blocked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host, bad path escape", `curl https://x.blocked.example/%zz`, scanner.ScannerBlocklist},
 		{"blocked websocket", `websocat "wss://x.blocked.example:${P}/"`, scanner.ScannerBlocklist},
+		{"blocked host built from a default", `curl "https://${X:-blocked}.example/"`, scanner.ScannerBlocklist},
+		{"blocked host around an unset name", `curl "https://bloc${X}ked.example/"`, scanner.ScannerBlocklist},
+		{"blocked host after an alternate value", `curl "https://${X:+x}.blocked.example/"`, scanner.ScannerBlocklist},
+		{"blocked host after a quote", `ssh box 'curl "http://bloc"ked.example/'`, scanner.ScannerBlocklist},
+		{"escaped host in script text", `python3 -c "get('http://blocked\x2eexample/')"`, scanner.ScannerParser},
+		{"unicode-escaped host in json", `run '{"url":"https://blocked\u002eexample/"}'`, scanner.ScannerParser},
+		{"slash inside an expansion", `curl "https://${X//a/b}.vendor.example/"`, scanner.ScannerParser},
+		{"nested brace list", `curl 'https://{x,{y,blocked}}.example/'`, scanner.ScannerParser},
+		{"brace list around an expansion", `curl "https://{blocked,${X}}.example/"`, scanner.ScannerParser},
+		{"link-local ipv6, variable port", `curl "http://[fe80::1]:${P}/"`, scanner.ScannerSSRF},
+		{"metadata ipv6, variable port", `curl "http://[fd00:ec2::254]:${P}/"`, scanner.ScannerSSRFMetadata},
 		{"brace list stays refused", `curl 'https://{blocked,x}.example/'`, scanner.ScannerParser},
 		{"brace range stays refused", `curl "https://h{1..3}.vendor.example/"`, scanner.ScannerParser},
 		{"metadata, variable port", `curl "http://169.254.169.254:${P}/latest/"`, scanner.ScannerSSRFMetadata},

@@ -985,12 +985,7 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 			if i := strings.IndexAny(full, " \t\n"); i >= 0 {
 				full = full[:i]
 			}
-			// A quote ends the host too: no client accepts one in a name, and
-			// in script or JSON text the URL stops there.
-			h := authorityHost(full)
-			if i := strings.IndexAny(h, `<>'"\`); i >= 0 {
-				h = h[:i]
-			}
+			h := scriptTextHost(authorityHost(full))
 			if h != "" && h != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+h); over {
 					return nil, true
@@ -999,6 +994,37 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 		}
 	}
 	return urls, false
+}
+
+// scriptTextHost returns the host in text cut from a script, JSON or prose. A
+// quote, angle bracket or escaped line break ends it, because no client accepts
+// one in a name. A quote inside a name is dropped, the way a shell joins
+// "a"b.example. An escape that stands for a character, such as \x2e or \u002e, is
+// kept, so the scan refuses a host it can't read.
+func scriptTextHost(host string) string {
+	var b strings.Builder
+	for i := 0; i < len(host); i++ {
+		switch c := host[i]; c {
+		case '<', '>':
+			return b.String()
+		case '\'', '"':
+			if i+1 == len(host) || !isHostByte(host[i+1]) {
+				return b.String()
+			}
+		case '\\':
+			if i+1 == len(host) || !strings.ContainsRune("xuU01234567", rune(host[i+1])) {
+				return b.String()
+			}
+			b.WriteByte(c)
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
+func isHostByte(c byte) bool {
+	return c == '-' || c >= '0' && c <= '9' || c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z'
 }
 
 func addDestination(urls []string, seen map[string]struct{}, raw string) ([]string, bool) {

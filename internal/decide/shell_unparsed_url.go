@@ -18,9 +18,12 @@ import (
 // alone is no reason to refuse the command: readableDestinations returns every
 // destination that can still be read in it, and each gets the ordinary scan.
 
-// braceListRe matches a brace list or range such as {a,b} or {1..3}. The shell
-// and curl both turn one into several hosts. ${name...} is not a list.
-var braceListRe = regexp.MustCompile(`(?:^|[^$])\{[^{}]*(?:,|\.\.)[^{}]*\}`)
+// expansionRe matches a parameter expansion. Group 1 is the name and group 2 the
+// word of the forms that can supply one: ${x:-word}, ${x:=word}, ${x:+word}.
+var expansionRe = regexp.MustCompile(`\$\{([A-Za-z_][A-Za-z0-9_]*)(?::?[-=+]([^{}]*)|[^{}]*)\}`)
+
+// bracketedHostRe matches the IPv6 literal text starts with.
+var bracketedHostRe = regexp.MustCompile(`^\[[0-9A-Fa-f:.%]+\]`)
 
 // dottedHostRe matches a dotted name or IPv4 address inside other text, such as
 // the default value in ${HOST:-api.vendor.example}.
@@ -65,16 +68,32 @@ func appendReadableDestinations(urls []string, raw string) ([]string, bool) {
 	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
 		userinfo, host = escapeUserinfo(auth[:at])+"@", auth[at+1:]
 	}
-	if braceListRe.MatchString(host) {
-		return nil, false
-	}
 	// curl decodes a percent-encoded host before it connects.
 	host = decodePercents(host)
+	bare := expansionRe.ReplaceAllString(host, "")
+	switch {
+	case strings.Contains(bare, "${"):
+		// An expansion holding "/", "?" or "#" runs past what was read as
+		// the host, so the end of the host is unknown.
+		return nil, false
+	case strings.Contains(bare, "{") && (strings.Contains(host, ",") || strings.Contains(host, "..")):
+		// {a,b} and {1..3} name several hosts, for the shell and for curl.
+		return nil, false
+	case strings.Contains(host, `\`):
+		// \x2e and \u002e are a dot to the program that reads this text.
+		return nil, false
+	}
 
-	hosts := []string{hostPunctuation.Replace(host), leadingHostRe.FindString(host)}
-	hosts = append(hosts, dottedHostRe.FindAllString(host, -1)...)
-	hosts = append(hosts, rawMetadataLiterals(host)...)
-	for _, h := range hosts {
+	// Each reading of an expansion the text itself supplies: its name kept as
+	// an unknown, its word, and nothing.
+	var hosts []string
+	for _, reading := range []string{expansionRe.ReplaceAllString(host, "$$$1"), expansionRe.ReplaceAllString(host, "$2"), bare} {
+		hosts = append(hosts, hostPunctuation.Replace(reading), leadingHostRe.FindString(reading), bracketedHostRe.FindString(reading))
+		hosts = append(hosts, dottedHostRe.FindAllString(reading, -1)...)
+		hosts = append(hosts, rawMetadataLiterals(reading)...)
+	}
+	slices.Sort(hosts)
+	for _, h := range slices.Compact(hosts) {
 		if h == "" {
 			continue
 		}
