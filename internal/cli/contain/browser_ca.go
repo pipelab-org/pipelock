@@ -228,8 +228,10 @@ func inspectBrowserCA(ctx context.Context, run runCommand, family, db, wantFinge
 	}, nil
 }
 
-// browserCAMarkerPath keeps the ownership marker in the ROOT-OWNED managed
-// directory, never inside the agent's own NSS database. The marker decides
+// browserCAMarkerPath keeps the ownership marker in the managed directory,
+// never inside the agent's own NSS database. A later install gives that
+// directory to the proxy account, but the proxy service sees /etc read-only
+// (ProtectSystem=strict), so only root writes here. The marker decides
 // whether uninstall may remove trust material, so a marker the contained agent
 // can create is a marker the agent can use to steer a privileged removal: it
 // could forge one for a database Pipelock never touched, or for operator-owned
@@ -336,6 +338,10 @@ func establishAgentBrowserCATrust(ctx context.Context, env *installEnv) (bool, e
 		}
 		if state.present {
 			if !state.exact {
+				// Undo can only put back the trust install itself sets.
+				if state.trust != browserCATrustArgs {
+					return false, fmt.Errorf("the previous Pipelock CA in %s has trust %q, not the %q install gave it; refusing to overwrite operator-managed trust", db, state.trust, browserCATrustArgs)
+				}
 				return replaceManagedBrowserCA(ctx, env, db, caPath, fingerprint)
 			}
 			if !state.serverTrust {
@@ -398,7 +404,7 @@ func addManagedBrowserCA(ctx context.Context, env *installEnv, db, caPath, finge
 
 // replaceManagedBrowserCA swaps the certificate under the managed nickname when
 // the Pipelock CA changed, for example because the operator turned on HTTPS
-// inspection with their own CA. It acts only when the root-owned marker names
+// inspection with their own CA. It acts only when the ownership marker names
 // this database and the exact certificate now in it. Anything else under the
 // nickname is not Pipelock's to remove.
 func replaceManagedBrowserCA(ctx context.Context, env *installEnv, db, caPath, fingerprint string) (bool, error) {

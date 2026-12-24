@@ -953,6 +953,18 @@ func TestBrowserCAReplacesOnlyTheCertificatePipelockInstalled(t *testing.T) {
 		}
 	})
 
+	t.Run("its own CA with trust the operator changed", func(t *testing.T) {
+		env, nss, oldCA, _ := setup(t)
+		nss.entries[browserCANSSNickname] = fakeNSSEntry{trust: "CT,C,", pem: oldCA}
+		changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env)
+		if changed || err == nil || !strings.Contains(err.Error(), `has trust "CT,C,"`) {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if entry := nss.entries[browserCANSSNickname]; entry.pem != oldCA || entry.trust != "CT,C," {
+			t.Fatalf("operator trust was changed: %+v", entry)
+		}
+	})
+
 	t.Run("the new CA is already there under another name", func(t *testing.T) {
 		env, nss, oldCA, newCA := setup(t)
 		nss.entries["my own name"] = fakeNSSEntry{trust: browserCATrustArgs, pem: newCA}
