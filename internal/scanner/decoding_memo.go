@@ -288,8 +288,11 @@ func (m *decodingMemo) releaseDetectorCache() {
 }
 
 // decodedMatchKey identifies one pattern-set match over a decoded candidate:
-// the core floor or the configured patterns. The result depends only on the
-// scanner's compiled patterns, the candidate bytes and its encoding label.
+// the core floor or the configured patterns. The result depends on the
+// scanner's compiled patterns, the candidate bytes, its encoding label, and
+// whether this scan is of text the agent received. A shipped public identifier
+// is informational only on that scan, so the two directions cannot share a
+// retained result.
 type decodedMatchKey struct {
 	scanner  *Scanner
 	text     string
@@ -301,6 +304,7 @@ type decodedMatchKey struct {
 	cardOnly     bool
 	cardSource   bool
 	receiptCards bool
+	received     bool
 }
 
 type shortDecodedMatchKey struct {
@@ -312,6 +316,7 @@ type shortDecodedMatchKey struct {
 	cardOnly       bool
 	cardSource     bool
 	receiptCards   bool
+	received       bool
 }
 
 const maxShortDecodedMatchBytes = 64
@@ -330,6 +335,7 @@ type decodedMatchCacheKey struct {
 	cardOnly       bool
 	cardSource     bool
 	receiptCards   bool
+	received       bool
 }
 
 // decodedMatchEntrySize is one retained entry's fixed storage: its key and
@@ -337,7 +343,7 @@ type decodedMatchCacheKey struct {
 var decodedMatchEntrySize = int(reflect.TypeFor[decodedMatchCacheKey]().Size() + reflect.TypeFor[[]TextDLPMatch]().Size())
 
 func (k decodedMatchKey) cacheKey() decodedMatchCacheKey {
-	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource, receiptCards: k.receiptCards}
+	return decodedMatchCacheKey{scanner: k.scanner, digest: sum256String(k.text), length: len(k.text), encoding: k.encoding, core: k.core, normalizedCore: k.normalizedCore, cardOnly: k.cardOnly, cardSource: k.cardSource, receiptCards: k.receiptCards, received: k.received}
 }
 
 func (k decodedMatchKey) shortKey() shortDecodedMatchKey {
@@ -2285,6 +2291,9 @@ func (m *decodingMemo) matchDecodedKey(key decodedMatchKey) []TextDLPMatch {
 
 func (m *decodingMemo) matchDecodedKeyWithNormalization(key decodedMatchKey, run *normalizationRun) []TextDLPMatch {
 	key.cardSource = !key.core && m != nil && m.cardSource
+	// Set before every cache lookup. The retained matches carry the
+	// informational bit, which depends on this scan's direction.
+	key.received = m.receivedText()
 	if key.cardOnly {
 		var normalized string
 		if m != nil && m.cardText {

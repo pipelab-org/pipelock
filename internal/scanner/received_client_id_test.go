@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -28,5 +29,33 @@ func TestClientIDEnforcesOnlyWhenSent(t *testing.T) {
 		if got := sc.ScanTextForDLP(ctx, text); got.Clean || !HasEnforcingMatch(got.Matches) {
 			t.Fatalf("sent: clean=%v findings=%+v, want enforcing", got.Clean, got.Findings())
 		}
+	}
+}
+
+// A decoded candidate's match is cached on the shared store. Direction is
+// per scan, so an inbound informational result must not answer a later send
+// of the same bytes, in either order.
+func TestEncodedClientIDDirectionSurvivesSharedDecodes(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := MustNew(cfg)
+	defer sc.Close()
+	id := "123456789012-" + strings.Repeat("ab3d", 8) + ".apps.googleusercontent.com"
+	encoded := base64.StdEncoding.EncodeToString([]byte(id))
+	for _, order := range [][]bool{{true, false}, {false, true}} {
+		ctx, release := WithSharedDecodes(context.Background())
+		for _, inbound := range order {
+			var got TextDLPResult
+			if inbound {
+				got = sc.ScanTextForDLPInbound(ctx, encoded)
+			} else {
+				got = sc.ScanTextForDLP(ctx, encoded)
+			}
+			wantInfo := inbound
+			if got.Clean != wantInfo || OnlyInformational(got.Findings()) != wantInfo || HasEnforcingMatch(got.Matches) == wantInfo {
+				t.Fatalf("order %v inbound=%v: clean=%v findings=%+v", order, inbound, got.Clean, got.Findings())
+			}
+		}
+		release()
 	}
 }
