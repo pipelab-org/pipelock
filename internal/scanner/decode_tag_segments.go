@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"slices"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -124,7 +125,7 @@ func (w *tagSegmentWalk) next() (hidden, ordinary []tagSegment) {
 				return true
 			}
 			segment := tagSegment{text: text, view: view.text, tagged: tagged}
-			if _, ok := w.ordinary[text]; ok {
+			if w.ordinarySegment(text) {
 				ordinary = append(ordinary, segment)
 			} else {
 				hidden = append(hidden, segment)
@@ -133,6 +134,57 @@ func (w *tagSegmentWalk) next() (hidden, ordinary []tagSegment) {
 		})
 	}
 	return hidden, ordinary
+}
+
+// Subdivision flags are spelled with tag characters after U+1F3F4. The decoded
+// letters are the only difference from the ordinary segment, and they are not
+// hidden text. Any other insertion stays hidden.
+var subdivisionFlagLetters = []string{"gbeng", "gbsct", "gbwls"}
+
+func (w *tagSegmentWalk) ordinarySegment(text string) bool {
+	if _, ok := w.ordinary[text]; ok {
+		return true
+	}
+	for ordinary := range w.ordinary {
+		if flagLettersOnly(text, ordinary) {
+			return true
+		}
+	}
+	return false
+}
+
+func flagLettersOnly(segment, ordinary string) bool {
+	gap := len(segment) - len(ordinary)
+	if gap <= 0 || gap%5 != 0 {
+		return false
+	}
+	i, j := 0, 0
+	for i < len(segment) && j <= len(ordinary) {
+		if j < len(ordinary) && segment[i] == ordinary[j] {
+			i++
+			j++
+			continue
+		}
+		if !subdivisionFlagAt(segment[i:]) || !blackFlagBefore(ordinary, j) {
+			return false
+		}
+		i += 5
+	}
+	return i == len(segment) && j == len(ordinary)
+}
+
+func subdivisionFlagAt(s string) bool {
+	for _, letters := range subdivisionFlagLetters {
+		if len(s) >= len(letters) && s[:len(letters)] == letters {
+			return true
+		}
+	}
+	return false
+}
+
+func blackFlagBefore(s string, at int) bool {
+	r, size := utf8.DecodeLastRuneInString(s[:at])
+	return size > 0 && r == '\U0001F3F4'
 }
 
 // expand decodes one segment. It reports false when the allowance ends the walk.

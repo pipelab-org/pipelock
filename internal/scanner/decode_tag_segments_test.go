@@ -213,3 +213,58 @@ func TestTagSegments_ByteAllowance(t *testing.T) {
 		t.Errorf("ordinary text past the allowance: complete=%v with %d bytes of views", complete, size)
 	}
 }
+
+func TestTagSegments_SubdivisionFlagsAreOrdinary(t *testing.T) {
+	for _, code := range []string{"gbeng", "gbsct", "gbwls"} {
+		var b strings.Builder
+		b.WriteRune(0x1F3F4)
+		for _, r := range code {
+			b.WriteRune(0xE0000 + r)
+		}
+		b.WriteRune(0xE007F)
+		text := "ordinarytoken" + b.String() + "ordinarytail"
+		w := &tagSegmentWalk{seen: newDecodeSeen(), ordinary: map[string]struct{}{}}
+		w.addOrdinary(text)
+		decoded := normalize.DecodeTags(text)
+		w.note([]decodedResult{{text: decoded, encoding: encodingUnicodeTags}})
+		hidden, ordinary := w.next()
+		if len(hidden) != 0 || len(ordinary) != 1 || ordinary[0].text != normalize.ForDLP(decoded) {
+			t.Fatalf("%s: hidden=%v ordinary=%v", code, hidden, ordinary)
+		}
+	}
+	text := "ordinarytoken" + unicodeTags("gbeng") + "ordinarytail"
+	w := &tagSegmentWalk{seen: newDecodeSeen(), ordinary: map[string]struct{}{}}
+	w.addOrdinary(text)
+	w.note([]decodedResult{{text: normalize.DecodeTags(text), encoding: encodingUnicodeTags}})
+	hidden, _ := w.next()
+	if len(hidden) != 1 {
+		t.Fatalf("tag letters without the flag emoji: hidden=%v", hidden)
+	}
+}
+
+// A subdivision flag inside one token longer than the decode allowance is
+// ordinary text. The same token without the flag is not refused, and the
+// flag must not make it uninspectable. A short hidden tail in that token is
+// a different segment of hidden text and stays refused.
+func TestTagSegments_FlagInOversizeToken(t *testing.T) {
+	s := tagsScanner(t)
+	pad := strings.Repeat("b", maxDecodeTotalBytes)
+	plain := "see " + pad + " end"
+	flagged := "see " + pad[:len(pad)/2] + flagEmoji + pad[len(pad)/2:] + " end"
+	if got := s.ScanTextForDLP(t.Context(), plain); !got.Clean || HasInspectionLimit(got.Matches) {
+		t.Fatalf("plain: clean=%v matches=%v", got.Clean, matchNames(got.Matches))
+	}
+	if got := s.ScanTextForDLP(t.Context(), flagged); !got.Clean || HasInspectionLimit(got.Matches) {
+		t.Fatalf("flag: clean=%v matches=%v", got.Clean, matchNames(got.Matches))
+	}
+
+	key := inspectionLimitAWSKey()
+	encoded := base64.StdEncoding.EncodeToString([]byte(key))
+	tail := 6
+	split := encoded[:len(encoded)-tail] + unicodeTags(encoded[len(encoded)-tail:])
+	hidden := "see " + pad[:len(pad)/2] + split + pad[len(pad)/2:] + " end"
+	got := s.ScanTextForDLP(t.Context(), hidden)
+	if !hasEnforcedAWSKey(got.Matches) || !HasInspectionLimit(got.Matches) {
+		t.Fatalf("hidden tail: key=%v limit=%v matches=%v", hasEnforcedAWSKey(got.Matches), HasInspectionLimit(got.Matches), matchNames(got.Matches))
+	}
+}
