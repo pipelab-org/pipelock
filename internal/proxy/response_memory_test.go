@@ -15,6 +15,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
@@ -26,8 +27,10 @@ import (
 	"weak"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -408,22 +411,47 @@ func TestResponseMemoryForwardDeliveryFailureOutcome(t *testing.T) {
 	for _, failure := range []string{"write", "flush"} {
 		t.Run(failure, func(t *testing.T) {
 			rph := newReceiptProxyHelper(t)
-			h := setupFetchProxyWithReceipts(t, rph, func(cfg *config.Config) {
-				cfg.ForwardProxy.Enabled = true
-				cfg.FlightRecorder.RequireReceipts = true
-			})
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+			cfg.ForwardProxy.Enabled = true
+			cfg.FlightRecorder.RequireReceipts = true
+			rph.cfg = cfg
+			logPath := filepath.Join(t.TempDir(), "audit.jsonl")
+			logger, err := audit.New("json", "file", logPath, true, true)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m := metrics.New()
+			p, err := New(cfg, logger, scanner.MustNew(cfg), m, WithRecorder(rph.rec), WithReceiptEmitter(rph.emitter))
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(p.Close)
 			w := &interruptedDelivery{ResponseRecorder: httptest.NewRecorder()}
 			if failure == "write" {
 				w.interrupt = func() {}
 			} else {
 				w.flushErr = io.ErrClosedPipe
 			}
-			h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
+			p.buildHandler(p.buildMux()).ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, origin.URL, nil))
 			outcome := rph.requireReceipt(t, receiptOutcomeLayer)
 			if !strings.Contains(outcome.ActionRecord.Pattern, "reason=stream_cancelled") {
 				t.Fatalf("failed %s outcome = %q", failure, outcome.ActionRecord.Pattern)
 			}
 			requireNoResponseCharges(t, q)
+			// The request went out, so it's counted and logged like any other.
+			if want := `pipelock_requests_total{agent="_default",result="allowed"} 1`; !scrapeMetric(t, m, want) {
+				t.Errorf("missing metric %s", want)
+			}
+			logger.Close()
+			data, err := os.ReadFile(filepath.Clean(logPath))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(string(data), `"event":"forward_http"`); n != 1 {
+				t.Errorf("forward_http audit lines = %d, want 1", n)
+			}
 		})
 	}
 }

@@ -4000,6 +4000,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			}
 			if deliveryErr != nil {
 				// The request was allowed and sent, whatever the client received.
+				duration := time.Since(start)
+				p.metrics.RecordAllowed(duration, agentLabel)
+				p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
