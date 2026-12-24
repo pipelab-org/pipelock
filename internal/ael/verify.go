@@ -53,6 +53,10 @@ func VerifyPresentRun(recorderDir, run, signerHex string) (VerifiedHead, error) 
 	return verifyRun(recorderDir, run, signerHex, false)
 }
 
+// ErrNoSignedClose means every record present verified, but the run was required
+// to end with a signed close and does not.
+var ErrNoSignedClose = errors.New("native AEL run has no signed close")
+
 // VerifyRunWithOptions preserves the complete/present run contracts while
 // reporting authenticated records and checking ceremony cancellation.
 func VerifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool, options verification.Options) (VerifiedHead, error) {
@@ -140,7 +144,7 @@ func verifyRunWithOptions(recorderDir, run, signerHex string, requireClose bool,
 		prev, count, closed = next.prev, next.count, next.closed
 	}
 	if requireClose && (!closed || count < 2) {
-		return VerifiedHead{}, errors.New("native AEL run has no signed close")
+		return VerifiedHead{}, ErrNoSignedClose
 	}
 	after, err := stat(f)
 	if err == nil && after.Size() > maxVerifyStreamBytes {

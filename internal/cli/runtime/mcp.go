@@ -1402,7 +1402,7 @@ Key-free evidence capture:
 				var runSession string
 				if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
 					if len(recPrivKey) != 0 {
-						if err := verifyPredecessorAEL(rec, verification.Options{Context: cmd.Context()}); err != nil {
+						if err := verifyPredecessorAEL(rec, verification.Options{Context: cmd.Context()}, cmd.ErrOrStderr()); err != nil {
 							return err
 						}
 					}
