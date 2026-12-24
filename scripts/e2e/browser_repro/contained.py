@@ -12,10 +12,12 @@ disposable VM or a hosted CI runner; see docs/browser-reproduction.md.
 """
 
 import argparse
+import contextlib
 import filecmp
 import os
 from pathlib import Path
 import pwd
+import secrets
 import shutil
 import subprocess
 import sys
@@ -285,7 +287,10 @@ class Runner:
     def operate(self, fixture):
         """View, then control, the contained browser as the operator would."""
         release = WORK_ROOT / "operator" / "results" / "release"
-        work, command = self.stage("operator", {"scenario": "operator", "port": fixture.port, "hold_ms": 120000,
+        # Only the VNC client learns the word, so the agent can report it only by
+        # reading what the operator typed. No "v": that key marks view-only input.
+        agent_text, word = "agent wrote this, operator wrote ", "".join(secrets.choice("bcdefghjkmnp") for _ in range(10))
+        work, command = self.stage("operator", {"scenario": "operator", "port": fixture.port, "hold_ms": 120000, "agent_text": agent_text,
                                                 "release": str(release)})
         log = self.output / "operator-driver.log"
         with log.open("wb") as stream:
@@ -311,8 +316,10 @@ class Runner:
             with self.connect(path) as control:
                 control.click(*control_target)
                 self.until(lambda: counts().get("click"), "the operator's click to reach the page")
-                control.key(ord("a"))
-                self.until(lambda: counts().get("key"), "the operator's key to reach the page")
+                control.key(0xFF57)  # End, wherever in the text the click landed.
+                for letter in word:
+                    control.key(ord(letter))
+                self.until(lambda: counts().get("key", 0) > len(word), "the operator's typing to reach the page")
                 self.refused(lambda: self.connect(path), "a second controller")
                 self.until(lambda: "viewer control: busy" in (self.output / "view-control.log").read_text(errors="replace"),
                            "the viewer to report the occupied control lease")
@@ -347,9 +354,12 @@ class Runner:
             except subprocess.TimeoutExpired:
                 driver.terminate()
                 code = driver.wait(timeout=30)
-        self.collect("operator", work, code, log.read_text(errors="replace"))
+        report = self.collect("operator", work, code, log.read_text(errors="replace"))
         if any(counts().get(kind) for kind in ("view-click", "view-key", "other")):
             raise CheckFailed(f"view-only input reached the contained browser: {counts()}")
+        if report.get("operator_field") != agent_text + word:
+            raise CheckFailed(f"the agent read {report.get('operator_field')!r}, not its own text and the operator's {word!r}")
+        self.record("agent_reads_operator_input", {"field": report["operator_field"]})
         self.record("operator_view_only", {"page_share_of_screen": round(share, 2), "size": [view.width, view.height]})
 
     def require_candidate_proxy(self):
@@ -388,11 +398,13 @@ class Runner:
         self.record("evidence", {"audit_events": len(events), "receipt_lines": len(lines)})
 
     def remove(self):
-        if self.created_drop_in_dir:
-            DROP_IN.unlink(missing_ok=True)
-            UPSTREAM_BUNDLE.unlink(missing_ok=True)
-            DROP_IN.parent.rmdir()
         try:
+            if self.created_drop_in_dir:
+                DROP_IN.unlink(missing_ok=True)
+                UPSTREAM_BUNDLE.unlink(missing_ok=True)
+                # Rollback matters more than a stray file here; the check below names it.
+                with contextlib.suppress(OSError):
+                    DROP_IN.parent.rmdir()
             if self.installed:
                 self.command("rollback", [self.args.pipelock, "contain", "rollback", "--keep-data=false"], timeout=180)
             elif self.created_config_dir:
@@ -453,6 +465,8 @@ def verify_http_arrivals(evidence):
         raise CheckFailed("expected application scenario did not arrive exactly once")
     if evidence["counts"].get("/response-marker") != 1:
         raise CheckFailed("response marker origin witness is missing")
+    if evidence["counts"].get("/report.csv") != 1:
+        raise CheckFailed("the download did not come from the fixture exactly once")
     auth = evidence["auth_counts"]
     if (auth.get("session_submissions") != 1 or auth.get("session_acceptances") != 1
             or auth.get("session_rejections", 0) != 0 or auth.get("account_authenticated", 0) < 2

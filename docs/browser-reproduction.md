@@ -150,10 +150,11 @@ The runner requires each of these observations.
 |---|---|
 | `installed_first` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer. Every `contain verify` probe passes, with none skipped or off |
 | `installed_again` | The same with a new CA, replacing the first one. Every probe still passes |
-| `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
+| `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, downloads a file, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
 | `browser_https` | The same browser uses the installed Pipelock CA for inspected HTTPS over HTTP/2. Declared resources load. Altered, secret-bearing or undeclared requests are refused |
 | `operator_view_only` | `pipelock contain view` shows the page. The fixture records no click or key from the view-only connection during the observation window |
 | `operator_control` | With `--control`, both reach the page, and a second controller is refused |
+| `agent_reads_operator_input` | The agent starts a form field, the operator adds a random word to it through `contain view --control`, and the agent reads both back from the same page. Only the viewer client is given the word |
 | `operator_reconnect` | Control works again after a disconnect |
 | `viewer_refuses_other_users` | Root, another account and the contained agent can't attach |
 | `containment_after` | Every probe still passes after all of that |
@@ -188,6 +189,7 @@ The matrix includes:
   viewport/screen dimensions, bounded requestAnimationFrame samples and PNGs
 - Intended HTTP 503, truncated API and deliberately pending API; the latter
   remains `expected_pending` after its observation window, never application PASS
+- A downloaded file whose contents match what the fixture sent
 - Synthetic login, redirect, persistent cookie and independently seeded storage
   across an actual browser process restart, plus a cleared-cookie redirect back to login
 - Exact-host mediated positive control, forbidden-host and literal-loopback

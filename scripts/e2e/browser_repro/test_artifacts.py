@@ -324,7 +324,7 @@ class StandaloneArtifactFlowTests(unittest.TestCase):
                         # These otherwise successful observations isolate the
                         # late cancellation from earlier failure paths.
                         overrides["Fixture.evidence"] = Mock(return_value={
-                            "counts": {"/health": 2, "/response-marker": 1},
+                            "counts": {"/health": 2, "/response-marker": 1, "/report.csv": 1},
                             "scenario_counts": {"error": 1, "incomplete": 1, "pending": 1},
                             "auth_counts": {"session_submissions": 1, "session_acceptances": 1,
                                 "session_rejections": 0, "account_authenticated": 2, "account_login_required": 2}})

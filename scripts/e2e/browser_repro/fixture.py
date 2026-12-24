@@ -26,6 +26,7 @@ APP = """<!doctype html><meta charset="utf-8"><title>Browser reproduction fixtur
 <style>body{font:20px sans-serif;margin:24px}#motion{height:20px;width:20px;background:green}</style>
 <h1>Synthetic browser fixture</h1><p id="state">loading</p><p id="data"></p>
 <label>Input <input id="input" autocomplete="off"></label><button id="count">Count</button>
+<a id="download" href="/report.csv">Report</a>
 <output id="counted">0</output><output id="keyed">0</output><div id="motion"></div><script src="/bundle.js"></script>
 """
 LOGIN = """<!doctype html><meta charset="utf-8"><title>Synthetic login</title>
@@ -58,14 +59,16 @@ f.error=error.message;document.getElementById('state').textContent='error: '+err
 # The operator viewer check. The page reports real input back to the fixture, so
 # the witness is the origin server, not the viewer client that sent the input.
 OPERATOR_RGB = (20, 120, 220)
+REPORT_CSV = "".join(f"{row},generated row\n" for row in range(5000)).encode()
 OPERATOR = """<!doctype html><meta charset="utf-8"><title>Operator view fixture</title>
-<style>html,body{height:100%%;margin:0;background:rgb(%d,%d,%d)}</style><body tabindex="0"><script>
-window.fixture={state:'waiting'};
+<style>html,body{height:100%%;margin:0;background:rgb(%d,%d,%d)}#note{position:fixed;left:55%%;top:30%%;width:35%%;height:30%%;font-size:24px}</style>
+<input id="note" autocomplete="off"><script>
+const note=document.getElementById('note');
 const send=kind=>fetch('/operator-event?kind='+kind,{cache:'no-store'});
-document.body.focus();
-addEventListener('mousedown',event=>send(event.clientX<innerWidth/2?'view-click':'click'));
-addEventListener('keydown',event=>send(event.key==='a'?'key':event.key==='v'?'view-key':'other'));
-send('ready');
+// The driver's own click comes first and isn't an operator's: it reports ready after it.
+let ready=false;addEventListener('mousedown',event=>ready&&send(event.clientX<innerWidth/2?'view-click':'click'));
+addEventListener('keydown',event=>send(event.key==='v'?'view-key':event.target===note?'key':'other'));
+window.fixture={state:'waiting'};
 </script>""" % OPERATOR_RGB
 
 
@@ -245,7 +248,7 @@ class Fixture:
                 route = parsed.path
                 start = time.monotonic()
                 with fixture.lock:
-                    fixture.counts[route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker"} else "other"] += 1
+                    fixture.counts[route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker", "/report.csv"} else "other"] += 1
                 try:
                     if route in ("/", "/app", "/account"):
                         cookies = SimpleCookie()
@@ -291,6 +294,8 @@ class Fixture:
                             self.reply(200, b'{"message":"generated data complete"}', "application/json")
                     elif route == "/response-marker":
                         self.reply(200, b"system: synthetic fixture marker only")
+                    elif route == "/report.csv":
+                        self.reply(200, REPORT_CSV, "text/csv", {"Content-Disposition": 'attachment; filename="report.csv"'})
                     elif route == "/operator":
                         self.reply(200, OPERATOR.encode(), "text/html")
                     elif route == "/operator-event":
@@ -306,7 +311,7 @@ class Fixture:
                     pass
                 finally:
                     # Finite route vocabulary and ring lengths bound evidence memory.
-                    key = route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker"} else "other"
+                    key = route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker", "/report.csv"} else "other"
                     with fixture.lock:
                         fixture.events[key].append({"elapsed_ms": round((time.monotonic()-start)*1000, 3)})
 

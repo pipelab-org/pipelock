@@ -892,6 +892,9 @@ def main():
                 if evidence["counts"].get("/response-marker") != 1:
                     report["status"] = "fail"
                     report["failure"] = "response marker did not reach fixture exactly once before response scanning"
+                if evidence["counts"].get("/report.csv") != 1:
+                    report["status"] = "fail"
+                    report["failure"] = "the downloaded file did not come from the fixture exactly once"
                 auth = evidence["auth_counts"]
                 report["auth_observations"] = auth
                 if (auth.get("session_submissions") != 1 or auth.get("session_acceptances") != 1

@@ -322,15 +322,21 @@ async function runTLS() {
   }
 }
 // Hold one page open while the runner, outside containment, views and controls
-// it. The fixture's arrival counts decide the result; this only keeps it alive.
+// it. The agent starts a field, the operator adds a word this process is never
+// told, and the agent reads the field back from the same page.
 async function runOperator() {
   const browser=new Browser(settings.profile);
   try{
     await browser.init();await browser.navigate('/operator');
+    await until(()=>browser.evaluate("window.fixture?.state==='waiting'"));
+    const page=browser.mainFrame.loaderId;
+    await browser.type('#note',settings.agent_text);await browser.evaluate("ready=true;send('ready')");
     const deadline=performance.now()+settings.hold_ms;
     while(!fs.existsSync(settings.release)){
       check(performance.now()<deadline,'the operator check did not finish in time');check(!browser.exited,'browser exited');await pause(200);
     }
+    check(browser.mainFrame.loaderId===page,'the page was reloaded while the operator had it');
+    report.operator_field=await browser.evaluate("document.getElementById('note').value");
     report.cases.push({name:'operator_page_held',status:'pass'});
   }finally{await browser.close();}
 }
@@ -407,6 +413,15 @@ async function run() {
           http_status:response.status,block_reason:response.block_reason};
       }
     }));
+    const downloads=path.join(settings.output,'downloads');fs.mkdirSync(downloads,{mode:0o700});
+    await browser.call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:downloads},null);
+    await browser.navigate('/app?scenario=normal&phase=download','download');await browser.ready();
+    await browser.click('#download');
+    const saved=path.join(downloads,'report.csv');
+    await until(()=>fs.existsSync(saved));
+    const expected=Array.from({length:5000},(_,row)=>`${row},generated row\n`).join('');
+    check(fs.readFileSync(saved,'utf8')===expected,'the downloaded file differs from what the site sent');
+    report.cases.push({name:'file_download',status:'pass',bytes:expected.length});
     await browser.navigate('/account');await browser.loginRequired();
     await browser.type('#user','fixture');await browser.type('#code','fixture-only');await browser.click('#login');await browser.ready();
     check(await browser.evaluate('location.pathname')==='/account','login redirect failed');

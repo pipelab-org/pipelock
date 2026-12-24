@@ -125,6 +125,18 @@ class GuardTests(unittest.TestCase):
                 with self.assertRaisesRegex(contained.CheckFailed, "assertions did not all pass"):
                     runner.collect("unknown", root, 0, "")
 
+    def test_a_missing_download_or_login_arrival_fails(self):
+        good = {"counts": {"/health": 1, "/response-marker": 1, "/report.csv": 1},
+                "scenario_counts": {"error": 1, "incomplete": 1, "pending": 1},
+                "auth_counts": {"session_submissions": 1, "session_acceptances": 1, "account_authenticated": 2, "account_login_required": 2}}
+        contained.verify_http_arrivals(good)
+        for section, key in (("counts", "/report.csv"), ("counts", "/health"), ("counts", "/response-marker"),
+                             ("scenario_counts", "pending"), ("auth_counts", "session_acceptances")):
+            broken = {name: dict(values) for name, values in good.items()}
+            del broken[section][key]
+            with self.subTest(key=key), self.assertRaises(contained.CheckFailed):
+                contained.verify_http_arrivals(broken)
+
     def test_success_aggregate_cannot_stand_in_for_a_missing_required_probe(self):
         runner = object.__new__(contained.Runner)
         probes = contained.REQUIRED_PROBES - {"viewer_service"}
