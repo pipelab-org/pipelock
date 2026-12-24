@@ -1279,14 +1279,20 @@ func matchPatternsPreFilteredWithMemo(pf *responsePreFilter, patterns []*compile
 				}
 				return responseMatchesAt(p, text, matchResponseChainWindowsCancel(p.re, text, ranges, view.positions, false, view.outboundErr))
 			}
-			if view.outboundMatch == nil && hasExternalTransferCompanions(p) && responsePatternCanMatch(p, text) {
+			if hasExternalTransferCompanions(p) && responsePatternCanMatch(p, text) {
+				ended := func() bool { return view.outboundErr != nil && view.outboundErr() != nil }
 				locations := responsePatternMatchLocationsWith(p, text, func(re *regexp.Regexp, captures bool) [][]int {
-					ranges, ok := chains[responseChainKey{p, re}]
-					if ok {
-						return matchResponseChainWindows(re, text, ranges, view.positions, captures)
+					if ended() {
+						return nil
+					}
+					if ranges, ok := chains[responseChainKey{p, re}]; ok {
+						return matchResponseChainWindowsCancel(re, text, ranges, view.positions, captures, view.outboundErr)
 					}
 					return responseRegexpLocations(re, text, captures)
 				})
+				if ended() {
+					return nil // the caller reports the error, not what was found so far
+				}
 				return responseMatchesAt(p, text, locations)
 			}
 			return fallback(p, text)

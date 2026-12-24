@@ -951,10 +951,6 @@ func responseGuardedRange(text string, window regexpWindowRange) (regexpWindowRa
 
 // If a slice boundary generated a match, retry the whole expression. Such
 // a match could hide a real overlapping result even if we discarded it.
-func matchResponseChainWindows(re *regexp.Regexp, text string, windows []regexpWindowRange, view *matchingView, captures bool) [][]int {
-	return matchResponseChainWindowsCancel(re, text, windows, view, captures, nil)
-}
-
 func matchResponseChainWindowsCancel(re *regexp.Regexp, text string, windows []regexpWindowRange, view *matchingView, captures bool, outboundErr func() error) [][]int {
 	var results [][]int
 	for _, window := range windows {
@@ -1148,9 +1144,6 @@ func (pf *responsePreFilter) chainRanges(content string, view *responsePreFilter
 		expressions := []*regexp.Regexp{pattern.re}
 		companions := hasExternalTransferCompanions(pattern)
 		if companions {
-			if view.outboundMatch != nil {
-				continue
-			}
 			expressions = externalTransferExpressions(pattern.re)
 		}
 		delta := view.delta

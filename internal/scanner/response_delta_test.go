@@ -439,7 +439,7 @@ func TestResponseDeltaLocalRepeatBounds(t *testing.T) {
 			if local != tc.local || !re.MatchString(to) {
 				t.Fatalf("local bound = %t, want %t with a true match", local, tc.local)
 			}
-			if local && !reflect.DeepEqual(matchResponseChainWindows(re, to, windows, nil, false), re.FindAllStringIndex(to, -1)) {
+			if local && !reflect.DeepEqual(matchResponseChainWindowsCancel(re, to, windows, nil, false, nil), re.FindAllStringIndex(to, -1)) {
 				t.Fatal("local repetition bound changed match coordinates")
 			}
 		})
@@ -478,7 +478,7 @@ func TestResponseDeltaAnchoredRepeatBounds(t *testing.T) {
 				t.Fatalf("local bound = %t, want %t", local, tc.local)
 			}
 			re := regexp.MustCompile(expression)
-			if local && !reflect.DeepEqual(matchResponseChainWindows(re, to, windows, nil, false), re.FindAllStringIndex(to, -1)) {
+			if local && !reflect.DeepEqual(matchResponseChainWindowsCancel(re, to, windows, nil, false, nil), re.FindAllStringIndex(to, -1)) {
 				t.Fatal("anchored repetition bound changed match coordinates")
 			}
 		})
