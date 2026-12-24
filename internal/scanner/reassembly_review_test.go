@@ -168,10 +168,13 @@ func TestReassemblyReplayMetadataBound(t *testing.T) {
 		original := memo.addReplayPayload(source, &assembledPayload{literal: source})
 		memo.reassemblyObserveView(source, assembledDecoderView)
 		for i := range maxDecodeTotalBytes/int(reflect.TypeFor[assembledPayload]().Size()) + 1 {
-			text := fmt.Sprintf("%08dabcdefgh", i)
+			text := fmt.Sprintf("%08dabcdefghijklmnopqrstuvwx", i)
 			memo.addReplayPayload(text, &assembledPayload{literal: text})
 		}
-		if memo.replayPayload(source) != original {
+		if original == nil || memo.replayPayload(source) != nil {
+			t.Fatal("the unused descriptor was not reclaimed")
+		}
+		if kind, known := memo.viewKind(source); !known || kind != assembledDecoderView {
 			t.Fatal("reclamation discarded decoder origin needed by later normalization")
 		}
 		normalized := memo.normalize(source)

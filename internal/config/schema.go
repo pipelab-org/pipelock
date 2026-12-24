@@ -1475,6 +1475,12 @@ type LoggingConfig struct {
 	// Currently parsed from config but not enforced.
 }
 
+// RecordsBlockedToFile reports whether refusals are appended to a file that
+// `pipelock explain event` can read later.
+func (l LoggingConfig) RecordsBlockedToFile() bool {
+	return l.IncludeBlocked && l.File != "" && (l.Output == OutputFile || l.Output == OutputBoth)
+}
+
 // SessionProfiling configures per-session behavioral analysis.
 // Tracks domains and scanner signals per agent session to detect anomalous
 // behavior patterns like sudden domain bursts.

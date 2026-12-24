@@ -52,10 +52,42 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest refusal. Each entry has the result, a short reason and the ID. The list doesn't identify which program sent a request. It covers web requests that were logged, and some MCP tool calls have no request ID and aren't listed. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+
+```bash
+pipelock explain event                                        # recent requests
+pipelock explain event --blocked                              # only the ones Pipelock stopped
+pipelock explain event req-abc-123                            # explain one
+pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
+```
+
+Without `--config`, the command looks for `PIPELOCK_CONFIG`, then the user config, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. On Unix, it rejects discovered config files that the group or other users can write to. On Windows, use a config location whose permissions allow only trusted users to change it. Pipelock doesn't check Windows access control lists.
+
+`pipelock status`, `pipelock doctor` and `pipelock logs` use the same search order when they need a config. If discovery or loading fails, the command reports the error. When you name the log with `--log` and omit both `--config` and `--save-receipt`, `explain event` can still read the log and tells you when it used only built-in redaction rules. `pipelock run` warns when it starts on built-in defaults while a saved config exists.
+
+### Save one event as proof
+
+The audit log isn't signed, so the report above is an explanation and not proof. `--save-receipt FILE` writes the signed record of that one decision to a new file, which can't end in `.jsonl`, and prints a `pipelock verify-receipt` command to check it offline. Give the other person the key separately from the file, because a key that travels with the file proves nothing about who signed it.
+
+Choose a new file on a filesystem that supports hard links. This lets Pipelock publish the complete receipt without overwriting an existing file.
+
+Nothing is saved when:
+
+- no signed record matches the event, or several decisions share its request ID
+- the signature doesn't match the recorder's public key
+- the signed verdict disagrees with the audit log
+- the output file already exists
+
+The recorder must contain a matching v1 action receipt. Evidence-only v2 or v3 records cannot be exported here. The record shows what this Pipelock decided. It says nothing about traffic that took another route.
+
+### Explain one event
+
 `pipelock explain event <id>` looks up a past decision in a Pipelock JSONL audit
 log and explains the operator-facing reason. It matches `request_id` first,
 then `event_id` and `id`, and it uses the configured DLP rules when redacting
 untrusted log content before printing it.
+
+The report opens with a one-sentence answer. It adds "It was refused before being sent to that destination" only for certain refusals made during request checks and nothing else under that ID was delivered or redirected. Other refusals leave that line out, because part of the exchange may already have happened.
 
 The report only describes the recorded outcome. A response finding logged with `warn` is reported as warned, and a rewritten response is reported as modified. An operator-approved response is reported as allowed with a note that the scan found a match.
 
@@ -80,7 +112,7 @@ does not contact the proxy and does not mutate the log. The text and JSON report
 
 One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
 
-- **Reported event.** The report describes the first blocking event in log order. A line is blocking when its event is `blocked`, its `action`, `verdict`, or `decision` (written by `taint_decision` lines) is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event recorded a block, the report describes the first event in log order. If any outcomes are unknown, a note gives their count. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
+- **Reported event.** The report describes the first blocking event in log order. A line is blocking when its event is `blocked`, its `action`, `verdict`, or `decision` (written by `taint_decision` lines) is `block`, or it is a `kill_switch_deny`, `airlock_deny`, `ws_blocked`, or `sni_mismatch` line with no other verdict. An explicit allow, warn, strip, or partial verdict is not treated as a block. When no event recorded a block, the report describes the first flagged event. Without one, when the log opens with a tunnel or TLS interception line, it describes the first intercepted request with upstream timing, which alone does not record a verdict. Otherwise it describes the first event in log order. If any outcomes are unknown, a note gives their count. Log order is the only ordering the audit log guarantees, because timestamps can tie or be missing.
 - **More than one block.** The first block is reported, and the report says how many events were blocked (`multiple_blocks`, `correlated_blocked`). Each listed block shows its own reason and remediation, since blocks can differ. The reason comes from the line's `reason` or `pattern` field. The remediation comes from its `remediation_hint`, or from the scanner's guidance when the line names a scanner. Other fields, such as the `deny_message` of a `kill_switch_deny` line, are not read, so a listed block can have no reason or remediation. Blocks past the listing cap are included in that count and in a note; their remediation is not shown.
 - **Related events.** When more than one event matches, the text report adds a "Related events" section listing each event's sequence, outcome, event type, scanner, and reason. The reported event is marked with `*`.
 - **Listing bound.** The first 50 matching events are listed in log order. After that, only blocking events are added, until the list holds 200 blocking events. The first block is always listed. A note gives the number of later blocks left off. `correlated_total` and `correlated_blocked` still count every match. `correlated_truncated` is set when the list omits any matching event.

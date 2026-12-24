@@ -10,6 +10,11 @@ import (
 	"testing"
 )
 
+// productionResolveInspectionConfig is the resolver commands ship with. Tests
+// that exercise real discovery restore it after pointing PIPELOCK_CONFIG at
+// their own file.
+var productionResolveInspectionConfig = resolveInspectionConfig
+
 // TestMain isolates the rules directory for diag package tests so they
 // don't inherit whatever rule bundles the developer has installed under
 // ~/.local/share/pipelock/rules/. Without this, demo/diagnose/
@@ -37,6 +42,9 @@ func TestMain(m *testing.M) {
 		_, _ = fmt.Fprintf(os.Stderr, "TestMain: set XDG_DATA_HOME: %v\n", err)
 		os.Exit(1)
 	}
+	// Read-only commands describe the saved config when none is named. Tests
+	// must not pick up the developer's own; discovery tests opt back in.
+	resolveInspectionConfig = func(path string) (string, error) { return path, nil }
 	code := m.Run()
 	_ = os.RemoveAll(tmp)
 	os.Exit(code)

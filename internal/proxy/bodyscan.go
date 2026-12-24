@@ -1394,6 +1394,10 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 	const parallelBodyInjectionMinBytes = 4096
 	sortedTexts := sortedBodyTexts(texts)
 	joined := strings.Join(sortedTexts, "\n")
+	// Joined injection views find wording split between fields, so a large
+	// binary field joins with its edges, in the position its bytes sort to.
+	edges := bodyFieldEdges(texts)
+	joinEdges := func(fields []string) string { return strings.Join(edges(fields), "\n") }
 	parallelInjection := len(joined) >= parallelBodyInjectionMinBytes
 	type bodyInjectionOutcome struct {
 		perFieldMatches []scanner.ResponseMatch
@@ -1424,19 +1428,20 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			injOutcome.replayPerField = replayPerField
 			for _, text := range texts {
 				injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
+				// A failed scan can hold findings too; they name the refusal.
+				if !injectionResult.Clean {
+					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
+				}
 				if injectionResult.Failed() {
 					injOutcome.perFieldErr = injectionResult.ScanError
 					return
-				}
-				if !injectionResult.Clean {
-					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
 				}
 			}
 
 			// Joined scan: catches instruction phrases split across multiple
 			// fields. Run in-order, sorted, and optional field-only views
 			// concurrently and reconcile in deterministic order after join.
-			joinedInOrder := strings.Join(texts, "\n")
+			joinedInOrder := joinEdges(texts)
 			inOrderCtx, replayInOrder := scanner.BufferInjectionWarnings(injectionCtx)
 			sortedCtx, replaySorted := scanner.BufferInjectionWarnings(injectionCtx)
 			injOutcome.replayInOrder = replayInOrder
@@ -1450,7 +1455,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 				if ctx.Err() != nil {
 					return
 				}
-				res := req.Scanner.ScanResponseOutbound(sortedCtx, joined)
+				res := req.Scanner.ScanResponseOutbound(sortedCtx, joinEdges(sortedTexts))
 				if res.Failed() {
 					injOutcome.sortedErr = res.ScanError
 					return
@@ -1467,7 +1472,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 					if ctx.Err() != nil {
 						return
 					}
-					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted) {
+					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
 						fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
 						if fieldResult.Failed() {
 							injOutcome.fieldErr = fieldResult.ScanError
@@ -1600,11 +1605,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
 			injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
-			if injectionResult.Failed() {
-				return stopIncompleteBodyScan(result, injectionResult.ScanError)
-			}
 			if !injectionResult.Clean {
 				result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
+			}
+			if injectionResult.Failed() {
+				return stopIncompleteBodyScan(result, injectionResult.ScanError)
 			}
 		}
 		var inOrderInjection, sortedInjection, fieldInjection []scanner.ResponseMatch
@@ -1612,7 +1617,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, inOrderInjection, sortedInjection, fieldInjection)
 			return stopIncompleteBodyScan(result, scanErr)
 		}
-		joinedInOrder := strings.Join(texts, "\n")
+		joinedInOrder := joinEdges(texts)
 		joinedInOrderResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedInOrder)
 		if joinedInOrderResult.Failed() {
 			return stopIncompleteBodyScan(result, joinedInOrderResult.ScanError)
@@ -1620,7 +1625,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		if !joinedInOrderResult.Clean {
 			inOrderInjection = joinedInOrderResult.Matches
 		}
-		joinedResult := req.Scanner.ScanResponseOutbound(injectionCtx, joined)
+		joinedResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinEdges(sortedTexts))
 		if joinedResult.Failed() {
 			return stopJoinedScan(joinedResult.ScanError)
 		}
@@ -1628,7 +1633,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 			sortedInjection = joinedResult.Matches
 		}
 		if len(dlpExtracted.HeaderTokens) > 0 || len(dlpExtracted.MultipartFields) > 0 {
-			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted) {
+			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
 				fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, jf)
 				if fieldResult.Failed() {
 					return stopJoinedScan(fieldResult.ScanError)
@@ -2280,10 +2285,24 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		cards = texts
 	}
 	atoms := views.atoms
+	joinTexts := texts
 	if len(atoms) < len(texts) {
 		atoms = make([]extract.DLPAtom, len(texts))
 		for i := range texts {
 			atoms[i] = extract.DLPAtom{Text: texts[i], Card: cards[i]}
+		}
+		// The joins below find values split between fields. The scan of each
+		// field alone covers its interior, so a large binary field joins with
+		// only the bytes next to its edges.
+		joinTexts = make([]string, len(texts))
+		for i, text := range texts {
+			joinTexts[i] = scanner.OpaqueFieldEdges(text)
+			if joinTexts[i] != text {
+				atoms[i].Text = joinTexts[i]
+				if cards[i] == text {
+					atoms[i].Card = joinTexts[i]
+				}
+			}
 		}
 	}
 
@@ -2374,7 +2393,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(texts[a], texts[b]) })
 		var sorted []string
 		for _, i := range indices {
-			sorted = append(sorted, texts[i])
+			sorted = append(sorted, joinTexts[i])
 		}
 		if allowEmbeddedSigV4 {
 			// The scanner scrubs Text and Card independently, so keep the sorted
@@ -2710,14 +2729,38 @@ func sortedBodyTexts(texts []string) []string {
 	return sorted
 }
 
-func bodyMultipartInjectionJoinedFields(extracted bodyDLPTextExtraction) []string {
+// bodyFieldEdges returns a mapping that keeps only the edges of each large
+// binary field. Every field is reduced once, before views run concurrently, so
+// the mapping is read-only.
+func bodyFieldEdges(fields []string) func([]string) []string {
+	reduced := make(map[string]string)
+	for _, field := range fields {
+		if edges := scanner.OpaqueFieldEdges(field); len(edges) != len(field) {
+			reduced[field] = edges
+		}
+	}
+	return func(fields []string) []string {
+		if len(reduced) == 0 {
+			return fields
+		}
+		out := slices.Clone(fields)
+		for i, field := range out {
+			if edges, ok := reduced[field]; ok {
+				out[i] = edges
+			}
+		}
+		return out
+	}
+}
+
+func bodyMultipartInjectionJoinedFields(extracted bodyDLPTextExtraction, join func([]string) string) []string {
 	joinedFields := []string{
-		strings.Join(sortedBodyTexts(extracted.GenericTexts), "\n"),
-		strings.Join(sortedBodyTexts(extracted.MultipartFields), "\n"),
+		join(sortedBodyTexts(extracted.GenericTexts)),
+		join(sortedBodyTexts(extracted.MultipartFields)),
 	}
 	if len(extracted.MultipartFields) > 0 {
 		partTexts := append(slices.Clip(extracted.MultipartFields), extracted.HeaderTokens...)
-		joinedFields = append(joinedFields, strings.Join(partTexts, "\n"), strings.Join(sortedBodyTexts(partTexts), "\n"))
+		joinedFields = append(joinedFields, join(partTexts), join(sortedBodyTexts(partTexts)))
 	}
 	return joinedFields
 }
@@ -3771,12 +3814,15 @@ func refuseTextDLPScanErrorForContext(ctx context.Context, w http.ResponseWriter
 // stopIncompleteBodyScan keeps findings already collected and fails closed.
 // Returning no body means every caller refuses to forward the request.
 // A result that already has a finding keeps its own reason so the finding
-// stays visible; a result with no finding records the unfinished scan.
+// stays visible; a result with no finding, or only an entropy warning, records
+// the unfinished scan.
 func stopIncompleteBodyScan(result BodyScanResult, scanErr string) ([]byte, BodyScanResult) {
 	result.Clean = false
 	result.Action = config.ActionBlock
 	result.ScanError = scanErr
-	if !bodyResultHasFinding(result) {
+	// An entropy finding that only warns did not stop this request.
+	warnOnly := result.IsEntropyOnly() && result.EntropyAction != config.ActionBlock
+	if !bodyResultHasFinding(result) || warnOnly {
 		result.Reason = "request body scan failed: " + scanErr
 	}
 	return nil, result

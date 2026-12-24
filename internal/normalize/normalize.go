@@ -577,6 +577,9 @@ func StripControlChars(s string) string {
 	}, s)
 }
 
+// IsControlOrInvisible reports a character that StripControlChars removes.
+func IsControlOrInvisible(r rune) bool { return isDLPControl(r) }
+
 func isDLPControl(r rune) bool {
 	return r <= 0x1F || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(InvisibleRanges, r)
 }

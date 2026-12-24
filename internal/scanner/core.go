@@ -33,6 +33,16 @@ const (
 // CoreDLPCount returns the number of immutable core DLP patterns.
 func CoreDLPCount() int { return len(coreDLPPatternDefs()) }
 
+// CoreDLPPatternNames returns the display names of the immutable core patterns.
+func CoreDLPPatternNames() []string {
+	defs := coreDLPPatternDefs()
+	names := make([]string, 0, len(defs))
+	for _, def := range defs {
+		names = append(names, def.name)
+	}
+	return names
+}
+
 // CoreResponseCount returns the number of immutable core response patterns.
 func CoreResponseCount() int { return len(coreResponsePatternDefs()) }
 

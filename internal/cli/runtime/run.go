@@ -178,6 +178,12 @@ Examples:
 				Stderr:                  cmd.ErrOrStderr(),
 			}
 
+			if configFile == "" {
+				if saved := cliutil.DiscoverConfigPath(); saved != "" {
+					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: starting with built-in defaults, not your saved config, so nothing is recorded for later lookup.\n         To use the saved config: pipelock run --config %s\n", cliutil.QuoteCommandArg(saved, goruntime.GOOS))
+				}
+			}
+
 			opts.AgentArgs = agentArgsAfterDash(args, cmd.ArgsLenAtDash())
 
 			// Context with signal handling for graceful shutdown. Uses

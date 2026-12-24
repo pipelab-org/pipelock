@@ -173,3 +173,34 @@ func TestQuickstartNamesNoUnixOnlyPathOnWindows(t *testing.T) {
 		}
 	}
 }
+
+func TestQuickstartUnixRoutesThroughProxyAndShowsActivity(t *testing.T) {
+	for _, goos := range []string{"linux", "darwin"} {
+		t.Run(goos, func(t *testing.T) {
+			text := quickstartText(t, goos)
+			assigned := map[string]string{}
+			for _, line := range strings.Split(text, "\n") {
+				if rest, ok := strings.CutPrefix(strings.TrimSpace(line), "export "); ok {
+					for _, field := range strings.Fields(rest) {
+						name, value, _ := strings.Cut(field, "=")
+						assigned[name] = value
+					}
+				}
+			}
+			// curl honours only the lowercase name for http:// requests.
+			for _, name := range []string{"HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy"} {
+				if assigned[name] != "http://127.0.0.1:8888" {
+					t.Errorf("%s = %q, want the proxy address", name, assigned[name])
+				}
+			}
+			for _, want := range []string{
+				"pipelock exec --config ./" + quickstartConfig + " -- YOUR-AGENT",
+				"pipelock explain event --config ./" + quickstartConfig + "\n",
+			} {
+				if !strings.Contains(text, want) {
+					t.Errorf("walkthrough is missing %q\n%s", want, text)
+				}
+			}
+		})
+	}
+}
