@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
@@ -545,4 +546,83 @@ func TestEmptyViewsMatchOrdinaryWalkOnRepeatedTexts(t *testing.T) {
 		t.Fatalf("vacuous: found=%d clean=%d", found, clean)
 	}
 	t.Logf("found=%d clean=%d", found, clean)
+}
+
+// TestEmptyViewsKeepTheAssessment compares bodies that decode to stacked marks or an
+// image alone. Such a view is not assessed, and whether that holds for the body
+// depends on the order of the views.
+func TestEmptyViewsKeepTheAssessment(t *testing.T) {
+	scanner, ordinary := emptyViewScanners(t)
+	rnd := rand.New(rand.NewSource(31)) // #nosec G404 -- a repeatable corpus.
+	escape := func(format string) func(string) string {
+		return func(s string) string {
+			var b strings.Builder
+			for _, r := range s {
+				_, _ = fmt.Fprintf(&b, format, r)
+			}
+			return b.String()
+		}
+	}
+	encoders := []func(string) string{
+		emptyViewEncoders["base64"], emptyViewEncoders["hex"], url.QueryEscape, escape("&#%d;"), escape(`\u%04x`),
+		func(s string) string { return "<b>" + s + "</b>" },
+	}
+	pieces := []string{
+		strings.Repeat("\u0301", 2), strings.Repeat("\u0301", 4), " " + strings.Repeat("\u0336", 6) + ".", "status=204 ready", "the harvest report is ready",
+		"data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==",
+	}
+	rounds, statuses := 12000, map[AssessmentStatus]int{}
+	if raceEnabled {
+		rounds = 200
+	}
+	for range rounds {
+		var parts []string
+		for range 1 + rnd.Intn(3) {
+			part := pieces[rnd.Intn(len(pieces))]
+			for range rnd.Intn(5) {
+				part = encoders[rnd.Intn(len(encoders))](part)
+			}
+			parts = append(parts, part)
+		}
+		text := strings.Join(parts, []string{" ", "\n", "/", "="}[rnd.Intn(4)])
+		if len(text) > 4000 {
+			continue
+		}
+		want, got := ordinary.ScanResponseOutbound(t.Context(), text), scanner.ScanResponseOutbound(t.Context(), text)
+		if statuses[want.Assessment.Status]++; !reflect.DeepEqual(got, want) {
+			t.Fatalf("outbound scan of %+q\n got %+v\nwant %+v", text, got, want)
+		}
+	}
+	if statuses[AssessmentBenign] == 0 || statuses[AssessmentNotAssessed] == 0 {
+		t.Fatalf("corpus was vacuous: %v", statuses)
+	}
+}
+
+// A copy of a view that was left out is no gap where the walk has no room for it. A
+// text that is only there is still one.
+func TestEmptyViewLeftOutCountsAsInspected(t *testing.T) {
+	scanner, ordinary := emptyViewScanners(t)
+	escape := func(format, text string) string {
+		var b strings.Builder
+		for _, c := range []byte(text) {
+			_, _ = fmt.Fprintf(&b, format, c)
+		}
+		return b.String()
+	}
+	mark := base64.StdEncoding.EncodeToString([]byte("\u0301"))
+	copies := strings.Join([]string{
+		base64.StdEncoding.EncodeToString([]byte(escape("&#%d;", url.QueryEscape("status=204 ready")))),
+		base64.RawURLEncoding.EncodeToString([]byte("<b>" + escape("=%02X", "the harvest report is ready") + "</b>")),
+		base32.StdEncoding.EncodeToString([]byte(escape("&#%d;", escape("=%02X", mark)))),
+	}, " ")
+	deep := escape("&#%d;", "<b>the harvest report is ready</b>")
+	for range responseDecodeMaxDepth - 1 {
+		deep = base64.StdEncoding.EncodeToString([]byte(deep))
+	}
+	for text, failed := range map[string]bool{copies: false, "then " + deep: true} {
+		want, got := ordinary.ScanResponseOutbound(t.Context(), text), scanner.ScanResponseOutbound(t.Context(), text)
+		if want.Failed() != failed || !reflect.DeepEqual(got, want) {
+			t.Errorf("%.40q\n got %+v\nwant %+v, failed=%v", text, got, want, failed)
+		}
+	}
 }

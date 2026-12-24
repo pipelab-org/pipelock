@@ -142,12 +142,15 @@ func (d *lineDecodes) of(text string) *decodedLines {
 		end := passageEnd(rest)
 		passage := d.passages[rest[:end]]
 		if passage == nil {
-			if end > lineDecodesSize-d.bytes {
+			room := lineDecodesSize - d.bytes
+			if end <= room {
+				// The view does not outlive its expansion, so keep a copy.
+				passage = newDecodedPassage(strings.Clone(rest[:end]))
+			}
+			if passage == nil || passage.size() > room {
 				d.off, d.passages = true, nil
 				return nil
 			}
-			// The view does not outlive its expansion, so keep a copy.
-			passage = newDecodedPassage(strings.Clone(rest[:end]))
 			d.bytes += passage.size()
 			if d.passages == nil {
 				d.passages = make(map[string]*decodedPassage)

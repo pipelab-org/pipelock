@@ -396,12 +396,18 @@ func TestDecodedLinesMemory(t *testing.T) {
 		if d.of(fmt.Sprintf("view %d x\n%s", i, strings.Repeat(fmt.Sprintf("row %d ", i), 40000))) != nil {
 			kept++
 		}
-		if d.bytes > lineDecodesSize+lineDecodesSize/8 {
+		if d.bytes > lineDecodesSize {
 			t.Fatalf("%d bytes are kept", d.bytes)
 		}
 	}
 	if kept == 0 || d.passages != nil || d.of(text) != nil {
 		t.Fatalf("kept=%d passages=%d", kept, len(d.passages))
+	}
+
+	// The decoded forms of one passage may need more than the room there is.
+	d = lineDecodes{views: lineDecodesAfter}
+	if line := strings.Repeat(`<b>a</b> &#66; %43 =44 \u0045 `, lineDecodesSize/128); d.of(line) != nil || d.bytes != 0 {
+		t.Fatalf("%d bytes are kept of a line of %d", d.bytes, len(line))
 	}
 }
 

@@ -176,13 +176,25 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	}()
 	var err error
 	options.wholeViews = options.wholeViews || s.responseVerdicts.screen.off
-	if outbound && screen.screen != nil && !IsBlankInjectionView(content) {
+	// Stacked marks or an image alone are not assessed. Whether that is the answer
+	// for the body depends on the views that follow, so a walk that meets such a view
+	// starts again and leaves none out.
+	initial, again := result, false
+	if outbound && screen.screen != nil && result.Assessment.Status != AssessmentNotAssessed {
 		options.unmatched = func(text string) bool {
-			verdict := screen.verdict(exciseVerifiedImageDataURLs(text), false)
+			wording := exciseVerifiedImageDataURLs(text)
+			if IsBlankInjectionView(wording) && (normalize.ZalgoSuspicious(text) || !IsBlankInjectionView(text)) {
+				again = true
+				return false
+			}
+			verdict := screen.verdict(wording, false)
 			return verdict.clean()
 		}
 	}
-	walk, err = runInjectionWalk(ctx, content, options, func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+	visit := func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
+		if again {
+			return false
+		}
 		// A previous warning must not end outbound inspection before the
 		// walk discovers a wrapper that cannot be read.
 		if outbound && len(result.Matches)+len(result.WarnedMatches) > 0 {
@@ -239,6 +251,9 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		if BlankViewAddsNoCoverage(view.text, checked) {
 			return true
 		}
+		if again = options.unmatched != nil && checked.Assessment.Status == AssessmentNotAssessed; again {
+			return false
+		}
 		// Coordinates belong to a decoded view, never to the original body. A
 		// strip caller must not rewrite the original using these offsets.
 		for i := range checked.Matches {
@@ -255,7 +270,13 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			return false
 		}
 		return true
-	})
+	}
+	walk, err = runInjectionWalk(ctx, content, options, visit)
+	if again {
+		result, again, options.unmatched = initial, false, nil
+		alternateDeltaIndex, deltaHead = -1, -1
+		walk, err = runInjectionWalk(ctx, content, options, visit)
+	}
 	if err != nil {
 		result.Clean = false
 		result.ScanError = err.Error()
@@ -540,7 +561,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if duplicate {
 		return true
 	}
-	reported := viewReported(view)
+	reported := viewReported(view) && !w.empty.leftOut(view.text)
 	// One transform of the scanned input, and HTML extraction of that
 	// transform, must not push each other out of the retained-byte
 	// budget. Charging them did: tag stripping was dropped on a page

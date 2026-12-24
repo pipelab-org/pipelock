@@ -64,6 +64,17 @@ func (e *injectionEmptyViews) addsNothing(parent, view injectionDecodeView) bool
 	return e.empty(view.childOf(parent), &work)
 }
 
+// leftOut reports that a copy of text was left out. Another one that the walk has no
+// room for is then no gap: with the first in the queue, it would be a duplicate.
+func (e *injectionEmptyViews) leftOut(text string) bool {
+	if e == nil || len(text) >= injectionEmptyMaxView {
+		return false
+	}
+	_, whole := e.known[injectionEmptyView{text: text}]
+	_, stripped := e.known[injectionEmptyView{text, true}]
+	return whole || stripped
+}
+
 func (e *injectionEmptyViews) empty(view injectionDecodeView, work *int) bool {
 	this := injectionEmptyView{view.text, strings.Contains(view.applied, injectionHTMLTextLabel)}
 	if _, ok := e.known[this]; ok {
