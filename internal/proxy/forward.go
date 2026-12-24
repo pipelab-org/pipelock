@@ -3007,11 +3007,16 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		p.logger.LogTaintDecision(actx, forwardTaint.auditDecision())
 	}
 	responseCtx, stopResponse := context.WithCancelCause(outReq.Context())
-	defer stopResponse(nil)
+	defer func() {
+		outcomeReason = lockdownOutcomeReason(responseCtx, outcomeReason)
+		stopResponse(nil)
+	}()
 	outReq = outReq.WithContext(responseCtx)
 	p.guardLongResponse(responseCtx, p.client.Timeout, clientIP, adaptiveScopeForHost(r.URL.Hostname()),
 		retainAirlockSessions(nil, sr.recorder, forwardAirlockSess, p.airlockSessionForIdentity(cfg, agent, clientIP, id.Auth)), stopResponse)
+	answered := limitUntilHeaders(p.client.Timeout, stopResponse)
 	resp, err := evidence.do(replay.forwardClient(boundBodyStall(p.client)), outReq)
+	answered()
 	p.confirmObservedEffect(r.Context(), forwardAllowReceipt, upstreamEffect, resp != nil)
 	if resp != nil {
 		refusalBoundary = boundaryDownstreamDelivery

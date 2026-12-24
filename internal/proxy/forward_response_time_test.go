@@ -4,16 +4,21 @@
 package proxy
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 // A plain-HTTP response that keeps sending data must not be cut off at
@@ -86,7 +91,7 @@ func TestForwardResponseStalledUpstreamIsRefused(t *testing.T) {
 // activates. Before, the timeout itself ended it.
 func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
 	for name, lock := range map[string]func(*testing.T, *Proxy){
-		"kill switch": func(_ *testing.T, p *Proxy) { p.ks.SetAPI(true) },
+		killSwitchActiveReason: func(_ *testing.T, p *Proxy) { p.ks.SetAPI(true) },
 		"airlock": func(t *testing.T, p *Proxy) {
 			sm := p.sessionMgrPtr.Load()
 			sessions := sm.Snapshot()
@@ -106,9 +111,12 @@ func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
 				cfg.FetchProxy.TimeoutSeconds = 1
 				cfg.SessionProfiling.Enabled = true
 				cfg.Airlock.Enabled = true
+				cfg.FlightRecorder.RequireReceipts = true
 			})
 			t.Cleanup(cleanup)
 			p.ks = killswitch.New(p.CurrentConfig())
+			receipts := newReceiptProxyHelperWithMetrics(t, p.metrics)
+			p.receiptEmitterPtr.Store(receipts.emitter)
 
 			resp := getVia(t, forwardProxyClient(t, addr, &http.Transport{}).Transport, backend.URL)
 			defer func() { _ = resp.Body.Close() }()
@@ -120,7 +128,32 @@ func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
 			if _, err := readWithin(t, resp.Body); err == nil {
 				t.Fatal("stream ended as if complete")
 			}
+			testwait.For(t, 5*time.Second, func() bool {
+				return slices.ContainsFunc(extractReceiptsFromDir(t, receipts.dir), func(r receipt.Receipt) bool {
+					return r.ActionRecord.DecisionPhase == receipt.DecisionPhaseOutcome && strings.Contains(r.ActionRecord.Pattern, "reason="+name)
+				})
+			}, "outcome receipt naming %s", name)
 		})
+	}
+}
+
+// An upstream that never finishes reading the request is cut off too. The
+// transport's header timeout doesn't cover that, so the stand-in ignores it.
+func TestForwardUnreadRequestIsRefused(t *testing.T) {
+	p := newForwardBoundaryProxy(t, func(cfg *config.Config) { cfg.FetchProxy.TimeoutSeconds = 1 },
+		forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+			select {
+			case <-r.Context().Done():
+				return nil, context.Cause(r.Context())
+			case <-time.After(testwait.Deadline(testBodyReadLimit)):
+				return nil, errors.New("request was never cut off")
+			}
+		}))
+	rec := httptest.NewRecorder()
+	start := time.Now()
+	p.handleForwardHTTP(rec, httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/upload", strings.NewReader("{}")))
+	if rec.Code != http.StatusBadGateway || time.Since(start) >= testBodyReadLimit {
+		t.Fatalf("status %d after %s, want 502 at the limit", rec.Code, time.Since(start))
 	}
 }
 

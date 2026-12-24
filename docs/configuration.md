@@ -185,7 +185,7 @@ fetch_proxy:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `listen` | `127.0.0.1:8888` | Listen address |
-| `timeout_seconds` | `30` | Time limit for a whole `/fetch` request. On the forward proxy it limits the wait for response headers, then how long a response body may go without data; event streams have no idle limit. A response that runs longer than this ends if the kill switch or an airlock cuts connections |
+| `timeout_seconds` | `30` | Time limit for a whole `/fetch` request. On the forward proxy it limits sending the request and waiting for response headers, then how long a response body may go without data; event streams have no idle limit. Once a response has run longer than this, Pipelock stops reading it from the upstream if the kill switch or an airlock cuts connections |
 | `max_response_mb` | `10` | Max response body size |
 | `user_agent` | `Pipelock Fetch/1.0` | User-Agent header sent upstream |
 | `monitoring.max_url_length` | `8000` | URLs longer than this many bytes are blocked before parsing; the default follows [RFC 9110 §4.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-4.1). The entire admitted URL is scanned. Explicit smaller limits remain supported. `/ws` counts the supplied ws/wss target before handshake normalization. |

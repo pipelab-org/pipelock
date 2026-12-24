@@ -5,9 +5,16 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/httpstream"
 )
+
+// errForwardNoHeaders ends a request whose upstream sent no response headers
+// in time.
+var errForwardNoHeaders = errors.New("upstream sent no response headers in time")
 
 // boundBodyStall returns a copy of client whose Timeout limits how long a
 // response body may go without a byte, not the whole call, so a stream or a
@@ -24,6 +31,36 @@ func boundBodyStall(client *http.Client) *http.Client {
 	bounded.Transport = &upstreamBodyStallTransport{base: base, stall: client.Timeout}
 	bounded.Timeout = 0
 	return &bounded
+}
+
+// limitUntilHeaders calls stop if the returned func isn't called within limit.
+// It covers sending the request too: the transport's own header timeout starts
+// only once the whole request is written, so an upstream that never reads the
+// body would otherwise have no limit.
+func limitUntilHeaders(limit time.Duration, stop context.CancelCauseFunc) func() {
+	if limit <= 0 {
+		return func() {}
+	}
+	timer := time.AfterFunc(limit, func() { stop(errForwardNoHeaders) })
+	return func() { timer.Stop() }
+}
+
+// lockdownOutcomeReason names the kill switch or airlock as the reason a
+// response ended early when guardLongResponse stopped it. A completed response
+// or a scan finding keeps its own reason.
+func lockdownOutcomeReason(ctx context.Context, reason string) string {
+	switch reason {
+	case httpstream.Incomplete, httpstream.Cancelled, receiptReasonSSEStreamCancelled, "response_read_error", "response_scan_error":
+	default:
+		return reason
+	}
+	switch cause := context.Cause(ctx); {
+	case errors.Is(cause, errConnectKillSwitch):
+		return killSwitchActiveReason
+	case errors.Is(cause, errAirlockTerminated):
+		return "airlock"
+	}
+	return reason
 }
 
 // guardLongResponse calls stop once a response has run longer than limit and
