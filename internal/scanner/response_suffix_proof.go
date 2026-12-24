@@ -81,6 +81,19 @@ func responseInteriorProofSyntax(tree *syntax.Regexp) *syntax.Regexp {
 			return responseInteriorProofSyntax(tree.Sub[0])
 		}
 	case syntax.OpConcat:
+		// When the opening has no usable anchor, prefer a required start
+		// after a counted gap over one buried inside the opening. For
+		// example, start at a required verb instead of every URL in a
+		// document. Only whole terms of this concatenation are dropped.
+		afterGap := false
+		for i, sub := range tree.Sub {
+			if afterGap && newResponseAnchoredProof(sub) != nil {
+				return &syntax.Regexp{Op: syntax.OpConcat, Sub: tree.Sub[i:]}
+			}
+			if sub.Op == syntax.OpRepeat && sub.Min == 0 {
+				afterGap = true
+			}
+		}
 		for i, sub := range tree.Sub {
 			if suffix := responseInteriorProofSyntax(sub); suffix != nil {
 				parts := append([]*syntax.Regexp{suffix}, tree.Sub[i+1:]...)
