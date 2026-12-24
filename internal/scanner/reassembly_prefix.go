@@ -265,16 +265,14 @@ func assembledFoldPrefix(value, prefix string) bool {
 }
 
 // assembledContinuationVerifier returns the verifier of tree's mandatory prefix.
-// A prefix that uniform junk spells at least once in a full decode allowance
-// admits a lane of almost any long text. Such a prefix is read on through bounded
-// repetitions, so dx[ :]{1,4}[A-Z][0-9]{2} needs its digits and not only "dx:".
+// It reads on through bounded repetitions where junk spells the longer prefix less
+// often, so dx[ :]{1,4}[A-Z][0-9]{2} needs its digits and not only "dx:". The text
+// in a lane is not uniform junk, and one chance hit admits the lane.
 func assembledContinuationVerifier(tree *syntax.Regexp) (*regexp.Regexp, int) {
 	prefix, _ := assembledMandatoryPrefix(tree, false)
-	if maxDecodeTotalBytes*assembledJunkWeight(prefix) > 1 {
-		longer, _ := assembledMandatoryPrefix(tree, true)
-		if size := reassemblyMaxBytes(longer); size > 0 && size <= maxReassembledTokenLen && assembledJunkWeight(longer) < assembledJunkWeight(prefix) {
-			prefix = longer
-		}
+	longer, _ := assembledMandatoryPrefix(tree, true)
+	if size := reassemblyMaxBytes(longer); size > 0 && size <= maxReassembledTokenLen && 2*assembledJunkWeight(longer) < assembledJunkWeight(prefix) {
+		prefix = longer
 	}
 	size := reassemblyMaxBytes(prefix)
 	if size <= 0 || size > maxReassembledTokenLen || assembledJunkExposure*assembledJunkWeight(prefix) > 1 {

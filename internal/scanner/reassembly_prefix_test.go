@@ -176,15 +176,20 @@ func TestReassemblyPrefixReadsBoundedRepeats(t *testing.T) {
 	if verify := long.assembled.verify[0]; verify == nil || !verify.MatchString("zq:"+strings.Repeat("A", 1000)+"1234") || verify.MatchString("zq:A") {
 		t.Error("long repetition not read", verify)
 	}
-	// A verifier that is rare already stays as short as it was.
-	for _, expr := range []string{`MARK[0-9]{4,14}END`, `SECRETKEY[ :]{1,4}[0-9]{4}`} {
+	for expr, reads := range map[string]bool{
+		`SECRETKEY[ :]{1,4}[0-9]{4}`:                 true,
+		`MARK[0-9]{4,14}END`:                         true,
+		`MARK[0-9]{4}`:                               false, // no rarer
+		`MARK[0-9]{4,}END`:                           false, // no upper bound
+		`MARK` + strings.Repeat(`[A-Z]{1,1000}:`, 5): false, // longer than what is read
+	} {
 		tree, err := syntax.Parse(expr, syntax.Perl)
 		if err != nil {
 			t.Fatal(err)
 		}
 		short, _ := assembledMandatoryPrefix(tree, false)
-		if verify, _ := assembledContinuationVerifier(tree); verify.String() != "^(?:"+short.String()+")" {
-			t.Error("verifier changed", expr, verify)
+		if verify, _ := assembledContinuationVerifier(tree); (verify.String() != "^(?:"+short.String()+")") != reads {
+			t.Error(expr, "is checked by", verify)
 		}
 	}
 }
@@ -194,7 +199,8 @@ func TestReassemblyPrefixReadsBoundedRepeats(t *testing.T) {
 func TestReassemblyShortLabelKeepsLanesQuiet(t *testing.T) {
 	cfg := testConfig()
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
-		config.DLPPattern{Name: "short label", Regex: `(?i)\b(zq|qz)[\s:#=]{1,4}[A-Z]{0,3}\d{4,14}[A-Z]?\b`, Severity: "high"})
+		config.DLPPattern{Name: "short label", Regex: `(?i)\b(zq|qz)[\s:#=]{1,4}[A-Z]{0,3}\d{4,14}[A-Z]?\b`, Severity: "high"},
+		config.DLPPattern{Name: "label", Regex: `(?i)\b(zqr|record no)[\s:#=]{1,4}\d{9}\b`, Severity: "high"})
 	s := MustNew(cfg)
 	defer s.Close()
 	c := s.inertSegmentsFor("")
@@ -203,7 +209,13 @@ func TestReassemblyShortLabelKeepsLanesQuiet(t *testing.T) {
 		if !c.quietTerminal(t.Context(), text, textDLPAllPatterns) {
 			t.Error("a chance label ends the proof", shape)
 		}
-		for _, value := range []string{"zq:123456", "QZ = ab12345"} {
+		// One label of three letters by chance does not end the proof either.
+		for codec, enc := range reassemblyEncodings("ZqR:#k\xa6\x86") {
+			if planted := text[:1<<17] + " " + enc.text + " " + text[1<<17:]; !c.quietTerminal(t.Context(), planted, textDLPAllPatterns) {
+				t.Error("a label without its digits ends the proof", shape, codec)
+			}
+		}
+		for _, value := range []string{"zq:123456", "QZ = ab12345", "ZqR:#123456789"} {
 			for codec, enc := range reassemblyEncodings(value + "\x00\x00") {
 				planted := text[:1<<17] + " " + enc.text + " " + text[1<<17:]
 				if c.quietTerminal(t.Context(), planted, textDLPAllPatterns) {
