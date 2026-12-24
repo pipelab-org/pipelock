@@ -53,9 +53,17 @@ pipelock assess finalize assessment-*/
 
 `pipelock codex install` discovers Codex's MCP server entries in `~/.codex/config.toml`, rewrites each one to launch through `pipelock mcp proxy`, and is idempotent — re-running it on an already-installed setup is a no-op. Add or remove an MCP server via `codex mcp add/remove` as usual, then re-run `pipelock codex install` to wrap any new entries.
 
-The installer registers stdio environment variables by name in Codex's `mcp_servers.<name>.env_vars` list and forwards those names with Pipelock's `--env KEY`. Export each variable in the environment running setup and Codex. For an existing literal `env` entry, the exported value must match the configured value; otherwise installation stops with an error naming the server and the variable, before it changes any server. This applies to ordinary settings as well as credentials. Removal and rollback also use names only. A server whose `env_vars` list has any entry other than a name or `{ name = "...", source = "local" }`, such as a remote source or an object without a source, is left unchanged: installation skips it with a reason and removal refuses it when it is wrapped, so wrap or unwrap that server in `config.toml` by hand. Environment values are never passed to `codex mcp add`. When Codex is launched from an IDE, desktop launcher or systemd, put those names and their values in that launcher's environment using its profile or an EnvironmentFile. Load values from a secret store or file rather than typing them on a command line, where shell history can retain them.
+Install and remove change only how Codex reaches a server: its command, arguments, URL and environment names. Everything else stays on the entry, including `enabled_tools`, `disabled_tools`, approval modes, timeouts and `cwd`. Earlier releases dropped the tool limits and approval modes when they wrapped a server, and they can't be recovered from the wrapped entry, so check those settings after upgrading.
 
-The name-only list is defined in the [Codex configuration reference](https://developers.openai.com/codex/config-reference/). The installer updates `config.toml` atomically with private file permissions (`0600` on Unix). Updating a whitelist preserves unrelated TOML settings but normalizes formatting and removes comments. `CODEX_HOME` selects the Codex configuration directory when set.
+Some servers are left as they are, with a reason:
+
+- Remote servers you signed in to with `codex mcp login`, or whose entry has its own sign-in or header settings. A wrapped server can't use them, so Pipelock doesn't scan these servers' MCP traffic. See [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in) for a way to inspect it.
+- Servers that come from another Codex config file, such as a trusted project's `.codex/config.toml`. The installer edits only your own `config.toml`.
+- Disabled servers.
+
+The installer registers stdio environment variables by name in Codex's `mcp_servers.<name>.env_vars` list and forwards those names with Pipelock's `--env KEY`. Export each variable in the environment running setup and Codex. For an existing literal `env` entry, the exported value must match the configured value; otherwise installation stops with an error naming the server and the variable, before it changes any server. This applies to ordinary settings as well as credentials. Removal also uses names only. A server whose `env_vars` list has any entry other than a name or `{ name = "...", source = "local" }`, such as a remote source or an object without a source, is left unchanged: installation skips it with a reason and removal refuses it when it is wrapped, so wrap or unwrap that server in `config.toml` by hand. When a server is wrapped or unwrapped, its environment values are replaced by names in `config.toml`, and setup never puts a value on a command line. A server that setup skips keeps its entry, including any literal values. When Codex is launched from an IDE, desktop launcher or systemd, put those names and their values in that launcher's environment using its profile or an EnvironmentFile. Load values from a secret store or file rather than typing them on a command line, where shell history can retain them.
+
+The name-only list is defined in the [Codex configuration reference](https://developers.openai.com/codex/config-reference/). The installer updates `config.toml` atomically with private file permissions (`0600` on Unix). The update is one write, so a failure leaves the old file in place. It keeps unrelated TOML settings but normalizes formatting and removes comments; if the file had comments, the original is saved first as `config.toml.bak`, including any literal values it held. `CODEX_HOME` selects the Codex configuration directory when set.
 
 Run `pipelock discover` to inventory the MCP entries in that TOML file and see which configured commands are wrapped. With `--home`, it reads `.codex/config.toml` under the selected home directory. When `CODEX_HOME` is set, Codex keeps its servers in `$CODEX_HOME/config.toml`, and `discover` reads that file too, unless `--home` is given. Entries with `enabled = false` are still listed and counted: Codex merges config layers, so a trusted project's `.codex/config.toml` setting `enabled = true`, or a `-c mcp_servers.<name>.enabled=true` override, starts them again. `pipelock codex install` skips disabled entries, so wrap one by hand from `pipelock discover --generate` or remove it. Discovery reads `.codex/config.toml` for registered trusted projects and applies those fields over the user configuration. Untrusted project files are ignored. Use `--project /absolute/project/path` for a specific working directory, including nested project layers. Project views carry `project_path`; the user-file view remains listed for launches elsewhere. Profiles, plugins, managed settings, and CLI overrides are not resolved. Wrapped entries are **unconfirmed**, because finding a wrapper in these files cannot establish what a client launches. See [discovery coverage](../cli/discover.md).
 
@@ -281,11 +289,13 @@ pipelock codex remove
 
 Re-running install after upgrading Pipelock also recovers and re-wraps an older Pipelock-authored registration using the current binary's invocation shape; a registration it cannot safely normalize is refused with a message naming it, and nothing is changed.
 
-The installer replaces each server registration and attempts to restore the
-previous registration if that replacement fails. If it reports that rollback
-also failed, stop and inspect `codex mcp list` before retrying or editing the
-server. The remove command leaves registrations it does not recognize as
-Pipelock wrappers unchanged.
+Install and remove build the whole new `config.toml` first and write it in one step, so a failure before that step leaves your old file in place. The one error that comes after a successful write is remove saying that some servers are still wrapped. What to do depends on the message:
+
+- **`config.toml changed during setup`**: another program saved the file while setup was running. Run the command again.
+- **A server that is not in your `config.toml`, or doesn't match what Codex lists**: its settings come from another Codex config file, such as a project's `.codex/config.toml`. Change it there. Remove still unwraps your other servers, then exits with an error that names the ones it left wrapped.
+- **The backup can't be written**: setup won't drop your comments without a copy. Check the permissions on the folder and on `config.toml.bak`, then run the command again.
+
+The remove command doesn't change servers it does not recognize as Pipelock wrappers.
 
 ### False positives
 

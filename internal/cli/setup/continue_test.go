@@ -996,7 +996,7 @@ func TestWriteInstallerBackup_NeverFollowsTheBackupPath(t *testing.T) {
 		if statErr != nil || !info.IsDir() || info.Mode().Perm() != before.Mode().Perm() {
 			t.Fatalf("directory was altered: %v %v", info, statErr)
 		}
-		leftovers, _ := filepath.Glob(filepath.Join(dir, "dir.yaml.bak.tmp-*"))
+		leftovers, _ := filepath.Glob(filepath.Join(dir, "dir.yaml.tmp-*"))
 		if len(leftovers) != 0 {
 			t.Fatalf("temporary backup files were left behind: %v", leftovers)
 		}
