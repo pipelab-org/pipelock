@@ -302,3 +302,81 @@ func TestInertTinyMatchesDecoder(t *testing.T) {
 		}
 	}
 }
+
+// TestProofsReadTheShorterDecode covers what only one of the two views shows that
+// known-value recovery reads of a decode. A padded decoder leaves out the last group
+// of symbols when it is incomplete. A compressed file, the hex digits of a known value
+// or a text with escapes can be complete in what is left and not in the longer view.
+func TestProofsReadTheShorterDecode(t *testing.T) {
+	file := gzipText(strings.Repeat("each page holds up to fifty records. ", 4))
+	spaced := func(text string, size int, between string) string {
+		var b strings.Builder
+		for i := range len(text) {
+			if i > 0 && i%size == 0 {
+				b.WriteString(between)
+			}
+			b.WriteByte(text[i])
+		}
+		return b.String()
+	}
+	std, value := base64.StdEncoding.EncodeToString, hex.EncodeToString([]byte(inertTestSecret))
+	coded := std([]byte(inertTestSecret))
+	views := map[string]string{
+		"file":                     "a, b: " + std(file[:9]),
+		"file in base32":           "a, b: " + rawBase32Standard.EncodeToString(file[:10]),
+		"file in hex":              "a, b: " + hex.EncodeToString(file[:9]),
+		"file after other letters": "\u00e9\u00e9\u00e9\u00e9\u00e9" + std(file[:9]),
+		"file on short lines":      spaced(std(file[:12]), 3, "\n"),
+		"file with a value":        "a&lt" + std(gzipText("returned "+inertTestSecret)),
+		"value":                    spaced(value, 2, " "),
+		"value with dashes":        spaced(value, 4, "-"),
+		"value on lines":           " " + spaced(value, 8, "\r\n"),
+		"value behind an escape":   "=B9" + spaced(rawBase32Hex.EncodeToString([]byte(inertTestSecret)), 1, "."),
+		"value around an escape":   spaced(coded[:11], 1, ".") + ".=E9" + spaced(coded[11:], 1, "."),
+	}
+	wraps := map[string]func([]byte) string{
+		"base64":    base64.RawStdEncoding.EncodeToString,
+		"base32":    rawBase32Standard.EncodeToString,
+		"base32hex": rawBase32Hex.EncodeToString,
+		"twice": func(view []byte) string {
+			return base64.RawURLEncoding.EncodeToString([]byte(base64.RawStdEncoding.EncodeToString(view)))
+		},
+	}
+	filler := strings.Repeat("each page holds up to fifty records. ", 80)
+	full, proofs := inertTestScanner(t, true), inertTestScanner(t, true)
+	full.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+	c := proofs.inertSegmentsFor("")
+	c.offered.Store(largeTextPayoff)
+	screen, verdicts := c.segmentScreen(), &inertVerdicts{c: c}
+	for name, view := range views {
+		t.Run(name, func(t *testing.T) {
+			tested := 0
+			for wrapped, wrap := range wraps {
+				for _, behind := range []string{"A", "AB", "ABC", "ABCD", "z", "zz", "=z", "a", "abc", "a=", " z", "4", "\xab", "\x85\xab", "\x00\x85\xab"} {
+					line := wrap([]byte(view + behind))
+					if !c.cleanPatterns(line) || full.ScanTextForDLP(t.Context(), line).Clean {
+						continue // its own spelling is refused, or nothing in it is complete
+					}
+					tested++
+					for proof, proved := range map[string]bool{
+						"segment":      screen.proves(line),
+						"piece":        verdicts.proveInert(t.Context(), line),
+						"whole":        verdicts.cleanWhole(t.Context(), line, true),
+						"in a text":    proofs.ScanTextForDLP(t.Context(), "note "+line+" ends").Clean,
+						"alone":        proofs.ScanTextForDLP(t.Context(), line).Clean,
+						"in a receipt": proofs.scansClean(t.Context(), line),
+						"in a long text": len(behind) == 1 && proofs.ScanTextForDLP(t.Context(), filler+line+" "+filler).Clean &&
+							!full.ScanTextForDLP(t.Context(), filler+line+" "+filler).Clean,
+					} {
+						if proved {
+							t.Errorf("%s %s: cleared %q", wrapped, proof, view+behind)
+						}
+					}
+				}
+			}
+			if tested < 5 {
+				t.Errorf("the scan refuses only %d of these texts", tested)
+			}
+		})
+	}
+}

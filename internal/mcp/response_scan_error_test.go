@@ -233,6 +233,13 @@ func TestA2ABodyCancellationAtSuccessiveScanCheckpoints(t *testing.T) {
 
 func TestResponseStreamCancellationAtSuccessiveScanCheckpoints(t *testing.T) {
 	sc := testA2AScanner(t)
+	// The scanner prepares its proof of clean text once it has seen enough of
+	// it, and checks for cancellation at other places from then on. Reach that
+	// point first, so every scan below passes the checkpoints control counted.
+	warm := strings.Repeat("ordinary response text. ", 1<<10)
+	if result := sc.ScanTextForDLP(t.Context(), warm); !result.Clean {
+		t.Fatalf("ordinary text: %+v", result)
+	}
 	for _, kind := range []string{"generic", "a2a", "a2a_metadata_numbers"} {
 		scan := func(ctx context.Context) error {
 			body := "data: {\"text\":\"ordinary response\"}\n\ndata: {\"text\":\"another response\"}\n\n"

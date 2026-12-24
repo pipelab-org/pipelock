@@ -378,3 +378,166 @@ func TestCleanTextMatchesScanOnSeedPhrases(t *testing.T) {
 		t.Fatalf("vacuous corpus: proved=%d dirty=%d", proved, dirty)
 	}
 }
+
+// TestJoinedWordsAreReadAsOneText covers a text that is a single segment without its
+// spaces, in which the scan finds an encoded run that no part of the text has.
+func TestJoinedWordsAreReadAsOneText(t *testing.T) {
+	// The header that Unix gzip writes. Go's own spells a '/', which gives the run a
+	// segment to itself.
+	coded := base64.StdEncoding.EncodeToString([]byte("\x1f\x8b\x08\x00\x00\x00\x00\x00\x00\x03\x03\x00"))
+	for _, secret := range []bool{false, true} {
+		full, proofs := inertTestScanner(t, secret), inertTestScanner(t, secret)
+		full.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+		verdicts := &inertVerdicts{c: proofs.inertSegmentsFor("")}
+		tested := 0
+		for at := 1; at < len(coded)-2; at++ {
+			for _, between := range []string{" ", "  ", "\t", "\n"} {
+				for _, text := range []string{"note ." + coded[:at] + between + coded[at:], "a." + coded[:at] + between + coded[at:] + " that", "one or two." + coded[:at] + between + coded[at:]} {
+					if full.ScanTextForDLP(t.Context(), text).Clean {
+						continue
+					}
+					tested++
+					if verdicts.cleanField(t.Context(), text, text, cleanTextPolicy{}) || proofs.ScanTextForDLP(t.Context(), text).Clean || proofs.scansClean(t.Context(), text) {
+						t.Errorf("secret=%v: cleared %q", secret, text)
+					}
+				}
+			}
+		}
+		if tested < 50 {
+			t.Errorf("the scan refuses only %d of these texts", tested)
+		}
+	}
+}
+
+// TestLineBreakEndsRadixPrefix covers hex digits that a text shows only before its line
+// breaks are removed: "0x4\nf" reads as 04f, "0x4f" as 4f.
+func TestLineBreakEndsRadixPrefix(t *testing.T) {
+	coded := []byte("p ghp_" + strings.Repeat("Ab3dE6", 6))
+	for range 2 {
+		coded = []byte(base64.StdEncoding.EncodeToString(coded))
+	}
+	digits := hex.EncodeToString(coded)
+	full, proofs := inertTestScanner(t, false), inertTestScanner(t, false)
+	full.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+	tested := 0
+	for at := 0; at+2 < len(digits); at++ {
+		if digits[at] != '0' {
+			continue
+		}
+		for _, between := range []string{"|", "~", "@"} {
+			pairs := func(digits string) string {
+				var b strings.Builder
+				for i := range len(digits) {
+					if i > 0 && i%2 == 0 {
+						b.WriteString(between)
+					}
+					b.WriteByte(digits[i])
+				}
+				return b.String()
+			}
+			for _, end := range []string{"\n", "\t"} {
+				text := pairs(digits[:at]) + between + "0x" + digits[at+1:at+2] + end + pairs(digits[at+2:])
+				if full.ScanTextForDLP(t.Context(), text).Clean {
+					continue
+				}
+				tested++
+				if proofs.ScanTextForDLP(t.Context(), text).Clean {
+					t.Errorf("cleared %q", text)
+				}
+			}
+		}
+	}
+	if tested < 20 {
+		t.Errorf("the scan refuses only %d of these texts", tested)
+	}
+}
+
+// inertTestArchives hold "returned " and inertTestSecret, as Unix gzip and zlib write them,
+// and an empty file. Go's own streams all end in bytes that spell "//".
+var inertTestArchives = []string{
+	"H4sIAAAAAAAAAytKLSktyktNUYgqNPfJNQqrsAxKMgnJswjPNvZIMYssMAQAaV91eSEAAAA=",
+	"eJwrSi0pLcpLTVGIKjT3yTUKq7AMSjIJybMIzzb2SDGLLDAEAL6bC3M=",
+	"H4sIAAAAAAAAAwMAAAAAAAAAAAA=",
+}
+
+// strayCarrierSample draws a file or value, sometimes cut short or split, in up to three
+// layers of encoding with stray bytes on both sides of each. The bytes decide which
+// decoder reads how much of a layer.
+func strayCarrierSample(rng *rand.Rand, value string) string {
+	pick := func(items ...string) string { return items[rng.IntN(len(items))] }
+	encoders := []func([]byte) string{
+		base64.StdEncoding.EncodeToString, base64.RawStdEncoding.EncodeToString, base64.RawURLEncoding.EncodeToString,
+		rawBase32Standard.EncodeToString, rawBase32Hex.EncodeToString, hex.EncodeToString,
+	}
+	stray := func() string {
+		var b strings.Builder
+		for range rng.IntN(6) {
+			b.WriteString(pick(string([]byte{byte(rng.IntN(32) & 0xff)}), string([]byte{byte((128 + rng.IntN(128)) & 0xff)}),
+				pick("A", "z", "0", "4", "+", "/", "=", "-"), pick(" ", ".", ",", ":", "&", "%"), pick("\u00e9", "&lt", "&#65;", "%41")))
+		}
+		return b.String()
+	}
+	core := []byte(value)
+	if rng.IntN(3) > 0 {
+		core, _ = base64.StdEncoding.DecodeString(inertTestArchives[rng.IntN(len(inertTestArchives))])
+	}
+	if rng.IntN(4) == 0 {
+		core = core[:2+rng.IntN(len(core)-2)]
+	}
+	text := encoders[rng.IntN(len(encoders))](core)
+	if rng.IntN(2) == 0 {
+		size, between := 1+rng.IntN(12)*rng.IntN(2), pick(" ", "\n", "\r\n", "-", ".", "\t", "\u00e9")
+		var b strings.Builder
+		for i := range len(text) {
+			if i > 0 && i%size == 0 {
+				b.WriteString(between)
+			}
+			b.WriteByte(text[i])
+		}
+		text = b.String()
+		if at := rng.IntN(len(text)); rng.IntN(2) == 0 {
+			text = text[:at] + pick("=E9", "=20", "&#9;", "%09") + text[at:]
+		}
+	}
+	for range rng.IntN(3) {
+		text = encoders[rng.IntN(len(encoders))]([]byte(stray() + text + stray()))
+	}
+	text += pick("", "", "A", "==", "that", "0x4", "-A", "%41")
+	switch rng.IntN(4) {
+	case 0:
+		return "note " + text + " ends"
+	case 1:
+		return "see ." + text + " the"
+	case 2:
+		filler := strings.Repeat("each page holds up to fifty records. ", 20)
+		return filler + text + " " + filler
+	}
+	return text
+}
+
+// TestProofsMatchScanOfStrayCarriers compares scans with proofs and without. Scale it
+// with PIPELOCK_INERT_ROUNDS and draw other samples with PIPELOCK_INERT_SEED.
+func TestProofsMatchScanOfStrayCarriers(t *testing.T) {
+	seed, rounds := parseInertSeedAndRounds(600, 60, 23)
+	// Known values bring readings of their own, which can hide what the others miss.
+	for value, secret := range map[string]bool{inertTestSecret: true, "ghp_" + strings.Repeat("Ab3dE6", 6): false} {
+		rng := testrand.New(seed, 23)
+		full, proofs := inertTestScanner(t, secret), inertTestScanner(t, secret)
+		full.inertSegmentsOnce.Do(func() {}) // leaves every proof unset
+		proofs.inertSegmentsFor("").offered.Store(largeTextPayoff)
+		refused := 0
+		for round := range rounds {
+			text := strayCarrierSample(rng, value)
+			want, got := full.ScanTextForDLP(t.Context(), text), proofs.ScanTextForDLP(t.Context(), text)
+			if !want.Clean {
+				refused++
+			}
+			if got.Clean != want.Clean || got.Incomplete != want.Incomplete || full.scansClean(t.Context(), text) != proofs.scansClean(t.Context(), text) {
+				t.Fatalf("secret=%v round %d: with proofs clean=%v incomplete=%v, without clean=%v incomplete=%v: %q", secret, round, got.Clean, got.Incomplete, want.Clean, want.Incomplete, text)
+			}
+		}
+		if refused < rounds/10 || refused > rounds*9/10 {
+			t.Fatalf("vacuous corpus: secret=%v, %d of %d refused", secret, refused, rounds)
+		}
+	}
+}
