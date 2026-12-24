@@ -52,7 +52,7 @@ floor blocks them before the audience check runs.
 
 ## `pipelock explain event`
 
-Run `pipelock explain event` with no ID to list the most recent requests in the audit log, newest first. Each entry has the result, a short reason and the ID. The list doesn't identify which program sent a request. It covers web requests that were logged, and some MCP tool calls have no request ID and aren't listed. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
+Run `pipelock explain event` with no ID to list the requests with the latest activity in the audit log, latest first. With `--blocked`, the order follows each request's latest refusal. Each entry has the result, a short reason and the ID. The list doesn't identify which program sent a request. It covers web requests that were logged, and some MCP tool calls have no request ID and aren't listed. A missing entry doesn't show where a request went, so don't assume Pipelock checked it.
 
 ```bash
 pipelock explain event                                        # recent requests

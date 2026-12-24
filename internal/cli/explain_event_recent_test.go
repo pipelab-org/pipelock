@@ -632,3 +632,42 @@ func TestExplainEventRecent_LogChangesBetweenPasses(t *testing.T) {
 		}
 	})
 }
+
+// Selection and trimming use one rule: the latest refusal with --blocked, and
+// the latest activity otherwise. Later unrelated lines must not displace them.
+func TestExplainEventRecent_RanksByLatestRelevantLine(t *testing.T) {
+	block := func(id string) string {
+		return fmt.Sprintf(`{"event":"blocked","url":"https://a.vendor.example","scanner":"core_dlp","reason":"x","request_id":%q}`, id)
+	}
+	lines := []string{
+		block("a"), block("b"), block("c"),
+		`{"event":"tunnel_close","request_id":"a"}`, `{"event":"intercept_http","upstream_ms":1,"request_id":"b"}`,
+	}
+	for i := range 100 {
+		lines = append(lines, fmt.Sprintf(`{"event":"forward_http","url":"http://docs.vendor.example","request_id":"req-%d"}`, i))
+	}
+	lines = append(lines, `{"event":"tunnel_close","request_id":"a"}`)
+	log := writeAuditLines(t, lines...)
+	ids := func(args ...string) string {
+		var got []string
+		for _, ev := range recentJSON(t, append([]string{"--log", log}, args...)...).Events {
+			got = append(got, ev.ID)
+		}
+		return strings.Join(got, " ")
+	}
+	if got := ids("--blocked", "--limit", "1"); got != "c" {
+		t.Errorf("latest refusal = %q, want c", got)
+	}
+	if got := ids("--blocked", "--limit", "3"); got != "c b a" {
+		t.Errorf("refusals = %q, want c b a", got)
+	}
+	if got := ids("--limit", "2"); got != "req-99 req-98" {
+		t.Errorf("latest = %q, want req-99 req-98", got)
+	}
+
+	// A new refusal on an old id makes it the latest again.
+	log = writeAuditLines(t, append(lines, block("a"))...)
+	if got := ids("--blocked", "--limit", "2"); got != "a c" {
+		t.Errorf("after a new refusal = %q, want a c", got)
+	}
+}

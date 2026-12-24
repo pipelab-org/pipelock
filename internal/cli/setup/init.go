@@ -343,7 +343,7 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 				if opts.inspectHTTPS {
 					// This run created it, so a failed setup must not leave it
 					// behind to block the next attempt.
-					err = errors.Join(err, os.RemoveAll(filepath.Dir(cfg.TLSInterception.CACertPath)))
+					err = errors.Join(err, removeInitCA(cfg.TLSInterception.CACertPath, cfg.TLSInterception.CAKeyPath))
 				}
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("writing config: %w", err))
 			}

@@ -525,3 +525,23 @@ func TestInitCoverageDescribesRetainedConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestRemoveInitCA_LeavesOtherFilesAlone(t *testing.T) {
+	certPath, keyPath := initCAPaths(filepath.Join(t.TempDir(), "pipelock.yaml"))
+	if err := createInitCA(certPath, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(filepath.Dir(certPath), "notes.txt")
+	if err := os.WriteFile(other, []byte("mine"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeInitCA(certPath, keyPath); err == nil {
+		t.Error("a directory that could not be removed must be reported")
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Errorf("cleanup removed a file init did not write: %v", err)
+	}
+	if _, err := os.Stat(keyPath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("CA key left behind: %v", err)
+	}
+}

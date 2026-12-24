@@ -54,9 +54,21 @@ func createInitCA(certPath, keyPath string) error {
 		err = certgen.SaveCA(certPath, keyPath, ca, key)
 	}
 	if err != nil {
-		return errors.Join(fmt.Errorf("create certificate authority: %w", err), os.RemoveAll(dir))
+		return errors.Join(fmt.Errorf("create certificate authority: %w", err), removeInitCA(certPath, keyPath))
 	}
 	return nil
+}
+
+// removeInitCA undoes createInitCA after a failed setup. It removes only the two
+// files init writes and then the empty directory, never anything else in it.
+func removeInitCA(certPath, keyPath string) error {
+	var errs []error
+	for _, path := range []string{certPath, keyPath, filepath.Dir(certPath)} {
+		if err := os.Remove(path); err != nil && !errors.Is(err, fs.ErrNotExist) {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 // printInitCoverage states what the config checks and what it does not, from

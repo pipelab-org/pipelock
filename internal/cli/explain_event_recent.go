@@ -11,6 +11,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -59,28 +60,42 @@ type recentEventsReport struct {
 	Note             string `json:"note,omitempty"`
 }
 
-// recentRequest tracks one request while the scan chooses which to list.
-type recentRequest struct {
-	id      string
-	first   int
-	last    int
-	blocked bool
-	decided bool
-	corr    explainEventCorrelation
-}
+// recentRanks maps a request id to the log position of its latest line that
+// counts for the list. Because only the latest such line matters, an id dropped
+// by trim and seen again gets its exact rank back, so a bounded map still picks
+// the right requests.
+type recentRanks map[string]int
 
-func (r *recentRequest) note(raw map[string]any, seq int) {
-	r.last = seq
+func (ranks recentRanks) note(raw map[string]any, id string, seq int, blockedOnly bool) {
 	name := eventFieldString(raw, "event")
-	r.blocked = r.blocked || explainEventIsBlocking(name, explainEventVerdict(raw), raw)
-	// A lone close line is the tail of a request whose start is older than the
-	// window. It records no decision, so it is not listed on its own.
+	if blockedOnly {
+		if explainEventIsBlocking(name, explainEventVerdict(raw), raw) {
+			ranks[id] = seq
+		}
+		return
+	}
+	// A close line ends a connection and records no decision of its own.
 	if name != string(audit.EventTunnelClose) && name != string(audit.EventWSClose) {
-		r.decided = true
+		ranks[id] = seq
 	}
 }
 
-// readRecentEvents lists the newest requests in the audit log, newest first.
+// latest returns at most limit ids, latest first.
+func (ranks recentRanks) latest(limit int) []string {
+	ids := slices.Collect(maps.Keys(ranks))
+	slices.SortFunc(ids, func(a, b string) int { return ranks[b] - ranks[a] })
+	return ids[:min(limit, len(ids))]
+}
+
+func (ranks recentRanks) trim(limit int) {
+	keep := make(map[string]bool, limit)
+	for _, id := range ranks.latest(limit) {
+		keep[id] = true
+	}
+	maps.DeleteFunc(ranks, func(id string, _ int) bool { return !keep[id] })
+}
+
+// readRecentEvents lists the requests with the latest activity, latest first.
 func readRecentEvents(path string, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
 	resolved, err := filepath.Abs(path)
 	if err != nil {
@@ -135,17 +150,12 @@ func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string,
 // bounded memory. The second gives every line of the chosen requests to the
 // correlation a single lookup uses. Both passes must see the same file prefix.
 func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
-	requests := map[string]*recentRequest{}
+	ranks := recentRanks{}
 	checksum := sha256.New()
 	skipped, err := eachAuditRequestLine(io.TeeReader(r, checksum), func(raw map[string]any, id string, seq int) {
-		req := requests[id]
-		if req == nil {
-			req = &recentRequest{id: id, first: seq}
-			requests[id] = req
-		}
-		req.note(raw, seq)
-		if len(requests) > 8*limit {
-			pruneRecentRequests(requests, limit, blockedOnly)
+		ranks.note(raw, id, seq, blockedOnly)
+		if len(ranks) > 8*limit {
+			ranks.trim(limit)
 		}
 	})
 	if err != nil {
@@ -156,55 +166,36 @@ func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer ex
 		return nil, skipped, fmt.Errorf("measure audit log prefix: %w", err)
 	}
 	prefixChecksum := checksum.Sum(nil)
-	var picked []*recentRequest
-	for _, req := range requests {
-		if req.decided && (!blockedOnly || req.blocked) {
-			picked = append(picked, req)
-		}
-	}
-	newestFirst := func(a, b *recentRequest) int { return b.first - a.first }
-	slices.SortFunc(picked, newestFirst)
-	if len(picked) > limit {
-		picked = picked[:limit]
-	}
-
-	chosen := make(map[string]*recentRequest, len(picked))
-	for _, req := range picked {
-		req.first = 0
-		req.corr.primaryOnly = true
-		chosen[req.id] = req
+	picked := ranks.latest(limit)
+	chosen := make(map[string]*explainEventCorrelation, len(picked))
+	for _, id := range picked {
+		chosen[id] = &explainEventCorrelation{primaryOnly: true}
 	}
 	if _, err := r.Seek(0, io.SeekStart); err != nil {
 		return nil, skipped, fmt.Errorf("reread audit log: %w", err)
 	}
 	checksum.Reset()
 	prefix := &io.LimitedReader{R: r, N: prefixSize}
-	if _, err := eachAuditRequestLine(io.TeeReader(prefix, checksum), func(raw map[string]any, id string, seq int) {
-		req := chosen[id]
-		if req == nil {
-			return
+	if _, err := eachAuditRequestLine(io.TeeReader(prefix, checksum), func(raw map[string]any, id string, _ int) {
+		if corr := chosen[id]; corr != nil {
+			corr.add(raw, id, sanitizer)
 		}
-		if req.first == 0 {
-			req.first = seq
-		}
-		req.corr.add(raw, id, sanitizer)
 	}); err != nil {
 		return nil, skipped, err
 	}
 	if prefix.N != 0 || !bytes.Equal(prefixChecksum, checksum.Sum(nil)) {
 		return nil, skipped, errors.New("the audit log changed while it was being read; run the command again")
 	}
-	slices.SortFunc(picked, newestFirst)
 
 	events := make([]recentEvent, 0, len(picked))
-	for _, req := range picked {
-		report := req.corr.finish()
+	for _, id := range picked {
+		report := chosen[id].finish()
 		outcome := report.Outcome
 		if outcome == "" {
 			outcome = explainEventOutcomeUnknown
 		}
 		events = append(events, recentEvent{
-			ID:      sanitizer.field(req.id),
+			ID:      sanitizer.field(id),
 			Time:    report.Time,
 			Outcome: outcome,
 			Sent:    explainEventSentWithoutDecision(report),
@@ -228,28 +219,6 @@ func recentEventLabel(ev recentEvent) string {
 		return "SENT"
 	}
 	return strings.ToUpper(ev.Outcome)
-}
-
-// pruneRecentRequests drops requests that can no longer be listed. With
-// blockedOnly, the newest blocked requests survive any amount of later allowed
-// traffic, so a refusal is not lost behind ordinary requests.
-func pruneRecentRequests(requests map[string]*recentRequest, limit int, blockedOnly bool) {
-	all := make([]*recentRequest, 0, len(requests))
-	for _, req := range requests {
-		all = append(all, req)
-	}
-	slices.SortFunc(all, func(a, b *recentRequest) int { return b.last - a.last })
-	blocked := 0
-	for i, req := range all {
-		keep := i < 4*limit
-		if blockedOnly && req.blocked && blocked < 2*limit {
-			blocked++
-			keep = true
-		}
-		if !keep {
-			delete(requests, req.id)
-		}
-	}
 }
 
 var explainEventDLPReasonRe = regexp.MustCompile(`(?i)DLP match: (.+?)(?: \((?:critical|high|medium|low)\))?$`)
@@ -481,7 +450,7 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 			_, _ = fmt.Fprintf(w, "To send a program's traffic through it:  pipelock exec%s -- YOUR-AGENT\n", configArg)
 		}
 	} else {
-		_, _ = fmt.Fprintf(w, "%s, newest first (local time):\n\n", what)
+		_, _ = fmt.Fprintf(w, "%s, latest activity first (local time):\n\n", what)
 		for _, ev := range report.Events {
 			_, _ = fmt.Fprintf(w, "  %s  %-8s %s\n", terminalDisplay(recentEventTime(ev.Time)), terminalDisplay(recentEventLabel(ev)),
 				terminalDisplay(recentEventRequest(ev)))

@@ -158,9 +158,9 @@ func explainEventCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "event [id]",
 		Short: "Show what Pipelock recently did, or explain one event by id",
-		Long: fmt.Sprintf(`Without an id, list the most recent requests in the audit log, newest first,
-with each one's result, reason and id. Add --blocked to list only the ones
-Pipelock stopped.
+		Long: fmt.Sprintf(`Without an id, list the requests in the audit log with the latest activity,
+latest first, with each one's result, reason and id. Add --blocked to list the
+latest refusals instead.
 
 With an id, look up that past decision event in a Pipelock JSON audit log and explain
 the operator-facing reason. The lookup matches request_id first, then event_id
