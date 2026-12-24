@@ -177,7 +177,7 @@ func TestTagSegments_AllowanceEndsAtHiddenText(t *testing.T) {
 		for segment, want := range map[string]bool{special: false, ordinary: true} {
 			text := segment + "," + flagEmoji
 			w := &tagSegmentWalk{
-				seen: newDecodeSeen(text), ordinary: make(map[string]struct{}),
+				seen: *newDecodeSeen(text), ordinary: make(map[string]struct{}),
 				out: make([]decodedResult, tc.views), consumed: tc.consumed(segment),
 			}
 			w.addOrdinary(text)

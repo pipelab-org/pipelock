@@ -23,7 +23,7 @@ type tagSegment struct {
 // decide whether the walk is complete. Otherwise the ordinary words of a long text
 // would use up the allowance, and one flag emoji would have it refused.
 type tagSegmentWalk struct {
-	seen      *decodeSeen
+	seen      decodeSeen // a copy, so that the caller's set can stay on its stack
 	opts      decodePhaseOptions
 	out       []decodedResult
 	consumed  int
@@ -37,12 +37,12 @@ type tagSegmentWalk struct {
 // holds the views of s. The walk is iterative; each distinct segment and decoded
 // result spends the existing candidate and byte budgets before it contributes
 // another expansion. With keyword sources, each segment keeps its edge back to the
-// tag view.
+// tag view. seen holds the texts already decoded and need not be current afterward.
 func decodeTagSegmentViews(s string, prior []decodedResult, seen *decodeSeen, opts decodePhaseOptions) ([]decodedResult, bool) {
 	if !slices.ContainsFunc(prior, func(d decodedResult) bool { return d.encoding == encodingUnicodeTags }) {
 		return nil, true
 	}
-	w := &tagSegmentWalk{seen: seen, opts: opts, ordinary: make(map[string]struct{})}
+	w := &tagSegmentWalk{seen: *seen, opts: opts, ordinary: make(map[string]struct{})}
 	w.addOrdinary(s)
 	w.note(prior)
 
@@ -152,7 +152,7 @@ func (w *tagSegmentWalk) expand(segment tagSegment) bool {
 	}
 	w.out = append(w.out, root)
 	var walked bool
-	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
+	w.out, walked = runDecodeWalk(w.opts.mode, []string{segment.text}, nil, &w.seen, w.opts.includeURL, w.opts.minPrefix, true, w.out, w.opts.sources)
 	fits := before
 	for fits < len(w.out) && len(w.out[fits].text) <= maxDecodeTotalBytes-w.consumed {
 		w.consumed += len(w.out[fits].text)
