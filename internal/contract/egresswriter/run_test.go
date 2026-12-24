@@ -216,6 +216,40 @@ func TestRunSealDuringAppend(t *testing.T) {
 	}
 }
 
+// An intent confirmed after the run is sealed can't record its outcome, so a
+// required run refuses the action and an optional one marks the loss.
+func TestRunSealDuringIntentRefusesRelease(t *testing.T) {
+	for _, required := range []bool{true, false} {
+		r, d := sampleRun(t, required)
+		entered, release := make(chan struct{}), make(chan struct{})
+		r.writer.cfg.Recorder.SetSyncForTest(func(*os.File) error { close(entered); <-release; return nil })
+		type result struct {
+			ticket *Pending
+			err    error
+		}
+		done := make(chan result, 1)
+		go func() {
+			ticket, err := r.Before(t.Context(), d)
+			done <- result{ticket, err}
+		}()
+		select {
+		case <-entered:
+		case <-time.After(testwait.Deadline(5 * time.Second)):
+			close(release)
+			t.Fatal("no append")
+		}
+		r.Seal()
+		close(release)
+		got := <-done
+		if got.ticket != nil || (got.err != nil) != required {
+			t.Fatalf("required %v: ticket %v err %v after the run closed", required, got.ticket != nil, got.err)
+		}
+		if err := r.WriterHealthError(); err != nil || !r.Interrupted() {
+			t.Fatalf("required %v: writer %v interrupted %v", required, err, r.Interrupted())
+		}
+	}
+}
+
 func TestRunUnavailable(t *testing.T) {
 	for _, r := range []*Run{nil, {}} {
 		if _, err := r.Before(t.Context(), egressevidence.Decision{}); err == nil {

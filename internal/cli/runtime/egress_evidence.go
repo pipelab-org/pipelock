@@ -41,7 +41,7 @@ const (
 	wsEgressEvidenceSession    = "egress-ws"
 	httpEgressEvidenceSession  = "egress-http"
 	egressWriteTimeout         = 30 * time.Second
-	egressAppendLockWait       = 25 * time.Second // within egressWriteTimeout
+	egressAppendLockWait       = 12 * time.Second // twice this fits egressWriteTimeout
 	egressBestEffortLockWait   = 5 * time.Second
 	egressDrainTimeout         = 5 * time.Second
 	egressCloseTimeout         = 5 * time.Second
@@ -701,10 +701,11 @@ func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
 	}
 }
 
-// egressLockWait is how long one record may wait while another writer holds the
+// egressLockWait is how long one write may wait while another writer holds the
 // evidence directory's append lock. A lost record ends the run, so a stalled disk
-// must not cost one after a second. When receipts are optional the request
-// waits less.
+// must not cost one after a second. A record that is due a checkpoint takes the
+// lock twice, so both waits have to fit the write timeout. When receipts are
+// optional the request waits less.
 func egressLockWait(required bool) time.Duration {
 	if required {
 		return egressAppendLockWait

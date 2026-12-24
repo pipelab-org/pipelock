@@ -51,9 +51,15 @@ func TestWriterOutlastsBusyAppendLock(t *testing.T) {
 		}
 		_ = lock.Close()
 	})
+	started := time.Now()
 	ticket, err := run.Before(t.Context(), decision)
+	waited := time.Since(started)
 	if err != nil || ticket == nil {
 		t.Fatalf("a busy append lock ended signed evidence: %v, writer health %v", err, run.WriterHealthError())
+	}
+	// Less than the old one-second limit would pass without the longer wait.
+	if waited < 1250*time.Millisecond {
+		t.Fatalf("the record waited only %s, so this run proves nothing", waited)
 	}
 	if err := run.WriterHealthError(); err != nil {
 		t.Fatalf("writer health after the wait: %v", err)
