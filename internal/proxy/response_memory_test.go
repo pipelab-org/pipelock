@@ -439,6 +439,9 @@ func TestResponseMemoryForwardDeliveryFailureOutcome(t *testing.T) {
 			if !strings.Contains(outcome.ActionRecord.Pattern, "reason=stream_cancelled") {
 				t.Fatalf("failed %s outcome = %q", failure, outcome.ActionRecord.Pattern)
 			}
+			if failure == "flush" && !strings.Contains(outcome.ActionRecord.Pattern, "bytes=unknown") {
+				t.Errorf("failed flush attested a byte count: %q", outcome.ActionRecord.Pattern)
+			}
 			requireNoResponseCharges(t, q)
 			// The request went out, so it's counted and logged like any other.
 			if want := `pipelock_requests_total{agent="_default",result="allowed"} 1`; !scrapeMetric(t, m, want) {
@@ -1159,6 +1162,71 @@ func TestResponseMemoryChargesBudgetTruncatedScan(t *testing.T) {
 		if room && (resp.StatusCode != http.StatusOK || len(body) != 2*responsePrefix) || !room && resp.StatusCode != http.StatusServiceUnavailable {
 			t.Fatalf("room %t: status %d, %d bytes", room, resp.StatusCode, len(body))
 		}
+	}
+}
+
+// A client that leaves while its truncated response waits for a scan is recorded
+// like one that leaves during the read.
+func TestResponseMemoryCancelDuringTruncatedScan(t *testing.T) {
+	q := &responseQueue{busy: 1, readLimit: 4 << 20, scanUsed: 1, scanLimit: 1}
+	old := processResponses.Swap(q)
+	defer processResponses.Store(old)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = w.Write(bytes.Repeat([]byte("a"), 4*responsePrefix))
+	}))
+	defer origin.Close()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
+	cfg.ForwardProxy.Enabled = true
+	rph := newReceiptProxyHelper(t)
+	rph.cfg = cfg
+	logPath := filepath.Join(t.TempDir(), "audit.jsonl")
+	logger, err := audit.New("json", "file", logPath, true, true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := New(cfg, logger, scanner.MustNew(cfg), metrics.New(), WithRecorder(rph.rec), WithReceiptEmitter(rph.emitter))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{
+		cfg: p.cfgPtr.Load(), sc: p.scannerPtr.Load(), budget: newFixedRemainingBudget(2 * responsePrefix),
+	}})
+
+	ctx, leave := context.WithCancel(t.Context())
+	defer leave()
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		p.buildHandler(p.buildMux()).ServeHTTP(httptest.NewRecorder(), httptest.NewRequestWithContext(ctx, http.MethodGet, origin.URL, nil))
+	}()
+	testwait.For(t, 10*time.Second, func() bool {
+		q.mu.Lock()
+		defer q.mu.Unlock()
+		return len(q.scans) == 1
+	}, "the truncated response to wait for its scan")
+	leave()
+	<-done
+
+	logger.Close()
+	data, err := os.ReadFile(filepath.Clean(logPath))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(data), string(audit.EventRequestCanceled)); n != 1 {
+		t.Errorf("cancellation audit lines = %d, want 1", n)
+	}
+	allowed := 0
+	for _, r := range rph.findReceipts(t) {
+		if r.ActionRecord.Verdict == config.ActionAllow && r.ActionRecord.Transport == TransportForward {
+			allowed++
+		}
+	}
+	if allowed == 0 {
+		t.Error("no allow receipt for a request that was sent")
 	}
 }
 

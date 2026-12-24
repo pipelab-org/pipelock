@@ -79,6 +79,37 @@ func TestCgroupMemoryPartialMount(t *testing.T) {
 	}
 }
 
+// cgroup v1 can mount the memory controller together with others.
+func TestCgroupMemoryLegacyMount(t *testing.T) {
+	for _, tc := range []struct {
+		name, dir, top, group string
+		usualToo              bool
+	}{
+		{"shared mount", "cpu,memory", "/", "4:cpu,memory:/worker", false},
+		{"shared partial mount", "cpu,memory", "/box", "4:cpu,memory:/box/worker", false},
+		{"usual place preferred", "memory", "/", "4:memory:/worker", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			base := filepath.Join(root, tc.dir)
+			if err := os.MkdirAll(filepath.Join(base, "worker"), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(base, "worker", "memory.limit_in_bytes"), []byte("256"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			mounts := "31 24 0:27 / " + filepath.Join(root, "cpuset") + " rw - cgroup cgroup rw,cpuset\n"
+			if tc.usualToo {
+				mounts += "33 24 0:28 / " + filepath.Join(root, "copy") + " rw - cgroup cgroup rw,memory\n"
+			}
+			mounts += "32 24 0:28 " + tc.top + " " + base + " rw,nosuid shared:9 - cgroup cgroup rw," + tc.dir + "\n"
+			if got := cgroupMemory(tc.group, mounts, root); got != 256 {
+				t.Fatalf("got %d want 256", got)
+			}
+		})
+	}
+}
+
 func TestMemoryHeadroom(t *testing.T) {
 	const mib = 1 << 20
 	for hard, want := range map[int64]int64{128 * mib: 32 * mib, 256 * mib: 64 * mib, 512 * mib: 64 * mib, 2000 * mib: 200 * mib} {

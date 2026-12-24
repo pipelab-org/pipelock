@@ -65,7 +65,7 @@ func cgroupMemory(membership, mounts, root string) int64 {
 			if !strings.Contains(","+fields[1]+",", ",memory,") {
 				continue
 			}
-			base, name = filepath.Join(root, "memory"), "memory.limit_in_bytes"
+			base, name = legacyMemoryMount(mounts, filepath.Join(root, "memory")), "memory.limit_in_bytes"
 		}
 		for dir := filepath.Join(base, filepath.Clean("/"+belowMount(fields[2], mounts, base))); ; dir = filepath.Dir(dir) {
 			data, err := os.ReadFile(filepath.Clean(filepath.Join(dir, name)))
@@ -83,16 +83,41 @@ func cgroupMemory(membership, mounts, root string) int64 {
 	return smallest
 }
 
+// legacyMemoryMount returns where cgroup v1's memory controller is mounted. It
+// can share a mount with other controllers, such as "cpu,memory".
+func legacyMemoryMount(mounts, usual string) string {
+	found := ""
+	for line := range strings.Lines(mounts) {
+		mount, filesystem, _ := strings.Cut(line, " - ")
+		fields, kind := strings.Fields(mount), strings.Fields(filesystem)
+		if len(fields) < 5 || len(kind) < 3 || kind[0] != "cgroup" || !strings.Contains(","+kind[2]+",", ",memory,") {
+			continue
+		}
+		if at := mountPath(fields[4]); found == "" || at == usual {
+			found = at
+		}
+	}
+	if found == "" {
+		return usual
+	}
+	return found
+}
+
+// mountPath decodes a mountinfo path. The kernel writes space, tab, newline and
+// backslash there as octal escapes.
+func mountPath(field string) string {
+	return strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(field)
+}
+
 // belowMount returns where group sits under mountPoint. Membership is given
 // from the top of the hierarchy, but a container may mount only part of it.
 func belowMount(group, mounts, mountPoint string) string {
 	top := "/"
 	for line := range strings.Lines(mounts) {
 		// https://man7.org/linux/man-pages/man5/proc_pid_mountinfo.5.html:
-		// field 4 is the mount's root, field 5 its mount point. The kernel writes
-		// space, tab, newline and backslash there as octal escapes.
-		if fields := strings.Fields(line); len(fields) > 4 && fields[4] == mountPoint {
-			top = strings.NewReplacer(`\040`, " ", `\011`, "\t", `\012`, "\n", `\134`, `\`).Replace(fields[3])
+		// field 4 is the mount's root, field 5 its mount point.
+		if fields := strings.Fields(line); len(fields) > 4 && mountPath(fields[4]) == mountPoint {
+			top = mountPath(fields[3])
 		}
 	}
 	if below, ok := strings.CutPrefix(group+"/", strings.TrimSuffix(top, "/")+"/"); ok {

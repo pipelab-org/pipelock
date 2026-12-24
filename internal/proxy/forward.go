@@ -3396,6 +3396,10 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				bufferedBudgetTruncated = true
 				if err := memory.scan(r.Context(), maxBytes); err != nil {
 					if requestClientCanceled(r.Context()) {
+						logRequestFailure(r.Context(), p.logger, actx, err)
+						if !p.v3ReceiptsEnabled() {
+							emitForwardAllowReceipt()
+						}
 						writeClientCanceled(w)
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = -1
@@ -3997,6 +4001,9 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if deliveryErr == nil {
 				deliveryErr = memory.flush(w, r, cfg)
 				bufferedFlushed = deliveryErr == nil
+				if !bufferedFlushed {
+					outcomeBytes = -1 // some of it may still sit in net/http's buffer
+				}
 			}
 			if deliveryErr != nil {
 				// The request was allowed and sent, whatever the client received.
