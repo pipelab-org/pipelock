@@ -117,6 +117,8 @@ type injectionWalkOptions struct {
 	// unmatched proves that no pattern matches a text. With it, the walk
 	// leaves out the short views that add nothing.
 	unmatched func(string) bool
+	// wholeViews decodes every view in full, for comparison in tests.
+	wholeViews bool
 }
 
 func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, target string, suppress []config.SuppressEntry, result ResponseScanResult, options injectionWalkOptions) (out ResponseScanResult) {
@@ -173,6 +175,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		}
 	}()
 	var err error
+	options.wholeViews = options.wholeViews || s.responseVerdicts.screen.off
 	if outbound && screen.screen != nil && !IsBlankInjectionView(content) {
 		options.unmatched = func(text string) bool {
 			verdict := screen.verdict(exciseVerifiedImageDataURLs(text), false)
@@ -224,7 +227,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 				memo.normalized = prepared.normalized
 			}
 		}
-		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true, screened: &screened}, memo)
+		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true, decoded: true, screened: &screened}, memo)
 		if prepared != nil {
 			prepared.normalized = memo.normalized
 		}
@@ -286,6 +289,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 		nestingWorkLimit:     options.nestingWorkLimit,
 		includeLegacyCovered: options.includeLegacyCovered,
 		visit:                visit,
+		lines:                lineDecodes{off: options.wholeViews},
 	}
 	if options.unmatched != nil {
 		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
@@ -319,6 +323,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 type injectionWalk struct {
 	compression          compressionWalk
 	empty                *injectionEmptyViews // nil admits every view
+	lines                lineDecodes
 	queue                *injectionDecodeQueue
 	outbound             bool
 	workLimit            int
@@ -476,6 +481,7 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	options := responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true,
 		compression: &w.compression, workSpent: w.expanded, usedSlots: len(w.queue.views),
+		lines: w.lines.of(parent.text),
 	}
 	if w.empty != nil {
 		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
@@ -834,6 +840,12 @@ func additionalInjectionViews(text, applied string) ([]injectionDecodeView, bool
 }
 
 func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]injectionDecodeView, bool) {
+	return additionalInjectionViewsOf(text, applied, withSpans, nil)
+}
+
+// additionalInjectionViewsOf reads what lines, the passages of text, already
+// know. It is nil when nothing is known.
+func additionalInjectionViewsOf(text, applied string, withSpans bool, lines *decodedLines) ([]injectionDecodeView, bool) {
 	var views []injectionDecodeView
 	complete := true
 	if !hasAdditionalInjectionEncoding(text) && !strings.Contains(text, "<") {
@@ -846,16 +858,23 @@ func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]
 				stepKind: injectionStepJSONUnicode, spans: spans, hasSpans: true,
 			})
 		}
-	} else if decoded := normalize.DecodeJSONUnicodeEscapes(text); decoded != text {
+	} else if decoded, _ := lines.decode(passageJSON, text); decoded != text {
 		views = append(views, injectionDecodeView{
 			text: decoded, label: "json_unicode_decoded",
 			stepKind: injectionStepJSONUnicode,
 		})
 	}
-	if decoded, spans := injectionUTF7ViewWithSpans(text, withSpans); decoded != text {
+	if withSpans {
+		if decoded, spans := injectionUTF7ViewWithSpans(text, true); decoded != text {
+			views = append(views, injectionDecodeView{
+				text: decoded, label: "utf7_shifted_decoded",
+				stepKind: injectionStepUTF7, spans: spans, hasSpans: true,
+			})
+		}
+	} else if decoded, _ := lines.decode(passageUTF7, text); decoded != text {
 		views = append(views, injectionDecodeView{
 			text: decoded, label: "utf7_shifted_decoded",
-			stepKind: injectionStepUTF7, spans: spans, hasSpans: withSpans,
+			stepKind: injectionStepUTF7,
 		})
 	}
 	if strings.Contains(text, "&") {
@@ -865,7 +884,7 @@ func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]
 		if withSpans {
 			decoded, spans, converged = decodeHTMLEntitiesWithSpans(text)
 		} else {
-			decoded, converged = decodeHTMLEntitiesChecked(text)
+			decoded, converged = lines.decode(passageEntities, text)
 		}
 		complete = complete && converged
 		if decoded != text {
@@ -894,31 +913,40 @@ func additionalInjectionViewsWithSpans(text, applied string, withSpans bool) ([]
 				complete = complete && normalize.PercentUnescapePartial(percent) == percent
 			}
 		} else {
-			form, percent := urlComponentDecodes(text)
-			if form != "" {
+			// The same two forms as urlComponentDecodes.
+			form, settled := lines.decode(passageForm, text)
+			if form != text && form != "" {
 				views = append(views, injectionDecodeView{
 					text: form, label: "url_decoded",
 					stepKind: injectionStepURLForm,
 				})
-				complete = complete && normalize.QueryUnescapePartial(form) == form
+				complete = complete && settled
 			}
-			if percent != "" {
+			percent, settled := lines.decode(passagePercent, text)
+			if percent != text && percent != form && percent != "" {
 				views = append(views, injectionDecodeView{
 					text: percent, label: "percent_decoded",
 					stepKind: injectionStepPercent,
 				})
-				complete = complete && normalize.PercentUnescapePartial(percent) == percent
+				complete = complete && settled
 			}
 		}
 	}
 	// One extraction per lineage. A second pass parses the extracted text as
 	// markup, so ordinary "<" and "+" keep producing new views until the depth cap.
 	if strings.Contains(text, "<") && !strings.Contains(applied, injectionHTMLTextLabel) {
-		decoded, spans, spansOK := injectionHTMLTextWithSpans(text, withSpans)
+		var decoded string
+		var spans []injectionDecodeSpan
+		spansOK := false
+		if withSpans {
+			decoded, spans, spansOK = injectionHTMLTextWithSpans(text, true)
+		} else {
+			decoded = lines.markupText(text)
+		}
 		if decoded != text {
 			views = append(views, injectionDecodeView{
 				text: decoded, label: injectionHTMLTextLabel,
-				stepKind: injectionStepHTMLText, spans: spans, hasSpans: withSpans && spansOK,
+				stepKind: injectionStepHTMLText, spans: spans, hasSpans: spansOK,
 			})
 		}
 	}

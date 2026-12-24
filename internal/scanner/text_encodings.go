@@ -402,20 +402,26 @@ func textEncodingViews(s string) []textEncodingView { return textEncodingViewsMo
 // A stitched binary-fragment view retains the original whole-carrier admission.
 // Damaged-carrier recovery belongs to retained source runs and real codec output.
 func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
+	return textEncodingViewsOf(s, recoverQP, nil)
+}
+
+// textEncodingViewsOf reads what lines, the passages of s, already know. It is
+// nil when nothing is known.
+func textEncodingViewsOf(s string, recoverQP bool, lines *decodedLines) []textEncodingView {
 	var out []textEncodingView
 
 	// One view per run. Joining runs with a newline would make keyword offsets
 	// fail closed for every run in the carrier, including a run that decoded
 	// on its own.
-	runs := uniformByteGlueRuns(s)
+	runs := lines.glueRuns(s)
 	for _, run := range runs {
 		out = append(out, textEncodingView{
 			decodedResult: decodedResult{text: run.text, encoding: encodingDecimal},
 			sourceRange:   encodingSourceRange{start: run.start, end: run.end},
 		})
 	}
-	if hasCharacterCodeRunPrepared(s, runs, true) {
-		if decoded, _ := decodeCharacterCodes(s, nil, parseDecimalCharacterCode, false); decoded != "" && decoded != s {
+	if lines.hasCharacterCodes(s, runs) {
+		if decoded := lines.characterCodes(s, encodingDecimal); decoded != "" && decoded != s {
 			out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encodingDecimal}, encodingSourceRange{0, len(s)}})
 		}
 		for _, encoding := range []string{encodingOctal, encodingBinary} {
@@ -426,7 +432,7 @@ func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
 			if !strings.Contains(s, prefix) && !strings.Contains(s, upperPrefix) {
 				continue
 			}
-			if decoded, _ := decodePrefixedCharacterCodes(s, encoding, false); decoded != "" && decoded != s {
+			if decoded := lines.characterCodes(s, encoding); decoded != "" && decoded != s {
 				out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encoding}, encodingSourceRange{0, len(s)}})
 			}
 		}
@@ -436,15 +442,15 @@ func textEncodingViewsMode(s string, recoverQP bool) []textEncodingView {
 	// embedded text runs independently of malformed or non-text padding.
 	// decodeQuotedPrintable returns s verbatim without a valid escape or soft
 	// line break. Avoid a UTF-8 prepass when the input has no RFC 2045 markers.
-	if !hasQuotedPrintable(s) {
+	if !lines.hasQuotedPrintable(s) {
 		return out
 	}
 	if (recoverQP && hasQuotedPrintableSourceRun(s)) || (!recoverQP && utf8.ValidString(s)) {
-		if decoded, _ := decodeQuotedPrintable(s, false); decoded != s && decoded != "" {
-			if utf8.ValidString(s) && (isPrintableText([]byte(decoded)) || hasQuotedPrintableCarrier(s)) {
+		if decoded, _ := lines.decode(passageQuoted, s); decoded != s && decoded != "" {
+			if lines.quotedWhole(s, decoded) {
 				out = append(out, textEncodingView{decodedResult{text: decoded, encoding: encodingQuotedPrintable}, encodingSourceRange{0, len(s)}})
 			} else if recoverQP {
-				visitQuotedPrintableTextRuns(s, decoded, func(text string, sourceRange encodingSourceRange) bool {
+				visitQuotedPrintableTextRunsOf(s, decoded, lines, func(text string, sourceRange encodingSourceRange) bool {
 					out = append(out, textEncodingView{decodedResult{text: text, encoding: encodingQuotedPrintable}, sourceRange})
 					return true
 				})
@@ -502,6 +508,12 @@ func hasQuotedPrintableSourceRun(s string) bool {
 // invalid UTF-8 end a run. Non-text edges are trimmed; interior controls retain
 // the existing isPrintableText contract and normalization semantics.
 func visitQuotedPrintableTextRuns(source, decoded string, yield func(string, encodingSourceRange) bool) {
+	visitQuotedPrintableTextRunsOf(source, decoded, nil, yield)
+}
+
+// visitQuotedPrintableTextRunsOf passes over the plain passages of source. They
+// neither end a run nor hold an escape, and no escape or character spans a cut.
+func visitQuotedPrintableTextRunsOf(source, decoded string, lines *decodedLines, yield func(string, encodingSourceRange) bool) {
 	emit := func(start, end, sourceStart, sourceEnd int) bool {
 		text := decoded[start:end]
 		left := strings.TrimLeftFunc(text, func(r rune) bool { return !isPrintableResponseRune(r, utf8.RuneLen(r)) })
@@ -529,7 +541,18 @@ func visitQuotedPrintableTextRuns(source, decoded string, yield func(string, enc
 	}
 	start, offset, nextRune, sourceStart := 0, 0, 0, 0
 	transformed := false
+	passage, cut := 0, len(source) // the next passage and where it starts
+	if lines != nil {
+		cut = 0
+	}
 	for i := 0; i < len(source); {
+		if i == cut {
+			plain, next := lines.plainFrom(passage)
+			if i, offset = i+plain, offset+plain; i == len(source) {
+				break
+			}
+			cut, passage = i+len((*lines)[next].text), next+1
+		}
 		end := i + 1
 		if source[i] == '=' {
 			switch {

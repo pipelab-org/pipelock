@@ -71,7 +71,8 @@ func cachedResponseScreen(sets responseScreenSets) *responseScreen {
 // screen is built by the first scan, and again if the patterns were replaced.
 type responseScreenHandle struct {
 	bound atomic.Pointer[responseScreenBinding]
-	// off sends every view to the ordinary matcher, for comparison in tests.
+	// off decodes every view in full and sends it to the ordinary matcher, for
+	// comparison in tests.
 	off bool
 }
 

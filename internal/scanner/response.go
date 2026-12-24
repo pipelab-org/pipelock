@@ -612,6 +612,9 @@ type responseScanOptions struct {
 	decodeOnly         bool
 	skipEncodedDecode  bool
 	screen             *responseScreenWork
+	// decoded marks a view whose steganography signal the caller replaces with
+	// that of the text it was decoded from.
+	decoded bool
 	// screened is the verdict of a view the caller already screened.
 	screened *responseScreenVerdict
 }
@@ -693,7 +696,12 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	// matching passes already neutralize combining marks via
 	// StripCombiningMarks, so this is an exposure/provenance event, not a
 	// block trigger.
-	stegoDensity := normalize.ZalgoDensity(original)
+	//
+	// For a decoded view it only decides whether a blank one counts as covered.
+	stegoDensity := 0
+	if !options.decoded || !assessed || len(content) != len(original) {
+		stegoDensity = normalize.ZalgoDensity(original)
+	}
 	stegoDetected := stegoDensity >= normalize.ZalgoSuspiciousThreshold
 	defer func() {
 		out.SuppressedMatches = suppressedMatches
@@ -1778,8 +1786,13 @@ func isPrintableText(data []byte) bool {
 	if !utf8.Valid(data) {
 		return false
 	}
-	total := 0
-	printable := 0
+	return mostlyPrintable(countPrintableRunes(data))
+}
+
+// At least 80% printable runes to be considered text.
+func mostlyPrintable(printable, total int) bool { return printable*5 >= total*4 }
+
+func countPrintableRunes(data []byte) (printable, total int) {
 	for i := 0; i < len(data); {
 		if b := data[i]; b < utf8.RuneSelf {
 			total++
@@ -1794,8 +1807,7 @@ func isPrintableText(data []byte) bool {
 		}
 		i += size
 	}
-	// At least 80% printable runes to be considered text.
-	return printable*5 >= total*4
+	return printable, total
 }
 
 // isTextualResponseBody classifies bytes by what they contain, not by the

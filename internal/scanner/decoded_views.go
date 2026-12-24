@@ -183,6 +183,8 @@ type responseDecodeStepOptions struct {
 	// addsNothing reports a legacy view the caller has no use for. It takes
 	// none of the step's allowance.
 	addsNothing func(injectionDecodeView) bool
+	// lines is what a bounded walk knows about the passages of the text.
+	lines *decodedLines
 }
 
 type responseDecodeStepOutcome struct {
@@ -204,7 +206,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 	var outcome responseDecodeStepOutcome
 	if options.additionalInjection {
 		var complete bool
-		views, complete = additionalInjectionViewsWithSpans(text, options.applied, options.withSpans)
+		views, complete = additionalInjectionViewsOf(text, options.applied, options.withSpans, options.lines)
 		outcome.Truncated = !complete
 	}
 	firstLegacy := len(views)
@@ -266,7 +268,8 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 	if !parent.synthetic && parent.raw && fileinspect.PrefixKind([]byte(text)) != "" {
 		addCompressed(responseDecodedCarrier{text: text, source: encodedRunSpan{end: len(text)}})
 	}
-	outcome.Malformed = decoder.visitBase64HexCarriers(text, gate, func() bool { return !legacyTruncated }, func(carrier responseDecodedCarrier) bool {
+	room := func() bool { return !legacyTruncated }
+	addCarrier := func(carrier responseDecodedCarrier) bool {
 		if options.compression != nil {
 			if kind := fileinspect.PrefixKind([]byte(carrier.text)); kind != "" {
 				recognized := false
@@ -291,14 +294,19 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 			sourceEnd:   carrier.source.end,
 		})
 		return true
-	})
+	}
+	if options.lines != nil {
+		outcome.Malformed = options.lines.visitCarriers(&decoder, text, gate, room, addCarrier)
+	} else {
+		outcome.Malformed = decoder.visitBase64HexCarriers(text, gate, room, addCarrier)
+	}
 	if options.compression != nil {
 		// Strong four-byte frames can be shorter than the legacy text-run floor.
-		visitEncodedRunSpans(text, base64.RawStdEncoding.EncodedLen(4), func(run encodedRunSpan) bool {
+		options.lines.visitShortCarriers(text, func(run encodedRunSpan) bool {
 			if scanContextDone(options.compression.ctx) || options.compression.candidatesExhausted() {
 				return false
 			}
-			if !parent.synthetic && len(run.text) < minSegmentDecodeLen && run.text != text {
+			if !parent.synthetic && run.text != text {
 				if raw := decodeCompressionCarrier(run.text); raw != nil && options.compression.atCarrierBoundary(run.text, fileinspect.PrefixKind(raw)) {
 					addCompressed(responseDecodedCarrier{text: string(raw), source: run})
 				}
@@ -306,7 +314,7 @@ func expandResponseDecodeStep(ctx context.Context, text string, options response
 			return true
 		})
 	}
-	for _, view := range textEncodingViewsMode(text, options.recoverQP) {
+	for _, view := range textEncodingViewsOf(text, options.recoverQP, options.lines) {
 		stepKind := injectionStepExtract
 		if view.encoding == encodingQuotedPrintable {
 			if view.sourceRange.start == 0 && view.sourceRange.end == len(text) {
