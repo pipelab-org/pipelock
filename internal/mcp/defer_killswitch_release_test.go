@@ -623,3 +623,46 @@ func TestDeferredHTTPReleaseSeesPromotionThatDeniesUpstream(t *testing.T) {
 	assertTerminalJournal(t, run.manager, held.DeferID, deferred.StateResolvedBlock, deferred.SourceUpstreamContract)
 	run.stop(t)
 }
+
+// A call that waited for approval gets the same explanation as any other when
+// the upstream then refuses the sign-in, and so does the log.
+func TestDeferredHTTPReleaseExplainsRefusedSignIn(t *testing.T) {
+	for _, contentType := range []string{"text/plain", "application/json"} {
+		t.Run(contentType, func(t *testing.T) {
+			upstream := newUpstreamStatusServer(t, upstreamStatusReply{
+				status: http.StatusUnauthorized, header: http.Header{"Content-Type": {contentType}}, body: []byte(`{}`),
+			})
+			manager := newDeferKillManager(t)
+			emitter, _, _, _ := newReceiptTestHarness(t)
+			policyCfg := deferApprovalPolicy(config.DeferResolverProfile{})
+			policyCfg.Rules[0].ResolutionPolicy.ResolverProfile = ""
+			input, feed := io.Pipe()
+			var stdout, stderr syncBuffer
+			done := make(chan error, 1)
+			go func() {
+				done <- RunHTTPProxy(t.Context(), input, &stdout, &stderr, upstream.URL, nil, MCPProxyOpts{
+					Scanner: testInputScanner(t), PolicyCfg: policyCfg, DeferManager: manager,
+					ReceiptEmitter: emitter, KillSwitch: deferKillTestController(),
+				})
+			}()
+			if _, err := io.WriteString(feed, deferKillTestCall); err != nil {
+				t.Fatal(err)
+			}
+			testwait.For(t, 5*time.Second, func() bool { return len(manager.Snapshot()) == 1 }, "deferred HTTP hold")
+			if err := manager.Resolve(manager.Snapshot()[0].DeferID, config.ActionAllow, deferred.SourceApproval); err != nil {
+				t.Fatal(err)
+			}
+			if err := feed.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			for name, text := range map[string]string{"client": stdout.String(), "log": stderr.String()} {
+				if !strings.Contains(text, "--header-file") {
+					t.Errorf("%s not told why: %s", name, text)
+				}
+			}
+		})
+	}
+}
