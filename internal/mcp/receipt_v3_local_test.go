@@ -2991,7 +2991,13 @@ func TestMCPV3BridgePOSTFailureRecordsBlockAndDeliveredSize(t *testing.T) {
 	for _, tc := range []struct {
 		name, outcome string
 		short         bool
-	}{{"complete", "completed", false}, {"short", "attempt_unknown", true}} {
+		closable      bool
+	}{
+		{"complete", "completed", false, false},
+		{"short", "attempt_unknown", true, false},
+		// Real stdin can be closed, and may already be at EOF when a reply fails.
+		{"short closable input", "attempt_unknown", true, true},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			opts, writer, client := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPUpstream)
 			emitter, _, dir, _ := newReceiptTestHarness(t)
@@ -3012,9 +3018,12 @@ func TestMCPV3BridgePOSTFailureRecordsBlockAndDeliveredSize(t *testing.T) {
 					t.Error(err)
 				}
 			}}
-			input := strings.NewReader(jsonToolsCallEcho + "\n")
+			var input io.Reader = strings.NewReader(jsonToolsCallEcho + "\n")
+			if tc.closable {
+				input = io.NopCloser(input)
+			}
 			err := RunHTTPProxy(t.Context(), input, out, io.Discard, upstream.URL, nil, opts)
-			if (tc.short && !errors.Is(err, context.Canceled)) || (!tc.short && err != nil) {
+			if (tc.short && !errors.Is(err, errMCPDownstreamFrameWrite)) || (!tc.short && err != nil) {
 				t.Fatalf("HTTP bridge returned %v", err)
 			}
 			if !slices.ContainsFunc(before, func(action v3.Action) bool {
@@ -3038,6 +3047,42 @@ func TestMCPV3BridgePOSTFailureRecordsBlockAndDeliveredSize(t *testing.T) {
 				}
 			}
 			t.Fatalf("missing upstream error outcome with bytes=%s", size)
+		})
+	}
+}
+
+// A denial the client never received must not look like a clean exit, even when
+// the client's input has already ended.
+func TestMCPV3BridgeDenialShortWriteReturnsError(t *testing.T) {
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, _, err := ws.UpgradeHTTP(r, w)
+		if err != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.Copy(io.Discard, conn)
+	}))
+	defer upstream.Close()
+	for transportName, run := range map[string]func(context.Context, io.Reader, io.Writer, MCPProxyOpts) error{
+		deferred.SurfaceMCPHTTPUpstream: func(ctx context.Context, in io.Reader, out io.Writer, opts MCPProxyOpts) error {
+			return RunHTTPProxy(ctx, in, out, io.Discard, upstream.URL, nil, opts)
+		},
+		deferred.SurfaceMCPWS: func(ctx context.Context, in io.Reader, out io.Writer, opts MCPProxyOpts) error {
+			return RunWSProxy(ctx, in, out, io.Discard, wsURL(upstream), opts)
+		},
+	} {
+		t.Run(transportName, func(t *testing.T) {
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
+			defer cancel()
+			opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, transportName)
+			opts.PolicyCfg = policy.New(config.MCPToolPolicy{
+				Enabled: true, Action: config.ActionBlock,
+				Rules: []config.ToolPolicyRule{{Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock}},
+			})
+			in := io.NopCloser(strings.NewReader(jsonToolsCallEcho + "\n"))
+			if err := run(ctx, in, shortReplyWriter{}, opts); !errors.Is(err, errMCPDownstreamFrameWrite) || ctx.Err() != nil {
+				t.Fatalf("bridge returned %v, context %v", err, ctx.Err())
+			}
 		})
 	}
 }
