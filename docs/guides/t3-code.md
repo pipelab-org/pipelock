@@ -219,7 +219,7 @@ as the wrong path. Preserve its verdict and exact binary/revision identities.
 
 Pipelock auto-enables MCP input, tool-definition, and tool-policy scanning when
 no explicit configuration overrides them. The effective no-config actions are
-input `block`, response `warn`, tool definitions `warn`, and tool policy
+input `block`, response `block`, tool definitions `warn`, and tool policy
 `warn`. The routing checks above do not establish each scanner's behavior.
 Send scanner-specific MCP probes through the wrapper and check the results:
 
@@ -229,10 +229,16 @@ Send scanner-specific MCP probes through the wrapper and check the results:
 - A tool definition matching a tool-scanning rule produces the expected warning.
 - A call matching a tool-policy rule produces the configured policy decision.
 - Under the no-config defaults, a tool response matching a response-scanning
-  rule produces a warning and is forwarded.
-- To test response blocking, explicitly set `response_scanning.action: block`
-  in the configuration passed to the wrapper with `--config`. Repeat the probe
-  and confirm the matching response content does not reach the provider.
+  rule is refused, and the provider receives an error instead of the content.
+  Setting `response_scanning.action: warn` doesn't change this, because a server
+  without a [trust class](../configuration.md#response-scanning) is `untrusted`.
+- To deliver wording matches with a warning instead (v3.8.0 and later), set
+  [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
+  in the configuration passed to the wrapper with `--config`. This changes
+  all wording checks, including those on tool arguments and descriptions.
+  Repeat the probe and confirm the content arrives and the match is logged.
+  Credential checks are unchanged. For example, Pipelock still refuses
+  a tool result containing a private key header.
 
 Use synthetic fixtures, never real credentials. Exercise tool-definition,
 tool-policy, and response probes against a disposable test MCP server through
