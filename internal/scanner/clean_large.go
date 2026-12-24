@@ -39,7 +39,7 @@ type largeText struct {
 	v      *inertVerdicts
 	c      *inertSegments
 	caller context.Context
-	ctx    context.Context // the caller's, asked less often
+	ctx    *sparseContext // the caller's with the proof's own record, asked less often
 	policy cleanTextPolicy
 
 	fields    []largeField
@@ -1037,13 +1037,16 @@ func (t *largeText) cleanLongPiece(piece string) bool {
 	return t.addDecodes(piece, 0) && (!t.c.hasSecrets || t.addDecodes(piece, t.c.knownMin))
 }
 
-// cleanAlone runs the full scan on one short piece of the text.
+// cleanAlone runs the full scan on one short piece of the text. A piece with data
+// that looks compressed is left to the scan of the whole text, which charges the
+// upload for it. What this one reads goes to the proof's own record.
 func (t *largeText) cleanAlone(piece string) bool {
 	if len(piece) > 2*maxReassembledTokenLen {
 		return false
 	}
-	result := t.c.s.scanTextDLPViewsFull(t.caller, piece, piece, textDLPOptions{scanSecretLeak: !t.policy.inbound}, &assembledAllowance{})
-	return result.Clean && !result.Incomplete && len(result.InformationalMatches) == 0
+	ctx, compressed := withCleanScanCompressionObserver(t.ctx.Context)
+	result := t.c.s.scanTextDLPViewsFull(ctx, piece, piece, textDLPOptions{scanSecretLeak: !t.policy.inbound}, &assembledAllowance{})
+	return result.Clean && !result.Incomplete && len(result.InformationalMatches) == 0 && !compressed.Load()
 }
 
 // cleanSeedPieces proves that no segment of the raw text decodes to a seed phrase. A

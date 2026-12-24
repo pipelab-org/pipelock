@@ -180,3 +180,28 @@ func TestLargeTextBooksWhatOthersProved(t *testing.T) {
 		t.Fatal("cleared an attachment over the limit")
 	}
 }
+
+// TestLargeTextReadsShortPiecesApart covers a URL that the proof hands to the full
+// scan on its own. What that reads must not reach the record of an upload unless
+// the whole text is proved, nor stand in for a later upload's own reading.
+func TestLargeTextReadsShortPiecesApart(t *testing.T) {
+	attachment := base64.RawURLEncoding.EncodeToString(gzipText(strings.Repeat("quarterly operations summary. ", 4)))
+	for name, secret := range map[string]string{"file": attachment, "chance": chanceHeader(t)} {
+		t.Run(name, func(t *testing.T) {
+			s := inertTestScanner(t, false)
+			s.inertSegmentsFor("").offered.Store(largeTextPayoff)
+			link := "https://reader:" + secret + "@files.vendor.example/report"
+			ctx, unread := WithHTTPUploadCompression(s.WithBodyFieldMemo(t.Context()), 1<<20)
+			proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(link))
+			if proof.cleanAlone(link) {
+				t.Error("cleared a link with data that looks compressed")
+			}
+			if record := httpUploadCompressionFrom(ctx); record.remaining != 1<<20 || len(record.reads) != 0 || unread() != "" {
+				t.Errorf("an unfinished proof used %d bytes and %d reads of the upload's record", 1<<20-record.remaining, len(record.reads))
+			}
+			if !proof.cleanAlone("https://reader@files.vendor.example/report") {
+				t.Error("refused a link with nothing compressed in it")
+			}
+		})
+	}
+}
