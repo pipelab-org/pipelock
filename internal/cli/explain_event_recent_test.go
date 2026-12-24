@@ -852,3 +852,46 @@ func TestExplainEvent_RejectsUnsafeDLPSecretsFile(t *testing.T) {
 		t.Fatalf("with unsafe secrets file: err = %v\n%s", err, out)
 	}
 }
+
+// The config supplies the redaction rules, so a lookup must refuse any setting
+// the proxy would refuse, not only the ones checked by hand.
+func TestExplainEvent_RejectsInvalidRedactionSettings(t *testing.T) {
+	log := writeAuditLines(t, recentBlockedLine)
+	for name, body := range map[string]string{
+		"seed detector length no phrase has": "seed_phrase_detection:\n  enabled: true\n  min_words: 30\n",
+		"unknown mode":                       "mode: not-a-mode\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(cfg, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if out, err := runExplainCmd(t, "event", "req-no", "--log", log, "--config", cfg); err == nil || out != "" {
+				t.Fatalf("read a log with invalid settings: err = %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestExplainEvent_PlainReasons(t *testing.T) {
+	for scannerName, want := range map[string]string{
+		"ssrf_metadata":     "cloud credential service address",
+		"ssrf":              "private or internal network address",
+		"core_ssrf":         "private or internal network address",
+		"blocklist":         "destination is on the blocklist",
+		"allowlist":         "destination is not on the allowlist",
+		"ratelimit":         "too many requests in a short time",
+		"subdomain_entropy": "address contains random-looking text",
+		"some_new_scanner":  "why it was refused",
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","method":"GET","url":"http://a.vendor.example","scanner":%q,"reason":"why it was refused","request_id":"r"}`, scannerName)
+		if got := recentJSON(t, "--log", writeAuditLines(t, line)).Events; len(got) != 1 || got[0].Summary != want {
+			t.Errorf("%s: %+v, want %q", scannerName, got, want)
+		}
+	}
+	line := `{"event":"blocked","request_id":"r"}`
+	out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, line))
+	if err != nil || !strings.Contains(out, "Pipelock stopped a request to an unrecorded destination: no reason recorded.") {
+		t.Errorf("sparse record: %v\n%s", err, out)
+	}
+}

@@ -296,12 +296,6 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	cfg.FlightRecorder.SigningKeyPath = signingKeyPath
 	applyInitAuditLog(cfg)
 	if opts.inspectHTTPS {
-		// A retained config would silently ignore the flag, leaving the
-		// operator believing HTTPS contents are inspected.
-		if _, statErr := os.Stat(configPath); statErr == nil && !opts.force && !opts.dryRun {
-			return cliutil.ExitCodeError(initExitError, fmt.Errorf(
-				"--inspect-https applies to a new config, and %s already exists; use --force to replace it or --output to write another", configPath))
-		}
 		cfg.TLSInterception.Enabled = true
 	}
 
@@ -320,6 +314,12 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 	} else {
 		// Refuse to overwrite an existing config without --force.
 		if _, err := os.Stat(configPath); err == nil && !opts.force {
+			// A retained config would silently ignore the flag, leaving the
+			// operator believing HTTPS contents are inspected.
+			if opts.inspectHTTPS {
+				return cliutil.ExitCodeError(initExitError, fmt.Errorf(
+					"--inspect-https applies to a new config, and %s already exists; use --force to replace it or --output to write another", configPath))
+			}
 			if !opts.jsonOutput {
 				_, _ = fmt.Fprintf(w, "  Config already exists at: %s\n", configPath)
 				_, _ = fmt.Fprintln(w, "  Use --force to overwrite, or --output to write elsewhere.")

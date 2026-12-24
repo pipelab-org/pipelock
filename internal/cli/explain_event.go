@@ -222,11 +222,6 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
 			}
 
-			if resolved != "" {
-				if err := cfg.ValidateDLPForInspection(); err != nil {
-					return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("invalid redaction settings in %s: %w", resolved, err))
-				}
-			}
 			sanitizer, err := newExplainEventSanitizer(cfg)
 			if err != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, err)
@@ -284,15 +279,15 @@ Without --config, the saved Pipelock config is used when there is one.`, explain
 	return cmd
 }
 
-// explainLoadLookupConfig loads what an audit lookup needs: the log path, the
-// redaction rules and the recorder paths. It does not read license or service
-// credential files, which on a shared install the person looking up an event
-// often cannot read.
+// explainLoadLookupConfig loads and fully validates the config except for its
+// license, which on a shared install the person looking up an event often
+// cannot read. Validation matters here: the redaction rules come from this
+// config, and an invalid detector setting could let a secret through.
 func explainLoadLookupConfig(path string) (*config.Config, string, error) {
 	if path == "" {
 		return explainLoadConfig("")
 	}
-	cfg, err := config.LoadForInspection(path)
+	cfg, err := config.LoadForAuditLookup(path)
 	if err != nil {
 		return nil, "", fmt.Errorf("config load error: %w", err)
 	}
