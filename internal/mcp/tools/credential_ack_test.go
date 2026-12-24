@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 const (
@@ -405,7 +406,7 @@ func TestCredentialAckCandidateRoundTrips(t *testing.T) {
 	// clock, so give the entry a date inside the horizon from today.
 	valid := e
 	valid.Expires = time.Now().UTC().AddDate(0, 0, 30).Format("2006-01-02")
-	full := config.Defaults()
+	full := configtest.Defaults()
 	full.MCPToolScanning.Enabled = true
 	full.MCPToolScanning.Action = config.ActionBlock
 	full.MCPToolScanning.AcknowledgedFindings = []config.MCPAcknowledgedFinding{valid}

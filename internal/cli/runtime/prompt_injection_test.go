@@ -18,6 +18,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -166,7 +167,7 @@ func TestPromptInjectionDetectionStandaloneDisclosure(t *testing.T) {
 		{name: "warn", policy: &config.PromptInjectionDetection{Action: config.ActionWarn}, notice: "detection is warn-only"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			cfg.PromptInjectionDetection = tc.policy
 			var stderr bytes.Buffer
@@ -257,7 +258,7 @@ func TestPromptInjectionDetectionNilObservers(t *testing.T) {
 }
 
 func TestPromptInjectionDetectionAnnouncementSinks(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
 	auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
 	logger, err := audit.NewWithStream("json", "file", auditPath, false, true, io.Discard)

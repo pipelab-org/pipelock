@@ -9,12 +9,13 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestExplainPromptInjectionDetection(t *testing.T) {
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.ResponseScanning.Action = config.ActionBlock
 			enabled := mode != config.ActionAllow
 			cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
@@ -87,7 +88,7 @@ func TestExplainPromptInjectionDetectionFailedScan(t *testing.T) {
 func TestExplainPromptInjectionDetectionMCPPolicyNotes(t *testing.T) {
 	for _, mode := range []string{config.ActionAllow, config.ActionWarn, config.ActionBlock} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			enabled := mode != config.ActionAllow
 			cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
 			if mode == config.ActionWarn {

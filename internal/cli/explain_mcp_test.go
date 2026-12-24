@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -22,7 +23,7 @@ const (
 )
 
 func TestBuildMCPExplainReport_BlockNamesSuppressEntry(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	report, err := buildMCPExplainReport(cfg, "code-assistant", []byte(mcpJailbreak))
 	if err != nil {
 		t.Fatalf("buildMCPExplainReport: %v", err)
@@ -56,7 +57,7 @@ func TestBuildMCPExplainReport_BlockNamesSuppressEntry(t *testing.T) {
 }
 
 func TestBuildMCPExplainReport_CoreResponseOmitsSuppressEntry(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	report, err := buildMCPExplainReport(cfg, "code-assistant", []byte(mcpSolicitation))
 	if err != nil {
 		t.Fatalf("buildMCPExplainReport: %v", err)
@@ -73,7 +74,7 @@ func TestBuildMCPExplainReport_CoreResponseOmitsSuppressEntry(t *testing.T) {
 }
 
 func TestBuildMCPExplainReport_CoreOnlyWithoutServerNameOmitsServerNameNote(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	report, err := buildMCPExplainReport(cfg, "", []byte(mcpSolicitation))
 	if err != nil {
 		t.Fatalf("buildMCPExplainReport: %v", err)
@@ -94,7 +95,7 @@ func TestBuildMCPExplainReport_CoreOnlyWithoutServerNameOmitsServerNameNote(t *t
 }
 
 func TestBuildMCPExplainReport_ReasoningTrustWarnsWithoutSuppressRemediation(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.MCPServers = []config.MCPResponseServerTrust{
 		{Server: "code-assistant", Trust: config.ResponseTrustReasoning},
 	}
@@ -118,7 +119,7 @@ func TestBuildMCPExplainReport_ReasoningTrustWarnsWithoutSuppressRemediation(t *
 }
 
 func TestBuildMCPExplainReport_NoServerNamePlaceholderAndNote(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	report, err := buildMCPExplainReport(cfg, "", []byte(mcpJailbreak))
 	if err != nil {
 		t.Fatalf("buildMCPExplainReport: %v", err)

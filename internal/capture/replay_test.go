@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -319,7 +320,7 @@ func TestReplayContractURL_NoEnforceRulesAllows(t *testing.T) {
 }
 
 func TestReplayResponseVerdict(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{testCIDRLoopback, testCIDRIPv6}
 	cfg.DLP.ScanEnv = false

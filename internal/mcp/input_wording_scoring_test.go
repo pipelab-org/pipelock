@@ -12,6 +12,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
@@ -282,7 +283,7 @@ func TestMCPA2AWordingNeutralityHonorsOtherScans(t *testing.T) {
 	}
 	addressScanner := func(t *testing.T) *scanner.Scanner {
 		t.Helper()
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.Internal = nil
 		eth, off := true, false
 		cfg.AddressProtection.Enabled = true

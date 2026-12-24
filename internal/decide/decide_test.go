@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -20,7 +21,7 @@ import (
 // default rules. Mirrors what cursorHookCmd builds without --config.
 func testSetup(t *testing.T) (*config.Config, *scanner.Scanner, *policy.Config) {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false // hook process env != agent env
 	cfg.MCPInputScanning.Enabled = true
 	cfg.MCPInputScanning.Action = config.ActionBlock

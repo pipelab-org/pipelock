@@ -14,6 +14,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -40,7 +41,7 @@ func killSources() []killSource {
 	return []killSource{
 		{"sentinel_file", func(t *testing.T) (*killswitch.Controller, func()) {
 			path := filepath.Join(t.TempDir(), "kill")
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.KillSwitch.SentinelFile = path
 			cfg.KillSwitch.Message = deferKillTestMessage
 			return killswitch.New(cfg), func() {

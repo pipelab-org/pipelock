@@ -30,6 +30,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
@@ -212,7 +213,7 @@ func findActionReceiptHTTP(t *testing.T, entries []recorder.Entry) receipt.Recei
 
 func testScannerForHTTP(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -461,7 +462,7 @@ func TestRunHTTPProxy_BlocksInjectedResponse(t *testing.T) {
 	defer srv.Close()
 
 	// Create scanner with blocking response action.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -515,7 +516,7 @@ func TestRunHTTPProxy_BlockedResponseDoesNotCommitBehavioralBaseline(t *testing.
 	}))
 	defer srv.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -1037,7 +1038,7 @@ func TestRunHTTPProxy_ToolPoisoningDetection(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = "warn"
@@ -2447,7 +2448,7 @@ func TestRunHTTPProxy_SSEResponseWithInjectionBlock(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -2483,7 +2484,7 @@ func TestRunHTTPProxy_SSEResponseWithInjectionBlock(t *testing.T) {
 
 func TestScanHTTPInput_InjectionInArgs(t *testing.T) {
 	// Exercise the inject-match reasons path (line 179-181 in scanHTTPInput).
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -3351,7 +3352,7 @@ func TestRunHTTPListenerProxy_BlockedResponse_EmitsReceipt(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -3443,7 +3444,7 @@ func TestRunHTTPListenerProxy_BlockedResponse_DualEmitsV2PolicyHash(t *testing.T
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -4144,7 +4145,7 @@ func TestHTTPListener_BlocksInjectedResponse(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -4444,7 +4445,7 @@ func TestHTTPListener_SSEUpstream_BlocksInjection(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -5307,7 +5308,7 @@ func TestHTTPListener_ToolPoisoningBlock(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionWarn
@@ -5353,7 +5354,7 @@ func TestHTTPListener_EmbeddedResourceResultScanning(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock

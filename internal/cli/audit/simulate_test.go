@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -126,7 +127,7 @@ func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {
 }
 
 func TestRunSimulation_AllDefaultsDetected(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 

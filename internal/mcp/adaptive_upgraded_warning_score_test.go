@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -23,7 +24,7 @@ func TestAdaptiveUpgradedWarningsDoNotScore(t *testing.T) {
 	for _, stage := range []string{"input_stdio", "input_http", "tool", "response"} {
 		for _, action := range []string{config.ActionWarn, config.ActionBlock} {
 			t.Run(stage+"/"+action, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.ResponseScanning.Action = action
 				cfg.AdaptiveEnforcement.Enabled = true
 				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Observation marker", Regex: "observation-marker", Severity: config.SeverityLow})

@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/runtimeconfig"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/edition/licenseclocktest"
@@ -2280,7 +2281,7 @@ func TestServer_Reload_BundleResolutionErrorRejectsBalancedCoverageDrop(t *testi
 	}
 	buf.reset()
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.KillSwitch.APIToken = "should-not-activate"
 	err := s.Reload(reloaded)
 	if err == nil {
@@ -2312,7 +2313,7 @@ func TestServer_Reload_CleanBundleResolutionStillApplies(t *testing.T) {
 	s, _ := newTestServer(t, nil)
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.KillSwitch.APIToken = "clean-reload-token"
 	if err := s.Reload(reloaded); err != nil {
 		t.Fatalf("clean bundle-resolved reload should apply: %v", err)
@@ -2342,7 +2343,7 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 	}
 	buf.reset()
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.Mode = config.ModeStrict
 	reloaded.KillSwitch.APIToken = "should-not-activate-after-clean-removal"
 	err := s.Reload(reloaded)
@@ -2382,7 +2383,7 @@ func TestServer_Reload_BalancedToStrictCleanBundleRemovalRejects(t *testing.T) {
 		t.Fatalf("remove standard bundle: %v", err)
 	}
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.Mode = config.ModeStrict
 	reloaded.KillSwitch.APIToken = "should-not-activate-balanced-to-strict"
 	err := s.Reload(reloaded)
@@ -2424,7 +2425,7 @@ func TestServer_Reload_BalancedCleanBundleRemovalAllowsAndEmitsAudit(t *testing.
 		t.Fatalf("remove standard bundle: %v", err)
 	}
 	buf.reset()
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.KillSwitch.APIToken = "clean-removal-allowed"
 	if err := s.Reload(reloaded); err != nil {
 		t.Fatalf("balanced clean bundle removal should apply: %v", err)
@@ -2695,7 +2696,7 @@ func TestServer_Reload_StrictBundleResolutionErrorStillUsesStrictDowngradeGate(t
 		t.Fatalf("remove standard bundle lock: %v", err)
 	}
 
-	reloaded := config.Defaults()
+	reloaded := configtest.Defaults()
 	reloaded.Mode = config.ModeStrict
 	err := s.Reload(reloaded)
 	if err == nil || !strings.Contains(err.Error(), "security downgrade from strict mode") {

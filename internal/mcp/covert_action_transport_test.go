@@ -18,6 +18,7 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -38,7 +39,7 @@ func TestResponseClassificationMCPTransports(t *testing.T) {
 			{"card exponent", `{"card":4.11111111` + `1111111e15}`, true},
 		} {
 			t.Run(surface+"/"+tt.name, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.Internal = nil
 				cfg.DLP.ScanEnv = false
 				cfg.ResponseScanning.Action = config.ActionBlock

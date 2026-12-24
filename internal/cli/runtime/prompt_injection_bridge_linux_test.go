@@ -23,6 +23,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -54,7 +55,7 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(logger.Close)
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 			cfg.ResponseScanning.Action = config.ActionBlock

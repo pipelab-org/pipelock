@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -24,7 +25,7 @@ func TestToolDescriptionExtraPatternWarningAssessment(t *testing.T) {
 }
 
 func TestToolDescriptionAssessmentEdges(t *testing.T) {
-	sc := scanner.MustNew(config.Defaults())
+	sc := scanner.MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	// No description text: nothing was assessed.
 	empty := ScanTools(makeToolsResponse(`[]`), sc, &ToolScanConfig{Action: config.ActionBlock})

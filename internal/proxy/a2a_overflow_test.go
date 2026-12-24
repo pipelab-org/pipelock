@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // TestProxyA2AOverflowKeepsCoreChecks drives bodies whose probe value sits
@@ -27,7 +28,7 @@ func TestProxyA2AOverflowKeepsCoreChecks(t *testing.T) {
 			for _, count := range []int{100, 9996, 9998, 10500} {
 				for kind, value := range values {
 					t.Run(fmt.Sprintf("%s/%s/%d/%s", transport, direction, count, kind), func(t *testing.T) {
-						cfg := config.Defaults()
+						cfg := configtest.Defaults()
 						cfg.Internal = nil
 						cfg.A2AScanning.Enabled = true
 						cfg.A2AScanning.Action = config.ActionWarn
@@ -114,7 +115,7 @@ func TestProxyA2AJoinedTextParts(t *testing.T) {
 					name, body = "benign", `{"parts":[{"kind":"text","text":"hello"},{"kind":"text","text":"from a peer"}]}`
 				}
 				t.Run(transport+"/"+direction+"/"+name, func(t *testing.T) {
-					cfg := config.Defaults()
+					cfg := configtest.Defaults()
 					cfg.Internal = nil
 					cfg.A2AScanning.Enabled = true
 					cfg.A2AScanning.Action = config.ActionBlock

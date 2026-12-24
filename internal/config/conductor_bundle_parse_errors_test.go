@@ -62,6 +62,7 @@ func TestConductorBundleEmptyInputPreservesLocalDetections(t *testing.T) {
 	for _, input := range []string{"", "# no remote controls\n", "mode: strict\n"} {
 		t.Run(input, func(t *testing.T) {
 			oldCfg := Defaults()
+			oldCfg.ResponseScanning.Patterns = []ResponseScanPattern{{Name: ownLanguageRule, Regex: "purple elephant"}}
 			oldBefore := oldCfg.Clone()
 			candidate := Defaults()
 			candidate.DLP.Patterns = nil

@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -657,7 +658,7 @@ func TestRunHTTPListenerProxy_AirlockEnableReloadDeniesHeaderlessToolCall(t *tes
 func TestForwardScanned_ServerResponseDoesNotRaiseAirlock(t *testing.T) {
 	sc := testScannerWithAction(t, config.ActionBlock)
 	rec := &mockRecorder{}
-	airlockCfg := config.Defaults().Airlock
+	airlockCfg := configtest.Defaults().Airlock
 	airlockCfg.Enabled = true
 	auditPath := filepath.Join(t.TempDir(), "response-airlock-audit.jsonl")
 	auditLogger, err := audit.New("json", "file", auditPath, false, true)

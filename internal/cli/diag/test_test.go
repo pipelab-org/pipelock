@@ -13,6 +13,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/projectscan"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/spf13/cobra"
@@ -486,7 +487,7 @@ mcp_tool_scanning:
 
 func TestTestCmd_AllVectorsRunDefaultConfig(t *testing.T) {
 	// Run every vector directly with default config and verify expected outcomes.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -646,7 +647,7 @@ func TestTestCmd_FailOnGap_NoGaps(t *testing.T) {
 	// Verify --fail-on-gap succeeds when the config has no gaps.
 	// Build the full config programmatically (config.Load doesn't
 	// populate DLP patterns; config.Defaults does).
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -785,7 +786,7 @@ func TestTestCmd_ColorOutput(t *testing.T) {
 	cmd.SetOut(buf)
 
 	// Run directly with color=true.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
