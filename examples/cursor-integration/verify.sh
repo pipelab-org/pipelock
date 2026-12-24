@@ -76,13 +76,13 @@ DRY_OUT="$(
   "$PIPELOCK" cursor install --project --dry-run --config "$CONFIG" 2>&1
 )"
 for event in beforeShellExecution beforeMCPExecution beforeReadFile; do
-  if printf '%s' "$DRY_OUT" | grep -q "$event"; then
+  if grep -q "$event" <<<"$DRY_OUT"; then
     pass "dry-run mentions $event"
   else
     fail "dry-run missing $event"
   fi
 done
-if printf '%s' "$DRY_OUT" | grep -q 'cursor hook'; then
+if grep -q 'cursor hook' <<<"$DRY_OUT"; then
   pass "dry-run mentions cursor hook command"
 else
   fail "dry-run missing cursor hook command"
@@ -183,7 +183,7 @@ print(json.dumps({
 }, indent=2))
 PY
   OUT="$("$PIPELOCK" cursor remove --project 2>&1)"
-  printf '%s' "$OUT" | grep -q 'Removed' || { echo "missing Removed in: $OUT" >&2; exit 1; }
+  grep -q 'Removed' <<<"$OUT" || { echo "missing Removed in: $OUT" >&2; exit 1; }
   python3 - <<'PY'
 import json
 with open(".cursor/hooks.json") as f:

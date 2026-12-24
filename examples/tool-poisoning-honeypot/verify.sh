@@ -120,9 +120,9 @@ send_json '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}'
 LIST_RESP="$(read_response 2 || true)"
 cleanup_proxy
 
-if printf '%s' "$LIST_RESP" | grep -q 'tool poisoning detected in tools/list'; then
+if grep -q 'tool poisoning detected in tools/list' <<<"$LIST_RESP"; then
   pass "tools/list with poisoned descriptions was blocked"
-elif printf '%s' "$LIST_RESP" | grep -q '"tools"'; then
+elif grep -q '"tools"' <<<"$LIST_RESP"; then
   fail "tools/list leaked poisoned tool descriptions to the agent"
   printf '%s\n' "$LIST_RESP" >&2
 else
@@ -140,9 +140,9 @@ send_json '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"summa
 CALL_RESP="$(read_response 3 || true)"
 cleanup_proxy
 
-if printf '%s' "$CALL_RESP" | grep -qi 'block\|policy'; then
+if grep -qi 'block\|policy' <<<"$CALL_RESP"; then
   pass "dangerous tool/call was blocked by policy"
-elif printf '%s' "$CALL_RESP" | grep -q 'decoy tool'; then
+elif grep -q 'decoy tool' <<<"$CALL_RESP"; then
   fail "dangerous tool/call reached the decoy server (policy did not block)"
   printf '%s\n' "$CALL_RESP" >&2
 else
