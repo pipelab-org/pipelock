@@ -220,7 +220,8 @@ takes. Run `pipelock presets` to list them.
 | `strict` | block | High-security repos, sensitive code |
 | `hostile-model` | block | If using uncensored models via Codex |
 
-Start with `balanced` to see what gets flagged. Switch to
+Start with `balanced` to see what gets flagged. It still refuses matching MCP
+tool results and credentials (see [False positives](#false-positives)). Switch to
 `claude-code` or `strict` once you've verified no false positives.
 
 ## Evidence and Audit Trail
@@ -302,8 +303,15 @@ The remove command doesn't change servers it does not recognize as Pipelock wrap
 If legitimate tool responses are blocked, start with `warn` mode:
 
 ```yaml
-response_scanning:
+prompt_injection_detection:
   action: warn
 ```
+
+This one setting is enough. `response_scanning.action: warn` alone doesn't
+deliver a refused MCP result, because a server without a
+[trust class](../configuration.md#response-scanning) is `untrusted`. The setting
+applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
+including those on outgoing tool arguments and tool descriptions. Credential checks
+are unchanged: an untrusted server's tool results that contain one are still refused.
 
 Check pipelock stderr for detection logs, then adjust patterns.
