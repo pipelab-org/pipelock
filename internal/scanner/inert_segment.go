@@ -5,7 +5,9 @@ package scanner
 
 import (
 	"context"
+	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/carddlp"
 )
@@ -28,6 +30,14 @@ type inertSegments struct {
 	screens    sync.Pool // of *inertViewScan
 	cards      sync.Pool // of *inertViewScan, for the card class alone
 	lazy       sync.Pool // of *lazyDFAs
+	lanes      laneStreamSet
+
+	offered     atomic.Int64 // bytes of text offered to the proof for large texts
+	prepareOnce sync.Once
+
+	segmentsOnce sync.Once
+	segmentPlan  *segmentPlan // nil when segmentScreen cannot cover this scanner
+	segments     sync.Pool    // of *segmentScreen
 }
 
 const (
@@ -56,6 +66,10 @@ type inertVerdicts struct {
 
 	mu    sync.Mutex
 	local map[inertVerdictKey]bool
+	limit int // inertVerdictLimit when zero
+	// copies is set when a verdict outlives the text it is about, which can be a
+	// small part of a large one.
+	copies bool
 }
 
 type inertVerdictKey struct {
@@ -67,7 +81,7 @@ type inertVerdictKey struct {
 // scanner or text does not qualify.
 func (s *Scanner) newInertVerdicts(text string, receipt bool, message *sharedDecodes) *inertVerdicts {
 	c := s.inertSegmentsFor(text)
-	if c == nil {
+	if c == nil || receipt && c.plan.canaries != nil {
 		return nil
 	}
 	if receipt {
@@ -133,7 +147,10 @@ func (v *inertVerdicts) remembered(ctx context.Context, tag byte, text string, p
 	if v.local == nil {
 		v.local = make(map[inertVerdictKey]bool)
 	}
-	if len(v.local) < inertVerdictLimit {
+	if len(v.local) < max(v.limit, inertVerdictLimit) {
+		if v.copies {
+			key.text = strings.Clone(text)
+		}
 		v.local[key] = verdict
 	}
 	return verdict
@@ -164,9 +181,10 @@ func (s *Scanner) inertSegmentsFor(text string) *inertSegments {
 }
 
 // knownSecretMinimum reports whether known secrets are loaded and the shortest
-// decoded prefix that known-value recovery keeps, or zero when it is off.
+// decoded prefix that known-value recovery keeps, or zero when it is off. The proofs
+// take canary tokens for known secrets, which are looked for in more places.
 func (s *Scanner) knownSecretMinimum() (hasSecrets bool, minimum int) {
-	if len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 {
+	if len(s.envSecrets) == 0 && len(s.fileSecrets) == 0 && len(s.canaryTokens) == 0 {
 		return false, 0
 	}
 	minimum = min(minKnownSecretSubstringLen, s.minEnvSecretLen)
@@ -187,16 +205,18 @@ func (v *inertVerdicts) inert(ctx context.Context, segment string) bool {
 	if v == nil || len(segment) > inertViewMaxBytes {
 		return false
 	}
-	return v.remembered(ctx, inertSegmentCacheTag, segment, func() bool {
-		c := v.c
-		screen, _ := c.screens.Get().(*inertViewScan)
-		inert := screen.provesCarrier(segment)
-		c.screens.Put(screen)
-		if !inert {
-			_, _, _, inert = c.s.verifyConcreteDecodeCandidateClean(ctx, c.plan, segment, c.hasSecrets, c.knownMin, c.s.seedEnabled)
-		}
-		return inert
-	})
+	return v.remembered(ctx, inertSegmentCacheTag, segment, func() bool { return v.proveInert(ctx, segment) })
+}
+
+func (v *inertVerdicts) proveInert(ctx context.Context, segment string) bool {
+	c := v.c
+	screen, _ := c.screens.Get().(*inertViewScan)
+	inert := screen.provesCarrier(segment)
+	c.screens.Put(screen)
+	if !inert {
+		_, _, _, inert = c.s.verifyConcreteDecodeCandidateClean(ctx, c.plan, segment, c.hasSecrets, c.knownMin, c.s.seedEnabled)
+	}
+	return inert
 }
 
 // provesCarrier proves that a segment of ordinary text has no decoded view to
@@ -265,7 +285,7 @@ func (v *inertViewScan) leadingRunsInert(segment string, triggers inertTriggers)
 			// Whole even tokens decode completely and inertSymbols proves them.
 			if len(values) < len(segment) || len(values)%2 != 0 {
 				view := v.scratch[0].view[:]
-				if n := packSymbols(view, values, 4); n >= v.knownMin && !v.inertDecoded(view[:n], false, 0) {
+				if n := packSymbols(view, values, 4); n >= v.knownMin && !v.inertDecoded(view[:n], false, inertHexGroup, 0) {
 					return false
 				}
 			}

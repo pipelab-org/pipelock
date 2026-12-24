@@ -42,7 +42,7 @@ func newBundledDeltaTestScanner(t *testing.T, withEnvSecret bool) *Scanner {
 		t.Setenv("PIPELOCK_TEST_BUNDLED_ENV_SECRET", "envtok"+"_"+"AlphaBetaGamma"+"_"+"9876543210")
 		cfg.DLP.ScanEnv = true
 	}
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 	return sc
 }
@@ -237,7 +237,7 @@ func TestAssembledLayerHighGroupCountParity(t *testing.T) {
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, bundledLikeTestPatterns()...)
-	sc := MustNew(cfg)
+	sc := WithoutTextProofs(MustNew(cfg))
 	t.Cleanup(func() { sc.Close() })
 
 	plan := sc.reassemblyPlan

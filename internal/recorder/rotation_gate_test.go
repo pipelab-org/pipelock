@@ -1627,7 +1627,7 @@ func TestOrdinaryRecordMaintenanceDrainsBeforeCloseAndNeverSignsAfterClose(t *te
 		waitForDone(t, locker.unlocked, "ordinary record entered maintenance wait")
 
 		// Contend the real directory append lock so checkpoint writes fail.
-		unlockAppend, err := acquireAppendLock(dir)
+		unlockAppend, err := acquireAppendLock(dir, 0)
 		if err != nil {
 			t.Fatalf("acquireAppendLock: %v", err)
 		}

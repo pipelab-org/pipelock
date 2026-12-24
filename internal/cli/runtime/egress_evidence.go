@@ -41,6 +41,8 @@ const (
 	wsEgressEvidenceSession    = "egress-ws"
 	httpEgressEvidenceSession  = "egress-http"
 	egressWriteTimeout         = 30 * time.Second
+	egressAppendLockWait       = 12 * time.Second // twice this fits egressWriteTimeout
+	egressBestEffortLockWait   = 5 * time.Second
 	egressDrainTimeout         = 5 * time.Second
 	egressCloseTimeout         = 5 * time.Second
 	egressMaxDecisions         = 10000
@@ -587,6 +589,7 @@ func (m *egressEvidenceManager) buildGeneration(cfg *config.Config, sc *scanner.
 		SignCheckpoints:   m.signCheckpoints,
 		MaxEntriesPerFile: m.maxEntries,
 		FileMode:          m.fileMode,
+		AppendLockWait:    egressLockWait(cfg.FlightRecorder.RequireReceipts),
 	}
 	rec, err := recorder.NewWithScanner(recCfg, sc, m.privKey)
 	if err != nil {
@@ -698,6 +701,18 @@ func (m *egressEvidenceManager) awaitFaultReport(deadline <-chan time.Time) {
 	}
 }
 
+// egressLockWait is how long one write may wait while another writer holds the
+// evidence directory's append lock. A lost record ends the run, so a stalled disk
+// must not cost one after a second. A record that is due a checkpoint takes the
+// lock twice, so both waits have to fit the write timeout. When receipts are
+// optional the request waits less.
+func egressLockWait(required bool) time.Duration {
+	if required {
+		return egressAppendLockWait
+	}
+	return egressBestEffortLockWait
+}
+
 // reportEgressWriterFault tells the operator that a run stopped accepting
 // records. Without it the only sign is the refusals themselves.
 func reportEgressWriterFault(w io.Writer, scope, session, reason string, required bool) {
@@ -772,7 +787,10 @@ func (m *egressEvidenceManager) observeIntervalBounded(ctx context.Context, end 
 		g.run.Interrupt()
 		return
 	}
-	m.observeGeneration(g, end.UTC(), healthy, false, egressevidence.CoverageReasonWriterUnavailable)
+	// A probe that timed out proves nothing: a record may be waiting for the
+	// append lock with the recorder held. Leave the interval unobserved, which
+	// keeps the report unverified, and let the write limit decide the run.
+	m.observeGenerationWithInterrupt(g, end.UTC(), healthy, false, !healthy && !stalled, egressevidence.CoverageReasonWriterUnavailable)
 }
 
 func (m *egressEvidenceManager) observeGeneration(
@@ -780,6 +798,17 @@ func (m *egressEvidenceManager) observeGeneration(
 	end time.Time,
 	healthy bool,
 	final bool,
+	failReason egressevidence.CoverageReason,
+) {
+	m.observeGenerationWithInterrupt(g, end, healthy, final, !healthy, failReason)
+}
+
+func (m *egressEvidenceManager) observeGenerationWithInterrupt(
+	g *egressGeneration,
+	end time.Time,
+	healthy bool,
+	final bool,
+	interrupt bool,
 	failReason egressevidence.CoverageReason,
 ) {
 	if !m.evidenceHealthEnabled || g == nil || g.run == nil {
@@ -796,7 +825,7 @@ func (m *egressEvidenceManager) observeGeneration(
 	if !end.After(g.cursor) {
 		return
 	}
-	if !healthy {
+	if interrupt {
 		g.run.Interrupt()
 	}
 	scope := g.run.Scope()
