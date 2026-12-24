@@ -319,6 +319,27 @@ func TestServiceIdentityAndObservationFailures(t *testing.T) {
 	}
 }
 
+func TestMissingUnitReloadObservation(t *testing.T) {
+	for _, result := range []string{"yes", "unknown"} {
+		t.Run(result, func(t *testing.T) {
+			f := newFixture(t)
+			const missing = "Id=pipelock.service\nLoadState=not-found\nTransient=no\nNeedDaemonReload="
+			f.show = missing + "no\n"
+			execute := f.b.execute
+			f.b.execute = func(ctx context.Context, opts CheckOptions, env []string, id identity, data []byte) error {
+				f.show = missing + result + "\n"
+				return execute(ctx, opts, env, id, data)
+			}
+			opts := fixtureOptions()
+			opts.AllowMissing, opts.PlannedUser = true, "pipelock-proxy"
+			err := check(t.Context(), opts, f.b)
+			if (err != nil) != (result == "unknown") || f.executions != 1 {
+				t.Fatalf("post-validation reload status %q: err=%v executions=%d", result, err, f.executions)
+			}
+		})
+	}
+}
+
 func TestServiceFilesFailClosed(t *testing.T) {
 	for _, name := range []string{"required missing", "optional missing", "unreadable optional", "malformed optional", "glob", "relative", "noncanonical", "candidate missing"} {
 		t.Run(name, func(t *testing.T) {

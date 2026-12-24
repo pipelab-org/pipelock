@@ -444,3 +444,74 @@ func TestIsTerminalReader_RejectsPipesAndNonFiles(t *testing.T) {
 		t.Fatal("non-file reader must not select a pseudo-terminal launch")
 	}
 }
+
+// SELinux refuses to let systemd use a file labelled as home or temporary data,
+// so the launched client must never receive one directly.
+func TestContainedCommandRelaysRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	open := func(name, content string) *os.File {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.OpenFile(filepath.Clean(path), os.O_RDWR|os.O_APPEND, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	// The child reports whether any of its descriptors is a regular file.
+	const script = `for fd in 0 1 2; do [ ! -f /proc/self/fd/$fd ] || exit 9; done; read -r line; echo "out $line"; echo "err $line" >&2; echo done; exit 3`
+	run := func(stdin, stdout, stderr *os.File) {
+		t.Helper()
+		cmd, _ := containedAgentPrivateTmpCommand(containedAgentCommandOptions{ctx: t.Context(), stdin: stdin, stdout: stdout, stderr: stderr})
+		cmd.Path, cmd.Args = "/bin/sh", []string{"sh", "-c", script}
+		var exit *exec.ExitError
+		if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 3 {
+			t.Fatalf("tool exit = %v, want its own status 3", err)
+		}
+	}
+	read := func(file *os.File) string {
+		t.Helper()
+		data, err := os.ReadFile(file.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	stdin := open("in", "hello\n")
+	stdout, stderr := open("out", ""), open("err", "")
+	run(stdin, stdout, stderr)
+	if got := read(stdout); got != "out hello\ndone\n" {
+		t.Errorf("stdout = %q", got)
+	}
+	if got := read(stderr); got != "err hello\n" {
+		t.Errorf("stderr = %q", got)
+	}
+
+	// `> log 2>&1` arrives as two descriptors for one file.
+	combined := open("log", "")
+	duplicate, err := os.OpenFile(combined.Name(), os.O_RDWR|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = duplicate.Close() })
+	run(open("in2", "hello\n"), combined, duplicate)
+	if got := read(combined); got != "out hello\nerr hello\ndone\n" {
+		t.Errorf("combined output lost its order: %q", got)
+	}
+
+	// Anything else still reaches systemd-run itself.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = r.Close(), w.Close() })
+	in, out, errOut := relayRegularFiles(r, w, w)
+	if in != r || out != w || errOut != w {
+		t.Error("a pipe was not passed through unchanged")
+	}
+}

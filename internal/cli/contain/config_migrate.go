@@ -531,7 +531,7 @@ func documentMapping(root *yaml.Node) *yaml.Node {
 // one being replaced enforces it. Without the second case, installing a new
 // config, for example to turn on HTTPS inspection, silently dropped confinement
 // the first install had turned on. An installed config that doesn't enforce it is
-// not upgraded. An explicit off, enforce, null, or blank value is left as written.
+// not upgraded, and one that can't be parsed counts as enforcing. An explicit off, enforce, null, or blank value is left as written.
 // A stat error other than absence fails closed instead of guessing fresh.
 func applyFreshFilesystemDefault(env *installEnv, data []byte) ([]byte, error) {
 	if env == nil || env.stat == nil {
@@ -569,14 +569,15 @@ func keepFilesystemEnforcement(env *installEnv, dst string, data []byte) ([]byte
 			} `yaml:"filesystem"`
 		} `yaml:"containment"`
 	}
+	reason := fmt.Sprintf("keeping containment.filesystem.mode: %s from the installed config", config.ContainmentFilesystemModeEnforce)
 	if err := yaml.Unmarshal(installedData, &installed); err != nil {
-		return nil, fmt.Errorf("managed config %s can't be parsed, so its containment.filesystem.mode is unknown; set that key in --config and rerun: %w", dst, err)
-	}
-	if strings.TrimSpace(installed.Containment.Filesystem.Mode) != config.ContainmentFilesystemModeEnforce {
+		// A damaged config is a reason to install a new one, so don't refuse.
+		// It can't say whether confinement was on; assume it was.
+		reason = fmt.Sprintf("setting containment.filesystem.mode: %s because the installed config can't be parsed", config.ContainmentFilesystemModeEnforce)
+	} else if strings.TrimSpace(installed.Containment.Filesystem.Mode) != config.ContainmentFilesystemModeEnforce {
 		return data, nil
 	}
-	_, _ = fmt.Fprintf(env.out, "  [INFO] keeping containment.filesystem.mode: %s from the installed config; set it to %s in --config to turn it off\n",
-		config.ContainmentFilesystemModeEnforce, config.ContainmentFilesystemModeOff)
+	_, _ = fmt.Fprintf(env.out, "  [INFO] %s; set it to %s in --config to turn it off\n", reason, config.ContainmentFilesystemModeOff)
 	return injectFreshFilesystemMode(data)
 }
 

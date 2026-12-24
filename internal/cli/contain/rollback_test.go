@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -549,6 +550,74 @@ func TestRollbackDropDataDeletesTheViewerAccountItCreated(t *testing.T) {
 	})
 	if !deleted {
 		t.Fatalf("viewer account created by install was left behind: %v", runner.calls)
+	}
+}
+
+// Install writes and enables these; for several releases nothing removed them.
+func TestRollbackRemovesGuardForwarderAndDisplayState(t *testing.T) {
+	for _, keepUsers := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep-users=%v", keepUsers), func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			env.readDir = os.ReadDir
+			guard := []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath}
+			for _, path := range append([]string{env.namespaceForwarderServicePath, env.guardPathUnit + ".bak"}, guard...) {
+				mustWriteFile(t, path, "installed\n")
+			}
+			state := filepath.Dir(displayAuthorityPath(env))
+			if err := os.MkdirAll(state, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			actions := rollbackActions(rollbackOpts{keepUsers: keepUsers, keepData: true})
+			for i := len(actions) - 1; i >= 0; i-- {
+				switch actions[i].name {
+				case "remove-credential-guard", "remove-agent-network-namespace", "remove-display-state-dir":
+					if err := actions[i].undo(t.Context(), env); err != nil {
+						t.Fatalf("%s: %v", actions[i].name, err)
+					}
+				}
+			}
+			for _, path := range []string{env.namespaceForwarderServicePath, state} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s survived rollback: %v", path, err)
+				}
+			}
+			if !runnerSaw(runner, "systemctl disable --now "+containedNamespaceForwarderUnit) {
+				t.Error("the namespace forwarder was not disabled")
+			}
+			for _, path := range append(guard, env.guardPathUnit+".bak") {
+				if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) == keepUsers {
+					t.Errorf("%s: err = %v with keep-users=%v", path, err, keepUsers)
+				}
+			}
+			if runnerSaw(runner, "systemctl disable --now "+filepath.Base(env.guardPathUnit)) == keepUsers {
+				t.Errorf("guard disabled = %v with keep-users=%v", !keepUsers, keepUsers)
+			}
+		})
+	}
+}
+
+func TestRollbackKeepsUnknownFilesInDisplayStateDir(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	env.readDir = os.ReadDir
+	kept := filepath.Join(filepath.Dir(displayAuthorityPath(env)), "operator-notes")
+	mustWriteFile(t, kept, "mine\n")
+	if err := actionRemoveDisplayStateDir().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatal(err)
+	}
+	env.readDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrPermission }
+	if err := actionRemoveDisplayStateDir().undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable directory: %v", err)
+	}
+}
+
+func TestRollbackReportsGuardItCouldNotStop(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	runner.on("systemctl disable --now "+filepath.Base(env.guardPathUnit), "Failed to connect to bus\n", 1, nil)
+	if err := actionMaybeRemoveCredentialGuard(rollbackOpts{}).undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "disable credential guard") {
+		t.Fatalf("err = %v", err)
 	}
 }
 

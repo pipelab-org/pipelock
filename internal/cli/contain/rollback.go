@@ -121,6 +121,8 @@ func rollbackActions(opts rollbackOpts) []step {
 		actionMaybeRemoveDir(opts, "config", func(e *installEnv) string { return e.configDir }),
 		actionMaybeRemoveDir(opts, "data", func(e *installEnv) string { return e.dataDir }),
 		actionMaybeRemoveDir(opts, "control-audit", func(e *installEnv) string { return e.controlAuditDir }),
+		actionRemoveDisplayStateDir(),
+		actionMaybeRemoveCredentialGuard(opts),
 		// Runs before the directory removals: the record that install created
 		// this account lives in the config directory, and without it the
 		// account looks like the operator's own and is kept.
@@ -240,7 +242,7 @@ func actionRemoveNetworkNamespace() step {
 					}
 				}
 			}
-			for _, path := range []string{env.proxyForwarderSocketPath, env.proxyForwarderServicePath, env.networkNamespaceUnitPath} {
+			for _, path := range []string{env.namespaceForwarderServicePath, env.proxyForwarderSocketPath, env.proxyForwarderServicePath, env.networkNamespaceUnitPath} {
 				if path == "" {
 					continue
 				}
@@ -401,6 +403,63 @@ func actionMaybeDeleteUser(opts rollbackOpts, proxyUser bool) step {
 				return fmt.Errorf("user lookup %s: %w", name, err)
 			}
 			return runOrErr(ctx, env, "userdel", "-r", name)
+		},
+	}
+}
+
+// actionMaybeRemoveCredentialGuard stops and removes the units that keep the
+// operator's credential files closed to the agent account. They stay while that
+// account does: --keep-users removes the firewall, not the reason to guard.
+func actionMaybeRemoveCredentialGuard(opts rollbackOpts) step {
+	return step{
+		name: "remove-credential-guard",
+		desc: "stop and remove the credential guard (skipped when --keep-users is set)",
+		undo: func(ctx context.Context, env *installEnv) error {
+			if opts.keepUsers && !opts.purgeUsers {
+				return nil
+			}
+			var errs []error
+			for _, args := range [][]string{
+				{"disable", "--now", filepath.Base(env.guardPathUnit)},
+				{"stop", filepath.Base(env.guardServiceUnit)},
+			} {
+				if err := runRevocationSystemctl(ctx, env, args...); err != nil {
+					errs = append(errs, fmt.Errorf("%s credential guard: %w", args[0], err))
+				}
+			}
+			// These names are only ever Pipelock's, so a backup is an older
+			// guard. Restoring it would leave that one behind.
+			for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
+				errs = append(errs, actionRemovePath("credential guard", func(*installEnv) string { return path }).undo(ctx, env))
+			}
+			errs = append(errs, runOrErr(ctx, env, "systemctl", "daemon-reload"))
+			return errors.Join(errs...)
+		},
+	}
+}
+
+// actionRemoveDisplayStateDir removes the directory install made for the
+// display cookie. The cookie is already gone; anything else in it is kept.
+func actionRemoveDisplayStateDir() step {
+	return step{
+		name: "remove-display-state-dir",
+		desc: "remove the display cookie directory when it is empty",
+		undo: func(_ context.Context, env *installEnv) error {
+			if env.readDir == nil {
+				return nil
+			}
+			dir := filepath.Dir(displayAuthorityPath(env))
+			entries, err := env.readDir(dir)
+			if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) != 0) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read %s: %w", dir, err)
+			}
+			if err := env.removeFile(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove %s: %w", dir, err)
+			}
+			return nil
 		},
 	}
 }

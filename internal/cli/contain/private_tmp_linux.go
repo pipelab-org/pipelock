@@ -8,6 +8,7 @@ package contain
 import (
 	"context"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
@@ -122,10 +123,45 @@ func containedAgentPrivateTmpCommand(opts containedAgentCommandOptions) (*exec.C
 		}, args...)
 	}
 	cmd.Args = append([]string{systemdRunPath}, args...)
-	cmd.Stdin = opts.stdin
-	cmd.Stdout = opts.stdout
-	cmd.Stderr = opts.stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = relayRegularFiles(opts.stdin, opts.stdout, opts.stderr)
 	return cmd, unit
+}
+
+// relayRegularFiles hides regular files from exec, which then copies them
+// through pipes instead of handing them to systemd-run. systemd-run --pipe
+// passes its own descriptors to systemd, and SELinux doesn't let systemd use a
+// file labelled as home or temporary data, so `contain run -- tool > ~/log`
+// failed to launch on Fedora. Terminals, pipes and devices pass unchanged.
+func relayRegularFiles(stdin io.Reader, stdout, stderr io.Writer) (io.Reader, io.Writer, io.Writer) {
+	outInfo, errInfo := regularFile(stdout), regularFile(stderr)
+	if regularFile(stdin) != nil {
+		stdin = struct{ io.Reader }{stdin}
+	}
+	if outInfo != nil {
+		stdout = struct{ io.Writer }{stdout}
+	}
+	switch {
+	case errInfo == nil:
+	case outInfo != nil && os.SameFile(outInfo, errInfo):
+		// `> log 2>&1`: exec gives equal writers one pipe, which keeps the
+		// order the tool wrote in.
+		stderr = stdout
+	default:
+		stderr = struct{ io.Writer }{stderr}
+	}
+	return stdin, stdout, stderr
+}
+
+func regularFile(stream any) os.FileInfo {
+	file, ok := stream.(*os.File)
+	if !ok || file == nil {
+		return nil
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return info
 }
 
 // systemdMainSignal decodes the trusted ExecMainCode and ExecMainStatus values

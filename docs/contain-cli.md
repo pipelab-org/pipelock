@@ -43,6 +43,8 @@ sudo pipelock contain run -- claude
 sudo pipelock contain run -- codex --ask-for-approval never
 ```
 
+Input and output can be a terminal, a pipe or a file. The installed `plk-*` wrappers hand a redirected file straight to systemd, which SELinux refuses for files in home and temporary directories, so on Fedora and other SELinux systems pipe their output instead: `plk-claude | tee session.log`.
+
 Before it starts the tool, `contain run` fails closed unless every containment probe passes:
 
 - system users, systemd service, nftables owner-match rules, wrappers, CA bundle, loopback proxy, `NO_PROXY`, binary-integrity pin, allowlist enforcement, and registered tool targets must all be healthy;
@@ -761,7 +763,7 @@ Idempotently undoes `install`. Safe to re-run on a partial install, every step c
 sudo pipelock contain rollback
 ```
 
-Removes the `plk-*` and `pipelock-*` wrappers, the node undici shim, the `/etc/profile.d` runtime-contract script, the per-tool agent config, Pipelock's recorded agent-browser launch flag, the sudoers entry, nftables rules, systemd unit migration, and the `pipelock-proxy` / `pipelock-agent` users by default. It preserves `/etc/pipelock` and `/var/lib/pipelock` unless you pass `--keep-data=false`.
+Removes the `plk-*` and `pipelock-*` wrappers, the node undici shim, the `/etc/profile.d` runtime-contract script, the per-tool agent config, Pipelock's recorded agent-browser launch flag, the sudoers entry, nftables rules, systemd unit migration, the credential guard, and the `pipelock-proxy` / `pipelock-agent` users by default. With `--keep-users` the credential guard stays too, because the agent account it guards against still exists. It preserves `/etc/pipelock` and `/var/lib/pipelock` unless you pass `--keep-data=false`.
 
 Flags:
 

@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 )
@@ -308,10 +309,14 @@ func installCAForOS(w io.Writer, certPath, goos string) error {
 		_, _ = fmt.Fprintf(w, "  # RHEL/Fedora:\n")
 		_, _ = fmt.Fprintf(w, "  sudo cp %q /etc/pki/ca-trust/source/anchors/pipelock-ca.crt\n", certPath)
 		_, _ = fmt.Fprintf(w, "  sudo update-ca-trust extract\n\n")
-		_, _ = fmt.Fprintf(w, "Chrome and Chromium ignore that store and the CA environment variables. For the\n")
-		_, _ = fmt.Fprintf(w, "account that runs the browser, also run (certutil is in libnss3-tools, nss-tools or nss):\n\n")
-		_, _ = fmt.Fprintf(w, "  mkdir -p \"$HOME/.pki/nssdb\"\n")
-		_, _ = fmt.Fprintf(w, "  certutil -d \"sql:$HOME/.pki/nssdb\" -A -t C,, -n \"Pipelock CA\" -i %q\n\n", certPath)
+		_, _ = fmt.Fprintf(w, "For Chrome or Chromium, add the CA to the browser user's NSS database.\n")
+		_, _ = fmt.Fprintf(w, "Run as that user (certutil is in libnss3-tools, nss-tools, mozilla-nss-tools or nss):\n\n")
+		_, _ = fmt.Fprintf(w, "  nssdb=\"$HOME/.pki/nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  if [ ! -f \"$nssdb/cert9.db\" ] && [ -f \"$HOME/.local/share/pki/nssdb/cert9.db\" ]; then\n")
+		_, _ = fmt.Fprintf(w, "    nssdb=\"$HOME/.local/share/pki/nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  fi\n")
+		_, _ = fmt.Fprintf(w, "  mkdir -p \"$nssdb\"\n")
+		_, _ = fmt.Fprintf(w, "  certutil -d \"sql:$nssdb\" -A -t C,, -n \"Pipelock CA\" -i '%s'\n\n", strings.ReplaceAll(certPath, "'", "'\\''"))
 		_, _ = fmt.Fprintf(w, "Then restart the browser. pipelock contain install does this for the contained agent.\n")
 	case "darwin":
 		_, _ = fmt.Fprintf(w, "Installing CA certificate on macOS...\n\n")

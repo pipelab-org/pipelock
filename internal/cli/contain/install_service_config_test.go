@@ -412,12 +412,15 @@ func TestInstallGivesMigratedFilesToProxyBeforeValidation(t *testing.T) {
 	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
 	src := filepath.Join(home, "pipelock.yaml")
 	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
-	proxyUID, _, err := uidGidFor(env, env.proxyUserName)
+	proxyUID, proxyGID, err := uidGidFor(env, env.proxyUserName)
 	if err != nil {
 		t.Fatal(err)
 	}
 	owner := map[string]int{}
-	env.chown = func(path string, uid, _ int) error {
+	env.lchown = func(path string, uid, gid int) error {
+		if gid != proxyGID {
+			t.Errorf("%s group = %d, want proxy group %d", path, gid, proxyGID)
+		}
 		owner[path] = uid
 		return nil
 	}
@@ -426,13 +429,13 @@ func TestInstallGivesMigratedFilesToProxyBeforeValidation(t *testing.T) {
 		t.Fatal(err)
 	}
 	tlsDir := filepath.Join(env.configDir, "tls")
-	for _, path := range []string{tlsDir, filepath.Join(tlsDir, "ca.pem"), filepath.Join(tlsDir, "ca-key.pem")} {
-		if uid, ok := owner[path]; !ok || uid != proxyUID {
-			t.Errorf("%s is not the proxy account's before its config is checked (chowned=%v uid=%d)", path, ok, uid)
+	for path, want := range map[string]int{tlsDir: -1, filepath.Join(tlsDir, "ca.pem"): proxyUID, filepath.Join(tlsDir, "ca-key.pem"): proxyUID} {
+		if uid, ok := owner[path]; !ok || uid != want {
+			t.Errorf("%s owner change = %d (called=%v), want %d", path, uid, ok, want)
 		}
 	}
 
-	env.chown = func(string, int, int) error { return errors.New("chown failed") }
+	env.lchown = func(string, int, int) error { return errors.New("chown failed") }
 	if err := os.RemoveAll(tlsDir); err != nil {
 		t.Fatal(err)
 	}

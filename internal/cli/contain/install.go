@@ -1670,16 +1670,20 @@ func stepStagePipelockConfig(opts installOpts) step {
 				return cleanup(fmt.Errorf("read file_sentry paths for service sandbox: %w", err))
 			}
 			// The next step checks this config as the proxy account. Migrated
-			// directories are private, so that account must own them by then or
-			// it can't even see the CA key it is asked to validate.
+			// directories must let it traverse to the keys. Keep their owner in
+			// control of the names used by the remaining installer steps.
 			if len(migrated) > 0 {
 				uid, gid, err := uidGidFor(env, env.proxyUserName)
 				if err != nil {
 					return cleanup(err)
 				}
 				for _, artifact := range migrated {
-					if err := env.chown(artifact.path, uid, gid); err != nil {
-						return cleanup(fmt.Errorf("give migrated %s to %s: %w", artifact.path, env.proxyUserName, err))
+					owner := uid
+					if artifact.dir {
+						owner = -1
+					}
+					if err := env.lchown(artifact.path, owner, gid); err != nil {
+						return cleanup(fmt.Errorf("grant %s access to migrated %s: %w", env.proxyUserName, artifact.path, err))
 					}
 				}
 			}
