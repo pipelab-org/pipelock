@@ -122,7 +122,6 @@ func rollbackActions(opts rollbackOpts) []step {
 		actionMaybeRemoveDir(opts, "data", func(e *installEnv) string { return e.dataDir }),
 		actionMaybeRemoveDir(opts, "control-audit", func(e *installEnv) string { return e.controlAuditDir }),
 		actionRemoveDisplayStateDir(),
-		actionMaybeRemoveCredentialGuard(opts),
 		// Runs before the directory removals: the record that install created
 		// this account lives in the config directory, and without it the
 		// account looks like the operator's own and is kept.
@@ -382,12 +381,14 @@ func actionRestorePath(desc string, pathFn func(*installEnv) string) step {
 // --keep-users is set. --purge-users overrides --keep-users.
 func actionMaybeDeleteUser(opts rollbackOpts, proxyUser bool) step {
 	label := "agent"
+	desc := "delete agent user and then remove the credential guard (skipped when --keep-users is set)"
 	if proxyUser {
 		label = "proxy"
+		desc = "delete proxy user (skipped when --keep-users is set)"
 	}
 	return step{
 		name: "delete-" + label + "-user",
-		desc: "delete " + label + " user (skipped when --keep-users is set)",
+		desc: desc,
 		undo: func(ctx context.Context, env *installEnv) error {
 			if opts.keepUsers && !opts.purgeUsers {
 				return nil
@@ -396,46 +397,44 @@ func actionMaybeDeleteUser(opts rollbackOpts, proxyUser bool) step {
 			if proxyUser {
 				name = env.proxyUserName
 			}
-			if _, err := env.lookupUser(name); err != nil {
-				if errors.As(err, new(user.UnknownUserError)) {
-					return nil
+			_, err := env.lookupUser(name)
+			switch {
+			case err == nil:
+				if err := runOrErr(ctx, env, "userdel", "-r", name); err != nil {
+					return err
 				}
+			case !errors.As(err, new(user.UnknownUserError)):
 				return fmt.Errorf("user lookup %s: %w", name, err)
 			}
-			return runOrErr(ctx, env, "userdel", "-r", name)
+			if proxyUser {
+				return nil
+			}
+			return removeCredentialGuard(ctx, env)
 		},
 	}
 }
 
-// actionMaybeRemoveCredentialGuard stops and removes the units that keep the
-// operator's credential files closed to the agent account. They stay while that
-// account does: --keep-users removes the firewall, not the reason to guard.
-func actionMaybeRemoveCredentialGuard(opts rollbackOpts) step {
-	return step{
-		name: "remove-credential-guard",
-		desc: "stop and remove the credential guard (skipped when --keep-users is set)",
-		undo: func(ctx context.Context, env *installEnv) error {
-			if opts.keepUsers && !opts.purgeUsers {
-				return nil
-			}
-			var errs []error
-			for _, args := range [][]string{
-				{"disable", "--now", filepath.Base(env.guardPathUnit)},
-				{"stop", filepath.Base(env.guardServiceUnit)},
-			} {
-				if err := runRevocationSystemctl(ctx, env, args...); err != nil {
-					errs = append(errs, fmt.Errorf("%s credential guard: %w", args[0], err))
-				}
-			}
-			// These names are only ever Pipelock's, so a backup is an older
-			// guard. Restoring it would leave that one behind.
-			for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
-				errs = append(errs, actionRemovePath("credential guard", func(*installEnv) string { return path }).undo(ctx, env))
-			}
-			errs = append(errs, runOrErr(ctx, env, "systemctl", "daemon-reload"))
-			return errors.Join(errs...)
-		},
+// removeCredentialGuard runs only after the agent account is gone. Keep the
+// unit definitions and script when systemd cannot stop or disable the guard.
+func removeCredentialGuard(ctx context.Context, env *installEnv) error {
+	var errs []error
+	for _, args := range [][]string{
+		{"disable", "--now", filepath.Base(env.guardPathUnit)},
+		{"stop", filepath.Base(env.guardServiceUnit)},
+	} {
+		if err := runRevocationSystemctl(ctx, env, args...); err != nil {
+			errs = append(errs, fmt.Errorf("%s credential guard: %w", args[0], err))
+		}
 	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	// These names are only ever Pipelock's, so a backup is an older guard.
+	for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
+		errs = append(errs, actionRemovePath("credential guard", func(*installEnv) string { return path }).undo(ctx, env))
+	}
+	errs = append(errs, runOrErr(ctx, env, "systemctl", "daemon-reload"))
+	return errors.Join(errs...)
 }
 
 // actionRemoveDisplayStateDir removes the directory install made for the

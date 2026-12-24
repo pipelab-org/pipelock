@@ -14,6 +14,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
 )
 
 func TestPrivateTmpSystemdRunArgs_ProtectsInteractiveAndPipedLaunches(t *testing.T) {
@@ -455,7 +458,7 @@ func TestContainedCommandRelaysRegularFiles(t *testing.T) {
 		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		file, err := os.OpenFile(filepath.Clean(path), os.O_RDWR|os.O_APPEND, 0)
+		file, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -492,16 +495,39 @@ func TestContainedCommandRelaysRegularFiles(t *testing.T) {
 		t.Errorf("stderr = %q", got)
 	}
 
-	// `> log 2>&1` arrives as two descriptors for one file.
+	// `> log 2>&1` arrives as two descriptors for one open file description.
 	combined := open("log", "")
-	duplicate, err := os.OpenFile(combined.Name(), os.O_RDWR|os.O_APPEND, 0)
+	fd, err := unix.FcntlInt(combined.Fd(), unix.F_DUPFD_CLOEXEC, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
+	duplicate := os.NewFile(uintptr(fd), combined.Name())
 	t.Cleanup(func() { _ = duplicate.Close() })
-	run(open("in2", "hello\n"), combined, duplicate)
+	combinedError := combined
+	if _, err := unix.FcntlInt(combined.Fd(), unix.F_DUPFD_QUERY, fd); err == nil {
+		combinedError = duplicate
+	}
+	run(open("in2", "hello\n"), combined, combinedError)
 	if got := read(combined); got != "out hello\nerr hello\ndone\n" {
 		t.Errorf("combined output lost its order: %q", got)
+	}
+
+	// Separate opens can share an inode while using different modes and offsets.
+	appending, err := os.OpenFile(combined.Name(), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = appending.Close() })
+	cmd := &exec.Cmd{Stdout: combined, Stderr: appending}
+	relayRegularFiles(cmd)
+	if _, err := combined.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.Stderr.Write([]byte("appended\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(combined); got != "out hello\nerr hello\ndone\nappended\n" {
+		t.Errorf("stderr lost its append mode: %q", got)
 	}
 
 	// Anything else still reaches systemd-run itself.
@@ -510,8 +536,39 @@ func TestContainedCommandRelaysRegularFiles(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _, _ = r.Close(), w.Close() })
-	in, out, errOut := relayRegularFiles(r, w, w)
-	if in != r || out != w || errOut != w {
+	cmd = &exec.Cmd{Stdin: r, Stdout: w, Stderr: w}
+	relayRegularFiles(cmd)
+	if cmd.Stdin != r || cmd.Stdout != w || cmd.Stderr != w || cmd.WaitDelay != 0 {
 		t.Error("a pipe was not passed through unchanged")
+	}
+}
+
+func TestContainedCommandBoundsRegularFileRelayAfterExit(t *testing.T) {
+	output, err := os.Create(filepath.Join(t.TempDir(), "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = output.Close() })
+	barrierRead, barrierWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = barrierRead.Close(), barrierWrite.Close() })
+
+	cmd, _ := containedAgentPrivateTmpCommand(containedAgentCommandOptions{ctx: t.Context(), stdout: output})
+	cmd.Path, cmd.Args = "/bin/sh", []string{"sh", "-c", "(read -r release <&3) & exit 0"}
+	cmd.ExtraFiles = []*os.File{barrierRead}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+	timer := time.NewTimer(5 * time.Second)
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("run returned %v, want %v", err, exec.ErrWaitDelay)
+		}
+	case <-timer.C:
+		_ = barrierWrite.Close()
+		t.Fatalf("run waited for a descendant that inherited the output pipe: %v", <-done)
 	}
 }

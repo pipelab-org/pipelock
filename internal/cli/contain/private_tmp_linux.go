@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
@@ -123,7 +124,8 @@ func containedAgentPrivateTmpCommand(opts containedAgentCommandOptions) (*exec.C
 		}, args...)
 	}
 	cmd.Args = append([]string{systemdRunPath}, args...)
-	cmd.Stdin, cmd.Stdout, cmd.Stderr = relayRegularFiles(opts.stdin, opts.stdout, opts.stderr)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.stdin, opts.stdout, opts.stderr
+	relayRegularFiles(cmd)
 	return cmd, unit
 }
 
@@ -132,27 +134,41 @@ func containedAgentPrivateTmpCommand(opts containedAgentCommandOptions) (*exec.C
 // passes its own descriptors to systemd, and SELinux doesn't let systemd use a
 // file labelled as home or temporary data, so `contain run -- tool > ~/log`
 // failed to launch on Fedora. Terminals, pipes and devices pass unchanged.
-func relayRegularFiles(stdin io.Reader, stdout, stderr io.Writer) (io.Reader, io.Writer, io.Writer) {
-	outInfo, errInfo := regularFile(stdout), regularFile(stderr)
-	if regularFile(stdin) != nil {
-		stdin = struct{ io.Reader }{stdin}
+func relayRegularFiles(cmd *exec.Cmd) {
+	inFile, outFile, errFile := regularFile(cmd.Stdin), regularFile(cmd.Stdout), regularFile(cmd.Stderr)
+	if inFile == nil && outFile == nil && errFile == nil {
+		return
 	}
-	if outInfo != nil {
-		stdout = struct{ io.Writer }{stdout}
+	// A descendant can hold a pipe open after the client exits. Give buffered
+	// output time to drain without waiting indefinitely for that descendant.
+	cmd.WaitDelay = 2 * time.Second
+	if inFile != nil {
+		cmd.Stdin = struct{ io.Reader }{inFile}
+	}
+	if outFile != nil {
+		cmd.Stdout = struct{ io.Writer }{outFile}
 	}
 	switch {
-	case errInfo == nil:
-	case outInfo != nil && os.SameFile(outInfo, errInfo):
-		// `> log 2>&1`: exec gives equal writers one pipe, which keeps the
-		// order the tool wrote in.
-		stderr = stdout
+	case errFile == nil:
+	case outFile != nil && sharedOutputFile(outFile, errFile):
+		cmd.Stderr = cmd.Stdout
 	default:
-		stderr = struct{ io.Writer }{stderr}
+		cmd.Stderr = struct{ io.Writer }{errFile}
 	}
-	return stdin, stdout, stderr
 }
 
-func regularFile(stream any) os.FileInfo {
+// Share a pipe for dup'd descriptors (`> log 2>&1`). Two independent opens
+// can name the same inode and still have different offsets or append flags.
+// Kernels without F_DUPFD_QUERY retain the separate file streams.
+func sharedOutputFile(stdout, stderr *os.File) bool {
+	if stdout == stderr {
+		return true
+	}
+	same, err := unix.FcntlInt(stdout.Fd(), unix.F_DUPFD_QUERY, int(stderr.Fd()))
+	return err == nil && same == 1
+}
+
+func regularFile(stream any) *os.File {
 	file, ok := stream.(*os.File)
 	if !ok || file == nil {
 		return nil
@@ -161,7 +177,7 @@ func regularFile(stream any) os.FileInfo {
 	if err != nil || !info.Mode().IsRegular() {
 		return nil
 	}
-	return info
+	return file
 }
 
 // systemdMainSignal decodes the trusted ExecMainCode and ExecMainStatus values

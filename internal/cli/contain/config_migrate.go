@@ -531,7 +531,8 @@ func documentMapping(root *yaml.Node) *yaml.Node {
 // one being replaced enforces it. Without the second case, installing a new
 // config, for example to turn on HTTPS inspection, silently dropped confinement
 // the first install had turned on. An installed config that doesn't enforce it is
-// not upgraded, and one that can't be parsed counts as enforcing. An explicit off, enforce, null, or blank value is left as written.
+// not upgraded, and an unreadable mode counts as enforcing. An explicit off,
+// enforce, null, or blank value is left as written.
 // A stat error other than absence fails closed instead of guessing fresh.
 func applyFreshFilesystemDefault(env *installEnv, data []byte) ([]byte, error) {
 	if env == nil || env.stat == nil {
@@ -564,17 +565,25 @@ func keepFilesystemEnforcement(env *installEnv, dst string, data []byte) ([]byte
 	}
 	var installed struct {
 		Containment struct {
-			Filesystem struct {
-				Mode string `yaml:"mode"`
-			} `yaml:"filesystem"`
+			Filesystem config.ContainmentFilesystem `yaml:"filesystem"`
 		} `yaml:"containment"`
 	}
+	root, err := parseSingleYAMLDocument(installedData)
+	if errors.Is(err, io.EOF) {
+		return data, nil
+	}
+	if err == nil {
+		err = root.Decode(&installed)
+	}
+	if err == nil {
+		err = installed.Containment.Filesystem.Validate()
+	}
 	reason := fmt.Sprintf("keeping containment.filesystem.mode: %s from the installed config", config.ContainmentFilesystemModeEnforce)
-	if err := yaml.Unmarshal(installedData, &installed); err != nil {
+	if err != nil {
 		// A damaged config is a reason to install a new one, so don't refuse.
 		// It can't say whether confinement was on; assume it was.
-		reason = fmt.Sprintf("setting containment.filesystem.mode: %s because the installed config can't be parsed", config.ContainmentFilesystemModeEnforce)
-	} else if strings.TrimSpace(installed.Containment.Filesystem.Mode) != config.ContainmentFilesystemModeEnforce {
+		reason = fmt.Sprintf("setting containment.filesystem.mode: %s because the installed config has no valid filesystem setting", config.ContainmentFilesystemModeEnforce)
+	} else if installed.Containment.Filesystem.EffectiveMode() != config.ContainmentFilesystemModeEnforce {
 		return data, nil
 	}
 	_, _ = fmt.Fprintf(env.out, "  [INFO] %s; set it to %s in --config to turn it off\n", reason, config.ContainmentFilesystemModeOff)

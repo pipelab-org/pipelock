@@ -75,6 +75,8 @@ func TestReplacingConfigKeepsFilesystemEnforcement(t *testing.T) {
 		{name: "explicit off", installed: enforced, candidate: "containment:\n  filesystem:\n    mode: off\n"},
 		{name: "never enforced", installed: "mode: balanced\n", candidate: "mode: strict\n"},
 		{name: "installed config unreadable as YAML", installed: "mode: [\n", candidate: "mode: strict\n", wantEnforce: true},
+		{name: "invalid installed mode", installed: "containment:\n  filesystem:\n    mode: enforc\n", candidate: "mode: strict\n", wantEnforce: true},
+		{name: "extra installed document", installed: "mode: balanced\n---\n" + enforced, candidate: "mode: strict\n", wantEnforce: true},
 		{name: "unreadable but the new config decides", installed: "mode: [\n", candidate: enforced, wantEnforce: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

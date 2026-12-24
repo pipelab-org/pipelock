@@ -570,7 +570,7 @@ func TestRollbackRemovesGuardForwarderAndDisplayState(t *testing.T) {
 			actions := rollbackActions(rollbackOpts{keepUsers: keepUsers, keepData: true})
 			for i := len(actions) - 1; i >= 0; i-- {
 				switch actions[i].name {
-				case "remove-credential-guard", "remove-agent-network-namespace", "remove-display-state-dir":
+				case "delete-agent-user", "remove-agent-network-namespace", "remove-display-state-dir":
 					if err := actions[i].undo(t.Context(), env); err != nil {
 						t.Fatalf("%s: %v", actions[i].name, err)
 					}
@@ -615,9 +615,40 @@ func TestRollbackKeepsUnknownFilesInDisplayStateDir(t *testing.T) {
 
 func TestRollbackReportsGuardItCouldNotStop(t *testing.T) {
 	env, runner, _ := newFakeEnv(t)
+	for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
+		mustWriteFile(t, path, "installed\n")
+	}
 	runner.on("systemctl disable --now "+filepath.Base(env.guardPathUnit), "Failed to connect to bus\n", 1, nil)
-	if err := actionMaybeRemoveCredentialGuard(rollbackOpts{}).undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "disable credential guard") {
+	if err := removeCredentialGuard(t.Context(), env); err == nil || !strings.Contains(err.Error(), "disable credential guard") {
 		t.Fatalf("err = %v", err)
+	}
+	for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
+		if _, err := os.Stat(path); err != nil {
+			t.Errorf("guard cannot be retried with %s gone: %v", path, err)
+		}
+	}
+}
+
+func TestRollbackKeepsGuardAfterAgentDeletionFails(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	mustWriteFile(t, env.guardPathUnit, "installed\n")
+	runner.on("userdel -r "+env.agentUserName, "account is still in use\n", 8, nil)
+	opts := rollbackOpts{keepData: true}
+	var cleanup []step
+	for _, action := range rollbackActions(opts) {
+		switch action.name {
+		case "delete-agent-user", "remove-credential-guard":
+			cleanup = append(cleanup, action)
+		}
+	}
+	if err := runUndo(t.Context(), env, env.out, cleanup); err == nil || !strings.Contains(err.Error(), "account is still in use") {
+		t.Fatalf("rollback error = %v", err)
+	}
+	if runnerSaw(runner, "systemctl disable --now "+filepath.Base(env.guardPathUnit)) {
+		t.Error("rollback disabled the credential guard while the agent account remained")
+	}
+	if _, err := os.Stat(env.guardPathUnit); err != nil {
+		t.Errorf("rollback removed the guard unit: %v", err)
 	}
 }
 
