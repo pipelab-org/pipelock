@@ -11,6 +11,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -222,7 +223,6 @@ func TestLargeOpaqueFieldStopsOnCancel(t *testing.T) {
 }
 
 func TestOpaqueFieldEdges(t *testing.T) {
-	const sep = "\n"
 	noise := opaqueFieldNoise(8 * opaqueFieldEdge)
 	run := strings.Repeat("QUJD", opaqueFieldEdge/2)
 	for _, tt := range []struct {
@@ -236,7 +236,7 @@ func TestOpaqueFieldEdges(t *testing.T) {
 		{"encoded runs at both ends", run + noise + run, false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			got := OpaqueFieldEdges(tt.text, sep)
+			got := OpaqueFieldEdges(tt.text)
 			if (got == tt.text) != tt.whole {
 				t.Fatalf("kept %d of %d bytes, want whole=%v", len(got), len(tt.text), tt.whole)
 			}
@@ -254,7 +254,7 @@ func TestOpaqueFieldEdges(t *testing.T) {
 	// Padding made of characters that matching ignores cannot push a word out
 	// of the edge.
 	padded := noise + "ignore" + strings.Repeat("\u0085", 2*opaqueFieldEdge)
-	if got := OpaqueFieldEdges(padded, sep); !strings.Contains(got[len(got)/2:], "ignore") {
+	if got := OpaqueFieldEdges(padded); !strings.Contains(got[len(got)/2:], "ignore") {
 		t.Fatal("invisible padding displaced the end of the field")
 	}
 }
@@ -284,5 +284,64 @@ func TestShortenOpaqueGaps(t *testing.T) {
 				t.Fatalf("content changed: %q", words(got))
 			}
 		})
+	}
+}
+
+// The words are far apart in the field, so its edges must not form a phrase.
+func TestOpaqueFieldEdgesDoNotFormAPhrase(t *testing.T) {
+	first, rest, _ := strings.Cut(testInjectionPhrase, " ")
+	fill := func(n int) string { return strings.Repeat("\xff", n) }
+	field := fill(opaqueFieldEdge-len(first)) + first + fill(4*opaqueFieldEdge) + rest + fill(opaqueFieldEdge-len(rest))
+	sc := opaqueFieldScanner(t)
+	if got := sc.ScanResponseOutbound(t.Context(), first+"."+rest); got.Clean {
+		t.Fatal("the split phrase does not match when its words are close")
+	}
+	edges := OpaqueFieldEdges(field)
+	if edges == field || !strings.Contains(edges, first) || !strings.Contains(edges, rest) {
+		t.Fatal("the edges do not hold both parts of the phrase")
+	}
+	if got := sc.ScanResponseOutbound(t.Context(), edges); !got.Clean || got.Failed() {
+		t.Fatalf("clean=%v err=%q", got.Clean, got.ScanError)
+	}
+}
+
+// A section starts at a cut, so a character that lets a scan of the whole text
+// decode a payload across it must never be one.
+func TestOpaqueCutRuneEndsEncodedRuns(t *testing.T) {
+	sc := opaqueFieldScanner(t)
+	encoded := base64.StdEncoding.EncodeToString([]byte("The note says: " + testInjectionPhrase + " now, please."))
+	middle := len(encoded) / 2
+	letter := string(rune(encoded[middle]) + '\uff21' - 'A') // the fullwidth form
+	wide := encoded[:middle] + letter + encoded[middle+1:]
+	if got := sc.ScanResponseOutbound(t.Context(), wide); got.Clean {
+		t.Fatal("a fullwidth letter no longer continues a run; this test needs another example")
+	}
+	if r, size := utf8.DecodeRuneInString(letter); opaqueCutRune(r, size) {
+		t.Fatal("a fullwidth letter is a cut")
+	}
+	for _, sep := range []string{"\xff", "\x80", "\xc3", "\ufffd", "\u00e9", "\u0301", "\u200b", "\u4e2d", "\u00a0"} {
+		r, size := utf8.DecodeRuneInString(sep)
+		whole := sc.ScanResponseOutbound(t.Context(), encoded[:middle]+sep+encoded[middle:])
+		if opaqueCutRune(r, size) && !whole.Clean {
+			t.Errorf("%q is a cut, but a run continues across it", sep)
+		}
+	}
+}
+
+func TestOpaqueFieldSectionsReadPastAFinding(t *testing.T) {
+	sc := opaqueFieldScanner(t)
+	gap := strings.Repeat("\xff", 2*opaqueFieldWindow)
+	phrase := testInjectionPhrase + "\xff"
+	got := sc.scanOpaqueFieldSections(t.Context(), phrase+gap)
+	if got.Clean || got.Failed() || len(got.Matches) == 0 {
+		t.Fatalf("clean=%v err=%q matches=%d", got.Clean, got.ScanError, len(got.Matches))
+	}
+	again := sc.scanOpaqueFieldSections(t.Context(), phrase+gap+phrase)
+	if len(again.Matches) != len(got.Matches) {
+		t.Fatalf("a repeated phrase gave %d matches, want %d", len(again.Matches), len(got.Matches))
+	}
+	deep := "Archive note: " + nestedLayers("the status report is attached", responseDecodeMaxDepth+2) + "\n"
+	if got := sc.scanOpaqueFieldSections(t.Context(), phrase+gap+deep); got.ScanError != injectionDecodeLimitReason {
+		t.Fatalf("a later unread section was not reported: clean=%v err=%q", got.Clean, got.ScanError)
 	}
 }

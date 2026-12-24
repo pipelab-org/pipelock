@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -27,7 +28,15 @@ const (
 	// controls and invisible characters. Matching ignores the controls or reads
 	// the run as whitespace, so its length must not separate two words.
 	opaqueFieldGap = 32
+	// opaqueFieldBreakSide is far wider than the bounded gaps of the patterns.
+	opaqueFieldBreakSide = 4096
 )
+
+// opaqueFieldBreak stands for the removed middle of a field, so its two edges
+// cannot form a value or phrase the field does not have. The replacement
+// characters are neither spaces nor word characters; the line feed stops
+// patterns that match within one line.
+var opaqueFieldBreak = strings.Repeat("\ufffd", opaqueFieldBreakSide) + "\n" + strings.Repeat("\ufffd", opaqueFieldBreakSide)
 
 // largeOpaqueField reports a request field over one section that is binary by
 // the same printable-text rule as response bodies. The bytes decide; a
@@ -48,9 +57,9 @@ func largeOpaqueField(text string) bool {
 // OpaqueFieldEdges returns the part of a field that can complete a value or a
 // phrase with a neighboring field. Only large binary fields are reduced; the
 // scan of each field alone covers its interior. Each cut moves inward to a
-// character that ends every encoded run, so an encoded run reaching
+// byte that ends every encoded run, so an encoded run reaching
 // an edge is never divided. A field without one keeps its whole length.
-func OpaqueFieldEdges(text, separator string) string {
+func OpaqueFieldEdges(text string) string {
 	if len(text) <= 4*opaqueFieldEdge || !largeOpaqueField(text) {
 		return text
 	}
@@ -70,7 +79,7 @@ func OpaqueFieldEdges(text, separator string) string {
 	if tail <= head {
 		return text
 	}
-	return text[:head] + separator + text[tail:]
+	return text[:head] + opaqueFieldBreak + text[tail:]
 }
 
 // opaqueCutAfter returns the first offset near or after at where text can be
@@ -87,10 +96,11 @@ func opaqueCutAfter(text string, at int) int {
 	return at
 }
 
-// opaqueCutRune reports a character that ends every encoded run. Invisible
-// characters do not: matching drops them, which joins the text around them.
+// opaqueCutRune reports a byte that ends every encoded run. Only a byte that
+// is not valid UTF-8 does: matching drops invisible characters and folds
+// letters such as fullwidth ones to ASCII, so either can continue a run.
 func opaqueCutRune(r rune, size int) bool {
-	return size > 0 && (r == utf8.RuneError && size == 1 || r >= utf8.RuneSelf && !opaqueGapRune(r))
+	return r == utf8.RuneError && size == 1
 }
 
 // opaqueRuneStart moves at back to the start of the character it falls in.
@@ -188,7 +198,9 @@ func opaqueFieldResult(whole ResponseScanResult, sections func() ResponseScanRes
 }
 
 // scanOpaqueFieldSections scans every byte of a field in overlapping sections.
-// Each has its own work limit and refuses the field when it reaches one.
+// Each has its own work limit and refuses the field when it reaches one. A
+// finding does not end the scan: a caller that only warns about it must still
+// learn that a later section could not be read.
 func (s *Scanner) scanOpaqueFieldSections(ctx context.Context, text string) ResponseScanResult {
 	text = shortenOpaqueGaps(text)
 	var merged ResponseScanResult
@@ -200,9 +212,29 @@ func (s *Scanner) scanOpaqueFieldSections(ctx context.Context, text string) Resp
 		result := s.ScanResponseOutbound(ctx, text[start:end])
 		result.InspectionIncomplete = result.InspectionIncomplete || merged.InspectionIncomplete
 		mergeResponseBodyEvidence(&result, &merged)
-		if !result.Clean || result.Failed() || end == len(text) {
+		if result.Failed() {
+			return result
+		}
+		if start > 0 && !merged.Clean {
+			result.Clean, result.Assessment = false, merged.Assessment
+			result.Matches = appendNewMatches(merged.Matches, result.Matches)
+		}
+		if end == len(text) {
 			return result
 		}
 		merged, start = result, end-opaqueFieldOverlap
 	}
+}
+
+// appendNewMatches adds the matches that found does not hold yet. Neighboring
+// sections both report a match in their overlap.
+func appendNewMatches(found, matches []ResponseMatch) []ResponseMatch {
+	for _, match := range matches {
+		if !slices.ContainsFunc(found, func(m ResponseMatch) bool {
+			return m.PatternName == match.PatternName && m.MatchText == match.MatchText
+		}) {
+			found = append(found, match)
+		}
+	}
+	return found
 }

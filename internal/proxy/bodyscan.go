@@ -2295,7 +2295,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		// only the bytes next to its edges.
 		joinTexts = make([]string, len(texts))
 		for i, text := range texts {
-			joinTexts[i] = scanner.OpaqueFieldEdges(text, bodyDLPJoinSeparator)
+			joinTexts[i] = scanner.OpaqueFieldEdges(text)
 			if joinTexts[i] != text {
 				atoms[i].Text = joinTexts[i]
 				if cards[i] == text {
@@ -2734,7 +2734,7 @@ func sortedBodyTexts(texts []string) []string {
 func bodyFieldEdges(fields []string) func([]string) []string {
 	reduced := make(map[string]string)
 	for _, field := range fields {
-		if edges := scanner.OpaqueFieldEdges(field, bodyDLPJoinSeparator); len(edges) != len(field) {
+		if edges := scanner.OpaqueFieldEdges(field); len(edges) != len(field) {
 			reduced[field] = edges
 		}
 	}
