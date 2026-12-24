@@ -415,13 +415,21 @@ func (t *largeText) stretch(text stretchText, role largeRole, in stretchState, w
 	}
 	// A stretch can lead to texts that are proved later. Until then what it says
 	// holds for this proof alone.
-	before := t.pending
+	before, kept := t.pending, true
 	t.pending = false
+	if t.passing { // text is part of a view that is let go of
+		if cost := len(text.text) + largeStreamReadCost; t.copied+cost <= largeCopiedBytes {
+			t.copied += cost
+			text.text = strings.Clone(text.text)
+		} else {
+			kept = false
+		}
+	}
 	facts := t.readStretch(text, role, in, false)
 	alone := !t.pending
 	t.pending = t.pending || before
-	if facts == nil {
-		return nil
+	if facts == nil || !kept {
+		return facts
 	}
 	if t.stretches == nil {
 		t.stretches = make(stretchReads)

@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"strings"
 	"sync"
 	"sync/atomic"
 
@@ -66,6 +67,9 @@ type inertVerdicts struct {
 	mu    sync.Mutex
 	local map[inertVerdictKey]bool
 	limit int // inertVerdictLimit when zero
+	// copies is set when a verdict outlives the text it is about, which can be a
+	// small part of a large one.
+	copies bool
 }
 
 type inertVerdictKey struct {
@@ -144,6 +148,9 @@ func (v *inertVerdicts) remembered(ctx context.Context, tag byte, text string, p
 		v.local = make(map[inertVerdictKey]bool)
 	}
 	if len(v.local) < max(v.limit, inertVerdictLimit) {
+		if v.copies {
+			key.text = strings.Clone(text)
+		}
 		v.local[key] = verdict
 	}
 	return verdict

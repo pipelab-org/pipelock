@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/hex"
 	"slices"
 	"strings"
@@ -43,10 +44,12 @@ type largeText struct {
 
 	fields    []largeField
 	views     []largeView // texts to prove, in the order they were derived
-	queued    map[string]largeRole
+	queued    map[largeKey]largeRole
 	urls      map[string]struct{} // proved
 	stretches stretchReads
 	cuts      stretchCuts
+	passing   bool // the view being read is let go of afterwards
+	copied    int  // bytes of the stretches kept from such views
 	pending   bool // a check relied on a text that is still queued
 	bytes     int
 	bound     int
@@ -66,8 +69,24 @@ func (t *largeText) decline(check string) bool {
 }
 
 type largeView struct {
-	text string
+	key  largeKey
+	text string // empty once a large one is proved
 	role largeRole
+}
+
+// largeKey stands for a derived text. Stacked escapes make one nearly whole copy of
+// a text after another, so a large one is known by its digest and does not stay in
+// memory to be compared with.
+type largeKey struct {
+	text   string // empty for a large one
+	digest [sha256.Size]byte
+}
+
+func largeKeyOf(text string) largeKey {
+	if len(text) <= largeKeyBytes {
+		return largeKey{text: text}
+	}
+	return largeKey{digest: sha256.Sum256([]byte(text))}
 }
 
 // largeRole says which checks the scan applies to a text.
@@ -99,10 +118,15 @@ const (
 	largeTextMinBytes = 2 * inertTokenMaxSymbols
 	// largeTextGrowth bounds what one text can derive, as a multiple of its size.
 	// Each derived text costs its length and largeTextViewCost, so many tiny ones
-	// are bounded too: a log line can spell several.
+	// are bounded too: a log line can spell several. Logs, forms, source code and
+	// JSON inside JSON derive up to eleven times their size.
 	largeTextViewCost = 64
-	largeTextGrowth   = 48
+	largeTextGrowth   = 16
 	largeTextSlack    = 1 << 18 // for short texts
+	// largeKeyBytes is the longest derived text that is kept as it is.
+	largeKeyBytes = 1 << 10
+	// largeCopiedBytes bounds the stretches one proof keeps of larger ones.
+	largeCopiedBytes = maxDecodeTotalBytes
 )
 
 // largeTextPayoff is how much text a scanner sees before it builds the automata of
@@ -127,12 +151,15 @@ func (s *Scanner) cleanLargeField(ctx context.Context, text, cards string, polic
 	if policy.receipt || len(text) > maxDecodeTotalBytes || len(cards) > maxDecodeTotalBytes {
 		return false
 	}
+	if mostlyDigits(text) {
+		return false
+	}
 	c := s.inertSegmentsFor("")
 	if c == nil || c.plan.minNormalizedMatchLen <= 0 || c.hasSecrets && (c.knownMin <= 0 || c.plan.secretPlan == nil) {
 		return false
 	}
 	facts := s.largeTextFacts(ctx, policy)
-	verdicts := &inertVerdicts{c: c}
+	verdicts := &inertVerdicts{c: c, copies: true}
 	if facts != nil && !facts.stream {
 		verdicts = facts.verdicts
 	}
@@ -143,6 +170,19 @@ func (s *Scanner) cleanLargeField(ctx context.Context, text, cards string, polic
 	}
 	facts.learn(t)
 	return true
+}
+
+// mostlyDigits reports a table of numbers. Its digits can spell cards almost
+// anywhere, which the proof and the scan settle one by one alike, so the proof
+// would only add to the scan.
+func mostlyDigits(text string) bool {
+	digits := 0
+	for i := range len(text) {
+		if isASCIIDigit(text[i]) {
+			digits++
+		}
+	}
+	return 3*digits > 2*len(text)
 }
 
 // largeField is a text that clean has proved.
@@ -157,8 +197,8 @@ type largeField struct {
 // not depend on the text around it.
 //
 // It lives in the memo of one body, message or stream, so no request can tell from
-// its scan time what another one sent. Strings are borrowed from the texts being
-// scanned, except in a stream.
+// its scan time what another one sent. Stretches are borrowed from the texts being
+// scanned, except in a stream and from the texts a proof lets go of.
 //
 // A stream shows the scanner its newest text over and over, in windows that move
 // on with each event. Only the stretches at their ends are new. A stream may go
@@ -181,7 +221,7 @@ type largeTextFacts struct {
 	verdicts *inertVerdicts // of segments; locks itself
 
 	mu        sync.RWMutex
-	views     map[string]largeRole // proved together with everything derived from them
+	views     map[largeKey]largeRole // proved together with everything derived from them
 	urls      map[string]struct{}
 	stretches stretchReads
 }
@@ -225,8 +265,8 @@ func (s *Scanner) factsIn(proofs *map[cleanTextPolicy]*largeTextFacts, policy cl
 	if facts == nil {
 		facts = &largeTextFacts{stream: stream, stretches: make(stretchReads)}
 		if !stream {
-			facts.verdicts = &inertVerdicts{c: s.inertSegmentsFor(""), limit: largeFactsMaxVerdicts}
-			facts.views, facts.urls = make(map[string]largeRole), make(map[string]struct{})
+			facts.verdicts = &inertVerdicts{c: s.inertSegmentsFor(""), limit: largeFactsMaxVerdicts, copies: true}
+			facts.views, facts.urls = make(map[largeKey]largeRole), make(map[string]struct{})
 		}
 		if *proofs == nil {
 			*proofs = make(map[cleanTextPolicy]*largeTextFacts)
@@ -254,8 +294,8 @@ func (f *largeTextFacts) learn(t *largeText) {
 		if f.stream || len(f.views) >= largeFactsMaxViews {
 			break
 		}
-		if known, ok := f.views[view.text]; !ok || !known.covers(view.role) {
-			f.views[view.text] = view.role
+		if known, ok := f.views[view.key]; !ok || !known.covers(view.role) {
+			f.views[view.key] = view.role
 		}
 	}
 	for token := range t.urls {
@@ -341,13 +381,13 @@ func (f *largeTextFacts) knowsField(field largeField) bool {
 	return slices.Contains(f.fields[:], field) || field.cardsOnly && slices.Contains(f.fields[:], largeField{text: field.text})
 }
 
-func (f *largeTextFacts) knowsView(text string, role largeRole) bool {
+func (f *largeTextFacts) knowsView(key largeKey, role largeRole) bool {
 	if f == nil {
 		return false
 	}
 	f.mu.RLock()
 	defer f.mu.RUnlock()
-	known, ok := f.views[text]
+	known, ok := f.views[key]
 	return ok && known.covers(role)
 }
 
@@ -428,8 +468,14 @@ func (t *largeText) clean(text string) bool {
 		return false // no room left, so something would go unchecked
 	}
 	for ; t.next < len(t.views); t.next++ {
-		if t.ctx.Err() != nil || !t.cleanView(t.views[t.next]) {
+		view := t.views[t.next]
+		large := view.key.text == ""
+		t.passing = large && view.text != text
+		if t.ctx.Err() != nil || !t.cleanView(view) {
 			return false
+		}
+		if large {
+			t.views[t.next].text = ""
 		}
 	}
 	return t.caller.Err() == nil
@@ -495,21 +541,22 @@ func (t *largeText) add(text string, role largeRole) bool {
 	if t.cardsOnly {
 		role |= largeCards
 	}
-	if t.facts.knowsView(text, role) {
+	key := largeKeyOf(text)
+	if t.facts.knowsView(key, role) {
 		return true
 	}
 	t.pending = true
-	if done, ok := t.queued[text]; ok && done.covers(role) {
+	if done, ok := t.queued[key]; ok && done.covers(role) {
 		return true
 	}
 	if t.bytes+len(text)+largeTextViewCost > t.bound {
 		return t.decline("too many derived texts")
 	}
 	if t.queued == nil {
-		t.queued = make(map[string]largeRole)
+		t.queued = make(map[largeKey]largeRole)
 	}
-	t.queued[text] = role
-	t.views = append(t.views, largeView{text, role})
+	t.queued[key] = role
+	t.views = append(t.views, largeView{key, text, role})
 	t.bytes += len(text) + largeTextViewCost
 	return true
 }
@@ -759,7 +806,7 @@ func (t *largeText) cleanURLs(view string) bool {
 		if t.urls == nil {
 			t.urls = make(map[string]struct{})
 		}
-		t.urls[token] = struct{}{}
+		t.urls[strings.Clone(token)] = struct{}{}
 	}
 	return true
 }

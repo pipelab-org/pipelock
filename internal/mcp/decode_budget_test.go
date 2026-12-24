@@ -18,10 +18,8 @@ import (
 func decodeBudgetBody(name string) string {
 	switch name {
 	case "nested":
-		// Each layer is one more text of this size to inspect. This many go
-		// past every bound, also past that of the proof that follows them all.
 		nested := `\u0068ello`
-		for range 240 {
+		for range 80 {
 			nested = strings.ReplaceAll(nested, `\`, `\u005c`)
 		}
 		return strings.Repeat("!", 128*1024) + nested

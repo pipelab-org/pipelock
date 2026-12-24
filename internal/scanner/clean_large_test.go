@@ -16,6 +16,7 @@ import (
 	"math/rand/v2"
 	"os"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -614,6 +615,147 @@ func TestLargeTextDeclinesWithoutRoom(t *testing.T) {
 	none.bound = 0
 	if none.clean(text) {
 		t.Fatal("a text that did not fit was called clean")
+	}
+}
+
+// stackedEscapes returns text of about size bytes that ends in an escape with this
+// many layers. Each layer makes one more nearly whole copy of the text.
+func stackedEscapes(line string, size, layers int) string {
+	return strings.Repeat(line, size/len(line)) + stackedEscape(layers)
+}
+
+func stackedEscape(layers int) string {
+	escape := `\u0068ello`
+	for range layers {
+		escape = strings.ReplaceAll(escape, `\`, `\u005c`)
+	}
+	return escape
+}
+
+const (
+	linesWithCuts = "each page holds up to fifty records, then the next one starts. "
+	lineWithout   = "each page holds up to fifty records and then the next one starts. "
+)
+
+// TestLargeTextLetsGoOfDerivedTexts holds a finished proof to memory in proportion to
+// its text, however many copies of it were read. Anything the proof keeps that is
+// a part of a copy would keep all of that copy.
+func TestLargeTextLetsGoOfDerivedTexts(t *testing.T) {
+	const size, layers = 1 << 20, 10
+	s := inertTestScanner(t, false)
+	live := func() uint64 {
+		var stats runtime.MemStats
+		runtime.GC()
+		runtime.GC() // what a pool held is gone after the second
+		runtime.ReadMemStats(&stats)
+		return stats.HeapAlloc
+	}
+	plain := strings.Repeat(lineWithout, size/len(lineWithout))
+	for _, tc := range []struct {
+		name, text string
+		copies     int
+	}{
+		{"stretches", stackedEscapes(linesWithCuts, size, layers), layers},
+		{"one stretch", stackedEscapes(lineWithout, size, layers), layers},
+		// Normalization and the entity decoder make two copies whose words and
+		// link are looked up one by one.
+		{"words", "\u200b" + plain + "a&amp;b reference0451value https://api.vendor.example/a?b=1&amp;c=2", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			s.cleanLargeField(t.Context(), tc.text, tc.text, cleanTextPolicy{}) // builds the automata
+			before := live()
+			var proofs map[cleanTextPolicy]*largeTextFacts
+			facts := s.factsIn(&proofs, cleanTextPolicy{}, false)
+			proof := newLargeText(t.Context(), facts.verdicts, cleanTextPolicy{}, 2*len(tc.text))
+			proof.facts = facts
+			if !proof.cleanField(tc.text, tc.text) {
+				t.Fatalf("ordinary text was not proved: %s", proof.why)
+			}
+			facts.learn(proof)
+			proof.cuts = stretchCuts{} // positions only
+			held := max(live(), before) - before
+			t.Logf("read %d bytes, holds %d", proof.bytes, held)
+			if proof.bytes < tc.copies*size {
+				t.Fatalf("the proof read %d bytes, not %d copies", proof.bytes, tc.copies)
+			}
+			if held > size/2 {
+				t.Fatalf("%d bytes are still held after a proof of %d", held, len(tc.text))
+			}
+			runtime.KeepAlive(proof)
+			runtime.KeepAlive(facts)
+		})
+	}
+}
+
+// TestLargeTextBoundsDerivedTexts covers both sides of the limit: stacked escapes end
+// the proof, and the nesting of ordinary tools stays well inside it.
+func TestLargeTextBoundsDerivedTexts(t *testing.T) {
+	s := inertTestScanner(t, false)
+	prove := func(text string) *largeText {
+		proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 2*len(text))
+		proof.cleanField(text, text)
+		return proof
+	}
+	stacked := prove(stackedEscapes(linesWithCuts, 1<<16, 60))
+	if stacked.why != "too many derived texts" && stacked.why != "escapes" || stacked.bytes > stacked.bound {
+		t.Fatalf("60 layers: declined by %q after %d of %d bytes", stacked.why, stacked.bytes, stacked.bound)
+	}
+	nested := strings.Repeat("each page holds up to fifty records, then the next one starts.\n\tlevel=info path=C:\\\\tmp\\\\run ", 1<<10)
+	for range 5 {
+		encoded, err := json.Marshal(map[string]string{"body": nested})
+		if err != nil {
+			t.Fatal(err)
+		}
+		nested = string(encoded)
+	}
+	if proof := prove(nested); proof.why != "" || proof.bytes > proof.bound*3/4 {
+		t.Fatalf("JSON in JSON: declined by %q after %d of %d bytes", proof.why, proof.bytes, proof.bound)
+	}
+}
+
+// TestLargeTextWithoutRoomForStretches covers a proof that may keep no more stretches
+// of the texts it lets go of. It reads them again and proves the same.
+func TestLargeTextWithoutRoomForStretches(t *testing.T) {
+	s := inertTestScanner(t, false)
+	prove := func(text string, copied int) (*largeText, bool) {
+		proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 2*len(text))
+		proof.copied = copied
+		clean := proof.cleanField(text, text)
+		return proof, clean
+	}
+	text := strings.Repeat(`each page holds \u005cu0066ifty records, then the next one starts. `, 200)
+	some, clean := prove(text, 0)
+	none, cleanWithout := prove(text, largeCopiedBytes)
+	if !clean || !cleanWithout {
+		t.Fatalf("ordinary text was not proved: %q, without room %q", some.why, none.why)
+	}
+	if some.copied == 0 || none.copied != largeCopiedBytes || len(none.stretches) >= len(some.stretches) {
+		t.Fatalf("copied %d and %d bytes, kept %d and %d stretches", some.copied, none.copied, len(some.stretches), len(none.stretches))
+	}
+	planted := text + strings.ReplaceAll("AKIA"+"QZ7RNP4XWM2KTJ8L", "K", `\u005cu004b`)
+	if s.ScanTextForDLP(t.Context(), planted).Clean {
+		t.Fatal("the full scan does not find the value")
+	}
+	if _, clean := prove(planted, largeCopiedBytes); clean {
+		t.Fatal("a value in a derived text was called clean")
+	}
+}
+
+// TestLargeFieldLeavesNumberTables covers texts that the proof could settle only at the
+// cost of the scan.
+func TestLargeFieldLeavesNumberTables(t *testing.T) {
+	s := inertTestScanner(t, false)
+	numbers := strings.Repeat("12345678 ", 2000)
+	if !newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 2*len(numbers)).cleanField(numbers, numbers) {
+		t.Fatal("the numbers hold something to find")
+	}
+	if s.cleanLargeField(t.Context(), numbers, numbers, cleanTextPolicy{}) {
+		t.Fatal("a table of numbers was proved")
+	}
+	for text, want := range map[string]bool{"": false, "12": true, "ab1234": false, "a12345": true, "2026-01-02 order 17 shipped": false} {
+		if mostlyDigits(text) != want {
+			t.Errorf("mostlyDigits(%q) = %v", text, !want)
+		}
 	}
 }
 
