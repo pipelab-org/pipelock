@@ -347,6 +347,30 @@ func TestInterceptAuditUpgradeA2ARescanKeepsNonWordingReset(t *testing.T) {
 	}
 }
 
+// A reverse-proxy memory stop keeps informational matches on the result. Those
+// matches must not raise the session score; a secret found before the stop must.
+func TestReverseInformationalMemoryStopAddsNoScore(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.SessionProfiling.Enabled = true
+	cfg.AdaptiveEnforcement.Enabled = true
+	cfg.AdaptiveEnforcement.EscalationThreshold = 1000
+	rp, p, upstreamURL := newReverseParityHarness(t, cfg, nil)
+	const clientHost = "10.0.3.8"
+	sess := p.SessionMgrPtr().Load().GetOrCreate(sessionKeyFor(nil, "", clientHost, envelope.ActorAuthUnknown))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://reverse.example/z", nil)
+	scope := adaptiveScopeForHost(upstreamURL.Hostname())
+	info := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "Example", Warn: true}}})
+	rp.recordBodyBlockSignal(req, cfg, info, reverseBlockReceiptInput{}, clientHost, "req-info", "dlp", info.Reason)
+	if got := sess.ScopedThreatScore(scope); got != 0 {
+		t.Fatalf("informational memory stop scored %.2f", got)
+	}
+	secret := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}})
+	rp.recordBodyBlockSignal(req, cfg, secret, reverseBlockReceiptInput{}, clientHost, "req-secret", "dlp", secret.Reason)
+	if got := sess.ScopedThreatScore(scope); got == 0 {
+		t.Fatal("a secret found before the memory stop added no score")
+	}
+}
+
 // A reverse-proxy body refused only for wording adds no adaptive points but is
 // still recorded as session activity, so request, burst, baseline and event
 // accounting keep seeing it, including with adaptive enforcement off.

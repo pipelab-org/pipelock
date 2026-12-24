@@ -822,10 +822,12 @@ func (rp *ReverseProxyHandler) recordRequestRefusal(r *http.Request, agent, clie
 // blocks are scored. Only a concrete DLP or injection finding counts: entropy
 // alone does not raise the adaptive score, and a fail-closed transport or
 // receipt failure is an operational refusal, not evidence about the caller.
-// Without this a caller whose every request is refused on its body never
-// escalates, while the same secret in a URL or /fetch does.
+// A memory stop with only informational matches is that same refusal: the
+// proxy ran out of memory, and those matches are not a secret. Without this
+// a caller whose every request is refused on its body never escalates, while
+// the same secret in a URL or /fetch does.
 func (rp *ReverseProxyHandler) recordBodyBlockSignal(r *http.Request, cfg *config.Config, result BodyScanResult, in reverseBlockReceiptInput, clientIP, requestID, layer, reason string) {
-	if len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 {
+	if (result.IsMemoryStopOnly() && len(result.InjectionMatches) == 0) || (len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0) {
 		return
 	}
 	rp.recordRequestRefusal(r, in.Agent, clientIP, requestID, in.ActorAuth, cfg, layer, reason, result.IsWordingOnly())
