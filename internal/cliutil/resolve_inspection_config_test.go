@@ -139,3 +139,26 @@ func TestConfigPathCandidatesPlatformConfigDir(t *testing.T) {
 		})
 	}
 }
+
+// Any local user can create a folder at a Windows drive root, so a config there
+// must never be picked up without being named.
+func TestSystemConfigPath_NotUsedOnWindows(t *testing.T) {
+	if got := SystemConfigPath("windows"); got != "" {
+		t.Errorf("windows system config = %q, want none", got)
+	}
+	for _, goos := range []string{"linux", "darwin"} {
+		if got := SystemConfigPath(goos); got != "/etc/pipelock/pipelock.yaml" {
+			t.Errorf("%s system config = %q", goos, got)
+		}
+	}
+	t.Setenv("PIPELOCK_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", "")
+	t.Setenv("HOME", t.TempDir())
+	t.Setenv("USERPROFILE", t.TempDir())
+	t.Setenv("AppData", t.TempDir())
+	for _, candidate := range configPathCandidates(SystemConfigPath("windows")) {
+		if strings.Contains(filepath.ToSlash(candidate), "/etc/pipelock") {
+			t.Errorf("candidate %q is outside the user's directories", candidate)
+		}
+	}
+}

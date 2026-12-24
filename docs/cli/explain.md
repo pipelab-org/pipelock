@@ -61,7 +61,7 @@ pipelock explain event req-abc-123                            # explain one
 pipelock explain event req-abc-123 --save-receipt event.json  # save its signed record
 ```
 
-Without `--config`, the command uses the saved Pipelock config: `PIPELOCK_CONFIG`, then the user config that `pipelock init` writes, then `/etc/pipelock/pipelock.yaml`. If that file exists but can't be read, or other users can write to it, the command stops and says so. `pipelock status`, `pipelock doctor` and `pipelock logs` choose their config the same way. `pipelock run` doesn't. It warns when it starts on built-in defaults while a saved config exists.
+Without `--config`, the command uses the saved Pipelock config: `PIPELOCK_CONFIG`, then the user config that `pipelock init` writes, then `/etc/pipelock/pipelock.yaml` on Linux and macOS. If that file exists but can't be read, or other users can write to it, the command stops and says so. `pipelock status`, `pipelock doctor` and `pipelock logs` choose their config the same way. `pipelock run` doesn't. It warns when it starts on built-in defaults while a saved config exists.
 
 ### Save one event as proof
 

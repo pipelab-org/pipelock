@@ -8,13 +8,25 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/secperm"
 )
 
-var defaultSystemConfigPath = "/etc/pipelock/pipelock.yaml"
+var defaultSystemConfigPath = SystemConfigPath(runtime.GOOS)
+
+// SystemConfigPath returns the machine-wide config location for goos, or "" where
+// there is none that can be trusted. On Windows /etc resolves to a folder at the
+// drive root that any local user can create, and Pipelock cannot read the file's
+// ACL, so discovery there stays within the user's own directories.
+func SystemConfigPath(goos string) string {
+	if goos == "windows" {
+		return ""
+	}
+	return "/etc/pipelock/pipelock.yaml"
+}
 
 // LoadConfigOrDefault loads a config file if path is non-empty, otherwise
 // returns the built-in defaults.
@@ -158,7 +170,7 @@ func configOwnershipSecure(ownerUID, euid int) bool {
 //  3. ~/.config/pipelock/pipelock.yaml
 //  4. the platform config directory `pipelock init` writes to, when it differs
 //     (~/Library/Application Support on macOS, %AppData% on Windows)
-//  5. /etc/pipelock/pipelock.yaml
+//  5. /etc/pipelock/pipelock.yaml, except on Windows
 //
 // Returns the absolute path on first hit and the empty string when nothing
 // is found. Callers decide how to react to the empty-string return - for
