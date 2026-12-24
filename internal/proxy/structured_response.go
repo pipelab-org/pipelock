@@ -14,9 +14,11 @@ import (
 	"io"
 	"net/http"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -345,12 +347,15 @@ func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *confi
 			return result
 		}
 	}
-	for _, text := range inspection.views {
+	for views := range slices.Chunk(inspection.views, structuredScanBatch) {
 		if err := ctx.Err(); err != nil {
 			return scanner.ResponseScanResult{ScanError: err.Error()}
 		}
-		if mergeStructuredScan(&result, sc.ScanResponseWithSuppress(ctx, text, target, cfg.Suppress)) {
-			return result
+		for _, scan := range scanStructuredViews(ctx, sc, cfg, views, target) {
+			scan.replayWarnings()
+			if mergeStructuredScan(&result, scan.result) {
+				return result
+			}
 		}
 	}
 	if err := ctx.Err(); err != nil {
@@ -360,6 +365,49 @@ func scanStructuredResponse(ctx context.Context, sc *scanner.Scanner, cfg *confi
 	// Synthetic coordinates never authorize rewriting the original JSON. An
 	// empty transformation uses each transport's existing strip-to-block guard.
 	return result
+}
+
+// A large document has tens of thousands of short views. Each batch is merged
+// before the next starts, which bounds the results held and the scans run past
+// a failure.
+const (
+	structuredScanBatch   = 256
+	structuredScanWorkers = 4
+)
+
+type structuredViewScan struct {
+	result         scanner.ResponseScanResult
+	replayWarnings func()
+}
+
+// scanStructuredViews scans independent views on a few workers and returns the
+// scans in view order. Warnings are buffered so the caller replays them in that
+// order too. A worker panic is raised on the caller, which owns recovery.
+func scanStructuredViews(ctx context.Context, sc *scanner.Scanner, cfg *config.Config, views []string, target string) []structuredViewScan {
+	scans := make([]structuredViewScan, len(views))
+	var next atomic.Int64
+	work := func() {
+		for i := int(next.Add(1)) - 1; i < len(views); i = int(next.Add(1)) - 1 {
+			viewCtx, replay := scanner.BufferScanWarnings(ctx)
+			scans[i] = structuredViewScan{result: sc.ScanResponseWithSuppress(viewCtx, views[i], target, cfg.Suppress), replayWarnings: replay}
+		}
+	}
+	workers := min(structuredScanWorkers, runtime.GOMAXPROCS(0), len(views))
+	panics := make([]any, workers)
+	var wg sync.WaitGroup
+	for id := range workers {
+		wg.Go(func() {
+			defer func() { panics[id] = recover() }()
+			work()
+		})
+	}
+	wg.Wait()
+	for _, p := range panics {
+		if p != nil {
+			panic(p)
+		}
+	}
+	return scans
 }
 
 // mergeStructuredScan folds one scan into result and reports whether the scan
