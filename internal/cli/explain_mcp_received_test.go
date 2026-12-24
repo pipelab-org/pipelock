@@ -23,7 +23,7 @@ func TestExplainMCPResponseReceivedValues(t *testing.T) {
 	}{
 		"client id under block": {config.ActionBlock, clientID, config.ActionWarn, "public identifier", true},
 		"token under block":     {config.ActionBlock, token, config.ActionBlock, "cannot be suppressed", false},
-		"token under strip":     {config.ActionStrip, token, config.ActionStrip, "matched values removed", true},
+		"token under strip":     {config.ActionStrip, token, config.ActionStrip, "card numbers and JWTs removed", true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			cfg := config.Defaults()

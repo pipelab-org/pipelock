@@ -26,6 +26,27 @@ const (
 	receivedValuePublic
 )
 
+// ReceivedValues selects which whole values RemoveReceivedValues removes.
+type ReceivedValues uint8
+
+const (
+	// ReceivedPublic selects documented public identifiers.
+	ReceivedPublic ReceivedValues = 1 << iota
+	// ReceivedSensitive selects card numbers and JWTs.
+	ReceivedSensitive
+)
+
+func (which ReceivedValues) includes(kind receivedValueKind) bool {
+	switch kind {
+	case receivedValuePublic:
+		return which&ReceivedPublic != 0
+	case receivedValueWhole:
+		return which&ReceivedSensitive != 0
+	default:
+		return false
+	}
+}
+
 const (
 	patternNameJWT                 = "JWT Token"
 	patternNameGoogleOAuthClientID = "Google OAuth Client ID"
@@ -90,7 +111,7 @@ func (s *Scanner) ReceivedValuesRemovable(matches []TextDLPMatch) (removable, pu
 // with a label naming the rule. It searches the text itself, never offsets from
 // a normalized view, so a value visible only after decoding or joining stays in
 // place. The caller must rescan the result and refuse it if anything is left.
-func (s *Scanner) RemoveReceivedValues(text string, keepPublic bool) string {
+func (s *Scanner) RemoveReceivedValues(text string, which ReceivedValues) string {
 	type cut struct {
 		start, end int
 		name       string
@@ -98,7 +119,7 @@ func (s *Scanner) RemoveReceivedValues(text string, keepPublic bool) string {
 	var cuts []cut
 	for _, p := range s.dlpPatterns {
 		switch {
-		case p.receivedValue == receivedValuePartial, keepPublic && p.receivedValue == receivedValuePublic:
+		case !which.includes(p.receivedValue):
 		case p.builtInCreditCard:
 			carddlp.VisitText(text, func(c carddlp.Candidate) bool {
 				if !c.PublicExample {

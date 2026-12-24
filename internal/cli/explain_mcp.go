@@ -431,7 +431,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	case config.ActionWarn:
 		report.Notes = append(report.Notes, "every inbound DLP finding is a public identifier, so runtime forwards the response and logs the match.")
 	case config.ActionStrip:
-		report.Notes = append(report.Notes, "response_scanning.action is strip, so runtime forwards the response with the matched values removed.")
+		report.Notes = append(report.Notes, "response_scanning.action is strip, so runtime forwards the response with card numbers and JWTs removed. Public identifiers stay.")
 	}
 	if resolved == "" && !a2aActive && len(verdict.DLPMatches) > 0 && !scanner.HasInspectionLimit(verdict.DLPMatches) {
 		report.Notes = append(report.Notes, "inbound DLP findings cannot be suppressed through response_scanning; Pipelock blocks them when this server's trust action is block.")

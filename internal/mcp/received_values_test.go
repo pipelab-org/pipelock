@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/base64"
 	"encoding/json"
+	"slices"
 	"strings"
 	"testing"
 
@@ -236,6 +237,26 @@ func TestReceivedValuesA2AResponseStaysRefused(t *testing.T) {
 		}, tracker)
 		if strings.Contains(out, rvJWT) || strings.Contains(out, rvJWTLabel) != delivered {
 			t.Errorf("%s: delivered = %v, want %v: %s", method, !delivered, delivered, out)
+		}
+	}
+}
+
+// A scan can stop before it names every finding. A verdict that lists only the
+// client ID must not carry a token in the same text through.
+func TestReceivedPublicIdentifierDoesNotCarryAToken(t *testing.T) {
+	line := []byte(makeResponse(1, rvClientID+" "+rvJWT))
+	for action, want := range map[string]string{config.ActionBlock: "", config.ActionStrip: config.ActionStrip} {
+		sc := testScannerWithAction(t, action)
+		verdict := ScanResponse(line, sc)
+		verdict.DLPMatches = slices.DeleteFunc(verdict.DLPMatches, func(m scanner.TextDLPMatch) bool {
+			return m.PatternName != "Google OAuth Client ID"
+		})
+		if len(verdict.DLPMatches) == 0 {
+			t.Fatal("control: the client ID was not found")
+		}
+		got, out := ResolveReceivedValues(line, verdict, sc, ResponseScanOptions{})
+		if got != want || bytes.Contains(out, []byte(rvJWT)) {
+			t.Errorf("action %s: resolved to %q with %s", action, got, out)
 		}
 	}
 }
