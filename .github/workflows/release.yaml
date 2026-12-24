@@ -1303,7 +1303,7 @@ jobs:
               exit 1
             }
             chart_digest="$(printf '%s\n' "$chart_lookup_output" | awk '$1 == "Digest:" { print $2 }')"
-          elif printf '%s\n' "$chart_lookup_output" | grep -qE ': not found$'; then
+          elif grep -qE ': not found$' <<<"$chart_lookup_output"; then
             echo "chart not published yet; attestation must succeed first"
           else
             echo "::error::could not determine whether chart ${chart_version} exists"

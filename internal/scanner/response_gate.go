@@ -509,21 +509,26 @@ func asciiUpperResponse(value string) string {
 	if first < 0 {
 		return value
 	}
-	buf := make([]byte, len(value))
-	copy(buf, value[:first])
+	// Build the folded string in its final storage. Converting a full-size
+	// byte slice to a string would copy the entire response on each pass.
+	var buf strings.Builder
+	buf.Grow(len(value))
+	buf.WriteString(value[:first])
+	var block [8]byte
 	i := first
 	for ; i+8 <= len(value); i += 8 {
 		word := loadWord(value, i)
-		binary.LittleEndian.PutUint64(buf[i:], word-asciiLowercaseMask(word)>>2)
+		binary.LittleEndian.PutUint64(block[:], word-asciiLowercaseMask(word)>>2)
+		buf.Write(block[:])
 	}
 	for ; i < len(value); i++ {
 		c := value[i]
 		if c >= 'a' && c <= 'z' {
 			c -= 'a' - 'A'
 		}
-		buf[i] = c
+		buf.WriteByte(c)
 	}
-	return string(buf)
+	return buf.String()
 }
 
 // Canonicalize each Unicode simple-fold orbit. Go's regexp (?i) uses these

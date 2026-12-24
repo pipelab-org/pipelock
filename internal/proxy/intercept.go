@@ -3102,7 +3102,21 @@ func newInterceptHandler(
 		}
 
 		// Buffer response for scanning (scan-then-send, fail-closed).
-		respBody, readErr := io.ReadAll(io.LimitReader(resp.Body, maxResp+1))
+		var memory responseLease
+		defer memory.release()
+		refuseResponseMemory := func() {
+			ic.Logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+			ic.Metrics.RecordTLSResponseBlocked(responseMemoryLayer)
+			_ = interceptEmitResponseReceipt(ic, withInterceptRedaction(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "intercept", Method: r.Method, Target: targetURL, RequestID: ic.RequestID, Agent: ic.Agent}))
+			info := responseMemoryInfo(r.Method).WithRequestID(ic.RequestID)
+			writeBlockedError(w, info, responseMemoryReason, http.StatusServiceUnavailable)
+			emitBlockedPostRoundTripOutcome(http.StatusServiceUnavailable, responseMemoryLayer)
+		}
+		respBody, readErr := interceptSizeExemptScanBudget(ic).readResponse(r.Context(), resp, maxResp, ic.Config, &memory)
+		if errors.Is(readErr, errResponseMemory) {
+			refuseResponseMemory()
+			return
+		}
 		if readErr != nil {
 			logRequestFailure(r.Context(), ic.Logger, actx, readErr)
 			if requestClientCanceled(r.Context()) {
@@ -3134,7 +3148,11 @@ func newInterceptHandler(
 		}
 		var structured *structuredResponseInspection
 		if int64(len(respBody)) > maxResp && !structuredEncodingBlocked && !isResponseSizeExempt(ic.TargetHost, ic.Config.ResponseScanning.SizeExemptDomains) {
-			full, inspection, release := interceptSizeExemptScanBudget(ic).readStructuredResponse(r.Context(), respBody, resp.Body, ic.Config, maxResp)
+			full, inspection, release, admissionErr := interceptSizeExemptScanBudget(ic).readStructuredAdmitted(r.Context(), respBody, resp.Body, ic.Config, maxResp, &memory)
+			if errors.Is(admissionErr, errResponseMemory) {
+				refuseResponseMemory()
+				return
+			}
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
 				writeClientCanceled(w)
@@ -3192,10 +3210,11 @@ func newInterceptHandler(
 						}
 					}
 					removeHopByHopHeaders(w.Header())
+					delivery := memory.deliver(w, r, ic.Config)
 					if flushIssuedRedirect() {
 						return
 					}
-					written, copyErr := httpstream.Copy(w, io.MultiReader(bytes.NewReader(respBody), resp.Body))
+					written, copyErr := httpstream.Copy(delivery, memory.passthrough(respBody, resp.Body))
 					// Account before outcome emission on both copy success and failure.
 					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
 					if copyErr != nil {
@@ -3228,8 +3247,12 @@ func newInterceptHandler(
 				}
 				var scanFailure *sizeExemptResponseReadError
 				var releaseSizeExemptScan sizeExemptScanRelease
-				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readBoundedSizeExemptResponse(ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true))
+				respBody, releaseSizeExemptScan, scanFailure = interceptSizeExemptScanBudget(ic).readSizeExemptAdmitted(r.Context(), ic.TargetHost, respBody, resp.Body, admittedScanLimit, ic.Config.ResponseScanning.SizeExemptScanMaxInflightBytes, responseStreamingSizeRemedies(ic.Config, resp.Header, true), &memory)
 				if scanFailure != nil {
+					if errors.Is(scanFailure.Err, errResponseMemory) {
+						refuseResponseMemory()
+						return
+					}
 					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
 						writeClientCanceled(w)
@@ -3769,13 +3792,14 @@ func newInterceptHandler(
 			responseScanExempt:    interceptRespExempt,
 			authenticatedArtifact: interceptAuthenticatedArtifact,
 		})
+		delivery := memory.deliver(w, r, ic.Config)
 		resourceDelivery.begin(ic, resp, respBody, issuerProof)
 		// Follow-ups can start when Location headers become visible, before
 		// body completion. Register notification before either is delivered.
 		if flushIssuedRedirect() {
 			return
 		}
-		written, writeErr := w.Write(respBody)
+		written, writeErr := delivery.Write(respBody)
 		// The client may half-close its request direction and still receive
 		// the complete response. Judge delivery by the write, not read-side EOF.
 		delivered := writeErr == nil && written == len(respBody)

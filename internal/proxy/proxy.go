@@ -929,10 +929,11 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 		return nil, err
 	}
 	p := &Proxy{
-		logger:          logger,
-		metrics:         m,
-		startTime:       time.Now(),
-		a2aCardBaseline: mcp.NewCardBaseline(1000), // 1000-entry LRU for Agent Card drift detection
+		sizeExemptScanBudget: sizeExemptScanBudget{responses: processResponses.Load()},
+		logger:               logger,
+		metrics:              m,
+		startTime:            time.Now(),
+		a2aCardBaseline:      mcp.NewCardBaseline(1000), // 1000-entry LRU for Agent Card drift detection
 	}
 	p.egressProxy.addr = parentAddr
 	for _, opt := range opts {
@@ -1920,6 +1921,15 @@ func flushResponseBeforeOutcome(w http.ResponseWriter, r *http.Request, cfg *con
 	return flushOutcomeResponse(w, r, cfg, false)
 }
 
+// clientIdleTimeout is how long a client may stop reading a response.
+func clientIdleTimeout(cfg *config.Config) time.Duration {
+	seconds := cfg.ForwardProxy.IdleTimeoutSeconds
+	if seconds <= 0 {
+		seconds = config.Defaults().ForwardProxy.IdleTimeoutSeconds
+	}
+	return time.Duration(seconds) * time.Second
+}
+
 func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Config, requireFlush bool) error {
 	controller := http.NewResponseController(w)
 	server, _ := r.Context().Value(http.ServerContextKey).(*http.Server)
@@ -1930,12 +1940,7 @@ func flushOutcomeResponse(w http.ResponseWriter, r *http.Request, cfg *config.Co
 		// forward_proxy.idle_timeout_seconds bounds inactivity on established
 		// tunnels. Reuse it for a client that stops reading the final response,
 		// including the inner HTTP writer of an intercepted CONNECT tunnel.
-		timeoutSeconds := cfg.ForwardProxy.IdleTimeoutSeconds
-		if timeoutSeconds <= 0 {
-			timeoutSeconds = config.Defaults().ForwardProxy.IdleTimeoutSeconds
-		}
-		timeout := time.Duration(timeoutSeconds) * time.Second
-		if err := controller.SetWriteDeadline(time.Now().Add(timeout)); err != nil && !errors.Is(err, http.ErrNotSupported) {
+		if err := controller.SetWriteDeadline(time.Now().Add(clientIdleTimeout(cfg))); err != nil && !errors.Is(err, http.ErrNotSupported) {
 			return err
 		}
 	}
@@ -7152,7 +7157,19 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if remaining >= 0 && remaining < maxBytes {
 		maxBytes = remaining
 	}
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxBytes+1)) // +1 to detect truncation
+	var memory responseLease
+	defer memory.release()
+	body, err := p.sizeExemptScanBudget.readResponse(r.Context(), resp, maxBytes, cfg, &memory)
+	if errors.Is(err, errResponseMemory) {
+		log.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+		p.metrics.RecordBlocked(parsed.Hostname(), responseMemoryLayer, time.Since(start), agentLabel)
+		emitFetchReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "fetch", Method: r.Method, Target: displayURL, RequestID: requestID, Agent: agent})
+		info := responseMemoryInfo(r.Method).WithRequestID(requestID)
+		writeBlockedJSON(w, info, http.StatusServiceUnavailable, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: responseMemoryReason})
+		outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
+		outcomeReason = responseMemoryLayer
+		return
+	}
 	capturedBytes = int64(len(body))
 	if err != nil {
 		logRequestFailure(r.Context(), log, actx, err)
@@ -7571,7 +7588,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if delivery, ok := w.(*v3DeliveryWriter); ok && fetchReceipt != nil {
 		delivery.admissionID = fetchReceipt.admissionID
 	}
-	writeErr := encodeJSON(w, http.StatusOK, FetchResponse{
+	writeErr := encodeJSON(memory.deliver(w, r, cfg), http.StatusOK, FetchResponse{
 		URL:           displayURL,
 		Agent:         agent,
 		StatusCode:    resp.StatusCode,

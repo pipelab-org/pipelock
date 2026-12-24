@@ -189,6 +189,7 @@ Examples:
 				syscall.SIGTERM,
 			)
 			defer cancel()
+			configureResponseMemory(cmd.ErrOrStderr())
 			opts.StartupVerification.Context = ctx
 			srv, err := NewServer(opts)
 			if err != nil {

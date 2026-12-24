@@ -1579,6 +1579,22 @@
     "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/16ca451dc4344a7d": {
       "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
       "when": "`session.PolicyAsk` and `forwardDeferredBodyOverride` (deterministic fail-closed refusal). Records `ActionBlock`"
+    },
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/717b0c4c86c6587a": {
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise.",
+      "when": "response memory admission times out on the first read or a continuation (`errResponseMemory`). Records `ActionBlock`"
+    },
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/4780eb3b3d54d3cd": {
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`, `redaction` is included when an applied rewrite carries its summary, and omitted otherwise. Copy `taint` and `session` when the decision set them.",
+      "when": "response memory admission times out on the first read or a continuation (`errResponseMemory`). Records `ActionBlock`"
+    },
+    "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/00ebe10c5bda1a81": {
+      "fields": "`phase` and `effect_relation` record that no release is attempted, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
+      "when": "`errors.Is(err, errResponseMemory)`. Records `ActionBlock`"
+    },
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/e72559171e6e2c63": {
+      "fields": "`phase` and `effect_relation` from the decision that gates client delivery or stops the response, `policy.source` is `request_snapshot` with the digest of the config revision that decided this action, retained from that revision; otherwise `unavailable` and `hash` is omitted. A hash read at emit from the live resolver is not that revision, `caller.authn` is `none`.",
+      "when": "response memory admission times out on the first read or a continuation (`errResponseMemory`). Records `ActionBlock`"
     }
   },
   "emit_exclusions": {
@@ -2197,7 +2213,11 @@
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).refuseV3HoldAdmission/Refuse/ce6a2157d50c8247": "approval_prompt",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).setupV3Hold/RecordApproval/303677f473e4d501": "approval_prompt",
     "internal/mcp/receipt_v3.go/(MCPProxyOpts).setupV3Hold/RecordApproval/b911cbba2c22a98c": "approval_prompt",
-    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/16ca451dc4344a7d": "none"
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/16ca451dc4344a7d": "none",
+    "internal/proxy/forward.go/(*Proxy).handleForwardHTTP/emitForwardReceipt/717b0c4c86c6587a": "none",
+    "internal/proxy/intercept.go/newInterceptHandler/interceptEmitResponseReceipt/4780eb3b3d54d3cd": "none",
+    "internal/proxy/proxy.go/(*Proxy).handleFetch/emitFetchReceipt/00ebe10c5bda1a81": "none",
+    "internal/proxy/reverse.go/(*ReverseProxyHandler).modifyResponse/emitReverseReceipt/e72559171e6e2c63": "downstream_delivery"
   },
   "enums": {
     "action_policy_source": [

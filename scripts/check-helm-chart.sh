@@ -211,9 +211,13 @@ grep -q -- "- run" "$render_dir/default.yaml"
 # The proxy pod states its stop budget rather than inheriting Kubernetes' 30 s,
 # which a receipt-group close on a small CPU limit can outlast.
 grep -q -- "terminationGracePeriodSeconds: 600" "$render_dir/default.yaml"
-helm template pipelock "$chart" --set terminationGracePeriodSeconds=1200 | grep -q -- "terminationGracePeriodSeconds: 1200"
+# Render to a file here too: grep -q stops at the first match, and pipefail then
+# reports the closed pipe that helm writes to.
+helm template pipelock "$chart" --set terminationGracePeriodSeconds=1200 >"$render_dir/long-grace.yaml"
+grep -q -- "terminationGracePeriodSeconds: 1200" "$render_dir/long-grace.yaml"
 expect_template_error "/terminationGracePeriodSeconds" --set terminationGracePeriodSeconds=-1
-helm template pipelock "$chart" --set terminationGracePeriodSeconds=0 | grep -q -- "terminationGracePeriodSeconds: 0"
+helm template pipelock "$chart" --set terminationGracePeriodSeconds=0 >"$render_dir/zero-grace.yaml"
+grep -q -- "terminationGracePeriodSeconds: 0" "$render_dir/zero-grace.yaml"
 # Null must leave the Kubernetes default, never render a zero-second budget.
 # Render to a file first so a failed render cannot pass as an absent field.
 helm template pipelock "$chart" --set-json terminationGracePeriodSeconds=null >"$render_dir/null-grace.yaml"
@@ -237,10 +241,12 @@ grep -q -- "- serve" "$render_dir/values-enterprise-conductor.yaml"
 grep -q -- "--probe-listen" "$render_dir/values-enterprise-conductor.yaml"
 grep -q -- "--publisher-token-file" "$render_dir/values-enterprise-conductor.yaml"
 for scope_flag in publisher-org auditor-org admin-org; do
-	grep -A1 -- "- --${scope_flag}" "$render_dir/values-enterprise-conductor.yaml" | grep -q -- 'org-prod'
+	scope_value=$(grep -A1 -- "- --${scope_flag}" "$render_dir/values-enterprise-conductor.yaml" || true)
+	[[ "$scope_value" == *org-prod* ]]
 done
 for scope_flag in publisher-fleet auditor-fleet admin-fleet; do
-	grep -A1 -- "- --${scope_flag}" "$render_dir/values-enterprise-conductor.yaml" | grep -q -- 'fleet-prod'
+	scope_value=$(grep -A1 -- "- --${scope_flag}" "$render_dir/values-enterprise-conductor.yaml" || true)
+	[[ "$scope_value" == *fleet-prod* ]]
 done
 grep -q -- "pipelock-conductor-probes" "$render_dir/values-enterprise-conductor.yaml"
 
@@ -271,9 +277,9 @@ if [ -z "$image_refs" ]; then
   echo "no image references found in rendered manifests" >&2
   exit 1
 fi
-if printf '%s\n' "$image_refs" | grep -E ':@sha256:|@@|: *"[^"]*:" *$|:" *$' >/dev/null; then
+if grep -E ':@sha256:|@@|: *"[^"]*:" *$|:" *$' <<<"$image_refs" >/dev/null; then
   echo "rendered manifests contain a malformed image reference:" >&2
-  printf '%s\n' "$image_refs" | grep -E ':@sha256:|@@|: *"[^"]*:" *$|:" *$' >&2
+  grep -E ':@sha256:|@@|: *"[^"]*:" *$|:" *$' <<<"$image_refs" >&2
   exit 1
 fi
 
@@ -282,7 +288,7 @@ fi
 # line with the releasing namespace at package time), so an example that
 # overrides image.repository, or a second namespace, fails here.
 default_repository="$(awk '/^image:/ { in_image = 1; next } in_image && /^  repository:/ { print $2; exit }' "$chart/values.yaml")"
-if ! printf '%s' "$default_repository" | grep -qE '^ghcr\.io/[a-z0-9-]+/pipelock$'; then
+if ! grep -qE '^ghcr\.io/[a-z0-9-]+/pipelock$' <<<"$default_repository"; then
   echo "charts/pipelock/values.yaml image.repository is not a ghcr.io/<owner>/pipelock default: '$default_repository'" >&2
   exit 1
 fi

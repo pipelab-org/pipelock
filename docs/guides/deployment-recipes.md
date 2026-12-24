@@ -275,12 +275,12 @@ spec:
 ```
 
 > **Memory with receipts on.** The 160Mi request and 256Mi limit cover ordinary
-> traffic with small requests and at most one near-cap response (about 10 MB)
-> in flight at a time. They don't cover concurrent large bodies: each concurrent
-> 9 MiB response adds about 130-150 MiB, so two in flight can pass 256 MiB and
-> get the container OOM-killed, which loses receipts. If agents fetch large
-> responses in parallel, raise the limit to roughly 100 MiB plus 150 MiB per
-> concurrent large response, or lower `fetch_proxy.max_response_mb`. See
+> traffic with small requests. Large responses take turns being scanned to
+> limit memory use, so several at once are slower, and one that waits longer than
+> `fetch_proxy.timeout_seconds` is refused with HTTP 503. One very large response
+> can still need more than a small container has. If agents often fetch
+> large responses in parallel, raise the memory limit or lower
+> `fetch_proxy.max_response_mb`. See
 > [Deployment sizing](../performance.md#deployment-sizing).
 
 If you enable learn-and-lock capture in Kubernetes, mount the capture directory
