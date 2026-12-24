@@ -9,9 +9,11 @@ import (
 	"math/rand/v2"
 	"slices"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -186,6 +188,40 @@ func TestRequestScansStopLargest(t *testing.T) {
 	}
 }
 
+// Live memory counts an ended scan until a full collection has run, and the next
+// scan must not be refused for it.
+func TestRequestScansStopWaitsForEndedScan(t *testing.T) {
+	var live, cycle atomic.Uint64
+	cycle.Store(5)
+	q := testRequestScans(func() (uint64, uint64) { return live.Load(), cycle.Load() })
+	_, first, err := q.admit(t.Context(), largeBody)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second := make(chan context.Context, 1)
+	go func() {
+		ctx, done, err := q.admit(t.Context(), largeBody)
+		if err == nil {
+			defer done()
+		}
+		second <- ctx
+		<-t.Context().Done()
+	}()
+	waitQueued(t, q, &q.large, 1)
+	live.Store(q.safe + 1)
+	first()
+	ctx := <-second
+	q.check()
+	if ctx.Err() != nil {
+		t.Fatal("stopped for memory the first scan held")
+	}
+	cycle.Add(2)
+	q.check()
+	if !errors.Is(context.Cause(ctx), errRequestMemory) {
+		t.Fatal("a scan over the limit by itself must still be stopped")
+	}
+}
+
 // GOMEMLIMIT is a target Go may exceed, so alone it never refuses an upload.
 func TestRequestScansSoftLimitNeverStops(t *testing.T) {
 	q := newRequestScans(1<<20, 0)
@@ -321,6 +357,11 @@ func TestRequestMemoryResultKeepsFindings(t *testing.T) {
 	got = requestMemoryResult(BodyScanResult{InjectionMatches: []scanner.ResponseMatch{{PatternName: "Example Phrase"}}})
 	if len(got.InjectionMatches) != 1 || got.Reason != "request body contains prompt injection: Example Phrase; "+scanner.RequestMemoryReason {
 		t.Errorf("injection: %+v", got)
+	}
+	got = requestMemoryResult(BodyScanResult{AddressFindings: []addressprotect.Finding{{Explanation: "lookalike"}}})
+	guidance, _ := scanner.GuidanceForResult(scannerLabelAddressProtection, got.Reason)
+	if len(got.AddressFindings) != 1 || !strings.Contains(guidance.OperatorKnob, "address-poisoning") || !strings.Contains(guidance.OperatorKnob, "raise the memory limit") {
+		t.Errorf("address: %+v, guidance %+v", got, guidance)
 	}
 }
 

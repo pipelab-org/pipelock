@@ -424,6 +424,10 @@ func TestBodyRefusalSignal(t *testing.T) {
 	if got := bodyRefusalSignal(stopped, session.SignalBlock); got != session.WordingRefusalSignal() {
 		t.Fatalf("memory stop without a finding: signal = %v", got)
 	}
+	informational := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "Example", Warn: true}}})
+	if got := bodyRefusalSignal(informational, session.SignalBlock); got != session.WordingRefusalSignal() {
+		t.Fatalf("memory stop after an informational match: signal = %v", got)
+	}
 	for name, r := range map[string]BodyScanResult{
 		"memory stop after a secret":   requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "GitHub Token"}}}),
 		"memory stop after an address": requestMemoryResult(BodyScanResult{AddressFindings: make([]addressprotect.Finding, 1)}),

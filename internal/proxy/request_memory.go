@@ -47,7 +47,7 @@ type requestScans struct {
 	ordinary scanLane
 	large    scanLane
 	running  []*requestScan // large scans
-	stopped  uint64         // the collection cycle the last stop was decided on
+	settled  uint64         // the collection cycle when a large scan was last stopped or ended
 }
 
 type scanLane struct {
@@ -92,7 +92,10 @@ func (q *requestScans) admit(ctx context.Context, size int64) (scanCtx context.C
 			lane.waiting = slices.Delete(lane.waiting, i, i+1)
 		} else {
 			lane.used -= s.charge
-			q.running = slices.DeleteFunc(q.running, func(r *requestScan) bool { return r == s })
+			if lane == &q.large {
+				q.running = slices.DeleteFunc(q.running, func(r *requestScan) bool { return r == s })
+				_, q.settled = q.live()
+			}
 		}
 		q.settle(lane)
 		stop(nil)
@@ -143,9 +146,9 @@ func (q *requestScans) watch(ctx context.Context) {
 // check stops the largest running scan when collecting garbage can no longer
 // bring memory under the safe amount. A lower GOMEMLIMIT only makes scans take
 // turns: Go may exceed it, so it is no reason to refuse. Garbage alone never
-// counts. A stopped scan stays the largest until it ends, and the next stop then
-// waits for two more collections, so no other scan is stopped for memory that is
-// about to be free.
+// counts. A stopped scan stays the largest until it ends. After a large scan is
+// stopped or ends, the next stop waits for two more collections, because live
+// memory still counts what that scan held until one has run in full.
 func (q *requestScans) check() {
 	if q.safe == 0 {
 		return
@@ -153,12 +156,12 @@ func (q *requestScans) check() {
 	live, cycle := q.live()
 	q.mu.Lock()
 	defer q.mu.Unlock()
-	if live <= q.safe || len(q.running) == 0 || q.stopped != 0 && cycle < q.stopped+2 {
+	if live <= q.safe || len(q.running) == 0 || q.settled != 0 && cycle < q.settled+2 {
 		return
 	}
 	largest := slices.MaxFunc(q.running, func(a, b *requestScan) int { return int(a.size - b.size) })
 	largest.stop(errRequestMemory)
-	q.stopped = cycle
+	q.settled = cycle
 }
 
 // liveMemory is the least the process can use after a collection: live objects,
@@ -195,6 +198,8 @@ func requestMemoryResult(partial BodyScanResult) BodyScanResult {
 		reason = appendUnreadUpload("request body contains secret: "+strings.Join(dlpMatchNames(partial.DLPMatches), ", "), reason)
 	} else if len(partial.InjectionMatches) > 0 {
 		reason = appendUnreadUpload("request body contains prompt injection: "+strings.Join(responseMatchNames(partial.InjectionMatches), ", "), reason)
+	} else if len(partial.AddressFindings) > 0 {
+		reason = appendUnreadUpload("address poisoning detected: "+partial.AddressFindings[0].Explanation, reason)
 	}
 	return BodyScanResult{
 		Action:           config.ActionBlock,

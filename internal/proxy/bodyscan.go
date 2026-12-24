@@ -819,10 +819,12 @@ func (r BodyScanResult) IsWordingOnly() bool {
 		r.CredentialAudienceReceiptErr == nil
 }
 
-// IsMemoryStopOnly reports a scan stopped for memory before it found anything.
-// The proxy's own memory pressure says nothing about the session.
+// IsMemoryStopOnly reports a scan stopped for memory before it found anything
+// that would score by itself. The proxy's own memory pressure says nothing about
+// the session.
 func (r BodyScanResult) IsMemoryStopOnly() bool {
-	return r.Reason == scanner.RequestMemoryReason && len(r.AddressFindings) == 0
+	return strings.HasSuffix(r.Reason, scanner.RequestMemoryReason) && len(r.AddressFindings) == 0 &&
+		(len(r.DLPMatches) == 0 || scanner.OnlyInformational(r.DLPMatches))
 }
 
 // bodyRefusalSignal keeps sig for a body refusal unless wording or a memory stop

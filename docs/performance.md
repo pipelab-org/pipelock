@@ -233,7 +233,7 @@ For the Helm chart, start with at least a 256Mi limit and a 160Mi request. With 
 Scanning a large response needs far more memory than the response itself, so `pipelock run` uses a memory limit to make large responses take turns.
 
 - If you set `GOMEMLIMIT`, that value is used. Otherwise, on Linux, the proxy checks its cgroup and parents under `/sys/fs/cgroup`, takes the smallest limit it finds and leaves some room outside the Go heap: a quarter of the limit up to 64 MiB, or 10% if that's more. The room is mostly for kernel socket buffers, which count against a container. Startup prints the limit in use.
-- With no limit set, nothing queues.
+- With no limit set, nothing queues. `GOMEMLIMIT=off` also turns queueing off, for responses and for request bodies.
 - A standalone `pipelock mcp proxy` doesn't read the cgroup limit or queue responses.
 
 Fetch, forward, intercepted CONNECT and reverse proxy responses share the queue. The first 64 KiB of a response never waits. Beyond that:
