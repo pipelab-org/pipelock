@@ -12,12 +12,14 @@ import (
 	"io/fs"
 	"net"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -143,13 +145,25 @@ type child struct {
 	startup float64
 }
 
-func (x instance) start(ctx context.Context) (*child, error) {
-	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", "127.0.0.1:0")
-	if err != nil {
-		return nil, err
+var addresses atomic.Uint32
+
+// freeAddress returns an address for one proxy to listen on. The proxy binds it
+// after this listener closes, and port 0 isn't a valid setting, so proxies
+// starting together on one IP could be given the same port. Linux answers on
+// all of 127.0.0.0/8, so each proxy in this process gets its own IP.
+func freeAddress(ctx context.Context) (addr string, err error) {
+	n := addresses.Add(1)
+	ip := netip.AddrFrom4([4]byte{127, byte(os.Getpid() & 0x7f), byte(n >> 8 & 0xff), byte(n & 0xff)})
+	ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", netip.AddrPortFrom(ip, 0).String())
+	if err == nil {
+		addr, err = ln.Addr().String(), ln.Close()
 	}
-	addr := ln.Addr().String()
-	if err = ln.Close(); err != nil {
+	return addr, err
+}
+
+func (x instance) start(ctx context.Context) (*child, error) {
+	addr, err := freeAddress(ctx)
+	if err != nil {
 		return nil, err
 	}
 	cmd := x.command(ctx, "run", "--config", "config.yaml", "--home", filepath.Join(x.dir, "HOME"), "--listen", addr)
