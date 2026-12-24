@@ -2812,6 +2812,20 @@ func TestServer_BundleConcurrentIdenticalCoalesced(t *testing.T) {
 	}
 }
 
+// checkBundleResponse requires the exact body of a successful download, so an
+// error appended after the bundle fails. Error bodies only need to contain want.
+func checkBundleResponse(t *testing.T, rec *httptest.ResponseRecorder, status int, want string) {
+	t.Helper()
+	got := rec.Body.String()
+	matched := got == want
+	if status != http.StatusOK {
+		matched = strings.Contains(got, want)
+	}
+	if rec.Code != status || !matched {
+		t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, got, status, want)
+	}
+}
+
 // A download can miss the cache, then find the session gone because a concurrent
 // download cached the artifact and released the session in between. It must get
 // the cached artifact, not "session not found".
@@ -2823,7 +2837,7 @@ func TestServer_BundleServedWhenConcurrentDownloadReleasesSession(t *testing.T) 
 		status            int
 	}{
 		{"same artifact", "", raw, true, http.StatusOK},
-		{"kit built from the cached bundle", "&os=linux", "kit-linux-", true, http.StatusOK},
+		{"kit built from the cached bundle", "&os=linux", "kit-linux-" + raw, true, http.StatusOK},
 		{"nothing cached", "", "session not found", false, http.StatusNotFound},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2860,9 +2874,7 @@ func TestServer_BundleServedWhenConcurrentDownloadReleasesSession(t *testing.T) 
 			<-done
 			srv.cfg.Leases.Release(context.Background(), binding.sessionKey)
 
-			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
-				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)
-			}
+			checkBundleResponse(t, rec, tc.status, tc.want)
 		})
 	}
 }
@@ -2929,9 +2941,7 @@ func TestServer_BundleKitServedWhenVMReleasedAfterLookup(t *testing.T) {
 				t.Error("failed fetch did not retain the live lease for retry")
 			}
 
-			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
-				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)
-			}
+			checkBundleResponse(t, rec, tc.status, tc.want)
 		})
 	}
 }
@@ -2988,9 +2998,7 @@ func TestServer_BundleKitReleasedDuringFetch(t *testing.T) {
 			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("kit download did not finish")
 			}
-			if rec.Code != tc.status || !strings.Contains(rec.Body.String(), tc.want) {
-				t.Fatalf("status = %d body = %q, want %d and %q", rec.Code, rec.Body.String(), tc.status, tc.want)
-			}
+			checkBundleResponse(t, rec, tc.status, tc.want)
 			// The VM stays reachable, so a raw request after release would count.
 			if got := vm.bundleHits.Load(); got != 1 {
 				t.Fatalf("VM bundle requests = %d, want only the kit fetch", got)
