@@ -173,14 +173,15 @@ func NewReverseProxy(
 		captureObs = capture.NopObserver{}
 	}
 	rp := &ReverseProxyHandler{
-		upstream:     upstream,
-		cfgPtr:       cfgPtr,
-		scPtr:        scPtr,
-		logger:       logger,
-		metrics:      m,
-		ks:           ks,
-		captureObs:   captureObs,
-		shieldEngine: shieldEngine,
+		sizeExemptScanBudget: sizeExemptScanBudget{responses: processResponses.Load()},
+		upstream:             upstream,
+		cfgPtr:               cfgPtr,
+		scPtr:                scPtr,
+		logger:               logger,
+		metrics:              m,
+		ks:                   ks,
+		captureObs:           captureObs,
+		shieldEngine:         shieldEngine,
 	}
 	// redactionRuntimePtr is attached via SetRedactionRuntimePtr after
 	// construction so NewReverseProxy stays under the 6-parameter rule.
@@ -1021,7 +1022,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	ctx = withCorrelation(ctx, correlation)
 	ctx = context.WithValue(ctx, ctxKeyReverseEnvelopeCfg, cfg)
 	ctx = context.WithValue(ctx, ctxKeyReverseScanner, sc)
-	responseReceiptState := &reverseResponseReceiptState{header: w.Header()}
+	responseReceiptState := &reverseResponseReceiptState{client: w, header: w.Header()}
+	defer responseReceiptState.memory.release()
 	ctx = context.WithValue(ctx, ctxKeyReverseResponseReceipt, responseReceiptState)
 	r = r.WithContext(ctx)
 	if cfg.ReverseProxy.Profile == config.ReverseProxyProfileSubmit && cfg.ReverseProxy.RequestTimeoutSeconds > 0 {
@@ -2827,6 +2829,8 @@ func reverseRequestContext(resp *http.Response) context.Context {
 // on the writer when ModifyResponse turns an upstream response into a block.
 // The buffered block receipt must replace it, or no receipt header may remain.
 type reverseResponseReceiptState struct {
+	memory responseLease
+	client http.ResponseWriter
 	header http.Header
 	// admissionReceiptID is the handle ServeHTTP put on the writer for the
 	// required admission receipt. httputil.ReverseProxy clears the writer's
@@ -3228,6 +3232,42 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 		return nil
 	}
 
+	memory := &responseLease{}
+	if responseReceiptState != nil {
+		memory = &responseReceiptState.memory
+	} else {
+		defer memory.release()
+	}
+	defer func() {
+		memory.finishScan()
+		if responseReceiptState != nil {
+			if paced, ok := memory.deliver(responseReceiptState.client, resp.Request, cfg).(*pacedWriter); ok {
+				resp.Body = &pacedBody{ReadCloser: resp.Body, before: paced.before, after: paced.after}
+			}
+		}
+	}()
+	refuseResponseMemory := func() {
+		rp.metrics.RecordReverseProxyRequest(resp.Request.Method, "503")
+		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionResponse, responseMemoryLayer)
+		actx := newHTTPAuditContext(reverseRequestContext(resp), rp.logger, httpAuditEvent{Method: resp.Request.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID})
+		rp.logger.LogBlocked(actx, responseMemoryLayer, responseMemoryReason)
+		emitReverseReceipt(receipt.EmitOpts{ActionID: actionID, Verdict: config.ActionBlock, Layer: responseMemoryLayer, Pattern: responseMemoryReason, Transport: "reverse", Method: resp.Request.Method, Target: targetURL, RequestID: requestID, Agent: agent})
+		replaceWithBlockReason(resp, responseMemoryReason, responseMemoryInfo(resp.Request.Method))
+		resp.StatusCode = http.StatusServiceUnavailable
+		resp.Status = "503 Service Unavailable"
+		recordReverseOutcome(resp.StatusCode, -1, responseMemoryLayer)
+	}
+	readBuffered := func(limit int64, scanned bool) ([]byte, error) {
+		read := rp.sizeExemptScanBudget.readUnscanned
+		if scanned {
+			read = rp.sizeExemptScanBudget.readResponse
+		}
+		body, err := read(resp.Request.Context(), resp, limit, cfg, memory)
+		if errors.Is(err, errResponseMemory) {
+			refuseResponseMemory()
+		}
+		return body, err
+	}
 	closeResponseAfterReadError := func() error {
 		_ = resp.Body.Close()
 		if cause := context.Cause(resp.Request.Context()); isNativeCapacityStop(cause) {
@@ -3340,9 +3380,26 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				maxRead = config.DefaultMaxImageBytes
 			}
 			// +1 so we can detect overrun via a single comparison
-			// instead of counting bytes during the read.
-			limited := io.LimitReader(resp.Body, maxRead+1)
-			body, err := io.ReadAll(limited)
+			// instead of counting bytes during the read. Only metadata
+			// stripping processes the bytes here, and it takes the scan
+			// charge itself. A body that turns out to be text takes its
+			// charge when it is read below.
+			body, err := readBuffered(maxRead, false)
+			var verdict MediaPolicyVerdict
+			if err == nil {
+				verdict = applyMediaPolicy(cfg, mediaCTForPolicy, body, mediaPolicyOptions{
+					host: resp.Request.URL.Hostname(),
+					beforeStrip: func() error {
+						if err = memory.scan(resp.Request.Context(), int64(len(body))); errors.Is(err, errResponseMemory) {
+							refuseResponseMemory()
+						}
+						return err
+					},
+				})
+			}
+			if errors.Is(err, errResponseMemory) {
+				return nil
+			}
 			if err != nil {
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
@@ -3375,7 +3432,6 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				return nil
 			}
 			oversize := int64(len(body)) > maxRead
-			verdict := applyMediaPolicy(cfg, mediaCTForPolicy, body, mediaPolicyOptions{host: resp.Request.URL.Hostname()})
 			verdict = refusePartialMediaRewrite(resp.StatusCode, verdict)
 			// If oversized, synthesize a block verdict with an
 			// explicit exposure payload so the exposure event still
@@ -3437,13 +3493,11 @@ func (rp *ReverseProxyHandler) modifyResponse(resp *http.Response) error {
 				// Returning here would forward instruction-bearing text without
 				// applying the operator's response policy.
 				if oversize {
-					resp.Body = readCloserWithClose{
-						Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
-						Closer: resp.Body,
-					}
+					resp.Body = keepBody(body, resp.Body)
 				} else {
 					_ = resp.Body.Close()
 					setBufferedReverseResponseBody(resp, body, cfg)
+					resp.Body = keepBody(body, nil)
 				}
 				// sc.ResponseScanningEnabled(), not the raw flag: generic MIME
 				// that sniffed as non-media is still text the core floor must
@@ -3511,8 +3565,10 @@ responseScanning:
 	if isBinaryMIME(mediaCT) && !isSVGResponse && mediaTypesAgree {
 		binaryOutcomeReason := mediaUnscannedOutcome
 		if cfg.FlightRecorder.RequireReceipts && cfg.ResponseScanning.Enabled && revRespSizeExempt {
-			limited := io.LimitReader(resp.Body, int64(responseBodyLimit)+1)
-			body, err := io.ReadAll(limited)
+			body, err := readBuffered(int64(responseBodyLimit), false)
+			if errors.Is(err, errResponseMemory) {
+				return nil
+			}
 			if err != nil {
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
@@ -3558,7 +3614,7 @@ responseScanning:
 					binaryOutcomeReason = "unscannable_passthrough"
 				}
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 			} else {
@@ -3779,8 +3835,10 @@ responseScanning:
 		// the response scanner's smaller compile-time ceiling.
 		maxBytes = cfg.BrowserShield.MaxShieldBytes
 	}
-	limited := io.LimitReader(resp.Body, int64(maxBytes)+1)
-	body, err := io.ReadAll(limited)
+	body, err := readBuffered(int64(maxBytes), true)
+	if errors.Is(err, errResponseMemory) {
+		return nil
+	}
 	if err != nil {
 		if err := closeResponseAfterReadError(); err != nil {
 			return err
@@ -3816,7 +3874,11 @@ responseScanning:
 	// requests) and ensures response scanning cannot be bypassed by size.
 	var structured *structuredResponseInspection
 	if len(body) > maxBytes && !shieldOnly && !structuredEncodingBlocked && !revRespSizeExempt {
-		full, inspection, release := rp.sizeExemptScanBudget.readStructuredResponse(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes))
+		full, inspection, release, admissionErr := rp.sizeExemptScanBudget.readStructuredAdmitted(resp.Request.Context(), body, resp.Body, cfg, int64(maxBytes), memory)
+		if errors.Is(admissionErr, errResponseMemory) {
+			refuseResponseMemory()
+			return nil
+		}
 		if inspection == nil && requestClientCanceled(resp.Request.Context()) {
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
@@ -3832,8 +3894,12 @@ responseScanning:
 	if structured == nil && len(body) > maxBytes && shieldOnly && revRespSizeExempt {
 		var scanFailure *sizeExemptResponseReadError
 		var releaseSizeExemptScan sizeExemptScanRelease
-		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readBoundedSizeExemptResponse(revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{})
+		body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 		if scanFailure != nil {
+			if errors.Is(scanFailure.Err, errResponseMemory) {
+				refuseResponseMemory()
+				return nil
+			}
 			if err := closeResponseAfterReadError(); err != nil {
 				return err
 			}
@@ -3867,10 +3933,17 @@ responseScanning:
 		if shieldOnly && cfg.BrowserShield.MaxShieldBytes > 0 {
 			// No response scanner, including the core floor, is active on this
 			// path, so Browser Shield alone owns its documented oversize action.
+			if err := memory.scan(resp.Request.Context(), int64(len(body))); err != nil {
+				if requestClientCanceled(resp.Request.Context()) {
+					return clientCanceledResponseRead()
+				}
+				refuseResponseMemory()
+				return nil
+			}
 			decision := applyShieldOversize(body, false, cfg.BrowserShield.MaxShieldBytes)
 			if !decision.shieldable {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 				rp.metrics.RecordReverseProxyRequest(resp.Request.Method, strconv.Itoa(resp.StatusCode))
@@ -3882,7 +3955,7 @@ responseScanning:
 			}
 			if cfg.BrowserShield.OversizeAction == config.ShieldOversizeScanHead {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(decision.body), resp.Body),
+					Reader: memory.passthrough(decision.body, resp.Body),
 					Closer: resp.Body,
 				}
 				delta := len(decision.body) - len(body)
@@ -3902,7 +3975,7 @@ responseScanning:
 				}
 			} else {
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(decision.body), resp.Body),
+					Reader: memory.passthrough(decision.body, resp.Body),
 					Closer: resp.Body,
 				}
 			}
@@ -3927,7 +4000,7 @@ responseScanning:
 					return nil
 				}
 				resp.Body = readCloserWithClose{
-					Reader: io.MultiReader(bytes.NewReader(body), resp.Body),
+					Reader: memory.passthrough(body, resp.Body),
 					Closer: resp.Body,
 				}
 				captureAgent := reverseCaptureAgent(resp.Request)
@@ -3951,8 +4024,12 @@ responseScanning:
 			}
 			var scanFailure *sizeExemptResponseReadError
 			var releaseSizeExemptScan sizeExemptScanRelease
-			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readBoundedSizeExemptResponse(revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{})
+			body, releaseSizeExemptScan, scanFailure = rp.sizeExemptScanBudget.readSizeExemptAdmitted(resp.Request.Context(), revHost, body, resp.Body, admittedScanLimit, cfg.ResponseScanning.SizeExemptScanMaxInflightBytes, sizeRemedies{}, memory)
 			if scanFailure != nil {
+				if errors.Is(scanFailure.Err, errResponseMemory) {
+					refuseResponseMemory()
+					return nil
+				}
 				if err := closeResponseAfterReadError(); err != nil {
 					return err
 				}

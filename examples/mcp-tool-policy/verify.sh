@@ -98,8 +98,8 @@ call_tool() {
 expect_allow() {
   local label="$1"
   local resp="$2"
-  if printf '%s' "$resp" | grep -q 'policy-decoy ok' \
-    && ! printf '%s' "$resp" | grep -q '"code": *-32002'; then
+  if grep -q 'policy-decoy ok' <<<"$resp" \
+    && ! grep -q '"code": *-32002' <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -111,7 +111,7 @@ expect_allow() {
 expect_deny() {
   local label="$1"
   local resp="$2"
-  if printf '%s' "$resp" | grep -qE '"code": *-32002|tool call policy'; then
+  if grep -qE '"code": *-32002|tool call policy' <<<"$resp"; then
     pass "$label"
   else
     fail "$label"
@@ -143,7 +143,7 @@ step "Test 2: initialize MCP proxy + decoy"
 start_proxy
 send_json '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05","capabilities":{},"clientInfo":{"name":"mcp-tool-policy-verify","version":"0"}}}'
 INIT_RESP="$(read_response 1 || true)"
-if printf '%s' "$INIT_RESP" | grep -q 'policy-decoy-demo\|protocolVersion\|"result"'; then
+if grep -q 'policy-decoy-demo\|protocolVersion\|"result"' <<<"$INIT_RESP"; then
   pass "initialize succeeded"
 else
   fail "initialize failed"

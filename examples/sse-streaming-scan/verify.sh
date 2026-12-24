@@ -174,8 +174,8 @@ pass "upstream + reverse proxy ready (reverse :${REVERSE_PORT})"
 # -- Test 3: clean stream -----------------------------------------------------
 step "Test 3: clean SSE events pass through"
 CLEAN_BODY="$(curl -sS --max-time 10 "http://127.0.0.1:${REVERSE_PORT}/clean" 2>/dev/null || true)"
-if printf '%s' "$CLEAN_BODY" | grep -q 'hello-token' \
-  && printf '%s' "$CLEAN_BODY" | grep -q 'world-token'; then
+if grep -q 'hello-token' <<<"$CLEAN_BODY" \
+  && grep -q 'world-token' <<<"$CLEAN_BODY"; then
   pass "clean stream delivered both events"
 else
   fail "clean stream missing expected tokens"
@@ -187,8 +187,8 @@ fi
 step "Test 4: injection event terminates stream"
 # Truncation closes the connection mid-transfer; curl may exit 18 — body is what matters.
 INJECT_BODY="$(curl -sS --max-time 10 "http://127.0.0.1:${REVERSE_PORT}/inject" 2>/dev/null || true)"
-if printf '%s' "$INJECT_BODY" | grep -q 'clean-prefix' \
-  && ! printf '%s' "$INJECT_BODY" | grep -q 'never reached'; then
+if grep -q 'clean-prefix' <<<"$INJECT_BODY" \
+  && ! grep -q 'never reached' <<<"$INJECT_BODY"; then
   pass "stream truncated before post-detection event"
 else
   fail "injection did not truncate stream as expected"

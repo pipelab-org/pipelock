@@ -632,7 +632,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		var runSession string
 		if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
 			if len(recPrivKey) != 0 {
-				if err := verifyPredecessorAEL(rec, startupVerification); err != nil {
+				if err := verifyPredecessorAEL(rec, startupVerification, opts.Stderr); err != nil {
 					s.cleanup()
 					return nil, err
 				}

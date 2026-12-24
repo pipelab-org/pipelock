@@ -139,7 +139,7 @@ func TestReceiptGroupCapacityClosesAfterAdmittedOutcomes(t *testing.T) {
 	if err := rec.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}); err != nil {
+	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); err != nil {
 		t.Fatalf("standalone check of grouped sessions: %v", err)
 	}
 	second, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true}, nil, key)
