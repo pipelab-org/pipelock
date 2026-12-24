@@ -118,6 +118,9 @@ health. An occupied port fails the run; randomness is not proof of availability
 or ownership. Missing, mismatched, ambiguous or truncated startup evidence also
 fails; an existing daemon's healthy endpoint cannot substitute for it.
 
+Keep `TMPDIR` short. Chromium puts a Unix socket under it and exits with `Socket
+path too long` otherwise; the message is in `browser.json`.
+
 ## Contained browser check
 
 `scripts/e2e/browser_repro/contained.py` answers one question on a real machine:
