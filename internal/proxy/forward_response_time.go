@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 // errForwardNoHeaders ends a request whose upstream sent no response headers
@@ -70,22 +71,46 @@ func lockdownOutcomeReason(ctx context.Context, reason string) string {
 	return reason
 }
 
+// sessionCuts remembers whether an airlock or session termination has cut a
+// request's sessions. It watches from admission, so a cut that lands while the
+// request is still being read or approved isn't lost.
+type sessionCuts struct {
+	scope    string
+	cut      chan struct{}
+	fire     func()
+	sessions []*SessionState
+	release  []func()
+}
+
+func newSessionCuts(scope string) *sessionCuts {
+	c := &sessionCuts{scope: scope, cut: make(chan struct{})}
+	c.fire = sync.OnceFunc(func() { close(c.cut) })
+	return c
+}
+
+// watch adds sessions it doesn't have yet. A watched session is also kept from
+// idle expiry, which would leave a later airlock on a different one.
+func (c *sessionCuts) watch(recorders ...session.Recorder) {
+	known := len(c.sessions)
+	c.sessions = retainAirlockSessions(c.sessions, recorders...)
+	for _, sess := range c.sessions[known:] {
+		c.release = append(c.release, sess.registerAirlockCancel(c.scope, c.fire))
+	}
+}
+
+func (c *sessionCuts) stop() {
+	for _, release := range c.release {
+		release()
+	}
+}
+
 // guardLongResponse calls stop once a response has run longer than limit and
-// the kill switch is active, or an airlock or session termination has cut the
-// session's connections since the request was sent, then or later. Shorter
-// responses finish under the checks made at admission. The caller calls the
-// returned func when the request is done.
-func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clientIP, scope string, sessions []*SessionState, stop context.CancelCauseFunc) func() {
+// the kill switch is active or its sessions have been cut, then or later.
+// Shorter responses finish under the checks made at admission. The caller calls
+// the returned func when the request is done.
+func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clientIP string, sessions *sessionCuts, stop context.CancelCauseFunc) func() {
 	if limit <= 0 {
 		return func() {}
-	}
-	// Registering now, not at the limit, also keeps idle expiry from dropping
-	// the sessions, which would leave a later airlock on a different one.
-	quarantined := make(chan struct{})
-	quarantine := sync.OnceFunc(func() { close(quarantined) })
-	release := make([]func(), 0, len(sessions)+1)
-	for _, sess := range sessions {
-		release = append(release, sess.registerAirlockCancel(scope, quarantine))
 	}
 	timer := time.AfterFunc(limit, func() {
 		if ctx.Err() != nil {
@@ -95,15 +120,10 @@ func (p *Proxy) guardLongResponse(ctx context.Context, limit time.Duration, clie
 			watchEgressKillSwitch(ctx, p.ks, clientIP, p.childForwardIdentity != nil, func() { stop(errConnectKillSwitch) })
 		}
 		select {
-		case <-quarantined:
+		case <-sessions.cut:
 			stop(errAirlockTerminated)
 		case <-ctx.Done():
 		}
 	})
-	release = append(release, func() { timer.Stop() })
-	return func() {
-		for _, f := range release {
-			f()
-		}
-	}
+	return func() { timer.Stop() }
 }

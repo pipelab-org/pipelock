@@ -138,6 +138,65 @@ func TestForwardLongResponseEndsOnLockdown(t *testing.T) {
 	}
 }
 
+// An operator who ends a session while its request is still uploading also ends
+// the long response that request goes on to get.
+func TestForwardLongResponseEndsAfterCutDuringUpload(t *testing.T) {
+	backend := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.Copy(io.Discard, r.Body)
+		tickHandler("text/event-stream", 1<<20)(w, r)
+	}))
+	t.Cleanup(backend.Close)
+	addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.FetchProxy.TimeoutSeconds = 1
+		cfg.SessionProfiling.Enabled = true
+		cfg.Airlock.Enabled = true
+	})
+	t.Cleanup(cleanup)
+
+	upload, feed := io.Pipe()
+	go func() {
+		defer func() { _ = feed.Close() }()
+		_, _ = io.WriteString(feed, "first half, ")
+		sm := p.sessionMgrPtr.Load()
+		watched := func() bool {
+			for _, s := range sm.Snapshot() {
+				sess := sm.GetOrCreate(s.Key)
+				sess.mu.Lock()
+				open := len(sess.airlockConnections)
+				sess.mu.Unlock()
+				if open > 0 {
+					return true
+				}
+			}
+			return false
+		}
+		for end := time.Now().Add(testwait.Deadline(5 * time.Second)); !watched() && time.Now().Before(end); {
+			runtime.Gosched()
+		}
+		for _, s := range sm.Snapshot() {
+			_, _, _ = sm.SnapshotAndResetIfResettable(s.Key)
+		}
+		_, _ = io.WriteString(feed, "second half")
+	}()
+	client := forwardProxyClient(t, addr, &http.Transport{})
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, backend.URL, upload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("Content-Type", "text/plain")
+	resp, err := client.Transport.RoundTrip(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	if _, err := readWithin(t, resp.Body); err == nil {
+		t.Fatal("stream ended as if complete")
+	}
+}
+
 // A session must survive idle expiry before the guard arms, or a later
 // airlock lands on a new session and misses the response.
 func TestLongResponseGuardKeepsSessionBeforeLimit(t *testing.T) {
@@ -146,9 +205,8 @@ func TestLongResponseGuardKeepsSessionBeforeLimit(t *testing.T) {
 	sm := NewSessionManager(cfg, nil, nil)
 	defer sm.Close()
 	sess := sm.GetOrCreate(testClientIP)
-	ctx, stop := context.WithCancelCause(t.Context())
-	defer stop(nil)
-	release := (&Proxy{}).guardLongResponse(ctx, time.Hour, testClientIP, "", []*SessionState{sess}, stop)
+	cuts := newSessionCuts("")
+	cuts.watch(sess)
 	idle := func() {
 		sess.mu.Lock()
 		defer sess.mu.Unlock()
@@ -159,7 +217,7 @@ func TestLongResponseGuardKeepsSessionBeforeLimit(t *testing.T) {
 	if sm.Len() != 1 {
 		t.Fatal("idle expiry dropped the session while its response was open")
 	}
-	release()
+	cuts.stop()
 	sm.cleanup()
 	if sm.Len() != 0 {
 		t.Fatal("a finished response kept its idle session")
@@ -186,10 +244,13 @@ func TestLongResponseGuardRemembersEarlyCut(t *testing.T) {
 			defer sm.Close()
 			sm.UpdateConfig(cfg, nil, &config.Airlock{Enabled: true})
 			sess := sm.GetOrCreate(testClientIP)
+			cuts := newSessionCuts("")
+			cuts.watch(sess)
+			t.Cleanup(cuts.stop)
 			guard := func(limit time.Duration) context.Context {
 				ctx, stop := context.WithCancelCause(t.Context())
 				t.Cleanup(func() { stop(nil) })
-				t.Cleanup((&Proxy{}).guardLongResponse(ctx, limit, testClientIP, "", []*SessionState{sess}, stop))
+				t.Cleanup((&Proxy{}).guardLongResponse(ctx, limit, testClientIP, cuts, stop))
 				return ctx
 			}
 			within, past := guard(time.Hour), guard(500*time.Millisecond)
