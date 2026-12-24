@@ -13,6 +13,7 @@ import (
 	"reflect"
 	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -553,24 +554,6 @@ func TestPlanCodexInstall_SkipsUnsupportedCodexState(t *testing.T) {
 			},
 		},
 		{
-			Name: "with-cwd",
-			Transport: codexMCPTransport{
-				Type:    "stdio",
-				Command: "/usr/bin/node",
-				Args:    []string{"server.js"},
-				CWD:     "/srv/mcp",
-			},
-		},
-		{
-			Name: "with-timeout",
-			Transport: codexMCPTransport{
-				Type:    "stdio",
-				Command: "/usr/bin/node",
-				Args:    []string{"server.js"},
-			},
-			StartupTimeoutSec: json.RawMessage(`15`),
-		},
-		{
 			Name: "with-unsafe-env",
 			Transport: codexMCPTransport{
 				Type:    "stdio",
@@ -594,6 +577,11 @@ func TestPlanCodexInstall_SkipsUnsupportedCodexState(t *testing.T) {
 				URL:            "https://api.example.com/mcp",
 				EnvHTTPHeaders: json.RawMessage(`{"Authorization":"MCP_TOKEN"}`),
 			},
+		},
+		{
+			Name:       "signed-in",
+			AuthStatus: codexSignedIn,
+			Transport:  codexMCPTransport{Type: "streamable_http", URL: "https://api.example.com/mcp"},
 		},
 	}
 
@@ -692,86 +680,13 @@ func TestPlanCodexRemove_MalformedWrapErrors(t *testing.T) {
 	}
 }
 
-func TestPlanCodexRemove_UnsupportedCodexStateErrors(t *testing.T) {
-	wrappedArgs := []string{"mcp", "proxy", "--", "node", "x.js"}
-	tests := []struct {
-		name       string
-		transport  codexMCPTransport
-		startupRaw json.RawMessage
-		toolRaw    json.RawMessage
-		errMatch   string
-	}{
-		{
-			name: "cwd",
-			transport: codexMCPTransport{
-				Type: "stdio", Command: pipelockBin, Args: wrappedArgs,
-				CWD: "/srv/mcp",
-			},
-			errMatch: "cwd cannot be preserved",
-		},
-		{
-			name: "unsafe env key",
-			transport: codexMCPTransport{
-				Type: "stdio", Command: pipelockBin, Args: wrappedArgs,
-				Env: map[string]string{"--config": "evil"},
-			},
-			errMatch: "unsafe env key",
-		},
-		{
-			name: "startup timeout",
-			transport: codexMCPTransport{
-				Type: "stdio", Command: pipelockBin, Args: wrappedArgs,
-			},
-			startupRaw: json.RawMessage(`30`),
-			errMatch:   "custom timeout",
-		},
-		{
-			name: "tool timeout",
-			transport: codexMCPTransport{
-				Type: "stdio", Command: pipelockBin, Args: wrappedArgs,
-			},
-			toolRaw:  json.RawMessage(`5`),
-			errMatch: "custom timeout",
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			servers := []codexMCPServer{{
-				Name:              "x",
-				Transport:         tt.transport,
-				StartupTimeoutSec: tt.startupRaw,
-				ToolTimeoutSec:    tt.toolRaw,
-			}}
-			_, err := planCodexRemove(servers)
-			if err == nil {
-				t.Fatalf("expected error, got nil")
-			}
-			if !strings.Contains(err.Error(), tt.errMatch) {
-				t.Errorf("error %q does not contain %q", err.Error(), tt.errMatch)
-			}
-		})
-	}
-}
-
-func TestPlanCodexRemove_DisabledServerErrors(t *testing.T) {
-	// A wrapped server flagged disabled in Codex's config must NOT be unwrapped
-	// blindly: codex mcp add re-adds as enabled, silently mutating state. The
-	// remove path errors with a clear reason rather than re-enabling.
-	servers := []codexMCPServer{{
-		Name:    "wrapped-disabled",
-		Enabled: codexBoolPtr(false),
-		Transport: codexMCPTransport{
-			Type:    "stdio",
-			Command: pipelockBin,
-			Args:    []string{"mcp", "proxy", "--", "node", "x.js"},
-		},
-	}}
-	_, err := planCodexRemove(servers)
-	if err == nil {
-		t.Fatalf("expected error, got nil")
-	}
-	if !strings.Contains(err.Error(), "server disabled") {
-		t.Errorf("error should explain disabled state: %v", err)
+func TestPlanCodexRemove_UnsafeEnvKeyErrors(t *testing.T) {
+	_, err := planCodexRemove([]codexMCPServer{{Name: "x", Transport: codexMCPTransport{
+		Type: "stdio", Command: pipelockBin, Args: []string{"mcp", "proxy", "--", "node", "x.js"},
+		Env: map[string]string{"--config": "evil"},
+	}}})
+	if err == nil || !strings.Contains(err.Error(), "unsafe env key") {
+		t.Errorf("got %v", err)
 	}
 }
 
@@ -941,23 +856,10 @@ func TestRunCodexInstall_RealInstall(t *testing.T) {
 		t.Errorf("expected 'wrapped demo' in output, got: %s", out.String())
 	}
 
-	logData, err := os.ReadFile(filepath.Clean(invokeLog))
-	if err != nil {
-		t.Fatalf("reading invoke log: %v", err)
-	}
-	logStr := string(logData)
-	if !strings.Contains(logStr, "mcp remove demo") {
-		t.Errorf("expected codex mcp remove in log, got: %s", logStr)
-	}
-	if !strings.Contains(logStr, "mcp add") {
-		t.Errorf("expected codex mcp add in log, got: %s", logStr)
-	}
-	if strings.Contains(logStr, "PORT=3000") {
-		t.Errorf("env value leaked to codex mcp add: %s", logStr)
-	}
+	assertCodexOnlyListed(t, invokeLog)
 	assertCodexEnvNames(t, "demo", []string{"PORT"})
-	if !strings.Contains(logStr, "--config "+installCfgPath) {
-		t.Errorf("expected --config %s passthrough in log, got: %s", installCfgPath, logStr)
+	if args := strings.Join(codexEntryArgs(t, "demo"), " "); args != "mcp proxy --config "+installCfgPath+" --env PORT -- /usr/bin/node server.js" {
+		t.Errorf("wrapped args = %s", args)
 	}
 }
 
@@ -1016,16 +918,10 @@ func TestRunCodexInstall_URLServer(t *testing.T) {
 	if !strings.Contains(out.String(), "wrapped remote") {
 		t.Errorf("expected 'wrapped remote' in output: %s", out.String())
 	}
-	logData, err := os.ReadFile(filepath.Clean(invokeLog))
-	if err != nil {
-		t.Fatalf("reading invoke log: %v", err)
-	}
-	logStr := string(logData)
-	if !strings.Contains(logStr, "mcp remove remote") {
-		t.Errorf("expected mcp remove for URL server: %s", logStr)
-	}
-	if !strings.Contains(logStr, "--upstream https://api.example.com/mcp") {
-		t.Errorf("expected --upstream in wrap args: %s", logStr)
+	assertCodexOnlyListed(t, invokeLog)
+	entry := codexEntry(t, "remote")
+	if _, ok := entry["url"]; ok || !strings.HasSuffix(strings.Join(codexEntryArgs(t, "remote"), " "), "--upstream https://api.example.com/mcp") {
+		t.Errorf("URL server not wrapped: %v", entry)
 	}
 }
 
@@ -1111,13 +1007,9 @@ func TestRunCodexRemove_URLServer(t *testing.T) {
 	if !strings.Contains(out.String(), "unwrapped wrappedURL") {
 		t.Errorf("expected unwrap line: %s", out.String())
 	}
-	logData, err := os.ReadFile(filepath.Clean(invokeLog))
-	if err != nil {
-		t.Fatalf("reading invoke log: %v", err)
-	}
-	logStr := string(logData)
-	if !strings.Contains(logStr, "mcp add wrappedURL --url https://api.example.com/mcp") {
-		t.Errorf("expected URL re-add: %s", logStr)
+	assertCodexOnlyListed(t, invokeLog)
+	if entry := codexEntry(t, "wrappedURL"); len(entry) != 1 || entry["url"] != "https://api.example.com/mcp" {
+		t.Errorf("URL server not restored: %v", entry)
 	}
 }
 
@@ -1200,106 +1092,11 @@ func TestRunCodexRemove_RoundTrip(t *testing.T) {
 		t.Errorf("expected unwrap line in output: %s", out.String())
 	}
 
-	logData, err := os.ReadFile(filepath.Clean(invokeLog))
-	if err != nil {
-		t.Fatalf("reading invoke log: %v", err)
-	}
-	logStr := string(logData)
-	if !strings.Contains(logStr, "mcp remove wrapped") {
-		t.Errorf("expected mcp remove in log: %s", logStr)
-	}
-	if !strings.Contains(logStr, "mcp add") || !strings.Contains(logStr, "/usr/bin/bun") {
-		t.Errorf("expected mcp add with original command: %s", logStr)
-	}
-	if !strings.Contains(logStr, "x.ts") {
-		t.Errorf("expected original args preserved: %s", logStr)
-	}
-	if strings.Contains(logStr, "TOKEN=abc") {
-		t.Errorf("env value leaked: %s", logStr)
+	assertCodexOnlyListed(t, invokeLog)
+	if entry := codexEntry(t, "wrapped"); entry["command"] != "/usr/bin/bun" || !slices.Equal(codexEntryArgs(t, "wrapped"), []string{"x.ts"}) {
+		t.Errorf("original command not restored: %v", entry)
 	}
 	assertCodexEnvNames(t, "wrapped", []string{"TOKEN"})
-}
-
-// rollbackFakeCodex returns a codex binary that simulates a failed wrap-add
-// followed by a succeeding rollback-add. It detects the wrap by checking
-// whether the add line contains "pipelock" (i.e. is wrapping a server
-// through pipelock) and rejects only that. Other adds (the rollback) succeed.
-// Each invocation is appended to invokeLog for assertion.
-func rollbackFakeCodex(t *testing.T, listJSON string) (binPath, invokeLog string) {
-	t.Helper()
-	if runtime.GOOS == osWindows {
-		t.Skip("rollbackFakeCodex shell helper not supported on Windows")
-	}
-	seedCodexTestConfig(t, listJSON)
-	dir := t.TempDir()
-	binPath = filepath.Join(dir, "codex")
-	invokeLog = filepath.Join(dir, "invocations.log")
-	listFile := filepath.Join(dir, "list.json")
-	if err := os.WriteFile(listFile, []byte(listJSON), 0o600); err != nil {
-		t.Fatalf("writing list.json: %v", err)
-	}
-	script := fmt.Sprintf(`#!/bin/sh
-echo "$@" >> %q
-case "$1 $2" in
-"mcp list")
-  cat %q
-  exit 0
-  ;;
-"mcp remove")
-  exit 0
-  ;;
-"mcp add")
-  # Reject only the wrap-add (args contain "mcp proxy" after the "--"
-  # separator, the canonical pipelock wrap shape). Accept the rollback-add
-  # which re-registers the original command.
-  if echo "$@" | grep -q "mcp proxy"; then
-    echo "Error: synthetic wrap-add failure" >&2
-    exit 1
-  fi
-  exit 0
-  ;;
-esac
-exit 0
-`, invokeLog, listFile)
-	writeShellScript(t, binPath, script)
-	return binPath, invokeLog
-}
-
-// failingFakeCodex returns a codex binary that succeeds on `mcp list --json`
-// but fails on every other call (used to exercise add/remove error paths).
-func failingFakeCodex(t *testing.T, listJSON string) string {
-	t.Helper()
-	if runtime.GOOS == osWindows {
-		t.Skip("failingFakeCodex shell helper not supported on Windows")
-	}
-	seedCodexTestConfig(t, listJSON)
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "codex")
-	listFile := filepath.Join(dir, "list.json")
-	if err := os.WriteFile(listFile, []byte(listJSON), 0o600); err != nil {
-		t.Fatalf("writing list.json: %v", err)
-	}
-	// mcp remove returns "not found" (which codexMCPRemoveBestEffort treats as
-	// success), so the install/remove path proceeds to mcp add. mcp add fails
-	// with a generic synthetic failure, which then triggers the rollback path
-	// which ALSO fails (same script). Tests use this to exercise the
-	// "rollback also failed" branch.
-	script := fmt.Sprintf(`#!/bin/sh
-case "$1 $2" in
-"mcp list")
-  cat %q
-  exit 0
-  ;;
-"mcp remove")
-  echo "Error: server not found" >&2
-  exit 1
-  ;;
-esac
-echo "Error: synthetic failure" >&2
-exit 1
-`, listFile)
-	writeShellScript(t, bin, script)
-	return bin
 }
 
 // alwaysFailingCodex fails on every call (used to exercise `codex mcp list`
@@ -1342,194 +1139,6 @@ func TestRunCodexRemove_MCPListFails(t *testing.T) {
 	if err := root.ExecuteContext(context.Background()); err == nil {
 		t.Fatalf("expected error from failing mcp list, got nil")
 	}
-}
-
-func TestRunCodexInstall_AddFailsRollsBackToOriginal(t *testing.T) {
-	// Wrap-add fails; rollback re-adds the original stdio server. The user
-	// should see the failure but be told the rollback succeeded so they know
-	// the server is still functional in its original (unwrapped) form.
-	listJSON := `[{
-		"name": "demo",
-		"enabled": true,
-		"transport": {"type": "stdio", "command": "/usr/bin/node", "args": ["server.js"], "env": {"PORT": "3000"}}
-	}]`
-	codexBin, invokeLog := rollbackFakeCodex(t, listJSON)
-
-	root := newCodexTestRoot()
-	root.SetArgs([]string{"codex", "install", "--codex-path", codexBin})
-	var out bytes.Buffer
-	root.SetOut(&out)
-	root.SetErr(&out)
-	err := root.ExecuteContext(context.Background())
-	if err == nil {
-		t.Fatalf("expected error from failed wrap-add, got nil")
-	}
-	if !strings.Contains(err.Error(), "rolled back") {
-		t.Errorf("error should mention successful rollback, got: %v", err)
-	}
-
-	logData, readErr := os.ReadFile(filepath.Clean(invokeLog))
-	if readErr != nil {
-		t.Fatalf("reading invoke log: %v", readErr)
-	}
-	logStr := string(logData)
-	// Expect: 1 list, 1 remove, 1 wrap-add (fails), 1 rollback-add (succeeds with original cmd).
-	if strings.Count(logStr, "mcp add") != 2 {
-		t.Errorf("expected exactly 2 mcp add invocations (wrap + rollback), got log: %s", logStr)
-	}
-	if !strings.Contains(logStr, "/usr/bin/node") {
-		t.Errorf("rollback should re-add original /usr/bin/node command, got: %s", logStr)
-	}
-	if strings.Contains(logStr, "PORT=3000") {
-		t.Errorf("rollback leaked original env: %s", logStr)
-	}
-	assertCodexEnvNames(t, "demo", []string{"PORT"})
-}
-
-func TestRunCodexInstall_AddFailsAndRollbackFails(t *testing.T) {
-	// failingFakeCodex fails on every non-list call, so both the wrap-add AND
-	// the rollback-add will fail. The error should explicitly tell the user
-	// the rollback failed and to verify with `codex mcp list`.
-	listJSON := `[{
-		"name": "demo",
-		"enabled": true,
-		"transport": {"type": "stdio", "command": "/usr/bin/node", "args": ["x.js"]}
-	}]`
-	codexBin := failingFakeCodex(t, listJSON)
-	root := newCodexTestRoot()
-	root.SetArgs([]string{"codex", "install", "--codex-path", codexBin})
-	var out bytes.Buffer
-	root.SetOut(&out)
-	root.SetErr(&out)
-	err := root.ExecuteContext(context.Background())
-	if err == nil {
-		t.Fatalf("expected error from failing mcp add, got nil")
-	}
-	if !strings.Contains(err.Error(), "wrapping") || !strings.Contains(err.Error(), "demo") {
-		t.Errorf("error should reference wrap target: %v", err)
-	}
-	if !strings.Contains(err.Error(), "rollback also failed") {
-		t.Errorf("error should report rollback failure, got: %v", err)
-	}
-	if !strings.Contains(err.Error(), "codex mcp list") {
-		t.Errorf("error should tell operator to verify with codex mcp list, got: %v", err)
-	}
-}
-
-func TestRunCodexRemove_AddFailsRollsBackToWrapped(t *testing.T) {
-	// Unwrap-add fails; rollback re-adds the wrapped (original input) server.
-	// rollbackFakeCodex succeeds on rollback because the rollback-add args
-	// contain "pipelock" (the wrap), which our fake script accepts since it
-	// only fails when "pipelock" is in args. We invert: use a fake that
-	// fails when "pipelock" is NOT in args (i.e. fails the unwrap).
-	if runtime.GOOS == osWindows {
-		t.Skip("shell helper not supported on Windows")
-	}
-	listJSON := `[{
-		"name": "wrapped",
-		"enabled": true,
-		"transport": {
-			"type": "stdio",
-			"command": "/usr/local/bin/pipelock",
-			"args": ["mcp", "proxy", "--", "/usr/bin/node", "server.js"],
-			"env": {"PORT": "3000"}
-		}
-	}]`
-	seedCodexTestConfig(t, listJSON)
-	dir := t.TempDir()
-	codexBin := filepath.Join(dir, "codex")
-	invokeLog := filepath.Join(dir, "invocations.log")
-	listFile := filepath.Join(dir, "list.json")
-	if err := os.WriteFile(listFile, []byte(listJSON), 0o600); err != nil {
-		t.Fatalf("writing list.json: %v", err)
-	}
-	// Script: list/remove succeed, mcp add SUCCEEDS only when args contain
-	// "pipelock" (the rollback re-adds the wrapped form, which contains
-	// "pipelock" in its command). Unwrap-add (no "pipelock") fails.
-	script := fmt.Sprintf(`#!/bin/sh
-echo "$@" >> %q
-case "$1 $2" in
-"mcp list") cat %q; exit 0 ;;
-"mcp remove") exit 0 ;;
-"mcp add")
-  if echo "$@" | grep -q "pipelock"; then exit 0; fi
-  echo "Error: synthetic unwrap-add failure" >&2
-  exit 1
-  ;;
-esac
-exit 0
-`, invokeLog, listFile)
-	writeShellScript(t, codexBin, script)
-
-	root := newCodexTestRoot()
-	root.SetArgs([]string{"codex", "remove", "--codex-path", codexBin})
-	var out bytes.Buffer
-	root.SetOut(&out)
-	root.SetErr(&out)
-	err := root.ExecuteContext(context.Background())
-	if err == nil {
-		t.Fatalf("expected error from failed unwrap-add, got nil")
-	}
-	if !strings.Contains(err.Error(), "rolled back") {
-		t.Errorf("error should mention successful rollback, got: %v", err)
-	}
-	logData, readErr := os.ReadFile(filepath.Clean(invokeLog))
-	if readErr != nil {
-		t.Fatalf("reading invoke log: %v", readErr)
-	}
-	logStr := string(logData)
-	if strings.Count(logStr, "mcp add") != 2 {
-		t.Errorf("expected exactly 2 mcp add invocations (unwrap + rollback), got log: %s", logStr)
-	}
-}
-
-func TestRunCodexRemove_AddFails(t *testing.T) {
-	listJSON := `[{
-		"name": "wrappedURL",
-		"enabled": true,
-		"transport": {
-			"type": "stdio",
-			"command": "/usr/local/bin/pipelock",
-			"args": ["mcp", "proxy", "--upstream", "https://api.example.com/mcp"]
-		}
-	}]`
-	codexBin := failingFakeCodex(t, listJSON)
-
-	root := newCodexTestRoot()
-	root.SetArgs([]string{"codex", "remove", "--codex-path", codexBin})
-	var out bytes.Buffer
-	root.SetOut(&out)
-	root.SetErr(&out)
-	if err := root.ExecuteContext(context.Background()); err == nil {
-		t.Fatalf("expected error from failing mcp add (URL), got nil")
-	}
-}
-
-func TestCodexMCPRemoveBestEffort(t *testing.T) {
-	t.Run("not found is success", func(t *testing.T) {
-		tmp := t.TempDir()
-		bin := filepath.Join(tmp, "codex")
-		writeShellScript(t, bin, `#!/bin/sh
-echo "Error: server 'foo' not found" >&2
-exit 1
-`)
-		if err := codexMCPRemoveBestEffort(context.Background(), bin, "foo"); err != nil {
-			t.Errorf("expected 'not found' to be treated as success, got: %v", err)
-		}
-	})
-
-	t.Run("other error propagates", func(t *testing.T) {
-		tmp := t.TempDir()
-		bin := filepath.Join(tmp, "codex")
-		writeShellScript(t, bin, `#!/bin/sh
-echo "Error: permission denied" >&2
-exit 1
-`)
-		err := codexMCPRemoveBestEffort(context.Background(), bin, "foo")
-		if err == nil {
-			t.Errorf("expected error, got nil")
-		}
-	})
 }
 
 func TestCopyStringMap(t *testing.T) {

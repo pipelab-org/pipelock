@@ -8,10 +8,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
-	"sort"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -108,6 +110,7 @@ func validateCodexEnv(transport codexMCPTransport) error {
 	return nil
 }
 
+// codexConfigPath follows Codex: CODEX_HOME may be relative or a link.
 func codexConfigPath() (string, error) {
 	home := os.Getenv("CODEX_HOME")
 	if home == "" {
@@ -117,33 +120,142 @@ func codexConfigPath() (string, error) {
 		}
 		home = filepath.Join(userHome, ".codex")
 	}
-	if !filepath.IsAbs(home) {
-		return "", errors.New("CODEX_HOME must be an absolute path")
+	home, err := filepath.EvalSymlinks(home)
+	if err != nil {
+		return "", fmt.Errorf("finding Codex home: %w", err)
+	}
+	home, err = filepath.Abs(home)
+	if err != nil {
+		return "", fmt.Errorf("finding Codex home: %w", err)
 	}
 	return filepath.Join(home, "config.toml"), nil
 }
 
-func readCodexConfig() (string, map[string]any, error) {
+// codexConfig is the user's config.toml, with server entries edited in place.
+type codexConfig struct {
+	path     string
+	data     []byte
+	document map[string]any
+	changed  bool
+}
+
+// readCodexConfig returns an empty config when there is no file: any servers
+// Codex listed then come from somewhere this installer doesn't edit.
+func readCodexConfig() (*codexConfig, error) {
 	path, err := codexConfigPath()
+	if errors.Is(err, os.ErrNotExist) {
+		return &codexConfig{}, nil
+	}
 	if err != nil {
-		return "", nil, err
+		return nil, err
 	}
 	data, err := os.ReadFile(filepath.Clean(path))
+	if errors.Is(err, os.ErrNotExist) {
+		return &codexConfig{}, nil
+	}
 	if err != nil {
-		return "", nil, fmt.Errorf("reading Codex config: %w", err)
+		return nil, fmt.Errorf("reading Codex config: %w", err)
 	}
 	// Codex writes through a symlinked config.toml; replacing the link with a
 	// regular file would detach it from the operator's managed copy.
 	path, err = filepath.EvalSymlinks(path)
 	if err != nil {
-		return "", nil, fmt.Errorf("resolving Codex config: %w", err)
+		return nil, fmt.Errorf("resolving Codex config: %w", err)
 	}
-	var document map[string]any
-	if _, err := toml.Decode(string(data), &document); err != nil {
+	config := &codexConfig{path: path, data: data}
+	if _, err := toml.Decode(string(data), &config.document); err != nil {
 		// TOML errors can quote a line containing credentials.
-		return "", nil, errors.New("cannot parse Codex config; repair config.toml before retrying (parser details withheld to protect environment values)")
+		return nil, errors.New("cannot parse Codex config; repair config.toml before retrying (parser details withheld to protect environment values)")
 	}
-	return path, document, nil
+	return config, nil
+}
+
+func (c *codexConfig) server(name string) map[string]any {
+	servers, _ := c.document["mcp_servers"].(map[string]any)
+	server, _ := servers[name].(map[string]any)
+	return server
+}
+
+// codexURLOnlySettings are the entry settings for a remote server's own sign-in
+// and headers. Codex refuses to load its whole config if any except scopes is on
+// a server with a command, even an empty one.
+var codexURLOnlySettings = []string{"auth", "oauth", "oauth_resource", "scopes", "bearer_token_env_var", "http_headers", "env_http_headers", "http_headers_helper"}
+
+// unwritableReason says why an entry can't be edited in place, or "". listed is
+// how Codex reported the server.
+func (c *codexConfig) unwritableReason(name string, listed codexMCPTransport) string {
+	server := c.server(name)
+	if server == nil {
+		return "not in your config.toml, so its settings come from somewhere else, such as a project's .codex/config.toml; change it there"
+	}
+	var args []string
+	items, _ := server["args"].([]any)
+	for _, item := range items {
+		arg, _ := item.(string)
+		args = append(args, arg)
+	}
+	command, _ := server["command"].(string)
+	url, _ := server["url"].(string)
+	if command != listed.Command || url != listed.URL || !slices.Equal(args, listed.Args) {
+		return "config.toml doesn't match what Codex lists for it; another Codex config file may override it, or it just changed"
+	}
+	for _, key := range codexURLOnlySettings {
+		if _, ok := server[key]; ok && url != "" {
+			return fmt.Sprintf("%s is part of its own sign-in or headers, which a wrapped server can't use; its MCP traffic isn't scanned", key)
+		}
+	}
+	return ""
+}
+
+// replace changes how a server is reached and leaves the rest of its entry, such
+// as tool limits and approval modes. Environment values become names.
+func (c *codexConfig) replace(name string, transport codexMCPTransport) error {
+	server := c.server(name)
+	if _, ok := server["cwd"]; ok && transport.URL != "" {
+		return errors.New("cwd is set, and Codex doesn't allow that on a URL server; remove it from config.toml first")
+	}
+	env, err := codexEnvKeys(transport)
+	if err != nil {
+		return err
+	}
+	for _, key := range []string{"url", "command", "args", "env", "env_vars"} {
+		delete(server, key)
+	}
+	c.changed = true
+	if transport.URL != "" {
+		server["url"] = transport.URL
+		return nil
+	}
+	server["command"] = transport.Command
+	if len(transport.Args) > 0 {
+		server["args"] = transport.Args
+	}
+	// The vendor config reference defines env_vars:
+	// https://developers.openai.com/codex/config-reference/#config-toml
+	if len(env) > 0 {
+		server["env_vars"] = slices.Sorted(maps.Keys(env))
+	}
+	return nil
+}
+
+// save writes the changed file in one step, so a failure leaves the old one.
+func (c *codexConfig) save(out io.Writer, dryRun bool) error {
+	if !c.changed {
+		return nil
+	}
+	output, err := encodeCodexConfig(c.document)
+	if err != nil || dryRun {
+		return err
+	}
+	// Comments don't survive the rewrite. Later runs find none, so the copy with
+	// them isn't replaced.
+	if bytes.Contains(c.data, []byte("#")) {
+		if err := writeInstallerBackup(c.path, c.data); err != nil {
+			return err
+		}
+		_, _ = fmt.Fprintf(out, "Saved your config with its comments as %s.bak\n", c.path)
+	}
+	return vscodeAtomicWrite(c.path, output, filepath.Dir(c.path))
 }
 
 // encodeCodexConfig re-encodes the whole document and refuses unless decoding
@@ -151,12 +263,12 @@ func readCodexConfig() (string, map[string]any, error) {
 func encodeCodexConfig(document map[string]any) ([]byte, error) {
 	var output bytes.Buffer
 	if err := toml.NewEncoder(&output).Encode(preserveTOMLLocalTimes(document)); err != nil {
-		return nil, errors.New("cannot encode Codex config for name-only environment forwarding")
+		return nil, errors.New("cannot encode Codex config")
 	}
 	var reparsed map[string]any
 	if _, err := toml.Decode(output.String(), &reparsed); err != nil ||
 		!reflect.DeepEqual(canonicalTOML(document), canonicalTOML(reparsed)) {
-		return nil, errors.New("cannot rewrite Codex config without changing other settings; add env_vars to the server entry manually")
+		return nil, errors.New("cannot rewrite Codex config without changing other settings; edit the server entry manually")
 	}
 	return output.Bytes(), nil
 }
@@ -240,61 +352,6 @@ func canonicalTOML(value any) any {
 		return out
 	}
 	return value
-}
-
-// persistCodexEnvNames updates the entry written by `codex mcp add`. The CLI
-// has no name-only stdio flag; the vendor config reference defines env_vars:
-// https://developers.openai.com/codex/config-reference/#config-toml
-// Reuse the installers' private atomic writer rather than passing values in
-// argv. Unrelated TOML data is retained, but comments/formatting are normalized.
-func persistCodexEnvNames(name string, transport codexMCPTransport) error {
-	env, err := codexEnvKeys(transport)
-	if err != nil {
-		return err
-	}
-	if len(env) == 0 {
-		return nil
-	}
-	path, document, err := readCodexConfig()
-	if err != nil {
-		return err
-	}
-	servers, ok := document["mcp_servers"].(map[string]any)
-	if !ok {
-		return errors.New("no mcp_servers table in Codex config after registration")
-	}
-	server, ok := servers[name].(map[string]any)
-	if !ok {
-		return fmt.Errorf("no server %q in Codex config after registration", name)
-	}
-	keys := make([]string, 0, len(env))
-	for key := range env {
-		keys = append(keys, key)
-	}
-	sort.Strings(keys)
-	delete(server, "env")
-	server["env_vars"] = keys
-	output, err := encodeCodexConfig(document)
-	if err != nil {
-		return err
-	}
-	return vscodeAtomicWrite(path, output, filepath.Dir(path))
-}
-
-// preflightCodexEnv verifies all value-bearing prerequisites before mutation.
-func preflightCodexEnv(transport codexMCPTransport) error {
-	if err := validateCodexEnv(transport); err != nil {
-		return err
-	}
-	if len(transport.Env)+len(transport.EnvVars) > 0 {
-		_, document, err := readCodexConfig()
-		if err != nil {
-			return err
-		}
-		_, err = encodeCodexConfig(document)
-		return err
-	}
-	return nil
 }
 
 // validateCodexForwarding joins the runtime's policy without copying its lists.

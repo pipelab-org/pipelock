@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/exec"
@@ -20,47 +21,25 @@ import (
 	"github.com/BurntSushi/toml"
 )
 
-func TestCodexEnvironmentNeverInArgv(t *testing.T) {
-	for _, rollback := range []bool{false, true} {
-		name := "add"
-		if rollback {
-			name = "rollback"
-		}
-		t.Run(name, func(t *testing.T) {
-			value := "sk-" + strings.Repeat("synthetic", 5)
-			t.Setenv("EXAMPLE_TOKEN", value)
-			bin, log := fakeCodex(t, "[]")
-			writeShellScript(t, bin, fmt.Sprintf("#!/bin/sh\nprintf '%%s\\000' \"$@\" >> %q\n", log))
-			path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
-			if err := os.WriteFile(path, []byte("[mcp_servers.example]\ncommand = 'node'\n"), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			original := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{"EXAMPLE_TOKEN": value}}
-			var err error
-			if rollback {
-				err = rollbackCodexAdd(t.Context(), bin, "example", original)
-			} else {
-				err = codexReplaceServer(t.Context(), bin, "example", codexMCPTransport{Command: "pipelock", Args: wrapCodexArgs("node", nil, original.Env, ""), Env: original.Env}, original)
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			data, err := os.ReadFile(filepath.Clean(log))
-			if err != nil {
-				t.Fatal(err)
-			}
-			if strings.Contains(string(data), value) {
-				t.Error("configured value appeared in captured subprocess argv")
-			}
-			if !strings.Contains(string(data), "mcp\x00add") {
-				t.Error("positive control: no add invocation captured")
-			}
-			if !rollback && !strings.Contains(string(data), "--env\x00EXAMPLE_TOKEN") {
-				t.Error("inner wrapper did not forward the name")
-			}
-			assertCodexEnvNames(t, "example", []string{"EXAMPLE_TOKEN"})
-		})
+func TestCodexEnvironmentValueNotWrittenOrShown(t *testing.T) {
+	value := "sk-" + strings.Repeat("synthetic", 5)
+	bin, log := fakeCodex(t, fmt.Sprintf(`[{"name":"example","transport":{"type":"stdio","command":"node","env":{"EXAMPLE_TOKEN":%q}}}]`, value))
+	output, err := executeCodexRepair(t, bin, "install")
+	if err != nil {
+		t.Fatal(err)
 	}
+	config, err := os.ReadFile(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(config)+output, value) {
+		t.Error("the configured value stayed in the config or was printed")
+	}
+	if args := strings.Join(codexEntryArgs(t, "example"), " "); !strings.Contains(args, "--env EXAMPLE_TOKEN -- node") {
+		t.Errorf("wrapper did not forward the name: %s", args)
+	}
+	assertCodexEnvNames(t, "example", []string{"EXAMPLE_TOKEN"})
+	assertCodexOnlyListed(t, log)
 }
 
 // All fixture literals are synthetic. Never consult the developer's Codex home.
@@ -73,7 +52,11 @@ func seedCodexTestConfig(t *testing.T, listJSON string) {
 	}
 	entries := make(map[string]any)
 	for _, server := range servers {
-		entries[server.Name] = map[string]any{"command": server.Transport.Command, "args": server.Transport.Args}
+		entry := map[string]any{"command": server.Transport.Command, "args": server.Transport.Args}
+		if server.Transport.URL != "" {
+			entry = map[string]any{"url": server.Transport.URL}
+		}
+		entries[server.Name] = entry
 		for key, value := range server.Transport.Env {
 			if key != "" && !strings.ContainsAny(key, "=\x00") {
 				t.Setenv(key, value)
@@ -86,6 +69,37 @@ func seedCodexTestConfig(t *testing.T, listJSON string) {
 	}
 	if err := os.WriteFile(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"), output.Bytes(), 0o600); err != nil {
 		t.Fatal(err)
+	}
+}
+
+// codexEntry reads one server's entry back from the config on disk.
+func codexEntry(t *testing.T, name string) map[string]any {
+	t.Helper()
+	var document struct {
+		Servers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if _, err := toml.DecodeFile(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"), &document); err != nil {
+		t.Fatal(err)
+	}
+	return document.Servers[name]
+}
+
+func codexEntryArgs(t *testing.T, name string) []string {
+	t.Helper()
+	var args []string
+	items, _ := codexEntry(t, name)["args"].([]any)
+	for _, item := range items {
+		args = append(args, item.(string))
+	}
+	return args
+}
+
+// assertCodexOnlyListed fails if setup ran any codex command except mcp list,
+// which fakeCodex doesn't log.
+func assertCodexOnlyListed(t *testing.T, log string) {
+	t.Helper()
+	if data, err := os.ReadFile(filepath.Clean(log)); err == nil && len(data) > 0 {
+		t.Errorf("setup changed servers through the Codex CLI: %q", data)
 	}
 }
 
@@ -121,28 +135,22 @@ func TestCodexEnvironmentRefusalBeforeMutation(t *testing.T) {
 		{"missing", ""}, {"mismatched", "another-value"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			bin, log := fakeCodex(t, "[]")
 			const key = "EXAMPLE_TOKEN"
 			value := "sk-" + strings.Repeat("synthetic", 5)
+			bin, _ := fakeCodex(t, fmt.Sprintf(`[{"name":"example","transport":{"type":"stdio","command":"node","env":{%q:%q}}}]`, key, value))
+			before := codexEntry(t, "example")
 			t.Setenv(key, tc.inherited)
 			if tc.name == "missing" {
 				if err := os.Unsetenv(key); err != nil {
 					t.Fatal(err)
 				}
 			}
-			transport := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{key: value}}
-			err := codexReplaceServer(t.Context(), bin, "example", transport, transport)
+			_, err := executeCodexRepair(t, bin, "install")
 			if err == nil || !strings.Contains(err.Error(), key) || !strings.Contains(err.Error(), "export") || strings.Contains(err.Error(), value) {
 				t.Fatalf("expected refusal naming only key and remedy, got %v", err)
 			}
-			if data, _ := os.ReadFile(filepath.Clean(log)); len(data) != 0 {
-				t.Fatal("refusal spawned a mutating command")
-			}
-			if err := rollbackCodexAdd(t.Context(), bin, "example", transport); err == nil {
-				t.Fatal("rollback accepted unavailable value")
-			}
-			if data, _ := os.ReadFile(filepath.Clean(log)); len(data) != 0 {
-				t.Fatal("rollback refusal spawned a command")
+			if !reflect.DeepEqual(before, codexEntry(t, "example")) {
+				t.Fatal("refusal changed the server")
 			}
 		})
 	}
@@ -167,92 +175,115 @@ func TestCodexEnvironmentMalformedNames(t *testing.T) {
 }
 
 func TestCodexEnvironmentWhitelistLifecycle(t *testing.T) {
-	bin, log := fakeCodex(t, `[{"name":"example","transport":{"command":"node"}}]`)
-	t.Setenv("EXAMPLE_EMPTY", "")
-	original := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{"EXAMPLE_EMPTY": ""}, EnvVars: []string{"EXAMPLE_NAME", "EXAMPLE_EMPTY", "EXAMPLE_NAME"}}
-	plans, err := planCodexInstall([]codexMCPServer{{Name: "example", Transport: original}}, pipelockBin, "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(plans) != 1 || plans[0].Action != codexActionWrapStdio {
-		t.Fatal("name-only server skipped")
-	}
-	wrapped := codexMCPTransport{Type: codexTransportStdio, Command: pipelockBin, Args: plans[0].NewArgs, Env: plans[0].Env, EnvVars: plans[0].EnvVars}
-	if err := codexReplaceServer(t.Context(), bin, "example", wrapped, original); err != nil {
+	bin, _ := fakeCodex(t, `[{"name":"example","transport":{"type":"stdio","command":"node","env":{"EXAMPLE_EMPTY":""},"env_vars":["EXAMPLE_NAME","EXAMPLE_EMPTY","EXAMPLE_NAME"]}}]`)
+	if _, err := executeCodexRepair(t, bin, "install"); err != nil {
 		t.Fatal(err)
 	}
 	want := []string{"EXAMPLE_EMPTY", "EXAMPLE_NAME"}
 	assertCodexEnvNames(t, "example", want)
-	data, err := os.ReadFile(filepath.Clean(log))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !strings.Contains(string(data), "--env EXAMPLE_EMPTY --env EXAMPLE_NAME -- node") {
-		t.Fatal("whitelist not passed to inner proxy")
+	if args := strings.Join(codexEntryArgs(t, "example"), " "); !strings.Contains(args, "--env EXAMPLE_EMPTY --env EXAMPLE_NAME -- node") {
+		t.Fatalf("whitelist not passed to inner proxy: %s", args)
 	}
 	// Codex now reports only names; remove must retain them too.
-	wrapped.Env = nil
-	wrapped.EnvVars = want
-	removed, err := planCodexRemove([]codexMCPServer{{Name: "example", Transport: wrapped}})
+	wrapped, err := json.Marshal([]codexMCPServer{{Name: "example", Transport: codexMCPTransport{
+		Type: codexTransportStdio, Command: codexEntry(t, "example")["command"].(string), Args: codexEntryArgs(t, "example"), EnvVars: want,
+	}}})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(removed) != 1 || removed[0].Action != codexActionUnwrapStdio {
-		t.Fatal("name-only server could not be removed")
-	}
-	replacement := codexMCPTransport{Type: codexTransportStdio, Command: removed[0].NewCmd, Args: removed[0].NewArgs, EnvVars: removed[0].EnvVars}
-	if err := codexReplaceServer(t.Context(), bin, "example", replacement, wrapped); err != nil {
+	if err := os.WriteFile(filepath.Join(filepath.Dir(bin), "list.json"), wrapped, 0o600); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := executeCodexRepair(t, bin, "remove"); err != nil {
+		t.Fatal(err)
+	}
+	if entry := codexEntry(t, "example"); entry["command"] != "node" || len(codexEntryArgs(t, "example")) != 0 {
+		t.Fatalf("original command not restored: %v", entry)
 	}
 	assertCodexEnvNames(t, "example", want)
 }
 
 func TestCodexEnvironmentConfigErrors(t *testing.T) {
-	for _, tc := range []struct{ name, content, want string }{
-		{"malformed", "bad = [sensitive-literal", "cannot parse"},
-		{"missing servers", "model = 'example'", "mcp_servers"},
-		{"missing server", "[mcp_servers.other]\ncommand = 'node'", "no server"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Setenv("CODEX_HOME", t.TempDir())
-			path := filepath.Join(os.Getenv("CODEX_HOME"), "config.toml")
-			if err := os.WriteFile(path, []byte(tc.content), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			err := persistCodexEnvNames("example", codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}})
-			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "sensitive-literal") {
-				t.Fatalf("unexpected error: %v", err)
-			}
-			data, err := os.ReadFile(filepath.Clean(path))
-			if err != nil || string(data) != tc.content {
-				t.Fatal("failed update changed the config")
-			}
-		})
-	}
+	t.Run("malformed", func(t *testing.T) {
+		t.Setenv("CODEX_HOME", t.TempDir())
+		if err := os.WriteFile(filepath.Join(os.Getenv("CODEX_HOME"), "config.toml"), []byte("bad = [sensitive-literal"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := readCodexConfig(); err == nil || !strings.Contains(err.Error(), "cannot parse") || strings.Contains(err.Error(), "sensitive-literal") {
+			t.Fatalf("unexpected error: %v", err)
+		}
+	})
 	t.Run("relative home", func(t *testing.T) {
-		t.Setenv("CODEX_HOME", "relative")
-		if _, err := codexConfigPath(); err == nil {
-			t.Fatal("relative home accepted")
+		dir := t.TempDir()
+		t.Chdir(dir)
+		if err := os.Mkdir("codex", 0o750); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CODEX_HOME", "codex")
+		resolved, err := filepath.EvalSymlinks(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if path, err := codexConfigPath(); err != nil || path != filepath.Join(resolved, "codex", "config.toml") {
+			t.Fatalf("got %q, %v", path, err)
+		}
+	})
+	t.Run("home through a link and its parent", func(t *testing.T) {
+		if runtime.GOOS == osWindows {
+			t.Skip("symlink creation needs privileges on Windows")
+		}
+		dir, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Join(dir, "real", "deep"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(dir, "real", "deep"), filepath.Join(dir, "link")); err != nil {
+			t.Fatal(err)
+		}
+		// Codex follows the link before "..", so this is dir/real, not dir.
+		t.Setenv("CODEX_HOME", dir+"/link/..")
+		if path, err := codexConfigPath(); err != nil || path != filepath.Join(dir, "real", "config.toml") {
+			t.Fatalf("got %q, %v", path, err)
 		}
 	})
 	t.Run("default home", func(t *testing.T) {
 		t.Setenv("CODEX_HOME", "")
-		t.Setenv("HOME", t.TempDir())
-		if runtime.GOOS == osWindows {
-			t.Setenv("USERPROFILE", t.TempDir())
+		home, err := filepath.EvalSymlinks(t.TempDir())
+		if err != nil {
+			t.Fatal(err)
 		}
-		path, err := codexConfigPath()
-		home, homeErr := os.UserHomeDir()
-		if err != nil || homeErr != nil || path != filepath.Join(home, ".codex", "config.toml") {
-			t.Fatal("wrong default home")
+		t.Setenv("HOME", home)
+		if runtime.GOOS == osWindows {
+			t.Setenv("USERPROFILE", home)
+		}
+		if err := os.Mkdir(filepath.Join(home, ".codex"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if path, err := codexConfigPath(); err != nil || path != filepath.Join(home, ".codex", "config.toml") {
+			t.Fatalf("wrong default home: %q, %v", path, err)
 		}
 	})
 	t.Run("missing config", func(t *testing.T) {
 		t.Setenv("CODEX_HOME", t.TempDir())
-		if err := preflightCodexEnv(codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}}); err == nil {
-			t.Fatal("missing config accepted")
+		config, err := readCodexConfig()
+		if err != nil || config.unwritableReason("example", codexMCPTransport{Command: "node"}) == "" {
+			t.Fatalf("a server with no config entry looked editable: %v", err)
 		}
 	})
+}
+
+func replaceCodexForTest(t *testing.T, transport codexMCPTransport) error {
+	t.Helper()
+	config, err := readCodexConfig()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := config.replace("example", transport); err != nil {
+		return err
+	}
+	return config.save(io.Discard, false)
 }
 
 func TestCodexEnvironmentPreservesUnrelatedConfig(t *testing.T) {
@@ -262,7 +293,7 @@ func TestCodexEnvironmentPreservesUnrelatedConfig(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := persistCodexEnvNames("example", codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}}); err != nil {
+	if err := replaceCodexForTest(t, codexMCPTransport{Command: "node", Args: []string{"with spaces"}, EnvVars: []string{"EXAMPLE_NAME"}}); err != nil {
 		t.Fatal(err)
 	}
 	assertCodexEnvNames(t, "example", []string{"EXAMPLE_NAME"})
@@ -296,60 +327,6 @@ func TestCodexEnvironmentURLCannotDropWhitelist(t *testing.T) {
 	}
 }
 
-func TestCodexEnvironmentConfigFailureRollsBack(t *testing.T) {
-	bin, log := fakeCodex(t, `[{"name":"example","transport":{"command":"node"}}]`)
-	home := os.Getenv("CODEX_HOME")
-	configPath := filepath.Join(home, "config.toml")
-	countPath := filepath.Join(home, "add-count")
-	// The first add succeeds but produces no matching config entry. Rollback's
-	// add restores it, and the shared persistence path must restore the names.
-	script := fmt.Sprintf(`#!/bin/sh
-printf '%%s\000' "$@" >> %q
-if [ "$1 $2" = "mcp add" ]; then
- if [ ! -e %q ]; then
-  : > %q
-  printf 'model = "example"\n' > %q
- else
-  printf '[mcp_servers.example]\ncommand = "node"\n' > %q
- fi
-fi
-`, log, countPath, countPath, configPath, configPath)
-	writeShellScript(t, bin, script)
-	original := codexMCPTransport{Type: codexTransportStdio, Command: "node", EnvVars: []string{"EXAMPLE_NAME"}}
-	err := codexReplaceServer(t.Context(), bin, "example", original, original)
-	if err == nil || !strings.Contains(err.Error(), "rolled back to original config") {
-		t.Fatalf("wrong rollback outcome: %v", err)
-	}
-	assertCodexEnvNames(t, "example", []string{"EXAMPLE_NAME"})
-	data, readErr := os.ReadFile(filepath.Clean(log))
-	if readErr != nil || strings.Count(string(data), "mcp\x00add") != 2 {
-		t.Fatal("did not observe both add attempts")
-	}
-}
-
-func TestCodexEnvironmentPreflightKeepsOriginal(t *testing.T) {
-	bin, log := fakeCodex(t, `[{"name":"example","transport":{"command":"node"}}]`)
-	t.Setenv("EXAMPLE_TOKEN", "")
-	if err := os.Unsetenv("EXAMPLE_TOKEN"); err != nil {
-		t.Fatal(err)
-	}
-	original := codexMCPTransport{Type: codexTransportStdio, Command: "node", Env: map[string]string{"EXAMPLE_TOKEN": "test-only-value"}}
-	for _, replaceURL := range []bool{false, true} {
-		var err error
-		if replaceURL {
-			err = codexReplaceURL(t.Context(), bin, "example", "https://api.vendor.example/mcp", original)
-		} else {
-			err = codexReplaceServer(t.Context(), bin, "example", codexMCPTransport{Command: "node"}, original)
-		}
-		if err == nil || !strings.Contains(err.Error(), "EXAMPLE_TOKEN") {
-			t.Fatal("unrestorable original accepted")
-		}
-	}
-	if data, _ := os.ReadFile(filepath.Clean(log)); len(data) != 0 {
-		t.Fatal("preflight removed original server")
-	}
-}
-
 func TestCodexEnvironmentAtomicWriteFailure(t *testing.T) {
 	if runtime.GOOS == osWindows {
 		t.Skip("Unix directory permissions required")
@@ -365,7 +342,7 @@ func TestCodexEnvironmentAtomicWriteFailure(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(home, os.ModeDir|0o750) })
-	err := persistCodexEnvNames("example", codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}})
+	err := replaceCodexForTest(t, codexMCPTransport{Command: "node", EnvVars: []string{"EXAMPLE_NAME"}})
 	if err == nil {
 		t.Fatal("unwritable config directory accepted")
 	}
@@ -375,29 +352,15 @@ func TestCodexEnvironmentAtomicWriteFailure(t *testing.T) {
 	}
 }
 
-func TestCodexEnvironmentErrorGuards(t *testing.T) {
-	t.Run("invalid persistence name", func(t *testing.T) {
-		err := persistCodexEnvNames("example", codexMCPTransport{EnvVars: []string{"A=B"}})
-		if err == nil || !strings.Contains(err.Error(), "name") {
-			t.Fatal("persistence accepted an invalid name")
-		}
-	})
-	t.Run("relative config path", func(t *testing.T) {
-		t.Setenv("CODEX_HOME", "relative")
-		if _, _, err := readCodexConfig(); err == nil {
-			t.Fatal("read accepted a relative Codex home")
-		}
-	})
-	t.Run("missing home", func(t *testing.T) {
-		t.Setenv("CODEX_HOME", "")
-		t.Setenv("HOME", "")
-		if runtime.GOOS == osWindows {
-			t.Setenv("USERPROFILE", "")
-		}
-		if err := preflightCodexEnv(codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}}); err == nil {
-			t.Fatal("preflight accepted an unavailable home")
-		}
-	})
+func TestCodexEnvironmentMissingHome(t *testing.T) {
+	t.Setenv("CODEX_HOME", "")
+	t.Setenv("HOME", "")
+	if runtime.GOOS == osWindows {
+		t.Setenv("USERPROFILE", "")
+	}
+	if _, err := readCodexConfig(); err == nil {
+		t.Fatal("accepted an unavailable home")
+	}
 }
 
 const codexLocalTimeChildEnv = "PIPELOCK_TEST_CODEX_LOCAL_TIME_CHILD"
@@ -437,7 +400,7 @@ func TestCodexEnvironmentPreservesLocalTimes(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := persistCodexEnvNames("example", codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}}); err != nil {
+	if err := replaceCodexForTest(t, codexMCPTransport{Command: "node", EnvVars: []string{"EXAMPLE_NAME"}}); err != nil {
 		t.Fatal(err)
 	}
 	data, err := os.ReadFile(filepath.Clean(path))
@@ -480,7 +443,7 @@ func TestCodexEnvironmentWritesThroughSymlink(t *testing.T) {
 	if err := os.Symlink(target, link); err != nil {
 		t.Fatal(err)
 	}
-	if err := persistCodexEnvNames("example", codexMCPTransport{EnvVars: []string{"EXAMPLE_NAME"}}); err != nil {
+	if err := replaceCodexForTest(t, codexMCPTransport{Command: "node", EnvVars: []string{"EXAMPLE_NAME"}}); err != nil {
 		t.Fatal(err)
 	}
 	info, err := os.Lstat(link)
@@ -488,35 +451,4 @@ func TestCodexEnvironmentWritesThroughSymlink(t *testing.T) {
 		t.Fatal("config symlink was replaced by a regular file")
 	}
 	assertCodexEnvNames(t, "example", []string{"EXAMPLE_NAME"})
-}
-
-func TestCodexAddRemovesRegistrationWhenEnvNamesNotPersisted(t *testing.T) {
-	if runtime.GOOS == osWindows {
-		t.Skip("shell helper not supported on Windows")
-	}
-	dir := t.TempDir()
-	t.Setenv("CODEX_HOME", dir)
-	// The add "succeeds" but writes no server entry, so persisting env_vars fails.
-	if err := os.WriteFile(filepath.Join(dir, "config.toml"), []byte("[mcp_servers.other]\ncommand = 'node'\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	invokeLog := filepath.Join(dir, "invocations.log")
-	codexBin := filepath.Join(dir, "codex")
-	writeShellScript(t, codexBin, fmt.Sprintf("#!/bin/sh\necho \"$@\" >> %q\nexit 0\n", invokeLog))
-	t.Setenv("EXAMPLE_NAME", "x")
-
-	err := addCodexStdio(t.Context(), codexBin, "example", codexMCPTransport{
-		Type: codexTransportStdio, Command: "/usr/bin/node", Args: []string{"server.js"}, EnvVars: []string{"EXAMPLE_NAME"},
-	})
-	if err == nil || !strings.Contains(err.Error(), "no server") {
-		t.Fatalf("addCodexStdio error = %v, want persistence failure", err)
-	}
-	data, readErr := os.ReadFile(filepath.Clean(invokeLog))
-	if readErr != nil {
-		t.Fatal(readErr)
-	}
-	lines := strings.Split(strings.TrimSpace(string(data)), "\n")
-	if len(lines) != 2 || !strings.HasPrefix(lines[0], "mcp add example ") || lines[1] != "mcp remove example" {
-		t.Fatalf("invocations = %q, want add then remove of the incomplete registration", lines)
-	}
 }
