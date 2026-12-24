@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 
@@ -81,14 +82,21 @@ func saveEventReceipt(cfg *config.Config, report explainEventReport, out string)
 	if err != nil {
 		return nil, fmt.Errorf("--save-receipt: %w", err)
 	}
-	if _, err := f.Write(append(data, '\n')); err != nil {
-		_ = f.Close()
-		return nil, fmt.Errorf("--save-receipt: %w", err)
-	}
-	if err := f.Close(); err != nil {
+	if err := finishNewFile(f, clean, append(data, '\n')); err != nil {
 		return nil, fmt.Errorf("--save-receipt: %w", err)
 	}
 	return &savedEventReceipt{Path: clean, ActionID: rec.ActionRecord.ActionID, Verdict: rec.ActionRecord.Verdict, SignerKey: keyHex}, nil
+}
+
+// finishNewFile fills a file this run just created. On failure it removes the
+// file, so a partial record is never left behind to be mistaken for proof or to
+// block a retry.
+func finishNewFile(f io.WriteCloser, path string, data []byte) error {
+	_, err := f.Write(data)
+	if err = errors.Join(err, f.Close()); err != nil {
+		return errors.Join(err, os.Remove(path))
+	}
+	return nil
 }
 
 // findEventReceipts returns the distinct decision receipts for one audit event.

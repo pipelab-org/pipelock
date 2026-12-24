@@ -29,10 +29,7 @@ import (
 const (
 	recentEventsDefaultLimit = 10
 	recentEventsMaxLimit     = 1000
-	// recentEventsMaxLines bounds the audit lines kept for one request. A long
-	// intercepted tunnel can log thousands of lines under one request id.
-	recentEventsMaxLines = 64
-	maxAuditLineBytes    = 1 << 20
+	maxAuditLineBytes        = 1 << 20
 )
 
 // recentEvent is one request in the recent-activity list.
@@ -40,6 +37,8 @@ type recentEvent struct {
 	ID      string `json:"id"`
 	Time    string `json:"time,omitempty"`
 	Outcome string `json:"outcome"`
+	// Sent marks a request that reached its destination with no decision logged.
+	Sent    bool   `json:"sent_without_decision,omitempty"`
 	Method  string `json:"method,omitempty"`
 	Target  string `json:"target,omitempty"`
 	Summary string `json:"summary"`
@@ -58,36 +57,24 @@ type recentEventsReport struct {
 	Note             string `json:"note,omitempty"`
 }
 
-// recentRequest holds the raw audit lines of one request until the scan ends.
-// Only the requests that are finally listed pay for redaction and rendering.
+// recentRequest tracks one request while the scan chooses which to list.
 type recentRequest struct {
 	id      string
 	first   int
 	last    int
 	blocked bool
-	warned  bool
 	decided bool
-	lines   []map[string]any
+	corr    explainEventCorrelation
 }
 
-func (r *recentRequest) add(raw map[string]any, seq int) {
+func (r *recentRequest) note(raw map[string]any, seq int) {
 	r.last = seq
 	name := eventFieldString(raw, "event")
-	blocking := explainEventIsBlocking(name, explainEventVerdict(raw), raw)
-	firstBlock := blocking && !r.blocked
-	warning := explainEventOutcome(name, explainEventVerdict(raw), raw) == explainEventOutcomeWarned
-	firstWarn := warning && !r.warned
-	r.warned = r.warned || warning
-	r.blocked = r.blocked || blocking
+	r.blocked = r.blocked || explainEventIsBlocking(name, explainEventVerdict(raw), raw)
 	// A lone close line is the tail of a request whose start is older than the
 	// window. It records no decision, so it is not listed on its own.
 	if name != string(audit.EventTunnelClose) && name != string(audit.EventWSClose) {
 		r.decided = true
-	}
-	// The first block, or else the first flagged line, is what the list
-	// reports, so both are always kept.
-	if len(r.lines) < recentEventsMaxLines || firstBlock || firstWarn {
-		r.lines = append(r.lines, raw)
 	}
 }
 
@@ -108,23 +95,24 @@ func readRecentEvents(path string, limit int, blockedOnly bool, sanitizer explai
 	return scanRecentEvents(f, limit, blockedOnly, sanitizer)
 }
 
-func scanRecentEvents(r io.Reader, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
+// eachAuditRequestLine calls visit for every readable line that has a request
+// id, and returns how many lines could not be parsed.
+func eachAuditRequestLine(r io.Reader, visit func(raw map[string]any, id string, seq int)) (int, error) {
 	br := bufio.NewReaderSize(r, 64*1024)
-	requests := map[string]*recentRequest{}
 	skipped, seq := 0, 0
 	for {
 		line, tooLong, err := readExplainEventAuditLine(br, maxAuditLineBytes)
 		if tooLong && err == nil {
-			return nil, skipped, fmt.Errorf("explain event cannot inspect an oversized line: %w", bufio.ErrTooLong)
+			return skipped, fmt.Errorf("explain event cannot inspect an oversized line: %w", bufio.ErrTooLong)
 		}
 		if errors.Is(err, io.EOF) {
-			break
+			return skipped, nil
 		}
 		if err != nil {
-			return nil, skipped, fmt.Errorf("scan audit log: %w", err)
+			return skipped, fmt.Errorf("scan audit log: %w", err)
 		}
 		if err := receiptinput.RefusePayload(line, "explain event", "the audit event reader"); err != nil {
-			return nil, skipped, err
+			return skipped, err
 		}
 		if strings.TrimSpace(string(line)) == "" {
 			continue
@@ -134,39 +122,72 @@ func scanRecentEvents(r io.Reader, limit int, blockedOnly bool, sanitizer explai
 			skipped++
 			continue
 		}
-		id := eventFieldString(raw, explainEventIDRequest)
-		if id == "" {
-			continue
+		if id := eventFieldString(raw, explainEventIDRequest); id != "" {
+			seq++
+			visit(raw, id, seq)
 		}
-		seq++
+	}
+}
+
+// scanRecentEvents reads the log twice. The first pass chooses requests with
+// bounded memory. The second gives every line of the chosen requests to the
+// correlation a single lookup uses, so the list and the lookup always agree.
+func scanRecentEvents(r io.ReadSeeker, limit int, blockedOnly bool, sanitizer explainEventSanitizer) ([]recentEvent, int, error) {
+	requests := map[string]*recentRequest{}
+	skipped, err := eachAuditRequestLine(r, func(raw map[string]any, id string, seq int) {
 		req := requests[id]
 		if req == nil {
 			req = &recentRequest{id: id, first: seq}
 			requests[id] = req
 		}
-		req.add(raw, seq)
+		req.note(raw, seq)
 		if len(requests) > 8*limit {
 			pruneRecentRequests(requests, limit, blockedOnly)
 		}
+	})
+	if err != nil {
+		return nil, skipped, err
 	}
-
 	var picked []*recentRequest
 	for _, req := range requests {
 		if req.decided && (!blockedOnly || req.blocked) {
 			picked = append(picked, req)
 		}
 	}
-	slices.SortFunc(picked, func(a, b *recentRequest) int { return b.first - a.first })
+	newestFirst := func(a, b *recentRequest) int { return b.first - a.first }
+	slices.SortFunc(picked, newestFirst)
 	if len(picked) > limit {
 		picked = picked[:limit]
 	}
+
+	chosen := make(map[string]*recentRequest, len(picked))
+	for _, req := range picked {
+		req.first = 0
+		chosen[req.id] = req
+	}
+	if _, err := r.Seek(0, io.SeekStart); err != nil {
+		return nil, skipped, fmt.Errorf("reread audit log: %w", err)
+	}
+	if _, err := eachAuditRequestLine(r, func(raw map[string]any, id string, seq int) {
+		req := chosen[id]
+		if req == nil {
+			return
+		}
+		if req.first == 0 {
+			req.first = seq
+		}
+		req.corr.add(raw, id, sanitizer)
+	}); err != nil {
+		return nil, skipped, err
+	}
+	slices.SortFunc(picked, newestFirst)
+
 	events := make([]recentEvent, 0, len(picked))
 	for _, req := range picked {
-		var corr explainEventCorrelation
-		for _, raw := range req.lines {
-			corr.add(raw, req.id, sanitizer)
+		if req.corr.total == 0 {
+			return nil, skipped, errors.New("the audit log changed while it was being read; run the command again")
 		}
-		report := corr.finish()
+		report := req.corr.finish()
 		outcome := report.Outcome
 		if outcome == "" {
 			outcome = explainEventOutcomeUnknown
@@ -175,12 +196,28 @@ func scanRecentEvents(r io.Reader, limit int, blockedOnly bool, sanitizer explai
 			ID:      sanitizer.field(req.id),
 			Time:    report.Time,
 			Outcome: outcome,
+			Sent:    explainEventSentWithoutDecision(report),
 			Method:  report.Method,
 			Target:  report.Target,
 			Summary: explainEventShortReason(report),
 		})
 	}
 	return events, skipped, nil
+}
+
+// explainEventSentWithoutDecision reports an intercepted request that reached
+// its destination and has no recorded decision. The log proves the sending; it
+// does not prove the reply was let through.
+func explainEventSentWithoutDecision(report explainEventReport) bool {
+	return report.Outcome == "" && report.Event == string(audit.EventInterceptHTTP) && report.mayHaveSent
+}
+
+// recentEventLabel is the one-word result shown to a person.
+func recentEventLabel(ev recentEvent) string {
+	if ev.Sent {
+		return "SENT"
+	}
+	return strings.ToUpper(ev.Outcome)
 }
 
 // pruneRecentRequests drops requests that can no longer be listed. With
@@ -259,7 +296,7 @@ func explainEventShortReason(report explainEventReport) string {
 		return "no blocking finding"
 	case explainEventOutcomeBlocked, explainEventOutcomeWarned:
 	case "":
-		if report.Event == string(audit.EventInterceptHTTP) && report.mayHaveSent {
+		if explainEventSentWithoutDecision(report) {
 			return "request sent upstream; no final decision recorded"
 		}
 		if report.inspectedInside {
@@ -322,6 +359,9 @@ func explainEventPlainSummary(report explainEventReport) string {
 		}
 		return fmt.Sprintf("Pipelock allowed a request to %s.", where)
 	default:
+		if explainEventSentWithoutDecision(report) {
+			return fmt.Sprintf("Pipelock sent a request to %s. The log records no final decision about it.", where)
+		}
 		return ""
 	}
 }
@@ -433,7 +473,7 @@ func printRecentEvents(w io.Writer, report recentEventsReport, configArg, lookup
 	} else {
 		_, _ = fmt.Fprintf(w, "%s, newest first (local time):\n\n", what)
 		for _, ev := range report.Events {
-			_, _ = fmt.Fprintf(w, "  %s  %-8s %s\n", terminalDisplay(recentEventTime(ev.Time)), terminalDisplay(strings.ToUpper(ev.Outcome)),
+			_, _ = fmt.Fprintf(w, "  %s  %-8s %s\n", terminalDisplay(recentEventTime(ev.Time)), terminalDisplay(recentEventLabel(ev)),
 				terminalDisplay(recentEventRequest(ev)))
 			_, _ = fmt.Fprintf(w, "    why: %s\n    id:  %s\n", terminalDisplay(ev.Summary), terminalDisplay(ev.ID))
 		}

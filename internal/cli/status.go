@@ -289,7 +289,7 @@ func printStatusReport(w io.Writer, report statusReport) {
 	_, _ = fmt.Fprintf(w, "Enforce: %t\n", report.Enforce)
 	if last := report.LastRequest; last != nil {
 		_, _ = fmt.Fprintf(w, "Last request: %s %s %s (list more: pipelock explain event)\n", terminalDisplay(recentEventTime(last.Time)),
-			terminalDisplay(strings.ToUpper(last.Outcome)), terminalDisplay(recentEventRequest(*last)))
+			terminalDisplay(recentEventLabel(*last)), terminalDisplay(recentEventRequest(*last)))
 	} else if report.LastRequestNote != "" {
 		_, _ = fmt.Fprintf(w, "Last request: %s\n", terminalDisplay(report.LastRequestNote))
 	}

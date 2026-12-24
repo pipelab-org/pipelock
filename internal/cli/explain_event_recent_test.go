@@ -105,7 +105,7 @@ func TestExplainEventRecent_RefusalSurvivesLaterTraffic(t *testing.T) {
 
 func TestExplainEventRecent_BlockPastLineCapStillReported(t *testing.T) {
 	lines := []string{`{"event":"tunnel_open","target":"api.vendor.example:443","request_id":"req-long"}`}
-	for range recentEventsMaxLines * 2 {
+	for range 500 {
 		lines = append(lines, `{"event":"intercept_http","request_id":"req-long"}`)
 	}
 	lines = append(lines, `{"event":"blocked","url":"https://api.vendor.example","scanner":"core_dlp","reason":"x","request_id":"req-long"}`)
@@ -117,7 +117,7 @@ func TestExplainEventRecent_BlockPastLineCapStillReported(t *testing.T) {
 
 func TestExplainEvent_LateWarningIsNotReportedAsAllowed(t *testing.T) {
 	lines := []string{`{"event":"tunnel_open","target":"api.vendor.example:443","request_id":"req-long"}`}
-	for range recentEventsMaxLines * 2 {
+	for range 500 {
 		lines = append(lines, `{"event":"intercept_http","request_id":"req-long","upstream_ms":1}`)
 	}
 	lines = append(lines, `{"event":"body_dlp","action":"warn","url":"https://api.vendor.example","request_id":"req-long"}`)
@@ -530,5 +530,72 @@ func TestExplainEvent_PlainWebSocketConnection(t *testing.T) {
 	out, err := runExplainCmd(t, "event", "req-ws", "--log", log)
 	if err != nil || !strings.Contains(out, "Pipelock allowed a WebSocket connection") {
 		t.Fatalf("incorrect WebSocket report: %v\n%s", err, out)
+	}
+}
+
+// A long connection can fall out of the first pass and return with one late
+// line. The list must still show the finding the full lookup shows.
+func TestExplainEventRecent_AgreesWithLookupAfterEviction(t *testing.T) {
+	for _, tc := range []struct{ name, finding, want string }{
+		{"stopped", `{"event":"blocked","url":"https://api.vendor.example","scanner":"core_dlp","reason":"x","request_id":"req-long"}`, explainEventOutcomeBlocked},
+		{"flagged", `{"event":"body_dlp","action":"warn","url":"https://api.vendor.example","request_id":"req-long"}`, explainEventOutcomeWarned},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines := []string{tc.finding}
+			for i := range 200 {
+				lines = append(lines, fmt.Sprintf(`{"event":"forward_http","method":"GET","url":"http://docs.vendor.example","request_id":"req-%d"}`, i))
+			}
+			lines = append(lines, `{"event":"intercept_http","url":"https://api.vendor.example","upstream_ms":1,"request_id":"req-long"}`)
+			log := writeAuditLines(t, lines...)
+			found := false
+			for _, ev := range recentJSON(t, "--log", log, "--limit", "2").Events {
+				if ev.ID == "req-long" {
+					found = true
+					if ev.Outcome != tc.want {
+						t.Errorf("list outcome = %s, want %s", ev.Outcome, tc.want)
+					}
+				}
+			}
+			if !found {
+				t.Fatal("the request that just returned is not listed, so the case is not exercised")
+			}
+			out, err := runExplainCmd(t, "event", "req-long", "--log", log)
+			if err != nil || !strings.Contains(out, "Verdict: "+strings.ToUpper(tc.want)) {
+				t.Fatalf("lookup: %v\n%s", err, out)
+			}
+		})
+	}
+}
+
+func TestExplainEventRecent_InspectedRequestReadsAsSent(t *testing.T) {
+	log := writeAuditLines(t, `{"event":"anomaly","scanner":"tls_intercept","reason":"x","request_id":"r"}`, `{"event":"intercept_http","method":"GET","url":"https://a.vendor.example","upstream_ms":1,"request_id":"r"}`)
+	list, err := runExplainCmd(t, "event", "--log", log)
+	if err != nil || !strings.Contains(list, "SENT ") || strings.Contains(list, "ALLOWED") {
+		t.Fatalf("list: %v\n%s", err, list)
+	}
+	one, err := runExplainCmd(t, "event", "r", "--log", log)
+	if err != nil || !strings.Contains(one, "Pipelock sent a request to https://a.vendor.example. The log records no final decision") {
+		t.Fatalf("lookup: %v\n%s", err, one)
+	}
+}
+
+type failingFile struct{ writeErr, closeErr error }
+
+func (f failingFile) Write(p []byte) (int, error) { return len(p) / 2, f.writeErr }
+func (f failingFile) Close() error                { return f.closeErr }
+
+func TestFinishNewFile_RemovesPartialFile(t *testing.T) {
+	full := errors.New("no space left")
+	for name, f := range map[string]failingFile{"write": {writeErr: full}, "close": {closeErr: full}} {
+		path := filepath.Join(t.TempDir(), "event.json")
+		if err := os.WriteFile(path, []byte("partial"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := finishNewFile(f, path, []byte("data")); !errors.Is(err, full) {
+			t.Errorf("%s: err = %v", name, err)
+		}
+		if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+			t.Errorf("%s failure left a partial record: %v", name, err)
+		}
 	}
 }
