@@ -673,8 +673,8 @@ that are on. The built-in prompt-injection wording rules are off by default.
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
 For bidirectional MCP protection, use pipelock mcp proxy: responses are scanned
-before forwarding, and requests are scanned for DLP leaks and injection in tool
-arguments.
+before forwarding, and requests are scanned for DLP leaks. Tool arguments are
+checked for injection phrases only when a phrase rule is on.
 
 Exit code 0 only if every response was scanned by the checks that are on and all
 were clean (the wording check is off with prompt_injection_detection.enabled:
