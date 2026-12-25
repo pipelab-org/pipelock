@@ -197,6 +197,10 @@ func scoreDetectionCoverage(sim *audit.SimulateResult) AssessmentSection {
 			Total:         0,
 		}
 	}
+	detail := fmt.Sprintf("%d/%d scenarios detected", sim.Passed, sim.Total-sim.KnownLimits)
+	if sim.OptionalOff != "" {
+		detail += ". " + sim.OptionalOff
+	}
 	return AssessmentSection{
 		SchemaVersion: assessSchemaVersion,
 		ID:            sectionDetectionCoverage,
@@ -204,7 +208,7 @@ func scoreDetectionCoverage(sim *audit.SimulateResult) AssessmentSection {
 		Score:         sim.Percentage,
 		MaxScore:      100,
 		Grade:         gradeFromPercentage(sim.Percentage),
-		Detail:        fmt.Sprintf("%d/%d scenarios detected", sim.Passed, sim.Total-sim.KnownLimits),
+		Detail:        detail,
 		Applicable:    sim.Total - sim.KnownLimits,
 		Total:         sim.Total,
 	}

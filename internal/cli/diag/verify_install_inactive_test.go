@@ -91,7 +91,9 @@ func TestCheckScanningInjectionRequiresDetectorEvidence(t *testing.T) {
 			Name: "block-shell-for-test", ToolPattern: "^bash$", Action: config.ActionBlock,
 		}}
 	})
-	if r := checkScanningInjection(env); r.Status != verifyStatusFail {
+	// With the rules off the probe is inactive; a policy denial never passes it.
+	r := checkScanningInjection(env)
+	if r.Status != verifyStatusInactive || !strings.Contains(r.Detail, "prompt_injection_detection.enabled: true") {
 		t.Errorf("policy-only denial reported injection status %s: %s", r.Status, r.Detail)
 	}
 }

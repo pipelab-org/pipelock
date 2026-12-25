@@ -16,6 +16,7 @@ const (
 	ConfigScopeSuppress                   = "suppress"
 	ConfigScopeResponseExemptDomains      = "response_scanning.exempt_domains"
 	ConfigScopeResponseMCPServers         = "response_scanning.mcp_servers"
+	ConfigScopeCoreObserveExceptions      = "response_scanning.core_observe_exceptions"
 	ConfigScopeAdaptiveExemptDomains      = "adaptive_enforcement.exempt_domains"
 	ConfigScopeCrossRequestEntropyExempt  = "cross_request_detection.entropy_budget.exempt_domains"
 	ConfigScopeBrowserShieldExemptDomains = "browser_shield.exempt_domains"

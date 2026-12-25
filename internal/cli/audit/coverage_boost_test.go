@@ -746,3 +746,21 @@ func TestJoinMax(t *testing.T) {
 		})
 	}
 }
+
+func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
+	const want = "ordinary web pages isn't checked"
+	for name, tt := range map[string]struct {
+		cfg  *config.Config
+		says bool
+	}{"off": {wordingOff(), true}, "default": {config.Defaults(), false}} {
+		var findings []ScoreFinding
+		scoreResponseScanning(tt.cfg, &findings)
+		said := false
+		for _, f := range findings {
+			said = said || strings.Contains(f.Message, want)
+		}
+		if said != tt.says {
+			t.Errorf("%s: unchecked pages disclosed = %v, want %v: %+v", name, said, tt.says, findings)
+		}
+	}
+}

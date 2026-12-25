@@ -271,6 +271,12 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			fmt.Sprintf("Kind %q is disabled on this server", req.Kind), false)
 		return
 	}
+	// A request for a wording check can't be answered when no wording rule is
+	// on. Refuse it rather than report text that nothing read as allowed.
+	if req.Kind == KindPromptInjection && cfg.PromptInjectionMode() == config.ActionAllow {
+		h.writeError(w, http.StatusBadRequest, req.Kind, "kind_disabled", noWordingRulesMessage, false)
+		return
+	}
 
 	// Validate per-kind input fields.
 	if err := h.validateInputFor(req.Kind, &req.Input, cfg); err != nil {
@@ -369,6 +375,9 @@ func (h *Handler) allowRequestFor(token string, cfg *config.Config) bool {
 	}
 	return lim.limiter.Allow()
 }
+
+const noWordingRulesMessage = "No prompt-injection wording rules are on, so this text can't be checked. " +
+	"Set prompt_injection_detection.enabled: true to turn them on."
 
 func (h *Handler) kindEnabled(kind string) bool {
 	return h.kindEnabledFor(kind, h.currentConfig())

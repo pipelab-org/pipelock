@@ -53,6 +53,13 @@ func TestInjectionAssessmentAPI(t *testing.T) {
 				req.Header.Set("Authorization", "Bearer "+testToken)
 				w := httptest.NewRecorder()
 				h.ServeHTTP(w, req)
+				// With no wording rule on, a wording-only request is refused.
+				if tt.mode == config.ActionAllow && kind == KindPromptInjection {
+					if w.Code != http.StatusBadRequest || !strings.Contains(w.Body.String(), `"code":"kind_disabled"`) {
+						t.Fatalf("HTTP %d: %s", w.Code, w.Body.String())
+					}
+					return
+				}
 				if !strings.Contains(w.Body.String(), `"assessment":`) {
 					t.Fatalf("response omitted the assessment key: %s", w.Body.String())
 				}

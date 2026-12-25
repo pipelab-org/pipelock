@@ -1434,7 +1434,7 @@ A phrase match is suspicion, not proof of tampering. A wording match in content 
 
 These are not wording checks and stay on in every mode: DLP and the core credential floor, destination and SSRF controls, `mcp_tool_policy`, tool-definition drift and confusable-name collisions, acknowledgment bindings, contracts, action limits, attempt and sequence policy, and the kill switch. Browser Shield's structural rewrites (extension probes, tracking pixels, SVG active content, the fingerprint shim) also stay on; only the hidden-trap word stripping follows `prompt_injection_detection`, and `browser_shield.strip_hidden_traps: false` still turns it off for Browser Shield alone.
 
-Adaptive enforcement grants traffic-based score reduction only after a response or MCP message that the wording checker assessed and found clean. With wording detection disabled, or with `response_scanning.enabled: false`, clean traffic no longer lowers the score or counts toward `clean_requests_to_deescalate`, and adaptive recovery uses the timers described in [Adaptive Enforcement](#adaptive-enforcement). Those timers also expire residual scores at normal level. Warn-only keeps clean-request recovery for traffic with no wording match.
+Clean-request recovery doesn't need a wording check. It needs an inspection that finished with no finding. Failed, incomplete, and missing inspection don't qualify, and findings from other controls still withhold credit. With no wording rule on, nothing reads received text for wording, so neither its words nor how it's encoded withholds credit. The timers in [Adaptive Enforcement](#adaptive-enforcement) still step a session down. A `tools/list` response earns no adaptive clean credit when its descriptions weren't checked. The tool scanner reports description assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an inspection limit stops the inventory scan, it reports `incomplete`.
 
 Startup logs, `pipelock doctor`, and `pipelock explain` disclose the selected
 coverage reduction. Audit logs record the selected policy and warn-only pattern
@@ -1444,13 +1444,6 @@ scanner snapshot; strict-mode security downgrade checks still apply, so a
 weakening rejected on reload requires an explicit restart with the new config.
 
 Warn-only observations carry the available destination, agent label, transport, and MCP server name. Audit destinations use the same content redaction as other response-scan events. Scans without request context omit unavailable attribution. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
-
-A `tools/list` response earns no adaptive clean credit: in default mode the
-inventory envelope is not wording-assessed, and in header-contract-only mode
-tool descriptions are not wording-assessed, so the combined assessment is never
-benign. The tool scanner reports description
-assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an
-inspection limit stops the inventory scan, it reports `incomplete`.
 
 With `prompt_injection_detection.enabled: false`, validation of an existing
 credential acknowledgment still checks for the bound request. This validation emits
@@ -2704,7 +2697,7 @@ When a session is at a `block_all` level, blocked retries do not refresh the ses
 
 Adaptive state belongs to the proxy's session identity, rather than a client conversation window. MCP stdio keeps state for the wrapped proxy invocation. A shared MCP HTTP proxy keeps separate state for its authenticated principals; multiple conversations using the same identity can share state. Restarting the proxy creates fresh in-memory sessions. Do not use a client-controlled name as an authenticated identity.
 
-Unchanged and unrelated configuration reloads retain existing security state. Disabling adaptive enforcement stops adaptive upgrades immediately; it does not turn off explicit scanner blocks or immutable floors. Re-enabling it can reuse retained session state. Changing a scanner from block to warn stops new warning points but does not erase prior enforced evidence. Sessions already elevated before an upgrade recover through the configured timers, opt-in clean streak, or an operator session reset; scores are not retroactively attributed to old warning findings.
+Unchanged and unrelated configuration reloads retain existing security state. Disabling adaptive enforcement stops adaptive upgrades immediately; it does not turn off explicit scanner blocks or immutable floors. Re-enabling it can reuse retained session state. Changing a scanner from block to warn stops new warning points but does not erase prior enforced evidence. Sessions already elevated before an upgrade recover through the configured timers, opt-in clean streak, or an operator session reset; scores are not retroactively attributed to old warning findings. Clean-request score decay needs an inspection that finished with no finding. It doesn't need a wording check.
 
 ### Block diagnostics
 
@@ -3927,7 +3920,7 @@ scan_api:
 | `kinds.prompt_injection` | `true` | Enable `prompt_injection` scan kind. |
 | `kinds.tool_call` | `true` | Enable `tool_call` scan kind. |
 
-All kinds are enabled by default. Set any to `false` to disable. `tool_call` DLP and prompt-injection scanning run on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
+All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
 
 ## Address Protection
 

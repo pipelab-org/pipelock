@@ -225,19 +225,21 @@ const maxResponseScanningScore = 10
 func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCategory {
 	score := 0
 	if cfg.ResponseScanning.Enabled {
-		score += 4
-		if len(cfg.ResponseScanning.Patterns) >= 10 {
-			score += 3
-		} else if len(cfg.ResponseScanning.Patterns) > 0 {
-			score += 1
-		}
+		score += 7 // inspection on; the number of wording rules is not scored
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
-			score += 3 // blocking on injection (legacy ask fails closed as block)
+			score += 3 // findings are enforced (legacy ask fails closed as block)
 		} else {
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "Response Scanning",
 				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
+			})
+		}
+		if cfg.PromptInjectionMode() == config.ActionAllow {
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: "Response Scanning",
+				Message:  "No wording rule is on, so the content of ordinary web pages isn't checked. MCP results and event streams are still checked for secrets. This doesn't change the score.",
 			})
 		}
 	} else {
@@ -247,7 +249,11 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			Message:  "Response scanning is disabled — prompt injection in tool results won't be detected",
 		})
 	}
-	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("%d patterns, action=%s", len(cfg.ResponseScanning.Patterns), cfg.ResponseScanning.Action)}
+	active := len(cfg.ResponseScanning.Patterns)
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		active = 0
+	}
+	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, active)}
 }
 
 // maxMCPToolScanningScore is the maximum points for tool scanning.

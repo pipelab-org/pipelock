@@ -38,9 +38,9 @@ Scanning and local enforcement checks:
 | `fetch_dlp` | Fetch-path DLP blocks a secret-shaped payload. |
 | `forward_blocked` | Forward-proxy CONNECT blocklist enforcement works. |
 | `scanning_dlp` | MCP input scanning catches secret-shaped tool input. |
-| `scanning_injection` | Prompt-injection scanning fires on a hostile input. |
+| `scanning_injection` | A phrase the built-in wording rules know is blocked. Reported inactive when those rules are off. |
 | `scanning_policy` | MCP tool policy denies a blocked command. |
-| `scanning_websocket` | WebSocket frame scanning catches a hostile text frame. |
+| `scanning_websocket` | A WebSocket upgrade to a blocklisted host is refused. |
 | `browser_shield` | Browser Shield rewrites shieldable browser content. |
 | `file_sentry` | file_sentry detects a secret written to a watched workspace. |
 | `mcp_binary_integrity_smoke` | MCP binary-integrity manifest loading and hash verification work against the current Pipelock executable. It uses that executable's configured entry when present, otherwise an ephemeral self-test entry. This does not verify configured MCP server binaries. |
@@ -64,7 +64,8 @@ Runtime detection recognizes Docker's `/.dockerenv` and Podman's `/run/.containe
 
 - **Core controls** (forward proxy, MCP input scanning, response scanning, MCP tool policy): a config that turns one off **fails** that check, as before.
 - **Opt-in controls** the config leaves off are **inactive**, shown as `[ OFF]`: the WebSocket proxy, Browser Shield, `file_sentry` (also when its `scan_content` is off), MCP binary integrity and MCP tool provenance. The detail names the setting that would turn the control on.
-- **Injection detection set to warn only** (`prompt_injection_detection.action: warn`, `response_scanning.action: warn`, or `enforce: false`) is also inactive when the probe produces an observed finding without injection enforcement. The check fails when the probe produces no injection finding, even if another control blocks it.
+- **Built-in wording rules left off** are inactive, not a failure. The injection probe detail names `prompt_injection_detection.enabled: true`.
+- **Wording set to warn only** (`prompt_injection_detection.action: warn`, `response_scanning.action: warn`, or `enforce: false`), after the built-in rules are on, is also inactive when the probe produces an observed finding without a block. The check fails when the probe produces no blocking finding, even if another control blocks it.
 
 An inactive control is not a failure and not a pass: it does not count as passed, does not make the run exit `1`, and the summary reports `scanning: partial` with an `inactive` count instead of `verified`. A config written by `pipelock init` leaves these controls inactive, so a fresh install reads as partial, not broken. Enable a control to have it verified.
 
