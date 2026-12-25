@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // BenchmarkResponseBrowserFixture uses the exact generated browser input for
@@ -31,7 +32,7 @@ func BenchmarkResponseBrowserFixture(b *testing.B) {
 		}
 		b.Logf("%s: bytes=%d sha256=%x", name, len(body), sha256.Sum256(body))
 		b.Run(name, func(b *testing.B) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.DLP.ScanEnv = false
 			cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
 				Name: "Browser Fixture Marker", Regex: "BROWSER_REPRO_RESPONSE_MARKER",

@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -32,7 +33,7 @@ func injectionHTMLPercentCases() map[string]string {
 }
 
 func TestInjectionDecodeHTMLPercentMCP(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	for name, text := range injectionHTMLPercentCases() {
