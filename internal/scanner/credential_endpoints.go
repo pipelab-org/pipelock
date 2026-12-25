@@ -37,6 +37,8 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 		}
 	}
 	under := func(prefix string) bool { return path == prefix || strings.HasPrefix(path, prefix+"/") }
+	// Method-bound routes also require HTTPS on its default port.
+	defaultHTTPS := u.Scheme == "https" && (u.Port() == "" || u.Port() == "443")
 	switch candidate.patternName {
 	case "Google OAuth Token":
 		// Root hosts, resource paths, and media-upload prefixes are published in:
@@ -81,7 +83,13 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 	case "GitHub Token", "GitHub Fine-Grained PAT":
 		// https://docs.github.com/en/rest/releases/assets (upload host, /repos).
 		// The REST and RubyGems hosts expose their APIs at the root.
-		return host != "uploads.github.com" || under("/repos")
+		if host != "uploads.github.com" || under("/repos") {
+			return true
+		}
+		// The GitHub CLI publishes issue and pull request attachment uploads as
+		// one POST to this exact path, with the token in Authorization:
+		// https://github.com/cli/cli/blob/v2.106.0/internal/attachments/client.go
+		return candidate.requestMethod == http.MethodPost && defaultHTTPS && path == "/user-attachments/assets"
 	case "Anthropic API Key":
 		// https://platform.claude.com/docs/en/api/overview (x-api-key, /v1).
 		// https://docs.claude.com/en/api/openai-sdk (OpenAI SDK Bearer, /v1).
@@ -154,7 +162,7 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 			_, exactBearer := matchedBearerToken(candidate)
 			return candidate.patternName == "Slack Token" && candidate.requestMethod == http.MethodGet &&
 				surface == CredentialAudienceAuthorizationHeaderSurface && exactBearer &&
-				u.Scheme == "https" && (u.Port() == "" || u.Port() == "443") &&
+				defaultHTTPS &&
 				strings.HasPrefix(path, "/files-pri/") && path != "/files-pri/"
 		}
 		if host == "mcp.slack.com" {
