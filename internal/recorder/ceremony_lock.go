@@ -38,21 +38,6 @@ var checkedEvidenceDirs struct {
 	held map[*os.File]os.FileInfo
 }
 
-// holdCheckedEvidenceDir credits a check of the directory at path to the locked
-// directory. The check read it by path, so if another directory is there by
-// now, the lock says nothing about what was read and nothing is credited.
-func holdCheckedEvidenceDir(lock *os.File, dir os.FileInfo, path string) {
-	if checked, err := os.Stat(filepath.Clean(path)); err != nil || !os.SameFile(checked, dir) {
-		return
-	}
-	checkedEvidenceDirs.Lock()
-	defer checkedEvidenceDirs.Unlock()
-	if checkedEvidenceDirs.held == nil {
-		checkedEvidenceDirs.held = make(map[*os.File]os.FileInfo)
-	}
-	checkedEvidenceDirs.held[lock] = dir
-}
-
 // releaseEvidenceWriterLock forgets the check before giving up the lock, so no
 // caller can rely on it after an exclusive holder could have entered.
 func releaseEvidenceWriterLock(lock *os.File) error {
@@ -126,39 +111,41 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 		_ = file.Close()
 		return nil, nil, fmt.Errorf("locking recorder against receipt ceremonies: %w", err)
 	}
-	if err := creditOpenedEvidenceFormat(file, info, dir); err != nil {
+	if err := admitLockedEvidenceDir(file, info, dir); err != nil {
 		return nil, nil, errors.Join(err, unlockEvidenceFile(file), file.Close())
 	}
 	return file, info, nil
 }
 
-// creditOpenedEvidenceFormat credits a format check of the locked directory.
-// The check reads that directory, not the path: a directory that takes the
-// path after the lock is opened is a different directory and stays uncredited.
-func creditOpenedEvidenceFormat(lock *os.File, info os.FileInfo, path string) error {
+// admitLockedEvidenceDir checks the format of the directory lock holds, unless
+// this process already holds a check of it, and records the check. It reads the
+// locked directory itself. The caller goes on to use path, so path must still
+// name that directory; one swapped in while locking was neither locked nor read.
+func admitLockedEvidenceDir(lock *os.File, info os.FileInfo, path string) error {
 	if !evidenceDirFormatHeld(info) {
-		if err := checkOpenedLegacyEvidenceFormat(lock, path); err != nil {
+		entries, err := lock.ReadDir(-1)
+		if err != nil {
+			return fmt.Errorf("checking legacy evidence directory format: %w", err)
+		}
+		slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+		if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, nil, lock); err != nil {
 			return err
 		}
 	}
-	holdCheckedEvidenceDir(lock, info, path)
-	return nil
-}
-
-// checkOpenedLegacyEvidenceFormat applies checkLegacyEvidenceFormat to the
-// directory lock already holds. The file is fresh from open; ReadDir consumes
-// it, and nothing else lists this descriptor.
-func checkOpenedLegacyEvidenceFormat(directory *os.File, path string) error {
-	entries, err := directory.ReadDir(-1)
+	current, err := os.Stat(filepath.Clean(path))
 	if err != nil {
-		return fmt.Errorf("checking legacy evidence directory format: %w", err)
+		return fmt.Errorf("evidence directory changed while locking it: %w", err)
 	}
-	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-	asFS := make([]fs.DirEntry, len(entries))
-	for i, entry := range entries {
-		asFS[i] = entry
+	if !os.SameFile(current, info) {
+		return fmt.Errorf("evidence directory changed while locking it: %s", path)
 	}
-	return refuseReceiptDirectoryEntriesOpened(path, asFS, EvidenceReadMode{}, nil, directory)
+	checkedEvidenceDirs.Lock()
+	defer checkedEvidenceDirs.Unlock()
+	if checkedEvidenceDirs.held == nil {
+		checkedEvidenceDirs.held = make(map[*os.File]os.FileInfo)
+	}
+	checkedEvidenceDirs.held[lock] = info
+	return nil
 }
 
 // checkLegacyEvidenceFormat refuses a legacy write into a directory that the

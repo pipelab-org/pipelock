@@ -277,55 +277,61 @@ func TestHeldCheckIsDecidedOnTheListedDirectory(t *testing.T) {
 	}
 }
 
-// The check reads the directory by path and is credited to the locked one. If
-// another directory has the path by then, nothing is credited.
-func TestHeldCheckNeedsTheLockedDirectoryAtItsPath(t *testing.T) {
-	parent := t.TempDir()
-	dir, locked := filepath.Join(parent, "evidence"), filepath.Join(parent, "locked")
-	if err := os.Mkdir(dir, 0o750); err != nil {
-		t.Fatal(err)
+// Admission reads the locked directory and hands the caller a path. If another
+// directory takes that path meanwhile, neither one may be used or credited.
+func TestLockRefusesADirectorySwappedWhileLocking(t *testing.T) {
+	for name, tc := range map[string]struct {
+		inLocked, inPath bool
+		profile          bool
+	}{
+		"both clean":              {},
+		"profile content locked":  {inLocked: true, profile: true},
+		"profile content at path": {inPath: true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			parent := t.TempDir()
+			path, parked := filepath.Join(parent, "evidence"), filepath.Join(parent, "parked")
+			if err := os.Mkdir(path, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if tc.inLocked {
+				hideProfileContent(t, path)
+			}
+			lock, info, err := openEvidenceCeremonyLock(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = releaseEvidenceWriterLock(lock) })
+			if err := errors.Join(os.Rename(path, parked), os.Mkdir(path, 0o750)); err != nil {
+				t.Fatal(err)
+			}
+			if tc.inPath {
+				hideProfileContent(t, path)
+			}
+			err = admitLockedEvidenceDir(lock, info, path)
+			if err == nil || errors.Is(err, ErrLegacyEvidenceFormat) != tc.profile {
+				t.Fatalf("admission = %v, want refusal (format %v)", err, tc.profile)
+			}
+			if evidencePathFormatHeld(path) || evidencePathFormatHeld(parked) {
+				t.Fatal("a refused admission was credited")
+			}
+		})
 	}
-	lock, info, err := openEvidenceCeremonyLock(dir)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = releaseEvidenceWriterLock(lock) })
-	if err := errors.Join(os.Rename(dir, locked), os.Mkdir(dir, 0o750)); err != nil {
-		t.Fatal(err)
-	}
-	holdCheckedEvidenceDir(lock, info, dir)
-	if evidencePathFormatHeld(dir) || evidencePathFormatHeld(locked) {
-		t.Fatal("a check of one directory was credited to another")
-	}
-	holdCheckedEvidenceDir(lock, info, locked)
-	if evidencePathFormatHeld(dir) || !evidencePathFormatHeld(locked) {
-		t.Fatal("a check of the locked directory was not credited to it alone")
-	}
-}
-
-// The bytes that were read have to be the locked directory. Replacing the
-// path with a clean directory after the lock is open does not make the
-// locked directory's profile content pass, and it does not credit either one.
-func TestFormatCreditReadsTheLockedDirectory(t *testing.T) {
-	parent := t.TempDir()
-	path := filepath.Join(parent, "evidence")
-	parked := filepath.Join(parent, "parked")
-	if err := os.Mkdir(path, 0o750); err != nil {
-		t.Fatal(err)
-	}
-	hideProfileContent(t, path)
-	lock, info, err := openEvidenceCeremonyLock(path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = releaseEvidenceWriterLock(lock) })
-	if err := errors.Join(os.Rename(path, parked), os.Mkdir(path, 0o750)); err != nil {
-		t.Fatal(err)
-	}
-	if err := creditOpenedEvidenceFormat(lock, info, path); !errors.Is(err, ErrLegacyEvidenceFormat) {
-		t.Fatalf("credit of the locked directory = %v, want refusal", err)
-	}
-	if evidencePathFormatHeld(path) || evidencePathFormatHeld(parked) {
-		t.Fatal("credited a directory while refusing the locked one's format")
-	}
+	t.Run("path removed", func(t *testing.T) {
+		path := filepath.Join(t.TempDir(), "evidence")
+		if err := os.Mkdir(path, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		lock, info, err := openEvidenceCeremonyLock(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = releaseEvidenceWriterLock(lock) })
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+		if err := admitLockedEvidenceDir(lock, info, path); err == nil {
+			t.Fatal("admitted a removed directory")
+		}
+	})
 }
