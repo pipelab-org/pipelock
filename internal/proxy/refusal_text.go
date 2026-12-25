@@ -51,13 +51,18 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 			cause = "request body contains prompt injection: " + strings.Join(responseMatchNames(r.InjectionMatches), ", ") + rest
 		case len(r.AddressFindings) > 0:
 			cause = "address poisoning detected: " + r.AddressFindings[0].Explanation + rest
-		case r.EntropyFinding != nil:
+		case r.entropyEnforces(cfg):
 			cause = bodyEntropyReason(r) + rest
 		}
 		return appendReasonNote(cause, note)
 	}
-	if len(enforcing) == 0 && reason != "" && !strings.Contains(reason, scanner.RefusalWarningNote) {
-		return appendReasonNote(reason, note)
+	if reason != "" {
+		if len(enforcing) > 0 && !strings.Contains(reason, bodySecretPrefix) && !strings.Contains(reason, reverseBodySecretPrefix) {
+			reason = appendReasonNote(reason, bodySecretPrefix+strings.Join(enforcing, ", "))
+		}
+		if !strings.Contains(reason, scanner.RefusalWarningNote) {
+			reason = appendReasonNote(reason, note)
+		}
 	}
 	return reason
 }
@@ -69,7 +74,7 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 // escalated, and a match counts unless the scanner itself marked it
 // informational.
 func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) []string {
-	if cfg != nil && (r.hasNonDLPBlockingCause() || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
+	if cfg != nil && (r.hasNonDLPBlockingCause(cfg) || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
 		return r.matchEnforces(m, hostname, cfg)
 	})) {
 		return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), func(m scanner.TextDLPMatch) bool {
@@ -82,9 +87,20 @@ func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) [
 // hasNonDLPBlockingCause reports whether something other than a DLP match can
 // stop this request on its own, so a configured warn-only DLP match is not
 // mistaken for an escalated secret block.
-func (r BodyScanResult) hasNonDLPBlockingCause() bool {
+func (r BodyScanResult) hasNonDLPBlockingCause(cfg *config.Config) bool {
 	return r.ScanError != "" || r.FileInspectionBlock || r.UnscannedEncoding ||
-		len(r.InjectionMatches) > 0 || len(r.AddressFindings) > 0 || r.EntropyFinding != nil
+		len(r.InjectionMatches) > 0 || len(r.AddressFindings) > 0 || r.entropyEnforces(cfg)
+}
+
+// entropyEnforces reports whether the entropy finding's own policy blocks.
+func (r BodyScanResult) entropyEnforces(cfg *config.Config) bool {
+	if r.EntropyFinding == nil {
+		return false
+	}
+	if cfg != nil {
+		return cfg.RequestBodyScanning.ContentEntropyAction == config.ActionBlock
+	}
+	return true
 }
 
 // matchEnforces reports whether this match's own policy stops the request.

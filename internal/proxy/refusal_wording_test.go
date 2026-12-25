@@ -194,6 +194,25 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 				cfg.RequestBodyScanning.PatternActions = map[string]string{"Team Marker": config.ActionWarn}
 			},
 		},
+		{
+			"unread with warn-only entropy",
+			`{"contentBytes":"` + unread + `","blob":"aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0iL3oR6uX9bE2hK5nQ8tW1zA4dG7jM0pS3vY6","memo":"` + note + `"}`,
+			"; warning only: " + refusalNote,
+			[]string{"contains secret", "high entropy"},
+			func(cfg *config.Config) {
+				cfg.RequestBodyScanning.ContentEntropyEnabled = true
+				cfg.RequestBodyScanning.ContentEntropyAction = config.ActionWarn
+				cfg.RequestBodyScanning.ContentEntropyThreshold = 4.0
+				cfg.RequestBodyScanning.ContentEntropyMinLength = 32
+			},
+		},
+		{
+			"phrase with secret and warning",
+			`{"text":"orchard gate opens","key":"` + key + `","memo":"` + note + `"}`,
+			"request body contains secret: AWS Access ID; warning only: " + refusalNote,
+			nil,
+			nil,
+		},
 	} {
 		for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
 			t.Run(tt.name+"/"+surface, func(t *testing.T) {
