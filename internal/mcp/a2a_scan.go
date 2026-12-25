@@ -257,15 +257,10 @@ func scanA2ABodyWithCache(ctx context.Context, body []byte, sc *scanner.Scanner,
 		}
 	}
 	if err := redact.NoDuplicateJSONKeys(trimmed); err != nil {
-		reason := fmt.Sprintf("a2a: invalid JSON: %v", err)
-		if redact.IsDuplicateKeyBlock(err) {
-			// The error names the key, which is text from the request.
-			reason = "a2a: duplicate JSON object key"
-		}
 		return A2AScanResult{
 			Clean:                false,
 			Action:               config.ActionBlock,
-			Reason:               reason,
+			Reason:               "a2a: " + messageParseRefusalReason(err),
 			InspectionIncomplete: true,
 		}
 	}

@@ -424,17 +424,14 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 	// Every key-validation error fails closed before structural parsing.
 	if err := jsonrpc.ValidateMessageKeys(trimmed); err != nil {
 		verdict := InputVerdict{ID: recoveredID, Clean: false, Action: config.ActionBlock}
-		if redact.IsDuplicateKeyBlock(err) {
-			// The error names the key, which is text from the request.
-			verdict.Error = "duplicate JSON object key"
-		} else {
+		if !redact.IsDuplicateKeyBlock(err) {
 			// Retain raw content diagnostics, but never forward guard failures.
 			verdict = scanRawBeforeForward(ctx, trimmed, sc, action)
 			verdict.ID = recoveredID
 			verdict.Clean = false
 			verdict.Action = config.ActionBlock
-			verdict.Error = fmt.Sprintf("invalid JSON: %v", err)
 		}
+		verdict.Error = messageParseRefusalReason(err)
 		return verdict
 	}
 
@@ -444,7 +441,7 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 			// Still scan raw text for secrets/injection before forwarding.
 			return scanRawBeforeForward(ctx, trimmed, sc, action)
 		}
-		return InputVerdict{ID: recoveredID, Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}
+		return InputVerdict{ID: recoveredID, Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if rpc.JSONRPC != jsonrpc.Version {
@@ -455,7 +452,7 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 		return InputVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 message: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 message",
 		}
 	}
 
@@ -877,7 +874,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 		if onParseError == config.ActionForward {
 			return scanRawBeforeForward(ctx, line, sc, action)
 		}
-		return InputVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON batch: %v", err)}
+		return InputVerdict{Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if len(batch) == 0 {

@@ -82,6 +82,18 @@ func frameParseErrFailsClosed(err error) bool {
 	return errors.Is(err, ErrInvalidMethodType) || errors.As(err, &block)
 }
 
+// messageParseRefusalReason keeps parser details out of operator-facing text.
+func messageParseRefusalReason(err error) string {
+	switch {
+	case redact.IsDuplicateKeyBlock(err):
+		return "duplicate JSON object key"
+	case errors.Is(err, ErrInvalidMethodType):
+		return ErrInvalidMethodType.Error()
+	default:
+		return "invalid JSON"
+	}
+}
+
 // MCPInputEvaluation aggregates the outputs of the configured inbound
 // gates for one MCP request. EvaluateMCPInputGates populates the
 // struct in a single pass; callers consume it to merge per-gate
@@ -618,7 +630,7 @@ func EvaluateMCPInputGates(
 		eval.ContentVerdict.ID = frame.ID
 		eval.ContentVerdict.Method = frame.Method
 		eval.ContentVerdict.Clean = false
-		eval.ContentVerdict.Error = frame.ParseErr.Error()
+		eval.ContentVerdict.Error = messageParseRefusalReason(frame.ParseErr)
 	}
 
 	method := eval.ContentVerdict.Method
@@ -904,7 +916,7 @@ func evaluateMCPInputGatesStdio(
 		eval.ContentVerdict.ID = frame.ID
 		eval.ContentVerdict.Method = frame.Method
 		eval.ContentVerdict.Clean = false
-		eval.ContentVerdict.Error = frame.ParseErr.Error()
+		eval.ContentVerdict.Error = messageParseRefusalReason(frame.ParseErr)
 	}
 
 	method := eval.ContentVerdict.Method

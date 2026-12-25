@@ -121,4 +121,7 @@ func TestPrepareRequestPolicyBodyReadErrorFailsClosed(t *testing.T) {
 	if !strings.Contains(logs.String(), "error reading request body: read failed") {
 		t.Error("request policy audit log lacks the safe read failure diagnostic")
 	}
+	if !strings.Contains(logs.String(), "does not control read failures") {
+		t.Error("request policy audit log lacks the read failure remediation hint")
+	}
 }
