@@ -693,6 +693,52 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
         self.assertEqual(raised.exception.code, 2)
         self.assertIn("--top-tests must be at least 1", stderr.getvalue())
 
+    def test_skipped_top_level_test_triggers_ceiling_and_warning(self):
+        for elapsed, expected_status, expected_marker in (
+            (325.0, summarize_go_test_json.OVER_CEILING_STATUS, "::error title=Test over its time ceiling::"),
+            (210.0, 0, "::warning title=Test nearing its time ceiling::"),
+        ):
+            lines = "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "Action": "skip",
+                            "Package": "example.com/pkg",
+                            "Test": "TestSlowSkip",
+                            "Elapsed": elapsed,
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "Action": "pass",
+                            "Package": "example.com/pkg",
+                            "Elapsed": elapsed,
+                        }
+                    ),
+                    "",
+                ]
+            )
+            out = io.StringIO()
+            with (
+                mock.patch.object(
+                    sys,
+                    "argv",
+                    [
+                        "summarize_go_test_json.py",
+                        "--warn-test-seconds",
+                        "180",
+                        "--max-test-seconds",
+                        "300",
+                    ],
+                ),
+                mock.patch.object(sys, "stdin", io.StringIO(lines)),
+                mock.patch.object(sys, "stdout", out),
+            ):
+                status = summarize_go_test_json.main()
+            self.assertEqual(status, expected_status)
+            self.assertIn(expected_marker, out.getvalue())
+            self.assertIn("TestSlowSkip", out.getvalue())
+
 
 if __name__ == "__main__":
     unittest.main()

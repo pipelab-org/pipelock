@@ -318,7 +318,7 @@ def tests_over_ceiling(
     over = []
     for package, result in results.items():
         for test, test_result in result.tests.items():
-            if "/" in test or test_result.action not in {"pass", "fail"}:
+            if "/" in test or test_result.action not in {"pass", "fail", "skip"}:
                 continue
             if test_result.elapsed > limit:
                 over.append((package, test, test_result.elapsed))
