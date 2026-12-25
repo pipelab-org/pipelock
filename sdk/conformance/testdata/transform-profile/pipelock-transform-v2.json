@@ -78,6 +78,42 @@
       "normalized_view": "for_matching",
       "input": "ab\u180ecd",
       "output": "ab cd"
+    },
+    {
+      "name": "hex_decoded_for_matching",
+      "normalized_view": "for_matching:hex_decoded",
+      "input": "68656c6c6f20776f726c64",
+      "output": "hello world"
+    },
+    {
+      "name": "decimal_codes_decoded_for_matching",
+      "normalized_view": "for_matching:decimal_character_codes_decoded",
+      "input": "104 101 108 108 111 32 119 111 114 108 100",
+      "output": "hello world"
+    },
+    {
+      "name": "octal_codes_decoded_for_matching",
+      "normalized_view": "for_matching:octal_character_codes_decoded",
+      "input": "0o150, 0o145, 0o154, 0o154, 0o157, 0o40, 0o167, 0o157, 0o162, 0o154, 0o144",
+      "output": "hello world"
+    },
+    {
+      "name": "binary_codes_decoded_for_matching",
+      "normalized_view": "for_matching:binary_character_codes_decoded",
+      "input": "0b1101000, 0b1100101, 0b1101100, 0b1101100, 0b1101111, 0b100000, 0b1110111, 0b1101111, 0b1110010, 0b1101100, 0b1100100",
+      "output": "hello world"
+    },
+    {
+      "name": "quoted_printable_decoded_for_matching",
+      "normalized_view": "for_matching:quoted_printable_decoded",
+      "input": "=68ello world",
+      "output": "hello world"
+    },
+    {
+      "name": "quoted_printable_dlp",
+      "normalized_view": "dlp_normalized:quoted_printable",
+      "input": "=68ello world",
+      "output": "hello world"
     }
   ]
 }

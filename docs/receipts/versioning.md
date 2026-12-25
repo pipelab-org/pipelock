@@ -125,9 +125,15 @@ A source span in `proxy_decision_with_spans` names the text normalization that
 produced its view in `transform_profile`. `pipelock-transform-v1` is the
 normalization through 3.9. `pipelock-transform-v2` maps look-alike letters after
 removing combining marks and strips the invisible characters Unicode defines.
-The receipt builder always writes the live profile. Published profiles never
-change, so a normalization change adds a new one, with test vectors in
+The receipt builder always writes the live profile. The normalization in a
+published profile never changes, so a normalization change adds a new one, with
+test vectors in
 [`transform-profile`](../../sdk/conformance/testdata/transform-profile/).
+
+Some views are decoded before they are normalized, for example from base64 or
+quoted-printable. A profile doesn't select those decoders: a recheck uses the
+ones in the verifier's own build. The test vectors include decoded views, so a
+decoder change that alters one of them also needs a new profile.
 
 Every verifier checks the signature and shape of a span with any
 `pipelock-transform-vN` name. Rebuilding the view from source text
