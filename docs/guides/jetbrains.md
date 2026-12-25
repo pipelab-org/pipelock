@@ -83,9 +83,11 @@ configurations are stored in a `_pipelock` metadata field for clean removal.
 
 **Environment variables:** If your MCP server config has an `env` block, pipelock adds `--env KEY` flags so the child process receives allowed values. The proxy refuses code-loading and other blocked names at startup. See [child environment restrictions](sandbox.md#child-environment-restrictions) before passing runtime settings; ordinary credentials can still pass through.
 
-**HTTP/SSE servers** with a `type` and no custom headers are converted to stdio with `--upstream`. The installer skips servers with custom headers and prints a warning. To wrap one by hand, put one `Header-Name: value` per line in a private file. On Unix, set its mode to `0600`. On Windows, restrict access with file permissions. Run `pipelock mcp proxy --upstream <url> --header-file <path>`.
+**HTTP/SSE servers** with a `type` and no custom headers are converted to stdio with `--upstream`. The installer skips servers with custom headers and prints a warning. To wrap one by hand, put one `Header-Name: value` per line in a private file. On Unix, set its mode to `0600`. On Windows, restrict access with file permissions. Run `pipelock mcp proxy --config <config> --upstream <url> --header-file <path>`.
 
-The installer leaves an entry with a `url` and no `type` or `command` in place and prints a warning. Pipelock doesn't check that server's traffic. If the IDE doesn't sign in to the server itself, replace the entry with one that runs `pipelock mcp proxy --upstream <url>`. If the entry has custom headers, add `--header-file <path>` using the file format above.
+The installer leaves an entry with a `url` and no `type` or `command` in place and prints a warning. Pipelock doesn't check that server's traffic. If the IDE doesn't sign in to the server itself, replace the entry with one that runs `pipelock mcp proxy --config <config> --upstream <url>`. If the entry has custom headers, add `--header-file <path>` using the file format above.
+
+In both commands, `<config>` is the path the installer prints. `mcp proxy` doesn't search for a saved config, so without `--config` it runs on built-in defaults. Leave the flag out only if the installer reports built-in defaults.
 
 `pipelock jetbrains install` converts remote entries that have a `type` and no `headers`, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 

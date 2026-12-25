@@ -131,6 +131,11 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 				if headers, ok := server[mcpFieldHeaders].(map[string]interface{}); ok && len(headers) > 0 {
 					cmdHint += " --header-file PATH"
 				}
+				// mcp proxy doesn't look for a saved config on its own, so a
+				// hand-written entry needs the one the installer would embed.
+				if configFile != "" {
+					cmdHint += ` --config "` + configFile + `"`
+				}
 				return nil, nil, errors.New("it has a url but no type or command, so it is left as is and Pipelock doesn't check its traffic. " +
 					"If this client doesn't sign in to the server itself, replace the entry with one that runs: " + cmdHint)
 			}

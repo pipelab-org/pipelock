@@ -74,16 +74,22 @@ func TestJetbrainsInstall_ExplainsRemoteServerWithHeaders(t *testing.T) {
 	if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	configPath := filepath.Join(home, "pipelock.yaml")
+	if err := os.WriteFile(configPath, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	cmd := JetbrainsCmd()
 	var warnings bytes.Buffer
 	cmd.SetOut(io.Discard)
 	cmd.SetErr(&warnings)
-	cmd.SetArgs([]string{"install"})
+	cmd.SetArgs([]string{"install", "--config", configPath})
 	if err := cmd.Execute(); err != nil {
 		t.Fatal(err)
 	}
 	got := warnings.String()
-	for _, want := range []string{`skipping server "remote"`, "pipelock mcp proxy --upstream URL --header-file PATH"} {
+	// The hand-written command must name the config the installer selected.
+	wantHint := `pipelock mcp proxy --upstream URL --header-file PATH --config "` + configPath + `"`
+	for _, want := range []string{`skipping server "remote"`, wantHint} {
 		if !strings.Contains(got, want) {
 			t.Errorf("warning lacks %q: %s", want, got)
 		}
