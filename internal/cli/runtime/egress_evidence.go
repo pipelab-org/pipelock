@@ -394,10 +394,20 @@ func newScopedEgressEvidenceManager(
 	if !ok || len(pub) != ed25519.PublicKeySize {
 		return nil, errors.New("egress evidence: invalid signing public key")
 	}
-	recDir := filepath.Clean(cfg.FlightRecorder.Dir)
-	reportDir := filepath.Join(recDir, egressEvidenceSubdir)
+	baseDir := filepath.Clean(cfg.FlightRecorder.Dir)
+	reportDir := filepath.Join(baseDir, egressEvidenceSubdir)
 	if err := os.MkdirAll(reportDir, 0o750); err != nil {
 		return nil, fmt.Errorf("egress evidence directory: %w", err)
+	}
+	recDir := baseDir
+	if cfg.FlightRecorder.ReceiptChainCount() == 1 {
+		activeDir, err := recorder.ResolveActiveEpochDir(baseDir, recorder.DefaultEpochMaxShards)
+		if err != nil {
+			return nil, fmt.Errorf("egress evidence active epoch: %w", err)
+		}
+		if activeDir != "" {
+			recDir = activeDir
+		}
 	}
 	interval := 30 * time.Second
 	if raw := strings.TrimSpace(cfg.FlightRecorder.EvidenceHealth.SelfAuditInterval); raw != "" {

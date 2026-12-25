@@ -1,0 +1,308 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package recorder
+
+import (
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/directorysync"
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+)
+
+const (
+	// EpochsDirName is the subdirectory under flight_recorder.dir that holds
+	// bounded legacy evidence epochs once a directory rotates.
+	EpochsDirName = "epochs"
+
+	// DefaultEpochMaxShards bounds how many legacy evidence shard files live in
+	// one active directory before new runs roll into the next epoch directory.
+	// Keeping each active directory small bounds startup format probing,
+	// directory listing, and predecessor verification to O(1) in total history.
+	DefaultEpochMaxShards = 64
+)
+
+func formatEpochNumber(n uint64) string {
+	return fmt.Sprintf("%06d", n)
+}
+
+func parseEpochNumber(name string) (uint64, bool) {
+	if len(name) < 6 {
+		return 0, false
+	}
+	for i := 0; i < len(name); i++ {
+		if name[i] < '0' || name[i] > '9' {
+			return 0, false
+		}
+	}
+	n, err := strconv.ParseUint(name, 10, 64)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	if formatEpochNumber(n) != name {
+		return 0, false
+	}
+	return n, true
+}
+
+// IsEpochLocationID reports whether a DiscoverEvidenceLocations ID names one
+// managed epoch directory under EpochsDirName (for example "epochs/000001").
+func IsEpochLocationID(id string) bool {
+	rest, ok := strings.CutPrefix(id, EpochsDirName+"/")
+	if !ok || strings.Contains(rest, "/") {
+		return false
+	}
+	_, valid := parseEpochNumber(rest)
+	return valid
+}
+
+// IsEpochManagedLocations reports whether a set of discovered evidence
+// locations under one root consists solely of managed epoch directories (and
+// optionally pre-upgrade legacy files directly in the root, ID == "").
+func IsEpochManagedLocations(locations []EvidenceLocation) bool {
+	hasEpoch := false
+	for _, loc := range locations {
+		if loc.ID == "" {
+			continue
+		}
+		if !IsEpochLocationID(loc.ID) {
+			return false
+		}
+		hasEpoch = true
+	}
+	return hasEpoch
+}
+
+// ResolveVerifyLocations resolves the evidence locations to verify under root.
+// When locationID is non-empty, or when root holds zero or one location, this
+// behaves identically to ResolveEvidenceLocation. When locationID is empty and
+// root holds multiple locations that are all managed epoch directories (plus
+// optional pre-upgrade root files), it returns all of them in deterministic
+// order so whole-root verification covers every historical epoch. Arbitrary
+// non-epoch multi-location trees are still refused as ambiguous.
+func ResolveVerifyLocations(root, locationID string, modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
+	if locationID != "" {
+		loc, err := ResolveEvidenceLocation(root, locationID, modes...)
+		if err != nil {
+			return nil, err
+		}
+		return []EvidenceLocation{loc}, nil
+	}
+	locations, err := DiscoverEvidenceLocations(root, modes...)
+	if err != nil {
+		return nil, err
+	}
+	if len(locations) == 0 {
+		cleanRoot, absErr := absEvidenceRoot(root)
+		if absErr != nil {
+			return nil, fmt.Errorf("resolve evidence root: %w", absErr)
+		}
+		return []EvidenceLocation{{Root: cleanRoot, Dir: cleanRoot, ReadMode: evidenceReadMode(modes)}}, nil
+	}
+	if len(locations) == 1 || IsEpochManagedLocations(locations) {
+		return locations, nil
+	}
+	ids := make([]string, 0, len(locations))
+	for _, location := range locations {
+		if location.ID == "" {
+			ids = append(ids, ".")
+			continue
+		}
+		ids = append(ids, location.ID)
+	}
+	return nil, fmt.Errorf("multiple evidence locations found (%s); select one location", strings.Join(ids, ", "))
+}
+
+// EpochRootFromDir returns the parent evidence root when dir is a managed
+// epoch directory (<root>/epochs/<NNNNNN>).
+func EpochRootFromDir(dir string) (string, bool) {
+	clean := filepath.Clean(dir)
+	name := filepath.Base(clean)
+	if _, ok := parseEpochNumber(name); !ok {
+		return "", false
+	}
+	parent := filepath.Dir(clean)
+	if filepath.Base(parent) != EpochsDirName {
+		return "", false
+	}
+	root := filepath.Dir(parent)
+	if root == parent {
+		return "", false
+	}
+	return root, true
+}
+
+func isEvidenceShardName(name string) bool {
+	_, _, ok := evidencename.Parse(name)
+	return ok
+}
+
+func createEpochDirIfAbsent(path string) error {
+	err := os.Mkdir(path, dirPermissions)
+	if err != nil && !errors.Is(err, fs.ErrExist) {
+		return err
+	}
+	info, statErr := os.Lstat(path)
+	if statErr != nil {
+		return statErr
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return fmt.Errorf("%w: symlink at %s", ErrEvidenceRefused, path)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("%w: non-directory at %s", ErrEvidenceRefused, path)
+	}
+	return nil
+}
+
+// ResolveActiveEpochDir returns the directory a new legacy single-chain
+// recorder should write into under root.
+//
+// Directories holding fewer than maxShards legacy evidence shards (and without
+// an existing epochs/ subdirectory) stay flat at root so small deployments and
+// existing fixtures keep identical paths. Once root reaches maxShards shards,
+// or once root/epochs/ exists, new runs atomically roll into sequential
+// subdirectories root/epochs/000001, root/epochs/000002, ... each bounded to
+// maxShards shards. Existing files in root and earlier epochs are never moved
+// or deleted.
+//
+// If root is claimed by a newer receipt profile (a *.receipt-vN.jsonl name or
+// non-shard ceremony log content), ResolveActiveEpochDir returns
+// ErrLegacyEvidenceFormat without creating epochs/.
+func ResolveActiveEpochDir(root string, maxShards int) (string, error) {
+	if strings.TrimSpace(root) == "" {
+		return "", nil
+	}
+	if maxShards <= 0 {
+		maxShards = DefaultEpochMaxShards
+	}
+	cleanRoot := filepath.Clean(root)
+	if err := os.MkdirAll(cleanRoot, dirPermissions); err != nil {
+		return "", fmt.Errorf("creating evidence directory: %w", err)
+	}
+	resolvedRoot, err := ResolveEvidenceRoot(cleanRoot)
+	if err != nil {
+		return "", err
+	}
+	rootInfo, err := validateEvidenceRootComponents(resolvedRoot)
+	if err != nil {
+		return "", err
+	}
+	if !rootInfo.IsDir() {
+		return "", fmt.Errorf("evidence root %q is not a directory", root)
+	}
+	rootFile, err := OpenEvidenceDirectory(resolvedRoot)
+	if err != nil {
+		return "", fmt.Errorf("opening evidence directory: %w", err)
+	}
+	defer func() { _ = rootFile.Close() }()
+
+	rootEntries, err := rootFile.ReadDir(-1)
+	if err != nil {
+		return "", fmt.Errorf("reading evidence directory: %w", err)
+	}
+	// Check every filename in root for receipt-profile claims and probe any
+	// non-shard legacy candidates (ceremony logs, receipt-group files) without
+	// reopening O(N) historical legacy shards directly in root.
+	if err := refuseReceiptDirectoryEntriesOpened(resolvedRoot, rootEntries, EvidenceReadMode{}, isEvidenceShardName, rootFile); err != nil {
+		return "", err
+	}
+
+	var hasEpochs bool
+	shardCount := 0
+	for _, entry := range rootEntries {
+		name := entry.Name()
+		if name == EpochsDirName {
+			if entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() {
+				return "", fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, filepath.Join(resolvedRoot, EpochsDirName))
+			}
+			hasEpochs = true
+			continue
+		}
+		if !entry.IsDir() && entry.Type().IsRegular() && isEvidenceShardName(name) {
+			shardCount++
+		}
+	}
+
+	if !hasEpochs {
+		if shardCount < maxShards {
+			return resolvedRoot, nil
+		}
+		epochsDir := filepath.Join(resolvedRoot, EpochsDirName)
+		if err := createEpochDirIfAbsent(epochsDir); err != nil {
+			return "", fmt.Errorf("creating evidence epochs directory: %w", err)
+		}
+		_ = directorysync.Sync(resolvedRoot)
+	}
+
+	return resolveActiveInEpochsDir(filepath.Join(resolvedRoot, EpochsDirName), maxShards)
+}
+
+func resolveActiveInEpochsDir(epochsDir string, maxShards int) (string, error) {
+	dirFile, err := OpenEvidenceDirectory(epochsDir)
+	if err != nil {
+		return "", fmt.Errorf("opening evidence epochs directory: %w", err)
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return "", fmt.Errorf("reading evidence epochs directory: %w", err)
+	}
+
+	var maxEpoch uint64
+	for _, entry := range entries {
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return "", fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, filepath.Join(epochsDir, entry.Name()))
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		if n, ok := parseEpochNumber(entry.Name()); ok && n > maxEpoch {
+			maxEpoch = n
+		}
+	}
+
+	if maxEpoch == 0 {
+		first := filepath.Join(epochsDir, formatEpochNumber(1))
+		if err := createEpochDirIfAbsent(first); err != nil {
+			return "", fmt.Errorf("creating initial evidence epoch: %w", err)
+		}
+		_ = directorysync.Sync(epochsDir)
+		return first, nil
+	}
+
+	latestDir := filepath.Join(epochsDir, formatEpochNumber(maxEpoch))
+	latestFile, err := OpenEvidenceDirectory(latestDir)
+	if err != nil {
+		return "", fmt.Errorf("opening active evidence epoch: %w", err)
+	}
+	latestEntries, readErr := latestFile.ReadDir(-1)
+	_ = latestFile.Close()
+	if readErr != nil {
+		return "", fmt.Errorf("reading active evidence epoch: %w", readErr)
+	}
+
+	shardCount := 0
+	for _, entry := range latestEntries {
+		if !entry.IsDir() && entry.Type().IsRegular() && isEvidenceShardName(entry.Name()) {
+			shardCount++
+		}
+	}
+	if shardCount < maxShards {
+		return latestDir, nil
+	}
+
+	nextDir := filepath.Join(epochsDir, formatEpochNumber(maxEpoch+1))
+	if err := createEpochDirIfAbsent(nextDir); err != nil {
+		return "", fmt.Errorf("creating next evidence epoch: %w", err)
+	}
+	_ = directorysync.Sync(epochsDir)
+	return nextDir, nil
+}

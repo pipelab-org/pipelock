@@ -9,6 +9,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -22,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func receiptV3Selected(cfg *config.Config) (bool, error) {
@@ -54,6 +56,66 @@ func refuseUnwiredReceiptV3(cfg *config.Config) error {
 }
 
 const receiptOperationalDirectory = "operational"
+
+// openRuntimeRecorder resolves the active recorder directory (using bounded
+// epochs for legacy single-chain directories), detects receipt-v3 cutover
+// without duplicating the full-directory shard probe, and opens the recorder.
+func openRuntimeRecorder(cfg *config.Config, recCfg recorder.Config, sc *scanner.Scanner, privKey ed25519.PrivateKey) (*recorder.Recorder, bool, error) {
+	fr := cfg.FlightRecorder
+	openOperationalV3 := func() (*recorder.Recorder, bool, error) {
+		if err := cfg.ValidateReceiptV3(); err != nil {
+			return nil, false, err
+		}
+		v3Cfg := recCfg
+		v3Cfg.Dir = filepath.Join(v3Cfg.Dir, receiptOperationalDirectory)
+		rec, err := recorder.NewWithScanner(v3Cfg, sc, privKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("creating flight recorder: %w", err)
+		}
+		return rec, true, nil
+	}
+	handleV3Claim := func() (*recorder.Recorder, bool, error) {
+		if fr.ReceiptFormat == config.ReceiptFormatLegacy {
+			return nil, false, errors.New("flight_recorder.receipt_format legacy requires a new evidence directory after a v3 switch")
+		}
+		return openOperationalV3()
+	}
+
+	if fr.ReceiptFormat == config.ReceiptFormatV3 {
+		return openOperationalV3()
+	}
+	if fr.ReceiptChainCount() > 1 {
+		useV3, err := receiptV3Selected(cfg)
+		if err != nil {
+			return nil, false, err
+		}
+		if useV3 {
+			return openOperationalV3()
+		}
+		rec, err := recorder.NewWithScanner(recCfg, sc, privKey)
+		if err != nil {
+			return nil, false, fmt.Errorf("creating flight recorder: %w", err)
+		}
+		return rec, false, nil
+	}
+
+	activeDir, err := recorder.ResolveActiveEpochDir(recCfg.Dir, recorder.DefaultEpochMaxShards)
+	if errors.Is(err, recorder.ErrLegacyEvidenceFormat) {
+		return handleV3Claim()
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("creating flight recorder: %w", err)
+	}
+	recCfg.Dir = activeDir
+	rec, err := recorder.NewWithScanner(recCfg, sc, privKey)
+	if errors.Is(err, recorder.ErrLegacyEvidenceFormat) {
+		return handleV3Claim()
+	}
+	if err != nil {
+		return nil, false, fmt.Errorf("creating flight recorder: %w", err)
+	}
+	return rec, false, nil
+}
 
 type runtimeReceiptStreamOptions struct {
 	surfaces           []string

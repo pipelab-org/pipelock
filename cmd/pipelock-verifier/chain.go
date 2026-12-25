@@ -415,10 +415,46 @@ func runChainInner(stdout, stderr io.Writer, target string, opts chainOptions) e
 		return nil
 	}
 	if opts.asDir {
-		groupLocation, locationErr := recorder.ResolveEvidenceLocation(target, opts.locationID)
+		locations, locationErr := recorder.ResolveVerifyLocations(target, opts.locationID)
 		if locationErr != nil {
 			return evidenceLocationError(fmt.Errorf("resolve evidence location: %w", locationErr))
 		}
+		if len(locations) > 1 {
+			if opts.sessionExplicit || opts.expectHeadHash != "" || opts.expectFinalSeq != nil {
+				return cliutil.ExitCodeError(cliutil.ExitConfig, errors.New("multiple epoch locations present; pass --location to select one epoch for --session or endpoint pins"))
+			}
+			var firstErr error
+			for _, loc := range locations {
+				handled, setErr := runChainSetIfRuns(stdout, stderr, loc, trust, opts)
+				if setErr != nil {
+					if firstErr == nil {
+						firstErr = setErr
+					}
+					continue
+				}
+				if !handled {
+					locLabel := fmt.Sprintf("%s (session %s)", loc.Dir, opts.sessionID)
+					receipts, evidence, extractErr := readChainSessionInput(loc, opts.sessionID)
+					if extractErr != nil {
+						if firstErr == nil {
+							firstErr = evidenceContentError(fmt.Errorf("extract receipts: %w", extractErr))
+						}
+						continue
+					}
+					var verifyErr error
+					if len(evidence) > 0 {
+						verifyErr = verifyEvidenceChain(stdout, stderr, locLabel, evidence, receipts, trust, opts)
+					} else {
+						verifyErr = verifyActionChain(stdout, stderr, locLabel, receipts, trust, opts)
+					}
+					if verifyErr != nil && firstErr == nil {
+						firstErr = verifyErr
+					}
+				}
+			}
+			return firstErr
+		}
+		groupLocation := locations[0]
 		base := opts.sessionID
 		if b, ok := actionreceipt.RunSessionBase(base); ok {
 			base = b

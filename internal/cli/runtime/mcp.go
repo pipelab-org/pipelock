@@ -1339,9 +1339,13 @@ Key-free evidence capture:
 			// named agents are configured.
 			dowWiring := buildMCPDoWWiring(cfg, dowAgentName)
 
-			useV3, err := receiptV3Selected(cfg)
-			if err != nil {
-				return err
+			useV3 := false
+			if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" {
+				var err error
+				useV3, err = receiptV3Selected(cfg)
+				if err != nil {
+					return err
+				}
 			}
 			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
 			defer heartbeatCancel()
@@ -1403,15 +1407,20 @@ Key-free evidence capture:
 					recPrivKey = k
 				}
 
-				if useV3 {
-					recCfg.Dir = filepath.Join(recCfg.Dir, receiptOperationalDirectory)
-				}
-
 				// The recorder owns this scanner generation as its receipt
 				// detector for its whole lifetime (see recorder.NewWithScanner).
-				rec, recErr := recorder.NewWithScanner(recCfg, sc, recPrivKey)
+				var rec *recorder.Recorder
+				var recErr error
+				if strings.TrimSpace(recCfg.Dir) != "" {
+					rec, useV3, recErr = openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
+				} else {
+					rec, recErr = recorder.NewWithScanner(recCfg, sc, recPrivKey)
+					if recErr != nil {
+						recErr = fmt.Errorf("creating flight recorder: %w", recErr)
+					}
+				}
 				if recErr != nil {
-					return fmt.Errorf("creating flight recorder: %w", recErr)
+					return recErr
 				}
 				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultExpire)
 				defer func() { _ = rec.Close() }()
@@ -1469,7 +1478,7 @@ Key-free evidence capture:
 					Session:             runSession,
 				}
 				cmd.PrintErrf("  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
-				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), cfg.FlightRecorder.Dir, cfg.FlightRecorder.RetentionDays)
+				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
 				if useV3 {
 					surface := deferred.SurfaceMCPStdio
 					switch {
@@ -1559,7 +1568,7 @@ Key-free evidence capture:
 				}
 				if len(recPrivKey) != 0 {
 					mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
-					mgr, initErr := newMCPEgressEvidenceManager(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL, useV3)
+					mgr, initErr := newMCPEgressEvidenceManagerWithRecDir(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL, useV3, rec.Dir())
 					if initErr != nil {
 						if cfg.FlightRecorder.RequireReceipts {
 							return fmt.Errorf("required MCP egress evidence: %w", initErr)

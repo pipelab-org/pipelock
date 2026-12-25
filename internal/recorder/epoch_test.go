@@ -1,0 +1,308 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package recorder
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+)
+
+func TestResolveActiveEpochDirStaysFlatBelowBound(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 3 {
+		writeHistoryShard(t, dir, fmt.Sprintf("s%d", i), 0, 1)
+	}
+	got, err := ResolveActiveEpochDir(dir, 4)
+	if err != nil {
+		t.Fatalf("ResolveActiveEpochDir: %v", err)
+	}
+	want, err := ResolveEvidenceRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != want {
+		t.Fatalf("got %q, want flat root %q", got, want)
+	}
+	if _, err := os.Stat(filepath.Join(dir, EpochsDirName)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("epochs dir unexpectedly created below bound: %v", err)
+	}
+}
+
+func TestResolveActiveEpochDirUpgradeAndRollover(t *testing.T) {
+	dir := t.TempDir()
+	// Pre-upgrade flat directory at the bound (4 shards).
+	for i := range 4 {
+		writeHistoryShard(t, dir, fmt.Sprintf("old%d", i), 0, 1)
+	}
+	ep1, err := ResolveActiveEpochDir(dir, 4)
+	if err != nil {
+		t.Fatalf("upgrade ResolveActiveEpochDir: %v", err)
+	}
+	wantRoot, err := ResolveEvidenceRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEp1 := filepath.Join(wantRoot, EpochsDirName, "000001")
+	if ep1 != wantEp1 {
+		t.Fatalf("got %q, want %q", ep1, wantEp1)
+	}
+	// Pre-upgrade files must remain untouched in root.
+	for i := range 4 {
+		p := filepath.Join(dir, fmt.Sprintf("evidence-old%d-0.jsonl", i))
+		if _, err := os.Stat(p); err != nil {
+			t.Fatalf("pre-upgrade file missing %s: %v", p, err)
+		}
+	}
+
+	// Below bound inside epoch 1 stays in epoch 1.
+	for i := range 3 {
+		writeHistoryShard(t, ep1, fmt.Sprintf("e1s%d", i), 0, 1)
+	}
+	stillEp1, err := ResolveActiveEpochDir(dir, 4)
+	if err != nil || stillEp1 != wantEp1 {
+		t.Fatalf("stillEp1 = %q, %v; want %q", stillEp1, err, wantEp1)
+	}
+
+	// Reaching bound in epoch 1 rolls to epoch 2.
+	writeHistoryShard(t, ep1, "e1s3", 0, 1)
+	ep2, err := ResolveActiveEpochDir(dir, 4)
+	if err != nil {
+		t.Fatalf("rollover ResolveActiveEpochDir: %v", err)
+	}
+	wantEp2 := filepath.Join(wantRoot, EpochsDirName, "000002")
+	if ep2 != wantEp2 {
+		t.Fatalf("got %q, want %q", ep2, wantEp2)
+	}
+}
+
+func TestResolveActiveEpochDirConcurrentRotation(t *testing.T) {
+	dir := t.TempDir()
+	for i := range 4 {
+		writeHistoryShard(t, dir, fmt.Sprintf("s%d", i), 0, 1)
+	}
+	wantRoot, err := ResolveEvidenceRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantEp1 := filepath.Join(wantRoot, EpochsDirName, "000001")
+
+	const workers = 20
+	results := make([]string, workers)
+	errs := make([]error, workers)
+	start := make(chan struct{})
+	var wg sync.WaitGroup
+	for i := range workers {
+		wg.Go(func() {
+			<-start
+			results[i], errs[i] = ResolveActiveEpochDir(dir, 4)
+		})
+	}
+	close(start)
+	wg.Wait()
+
+	for i := range workers {
+		if errs[i] != nil {
+			t.Fatalf("worker %d error: %v", i, errs[i])
+		}
+		if results[i] != wantEp1 {
+			t.Fatalf("worker %d got %q, want %q", i, results[i], wantEp1)
+		}
+	}
+}
+
+func TestResolveActiveEpochDirCrashRecovery(t *testing.T) {
+	t.Run("empty epochs dir recovers to 000001", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.Mkdir(filepath.Join(dir, EpochsDirName), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ResolveActiveEpochDir(dir, 4)
+		if err != nil {
+			t.Fatalf("ResolveActiveEpochDir: %v", err)
+		}
+		if filepath.Base(got) != "000001" {
+			t.Fatalf("got %q, want 000001", got)
+		}
+	})
+
+	t.Run("empty latest epoch is reused", func(t *testing.T) {
+		dir := t.TempDir()
+		ep2 := filepath.Join(dir, EpochsDirName, "000002")
+		if err := os.MkdirAll(ep2, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		got, err := ResolveActiveEpochDir(dir, 4)
+		if err != nil {
+			t.Fatalf("ResolveActiveEpochDir: %v", err)
+		}
+		if filepath.Base(got) != "000002" {
+			t.Fatalf("got %q, want 000002", got)
+		}
+	})
+}
+
+func TestResolveActiveEpochDirFailClosed(t *testing.T) {
+	t.Run("v3 profile filename refuses without creating epochs", func(t *testing.T) {
+		dir := t.TempDir()
+		for i := range 4 {
+			writeHistoryShard(t, dir, fmt.Sprintf("s%d", i), 0, 1)
+		}
+		v3File := filepath.Join(dir, "11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl")
+		if err := os.WriteFile(v3File, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrLegacyEvidenceFormat) {
+			t.Fatalf("err = %v, want ErrLegacyEvidenceFormat", err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, EpochsDirName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("epochs dir must not be created on v3 refusal: %v", err)
+		}
+	})
+
+	t.Run("v3 ceremony log content refuses", func(t *testing.T) {
+		dir := t.TempDir()
+		ceremony := filepath.Join(dir, "activation-receipts.jsonl")
+		if err := os.WriteFile(ceremony, []byte(evidencename.ReceiptProfilePrefix+"v3+json\"}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrLegacyEvidenceFormat) {
+			t.Fatalf("err = %v, want ErrLegacyEvidenceFormat", err)
+		}
+	})
+
+	t.Run("symlink at epochs refuses", func(t *testing.T) {
+		dir := t.TempDir()
+		target := t.TempDir()
+		if err := os.Symlink(target, filepath.Join(dir, EpochsDirName)); err != nil {
+			t.Skip(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrEvidenceRefused) {
+			t.Fatalf("err = %v, want ErrEvidenceRefused", err)
+		}
+	})
+
+	t.Run("symlink inside epochs refuses", func(t *testing.T) {
+		dir := t.TempDir()
+		epochsDir := filepath.Join(dir, EpochsDirName)
+		if err := os.Mkdir(epochsDir, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(t.TempDir(), filepath.Join(epochsDir, "000001")); err != nil {
+			t.Skip(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrEvidenceRefused) {
+			t.Fatalf("err = %v, want ErrEvidenceRefused", err)
+		}
+	})
+
+	t.Run("regular file at epochs refuses", func(t *testing.T) {
+		dir := t.TempDir()
+		if err := os.WriteFile(filepath.Join(dir, EpochsDirName), []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrEvidenceRefused) {
+			t.Fatalf("err = %v, want ErrEvidenceRefused", err)
+		}
+	})
+}
+
+func TestResolveVerifyLocationsEpochManagedVsAmbiguous(t *testing.T) {
+	dir := t.TempDir()
+	writeHistoryShard(t, dir, "legacy", 0, 1)
+	ep1 := filepath.Join(dir, EpochsDirName, "000001")
+	ep2 := filepath.Join(dir, EpochsDirName, "000002")
+	if err := os.MkdirAll(ep1, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(ep2, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeHistoryShard(t, ep1, "ep1", 0, 1)
+	writeHistoryShard(t, ep2, "ep2", 0, 1)
+
+	locs, err := ResolveVerifyLocations(dir, "")
+	if err != nil {
+		t.Fatalf("ResolveVerifyLocations(epoch-managed): %v", err)
+	}
+	if len(locs) != 3 || locs[0].ID != "" || locs[1].ID != "epochs/000001" || locs[2].ID != "epochs/000002" {
+		t.Fatalf("got locations %+v, want ['', 'epochs/000001', 'epochs/000002']", locs)
+	}
+
+	// Explicit --location still narrows to one epoch.
+	one, err := ResolveVerifyLocations(dir, "epochs/000001")
+	if err != nil || len(one) != 1 || one[0].ID != "epochs/000001" {
+		t.Fatalf("explicit location = %+v, %v", one, err)
+	}
+
+	// Adding an arbitrary non-epoch evidence directory restores ambiguity refusal.
+	other := filepath.Join(dir, "other")
+	if err := os.MkdirAll(other, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeHistoryShard(t, other, "other", 0, 1)
+	if _, err := ResolveVerifyLocations(dir, ""); err == nil || !strings.Contains(err.Error(), "multiple evidence locations found") {
+		t.Fatalf("ambiguous tree err = %v, want multiple evidence locations found", err)
+	}
+}
+
+func TestExpireOldFilesAcrossEpochs(t *testing.T) {
+	root := t.TempDir()
+	ep1 := filepath.Join(root, EpochsDirName, "000001")
+	ep2 := filepath.Join(root, EpochsDirName, "000002")
+	for _, d := range []string{ep1, ep2} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	for _, d := range []string{root, ep1, ep2} {
+		// Signed JSONL must NEVER be deleted.
+		jsonl := filepath.Join(d, "evidence-keep-0.jsonl")
+		if err := os.WriteFile(jsonl, []byte("{}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(jsonl, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		// Expired raw escrow sidecar MUST be deleted across root and every epoch.
+		sidecar := filepath.Join(d, "evidence-old-0.raw.enc")
+		if err := os.WriteFile(sidecar, []byte("enc"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(sidecar, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	rec, err := New(Config{Enabled: true, Dir: ep2, RetentionDays: 7, SignCheckpoints: false}, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = rec.Close() }()
+
+	removed, err := rec.ExpireOldFiles()
+	if err != nil {
+		t.Fatalf("ExpireOldFiles: %v", err)
+	}
+	if removed != 3 {
+		t.Fatalf("removed = %d, want 3 (root + ep1 + ep2)", removed)
+	}
+	for _, d := range []string{root, ep1, ep2} {
+		if _, err := os.Stat(filepath.Join(d, "evidence-keep-0.jsonl")); err != nil {
+			t.Fatalf("JSONL unexpectedly removed in %s: %v", d, err)
+		}
+		if _, err := os.Stat(filepath.Join(d, "evidence-old-0.raw.enc")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("expired sidecar still exists in %s: %v", d, err)
+		}
+	}
+}

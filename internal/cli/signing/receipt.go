@@ -217,8 +217,9 @@ Examples:
 				return configError(fmt.Errorf("--key was provided but no valid signer keys were resolved"))
 			}
 			var resolvedLocation *recorder.EvidenceLocation
+			var resolvedLocations []recorder.EvidenceLocation
 			if chainDir != "" && !fleetReport {
-				location, locationErr := recorder.ResolveEvidenceLocation(chainDir, locationID)
+				locations, locationErr := recorder.ResolveVerifyLocations(chainDir, locationID)
 				if locationErr != nil {
 					var claimed *fs.PathError
 					if errors.Is(locationErr, recorder.ErrLegacyEvidenceFormat) && errors.As(locationErr, &claimed) {
@@ -230,8 +231,9 @@ Examples:
 					}
 					return evidenceReadError(fmt.Errorf("extracting session receipts: resolve evidence location: %w", locationErr))
 				}
-				resolvedLocation = &location
-				chainDir = location.Dir
+				resolvedLocations = locations
+				resolvedLocation = &resolvedLocations[0]
+				chainDir = resolvedLocation.Dir
 			}
 			if groupID != "" {
 				if resolvedLocation == nil || len(args) != 0 || cmd.Flags().Changed("session") || cleanReport != "" || fleetReport || wholeRecorder || len(endorsementPaths) > 0 || allowUnpinned || expectHead != "" || expectedSeq != nil {
@@ -320,6 +322,30 @@ Examples:
 					return configError(fmt.Errorf("--fleet-report cannot be combined with --session"))
 				}
 				return outputResult(out, verifyFleetReportWithOptions(out, args[0], trustedKeys, allowUnpinned, allowPrefix))
+			}
+			if len(resolvedLocations) > 1 {
+				if groupID != "" || cleanReport != "" || cmd.Flags().Changed("session") || expectHead != "" || expectedSeq != nil {
+					return configError(errors.New("multiple epoch locations present; pass --location to select one epoch for --session, --group, --clean-report, or endpoint pins"))
+				}
+				var firstErr error
+				for _, loc := range resolvedLocations {
+					locOpts := verifyOpts
+					locOpts.RequireSeal = requireSeal
+					var locErr error
+					if wholeRecorder {
+						locErr = verifyWholeRecorderDir(out, loc, sessionID, false, trustedKeys, locOpts)
+					} else {
+						locErr = verifyChainDirWithContinuity(out, loc, sessionID, false, trustedKeys, locOpts)
+					}
+					if locErr != nil && firstErr == nil {
+						label := loc.ID
+						if label == "" {
+							label = "."
+						}
+						firstErr = fmt.Errorf("epoch location %s: %w", label, locErr)
+					}
+				}
+				return outputResult(out, firstErr)
 			}
 			if resolvedLocation != nil && cleanReport == "" {
 				sessionBase := sessionID

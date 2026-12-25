@@ -2071,42 +2071,62 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 	cutoff := time.Now().Add(-time.Duration(r.cfg.RetentionDays) * 24 * time.Hour)
 	dir := filepath.Clean(r.cfg.Dir)
 
-	dirEntries, err := os.ReadDir(dir)
-	if err != nil {
-		return 0, fmt.Errorf("reading evidence directory: %w", err)
+	dirs := []string{dir}
+	if root, ok := EpochRootFromDir(dir); ok {
+		dirs = []string{root}
+		epochsDir := filepath.Join(root, EpochsDirName)
+		if epochEntries, epErr := os.ReadDir(epochsDir); epErr == nil {
+			for _, ep := range epochEntries {
+				if ep.IsDir() && ep.Type()&fs.ModeSymlink == 0 {
+					if _, valid := parseEpochNumber(ep.Name()); valid {
+						dirs = append(dirs, filepath.Join(epochsDir, ep.Name()))
+					}
+				}
+			}
+		}
 	}
 
 	removed := 0
 	var expiryErrs []error
-	for _, de := range dirEntries {
-		if de.IsDir() {
-			continue
-		}
-		name := de.Name()
-		if !isEvidenceFile(name) {
-			continue
-		}
-		if strings.HasSuffix(name, ".jsonl") {
-			continue
-		}
-		info, err := de.Info()
+	for _, targetDir := range dirs {
+		dirEntries, err := os.ReadDir(targetDir)
 		if err != nil {
+			if targetDir == dir {
+				return 0, fmt.Errorf("reading evidence directory: %w", err)
+			}
+			expiryErrs = append(expiryErrs, fmt.Errorf("reading evidence directory %s: %w", targetDir, err))
 			continue
 		}
-		if info.ModTime().Before(cutoff) {
-			path := filepath.Join(dir, name)
-			// Collect the failure and keep going. Returning here let a single
-			// unremovable entry, such as one planted symlink or one sidecar the
-			// service cannot read, stop retention for every remaining file in
-			// the directory. The result was a directory that silently stopped
-			// pruning and could only be recovered by hand, which is the failure
-			// this whole change set exists to prevent.
-			removedFile, removeErr := removeExpiredEvidenceFile(path, cutoff)
-			switch {
-			case removeErr != nil:
-				expiryErrs = append(expiryErrs, fmt.Errorf("%s: %w", name, removeErr))
-			case removedFile:
-				removed++
+		for _, de := range dirEntries {
+			if de.IsDir() {
+				continue
+			}
+			name := de.Name()
+			if !isEvidenceFile(name) {
+				continue
+			}
+			if strings.HasSuffix(name, ".jsonl") {
+				continue
+			}
+			info, err := de.Info()
+			if err != nil {
+				continue
+			}
+			if info.ModTime().Before(cutoff) {
+				path := filepath.Join(targetDir, name)
+				// Collect the failure and keep going. Returning here let a single
+				// unremovable entry, such as one planted symlink or one sidecar the
+				// service cannot read, stop retention for every remaining file in
+				// the directory. The result was a directory that silently stopped
+				// pruning and could only be recovered by hand, which is the failure
+				// this whole change set exists to prevent.
+				removedFile, removeErr := removeExpiredEvidenceFile(path, cutoff)
+				switch {
+				case removeErr != nil:
+					expiryErrs = append(expiryErrs, fmt.Errorf("%s: %w", name, removeErr))
+				case removedFile:
+					removed++
+				}
 			}
 		}
 	}

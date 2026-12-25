@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -589,10 +588,14 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	// separate code path (capture.Writer above). This path wires the
 	// YAML-config-driven recorder into the proxy so enforcement decisions
 	// are hash-chained to disk.
-	useV3, err := receiptV3Selected(cfg)
-	if err != nil {
-		s.cleanup()
-		return nil, err
+	useV3 := false
+	if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" {
+		var err error
+		useV3, err = receiptV3Selected(cfg)
+		if err != nil {
+			s.cleanup()
+			return nil, err
+		}
 	}
 	var recPrivKey ed25519.PrivateKey
 	if cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != "" {
@@ -619,14 +622,12 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			recPrivKey = k
 		}
 
-		if useV3 {
-			recCfg.Dir = filepath.Join(recCfg.Dir, receiptOperationalDirectory)
-		}
-		rec, recErr := recorder.NewWithScanner(recCfg, sc, recPrivKey)
+		rec, recV3, recErr := openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
 		if recErr != nil {
 			s.cleanup()
-			return nil, fmt.Errorf("creating flight recorder: %w", recErr)
+			return nil, recErr
 		}
+		useV3 = recV3
 		runFlightRecorderExpiryOnce(rec, opts.Stderr, opts.expiry())
 		s.recorder = rec
 		var runSession string
