@@ -249,7 +249,12 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			Message:  "Response scanning is disabled",
 		})
 	}
-	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, len(cfg.ResponseScanning.Patterns))}
+	// The configured rules are compiled only while this layer is on.
+	active := len(cfg.ResponseScanning.Patterns)
+	if !cfg.ResponseScanning.Enabled || cfg.PromptInjectionMode() == config.ActionAllow {
+		active = 0
+	}
+	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, active)}
 }
 
 // maxMCPToolScanningScore is the maximum points for tool scanning.

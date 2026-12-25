@@ -384,6 +384,8 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	}
 
 	if verdict.Error != "" {
+		// Nothing finished, so no check is listed.
+		report.Scanned = nil
 		report.Error = verdict.Error
 		return report, nil
 	}

@@ -141,7 +141,9 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 		if err != nil {
 			return ResponseScanResult{Clean: false, ScanError: err.Error()}
 		}
+		blank := IsBlankInjectionView(string(body))
 		if ok {
+			blank = blank || IsBlankInjectionView(wide)
 			wideDensity, err := zalgoDensityContext(ctx, wide)
 			if err != nil {
 				return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
@@ -155,7 +157,7 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 			StegoDensity:  density,
 			StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
 
-			blankUnassessed: IsBlankInjectionView(string(body)),
+			blankUnassessed: blank,
 		}
 	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)

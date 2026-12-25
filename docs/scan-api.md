@@ -144,7 +144,7 @@ Request `status: "completed"` means the endpoint finished evaluating the request
 | `finding` | Wording matched, including warn-only, observed or suppressed matches. Delivery follows the existing policy; a finding alone does not imply denial. |
 | `incomplete` | Wording assessment could not finish, including cancellation, timeout or tool arguments too deeply nested for wording extraction. This is not a benign result or an injection detection. |
 
-Empty wording input is `not_assessed`. Adaptive clean-request recovery needs an inspection that finished with no finding (`benign`, `partial`, or `off`, with a checker set). Delivery alone, warning findings, `not_assessed`, `incomplete`, `finding`, and unknown statuses don't qualify. `off` means no wording rule ran. It can still count as a finished inspection.
+Empty wording input is `not_assessed`, or `off` when no wording rule is on. Adaptive clean-request recovery needs an inspection that finished with no finding (`benign`, `partial`, or `off`, with a checker set). Delivery alone, warning findings, `not_assessed`, `incomplete`, `finding`, and unknown statuses don't qualify. `off` means no wording rule ran. It can still count as a finished inspection.
 
 Only `benign` means wording was checked and nothing matched. Later releases may add statuses, so treat any status you don't recognize as not a finished inspection.
 
