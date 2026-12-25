@@ -308,6 +308,50 @@ func TestZeroClientStatusDoesNotHideRunningService(t *testing.T) {
 	}
 }
 
+// The tool was already done when the interrupt landed.
+func TestLateInterruptKeepsTheFinishedToolsStatus(t *testing.T) {
+	f := &fakeService{}
+	useFakeService(t, f, func(<-chan struct{}) error {
+		f.mu.Lock()
+		f.running = false
+		f.mu.Unlock()
+		err := exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 9").Run()
+		interruptSelf(t)
+		return err
+	})
+	err := runUntilStopped(t.Context(), t, func() {})
+	var exit *exec.ExitError
+	var interrupted *containedInterruptError
+	if errors.As(err, &interrupted) || !errors.As(err, &exit) || exit.ExitCode() != 9 {
+		t.Fatalf("err = %v, want the tool's own exit status 9", err)
+	}
+	if got := f.signals(); len(got) != 0 {
+		t.Fatalf("signals sent to a finished tool = %v", got)
+	}
+}
+
+// The client gets the service admitted after the first look, then fails.
+func TestServiceAdmittedAfterTheInterruptIsStopped(t *testing.T) {
+	f := &fakeService{}
+	useFakeService(t, f, func(<-chan struct{}) error {
+		f.mu.Lock()
+		f.running = false
+		f.mu.Unlock()
+		interruptSelf(t)
+		<-time.After(4 * containedStopPoll)
+		f.mu.Lock()
+		f.running = true
+		f.mu.Unlock()
+		return errors.New("lost connection")
+	})
+	if err := runUntilStopped(t.Context(), t, func() {}); err == nil {
+		t.Fatal("a failed launch reported success")
+	}
+	if f.running {
+		t.Fatal("the tool is still running")
+	}
+}
+
 func TestInterruptedRunExitStatus(t *testing.T) {
 	f := &fakeService{}
 	useFakeService(t, f, func(<-chan struct{}) error {
@@ -327,5 +371,34 @@ func TestInterruptedRunExitStatus(t *testing.T) {
 	}
 	if f.running {
 		t.Fatal("the tool is still running")
+	}
+}
+
+// Only an explicit "stopped, with nothing queued" may count as stopped.
+func TestContainedServiceStateNeedsAFullAnswer(t *testing.T) {
+	old := containedAgentSystemctl
+	t.Cleanup(func() { containedAgentSystemctl = old })
+	for _, tc := range []struct {
+		answer             string
+		running, confirmed bool
+		unknown            bool
+	}{
+		{answer: "ActiveState=inactive\nJob=", confirmed: true},
+		{answer: "Job=\nActiveState=inactive", confirmed: true},
+		{answer: "ActiveState=failed\nJob="},
+		{answer: "ActiveState=deactivating\nJob=", running: true},
+		{answer: "ActiveState=inactive\nJob=12", running: true},
+		{answer: "ActiveState=inactive", unknown: true, running: true},
+		{answer: "ActiveState=\nJob=", unknown: true, running: true},
+		{answer: "", unknown: true, running: true},
+	} {
+		containedAgentSystemctl = func(context.Context, ...string) (string, error) { return tc.answer, nil }
+		running, err := containedServiceRunning(t.Context(), "unit")
+		if running != tc.running || (err != nil) != tc.unknown {
+			t.Errorf("%q: running = %v err = %v", tc.answer, running, err)
+		}
+		if err := confirmContainedClientSuccess(t.Context(), "unit"); (err == nil) != tc.confirmed {
+			t.Errorf("%q: success confirmed = %v (%v)", tc.answer, err == nil, err)
+		}
 	}
 }

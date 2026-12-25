@@ -250,7 +250,10 @@ type installEnv struct {
 	failedWriteRestores  map[string]bool // value says a prior file was backed up
 	serviceBinaryChanged bool
 	serviceConfigChanged bool
-	serviceUnitChanged   bool
+	// serviceFilesChanged covers files the config names, such as the CA. They
+	// are copied to fixed paths, so replacing one leaves the config identical.
+	serviceFilesChanged bool
+	serviceUnitChanged  bool
 	// systemdVersion is the running systemd major version read from
 	// `systemctl --version` before the unit is rendered. Zero means unknown,
 	// which renders the legacy simple unit because that shape loads everywhere.

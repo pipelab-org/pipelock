@@ -151,6 +151,7 @@ class Runner:
         tools = CONFIG_DIR / "contain" / "tools.list"
         tools.write_text(f"{TOOL}\t{self.args.node}\n")
         tools.chmod(0o644)
+        previous = None
         for name in ("first", "again"):
             authority = self.keys / f"ca-{name}"
             self.command(f"tls-init-{name}", self.as_operator(pipelock, "tls", "init", "--out", str(authority)))
@@ -160,6 +161,11 @@ class Runner:
             self.command(f"install-{name}", [self.args.pipelock, "contain", "install", "--config", candidate, "--pipelock-binary",
                                              self.args.pipelock, "--operator-user", self.operator.pw_name], timeout=180)
             self.verify(f"installed_{name}")
+            # The new CA lands on the same paths, so only a restart loads it.
+            started = self.proxy_pid()
+            if started == previous:
+                raise CheckFailed("the proxy kept running with the CA that install had just replaced")
+            previous = started
         # Only the proxy service learns to trust the generated origin's authority.
         DROP_IN.parent.mkdir(mode=0o755)
         self.created_drop_in_dir = True
@@ -367,10 +373,16 @@ class Runner:
         self.record("agent_reads_operator_input", {"field": report["operator_field"]})
         self.record("operator_view_only", {"page_share_of_screen": round(share, 2), "size": [view.width, view.height]})
 
+    def proxy_pid(self):
+        pid = self.command("proxy-pid", ["systemctl", "show", "--property=MainPID", "--value", "pipelock.service"]).stdout.strip()
+        if not pid.isdigit() or pid == "0":
+            raise CheckFailed("the proxy service has no running process")
+        return pid
+
     def require_candidate_proxy(self):
         """The service that did the work must be the binary under test, with no session left behind."""
-        pid = self.command("proxy-pid", ["systemctl", "show", "--property=MainPID", "--value", "pipelock.service"]).stdout.strip()
-        if not pid.isdigit() or pid == "0" or not filecmp.cmp(f"/proc/{pid}/exe", self.args.pipelock, shallow=False):
+        pid = self.proxy_pid()
+        if not filecmp.cmp(f"/proc/{pid}/exe", self.args.pipelock, shallow=False):
             raise CheckFailed(f"the running proxy (pid {pid}) is not the binary under test")
         # Everything under this name is a session, except the operator's viewer.
         if left := [unit for unit in existing_units(("pipelock-contain-*.service",)) if "pipelock-contain-viewer" not in unit]:

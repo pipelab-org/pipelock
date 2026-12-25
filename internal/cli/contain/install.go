@@ -146,6 +146,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.archivedBackups = make(map[string][]string)
 	env.serviceBinaryChanged = false
 	env.serviceConfigChanged = false
+	env.serviceFilesChanged = false
 	env.serviceUnitChanged = false
 	env.installServiceWasActive = false
 	env.installServiceStateKnown = false
@@ -1691,6 +1692,8 @@ func stepStagePipelockConfig(opts installOpts) step {
 				return cleanup(fmt.Errorf("stage config candidate: %w", err))
 			}
 			env.serviceReadOnlyPaths = paths
+			// Migration records only files whose content it changed.
+			env.serviceFilesChanged = slices.ContainsFunc(migrated, func(a migratedConfigArtifact) bool { return !a.dir })
 			staged = true
 			// Report the mutation even when nothing was migrated. Staging
 			// writes a file, and a step that reports no mutation is left off
@@ -1698,14 +1701,20 @@ func stepStagePipelockConfig(opts installOpts) step {
 			// a later step fails.
 			return true, nil
 		},
-		undo: func(_ context.Context, env *installEnv) error {
+		undo: func(ctx context.Context, env *installEnv) error {
 			var stagedErr error
 			if staged {
 				if err := env.removeFile(stagedPipelockConfigPath(env)); err != nil && !errors.Is(err, os.ErrNotExist) {
 					stagedErr = err
 				}
 			}
-			return errors.Join(stagedErr, cleanupMigratedConfigArtifacts(env, migrated))
+			if err := errors.Join(stagedErr, cleanupMigratedConfigArtifacts(env, migrated)); err != nil {
+				return err
+			}
+			if env.serviceFilesChanged {
+				return restartRestoredServiceIfNeeded(ctx, env)
+			}
+			return nil
 		},
 	}
 }
@@ -2531,7 +2540,7 @@ func stepEnableSystemUnit() step {
 			preStateKnown = true
 			env.installServiceWasActive = wasActive
 			env.installServiceStateKnown = true
-			runtimeChanged := env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceUnitChanged
+			runtimeChanged := env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
 			if wasActive && wasEnabled {
 				if !runtimeChanged {
 					return false, nil

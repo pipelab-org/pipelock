@@ -152,7 +152,7 @@ The runner requires each of these observations.
 | Check | What has to happen |
 |---|---|
 | `installed_first` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer. Every `contain verify` probe passes, with none skipped or off |
-| `installed_again` | The same with a new CA, replacing the first one. Every probe still passes |
+| `installed_again` | The same with a new CA, replacing the first one. Every probe still passes, and install restarted the proxy to load the new CA |
 | `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, downloads a file, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
 | `browser_https` | The same browser uses the installed Pipelock CA for inspected HTTPS over HTTP/2. Declared resources load. Altered, secret-bearing or undeclared requests are refused |
 | `operator_view_only` | `pipelock contain view` shows the page. The fixture records no click or key from the view-only connection during the observation window |

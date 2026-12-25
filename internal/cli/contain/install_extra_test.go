@@ -373,6 +373,7 @@ func TestStepEnableSystemUnit_RestartsActiveServiceAfterRuntimeChange(t *testing
 	}{
 		{name: "binary", apply: func(env *installEnv) { env.serviceBinaryChanged = true }},
 		{name: "config", apply: func(env *installEnv) { env.serviceConfigChanged = true }},
+		{name: "file the config names", apply: func(env *installEnv) { env.serviceFilesChanged = true }},
 		{name: "unit", apply: func(env *installEnv) { env.serviceUnitChanged = true }},
 	} {
 		t.Run(changed.name, func(t *testing.T) {

@@ -82,6 +82,13 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 		case received = <-signals:
 		case <-time.After(containedStopPoll):
 		}
+		// A tool that had already finished keeps its own status.
+		var exit *exec.ExitError
+		if errors.As(clientErr, &exit) && exit.Exited() {
+			if running, err := containedServiceRunning(stopCtx, unit); err == nil && !running {
+				return clientErr
+			}
+		}
 	case received = <-signals:
 	case <-ctx.Done():
 		cancelErr = ctx.Err()
@@ -107,8 +114,13 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 	select {
 	case clientErr = <-done:
 		// It waited for the service, so this is the tool's own status.
-		if clientErr == nil && stopErr == nil {
+		switch {
+		case stopErr != nil:
+		case clientErr == nil:
 			clientErr = confirmContainedClientSuccess(stopCtx, unit)
+		default:
+			// It may have submitted the service after the first look, then failed.
+			stopErr = stopContainedService(stopCtx, unit, received, signals)
 		}
 		return errors.Join(clientErr, stopErr, cancelErr)
 	case <-time.After(containedInterruptGrace):

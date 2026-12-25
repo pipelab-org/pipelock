@@ -132,6 +132,28 @@ func TestFreshInstallPreservesInheritedContainmentSettings(t *testing.T) {
 	}
 }
 
+func TestInheritedContainmentValuesKeepTheirSpelling(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	candidate := "base: &b {containment: {published_services: [{name: n, owner: 0x123, reason: 007}]}}\n<<: *b\n"
+	got, err := applyFreshFilesystemDefault(env, []byte(candidate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Containment struct {
+			Services   []struct{ Owner, Reason string } `yaml:"published_services"`
+			Filesystem struct{ Mode string }
+		}
+	}
+	if err := yaml.Unmarshal(got, &config); err != nil {
+		t.Fatalf("%v in %s", err, got)
+	}
+	services := config.Containment.Services
+	if len(services) != 1 || services[0].Owner != "0x123" || services[0].Reason != "007" || config.Containment.Filesystem.Mode != "enforce" {
+		t.Fatalf("containment = %+v from %s", config.Containment, got)
+	}
+}
+
 func TestUnreadableInstalledConfigStopsTheInstall(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
 	mustWriteFile(t, managedPipelockConfigPath(env), "mode: strict\n")

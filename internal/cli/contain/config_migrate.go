@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -658,14 +660,14 @@ func ensureYAMLMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		return nil, fmt.Errorf("decode containment config %q: %w", key, err)
 	}
 	if inherited, ok := fields[key]; ok {
-		var values map[string]any
+		// Copy nodes, not decoded values: 007 must not come back as 7.
+		var values map[string]yaml.Node
 		if err := inherited.Decode(&values); err != nil {
 			return nil, fmt.Errorf("containment config %q must be a mapping to set filesystem.mode: %w", key, err)
 		}
-		if len(values) > 0 {
-			if err := n.Encode(values); err != nil {
-				return nil, fmt.Errorf("encode containment config %q: %w", key, err)
-			}
+		for _, name := range slices.Sorted(maps.Keys(values)) {
+			value := values[name]
+			n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, &value)
 		}
 	}
 	parent.Content = append(parent.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, n)

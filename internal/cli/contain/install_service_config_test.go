@@ -466,6 +466,57 @@ func TestInstallGivesMigratedFilesToProxyBeforeValidation(t *testing.T) {
 	}
 }
 
+// The CA is copied to a fixed path, so the config doesn't change with it. The
+// running proxy would keep serving the old one.
+func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
+	env, runner, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	env.lchown = func(string, int, int) error { return nil }
+	ca := filepath.Join(home, ".pipelock", "ca.pem")
+	mustWriteFile(t, ca, "CA\n")
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
+	src := filepath.Join(home, "pipelock.yaml")
+	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
+	stage := func(wantFiles, wantConfig bool) step {
+		t.Helper()
+		env.serviceFilesChanged, env.serviceConfigChanged = false, false
+		staging := stepStagePipelockConfig(installOpts{configSource: src})
+		if _, err := staging.apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stepPromotePipelockConfig(installOpts{configSource: src}).apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if env.serviceFilesChanged != wantFiles || env.serviceConfigChanged != wantConfig {
+			t.Fatalf("files changed = %v, config changed = %v; want %v, %v", env.serviceFilesChanged, env.serviceConfigChanged, wantFiles, wantConfig)
+		}
+		return staging
+	}
+	stage(true, true)
+	stage(false, false)
+	mustWriteFile(t, ca, "NEW CA\n")
+	replaced := stage(true, false)
+
+	// A later failure puts the old CA back, and the proxy must load that again.
+	env.installServiceStateKnown, env.installServiceWasActive = true, true
+	if err := replaced.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(env.configDir, "tls", "ca.pem")); err != nil || string(got) != "CA\n" {
+		t.Fatalf("restored CA = %q, %v", got, err)
+	}
+	if !env.serviceRestartPending && !runnerSaw(runner, "systemctl restart pipelock") {
+		t.Fatal("the proxy keeps running with the CA that was rolled back")
+	}
+}
+
 func TestInstallDryRunDefersStaleUnitFilesWithoutReloading(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
 	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
