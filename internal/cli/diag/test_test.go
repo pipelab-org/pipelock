@@ -961,6 +961,20 @@ func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
 	if report, err := run("--category", "dlp", "--fail-on-gap"); err != nil || len(report.Gaps) != 0 {
 		t.Errorf("a category that ran: err = %v, gaps = %v", err, report.Gaps)
 	}
+
+	// With the scanner off too, the reason names both settings.
+	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\nresponse_scanning:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := run("--category", "response_injection")
+	if err != nil || len(report.Vectors) == 0 {
+		t.Fatalf("err = %v, report = %+v", err, report)
+	}
+	for _, v := range report.Vectors {
+		if !strings.Contains(v.Detail, "response scanning disabled") || !strings.Contains(v.Detail, "wording rule") {
+			t.Errorf("%s: reason %q leaves out a setting", v.Name, v.Detail)
+		}
+	}
 }
 
 // wordingOff is a config with wording detection turned off.
