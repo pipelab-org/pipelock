@@ -95,6 +95,17 @@ func firstResponseBodyView(ctx context.Context, body []byte) (bodyInjectionView,
 	return bodyInjectionView{Kind: bodyViewOpaque}, nil
 }
 
+// hasReadableBodyText reports whether body has text a wording rule could read.
+// An image without text metadata, other opaque bytes and blank text have none,
+// so a scan with no wording rule on must not count them as inspected.
+func hasReadableBodyText(ctx context.Context, body []byte) bool {
+	view, err := firstResponseBodyView(ctx, body)
+	if err != nil || view.Kind == bodyViewNone || view.Kind == bodyViewOpaque {
+		return false
+	}
+	return !IsBlankInjectionView(exciseVerifiedImageDataURLs(view.Text))
+}
+
 func responseBodySeparatorView(body []byte, raw string) bodyInjectionView {
 	if utf8.ValidString(raw) {
 		return bodyInjectionView{}

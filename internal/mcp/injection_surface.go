@@ -25,7 +25,7 @@ func toolsListRecoveryAssessment(envelope scanner.InjectionAssessment, result to
 		return scanner.InjectionAssessment{Status: scanner.AssessmentNotAssessed}
 	}
 	merged := envelope.Merge(result.Assessment)
-	if !merged.IsBenign() && merged.InspectionCompleted() {
+	if merged.Status == scanner.AssessmentOff {
 		// No wording rule vouched for the descriptions.
 		return scanner.InjectionAssessment{Checker: merged.Checker, Status: scanner.AssessmentNotAssessed}
 	}

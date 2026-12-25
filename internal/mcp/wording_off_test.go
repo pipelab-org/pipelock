@@ -77,6 +77,23 @@ func TestMCPToolListEarnsNoRecoveryWithoutDescriptionCheck(t *testing.T) {
 	}
 }
 
+// The core wording rules read the descriptions when only the configurable
+// response layer is off, so that list can earn recovery.
+func TestMCPToolListReadByCoreRulesEarnsRecovery(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.ResponseScanning.Enabled = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	rec := &mockRecorder{}
+	list := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object"}}]}}`
+	_, _ = ForwardScanned(transport.NewStdioReader(strings.NewReader(list+"\n")), transport.NewStdioWriter(io.Discard), io.Discard, nil,
+		MCPProxyOpts{Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfgEnabled()})
+	if rec.cleans == 0 {
+		t.Error("a tool list the core rules read earned no recovery")
+	}
+}
+
 // A scan verdict lists only the checks that ran.
 func TestMCPScanScopesOmitWordingWhenOff(t *testing.T) {
 	for name, tc := range map[string]struct {

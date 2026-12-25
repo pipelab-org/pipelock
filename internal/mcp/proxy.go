@@ -1392,7 +1392,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				recoveryAssessment := verdict.Assessment
 				if isToolsList {
 					recoveryAssessment = toolsListRecoveryAssessment(recoveryAssessment, toolResult)
-				} else if toolCfg == nil && !recoveryAssessment.IsBenign() && (trackedToolList || isToolsListResponse(line)) {
+				} else if toolCfg == nil && recoveryAssessment.Status == scanner.AssessmentOff && (trackedToolList || isToolsListResponse(line)) {
 					// Without tool scanning, only a wording rule could have
 					// vouched for the descriptions.
 					recoveryAssessment = scanner.InjectionAssessment{Checker: recoveryAssessment.Checker, Status: scanner.AssessmentNotAssessed}

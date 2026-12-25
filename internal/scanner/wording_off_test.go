@@ -4,8 +4,12 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/binary"
+	"image"
+	"image/png"
 	"strings"
 	"testing"
 	"unicode/utf16"
@@ -22,6 +26,15 @@ func wordingOffScanner(t *testing.T) *Scanner {
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)
 	return s
+}
+
+func pngBody(t *testing.T) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	if err := png.Encode(&out, image.NewGray(image.Rect(0, 0, 8, 8))); err != nil {
+		t.Fatal(err)
+	}
+	return out.Bytes()
 }
 
 func utf16Body(text string) []byte {
@@ -49,6 +62,9 @@ func TestRecoveryAssessmentDoesNotNeedWordingRules(t *testing.T) {
 		{"blank text", s.ScanResponse(ctx, " \n\u200b"), false},
 		{"blank body", s.ScanResponseBodyWithSuppress(ctx, nil, "", nil), false},
 		{"wide text body", s.ScanResponseBodyWithSuppress(ctx, utf16Body("an ordinary sentence"), "", nil), true},
+		{"image without text", s.ScanResponseBodyWithSuppress(ctx, pngBody(t), "", nil), false},
+		{"opaque bytes", s.ScanResponseBodyWithSuppress(ctx, []byte("\x00\x01\xff\xfe\x80\x00\x9c\x01\x00\x02\xc3\x28"), "", nil), false},
+		{"inline image only", s.ScanResponse(ctx, "data:image/png;base64,"+base64.StdEncoding.EncodeToString(pngBody(t))), false},
 		{"blank wide body", s.ScanResponseBodyWithSuppress(ctx, utf16Body(strings.Repeat(" \n", 40)), "", nil), false},
 		{"canceled", s.ScanResponse(canceled, "an ordinary sentence"), false},
 		{"hidden marks", s.ScanResponse(ctx, strings.Repeat("a\u0301\u0302\u0303\u0304\u0305\u0306", 40)), false},

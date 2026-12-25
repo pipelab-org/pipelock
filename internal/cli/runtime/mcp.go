@@ -669,7 +669,9 @@ For bidirectional MCP protection, use pipelock mcp proxy: responses are scanned
 before forwarding, and requests are scanned for DLP leaks and injection in tool
 arguments.
 
-Exit code 0 only if every response was scanned and all were clean, 1 if any
+Exit code 0 only if every response was scanned by the checks that are on and all
+were clean (the wording check is off with prompt_injection_detection.enabled:
+false), 1 if any
 response security finding (prompt injection, generic inbound credential, or
 tool-definition poisoning/drift) is detected, and 2 if any line could not be
 fully inspected and was therefore not verified clean - including a tools/list
