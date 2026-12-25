@@ -2891,6 +2891,9 @@ func newInterceptHandler(
 				}
 			}
 			removeHopByHopHeaders(w.Header())
+			// The scanner drops comment lines, so the upstream length no longer
+			// matches what the client receives.
+			w.Header().Del("Content-Length")
 			if flushIssuedRedirect() {
 				return
 			}
