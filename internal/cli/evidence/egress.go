@@ -97,10 +97,11 @@ func runEgress(w io.Writer, opts egressOptions) error {
 		keys = append(keys, key)
 	}
 	report, err := egressreport.Build(egressreport.Options{Dir: dir, Keys: keys, Details: opts.details})
-	if errors.Is(err, recorder.ErrLegacyEvidenceFormat) || (err == nil && report.Status == egressreport.StatusNoEvidence) {
-		// Name the v3 verifier instead of reporting v3 evidence as absent.
-		// This check caps how many files it reads, so it only explains a
-		// result Build already reached and never blocks a large directory.
+	if errors.Is(err, recorder.ErrLegacyEvidenceFormat) || err == nil {
+		// Build only notices v3 in the directory it lists. A stream kept in a
+		// subdirectory would otherwise sit beside a legacy run and leave exit 0.
+		// The walk stops at its entry cap; that limit is not a refusal, or a
+		// large legacy directory could not be read.
 		refusal := receiptinput.RefuseTree(dir, "evidence egress", "the egress report")
 		if errors.Is(refusal, receiptinput.ErrUnsupported) {
 			return refusal

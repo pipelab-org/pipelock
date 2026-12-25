@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressreport"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
 )
 
 func runEgressCommand(t *testing.T, args ...string) (string, error) {
@@ -108,6 +109,41 @@ func TestEgressCommandReadsLargeDirectory(t *testing.T) {
 	var report egressreport.Report
 	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Runs.Total != runs || report.Status != egressreport.StatusUnverified {
 		t.Fatalf("err=%v runs=%d status=%q", err, report.Runs.Total, report.Status)
+	}
+}
+
+// A v3 stream in a subdirectory must not sit beside a legacy run that exits 0.
+// The refusal walk gives up past its entry cap, and that cap must not by
+// itself reject a legacy directory.
+func TestEgressCommandRefusesNestedV3AndReadsPastRefusalCap(t *testing.T) {
+	dir := t.TempDir()
+	lock := recorder.RunWriterLockPrefix + egresswriter.SessionHTTPProxy + ".run." + strings.Repeat("ab", 16) + recorder.RunWriterLockSuffix
+	if err := os.WriteFile(filepath.Join(dir, lock), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	sub := filepath.Join(dir, "nested-v3")
+	if err := os.Mkdir(sub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	testreceipt.V3(t, sub, false)
+	out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", egressTestSigner(t))
+	testreceipt.RequiresV3Refusal(t, err, "evidence egress", "the egress report")
+	if out != "" {
+		t.Fatalf("refused command wrote a report:\n%s", out)
+	}
+
+	wide := t.TempDir()
+	const runs = 16*recorder.MaxEvidenceReadDirectoryEntries + 1
+	for i := range runs {
+		name := fmt.Sprintf("%s%s.run.%032x%s", recorder.RunWriterLockPrefix, egresswriter.SessionHTTPProxy, i, recorder.RunWriterLockSuffix)
+		if err := os.WriteFile(filepath.Join(wide, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err = runEgressCommand(t, "--receipt-dir", wide, "--trusted-signer", egressTestSigner(t), "--json")
+	var report egressreport.Report
+	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Runs.Total != runs || report.Status != egressreport.StatusUnverified {
+		t.Fatalf("over refusal cap: err=%v runs=%d status=%q", err, report.Runs.Total, report.Status)
 	}
 }
 
