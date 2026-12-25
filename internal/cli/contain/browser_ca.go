@@ -487,13 +487,19 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 
 func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 	db := agentNSSDatabaseDir(agentHomeDir(env), env.stat)
-	if !nssDatabaseExists(env.stat, db) {
-		return removeBrowserCAMarker(env)
-	}
 	// Ask the record, not the exported CA: an install that stopped partway
 	// through a CA change has already exported the next one.
 	fingerprint, err := markerFingerprint(env, db)
 	if err != nil || fingerprint == "" {
+		return err
+	}
+	if err := ensureSafeDirectory(env, db); err != nil {
+		return err
+	}
+	if err := ensureAgentConfigLeaf(env, filepath.Join(db, nssDatabaseFile)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return removeBrowserCAMarker(env)
+		}
 		return err
 	}
 	if err := resolveCertutil(env.lookPath); err != nil {
@@ -505,6 +511,9 @@ func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 	}
 	if state.present && !state.exact {
 		return fmt.Errorf("NSS nickname %q in %s no longer contains the Pipelock CA; refusing to remove operator-managed trust", browserCANSSNickname, db)
+	}
+	if state.present && state.trust != browserCATrustArgs {
+		return fmt.Errorf("the CA in %s has trust %q, which install did not set; refusing to remove operator-managed trust", db, state.trust)
 	}
 	if state.present {
 		if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-D", "-n", browserCANSSNickname); err != nil {
@@ -572,6 +581,12 @@ func actionRemoveBrowserCATrust() step {
 	return step{
 		name: "remove-agent-browser-ca-trust",
 		desc: "remove Pipelock-managed CA trust from the contained agent NSS database",
-		undo: removeManagedBrowserCA,
+		undo: func(ctx context.Context, env *installEnv) error {
+			err := removeManagedBrowserCA(ctx, env)
+			if err != nil {
+				env.preserveContainmentRecords = true
+			}
+			return err
+		},
 	}
 }

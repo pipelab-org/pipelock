@@ -685,6 +685,30 @@ func TestRemoveManagedBrowserCAFailurePaths(t *testing.T) {
 		}
 	})
 
+	t.Run("unreadable database preserves the rollback record", func(t *testing.T) {
+		env, nss := newBrowserCAEnv(t)
+		if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		baseStat := env.stat
+		denyStat := func(path string) (os.FileInfo, error) {
+			if path == filepath.Join(nss.db, nssDatabaseFile) {
+				return nil, os.ErrPermission
+			}
+			return baseStat(path)
+		}
+		env.stat, env.lstat = denyStat, denyStat
+		if err := actionRemoveBrowserCATrust().undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("rollback error = %v, want the database access error", err)
+		}
+		if !env.preserveContainmentRecords {
+			t.Fatal("rollback would discard the config directory")
+		}
+		if _, err := os.Stat(browserCAMarkerPath(env)); err != nil {
+			t.Fatalf("rollback lost the ownership record: %v", err)
+		}
+	})
+
 	t.Run("a marker that names something else", func(t *testing.T) {
 		env, nss := newBrowserCAEnv(t)
 		if _, err := establishAgentBrowserCATrust(context.Background(), env); err != nil {
@@ -1063,6 +1087,25 @@ func TestActionRemoveBrowserCATrustRemovesExactManagedCA(t *testing.T) {
 	}
 	if _, ok := nss.entries[browserCANSSNickname]; ok {
 		t.Fatal("exact managed CA survived removal")
+	}
+}
+
+func TestActionRemoveBrowserCATrustPreservesOperatorTrustChanges(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	entry := nss.entries[browserCANSSNickname]
+	entry.trust = "CT,C,"
+	nss.entries[browserCANSSNickname] = entry
+	if err := actionRemoveBrowserCATrust().undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "refusing to remove operator-managed trust") {
+		t.Fatalf("rollback error = %v, want refusal", err)
+	}
+	if nss.entries[browserCANSSNickname] != entry {
+		t.Fatal("rollback removed operator trust")
+	}
+	if _, err := os.Stat(browserCAMarkerPath(env)); err != nil {
+		t.Fatalf("rollback lost the ownership record: %v", err)
 	}
 }
 

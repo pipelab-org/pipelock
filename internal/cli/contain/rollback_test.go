@@ -619,17 +619,21 @@ func TestRollbackReportsFirewallRulesItCouldNotDelete(t *testing.T) {
 		name, out string
 		code      int
 		err       error
+		noRules   bool
 		wantErr   bool
 	}{
 		{name: "deleted"},
 		{name: "already gone", out: "Error: No such file or directory", code: 1},
-		{name: "nft not installed", err: exec.ErrNotFound},
+		{name: "nft not installed and no rules file", err: exec.ErrNotFound, noRules: true},
+		{name: "nft removed while rules may still be loaded", err: exec.ErrNotFound, wantErr: true},
 		{name: "refused", out: "Error: Operation not permitted", code: 1, wantErr: true},
 		{name: "could not run", err: errors.New("fork failed"), wantErr: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			env, runner, _ := newFakeEnv(t)
-			mustWriteFile(t, env.nftRulesPath, "rules\n")
+			if !tc.noRules {
+				mustWriteFile(t, env.nftRulesPath, "rules\n")
+			}
 			runner.on(nftExecutable(env)+" delete table inet "+env.nftTableOrDefault(), tc.out, tc.code, tc.err)
 			err := actionRemoveNFTRules().undo(t.Context(), env)
 			if (err != nil) != tc.wantErr {

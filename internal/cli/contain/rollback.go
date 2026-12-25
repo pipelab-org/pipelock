@@ -479,7 +479,7 @@ func actionMaybeRemoveDir(opts rollbackOpts, label string, pathFn func(*installE
 				return nil
 			}
 			if label == "config" && env.preserveContainmentRecords {
-				return fmt.Errorf("left %s in place so a later attempt can find doorway records", path)
+				return fmt.Errorf("left %s in place so a later rollback can find containment records", path)
 			}
 			if err := os.RemoveAll(filepath.Clean(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("rm -rf %s: %w", path, err)
@@ -523,18 +523,18 @@ func actionDisablePipelockService() step {
 	}
 }
 
-// actionRemoveNFTRules deletes the table, removes the rules file, and removes
-// the Pipelock-owned boot-time unit. It never disables a distro nftables.service:
-// the operator may have had that enabled before our install.
-// deleteNFTTable removes the live rules. A table that isn't there, or a host
-// without nft, is already done. Any other failure keeps the rules file, so the
-// next rollback can try again.
+// deleteNFTTable removes live rules. A missing nft executable is only harmless
+// when rollback has no managed rules file to recover from.
 func deleteNFTTable(ctx context.Context, env *installEnv) error {
 	table := env.nftTableOrDefault()
 	out, code, err := env.runCmd(ctx, nftExecutable(env), "delete", "table", "inet", table)
 	switch {
 	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
-		return nil
+		_, statErr := env.stat(env.nftRulesPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("cannot check or delete nft table inet %s; restore nft and retry rollback: %w", table, errors.Join(err, statErr))
 	case err != nil:
 		return fmt.Errorf("delete nft table inet %s: %w", table, err)
 	case code != 0 && !strings.Contains(out, "No such file or directory"):
@@ -543,6 +543,8 @@ func deleteNFTTable(ctx context.Context, env *installEnv) error {
 	return nil
 }
 
+// actionRemoveNFTRules deletes the table, removes the rules file, and removes
+// the Pipelock-owned boot-time unit. It leaves the distro nftables.service alone.
 func actionRemoveNFTRules() step {
 	return step{
 		name: "remove-nft-rules",
@@ -568,6 +570,7 @@ func actionRemoveNFTRules() step {
 				}
 			}
 			if err := deleteNFTTable(ctx, env); err != nil {
+				env.preserveContainmentRecords = true
 				return err
 			}
 			if err := env.removeFile(env.nftRulesPath); err != nil && !errors.Is(err, os.ErrNotExist) {

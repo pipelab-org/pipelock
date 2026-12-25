@@ -651,6 +651,23 @@ func ensureYAMLMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		return n, nil
 	}
 	n := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	// An explicit key shadows a merged key. Preserve the effective mapping
+	// before appending the override, without editing the shared merge source.
+	var fields map[string]yaml.Node
+	if err := parent.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("decode containment config %q: %w", key, err)
+	}
+	if inherited, ok := fields[key]; ok {
+		var values map[string]any
+		if err := inherited.Decode(&values); err != nil {
+			return nil, fmt.Errorf("containment config %q must be a mapping to set filesystem.mode: %w", key, err)
+		}
+		if len(values) > 0 {
+			if err := n.Encode(values); err != nil {
+				return nil, fmt.Errorf("encode containment config %q: %w", key, err)
+			}
+		}
+	}
 	parent.Content = append(parent.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, n)
 	return n, nil
 }

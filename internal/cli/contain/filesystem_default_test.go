@@ -9,6 +9,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"gopkg.in/yaml.v3"
 )
 
 func TestApplyFreshFilesystemDefault(t *testing.T) {
@@ -105,6 +107,28 @@ func TestFreshInstallKeepsAMergedFilesystemMode(t *testing.T) {
 	got, err := applyFreshFilesystemDefault(env, []byte(candidate))
 	if err != nil || string(got) != candidate {
 		t.Fatalf("config = %q err = %v, want the operator's own setting untouched", got, err)
+	}
+}
+
+func TestFreshInstallPreservesInheritedContainmentSettings(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	const listener = "127.0.0.1:8888"
+	candidate := "<<: {containment: {agent_listener: " + listener + "}}\n"
+	got, err := applyFreshFilesystemDefault(env, []byte(candidate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var config struct {
+		Containment struct {
+			Listener   string `yaml:"agent_listener"`
+			Filesystem struct{ Mode string }
+		}
+	}
+	if err := yaml.Unmarshal(got, &config); err != nil {
+		t.Fatal(err)
+	}
+	if config.Containment.Listener != listener || config.Containment.Filesystem.Mode != "enforce" {
+		t.Fatalf("agent listener = %q, mode = %q, config = %s", config.Containment.Listener, config.Containment.Filesystem.Mode, got)
 	}
 }
 
