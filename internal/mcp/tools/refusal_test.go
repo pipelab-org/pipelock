@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -205,5 +206,100 @@ func TestDefinitionRefusalErrorReply(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestDefinitionRecoveryInspectListing(t *testing.T) {
+	const approved = `{"name":"catalog","inputSchema":{"type":"object"}}`
+	for _, tc := range []struct {
+		name, reply string
+		duplicate   bool
+	}{
+		{name: "invalid JSON", reply: `{"jsonrpc":`},
+		{name: "wrong result shape", reply: `{"jsonrpc":"2.0","id":1,"result":[]}`},
+		{name: "non-object tool", reply: string(makeToolsResponse(`[42]`))},
+		{name: "aliased name", reply: string(makeToolsResponse(`[{"name":"catalog","Name":"status"}]`))},
+		{name: "missing name", reply: string(makeToolsResponse(`[{"title":"Catalog"}]`))},
+		{name: "empty name", reply: string(makeToolsResponse(`[{"name":""}]`))},
+		{name: "non-string name", reply: string(makeToolsResponse(`[{"name":42}]`))},
+		{name: "duplicate name", reply: string(makeToolsResponse("[" + approved + "," + approved + "]")), duplicate: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := &ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: NewToolBaseline()}
+			if !ScanTools(makeToolsResponse("["+approved+"]"), testScanner(t), cfg).Clean {
+				t.Fatal("could not establish approved definition")
+			}
+			listing := cfg.BeginDefinitionRecovery().InspectListing([]byte(tc.reply))
+			if listing.CompletePage || listing.CanRecover() != tc.duplicate {
+				t.Fatalf("listing eligibility: complete=%t recoverable=%t", listing.CompletePage, listing.CanRecover())
+			}
+			listing.Refuse(nil, nil)
+			catalog, status := DefinitionInventoryUnreadable, DefinitionInventoryUnreadable
+			if tc.duplicate {
+				catalog, status = DefinitionInventoryRefused, ""
+			}
+			for name, want := range map[string]DefinitionRefusal{"catalog": catalog, "status": status} {
+				if got := cfg.RefusalForCall(name); got != want {
+					t.Errorf("hold for %q = %q, want %q", name, got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestDefinitionRecoveryStaleEpochCannotHold(t *testing.T) {
+	baseline := NewToolBaseline()
+	epoch := baseline.DriftEpoch()
+	cfg := &ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: baseline, ExpectedDriftEpoch: &epoch}
+	reply := makeToolsResponse(`[{"name":"catalog"}]`)
+	pending := cfg.BeginDefinitionRecovery().InspectListing(reply)
+	if !pending.CanRecover() || !baseline.ResetDriftStateAtEpoch(epoch) {
+		t.Fatal("could not create a listing from an old epoch")
+	}
+	stale := cfg.BeginDefinitionRecovery().InspectListing(reply)
+	if stale.CanRecover() {
+		t.Fatal("started recovery with a stale expected epoch")
+	}
+	stale.Refuse(nil, nil)
+	pending.Refuse(nil, nil)
+	for _, name := range []string{"catalog", "status"} {
+		if got := cfg.RefusalForCall(name); got != "" {
+			t.Errorf("old response held %q after reset: %q", name, got)
+		}
+	}
+}
+
+func TestDefinitionInventoryMissingTools(t *testing.T) {
+	cfg := &ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: NewToolBaseline()}
+	const reply = `{"jsonrpc":"2.0","id":1,"result":{}}`
+	result := ScanToolsForMethod([]byte(reply), testScanner(t), cfg, "tools/list")
+	if result.Clean || !result.IsToolsList || result.ResourceLimit != "tool_definition_uninspectable" || string(result.RPCID) != "1" {
+		t.Fatalf("missing inventory = %+v", result)
+	}
+}
+
+func TestDefinitionBaselineCapacityRetainsMatches(t *testing.T) {
+	const baselineName = "catalog"
+	baseline := NewToolBaseline()
+	sc := testScanner(t)
+	cfg := &ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: baseline}
+	approved := makeToolsResponse(`[{"name":"catalog","inputSchema":{"type":"object"}}]`)
+	if !ScanTools(approved, sc, cfg).Clean {
+		t.Fatal("could not establish approved definition")
+	}
+	for i := range maxBaselineTools - 2 {
+		baseline.CheckAndUpdate(strconv.Itoa(i), "approved")
+	}
+	// A competing listing fills the last slot after the capacity precheck.
+	fill := sync.OnceFunc(func() { baseline.CheckAndUpdate("competing", "approved") })
+	cfg.Now = func() time.Time {
+		fill()
+		return time.Unix(1, 0)
+	}
+	reply := makeToolsResponse(`[{"name":"catalog","inputSchema":{"type":"object","additionalProperties":false}},{"name":"overflow"}]`)
+	got := ScanTools(reply, sc, cfg)
+	if got.Clean || got.ResourceLimit != "tool_definition_baseline_capacity" || len(got.Matches) != 1 ||
+		got.Matches[0].ToolName != baselineName || !got.Matches[0].DriftDetected {
+		t.Fatalf("capacity result lost the drift finding: %+v", got)
 	}
 }

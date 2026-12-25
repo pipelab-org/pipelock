@@ -835,3 +835,52 @@ func TestForwardScanned_InventoryRefusal(t *testing.T) {
 		})
 	}
 }
+
+func TestForwardScanned_FilteredHeaderDefinitionHoldsByName(t *testing.T) {
+	opts := paramContractOpts(t)
+	opts.ToolCfg.DetectDrift = true
+	opts.validateToolHeaders = true
+	reply := fmt.Sprintf(`{"jsonrpc":"2.0","id":1,"result":{"tools":%s,"nextCursor":"next-page","_meta":{"cache":"private"}}}`, headerStateDefs(headerStateInvalid, "Echo input"))
+	var out strings.Builder
+	tracker := NewStrictRequestTrackerFor([]byte("1"), methodToolsList)
+	if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(reply)), transport.NewStdioWriter(&out), io.Discard, tracker, opts); err != nil {
+		t.Fatal(err)
+	}
+	requireHeaderStateList(t, out.String(), false)
+	if got := opts.ToolCfg.RefusalForCall("echo"); got != tools.DefinitionInventoryRefused {
+		t.Errorf("filtered echo hold = %q, want %q", got, tools.DefinitionInventoryRefused)
+	}
+	if got := opts.ToolCfg.RefusalForCall("sibling"); got != "" {
+		t.Errorf("sibling hold = %q, want callable", got)
+	}
+}
+
+func TestForwardScanned_WarnedResponseReservationHoldsDefinition(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Action = config.ActionWarn
+	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "maintenance marker", Regex: inventoryErrorWording}}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	baseline := tools.NewToolBaseline()
+	reservation, err := baseline.ReserveToolInventory([]string{"contended"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(reservation.Release)
+	toolCfg := &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: baseline}
+	reply := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"contended","inputSchema":{"type":"object"}}],"note":"` + inventoryErrorWording + `"}}`
+	var out, log strings.Builder
+	tracker := NewStrictRequestTrackerFor([]byte("1"), methodToolsList)
+	opts := buildTestOpts(sc, withToolCfg(toolCfg))
+	if _, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(reply)), transport.NewStdioWriter(&out), &log, tracker, opts); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "tool_inventory_capacity") {
+		t.Fatalf("contended inventory output=%q log=%q", out.String(), log.String())
+	}
+	if got := toolCfg.RefusalForCall("contended"); got != tools.DefinitionInventoryRefused {
+		t.Errorf("contended tool hold = %q, want %q", got, tools.DefinitionInventoryRefused)
+	}
+}

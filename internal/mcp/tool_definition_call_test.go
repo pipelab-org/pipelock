@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -576,6 +577,245 @@ func TestHTTPListener_DefinitionRecoveryAtWrite(t *testing.T) {
 			}
 			if got := post("calling-client", call, false); !strings.Contains(got, "delivered") {
 				t.Fatalf("call while the listing write is still in progress = %s", got)
+			}
+		})
+	}
+}
+
+func TestDeferredDefinitionRefusalAtRelease(t *testing.T) {
+	for _, mode := range []string{"stdio request", "stdio notification", "HTTP bridge"} {
+		t.Run(mode, func(t *testing.T) {
+			testDeferredDefinitionRelease(t, mode)
+		})
+	}
+}
+
+func testDeferredDefinitionRelease(t *testing.T, mode string) {
+	t.Helper()
+	const sibling = "status"
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sc := testScannerForHTTP(t)
+	cfg := &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: tools.NewToolBaseline()}
+	emitter, _, _, _ := newReceiptTestHarness(t)
+	manager := newDeferKillManager(t)
+	rules := deferApprovalPolicy(config.DeferResolverProfile{})
+	rules.Rules[0].ResolutionPolicy.ResolverProfile = ""
+	rules.Rules[0].ToolPattern = regexp.MustCompile("^(catalog|status)$")
+	opts := MCPProxyOpts{Scanner: sc, PolicyCfg: rules, DeferManager: manager, ReceiptEmitter: emitter, ToolCfg: cfg}
+	list := func(definition string) tools.ToolScanResult {
+		return tools.ScanTools(makeToolsResponse("["+definition+","+definitionGuardSibling+"]"), sc, cfg)
+	}
+	if !list(definitionGuardApproved).Clean {
+		t.Fatal("could not establish approved definitions")
+	}
+	input, send := io.Pipe()
+	var upstream, output, log syncBuffer
+	var calls atomic.Int32
+	var listing atomic.Value
+	listing.Store(definitionGuardApproved)
+	blocked := make(chan BlockedRequest, 4)
+	done := make(chan error, 1)
+	if mode == "HTTP bridge" {
+		server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if !isMCPUpstreamRequest(r) {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			body, err := io.ReadAll(r.Body)
+			if err != nil {
+				http.Error(w, "invalid request", http.StatusBadRequest)
+				return
+			}
+			frame := ParseMCPFrame(body)
+			w.Header().Set("Content-Type", "application/json")
+			if frame.Method == methodToolsList {
+				_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"tools":[%s,%s]}}`, frame.ID, listing.Load(), definitionGuardSibling)
+				return
+			}
+			calls.Add(1)
+			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{}}`, frame.ID)
+		}))
+		t.Cleanup(server.Close)
+		go func() { done <- RunHTTPProxy(ctx, input, &output, &log, server.URL, nil, opts) }()
+	} else {
+		opts.Transport = deferred.SurfaceMCPStdio
+		go func() {
+			ForwardScannedInput(transport.NewStdioReader(input), transport.NewStdioWriter(&upstream), &log,
+				config.ActionWarn, config.ActionBlock, blocked, nil, nil, opts)
+			done <- nil
+		}()
+	}
+	t.Cleanup(func() {
+		cancel()
+		_ = send.Close()
+		if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+			t.Errorf("proxy shutdown: %v", err)
+		}
+	})
+	hold := func(message string) string {
+		t.Helper()
+		if _, err := fmt.Fprintln(send, message); err != nil {
+			t.Fatal(err)
+		}
+		var id string
+		testwait.For(t, time.Second, func() bool {
+			pending := manager.Snapshot()
+			if len(pending) != 1 {
+				return false
+			}
+			id = pending[0].DeferID
+			return true
+		}, "call to be deferred")
+		return id
+	}
+	resolve := func(id string) {
+		t.Helper()
+		if err := manager.Resolve(id, config.ActionAllow, deferred.SourceApproval); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if mode == "HTTP bridge" {
+		if _, err := fmt.Fprintln(send, `{"jsonrpc":"2.0","id":10,"method":"tools/list"}`); err != nil {
+			t.Fatal(err)
+		}
+		testwait.For(t, time.Second, func() bool {
+			return strings.Contains(output.String(), definitionGuardApproved)
+		}, "approved HTTP listing")
+	}
+	target := `{"jsonrpc":"2.0","method":"tools/call","params":{"name":"catalog","arguments":{}}}`
+	if mode != "stdio notification" {
+		target = `{"id":1,` + target[1:]
+	}
+	held := hold(target)
+	if mode == "HTTP bridge" {
+		listing.Store(definitionGuardWidened)
+		if _, err := fmt.Fprintln(send, `{"jsonrpc":"2.0","id":11,"method":"tools/list"}`); err != nil {
+			t.Fatal(err)
+		}
+		testwait.For(t, time.Second, func() bool {
+			return strings.Contains(output.String(), tools.ReasonDefinitionDrift)
+		}, "refused HTTP listing")
+	} else if list(definitionGuardWidened).Clean {
+		t.Fatal("changed definition was accepted")
+	}
+	resolve(held)
+	if calls.Load() != 0 || upstream.String() != "" {
+		t.Fatalf("refused call reached upstream: HTTP calls=%d stdio=%q", calls.Load(), upstream.String())
+	}
+	switch mode {
+	case "HTTP bridge":
+		if got := output.String(); !strings.Contains(got, "tool call blocked: "+tools.ReasonDefinitionDrift) {
+			t.Fatalf("HTTP denial = %q", got)
+		}
+	case "stdio notification":
+		if len(blocked) != 0 || !strings.Contains(log.String(), tools.ReasonDefinitionDrift) {
+			t.Fatalf("notification: replies=%d log=%q", len(blocked), log.String())
+		}
+	default:
+		select {
+		case got := <-blocked:
+			if got.ErrorCode != -32000 || string(got.ID) != "1" || !strings.Contains(got.ErrorMessage, tools.ReasonDefinitionDrift) {
+				t.Fatalf("stdio denial = %+v", got)
+			}
+		default:
+			t.Fatal("request produced no refusal")
+		}
+	}
+	assertTerminalJournal(t, manager, held, deferred.StateResolvedBlock, deferred.SourceToolInventory)
+	// Header discovery for the sibling can now see a clean listing.
+	listing.Store(definitionGuardApproved)
+	resolve(hold(string(principalControlToolCall(2, sibling, "{}"))))
+	if mode == "HTTP bridge" {
+		if got := calls.Load(); got != 1 {
+			t.Fatalf("upstream HTTP calls = %d, want the sibling only; output=%q log=%q", got, output.String(), log.String())
+		}
+	} else if got := upstream.String(); !strings.Contains(got, `"name":"status"`) {
+		t.Fatalf("stdio sibling did not reach upstream: %q", got)
+	}
+}
+
+func TestBridgeAmbiguousInventoryHoldsCalls(t *testing.T) {
+	for _, native := range []bool{false, true} {
+		t.Run(fmt.Sprintf("native_receipts_%t", native), func(t *testing.T) {
+			var opts MCPProxyOpts
+			if native {
+				opts, _, _ = localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPUpstream)
+			}
+			opts.Scanner = testScannerForHTTP(t)
+			opts.ToolCfg = &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true}
+			var calls atomic.Int32
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if !isMCPUpstreamRequest(r) {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					http.Error(w, "invalid request", http.StatusBadRequest)
+					return
+				}
+				frame := ParseMCPFrame(body)
+				w.Header().Set("Content-Type", "application/json")
+				if frame.Method == methodToolsList {
+					_, _ = io.WriteString(w, `{"jsonrpc":"2.0","id":1,"result":{"tools":[],"tools":[]}}`)
+					return
+				}
+				calls.Add(1)
+				_, _ = io.WriteString(w, newToolAdmissionCallResult)
+			}))
+			t.Cleanup(upstream.Close)
+			in, send := io.Pipe()
+			ctx, cancel := context.WithCancel(t.Context())
+			var output, log syncBuffer
+			done := make(chan error, 1)
+			go func() { done <- RunHTTPProxy(ctx, in, &output, &log, upstream.URL, nil, opts) }()
+			t.Cleanup(func() {
+				cancel()
+				_ = send.Close()
+				if err := <-done; err != nil && !errors.Is(err, context.Canceled) {
+					t.Errorf("bridge shutdown: %v", err)
+				}
+			})
+			if _, err := fmt.Fprintln(send, jsonToolsList); err != nil {
+				t.Fatal(err)
+			}
+			testwait.For(t, time.Second, func() bool { return strings.Contains(output.String(), `"error"`) }, "ambiguous listing rejection")
+			if _, err := fmt.Fprintln(send, approvedInventoryCall); err != nil {
+				t.Fatal(err)
+			}
+			testwait.For(t, time.Second, func() bool { return strings.Contains(output.String(), `"id":3`) }, "tool call reply")
+			if got := output.String(); calls.Load() != 0 || !strings.Contains(got, "upstream tool inventory could not be read") {
+				t.Fatalf("ambiguous inventory: upstream calls=%d output=%q", calls.Load(), got)
+			}
+		})
+	}
+}
+
+func TestDefinitionInventoryDenialMessagesAndMetric(t *testing.T) {
+	for _, tc := range []struct {
+		refusal tools.DefinitionRefusal
+		message string
+	}{
+		{tools.DefinitionInventoryRefused, "tool definition was not approved in a refused inventory"},
+		{tools.DefinitionRefusalLimit, "tool definition baseline capacity exceeded"},
+	} {
+		t.Run(string(tc.refusal), func(t *testing.T) {
+			m := metrics.New()
+			eval := MCPInputEvaluation{ContentVerdict: InputVerdict{ID: json.RawMessage("1")}, DefinitionRefusal: tc.refusal}
+			got, _ := toolDefinitionCallDenial(MCPProxyOpts{Metrics: m}, eval, io.Discard)
+			if got.ErrorCode != -32000 || !strings.Contains(got.ErrorMessage, tc.message) {
+				t.Fatalf("denial = %+v, want %q", got, tc.message)
+			}
+			out := httptest.NewRecorder()
+			m.StatsHandler().ServeHTTP(out, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/", nil))
+			var stats struct {
+				Requests struct {
+					Blocked int
+				}
+			}
+			if err := json.Unmarshal(out.Body.Bytes(), &stats); err != nil || stats.Requests.Blocked != 1 {
+				t.Fatalf("blocked metric = %d, want 1 (decode error %v)", stats.Requests.Blocked, err)
 			}
 		})
 	}
