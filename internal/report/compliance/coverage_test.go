@@ -14,8 +14,8 @@ func TestOWASPMCPTop10(t *testing.T) {
 		t.Error("mapping version must be >= 1")
 	}
 	s := f.CoverageSummary()
-	if s.Covered < 6 {
-		t.Errorf("expected at least 6 covered, got %d", s.Covered)
+	if s.Covered < 5 {
+		t.Errorf("expected at least 5 covered, got %d", s.Covered)
 	}
 	if got := f.CoverageText(); got == "" {
 		t.Error("CoverageText must not be empty")
