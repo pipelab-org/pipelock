@@ -45,7 +45,7 @@ func TestResponseRuneMatchesPipelinesForEveryScalar(t *testing.T) {
 			}
 		}
 		want := normalize.ForMatching(string(r))
-		if out := []rune(want); len(out) != 1 || form != responseRuneSame(out[0]) || normalize.ForMatchingSpaced(string(r)) != want {
+		if out := []rune(want); len(out) != 1 || form < responseRuneBase || int64(form)-responseRuneBase != int64(out[0]) || normalize.ForMatchingSpaced(string(r)) != want {
 			t.Fatalf("U+%04X form %d, pipelines %+q", r, form, want)
 		}
 	}

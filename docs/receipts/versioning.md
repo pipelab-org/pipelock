@@ -132,8 +132,10 @@ test vectors in
 
 Some views are decoded before they are normalized, for example from base64 or
 quoted-printable. A profile doesn't select those decoders: a recheck uses the
-ones in the verifier's own build. The test vectors include decoded views, so a
-decoder change that alters one of them also needs a new profile.
+ones in the verifier's own build. The test vectors include decoded views so a
+decoder change that alters them fails a test; preserving historical decoded
+replay across such a change would also require preserving or versioning the
+decoder behavior itself, not just adding a normalization profile.
 
 Every verifier checks the signature and shape of a span with any
 `pipelock-transform-vN` name. Rebuilding the view from source text
