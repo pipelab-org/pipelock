@@ -33,13 +33,13 @@ import (
 )
 
 const (
-	egressEvidenceSubdir       = "egress-evidence"
-	egressEvidenceReportFile   = "last-report.json"
-	wsEgressEvidenceReportFile = "websocket-last-report.json"
-	httpEgressEvidenceReport   = "http-proxy-last-report.json"
-	egressEvidenceSession      = "egress"
-	wsEgressEvidenceSession    = "egress-ws"
-	httpEgressEvidenceSession  = "egress-http"
+	egressEvidenceSubdir       = egresswriter.ReportDirName
+	egressEvidenceReportFile   = egresswriter.ReportFileSuffix
+	wsEgressEvidenceReportFile = "websocket-" + egresswriter.ReportFileSuffix
+	httpEgressEvidenceReport   = "http-proxy-" + egresswriter.ReportFileSuffix
+	egressEvidenceSession      = egresswriter.SessionReverseProxy
+	wsEgressEvidenceSession    = egresswriter.SessionWebSocket
+	httpEgressEvidenceSession  = egresswriter.SessionHTTPProxy
 	egressWriteTimeout         = 30 * time.Second
 	egressAppendLockWait       = 12 * time.Second // twice this fits egressWriteTimeout
 	egressBestEffortLockWait   = 5 * time.Second
@@ -64,18 +64,9 @@ var (
 	errReportPublishAborted = errors.New("egress evidence report publication aborted")
 )
 
-// EgressEvidenceReportFile is the durable JSON summary written on startup
-// (unverified) and on run seal (reload, capacity rotation, or graceful
-// shutdown) under <flight_recorder.dir>/egress-evidence/.
-type EgressEvidenceReportFile struct {
-	Scope        string              `json:"scope"`
-	ProcessID    string              `json:"process_id,omitempty"`
-	Generation   uint64              `json:"generation"`
-	RunSession   string              `json:"run_session"`
-	RegistryHash string              `json:"registry_hash"`
-	PolicyHash   string              `json:"policy_hash"`
-	Report       egresswriter.Report `json:"report"`
-}
+// EgressEvidenceReportFile is written under
+// <flight_recorder.dir>/egress-evidence/.
+type EgressEvidenceReportFile = egresswriter.RunReport
 
 // ReportFileMatchesStats verifies that a durable last-report.json matches the
 // live /stats last_closed_run identity and status for the current process. When
@@ -450,7 +441,7 @@ func newScopedEgressEvidenceManager(
 	// Replace any previous process's last-report.json with an explicit
 	// unverified marker so an ungraceful exit can never leave an older run's
 	// clean verdict standing for this process.
-	initial := egresswriter.Report{Start: gen.run.Start(), Status: "unverified"}
+	initial := egresswriter.Report{Start: gen.run.Start(), Status: egresswriter.StatusUnverified, Reasons: []string{egresswriter.ReasonRunOpen}}
 	if err := mgr.writeReportFile(reportWriteRequest{
 		gen:        gen.activationSeq,
 		reg:        gen.reg,
@@ -1269,7 +1260,8 @@ func (m *egressEvidenceManager) publishRetiredBounded(retired *egressGeneration,
 			unverified := egresswriter.Report{
 				Start:  retired.run.Start(),
 				End:    end,
-				Status: "unverified",
+				Status: egresswriter.StatusUnverified,
+				Reasons: []string{egresswriter.ReasonPublishFailed},
 			}
 			m.lastClosed = &unverified
 			m.lastClosedSeq = retired.activationSeq
@@ -1349,9 +1341,10 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks 
 		done <- nil
 		return
 	}
-	wroteClean := err == nil && report.Status != "unverified"
+	wroteClean := err == nil && report.Status != egresswriter.StatusUnverified
 	if err != nil {
-		report.Status = "unverified"
+		report.Status = egresswriter.StatusUnverified
+		report.Reasons = append(report.Reasons, egresswriter.ReasonPublishFailed)
 		err = fmt.Errorf("publishing %s egress report: %w", m.scopeName(), err)
 	}
 	m.mu.Lock()
@@ -1381,7 +1374,8 @@ func (m *egressEvidenceManager) publishRetired(retired *egressGeneration, hooks 
 	needDirSync := false
 	if wroteClean {
 		unverified := report
-		unverified.Status = "unverified"
+		unverified.Status = egresswriter.StatusUnverified
+		unverified.Reasons = []string{egresswriter.ReasonPublishFailed}
 		needDirSync = m.writeReportFile(reportWriteRequest{
 			gen:        retired.activationSeq,
 			reg:        retired.reg,
@@ -1567,6 +1561,7 @@ func toMetricsEgressReport(gen uint64, session string, r egresswriter.Report) me
 		Start:      r.Start,
 		End:        r.End,
 		Status:     r.Status,
+		Reasons:    r.Reasons,
 		Observed: metrics.EgressEvidenceDecisionSummary{
 			Decisions:      r.Observed.Decisions,
 			Paired:         r.Observed.Paired,

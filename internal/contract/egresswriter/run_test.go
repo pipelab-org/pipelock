@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -78,6 +79,14 @@ func TestRunReport(t *testing.T) {
 			}
 			if got.Status != want {
 				t.Fatalf("got %+v want %s", got, want)
+			}
+			wantReasons := map[string][]string{
+				"missing": {string(egressevidence.CoverageReasonMissingInterval)}, "partial": {string(egressevidence.CoverageReasonMissingInterval)},
+				"intent": {ReasonDecisionsIncomplete}, "unknown": {ReasonDecisionsIncomplete},
+				"wrong_scope": {ReasonCoverageUnavailable}, "interrupted": {ReasonInterrupted},
+			}[state]
+			if !slices.Equal(got.Reasons, wantReasons) {
+				t.Fatalf("reasons %v want %v", got.Reasons, wantReasons)
 			}
 			if (state == "finding" || state == "intent" || state == "unknown") && got.Observed.Decisions != 1 {
 				t.Fatal("known finding lost")

@@ -646,6 +646,51 @@ Generate an X25519 key pair with standard Go tooling or a library of your choice
 
 Raw escrow is off by default. Enable it only if you need forensic replay capability and have a key management process for the escrow private key.
 
+## See where detected secrets went
+
+With the recorder on and a signing key configured, Pipelock signs a record each time a check on outgoing traffic finds something that looks like a secret. `pipelock evidence egress` verifies those records and adds them up by destination:
+
+```bash
+pipelock evidence egress --receipt-dir ./recorder --trusted-signer file=./keys/flight-recorder-signing.key.pub
+```
+
+It works offline, changes nothing, and needs no license.
+
+| Column | Meaning |
+|---|---|
+| Blocked | Policy blocked the finding. Nothing was sent. |
+| Not sent | Nothing was sent, for another reason. |
+| Redacted | The finding was selected for redaction and changed bytes were sent. |
+| Rewritten | The request was changed before it was sent, but the record doesn't say this finding was the part replaced. |
+| Unchanged | Some or all of the original bytes were sent. |
+| Unknown | The record can't say what was sent. |
+
+Counts are findings, not secrets or requests. One request can be checked in several places, and each check that finds something adds one.
+
+Read the status before the counts:
+
+| Status | JSON value | Meaning | Exit |
+|---|---|---|---|
+| No findings recorded | `checked_no_findings` | Every recorded run closed normally with all of its checks on, and none found anything. | 0 |
+| Findings recorded | `findings` | Same, and at least one check found something. | 0 |
+| Unverified | `unverified` | At least one run is still recording, ended early, had a check turned off, or can't be read. The report lists the reasons. Findings that verified are still shown. | 0 |
+| Invalid | `invalid` | At least one run failed verification. Its findings are left out. | 1 |
+| No evidence | `no_evidence` | The directory has no signed egress runs. | 1 |
+
+An unverified report with no findings doesn't mean nothing was sent. A run counts as unverified if any check for its kind of traffic is off, so a configuration that leaves some checks off always reports `unverified` with the reason `collection_disabled`.
+
+A run that is still recording can't be verified yet. While Pipelock runs, `/stats` has the current run's status.
+
+What the report can't tell you:
+
+- It covers recorded runs, not the time between them. It can't notice a run whose files were all deleted.
+- Whether every check was on comes from a closing report that Pipelock writes beside the records. That file isn't signed. The command compares it with the signed records and refuses a mismatch, but someone who can write to the directory could delete a run's records and forge a closing report that says it found nothing. Keep the directory writable only by Pipelock.
+- Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart.
+- It leaves out agent hook checks, responses, encrypted traffic Pipelock can't inspect, and traffic that doesn't go through Pipelock.
+- A check can only report secrets it recognizes.
+
+The report names destination hosts, so treat it as private. It never contains the secrets. If a hostname itself looked sensitive, the record left it out and the report shows it as withheld. Add `--details` for rule names and run IDs, or `--json` for scripts.
+
 ## Find a tool call in the evidence viewer
 
 For a single finished MCP proxy run with signed receipts, open the folder containing the configuration file used for that run. Look for `Config written to:` in the output of `pipelock init`. By default, the file is in your user configuration directory under `pipelock`. If you used `--output`, use the folder containing that file.

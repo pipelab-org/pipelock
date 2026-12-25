@@ -1,0 +1,139 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package evidence
+
+import (
+	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/egressreport"
+)
+
+func runEgressCommand(t *testing.T, args ...string) (string, error) {
+	t.Helper()
+	cmd := Cmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&bytes.Buffer{})
+	cmd.SetArgs(append([]string{"egress"}, args...))
+	err := cmd.Execute()
+	return out.String(), err
+}
+
+func egressTestSigner(t *testing.T) string {
+	t.Helper()
+	pub, _, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return "inline=" + hex.EncodeToString(pub)
+}
+
+func TestEgressCommandAbsentAndInvalidEvidence(t *testing.T) {
+	signer := egressTestSigner(t)
+	empty := t.TempDir()
+	out, err := runEgressCommand(t, "--receipt-dir", empty, "--trusted-signer", signer)
+	if err == nil || !strings.Contains(out, "NO EVIDENCE") || strings.Contains(out, "NO FINDINGS") {
+		t.Fatalf("absent evidence: err=%v\n%s", err, out)
+	}
+
+	bad := t.TempDir()
+	reports := filepath.Join(bad, egresswriter.ReportDirName)
+	if err := os.MkdirAll(reports, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reports, "x-"+egresswriter.ReportFileSuffix), []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	out, err = runEgressCommand(t, "--receipt-dir", bad, "--trusted-signer", signer, "--json")
+	if err == nil {
+		t.Fatal("invalid evidence exited successfully")
+	}
+	var report egressreport.Report
+	if json.Unmarshal([]byte(out), &report) != nil || report.Status != egressreport.StatusInvalid || report.Runs.Invalid != 1 {
+		t.Fatalf("invalid evidence: %s", out)
+	}
+	if report.RunList != nil || report.Details != nil {
+		t.Fatal("run IDs or rules shown without --details")
+	}
+}
+
+func TestEgressCommandArguments(t *testing.T) {
+	dir, signer := t.TempDir(), egressTestSigner(t)
+	for name, args := range map[string][]string{
+		"no key":     {"--receipt-dir", dir},
+		"no dir":     {"--trusted-signer", signer},
+		"bad key":    {"--receipt-dir", dir, "--trusted-signer", "inline=zz"},
+		"absent dir": {"--receipt-dir", filepath.Join(dir, "absent"), "--trusted-signer", signer},
+	} {
+		t.Run(name, func(t *testing.T) {
+			if out, err := runEgressCommand(t, args...); err == nil {
+				t.Fatalf("accepted: %s", out)
+			}
+		})
+	}
+}
+
+func TestRenderEgress(t *testing.T) {
+	r := &egressreport.Report{
+		Status: egressreport.StatusUnverified,
+		Totals: egressreport.Counts{Findings: 3, Unchanged: 1, Contradictions: 1},
+		Destinations: []egressreport.Destination{
+			{Name: "api.vendor.example", Counts: egressreport.Counts{Findings: 1, Unchanged: 1}},
+			{Name: "local_process", Counts: egressreport.Counts{Findings: 1, Blocked: 1}},
+			{Withheld: true, Counts: egressreport.Counts{Findings: 1, Blocked: 1}},
+		},
+		Runs:     egressreport.RunCounts{Total: 1, Unverified: 1, Reasons: map[string]int{egresswriter.ReasonRunOpen: 1, "\x1b[2J": 1}},
+		Excluded: []egressreport.Exclusion{{Checks: 5}},
+		Details:  []egressreport.Detail{{Name: "api.vendor.example", Rule: "dlp.example", Handling: "authorize", Authority: "audience.example"}},
+		RunList:  []egressreport.Run{{Session: "a\x1b[2J-last-report.json", Status: "invalid", Reasons: []string{egresswriter.ReasonRunOpen}}},
+	}
+	out := renderEgress(r)
+	for _, want := range []string{
+		"UNVERIFIED", "still recording", "(local MCP server)", "(withheld: looked sensitive)",
+		"WARNING: 1 finding(s)", "agent hook checks (5 kinds)", "authorize (audience.example)",
+	} {
+		if !strings.Contains(out, want) {
+			t.Errorf("missing %q in\n%s", want, out)
+		}
+	}
+	if strings.Contains(out, "\x1b") {
+		t.Error("control characters reached the terminal")
+	}
+	for status, want := range map[string]string{
+		egressreport.StatusUnverified:        "doesn't mean nothing was sent",
+		egressreport.StatusCheckedNoFindings: "No findings in these runs.",
+	} {
+		if out := renderEgress(&egressreport.Report{Status: status}); !strings.Contains(out, want) {
+			t.Errorf("%s: %s", status, out)
+		}
+	}
+}
+
+// A code the live writer can record must read as plain words here.
+func TestEgressReasonsAreExplained(t *testing.T) {
+	for _, code := range []string{
+		egresswriter.ReasonRunOpen, egresswriter.ReasonRecordsUnreadable, egresswriter.ReasonDecisionsIncomplete,
+		egresswriter.ReasonInterrupted, egresswriter.ReasonCoverageUnavailable, egresswriter.ReasonPublishFailed,
+		string(egressevidence.CoverageReasonMissingInterval), string(egressevidence.CoverageReasonCollectionDisabled),
+		string(egressevidence.CoverageReasonWriterUnavailable),
+		egressreport.ReasonNoClosingReport, egressreport.ReasonNoReason, egressreport.ReasonUntrustedSigner,
+		egressreport.ReasonUnknownChecks, egressreport.ReasonRecordsChanged, egressreport.ReasonRecordsTooLarge,
+		egressreport.ReasonVerifyFailed, egressreport.ReasonRecordsMissing, egressreport.ReasonRecordsMismatch,
+		egressreport.ReasonRecordsReused, egressreport.ReasonBadClosingReport, egressreport.ReasonEvidenceUnreadable,
+	} {
+		if strings.HasPrefix(egressReason(code), "other reason") {
+			t.Errorf("%s has no explanation", code)
+		}
+	}
+}

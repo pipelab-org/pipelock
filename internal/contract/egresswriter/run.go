@@ -6,6 +6,7 @@ package egresswriter
 import (
 	"context"
 	"errors"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -462,28 +463,32 @@ type Report struct {
 	End      time.Time              `json:"end"`
 	Status   string                 `json:"status"`
 	Observed egress.DecisionSummary `json:"observed"`
+	// Reasons says why Status is unverified, as fixed codes without labels.
+	Reasons []string `json:"reasons,omitempty"`
 }
 
 // Report verifies the stored records against the local confirmed head.
 // It cannot authenticate an exported or reconstructed checkpoint.
 func (r *Run) Report() Report {
 	if r == nil || r.writer == nil {
-		return Report{Status: "unverified"}
+		return Report{Status: StatusUnverified, Reasons: []string{ReasonRunOpen}}
 	}
 	r.mu.Lock()
-	out := Report{Start: r.start, End: r.end, Status: "unverified"}
+	out := Report{Start: r.start, End: r.end, Status: StatusUnverified}
 	busy := r.active != 0
 	r.mu.Unlock()
 	if busy || !out.End.After(out.Start) {
+		out.Reasons = []string{ReasonRunOpen}
 		return out
 	}
 	observed, err := r.readback()
 	if err != nil {
+		out.Reasons = []string{ReasonRecordsUnreadable}
 		return out
 	}
 	out.Observed = observed
 	if observed.Incomplete > 0 {
-		return out
+		out.Reasons = append(out.Reasons, ReasonDecisionsIncomplete)
 	}
 	query := egressevidence.CoverageQuery{Start: out.Start, End: out.End}
 	for _, s := range r.writer.cfg.Registry.All() {
@@ -491,17 +496,29 @@ func (r *Run) Report() Report {
 			query.Sites = append(query.Sites, s.ID)
 		}
 	}
-	if len(query.Sites) == 0 {
-		return out
-	}
 	a, err := r.health.Assess(r.scope, query)
+	if err != nil {
+		out.Reasons = append(out.Reasons, ReasonCoverageUnavailable)
+	}
+	for _, gap := range a.Gaps {
+		if !slices.Contains(out.Reasons, string(gap.Reason)) {
+			out.Reasons = append(out.Reasons, string(gap.Reason))
+		}
+	}
 	// Read the sticky interruption flag after the independent health snapshot.
-	if err != nil || a.State != egressevidence.CoverageComplete || r.interrupted.Load() {
+	if r.interrupted.Load() {
+		out.Reasons = append(out.Reasons, ReasonInterrupted)
+	}
+	if len(out.Reasons) > 0 {
 		return out
 	}
-	out.Status = "checked_no_findings"
+	if a.State != egressevidence.CoverageComplete {
+		out.Reasons = []string{ReasonCoverageUnavailable}
+		return out
+	}
+	out.Status = StatusCheckedNoFindings
 	if observed.Decisions > 0 {
-		out.Status = "findings"
+		out.Status = StatusFindings
 	}
 	return out
 }
