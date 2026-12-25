@@ -1495,26 +1495,42 @@ func TestBrowserCAUndoKeepsNewCAWhenRetryRestartedFromPending(t *testing.T) {
 			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), enabled+"\n", 0, nil)
 
 			steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
-			if _, err := runSteps(t.Context(), env, env.out, steps); err == nil {
+			_, err := runSteps(t.Context(), env, env.out, steps)
+			if err == nil {
 				t.Fatal("expected error from failing later step")
+			}
+			if strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("pending-retry undo falsely reported incomplete rollback: %v", err)
 			}
 			assertCA(t, env, nss, newCA)
 		})
 	}
 
-	t.Run("config_changed_restores_old_ca", func(t *testing.T) {
-		env, nss, runner, oldCA, _ := newPendingRetryCAEnv(t)
-		mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
-		env.serviceConfigChanged = true
-		runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
-		runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+	for _, tc := range []struct {
+		name string
+		mark func(*installEnv)
+	}{
+		{name: "config_changed_restores_old_ca", mark: func(env *installEnv) { env.serviceConfigChanged = true }},
+		{name: "files_changed_restores_old_ca", mark: func(env *installEnv) { env.serviceFilesChanged = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, nss, runner, oldCA, _ := newPendingRetryCAEnv(t)
+			mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+			tc.mark(env)
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
 
-		steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
-		if _, err := runSteps(t.Context(), env, env.out, steps); err == nil {
-			t.Fatal("expected error from failing later step")
-		}
-		assertCA(t, env, nss, oldCA)
-	})
+			steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
+			_, err := runSteps(t.Context(), env, env.out, steps)
+			if err == nil {
+				t.Fatal("expected error from failing later step")
+			}
+			if strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("changed-input undo falsely reported incomplete rollback: %v", err)
+			}
+			assertCA(t, env, nss, oldCA)
+		})
+	}
 
 	t.Run("pending_retry_add_failure_reports_incomplete_undo", func(t *testing.T) {
 		env, nss, runner, _, newCA := newPendingRetryCAEnv(t)
