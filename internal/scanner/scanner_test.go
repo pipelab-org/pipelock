@@ -952,6 +952,7 @@ func TestScan_TrustedDomains_DoNotBypassNonOverridableSSRF(t *testing.T) {
 	}{
 		{"ipv4 metadata", "169.254.169.254", ScannerSSRFMetadata},
 		{"azure metadata", "168.63.129.16", ScannerSSRFMetadata},
+		{"oracle classic metadata", "192.0.0.192", ScannerSSRFMetadata},
 		{"ipv6 metadata uppercase", "FD00:EC2:0:0:0:0:0:254", ScannerSSRFMetadata},
 		{"ipv4 link-local", "169.254.1.10", ScannerSSRF},
 		{"ipv6 link-local with zone", "fe80::1%eth0", ScannerSSRF},

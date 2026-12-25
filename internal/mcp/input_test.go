@@ -2056,6 +2056,9 @@ func TestForwardScannedInput_PolicyBlocksDangerousToolCall(t *testing.T) {
 			if !strings.Contains(br.ErrorMessage, "tool call policy") {
 				t.Errorf("ErrorMessage = %q, want it to contain 'tool call policy'", br.ErrorMessage)
 			}
+			if want := policy.RefusalGuidance([]string{"Destructive File Delete"}); want == "" || !strings.HasSuffix(br.ErrorMessage, want) {
+				t.Errorf("ErrorMessage = %q, want it to end with the reason and next step", br.ErrorMessage)
+			}
 		}
 	}
 	if !gotBlocked {

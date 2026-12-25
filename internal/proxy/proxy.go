@@ -5111,6 +5111,13 @@ func (p *Proxy) MetadataSafeDialer() func(ctx context.Context, network, addr str
 			// the submit-profile dial path, instead of a generic 502.
 			var mdErr *mcp.MetadataDialBlockError
 			if errors.As(err, &mdErr) {
+				if len(mdErr.IP) == 0 {
+					// Refused by name, before any lookup.
+					return nil, &ssrfDialBlockError{
+						reason: blockreason.SSRFMetadata,
+						detail: fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", mdErr.Host),
+					}
+				}
 				return nil, newSSRFDialBlockError(ctx, mdErr.Host, mdErr.IP, ssrfDialBlockDetail(mdErr.Host, mdErr.IP))
 			}
 		}

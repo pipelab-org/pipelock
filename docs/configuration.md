@@ -3360,7 +3360,8 @@ Entries that overlap cloud instance-metadata endpoints (for example
 multicast, or the unspecified address are rejected at config load, and the
 scanner refuses to exempt them at runtime even if configured. These addresses
 are a credential-theft and infrastructure boundary; there is no knob to open
-them.
+them. Google's published metadata name, `metadata.google.internal`, is refused by
+name as well, so the agent hooks refuse it without a DNS lookup.
 
 | Field | Default | Description |
 |-------|---------|-------------|

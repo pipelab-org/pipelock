@@ -1931,6 +1931,16 @@ func (s *Scanner) checkMCPUpstreamMetadataSSRF(ctx context.Context, dest destina
 			Hint:    HintForScanner(ScannerContext),
 		}
 	}
+	// Refuse the published name before lookup. A resolver miss on this path
+	// is allowed for ordinary hosts, so the name cannot wait for DNS.
+	if destination.IsCloudMetadataHost(hostname) {
+		return Result{
+			Allowed: false,
+			Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+			Scanner: ScannerSSRFMetadata,
+			Score:   1.0,
+		}
+	}
 	if literalIP := ParseIPLiteral(hostname); literalIP != nil {
 		if isCloudMetadataIP(literalIP) {
 			return Result{
@@ -7408,10 +7418,10 @@ func unsafeDatabaseURIQueryValueResult(value string) (Result, bool) {
 		}
 		return Result{Allowed: false, Reason: reason, Scanner: scannerLabel, Score: 1.0}, true
 	}
-	if host == "metadata.google.internal" {
+	if destination.IsCloudMetadataHost(host) {
 		return Result{
 			Allowed: false,
-			Reason:  "database URI query value points to cloud metadata hostname metadata.google.internal",
+			Reason:  "database URI query value points to cloud metadata hostname " + host,
 			Scanner: ScannerSSRFMetadata,
 			Score:   1.0,
 		}, true
@@ -7508,8 +7518,7 @@ func isLowRiskDatabaseURIHost(host string, threshold float64) bool {
 	if destination.ParseIPLiteral(host) != nil {
 		return false
 	}
-	switch host {
-	case "metadata.google.internal":
+	if destination.IsCloudMetadataHost(host) {
 		return false
 	}
 	for _, label := range strings.Split(host, ".") {

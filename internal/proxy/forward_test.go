@@ -6617,6 +6617,7 @@ func TestSSRFSafeDialContext_TrustedDomainCannotBypassNonOverridableSSRF(t *test
 	}{
 		{"ipv4 metadata", "169.254.169.254", blockreason.SSRFMetadata},
 		{"azure metadata", "168.63.129.16", blockreason.SSRFMetadata},
+		{"oracle classic metadata", "192.0.0.192", blockreason.SSRFMetadata},
 		{"ipv4 link-local", "169.254.1.10", blockreason.SSRFPrivateIP},
 		{"ipv6 metadata uppercase", "FD00:EC2:0:0:0:0:0:254", blockreason.SSRFMetadata},
 		{"ipv6 link-local", "fe80::1", blockreason.SSRFPrivateIP},
@@ -6669,6 +6670,7 @@ func TestSSRFSafeDialContext_IPAllowlistCannotBypassNonOverridableDirectIP(t *te
 	}{
 		{"ipv4 metadata", "169.254.169.254:80", "169.254.169.254/32", blockreason.SSRFMetadata},
 		{"azure metadata", "168.63.129.16:80", "168.63.129.16/32", blockreason.SSRFMetadata},
+		{"oracle classic metadata", "192.0.0.192:80", "192.0.0.192/32", blockreason.SSRFMetadata},
 		{"ipv4 mapped metadata", "[::ffff:a9fe:a9fe]:80", "::ffff:169.254.169.254/128", blockreason.SSRFMetadata},
 		{"ipv4 link-local", "169.254.1.10:80", "169.254.0.0/16", blockreason.SSRFPrivateIP},
 		{"ipv4 multicast", "224.0.0.1:80", "224.0.0.0/4", blockreason.SSRFPrivateIP},
