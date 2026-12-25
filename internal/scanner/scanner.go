@@ -2245,9 +2245,9 @@ const schemeNotAllowedReason = "scheme not allowed: only http and https"
 type nestedURLCandidate struct {
 	position int
 	text     string
-	// strayBytes marks a "//" recovered from hex, base32 or base64 along with
-	// bytes that aren't text. Decoding a random ID can produce one.
-	strayBytes bool
+	// recovered marks a "//" that hex, base32 or base64 decoding produced.
+	// Decoding a random ID can produce one by accident.
+	recovered bool
 }
 
 // nestedURLCandidates enumerates every query component that could hide a nested
@@ -2268,7 +2268,7 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 	var out []nestedURLCandidate
 	add := func(position int, text, encoding string) {
 		text = strings.TrimSpace(text)
-		strayBytes := false
+		recovered := false
 		if text == "" || (maxLen > 0 && len(text) > maxLen) {
 			return
 		}
@@ -2284,10 +2284,10 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			text = "https:" + text
 			switch encoding {
 			case encodingHex, encodingBase32, encodingBase64:
-				strayBytes = !utf8.ValidString(text)
+				recovered = true
 			}
 		}
-		out = append(out, nestedURLCandidate{position: position, text: text, strayBytes: strayBytes})
+		out = append(out, nestedURLCandidate{position: position, text: text, recovered: recovered})
 	}
 	for i, pair := range rawQuerySecurityPairs(rawQuery) {
 		key, value := pair.key, pair.value
@@ -2408,10 +2408,10 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate,
 		return Result{Allowed: true}
 	}
 	nestedHost := strings.ToLower(nestedParsed.Hostname())
-	// Only a single word can be ignored. A dotted host was meant as a name or an
-	// address, and an IPv6 literal reaches its address whatever its zone holds.
-	// Test the parsed host: ToLower replaces bytes that aren't text.
-	if host := nestedParsed.Hostname(); c.strayBytes && !utf8.ValidString(host) && !strings.ContainsAny(host, ".:") {
+	// Only a single word can be ignored. A dotted host can hold an address or a
+	// blocked domain, and an IPv6 literal reaches its address whatever its zone
+	// holds. Test the parsed host: ToLower replaces bytes that aren't text.
+	if host := nestedParsed.Hostname(); c.recovered && !utf8.ValidString(host) && !strings.ContainsAny(host, ".:") {
 		name, ok := legacyHostName(host)
 		if !ok {
 			return Result{Allowed: true}

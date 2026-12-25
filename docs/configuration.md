@@ -463,9 +463,9 @@ is not expanded. Relative paths, bare words, `mailto:` values, and `data:`
 values are ignored, because none of them names an `http` or `https` destination.
 A random ID can decode from hex, base64, or base32 to `//` and bytes that aren't text.
 Pipelock ignores such a host only when it is a single word, with no dot or colon, and its
-bytes don't map to a plain ASCII name when read as Windows-1252. If they do, that name goes
-through the checks above. A host that is text, has a dot, or is an IPv6 address is always
-checked, and so is any value that was spelled out or decoded with its own scheme.
+bytes don't map to an ASCII name when read as Windows-1252. If they do, that name goes
+through the checks above. The exception doesn't cover a host that is text, has a dot, or is
+an IPv6 address, or a value that was spelled out or decoded with its own scheme.
 There is no cap on how many query components are examined; parsing and literal-IP
 checks need no I/O and are bounded by the URL length limit. Every nested DNS lookup a
 request needs shares one resolution budget equal to the single-lookup SSRF ceiling, and

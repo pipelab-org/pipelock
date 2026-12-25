@@ -625,8 +625,8 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), false},
 		{"stray bytes in the query", b64("//localhost/a?\xff"), false},
 		{"non-ASCII name, stray bytes in the path", b64("//b\u00fccher/\xff"), false},
-		// Only an ID can produce stray bytes by accident. A URL that is spelled
-		// out, or decoded with its scheme, was put there.
+		// The exception covers only a bare "//" that decoding produced, not a URL
+		// that is spelled out or decoded with its scheme.
 		{"spelled out with a scheme", "https://%E2X/a", false},
 		{"spelled out without a scheme", "//%E2X/a", false},
 		{"decoded with a scheme", b64("https://\xe2X/a"), false},
@@ -661,6 +661,20 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 				t.Fatalf("allowed = %v, want %v (scanner %s, reason %q)", result.Allowed, tc.wantAllowed, result.Scanner, result.Reason)
 			}
 		})
+	}
+}
+
+// Reading stray bytes as Windows-1252 finds a literal address even when DNS
+// checks are off, where nothing else would refuse it.
+func TestScan_NestedURLStrayByteAddressWithoutDNS(t *testing.T) {
+	t.Parallel()
+	cfg := nestedURLConfig()
+	cfg.Internal = nil
+	cfg.SSRF.IPAllowlist = nil
+	value := hex.EncodeToString([]byte("//2\xb930706433/"))
+	result := scanNestedWith(t, cfg, nestedURLOuterHost+"?u="+value, &countingResolver{})
+	if result.Allowed || result.Scanner != ScannerCoreSSRF {
+		t.Fatalf("allowed = %v, scanner %q, want a refusal from %q (reason %q)", result.Allowed, result.Scanner, ScannerCoreSSRF, result.Reason)
 	}
 }
 
