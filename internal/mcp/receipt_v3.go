@@ -490,6 +490,8 @@ type mcpV3WithheldWriter struct{}
 
 func (mcpV3WithheldWriter) WriteMessage([]byte) error { return nil }
 
+func (mcpV3WithheldWriter) writeMessageBefore([]byte, func()) error { return nil }
+
 func isWithheldV3Reply(writer transport.MessageWriter) bool {
 	_, withheld := writer.(mcpV3WithheldWriter)
 	return withheld
@@ -593,8 +595,12 @@ func (w *mcpV3LocalWriter) replyWriter(id json.RawMessage) mcpV3ReplyWriter {
 }
 
 func (w *mcpV3LocalWriter) WriteMessage(msg []byte) error {
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *mcpV3LocalWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	reply := w.replyWriter(ParseMCPFrame(msg).ID)
-	return w.reportDenialFailure(msg, writeMCPForwardedMessage(&reply, msg))
+	return w.reportDenialFailure(msg, reply.writeMessageBefore(msg, beforeWrite))
 }
 
 func (w *mcpV3LocalWriter) writeDeniedMessage(msg []byte) error {
@@ -886,7 +892,11 @@ func (x *mcpV3NetworkExchange) takeListReply() (*v3.EffectToken, bool) {
 }
 
 func (w *mcpV3NetworkStreamWriter) WriteMessage(msg []byte) error {
-	return writeMCPForwardedMessage(w.messageWriter(msg, ParseMCPFrame(msg), false), msg)
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *mcpV3NetworkStreamWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
+	return w.messageWriter(msg, ParseMCPFrame(msg), false).writeMessageBefore(msg, beforeWrite)
 }
 
 func (w *mcpV3NetworkStreamWriter) localReplyWriter() transport.MessageWriter {

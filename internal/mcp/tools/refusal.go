@@ -216,7 +216,13 @@ func (r DefinitionRecovery) InspectListing(line []byte) DefinitionListing {
 		l.noInventory = transport.IsValidatedErrorReplyWithoutResult(line)
 		return l
 	}
-	if ClassifyToolsListResult(rpc.Result) != ToolsListValid {
+	switch ClassifyToolsListResult(rpc.Result) {
+	case ToolsListAbsent:
+		// A valid empty result omits the inventory. A non-object result
+		// other than null cannot establish that the inventory was omitted.
+		l.noInventory = len(rpc.Result) != 0 && (rpc.Result[0] == '{' || string(rpc.Result) == jsonrpc.Null)
+		return l
+	case ToolsListMalformed:
 		return l
 	}
 	var page struct {

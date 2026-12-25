@@ -639,7 +639,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if opts.v3POST != nil {
 				expected = opts.v3POST.registration
 			}
-			if opts.warnContext().Err() == nil && tracker.tracksToolList(attributableMCPResponseID(line), expected) {
+			if tracker.tracksToolList(attributableMCPResponseID(line), expected) {
 				toolCfg.BeginDefinitionRecovery().InspectListing(line).Refuse(nil, nil)
 			}
 			detected, outbound, err := rejectResponseKeys(frame, lineNum, sc, writer, logW, opts)
@@ -821,18 +821,20 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 
 		var toolRecovery tools.DefinitionRecovery
-		if correlated && trackedMethod == methodToolsList {
+		trackedToolList := correlated && trackedMethod == methodToolsList
+		if trackedToolList {
 			toolRecovery = toolCfg.BeginDefinitionRecovery()
 		}
 		toolListing := toolRecovery.InspectListing(line)
-		refuseToolList := func(matches []tools.ToolScanMatch, refused map[string]tools.DefinitionRefusal) {
-			if opts.warnContext().Err() == nil {
-				toolListing.Refuse(matches, refused)
-			}
-		}
+		refuseToolList := toolListing.Refuse
 
-		blockScanError := func(scanError string) error {
-			refuseToolList(nil, nil)
+		blockScanError := func(scanError string, incomplete bool) error {
+			// An interrupted assessment can deny delivery but provides no
+			// evidence for a hold. Completed findings are recorded at their
+			// enforcement sites, regardless of the request context.
+			if !incomplete {
+				refuseToolList(nil, nil)
+			}
 			_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, scanError)
 			denialAudit = mcpResponseInspectionBlockAudit("MCP response scan failed")
 			if frame.ID == nil && frame.Method != "" {
@@ -846,11 +848,16 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			emitTrackedOutcome("error", "response_scan_error", resp)
 			return nil
 		}
-		if err := opts.warnContext().Err(); err != nil {
-			if writeErr := blockScanError("response scan failed: " + err.Error()); writeErr != nil {
-				return foundInjection, writeErr
+
+		// A complete, correlated inventory can still supply definitive
+		// findings after the transport cancels. Other replies can stop here.
+		if !trackedToolList {
+			if err := opts.warnContext().Err(); err != nil {
+				if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+					return foundInjection, writeErr
+				}
+				continue
 			}
-			continue
 		}
 
 		mediaResult := applyMCPResponseMediaPolicy(line, mediaPolicy, opts.Transport)
@@ -1018,11 +1025,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		toolAcknowledged := false
 		if toolCfg != nil {
 			toolResult = tools.ScanToolsForMethodContext(opts.warnContext(), line, sc, toolCfg.WithServerMode(opts.ServerName, opts.ServerBinding, opts.ServerBindingMode, opts.ServerRevision), trackedMethod)
-			if err := opts.warnContext().Err(); err != nil {
-				if writeErr := blockScanError("response scan failed: " + err.Error()); writeErr != nil {
-					return foundInjection, writeErr
+			if !trackedToolList {
+				if err := opts.warnContext().Err(); err != nil {
+					if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+						return foundInjection, writeErr
+					}
+					continue
 				}
-				continue
 			}
 			isToolsList = toolResult.IsToolsList
 			toolAcknowledged = toolResult.IsToolsList && toolResult.CredentialAckApplied()
@@ -1154,7 +1163,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				if toolAction == config.ActionBlock {
 					if toolResult.ResourceLimit != "" || toolResult.CredentialAckRefused() {
 						refuseToolList(toolResult.Matches, nil)
-					} else if opts.warnContext().Err() == nil {
+					} else {
 						toolListing.RefuseNamed(toolResult.Matches, nil)
 					}
 					_ = emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionBlock, trackedOutcome.Receipt)
@@ -1271,7 +1280,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if isToolsList && opts.validateToolHeaders && !opts.toolContractDiscovery {
 			filtered, names, rejected, err := tools.FilterInvalidHeaderTools(line, toolResult.ToolDefs)
 			if err != nil {
-				if writeErr := blockScanError("invalid tool header contract response"); writeErr != nil {
+				if writeErr := blockScanError("invalid tool header contract response", false); writeErr != nil {
 					return foundInjection, writeErr
 				}
 				continue
@@ -1282,9 +1291,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				for name := range rejected {
 					refused[name] = tools.DefinitionInventoryRefused
 				}
-				if opts.warnContext().Err() == nil {
-					toolListing.RefuseNamed(nil, refused)
-				}
+				toolListing.RefuseNamed(nil, refused)
 				// A filtered inventory is not affirmative approval evidence for held
 				// actions, even when the remaining definitions scanned cleanly.
 				resolveToolInventory(config.ActionBlock)
@@ -1361,10 +1368,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// The transport context owns cancellation even for legacy scanners that
 		// do not accept it. Never forward a result after its request was canceled.
 		if err := opts.warnContext().Err(); err != nil {
-			verdict = jsonrpc.ScanVerdict{ID: extractRPCID(line), Action: config.ActionBlock, Error: "response scan failed: " + err.Error()}
+			if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+				return foundInjection, writeErr
+			}
+			continue
 		}
 		if verdict.Error != "" && verdict.Action == config.ActionBlock {
-			if err := blockScanError(verdict.Error); err != nil {
+			if err := blockScanError(verdict.Error, false); err != nil {
 				return foundInjection, err
 			}
 			continue

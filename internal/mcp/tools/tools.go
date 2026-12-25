@@ -2627,9 +2627,6 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 	// regardless of whether there are tool definitions to scan for poisoning.
 	switch ClassifyToolsListResult(rpc.Result) {
 	case ToolsListAbsent:
-		if method == methodToolsList && len(rpc.Result) != 0 && cfg.TracksDefinitionRefusals() && !cfg.ContractDiscovery {
-			return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: "tools/list result is missing its tool inventory", RPCID: rpc.ID}
-		}
 		return ToolScanResult{IsToolsList: false, Clean: true}
 	case ToolsListMalformed:
 		if method != "" && method != methodToolsList {

@@ -480,8 +480,16 @@ func TestHTTPListener_DefinitionRecoveryAtWrite(t *testing.T) {
 		call = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"catalog","arguments":{}}}`
 		sse  = "text/event-stream"
 	)
-	for _, contentType := range []string{"application/json", sse} {
-		t.Run(contentType, func(t *testing.T) {
+	for _, tc := range []struct {
+		name, contentType string
+		nativeReceipts    bool
+	}{
+		{name: "json", contentType: "application/json"},
+		{name: "sse", contentType: sse},
+		{name: "sse with v3 receipts", contentType: sse, nativeReceipts: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			contentType := tc.contentType
 			var lists atomic.Int32
 			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				body, err := io.ReadAll(r.Body)
@@ -514,10 +522,12 @@ func TestHTTPListener_DefinitionRecoveryAtWrite(t *testing.T) {
 			wrapped := &pauseOnceListener{Listener: ln, delivered: make(chan struct{}), resume: make(chan struct{})}
 			resume := sync.OnceFunc(func() { close(wrapped.resume) })
 			defer resume()
-			opts := MCPProxyOpts{
-				Scanner: testScannerForHTTP(t),
-				ToolCfg: &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true},
+			var opts MCPProxyOpts
+			if tc.nativeReceipts {
+				opts, _, _ = localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPListener)
 			}
+			opts.Scanner = testScannerForHTTP(t)
+			opts.ToolCfg = &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true}
 			done := make(chan error, 1)
 			go func() { done <- RunHTTPListenerProxy(ctx, wrapped, upstream.URL, io.Discard, opts) }()
 			listenProxyDrain(t, func() {
@@ -816,6 +826,127 @@ func TestDefinitionInventoryDenialMessagesAndMetric(t *testing.T) {
 			}
 			if err := json.Unmarshal(out.Body.Bytes(), &stats); err != nil || stats.Requests.Blocked != 1 {
 				t.Fatalf("blocked metric = %d, want 1 (decode error %v)", stats.Requests.Blocked, err)
+			}
+		})
+	}
+}
+
+func TestForwardScanned_DefinitionInventoryShapes(t *testing.T) {
+	for _, tc := range []struct {
+		result    string
+		malformed bool
+	}{
+		{result: `{}`},
+		{result: `null`},
+		{result: `{"nextCursor":"page-two"}`},
+		{result: `{"Tools":[]}`, malformed: true},
+		{result: `{"tools":[],"tools":[]}`, malformed: true},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			cfg := &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: tools.NewToolBaseline()}
+			sc := testScannerWithAction(t, config.ActionBlock)
+			if !tools.ScanTools(makeToolsResponse("["+definitionGuardApproved+"]"), sc, cfg).Clean ||
+				tools.ScanTools(makeToolsResponse("["+definitionGuardWidened+"]"), sc, cfg).Clean {
+				t.Fatal("could not prepare held tool")
+			}
+			reply := `{"jsonrpc":"2.0","id":1,"result":` + tc.result + `}`
+			var out bytes.Buffer
+			opts := MCPProxyOpts{Scanner: sc, ToolCfg: cfg}
+			_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(reply)), newMCPClientWriter(&out, opts), io.Discard, NewStrictRequestTrackerFor([]byte("1"), methodToolsList), opts)
+			if err != nil {
+				t.Fatal(err)
+			}
+			other := cfg.RefusalForCall("other")
+			if tc.malformed {
+				if !strings.Contains(out.String(), `"error"`) || other != tools.DefinitionInventoryUnreadable {
+					t.Fatalf("malformed inventory: reply=%s other hold=%q", &out, other)
+				}
+				return
+			}
+			if strings.TrimSpace(out.String()) != reply || other != "" || cfg.RefusalForCall("catalog") != tools.DefinitionDriftRefused {
+				t.Fatalf("absent inventory: reply=%s other hold=%q catalog hold=%q", &out, other, cfg.RefusalForCall("catalog"))
+			}
+		})
+	}
+}
+
+func TestForwardScanned_CanceledDefinitionInventory(t *testing.T) {
+	for _, tc := range []struct {
+		result   string
+		wantHold tools.DefinitionRefusal
+	}{
+		{result: `{"tools":[]}`},
+		{result: `{"tools":{}}`, wantHold: tools.DefinitionInventoryUnreadable},
+		{result: `{"tools":[` + definitionGuardWidened + `]}`, wantHold: tools.DefinitionDriftRefused},
+	} {
+		t.Run(tc.result, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			reply := `{"jsonrpc":"2.0","id":1,"result":` + tc.result + `}`
+			cfg := &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: tools.NewToolBaseline()}
+			sc := testScannerWithAction(t, config.ActionBlock)
+			if !tools.ScanTools(makeToolsResponse("["+definitionGuardApproved+"]"), sc, cfg).Clean {
+				t.Fatal("could not establish approved definition")
+			}
+			opts := MCPProxyOpts{Scanner: sc, ToolCfg: cfg, WarnContext: ctx, OnResponseKeysValidated: cancel}
+			if tc.wantHold == tools.DefinitionDriftRefused {
+				// The inventory has been read and decoded before the scanner
+				// consults its clock to begin drift evaluation.
+				opts.OnResponseKeysValidated = nil
+				cfg.Now = func() time.Time {
+					cancel()
+					return time.Unix(1, 0)
+				}
+			}
+			var out bytes.Buffer
+			_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(reply)), newMCPClientWriter(&out, opts), io.Discard, NewStrictRequestTrackerFor([]byte("1"), methodToolsList), opts)
+			if err != nil && !errors.Is(err, context.Canceled) {
+				t.Fatal(err)
+			}
+			const call = `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"catalog","arguments":{}}}`
+			next := []byte(call)
+			eval := EvaluateMCPInputGates(t.Context(), ParseMCPFrame(next), next, "calling-client", MCPProxyOpts{Scanner: sc, ToolCfg: cfg}, config.ActionBlock, config.ActionBlock, false)
+			if eval.DefinitionRefusal != tc.wantHold {
+				t.Fatalf("second client's call: hold = %q, want %q", eval.DefinitionRefusal, tc.wantHold)
+			}
+		})
+	}
+}
+
+func TestV3StreamWriter_DefinitionRecoveryAdmission(t *testing.T) {
+	for _, scenario := range []string{"admitted", "receipt admission fails", "client revoked"} {
+		t.Run(scenario, func(t *testing.T) {
+			opts, receipts, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true}, deferred.SurfaceMCPHTTPListener)
+			state := new(mcpListenerClientState)
+			switch scenario {
+			case "receipt admission fails":
+				if err := receipts.Close(t.Context(), nil); err != nil {
+					t.Fatal(err)
+				}
+			case "client revoked":
+				state.revoke()
+			}
+			var out bytes.Buffer
+			confirmed := false
+			sse := &sseMessageWriter{w: definitionRecoveryWriter(func(p []byte) (int, error) {
+				if !confirmed {
+					t.Error("stream began before recovery")
+				}
+				return out.Write(p)
+			})}
+			stream := &mcpV3NetworkStreamWriter{
+				exchange: &mcpV3NetworkExchange{
+					ctx: t.Context(), opts: opts, log: io.Discard, send: new(mcpV3Exchange),
+				},
+				base: &listenerStateMessageWriter{state: state, writer: sse, opts: opts},
+			}
+			err := writeMCPMessageBefore(stream, makeToolsResponse("["+definitionGuardApproved+"]"), func() { confirmed = true })
+			if scenario == "admitted" {
+				if err != nil || !confirmed || out.Len() == 0 {
+					t.Fatalf("admitted stream: error=%v confirmed=%v bytes=%d", err, confirmed, out.Len())
+				}
+			} else if err == nil || confirmed || out.Len() != 0 {
+				t.Fatalf("refused stream: error=%v confirmed=%v bytes=%d", err, confirmed, out.Len())
 			}
 		})
 	}

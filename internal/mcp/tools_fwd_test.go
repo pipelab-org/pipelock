@@ -759,7 +759,7 @@ func TestForwardScanned_InventoryRefusal(t *testing.T) {
 		{name: "header capacity", inventory: newTool, diagnostic: "tool_header_binding_capacity", headerFull: true, wantCatalog: tools.DefinitionInventoryRefused},
 		{name: "drift capacity", inventory: newTool, diagnostic: "tool_definition_baseline_capacity", driftFull: true, wantCatalog: tools.DefinitionInventoryRefused},
 		{name: "provenance policy", inventory: newTool, diagnostic: "tool provenance verification failed", provenance: true, wantCatalog: tools.DefinitionInventoryRefused},
-		{name: "cancelled", inventory: unreadable, diagnostic: "upstream response scan failed", cancelled: true},
+		{name: "cancelled with unreadable definition", inventory: unreadable, diagnostic: "tool_definition_uninspectable", cancelled: true, wantCatalog: tools.DefinitionInventoryUnreadable, wantStatus: tools.DefinitionInventoryUnreadable},
 		{name: "stale epoch", inventory: unreadable, diagnostic: "tool_definition_uninspectable", stale: true},
 		{name: "private discovery", inventory: unreadable, diagnostic: "tool_definition_uninspectable", private: true},
 		{name: "untracked", inventory: unreadable, diagnostic: "tool_definition_uninspectable", untracked: true},

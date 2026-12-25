@@ -271,10 +271,18 @@ func TestDefinitionRecoveryStaleEpochCannotHold(t *testing.T) {
 
 func TestDefinitionInventoryMissingTools(t *testing.T) {
 	cfg := &ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: NewToolBaseline()}
-	const reply = `{"jsonrpc":"2.0","id":1,"result":{}}`
-	result := ScanToolsForMethod([]byte(reply), testScanner(t), cfg, "tools/list")
-	if result.Clean || !result.IsToolsList || result.ResourceLimit != "tool_definition_uninspectable" || string(result.RPCID) != "1" {
-		t.Fatalf("missing inventory = %+v", result)
+	sc := testScanner(t)
+	for _, body := range []string{`{}`, `null`, `{"nextCursor":"page-two"}`} {
+		reply := []byte(`{"jsonrpc":"2.0","id":1,"result":` + body + `}`)
+		result := ScanToolsForMethod(reply, sc, cfg, "tools/list")
+		if !result.Clean || result.IsToolsList {
+			t.Fatalf("absent inventory %s = %+v", body, result)
+		}
+		listing := cfg.BeginDefinitionRecovery().InspectListing(reply)
+		listing.Refuse(nil, nil)
+		if listing.CanRecover() || cfg.RefusalForCall("catalog") != "" {
+			t.Fatalf("absent inventory %s changed tool hold state", body)
+		}
 	}
 }
 
