@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"regexp"
 	"strings"
+	"unicode/utf8"
 )
 
 // Text extracted from a command is often not a URL as written. The shell has
@@ -212,6 +213,13 @@ func hostJoiningEscapes(host string) string {
 			p++
 		}
 		n = p
+	}
+	// Another escape can spell more of the host, so the part read so far is not
+	// the whole name. Return all of it: the URL check reads or refuses it. An
+	// escaped quote ends the text.
+	if rest := flat[n:]; rest != "" && !strings.HasPrefix(rest, `\"`) && !strings.HasPrefix(rest, `\'`) &&
+		(rest[0] == '\\' || rest[0] == '%' || rest[0] >= utf8.RuneSelf) {
+		return flat
 	}
 	if n == 0 {
 		return ""

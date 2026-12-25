@@ -19,6 +19,8 @@ func TestDecide_MetadataNameRefused(t *testing.T) {
 		"shell arg":                  {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata.google.internal/computeMetadata/v1/"}},
 		"shell root dot":             {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl http://Metadata.Google.Internal./"}},
 		"shell fullwidth":            {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl http://metadata\u3002google\u3002internal/"}},
+		"shell arg, query":           {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata.google.internal?x=1"}},
+		"shell arg, fragment":        {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl 'metadata.google.internal#x'"}},
 		"shell unsplittable":         {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata.google.internal/x # it's"}},
 		"shell unknown option":       {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl --not-a-real-option metadata.google.internal/x"}},
 		"shell bare unicode":         {Source: "test", Kind: EventShellExecution, Shell: &ShellPayload{Command: "curl metadata\u3002google\u3002internal/computeMetadata/v1/"}},

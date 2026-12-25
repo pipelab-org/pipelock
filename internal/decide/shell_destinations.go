@@ -1373,7 +1373,7 @@ func bracketHost(host string) string {
 // without brackets or port, for the literal-IP check.
 func operandHost(word string) string {
 	host := word
-	if i := strings.IndexByte(host, '/'); i >= 0 {
+	if i := strings.IndexAny(host, "/?#"); i >= 0 {
 		host = host[:i]
 	}
 	if strings.HasPrefix(host, "[") {
