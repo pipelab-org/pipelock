@@ -280,27 +280,30 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 }
 
 // resolvesToPlainFile reports whether value names at least one existing local
-// file, and every existing file it may name is a regular file with no other hard
-// link. An exemption from a name match needs this positive answer: expandNoted
-// leaves a value it cannot resolve unchanged, which looks the same as a value
-// that resolves to nothing protected. An inspection error on any configured
-// base also fails closed. It is false on a nil receiver.
+// file, and every candidate path it may name (both raw and lexically cleaned)
+// either does not exist or is a regular file (not a symlink) with no other hard
+// link. Any inspection error other than fs.ErrNotExist (such as EACCES or
+// ELOOP) fails closed. It is false on a nil receiver.
 func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 	if l == nil {
 		return false
 	}
 	found := false
 	for _, spelling := range withPathSpellings([]string{value}, true) {
-		candidates, ok := l.pathsChecked(spelling, func(string) bool { return false })
-		if !ok {
-			return false
-		}
-		for _, path := range candidates {
-			for _, resolved := range resolveLocalPathViews(path) {
-				info, err := os.Lstat(resolved)
+		for _, path := range l.paths(spelling, func(string) bool { return false }) {
+			candidates := []string{path}
+			if cleaned := filepath.Clean(path); cleaned != path {
+				candidates = append(candidates, cleaned)
+			}
+			for _, candidate := range candidates {
+				linfo, err := os.Lstat(candidate)
 				if errors.Is(err, fs.ErrNotExist) {
 					continue
 				}
+				if err != nil || !linfo.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(linfo) {
+					return false
+				}
+				info, err := os.Stat(candidate)
 				if err != nil || !info.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(info) {
 					return false
 				}
@@ -316,17 +319,9 @@ func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 // spellings are not cleaned: `..` after a symlinked directory means something
 // different to the kernel than to a lexical cleaner, and both are resolved.
 func (l *localPathIdentity) paths(value string, baseIsProtected func(string) bool) []string {
-	out, _ := l.pathsChecked(value, baseIsProtected)
-	return out
-}
-
-// pathsChecked behaves like paths and also reports whether every configured
-// base could be inspected for bare-name existence (false when os.Lstat fails
-// with an error other than fs.ErrNotExist, such as EACCES).
-func (l *localPathIdentity) pathsChecked(value string, baseIsProtected func(string) bool) ([]string, bool) {
 	if value == "" || len(value) > localPathMaxLen || strings.ContainsAny(value, "\x00\n\r") ||
 		normalize.HasHierarchicalScheme(value) {
-		return nil, true
+		return nil
 	}
 	switch {
 	case value == "~" || strings.HasPrefix(value, "~/"):
@@ -334,33 +329,28 @@ func (l *localPathIdentity) pathsChecked(value string, baseIsProtected func(stri
 		for _, home := range l.homes {
 			out = append(out, home+value[1:])
 		}
-		return out, true
+		return out
 	case filepath.IsAbs(value):
-		return []string{value}, true
+		return []string{value}
 	}
 	// A bare word is far more often content than a file name, so it counts only
-	// where it names something that exists, or where its base is itself a
-	// protected location and any name there is protected. A relative value with
-	// a separator counts under every base, so a new file under a linked
-	// directory is still resolved.
+	// where it does not report fs.ErrNotExist, or where its base is itself a
+	// protected location and any name there is protected. Non-ErrNotExist errors
+	// (such as EACCES) remain in the candidate list so callers can fail closed.
+	// A relative value with a separator counts under every base, so a new file
+	// under a linked directory is still resolved.
 	bare := !strings.ContainsAny(value, "/"+string(filepath.Separator))
 	var out []string
-	inspectOK := true
 	for _, base := range l.bases {
 		joined := base + string(filepath.Separator) + value
 		if bare {
-			if _, err := os.Lstat(joined); err != nil {
-				if !errors.Is(err, fs.ErrNotExist) {
-					inspectOK = false
-				}
-				if !baseIsProtected(base) {
-					continue
-				}
+			if _, err := os.Lstat(joined); errors.Is(err, fs.ErrNotExist) && !baseIsProtected(base) {
+				continue
 			}
 		}
 		out = append(out, joined)
 	}
-	return out, inspectOK
+	return out
 }
 
 // resolveLocalPathViews resolves path the way the kernel does, following each

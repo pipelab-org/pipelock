@@ -355,47 +355,99 @@ func TestDotenvTemplateUnreadableBaseFailsClosed(t *testing.T) {
 	readableBase := filepath.Join(root, "readable")
 	unreadableBase := filepath.Join(root, "unreadable")
 	writeDotenvFixture(t, filepath.Join(readableBase, ".env.example"))
+	writeDotenvFixture(t, filepath.Join(readableBase, "sub", ".env.example"))
+	writeDotenvFixture(t, filepath.Join(root, "notes.txt"))
+
+	// Symlink to an ordinary non-protected file must also stay blocked.
+	benignLinkDir := filepath.Join(root, "benign-link")
+	if err := os.MkdirAll(benignLinkDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, "notes.txt"), filepath.Join(benignLinkDir, ".env.example")); err != nil {
+		t.Fatal(err)
+	}
+
 	if err := os.MkdirAll(unreadableBase, 0o750); err != nil {
 		t.Fatal(err)
 	}
+	// Unreadable subdirectory inside a readable base.
+	unreadableSubBase := filepath.Join(root, "readable-with-unreadable-sub")
+	unreadableSub := filepath.Join(unreadableSubBase, "sub")
+	if err := os.MkdirAll(unreadableSub, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Link inside a readable base pointing into an unreadable directory.
+	linkToUnreadableBase := filepath.Join(root, "link-to-unreadable")
+	if err := os.MkdirAll(linkToUnreadableBase, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(unreadableBase, ".env.example"), filepath.Join(linkToUnreadableBase, ".env.example")); err != nil {
+		t.Fatal(err)
+	}
+	// Traversal through a symlink into an unreadable dir whose lexical clean hits a plain file.
+	lnkDir := filepath.Join(readableBase, "lnk")
+	if err := os.Symlink(unreadableBase, lnkDir); err != nil {
+		t.Fatal(err)
+	}
+
 	origInfo, err := os.Stat(unreadableBase)
 	if err != nil {
 		t.Fatal(err)
 	}
 	origMode := origInfo.Mode().Perm()
-	t.Cleanup(func() { _ = os.Chmod(unreadableBase, origMode) })
+	t.Cleanup(func() {
+		_ = os.Chmod(unreadableBase, origMode)
+		_ = os.Chmod(unreadableSub, origMode)
+	})
 	if err := os.Chmod(unreadableBase, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(unreadableSub, 0o000); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := os.Lstat(filepath.Join(unreadableBase, ".env.example")); err == nil || os.IsNotExist(err) {
 		t.Skip("environment ignores 0000 directory permissions (e.g. root)")
 	}
 
-	req, err := json.Marshal(map[string]any{
-		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": ".env.example"}},
-	})
-	if err != nil {
-		t.Fatal(err)
+	checkBlocked := func(t *testing.T, bases []string, path string, wantBlocked bool) {
+		t.Helper()
+		req, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": path}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		pc := New(config.MCPToolPolicy{
+			Enabled: true,
+			Rules:   DefaultToolPolicyRules(),
+		})
+		pc.EnableLocalPathIdentity(bases...)
+		v := pc.CheckRequest(req)
+		if got := slices.Contains(v.Rules, "Credential File Access"); got != wantBlocked {
+			t.Errorf("path %q (bases=%v): blocked=%v (rules=%v), want %v", path, bases, got, v.Rules, wantBlocked)
+		}
 	}
 
-	pcBlocked := New(config.MCPToolPolicy{
-		Enabled: true,
-		Rules:   DefaultToolPolicyRules(),
-	})
-	pcBlocked.EnableLocalPathIdentity(readableBase, unreadableBase)
-	vBlocked := pcBlocked.CheckRequest(req)
-	if !slices.Contains(vBlocked.Rules, "Credential File Access") {
-		t.Fatalf("expected unreadable base to fail closed for bare .env.example, got verdict %+v", vBlocked)
-	}
-
-	pcAllowed := New(config.MCPToolPolicy{
-		Enabled: true,
-		Rules:   DefaultToolPolicyRules(),
-	})
-	pcAllowed.EnableLocalPathIdentity(readableBase)
-	vAllowed := pcAllowed.CheckRequest(req)
-	if slices.Contains(vAllowed.Rules, "Credential File Access") {
-		t.Fatalf("expected readable base alone to allow bare .env.example, got verdict %+v", vAllowed)
+	for _, tc := range []struct {
+		name        string
+		bases       []string
+		path        string
+		wantBlocked bool
+	}{
+		{"bare name with unreadable base", []string{readableBase, unreadableBase}, ".env.example", true},
+		{"dot-slash with unreadable base", []string{readableBase, unreadableBase}, "./.env.example", true},
+		{"subdir with unreadable base", []string{readableBase, unreadableBase}, "sub/.env.example", true},
+		{"unreadable subdir in readable base", []string{readableBase, unreadableSubBase}, "sub/.env.example", true},
+		{"bare symlink into unreadable dir", []string{readableBase, linkToUnreadableBase}, ".env.example", true},
+		{"symlink traversal hitting EACCES", []string{readableBase}, readableBase + "/lnk/../.env.example", true},
+		{"symlink to ordinary file stays blocked", []string{benignLinkDir}, filepath.Join(benignLinkDir, ".env.example"), true},
+		{"readable base alone allows bare", []string{readableBase}, ".env.example", false},
+		{"readable base alone allows dot-slash", []string{readableBase}, "./.env.example", false},
+		{"readable base alone allows subdir", []string{readableBase}, "sub/.env.example", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			checkBlocked(t, tc.bases, tc.path, tc.wantBlocked)
+		})
 	}
 }
