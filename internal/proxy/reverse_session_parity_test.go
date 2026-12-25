@@ -282,7 +282,7 @@ func TestReverseSSEWordingWarningDoesNotLatchTaint(t *testing.T) {
 				w.Header().Set("Content-Type", "text/event-stream")
 				w.WriteHeader(http.StatusOK)
 				flusher, _ := w.(http.Flusher)
-				_, _ = fmt.Fprint(w, "data: clean\n\n")
+				_, _ = fmt.Fprint(w, "data: clean\n\n"+sseHoldbackFiller)
 				if flusher != nil {
 					flusher.Flush()
 				}

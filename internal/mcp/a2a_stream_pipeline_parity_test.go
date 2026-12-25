@@ -124,6 +124,14 @@ func a2aStreamParity(t *testing.T, cfg func() *config.Config, stream string, sha
 		want := observeA2AStream(t, t.Context(), cfg, stream, func(ctx context.Context, body io.Reader, w io.Writer, f http.Flusher, sc *scanner.Scanner, opts A2AStreamOptions) error {
 			return refScanA2AStreamBaseline(ctx, body, w, f, sc, opts, useShared)
 		})
+		if got.err != "" && cfg().A2AScanning.Action != config.ActionWarn {
+			// The baseline forwards each event at once. A blocking stream that
+			// ends on a finding withholds the last events it had scanned.
+			if !strings.HasPrefix(want.written, got.written) || (want.written != "" && got.written == want.written) {
+				t.Fatalf("shared=%v withheld output: got %q, baseline %q", useShared, got.written, want.written)
+			}
+			want.written = got.written
+		}
 		if !reflect.DeepEqual(got, want) {
 			t.Fatalf("shared=%v parity:\n got %+v\nwant %+v", useShared, got, want)
 		}

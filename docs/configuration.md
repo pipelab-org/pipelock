@@ -1639,13 +1639,13 @@ response_scanning:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Run per-event plus rolling cross-event DLP + injection scanning on non-A2A SSE responses. When `false`, SSE responses still stream with per-read flushing — they are NOT silently downgraded to the buffered path. |
-| `action` | `block` | `block` terminates the stream on detection. `warn` logs an anomaly and continues forwarding events. |
+| `action` | `block` | `block` holds recent events back briefly and terminates the stream on detection, dropping what is held. `warn` logs an anomaly and forwards every event at once. |
 | `max_event_bytes` | `65536` | Per-event data-payload ceiling. Measures only the bytes inside the SSE `data:` field(s) — `event:`, `id:`, and `retry:` metadata are not counted. Events exceeding this are treated as findings and fail closed. Set higher only for providers with genuinely large single events. Independently, the SSE reader bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling to prevent unbounded buffering, so values above 10 MB do not take effect. |
 
 **Behavior:**
 - Each event's canonical SSE text (`data:` plus `event:`, `id:`, and `retry:` metadata) is fed through the same DLP + injection patterns used for buffered response scanning.
 - A bounded rolling tail catches DLP and prompt-injection payloads split across sequential events.
-- Clean events flush to the client immediately. In block mode, the first detected event terminates the stream; later events are not forwarded. In warn mode, findings are logged and forwarding continues.
+- In block mode, a clean event is held until about 4 KiB of later event text has followed it, Pipelock has waited 2 seconds for more upstream data, or the stream ends. A detection terminates the stream; the detected event, held events and later events are not forwarded. In warn mode, clean events are forwarded at once, findings are logged and forwarding continues. See [Block-mode holdback](guides/sse-streaming.md#block-mode-holdback).
 - `response_scanning.exempt_domains` still pins prompt-injection findings to visibility-only for trusted hosts. DLP findings are not exempted.
 - Global `suppress` rules apply before SSE action selection.
 - Compressed SSE (`gzip`, `br`, `zstd`) is fail-closed-blocked on every transport. The streaming scanner is never given compressed bytes.

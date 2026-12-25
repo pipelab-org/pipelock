@@ -317,7 +317,7 @@ func TestSSEProviderShapesKeepLateFieldFinding(t *testing.T) {
 	for name, shape := range shapes {
 		t.Run(name, func(t *testing.T) {
 			var body strings.Builder
-			for i := range 20 {
+			for i := range 60 {
 				body.WriteString(shape(t, fmt.Sprintf("ordinary output %d. ", i)))
 			}
 			sc := neutralSSEScanner(t)
@@ -326,7 +326,7 @@ func TestSSEProviderShapesKeepLateFieldFinding(t *testing.T) {
 			if err := ScanGenericSSEStream(t.Context(), strings.NewReader(body.String()), &out, nil, sc, cfg); err != nil {
 				t.Fatalf("neutral provider stream: %v", err)
 			}
-			if !strings.Contains(out.String(), "ordinary output 19.") {
+			if !strings.Contains(out.String(), "ordinary output 59.") {
 				t.Fatal("last benign delta missing")
 			}
 			key := fakeAWSKey()
@@ -338,10 +338,10 @@ func TestSSEProviderShapesKeepLateFieldFinding(t *testing.T) {
 			if !errors.Is(err, ErrSSEStreamFinding) {
 				t.Fatalf("split credential err=%v", err)
 			}
-			if !strings.Contains(out.String(), "ordinary output 19.") || !strings.Contains(out.String(), key[:8]) {
-				t.Fatal("stream stopped before split credential")
+			if !strings.Contains(out.String(), "ordinary output 0.") {
+				t.Fatal("stream delivered nothing before the split credential")
 			}
-			if strings.Contains(out.String(), key[8:]) || strings.Contains(out.String(), "after finding") {
+			if strings.Contains(out.String(), key[:8]) || strings.Contains(out.String(), key[8:]) || strings.Contains(out.String(), "after finding") {
 				t.Fatal("stream forwarded past the field-tail finding")
 			}
 		})

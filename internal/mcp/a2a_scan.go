@@ -1531,10 +1531,12 @@ func (ct *ContextTracker) maxContextsLocked() int {
 // scanning and rolling tails for cross-event injection and DLP detection.
 //
 // Contract:
-// - Caller copies response headers to w BEFORE calling this function.
-// - Clean events are flushed immediately via flusher.
-// - On detection: returns error (caller should close the connection).
-// - Compressed responses must be rejected BEFORE calling this function.
+//   - Caller copies response headers to w BEFORE calling this function.
+//   - Warn mode flushes each clean event as soon as it is scanned. Any other
+//     action holds events while a later one could still complete a match with
+//     them (see sseHoldback), then flushes them.
+//   - On detection: returns error (caller should close the connection).
+//   - Compressed responses must be rejected BEFORE calling this function.
 func ScanA2AStream(ctx context.Context, body io.Reader, w io.Writer, flusher http.Flusher, sc *scanner.Scanner, cfg *config.A2AScanning) error {
 	return ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, A2AStreamOptions{Config: cfg})
 }
@@ -1581,6 +1583,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 	fieldInjRolling := scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
 	eventCtx, nextEventDecodes, releaseEventDecodes := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseEventDecodes()
+	holdback := newSSEHoldback(reader, a2aDefaultAction(cfg) != config.ActionWarn)
 
 	for {
 		nextEventDecodes()
@@ -1590,13 +1593,12 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		default:
 		}
 
-		event, err := reader.ReadMessage()
-		if errors.Is(err, io.EOF) {
-			// EOF can race with cancellation while the read is in flight.
-			return ctx.Err()
+		event, err, deliverErr := holdback.next()
+		if deliverErr != nil {
+			return deliverErr
 		}
 		if err != nil {
-			return fmt.Errorf("a2a stream read: %w", err)
+			return endSSEStream(ctx, holdback, err, "a2a stream read")
 		}
 
 		var warnedFinding error
@@ -1825,11 +1827,15 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		if marker := tails.marker(ErrA2AStreamFinding); marker != nil {
 			warnedFinding = errors.Join(warnedFinding, marker)
 		}
-		if err := opts.Warning.deliverWarnedEvent(warnedFinding, func() (bool, error) {
-			if err := writeSSEEvent(w, event, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()); err != nil {
-				return false, fmt.Errorf("a2a stream write: %w", err)
-			}
-			return flushSSEEvent(flusher, warnedFinding != nil && opts.Warning.DeliverFinding != nil)
+		// Every tail grows by at least the extracted text.
+		finding, id, eventType, retry := warnedFinding, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()
+		if err := holdback.add(len(currentText), func() error {
+			return opts.Warning.deliverWarnedEvent(finding, func() (bool, error) {
+				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
+					return false, fmt.Errorf("a2a stream write: %w", err)
+				}
+				return flushSSEEvent(flusher, finding != nil && opts.Warning.DeliverFinding != nil)
+			})
 		}); err != nil {
 			return err
 		}

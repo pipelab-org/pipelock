@@ -2,9 +2,10 @@
 
 Pipelock streams Server-Sent Event (SSE) responses inline while scanning
 each event and a bounded rolling cross-event tail for DLP patterns,
-prompt injection, and other response-layer threats. Clean events flush
-immediately so token-by-token LLM chat UX is preserved; a detection
-terminates the stream fail-closed.
+prompt injection, and other response-layer threats. A detection terminates
+the stream fail-closed. The default block mode holds recent events back
+briefly, so a value split across events can be stopped before its first part
+is delivered. Warn mode forwards each event as soon as it is scanned.
 
 Before v2.3.0, only A2A streams received inline scanning. Generic
 `text/event-stream` responses (OpenAI chat completions, Anthropic
@@ -64,8 +65,31 @@ response_scanning:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `true` | Enable generic SSE streaming scan. When disabled, `text/event-stream` responses stream through with flushing but are not body-scanned (CONNECT-level visibility preserved). |
-| `action` | `block` | `block` terminates the stream on a finding and emits a block receipt. `warn` logs the anomaly and forwards the event. |
+| `action` | `block` | `block` holds recent events back briefly, terminates the stream on a finding, drops what is held and emits a block receipt. `warn` logs the anomaly and forwards every event at once. |
 | `max_event_bytes` | `65536` | Per-event `data:`-payload ceiling. It measures only the bytes from joined `data:` lines; `event:`, `id:`, and `retry:` metadata are excluded. Exceeding this is treated as a finding. LLM token events are typically small; 64 KiB is a conservative default for most streaming providers. Raise it if a provider emits larger single events (batched deltas, full response chunks). The SSE reader also hard-bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling, so values above 10 MB do not take effect. |
+
+## Block-mode holdback
+
+In block mode, Pipelock scans an event as soon as it arrives and then holds it
+until one of these happens:
+
+- About 4 KiB of later event text has followed it.
+- Pipelock has spent 2 seconds waiting for more data from the upstream since
+  the event was held. Time spent scanning does not count.
+- The stream ends normally. Pipelock then delivers everything it still holds.
+
+If a later event completes a match first, Pipelock terminates the stream and
+the held events are never delivered.
+
+Block mode therefore delivers text slightly behind the upstream. The whole
+response does not take longer, because the remaining events are delivered when
+the stream ends. How far behind depends on how much event text the provider
+sends per second. A slow stream can run a little over 2 seconds behind; a fast
+one usually stays under a second or two.
+
+To deliver every event at once, set `action: warn`. Findings from the
+configured patterns are then logged instead of stopping the stream. The same
+holdback applies to A2A streams, which follow `a2a_scanning.action`.
 
 ## Transport coverage
 
@@ -78,7 +102,13 @@ response_scanning:
 
 ## Known limitations
 
-- **Cross-event findings arrive when the later event completes the match.** Earlier events have already been forwarded and cannot be retracted; block mode stops the completing event.
+- **The holdback is limited, so part of a split value can still be delivered.**
+  Pipelock can't take back an event it has delivered. Block mode always stops
+  the event that completes a match, but an earlier part gets through when the
+  upstream pauses for more than 2 seconds in the middle of the value, or when
+  more than about 4 KiB of event text separates the parts. Providers that wrap
+  every token in a large JSON event reach 4 KiB after a few dozen tokens, so
+  the start of a long value can be delivered. Warn mode holds nothing back.
 - **Cross-event detection is bounded by a fixed-size rolling tail.** Fragments
   of a split payload are joined only while they fall within the tail window;
   payloads separated by more intervening bytes than the tail holds are not

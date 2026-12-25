@@ -23,7 +23,7 @@ const withheldFieldEvent = "withheld-field-event"
 
 func fieldLimitSSEBody() string {
 	var body strings.Builder
-	body.WriteString("data: {\"text\":\"first-event\"}\n\ndata: {\"text\":\"" + withheldFieldEvent + "\"")
+	body.WriteString("data: {\"text\":\"first-event\"}\n\n" + "data: {\"filler\":\"" + strings.Repeat("steady filler text ", 230) + "\"}\n\ndata: {\"text\":\"" + withheldFieldEvent + "\"")
 	for i := range extract.FieldTailFrameMaxLeaves {
 		_, _ = fmt.Fprintf(&body, ",\"f%d\":\"value\"", i)
 	}

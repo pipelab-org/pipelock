@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Preview builds.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. They are test builds, labelled as Previews in the release title, file name, `pipelock version` and `pipelock update`. A Preview install updates to the next Preview or Stable release. Stable installs never download a Preview through `pipelock update`.
 
+### Changed
+
+- **Block mode holds streamed text briefly before delivering it.** When a response streams over SSE or A2A, Pipelock now keeps each scanned event until about 4 KiB of later text has followed, it has waited 2 seconds for more upstream data, or the stream ends. A value split across events can then be stopped before its first part is delivered; before, only the event that completed it was stopped. Streamed text appears up to a few seconds later, and the whole response takes no longer. Warn mode still delivers every event at once. See [Block-mode holdback](docs/guides/sse-streaming.md#block-mode-holdback)
+
 ### Fixed
 
 - **One request ending early no longer stops signed egress evidence for the rest.** A record that has started is now finished and confirmed whatever happens to the request it came from. Before, that could stop recording for the whole traffic scope and, with `flight_recorder.require_receipts` on, refuse later requests that carried a finding until a reload or restart. A real signing or storage failure still stops recording, and Pipelock now prints a `CRITICAL` line when it does.
