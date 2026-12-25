@@ -295,7 +295,7 @@ func TestBoundRequesterKeepsItsStretches(t *testing.T) {
 	read := func(s *Scanner, ctx context.Context, text string) (fresh int, clean bool) {
 		ctx = s.WithBodyFieldMemo(ctx)
 		before := s.cleanStretches.size()
-		clean = s.cleanLargeField(ctx, text, text, cleanTextPolicy{})
+		clean = s.cleanLargeField(ctx, text, text)
 		if facts := s.largeTextFacts(ctx, cleanTextPolicy{}); facts == nil || len(facts.stretches) == 0 {
 			t.Fatal("the passes of this body share nothing")
 		}
@@ -331,11 +331,11 @@ func TestBoundRequesterKeepsItsStretches(t *testing.T) {
 	key := "AKIA" + "QZ7RNP4XWM2KTJ8L"
 	for _, at := range []int{0, 1, len(talk) / 3, len(talk) - 1, len(talk)} {
 		text := talk[:at] + " " + key + " " + talk[at:]
-		if s.cleanLargeField(s.WithBodyFieldMemo(agent), text, text, cleanTextPolicy{}) {
+		if s.cleanLargeField(s.WithBodyFieldMemo(agent), text, text) {
 			t.Fatalf("a value at %d of a known text was missed", at)
 		}
 		text = talk[:at] + key + talk[at:]
-		if !s.ScanTextForDLP(t.Context(), text).Clean && s.cleanLargeField(s.WithBodyFieldMemo(agent), text, text, cleanTextPolicy{}) {
+		if !s.ScanTextForDLP(t.Context(), text).Clean && s.cleanLargeField(s.WithBodyFieldMemo(agent), text, text) {
 			t.Fatalf("a value without spaces around it at %d was missed", at)
 		}
 	}
@@ -373,7 +373,7 @@ func TestStretchHitsAreBounded(t *testing.T) {
 	for i := range 12 {
 		for _, ctx := range []context.Context{s.WithBodyFieldMemo(agent), stream} {
 			text := textOf(i)
-			if !s.cleanLargeField(ctx, text, text, cleanTextPolicy{}) {
+			if !s.cleanLargeField(ctx, text, text) {
 				t.Fatal("the proof does not apply, so the case tests nothing")
 			}
 			facts := s.largeTextFacts(ctx, cleanTextPolicy{})
