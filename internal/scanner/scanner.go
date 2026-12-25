@@ -32,6 +32,7 @@ import (
 
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
+	"golang.org/x/text/encoding/charmap"
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -2244,6 +2245,9 @@ const schemeNotAllowedReason = "scheme not allowed: only http and https"
 type nestedURLCandidate struct {
 	position int
 	text     string
+	// strayBytes marks a "//" recovered from hex, base32 or base64 along with
+	// bytes that aren't text. Decoding a random ID can produce one.
+	strayBytes bool
 }
 
 // nestedURLCandidates enumerates every query component that could hide a nested
@@ -2262,8 +2266,9 @@ func nestedURLCandidates(rawQuery string, maxLen int) (out []nestedURLCandidate,
 
 func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodingMemo) []nestedURLCandidate {
 	var out []nestedURLCandidate
-	add := func(position int, text string) {
+	add := func(position int, text, encoding string) {
 		text = strings.TrimSpace(text)
+		strayBytes := false
 		if text == "" || (maxLen > 0 && len(text) > maxLen) {
 			return
 		}
@@ -2277,8 +2282,12 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			// with a non-ASCII dot. Deciding what is NOT a destination is an
 			// allow gate, and an invented shape rule for one is a bypass.
 			text = "https:" + text
+			switch encoding {
+			case encodingHex, encodingBase32, encodingBase64:
+				strayBytes = !utf8.ValidString(text)
+			}
 		}
-		out = append(out, nestedURLCandidate{position: position, text: text})
+		out = append(out, nestedURLCandidate{position: position, text: text, strayBytes: strayBytes})
 	}
 	for i, pair := range rawQuerySecurityPairs(rawQuery) {
 		key, value := pair.key, pair.value
@@ -2287,11 +2296,11 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			if component == "" {
 				continue
 			}
-			add(position, component)
+			add(position, component, "")
 			// RFC 3986 section 2.1 escapes can appear after another encoding
 			// is recovered. Keep them in the same bounded decoding walk.
 			for _, d := range decodes.decode(component, true) {
-				add(position, d.text)
+				add(position, d.text, d.encoding)
 			}
 		}
 	}
@@ -2339,7 +2348,7 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	// destination and must cost one resolution, not one per occurrence.
 	seen := make(map[string]struct{}, len(candidates))
 	for _, c := range candidates {
-		result := s.checkNestedURLValue(nestedCtx, c.position, c.text, runDNSSSRF, seen)
+		result := s.checkNestedURLValue(nestedCtx, c, runDNSSSRF, seen)
 		if result.Allowed {
 			continue
 		}
@@ -2364,8 +2373,28 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	return Result{Allowed: true}
 }
 
-func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text string, runDNSSSRF bool, seen map[string]struct{}) Result {
-	nestedParsed, err := url.Parse(text)
+// legacyHostName reads a host that isn't valid UTF-8 the way software that
+// assumes Windows-1252 would, applies the IDNA lookup mapping, and reports the
+// result if it is an ASCII name: a superscript one becomes a digit and a soft
+// hyphen disappears. Otherwise the host names nothing. The URL standard fails to
+// parse it (WHATWG URL 3.5).
+func legacyHostName(host string) (string, bool) {
+	text, err := charmap.Windows1252.NewDecoder().String(host)
+	if err != nil {
+		return "", false
+	}
+	name, err := legacyHostMapping.ToASCII(text)
+	if err != nil || name == "" || strings.Contains(name, "xn--") {
+		return "", false
+	}
+	return name, true
+}
+
+var legacyHostMapping = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false))
+
+func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate, runDNSSSRF bool, seen map[string]struct{}) Result {
+	position := c.position
+	nestedParsed, err := url.Parse(c.text)
 	if err != nil {
 		return Result{Allowed: true}
 	}
@@ -2373,14 +2402,20 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text st
 	if scheme != "http" && scheme != "https" {
 		return Result{Allowed: true}
 	}
-	// A host that isn't valid UTF-8 can't be a hostname: the URL standard fails
-	// to parse it (WHATWG URL 3.5). Decoding a random ID can leave such bytes
-	// after "//". No other host is ruled out here, so anything that could be a
-	// name is still checked. Test before ToLower, which replaces the bytes.
-	if !utf8.ValidString(nestedParsed.Hostname()) {
-		return Result{Allowed: true}
-	}
 	nestedHost := strings.ToLower(nestedParsed.Hostname())
+	// Test the parsed host: ToLower replaces bytes that aren't text. An IPv6
+	// literal reaches its address whatever its zone holds.
+	if host := nestedParsed.Hostname(); c.strayBytes && !utf8.ValidString(host) && !strings.Contains(host, ":") {
+		name, ok := legacyHostName(host)
+		if !ok {
+			return Result{Allowed: true}
+		}
+		port := nestedParsed.Port()
+		nestedHost, nestedParsed.Host = name, name
+		if port != "" {
+			nestedParsed.Host += ":" + port
+		}
+	}
 	if nestedHost == "" {
 		return Result{Allowed: true}
 	}

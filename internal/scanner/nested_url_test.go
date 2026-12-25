@@ -614,7 +614,7 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"earlier load test ID", "s1-r29a21ff03fc1c266b06305842f74c16e-w000000", true},
 		{"UUID", "2f2fe8aa-76d0-42ba-b43c-c42859d5edad", true},
 		{"stray bytes as host", b64("//\xe2X"), true},
-		{"stray bytes as host with a scheme", b64("https://\xe2X/a"), true},
+		{"stray bytes as host and port", b64("//\xe2X:80/a"), true},
 
 		// A host that is text gets every check, whatever surrounds it.
 		{"internal name", b64("//localhost/a"), false},
@@ -624,6 +624,21 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"metadata literal", b64("//169.254.169.254/latest/"), false},
 		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), false},
 		{"stray bytes in the query", b64("//localhost/a?\xff"), false},
+		// Only an ID can produce stray bytes by accident. A URL that is spelled
+		// out, or decoded with its scheme, was put there.
+		{"spelled out with a scheme", "https://%E2X/a", false},
+		{"spelled out without a scheme", "//%E2X/a", false},
+		{"decoded with a scheme", b64("https://\xe2X/a"), false},
+		{"decoded with escapes", b64("//%E2X/a"), false},
+
+		// The zone doesn't change the address, and software that assumes
+		// Windows-1252 reads some of these bytes as part of a plain name.
+		{"IPv6 loopback, stray bytes in the zone", b64("//[::1%25\xff]/"), false},
+		{"mapped metadata address, stray bytes in the zone", b64("//[::ffff:169.254.169.254%25\xff]/"), false},
+		{"superscript digit in the metadata address", hex.EncodeToString([]byte("//\xb969.254.169.254/")), false},
+		{"superscript digit in a private address with a port", hex.EncodeToString([]byte("//\xb90.0.0.12:8500/")), false},
+		{"ordinal indicator in localhost", b64("//l\xbacalhost/"), false},
+		{"soft hyphen in localhost", b64("//local\xadhost/"), false},
 		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
