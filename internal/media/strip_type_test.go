@@ -6,8 +6,7 @@ package media
 import "testing"
 
 func webpBody() []byte {
-	b := []byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00")
-	return append(b, make([]byte, 24)...)
+	return append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"), make([]byte, 14)...)
 }
 
 func TestStripTypeReclassifiesOnlyAllowedRasterBytes(t *testing.T) {
@@ -29,7 +28,9 @@ func TestStripTypeReclassifiesOnlyAllowedRasterBytes(t *testing.T) {
 		{"unknown bytes keep declared", "image/png", []byte{1, 2, 3, 4, 5, 6, 7, 8}, allowAll, "image/png"},
 		{"matching png keeps declared", "image/png", append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 16)...), allowAll, "image/png"},
 		{"jpg alias of real jpeg keeps declared", "image/jpg", append([]byte{0xFF, 0xD8, 0xFF, 0xE0}, make([]byte, 16)...), allowAll, "image/jpg"},
-		{"undeclared stripped type untouched", "image/webp", gif, allowAll, "image/webp"},
+		{"apng label of png keeps declared", "image/apng", append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 16)...), allowAll, "image/apng"},
+		{"gif labeled webp", "image/webp", gif, allowAll, "image/gif"},
+		{"type without a stripper untouched", "image/bmp", gif, allowAll, "image/bmp"},
 		{"nil allow func keeps declared", "image/png", webpBody(), nil, "image/png"},
 		// Short WHATWG prefixes followed by markup must not be reclassified.
 		{"loose webp prefix with svg keeps declared", "image/png", append([]byte("RIFF\x00\x00\x00\x00WEBPVP"), []byte(`<svg xmlns="http://www.w3.org/2000/svg"><script>x()</script></svg>`)...), allowAll, "image/png"},
@@ -60,7 +61,7 @@ func TestStripMetadataOfRelabeledWebPPassesThrough(t *testing.T) {
 }
 
 func TestMislabeledDisallowed(t *testing.T) {
-	webp := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00"), make([]byte, 24)...)
+	webp := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"), make([]byte, 14)...)
 	ico := append([]byte{0, 0, 1, 0, 1, 0}, make([]byte, 32)...)
 	png := append([]byte("\x89PNG\r\n\x1a\n"), make([]byte, 16)...)
 	onlyPNG := func(mt string) bool { return mt == "image/png" }
@@ -78,7 +79,10 @@ func TestMislabeledDisallowed(t *testing.T) {
 		"nil allow func, WebP":        {"image/png", webp, nil, true},
 		"allowed WebP labeled PNG":    {"image/png", webp, all, false},
 		"honest PNG":                  {"image/png", png, onlyPNG, false},
-		"declared type not stripped":  {"image/gif", webp, onlyPNG, false},
+		"PNG labeled APNG":            {"image/apng", png, onlyPNG, false},
+		"text labeled APNG":           {"image/apng", []byte("ordinary text"), all, true},
+		"disallowed WebP labeled GIF": {"image/gif", webp, onlyPNG, true},
+		"type without a stripper":     {"image/bmp", webp, onlyPNG, false},
 		"empty body":                  {"image/png", nil, onlyPNG, false},
 	} {
 		if _, bad := MislabeledDisallowed(tc.declared, tc.body, tc.allowed); bad != tc.wantBad {

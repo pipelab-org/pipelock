@@ -78,6 +78,13 @@ func firstResponseBodyView(ctx context.Context, body []byte) (bodyInjectionView,
 	if hasResponseImageSignature(body) {
 		return bodyInjectionView{Kind: bodyViewUnverifiedImage, Text: string(body)}, nil
 	}
+	if verifiedDrawingData(body) {
+		runs, err := readableRuns(ctx, body)
+		if err != nil || runs == "" {
+			return bodyInjectionView{}, err
+		}
+		return bodyInjectionView{Kind: bodyViewImageMetadata, Text: runs}, nil
+	}
 	textual, err := isTextualResponseBody(ctx, body)
 	if err != nil {
 		return bodyInjectionView{}, err

@@ -1219,7 +1219,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 		case strings.Contains(lowerReason, "images stripped"):
 			operatorKnob = "If this agent intentionally consumes images, set `media_policy.strip_images: false`; keep `allowed_image_types`, metadata stripping, and `max_image_bytes` constrained."
 		case strings.Contains(lowerReason, "not in allowed list"):
-			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. SVG remains unsupported because it is active content."
+			operatorKnob = "After verifying the format is required and non-active, add only that exact image media type to `media_policy.allowed_image_types`. Metadata is removed from JPEG, PNG, WebP and GIF; any other type, such as AVIF, reaches the agent with its metadata. SVG remains unsupported because it is active content."
 		case strings.Contains(lowerReason, "exceeds limit"):
 			operatorKnob = "Raise `media_policy.max_image_bytes` only to the largest verified image size the agent needs; the limit is the decompression-bomb and memory ceiling."
 		case strings.Contains(lowerReason, "parse error"),

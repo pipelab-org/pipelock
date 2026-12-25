@@ -487,13 +487,15 @@ func buildMCPValidJPEG(app1Payload []byte) []byte {
 
 	var b bytes.Buffer
 	b.Write([]byte{0xFF, 0xD8})
-	jfif := []byte("JFIF header")
+	jfif := []byte("JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00")
 	b.Write([]byte{0xFF, 0xE0})
 	writeSegmentLen(&b, len(jfif)+2)
 	b.Write(jfif)
 	b.Write([]byte{0xFF, 0xE1})
 	writeSegmentLen(&b, len(app1Payload)+2)
 	b.Write(app1Payload)
+	// Frame header: 1x1, one component.
+	b.Write([]byte{0xFF, 0xC0, 0x00, 0x0B, 0x08, 0x00, 0x01, 0x00, 0x01, 0x01, 0x00, 0x11, 0x00})
 	b.Write([]byte{0xFF, 0xDA})
 	b.Write([]byte{0x00, 0x08, 0x01, 0x00, 0x00, 0x00, 0x3F, 0x00})
 	b.Write(mcpJPEGScanMarker)
@@ -1158,7 +1160,7 @@ func TestApplyMCPMediaPolicy_RelabeledAllowedRasterPasses(t *testing.T) {
 	t.Parallel()
 	cfg := config.Defaults()
 	cfg.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg", "image/webp"}
-	body := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00"), make([]byte, 24)...)
+	body := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"), make([]byte, 14)...)
 	verdict := applyMCPMediaPolicy(&cfg.MediaPolicy, "image/png", body, testMCPMediaTransport)
 	if verdict.Blocked {
 		t.Fatalf("MCP WebP payload declared as image/png blocked: %s", verdict.BlockReason)
@@ -1173,7 +1175,7 @@ func TestApplyMCPResponseMediaPolicy_RelabelsProvenImageType(t *testing.T) {
 	t.Parallel()
 	cfg := config.Defaults()
 	cfg.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg", "image/webp"}
-	webp := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00"), make([]byte, 24)...)
+	webp := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"), make([]byte, 14)...)
 	b64 := base64.StdEncoding.EncodeToString(webp)
 	for _, tc := range []struct{ name, line, want string }{
 		{"image block", `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"image","data":"` + b64 + `","mimeType":"image/png"}]}}`, `"mimeType":"image/webp"`},
@@ -1214,7 +1216,7 @@ func TestApplyMCPMediaPolicy_RelabeledDisallowedBlockedWithoutStripping(t *testi
 	off := false
 	cfg.MediaPolicy.StripImageMetadata = &off
 	cfg.MediaPolicy.AllowedImageTypes = []string{"image/png", "image/jpeg"}
-	body := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00"), make([]byte, 24)...)
+	body := append([]byte("RIFF\x24\x00\x00\x00WEBPVP8 \x18\x00\x00\x00\x00\x00\x00\x9d\x01\x2a\x01\x00\x01\x00"), make([]byte, 14)...)
 	v := applyMCPMediaPolicy(&cfg.MediaPolicy, "image/png", body, testMCPMediaTransport)
 	if !v.Blocked || !strings.Contains(v.BlockReason, "image/webp") {
 		t.Fatalf("MCP disallowed WebP labeled PNG with stripping off: blocked=%v %q", v.Blocked, v.BlockReason)

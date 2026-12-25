@@ -1467,7 +1467,7 @@ Scans fetched content with your wording rules, and with the built-in wording rul
 
 Response scanning evaluates each HTTP response on its own. Forward, TLS-intercepted, and reverse proxy traffic refuses every partial (`206`) and not-modified (`304`) response with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. Fetch can return partial responses when its response policies permit them. A fetch client that joins partial responses should treat the completed document as untrusted and scan it before use, because content whose meaning appears only in the combined text may not be detected.
 
-Response text classification uses the body bytes, not the declared `Content-Type`: a body is treated as text when at least 80% of its decoded runes are printable. For opaque bodies, Pipelock scans maximal contiguous printable runs of at least 16 bytes, with hard separators between runs. Binary gaps never become whitespace in that retained view. Prose reconstruction can join runs only when each run meets the same 16-byte floor. Instructions embedded as a full phrase or split across long runs, whatever characters those runs contain, can still match; instructions split into short word-sized runs may no longer match. Reconstructed base64 and hex text is used only as decode input; decoded content is still scanned. Neither content types nor container signatures grant trust.
+Response text classification uses the body bytes, not the declared `Content-Type`: a body is treated as text when at least 80% of its decoded runes are printable. For opaque bodies, Pipelock scans maximal contiguous printable runs of at least 16 bytes, with hard separators between runs. Binary gaps never become whitespace in that retained view. Prose reconstruction can join runs only when each run meets the same 16-byte floor. Instructions embedded as a full phrase or split across long runs, whatever characters those runs contain, can still match; instructions split into short word-sized runs may no longer match. Reconstructed base64 and hex text is used only as decode input; decoded content is still scanned. Neither content types nor container signatures grant trust. A complete PNG, JPEG, WebP or GIF is parsed first. For PNG and JPEG, Pipelock scans the metadata and skips the compressed pixels. For a WebP or GIF that holds only drawing data, it scans the contiguous printable runs and skips prose reconstruction and decoding of split fragments.
 
 ```yaml template (date-substitution required)
 response_scanning:
@@ -5027,7 +5027,7 @@ Response injection findings survive Browser Shield rewriting and still follow th
 
 ## Media Policy (v2.1)
 
-Controls how media responses (image, audio, video Content-Type) are handled. Pipelock cannot inspect pixels or audio frames for embedded instructions, so this section reduces exposure by stripping unused media types, enforcing size limits, surgically removing metadata from allowed images, and emitting exposure events.
+Controls how media responses (image, audio, video Content-Type) are handled. Pipelock cannot inspect pixels or audio frames for embedded instructions, so this section reduces exposure by stripping unused media types, enforcing size limits, removing metadata from allowed images, and emitting exposure events.
 
 ```yaml
 media_policy:
@@ -5052,7 +5052,7 @@ All boolean fields use nil-means-security-default semantics: omitting a field fr
 | `strip_audio` | *bool | `true` | Reject all `audio/*` responses |
 | `strip_video` | *bool | `true` | Reject all `video/*` responses |
 | `allowed_image_types` | []string | `["image/png", "image/jpeg"]` | Image media types allowed when `strip_images` is false |
-| `strip_image_metadata` | *bool | `true` | Remove EXIF/XMP/IPTC/ICC metadata from allowed images. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
+| `strip_image_metadata` | *bool | `true` | Keep only what is needed to draw an allowed JPEG, PNG, WebP or GIF. Images from Cloudflare's challenge host `challenges.cloudflare.com` are passed through unmodified, because a bot-verification challenge may read them byte for byte; type and size limits still apply |
 | `max_image_bytes` | int64 | `5242880` (5 MiB) | Reject images larger than this before parsing (decompression bomb defense) |
 | `log_media_exposure` | *bool | `true` | Emit `media_exposure` events for allowed media responses |
 
@@ -5060,9 +5060,9 @@ Media policy blocks a partial (`206`) image response only when stripping would c
 
 ### Metadata stripping
 
-For JPEG images: strips APP1 (EXIF, XMP), APP2 (ICC profile, FlashPix), and APP13 (IPTC, Photoshop) marker segments. APP0 (JFIF header) is preserved. Pixel data is never decoded or re-encoded. Bytes after the canonical EOI marker are truncated and the cleaned image is forwarded instead of failing closed.
+Pipelock rebuilds each JPEG, PNG, WebP or GIF from the parts needed to draw it and drops everything else, including comments, ICC profiles, fields it doesn't recognize, and bytes after the end of the image. Pixel data is copied without decoding, and animation is kept. Truncated and ambiguous files are refused. Removing EXIF also removes the rotation tag, so a photo that relies on it appears unrotated.
 
-For PNG images: strips tEXt, iTXt, zTXt (text metadata), and eXIf (EXIF) chunks. All other chunks (IHDR, IDAT, PLTE, tRNS, IEND) pass through with their original CRCs. Bytes after the canonical IEND chunk are truncated and the cleaned image is forwarded instead of failing closed.
+Palettes, decoding tables and compressed image data stay, so data hidden in them or in the pixels isn't removed. AVIF, BMP, ICO and other types have no metadata removal: if you add one to `allowed_image_types`, its metadata reaches the agent. See the [media policy guide](guides/media-policy.md#image-metadata-stripping) for what each format keeps.
 
 ### SVG active content hardening
 

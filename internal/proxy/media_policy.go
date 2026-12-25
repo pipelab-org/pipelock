@@ -4,7 +4,6 @@
 package proxy
 
 import (
-	"errors"
 	"fmt"
 	"mime"
 	"net/http"
@@ -483,7 +482,7 @@ func applyRelabeledContentType(h http.Header, v MediaPolicyVerdict) {
 }
 
 func mediaParseBlockReason(mediaType string, body []byte, err error) string {
-	if errors.Is(err, media.ErrJPEGSignatureMismatch) || errors.Is(err, media.ErrPNGSignatureMismatch) {
+	if media.IsSignatureMismatch(err) {
 		return fmt.Sprintf("media_policy: declared image type %q does not match response bytes (bytes look like %s)", mediaType, media.DescribeBytes(body))
 	}
 	return fmt.Sprintf("media_policy: image parse error: %v", err)

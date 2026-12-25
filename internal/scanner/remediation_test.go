@@ -523,6 +523,7 @@ func TestOperatorHintForResultResolvesAuditReasons(t *testing.T) {
 		{"media video", AuditMediaPolicy, "media_policy: video stripped", "media_policy.strip_video"},
 		{"media images", AuditMediaPolicy, "media_policy: images stripped", "media_policy.strip_images"},
 		{"media type", AuditMediaPolicy, `media_policy: image type "image/webp" not in allowed list`, "media_policy.allowed_image_types"},
+		{"media type without metadata removal", AuditMediaPolicy, `media_policy: image type "image/avif" not in allowed list`, "such as AVIF, reaches the agent with its metadata"},
 		{"media parse failure", AuditMediaPolicy, "media_policy: image parse error", "no exemption knob"},
 		{"response integrity", AuditResponseScan, "compressed response cannot be scanned", "scan-integrity failure"},
 		{"response size", AuditResponseScan, "response scan ceiling exceeded", "exact transport response ceiling"},

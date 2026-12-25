@@ -24,15 +24,24 @@ func DescribeBytes(body []byte) string {
 	return strings.TrimSpace(sniffed)
 }
 
-// strippedRasterTypes are the declared types StripMetadata parses by
-// signature. A body declared as one of these but carrying another format
-// fails that parse.
-var strippedRasterTypes = map[string]bool{"image/jpeg": true, "image/jpg": true, "image/pjpeg": true, "image/png": true}
+// strippedFormats maps each declared type StripMetadata parses, including
+// aliases in use, to the registered type of its format. A body declared as one
+// of these but carrying another format fails that parse.
+var strippedFormats = map[string]string{
+	"image/jpeg":  "image/jpeg",
+	"image/jpg":   "image/jpeg",
+	"image/pjpeg": "image/jpeg",
+	"image/png":   "image/png",
+	"image/x-png": "image/png",
+	"image/apng":  "image/png",
+	"image/webp":  "image/webp",
+	"image/gif":   "image/gif",
+}
 
 // StripsMetadata reports whether StripMetadata rewrites bodies of this type.
 // It returns every other type unread.
 func StripsMetadata(contentType string) bool {
-	return strippedRasterTypes[canonicalMediaType(contentType)]
+	return strippedFormats[canonicalMediaType(contentType)] != ""
 }
 
 // sniffableRasterTypes are the formats DetectType validates by their full
@@ -40,17 +49,18 @@ func StripsMetadata(contentType string) bool {
 // signature is four bytes that arbitrary data can start with.
 var sniffableRasterTypes = map[string]bool{"image/jpeg": true, "image/png": true, "image/gif": true, "image/webp": true, "image/bmp": true}
 
-// StripType returns the media type to strip a body as. Some CDNs serve a
-// WebP or GIF body under a JPEG or PNG Content-Type; browsers render it from
-// the bytes, but parsing it as the declared format fails its signature check.
+// StripType returns the media type to strip a body as. Some CDNs serve one
+// raster format under another's Content-Type, such as WebP as PNG; browsers
+// render it from the bytes, but parsing it as the declared format fails its
+// signature check.
 // When the declared type is one StripMetadata parses and the bytes are
 // recognizably a different raster format the operator allows, the body is
 // handled as the format its bytes prove. Anything else, including SVG, HTML
 // and unrecognized bytes, keeps the declared type so the signature check
 // still refuses it.
 func StripType(declared string, body []byte, allowed func(string) bool) string {
-	mt := canonicalMediaType(declared)
-	if !strippedRasterTypes[mt] {
+	format := strippedFormats[canonicalMediaType(declared)]
+	if format == "" {
 		return declared
 	}
 	// DetectType checks each format's whole header, where the WHATWG sniffer
@@ -58,29 +68,26 @@ func StripType(declared string, body []byte, allowed func(string) bool) string {
 	// that any payload can begin with. A relabeled body is therefore treated
 	// exactly like an honestly labeled one of the proven type, never looser.
 	sniffed := DetectType(body)
-	if sniffed == mt || !sniffableRasterTypes[sniffed] || allowed == nil || !allowed(sniffed) {
-		return declared
-	}
-	if (mt == "image/jpg" || mt == "image/pjpeg") && sniffed == "image/jpeg" {
+	if sniffed == format || !sniffableRasterTypes[sniffed] || allowed == nil || !allowed(sniffed) {
 		return declared
 	}
 	return sniffed
 }
 
-// MislabeledDisallowed reports what a body really is when it is declared as
-// a JPEG or PNG but is neither that format nor a raster format the operator
-// allows (checked by full header, see StripType). StripMetadata's signature
-// check refuses exactly these bodies, but only when stripping runs, so
+// MislabeledDisallowed reports what a body really is when it is declared as a
+// type StripMetadata parses but is neither that format nor a raster format the
+// operator allows (checked by full header, see StripType). StripMetadata's
+// signature check refuses exactly these bodies, but only when stripping runs, so
 // callers must block on this regardless of that setting; otherwise turning
 // stripping off would admit ICO, audio, video, markup or any other bytes
 // under the allowed label. The second result is false when the body may pass.
 func MislabeledDisallowed(declared string, body []byte, allowed func(string) bool) (string, bool) {
-	mt := canonicalMediaType(declared)
-	if !strippedRasterTypes[mt] || len(body) == 0 {
+	format := strippedFormats[canonicalMediaType(declared)]
+	if format == "" || len(body) == 0 {
 		return "", false
 	}
 	sniffed := DetectType(body)
-	if sniffed == mt || sniffed == "image/jpeg" && (mt == "image/jpg" || mt == "image/pjpeg") {
+	if sniffed == format {
 		return "", false
 	}
 	if sniffableRasterTypes[sniffed] && allowed != nil && allowed(sniffed) {

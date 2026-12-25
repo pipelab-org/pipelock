@@ -6,7 +6,6 @@ package mcp
 import (
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"mime"
 	"strings"
@@ -471,7 +470,7 @@ func applyMCPMediaPolicy(policy *config.MediaPolicy, contentType string, body []
 }
 
 func mcpMediaParseBlockReason(mediaType string, body []byte, err error) string {
-	if errors.Is(err, media.ErrJPEGSignatureMismatch) || errors.Is(err, media.ErrPNGSignatureMismatch) {
+	if media.IsSignatureMismatch(err) {
 		return fmt.Sprintf("media_policy: declared image type %q does not match response bytes (bytes look like %s)", mediaType, media.DescribeBytes(body))
 	}
 	return fmt.Sprintf("media_policy: image parse error: %v", err)

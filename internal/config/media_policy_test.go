@@ -217,9 +217,7 @@ func TestMediaPolicy_ImageTypeAllowed(t *testing.T) {
 		{"jpeg", "image/jpeg", true},
 		{"uppercase", "IMAGE/PNG", true},
 		{"whitespace", "  image/jpeg  ", true},
-		// GIF and WebP are NOT in the default allowlist because the
-		// stripper cannot sanitize them yet; admitting them would
-		// pass through any embedded metadata.
+		// GIF and WebP have metadata removal, but an operator must add them.
 		{"gif not default", "image/gif", false},
 		{"webp not default", "image/webp", false},
 		{"bmp not default", "image/bmp", false},

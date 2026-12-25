@@ -18,9 +18,7 @@ func DetectType(body []byte) string {
 	if len(body) >= 8 && bytes.Equal(body[:8], []byte("\x89PNG\r\n\x1a\n")) {
 		return "image/png"
 	}
-	if len(body) >= 14 && (bytes.Equal(body[:6], []byte("GIF87a")) || bytes.Equal(body[:6], []byte("GIF89a"))) &&
-		binary.LittleEndian.Uint16(body[6:8]) > 0 && binary.LittleEndian.Uint16(body[8:10]) > 0 &&
-		(body[13] == 0x2c || body[13] == 0x21 || body[13] == 0x3b) {
+	if validGIFHeader(body) {
 		return "image/gif"
 	}
 	if len(body) >= 14 && bytes.Equal(body[:2], []byte("BM")) &&
@@ -61,6 +59,22 @@ func DetectType(body []byte) string {
 		return "audio/basic"
 	}
 	return ""
+}
+
+// validGIFHeader checks the screen size and the first block that follows the
+// header. When a global color table sits between them, a bounded prefix may end
+// before that block; the table flag is then the evidence, because ASCII text
+// after the signature cannot set it.
+func validGIFHeader(body []byte) bool {
+	if len(body) < gifHeaderSize+1 || (!bytes.Equal(body[:6], []byte("GIF87a")) && !bytes.Equal(body[:6], []byte("GIF89a"))) ||
+		binary.LittleEndian.Uint16(body[6:8]) == 0 || binary.LittleEndian.Uint16(body[8:10]) == 0 {
+		return false
+	}
+	first := gifHeaderSize + gifColorTableSize(body[10])
+	if first >= len(body) {
+		return true
+	}
+	return body[first] == gifImageDescriptor || body[first] == gifExtension || body[first] == gifTrailer
 }
 
 func validID3Header(body []byte) bool {

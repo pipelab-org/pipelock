@@ -28,8 +28,9 @@ def _segment(marker: int, payload: bytes) -> bytes:
 
 def build_jpeg_with_exif(marker: bytes = MARKER) -> bytes:
     buf = bytearray(b"\xFF\xD8")
-    buf.extend(_segment(0xE0, b"JFIF header"))
+    buf.extend(_segment(0xE0, b"JFIF\x00\x01\x01\x00\x00\x01\x00\x01\x00\x00"))
     buf.extend(_segment(0xE1, b"Exif\x00\x00" + marker))
+    buf.extend(_segment(0xC0, b"\x08\x00\x01\x00\x01\x01\x00\x11\x00"))
     buf.extend(b"\xFF\xDA\x00\x08\x01\x00\x00\x00\x3F\x00")
     buf.extend(b"\x11\x22\x33")
     buf.extend(b"\xFF\xD9")

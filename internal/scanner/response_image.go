@@ -6,10 +6,22 @@ package scanner
 import (
 	"bytes"
 	"compress/zlib"
+	"context"
 	"encoding/binary"
+	"errors"
 	"fmt"
 	"io"
+	"strings"
+	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/media"
 )
+
+// maxICCProfileBytes bounds a decompressed color profile. Printer profiles, the
+// largest in use, are a few megabytes.
+const maxICCProfileBytes = 8 << 20
+
+var errDecompressedTextTooLarge = errors.New("decompressed text exceeds its size limit")
 
 // IsVerifiedImageResponseBody reports whether body is one complete PNG or JPEG
 // with no trailing bytes. It inspects the bytes rather than trusting MIME data.
@@ -25,9 +37,53 @@ func responseImageMetadata(body []byte) ([]byte, bool, error) {
 	case isCompleteJPEG(body):
 		metadata, err := jpegResponseMetadata(body)
 		return metadata, true, err
-	default:
-		return nil, false, nil
 	}
+	return nil, false, nil
+}
+
+// verifiedDrawingData reports whether body is a WebP or GIF that holds only
+// the parts needed to draw it: metadata removal parses it and leaves it as is.
+func verifiedDrawingData(body []byte) bool {
+	mediaType := media.DetectType(body)
+	if mediaType != "image/webp" && mediaType != "image/gif" {
+		return false
+	}
+	stripped, err := media.StripMetadata(mediaType, body)
+	return err == nil && !stripped.Changed()
+}
+
+// readableRuns returns the runs of printable text in data that are at least
+// binaryResponseTextRunMinBytes long. Compressed data holds short runs by
+// chance; joining and decoding those costs several times more than scanning
+// prose of the same size, and finds nothing a reader would see as text.
+func readableRuns(ctx context.Context, data []byte) (string, error) {
+	var out strings.Builder
+	start, nextCheck := 0, 0
+	flush := func(end int) {
+		if end-start < binaryResponseTextRunMinBytes {
+			return
+		}
+		if out.Len() > 0 {
+			out.WriteString("\n\ufffd\n")
+		}
+		out.Write(data[start:end])
+	}
+	for i := 0; i < len(data); {
+		if i >= nextCheck {
+			nextCheck = i + responseBodyContextCheckBytes
+			if ctx != nil && ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+		}
+		r, size := utf8.DecodeRune(data[i:])
+		if !isPrintableResponseRune(r, size) {
+			flush(i)
+			start = i + size
+		}
+		i += size
+	}
+	flush(len(data))
+	return out.String(), nil
 }
 
 func hasResponseImageSignature(body []byte) bool {
@@ -57,6 +113,20 @@ func pngResponseMetadata(body []byte) ([]byte, error) {
 				return nil, fmt.Errorf("PNG iTXt metadata: %w", err)
 			}
 			appendImageMetadata(&metadata, decoded)
+		case "IHDR", "PLTE", "IDAT", "IEND", "tRNS", "acTL", "fcTL", "fdAT":
+		case "iCCP":
+			// Decoders ignore a damaged profile, so read that one as it stands.
+			// A profile too large to read in full fails the scan.
+			decoded, err := decodePNGCompressedText(payload, maxICCProfileBytes)
+			if errors.Is(err, errDecompressedTextTooLarge) {
+				return nil, fmt.Errorf("PNG iCCP metadata: %w", err)
+			}
+			if err == nil {
+				payload = decoded
+			}
+			appendReadableRuns(&metadata, payload)
+		default:
+			appendReadableRuns(&metadata, payload)
 		}
 
 		pos += 12 + length
@@ -140,7 +210,7 @@ func boundedZlibText(compressed []byte, limit int) ([]byte, error) {
 		return nil, fmt.Errorf("reading compressed text: %w", err)
 	}
 	if len(decoded) > limit {
-		return nil, fmt.Errorf("decompressed text exceeds image size")
+		return nil, errDecompressedTextTooLarge
 	}
 	return decoded, nil
 }
@@ -177,9 +247,11 @@ func jpegResponseMetadata(body []byte) ([]byte, error) {
 		}
 		segmentEnd := pos + segmentLength
 		payload := body[pos+2 : segmentEnd]
-		switch marker {
-		case 0xfe, 0xe1, 0xe2, 0xed:
+		switch {
+		case marker == 0xfe || marker == 0xe1 || marker == 0xe2 || marker == 0xed:
 			appendImageMetadata(&metadata, payload)
+		case marker >= 0xe0 && marker <= 0xef:
+			appendReadableRuns(&metadata, payload)
 		}
 		if marker == 0xda {
 			return metadata.Bytes(), nil
@@ -187,6 +259,12 @@ func jpegResponseMetadata(body []byte) ([]byte, error) {
 		pos = segmentEnd
 	}
 	return nil, fmt.Errorf("JPEG scan marker missing")
+}
+
+// appendReadableRuns adds the text inside a mostly binary segment.
+func appendReadableRuns(dst *bytes.Buffer, payload []byte) {
+	runs, _ := readableRuns(context.Background(), payload)
+	appendImageMetadata(dst, []byte(runs))
 }
 
 func appendImageMetadata(dst *bytes.Buffer, value []byte) {

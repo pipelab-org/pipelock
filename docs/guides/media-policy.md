@@ -9,7 +9,7 @@ The media policy controls how pipelock handles media responses (image, audio,
 video Content-Type). Pipelock is not a multimodal inspector -- it cannot detect
 instructions embedded in pixels, audio frames, or video. Instead, the media
 policy reduces exposure by stripping unused media types, enforcing size limits,
-surgically removing metadata from allowed images, and emitting exposure events
+removing metadata from allowed images, and emitting exposure events
 for downstream taint systems.
 
 ## When to use
@@ -72,7 +72,7 @@ media_policy:
 | `strip_audio` | `true` | Reject all `audio/*` responses. |
 | `strip_video` | `true` | Reject all `video/*` responses. |
 | `allowed_image_types` | `[image/png, image/jpeg]` | Image types allowed when `strip_images` is false. |
-| `strip_image_metadata` | `true` | Remove EXIF/XMP/IPTC/ICC from allowed images. |
+| `strip_image_metadata` | `true` | Keep only what is needed to draw an allowed JPEG, PNG, WebP or GIF. |
 | `max_image_bytes` | `5242880` (5 MiB) | Reject images larger than this before any parsing. |
 | `log_media_exposure` | `true` | Emit `media_exposure` events for allowed media. |
 
@@ -90,45 +90,48 @@ path.
 
 ## Image metadata stripping
 
-Pipelock performs byte-level surgery on image streams. It never decodes and
-re-encodes pixel data, so the forwarded image is pixel-identical to the
-original minus metadata segments.
+Pipelock rebuilds each JPEG, PNG, WebP or GIF from the parts a decoder needs to
+draw it, and drops everything else. A field doesn't have to be on a list of
+known metadata to be removed. Pixel data is copied without decoding, so the
+decoded pixels are the same.
 
-### JPEG
+A truncated file is refused. So is a file that decoders could read in more than
+one way, and one whose bytes aren't the declared format.
 
-Strips these marker segments:
+| Format | Kept | Dropped |
+|--------|------|---------|
+| JPEG | Tables, frame and scan headers, compressed data, the JFIF header without its thumbnail, and the Adobe color transform | Every other application segment (EXIF, XMP, ICC, IPTC and the rest), comments, and bytes after the end marker |
+| PNG and APNG | Header, the palette of an indexed image, transparency, image data, animation frames, and small numeric chunks for gamma, color space, light level, sample depth, background and density | Text, EXIF, ICC profiles, suggested palettes, timestamps, any other optional chunk, and bytes after the end chunk |
+| WebP | Canvas header, animation, alpha and image data | EXIF, XMP, ICC profiles, unknown chunks (also inside animation frames), and bytes after the declared file size |
+| GIF | Color tables, images, frame timing and the loop count | Comments, plain text, XMP, ICC, every other extension, and bytes after the trailer |
 
-- **APP1** (0xE1): EXIF metadata, XMP sidecar data
-- **APP2** (0xE2): ICC color profiles, FlashPix metadata
-- **APP13** (0xED): IPTC/IIM metadata, Photoshop resource blocks
+Each numeric PNG chunk must have the exact size the PNG specification gives it
+and values in a plausible range. Pipelock drops one that doesn't. It refuses a
+PNG with an unknown critical chunk, because the format says such an image can't
+be drawn safely.
 
-Preserves APP0 (JFIF header) because some viewers require it. All other
-markers (SOF, DHT, DQT, SOS, RST, EOI) pass through unchanged. Entropy-coded
-scan data is copied byte-for-byte.
+### What removal changes on screen
 
-If bytes appear after the canonical JPEG EOI marker, metadata stripping truncates
-the response at EOI and forwards the cleaned image instead of failing closed.
+- **Rotation:** cameras often store a photo sideways and record the rotation in
+  EXIF. That tag is removed, so such a photo appears unrotated.
+- **Color:** ICC profiles are removed. A photo in a wide color space can look
+  slightly different in a color-managed viewer.
 
-### PNG
+### What stays in the file
 
-Strips these chunk types:
+Removal covers metadata, not the picture itself. Pipelock doesn't look for data
+hidden in:
 
-- **tEXt**: Latin-1 text metadata
-- **iTXt**: International UTF-8 text metadata
-- **zTXt**: Compressed Latin-1 text metadata
-- **eXIf**: EXIF metadata container (PNG 1.5+)
-
-All other chunks (IHDR, PLTE, tRNS, IDAT, IEND) pass through with their
-original CRCs intact.
-
-If bytes appear after the canonical PNG IEND chunk, metadata stripping truncates
-the response at IEND and forwards the cleaned image instead of failing closed.
+- unused palette entries, or unused quantization and Huffman tables
+- leftover bytes inside the compressed image data
+- the pixels
 
 ### Other formats
 
-GIF and WebP are not stripped by default because the metadata parser does not
-yet handle their chunk formats. If you add them to `allowed_image_types`, be
-aware that XMP in WebP and comment blocks in GIF will pass through unstripped.
+WebP and GIF are refused unless you add them to `allowed_image_types`.
+
+AVIF, BMP, ICO and other image types have no metadata removal. If you add one of
+them to `allowed_image_types`, its metadata reaches the agent.
 
 ## SVG active content hardening
 
@@ -186,8 +189,8 @@ That type is the declared one unless the body starts with a recognized header
 for a media format the declaration doesn't name. Only that leading header is
 checked to choose the type; it doesn't validate the rest of the body. For
 example, a body starting with a JPEG header served as `text/html` is handled
-as `image/jpeg`, and a body declared as JPEG or PNG that starts with another
-allowed image format's header is handled as that format. The label comes from
+as `image/jpeg`, and a body declared as JPEG, PNG, WebP or GIF that starts with
+another allowed image format's header is handled as that format. The label comes from
 the same effective type, and an `unknown` label doesn't mean the media was
 allowed.
 

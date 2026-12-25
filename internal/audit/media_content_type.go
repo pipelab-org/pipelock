@@ -22,6 +22,20 @@ func MediaContentType(mt string) string {
 		return "image/gif"
 	case "image/webp":
 		return "image/webp"
+	case "image/apng":
+		return "image/apng"
+	case "image/avif":
+		return "image/avif"
+	case "image/heic":
+		return "image/heic"
+	case "image/heif":
+		return "image/heif"
+	case "image/jxl":
+		return "image/jxl"
+	case "image/tiff":
+		return "image/tiff"
+	case "image/vnd.microsoft.icon":
+		return "image/vnd.microsoft.icon"
 	case "image/bmp":
 		return "image/bmp"
 	case "image/x-icon":

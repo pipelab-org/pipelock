@@ -377,7 +377,7 @@ media_policy:
   strip_image_metadata: true    # default
 ```
 
-**Why it works:** The media policy's metadata stripping pass surgically removes EXIF (APP1), XMP (APP1), ICC profiles (APP2), and IPTC (APP13) from JPEG images, and tEXt/iTXt/zTXt/eXIf chunks from PNG images. The pixel data is never decoded or re-encoded, so the forwarded image is pixel-identical minus metadata. Any secrets hidden in metadata fields are stripped before the agent can read them.
+**Why it works:** Pipelock rebuilds JPEG, PNG, WebP and GIF images from the parts needed to draw them. EXIF, XMP, IPTC, ICC, comments, text chunks and unknown fields are left out, so a downstream tool finds no metadata to read. Pixel data is copied without decoding. This doesn't cover data hidden in palettes, in leftover bytes inside the compressed data, or in the pixels.
 
 ---
 

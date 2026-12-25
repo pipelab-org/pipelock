@@ -2497,7 +2497,7 @@ const DefaultMaxImageBytes int64 = 5 * 1024 * 1024 // 5 MiB
 // (image/audio/video Content-Type). Pipelock is not a multimodal inspector:
 // it cannot catch instructions embedded in pixels, audio frames, or video.
 // Instead this section reduces exposure by stripping unused media types,
-// enforcing size limits (decompression bomb defense), surgically removing
+// enforcing size limits (decompression bomb defense), removing
 // metadata from allowed image types, and emitting exposure events so
 // downstream taint / approval systems can react to rich media reaching an
 // agent before a sensitive action.
@@ -2533,10 +2533,10 @@ type MediaPolicy struct {
 	// browser shield pipeline, not a static image.
 	AllowedImageTypes []string `yaml:"allowed_image_types,omitempty"`
 
-	// StripImageMetadata surgically removes EXIF/XMP/IPTC/ICC metadata from
-	// allowed image responses without touching pixel data. nil = true
-	// (default: strip). Uses byte-level marker/chunk parsing, never decode
-	// + re-encode, so the forwarded image is pixel-identical.
+	// StripImageMetadata rebuilds allowed JPEG, PNG, WebP and GIF responses
+	// from the parts needed to draw them, dropping all metadata. nil = true
+	// (default: strip). Pixel data is copied, never decoded, so decoded pixels
+	// are the same. Other image types are forwarded with their metadata.
 	StripImageMetadata *bool `yaml:"strip_image_metadata,omitempty"`
 
 	// MaxImageBytes rejects image responses larger than this size in bytes,
@@ -2551,13 +2551,10 @@ type MediaPolicy struct {
 }
 
 // DefaultAllowedImageTypes is the media type whitelist applied when
-// MediaPolicy.AllowedImageTypes is empty. Scoped to the formats the
-// metadata stripper can actually sanitize (JPEG, PNG). GIF and WebP are
-// intentionally excluded by default because internal/media.StripMetadata
-// does not yet parse their chunk formats - admitting them here would
-// pass through any embedded metadata (XMP in WebP, comment blocks in
-// GIF) without stripping. Operators who accept that trade-off can add
-// them explicitly via media_policy.allowed_image_types. SVG is excluded
+// MediaPolicy.AllowedImageTypes is empty. internal/media.StripMetadata also
+// cleans GIF and WebP, so operators who add those types keep metadata removal,
+// but they are not admitted by default. AVIF, BMP and ICO have no metadata
+// removal: adding them forwards whatever they carry. SVG is excluded
 // unconditionally: it is active content handled by the browser shield
 // pipeline, not a raster image safe to forward byte-for-byte.
 var DefaultAllowedImageTypes = []string{

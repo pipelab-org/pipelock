@@ -116,6 +116,7 @@ func (s *Scanner) ScanResponse(ctx context.Context, content string) ResponseScan
 
 // ScanResponseBodyWithSuppress scans a raw HTTP response body. For verified PNG
 // and JPEG bodies it scans textual metadata but excludes compressed pixel data.
+// For WebP and GIF bodies that hold only drawing data it scans readable runs.
 // Other opaque binary bodies are not treated as prose: arbitrary compressed
 // bytes can contain accidental pattern-shaped sequences that have no prompt
 // semantics. Declared Content-Type is not consulted, so mislabeled textual

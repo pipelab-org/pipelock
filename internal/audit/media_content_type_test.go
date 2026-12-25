@@ -14,6 +14,7 @@ func TestMediaContentType(t *testing.T) {
 	t.Parallel()
 	for _, mt := range []string{
 		"image/jpeg", "image/jpg", "image/pjpeg", "image/png", "image/gif", "image/webp", "image/bmp", "image/x-icon", "image/svg+xml",
+		"image/apng", "image/avif", "image/heic", "image/heif", "image/jxl", "image/tiff", "image/vnd.microsoft.icon",
 		"audio/mpeg", "audio/wav", "audio/wave", "audio/ogg", "audio/aiff", "audio/midi", "audio/basic",
 		"video/mp4", "video/webm", "video/avi",
 		"image/unknown", "audio/unknown", "video/unknown", "unknown",
