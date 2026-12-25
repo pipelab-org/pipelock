@@ -45,7 +45,7 @@ func TestToolLanguageRulesRunOnlyWhenAsked(t *testing.T) {
 			sc := scanner.MustNew(tt.cfg)
 			t.Cleanup(sc.Close)
 			scan := func(def ToolDef) ([]ToolScanMatch, scanner.InjectionAssessment) {
-				matches, _, _, _, assessment := scanToolDefsAssessed(t.Context(), []ToolDef{def}, sc, &ToolScanConfig{Baseline: NewToolBaseline(), Action: config.ActionBlock, ExtraPoison: extra})
+				matches, _, _, _, assessment := scanToolDefsAssessed(t.Context(), []ToolDef{def}, sc, &ToolScanConfig{Baseline: NewToolBaseline(), Action: config.ActionBlock, ExtraPoison: extra}, false)
 				return matches, assessment
 			}
 			for _, c := range []struct {
