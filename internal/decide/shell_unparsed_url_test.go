@@ -211,12 +211,15 @@ func TestDecide_ShellQuoteBracketIsNotJoined(t *testing.T) {
 	}
 }
 
-// A cost cut must not drop a host the shell builds by continuing a line or by
-// putting the closer past the expansion window. The pre-quote hook refused
-// these because the raw authority was not a URL it could allow.
+// Distance, separators, continued lines and other URLs between a host and the
+// closer must not hide what the shell joins to it.
 func TestDecide_ShellExpansionPastCut(t *testing.T) {
-	pad := strings.Repeat("A", maxExpansionText)
-	longGlue := strings.Repeat("B", maxExpansionText)
+	pad := strings.Repeat("A", 1024)
+	longGlue := strings.Repeat("B", 1024)
+	var manyClosers strings.Builder
+	for i := range maxExpansionHosts + 1 {
+		fmt.Fprintf(&manyClosers, " ).h%d", i)
+	}
 	for _, tc := range []struct {
 		name, command, scanner string
 	}{
@@ -234,6 +237,71 @@ func TestDecide_ShellExpansionPastCut(t *testing.T) {
 			name:    "backslash continuation joins a metadata address",
 			command: "ssh box 'curl $(echo \"http://169.254.169\")\\\n.254/'",
 			scanner: scanner.ScannerSSRFMetadata,
+		},
+		{
+			name:    "two continued lines",
+			command: "ssh box 'curl $(echo \"http://x\")\\\n\\\n.blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "continued pipeline",
+			command: "ssh box 'curl $(echo \"http://x\"|\\\n cat|\\\ncat).blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "pipeline over two lines",
+			command: "ssh box 'curl $(echo \"http://x\"|\ncat).blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "many separators",
+			command: `ssh box 'curl $(echo "http://x";` + strings.Repeat(":;", 700) + `:).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "many subshells",
+			command: `ssh box 'curl $(echo "http://x";` + strings.Repeat("(:);", 400) + `:).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "another URL before the closer",
+			command: `ssh box 'curl $( (echo "http://x")|cat;: http://y).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "a scheme separator before the closer",
+			command: `ssh box 'curl $( (echo "http://x");:://).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "unknown text joined to the host",
+			command: `ssh box 'curl $(echo "http://x"|cat).$(cat name)/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "unknown text joined to a repeated URL",
+			command: `ssh box 'echo ${A} "http://x"; curl $(echo "http://x"|cat).$(cat name)/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "continued line before the URL",
+			command: "ssh box 'echo \\\n a; curl $(echo \"http://x\"|\\\ncat).blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "unknown text in backticks joined to the host",
+			command: "ssh box 'curl $(echo \"http://x\"|cat).`cat name`/'",
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "more hosts than the limit",
+			command: `ssh box 'curl $(echo "http://x"|cat` + manyClosers.String() + `)'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "more closers than the limit",
+			command: `ssh box 'curl $(echo "http://x"|cat` + strings.Repeat(")a", 100) + `.blocked.example/'`,
+			scanner: scanner.ScannerParser,
 		},
 		{
 			name:    "closer past the expansion window",

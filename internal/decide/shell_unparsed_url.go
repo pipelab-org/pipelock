@@ -5,6 +5,7 @@ package decide
 
 import (
 	"encoding/hex"
+	"fmt"
 	"net/url"
 	"regexp"
 	"slices"
@@ -238,10 +239,9 @@ func removeLineEscapes(text string) string {
 // shellReadings returns the hosts a shell makes of text, beyond the host that a
 // script would read. A shell removes quotes and joins what is on either side.
 // Outside quotes it also drops a backslash and keeps the letter, so \n is an n.
-// expansion is the rest of the line when a $(, ${ or backtick opened before this
-// host, and "" when none did. A brace list counts as one.
-func shellReadings(text, expansion string) []string {
-	hosts := append([]string{quoteJoinedHost(text)}, expansionHosts(expansion)...)
+// expansionReader reads the hosts that a $(...), ${...} or backticks build.
+func shellReadings(text string) []string {
+	hosts := []string{quoteJoinedHost(text)}
 	if flat := removeLineEscapes(text); flat != text {
 		plain := strings.ReplaceAll(text, `\`, "")
 		hosts = append(hosts, quoteJoinedHost(flat), leadingHostRe.FindString(plain), quoteJoinedHost(plain))
@@ -252,155 +252,205 @@ func shellReadings(text, expansion string) []string {
 // leadingHostRe matches the host at the start of text.
 var leadingHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?`)
 
-// Limits on how far expansionHosts looks, so a long line of URLs stays cheap.
 const (
-	maxExpansionText    = 1024
-	maxExpansionClosers = 32
+	// maxExpansionHosts is the most hosts one command's expansions may build.
+	// They are guesses, so they don't count against maxShellDestinationURLs.
+	maxExpansionHosts = 256
+
+	// maxFieldClosers is the most closers one run of text may hold.
+	maxFieldClosers = 64
+
+	// fieldEnd is what ends the text a shell joins to an expansion, and what
+	// ends a host.
+	fieldEnd = " \t\n;|&<>(/?#:"
+
+	// lineJoin is a line break the shell deletes.
+	lineJoin = "\\\n"
 )
 
-// openExpansion returns the rest of the line from host when a shell expansion
-// opened in prefix, so what follows the expansion can be joined to the host. A
-// brace list, {a,"x"}.y.example, is one shell word, so only a "{" since the last
-// space counts for that.
-func openExpansion(prefix, rest, host string) string {
-	field := prefix[strings.LastIndexAny(prefix, " \t\n")+1:]
-	if !strings.Contains(field, "{") && !strings.Contains(prefix, "$(") &&
-		!strings.Contains(prefix, "${") && !strings.Contains(prefix, "`") {
-		return ""
-	}
-	i := strings.Index(rest, host)
-	if host == "" || i < 0 {
-		return ""
-	}
-	line, after, cut := strings.Cut(rest[i:], "\n")
-	if cut {
-		// A trailing odd backslash is a line continuation: the shell deletes
-		// it and the newline, and the next field is part of this host.
-		line = joinBackslashContinuation(line, after)
-	}
-	return expansionWindow(line)
+// expansionHosts collects the hosts that expansions can build in one command.
+type expansionHosts struct {
+	urls []string
+	seen map[string]struct{}
 }
 
-// joinBackslashContinuation appends the next field when line ends in an
-// unescaped backslash. An even number of backslashes leaves the newline as
-// a word break, so the next line stays out of the host.
-func joinBackslashContinuation(line, after string) string {
-	n := 0
-	for n < len(line) && line[len(line)-1-n] == '\\' {
-		n++
+// add records a host and reports false when there is no room for it.
+func (e *expansionHosts) add(host string) bool {
+	raw := "http://" + host
+	if _, ok := e.seen[raw]; ok {
+		return true
 	}
-	if n%2 == 0 {
-		return line
+	if len(e.urls) >= maxExpansionHosts {
+		return false
 	}
-	line = line[:len(line)-1]
-	field, _, _ := strings.Cut(after, "\n")
-	if i := strings.IndexAny(field, " \t"); i >= 0 {
-		field = field[:i]
+	if e.seen == nil {
+		e.seen = make(map[string]struct{})
 	}
-	return line + field
+	e.seen[raw] = struct{}{}
+	e.urls = append(e.urls, raw)
+	return true
 }
 
-// expansionWindow bounds a long line without dropping the end of a host.
-// The bytes past the cap are not copied whole: a closer and the one token
-// glued to it are kept, and a token that crosses the cap keeps its end.
-// The blocklist and metadata checks read that end. Cutting it off lets the
-// shell build a refused host the hook no longer sees.
-func expansionWindow(line string) string {
-	if len(line) <= maxExpansionText {
-		return line
+// refuse records a destination no reader accepts, so the command is refused as
+// one whose host can't be read. It is added past the limit too.
+func (e *expansionHosts) refuse(head string) {
+	e.urls = append(e.urls, "http://"+head+"${...}")
+}
+
+// expansionReader finds the hosts a shell builds when a URL is what an expansion
+// prints: $(echo "http://x" | cat).y.example is x.y.example. It reads one word,
+// and its URLs must be passed to read in order.
+//
+// Closers aren't matched to their openers, because a subshell or a case pattern
+// would need a shell parser and a wrong count hides a host. Text after any later
+// closer is joined instead, and a host that nothing builds is only scanned.
+type expansionReader struct {
+	word    string
+	flat    string // word without its continued-line breaks, once one is needed
+	into    *expansionHosts
+	pos     int  // word is read up to here
+	opened  bool // a $(, ${ or backtick came before pos
+	inBrace bool // a "{" came since the last space: {a,"x"}.y is one word
+	ticks   int  // backticks before pos
+	joins   int  // continued-line breaks before pos
+	done    map[string]int
+}
+
+func (r *expansionReader) advance(to int) {
+	text := r.word[r.pos:to]
+	r.pos = to
+	r.ticks += strings.Count(text, "`")
+	r.joins += strings.Count(text, lineJoin)
+	r.opened = r.opened || r.ticks > 0 || strings.Contains(text, "$(") || strings.Contains(text, "${")
+	if i := strings.LastIndexAny(text, " \t\n"); i >= 0 {
+		r.inBrace = false
+		text = text[i:]
 	}
-	var b strings.Builder
-	b.WriteString(line[:maxExpansionText])
-	rest := line[maxExpansionText:]
-	if strings.ContainsAny(line[:maxExpansionText], ")}`") {
-		rest = appendGlueTail(&b, rest)
+	r.inBrace = r.inBrace || strings.Contains(text, "{")
+}
+
+// read adds the hosts built from the URL at start. raw is the URL's host with
+// everything up to the next space, slash, "?" or "#".
+//
+// When raw is a host url.Parse accepts, it is scanned as written, and the rest of
+// the line is read for joined hosts. When it isn't, only the looser reading in
+// scriptTextHost lets the command through, so nothing may be skipped: the rest of
+// the word is read, and text that can't be read refuses the command.
+func (r *expansionReader) read(start int, raw string) {
+	r.advance(start)
+	i := strings.Index(r.word[start:], raw)
+	if raw == "" || i < 0 || (!r.opened && !r.inBrace) {
+		return
 	}
-	for range maxExpansionClosers {
-		closer := strings.IndexAny(rest, ")}`")
-		if closer < 0 {
-			break
+	at := start + i
+	_, err := url.Parse("http://" + raw)
+	whole := err != nil
+	text, end := r.word[at:], len(r.word)
+	if whole {
+		if r.flat == "" {
+			r.flat = strings.ReplaceAll(r.word, lineJoin, "")
 		}
-		if delim := strings.IndexAny(rest, " \t;|&<>(/?#:"); delim >= 0 && delim < closer {
-			rest = rest[delim+1:]
-			continue
-		}
-		end := len(rest)
-		if d := strings.IndexAny(rest[closer+1:], " \t;|&<>(/?#:"); d >= 0 {
-			end = closer + 1 + d
-		}
-		b.WriteString(boundGlue(rest[closer:end]))
-		rest = rest[end:]
+		text = r.flat[at-r.joins*len(lineJoin):]
+	} else {
+		r.into.add(raw)
+		text, _, _ = strings.Cut(text, "\n")
+		end = at + len(text)
 	}
-	return b.String()
-}
-
-// appendGlueTail keeps the end of a host token that the cap split, and
-// returns the text after that token.
-func appendGlueTail(b *strings.Builder, rest string) string {
-	end := strings.IndexAny(rest, " \t;|&<>(/?#:")
-	if end < 0 {
-		end = len(rest)
-	}
-	b.WriteString(boundGlue(rest[:end]))
-	return rest[end:]
-}
-
-// boundGlue returns token, or its closer and its end when token is long.
-func boundGlue(token string) string {
-	if len(token) <= maxExpansionText {
-		return token
-	}
-	tail := token[len(token)-maxExpansionText:]
-	if token[0] == ')' || token[0] == '}' || token[0] == '`' {
-		return token[:1] + tail[1:]
-	}
-	return tail
-}
-
-// expansionHosts returns the hosts a shell can build when the host is what an
-// expansion prints: $(echo "x" | cat).y.example is x.y.example. Closers aren't
-// matched to their openers, because a subshell or a case pattern would need a
-// shell parser and a wrong count hides a host. Text after any closer on the
-// line is joined instead, and a host that nothing builds is only scanned.
-func expansionHosts(line string) []string {
-	head := leadingHostRe.FindString(line)
+	head := leadingHostRe.FindString(text)
 	if head == "" {
-		return nil
+		return
 	}
-	rest := line[len(head):]
-	if end := strings.TrimLeft(rest, `"'\`); end != "" && strings.IndexByte("/?#", end[0]) >= 0 {
-		return nil // The expansion prints a path too, so nothing joins the host.
+	rest := text[len(head):]
+	if tail := strings.TrimLeft(rest, `"'\`); tail != "" && strings.IndexByte("/?#", tail[0]) >= 0 {
+		return // The expansion prints a path too, so nothing joins the host.
 	}
 	heads := []string{head}
-	if joined := quoteJoinedHost(line); joined != "" {
+	if joined := quoteJoinedHost(text); joined != "" {
 		heads = append(heads, joined)
 	}
-	var hosts []string
-	for range maxExpansionClosers {
-		i := strings.IndexAny(rest, ")}`")
-		if i < 0 {
-			break
+	// The first of several equal URLs has already read what follows the others.
+	// Only a URL read the same way counts, because the other way skips more.
+	key := fmt.Sprint(whole, heads)
+	if r.done[key] >= end {
+		return
+	}
+	if r.done == nil {
+		r.done = make(map[string]int)
+	}
+	r.done[key] = end
+	if !r.join(heads, rest) && whole {
+		r.into.refuse(head)
+	}
+}
+
+// join adds each head joined to the text after each closer in rest. It reports
+// false when some of that text can't be read.
+func (r *expansionReader) join(heads []string, rest string) bool {
+	readable := true
+	ticks := r.ticks
+	for rest != "" {
+		field, next := rest, byte(0)
+		if i := strings.IndexAny(rest, fieldEnd); i >= 0 {
+			field, next = rest[:i], rest[i]
+			rest = rest[i+1:]
+		} else {
+			rest = ""
 		}
-		rest = rest[i+1:]
-		// What follows the next URL joins that one.
-		if next := strings.Index(rest, "://"); next >= 0 {
-			rest = rest[:next]
+		var closers []int // Counted before any is read, so a long field stays cheap.
+		last := -1
+		for i := 0; i < len(field); i++ {
+			switch c := field[i]; {
+			case c == '`' && (i == 0 || field[i-1] != '\\'):
+				ticks++
+				if ticks%2 == 1 {
+					// This one opens a command whose output joins the closer.
+					if last >= 0 {
+						if _, all := gluedHost(field[last+1 : i]); all {
+							readable = false
+						}
+					}
+					continue
+				}
+			case c != ')' && c != '}' && c != '`':
+				continue
+			}
+			last = i
+			if i+1 < len(field) && strings.IndexByte(")}", field[i+1]) >= 0 {
+				continue // The next closer has the same text after it.
+			}
+			if closers = append(closers, i); len(closers) > maxFieldClosers {
+				return false
+			}
 		}
-		glued := rest
-		if end := strings.IndexAny(glued, " \t;|&<>(/?#:"); end >= 0 {
-			glued = glued[:end]
-		}
-		glued = shellSyntaxRe.ReplaceAllString(glued, "")
-		// A variable between two dots leaves both; it can only have held a label.
-		glued = gluedHostRe.FindString(strings.ReplaceAll(glued, "..", "."))
-		if glued == "" {
-			continue
-		}
-		for _, h := range heads {
-			hosts = append(hosts, h+glued)
+		for _, i := range closers {
+			glue, all := gluedHost(field[i+1:])
+			if next == '(' && all {
+				// A "$(" prints text that isn't known. Anything else is a call,
+				// as in get("...").json(), which a shell can't join.
+				readable = readable && !strings.HasSuffix(field, "$")
+				continue
+			}
+			if glue == "" {
+				continue
+			}
+			for _, h := range heads {
+				if !r.into.add(h + glue) {
+					return false
+				}
+			}
 		}
 	}
-	return hosts
+	return readable
+}
+
+// gluedHost returns the part of a host that text adds to the host before it,
+// and whether that is all of text.
+func gluedHost(text string) (glue string, all bool) {
+	text = shellSyntaxRe.ReplaceAllString(text, "")
+	// A variable between two dots leaves both; it can only have held a label.
+	text = strings.ReplaceAll(text, "..", ".")
+	glue = gluedHostRe.FindString(text)
+	return glue, glue == text
 }
 
 // shellSyntaxRe matches what disappears from a word: a variable, which may be
