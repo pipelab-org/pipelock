@@ -484,7 +484,7 @@ func TestRequestBodyInspectionLimitUnreadUploadGuidance(t *testing.T) {
 	jsonNumber := UninspectableJSONNumberPattern
 	previous := secretAndUnreadPrefix + " " + encoded + unread
 	current := RequestBodyInspectionLimitPrefix + encoded + unread
-	want := decodeLimitBeforeUnread().guidance()
+	want := decodeLimitBeforeUnread().guidance(previous)
 	for _, layer := range []string{ScannerBodyDLP, ScannerDLP, ScannerContext} {
 		for _, reason := range []string{previous, current} {
 			got, ok := GuidanceForResult(layer, reason)
@@ -498,7 +498,7 @@ func TestRequestBodyInspectionLimitUnreadUploadGuidance(t *testing.T) {
 	// structured pattern list keeps its own order.
 	both := jsonNumber + ", " + encoded
 	bothReason := RequestBodyInspectionLimitPrefix + both + unread
-	if got, ok := GuidanceForResult(ScannerBodyDLP, bothReason); !ok || got != inspectionLimitBeforeUnread().guidance() {
+	if got, ok := GuidanceForResult(ScannerBodyDLP, bothReason); !ok || got != inspectionLimitBeforeUnread().guidance(bothReason) {
 		t.Fatalf("text priority = %+v, %v", got, ok)
 	}
 	if got, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, bothReason, []string{encoded, jsonNumber}); !ok || got != want {
