@@ -2077,24 +2077,12 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 // shards) across the evidence root and all earlier managed epoch directories
 // when this recorder writes inside an epoch directory.
 func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
-	if r.nop || r.cfg.RetentionDays <= 0 {
-		return 0, nil
-	}
-	activeDir := filepath.Clean(r.cfg.Dir)
-	root, ok := EpochRootFromDir(activeDir)
-	if !ok {
-		return 0, nil
-	}
-	removed, err := ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
-	if err == nil {
-		_ = touchEpochLastExpiryMarker(filepath.Join(root, EpochsDirName))
-	}
-	return removed, err
+	return r.ExpireHistoricalEpochsIfDue(0)
 }
 
-// ExpireHistoricalEpochsIfDue runs ExpireHistoricalEpochs only when the
-// epochs/.last-expiry marker is absent or at least interval old. Steady-state
-// startups within interval perform a single Lstat with zero directory reads.
+// ExpireHistoricalEpochsIfDue sweeps historical epochs when the marker is
+// absent or at least interval old. A nonpositive interval forces a sweep
+// but still checks the marker. A fresh marker costs only a single Lstat.
 func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, error) {
 	if r.nop || r.cfg.RetentionDays <= 0 {
 		return 0, nil
@@ -2109,15 +2097,34 @@ func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, err
 	if err != nil || !due {
 		return 0, err
 	}
-	// Claim the sweep window before walking historical epochs so concurrent
-	// startups do not stampede. Remove the marker if the sweep fails so the
-	// next startup retries.
-	_ = touchEpochLastExpiryMarker(epochsDir)
+	// A marker records completion. Use the directory lock for work in
+	// progress so a process exit leaves the next startup free to retry.
+	if supportsEvidenceCeremonyLock() {
+		dir, openErr := OpenEvidenceDirectory(epochsDir)
+		if openErr != nil {
+			return 0, fmt.Errorf("opening epochs directory for expiry: %w", openErr)
+		}
+		defer func() { _ = dir.Close() }()
+		locked, lockErr := tryLockEvidenceFileForExpiry(dir)
+		if lockErr != nil {
+			return 0, fmt.Errorf("locking epochs directory for expiry: %w", lockErr)
+		}
+		if !locked {
+			return 0, nil
+		}
+		// A concurrent sweep may have finished since the first check.
+		if due, err := checkEpochLastExpiryMarker(epochsDir, interval); err != nil || !due {
+			return 0, err
+		}
+	}
 	removed, err := ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
 	if err != nil {
-		_ = os.Remove(filepath.Join(epochsDir, epochLastExpiryFileName))
+		return removed, err
 	}
-	return removed, err
+	if err := touchEpochLastExpiryMarker(epochsDir); err != nil {
+		return removed, fmt.Errorf("writing historical expiry marker: %w", err)
+	}
+	return removed, nil
 }
 
 // ExpireOldFilesAcrossTree removes aged raw escrow sidecars across root and

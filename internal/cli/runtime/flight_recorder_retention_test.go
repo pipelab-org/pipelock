@@ -116,6 +116,39 @@ func TestFlightRecorderRetentionPeriodicTickExpiresOldFiles(t *testing.T) {
 	}
 }
 
+func TestFlightRecorderRetentionPeriodicTickHonorsRecentSweep(t *testing.T) {
+	root := t.TempDir()
+	active := filepath.Join(root, recorder.EpochsDirName, "000001")
+	if err := os.MkdirAll(active, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: active, RetentionDays: 1}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	if _, err := defaultExpire(rec); err != nil {
+		t.Fatal(err)
+	}
+	historical := writeRetentionTestFile(t, root, "evidence-old-0.raw.enc", 48*time.Hour)
+	current := writeRetentionTestFile(t, active, "evidence-active-0.raw.enc", 48*time.Hour)
+
+	func() {
+		ctx, cancel := context.WithCancel(context.Background())
+		var wg sync.WaitGroup
+		startFlightRecorderRetention(ctx, &wg, rec, io.Discard, time.Millisecond, nil)
+		defer wg.Wait()
+		defer cancel()
+		testwait.For(t, 2*time.Second, func() bool {
+			_, err := os.Stat(current)
+			return os.IsNotExist(err)
+		}, "periodic expiry of active sidecar")
+	}()
+	if _, err := os.Stat(historical); err != nil {
+		t.Fatalf("periodic expiry repeated a recent historical sweep: %v", err)
+	}
+}
+
 func TestFlightRecorderRetentionFailureDoesNotBlockStartupOrHealth(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := writeServerTestConfig(t, strings.Join([]string{

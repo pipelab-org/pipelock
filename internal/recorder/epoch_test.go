@@ -420,7 +420,24 @@ func TestExpireHistoricalEpochsIfDue(t *testing.T) {
 	}
 	defer func() { _ = rec.Close() }()
 
-	// First call runs because .last-expiry does not exist yet.
+	if supportsEvidenceCeremonyLock() {
+		// Simulate another process owning the sweep, then exiting before
+		// it could publish a completion marker.
+		lock, lockErr := AcquireEvidenceCeremonyLock(epochsDir)
+		if lockErr != nil {
+			t.Fatal(lockErr)
+		}
+		removed, sweepErr := rec.ExpireHistoricalEpochsIfDue(time.Hour)
+		if err := lock.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if sweepErr != nil || removed != 0 {
+			t.Fatalf("concurrent sweep removed %d, err = %v", removed, sweepErr)
+		}
+		if _, err := os.Lstat(filepath.Join(epochsDir, epochLastExpiryFileName)); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unfinished sweep published a marker: %v", err)
+		}
+	}
 	removed, err := rec.ExpireHistoricalEpochsIfDue(time.Hour)
 	if err != nil {
 		t.Fatalf("first ExpireHistoricalEpochsIfDue: %v", err)
@@ -466,6 +483,9 @@ func TestExpireHistoricalEpochsIfDue(t *testing.T) {
 	if _, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); !errors.Is(err, ErrEvidenceRefused) {
 		t.Fatalf("directory marker err = %v, want ErrEvidenceRefused", err)
 	}
+	if _, err := rec.ExpireHistoricalEpochs(); !errors.Is(err, ErrEvidenceRefused) {
+		t.Fatalf("forced expiry with directory marker err = %v, want ErrEvidenceRefused", err)
+	}
 	if err := os.Remove(markerPath); err != nil {
 		t.Fatal(err)
 	}
@@ -474,5 +494,39 @@ func TestExpireHistoricalEpochsIfDue(t *testing.T) {
 	}
 	if _, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); !errors.Is(err, ErrEvidenceRefused) {
 		t.Fatalf("symlink marker err = %v, want ErrEvidenceRefused", err)
+	}
+}
+
+func TestHistoricalExpiryMarkerWriteError(t *testing.T) {
+	root := t.TempDir()
+	epochs := filepath.Join(root, EpochsDirName)
+	active := filepath.Join(epochs, "000001")
+	if err := os.MkdirAll(active, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := New(Config{Enabled: true, Dir: active, RetentionDays: 1}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	if err := os.Chmod(epochs, dirPermissions&^0o200); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = os.Chmod(epochs, dirPermissions) }()
+	if probe, err := os.CreateTemp(epochs, "probe"); err == nil {
+		_ = probe.Close()
+		t.Skip("directory permissions do not prevent writes")
+	}
+	if _, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("marker write error = %v, want permission error", err)
+	}
+	if err := os.Chmod(epochs, dirPermissions); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); err != nil {
+		t.Fatalf("retry: %v", err)
+	}
+	if _, err := os.Stat(filepath.Join(epochs, epochLastExpiryFileName)); err != nil {
+		t.Fatalf("missing marker after retry: %v", err)
 	}
 }
