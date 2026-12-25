@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io"
 	"runtime"
+	"slices"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -33,13 +35,14 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 	options = serializedProgress(options)
 	// Writers must be gone before the batch is listed: a run that stops while
 	// its history is read would otherwise look like changed evidence.
+	candidates, err = stoppedCandidates(dir, candidates, options, pauseBetweenProbes)
+	if err != nil {
+		return err
+	}
 	eligible := make([]bool, len(candidates))
 	err = verifyEach(len(candidates), func(i int) error {
 		if err := options.Check(); err != nil {
 			return err
-		}
-		if !candidates[i].available(dir) {
-			return nil
 		}
 		tail, tailErr := sessionReceiptTail(candidates[i].files)
 		// The existing linker skips candidates without a sound tail. A legacy
@@ -90,6 +93,61 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 		_, _ = fmt.Fprintf(notice, "pipelock: WARNING %d earlier receipt log(s) are incomplete (%s); starting anyway, the logs are left on disk. To list missing receipts: pipelock verify-receipt --chain %q. To list missing native closes: pipelock evidence doctor %q\n", incomplete, example, dir, dir)
 	}
 	return nil
+}
+
+// writerProbeRounds is how often one start looks at a run that seems to have a
+// writer before it leaves the run alone.
+const writerProbeRounds = 5
+
+// stoppedCandidates returns the candidates no live writer holds and no run has
+// continued, in order. Finding out takes a momentary exclusive lock, so when
+// several tools start together one start's probe looks to another like a live
+// writer, and the run would go unverified. A writer holds its lock for its
+// whole life. The runs that look held are therefore probed again, all of them
+// after one shared pause, which costs the same however many writers are live.
+func stoppedCandidates(dir string, candidates []predecessorCandidate, options verification.Options, pause func(options verification.Options, round int) error) ([]predecessorCandidate, error) {
+	stopped := make([]bool, len(candidates))
+	pending := make([]int, len(candidates))
+	for i := range pending {
+		pending[i] = i
+	}
+	for round := 0; len(pending) != 0 && round < writerProbeRounds; round++ {
+		if round != 0 {
+			if err := pause(options, round); err != nil {
+				return nil, err
+			}
+		}
+		if err := verifyEach(len(pending), func(i int) error {
+			stopped[pending[i]] = candidates[pending[i]].available(dir)
+			return options.Check()
+		}); err != nil {
+			return nil, err
+		}
+		pending = slices.DeleteFunc(pending, func(i int) bool { return stopped[i] })
+	}
+	var found []predecessorCandidate
+	for i, candidate := range candidates {
+		if stopped[i] {
+			found = append(found, candidate)
+		}
+	}
+	return found, nil
+}
+
+// pauseBetweenProbes waits 1, 2, 4 and then 8 ms, long enough for a probing
+// process that lost the CPU while it held the lock to come back.
+func pauseBetweenProbes(options verification.Options, round int) error {
+	timer := time.NewTimer(time.Millisecond << (round - 1))
+	defer timer.Stop()
+	var canceled <-chan struct{}
+	if options.Context != nil {
+		canceled = options.Context.Done()
+	}
+	select {
+	case <-timer.C:
+	case <-canceled:
+	}
+	return options.Check()
 }
 
 // maxPredecessorWorkers bounds how many stopped runs one start verifies at a
