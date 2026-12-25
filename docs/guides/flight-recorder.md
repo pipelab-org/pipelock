@@ -675,7 +675,7 @@ Read the status before the counts:
 | Findings recorded | `findings` | Same, and at least one check found something. | 0 |
 | Unverified | `unverified` | At least one run is still recording, ended early, had a check turned off, or can't be read. The report lists the reasons. Findings that verified are still shown. | 0 |
 | Invalid | `invalid` | At least one run failed verification. Its findings are left out. | 1 |
-| No evidence | `no_evidence` | The directory has no signed egress runs. | 1 |
+| No evidence | `no_evidence` | The directory has no egress runs. | 1 |
 
 The command also exits 1 if any run is signed by a key you didn't pass, even though its status is `unverified`. After a signing key change, repeat `--trusted-signer` for each key. Scripts should read the status as well as the exit code.
 
@@ -687,6 +687,8 @@ What the report can't tell you:
 
 - It covers recorded runs, not the time between them. It can't notice a run whose files were all deleted.
 - Whether every check was on comes from a closing report that Pipelock writes beside the records. That file isn't signed. The command compares it with the signed records and refuses a mismatch, but someone who can write to the directory could delete a run's records and forge a closing report that says it found nothing. Keep the directory writable only by Pipelock.
+- A run with no findings has no signed records, so there is no signature for `--trusted-signer` to check. Its clean result rests on the closing report alone.
+- Run IDs aren't part of the signature. Someone who can write to the directory could move signed records under another run's name. The destinations and outcomes they show are still signed.
 - Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart.
 - It leaves out agent hook checks, responses, encrypted traffic Pipelock can't inspect, and traffic that doesn't go through Pipelock.
 - A check can only report secrets it recognizes.

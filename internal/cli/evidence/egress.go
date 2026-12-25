@@ -198,7 +198,10 @@ func renderEgress(r *egressreport.Report) string {
 	line("Secrets found in outgoing traffic, by destination")
 	line("")
 	line("Status: %s", egressStatusText[r.Status])
-	if r.Status == egressreport.StatusCheckedNoFindings || r.Status == egressreport.StatusFindings {
+	switch r.Status {
+	case egressreport.StatusCheckedNoFindings:
+		line("        This comes from Pipelock's closing reports, which aren't signed.")
+	case egressreport.StatusFindings:
 		line("        Findings are signed. Whether every check was on comes from Pipelock's closing reports, which aren't.")
 	}
 	line("Runs:   %d total, %d with findings, %d with none, %d unverified, %d invalid",

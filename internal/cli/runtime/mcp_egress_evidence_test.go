@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -240,6 +241,11 @@ func TestMCPEgressEvidenceTimeouts(t *testing.T) {
 			stats := mcpStats(t, m)
 			if stats.LastClosedRun == nil || stats.LastClosedRun.Status != "unverified" || mcpReport(t, m).Report.Status != "unverified" {
 				t.Fatalf("timeout masked: %+v", stats)
+			}
+			if stage == "publish" || stage == "rename" {
+				if !slices.Contains(stats.LastClosedRun.Reasons, egresswriter.ReasonPublishFailed) {
+					t.Fatalf("/stats doesn't say publication failed: %v", stats.LastClosedRun.Reasons)
+				}
 			}
 		})
 	}

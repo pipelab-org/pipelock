@@ -155,7 +155,7 @@ func TestRenderEgress(t *testing.T) {
 	}
 	for status, want := range map[string]string{
 		egressreport.StatusUnverified:        "doesn't mean nothing was sent",
-		egressreport.StatusCheckedNoFindings: "closing reports, which aren't",
+		egressreport.StatusCheckedNoFindings: "closing reports, which aren't signed",
 		egressreport.StatusFindings:          "closing reports, which aren't",
 	} {
 		if out := renderEgress(&egressreport.Report{Status: status}); !strings.Contains(out, want) {

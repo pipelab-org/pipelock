@@ -181,6 +181,11 @@ func TestRunInterruptedReadback(t *testing.T) {
 				t.Fatal(err)
 			}
 			report := r.Report()
+			if state == "removed" || state == "interleaved" {
+				if !slices.Equal(report.Reasons, []string{ReasonRecordsUnreadable}) {
+					t.Fatalf("%s reasons: %v", state, report.Reasons)
+				}
+			}
 			if state == "cancelled" && (!report.Observed.PairedAll || report.Observed.Decisions != 1) {
 				t.Fatalf("retry did not complete the pair: %+v", report.Observed)
 			}

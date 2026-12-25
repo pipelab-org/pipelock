@@ -1528,7 +1528,7 @@ func (m *egressEvidenceManager) Stats() (metrics.EgressEvidenceStats, bool) {
 		ProcessID: m.processID,
 	}
 	if active == nil && !closed {
-		out.CurrentRun = &metrics.EgressEvidenceRunReport{Status: "unverified"}
+		out.CurrentRun = unrecordedEgressRun(true)
 	}
 	if active != nil && active.run != nil {
 		r := toMetricsEgressReport(activeGen, active.run.Session(), active.run.Report())
@@ -1552,6 +1552,16 @@ func (m *egressEvidenceManager) LastClosedReport() (egresswriter.Report, bool) {
 		return egresswriter.Report{}, false
 	}
 	return *m.lastClosed, true
+}
+
+// unrecordedEgressRun is the /stats entry for traffic with no evidence run:
+// either the writer couldn't start, or nothing is configured to record it.
+func unrecordedEgressRun(writerFailed bool) *metrics.EgressEvidenceRunReport {
+	reason := egressevidence.CoverageReasonCollectionDisabled
+	if writerFailed {
+		reason = egressevidence.CoverageReasonWriterUnavailable
+	}
+	return &metrics.EgressEvidenceRunReport{Status: egresswriter.StatusUnverified, Reasons: []string{string(reason)}}
 }
 
 func toMetricsEgressReport(gen uint64, session string, r egresswriter.Report) metrics.EgressEvidenceRunReport {

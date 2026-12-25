@@ -20,6 +20,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
 	"strings"
 	"testing"
@@ -27,6 +28,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -412,6 +414,9 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		if !ok || scopes[proxy.HTTPProxyEgressScope].CurrentRun == nil || scopes[proxy.HTTPProxyEgressScope].CurrentRun.Status != "unverified" {
 			t.Fatalf("expected unverified http_proxy scope under v3, got %+v (ok=%v)", scopes, ok)
 		}
+		if got := scopes[proxy.HTTPProxyEgressScope].CurrentRun.Reasons; !slices.Equal(got, []string{string(egressevidence.CoverageReasonCollectionDisabled)}) {
+			t.Fatalf("v3 reasons: %v", got)
+		}
 	})
 
 	t.Run("required_startup_fails_closed", func(t *testing.T) {
@@ -458,6 +463,9 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		scopes, ok := srv.metrics.EgressEvidenceScopeStatsSnapshot()
 		if !ok || scopes[proxy.HTTPProxyEgressScope].CurrentRun == nil || scopes[proxy.HTTPProxyEgressScope].CurrentRun.Status != "unverified" {
 			t.Fatalf("expected unverified http_proxy scope, got %+v (ok=%v)", scopes, ok)
+		}
+		if got := scopes[proxy.HTTPProxyEgressScope].CurrentRun.Reasons; !slices.Equal(got, []string{string(egressevidence.CoverageReasonWriterUnavailable)}) {
+			t.Fatalf("open failure reasons: %v", got)
 		}
 		before := srv.proxy.CurrentConfig().CanonicalPolicyHash()
 		reqCfg := srv.proxy.CurrentConfig().Clone()

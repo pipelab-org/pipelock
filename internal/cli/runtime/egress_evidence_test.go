@@ -18,6 +18,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -504,6 +505,9 @@ func TestServerEgressEvidencePublicationFailureRemovesStaleReport(t *testing.T) 
 	stats, ok := m.Stats()
 	if !ok || stats.LastClosedRun == nil || stats.LastClosedRun.Status != "unverified" {
 		t.Fatalf("stats after failed publication = (%+v, %v), want last_closed_run=unverified", stats, ok)
+	}
+	if !slices.Contains(stats.LastClosedRun.Reasons, egresswriter.ReasonPublishFailed) {
+		t.Fatalf("reasons after failed publication: %v", stats.LastClosedRun.Reasons)
 	}
 	// Even if a prior clean file remained readable (for example on a read-only
 	// mount where removal also fails), ReportFileMatchesStats detects the
