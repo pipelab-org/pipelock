@@ -677,6 +677,8 @@ Read the status before the counts:
 | Invalid | `invalid` | At least one run failed verification. Its findings are left out. | 1 |
 | No evidence | `no_evidence` | The directory has no signed egress runs. | 1 |
 
+The command also exits 1 if any run is signed by a key you didn't pass, even though its status is `unverified`. After a signing key change, repeat `--trusted-signer` for each key. Scripts should read the status as well as the exit code.
+
 An unverified report with no findings doesn't mean nothing was sent. A run counts as unverified if any check for its kind of traffic is off, so a configuration that leaves some checks off always reports `unverified` with the reason `collection_disabled`.
 
 A run that is still recording can't be verified yet. While Pipelock runs, `/stats` has the current run's status.
@@ -688,6 +690,7 @@ What the report can't tell you:
 - Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart.
 - It leaves out agent hook checks, responses, encrypted traffic Pipelock can't inspect, and traffic that doesn't go through Pipelock.
 - A check can only report secrets it recognizes.
+- It reads the legacy receipt format. It refuses a directory that uses `receipt_format: v3`.
 
 The report names destination hosts, so treat it as private. It never contains the secrets. If a hostname itself looked sensitive, the record left it out and the report shows it as withheld. Add `--details` for rule names and run IDs, or `--json` for scripts.
 

@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"slices"
@@ -22,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
 )
 
 const (
@@ -375,6 +377,18 @@ func TestAlteredEvidenceIsRefused(t *testing.T) {
 		{"report is not JSON", func(t *testing.T, f *fixtureRun, _ egresswriter.RunReport) {
 			writeFile(t, f.reportPath(), []byte("{"))
 		}, StatusInvalid, ReasonBadClosingReport},
+		{"report over the size limit", func(t *testing.T, f *fixtureRun, _ egresswriter.RunReport) {
+			writeFile(t, f.reportPath(), append(readFile(t, f.reportPath()), bytes.Repeat([]byte(" "), maxReportBytes)...))
+		}, StatusInvalid, ReasonBadClosingReport},
+		{"report replaced by a link", func(t *testing.T, f *fixtureRun, _ egresswriter.RunReport) {
+			moved := filepath.Join(t.TempDir(), "report.json")
+			if err := os.Rename(f.reportPath(), moved); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Symlink(moved, f.reportPath()); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+		}, StatusInvalid, ReasonBadClosingReport},
 		{"two reports for one run", func(t *testing.T, f *fixtureRun, _ egresswriter.RunReport) {
 			writeFile(t, filepath.Join(filepath.Dir(f.reportPath()), "copy-"+egresswriter.ReportFileSuffix), readFile(t, f.reportPath()))
 		}, StatusInvalid, ReasonBadClosingReport},
@@ -418,27 +432,7 @@ func TestRenamedCopyIsRefused(t *testing.T) {
 	f.record(sentOriginal())
 	f.closeRun()
 	other := egresswriter.SessionHTTPProxy + ".run." + strings.Repeat("b", 32)
-	var out bytes.Buffer
-	prev := recorder.GenesisHash
-	for _, line := range bytes.Split(bytes.TrimSpace(readFile(t, f.path())), []byte("\n")) {
-		entry, err := recorder.ParseEntryLine(line)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if entry.Type == "checkpoint" {
-			continue
-		}
-		entry.SessionID, entry.PrevHash = other, prev
-		entry.Detail = entry.RawDetail
-		entry.Hash = recorder.ComputeHash(entry)
-		prev = entry.Hash
-		raw, err := json.Marshal(entry)
-		if err != nil {
-			t.Fatal(err)
-		}
-		out.Write(append(raw, '\n'))
-	}
-	writeFile(t, strings.Replace(f.path(), f.session, other, 1), out.Bytes())
+	rewriteRecords(t, f.path(), strings.Replace(f.path(), f.session, other, 1), other, func(detail []byte) []byte { return detail })
 	r := build(t, dir, key)
 	wantStatus(t, r, StatusInvalid, ReasonRecordsReused)
 	if r.Runs.Invalid != 2 || len(r.Destinations) != 0 {
@@ -517,15 +511,60 @@ func checkpointOnly(t *testing.T, session string) []byte {
 	return append(raw, '\n')
 }
 
-func TestRunsBesideV3Stream(t *testing.T) {
+// A v3 directory needs the v3 verifier. Its findings must not be reported as
+// absent, even beside readable egress runs.
+func TestBuildRefusesReceiptV3(t *testing.T) {
+	dir, key := t.TempDir(), newKey(t)
+	openRun(t, dir, key).closeRun()
+	wantStatus(t, build(t, dir, key), StatusCheckedNoFindings)
+	testreceipt.V3(t, dir, false)
+	_, err := Build(Options{Dir: dir, Keys: []ed25519.PublicKey{key.Public().(ed25519.PublicKey)}})
+	if !errors.Is(err, recorder.ErrLegacyEvidenceFormat) {
+		t.Fatalf("v3 directory: %v", err)
+	}
+}
+
+// The check list named by a record is only trusted once its signature is.
+func TestForgedCheckListIsInvalid(t *testing.T) {
 	dir, key := t.TempDir(), newKey(t)
 	f := openRun(t, dir, key)
-	f = openRunWith(t, dir, filepath.Join(dir, egresswriter.ReportDirName, egresswriter.RecorderDirName), key, f.reg, egresswriter.SessionHTTPProxy)
 	f.record(sentOriginal())
-	r := build(t, dir, key)
-	if r.Runs.Total != 2 || r.Totals.Findings != 1 {
-		t.Fatalf("nested runs not read: %+v", r.Runs)
+	doc := f.closeRun()
+	forged := "sha256:" + strings.Repeat("d", 64)
+	rewriteRecords(t, f.path(), f.path(), f.session, func(detail []byte) []byte {
+		return bytes.ReplaceAll(detail, []byte(doc.RegistryHash), []byte(forged))
+	})
+	doc.RegistryHash = forged
+	f.writeReport(doc)
+	wantStatus(t, build(t, dir, key), StatusInvalid, ReasonVerifyFailed)
+}
+
+// rewriteRecords copies a run's records with edited details, repairing the
+// unkeyed entry hashes the way anyone with write access could.
+func rewriteRecords(t *testing.T, from, to, session string, edit func([]byte) []byte) {
+	t.Helper()
+	var out bytes.Buffer
+	prev := recorder.GenesisHash
+	for _, line := range bytes.Split(bytes.TrimSpace(readFile(t, from)), []byte("\n")) {
+		entry, err := recorder.ParseEntryLine(line)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if entry.Type == "checkpoint" {
+			continue
+		}
+		entry.SessionID, entry.PrevHash = session, prev
+		entry.RawDetail = edit(entry.RawDetail)
+		entry.Detail = entry.RawDetail
+		entry.Hash = recorder.ComputeHash(entry)
+		prev = entry.Hash
+		raw, err := json.Marshal(entry)
+		if err != nil {
+			t.Fatal(err)
+		}
+		out.Write(append(raw, '\n'))
 	}
+	writeFile(t, to, out.Bytes())
 }
 
 // A long run spans several record files. All of them count, and losing any one

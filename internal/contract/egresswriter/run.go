@@ -477,6 +477,11 @@ func (r *Run) Report() Report {
 	out := Report{Start: r.start, End: r.end, Status: StatusUnverified}
 	busy := r.active != 0
 	r.mu.Unlock()
+	if busy && !out.End.IsZero() {
+		// Seal interrupts a run that still has a record in progress.
+		out.Reasons = []string{ReasonInterrupted}
+		return out
+	}
 	if busy || !out.End.After(out.Start) {
 		out.Reasons = []string{ReasonRunOpen}
 		return out

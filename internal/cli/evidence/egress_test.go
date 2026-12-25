@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressreport"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 func runEgressCommand(t *testing.T, args ...string) (string, error) {
@@ -65,6 +67,47 @@ func TestEgressCommandAbsentAndInvalidEvidence(t *testing.T) {
 	}
 	if report.RunList != nil || report.Details != nil {
 		t.Fatal("run IDs or rules shown without --details")
+	}
+}
+
+// Records signed by someone else are evidence this key can't vouch for, so a
+// script must not see success. Ordinary unverified runs still exit zero.
+func TestEgressExitCodes(t *testing.T) {
+	for _, tc := range []struct {
+		status, reason string
+		fails          bool
+	}{
+		{egressreport.StatusCheckedNoFindings, "", false},
+		{egressreport.StatusFindings, "", false},
+		{egressreport.StatusUnverified, egresswriter.ReasonRunOpen, false},
+		{egressreport.StatusUnverified, egressreport.ReasonUntrustedSigner, true},
+		{egressreport.StatusInvalid, egressreport.ReasonVerifyFailed, true},
+		{egressreport.StatusNoEvidence, "", true},
+	} {
+		r := &egressreport.Report{Status: tc.status, Runs: egressreport.RunCounts{Reasons: map[string]int{}}}
+		if tc.reason != "" {
+			r.Runs.Reasons[tc.reason] = 1
+		}
+		if err := egressVerdict(r); (err != nil) != tc.fails {
+			t.Errorf("%s %s: %v", tc.status, tc.reason, err)
+		}
+	}
+}
+
+// A busy day leaves thousands of runs. The report has to read them all.
+func TestEgressCommandReadsLargeDirectory(t *testing.T) {
+	dir := t.TempDir()
+	const runs = recorder.MaxEvidenceReadDirectoryEntries + 1
+	for i := range runs {
+		name := fmt.Sprintf("%s%s.run.%032x%s", recorder.RunWriterLockPrefix, egresswriter.SessionHTTPProxy, i, recorder.RunWriterLockSuffix)
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", egressTestSigner(t), "--json")
+	var report egressreport.Report
+	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Runs.Total != runs || report.Status != egressreport.StatusUnverified {
+		t.Fatalf("err=%v runs=%d status=%q", err, report.Runs.Total, report.Status)
 	}
 }
 

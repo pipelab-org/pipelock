@@ -20,6 +20,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressreport"
+	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signingflag"
 )
 
@@ -51,7 +53,11 @@ inspect, or traffic that doesn't go through Pipelock.
 The output names destination hosts, so treat it as private. It never contains
 the secrets themselves. --details adds rule names and run IDs.
 
-The command fails if evidence doesn't verify or if there is none to read.`,
+The command fails if there is no evidence, if any of it fails verification, or
+if any of it is signed by a key you didn't trust. It doesn't fail for other
+UNVERIFIED reasons, such as a run that is still recording. After a signing key
+change, repeat --trusted-signer for each key. A directory in the v3 receipt
+format is refused.`,
 		Example: `  pipelock evidence egress --receipt-dir ./recorder \
     --trusted-signer file=./keys/flight-recorder-signing.key.pub`,
 		Args: cobra.NoArgs,
@@ -91,6 +97,15 @@ func runEgress(w io.Writer, opts egressOptions) error {
 		keys = append(keys, key)
 	}
 	report, err := egressreport.Build(egressreport.Options{Dir: dir, Keys: keys, Details: opts.details})
+	if errors.Is(err, recorder.ErrLegacyEvidenceFormat) || (err == nil && report.Status == egressreport.StatusNoEvidence) {
+		// Name the v3 verifier instead of reporting v3 evidence as absent.
+		// This check caps how many files it reads, so it only explains a
+		// result Build already reached and never blocks a large directory.
+		refusal := receiptinput.RefuseTree(dir, "evidence egress", "the egress report")
+		if errors.Is(refusal, receiptinput.ErrUnsupported) {
+			return refusal
+		}
+	}
 	if err != nil {
 		return fmt.Errorf("egress report: %w", err)
 	}
@@ -104,11 +119,19 @@ func runEgress(w io.Writer, opts egressOptions) error {
 	if err != nil {
 		return err
 	}
-	switch report.Status {
-	case egressreport.StatusInvalid:
+	return egressVerdict(report)
+}
+
+// egressVerdict fails when evidence is absent or doesn't verify against the
+// trusted keys. Other unverified runs are ordinary, so they don't fail.
+func egressVerdict(report *egressreport.Report) error {
+	switch {
+	case report.Status == egressreport.StatusInvalid:
 		return errors.New("some egress evidence failed verification; don't rely on this report")
-	case egressreport.StatusNoEvidence:
+	case report.Status == egressreport.StatusNoEvidence:
 		return errors.New("no signed egress evidence found")
+	case report.Runs.Reasons[egressreport.ReasonUntrustedSigner] > 0:
+		return errors.New("some egress evidence is signed by a key that isn't trusted; add its public key with --trusted-signer")
 	}
 	return nil
 }

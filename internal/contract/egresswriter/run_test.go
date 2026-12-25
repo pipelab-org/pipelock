@@ -98,6 +98,22 @@ func TestRunReport(t *testing.T) {
 	}
 }
 
+// A run sealed while a request is still being recorded has ended. It isn't open.
+func TestReportSealedWhileBusyIsInterrupted(t *testing.T) {
+	r, _ := sampleRun(t, true)
+	if got := r.Report().Reasons; !slices.Equal(got, []string{ReasonRunOpen}) {
+		t.Fatalf("open run: %v", got)
+	}
+	r.mu.Lock()
+	r.active++
+	r.mu.Unlock()
+	defer r.leave()
+	r.Seal()
+	if got := r.Report(); got.Status != StatusUnverified || !slices.Equal(got.Reasons, []string{ReasonInterrupted}) {
+		t.Fatalf("sealed while busy: %+v", got)
+	}
+}
+
 func TestRunConfirmation(t *testing.T) {
 	for _, required := range []bool{true, false} {
 		r, d := sampleRun(t, required)

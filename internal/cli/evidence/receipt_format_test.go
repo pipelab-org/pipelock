@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/sha256"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -37,6 +38,7 @@ func TestEvidenceCommandsRefuseReceiptV3(t *testing.T) {
 			{"view", "the evidence scorecard", runView(cmd, viewOptions{receiptDir: dir, outFile: output})},
 			{"serve", "the evidence scorecard", runServe(cmd, serveOptions{receiptDir: dir})},
 			{"doctor", "the evidence doctor", doctorErr},
+			{"egress", "the egress report", runEgress(io.Discard, egressOptions{receiptDir: dir, trustedSigners: []string{egressTestSigner(t)}})},
 			{"expire", "the legacy evidence reader", runExpire(cmd, expireOptions{receiptDir: dir}, false)},
 			{"repair-group-transition", "the legacy evidence reader", repair.Execute()},
 			{"compact", "the legacy evidence reader", runCompact(cmd, compactOptions{receiptDir: dir, sessionID: session})},

@@ -200,10 +200,7 @@ func Build(o Options) (*Report, error) {
 	for _, key := range o.Keys {
 		b.keys[receipt.SignerKeyID(key)] = key
 	}
-	if err := b.readDir(root, true); err != nil {
-		return nil, err
-	}
-	if err := b.readDir(filepath.Join(root, egresswriter.ReportDirName, egresswriter.RecorderDirName), false); err != nil {
+	if err := b.readDir(root); err != nil {
 		return nil, err
 	}
 	b.addReportOnlyRuns()
@@ -269,7 +266,7 @@ func (c *closingReport) closed() bool { return !c.Report.End.IsZero() }
 // report becomes an invalid run so that it can't disappear from the result.
 func readClosingReports(dir string) (map[string]*closingReport, []Run, error) {
 	out := make(map[string]*closingReport)
-	location := recorder.EvidenceLocation{Root: dir, Dir: dir, ReadMode: recorder.MixedReceiptProfiles}
+	location := recorder.EvidenceLocation{Root: dir, Dir: dir}
 	entries, err := recorder.ReadEvidenceLocationEntries(location)
 	if errors.Is(err, os.ErrNotExist) {
 		return out, nil, nil
@@ -307,11 +304,19 @@ func readClosingReports(dir string) (map[string]*closingReport, []Run, error) {
 }
 
 func readClosingReport(path string) (egresswriter.RunReport, error) {
-	raw, err := recorder.ReadEvidenceFileBounded(path, maxReportBytes)
-	if err != nil {
-		return egresswriter.RunReport{}, err
-	}
 	var doc egresswriter.RunReport
+	file, _, err := recorder.OpenEvidenceFile(path)
+	if err != nil {
+		return doc, err
+	}
+	defer func() { _ = file.Close() }()
+	raw, err := io.ReadAll(io.LimitReader(file, maxReportBytes+1))
+	if err != nil {
+		return doc, err
+	}
+	if len(raw) > maxReportBytes {
+		return doc, errors.New("closing report is too large")
+	}
 	decoder := json.NewDecoder(bytes.NewReader(raw))
 	if err := decoder.Decode(&doc); err != nil {
 		return doc, fmt.Errorf("decode closing report: %w", err)
@@ -350,14 +355,11 @@ func surfaceOf(session string) string {
 	return ""
 }
 
-func (b *builder) readDir(dir string, required bool) error {
-	// Other receipts can share the directory, in either receipt format. Only
-	// egress sessions are selected and each one is verified below.
-	location := recorder.EvidenceLocation{Root: dir, Dir: dir, ReadMode: recorder.MixedReceiptProfiles}
+func (b *builder) readDir(dir string) error {
+	// Other legacy receipts can share the directory. Only egress sessions are
+	// selected and each one is verified below. The listing refuses v3.
+	location := recorder.EvidenceLocation{Root: dir, Dir: dir}
 	entries, err := recorder.ReadEvidenceLocationEntries(location)
-	if errors.Is(err, os.ErrNotExist) && !required {
-		return nil
-	}
 	if err != nil {
 		return fmt.Errorf("read evidence directory: %w", err)
 	}
@@ -503,6 +505,11 @@ func (b *builder) verifyRecords(location recorder.EvidenceLocation, run *Run, cl
 	key, ok := b.keys[first.Signature.SignerKeyID]
 	if !ok {
 		return none, &runFailure{StatusUnverified, ReasonUntrustedSigner}
+	}
+	// Check the signature before believing the check list the record names, or
+	// an edited name would pass for a different Pipelock version.
+	if receipt.VerifyWithKey(first, key, first.Signature.SignerKeyID) != nil {
+		return none, invalidRecords()
 	}
 	registry, ok := b.known[run.surface][payload.RegistryHash]
 	if !ok {
