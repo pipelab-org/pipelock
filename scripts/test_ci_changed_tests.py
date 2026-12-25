@@ -2534,6 +2534,8 @@ class ImpactedTestsTest(unittest.TestCase):
             self.assertIn("TestHung", out.getvalue())
 
         # Case 2: RFC3339 nanosecond timestamps show TestHung ran 325s while TestPaused stayed paused.
+        ts_now = [0.0]
+
         def run_hung_timestamps(command, stream, root, remaining):
             for event in (
                 {"Action": "run", "Test": "TestPaused", "Time": "2026-01-01T00:00:00.123456789Z"},
@@ -2543,6 +2545,7 @@ class ImpactedTestsTest(unittest.TestCase):
             ):
                 stream.write(json.dumps({"Package": pkg, **event}) + "\n")
             stream.flush()
+            ts_now[0] += 330.0
             raise planner.MeasurementDeadline("changed-test measurement timeout")
 
         with tempfile.TemporaryDirectory() as directory:
@@ -2554,7 +2557,7 @@ class ImpactedTestsTest(unittest.TestCase):
                  redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
                 status = planner.measure_changed_tests(
                     direct, "", Path(directory) / "changed.json", "base-sha",
-                    clock=lambda: 0.0,
+                    clock=lambda: ts_now[0],
                     max_test_seconds=300.0,
                     warn_test_seconds=180.0,
                 )
@@ -2586,6 +2589,197 @@ class ImpactedTestsTest(unittest.TestCase):
                 )
             self.assertEqual(status, 0)
             self.assertNotIn("Test over its time ceiling", out.getvalue())
+
+        # Case 4 (R7 F1): parallel subtest wait (`cont` on Parent/child) is excluded from parent elapsed.
+        child_now = [0.0]
+
+        def run_parallel_child_wait(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestHung", "Time": "2026-01-01T00:00:00.000000000Z"},
+                {"Action": "run", "Test": "TestHung/child", "Time": "2026-01-01T00:00:00.010000000Z"},
+                {"Action": "pause", "Test": "TestHung/child", "Time": "2026-01-01T00:00:00.020000000Z"},
+                {"Action": "cont", "Test": "TestHung/child", "Time": "2026-01-01T00:00:00.030000000Z"},
+                {"Action": "output", "Test": "TestHung/child", "Time": "2026-01-01T00:05:30.000000000Z", "Output": "child running\n"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            child_now[0] += 335.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_parallel_child_wait), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: child_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertNotIn("Test over its time ceiling", out.getvalue())
+
+        # Case 5 (R7 F3): monotonic process lifetime bounds wall-clock jumps in stream timestamps.
+        jump_now = [0.0]
+
+        def run_clock_jump(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestHung", "Time": "2026-01-01T00:00:00.000000000Z"},
+                {"Action": "output", "Test": "TestHung", "Time": "2026-01-01T00:05:24.000000000Z", "Output": "clock jumped\n"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            jump_now[0] += 20.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_clock_jump), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: jump_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertNotIn("Test over its time ceiling", out.getvalue())
+
+    def test_direct_head_failure_and_new_test_deadline_still_emit_timing_annotations(self):
+        pkg = "example.test/internal/mcp"
+        direct_edited = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestNearCeiling", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestBroken", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestNearCeiling": 100.0, "TestBroken": 10.0}},
+            "names": {tree: (["TestNearCeiling", "TestBroken"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_edited(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestNearCeiling", "TestBroken"]}
+
+        # Nonzero exit still emits early warning for completed 210s test before raising.
+        def run_nonzero(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+                {"Action": "fail", "Elapsed": 211.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_nonzero), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+            self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Exit-0 missing package terminal still emits ceiling annotation for completed 325s test.
+        def run_missing_pkg_terminal(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 325.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "pass", "Test": "TestBroken", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_missing_pkg_terminal), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Deadline after flushed failure still emits early warning before raising.
+        def run_flushed_fail_then_deadline(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_flushed_fail_then_deadline), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+
+        # New-test deadline still emits ceiling annotation for started >300s test before propagating.
+        direct_new = [{"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestNewSlow", "new": True}]
+        new_now = [0.0]
+
+        def resolve_new(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestNewSlow"]}
+
+        def run_new_deadline(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestNewSlow"}) + "\n")
+            stream.flush()
+            new_now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_new), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_new_deadline), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(planner.MeasurementDeadline):
+                    planner.measure_changed_tests(
+                        direct_new, "", Path(directory) / "changed.json", "base-sha",
+                        clock=lambda: new_now[0],
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("TestNewSlow", out.getvalue())
 
     def test_impacted_failure_deadline_and_skip_paths_enforce_duration_checks(self):
         pkg = "example.test/internal/mcp"
