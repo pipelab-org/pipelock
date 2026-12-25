@@ -10,6 +10,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -134,6 +135,27 @@ func TestEgressCommandRefusesNestedV3AndReadsPastRefusalCap(t *testing.T) {
 	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Runs.Total != runs || report.Status != egressreport.StatusUnverified {
 		t.Fatalf("over refusal cap: err=%v runs=%d status=%q", err, report.Runs.Total, report.Status)
 	}
+}
+
+// Pipelock adds one directory under ael for every session. A busy recorder must
+// be checked in full without a warning on every report.
+func TestEgressCommandChecksEverySessionDirectory(t *testing.T) {
+	dir := t.TempDir()
+	writeEgressLocks(t, dir, 1)
+	var last string
+	for i := range recorder.MaxEvidenceReadDirectoryEntries + 1 {
+		last = filepath.Join(dir, aelDirName, fmt.Sprintf("%032x", i), "recorders")
+		if err := os.MkdirAll(last, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	opts := egressOptions{receiptDir: dir, trustedSigners: []string{egressTestSigner(t)}}
+	var warnings bytes.Buffer
+	if err := runEgress(io.Discard, &warnings, opts); err != nil || warnings.Len() != 0 {
+		t.Fatalf("err=%v warnings=%q", err, warnings.String())
+	}
+	testreceipt.V3(t, last, false)
+	testreceipt.RequiresV3Refusal(t, runEgress(io.Discard, &warnings, opts), "evidence egress", "the egress report")
 }
 
 func writeEgressLocks(t *testing.T, dir string, count int) {

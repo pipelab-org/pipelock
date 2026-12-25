@@ -27,6 +27,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/signingflag"
 )
 
+// aelDirName holds one agent evidence log directory per recorder session.
+const aelDirName = "ael"
+
 type egressOptions struct {
 	receiptDir     string
 	trustedSigners []string
@@ -120,10 +123,10 @@ func runEgress(w, warnings io.Writer, opts egressOptions) error {
 
 // refuseEgressV3 refuses v3 evidence anywhere under dir. Build has already
 // screened every name in dir and its closing-report directory, however many
-// there are, so only the directories below them need a walk. The walk has an
-// entry cap, and starting it below the busy directories keeps a large legacy
-// recorder readable. A subdirectory it can't finish is named, not skipped
-// silently.
+// there are, so only the directories below them need a walk. The walk is
+// capped, so it starts below the directories that gain an entry per session.
+// That keeps a busy legacy recorder readable. A subdirectory it can't finish
+// is named, not skipped silently.
 func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
 	refuse := func(path string) error {
 		return receiptinput.RefuseTree(path, "evidence egress", "the egress report")
@@ -136,8 +139,12 @@ func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
 		}
 		return nil
 	}
-	reports := filepath.Join(dir, egresswriter.ReportDirName)
-	for _, parent := range []string{dir, reports} {
+	reports, ael := filepath.Join(dir, egresswriter.ReportDirName), filepath.Join(dir, aelDirName)
+	// Files placed directly in ael. Its session directories are walked below.
+	if err := refuse(ael); errors.Is(err, receiptinput.ErrUnsupported) {
+		return err
+	}
+	for _, parent := range []string{dir, reports, ael} {
 		entries, err := os.ReadDir(parent)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -147,7 +154,7 @@ func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
 		}
 		for _, entry := range entries {
 			path := filepath.Join(parent, entry.Name())
-			if !entry.IsDir() || path == reports {
+			if !entry.IsDir() || path == reports || path == ael {
 				continue
 			}
 			switch err := refuse(path); {
