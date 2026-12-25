@@ -4,9 +4,16 @@
 package runtime
 
 import (
+	"context"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestCgroupMemory(t *testing.T) {
@@ -126,5 +133,52 @@ func TestMemoryLimitChosen(t *testing.T) {
 		if got := memoryLimitChosen(); got != want {
 			t.Errorf("GOMEMLIMIT=%q: got %v, want %v", value, got, want)
 		}
+	}
+}
+
+// A refused start prints only its error, so a script or a person reading the
+// output sees why. An accepted start also reports the memory limit. The limit is
+// process-wide, so each start runs in a child process.
+func TestRunCmdReportsMemoryLimitOnceAccepted(t *testing.T) {
+	const (
+		configEnv = "PIPELOCK_TEST_MEMORY_LINE_CONFIG"
+		listenEnv = "PIPELOCK_TEST_MEMORY_LINE_LISTEN"
+	)
+	if path := os.Getenv(configEnv); path != "" {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		cmd := RunCmd()
+		cmd.SetArgs([]string{"--config", path, "--listen", os.Getenv(listenEnv)})
+		_ = cmd.ExecuteContext(ctx)
+		return
+	}
+	for name, tc := range map[string]struct {
+		config string
+		limit  bool
+		says   string
+	}{
+		"accepted": {config: "mode: balanced\n", limit: true},
+		"refused":  {config: "mode: no-such-mode\n", says: "no-such-mode"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(tc.config), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Minute))
+			defer cancel()
+			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunCmdReportsMemoryLimitOnceAccepted$") // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
+			child.Env = append(os.Environ(), configEnv+"="+path, listenEnv+"="+testport.Addr(t), "GOMEMLIMIT=4GiB", "HOME="+filepath.Dir(path))
+			out, err := child.CombinedOutput()
+			if err != nil {
+				t.Fatalf("%v\n%s", err, out)
+			}
+			if got := strings.Contains(string(out), "Go memory limit: 4294967296 bytes (GOMEMLIMIT)"); got != tc.limit {
+				t.Errorf("memory limit reported: %v, want %v\n%s", got, tc.limit, out)
+			}
+			if !strings.Contains(string(out), tc.says) {
+				t.Errorf("output does not say %q\n%s", tc.says, out)
+			}
+		})
 	}
 }
