@@ -279,6 +279,33 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 	return append(out, extra...), links.notes
 }
 
+// resolvesToPlainFile reports whether value names at least one existing local
+// file, and every existing file it may name is a regular file with no other hard
+// link. An exemption from a name match needs this positive answer: expandNoted
+// leaves a value it cannot resolve unchanged, which looks the same as a value
+// that resolves to nothing protected. It is false on a nil receiver.
+func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
+	if l == nil {
+		return false
+	}
+	found := false
+	for _, spelling := range withPathSpellings([]string{value}, true) {
+		for _, path := range l.paths(spelling, func(string) bool { return false }) {
+			for _, resolved := range resolveLocalPathViews(path) {
+				info, err := os.Lstat(resolved)
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if err != nil || !info.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(info) {
+					return false
+				}
+				found = true
+			}
+		}
+	}
+	return found
+}
+
 // paths returns the absolute spellings value may name, or none when it is not
 // shaped like a filesystem path (command text, URLs, multi-line content). The
 // spellings are not cleaned: `..` after a symlinked directory means something

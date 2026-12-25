@@ -13,6 +13,9 @@ import (
 // mayHaveOtherLinks reports whether the file may be reachable under more than
 // one name. A link count of one means the name just resolved is the only one,
 // so no other directory entry can be the same file.
+// linkCountKnown reports whether file metadata carries a hard link count here.
+const linkCountKnown = true
+
 func mayHaveOtherLinks(info os.FileInfo) bool {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {

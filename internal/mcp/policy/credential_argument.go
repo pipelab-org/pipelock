@@ -52,8 +52,9 @@ var shippedCredentialWriteRuleShapes = func() map[string]config.ToolPolicyRule {
 // text remains blocked.
 //
 // The dotenv-template exemption applies only to single-path structured file-read
-// tools when local path identity is enabled, so symlinks to protected files are
-// resolved and remain blocked.
+// tools, and only when local path identity found the submitted path to be an
+// ordinary file (see resolvesToPlainFile). A path that was not resolved could be
+// a link to a protected file, so it stays blocked.
 //
 // Recognize only the two shipped argument patterns (the hostile preset adds
 // Kubernetes and Docker locations). A custom pattern, scoped rule, or patch rule
@@ -99,7 +100,8 @@ func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []strin
 			return true, incomplete, true
 		}
 	}
-	maskTemplate := pathValues && fileRead && pc.localPaths != nil
+	maskTemplate := pathValues && fileRead && maskDotenvTemplateBase(args[0]) != args[0] &&
+		pc.localPaths.resolvesToPlainFile(args[0])
 	argViews, _ := pc.localPaths.expandNoted(args, pathValues)
 	for _, candidate := range argViews {
 		if maskTemplate {

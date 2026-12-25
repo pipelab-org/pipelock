@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -17,6 +18,14 @@ import (
 func TestDotenvTemplateReadPolicy(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+
+	for _, name := range []string{
+		".env.example", ".env.sample", ".env.template", ".env.dist", "app/config/.env.sample", "app/config/.env.template",
+		// These exist so the name boundary, not a missing file, keeps them blocked.
+		".env.local.example", "prod.env.example", "x .env.example", ".env.example backup", "nested/.env/.env.example",
+	} {
+		writeDotenvFixture(t, filepath.Join(root, filepath.FromSlash(name)))
+	}
 
 	cfg := config.MCPToolPolicy{
 		Enabled: true,
@@ -59,7 +68,7 @@ func TestDotenvTemplateReadPolicy(t *testing.T) {
 		{"read .env.local.example", readTool, map[string]any{"path": ".env.local.example"}, true},
 		{"read prod.env.example", readTool, map[string]any{"path": "prod.env.example"}, true},
 		{"read mixed case template", readTool, map[string]any{"path": ".EnV.ExAmPlE"}, true},
-		{"read directory named .env", readTool, map[string]any{"path": "/tmp/.env/.env.example"}, true},
+		{"read directory named .env", readTool, map[string]any{"path": "nested/.env/.env.example"}, true},
 		{"read traversal out of template", readTool, map[string]any{"path": ".env.example/../.env"}, true},
 		{"read windows traversal", readTool, map[string]any{"path": `C:\project\.env.example\..\.env`}, true},
 		{"read trailing slash", readTool, map[string]any{"path": ".env.example/"}, true},
@@ -107,7 +116,81 @@ func TestDotenvTemplateReadPolicy(t *testing.T) {
 	}
 }
 
+func writeDotenvFixture(t *testing.T, path string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("KEY=\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// The exemption needs a path Pipelock resolved to an ordinary file. A spelling
+// it cannot resolve may still open a link to a protected file on the server.
+func TestDotenvTemplateRequiresResolvedPlainFile(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links and newline names require unix")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", t.TempDir())
+	secret := filepath.Join(root, ".env")
+	writeDotenvFixture(t, secret)
+	plain := filepath.Join(root, "plain", ".env.example")
+	writeDotenvFixture(t, plain)
+	for _, dir := range []string{"sym", "new\nline", "hard", "dir/.env.example"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, dir := range []string{"sym", "new\nline"} {
+		if err := os.Symlink(secret, filepath.Join(root, dir, ".env.example")); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.Link(secret, filepath.Join(root, "hard", ".env.example")); err != nil {
+		t.Fatal(err)
+	}
+	pc := New(config.MCPToolPolicy{Enabled: true, Rules: DefaultToolPolicyRules()})
+	pc.EnableLocalPathIdentity(root)
+
+	for _, tc := range []struct {
+		name, path string
+		wantMatch  bool
+	}{
+		{"absolute", plain, false},
+		{"relative", "plain/.env.example", false},
+		{"file URI", "file://" + plain, false},
+		{"symlink", root + "/sym/.env.example", true},
+		{"file URI symlink", "file://" + root + "/sym/.env.example", true},
+		{"symlink past the length limit", root + "/sym/" + strings.Repeat("./", localPathMaxLen/2) + ".env.example", true},
+		{"symlink after a leading space", " " + root + "/sym/.env.example", true},
+		{"symlink under a newline name", root + "/new\nline/.env.example", true},
+		{"glob over a symlink", root + "/s*/.env.example", true},
+		{"unexpanded variable", "$ROOT/sym/.env.example", true},
+		{"hard link", root + "/hard/.env.example", true},
+		{"directory", root + "/dir/.env.example", true},
+		{"file only the server can find", "elsewhere/.env.example", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": tc.path}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := pc.CheckRequest(req)
+			if got := slices.Contains(v.Rules, "Credential File Access"); got != tc.wantMatch {
+				t.Errorf("credential match=%v (rules=%v), want %v", got, v.Rules, tc.wantMatch)
+			}
+		})
+	}
+}
+
 func TestDotenvTemplateRequiresLocalPathIdentity(t *testing.T) {
+	template := filepath.Join(t.TempDir(), ".env.example")
+	writeDotenvFixture(t, template)
 	cfg := config.MCPToolPolicy{
 		Enabled: true,
 		Rules:   DefaultToolPolicyRules(),
@@ -116,7 +199,7 @@ func TestDotenvTemplateRequiresLocalPathIdentity(t *testing.T) {
 	pc := New(cfg)
 	req, err := json.Marshal(map[string]any{
 		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
-		"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": ".env.example"}},
+		"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": template}},
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -191,6 +274,7 @@ func TestDotenvTemplateSymlinkToProtectedFileBlocked(t *testing.T) {
 func TestDotenvTemplateCustomRuleUnaffected(t *testing.T) {
 	root := t.TempDir()
 	t.Setenv("HOME", root)
+	writeDotenvFixture(t, filepath.Join(root, ".env.example"))
 
 	pc := New(config.MCPToolPolicy{
 		Enabled: true,

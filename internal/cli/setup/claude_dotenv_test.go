@@ -24,6 +24,16 @@ func TestDotenvCredentialPolicySurfaces(t *testing.T) {
 	if err != nil || len(presets) == 0 {
 		t.Fatalf("presets: %v", err)
 	}
+	for _, dir := range []string{"", "app"} {
+		if err := os.MkdirAll(filepath.Join(root, dir), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{".env.example", ".env.sample", ".env.template", ".env.dist"} {
+			if err := os.WriteFile(filepath.Join(root, dir, name), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
 	const (
 		bash           = "Bash"
 		read           = "Read"
@@ -55,6 +65,7 @@ func TestDotenvCredentialPolicySurfaces(t *testing.T) {
 		{"grep import.meta.env", grep, map[string]any{"pattern": "import.meta.env", "path": "src"}, false},
 
 		// Protected reads and path tricks stay blocked.
+		{"read missing template", read, map[string]any{field: "missing/.env.example"}, true},
 		{"read real dotenv", read, map[string]any{field: dotenv}, true},
 		{"read local dotenv", read, map[string]any{field: ".env.local"}, true},
 		{"read suffix variant", read, map[string]any{field: ".env.local.example"}, true},
