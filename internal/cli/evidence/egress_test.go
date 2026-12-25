@@ -247,6 +247,57 @@ func TestEgressCommandUnreadableSessionIndexFile(t *testing.T) {
 	}
 }
 
+// An ael directory that can't be listed is unchecked, like any subdirectory.
+func TestEgressCommandUnreadableSessionIndex(t *testing.T) {
+	dir := t.TempDir()
+	signer := writeClosedEgressRun(t, dir)
+	index := filepath.Join(dir, aelDirName)
+	if err := os.Mkdir(index, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.ReadDir(index); err == nil {
+		t.Skip("this user can read directories without permission")
+	}
+	out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", signer, "--json")
+	var report egressreport.Report
+	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Status != egressreport.StatusUnverified {
+		t.Fatalf("err=%v status=%q", err, report.Status)
+	}
+}
+
+// A symlink isn't followed, so the subdirectory holding one is unchecked at any
+// depth.
+func TestEgressCommandNestedSymlinkIsUnverified(t *testing.T) {
+	for _, parent := range []string{"archive", filepath.Join("archive", "deep"), filepath.Join(aelDirName, "session")} {
+		t.Run(parent, func(t *testing.T) {
+			dir, outside := t.TempDir(), t.TempDir()
+			signer := writeClosedEgressRun(t, dir)
+			testreceipt.V3(t, outside, false)
+			if err := os.MkdirAll(filepath.Join(dir, parent), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			status := func() string {
+				t.Helper()
+				out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", signer, "--json")
+				var report egressreport.Report
+				if err != nil || json.Unmarshal([]byte(out), &report) != nil {
+					t.Fatalf("err=%v output=%s", err, out)
+				}
+				return report.Status
+			}
+			if got := status(); got != egressreport.StatusCheckedNoFindings {
+				t.Fatalf("without a link: %q", got)
+			}
+			if err := os.Symlink(outside, filepath.Join(dir, parent, "link")); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			if got := status(); got != egressreport.StatusUnverified {
+				t.Fatalf("with a link: %q", got)
+			}
+		})
+	}
+}
+
 // A walk that loses a directory partway hasn't seen the rest of the tree. Only
 // a tree that is gone altogether has nothing left to check.
 func TestUnfinishedEgressWalk(t *testing.T) {

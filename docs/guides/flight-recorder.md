@@ -651,10 +651,10 @@ Raw escrow is off by default. Enable it only if you need forensic replay capabil
 With the recorder on and a signing key configured, Pipelock signs a record each time a check on outgoing traffic finds something that looks like a secret. `pipelock evidence egress` verifies those records and adds them up by destination:
 
 ```bash
-pipelock evidence egress --receipt-dir ./recorder --trusted-signer file=./keys/flight-recorder-signing.key.pub
+pipelock evidence egress --receipt-dir /var/lib/pipelock/evidence --trusted-signer file=/etc/pipelock/keys/flight-recorder-signing.key.pub
 ```
 
-It works offline, changes nothing, and needs no license.
+Use your own recorder directory and public key if they are somewhere else. It works offline, changes nothing, and needs no license.
 
 | Column | Meaning |
 |---|---|
@@ -689,10 +689,10 @@ What the report can't tell you:
 - Whether every check was on comes from a closing report that Pipelock writes beside the records. That file isn't signed. The command compares it with the signed records and refuses a mismatch, but someone who can write to the directory could delete a run's records and forge a closing report that says it found nothing. Keep the directory writable only by Pipelock.
 - A run with no findings has no signed records, so there is no signature for `--trusted-signer` to check. Its clean result rests on the closing report alone.
 - Run IDs aren't part of the signature. Someone who can write to the directory could move signed records under another run's name. The destinations and outcomes they show are still signed.
-- Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart.
+- Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart. An MCP proxy keeps one for each process, so its earlier runs show as unverified after a reload but not after a restart.
 - It leaves out agent hook checks, responses, encrypted traffic Pipelock can't inspect, and traffic that doesn't go through Pipelock.
 - A check can only report secrets it recognizes.
-- It reads the legacy receipt format. It refuses the directory when v3 evidence is in a directory it can check. If a subdirectory can't be checked, the command names it in a warning and the status is `unverified`, unless the report is already `invalid`. Symlinks aren't followed. One directly in the evidence directory counts as unchecked.
+- It reads the legacy receipt format. It refuses the directory when v3 evidence is in a directory it can check. If a subdirectory can't be checked, the command names it in a warning and the status is `unverified`, unless the report is already `invalid`. Symlinks aren't followed, so a subdirectory that contains one counts as unchecked. If the evidence directory itself can't be read, the command fails without a report.
 
 The report names destination hosts, so treat it as private. It never contains the secrets. If a hostname itself looked sensitive, the record left it out and the report shows it as withheld. Add `--details` for rule names and run IDs, or `--json` for scripts.
 

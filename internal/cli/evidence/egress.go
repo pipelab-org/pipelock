@@ -152,6 +152,10 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
+		if err != nil && parent == ael {
+			unchecked = append(unchecked, parent)
+			continue
+		}
 		if err != nil {
 			return nil, fmt.Errorf("check for v3 evidence: %w", err)
 		}
@@ -176,11 +180,11 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 			if !entry.IsDir() || slices.Contains(listed, path) {
 				continue
 			}
-			walkErr := receiptinput.RefuseTree(path, egressCommand, egressReader)
+			linked, walkErr := receiptinput.RefuseTreeLinks(path, egressCommand, egressReader)
 			if errors.Is(walkErr, receiptinput.ErrUnsupported) {
 				return nil, walkErr
 			}
-			if walkUnfinished(path, walkErr) {
+			if linked || walkUnfinished(path, walkErr) {
 				unchecked = append(unchecked, path)
 			}
 		}
