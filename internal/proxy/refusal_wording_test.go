@@ -228,7 +228,7 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 			func(cfg *config.Config) {
 				for i := range cfg.ResponseScanning.Patterns {
 					if cfg.ResponseScanning.Patterns[i].Name == refusalPhrase {
-						cfg.ResponseScanning.Patterns[i].Name = "Example DLP: Phrase"
+						cfg.ResponseScanning.Patterns[i].Name = "Example; DLP: Phrase"
 					}
 				}
 			},

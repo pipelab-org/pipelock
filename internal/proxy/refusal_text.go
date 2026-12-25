@@ -76,15 +76,11 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 	return reason
 }
 
-// hasBodySecretClause reports whether reason already contains a DLP secret
-// clause at the start or after a "; " separator.
+// hasBodySecretClause reports whether reason already starts with a DLP secret
+// clause. Transports only emit DLP clauses at the start of a reason, so
+// checking only the prefix avoids matching punctuation inside other pattern names.
 func hasBodySecretClause(reason string) bool {
-	for _, prefix := range []string{bodySecretPrefix, reverseBodySecretPrefix} {
-		if strings.HasPrefix(reason, prefix) || strings.Contains(reason, "; "+prefix) {
-			return true
-		}
-	}
-	return false
+	return strings.HasPrefix(reason, bodySecretPrefix) || strings.HasPrefix(reason, reverseBodySecretPrefix)
 }
 
 // enforcingDLPNames lists the patterns a reader should treat as what stopped
