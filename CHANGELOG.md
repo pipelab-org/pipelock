@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory.
+- **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory. The check runs when init writes or replaces a config, so `--dry-run` and an existing config that init leaves in place don't report it.
 
 ### Fixed
 
