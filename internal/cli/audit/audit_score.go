@@ -346,7 +346,7 @@ func scoreMCPToolPolicy(cfg *config.Config) (ScoreCategory, []ScoreFinding) {
 	} else {
 		message := "MCP tool policy is disabled — no pre-execution rules on tool calls"
 		if cfg.MCPToolPolicy.BuiltInRules {
-			message = "MCP tool policy sets an action but no rules — the MCP proxy adds the built-in rules; add your own to cover agent hooks"
+			message = "MCP tool policy sets an action but no rules — the MCP proxy and listener add the built-in rules; add your own to cover agent hooks"
 		}
 		findings = append(findings, ScoreFinding{
 			Severity: scoreSevWarning,

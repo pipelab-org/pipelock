@@ -117,7 +117,11 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config, policyBundle bool) {
 	warnAmbiguousMCPDisable("mcp_tool_scanning", cfg.MCPToolScanning.Enabled, cfg.MCPToolScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_policy", cfg.MCPToolPolicy.Enabled, cfg.MCPToolPolicy.Action, len(cfg.MCPToolPolicy.Rules) != 0)
 
-	applyMCPOmittedEnabled(raw, sections.Agents, cfg, policyBundle)
+	// A Conductor bundle leaves these switches to the follower, and the merge
+	// checks its tool policy rules against the follower's own settings.
+	if !policyBundle {
+		applyMCPOmittedEnabled(raw, sections.Agents, cfg)
+	}
 
 	dlp, _ := raw["dlp"].(map[string]interface{})
 	setBoolDefault(dlp, "scan_env", &cfg.DLP.ScanEnv)
@@ -237,7 +241,7 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config, policyBundle bool) {
 // action is how an operator turns a section off, so writing only `action: warn`
 // used to disable the scanner it was meant to tune. Only an explicit
 // `enabled: false` turns a section off.
-func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config, policyBundle bool) {
+func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config) {
 	omitted := func(section map[string]interface{}, key string) bool {
 		return section != nil && section[key] == nil
 	}
@@ -267,12 +271,8 @@ func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[st
 			policy.BuiltInRules = true
 		}
 	}
-	// Conductor bundles add rules to the follower's local tool policy.
-	// The merge validates those rules against local actions and profiles.
-	if !policyBundle {
-		policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
-		applyPolicy(policy, &cfg.MCPToolPolicy)
-	}
+	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
+	applyPolicy(policy, &cfg.MCPToolPolicy)
 
 	for name, profile := range cfg.Agents {
 		policy, _ := agents[name]["mcp_tool_policy"].(map[string]interface{})

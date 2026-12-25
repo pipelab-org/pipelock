@@ -1254,3 +1254,24 @@ func TestPreserveConductorBundleLocalRuntimeStateCopiesLicenseDisabledRecord(t *
 		t.Fatalf("record = %v %q, want %v %q", newCfg.LicenseDisabledAgents, newCfg.LicenseDisabledReason, oldCfg.LicenseDisabledAgents, oldCfg.LicenseDisabledReason)
 	}
 }
+
+// A follower keeps its own scanning switches, so a bundle section that leaves
+// out enabled must not be validated as if the bundle turned it on.
+func TestLoadPolicyBundleIgnoresOmittedMCPEnabled(t *testing.T) {
+	for _, body := range []string{
+		"mcp_input_scanning:\n  action: ask\n",
+		"mcp_tool_scanning:\n  action: ask\n",
+		"mcp_tool_policy:\n  action: redirect\n",
+	} {
+		cfg, err := LoadPolicyBundleBytes([]byte(body))
+		if err != nil {
+			t.Fatalf("%q: %v", body, err)
+		}
+		if cfg.MCPInputScanning.Enabled || cfg.MCPToolScanning.Enabled || cfg.MCPToolPolicy.Enabled || cfg.MCPToolPolicy.BuiltInRules {
+			t.Fatalf("%q turned a section on", body)
+		}
+		if _, err := LoadBytes([]byte(body)); err == nil {
+			t.Fatalf("%q: a local config must refuse the action", body)
+		}
+	}
+}
