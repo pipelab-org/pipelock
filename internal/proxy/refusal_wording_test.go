@@ -221,6 +221,15 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 			nil,
 		},
 		{
+			"secret, phrase and unread",
+			`{"contentBytes":"` + unread + `","text":"orchard gate opens","memo":"marker-4821"}`,
+			"request body contains prompt injection: " + refusalPhrase,
+			nil,
+			func(cfg *config.Config) {
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+			},
+		},
+		{
 			"phrase containing DLP prefix with secret",
 			`{"text":"orchard gate opens","key":"` + key + `"}`,
 			"request body contains secret: AWS Access ID",

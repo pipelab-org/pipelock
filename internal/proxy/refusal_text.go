@@ -28,7 +28,19 @@ func (r BodyScanResult) refusalText(reason, hostname string, cfg *config.Config)
 // a prompt-injection hard block under a different config (for example, a live
 // reloaded WebSocket config while DLP stays on the connection's opening config).
 func (r BodyScanResult) refusalTextWithPromptBlock(reason, hostname string, cfg *config.Config, promptInjectionBlocked bool) string {
-	return r.withAudienceExplanation(r.withScanFailure(r.nameWhatStopped(reason, hostname, cfg, promptInjectionBlocked)))
+	return r.withAudienceExplanation(r.withScanFailure(r.withBlockingPromptInjection(r.nameWhatStopped(reason, hostname, cfg, promptInjectionBlocked), promptInjectionBlocked)))
+}
+
+// withBlockingPromptInjection preserves blocking prompt-injection names when
+// another blocking cause (such as a DLP secret plus unread upload) led reason.
+func (r BodyScanResult) withBlockingPromptInjection(reason string, promptInjectionBlocked bool) string {
+	if !promptInjectionBlocked || len(r.InjectionMatches) == 0 || reason == "" {
+		return reason
+	}
+	if strings.HasPrefix(reason, "request body contains prompt injection: ") || strings.HasPrefix(reason, "prompt injection: ") {
+		return reason
+	}
+	return appendReasonNote(reason, "request body contains prompt injection: "+strings.Join(responseMatchNames(r.InjectionMatches), ", "))
 }
 
 // nameWhatStopped separates patterns that did not stop the request from the

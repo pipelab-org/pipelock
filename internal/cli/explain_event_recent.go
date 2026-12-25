@@ -252,7 +252,7 @@ func explainEventSecretName(report explainEventReport) string {
 // cause is not an enforcing secret (for example an unread upload, warning-only
 // note, scan failure, prompt injection, address finding, or high entropy).
 func explainEventBodyNonSecretReason(reason string) bool {
-	if scanner.IsUnreadBodyReason(reason) || strings.HasSuffix(reason, scanner.UnscannedEncodingSuffix) {
+	if scanner.IsUnreadBodyReason(reason) {
 		return true
 	}
 	for _, prefix := range []string{
