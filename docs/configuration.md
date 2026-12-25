@@ -2386,7 +2386,7 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 ## MCP Session Binding
 
-Pins tool inventory on the first `tools/list` response. Subsequent tool calls are validated against this baseline. Unknown tools trigger the configured action.
+Remembers the tool names a session has been shown and checks each tool call against them. The first `tools/list` response starts the list, and names from later delivered responses are added to it. A call to any other name triggers `unknown_tool_action`. It compares names only; changes to a tool's definition are covered by [drift detection](#mcp-tool-scanning).
 
 ```yaml pipelock-fragment
 # pipelock-fragment-id: mcp-session-binding
@@ -2400,7 +2400,7 @@ mcp_session_binding:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Enable session binding |
-| `unknown_tool_action` | `"warn"` | Action on tools not in baseline |
+| `unknown_tool_action` | `"warn"` | Action on calls to tool names the session wasn't shown (`warn` or `block`) |
 | `no_baseline_action` | `"warn"` | Action if no baseline exists |
 | `listener_require_state_token` | `false` | When `true`, the HTTP reverse listener refuses stateful requests that present neither an authenticated principal nor a Pipelock-issued session token. Omitted, YAML null, and `false` keep the v3.3 compatibility path. |
 

@@ -163,7 +163,7 @@ Wraps a local MCP server process with full bidirectional message scanning.
 - Tool scanning: poisoned description detection + rug-pull drift detection (when `mcp_tool_scanning` enabled)
 - Tool policy: pre-execution allow/deny rules with shell obfuscation detection (when `mcp_tool_policy` enabled); it reads the command text, so values that only exist at run time aren't resolved ([limits](../bypass-resistance.md#architectural-limits))
 - Chain detection: suspicious tool call sequence patterns (when `tool_chain_detection` enabled)
-- Session binding: tool inventory pinning per session (when `mcp_session_binding` enabled)
+- Session binding: flags calls to tool names the session wasn't shown (when `mcp_session_binding` enabled)
 
 **What the agent receives:** MCP responses with injection warnings injected, or blocked entirely depending on config action.
 

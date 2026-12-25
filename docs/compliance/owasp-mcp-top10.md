@@ -58,12 +58,13 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Session binding:** `mcp_session_binding` pins the tool inventory (names + schemas) at session start. If tools are added mid-session (scope expansion), the change is detected and flagged.
+- **Session binding:** `mcp_session_binding` remembers the tool names each session was shown and flags a call to any other name. It warns by default; set `unknown_tool_action: block` to refuse the call. It compares names only.
+- **Tool change detection:** `mcp_tool_scanning` with `detect_drift: true` catches changes to a tool's input schema when the list is delivered. With `new_tool_admission: withhold`, a tool added after the first list isn't accepted into the baseline.
 - **Tool policy rules:** `mcp_tool_policy` enforces pre-execution allow/deny rules on tool calls. Rules constrain which tools an agent can invoke and with what arguments, regardless of what the MCP server offers.
 - **Adaptive enforcement:** enforced findings raise a per-session risk score, and an escalated session can upgrade later warnings to blocks. Warnings on their own don't escalate a session.
 - **Per-agent budgets:** rate limiting and data budgets constrain how much each agent identity can do per time window.
 
-**Configuration:** `mcp_session_binding`, `mcp_tool_policy`, `adaptive_enforcement`
+**Configuration:** `mcp_session_binding`, `mcp_tool_scanning`, `mcp_tool_policy`, `adaptive_enforcement`
 
 **Gap:** Pipelock detects scope expansion at runtime but doesn't manage server-side permission grants. Reducing over-provisioned OAuth scopes or capability declarations is a governance task outside the proxy layer.
 

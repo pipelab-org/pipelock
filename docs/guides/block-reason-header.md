@@ -56,7 +56,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `tool_policy_deny` | A `mcp_tool_policy` rule blocked the call. |
 | `tool_chain_blocked` | A configured chain pattern matched the recent tool sequence. |
 | `tool_poisoning` | A tool description matched a poisoning pattern (rug-pull, suffix injection, etc.). |
-| `session_binding` | The tool inventory drifted from the session-pinned baseline. |
+| `session_binding` | The call named a tool the session wasn't shown, gave no tool name, or arrived before any tool list. |
 
 ### Posture / runtime
 

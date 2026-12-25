@@ -570,7 +570,8 @@ mcp_tool_policy:
       arg_pattern: '(?i)\b(printenv|env\b|set\b|export\s+-p)'
       action: block
 
-# Session binding: pin tool inventory per session. New tools mid-session = block.
+# Session binding: warn on calls to tool names this session wasn't shown.
+# Set unknown_tool_action: block to refuse them.
 mcp_session_binding:
   enabled: true
 
