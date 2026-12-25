@@ -111,6 +111,25 @@ type dirSnapshot struct {
 	allTests    []test                // all built Test* funcs in this dir
 }
 
+// isSimpleTypeName reports whether expr is a syntactic type name (T, pkg.T, or
+// generic T[...]/pkg.T[...]) so (*T)(nil) cannot be confused with dereferencing
+// an arbitrary expression like (*(&fn))(nil).
+func isSimpleTypeName(expr ast.Expr) bool {
+	switch t := expr.(type) {
+	case *ast.Ident:
+		return true
+	case *ast.SelectorExpr:
+		_, ok := t.X.(*ast.Ident)
+		return ok
+	case *ast.IndexExpr:
+		return isSimpleTypeName(t.X)
+	case *ast.IndexListExpr:
+		return isSimpleTypeName(t.X)
+	default:
+		return false
+	}
+}
+
 // isPureZeroOrNilExpr reports whether expr is a side-effect-free compile-time
 // zero/nil assertion value such as (*T)(nil), T{}, &T{}, or nil.
 func isPureZeroOrNilExpr(expr ast.Expr) bool {
@@ -126,7 +145,7 @@ func isPureZeroOrNilExpr(expr ast.Expr) bool {
 		}
 		return false
 	case *ast.CallExpr:
-		// Pointer type conversion (*T)(nil) cannot be a function call in Go syntax.
+		// Pointer type conversion (*T)(nil) with a simple type name cannot call a function.
 		if len(e.Args) != 1 || e.Ellipsis.IsValid() {
 			return false
 		}
@@ -138,8 +157,8 @@ func isPureZeroOrNilExpr(expr ast.Expr) bool {
 		if !ok {
 			return false
 		}
-		_, isPtr := paren.X.(*ast.StarExpr)
-		return isPtr
+		star, isPtr := paren.X.(*ast.StarExpr)
+		return isPtr && isSimpleTypeName(star.X)
 	default:
 		return false
 	}
@@ -159,6 +178,9 @@ func isCompileTimeBlankVar(spec *ast.ValueSpec) bool {
 	}
 	if len(spec.Values) == 0 {
 		return true
+	}
+	if spec.Type == nil {
+		return false
 	}
 	for _, v := range spec.Values {
 		if !isPureZeroOrNilExpr(v) {
@@ -419,10 +441,10 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 							return nil, err
 						}
 						if !isTestFile {
-							// Track non-test import bindings so changing an import path
-							// or alias counts as a semantic impl change without flooding
-							// intra-package init_impact.
-							snap.implImports = append(snap.implImports, pkgName+"|"+formatted)
+							// Track file-scoped non-test import bindings so changing an import
+							// path, alias, or swapping imports across two files counts as a
+							// semantic impl change without flooding intra-package init_impact.
+							snap.implImports = append(snap.implImports, file+"|"+pkgName+"|"+formatted)
 						}
 						// Blank imports run the imported package's initialization even
 						// when no declaration in this package changes.

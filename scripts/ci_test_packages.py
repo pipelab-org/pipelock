@@ -1207,7 +1207,7 @@ def measurement_recorded_failure(path: Path) -> bool:
     weight and let that failure pass the gate.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     for line in text.splitlines():
@@ -1883,10 +1883,10 @@ def measure_changed_tests(
             budget_status = check_budget(
                 tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
             )
-        ceiling_lines = json_out.read_text(encoding="utf-8").splitlines()
+        ceiling_lines = json_out.read_text(encoding="utf-8", errors="replace").splitlines()
         for partial in partial_head_streams:
             if partial.exists():
-                ceiling_lines.extend(partial.read_text(encoding="utf-8").splitlines())
+                ceiling_lines.extend(partial.read_text(encoding="utf-8", errors="replace").splitlines())
         head_ceiling_status = _check_race_test_ceilings(
             ceiling_lines,
             max_test_seconds=max_test_seconds,

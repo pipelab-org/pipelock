@@ -2238,6 +2238,23 @@ class ImpactedTestsTest(unittest.TestCase):
             self.assertEqual(selected["direct"], [])
             self.assertEqual(selected["impacted"], [])
 
+            # Untyped parenthesized dereference call (*(&fn))(nil) IS a runtime initializer.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var _ I = (*T)(nil)\nvar fn = func(*int) int { return 9 }\n"
+                "var _ = (*(&fn))(nil)\nfunc (*T) F() int { return 1 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "add parenthesized deref runtime blank var")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"] if item["reason"] == "near_ceiling_consumer"],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
     def test_named_import_retargeting_triggers_near_ceiling_without_init_flood(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -2253,6 +2270,10 @@ class ImpactedTestsTest(unittest.TestCase):
                     "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
                     "func F() int { return backend.F() }\n"
                 ),
+                "internal/lib/other.go": (
+                    "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
+                    "func G() int { return backend.F() }\n"
+                ),
                 "internal/lib/lib_test.go": (
                     "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
                 ),
@@ -2262,12 +2283,17 @@ class ImpactedTestsTest(unittest.TestCase):
                     "func TestSlowConsumer(t *testing.T) { _ = lib.F() }\n"
                 ),
             })
+            # Swapping file-local imports preserves the package-wide multiset but changes F()/G().
             (root / "internal/lib/lib.go").write_text(
                 "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
                 "func F() int { return backend.F() }\n"
             )
+            (root / "internal/lib/other.go").write_text(
+                "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
+                "func G() int { return backend.F() }\n"
+            )
             git("add", ".")
-            git("commit", "-m", "retarget named import")
+            git("commit", "-m", "swap file-local named imports")
             selected = json.loads(
                 self._select(root, "--durations-file", str(durations_path)).stdout
             )
@@ -2295,7 +2321,7 @@ class ImpactedTestsTest(unittest.TestCase):
             return {pkg: ["TestOver", "TestStillRunning"]}
 
         def run_partial_then_timeout(command, stream, root, remaining):
-            # TestOver completes over 300s before the package hits the shared deadline.
+            # TestOver completes over 300s before SIGKILL truncates the stream mid-UTF-8.
             for event in (
                 {"Action": "run", "Test": "TestOver"},
                 {"Action": "pass", "Test": "TestOver", "Elapsed": 325.0},
@@ -2303,6 +2329,8 @@ class ImpactedTestsTest(unittest.TestCase):
             ):
                 stream.write(json.dumps({"Package": pkg, **event}) + "\n")
             stream.flush()
+            with open(stream.name, "ab") as raw:
+                raw.write(b'{"Action":"output","Output":"\xe2\x82')
             raise planner.MeasurementDeadline("changed-test measurement timeout")
 
         with tempfile.TemporaryDirectory() as directory:
