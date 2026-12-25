@@ -30,6 +30,9 @@ func TestLooksLikeHostOperand(t *testing.T) {
 		{"[fd00:ec2::254]:80/latest", true},
 		{"[fd00:ec2::254]:/latest", true},
 		{"a-b.vendor.example", true},
+		{"169.254.169.254?x=1", true},
+		{"169.254.169.254#x", true},
+		{"api.vendor.example?next=/a:b", true},
 
 		{"", false},
 		{"-o", false},

@@ -3,7 +3,10 @@
 
 package destination
 
-import "net"
+import (
+	"net"
+	"strings"
+)
 
 // metadataIPv4s lists the well-known cloud-provider instance-metadata IPv4
 // endpoints. These are operationally distinct from generic private ranges: they
@@ -13,6 +16,23 @@ var metadataIPv4s = map[string]struct{}{
 	"169.254.169.254": {}, // AWS / Azure / GCP IMDS
 	"168.63.129.16":   {}, // Azure WireServer
 	"100.100.100.200": {}, // Alibaba Cloud ECS metadata
+	"192.0.0.192":     {}, // Oracle Cloud Infrastructure Compute Classic
+}
+
+// metadataHosts lists the published names of instance-metadata endpoints.
+// Google documents metadata.google.internal for Compute Engine; it resolves only
+// inside Google Cloud. A check that resolves names reaches the address floor
+// anyway. Checks that don't, such as the agent hooks, need the name.
+var metadataHosts = map[string]struct{}{
+	"metadata.google.internal": {},
+}
+
+// IsCloudMetadataHost reports whether host is the published name of a cloud
+// instance-metadata endpoint. Case, a trailing root dot and Unicode spellings
+// that IDNA maps to the name don't matter.
+func IsCloudMetadataHost(host string) bool {
+	_, ok := metadataHosts[strings.TrimSuffix(strings.ToLower(canonicalDomainForMatch(host)), ".")]
+	return ok
 }
 
 // metadataIPv6 lists the canonical IPv6 instance-metadata endpoints.
