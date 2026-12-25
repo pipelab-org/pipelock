@@ -104,6 +104,43 @@ func TestMcpProxyCmd_LetsTheStartupScannerGo(t *testing.T) {
 	})
 }
 
+func TestLimitStdioProxyCPUs(t *testing.T) {
+	before := goruntime.GOMAXPROCS(0)
+	t.Cleanup(func() { goruntime.GOMAXPROCS(before) })
+	for _, tc := range []struct {
+		name         string
+		chosen       string
+		machine, use int
+	}{
+		{"large machine", "", 32, 4},
+		{"small machine", "", 2, 2},
+		{"operator's choice", "32", 32, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("GOMAXPROCS", tc.chosen)
+			goruntime.GOMAXPROCS(tc.machine)
+			restore := limitStdioProxyCPUs()
+			if got := goruntime.GOMAXPROCS(0); got != tc.use {
+				t.Errorf("uses %d CPUs, want %d", got, tc.use)
+			}
+			restore()
+			if got := goruntime.GOMAXPROCS(0); got != tc.machine {
+				t.Errorf("leaves %d CPUs, want %d", got, tc.machine)
+			}
+		})
+	}
+}
+
+func TestMcpProxyCmd_LimitsCPUsForOneClient(t *testing.T) {
+	before := goruntime.GOMAXPROCS(stdioProxyCPUs + 4)
+	t.Cleanup(func() { goruntime.GOMAXPROCS(before) })
+	t.Setenv("GOMAXPROCS", "")
+	waitFor, stop := runIdleProxy(t)
+	waitFor("the limit", func() bool { return goruntime.GOMAXPROCS(0) == stdioProxyCPUs })
+	stop()
+	waitFor("the limit to end", func() bool { return goruntime.GOMAXPROCS(0) == stdioProxyCPUs+4 })
+}
+
 // runIdleProxy runs a proxy whose client says nothing. waitFor fails the test
 // when a condition doesn't come true while the proxy runs or, after stop, ends.
 func runIdleProxy(t *testing.T) (waitFor func(string, func() bool), stop func()) {

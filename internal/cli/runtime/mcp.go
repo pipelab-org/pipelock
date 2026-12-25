@@ -931,6 +931,9 @@ Key-free evidence capture:
 			if !hasUpstream && !hasSubprocess {
 				return errors.New("specify --upstream URL or -- COMMAND [ARGS...]")
 			}
+			if !hasListen {
+				defer limitStdioProxyCPUs()()
+			}
 			// Headers and child-environment overrides are resolved once here and
 			// reused by the transport, so the server binding covers exactly
 			// what is sent.
