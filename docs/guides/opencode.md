@@ -55,7 +55,7 @@ MCP connection.
 | MCP server → OpenCode | Tool results, error responses | Response injection patterns with 6-pass normalisation |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, etc.) |
-| Session inventory | First-seen tool set | Inventory pinning across the session |
+| Session binding | Tool names in `tools/call` requests | Checked against the names recorded from forwarded `tools/list` responses, including later ones; warns by default |
 
 ## Forward Proxy Mode for HTTP
 

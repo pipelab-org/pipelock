@@ -69,10 +69,10 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `reverse` | Budget | `request_scan_inflight_budget` | Scan admission capacity exhausted; 503 |
 | `reverse` | Allow | (empty) | Successful reverse-proxy request |
 | `mcp_stdio` | Input scan | `mcp_input_scanning` | DLP, injection, or tools/call redaction block |
-| `mcp_stdio` | Tool scan | `mcp_response_scan` | Poisoned `tools/list` response or schema drift (rug-pull) |
+| `mcp_stdio` | Tool scan | `mcp_tool_scan` | Poisoned `tools/list` response or schema drift (rug-pull) |
 | `mcp_stdio` | Tool policy | `mcp_tool_policy` | Pre-execution allow/deny/redirect decision |
-| `mcp_stdio` | Chain detection | `chain_detection` | Multi-call subsequence match |
-| `mcp_stdio` | Session binding | `session_binding` | Session binding refused a tool call |
+| `mcp_stdio` | Chain detection | `mcp_chain_detection` | Multi-call subsequence match |
+| `mcp_stdio` | Session binding | `mcp_session_binding` | Session binding refused a tool call or an A2A call |
 | `mcp_stdio` | Response scan | `mcp_response_scan` | Prompt injection in tool result |
 | `mcp_stdio` | Cross-request | `cross_request` | CEE block; `pattern` is the matched DLP pattern name or a block-kind token (`entropy_budget`, `inspection_depth`, `session_capacity`, `fragment_owner_mismatch`) |
 | `mcp_http_upstream` | All of the above | same as stdio | Stdio client bridged to an upstream HTTP / SSE MCP server |
