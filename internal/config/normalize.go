@@ -257,19 +257,23 @@ func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[st
 		}
 	}
 
-	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
-	if omitted(policy, "enabled") {
-		if len(cfg.MCPToolPolicy.Rules) > 0 {
-			cfg.MCPToolPolicy.Enabled = true
-		} else if cfg.MCPToolPolicy.Action != "" {
-			cfg.MCPToolPolicy.BuiltInRules = true
+	applyPolicy := func(section map[string]interface{}, policy *MCPToolPolicy) {
+		if !omitted(section, "enabled") {
+			return
+		}
+		if len(policy.Rules) > 0 {
+			policy.Enabled = true
+		} else if policy.Action != "" {
+			policy.BuiltInRules = true
 		}
 	}
+	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
+	applyPolicy(policy, &cfg.MCPToolPolicy)
 
 	for name, profile := range cfg.Agents {
 		policy, _ := agents[name]["mcp_tool_policy"].(map[string]interface{})
-		if profile.MCPToolPolicy != nil && omitted(policy, "enabled") && len(profile.MCPToolPolicy.Rules) > 0 {
-			profile.MCPToolPolicy.Enabled = true
+		if profile.MCPToolPolicy != nil {
+			applyPolicy(policy, profile.MCPToolPolicy)
 		}
 	}
 }

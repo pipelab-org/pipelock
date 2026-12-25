@@ -83,11 +83,28 @@ func TestMergeAgentProfileMCPExplicitDisable(t *testing.T) {
 }
 
 func TestMergeAgentProfileRetainsBuiltInToolPolicyIntent(t *testing.T) {
-	base, err := config.LoadPolicyBundleBytes([]byte("mcp_tool_policy: {action: block}"))
-	if err != nil {
-		t.Fatal(err)
+	for name, tc := range map[string]struct {
+		yaml    string
+		enabled bool
+	}{
+		"inherited":          {"mcp_tool_policy: {action: block}\nagents: {worker: {mode: audit}}", true},
+		"agent override":     {"agents: {worker: {mcp_tool_policy: {action: block}}}", true},
+		"agent turns it off": {"agents: {worker: {mcp_tool_policy: {enabled: false, action: block}}}", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			base, err := config.LoadPolicyBundleBytes([]byte(tc.yaml))
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := base.Agents["worker"]
+			checkBuiltInToolPolicy(t, base, &worker, tc.enabled)
+		})
 	}
-	merged, err := MergeAgentProfile(base, &config.AgentProfile{Mode: config.ModeAudit})
+}
+
+func checkBuiltInToolPolicy(t *testing.T, base *config.Config, profile *config.AgentProfile, enabled bool) {
+	t.Helper()
+	merged, err := MergeAgentProfile(base, profile)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +115,7 @@ func TestMergeAgentProfileRetainsBuiltInToolPolicyIntent(t *testing.T) {
 		},
 	})
 	got := resolved.MCPToolPolicy
-	if !got.Enabled || got.Action != config.ActionBlock || len(got.Rules) != 1 {
+	if got.Enabled != enabled || got.Action != config.ActionBlock || (len(got.Rules) == 1) != enabled {
 		t.Fatalf("agent merge lost built-in policy: enabled=%t action=%q rules=%d", got.Enabled, got.Action, len(got.Rules))
 	}
 }

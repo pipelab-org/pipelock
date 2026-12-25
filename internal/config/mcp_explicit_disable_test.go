@@ -543,6 +543,13 @@ func TestMCPActionWithoutEnabledFileReload(t *testing.T) {
 	}
 }
 
+func TestMCPProfileActionOnlyPolicyValidated(t *testing.T) {
+	_, err := LoadPolicyBundleBytes([]byte("agents: {worker: {mcp_tool_policy: {action: redirect}}}"))
+	if err == nil || !strings.Contains(err.Error(), "agents.worker") {
+		t.Fatalf("err = %v, want the agent's unsupported action refused", err)
+	}
+}
+
 func TestMCPProfileOmittedEnabledWithScalarNames(t *testing.T) {
 	cfg, err := LoadPolicyBundleBytes([]byte(`agents:
   123:

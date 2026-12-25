@@ -2792,6 +2792,13 @@ func (p MCPToolPolicy) validateBuiltInRules() error {
 
 func (c *Config) validateMCPToolPolicy() error {
 	// Validate MCP tool policy config
+	for name, profile := range c.Agents {
+		if profile.MCPToolPolicy != nil && profile.MCPToolPolicy.BuiltInRules {
+			if err := profile.MCPToolPolicy.validateBuiltInRules(); err != nil {
+				return fmt.Errorf("agents.%s: %w", name, err)
+			}
+		}
+	}
 	if c.MCPToolPolicy.BuiltInRules {
 		return c.MCPToolPolicy.validateBuiltInRules()
 	}
