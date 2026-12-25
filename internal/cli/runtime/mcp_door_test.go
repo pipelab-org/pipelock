@@ -532,6 +532,32 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 			case <-time.After(20 * time.Millisecond):
 			}
 		}
+		// 127.0.0.1 answers a loopback bind as well. The socket the process
+		// reports has to be a non-loopback address, and another loopback address
+		// has to reach it, which a single loopback bind refuses.
+		listenLine := ""
+		for _, row := range strings.Split(stderr.String(), "\n") {
+			if rest, ok := strings.CutPrefix(row, "pipelock: MCP reverse proxy listening on "); ok {
+				listenLine = rest
+			}
+		}
+		host, _, splitErr := net.SplitHostPort(listenLine)
+		ip := net.ParseIP(host)
+		if splitErr != nil || ip == nil || ip.IsLoopback() {
+			return fmt.Errorf("bound listener %q is loopback; stderr %s", listenLine, stderr.String())
+		}
+		altReq, err := http.NewRequestWithContext(ctx, http.MethodGet, "http://"+net.JoinHostPort("127.0.0.2", port)+"/health", nil)
+		if err != nil {
+			return err
+		}
+		altResp, err := http.DefaultClient.Do(altReq)
+		if err != nil {
+			return fmt.Errorf("non-loopback listener refused 127.0.0.2:%s: %w; stderr %s", port, err, stderr.String())
+		}
+		_ = altResp.Body.Close()
+		if altResp.StatusCode != http.StatusOK {
+			return fmt.Errorf("non-loopback listener status %d on 127.0.0.2:%s; stderr %s", altResp.StatusCode, port, stderr.String())
+		}
 		for _, auth := range []string{"", token} {
 			status, _ := runtimeDoorToolsList(t, ctx, base+"/", auth)
 			want := http.StatusOK
