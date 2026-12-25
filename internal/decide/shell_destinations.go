@@ -1005,6 +1005,11 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 					return nil, true
 				}
 			}
+			for _, joined := range shellReadings(host) {
+				if urls, over = addDestination(urls, seen, "http://"+joined); over {
+					return nil, true
+				}
+			}
 			if joined := hostJoiningEscapes(host); joined != "" && joined != h && joined != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+joined); over {
 					return nil, true

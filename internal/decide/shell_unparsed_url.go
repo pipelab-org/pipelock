@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"unicode/utf8"
 )
@@ -177,27 +178,10 @@ func trimURLClosers(host string) string {
 // or no host remains. Callers scan this reading as well as the reading that
 // stops at the escape.
 func hostJoiningEscapes(host string) string {
-	if !strings.Contains(host, `\`) {
+	flat := removeLineEscapes(host)
+	if flat == host {
 		return ""
 	}
-	var b strings.Builder
-	removed := false
-	for i := 0; i < len(host); {
-		if host[i] == '\\' && i+1 < len(host) {
-			switch host[i+1] {
-			case 'n', 'r', 't':
-				removed = true
-				i += 2
-				continue
-			}
-		}
-		b.WriteByte(host[i])
-		i++
-	}
-	if !removed {
-		return ""
-	}
-	flat := b.String()
 	n := 0
 	for n < len(flat) {
 		c := flat[n]
@@ -229,6 +213,88 @@ func hostJoiningEscapes(host string) string {
 		return ""
 	}
 	return flat[:n]
+}
+
+// removeLineEscapes returns text without its \n, \r and \t escapes.
+func removeLineEscapes(text string) string {
+	if !strings.Contains(text, `\`) {
+		return text
+	}
+	var b strings.Builder
+	for i := 0; i < len(text); {
+		if text[i] == '\\' && i+1 < len(text) {
+			switch text[i+1] {
+			case 'n', 'r', 't':
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(text[i])
+		i++
+	}
+	return b.String()
+}
+
+// shellReadings returns the hosts a shell makes of text, beyond the host that a
+// script would read. A shell removes quotes and joins what is on either side.
+// Outside quotes it also drops a backslash and keeps the letter, so \n is an n.
+func shellReadings(text string) []string {
+	hosts := []string{quoteJoinedHost(text)}
+	if flat := removeLineEscapes(text); flat != text {
+		plain := strings.ReplaceAll(text, `\`, "")
+		hosts = append(hosts, quoteJoinedHost(flat), leadingHostRe.FindString(plain), quoteJoinedHost(plain))
+	}
+	return slices.DeleteFunc(hosts, func(h string) bool { return h == "" })
+}
+
+// leadingHostRe matches the host at the start of text.
+var leadingHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?`)
+
+// quotedHostRe matches a host whose text is closed by a quote.
+var quotedHostRe = regexp.MustCompile(`^((?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?)[).,;}]*\\*["']`)
+
+// quoteJoinedHost returns the host a shell builds when text goes on after a
+// closing quote: the quote disappears and "x".y.example is one name. It is also
+// how $(echo "x").y.example reads. It returns "" when nothing is joined.
+// A script means the quote as an end, so callers scan both readings.
+func quoteJoinedHost(text string) string {
+	m := quotedHostRe.FindStringSubmatch(text)
+	if m == nil {
+		return ""
+	}
+	var b strings.Builder
+	b.WriteString(m[1])
+	rest := text[len(m[1]):]
+walk:
+	for i := 0; i < len(rest); i++ {
+		switch c := rest[i]; c {
+		case '"', '\'', ')', '}', ']':
+		case '(':
+			// A method call, as in get("...").json(). A shell can't join this.
+			return ""
+		case ',', ';', ':', '|', '&', '<', '>':
+			break walk
+		case '\\':
+			end := i
+			for end < len(rest) && rest[end] == '\\' {
+				end++
+			}
+			if end < len(rest) && strings.IndexByte("nrt", rest[end]) >= 0 {
+				break walk
+			}
+			if end == len(rest) || (rest[end] != '"' && rest[end] != '\'') {
+				b.WriteByte(c)
+				continue
+			}
+			i = end
+		default:
+			b.WriteByte(c)
+		}
+	}
+	if b.String() == m[1] {
+		return ""
+	}
+	return b.String()
 }
 
 // scriptTextHostRe matches a host followed by what ends a URL in a script, JSON

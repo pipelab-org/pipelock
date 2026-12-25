@@ -55,6 +55,12 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`echo '| 169.254.169.254 | https://docs.vendor.example | notes |' >> t.md`,
 		`echo "https://{tenant}.vendor.example/x"`,
 		`python3 -c "print(get('https://api.vendor.example').status)"`,
+		`python3 -c "print(get('https://api.vendor.example').json()['id'])"`,
+		`node -e 'fetch("https://api.vendor.example"+path)'`,
+		`node -e 'fetch("https://api.vendor.example").then(r=>r.text())'`,
+		`echo '{"https://api.vendor.example":"primary","https://b.vendor.example":["x"]}'`,
+		`ssh box 'curl "http://api.vendor.example/"'`,
+		`ssh box 'curl "http://api.vendor.example" | jq .'`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example"); d.Outcome != Allow {
@@ -109,6 +115,14 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"blocked host joined across newline escape", `curl 'http://bloc\nked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across tab escape", `curl 'http://bloc\tked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across cr escape", `curl 'http://bloc\rked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, percent dot", `ssh box 'curl "http://x"%2eblocked.example/'`, scanner.ScannerParser},
+		{"quoted metadata name, percent dot", `ssh box 'curl "http://metadata"%2egoogle.internal/'`, scanner.ScannerParser},
+		{"quoted host, ideographic dot", "ssh box 'curl \"http://x\"\u3002blocked.example/'", scanner.ScannerBlocklist},
+		{"quoted host, plus sign", `ssh box 'curl "http://x"+.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a substitution", `ssh box 'curl $(echo "http://x").blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a default", `ssh box 'curl ${U:-"http://x"}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host after a tab escape", `ssh box 'curl "http://x\t"%2eblocked.example/'`, scanner.ScannerParser},
+		{"shell escape spells a letter", `bash -c 'curl http://metadata.google.i\nternal'`, scanner.ScannerSSRFMetadata},
 		{"joined host with a port", `python3 -c "get('https://x.bloc\tked.example:443/')"`, scanner.ScannerBlocklist},
 		{"joined host, hex dot", `python3 -c "get('https://x.bloc\tked\x2eexample/')"`, scanner.ScannerParser},
 		{"joined host, unicode dot", `echo '{"u":"https://x.bloc\tked\u002eexample/"}'`, scanner.ScannerParser},
