@@ -97,17 +97,22 @@ func (a InjectionAssessment) Merge(b InjectionAssessment) InjectionAssessment {
 	if a.Checker == "" || a.Checker != b.Checker {
 		return InjectionAssessment{Status: AssessmentNotAssessed}
 	}
-	// Missing evidence outranks off and partial, which count as completed
-	// inspection: a view that was withheld must not be hidden by one that wasn't.
-	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding, AssessmentNotAssessed, AssessmentOff, AssessmentPartial} {
+	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding} {
 		if a.Status == status || b.Status == status {
 			return InjectionAssessment{Checker: a.Checker, Status: status}
 		}
 	}
-	if a.IsBenign() && b.IsBenign() {
-		return a
+	// A view that was withheld, or whose status is unknown, must not be hidden
+	// by one whose inspection completed.
+	if !a.InspectionCompleted() || !b.InspectionCompleted() {
+		return InjectionAssessment{Checker: a.Checker, Status: AssessmentNotAssessed}
 	}
-	return InjectionAssessment{Checker: a.Checker, Status: AssessmentNotAssessed}
+	for _, status := range []AssessmentStatus{AssessmentOff, AssessmentPartial} {
+		if a.Status == status || b.Status == status {
+			return InjectionAssessment{Checker: a.Checker, Status: status}
+		}
+	}
+	return a
 }
 
 // RecoveryAssessment excludes delivery-only success and retained findings,

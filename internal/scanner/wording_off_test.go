@@ -63,7 +63,7 @@ func TestInspectionCompletedMerge(t *testing.T) {
 		if !status(good).InspectionCompleted() {
 			t.Errorf("%s: want completed", good)
 		}
-		for _, bad := range []AssessmentStatus{AssessmentNotAssessed, AssessmentIncomplete, AssessmentFinding} {
+		for _, bad := range []AssessmentStatus{AssessmentNotAssessed, AssessmentIncomplete, AssessmentFinding, "", "future"} {
 			if status(good).Merge(status(bad)).InspectionCompleted() || status(bad).Merge(status(good)).InspectionCompleted() {
 				t.Errorf("%s merged with %s counts as completed", good, bad)
 			}

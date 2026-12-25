@@ -246,11 +246,12 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "Response Scanning",
-			Message:  "Response scanning is disabled — prompt injection in tool results won't be detected",
+			Message:  "Response scanning is disabled",
 		})
 	}
+	// The configured rules are compiled only while this layer is on.
 	active := len(cfg.ResponseScanning.Patterns)
-	if cfg.PromptInjectionMode() == config.ActionAllow {
+	if !cfg.ResponseScanning.Enabled || cfg.PromptInjectionMode() == config.ActionAllow {
 		active = 0
 	}
 	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, active)}

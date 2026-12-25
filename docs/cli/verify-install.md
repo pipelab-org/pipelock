@@ -64,7 +64,7 @@ Runtime detection recognizes Docker's `/.dockerenv` and Podman's `/run/.containe
 
 - **Core controls** (forward proxy, MCP input scanning, response scanning, MCP tool policy): a config that turns one off **fails** that check, as before.
 - **Opt-in controls** the config leaves off are **inactive**, shown as `[ OFF]`: the WebSocket proxy, Browser Shield, `file_sentry` (also when its `scan_content` is off), MCP binary integrity and MCP tool provenance. The detail names the setting that would turn the control on.
-- **Built-in wording rules left off** are inactive, not a failure. The injection probe detail names `prompt_injection_detection.enabled: true`.
+- **Built-in wording rules left off** are inactive, not a failure. The injection probe detail names `prompt_injection_detection.enabled: true`. If `response_scanning.enabled` is also `false`, the check fails because a core control is off.
 - **Wording set to warn only** (`prompt_injection_detection.action: warn`, `response_scanning.action: warn`, or `enforce: false`), after the built-in rules are on, is also inactive when the probe produces an observed finding without a block. The check fails when the probe produces no blocking finding, even if another control blocks it.
 
 An inactive control is not a failure and not a pass: it does not count as passed, does not make the run exit `1`, and the summary reports `scanning: partial` with an `inactive` count instead of `verified`. A config written by `pipelock init` leaves these controls inactive, so a fresh install reads as partial, not broken. Enable a control to have it verified.
