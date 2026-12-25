@@ -886,7 +886,7 @@ func ensureFlightRecorderSigningKey(keyPath, recorderDir string, reuse bool, std
 		}
 	}
 	if generated || reuse {
-		if err := rememberInitSigningKey(keyPath, priv); err != nil && !initKeyInUserConfig(keyPath) {
+		if err := rememberInitSigningKey(priv); err != nil && !initKeyInUserConfig(keyPath) {
 			_, _ = fmt.Fprintf(stderr, "pipelock: warning: could not record the signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
 		}
 	}

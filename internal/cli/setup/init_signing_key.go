@@ -48,8 +48,9 @@ func checkInitSigningKeyOrigin(keyPath string, key ed25519.PrivateKey, reuse boo
 }
 
 // rememberInitSigningKey records the key's fingerprint in the user's own
-// config directory, so a rerun recognizes it wherever the config lives.
-func rememberInitSigningKey(keyPath string, key ed25519.PrivateKey) error {
+// config directory, so a rerun recognizes it wherever the config lives. The
+// file is empty; its name is the record.
+func rememberInitSigningKey(key ed25519.PrivateKey) error {
 	record, err := initSigningKeyRecord(key)
 	if err != nil {
 		return err
@@ -57,7 +58,7 @@ func rememberInitSigningKey(keyPath string, key ed25519.PrivateKey) error {
 	if err := os.MkdirAll(filepath.Dir(record), 0o750); err != nil {
 		return err
 	}
-	return atomicfile.Write(record, []byte(keyPath+"\n"), 0o600)
+	return atomicfile.Write(record, nil, 0o600)
 }
 
 // initSigningKeyRecord names the record by a hash of the public key, so it
