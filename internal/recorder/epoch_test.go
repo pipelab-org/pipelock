@@ -4,6 +4,7 @@
 package recorder
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -386,6 +387,57 @@ func TestExpireOldFilesAcrossEpochs(t *testing.T) {
 		if _, err := os.Stat(filepath.Join(d, "evidence-old-0.raw.enc")); !errors.Is(err, os.ErrNotExist) {
 			t.Fatalf("expired sidecar still exists in %s: %v", d, err)
 		}
+	}
+}
+
+// Cancel at the first observation of progress, without racing a timer or
+// depending on directory enumeration order.
+type cancelAfterExpiry struct {
+	context.Context
+	cancel context.CancelFunc
+	files  []string
+}
+
+func (c cancelAfterExpiry) Err() error {
+	for _, path := range c.files {
+		if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+			c.cancel()
+			break
+		}
+	}
+	return c.Context.Err()
+}
+
+func TestExpireHistoricalEpochsCancellationWithinRoot(t *testing.T) {
+	if !supportsEvidenceCeremonyLock() {
+		t.Skip("expiry requires evidence file locking")
+	}
+	root := t.TempDir()
+	active := filepath.Join(root, EpochsDirName, "000001")
+	rec, err := New(Config{Enabled: true, Dir: active, RetentionDays: 1}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	sweep := cancelAfterExpiry{Context: ctx, cancel: cancel}
+	old := time.Now().Add(-48 * time.Hour)
+	for i := range 2 {
+		path := filepath.Join(root, fmt.Sprintf("evidence-old-%d.raw.enc", i))
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(path, old, old); err != nil {
+			t.Fatal(err)
+		}
+		sweep.files = append(sweep.files, path)
+	}
+	if n, err := rec.ExpireHistoricalEpochsIfDueContext(sweep, time.Hour); n != 1 || !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted sweep removed %d, err = %v, want one and cancellation", n, err)
+	}
+	if n, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); n != 1 || err != nil {
+		t.Fatalf("retry removed %d, err = %v, want remaining file", n, err)
 	}
 }
 

@@ -334,7 +334,11 @@ Examples:
 						continuityDirs = append(continuityDirs, loc.Dir)
 					}
 				} else if locationID != "" {
-					if allLocs, discErr := recorder.DiscoverEvidenceLocations(resolvedLocation.Root); discErr == nil && len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
+					allLocs, discErr := recorder.DiscoverEvidenceLocations(resolvedLocation.Root)
+					if discErr != nil {
+						return outputResult(out, evidenceReadError(fmt.Errorf("resolve restart continuity locations: %w", discErr)))
+					}
+					if len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
 						for _, loc := range allLocs {
 							continuityDirs = append(continuityDirs, loc.Dir)
 						}

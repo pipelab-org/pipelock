@@ -31,11 +31,9 @@ func defaultStartupExpire(rec *recorder.Recorder) (int, error) {
 func defaultShutdownHistoricalExpire(rec *recorder.Recorder) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), shutdownHistoricalExpiryTimeout)
 	defer cancel()
-	removed, err := rec.ExpireHistoricalEpochsIfDueContext(ctx, defaultFlightRecorderRetentionInterval)
-	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
-		return removed, nil
-	}
-	return removed, err
+	// Cancellation can be joined with earlier file errors. Report an
+	// unfinished sweep so those failures remain visible to the operator.
+	return rec.ExpireHistoricalEpochsIfDueContext(ctx, defaultFlightRecorderRetentionInterval)
 }
 
 func defaultExpire(rec *recorder.Recorder) (int, error) {

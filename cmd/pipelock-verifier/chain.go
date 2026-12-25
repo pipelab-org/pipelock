@@ -433,7 +433,11 @@ func runChainInner(stdout, stderr io.Writer, target string, opts chainOptions) e
 			return runEpochChains(stdout, stderr, locations, trust, opts)
 		}
 		if opts.locationID != "" {
-			if allLocs, discErr := recorder.DiscoverEvidenceLocations(locations[0].Root); discErr == nil && len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
+			allLocs, discErr := recorder.DiscoverEvidenceLocations(locations[0].Root)
+			if discErr != nil {
+				return evidenceLocationError(fmt.Errorf("resolve restart continuity locations: %w", discErr))
+			}
+			if len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
 				dirs := make([]string, 0, len(allLocs))
 				for _, loc := range allLocs {
 					dirs = append(dirs, loc.Dir)
@@ -533,19 +537,31 @@ func runChainLocation(stdout, stderr io.Writer, target string, location recorder
 		location = resolved
 	}
 	clean := location.Dir
+	// A selected group or shared legacy session can skip the per-run
+	// verifier. Neither can establish continuity on its own.
+	var continuityErr error
+	if report := opts.sharedBaseReport; opts.locationID != "" && report != nil && !report.Healthy() {
+		f := report.Findings[0]
+		continuityErr = cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("restart continuity: %d finding(s) in base %q, first %s on %s: %s",
+			len(report.Findings), report.Base, f.Kind, f.Session, f.Detail))
+	}
 	if opts.excludeGroups {
 		legacy, legacyErr := actionreceipt.ResolveBaseSessionsExcludingReceiptGroups(clean, opts.sessionID)
 		if legacyErr != nil {
 			return evidenceLocationError(fmt.Errorf("listing legacy receipt chains: %w", legacyErr))
 		}
 		if len(legacy) == 0 && opts.groupForBase {
-			return nil
+			return continuityErr
 		}
 	}
 	if handled, setErr := runChainSetIfRuns(stdout, stderr, location, trust, opts); handled || setErr != nil {
 		return setErr
 	}
 	label := fmt.Sprintf("%s (session %s)", clean, opts.sessionID)
+	if continuityErr != nil {
+		emitChainReport(stdout, stderr, chainReport{Path: label, Error: continuityErr.Error()}, opts.jsonOutput)
+		return continuityErr
+	}
 	receipts, evidence, extractErr := readChainSessionInput(location, opts.sessionID)
 	if extractErr != nil {
 		err := fmt.Errorf("extract receipts: %w", extractErr)
