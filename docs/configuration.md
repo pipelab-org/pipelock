@@ -1874,14 +1874,16 @@ call hold. The name stays outside the drift baseline, so each later listing
 reports it again.
 
 Session binding isn't a second line of defense against tools introduced by a
-forwarded `tools/list`. Any forwarded `tools/list` commits all its tool names
-(including withheld names and scan-warned tools) into the session's recorded
-list. To stop calls to a withheld name, use `action: block` (with
-`detect_drift: true`) or an `mcp_tool_policy` blocking rule.
+forwarded `tools/list`. A `tools/list` that passes or is warned commits all
+its tool names (including withheld names and scan-warned tools) into the
+session's recorded list. A `tools/list` that response scanning strips is
+forwarded without committing its names. To stop calls to a withheld name, use
+`action: block` (with `detect_drift: true`) or an `mcp_tool_policy` blocking
+rule.
 
-Separately, to refuse direct calls to names that have never appeared in any
-forwarded `tools/list` once the session has recorded a list, enable
-`mcp_session_binding` and set `unknown_tool_action: block`:
+Separately, to refuse direct calls to names absent from the session's recorded
+tool list once a list is established, enable `mcp_session_binding` and set
+`unknown_tool_action: block`:
 
 ```yaml
 mcp_tool_scanning:
@@ -1891,9 +1893,9 @@ mcp_session_binding:
   unknown_tool_action: block
 ```
 
-Once a forwarded `tools/list` establishes the session's name list, session
-binding refuses calls to names outside that list when `enforce: true`.
-Before a list is recorded, or when a request has no retained client state,
+Once a `tools/list` establishes the session's name list, session binding
+refuses calls to names outside that list when `enforce: true`. Before a list
+is recorded, or when a request has no retained client state,
 `no_baseline_action` governs named calls. See [MCP Session Binding](#mcp-session-binding).
 
 The default (`admit`, including the omitted/unset value) preserves the
@@ -2436,7 +2438,7 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 ## MCP Session Binding
 
-For MCP `tools/call` requests, session binding checks tool names only. The proxy records the name list from forwarded `tools/list` responses and adds names from later lists. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
+For MCP `tools/call` requests, session binding checks tool names only. The proxy records the name list from `tools/list` responses that pass or are warned, and adds names from later lists; a `tools/list` stripped by response scanning doesn't record its names. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
 
 Session binding also covers A2A method calls sent through the MCP proxy or listener. It checks them against an A2A method list kept apart from the tool list, and an MCP `tools/list` response doesn't populate it. Pipelock doesn't currently record an A2A method list from any source, so every A2A method call is handled by `no_baseline_action`. JSON-RPC batch requests are rejected whatever the session binding settings are.
 
