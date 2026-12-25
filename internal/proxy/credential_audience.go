@@ -197,7 +197,9 @@ func (p *Proxy) recordCredentialAudienceAllows(cfg *config.Config, ctx audit.Log
 		shard = selected[0]
 	}
 	collectReceiptCredentialEvidence(receiptEffectContext(shard), allows)
-	return confirmCredentialAudienceAllows(shard, uniqueCredentialAudienceAllows(allows), func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
+	return confirmCredentialAudienceAllows(shard, uniqueCredentialAudienceAllows(allows), func(err error) error {
+		return p.nativeAdmissionError(cfg, err)
+	}, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
 		return p.recordCredentialAudienceAllow(cfg, ctx, allow, transport, method, target, requestID, agent, reserved)
 	})
 }
@@ -372,7 +374,9 @@ func (rp *ReverseProxyHandler) recordCredentialAudienceAllows(cfg *config.Config
 	effectCtx := receiptEffectContext(shard)
 	collectReceiptCredentialEvidence(effectCtx, allows)
 	unique := uniqueCredentialAudienceAllows(allows)
-	if err := confirmCredentialAudienceAllows(shard, unique, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
+	if err := confirmCredentialAudienceAllows(shard, unique, func(err error) error {
+		return rp.nativeAdmissionError(cfg, err)
+	}, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
 		return rp.recordCredentialAudienceAllow(cfg, ctx, allow, method, target, requestID, agent, reserved)
 	}); err != nil {
 		return err
@@ -382,12 +386,12 @@ func (rp *ReverseProxyHandler) recordCredentialAudienceAllows(cfg *config.Config
 
 // Reserve all decisions for this scan before writing its first allow. The
 // request's intent and terminal slots remain available even if admission fails.
-func confirmCredentialAudienceAllows(admission receipt.EmitOpts, allows []scanner.CredentialAudienceAllow, emit func(scanner.CredentialAudienceAllow, receipt.EmitOpts) error) error {
+func confirmCredentialAudienceAllows(admission receipt.EmitOpts, allows []scanner.CredentialAudienceAllow, admissionError func(error) error, emit func(scanner.CredentialAudienceAllow, receipt.EmitOpts) error) error {
 	if len(allows) == 0 {
 		return nil
 	}
 	reserved, err := admission.ReserveNativeChild(len(allows))
-	if err != nil {
+	if err := admissionError(err); err != nil {
 		return err
 	}
 	defer reserved.ReleaseNativeAdmission()

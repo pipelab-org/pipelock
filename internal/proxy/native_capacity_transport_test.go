@@ -4,11 +4,16 @@
 package proxy
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
 	"io"
 	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
 	"testing"
 	"time"
 
@@ -19,6 +24,176 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
+
+func TestNativeWriterOutageTunnelAdmission(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			p, emitter, _ := newNativeCapacityProxy(t, nativeRequestRecords+nativeWSMessageRecords+10, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = required
+			})
+			if err := emitter.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			const payload = "ordinary reply"
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == "/ordinary" {
+					_, _ = io.WriteString(w, payload)
+					return
+				}
+				conn, _, _, err := ws.UpgradeHTTP(r, w)
+				if err != nil {
+					t.Error(err)
+					return
+				}
+				defer func() { _ = conn.Close() }()
+				if _, _, err := wsutil.ReadClientData(conn); err != nil {
+					t.Error(err)
+					return
+				}
+				if err := wsutil.WriteServerMessage(conn, ws.OpText, []byte(payload)); err != nil {
+					t.Error(err)
+				}
+				_, _, _ = wsutil.ReadClientData(conn)
+			}))
+			t.Cleanup(upstream.Close)
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(4*time.Second))
+			defer cancel()
+			_, port, err := net.SplitHostPort(upstream.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			target := net.JoinHostPort("api.vendor.example", port)
+			wsPath := "/ws?url=" + url.QueryEscape("ws://"+target+"/")
+			if required {
+				for _, request := range []*http.Request{
+					httptest.NewRequestWithContext(ctx, http.MethodConnect, target, nil),
+					httptest.NewRequestWithContext(ctx, http.MethodGet, wsPath, nil),
+				} {
+					res := httptest.NewRecorder()
+					if request.Method == http.MethodConnect {
+						p.handleConnect(res, request)
+					} else {
+						p.handleWebSocket(res, request)
+					}
+					if res.Code != http.StatusServiceUnavailable || res.Body.String() != "pipelock: receipt emission failed\n" {
+						t.Errorf("%s refusal = %d %s", request.Method, res.Code, res.Body)
+					}
+				}
+				return
+			}
+			server := httptest.NewServer(p.Handler())
+			t.Cleanup(server.Close)
+			delay, _ := ctx.Deadline()
+			tunnel, err := (&net.Dialer{}).DialContext(ctx, "tcp", server.Listener.Addr().String())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tunnel.Close() }()
+			if err := tunnel.SetDeadline(delay); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fmt.Fprintf(tunnel, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target); err != nil {
+				t.Fatal(err)
+			}
+			reader := bufio.NewReader(tunnel)
+			res, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = res.Body.Close() }()
+			if res.StatusCode != http.StatusOK {
+				t.Fatalf("optional CONNECT admission = %d", res.StatusCode)
+			}
+			if _, err := fmt.Fprintf(tunnel, "GET /ordinary HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", target); err != nil {
+				t.Fatal(err)
+			}
+			replyHTTP, err := http.ReadResponse(reader, &http.Request{Method: http.MethodGet})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = replyHTTP.Body.Close() }()
+			tunneledBody, err := io.ReadAll(replyHTTP.Body)
+			if err != nil || string(tunneledBody) != payload {
+				t.Fatalf("optional CONNECT reply = %q, %v", tunneledBody, err)
+			}
+			conn, _, _, err := (ws.Dialer{}).Dial(ctx, "ws"+strings.TrimPrefix(server.URL, "http")+wsPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = conn.Close() }()
+			deadline, _ := ctx.Deadline()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte("ordinary request")); err != nil {
+				t.Fatal(err)
+			}
+			reply, _, err := wsutil.ReadServerData(conn)
+			if err != nil || string(reply) != payload {
+				t.Fatalf("optional WebSocket reply = %q, %v", reply, err)
+			}
+		})
+	}
+}
+
+func TestNativeWriterOutageWebSocketFrame(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			p, emitter, _ := newNativeCapacityProxy(t, nativeRequestRecords+nativeWSMessageRecords+10, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = required
+			})
+			admission, err := p.reserveReceiptAdmission()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer admission.ReleaseNativeAdmission()
+			if err := emitter.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(3*time.Second))
+			defer cancel()
+			client, clientPeer := net.Pipe()
+			upstream, upstreamPeer := net.Pipe()
+			deadline, _ := ctx.Deadline()
+			for _, conn := range []net.Conn{client, clientPeer, upstream, upstreamPeer} {
+				t.Cleanup(func() { _ = conn.Close() })
+				if err := conn.SetDeadline(deadline); err != nil {
+					t.Fatal(err)
+				}
+			}
+			relay := &wsRelay{
+				clientConn: client, upstreamConn: upstream, scanner: p.ScannerPtr().Load(), proxy: p,
+				cfg: p.CurrentConfig(), receiptShard: admission, scanText: true,
+				hostname: "api.vendor.example", path: "/", targetURL: "wss://api.vendor.example/", maxMsg: 4096,
+			}
+			done := make(chan wsRelayStats, 1)
+			go func() {
+				stats := relay.run(ctx)
+				_ = client.Close()
+				_ = upstream.Close()
+				done <- stats
+			}()
+			defer func() {
+				cancel()
+				_ = clientPeer.Close()
+				_ = upstreamPeer.Close()
+				<-done
+			}()
+			const payload = "ordinary response"
+			if err := wsutil.WriteServerMessage(upstreamPeer, ws.OpText, []byte(payload)); err != nil {
+				t.Fatal(err)
+			}
+			reply, err := ws.ReadFrame(clientPeer)
+			if required {
+				if !errors.Is(err, io.EOF) {
+					t.Errorf("required outage did not close without delivering the frame: %s, %v", reply.Payload, err)
+				}
+			} else if err != nil || reply.Header.OpCode != ws.OpText || string(reply.Payload) != payload {
+				t.Errorf("optional outage lost allowed frame: opcode=%v payload=%q err=%v", reply.Header.OpCode, reply.Payload, err)
+			}
+		})
+	}
+}
 
 func TestNativeCapacityStopsWebSocketAtFrameBoundaries(t *testing.T) {
 	const host = "api.vendor.example"

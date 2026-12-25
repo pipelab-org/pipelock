@@ -879,6 +879,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		if admissionErr == nil {
 			selectedReceiptShard, admissionErr = selectedReceiptShard.ReserveNativeTerminal()
 		}
+		admissionErr = rp.nativeAdmissionError(rp.cfgPtr.Load(), admissionErr)
 	}
 	if admissionErr != nil {
 		refuseReceiptAdmission(w, admissionErr)

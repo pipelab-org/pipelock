@@ -148,6 +148,11 @@ TLS-intercepted CONNECT inner HTTP requests, WebSocket, reverse proxy, MCP
 stdio, and MCP HTTP. Block-path receipts stay best-effort because the action is
 already denied.
 
+With legacy receipts, an unavailable native evidence writer is reported as a
+receipt fault and optional traffic still goes through policy inspection. A
+native stream reaching its verification capacity stops new admissions even
+when receipts are optional. Already-admitted work keeps its terminal budget.
+
 With `receipt_format: v3`, an admission whose write started and failed can
 still withhold the action in best-effort mode. If the writer cannot establish a
 successor stream or record the required repair, later admissions require a

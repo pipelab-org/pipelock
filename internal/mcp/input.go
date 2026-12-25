@@ -464,6 +464,7 @@ func ForwardScannedInput(
 		}
 		var admissionErr error
 		admission, admissionErr = opts.admitNativeRequest()
+		admissionErr = opts.nativeAdmissionError(logW, admissionErr)
 		if admissionErr != nil {
 			sendInputDenial(opts, nativeAdmissionAudit(), nativeAdmissionDenial(frame.ID, admissionErr), blockedCh)
 			return

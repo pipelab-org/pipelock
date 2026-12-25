@@ -236,6 +236,7 @@ func (w *listenerStateMessageWriter) writeDeniedMessage(msg []byte) error {
 // its existing backoff and terminal-error handling.
 func scanGETStream(ctx context.Context, client *transport.HTTPClient, writer transport.MessageWriter, logW io.Writer, opts MCPProxyOpts, tracker *RequestTracker) (scanErr, setupErr error) {
 	admission, err := opts.admitNativeRequest()
+	err = opts.nativeAdmissionError(logW, err)
 	if err != nil {
 		return nil, err
 	}

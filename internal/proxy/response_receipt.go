@@ -49,7 +49,7 @@ func mediaRewriteReceipt(opts receipt.EmitOpts) receipt.EmitOpts {
 }
 
 func firstReceiptShard(selected, fallback receipt.EmitOpts) receipt.EmitOpts {
-	if selected.ShardSelected || selected.NativeLease != nil {
+	if selected.ShardSelected || selected.HasNativeAdmission() {
 		return selected
 	}
 	return fallback

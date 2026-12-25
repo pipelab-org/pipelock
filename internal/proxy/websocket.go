@@ -231,7 +231,9 @@ func (r *wsRelay) recordCredentialAudienceAllows(allows []scanner.CredentialAudi
 	}
 	actx := newHTTPAuditContext(r.auditProvenanceCtx(), r.proxy.logger, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent})
 	admission := firstReceiptShard(r.clientFrameAdmission, r.receiptShard)
-	return confirmCredentialAudienceAllows(admission, pending, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
+	return confirmCredentialAudienceAllows(admission, pending, func(err error) error {
+		return r.proxy.nativeAdmissionError(r.cfg, err)
+	}, func(allow scanner.CredentialAudienceAllow, reserved receipt.EmitOpts) error {
 		if err := r.proxy.recordCredentialAudienceAllow(r.cfg, actx, allow, TransportWS, "WS", r.targetURL, r.requestID, r.agent, reserved); err != nil {
 			return err
 		}
@@ -3457,7 +3459,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 		// control frame can be forwarded, so reserve before either proceeds.
 		if hdr.Fin || hdr.OpCode.IsControl() {
 			messageAdmission, admissionErr := r.receiptShard.ReserveNativeChild(nativeWSMessageRecords)
-			if admissionErr != nil {
+			if err := r.proxy.nativeAdmissionError(r.frameReceiptConfig(boundaryUpstreamSend), admissionErr); err != nil {
 				return
 			}
 			r.clientFrameAdmission = messageAdmission
@@ -4276,7 +4278,7 @@ func (r *wsRelay) upstreamToClient(ctx context.Context, cancel context.CancelFun
 		// control frame can be forwarded, so reserve before either proceeds.
 		if hdr.Fin || hdr.OpCode.IsControl() {
 			messageAdmission, admissionErr := r.receiptShard.ReserveNativeChild(nativeWSMessageRecords)
-			if admissionErr != nil {
+			if err := r.proxy.nativeAdmissionError(r.frameReceiptConfig(boundaryDownstreamDelivery), admissionErr); err != nil {
 				return
 			}
 			r.upstreamFrameAdmission = messageAdmission

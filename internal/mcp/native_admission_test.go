@@ -483,6 +483,99 @@ func TestDeferredNativeReservationSettlesAtCapacity(t *testing.T) {
 	assertMCPNativeRecordBudget(t, "deferred cancel", records, nativeMCPPendingRecords)
 }
 
+func TestNativeWriterOutageMCPAdmissions(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+10)
+			if err := emitter.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, RequireReceipts: required}
+			blocked := make(chan BlockedRequest, 1)
+			var stdio, bridge bytes.Buffer
+			ForwardScannedInput(transport.NewStdioReader(strings.NewReader(cleanToolsCallRequest+"\n")),
+				transport.NewStdioWriter(&stdio), io.Discard, config.ActionWarn, config.ActionBlock,
+				blocked, nil, NewRequestTracker(), opts)
+			if required {
+				select {
+				case denial, ok := <-blocked:
+					if !ok || denial.ErrorMessage != "pipelock: receipt emission failed" {
+						t.Errorf("stdio refusal: %s", denial.ErrorMessage)
+					}
+				default:
+					t.Error("stdio failed to refuse")
+				}
+				if stdio.Len() != 0 {
+					t.Error("stdio reached upstream")
+				}
+			} else if !strings.Contains(stdio.String(), `"method":"tools/call"`) {
+				t.Error("stdio lost an allowed call")
+			}
+			if !required {
+				opts.InputCfg = &InputScanConfig{Enabled: true, Action: config.ActionBlock}
+				blockedInput := strings.Replace(cleanToolsCallRequest, "hi", testGHPPrefix+strings.Repeat("a", 40), 1)
+				stdio.Reset()
+				blocked = make(chan BlockedRequest, 1)
+				ForwardScannedInput(transport.NewStdioReader(strings.NewReader(blockedInput+"\n")),
+					transport.NewStdioWriter(&stdio), io.Discard, config.ActionWarn, config.ActionBlock,
+					blocked, nil, NewRequestTracker(), opts)
+				select {
+				case denial, ok := <-blocked:
+					reply := blockRequestResponse(denial)
+					if !ok || !bytes.Contains(reply, []byte(`"code":-32001`)) || stdio.Len() != 0 {
+						t.Errorf("stdio input block during outage: reply=%s forwarded=%t", reply, stdio.Len() != 0)
+					}
+				default:
+					t.Error("stdio lost its input block")
+				}
+			}
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, cleanToolsCallResponse)
+			}))
+			t.Cleanup(upstream.Close)
+			err := RunHTTPProxy(t.Context(), strings.NewReader(cleanToolsCallRequest+"\n"), &bridge, io.Discard, upstream.URL, nil, opts)
+			if required {
+				if !errors.Is(err, ael.ErrUnavailable) || !strings.Contains(bridge.String(), "pipelock: receipt emission failed") ||
+					strings.Contains(bridge.String(), "native AEL") {
+					t.Errorf("HTTP bridge refusal: %v, %s", err, &bridge)
+				}
+			} else if err != nil || !strings.Contains(bridge.String(), `"result"`) {
+				t.Errorf("HTTP bridge lost an allowed call: %v, %s", err, &bridge)
+			}
+		})
+	}
+}
+
+func TestNativeWriterOutageMCPStreamEvent(t *testing.T) {
+	const event = `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"ordinary response"}}`
+	emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+nativeMCPEventRecords+10)
+	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, nativeSSE: true}
+	admission, err := opts.admitNativeRequest()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admission.ReleaseNativeAdmission()
+	opts.nativeAdmission = admission
+	if err := emitter.AbortNativeAEL(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	_, err = ForwardScanned(transport.NewStdioReader(strings.NewReader(event+"\n")),
+		transport.NewStdioWriter(&out), io.Discard, NewRequestTracker(), opts)
+	if err != nil || !strings.Contains(out.String(), "ordinary response") {
+		t.Errorf("SSE event during optional outage: %v, %s", err, &out)
+	}
+	opts.RequireReceipts = true
+	out.Reset()
+	_, err = ForwardScanned(transport.NewStdioReader(strings.NewReader(event+"\n")),
+		transport.NewStdioWriter(&out), io.Discard, NewRequestTracker(), opts)
+	if !errors.Is(err, ael.ErrUnavailable) || out.Len() != 0 {
+		t.Errorf("SSE event during required outage: %v, %s", err, &out)
+	}
+}
+
 func TestNativeCapacityRefusesMCPBridgesBeforeUpstream(t *testing.T) {
 	e, dir := newNativeMCPEmitter(t, nativeMCPRequestRecords+4)
 	if _, err := e.ReserveNativeRecords(2 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {

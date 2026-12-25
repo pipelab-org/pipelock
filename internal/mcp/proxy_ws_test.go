@@ -300,6 +300,46 @@ func TestRunWSProxy_ForwardsCleanRequest(t *testing.T) {
 	}
 }
 
+func TestNativeWriterOutageMCPWebSocket(t *testing.T) {
+	emitter, _ := newNativeMCPEmitter(t, 2*nativeMCPRequestRecords+20)
+	opts := MCPProxyOpts{Scanner: testScannerForWS(t), ReceiptEmitter: emitter}
+	if err := emitter.AbortNativeAEL(); err != nil {
+		t.Fatal(err)
+	}
+	upstream := wsRespondServer(t, []byte(cleanToolsCallResponse), nil)
+	t.Cleanup(upstream.Close)
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(4*time.Second))
+	defer cancel()
+	opts.RequireReceipts = true
+	if err := RunWSProxy(ctx, strings.NewReader(cleanToolsCallRequest), io.Discard, io.Discard, wsURL(upstream), opts); !errors.Is(err, ael.ErrUnavailable) {
+		t.Fatalf("required WebSocket admission: %v", err)
+	}
+	opts.RequireReceipts = false
+	client, input := io.Pipe()
+	defer func() { _ = client.Close() }()
+	defer func() { _ = input.Close() }()
+	var out lockedHTTPBuffer
+	done := make(chan error, 1)
+	go func() {
+		err := RunWSProxy(ctx, client, &out, io.Discard, wsURL(upstream), opts)
+		_ = client.Close()
+		done <- err
+	}()
+	defer func() {
+		cancel()
+		_ = input.Close()
+		if err := <-done; err != nil {
+			t.Errorf("optional WebSocket: %v", err)
+		}
+	}()
+	if _, err := io.WriteString(input, cleanToolsCallRequest+"\n"); err != nil {
+		t.Fatal(err)
+	}
+	testwait.For(t, time.Second, func() bool {
+		return out.contains(`"result"`)
+	}, "optional WebSocket reply during the outage")
+}
+
 func TestRunWSProxy_RequireReceiptsRecordsInitializeOutcome(t *testing.T) {
 	responseSent := make(chan struct{})
 	srv := wsRespondServerWithClose(t, []byte(`{"jsonrpc":"2.0","id":1,"result":{}}`), responseSent, true)

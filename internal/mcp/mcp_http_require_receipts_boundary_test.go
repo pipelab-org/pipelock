@@ -166,7 +166,7 @@ func TestHTTPListenerNativeReceiptOutage(t *testing.T) {
 			}
 			stats := httptest.NewRecorder()
 			m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
-			if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="ael"}`) {
+			if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="ael_admission"}`) {
 				t.Error("native receipt failure metric missing")
 			}
 			if !m.RecorderFaultObserved() {

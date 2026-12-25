@@ -47,6 +47,16 @@ func (o MCPProxyOpts) admitNativeRequest() (receipt.EmitOpts, error) {
 	return admission.ReserveNativeTerminal()
 }
 
+func (o MCPProxyOpts) nativeAdmissionError(logW io.Writer, err error) error {
+	required := o.requireReceipts()
+	return receipt.NativeAdmissionError(err, required, o.receiptEffects.enabled, func(err error) {
+		logReceiptEmitFailure(logW, err, required, config.ActionBlock)
+		if errors.Is(err, ael.ErrUnavailable) {
+			o.Metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)
+		}
+	})
+}
+
 func (o MCPProxyOpts) nativeWarningContext(ctx context.Context, admission receipt.EmitOpts) (context.Context, func()) {
 	e := o.receiptEmitter()
 	if o.ReceiptGroup != nil && o.ReceiptGroup.Shards != nil && admission.NativeLease != nil {
@@ -92,7 +102,7 @@ func trackMCPAdmittedOutcome(logW io.Writer, opts MCPProxyOpts, tracker *Request
 func nativeAdmissionDenial(id json.RawMessage, err error) BlockedRequest {
 	return BlockedRequest{
 		ID: id, IsNotification: isRPCNotification(id),
-		LogMessage: err.Error(), ErrorCode: -32007, ErrorMessage: err.Error(),
+		LogMessage: err.Error(), ErrorCode: -32007, ErrorMessage: receipt.NativeAdmissionRefusalText(err),
 		ErrorData: mcpBlockReasonData(blockreason.ReceiptEmissionFailed),
 	}
 }

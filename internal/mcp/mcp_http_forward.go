@@ -362,6 +362,7 @@ func RunHTTPProxy(
 		frame := ParseMCPFrame(msg)
 		var admissionErr error
 		admission, admissionErr = fwdOpts.admitNativeRequest()
+		admissionErr = fwdOpts.nativeAdmissionError(safeLogW, admissionErr)
 		if admissionErr != nil {
 			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, admissionErr)
 			lastScanErr = admissionErr

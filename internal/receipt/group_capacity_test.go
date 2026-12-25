@@ -34,12 +34,32 @@ func TestOpenReceiptGroupSharesOneCapacityWhenUnset(t *testing.T) {
 	if len(shards) != 2 || shards[0].NativeCapacity() == nil || shards[0].NativeCapacity() != shards[1].NativeCapacity() {
 		t.Fatalf("shards allocated separate capacity coordinators: %p %p", shards[0].NativeCapacity(), shards[1].NativeCapacity())
 	}
+	if err := shards[1].AbortNativeAEL(); err != nil {
+		t.Fatal(err)
+	}
+	degraded, err := shards[1].AdmitNative(EmitOpts{}, 1)
+	if !errors.Is(err, ael.ErrUnavailable) || degraded.NativeLease != nil {
+		t.Fatalf("unavailable shard reserved a lease: %v", err)
+	}
+	warnCtx, finish := WithDLPWarningBudget(t.Context(), shards[0], degraded)
+	var warningErr error
+	EmitDLPWarning(warnCtx, shards[0], EmitOpts{
+		ActionID: NewActionID(), Verdict: config.ActionWarn, Transport: "fetch",
+		Target: "https://api.vendor.example/", Method: "GET",
+	}, func(err error) { warningErr = err })
+	finish()
+	if warningErr == nil || shards[1].HealthError() == nil {
+		t.Fatal("warning moved from the unavailable shard to the healthy fallback")
+	}
 	if _, err := shards[0].ReserveNativeRecords(1 << 20); !errors.Is(err, ael.ErrCapacity) {
 		t.Fatalf("oversized admission = %v", err)
 	}
 	if lease, err := shards[1].ReserveNativeRecords(1); !errors.Is(err, ael.ErrCapacity) {
 		lease.Release()
 		t.Fatalf("peer shard still accepts admissions after the other shard stopped: %v", err)
+	}
+	if child, err := degraded.ReserveNativeChild(1); !errors.Is(err, ael.ErrCapacity) || child.NativeLease != nil {
+		t.Fatalf("stream without a lease ignored the group stop: %v", err)
 	}
 }
 
