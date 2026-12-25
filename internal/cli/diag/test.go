@@ -102,7 +102,7 @@ Use --fail-on-gap in CI to ensure skipped security categories fail the
 gate. Without it, a config that disables most scanners can still exit 0.
 
 Exit codes:
-  0  All vectors passed (no gaps when --fail-on-gap is set)
+  0  Every vector that ran passed (and no gaps when --fail-on-gap is set)
   1  One or more vectors failed, or gaps detected with --fail-on-gap
   2  Config load error
 
