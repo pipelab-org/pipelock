@@ -213,6 +213,54 @@ func TestResolveActiveEpochDirFailClosed(t *testing.T) {
 			t.Fatalf("err = %v, want ErrEvidenceRefused", err)
 		}
 	})
+
+	t.Run("symlink at epochs/current refuses", func(t *testing.T) {
+		dir := t.TempDir()
+		epochsDir := filepath.Join(dir, EpochsDirName)
+		if err := os.MkdirAll(filepath.Join(epochsDir, "000001"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink("/dev/null", filepath.Join(epochsDir, epochCurrentFileName)); err != nil {
+			t.Skip(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrEvidenceRefused) {
+			t.Fatalf("err = %v, want ErrEvidenceRefused", err)
+		}
+	})
+}
+
+func TestResolveActiveEpochDirHintRecoveryAndAdvance(t *testing.T) {
+	dir := t.TempDir()
+	epochsDir := filepath.Join(dir, EpochsDirName)
+	for _, name := range []string{"000001", "000002", "000003"} {
+		if err := os.MkdirAll(filepath.Join(epochsDir, name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Stale hint pointing at 000001 must advance in O(1) probes to 000003 and update hint.
+	if err := os.WriteFile(filepath.Join(epochsDir, epochCurrentFileName), []byte("000001\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := ResolveActiveEpochDir(dir, 4)
+	if err != nil {
+		t.Fatalf("stale hint ResolveActiveEpochDir: %v", err)
+	}
+	if filepath.Base(got) != "000003" {
+		t.Fatalf("got %q, want 000003", got)
+	}
+	data, err := os.ReadFile(filepath.Clean(filepath.Join(epochsDir, epochCurrentFileName)))
+	if err != nil || strings.TrimSpace(string(data)) != "000003" {
+		t.Fatalf("updated hint = %q, %v; want 000003", string(data), err)
+	}
+
+	// Corrupt hint falls back to scan and repairs hint.
+	if err := os.WriteFile(filepath.Join(epochsDir, epochCurrentFileName), []byte("not-a-number\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err = ResolveActiveEpochDir(dir, 4)
+	if err != nil || filepath.Base(got) != "000003" {
+		t.Fatalf("corrupt hint got %q, %v; want 000003", got, err)
+	}
 }
 
 func TestResolveVerifyLocationsEpochManagedVsAmbiguous(t *testing.T) {

@@ -21,6 +21,11 @@ const (
 	// bounded legacy evidence epochs once a directory rotates.
 	EpochsDirName = "epochs"
 
+	// epochCurrentFileName is a small regular file inside epochs/ holding the
+	// current active epoch number (e.g. "000001\n") so startup selects the
+	// active epoch in O(1) without scanning all historical epoch directories.
+	epochCurrentFileName = "current"
+
 	// DefaultEpochMaxShards bounds how many legacy evidence shard files live in
 	// one active directory before new runs roll into the next epoch directory.
 	// Keeping each active directory small bounds startup format probing,
@@ -321,29 +326,119 @@ func ResolveActiveEpochDir(root string, maxShards int) (string, error) {
 	return resolveActiveInEpochsDir(filepath.Join(resolvedRoot, EpochsDirName), maxShards)
 }
 
+func readEpochCurrentHint(epochsDir string) (uint64, bool, error) {
+	hintPath := filepath.Join(epochsDir, epochCurrentFileName)
+	info, err := os.Lstat(hintPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return 0, false, nil
+	}
+	if err != nil {
+		return 0, false, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return 0, false, fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, hintPath)
+	}
+	if !info.Mode().IsRegular() || info.Size() > 64 {
+		return 0, false, nil
+	}
+	data, err := os.ReadFile(filepath.Clean(hintPath))
+	if err != nil {
+		return 0, false, nil
+	}
+	n, ok := parseEpochNumber(strings.TrimSpace(string(data)))
+	return n, ok, nil
+}
+
+func writeEpochCurrentHint(epochsDir string, epoch uint64) error {
+	tmp, err := os.CreateTemp(epochsDir, ".current-*.tmp")
+	if err != nil {
+		return err
+	}
+	tmpPath := tmp.Name()
+	ok := false
+	defer func() {
+		if !ok {
+			_ = os.Remove(tmpPath)
+		}
+	}()
+	if err := tmp.Chmod(filePermissions); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if _, err := fmt.Fprintf(tmp, "%s\n", formatEpochNumber(epoch)); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if err := os.Rename(tmpPath, filepath.Join(epochsDir, epochCurrentFileName)); err != nil {
+		return err
+	}
+	ok = true
+	return nil
+}
+
+func probeEpochDir(epochsDir string, epoch uint64) (exists bool, err error) {
+	p := filepath.Join(epochsDir, formatEpochNumber(epoch))
+	info, statErr := os.Lstat(p)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		return false, nil
+	}
+	if statErr != nil {
+		return false, statErr
+	}
+	if info.Mode()&fs.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, p)
+	}
+	if !info.IsDir() {
+		return false, fmt.Errorf("%w: non-directory %s in epochs directory", ErrEvidenceRefused, p)
+	}
+	return true, nil
+}
+
 func resolveActiveInEpochsDir(epochsDir string, maxShards int) (string, error) {
-	dirFile, err := OpenEvidenceDirectory(epochsDir)
+	maxEpoch, hasHint, err := readEpochCurrentHint(epochsDir)
 	if err != nil {
-		return "", fmt.Errorf("opening evidence epochs directory: %w", err)
+		return "", err
 	}
-	defer func() { _ = dirFile.Close() }()
-
-	entries, err := dirFile.ReadDir(-1)
-	if err != nil {
-		return "", fmt.Errorf("reading evidence epochs directory: %w", err)
+	if hasHint {
+		exists, probeErr := probeEpochDir(epochsDir, maxEpoch)
+		if probeErr != nil {
+			return "", probeErr
+		}
+		if !exists {
+			hasHint = false
+		}
 	}
-
-	var maxEpoch uint64
-	for _, entry := range entries {
-		if entry.Type()&fs.ModeSymlink != 0 {
-			return "", fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, filepath.Join(epochsDir, entry.Name()))
+	if hasHint {
+		// Advance past any newer epoch created by a concurrent writer before
+		// it updated the hint file.
+		advanced := false
+		for {
+			nextExists, probeErr := probeEpochDir(epochsDir, maxEpoch+1)
+			if probeErr != nil {
+				return "", probeErr
+			}
+			if !nextExists {
+				break
+			}
+			maxEpoch++
+			advanced = true
 		}
-		if !entry.IsDir() {
-			continue
+		if advanced {
+			_ = writeEpochCurrentHint(epochsDir, maxEpoch)
 		}
-		if n, ok := parseEpochNumber(entry.Name()); ok && n > maxEpoch {
-			maxEpoch = n
+	} else {
+		scanned, scanErr := scanMaxEpochInDir(epochsDir)
+		if scanErr != nil {
+			return "", scanErr
 		}
+		maxEpoch = scanned
 	}
 
 	if maxEpoch == 0 {
@@ -351,8 +446,13 @@ func resolveActiveInEpochsDir(epochsDir string, maxShards int) (string, error) {
 		if err := createEpochDirIfAbsent(first); err != nil {
 			return "", fmt.Errorf("creating initial evidence epoch: %w", err)
 		}
+		_ = writeEpochCurrentHint(epochsDir, 1)
 		_ = directorysync.Sync(epochsDir)
 		return first, nil
+	}
+
+	if !hasHint {
+		_ = writeEpochCurrentHint(epochsDir, maxEpoch)
 	}
 
 	latestDir := filepath.Join(epochsDir, formatEpochNumber(maxEpoch))
@@ -376,10 +476,39 @@ func resolveActiveInEpochsDir(epochsDir string, maxShards int) (string, error) {
 		return latestDir, nil
 	}
 
-	nextDir := filepath.Join(epochsDir, formatEpochNumber(maxEpoch+1))
+	nextEpoch := maxEpoch + 1
+	nextDir := filepath.Join(epochsDir, formatEpochNumber(nextEpoch))
 	if err := createEpochDirIfAbsent(nextDir); err != nil {
 		return "", fmt.Errorf("creating next evidence epoch: %w", err)
 	}
+	_ = writeEpochCurrentHint(epochsDir, nextEpoch)
 	_ = directorysync.Sync(epochsDir)
 	return nextDir, nil
+}
+
+func scanMaxEpochInDir(epochsDir string) (uint64, error) {
+	dirFile, err := OpenEvidenceDirectory(epochsDir)
+	if err != nil {
+		return 0, fmt.Errorf("opening evidence epochs directory: %w", err)
+	}
+	defer func() { _ = dirFile.Close() }()
+
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return 0, fmt.Errorf("reading evidence epochs directory: %w", err)
+	}
+
+	var maxEpoch uint64
+	for _, entry := range entries {
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return 0, fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, filepath.Join(epochsDir, entry.Name()))
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		if n, ok := parseEpochNumber(entry.Name()); ok && n > maxEpoch {
+			maxEpoch = n
+		}
+	}
+	return maxEpoch, nil
 }

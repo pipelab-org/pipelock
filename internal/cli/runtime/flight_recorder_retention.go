@@ -60,13 +60,6 @@ func startFlightRecorderRetention(
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		if removed, err := rec.ExpireHistoricalEpochs(); err != nil {
-			if logW != nil {
-				_, _ = fmt.Fprintf(logW, "pipelock: recorder historical retention expiry failed: %v\n", err)
-			}
-		} else if removed > 0 && logW != nil {
-			_, _ = fmt.Fprintf(logW, "pipelock: recorder retention expired %d old raw escrow sidecar(s)\n", removed)
-		}
 		ticker := time.NewTicker(interval)
 		defer ticker.Stop()
 		for {
