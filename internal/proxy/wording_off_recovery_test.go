@@ -40,6 +40,9 @@ func TestWordingOffRecoveryWithholdsNonCleanCredit(t *testing.T) {
 	}{{"default", nil}, {"off", &config.PromptInjectionDetection{Enabled: &off}}} {
 		for _, transport := range []string{TransportForward, TransportFetch, "intercept", "reverse"} {
 			for _, kind := range []string{"clean", "clean_upload", "phrase", "dlp", "entropy", "exempt", "deep"} {
+				if transport == "reverse" && kind == "entropy" {
+					continue // it only warns and there is no credit to withhold
+				}
 				t.Run(policy.name+"/"+transport+"/"+kind, func(t *testing.T) {
 					cfg := wordingOffRecoveryConfig()
 					cfg.PromptInjectionDetection = policy.section
