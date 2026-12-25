@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/url"
+	"slices"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -91,7 +92,18 @@ type SimulateResult struct {
 	ConfigFile  string           `json:"config_file,omitempty"`
 	Mode        string           `json:"mode"`
 	Scenarios   []ScenarioResult `json:"scenarios"`
+	// OptionalOff names optional checks left out of the run and the score.
+	// Signed posture evidence embeds this struct, so it stays out of the JSON
+	// and `simulate --json` adds it.
+	OptionalOff string `json:"-"`
 }
+
+// optionalWordingOff is the line shown when the wording scenarios don't run.
+const optionalWordingOff = "Prompt Injection and Tool Poisoning not run: built-in prompt-injection wording rules are off"
+
+// recordedWordingMissing is the line for recorded results. They may be partial,
+// so it says only what they contain.
+const recordedWordingMissing = "No Prompt Injection or Tool Poisoning scenarios in the recorded results"
 
 // SimulateCmd returns the "simulate" subcommand.
 func SimulateCmd() *cobra.Command {
@@ -102,8 +114,9 @@ func SimulateCmd() *cobra.Command {
 		Use:   "simulate",
 		Short: "Run attack simulations against your pipelock config",
 		Long: `Run synthetic attack scenarios against your pipelock configuration and
-report a security scorecard. Tests DLP exfiltration, prompt injection,
-tool poisoning, SSRF, and URL evasion techniques.
+report a security scorecard. Tests DLP exfiltration, SSRF, and URL evasion
+techniques. Prompt-injection and wording-based tool-poisoning scenarios run
+only while the built-in wording rules are on.
 
 Attacks are run directly against the scanner. SSRF scenarios may
 trigger DNS lookups as part of the scanner's DNS rebinding checks.
@@ -130,11 +143,15 @@ Examples:
 
 			scenarios := BuildSimScenarios(cfg, sc)
 			result := RunSimulation(scenarios, configFile, cfg.Mode)
+			result.NoteOptionalOff(cfg)
 
 			if jsonOutput {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
-				return enc.Encode(result)
+				return enc.Encode(struct {
+					SimulateResult
+					OptionalOff string `json:"optional_checks_off,omitempty"`
+				}{result, result.OptionalOff})
 			}
 
 			printSimulation(cmd, result)
@@ -146,6 +163,28 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output as JSON")
 
 	return cmd
+}
+
+// NoteOptionalOff records that the wording scenarios were left out.
+func (r *SimulateResult) NoteOptionalOff(cfg *config.Config) {
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		r.OptionalOff = optionalWordingOff
+	}
+}
+
+// NoteMissingWording notes that a result rebuilt from recorded scenarios has no
+// wording scenarios. It can't know whether they ran or which setting applied.
+// Totals without a scenario list don't show which checks ran.
+func (r *SimulateResult) NoteMissingWording() {
+	if len(r.Scenarios) == 0 {
+		return
+	}
+	for _, s := range r.Scenarios {
+		if s.Category == catInjection || s.Category == catPoison {
+			return
+		}
+	}
+	r.OptionalOff = recordedWordingMissing
 }
 
 // simScenario defines a single attack test.
@@ -414,6 +453,14 @@ func BuildSimScenarios(cfg *config.Config, sc *scanner.Scanner) []simScenario {
 	})
 
 	scenarios = append(scenarios, buildV2SimScenarios(ctx, sc)...)
+
+	// These scenarios are built-in phrases: with those rules off there is
+	// nothing to test, and a miss would not be a failure.
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		scenarios = slices.DeleteFunc(scenarios, func(s simScenario) bool {
+			return s.category == catInjection || s.category == catPoison
+		})
+	}
 
 	return scenarios
 }
@@ -706,6 +753,9 @@ func printSimulation(cmd *cobra.Command, r SimulateResult) {
 		r.Passed, r.Total-r.KnownLimits, r.Percentage, r.Grade)
 	if r.KnownLimits > 0 {
 		cmd.Printf("Known limitations: %d (documented)\n", r.KnownLimits)
+	}
+	if r.OptionalOff != "" {
+		cmd.Println(r.OptionalOff)
 	}
 	if r.Failed > 0 {
 		cmd.Printf("MISSED: %d scenarios not detected — review config\n", r.Failed)

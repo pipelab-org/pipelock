@@ -37,7 +37,7 @@ Floating-point settings must now be finite. If an existing configuration contain
 
 ## Review effective scanning and regenerated presets
 
-The new `prompt_injection_detection` policy controls supported regex wording checks. Leave it omitted to retain legacy behavior; review the [configuration contract](../configuration.md#prompt-injection-wording-detection) before selecting warn or off. Those settings don't turn off DLP or other independent security controls. Wording detection set to off grants no traffic-based recovery credit. Warn-only matches don't create hostile taint or earn clean-assessment credit; assessed-clean traffic in warn-only mode still supports recovery.
+The new `prompt_injection_detection` policy controls supported regex wording checks. Leave it omitted to retain legacy behavior; review the [configuration contract](../configuration.md#prompt-injection-wording-detection) before selecting warn or off. Those settings don't turn off DLP or other independent security controls. In 3.8 and 3.9, wording detection set to off grants no traffic-based recovery credit. Warn-only matches don't create hostile taint or earn clean-assessment credit; assessed-clean traffic in warn-only mode still supports recovery.
 
 For legacy MCP sections, `enabled: false` with an empty action can still mean scanning is active. Startup and doctor diagnostics name the action needed for an intentional disable; use the documented explicit action and review immutable protections rather than relying on the boolean alone.
 

@@ -676,7 +676,7 @@ func reconstructSimulateResult(scenarios []audit.ScenarioResult) *audit.Simulate
 		pct = (passed * 100) / applicable
 	}
 
-	return &audit.SimulateResult{
+	result := &audit.SimulateResult{
 		Total:       total,
 		Passed:      passed,
 		Failed:      failed,
@@ -685,6 +685,8 @@ func reconstructSimulateResult(scenarios []audit.ScenarioResult) *audit.Simulate
 		Grade:       gradeFromPercentage(pct),
 		Scenarios:   scenarios,
 	}
+	result.NoteMissingWording()
+	return result
 }
 
 // splitJSONLines splits raw bytes into non-empty lines suitable for JSON parsing.
@@ -753,9 +755,9 @@ func projectToSummary(a Assessment) Summary {
 	}
 
 	// DetectionPct from simulate.
-	detectionPct := 0
+	detectionPct, detectionNote := 0, "Attack simulation not run"
 	if a.Sources.Simulate != nil {
-		detectionPct = a.Sources.Simulate.Percentage
+		detectionPct, detectionNote = a.Sources.Simulate.Percentage, a.Sources.Simulate.OptionalOff
 	}
 
 	// CapReason from the effective cap reason (for the summary topline).
@@ -775,6 +777,7 @@ func projectToSummary(a Assessment) Summary {
 		TopFindings:   topFindings,
 		ServerCounts:  serverCounts,
 		DetectionPct:  detectionPct,
+		DetectionNote: detectionNote,
 		Signed:        a.Signed,
 		// Per-framework coverage counts, not the per-control mapping catalog.
 		// The free summary has always carried this rollup and keeps it; the

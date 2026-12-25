@@ -169,6 +169,7 @@ type Summary struct {
 	TopFindings   []SummaryFinding             `json:"top_findings"`
 	ServerCounts  AssessDiscoverSummary        `json:"server_counts"`
 	DetectionPct  int                          `json:"detection_pct"`
+	DetectionNote string                       `json:"detection_note,omitempty"` // checks the percentage leaves out
 	Signed        bool                         `json:"signed"`
 	Compliance    []compliance.CoverageSummary `json:"compliance,omitempty"`
 }
