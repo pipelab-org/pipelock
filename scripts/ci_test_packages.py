@@ -1236,10 +1236,11 @@ def run_measurement(command: list[str], stream, root: Path, remaining: float) ->
             return process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
+            elapsed = max(0.0, time.monotonic() - started)
             process.wait()
             raise MeasurementDeadline(
                 "changed-test measurement timeout",
-                elapsed=max(0.0, time.monotonic() - started),
+                elapsed=elapsed,
             ) from None
         except BaseException:
             os.killpg(process.pid, signal.SIGKILL)
@@ -1470,23 +1471,40 @@ def _check_race_test_ceilings(
         if over:
             report_tests_over_ceiling(over, max_test_seconds)
             status = OVER_CEILING_STATUS
-        if interrupted_elapsed is not None and interrupted_elapsed > max_test_seconds:
-            unfinished = sorted(
-                (package, test)
-                for package, result in results.items()
-                for test, test_result in result.tests.items()
-                if "/" not in test and test_result.action == "run"
-            )
-            for package, test in unfinished:
-                print(
-                    f"::error title=Unfinished test killed past time ceiling::"
-                    f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
-                    f"was still unfinished when the package hit the measurement deadline after "
-                    f"{format_duration(interrupted_elapsed)}, so compliance with the "
-                    f"{format_duration(max_test_seconds)} ceiling could not be verified. Split it into "
-                    "smaller top-level tests, make it faster, or rerun if hosted runners were slow."
+    if interrupted_elapsed is not None:
+        unfinished = sorted(
+            (package, test)
+            for package, result in results.items()
+            for test, test_result in result.tests.items()
+            if "/" not in test and test_result.action == "run"
+        )
+        if unfinished:
+            if max_test_seconds > 0 and interrupted_elapsed > max_test_seconds:
+                for package, test in unfinished:
+                    print(
+                        f"::error title=Unfinished test killed past time ceiling::"
+                        f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
+                        f"was still unfinished when the package hit the measurement deadline after "
+                        f"{format_duration(interrupted_elapsed)}, so compliance with the "
+                        f"{format_duration(max_test_seconds)} ceiling could not be verified. Split it into "
+                        "smaller top-level tests, make it faster, or rerun if hosted runners were slow."
+                    )
+                    status = OVER_CEILING_STATUS
+            elif warn_test_seconds > 0 and interrupted_elapsed > warn_test_seconds:
+                ceiling_note = (
+                    f" ({format_duration(max_test_seconds)} hard ceiling)"
+                    if max_test_seconds > 0
+                    else ""
                 )
-                status = OVER_CEILING_STATUS
+                for package, test in unfinished:
+                    print(
+                        f"::warning title=Unfinished test killed past early warning::"
+                        f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
+                        f"was still unfinished when the package hit the measurement deadline after "
+                        f"{format_duration(interrupted_elapsed)}, past the "
+                        f"{format_duration(warn_test_seconds)} early warning{ceiling_note}; "
+                        "its final test duration was not recorded."
+                    )
     return status
 
 

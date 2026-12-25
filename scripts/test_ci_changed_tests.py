@@ -2654,6 +2654,60 @@ class ImpactedTestsTest(unittest.TestCase):
             self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
             self.assertIn("TestHung", out.getvalue())
 
+        # Case 5 (R9 F1): unfinished test killed between 180s warning and 300s ceiling warns and preserves fallback.
+        warn_now = [0.0]
+
+        def run_warn_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestHung"}) + "\n")
+            stream.flush()
+            warn_now[0] += 240.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout", elapsed=240.0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_warn_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: warn_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertIn("::warning title=Unfinished test killed past early warning::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+
+        # Case 6 (R9 F2): run_measurement captures elapsed at SIGKILL before process.wait() reap latency.
+        clock_ticks = iter([100.0, 398.0, 402.0])
+
+        class _FakeProc:
+            pid = 424242
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(["go", "test"], timeout)
+                # Simulate reap wait consuming extra time after SIGKILL.
+                next(clock_ticks)
+                return -9
+
+        with patch.object(planner.subprocess, "Popen", return_value=_FakeProc()), \
+             patch.object(planner.os, "killpg") as mock_killpg, \
+             patch.object(planner.time, "monotonic", side_effect=lambda: next(clock_ticks)):
+            with self.assertRaises(planner.MeasurementDeadline) as raised:
+                planner.run_measurement(["go", "test"], io.StringIO(), Path("."), 298.0)
+        mock_killpg.assert_called_once_with(424242, planner.signal.SIGKILL)
+        self.assertEqual(raised.exception.elapsed, 298.0)
+
     def test_direct_head_failure_and_new_test_deadline_still_emit_timing_annotations(self):
         pkg = "example.test/internal/mcp"
         direct_edited = [
