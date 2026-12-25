@@ -37,33 +37,63 @@ func (r BodyScanResult) refusalTextWithPromptBlock(reason, hostname string, cfg 
 // transports. A configured warn is separated only when another match still
 // enforces; an escalated warning keeps naming its secret.
 func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Config, promptInjectionBlocked bool) string {
-	if len(r.DLPMatches) == 0 {
+	var warnPhrases []string
+	if len(r.InjectionMatches) > 0 && !promptInjectionBlocked {
+		warnPhrases = responseMatchNames(r.InjectionMatches)
+	}
+	if len(r.DLPMatches) == 0 && len(warnPhrases) == 0 {
 		return reason
 	}
 	enforcing := r.enforcingDLPNames(hostname, cfg, promptInjectionBlocked)
 	warning := slices.DeleteFunc(dlpMatchNames(r.DLPMatches), func(name string) bool { return slices.Contains(enforcing, name) })
+	for _, phrase := range warnPhrases {
+		if !slices.Contains(warning, phrase) {
+			warning = append(warning, phrase)
+		}
+	}
 	if len(warning) > 0 {
 		note := scanner.RefusalWarningNote + strings.Join(warning, ", ")
-		for _, prefix := range []string{bodySecretPrefix, reverseBodySecretPrefix} {
-			rest, ok := strings.CutPrefix(reason, prefix+strings.Join(dlpMatchNames(r.DLPMatches), ", "))
-			if !ok {
-				continue
+		if len(r.DLPMatches) > 0 {
+			for _, prefix := range []string{bodySecretPrefix, reverseBodySecretPrefix} {
+				rest, ok := strings.CutPrefix(reason, prefix+strings.Join(dlpMatchNames(r.DLPMatches), ", "))
+				if !ok {
+					continue
+				}
+				if len(enforcing) > 0 {
+					return prefix + strings.Join(enforcing, ", ") + "; " + note + rest
+				}
+				// Every listed pattern only warns, so something else stopped it.
+				cause := strings.TrimPrefix(rest, "; ")
+				switch {
+				case promptInjectionBlocked:
+					cause = "request body contains prompt injection: " + strings.Join(responseMatchNames(r.InjectionMatches), ", ") + rest
+				case r.addressEnforces():
+					explanation, _ := r.enforcingAddressExplanation()
+					cause = "address poisoning detected: " + explanation + rest
+				case r.entropyEnforces(cfg):
+					cause = bodyEntropyReason(r) + rest
+				}
+				return appendReasonNote(cause, note)
 			}
-			if len(enforcing) > 0 {
-				return prefix + strings.Join(enforcing, ", ") + "; " + note + rest
+		}
+		if len(warnPhrases) > 0 {
+			for _, prefix := range []string{"request body contains prompt injection: ", "prompt injection: "} {
+				rest, ok := strings.CutPrefix(reason, prefix+strings.Join(warnPhrases, ", "))
+				if !ok {
+					continue
+				}
+				cause := strings.TrimPrefix(rest, "; ")
+				switch {
+				case len(enforcing) > 0:
+					cause = bodySecretPrefix + strings.Join(enforcing, ", ") + rest
+				case r.addressEnforces():
+					explanation, _ := r.enforcingAddressExplanation()
+					cause = "address poisoning detected: " + explanation + rest
+				case r.entropyEnforces(cfg):
+					cause = bodyEntropyReason(r) + rest
+				}
+				return appendReasonNote(cause, note)
 			}
-			// Every listed pattern only warns, so something else stopped it.
-			cause := strings.TrimPrefix(rest, "; ")
-			switch {
-			case promptInjectionBlocked:
-				cause = "request body contains prompt injection: " + strings.Join(responseMatchNames(r.InjectionMatches), ", ") + rest
-			case r.addressEnforces():
-				explanation, _ := r.enforcingAddressExplanation()
-				cause = "address poisoning detected: " + explanation + rest
-			case r.entropyEnforces(cfg):
-				cause = bodyEntropyReason(r) + rest
-			}
-			return appendReasonNote(cause, note)
 		}
 	}
 	if reason != "" {

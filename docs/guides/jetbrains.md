@@ -90,7 +90,7 @@ values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
 `pipelock mcp proxy --upstream <url> --header-file <path>`.
 
-The installer leaves an entry with a `url` and no `type` as it is and prints a warning. Pipelock doesn't check that server's traffic. If the IDE doesn't sign in to the server itself, replace the entry with one that runs `pipelock mcp proxy --upstream <url>`.
+The installer leaves an entry with a `url` and no `type` or `command` as it is and prints a warning. Pipelock doesn't check that server's traffic. If the IDE doesn't sign in to the server itself, replace the entry with one that runs `pipelock mcp proxy --upstream <url>`.
 
 `pipelock jetbrains install` converts remote entries that have a `type` and no `headers`, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 

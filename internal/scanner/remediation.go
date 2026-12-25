@@ -111,7 +111,8 @@ func requestMemoryGuidance() RemediationGuidance {
 // IsUnreadBodyReason reports a body Pipelock withheld because it could not read
 // it, not because a finding matched. Both share the parse_error block reason.
 func IsUnreadBodyReason(reason string) bool {
-	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || reason == RequestMemoryReason
+	base, _ := CutRefusalNotes(reason)
+	return strings.HasSuffix(reason, IncompleteFileGovernedSuffix) || strings.HasSuffix(reason, UnscannedEncodingSuffix) || isBodySizeLimitReason(reason) || base == RequestMemoryReason
 }
 
 // isBodySizeLimitReason recognizes the size refusals emitted by request-body inspection.

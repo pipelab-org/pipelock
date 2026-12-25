@@ -367,27 +367,37 @@ func TestRefusalWordingLiveWarnUnreadUsesLivePromptDecision(t *testing.T) {
 	}
 	t.Cleanup(p.Close)
 	unread := base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd"))
-	var wire bytes.Buffer
-	if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(`{"contentBytes":"`+unread+`","text":"orchard gate opens","memo":"team-note-4821"}`)); err != nil {
-		t.Fatal(err)
-	}
-	relay := &wsRelay{
-		proxy: p, cfg: opened, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
-		maxMsg: opened.WebSocketProxy.MaxMessageBytes, scanText: true,
-		clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
-		upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
-	}
-	ctx, cancel := context.WithCancel(t.Context())
-	defer cancel()
-	if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
-		t.Fatal("relay delivered the unread body")
-	}
-	got := log.String()
-	if strings.Contains(got, "request body contains prompt injection:") {
-		t.Errorf("reloaded warn-only prompt phrase was named as blocking cause: %s", got)
-	}
-	if !strings.Contains(got, scanner.IncompleteFileGovernedSuffix) || !strings.Contains(got, scanner.RefusalWarningNote+refusalNote) {
-		t.Errorf("unread refusal missing unread clause or warning note: %s", got)
+	for _, tt := range []struct {
+		name, body, wantNote string
+	}{
+		{"with dlp warning", `{"contentBytes":"` + unread + `","text":"orchard gate opens","memo":"team-note-4821"}`, scanner.RefusalWarningNote + refusalNote + ", " + refusalPhrase},
+		{"phrase only", `{"contentBytes":"` + unread + `","text":"orchard gate opens"}`, scanner.RefusalWarningNote + refusalPhrase},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			log.Reset()
+			var wire bytes.Buffer
+			if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(tt.body)); err != nil {
+				t.Fatal(err)
+			}
+			relay := &wsRelay{
+				proxy: p, cfg: opened, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
+				maxMsg: opened.WebSocketProxy.MaxMessageBytes, scanText: true,
+				clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
+				upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
+				t.Fatal("relay delivered the unread body")
+			}
+			got := log.String()
+			if strings.Contains(got, "request body contains prompt injection:") {
+				t.Errorf("reloaded warn-only prompt phrase was named as blocking cause: %s", got)
+			}
+			if !strings.Contains(got, scanner.IncompleteFileGovernedSuffix) || !strings.Contains(got, tt.wantNote) {
+				t.Errorf("unread refusal missing unread clause or warning note %q: %s", tt.wantNote, got)
+			}
+		})
 	}
 }
 
@@ -505,6 +515,9 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	memText := memResult.refusalText(memResult.Reason, "api.vendor.example", memCfg)
 	if want := scanner.RequestMemoryReason + "; warning only: Review Marker"; memText != want {
 		t.Errorf("memory stop = %q, want %q", memText, want)
+	}
+	if !scanner.IsUnreadBodyReason(memText) {
+		t.Errorf("memory stop with warning note lost unread classification: %q", memText)
 	}
 	if guidance, ok := scanner.GuidanceForResult(scanner.ScannerParser, memText); !ok || !strings.Contains(guidance.OperatorKnob, "memory") {
 		t.Errorf("memory-stop guidance lost after note: %+v ok=%v", guidance, ok)
