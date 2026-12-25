@@ -585,7 +585,8 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 	// The probe is a phrase the built-in rules know. Without them there is
 	// nothing for it to verify, and an operator's own rules match other text.
 	if env.Cfg.PromptInjectionMode() == config.ActionAllow {
-		return inactiveControl("built-in prompt-injection wording rules", "prompt_injection_detection.enabled: true")
+		return inactiveControl("built-in prompt-injection wording rules", "prompt_injection_detection.enabled: true, "+
+			"with enforce on and neither prompt_injection_detection.action nor response_scanning.action set to warn,")
 	}
 	action := decide.Action{
 		Source: "verify",
