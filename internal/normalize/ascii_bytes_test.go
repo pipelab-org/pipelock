@@ -36,7 +36,7 @@ func foldVowelsReference(s string) string {
 func matchingSpacedReference(s string) string {
 	spaced := func(s string) string {
 		return strings.Map(func(r rune) rune {
-			if isMatchingStripped(r) {
+			if isSpacedInvisible(r) {
 				return ' '
 			}
 			return r
