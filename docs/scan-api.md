@@ -228,7 +228,7 @@ Partial canary, environment-secret and file-secret disclosures can produce DLP f
 | `invalid_json` | 400 | no | Malformed JSON, unknown fields, or trailing data. |
 | `invalid_session_id` | 400 | no | `context.session_id` is over 128 bytes or contains a byte outside visible non-whitespace ASCII. |
 | `invalid_kind` | 400 | no | Unknown scan kind. |
-| `kind_disabled` | 400 | no | Requested kind is disabled on this server, or `prompt_injection` was requested while no wording rule is on. The wording message starts with "No prompt-injection wording rules are on". That refusal can carry `findings` when the text completes a split secret that only warns. `tool_call` is not refused for that reason. |
+| `kind_disabled` | 400 | no | Requested kind is disabled on this server, or `prompt_injection` was requested while no wording rule is on and its text completes no split secret that must be denied. The wording message starts with "No prompt-injection wording rules are on". That refusal can carry `findings` when the text completes a split secret that only warns. `tool_call` is not refused for that reason. |
 | `invalid_input` | 400 | no | Missing required field, field too large, or invalid URL. |
 | `scan_deadline_exceeded` | 503 | yes | Scan timed out (default 5s). |
 | `request_canceled` | 500 | no | Client disconnected mid-scan. |
@@ -292,7 +292,7 @@ curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
 
 ### Match content against wording rules
 
-This needs at least one wording rule on, or it returns `kind_disabled`.
+This needs at least one wording rule on. Without one it returns `kind_disabled`, unless the text completes a split secret that must be denied.
 
 ```bash
 curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
