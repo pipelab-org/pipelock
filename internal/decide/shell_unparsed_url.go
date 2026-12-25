@@ -238,17 +238,88 @@ func removeLineEscapes(text string) string {
 // shellReadings returns the hosts a shell makes of text, beyond the host that a
 // script would read. A shell removes quotes and joins what is on either side.
 // Outside quotes it also drops a backslash and keeps the letter, so \n is an n.
-func shellReadings(text string) []string {
-	hosts := []string{quoteJoinedHost(text)}
+// commandDepth and paramDepth count $( and ${ still open in the text before
+// this host. Only those closers are deleted; a ")" or "}" in Python, Node or
+// JSON is not one of them.
+func shellReadings(text string, commandDepth, paramDepth int) []string {
+	hosts := []string{quoteJoinedHost(text, commandDepth, paramDepth)}
 	if flat := removeLineEscapes(text); flat != text {
 		plain := strings.ReplaceAll(text, `\`, "")
-		hosts = append(hosts, quoteJoinedHost(flat), leadingHostRe.FindString(plain), quoteJoinedHost(plain))
+		hosts = append(hosts, quoteJoinedHost(flat, commandDepth, paramDepth), leadingHostRe.FindString(plain), quoteJoinedHost(plain, commandDepth, paramDepth))
 	}
 	return slices.DeleteFunc(hosts, func(h string) bool { return h == "" })
 }
 
 // leadingHostRe matches the host at the start of text.
 var leadingHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?`)
+
+// expFrame is one $( or ${ whose closer is still ahead. Quotes outside it are
+// restored when it closes: bash suspends them for the body.
+type expFrame struct {
+	kind     byte
+	inSingle bool
+	inDouble bool
+}
+
+// openExpansions counts unclosed $( and ${ introductions in prefix.
+// Quotes are tracked so a ")" inside them is not a closer, and so a $(
+// inside double quotes still counts. Single-quoted text hides both.
+func openExpansions(prefix string) (commandDepth, paramDepth int) {
+	var stack []expFrame
+	inSingle, inDouble := false, false
+	for i := 0; i < len(prefix); i++ {
+		c := prefix[i]
+		if inSingle {
+			if c == '\'' {
+				inSingle = false
+			}
+			continue
+		}
+		if c == '\\' && i+1 < len(prefix) {
+			n := prefix[i+1]
+			if !inDouble || n == '$' || n == '`' || n == '"' || n == '\\' || n == '\n' {
+				i++
+				continue
+			}
+		}
+		switch {
+		case inDouble && c == '"':
+			inDouble = false
+			continue
+		case !inDouble && c == '\'':
+			inSingle = true
+			continue
+		case !inDouble && c == '"':
+			inDouble = true
+			continue
+		}
+		if c == '$' && i+1 < len(prefix) && (prefix[i+1] == '(' || prefix[i+1] == '{') {
+			stack = append(stack, expFrame{kind: prefix[i+1], inSingle: inSingle, inDouble: inDouble})
+			inSingle, inDouble = false, false
+			i++
+			continue
+		}
+		if inDouble {
+			continue
+		}
+		if len(stack) == 0 {
+			continue
+		}
+		top := stack[len(stack)-1]
+		if (c == ')' && top.kind == '(') || (c == '}' && top.kind == '{') {
+			stack = stack[:len(stack)-1]
+			inSingle, inDouble = top.inSingle, top.inDouble
+		}
+	}
+	for _, frame := range stack {
+		if frame.kind == '(' {
+			commandDepth++
+		} else {
+			paramDepth++
+		}
+	}
+	return commandDepth, paramDepth
+}
 
 // quotedHostRe matches a host whose text is closed by a quote.
 var quotedHostRe = regexp.MustCompile(`^((?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?)[).,;}]*\\*["']`)
@@ -257,7 +328,11 @@ var quotedHostRe = regexp.MustCompile(`^((?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-
 // closing quote: the quote disappears and "x".y.example is one name. It is also
 // how $(echo "x").y.example reads. It returns "" when nothing is joined.
 // A script means the quote as an end, so callers scan both readings.
-func quoteJoinedHost(text string) string {
+// commandDepth and paramDepth are the unclosed $( and ${ counts from
+// openExpansions. A ")" or "}" closes one of those and disappears. Any other
+// ")" or "}", and a "]", stays in the word, so it ends this reading: deleting
+// it would turn get("https://metadata.google").internal into the metadata name.
+func quoteJoinedHost(text string, commandDepth, paramDepth int) string {
 	m := quotedHostRe.FindStringSubmatch(text)
 	if m == nil {
 		return ""
@@ -268,7 +343,20 @@ func quoteJoinedHost(text string) string {
 walk:
 	for i := 0; i < len(rest); i++ {
 		switch c := rest[i]; c {
-		case '"', '\'', ')', '}', ']':
+		case '"', '\'':
+		case ')':
+			if commandDepth == 0 {
+				break walk
+			}
+			commandDepth--
+		case '}':
+			if paramDepth == 0 {
+				break walk
+			}
+			paramDepth--
+		case ']':
+			// A shell keeps "]". It is not a quote and it does not close $( or ${.
+			break walk
 		case '(':
 			// A method call, as in get("...").json(). A shell can't join this.
 			return ""

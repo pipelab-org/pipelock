@@ -1005,7 +1005,8 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 					return nil, true
 				}
 			}
-			for _, joined := range shellReadings(host) {
+			commandDepth, paramDepth := openExpansions(word[:loc[0]])
+			for _, joined := range shellReadings(host, commandDepth, paramDepth) {
 				if urls, over = addDestination(urls, seen, "http://"+joined); over {
 					return nil, true
 				}

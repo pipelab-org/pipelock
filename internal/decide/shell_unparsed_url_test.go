@@ -33,6 +33,31 @@ func decideShellCommand(t *testing.T, mode, command string, blocklist ...string)
 
 // Text the extractor picks up is often not a URL as written: the shell still
 // has to expand it, or it is JSON, a format string or a sed expression.
+func TestOpenExpansions(t *testing.T) {
+	t.Parallel()
+	for _, tc := range []struct {
+		in      string
+		command int
+		param   int
+	}{
+		{in: `print(get('`, command: 0, param: 0},
+		{in: `curl $(echo "`, command: 1, param: 0},
+		{in: `curl $(echo "$(echo "`, command: 2, param: 0},
+		{in: `curl $(echo "foo)bar" "`, command: 1, param: 0},
+		{in: `curl ${U:-"`, command: 0, param: 1},
+		{in: `curl ${U:-${V:-"`, command: 0, param: 2},
+		{in: `curl ${H} "`, command: 0, param: 0},
+		{in: `echo '$(echo "`, command: 0, param: 0},
+	} {
+		t.Run(tc.in, func(t *testing.T) {
+			gotC, gotP := openExpansions(tc.in)
+			if gotC != tc.command || gotP != tc.param {
+				t.Fatalf("openExpansions(%q) = %d, %d; want %d, %d", tc.in, gotC, gotP, tc.command, tc.param)
+			}
+		})
+	}
+}
+
 func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 	for _, command := range []string{
 		`echo '{"baseUrl":"https://api.vendor.example"}' > config.json`,
@@ -61,6 +86,10 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`echo '{"https://api.vendor.example":"primary","https://b.vendor.example":["x"]}'`,
 		`ssh box 'curl "http://api.vendor.example/"'`,
 		`ssh box 'curl "http://api.vendor.example" | jq .'`,
+		// A ")" after the quote is a call, not a shell closer, unless $( is open.
+		// Joining it would invent metadata.google.internal.
+		`python3 -c "print(get('https://metadata.google').internal)"`,
+		`node -e 'fetch("https://metadata.google").internal'`,
 	} {
 		t.Run(command, func(t *testing.T) {
 			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example"); d.Outcome != Allow {
@@ -120,7 +149,9 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"quoted host, ideographic dot", "ssh box 'curl \"http://x\"\u3002blocked.example/'", scanner.ScannerBlocklist},
 		{"quoted host, plus sign", `ssh box 'curl "http://x"+.blocked.example/'`, scanner.ScannerBlocklist},
 		{"quoted host in a substitution", `ssh box 'curl $(echo "http://x").blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a nested substitution", `ssh box 'curl $(echo "$(echo "http://x")").blocked.example/'`, scanner.ScannerBlocklist},
 		{"quoted host in a default", `ssh box 'curl ${U:-"http://x"}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a nested default", `ssh box 'curl ${U:-${V:-"http://x"}}.blocked.example/'`, scanner.ScannerBlocklist},
 		{"quoted host after a tab escape", `ssh box 'curl "http://x\t"%2eblocked.example/'`, scanner.ScannerParser},
 		{"shell escape spells a letter", `bash -c 'curl http://metadata.google.i\nternal'`, scanner.ScannerSSRFMetadata},
 		{"joined host with a port", `python3 -c "get('https://x.bloc\tked.example:443/')"`, scanner.ScannerBlocklist},
@@ -171,6 +202,38 @@ func TestDecide_ShellUnparsedURLStrictStaysRefused(t *testing.T) {
 		if d := decideShellCommand(t, config.ModeStrict, command); d.Outcome != Deny {
 			t.Errorf("strict mode allowed %q", command)
 		}
+	}
+}
+
+// A "]" or "}" after a closing quote is part of the shell word. Curl rejects
+// that word as a hostname. Deleting the bracket invents x.blocked.example,
+// which a wildcard blocklist would refuse. A real ${...} or $(...) join is
+// covered by the still-checked cases.
+func TestDecide_ShellQuoteBracketIsNotJoined(t *testing.T) {
+	for _, command := range []string{
+		`ssh box 'curl "http://x"].blocked.example/'`,
+		`ssh box 'curl "http://x"}.blocked.example/'`,
+	} {
+		t.Run(command, func(t *testing.T) {
+			d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example", "*.blocked.example")
+			if d.Outcome != Allow {
+				t.Fatalf("refused a bracket the shell keeps: %s", d.UserMessage)
+			}
+		})
+	}
+}
+
+// An attribute after a quoted URL is not a second host. Sixteen of them stay
+// inside the destination cap, the same as sixteen explicit URLs.
+func TestDecide_ShellUnparsedURLAttributeCap(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("python3 -c '")
+	for i := 0; i < maxShellDestinationURLs; i++ {
+		fmt.Fprintf(&b, "get(\"https://api%d.vendor.example\").status;", i)
+	}
+	b.WriteString("'")
+	if d := decideShellCommand(t, config.ModeBalanced, b.String()); d.Outcome != Allow {
+		t.Fatalf("refused %d attribute reads: %s", maxShellDestinationURLs, d.UserMessage)
 	}
 }
 
