@@ -283,14 +283,25 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 // file, and every candidate path it may name (both raw and lexically cleaned)
 // either does not exist or is a regular file (not a symlink) with no other hard
 // link. Any inspection error other than fs.ErrNotExist (such as EACCES or
-// ELOOP) fails closed. It is false on a nil receiver.
+// ELOOP) fails closed. So does a spelling some readers expand into a different
+// path. It is false on a nil receiver.
 func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 	if l == nil {
 		return false
 	}
 	found := false
 	for _, spelling := range withPathSpellings([]string{value}, true) {
-		for _, path := range l.paths(spelling, func(string) bool { return false }) {
+		paths := l.paths(spelling, func(string) bool { return false })
+		if len(paths) > 0 && readersMayExpand(spelling) {
+			return false
+		}
+		if strings.HasPrefix(spelling, "~/") {
+			// A reader that does not expand ~ opens a directory of that name.
+			for _, base := range l.bases {
+				paths = append(paths, base+string(filepath.Separator)+spelling)
+			}
+		}
+		for _, path := range paths {
 			candidates := []string{path}
 			if cleaned := filepath.Clean(path); cleaned != path {
 				candidates = append(candidates, cleaned)
@@ -312,6 +323,15 @@ func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 		}
 	}
 	return found
+}
+
+// readersMayExpand reports whether a reader could turn path into the name of a
+// file other than the literal one: a glob, brace, variable or percent escape,
+// or another user's home. A leading ~/ is not included because both of its
+// readings can be checked.
+func readersMayExpand(path string) bool {
+	return strings.ContainsAny(path, "*?[{$%`") ||
+		strings.HasPrefix(path, "~") && !strings.HasPrefix(path, "~/")
 }
 
 // paths returns the absolute spellings value may name, or none when it is not

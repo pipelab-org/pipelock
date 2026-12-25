@@ -451,3 +451,74 @@ func TestDotenvTemplateUnreadableBaseFailsClosed(t *testing.T) {
 		})
 	}
 }
+
+// A spelling that readers interpret differently must not be exempted on the
+// strength of one reading while another opens a link to a protected file.
+func TestDotenvTemplateAmbiguousSpellingBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("links and these directory names require unix")
+	}
+	const template = ".env.example"
+	setup := func(t *testing.T) (root, home string, pc *Config) {
+		t.Helper()
+		root, home = t.TempDir(), t.TempDir()
+		t.Setenv("HOME", home)
+		writeDotenvFixture(t, filepath.Join(root, ".env"))
+		pc = New(config.MCPToolPolicy{Enabled: true, Rules: DefaultToolPolicyRules()})
+		pc.EnableLocalPathIdentity(root)
+		return root, home, pc
+	}
+	blocked := func(t *testing.T, pc *Config, path string) bool {
+		t.Helper()
+		req, err := json.Marshal(map[string]any{
+			"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+			"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": path}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		return slices.Contains(pc.CheckRequest(req).Rules, "Credential File Access")
+	}
+
+	t.Run("home path", func(t *testing.T) {
+		root, home, pc := setup(t)
+		writeDotenvFixture(t, filepath.Join(home, template))
+		if blocked(t, pc, "~/"+template) {
+			t.Fatal("plain template in the home directory should be allowed")
+		}
+		if err := os.Mkdir(filepath.Join(root, "~"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(root, ".env"), filepath.Join(root, "~", template)); err != nil {
+			t.Fatal(err)
+		}
+		if !blocked(t, pc, "~/"+template) {
+			t.Fatal("literal ~ directory holding a link to .env was allowed")
+		}
+	})
+
+	// Each directory exists under its literal name with a plain template, so
+	// only the ambiguous spelling can keep the call blocked.
+	for _, dir := range []string{"s*", "s?m", "[s]ym", "{sym,x}", "$ROOT", "`x`", "s%79m", "~other"} {
+		t.Run(dir, func(t *testing.T) {
+			root, _, pc := setup(t)
+			writeDotenvFixture(t, filepath.Join(root, dir, template))
+			for _, path := range []string{dir + "/" + template, filepath.Join(root, dir, template)} {
+				if strings.HasPrefix(dir, "~") && filepath.IsAbs(path) {
+					continue // ~ is only special at the start of a path.
+				}
+				if !blocked(t, pc, path) {
+					t.Errorf("path %q was allowed", path)
+				}
+			}
+		})
+	}
+
+	t.Run("escaped file URI", func(t *testing.T) {
+		root, _, pc := setup(t)
+		writeDotenvFixture(t, filepath.Join(root, "a b", template))
+		if blocked(t, pc, "file://"+root+"/a%20b/"+template) {
+			t.Error("decoded file URI naming a plain template should be allowed")
+		}
+	})
+}
