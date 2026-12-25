@@ -408,9 +408,9 @@ func (b *builder) readRun(location recorder.EvidenceLocation, session string, ha
 		}
 		return run
 	}
-	if !hasRecords && closing.Report.Status != StatusUnverified {
-		// Records are checked against these as they are read. Without any, the
-		// report has to stand on its own.
+	if summary.Decisions == 0 && closing.Report.Observed.Decisions == 0 && closing.Report.Status != StatusUnverified {
+		// Records are checked against these as they are read. Without any, even
+		// if an empty file is present, the report has to stand on its own.
 		_, known := b.known[run.surface][closing.RegistryHash]
 		if !known || receipt.ValidatePolicyHash(receipt.NormalizePolicyHash(closing.PolicyHash)) != nil {
 			run.Reasons = []string{ReasonUnknownChecks}

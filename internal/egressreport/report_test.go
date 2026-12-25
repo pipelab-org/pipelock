@@ -484,8 +484,32 @@ func TestEmptyRunNeedsKnownChecksAndPolicy(t *testing.T) {
 			alter(&doc)
 			f.writeReport(doc)
 			wantStatus(t, build(t, dir, key), StatusUnverified, ReasonUnknownChecks)
+			// A record file that holds no records identifies nothing either.
+			writeFile(t, f.path(), nil)
+			wantStatus(t, build(t, dir, key), StatusUnverified, ReasonUnknownChecks)
+			writeFile(t, f.path(), checkpointOnly(t, f.session))
+			wantStatus(t, build(t, dir, key), StatusUnverified, ReasonUnknownChecks)
 		})
 	}
+}
+
+// checkpointOnly returns a valid recorder file whose only entry is a checkpoint.
+func checkpointOnly(t *testing.T, session string) []byte {
+	t.Helper()
+	detail, err := json.Marshal(recorder.CheckpointDetail{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	entry := recorder.Entry{
+		Version: 2, Timestamp: time.Unix(1, 0).UTC(), SessionID: session, Type: "checkpoint",
+		Detail: json.RawMessage(detail), RawDetail: detail, PrevHash: recorder.GenesisHash,
+	}
+	entry.Hash = recorder.ComputeHash(entry)
+	raw, err := json.Marshal(entry)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return append(raw, '\n')
 }
 
 func TestRunsBesideV3Stream(t *testing.T) {
