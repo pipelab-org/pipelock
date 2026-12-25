@@ -647,19 +647,46 @@ func TestRollbackReportsFirewallRulesItCouldNotDelete(t *testing.T) {
 	}
 }
 
-func TestRollbackReportsGuardItCouldNotStop(t *testing.T) {
-	env, runner, _ := newFakeEnv(t)
-	for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
-		mustWriteFile(t, path, "installed\n")
-	}
-	runner.on("systemctl disable --now "+filepath.Base(env.guardPathUnit), "Failed to connect to bus\n", 1, nil)
-	if err := removeCredentialGuard(t.Context(), env); err == nil || !strings.Contains(err.Error(), "disable credential guard") {
-		t.Fatalf("err = %v", err)
-	}
-	for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
-		if _, err := os.Stat(path); err != nil {
-			t.Errorf("guard cannot be retried with %s gone: %v", path, err)
-		}
+func TestRollbackReportsGuardCleanupFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, command, want string
+		blockRemoval        bool
+		wantFiles           bool
+	}{
+		{name: "path unit won't disable", command: "disable --now %path", want: "disable credential guard", wantFiles: true},
+		{name: "service won't stop", command: "stop %service", want: "stop credential guard", wantFiles: true},
+		{name: "a file won't go", blockRemoval: true, want: "remove "},
+		{name: "systemd won't reload", command: "daemon-reload", want: "systemctl exited 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			files := []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath}
+			for _, path := range files {
+				mustWriteFile(t, path, "installed\n")
+			}
+			if tc.command != "" {
+				command := strings.NewReplacer("%path", filepath.Base(env.guardPathUnit), "%service", filepath.Base(env.guardServiceUnit)).Replace(tc.command)
+				runner.on("systemctl "+command, "Failed to connect to bus\n", 1, nil)
+			}
+			if tc.blockRemoval {
+				remove := env.removeFile
+				env.removeFile = func(path string) error {
+					if path == env.guardScriptPath {
+						return os.ErrPermission
+					}
+					return remove(path)
+				}
+			}
+			if err := removeCredentialGuard(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			for _, path := range files {
+				_, err := os.Stat(path)
+				if tc.wantFiles && err != nil {
+					t.Errorf("guard can't be retried with %s gone: %v", path, err)
+				}
+			}
+		})
 	}
 }
 

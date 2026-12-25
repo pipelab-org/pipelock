@@ -435,15 +435,34 @@ func TestInstallGivesMigratedFilesToProxyBeforeValidation(t *testing.T) {
 		}
 	}
 
-	env.lchown = func(string, int, int) error { return errors.New("chown failed") }
-	if err := os.RemoveAll(tlsDir); err != nil {
-		t.Fatal(err)
-	}
-	if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err == nil {
-		t.Fatal("staged a config the proxy account can't validate")
-	}
-	if _, err := os.Stat(tlsDir); !errors.Is(err, os.ErrNotExist) {
-		t.Fatalf("failed staging left key material behind: %v", err)
+	workingLookup, noProxy := env.lookupUser, errors.New("proxy lookup failed")
+	for _, tc := range []struct {
+		name string
+		fail func()
+		want string
+	}{
+		{"ownership change", func() { env.lchown = func(string, int, int) error { return errors.New("chown failed") } }, "chown failed"},
+		{"proxy account lookup", func() {
+			env.lookupUser = func(name string) (*user.User, error) {
+				if name == env.proxyUserName {
+					return nil, noProxy
+				}
+				return workingLookup(name)
+			}
+		}, "proxy lookup failed"},
+	} {
+		if err := os.RemoveAll(env.configDir); err != nil {
+			t.Fatal(err)
+		}
+		tc.fail()
+		if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+		for _, path := range []string{tlsDir, managedPipelockConfigPath(env)} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: failed staging left %s behind: %v", tc.name, path, err)
+			}
+		}
 	}
 }
 
