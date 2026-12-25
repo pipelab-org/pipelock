@@ -133,10 +133,17 @@ func launchContainedAgent(
 		runErr = runContainedAgentLifecycleCommand(commandOpts, env.lifecycle)
 		systemdUnit = env.lifecycle.record.Unit
 	} else {
+		clientCtx, killClient := context.WithCancel(context.WithoutCancel(ctx))
+		defer killClient()
+		commandOpts.ctx = clientCtx
 		var cmd *exec.Cmd
 		cmd, systemdUnit = containedAgentCommand(commandOpts)
-		runErr = runContainedAgentCommand(cmd)
+		runErr = runContainedAgentUntilStopped(ctx, killClient, cmd, systemdUnit)
 		defer containedAgentSystemdCleanup(context.WithoutCancel(ctx), systemdUnit)
+	}
+	var interrupted *containedInterruptError
+	if errors.As(runErr, &interrupted) {
+		return cliutil.ExitCodeError(128+int(interrupted.signal), runErr)
 	}
 	var systemdExitErr *exec.ExitError
 	if env.lifecycle == nil && errors.As(runErr, &systemdExitErr) && systemdExitErr.ExitCode() == 255 {
