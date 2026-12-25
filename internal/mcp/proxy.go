@@ -585,7 +585,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if admission.NativeLease == nil {
 				var admissionErr error
 				eventAdmission, admissionErr = streamAdmission.ReserveNativeChild(nativeMCPEventRecords)
-				admissionErr = opts.nativeAdmissionError(logW, admissionErr)
+				eventAdmission, admissionErr = opts.resolveNativeAdmission(logW, eventAdmission, admissionErr)
 				if admissionErr != nil {
 					return foundInjection, admissionErr
 				}
@@ -608,8 +608,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 			if selected.NativeLease == nil {
 				var admissionErr error
-				eventAdmission, admissionErr = opts.admitNativeRequest()
-				admissionErr = opts.nativeAdmissionError(logW, admissionErr)
+				eventAdmission, admissionErr = opts.admitNativeRequest(logW)
 				if admissionErr != nil {
 					if errors.Is(admissionErr, ael.ErrCapacity) {
 						continue // Only already-admitted responses can finish.

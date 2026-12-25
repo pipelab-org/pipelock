@@ -17,7 +17,7 @@ const closeRecordKind = "close"
 // ErrCapacity means the run is closing so its native evidence stays verifiable.
 var ErrCapacity = errors.New("native AEL stream reached capacity; restart required")
 
-// ErrUnavailable means the native writer cannot accept another reservation.
+// ErrUnavailable means the native writer cannot reserve or emit the record.
 var ErrUnavailable = errors.New("native AEL emitter unavailable")
 
 // ErrRecordTooLarge identifies an encoded line above its permitted size.
@@ -69,13 +69,14 @@ func (c *Capacity) stopLocked() {
 	}
 }
 
-// Lease holds worst-case encoded bytes for an admitted unit. Both the lease
-// and the stream's byte counters are guarded by the stream mutex.
+// Lease tracks an admitted unit and any bytes reserved for it. The stream
+// mutex guards the lease and the stream's byte counters.
 type Lease struct {
 	emitter     *Emitter
 	remaining   int64
 	recordLimit int64
 	released    bool
+	waived      bool
 }
 
 // Reserve admits a unit that may emit at most records records, with a bound on
@@ -96,10 +97,10 @@ func (e *Emitter) Reserve(records int, recordLimit int64) (*Lease, error) {
 		return nil, ErrCapacity
 	}
 	if e.lastErr != nil {
-		return nil, fmt.Errorf("%w: %w", ErrUnavailable, e.lastErr)
+		return nil, &unavailableReservationError{fmt.Errorf("%w: %w", ErrUnavailable, e.lastErr), e, recordLimit}
 	}
 	if !e.opened || e.closed {
-		return nil, ErrUnavailable
+		return nil, &unavailableReservationError{ErrUnavailable, e, recordLimit}
 	}
 	if int64(records) > e.availableBytes()/recordLimit {
 		c.stopLocked()
@@ -109,6 +110,32 @@ func (e *Emitter) Reserve(records int, recordLimit int64) (*Lease, error) {
 	e.reserved += size
 	c.active++
 	return &Lease{emitter: e, remaining: size, recordLimit: recordLimit}, nil
+}
+
+type unavailableReservationError struct {
+	error
+	emitter     *Emitter
+	recordLimit int64
+}
+
+func (r *unavailableReservationError) Unwrap() error { return r.error }
+
+// WaiveReservation admits a unit without record slots after its writer
+// refused a reservation as unavailable. Capacity still tracks the unit.
+func WaiveReservation(err error) (*Lease, error) {
+	var unavailable *unavailableReservationError
+	if !errors.As(err, &unavailable) {
+		return nil, err
+	}
+	e := unavailable.emitter
+	c := e.capacity
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.stopping {
+		return nil, ErrCapacity
+	}
+	c.active++
+	return &Lease{emitter: e, recordLimit: unavailable.recordLimit, waived: true}, nil
 }
 
 // Reserve admits another unit on the same stream as this lease.
@@ -128,15 +155,18 @@ func (l *Lease) Split(records int) (*Lease, error) {
 	e := l.emitter
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if l.released || records <= 0 || int64(records) > l.remaining/l.recordLimit {
+	if l.released || records <= 0 || (!l.waived && int64(records) > l.remaining/l.recordLimit) {
 		return nil, ErrInvalidLease
 	}
-	size := int64(records) * l.recordLimit
-	l.remaining -= size
+	var size int64
+	if !l.waived {
+		size = int64(records) * l.recordLimit
+		l.remaining -= size
+	}
 	e.capacity.mu.Lock()
 	e.capacity.active++
 	e.capacity.mu.Unlock()
-	return &Lease{emitter: e, remaining: size, recordLimit: l.recordLimit}, nil
+	return &Lease{emitter: e, remaining: size, recordLimit: l.recordLimit, waived: l.waived}, nil
 }
 
 // Stopped closes when the run stops admitting new work.

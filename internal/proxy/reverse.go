@@ -876,10 +876,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		selectedReceiptShard, admissionErr = rp.owner.reserveReceiptAdmission()
 	} else {
 		selectedReceiptShard, admissionErr = rp.receiptEmitter().AdmitNative(receipt.EmitOpts{}, nativeRequestRecords)
+		selectedReceiptShard, admissionErr = rp.resolveNativeAdmission(rp.cfgPtr.Load(), selectedReceiptShard, admissionErr)
 		if admissionErr == nil {
 			selectedReceiptShard, admissionErr = selectedReceiptShard.ReserveNativeTerminal()
 		}
-		admissionErr = rp.nativeAdmissionError(rp.cfgPtr.Load(), admissionErr)
 	}
 	if admissionErr != nil {
 		refuseReceiptAdmission(w, admissionErr)

@@ -217,6 +217,12 @@ printf '%s\n' "$2"
 
 func newNativeMCPEmitter(t *testing.T, slots int64) (*receipt.Emitter, string) {
 	t.Helper()
+	slot := ael.ActivityRecordLimit(len(receipt.ActionUnclassified), 36)
+	return newNativeMCPEmitterWithCapacity(t, ael.NewCapacity(slots*slot+2048))
+}
+
+func newNativeMCPEmitterWithCapacity(t *testing.T, capacity *ael.Capacity) (*receipt.Emitter, string) {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -231,8 +237,6 @@ func newNativeMCPEmitter(t *testing.T, slots int64) (*receipt.Emitter, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot := ael.ActivityRecordLimit(len(receipt.ActionUnclassified), 36)
-	capacity := ael.NewCapacity(slots*slot + 2048)
 	e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: key, Session: session, NativeCapacity: capacity})
 	if err := e.EmitSessionOpen(); err != nil {
 		t.Fatal(err)
@@ -438,7 +442,7 @@ func TestDeferredNativeReservationSettlesAtCapacity(t *testing.T) {
 	})
 	t.Cleanup(func() { manager.ResolveAll(config.ActionBlock, deferred.SourceCancel) })
 	opts := MCPProxyOpts{ReceiptEmitter: e, Transport: transportMCPStdio, DeferManager: manager, RequireReceipts: true}
-	admission, err := opts.admitNativeRequest()
+	admission, err := opts.admitNativeRequest(io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +463,7 @@ func TestDeferredNativeReservationSettlesAtCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	admission.ReleaseNativeAdmission()
-	if _, err := opts.admitNativeRequest(); !errors.Is(err, ael.ErrCapacity) {
+	if _, err := opts.admitNativeRequest(io.Discard); !errors.Is(err, ael.ErrCapacity) {
 		t.Fatalf("new unit after held reservation: %v", err)
 	}
 	watchCapacityDeferrals(ctx, opts)
@@ -548,11 +552,67 @@ func TestNativeWriterOutageMCPAdmissions(t *testing.T) {
 	}
 }
 
+func TestNativeWriterOutageSettlesMCPReplyAfterCapacityStop(t *testing.T) {
+	for _, sse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sse=%t", sse), func(t *testing.T) {
+			e, _ := newNativeMCPEmitter(t, 2*nativeMCPRequestRecords)
+			capacity := e.NativeCapacity()
+			sibling, _ := newNativeMCPEmitterWithCapacity(t, capacity)
+			scanner, _ := nativeMCPFindingScanner(t, e)
+			opts := MCPProxyOpts{Scanner: scanner, ReceiptEmitter: e, nativeStdio: true}
+			var streamAdmission receipt.EmitOpts
+			if sse {
+				var err error
+				streamAdmission, err = opts.admitNativeRequest(io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer streamAdmission.ReleaseNativeAdmission()
+			}
+			if err := e.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			tracker := NewRequestTracker()
+			var upstream bytes.Buffer
+			blocked := make(chan BlockedRequest, 1)
+			ForwardScannedInput(transport.NewStdioReader(strings.NewReader(cleanToolsCallRequest+"\n")),
+				transport.NewStdioWriter(&upstream), io.Discard, config.ActionWarn, config.ActionBlock, blocked, nil, tracker, opts)
+			if !strings.Contains(upstream.String(), `"method":"tools/call"`) {
+				t.Fatalf("call was not delivered upstream: %s", &upstream)
+			}
+			if _, err := sibling.ReserveNativeRecords(3 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
+				t.Fatalf("sibling reservation = %v, want capacity stop", err)
+			}
+			const reply = `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"fixture reply finding"}]}}`
+			const notification = `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"late notification"}}`
+			input := notification + "\n" + reply
+			if sse {
+				// SSE preserves parity for a correlated reply at the head of the stream.
+				input = reply
+				opts.nativeStdio, opts.nativeSSE = false, true
+				opts.nativeAdmission = streamAdmission
+			}
+			var output bytes.Buffer
+			found, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(input+"\n")),
+				transport.NewStdioWriter(&output), io.Discard, tracker, opts)
+			if err != nil || !found || !strings.Contains(output.String(), reply) || strings.Contains(output.String(), notification) {
+				t.Fatalf("admitted reply after stop: found=%t err=%v output=%q", found, err, output.String())
+			}
+			streamAdmission.ReleaseNativeAdmission()
+			select {
+			case <-capacity.Drained():
+			default:
+				t.Fatal("response did not settle its capacity admission")
+			}
+		})
+	}
+}
+
 func TestNativeWriterOutageMCPStreamEvent(t *testing.T) {
 	const event = `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"ordinary response"}}`
 	emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+nativeMCPEventRecords+10)
 	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, nativeSSE: true}
-	admission, err := opts.admitNativeRequest()
+	admission, err := opts.admitNativeRequest(io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

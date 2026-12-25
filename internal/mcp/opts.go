@@ -1039,7 +1039,7 @@ func (o MCPProxyOpts) receiptPolicyHash() string {
 }
 
 func (o MCPProxyOpts) withReceiptPolicyHash(opts receipt.EmitOpts) receipt.EmitOpts {
-	if !opts.HasNativeAdmission() {
+	if opts.NativeLease == nil {
 		opts = opts.InheritAdmission(o.nativeAdmission)
 	}
 	o = o.snapshotScanPolicy()

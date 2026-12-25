@@ -41,6 +41,11 @@ func TestOpenReceiptGroupSharesOneCapacityWhenUnset(t *testing.T) {
 	if !errors.Is(err, ael.ErrUnavailable) || degraded.NativeLease != nil {
 		t.Fatalf("unavailable shard reserved a lease: %v", err)
 	}
+	degraded, err = ResolveNativeAdmission(degraded, err, false, false, func(error) {})
+	if err != nil || degraded.NativeLease == nil {
+		t.Fatalf("waiving the unavailable shard: %v", err)
+	}
+	defer degraded.ReleaseNativeAdmission()
 	warnCtx, finish := WithDLPWarningBudget(t.Context(), shards[0], degraded)
 	var warningErr error
 	EmitDLPWarning(warnCtx, shards[0], EmitOpts{
@@ -59,7 +64,7 @@ func TestOpenReceiptGroupSharesOneCapacityWhenUnset(t *testing.T) {
 		t.Fatalf("peer shard still accepts admissions after the other shard stopped: %v", err)
 	}
 	if child, err := degraded.ReserveNativeChild(1); !errors.Is(err, ael.ErrCapacity) || child.NativeLease != nil {
-		t.Fatalf("stream without a lease ignored the group stop: %v", err)
+		t.Fatalf("waived stream ignored the group stop: %v", err)
 	}
 }
 

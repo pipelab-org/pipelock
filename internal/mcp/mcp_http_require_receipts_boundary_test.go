@@ -138,10 +138,16 @@ func TestHTTPListenerNativeReceiptOutage(t *testing.T) {
 				}
 			}
 			if tc.grouped {
-				admission, err := opts.admitNativeRequest()
+				admission, err := opts.ReceiptGroup.Shards.AdmitNative(receipt.EmitOpts{}, nativeMCPRequestRecords)
 				if !errors.Is(err, ael.ErrUnavailable) || !admission.ShardSelected || admission.NativeLease != nil {
-					t.Errorf("failed reservation lost its selected shard: shard_selected=%t leased=%t error=%v",
+					t.Fatalf("failed reservation lost its selected shard: shard_selected=%t leased=%t error=%v",
 						admission.ShardSelected, admission.NativeLease != nil, err)
+				}
+				waived, err := opts.resolveNativeRequest(io.Discard, admission, err)
+				defer waived.ReleaseNativeAdmission()
+				if err != nil || !waived.ShardSelected || waived.ShardIndex != admission.ShardIndex || waived.NativeLease == nil {
+					t.Fatalf("waiver did not keep the selected shard and bind its capacity: shard=%d leased=%t error=%v",
+						waived.ShardIndex, waived.NativeLease != nil, err)
 				}
 			}
 			status, body := postToolsCall(t, baseURL)

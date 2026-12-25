@@ -30,7 +30,7 @@ type warningBudget struct {
 // WithDLPWarningBudget routes warnings to the admitted writer. Finish writes
 // the summary, if any, before the caller releases the admission.
 func WithDLPWarningBudget(ctx context.Context, emitter *Emitter, admission EmitOpts) (context.Context, func()) {
-	if !admission.HasNativeAdmission() {
+	if admission.NativeLease == nil {
 		return ctx, func() {}
 	}
 	if admission.nativeEmitter != nil {

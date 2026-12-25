@@ -361,8 +361,7 @@ func RunHTTPProxy(
 		fwdOpts := fwdOpts // Each deferred closure retains this message's policy snapshot.
 		frame := ParseMCPFrame(msg)
 		var admissionErr error
-		admission, admissionErr = fwdOpts.admitNativeRequest()
-		admissionErr = fwdOpts.nativeAdmissionError(safeLogW, admissionErr)
+		admission, admissionErr = fwdOpts.admitNativeRequest(safeLogW)
 		if admissionErr != nil {
 			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, admissionErr)
 			lastScanErr = admissionErr

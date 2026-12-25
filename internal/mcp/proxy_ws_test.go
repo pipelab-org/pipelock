@@ -494,6 +494,74 @@ func assertMCPWebSocketInitializePair(t *testing.T, intent, outcome receipt.Acti
 	}
 }
 
+func TestNativeWriterOutageMCPWebSocketCapacityStop(t *testing.T) {
+	e, _ := newNativeMCPEmitter(t, 2*nativeMCPRequestRecords)
+	sibling, _ := newNativeMCPEmitterWithCapacity(t, e.NativeCapacity())
+	if err := e.AbortNativeAEL(); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(3*time.Second))
+	defer cancel()
+	connected := make(chan struct{})
+	closed := make(chan struct{})
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		conn, _, _, err := ws.UpgradeHTTP(r, w)
+		if err != nil {
+			t.Error(err)
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		defer close(closed)
+		close(connected)
+		select {
+		case <-e.NativeCapacity().Stopped():
+		case <-ctx.Done():
+			return
+		}
+		const notification = `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"late notification"}}`
+		if err := gobwasutil.WriteServerMessage(conn, ws.OpText, []byte(notification)); err != nil {
+			t.Error(err)
+			return
+		}
+		_, _, _ = gobwasutil.ReadClientData(conn)
+	}))
+	defer upstream.Close()
+	input, client := io.Pipe()
+	defer func() { _ = client.Close() }()
+	defer cancel()
+	var stdout lockedHTTPBuffer
+	const grace = 250 * time.Millisecond
+	opts := MCPProxyOpts{Scanner: testScannerForWS(t), ReceiptEmitter: e, ListenerShutdownTimeout: grace}
+	done := make(chan error, 1)
+	go func() {
+		done <- RunWSProxy(ctx, input, &stdout, io.Discard, wsURL(upstream), opts)
+	}()
+	select {
+	case <-connected:
+	case <-ctx.Done():
+		t.Fatal("optional WebSocket stream did not open")
+	}
+	if _, err := sibling.ReserveNativeRecords(3 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
+		t.Fatalf("sibling reservation = %v, want capacity stop", err)
+	}
+	select {
+	case err := <-done:
+		if !errors.Is(err, ael.ErrCapacity) {
+			t.Errorf("proxy result = %v, want capacity stop", err)
+		}
+	case <-ctx.Done():
+		t.Error("optional WebSocket stream outlived capacity grace")
+	}
+	if stdout.contains("late notification") {
+		t.Error("new notification delivered after capacity stop")
+	}
+	select {
+	case <-closed:
+	case <-ctx.Done():
+		t.Error("upstream WebSocket did not close")
+	}
+}
+
 func TestRunWSProxyNativeCapacityClosesAdmittedStream(t *testing.T) {
 	e, dir := newNativeMCPEmitter(t, 3*nativeMCPRequestRecords+4)
 	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)

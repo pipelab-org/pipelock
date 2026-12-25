@@ -593,10 +593,10 @@ func RunHTTPListenerProxy(
 			requestBaseOpts.v3DoorIdentity = listenerPrincipal.doorIdentity
 			requestBaseOpts.AuthorityActor = listenerPrincipal.actor
 		}
-		admission, admissionErr := requestBaseOpts.admitNativeRequest()
-		if err := requestBaseOpts.nativeAdmissionError(safeLogW, admissionErr); err != nil {
+		admission, admissionErr := requestBaseOpts.admitNativeRequest(safeLogW)
+		if admissionErr != nil {
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-			http.Error(w, receipt.NativeAdmissionRefusalText(err), http.StatusServiceUnavailable)
+			http.Error(w, receipt.NativeAdmissionRefusalText(admissionErr), http.StatusServiceUnavailable)
 			return
 		}
 		requestBaseOpts.nativeAdmission = admission

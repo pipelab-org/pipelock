@@ -1137,7 +1137,8 @@ func (ic *InterceptContext) recordIssuerQueryAllows(ctx audit.LogContext, r *htt
 	if len(kinds) > 1 {
 		var err error
 		selected, err = selected.ReserveNativeChild(len(kinds))
-		if err := ic.Proxy.nativeAdmissionError(ic.Config, err); err != nil {
+		selected, err = ic.Proxy.resolveNativeAdmission(ic.Config, selected, err)
+		if err != nil {
 			return err
 		}
 		defer selected.ReleaseNativeAdmission()

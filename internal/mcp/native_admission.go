@@ -31,7 +31,7 @@ const (
 	nativeMCPEventRecords   = 7 + receipt.DLPWarningSlots
 )
 
-func (o MCPProxyOpts) admitNativeRequest() (receipt.EmitOpts, error) {
+func (o MCPProxyOpts) admitNativeRequest(logW io.Writer) (receipt.EmitOpts, error) {
 	var admission receipt.EmitOpts
 	var err error
 	if o.ReceiptGroup != nil && o.ReceiptGroup.Shards != nil {
@@ -41,15 +41,20 @@ func (o MCPProxyOpts) admitNativeRequest() (receipt.EmitOpts, error) {
 		// counts against the group's shared stop coordinator.
 		admission, err = o.receiptEmitter().AdmitNative(receipt.EmitOpts{}, nativeMCPRequestRecords)
 	}
+	return o.resolveNativeRequest(logW, admission, err)
+}
+
+func (o MCPProxyOpts) resolveNativeRequest(logW io.Writer, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+	admission, err = o.resolveNativeAdmission(logW, admission, err)
 	if err != nil {
 		return admission, err
 	}
 	return admission.ReserveNativeTerminal()
 }
 
-func (o MCPProxyOpts) nativeAdmissionError(logW io.Writer, err error) error {
+func (o MCPProxyOpts) resolveNativeAdmission(logW io.Writer, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
 	required := o.requireReceipts()
-	return receipt.NativeAdmissionError(err, required, o.receiptEffects.enabled, func(err error) {
+	return receipt.ResolveNativeAdmission(admission, err, required, o.receiptEffects.enabled, func(err error) {
 		logReceiptEmitFailure(logW, err, required, config.ActionBlock)
 		if errors.Is(err, ael.ErrUnavailable) {
 			o.Metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)

@@ -13,19 +13,17 @@ import (
 // individual native record writes.
 const FailReasonAELAdmission = "ael_admission"
 
-// NativeAdmissionError resolves a reservation failure before policy inspection.
-// Only an unavailable writer in optional legacy mode permits inspection to
-// proceed without a lease. Capacity stops and other admission errors still stop
-// the action. The observer receives the original operator diagnostic.
-func NativeAdmissionError(err error, required, v3 bool, observe func(error)) error {
+// ResolveNativeAdmission permits optional legacy work to continue when the
+// writer is unavailable. The observer receives the original diagnostic.
+func ResolveNativeAdmission(opts EmitOpts, err error, required, v3 bool, observe func(error)) (EmitOpts, error) {
 	if err == nil || errors.Is(err, ael.ErrCapacity) {
-		return err
+		return opts, err
 	}
 	observe(err)
 	if !required && !v3 && errors.Is(err, ael.ErrUnavailable) {
-		return nil
+		opts.NativeLease, err = ael.WaiveReservation(err)
 	}
-	return err
+	return opts, err
 }
 
 // NativeAdmissionRefusalText is safe to send to the client.

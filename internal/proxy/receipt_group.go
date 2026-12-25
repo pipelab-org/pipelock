@@ -111,24 +111,25 @@ func (p *Proxy) reserveReceiptAdmission() (receipt.EmitOpts, error) {
 	} else {
 		admission, err = p.receiptEmitterPtr.Load().AdmitNative(admission, nativeRequestRecords)
 	}
-	if err == nil {
-		admission, err = admission.ReserveNativeTerminal()
-	}
 	p.reloadMu.RUnlock()
-	return admission, p.nativeAdmissionError(cfg, err)
+	admission, err = p.resolveNativeAdmission(cfg, admission, err)
+	if err != nil {
+		return admission, err
+	}
+	return admission.ReserveNativeTerminal()
 }
 
-func (p *Proxy) nativeAdmissionError(cfg *config.Config, err error) error {
-	return receipt.NativeAdmissionError(err, cfg != nil && cfg.FlightRecorder.RequireReceipts, p.v3ReceiptsEnabled(), func(err error) {
+func (p *Proxy) resolveNativeAdmission(cfg *config.Config, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+	return receipt.ResolveNativeAdmission(admission, err, cfg != nil && cfg.FlightRecorder.RequireReceipts, p.v3ReceiptsEnabled(), func(err error) {
 		logNativeAdmissionError(p.logger, p.metrics, &p.v2EmitFailLog, err)
 	})
 }
 
-func (rp *ReverseProxyHandler) nativeAdmissionError(cfg *config.Config, err error) error {
+func (rp *ReverseProxyHandler) resolveNativeAdmission(cfg *config.Config, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
 	if rp.owner != nil {
-		return rp.owner.nativeAdmissionError(cfg, err)
+		return rp.owner.resolveNativeAdmission(cfg, admission, err)
 	}
-	return receipt.NativeAdmissionError(err, cfg != nil && cfg.FlightRecorder.RequireReceipts, false, func(err error) {
+	return receipt.ResolveNativeAdmission(admission, err, cfg != nil && cfg.FlightRecorder.RequireReceipts, false, func(err error) {
 		logNativeAdmissionError(rp.logger, rp.metrics, nil, err)
 	})
 }

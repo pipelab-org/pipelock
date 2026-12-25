@@ -13,19 +13,19 @@ import (
 // pipelock_receipt_emit_failures_total. Bounding the label set prevents
 // unbounded cardinality from arbitrary reason strings.
 var receiptEmitFailureReasons = map[string]bool{
-	"chain_init":    true,
-	"sign":          true,
-	"hash":          true,
-	"marshal":       true,
-	"record":        true,
-	"ael":           true,
-	"ael_admission": true,
-	"sync":          true,
-	"sealed":        true,
-	"unavailable":   true,
+	"chain_init":  true,
+	"sign":        true,
+	"hash":        true,
+	"marshal":     true,
+	"record":      true,
+	"ael":         true,
+	"sync":        true,
+	"sealed":      true,
+	"unavailable": true,
 	// durability_inherited: refused or unconfirmed because an earlier sync on
 	// the same evidence stream failed; not a new storage failure.
 	"durability_inherited": true,
+	"ael_admission":        true,
 }
 
 var requiredReceiptBlockReasons = map[string]bool{

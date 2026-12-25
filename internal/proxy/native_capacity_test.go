@@ -602,6 +602,18 @@ func newNativeCapacityProxy(t *testing.T, slots int64, configure ...func(*config
 	if err != nil {
 		t.Fatal(err)
 	}
+	slot := ael.ActivityRecordLimit(len(receipt.ActionUnclassified), 36)
+	e, rec, dir := newNativeCapacityTestWriter(t, ael.NewCapacity(slots*slot+2048))
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New(), WithRecorder(rec), WithReceiptEmitter(e), WithSession(e.Session()))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	return p, e, dir
+}
+
+func newNativeCapacityTestWriter(t *testing.T, capacity *ael.Capacity) (*receipt.Emitter, *recorder.Recorder, string) {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -616,17 +628,11 @@ func newNativeCapacityProxy(t *testing.T, slots int64, configure ...func(*config
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot := ael.ActivityRecordLimit(len(receipt.ActionUnclassified), 36)
-	e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: key, Session: session, ConfigHash: coverageTestConfigHash, NativeCapacity: ael.NewCapacity(slots*slot + 2048)})
+	e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: key, Session: session, ConfigHash: coverageTestConfigHash, NativeCapacity: capacity})
 	if err := e.EmitSessionOpen(); err != nil {
 		t.Fatal(err)
 	}
-	p, err := New(cfg, audit.NewNop(), sc, metrics.New(), WithRecorder(rec), WithReceiptEmitter(e), WithSession(session))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(p.Close)
-	return p, e, dir
+	return e, rec, dir
 }
 
 func verifyNativeCapacityClose(t *testing.T, e *receipt.Emitter, dir string) int {

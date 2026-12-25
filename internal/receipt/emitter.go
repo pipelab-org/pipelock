@@ -833,29 +833,19 @@ func (e *Emitter) AdmitNative(opts EmitOpts, records int) (EmitOpts, error) {
 		// Required effects still pass the receipt health gate before forwarding.
 		return opts, nil
 	}
-	opts.nativeEmitter = e
 	lease, err := e.ReserveNativeRecords(records)
-	if err != nil {
-		return opts, err
+	if err == nil || errors.Is(err, aelpkg.ErrUnavailable) {
+		// A waived admission still routes warnings to the selected writer.
+		opts.nativeEmitter = e
 	}
-	opts.NativeLease = lease
-	return opts, nil
-}
-
-// HasNativeAdmission identifies a selected native writer, including when an
-// optional reservation failed and its caller continued without a lease.
-func (opts EmitOpts) HasNativeAdmission() bool {
-	return opts.NativeLease != nil || opts.nativeEmitter != nil
+	if err == nil {
+		opts.NativeLease = lease
+	}
+	return opts, err
 }
 
 // ReserveNativeChild admits another unit on the same signed stream.
 func (opts EmitOpts) ReserveNativeChild(records int) (EmitOpts, error) {
-	// An optional stream can start without a lease on an unavailable shard.
-	// A later group capacity stop still applies to its next event.
-	if opts.NativeLease == nil && opts.nativeEmitter != nil {
-		opts.NativeTerminalLease = nil
-		return opts.nativeEmitter.AdmitNative(opts, records)
-	}
 	lease, err := opts.NativeLease.Reserve(records)
 	opts.NativeLease = lease
 	opts.NativeTerminalLease = nil
@@ -898,7 +888,7 @@ func (opts EmitOpts) InheritAdmission(admission EmitOpts) EmitOpts {
 		opts.ShardIndex = admission.ShardIndex
 		opts.ShardSelected = true
 	}
-	if admission.HasNativeAdmission() {
+	if admission.NativeLease != nil {
 		opts.NativeLease = admission.NativeLease
 		opts.NativeTerminalLease = admission.NativeTerminalLease
 		opts.nativeEmitter = admission.nativeEmitter
