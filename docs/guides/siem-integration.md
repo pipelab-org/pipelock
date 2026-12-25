@@ -154,7 +154,7 @@ protective, configuration, and inspection refusals. HTTP `blocked` events carry 
 | `mcp_redirect_output_dlp` | Credential in redirect handler output |
 | `mcp_redirect_output_injection` | Instruction in redirect handler output |
 | `mcp_response_inspection` | Uninspectable upstream response |
-| `mcp_session_binding` | Session binding refusal: unlisted name, missing name or no recorded list |
+| `mcp_session_binding` | Session binding refused a tool call or an A2A call |
 | `mcp_tool_policy` | Matched tool rule |
 | `media_policy` | Response media policy or inspection refusal |
 | `mediation_envelope` | Mediation envelope injection failure |

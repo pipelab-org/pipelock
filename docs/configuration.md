@@ -1740,9 +1740,9 @@ leave `_meta` for stable metadata unless drift on that value is intentional.
 For an HTTP reverse listener, drift hashes belong to its one configured
 upstream, not to a client token. Every `tools/list` response, including one
 from a standard MCP client that does not send Pipelock's token, is compared to
-that upstream baseline. Session binding stays token-scoped: an upstream drift
-baseline never makes a tool known to a client that did not establish its own
-token-bound inventory.
+that upstream baseline. Session binding uses the names recorded for the
+authenticated principal or the applicable legacy client state. An upstream
+drift hash alone does not make a name known to session binding.
 
 Drift blocks on what a change introduces, not on the fact that it changed. A
 definition that changes after you approved it is treated as suspicious, which
@@ -1834,7 +1834,7 @@ and private contract discovery cannot extend the deadline. The existing
 per-response size limits and 10,000-tool baseline limit still apply.
 An operator reset clears the baseline and its deadline.
 
-`new_tool_admission` governs baseline admission, not the response verdict. The vocabulary is deliberately different from `action`'s `warn`/`block` so the two controls can never be misread as the same knob. Read the pair together: whether the `tools/list` response carrying a new tool is delivered to the agent is decided by `action` alone. Under `action: block` the response is refused, so the agent never sees the new tool. Under `action: warn` the response is still forwarded and the agent can call the new tool; what `new_tool_admission: withhold` buys there is that the name never becomes approved, so it is reported on every later `tools/list` instead of being trusted after one sighting. Session binding is not a second line of defense for this, because a forwarded response commits its tool names into the binding inventory. Set `action: block` if a new tool must not reach the agent through the `tools/list` response. This does not stop a client that already knows the withheld name from sending `tools/call`; the call is forwarded when session binding is disabled or its unknown-tool action is `warn`. To block calls to names absent from the pinned inventory, also enable `mcp_session_binding` and set `unknown_tool_action: block`:
+`new_tool_admission` governs baseline admission, not the response verdict. The vocabulary is deliberately different from `action`'s `warn`/`block` so the two controls can never be misread as the same knob. Read the pair together: whether the `tools/list` response carrying a new tool is delivered to the agent is decided by `action` alone. Under `action: block` the response is refused, so the agent never sees the new tool. Under `action: warn` the response is still forwarded and the agent can call the new tool; what `new_tool_admission: withhold` buys there is that the name never becomes approved, so it is reported on every later `tools/list` instead of being trusted after one sighting. A forwarded response adds its tool names to the session's recorded list. Set `action: block` if a new tool must not reach the agent through the `tools/list` response. To also refuse direct calls to unlisted names once the session has recorded a list, enable enforcement and configure session binding:
 
 ```yaml
 mcp_tool_scanning:
@@ -1844,7 +1844,7 @@ mcp_session_binding:
   unknown_tool_action: block
 ```
 
-Session binding blocks such a direct call after the first valid `tools/list` has established the session inventory. See [MCP Session Binding](#mcp-session-binding).
+Before the session records a tool list, `no_baseline_action` governs named calls. See [MCP Session Binding](#mcp-session-binding).
 
 The default (`admit`, including the omitted/unset value) preserves the
 behavior every existing deployment already had: a new tool is still
@@ -1905,8 +1905,8 @@ pipelock signing reset mint \
 
 The next listener request consumes a valid delegation, resets only that
 listener's upstream definition hashes, and requires a clean `tools/list` to
-establish the replacement inventory. It does not disable drift detection or
-change any token-bound session-binding baseline. An accepted reset increments
+establish the replacement inventory. Drift detection stays enabled, and each
+client state retains its session-binding names. An accepted reset increments
 the drift epoch, so a `tools/list` response that was already in flight under
 the old epoch is rejected. The audit line records the issuer, target, epoch,
 expiry, nonce, and result; the next delegation uses that epoch plus one.
