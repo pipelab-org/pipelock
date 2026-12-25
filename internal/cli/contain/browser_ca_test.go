@@ -1006,6 +1006,44 @@ func TestBrowserCAReplacesOnlyTheCertificatePipelockInstalled(t *testing.T) {
 		}
 	})
 
+	// Chromium prefers the older location, so one appearing there mid-install
+	// must not redirect undo away from the database that was changed.
+	t.Run("undo returns to the database it changed", func(t *testing.T) {
+		env, nss, oldCA, _ := setup(t)
+		home := agentHomeDir(env)
+		changed, other := filepath.Join(home, nssDBRelXDG()), filepath.Join(home, nssDBRelLegacy())
+		if nss.db == other {
+			if err := os.MkdirAll(filepath.Dir(changed), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(other, changed); err != nil {
+				t.Fatal(err)
+			}
+			nss.db = changed
+			if err := writeBrowserCAMarker(env, changed, fingerprintOf(t, oldCA)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		step := stepEstablishBrowserCATrust()
+		if _, err := step.apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, filepath.Join(other, nssDatabaseFile), "")
+		run := env.runCmd
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if slices.Contains(args, "sql:"+other) {
+				t.Errorf("undo touched the other database: %v", args)
+			}
+			return run(ctx, name, args...)
+		}
+		if err := step.undo(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if fingerprintOf(t, nss.entries[browserCANSSNickname].pem) != fingerprintOf(t, oldCA) || !marker(t, env, nss, oldCA) {
+			t.Fatal("the previous CA was not restored where it was replaced")
+		}
+	})
+
 	t.Run("a certificate somebody else put there", func(t *testing.T) {
 		env, nss, _, _ := setup(t)
 		operators := distinctTestCA(t)
@@ -1224,9 +1262,9 @@ func TestBrowserCAReplacementFailuresAreReported(t *testing.T) {
 		}
 		return env, nss, stepEstablishBrowserCATrust()
 	}
-	recordNames := func(t *testing.T, env *installEnv, nss *fakeNSS, allowed ...string) {
+	recordNames := func(t *testing.T, env *installEnv, allowed ...string) {
 		t.Helper()
-		got, err := markerFingerprint(env, nss.db)
+		_, got, err := recordedBrowserCA(env)
 		if err != nil || !slices.Contains(allowed, got) {
 			t.Fatalf("record names %q (%v), want one of Pipelock's own certificates", got, err)
 		}
@@ -1243,7 +1281,7 @@ func TestBrowserCAReplacementFailuresAreReported(t *testing.T) {
 		} {
 			env, nss, step := setup(t)
 			old := nss.entries[browserCANSSNickname]
-			oldFingerprint, _ := markerFingerprint(env, nss.db)
+			_, oldFingerprint, _ := recordedBrowserCA(env)
 			failOn(env, nss, tc.match, 1)
 			if _, err := step.apply(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
 				t.Fatalf("%s: err = %v, want %q", tc.match, err, tc.want)
@@ -1251,7 +1289,20 @@ func TestBrowserCAReplacementFailuresAreReported(t *testing.T) {
 			if tc.keepsOld && nss.entries[browserCANSSNickname] != old {
 				t.Fatalf("%s: the working certificate is gone", tc.match)
 			}
-			recordNames(t, env, nss, oldFingerprint, testBrowserCAFingerprint(t, env))
+			recordNames(t, env, oldFingerprint, testBrowserCAFingerprint(t, env))
+			if tc.match == " -a " {
+				continue // Refused before anything changed, so there is nothing to undo.
+			}
+			// Undo works whether or not the old certificate had gone yet:
+			// certutil accepts one it already holds.
+			env.runCmd = nss.run
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatalf("%s: undo = %v", tc.match, err)
+			}
+			if nss.entries[browserCANSSNickname] != old {
+				t.Fatalf("%s: undo did not leave the working certificate", tc.match)
+			}
+			recordNames(t, env, oldFingerprint)
 		}
 	})
 

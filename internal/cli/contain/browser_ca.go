@@ -264,21 +264,27 @@ func markerOwnedBy(env *installEnv, db, fingerprint string) (bool, error) {
 	return true, nil
 }
 
-// markerFingerprint returns the certificate the ownership marker records for
-// this database, or "" when there is no marker.
-func markerFingerprint(env *installEnv, db string) (string, error) {
+// recordedBrowserCA returns the database and certificate the ownership marker
+// names, or "" when there is no marker. Removal and undo act on that database:
+// the one Chromium would pick can change when another appears.
+func recordedBrowserCA(env *installEnv) (db, fingerprint string, err error) {
 	data, err := env.readFile(browserCAMarkerPath(env))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return "", "", nil
 	}
 	if err != nil {
-		return "", fmt.Errorf("read browser CA ownership marker: %w", err)
+		return "", "", fmt.Errorf("read browser CA ownership marker: %w", err)
 	}
+	home := agentHomeDir(env)
 	lines := strings.Split(string(data), "\n")
-	if len(lines) != 4 || lines[2] == "" || !bytes.Equal(data, browserCAMarkerBody(db, lines[2])) {
-		return "", fmt.Errorf("browser CA ownership marker does not describe %s; refusing to change trust state", db)
+	if len(lines) == 4 && lines[2] != "" && bytes.Equal(data, browserCAMarkerBody(lines[1], lines[2])) {
+		for _, known := range []string{nssDBRelLegacy(), nssDBRelXDG()} {
+			if lines[1] == filepath.Join(home, known) {
+				return lines[1], lines[2], nil
+			}
+		}
 	}
-	return lines[2], nil
+	return "", "", errors.New("browser CA ownership marker does not describe a database of the contained agent; refusing to change trust state")
 }
 
 func writeBrowserCAMarker(env *installEnv, db, fingerprint string) error {
@@ -453,7 +459,13 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 	if previous == nil {
 		return removeManagedBrowserCA(ctx, env)
 	}
-	db := agentNSSDatabaseDir(agentHomeDir(env), env.stat)
+	db, _, err := recordedBrowserCA(env)
+	if err != nil {
+		return err
+	}
+	if db == "" {
+		return errors.New("restore previous Pipelock CA: the browser CA ownership marker is gone")
+	}
 	fingerprint, err := firstCertFingerprint(previous)
 	if err != nil {
 		return fmt.Errorf("parse previous Pipelock CA: %w", err)
@@ -486,11 +498,10 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 }
 
 func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
-	db := agentNSSDatabaseDir(agentHomeDir(env), env.stat)
 	// Ask the record, not the exported CA: an install that stopped partway
 	// through a CA change has already exported the next one.
-	fingerprint, err := markerFingerprint(env, db)
-	if err != nil || fingerprint == "" {
+	db, fingerprint, err := recordedBrowserCA(env)
+	if err != nil || db == "" {
 		return err
 	}
 	if err := ensureSafeDirectory(env, db); err != nil {

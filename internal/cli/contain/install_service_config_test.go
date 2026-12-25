@@ -505,9 +505,17 @@ func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
 	replaced := stage(true, false)
 
 	// A later failure puts the old CA back, and the proxy must load that again.
+	// Failing to delete the staged copy must not stop that.
 	env.installServiceStateKnown, env.installServiceWasActive = true, true
-	if err := replaced.undo(t.Context(), env); err != nil {
-		t.Fatal(err)
+	remove := env.removeFile
+	env.removeFile = func(path string) error {
+		if path == stagedPipelockConfigPath(env) {
+			return os.ErrPermission
+		}
+		return remove(path)
+	}
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("undo = %v, want the staged file's error", err)
 	}
 	if got, err := os.ReadFile(filepath.Join(env.configDir, "tls", "ca.pem")); err != nil || string(got) != "CA\n" {
 		t.Fatalf("restored CA = %q, %v", got, err)
