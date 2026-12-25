@@ -136,11 +136,16 @@ func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
 			if refusal := refuse(dir); errors.Is(refusal, receiptinput.ErrUnsupported) {
 				return refusal
 			}
+			// The reader already found v3. A capped walk must not turn that
+			// into the reader's raw error or into a successful report.
+			return receiptinput.UnsupportedDirectory("evidence egress", "the egress report")
 		}
 		return nil
 	}
 	reports, ael := filepath.Join(dir, egresswriter.ReportDirName), filepath.Join(dir, aelDirName)
 	// Files placed directly in ael. Its session directories are walked below.
+	// The tree walk gives up past its entry cap without looking at names, so
+	// the full listing is checked on its own.
 	if err := refuse(ael); errors.Is(err, receiptinput.ErrUnsupported) {
 		return err
 	}
@@ -152,6 +157,15 @@ func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
 		if err != nil {
 			return fmt.Errorf("check for v3 evidence: %w", err)
 		}
+		if parent == ael {
+			claimed, claimErr := receiptinput.ClaimsDirectory(parent, entries)
+			switch {
+			case claimed:
+				return receiptinput.UnsupportedDirectory("evidence egress", "the egress report")
+			case claimErr != nil && !errors.Is(claimErr, os.ErrNotExist):
+				_, _ = fmt.Fprintf(warnings, "WARNING: couldn't check %q for v3 evidence, which this report leaves out: %v\n", parent, claimErr)
+			}
+		}
 		for _, entry := range entries {
 			path := filepath.Join(parent, entry.Name())
 			if !entry.IsDir() || path == reports || path == ael {
@@ -160,6 +174,8 @@ func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
 			switch err := refuse(path); {
 			case errors.Is(err, receiptinput.ErrUnsupported):
 				return err
+			case errors.Is(err, os.ErrNotExist):
+				// Removed while this command was reading. Nothing remains there.
 			case err != nil:
 				_, _ = fmt.Fprintf(warnings, "WARNING: couldn't check %q for v3 evidence, which this report leaves out: %v\n", path, err)
 			}

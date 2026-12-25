@@ -203,6 +203,12 @@ func Build(o Options) (*Report, error) {
 	if err := b.readDir(root); err != nil {
 		return nil, err
 	}
+	// MCP keeps its signed runs here when a v3 receipt stream holds root.
+	// A missing directory means this recorder never used that layout.
+	recorderDir := filepath.Join(root, egresswriter.ReportDirName, egresswriter.RecorderDirName)
+	if err := b.readDir(recorderDir); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, err
+	}
 	b.addReportOnlyRuns()
 	b.runs = append(b.runs, badReports...)
 	b.rejectReusedRecords()

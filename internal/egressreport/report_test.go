@@ -513,6 +513,28 @@ func checkpointOnly(t *testing.T, session string) []byte {
 
 // A v3 directory needs the v3 verifier. Its findings must not be reported as
 // absent, even beside readable egress runs.
+// MCP records signed egress runs under egress-evidence/recorder while a v3
+// receipt stream holds the flight-recorder directory. Those runs are evidence.
+func TestBuildReadsRunsBesideV3ReceiptStream(t *testing.T) {
+	dir, key := t.TempDir(), newKey(t)
+	reg, err := proxy.HTTPProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	recDir := filepath.Join(dir, egresswriter.ReportDirName, egresswriter.RecorderDirName)
+	f := openRunWith(t, dir, recDir, key, reg, egresswriter.SessionHTTPProxy)
+	f.record(sentOriginal())
+	f.closeRun()
+	report := build(t, dir, key)
+	wantStatus(t, report, StatusFindings)
+	if report.Runs.Total != 1 || report.Runs.Reasons[ReasonRecordsMissing] != 0 {
+		t.Fatalf("recorder run: total=%d reasons=%v", report.Runs.Total, report.Runs.Reasons)
+	}
+	if report.Totals.Findings != 1 || report.Totals.Unchanged != 1 {
+		t.Fatalf("findings = %+v", report.Totals)
+	}
+}
+
 func TestBuildRefusesReceiptV3(t *testing.T) {
 	dir, key := t.TempDir(), newKey(t)
 	openRun(t, dir, key).closeRun()

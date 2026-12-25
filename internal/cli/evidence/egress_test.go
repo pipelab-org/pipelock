@@ -168,6 +168,29 @@ func writeEgressLocks(t *testing.T, dir string, count int) {
 	}
 }
 
+// A v3 stream file directly in ael must still be refused when the session
+// index is past the tree walk's entry cap. The cap used to return before it
+// looked at any name, and files are not walked one by one.
+func TestEgressCommandRefusesV3FileInBusySessionIndex(t *testing.T) {
+	dir := t.TempDir()
+	writeEgressLocks(t, dir, 1)
+	ael := filepath.Join(dir, aelDirName)
+	if err := os.MkdirAll(ael, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 16*recorder.MaxEvidenceReadDirectoryEntries + 1 {
+		if err := os.WriteFile(filepath.Join(ael, fmt.Sprintf("pad-%06d", i)), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	testreceipt.V3(t, ael, false)
+	out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", egressTestSigner(t))
+	testreceipt.RequiresV3Refusal(t, err, "evidence egress", "the egress report")
+	if out != "" {
+		t.Fatalf("refused command wrote a report:\n%s", out)
+	}
+}
+
 // A subdirectory too big to check doesn't fail the report, but it is named.
 func TestEgressCommandNamesUncheckedSubdirectory(t *testing.T) {
 	dir := t.TempDir()
