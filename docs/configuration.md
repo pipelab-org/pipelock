@@ -516,7 +516,7 @@ forward_proxy:
   enabled: false                # Requires restart to change
   max_tunnel_seconds: 300
   idle_timeout_seconds: 120
-  sni_verification: true        # Verify TLS SNI matches CONNECT target
+  sni_verification: true        # Verify the TLS SNI name belongs to the CONNECT target
   sni_require_tls: false        # Security profiles set true
   redirect_websocket_hosts: []  # Redirect WS hosts to /ws proxy
   connect_ports: []             # Empty admits any port; e.g. [443]
@@ -527,10 +527,23 @@ forward_proxy:
 | `enabled` | `false` | **Yes** | Enable CONNECT tunnel proxy |
 | `max_tunnel_seconds` | `300` | No | CONNECT setup/dial deadline before the tunnel is established |
 | `idle_timeout_seconds` | `120` | No | Kill established tunnels after this much inactivity |
-| `sni_verification` | `true` | **To disable while `sni_require_tls` is on** | Verify TLS ClientHello SNI matches the CONNECT target hostname. Blocks domain fronting (MITRE T1090.004). Set to `false` to disable. |
+| `sni_verification` | `true` | **To disable while `sni_require_tls` is on** | Verify TLS ClientHello SNI matches the CONNECT target hostname. When the target is an IP address, the named host has to pass policy and resolve to that address; see [Tunnels to an IP address](#tunnels-to-an-ip-address). Blocks domain fronting (MITRE T1090.004). Set to `false` to disable. |
 | `sni_require_tls` | `false` | **To disable** | Require the tunnel to begin with a TLS ClientHello carrying SNI. Enabling it hot-reloads; **disabling it at runtime is rejected as a security downgrade** (restart to disable), because dropping it re-opens an unscanned opaque tunnel. Official security profiles enable it. This prevents raw/no-SNI protocol smuggling but does not decrypt or scan the tunnel body. Requires `sni_verification: true`. |
 | `connect_ports` | `[]` (any port) | **To widen in strict mode or under a required contract** | TCP ports a CONNECT tunnel may open. A tunnel to any other port is refused with HTTP 403 and `connect_port_not_allowed` before DNS, scanning or dial, so the upstream never sees the connection attempt. Applies in audit mode too, like `sni_require_tls`. Entries are 1 to 65535 with no duplicates; order doesn't matter. Removing ports hot-reloads for new tunnels; tunnels already open keep relaying until they close. Adding a port or clearing the list warns and applies in `balanced` and `audit`, and is rejected in `strict` mode or while a required contract such as `flight_recorder.require_receipts` is on (restart to apply). This limits which ports a tunnel can reach; it doesn't make the tunnel's contents visible. A TLS tunnel to an allowed port is still relayed unscanned when `tls_interception` is off or the host is a passthrough domain. |
 | `redirect_websocket_hosts` | `[]` | No | Redirect matching hosts to /ws. Same entry shape as `tls_interception.passthrough_domains`: exact hosts or `*.example.com`, no surrounding whitespace, at most one trailing DNS dot. |
+
+### Tunnels to an IP address
+
+Some clients look a host up, check the address, and then ask the proxy for a tunnel to that exact address. Their TLS ClientHello still names the host. Another proxy that resolves names itself, including Pipelock with `egress_proxy` set, does the same thing to its parent.
+
+With `sni_verification` on, Pipelock checks such a tunnel twice. The address goes through every CONNECT check first. Then the named host goes through all of them again, as if the client had asked for it: blocklist, DLP, rate limits, budgets, request policy, contracts, receipts, and TLS interception or passthrough. Pipelock also looks the host up itself and requires the client's address to be in the answer. If any check fails, it closes the tunnel without relaying a byte.
+
+You don't need a setting or a list of hosts for this. A few details to know:
+
+- The address has to pass on its own. An internal address stays blocked even when the name is in `trusted_domains`, and in `strict` mode the address itself has to be in `api_allowlist`.
+- Request limits, budgets and receipts count both the address and the host.
+- If a host's DNS answers change often, the client and Pipelock can see different addresses, and Pipelock closes the tunnel with the `address_mismatch` category. Point both at the same resolver.
+- A tunnel to an address with no SNI name works as it did before. `sni_require_tls` refuses it.
 
 ## Egress Proxy
 

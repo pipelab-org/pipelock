@@ -111,14 +111,43 @@ func normalizeConnectTarget(target string) (normalized, host, port, scanURL stri
 	return target, host, port, "https://" + net.JoinHostPort(host, port) + "/", true
 }
 
-// handleConnect handles HTTP CONNECT tunnel requests. It scans the target
+// handleConnect serves a CONNECT request, and runs it a second time under the
+// host name when the client asked for an address and then named a host. The first
+// pass has fully returned by then, so its tunnel slot, receipt admission and
+// license lease are free and its records are closed.
+func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	next := p.serveConnect(w, r, nil)
+	if next == nil {
+		return
+	}
+	defer func() {
+		safeClose(next.client, "clientConn", p.logger)
+		if next.upstream != nil {
+			safeClose(next.upstream, "targetConn", p.logger)
+		}
+	}()
+	named := r.Clone(r.Context())
+	named.Host = net.JoinHostPort(next.name, next.port)
+	named.URL = &url.URL{Host: named.Host}
+	named.RequestURI = named.Host
+	p.serveConnect(&namedConnectWriter{conn: next.client, header: http.Header{}}, named, next)
+}
+
+// serveConnect handles HTTP CONNECT tunnel requests. It scans the target
 // hostname through the full scanner pipeline, establishes a TCP connection
 // via the SSRF-safe dialer, and relays data bidirectionally.
-func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+//
+// named is set only on the second pass of a tunnel that asked for an address and
+// then named a host; see connect_address.go. A non-nil result hands the client
+// connection to that second pass.
+func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *namedConnect) (next *namedConnect) {
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 
 	clientIP, requestID := requestMeta(r)
+	if named != nil {
+		requestID = named.requestID
+	}
 
 	// Resolve per-agent config and scanner from a single registry snapshot.
 	// This prevents TOCTOU races during hot-reload where knownProfiles()
@@ -164,7 +193,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return ""
 	}
 
-	if err := p.verifyInboundEnvelope(r, cfg); err != nil {
+	var envelopeErr error
+	if named == nil { // the first pass verified and stripped this request's envelope
+		envelopeErr = p.verifyInboundEnvelope(r, cfg)
+	}
+	if err := envelopeErr; err != nil {
 		p.logger.LogError(audit.NewMethodLogContext(r.Method), fmt.Errorf("inbound envelope verify rejected CONNECT: %w", err))
 		pattern := inboundEnvelopeFailurePattern(err)
 		p.recordDecision(config.ActionBlock, blockLayerMediationEnvelope, pattern, TransportConnect, requestID)
@@ -188,6 +221,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// verification so forged mediation metadata cannot survive to upstreams.
 	envelope.StripInbound(r.Header)
 	authorityRef, authorityCarrierErr := consumeAuthorityHeader(r)
+	if named != nil {
+		authorityRef, authorityCarrierErr = named.authority, nil
+	}
 
 	agentLabel := id.Profile // bounded cardinality for Prometheus labels
 	sc, releaseScanner, scOK := p.pinResolvedScanner(resolved)
@@ -860,7 +896,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		if outcomeReason == nativeCapacityStopReason && !p.legacyReceiptsRequired(cfg) {
 			_ = p.emitReceipt(nativeStreamCloseReceipt(allowReceipt).NativeTerminal())
 		} else {
-			httpstream.BeginReceiptTail(r.Context())
+			if next == nil { // a second pass still has the tunnel to serve
+				httpstream.BeginReceiptTail(r.Context())
+			}
 			p.emitOutcomeReceipt(cfg, allowReceipt, outcomeStatus, outcomeBytes, outcomeReason)
 		}
 		if aborted != nil {
@@ -884,14 +922,19 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	defer func() { p.settleEffect(r.Context(), allowReceipt, tunnelEffect) }()
 	var targetConn net.Conn
 	var err error
-	if shouldIntercept {
-		// Validate now, but let the intercept transport open and revalidate
-		// the upstream only when an inner request actually needs it. Browser
-		// preconnects need no speculative upstream TCP connection.
-		_, err = p.resolveAndValidateDialTarget(dialCtx, target)
-	} else {
-		targetConn, err = p.ssrfSafeDialContext(dialCtx, "tcp", target)
+	targetConn, err = p.openConnectTarget(dialCtx, target, shouldIntercept, named)
+	if !shouldIntercept {
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, targetConn != nil && err == nil)
+	}
+	if errors.Is(err, errConnectNameAddress) {
+		addressHost, _, _ := net.SplitHostPort(named.address)
+		p.metrics.RecordSNI(sniCategoryAddressMismatch, agentLabel)
+		p.logger.WithCorrelation(correlation).LogSNIMismatch(addressHost, host, clientIP, requestID, agent, sniCategoryAddressMismatch)
+		p.metrics.RecordTunnelBlocked(agentLabel)
+		outcomeStatus = strconv.Itoa(http.StatusOK)
+		outcomeBytes = 0
+		outcomeReason = "sni_" + sniCategoryAddressMismatch
+		return
 	}
 	if err != nil {
 		var ssrfErr *ssrfDialBlockError
@@ -959,7 +1002,11 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		outcomeReason = "hijack_failed"
 		return
 	}
-	defer safeClose(clientConn, "clientConn", p.logger)
+	defer func() {
+		if next == nil {
+			safeClose(clientConn, "clientConn", p.logger)
+		}
+	}()
 	clientHijacked = true
 	// Hijacked tunnels no longer participate in net/http cancellation. Close
 	// both sockets on revocation, including while waiting for a TLS ClientHello.
@@ -996,10 +1043,12 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// receipt explicitly when required-receipt admission completed.
 	blockreason.SetRecordedReceipt(w.Header(), p.v3AdmissionReceiptID(tunnelEffect, allowReceipt.ActionID))
 	var handshakeErr error
-	if recordedReceipt := w.Header().Get(blockreason.HeaderRecordedReceipt); recordedReceipt != "" {
-		_, handshakeErr = fmt.Fprintf(clientConn, "HTTP/1.1 200 Connection Established\r\n%s: %s\r\n\r\n", blockreason.HeaderRecordedReceipt, recordedReceipt)
-	} else {
-		_, handshakeErr = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+	if named == nil { // the first pass already answered the client
+		if recordedReceipt := w.Header().Get(blockreason.HeaderRecordedReceipt); recordedReceipt != "" {
+			_, handshakeErr = fmt.Fprintf(clientConn, "HTTP/1.1 200 Connection Established\r\n%s: %s\r\n\r\n", blockreason.HeaderRecordedReceipt, recordedReceipt)
+		} else {
+			_, handshakeErr = io.WriteString(clientConn, "HTTP/1.1 200 Connection Established\r\n\r\n")
+		}
 	}
 
 	// An intercepted tunnel opens no upstream connection here; each inner
@@ -1042,6 +1091,25 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			outcomeBytes = 0
 			outcomeReason = killSwitchActiveReason
 			return
+		}
+		if category == sniCategoryMismatch && named == nil {
+			if name := connectNameForAddress(host, sniHost); name != "" {
+				p.metrics.RecordSNI(sniCategoryAddress, agentLabel)
+				outcomeStatus = strconv.Itoa(http.StatusOK)
+				outcomeBytes = 0
+				outcomeReason = outcomeContinuedByName
+				if !p.legacyReceiptsRequired(cfg) { // otherwise recorded before the 200
+					emitConnectReceipt(allowReceipt)
+				}
+				next = &namedConnect{
+					name: name, port: targetPort, address: target,
+					requestID: requestID, authority: authorityRef,
+					client:   wrapBufferedReaders(clientConn, clientReader, sniBaseReader),
+					upstream: targetConn,
+				}
+				targetConn = nil // the second pass owns both connections now
+				return next
+			}
 		}
 		if sniErr == nil && cfg.ForwardProxy.SNIRequireTLSEnabled() &&
 			(category == sniCategoryNotTLS || category == sniCategoryNoExtension) {
@@ -1238,6 +1306,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// are streaming: bytes are tracked after close and enforced on the next
 	// admission check, not mid-stream (can't un-send tunnel data).
 	_ = resolved.Budget.RecordBytes(totalBytes)
+	return nil
 }
 
 func connectPostCEEAdaptiveState(snapshot ceeEntropySnapshot, fallback session.Recorder, fallbackCfg config.AdaptiveEnforcement) (session.Recorder, config.AdaptiveEnforcement) {

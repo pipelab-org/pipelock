@@ -349,12 +349,12 @@ groups:
       # --- SNI Verification ---
 
       - alert: PipelockSNIMismatch
-        expr: increase(pipelock_sni_total{category="mismatch"}[5m]) > 0
+        expr: increase(pipelock_sni_total{category=~"mismatch|address_mismatch"}[5m]) > 0
         for: 0m
         labels:
           severity: warning
         annotations:
           summary: "SNI verification mismatch on {{ $labels.instance }}"
           description: >-
-            A CONNECT tunnel's SNI did not match the requested host.
+            A CONNECT tunnel's SNI did not match the requested host or address.
             This may indicate domain fronting.

@@ -1,0 +1,471 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"slices"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
+)
+
+const (
+	addressHostA      = "api.vendor.example"
+	addressHostB      = "files.provider.example"
+	addressHostBanned = "banned.example"
+	addressLoopback   = "127.0.0.1"
+
+	tunnelRelayed = "relayed"
+	tunnelClosed  = "closed after ClientHello"
+)
+
+// addressHosts maps the fixture names without touching real DNS.
+func addressHosts(cfg *config.Config) {
+	cfg.DNS.HostOverrides = map[string][]string{
+		addressHostA:        {addressLoopback},
+		addressHostB:        {"127.0.0.7", addressLoopback}, // several addresses
+		"elsewhere.example": {"127.0.0.9"},
+		addressHostBanned:   {addressLoopback},
+	}
+}
+
+// connectHello opens a tunnel to target, sends a ClientHello naming sni, and
+// reports whether the bytes came back from the echo upstream.
+func connectHello(t *testing.T, proxyAddr, target, sni string) string {
+	t.Helper()
+	conn := dialProxy(t, proxyAddr)
+	defer func() { _ = conn.Close() }()
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatalf("read CONNECT response: %v", err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		return fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	hello := buildClientHello(sni)
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatalf("write ClientHello: %v", err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	got := make([]byte, len(hello))
+	if _, err := io.ReadFull(br, got); err != nil {
+		var timeout net.Error
+		if errors.As(err, &timeout) && timeout.Timeout() {
+			t.Fatal("tunnel neither relayed nor closed")
+		}
+		return tunnelClosed
+	}
+	if string(got) != string(hello) {
+		t.Fatal("relayed bytes differ from the ClientHello")
+	}
+	return tunnelRelayed
+}
+
+func TestConnectAddressNamedByClientHello(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	_, port, _ := net.SplitHostPort(echo.Addr().String())
+	byAddress := net.JoinHostPort(addressLoopback, port)
+
+	internalGuard := func(cfg *config.Config) {
+		cfg.Internal = []string{"127.0.0.0/8"}
+		cfg.SSRF.IPAllowlist = nil
+		cfg.TrustedDomains = []string{addressHostA}
+	}
+	tests := []struct {
+		name   string
+		mod    func(*config.Config)
+		target string
+		sni    string
+		want   string
+	}{
+		{name: "host at that address", target: byAddress, sni: addressHostA, want: tunnelRelayed},
+		{name: "host with several addresses", target: byAddress, sni: addressHostB, want: tunnelRelayed},
+		{name: "case and trailing dot", target: byAddress, sni: "API.Vendor.Example.", want: tunnelRelayed},
+		{name: "address in mapped form", target: "[::ffff:127.0.0.1]:" + port, sni: addressHostA, want: tunnelRelayed},
+		{name: "TLS with a name required", mod: func(c *config.Config) { v := true; c.ForwardProxy.SNIRequireTLS = &v }, target: byAddress, sni: addressHostA, want: tunnelRelayed},
+		{name: "host at another address", target: byAddress, sni: "elsewhere.example", want: tunnelClosed},
+		{name: "host that does not resolve", target: byAddress, sni: "nowhere.invalid", want: tunnelClosed},
+		{name: "blocklisted host at that address", mod: func(c *config.Config) { c.FetchProxy.Monitoring.Blocklist = []string{addressHostBanned} }, target: byAddress, sni: addressHostBanned, want: tunnelClosed},
+		{name: "another address as the name", target: byAddress, sni: "127.0.0.2", want: tunnelClosed},
+		{name: "malformed name", target: byAddress, sni: "api.vendor.example:443", want: tunnelClosed},
+		{name: "named target still needs its own name", target: addressHostA + ":" + port, sni: addressHostB, want: tunnelClosed},
+		{name: "short numeric form is not an address", target: "127.1:" + port, sni: addressHostA, want: tunnelClosed},
+		{name: "internal address, trusted name", mod: internalGuard, target: byAddress, sni: addressHostA, want: "HTTP 403"},
+		{name: "address with no name is unchanged", target: byAddress, want: tunnelRelayed},
+		{name: "address with no name when TLS names are required", mod: func(c *config.Config) { v := true; c.ForwardProxy.SNIRequireTLS = &v }, target: byAddress, want: tunnelClosed},
+		{name: "observe-only mode keeps the address check", mod: func(c *config.Config) { v := false; c.Enforce = &v }, target: byAddress, sni: "elsewhere.example", want: tunnelClosed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) {
+				addressHosts(cfg)
+				if tt.mod != nil {
+					tt.mod(cfg)
+				}
+			})
+			defer cleanup()
+			if got := connectHello(t, addr, tt.target, tt.sni); got != tt.want {
+				t.Fatalf("tunnel = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Every host rule that a named CONNECT meets applies to the name, not only the
+// address.
+func TestConnectAddressHostPolicyUsesName(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	_, port, _ := net.SplitHostPort(echo.Addr().String())
+	byAddress := net.JoinHostPort(addressLoopback, port)
+
+	t.Run("request policy", func(t *testing.T) {
+		addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+			addressHosts(cfg)
+			cfg.RequestPolicy = config.RequestPolicy{Enabled: true, OnParseError: config.ActionBlock, Rules: []config.RequestPolicyRule{{
+				Name: "no-tunnels", Action: config.ActionBlock, Reason: "fixture",
+				Route: config.RequestPolicyRoute{Hosts: []string{addressHostA}, Methods: []string{http.MethodConnect}, PathPrefixes: []string{"/"}},
+			}}}
+		})
+		defer cleanup()
+		if err := p.setupRequestPolicy(p.cfgPtr.Load()); err != nil {
+			t.Fatal(err)
+		}
+		if got := connectHello(t, addr, byAddress, addressHostA); got != tunnelClosed {
+			t.Fatalf("ruled host = %q, want %q", got, tunnelClosed)
+		}
+		if got := connectHello(t, addr, byAddress, addressHostB); got != tunnelRelayed {
+			t.Fatalf("other host = %q, want %q", got, tunnelRelayed)
+		}
+	})
+
+	t.Run("agent budget", func(t *testing.T) {
+		addr, p, cleanup := setupForwardProxyWithInstance(t, addressHosts)
+		defer cleanup()
+		budget := &hostBudget{fixedRemainingBudget: newFixedRemainingBudget(1 << 20), deny: addressHostB}
+		p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{cfg: p.cfgPtr.Load(), sc: p.scannerPtr.Load(), budget: budget}})
+		if got := connectHello(t, addr, byAddress, addressHostA); got != tunnelRelayed {
+			t.Fatalf("host in budget = %q, want %q", got, tunnelRelayed)
+		}
+		if got := connectHello(t, addr, byAddress, addressHostB); got != tunnelClosed {
+			t.Fatalf("host over budget = %q, want %q", got, tunnelClosed)
+		}
+		want := []string{addressLoopback, addressHostA, addressLoopback, addressHostB}
+		if got := budget.admitted(); !slices.Equal(got, want) {
+			t.Fatalf("budget saw %v, want %v", got, want)
+		}
+	})
+
+	t.Run("rate limit", func(t *testing.T) {
+		addr, cleanup := setupForwardProxy(t, func(cfg *config.Config) {
+			addressHosts(cfg)
+			cfg.FetchProxy.Monitoring.MaxReqPerMinute = 2
+		})
+		defer cleanup()
+		// Two ordinary tunnels spend the host's allowance.
+		for range 2 {
+			if got := connectHello(t, addr, addressHostA+":"+port, addressHostA); got != tunnelRelayed {
+				t.Fatalf("named tunnel = %q, want %q", got, tunnelRelayed)
+			}
+		}
+		if got := connectHello(t, addr, byAddress, addressHostA); got != tunnelClosed {
+			t.Fatalf("over the host's limit = %q, want %q", got, tunnelClosed)
+		}
+	})
+}
+
+type hostBudget struct {
+	*fixedRemainingBudget
+	deny  string
+	mu    sync.Mutex
+	hosts []string
+}
+
+func (b *hostBudget) CheckAdmission(host string) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.hosts = append(b.hosts, host)
+	if host == b.deny {
+		return errors.New("fixture budget spent")
+	}
+	return nil
+}
+
+func (b *hostBudget) admitted() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Clone(b.hosts)
+}
+
+type recordingResolver struct {
+	mu    sync.Mutex
+	asked []string
+}
+
+func (r *recordingResolver) LookupHost(_ context.Context, host string) ([]string, error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.asked = append(r.asked, host)
+	return []string{addressLoopback}, nil
+}
+
+// A name is a covert channel if Pipelock looks it up before scanning it.
+func TestConnectAddressScansNameBeforeLookup(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	_, port, _ := net.SplitHostPort(echo.Addr().String())
+	addr, p, cleanup := setupForwardProxyWithInstance(t, nil)
+	defer cleanup()
+	resolver := &recordingResolver{}
+	sc, err := scanner.NewWithOptions(p.cfgPtr.Load(), scanner.Options{UpstreamResolver: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := p.scannerPtr.Swap(sc) // the dialer's lookup uses this one
+	defer previous.Close()
+	p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{cfg: p.cfgPtr.Load(), sc: sc, budget: newFixedRemainingBudget(1 << 20)}})
+
+	secret := "AKIA" + "IOSFODNN7" + "ABCDEFG" // split so source scanners do not match the fixture
+	target := net.JoinHostPort(addressLoopback, port)
+	if got := connectHello(t, addr, target, secret+".vendor.example"); got != tunnelClosed {
+		t.Fatalf("secret-bearing name = %q, want %q", got, tunnelClosed)
+	}
+	if got := connectHello(t, addr, target, addressHostA); got != tunnelRelayed {
+		t.Fatalf("ordinary name = %q, want %q", got, tunnelRelayed)
+	}
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	for _, host := range resolver.asked {
+		if strings.Contains(strings.ToUpper(host), secret) {
+			t.Fatalf("resolver was asked for a secret-bearing name: %q", host)
+		}
+	}
+	if !slices.Contains(resolver.asked, addressHostA) {
+		t.Fatalf("resolver asked %v; the ordinary name should have been looked up", resolver.asked)
+	}
+}
+
+// A second Pipelock is an ordinary parent proxy: egress_proxy asks it for the
+// checked address, and the client's ClientHello still names the host.
+func TestConnectAddressPipelockBehindPipelock(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	_, port, _ := net.SplitHostPort(echo.Addr().String())
+	parent, closeParent := setupForwardProxy(t, addressHosts)
+	defer closeParent()
+	child, closeChild := setupForwardProxy(t, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.EgressProxy.URL = "http://" + parent
+	})
+	defer closeChild()
+	for _, target := range []string{addressHostA + ":" + port, net.JoinHostPort(addressLoopback, port)} {
+		if got := connectHello(t, child, target, addressHostA); got != tunnelRelayed {
+			t.Fatalf("CONNECT %s through two proxies = %q, want %q", target, got, tunnelRelayed)
+		}
+	}
+}
+
+// pinnedClient behaves like a client that looks a host up, then connects to that
+// address while TLS and the Host header keep the name.
+func pinnedClient(proxyAddr, name string, roots *x509.CertPool) *http.Client {
+	return &http.Client{Timeout: testwait.Deadline(10 * time.Second), Transport: &http.Transport{
+		Proxy:             http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr}),
+		TLSClientConfig:   &tls.Config{ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS12},
+		DisableKeepAlives: true,
+	}}
+}
+
+func TestConnectAddressTLSInterception(t *testing.T) {
+	const name = "example.com" // the httptest certificate covers this name
+	var hits sync.Map
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		hits.Store(r.URL.Path, r.Host)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
+	upstreamRoots := x509.NewCertPool()
+	upstreamRoots.AddCert(upstream.Certificate())
+
+	get := func(t *testing.T, client *http.Client, path, host string) (*http.Response, error) {
+		t.Helper()
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+net.JoinHostPort(addressLoopback, port)+path, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = host
+		resp, err := client.Do(req)
+		if resp != nil {
+			_, _ = io.Copy(io.Discard, resp.Body)
+			_ = resp.Body.Close()
+		}
+		return resp, err
+	}
+	hosts := func(cfg *config.Config) { cfg.DNS.HostOverrides = map[string][]string{name: {addressLoopback}} }
+
+	t.Run("decrypted under the name", func(t *testing.T) {
+		addr, ca, cleanup := setupForwardProxyWithTLS(t, hosts, upstreamRoots)
+		defer cleanup()
+		client := pinnedClient(addr, name, ca) // trusts only the interception CA
+		resp, err := get(t, client, "/by-name", name+":"+port)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		}
+		if _, ok := hits.Load("/by-name"); !ok {
+			t.Fatal("request did not reach the upstream")
+		}
+		// The inner request is held to the name, as in any intercepted tunnel.
+		resp, err = get(t, client, "/other-host", "other.example:"+port)
+		if err != nil {
+			t.Fatalf("GET: %v", err)
+		}
+		if resp.StatusCode != http.StatusForbidden {
+			t.Fatalf("inner Host mismatch status = %d, want 403", resp.StatusCode)
+		}
+		if _, ok := hits.Load("/other-host"); ok {
+			t.Fatal("mismatched inner request reached the upstream")
+		}
+	})
+
+	t.Run("passthrough by name stays encrypted", func(t *testing.T) {
+		addr, _, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
+			hosts(cfg)
+			cfg.TLSInterception.PassthroughDomains = []string{name}
+		}, upstreamRoots)
+		defer cleanup()
+		// Trusts only the upstream, so an intercepted tunnel would fail.
+		resp, err := get(t, pinnedClient(addr, name, upstreamRoots), "/passthrough", name+":"+port)
+		if err != nil || resp.StatusCode != http.StatusOK {
+			t.Fatalf("GET: status %v, err %v", resp, err)
+		}
+	})
+
+	t.Run("wrong address never reaches interception", func(t *testing.T) {
+		addr, ca, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
+			cfg.DNS.HostOverrides = map[string][]string{name: {"127.0.0.9"}}
+		}, upstreamRoots)
+		defer cleanup()
+		if _, err := get(t, pinnedClient(addr, name, ca), "/wrong", name+":"+port); err == nil {
+			t.Fatal("tunnel to an address the name does not have should close")
+		}
+		if _, ok := hits.Load("/wrong"); ok {
+			t.Fatal("request reached the upstream")
+		}
+	})
+}
+
+func TestConnectAddressReceiptsNameBothDecisions(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	_, port, _ := net.SplitHostPort(echo.Addr().String())
+	rph := newReceiptProxyHelper(t)
+	addr, cleanup := setupForwardProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.FetchProxy.Monitoring.Blocklist = []string{addressHostBanned}
+	})
+	byAddress := net.JoinHostPort(addressLoopback, port)
+	if got := connectHello(t, addr, byAddress, addressHostA); got != tunnelRelayed {
+		t.Fatalf("tunnel = %q, want %q", got, tunnelRelayed)
+	}
+	if got := connectHello(t, addr, byAddress, addressHostBanned); got != tunnelClosed {
+		t.Fatalf("blocked name = %q, want %q", got, tunnelClosed)
+	}
+	cleanup()
+
+	var address, allowedName, blockedName bool
+	for _, r := range rph.findReceipts(t) {
+		rec := r.ActionRecord
+		switch {
+		case rec.Verdict == config.ActionAllow && strings.Contains(rec.Target, byAddress):
+			address = true
+		case rec.Verdict == config.ActionAllow && strings.Contains(rec.Target, addressHostA):
+			allowedName = true
+		case rec.Verdict == config.ActionBlock && strings.Contains(rec.Target, addressHostBanned):
+			blockedName = true
+		case rec.Verdict == config.ActionAllow && strings.Contains(rec.Target, addressHostBanned):
+			t.Fatal("a refused name has an allow receipt")
+		}
+	}
+	if !address || !allowedName || !blockedName {
+		t.Fatalf("receipts: address=%v allowed name=%v blocked name=%v, want all", address, allowedName, blockedName)
+	}
+}
+
+// A refused second pass must not leave the upstream connection open.
+func TestConnectAddressRefusalClosesUpstream(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", addressLoopback+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	closed := make(chan int, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(10 * time.Second))
+		n, _ := io.Copy(io.Discard, conn)
+		closed <- int(n)
+	}()
+	addr, cleanup := setupForwardProxy(t, addressHosts)
+	defer cleanup()
+	if got := connectHello(t, addr, ln.Addr().String(), "elsewhere.example"); got != tunnelClosed {
+		t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
+	}
+	select {
+	case n := <-closed:
+		if n != 0 {
+			t.Fatalf("upstream received %d client bytes from a refused tunnel", n)
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("upstream connection stayed open after the refusal")
+	}
+}
+
+func TestConnectNameForAddress(t *testing.T) {
+	tests := []struct{ host, sni, want string }{
+		{"192.0.2.10", addressHostA, addressHostA},
+		{"2001:db8::1", "API.Vendor.Example.", addressHostA},
+		{"192.0.2.10", "", ""},
+		{"192.0.2.10", ".", ""},
+		{"192.0.2.10", "192.0.2.11", ""},
+		{"192.0.2.10", "2001:db8::1", ""},
+		{addressHostB, addressHostA, ""},
+		{"0x7f000001", addressHostA, ""},
+		{"2130706433", addressHostA, ""},
+		{"fe80::1%eth0", addressHostA, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.host+" "+tt.sni, func(t *testing.T) {
+			if got := connectNameForAddress(tt.host, tt.sni); got != tt.want {
+				t.Fatalf("name = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
