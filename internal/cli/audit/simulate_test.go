@@ -95,7 +95,18 @@ func TestSimulateCmd_JSON(t *testing.T) {
 
 // The wording scenarios leave the run and the score when their rules are off.
 func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
-	cfg := config.Defaults()
+	off := false
+	for name, section := range map[string]*config.PromptInjectionDetection{"default": nil, "off": {Enabled: &off}} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.PromptInjectionDetection = section
+			checkWordingScenariosLeftOut(t, cfg)
+		})
+	}
+}
+
+func checkWordingScenariosLeftOut(t *testing.T, cfg *config.Config) {
+	t.Helper()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 

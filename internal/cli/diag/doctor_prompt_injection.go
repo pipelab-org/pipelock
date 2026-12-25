@@ -17,6 +17,9 @@ func checkDoctorPromptInjectionDetection(cfg *config.Config) doctorReportCheck {
 	if cfg.PromptInjectionMode() != config.ActionAllow {
 		check.Detail = fmt.Sprintf("Built-in prompt-injection wording rules are off, which is the default. Your %d own rule(s) under response_scanning.patterns still run, and so do rules from other publishers' bundles.", len(cfg.ResponseScanning.Patterns))
 	}
+	if !cfg.ResponseScanning.Enabled {
+		check.Detail = "Built-in prompt-injection wording rules are off, which is the default. Response scanning is off too, so no wording rule reads web pages. MCP proxies turn response scanning back on."
+	}
 	if notice := cfg.PromptInjectionNotice(); notice != "" {
 		check.Status = doctorStatusWarn
 		check.Configured = true

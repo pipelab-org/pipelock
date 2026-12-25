@@ -424,8 +424,14 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	} else if !report.Allowed && len(verdict.DLPMatches) == 0 {
 		report.Remediation = mcpExplainRemediationFor(report.Patterns, serverName)
 		for _, pattern := range report.Patterns {
-			if config.IsCoreResponsePatternName(pattern) {
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release. If you wrote a rule with this name under response_scanning.patterns, rename it and it can be suppressed.")
+			if !config.IsCoreResponsePatternName(pattern) {
+				continue
+			}
+			if cfg.BuiltInLanguageRulesRequested() {
+				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
+			} else {
+				// The core rules are off, so the match is a configured rule's.
+				report.Notes = append(report.Notes, "the built-in core rule named "+pattern+" isn't running, so a rule you or a bundle added under that name matched. That name can't be suppressed: rename your rule, or change its regex.")
 			}
 		}
 	}

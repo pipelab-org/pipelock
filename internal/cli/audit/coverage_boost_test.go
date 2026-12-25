@@ -748,15 +748,25 @@ func TestJoinMax(t *testing.T) {
 
 func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 	const want = "ordinary web pages aren't checked for prompt-injection phrases"
+	off := false
+	disabled := config.Defaults()
+	disabled.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
 	for name, tt := range map[string]struct {
-		cfg  *config.Config
-		says bool
-	}{"default": {config.Defaults(), true}, "opted in": {configtest.Defaults(), false}} {
+		cfg     *config.Config
+		says    bool
+		bundles bool // an installed bundle could still add a rule
+	}{"default": {config.Defaults(), true, true}, "off": {disabled, true, false}, "opted in": {configtest.Defaults(), false, false}} {
 		var findings []ScoreFinding
 		scoreResponseScanning(tt.cfg, &findings)
-		said := false
+		said, bundles := false, false
 		for _, f := range findings {
-			said = said || f.Category == CategoryPhraseCheck && strings.Contains(f.Message, want)
+			if f.Category == CategoryPhraseCheck {
+				said = said || strings.Contains(f.Message, want)
+				bundles = bundles || strings.Contains(f.Message, "installed bundle")
+			}
+		}
+		if bundles != tt.bundles {
+			t.Errorf("%s: bundle rules mentioned = %v, want %v", name, bundles, tt.bundles)
 		}
 		if said != tt.says {
 			t.Errorf("%s: unchecked pages disclosed = %v, want %v: %+v", name, said, tt.says, findings)

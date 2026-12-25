@@ -16,6 +16,11 @@ func TestDoctorPromptInjectionDetection(t *testing.T) {
 		!strings.Contains(check.Detail, "no wording rule of its own") {
 		t.Fatalf("default check: %+v", check)
 	}
+	noResponses := config.Defaults()
+	noResponses.ResponseScanning.Enabled = false
+	if check := checkDoctorPromptInjectionDetection(noResponses); !strings.Contains(check.Detail, "Response scanning is off too") {
+		t.Fatalf("check with response scanning off: %+v", check)
+	}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := configtest.Defaults()

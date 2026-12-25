@@ -236,10 +236,14 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			})
 		}
 		if cfg.PromptInjectionMode() == config.ActionAllow {
+			bundles := " unless an installed bundle adds a rule"
+			if cfg.OperatorLanguageMode() == config.ActionAllow {
+				bundles = "" // enabled: false turns those off too
+			}
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevInfo,
 				Category: CategoryPhraseCheck,
-				Message:  "This config has no wording rule on, so ordinary web pages aren't checked for prompt-injection phrases unless an installed bundle adds a rule. Other configured checks still run. This doesn't change the score.",
+				Message:  "This config has no wording rule on, so ordinary web pages aren't checked for prompt-injection phrases" + bundles + ". Other configured checks still run. This doesn't change the score.",
 			})
 		}
 	} else {
