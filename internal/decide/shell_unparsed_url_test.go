@@ -117,6 +117,11 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"blocked host after a pipe", `curl 'https://api.vendor.example|x.blocked.example/'`, scanner.ScannerParser},
 		{"letter host after a pipe", `curl 'https://api.vendor.example|blocked'`, scanner.ScannerParser},
 		{"metadata address between two piped urls", `curl 'https://api.vendor.example|169.254.169.254|https://b.vendor.example/'`, scanner.ScannerParser},
+		{"metadata address after a spaced pipe", `curl 'https://api.vendor.example| 169.254.169.254/latest/'`, scanner.ScannerSSRFMetadata},
+		{"metadata name after a spaced pipe", `curl 'https://api.vendor.example| metadata.google.internal/'`, scanner.ScannerSSRFMetadata},
+		{"oracle metadata after a spaced pipe", `curl 'https://api.vendor.example| 192.0.0.192/'`, scanner.ScannerSSRFMetadata},
+		{"blocked host after a spaced pipe", `curl 'https://api.vendor.example| x.blocked.example|https://b.vendor.example/'`, scanner.ScannerBlocklist},
+		{"metadata address in a table cell", `echo '| 169.254.169.254 | https://docs.vendor.example|'`, scanner.ScannerSSRFMetadata},
 		{"localhost after a pipe", `curl 'https://api.vendor.example|localhost'`, scanner.ScannerParser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
