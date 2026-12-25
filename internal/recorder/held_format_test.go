@@ -204,3 +204,41 @@ func TestNestedEvidenceUnderHeldLock(t *testing.T) {
 		})
 	}
 }
+
+// The held check covers files directly in the locked directory. Profile
+// content that shows up in a folder below it, while a batch is open, is
+// still refused. The lock is not held on that folder.
+func TestNestedProfileArrivingDuringHeldBatch(t *testing.T) {
+	dir := t.TempDir()
+	nested := filepath.Join(dir, "ael", "a-run", "recorders")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeHistoryShard(t, nested, "stopped", 0, 2)
+	heldRecorder(t, dir)
+	err := WithSessionHistories(dir, []string{"stopped"}, verification.Options{}, func(walk SessionHistoryWalk) error {
+		hideProfileContent(t, nested)
+		return walk("stopped", func(Entry) error { return nil })
+	})
+	if !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("batch = %v, want refusal of profile content added below the locked directory", err)
+	}
+}
+
+// A ceremony log below the locked directory is not a recorder shard, so a
+// held check of the parent does not vouch for it.
+func TestNestedCeremonyContentUnderHeldLock(t *testing.T) {
+	dir := t.TempDir()
+	writeHistoryShard(t, dir, "stopped", 0, 2)
+	heldRecorder(t, dir)
+	nested := filepath.Join(dir, "ael", "a-run", "recorders")
+	if err := os.MkdirAll(nested, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(nested, "activation-receipts.jsonl"), []byte(evidencename.ReceiptProfilePrefix+"v3+json\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := readBatch(dir, "stopped"); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("batch = %v, want refusal of a nested ceremony log", err)
+	}
+}

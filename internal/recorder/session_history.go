@@ -301,6 +301,7 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 	// A process recording into this directory already checked every shard
 	// directly in it, and still holds the lock that keeps the format from
 	// changing. The reader below checks the records of the sessions it opens.
+	// A location below this directory was not part of that check.
 	var settled func(name string) bool
 	if evidencePathFormatHeld(dir) {
 		settled = settledEvidenceShard
@@ -308,6 +309,9 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 	location, err := resolveEvidenceLocationSettled(dir, "", settled)
 	if err != nil {
 		return fmt.Errorf("resolve evidence location: %w", err)
+	}
+	if location.ID != "" {
+		settled = nil
 	}
 	if err := options.Check(); err != nil {
 		return err
