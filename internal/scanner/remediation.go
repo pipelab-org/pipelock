@@ -175,10 +175,10 @@ func findingBeforeUnread(reason string) (findingAndUnread, bool) {
 	}
 	switch {
 	case strings.HasPrefix(reason, secretAndUnreadPrefix):
-		// The pattern names end where the unread-upload clause begins. A
-		// fixed JSON inspection limit is not lifted by suppression.
-		// CutRefusalNotes keeps a configured name that itself contains "; ".
-		names := refusalNamesBeforeHold(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
+		// A fixed JSON inspection limit is not lifted by suppression. Other
+		// clauses follow the names, and a configured name can contain "; ",
+		// so compare every part with the fixed limit names.
+		names := strings.ReplaceAll(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "), "; ", ", ")
 		if finding, ok := inspectionLimitUnreadFinding(names); ok {
 			return finding, true
 		}
@@ -735,19 +735,6 @@ const (
 	RefusalWarningNote    = "warning only: "
 	RefusalScanFailedNote = "request body scan failed: "
 )
-
-// refusalNamesBeforeHold returns the pattern names that precede an unread
-// upload or a memory stop, without the notes that follow those names.
-func refusalNamesBeforeHold(rest string) string {
-	end := len(rest)
-	for _, marker := range []string{"; " + IncompleteFileGovernedSuffix, "; " + RequestMemoryReason} {
-		if i := strings.Index(rest, marker); i >= 0 && i < end {
-			end = i
-		}
-	}
-	names, _ := CutRefusalNotes(rest[:end])
-	return names
-}
 
 // CutRefusalNotes splits a refusal's pattern names from the notes after them.
 // It cuts only at a generated note, because a configured pattern name can

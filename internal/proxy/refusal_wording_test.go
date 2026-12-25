@@ -292,7 +292,7 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	}
 	// A configured name can hold the separator the notes use.
 	named := bodySecretPrefix + "Acme; Production, " + scanner.UninspectableEncodedContentPattern
-	for _, reason := range []string{named, named + "; warning only: " + refusalNote, named + "; " + scanner.IncompleteFileGovernedSuffix} {
+	for _, reason := range []string{named, named + "; warning only: " + refusalNote, named + "; compressed content (zstd) cannot be inspected; " + scanner.IncompleteFileGovernedSuffix} {
 		if guidance, ok := scanner.GuidanceForResult(scanner.ScannerBodyDLP, reason); !ok || !guidance.Immutable {
 			t.Errorf("guidance for %q = %+v ok=%v", reason, guidance, ok)
 		}
