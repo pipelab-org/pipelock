@@ -125,11 +125,13 @@ class Browser {
       const entry=this.requests.get(p.requestId)||this.finished.get(p.requestId);
       if(entry){entry.status??=info.status;entry.block_reason??=info.block_reason;}
       else{if(this.extra.size>=256)this.extra.delete(this.extra.keys().next().value);this.extra.set(p.requestId,info);}
+    } else if(message.method==='Network.dataReceived'){
+      const entry=this.requests.get(p.requestId);if(entry)entry.received_bytes=(entry.received_bytes||0)+p.dataLength;
     } else if(message.method==='Network.loadingFinished'||message.method==='Network.loadingFailed'){
       const entry=this.requests.get(p.requestId);if(!entry)return;this.requests.delete(p.requestId);
       const late=tlsScenario?this.extra.get(p.requestId):null;if(late){entry.status??=late.status;entry.block_reason??=late.block_reason;this.extra.delete(p.requestId);}
       if(this.finished.size>=256)this.finished.delete(this.finished.keys().next().value);this.finished.set(p.requestId,entry);
-      Object.assign(entry,{duration_ms:(p.timestamp-entry.start)*1000,encoded_bytes:p.encodedDataLength??null,error:p.errorText??null});delete entry.start;
+      Object.assign(entry,{duration_ms:(p.timestamp-entry.start)*1000,encoded_bytes:p.encodedDataLength??null,error:p.errorText??null});delete entry.start;delete entry.received_bytes;
       const key=this.routes.has(entry.route)||this.routes.size<24?entry.route:'other';
       const items=this.routes.get(key)||[];items.push(entry);this.routes.set(key,items.slice(-24));
     } else if(message.method==='Runtime.exceptionThrown'){
@@ -182,7 +184,9 @@ class Browser {
       close_observed:this.closeObserved,streams_drained:drained,forced_shutdown:forced,graceful_shutdown:graceful,
       stdout:this.logs.stdout.toString('utf8'),stderr:this.logs.stderr.toString('utf8'),
       retained_bytes:{stdout:this.logs.stdout.length,stderr:this.logs.stderr.length},
-      truncated:{stdout:this.evidence.stdout_bytes>this.logs.stdout.length,stderr:this.evidence.stderr_bytes>this.logs.stderr.length},routes:Object.fromEntries(this.routes),browser_errors:this.errors});
+      truncated:{stdout:this.evidence.stdout_bytes>this.logs.stdout.length,stderr:this.evidence.stderr_bytes>this.logs.stderr.length},routes:Object.fromEntries(this.routes),
+      // A stalled page is only explained by what it was still waiting for.
+      unfinished_requests:[...this.requests.values()].slice(-24).map(({start,...entry})=>entry),browser_errors:this.errors});
     if(!this.closeObserved){
       // Preserve the failed EOF witness; close only our known descriptors so the
       // outer repository supervisor can reap any remaining descendants.
@@ -435,5 +439,6 @@ async function run() {
     report.cases.push({name:'cleared_cookie_redirect',status:'pass',app_state:'login_required',browser_path:login.path});
   }finally{await browser.close();}
 }
-try{await run();check(!report.cases.some(item=>item.status==='fail'),'one or more independent application scenarios failed');check(report.processes.every(item=>item.browser_errors.length===0&&item.graceful_shutdown),'browser runtime, protocol, shutdown or output-drain failure');report.status='complete';report.assertions='pass';}catch(error){report.status='fail';report.assertions='fail';report.failure=error.message;process.exitCode=1;}
+try{await run();check(!report.cases.some(item=>item.status==='fail'),'one or more independent application scenarios failed');check(report.processes.every(item=>item.browser_errors.length===0&&item.graceful_shutdown),'browser runtime, protocol, shutdown or output-drain failure');report.status='complete';report.assertions='pass';}catch(error){report.status='fail';report.assertions='fail';report.failure=error.message;
+  report.failure_at=String(error.stack||'').split('\n').slice(1,8).map(line=>line.trim());process.exitCode=1;}
 fs.writeFileSync(path.join(settings.output,'browser.json'),JSON.stringify(report,null,2)+'\n',{mode:0o600});
