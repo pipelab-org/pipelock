@@ -1,6 +1,8 @@
-<h1 align="center">
+<p align="center">
   <img src="assets/pipelock-lockup.svg" alt="Pipelock" width="465">
-</h1>
+</p>
+
+<h1 align="center">Pipelock: open source AI agent firewall and MCP proxy</h1>
 
 <p align="center">
   <strong>Open-source AI agent firewall for <a href="https://pipelab.org/learn/verifiable-egress-control/">Verifiable Egress Control</a>.</strong>
@@ -39,6 +41,7 @@ Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/actio
 **Works with:** Claude Code · OpenAI Codex · Cline · OpenCode · Pi · Zed · Cursor · VS Code · JetBrains · OpenAI Agents SDK · Google ADK · AutoGen · CrewAI · LangGraph
 
 <p align="center">
+  <a href="#is-pipelock-what-youre-looking-for">Is it for you?</a> ·
   <a href="#the-problem">Problem</a> ·
   <a href="#verify-it-yourself">Verify</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -57,6 +60,19 @@ Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/actio
 <p align="center">
   <strong>Try it in your browser at the <a href="https://pipelab.org/playground/">live playground</a>. If Pipelock earns it, <a href="https://github.com/pipelab-org/pipelock">star the repo</a> so other people find it.</strong>
 </p>
+
+---
+
+## Is Pipelock What You're Looking For?
+
+| If you want | Is it Pipelock? |
+|---|---|
+| An MCP proxy that reads the traffic | **Yes.** `pipelock mcp proxy` wraps an MCP server and checks its tool descriptions, the arguments sent to it, and what it returns. |
+| A proxy for Claude Code or Codex | **Yes,** for traffic you send through it. Set the proxy variables and wrap your MCP servers: [Claude Code](docs/guides/claude-code.md), [Codex](docs/guides/codex.md). |
+| An MCP gateway | **Partly.** Pipelock checks MCP traffic. It doesn't combine many servers behind one address or handle user sign-on, so run it alongside a gateway that does. |
+| An LLM firewall | **No, that's a different job.** LLM firewalls judge prompts and model answers. Pipelock checks the network requests and tool calls an agent makes, and what comes back. |
+
+**What it can't see:** traffic that doesn't go through it. Tools that ignore proxy settings need [containment](#containment). On HTTPS it sees only the site name until you turn on [TLS interception](docs/guides/tls-interception.md).
 
 ---
 

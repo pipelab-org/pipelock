@@ -16,7 +16,7 @@ The 2026 agent-security field splits along three independent axes: where the dec
 | **Cupcake** (eqtylab/cupcake) | `in_runtime` | `agent_framework` + `tool_adapter` | `runtime_log` + evaluation traces (no cryptographic signing in docs) | No | Partial via integrations | No | In-process | OPA-Rego policy enforcement for Claude Code / Cursor / Factory AI / OpenCode |
 | **Invariant / Snyk `mcp-scan`** | `external_service` / scanner | `mcp_proxy` or pre-connect scan (mode-dependent) | `runtime_log` / JSON output | No | MCP tool-definition scan plus runtime MCP policy where deployed | No | Partial (MCP only) | MCP-specific scanning and policy guardrails |
 | **Trail of Bits `mcp-context-protector`** | `external_service` (wrapper) | `mcp_proxy` | `runtime_log` / quarantine artifact | No | Drift (TOFU pinning) + tool-description scanning | No | Partial | Drift + tool-description pinning for MCP servers |
-| **Docker `mcp-gateway`** | `external_service` | `mcp_proxy` | `runtime_log` | No general HTTP+WS content inspection | MCP server gateway / lifecycle surface | No | Partial (MCP only) | Docker-native MCP server management and gatewaying |
+| **Docker `mcp-gateway`** | `external_service` | `mcp_proxy` | `runtime_log` | No general HTTP+WS content inspection | MCP server gateway / lifecycle surface | No | Partial (MCP only) | Docker-native MCP server management and gatewaying. Docker archived the open source repository on December 17, 2026 |
 | **Sandbox / allowlist cluster** (srt, agentsh, Coder Agent Firewall-style tools) | `external_service` (proxy / sandbox / kernel) | `http_proxy` / `container_boundary` / `kernel_boundary` (per tool) | `runtime_log` | Usually no content inspection; allowlist / sandbox focus | Usually no | No | Yes (per architecture) | Domain / CIDR allowlisting and process containment for agent network access |
 
 **Why three location fields, not one.** A Guardian's *decision* (where the allow/deny/modify is computed) is logically independent from its *enforcement* (where the decision is applied) and from its *evidence profile* (what the receipt cryptographically proves). Conflating them lets a tool claim provenance properties it cannot deliver. The matrix lists each axis separately so the receipt's strength is auditable in the same units Pipelock intends to propose for Agent Control Standard verdicts.
@@ -78,6 +78,8 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 - You want a **Docker-native gateway** and lifecycle surface for MCP servers
 - You want MCP server management more than cross-transport content inspection
 
+Docker archived the open source repository on December 17, 2026. Docker's docs still describe the gateway as part of Docker Desktop's MCP Toolkit, so check Docker's plans before you build on it.
+
 ### Use Pipelock when:
 - You need to **prevent credential exfiltration** from AI agents with API keys
 - You want **content inspection** (DLP, injection detection) on what agents fetch
@@ -106,6 +108,8 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 mcp-scan focuses on MCP-specific auditing and policy checks around server/tool risk. Pipelock scans mediated traffic with pattern matching, Unicode normalization, entropy analysis, and covers HTTP and WebSocket traffic in addition to MCP. They're complementary: mcp-scan for MCP-specific auditing and guardrails, Pipelock for deep content inspection across cross-transport agent egress.
 
 ### Pipelock vs Docker MCP Gateway
+Docker archived the open source repository on December 17, 2026. This compares its last public code.
+
 Docker MCP Gateway aggregates MCP servers and provides Docker-native MCP lifecycle and gatewaying. Pipelock provides deep content inspection (74 DLP patterns, BIP-39 seed phrase detection, 32 prompt-injection and state/control-poisoning patterns, entropy analysis, tool poisoning, and request-body prompt-injection scanning that blocks in enforcement mode (`enforce: true`) under `request_body_scanning.action: block` and logs under `warn` or audit mode (`enforce: false`)) across more than MCP. They're complementary: Gateway handles Docker-native routing and lifecycle, while Pipelock handles content inspection and signed mediation evidence.
 
 ## Using Tools Together
@@ -157,8 +161,8 @@ Defense in depth: use tools at multiple layers. A compromised agent must bypass 
 - [Cupcake](https://github.com/eqtylab/cupcake)
 - [mcp-scan / Snyk agent-scan](https://github.com/snyk/agent-scan)
 - [Trail of Bits mcp-context-protector](https://github.com/trailofbits/mcp-context-protector)
-- [Docker MCP Gateway](https://github.com/docker/mcp-gateway)
-- [Coder Agent Firewall](https://coder.com/blog/agent-firewall)
+- [Docker MCP Gateway](https://github.com/docker/mcp-gateway) (archived December 17, 2026)
+- [Coder Agent Firewall](https://coder.com/docs/ai-coder/agent-firewall) (Coder's docs say it's being phased out)
 - [AIP](https://github.com/ArangoGutierrez/agent-identity-protocol)
 - [agentsh](https://github.com/canyonroad/agentsh)
 - [srt](https://github.com/anthropic-experimental/sandbox-runtime)
