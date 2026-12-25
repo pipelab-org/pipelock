@@ -139,8 +139,8 @@ Examples:
   pipelock explain https://example.com/path
   pipelock explain --config pipelock.yaml https://example.com/download?id=42
   pipelock explain --json https://10.0.0.1/internal
-  pipelock explain --command "grep .env"
-  pipelock explain --tool "mcp__x__run" --input '{"cmd":"grep .env"}'
+  pipelock explain --command "grep .env.example"
+  pipelock explain --tool "mcp__x__run" --input '{"cmd":"grep .env.example"}'
   pipelock explain --file ./fixture.txt`,
 		SilenceUsage:  true,
 		SilenceErrors: true,

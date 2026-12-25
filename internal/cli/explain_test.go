@@ -472,7 +472,7 @@ func TestExplainCmd_SurfaceModes(t *testing.T) {
 		},
 		{
 			name:           "command policy block",
-			args:           []string{"--command", "grep .env"},
+			args:           []string{"--command", "grep .env.example"},
 			wantSurface:    explainSurfaceCommand,
 			wantScanner:    scanner.DecidePolicyLabel,
 			wantKnob:       "mcp_tool_policy",
@@ -560,14 +560,14 @@ func TestExplainCmd_SurfaceModes(t *testing.T) {
 }
 
 func TestExplainCmd_CommandBlockJSONShape(t *testing.T) {
-	report, err := decodeExplainJSON(t, "--command", "grep .env")
+	report, err := decodeExplainJSON(t, "--command", "grep .env.example")
 	if err == nil {
 		t.Fatal("command policy block should error")
 	}
 	if report.Surface != explainSurfaceCommand {
 		t.Fatalf("surface = %q, want command", report.Surface)
 	}
-	if report.BlockedAction != "grep .env" {
+	if report.BlockedAction != "grep .env.example" {
 		t.Fatalf("blocked_action = %q", report.BlockedAction)
 	}
 	if report.Scanner != scanner.DecidePolicyLabel {
@@ -640,7 +640,7 @@ func TestExplainPrimaryEvidence_PrefersBlockOverWarn(t *testing.T) {
 }
 
 func TestExplainCmd_SurfaceHumanOutputIncludesAgentReason(t *testing.T) {
-	out, err := runExplainCmd(t, "--command", "grep .env")
+	out, err := runExplainCmd(t, "--command", "grep .env.example")
 	if err == nil {
 		t.Fatal("expected command block")
 	}
@@ -1015,7 +1015,7 @@ response_scanning:
 				allowed bool
 			}{
 				{name: "command allow", args: []string{"--command", "echo hello"}, allowed: true},
-				{name: "command block", args: []string{"--command", "grep .env"}},
+				{name: "command block", args: []string{"--command", "grep .env.example"}},
 				{name: "tool allow", args: []string{"--tool", "mcp__x__run", "--input", `{"cmd":"echo hello"}`}, allowed: true},
 				{name: "tool block", args: []string{"--tool", "bash", "--input", `{"cmd":"rm -rf /tmp/demo"}`}},
 				{name: "file allow", args: []string{"--file", fileAllowed}, allowed: true},
