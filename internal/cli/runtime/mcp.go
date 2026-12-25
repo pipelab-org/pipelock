@@ -1066,7 +1066,11 @@ Key-free evidence capture:
 				bootSC.Close()
 				return fmt.Errorf("edition init: %w", edErr)
 			}
-			defer ed.Close()
+			defer func() {
+				if ed != nil {
+					ed.Close()
+				}
+			}()
 
 			// Resolve agent: known name -> that profile, unknown -> error, empty -> _default.
 			resolved, found := ed.LookupProfile(agentName)
@@ -1082,6 +1086,13 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if !childProxy {
+				// Only the child proxy uses the edition's scanners and budgets. Holding
+				// them would keep a second set of scanner tables for the whole run.
+				ed.Close()
+				ed = nil
+				resolved = &edition.ResolvedAgent{Name: resolved.Name, Config: resolved.Config}
+			}
 			// Checked after resolution: only the resolved profile knows whether
 			// this launch is sandboxed (default_agent_identity, --agent, or a
 			// profile override of the global setting).
@@ -1331,6 +1342,7 @@ Key-free evidence capture:
 			}
 			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
 			defer heartbeatCancel()
+			startReturningIdleMemory(heartbeatCtx)
 			var heartbeatErrMu sync.Mutex
 			var heartbeatErr error
 			var groupFailureErr error
