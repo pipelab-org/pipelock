@@ -283,14 +283,19 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 // file, and every existing file it may name is a regular file with no other hard
 // link. An exemption from a name match needs this positive answer: expandNoted
 // leaves a value it cannot resolve unchanged, which looks the same as a value
-// that resolves to nothing protected. It is false on a nil receiver.
+// that resolves to nothing protected. An inspection error on any configured
+// base also fails closed. It is false on a nil receiver.
 func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 	if l == nil {
 		return false
 	}
 	found := false
 	for _, spelling := range withPathSpellings([]string{value}, true) {
-		for _, path := range l.paths(spelling, func(string) bool { return false }) {
+		candidates, ok := l.pathsChecked(spelling, func(string) bool { return false })
+		if !ok {
+			return false
+		}
+		for _, path := range candidates {
 			for _, resolved := range resolveLocalPathViews(path) {
 				info, err := os.Lstat(resolved)
 				if errors.Is(err, fs.ErrNotExist) {
@@ -311,9 +316,17 @@ func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
 // spellings are not cleaned: `..` after a symlinked directory means something
 // different to the kernel than to a lexical cleaner, and both are resolved.
 func (l *localPathIdentity) paths(value string, baseIsProtected func(string) bool) []string {
+	out, _ := l.pathsChecked(value, baseIsProtected)
+	return out
+}
+
+// pathsChecked behaves like paths and also reports whether every configured
+// base could be inspected for bare-name existence (false when os.Lstat fails
+// with an error other than fs.ErrNotExist, such as EACCES).
+func (l *localPathIdentity) pathsChecked(value string, baseIsProtected func(string) bool) ([]string, bool) {
 	if value == "" || len(value) > localPathMaxLen || strings.ContainsAny(value, "\x00\n\r") ||
 		normalize.HasHierarchicalScheme(value) {
-		return nil
+		return nil, true
 	}
 	switch {
 	case value == "~" || strings.HasPrefix(value, "~/"):
@@ -321,9 +334,9 @@ func (l *localPathIdentity) paths(value string, baseIsProtected func(string) boo
 		for _, home := range l.homes {
 			out = append(out, home+value[1:])
 		}
-		return out
+		return out, true
 	case filepath.IsAbs(value):
-		return []string{value}
+		return []string{value}, true
 	}
 	// A bare word is far more often content than a file name, so it counts only
 	// where it names something that exists, or where its base is itself a
@@ -332,16 +345,22 @@ func (l *localPathIdentity) paths(value string, baseIsProtected func(string) boo
 	// directory is still resolved.
 	bare := !strings.ContainsAny(value, "/"+string(filepath.Separator))
 	var out []string
+	inspectOK := true
 	for _, base := range l.bases {
 		joined := base + string(filepath.Separator) + value
 		if bare {
-			if _, err := os.Lstat(joined); err != nil && !baseIsProtected(base) {
-				continue
+			if _, err := os.Lstat(joined); err != nil {
+				if !errors.Is(err, fs.ErrNotExist) {
+					inspectOK = false
+				}
+				if !baseIsProtected(base) {
+					continue
+				}
 			}
 		}
 		out = append(out, joined)
 	}
-	return out
+	return out, inspectOK
 }
 
 // resolveLocalPathViews resolves path the way the kernel does, following each

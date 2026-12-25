@@ -54,7 +54,7 @@ func TestDotenvTemplateReadPolicy(t *testing.T) {
 		{"read .env.dist", readTool, map[string]any{"path": ".env.dist"}, false},
 		{"read relative template", readTool, map[string]any{"path": "./.env.example"}, false},
 		{"read nested template", readTool, map[string]any{"path": "app/config/.env.sample"}, false},
-		{"read windows template", readTool, map[string]any{"path": `app\config\.env.template`}, false},
+		{"read windows template", readTool, map[string]any{"path": `app\config\.env.template`}, runtime.GOOS != "windows"},
 		{"read aliased MCP tool", "mcp__files__read_file", map[string]any{"file_path": ".env.dist"}, false},
 		{"read with numeric offset and limit", readTool, map[string]any{"file_path": ".env.example", "offset": 1, "limit": 50}, false},
 
@@ -299,5 +299,103 @@ func TestDotenvTemplateCustomRuleUnaffected(t *testing.T) {
 	v := pc.CheckRequest(req)
 	if !slices.Contains(v.Rules, "Credential File Access") {
 		t.Fatalf("expected custom rule to retain ordinary matching, got verdict %+v", v)
+	}
+}
+
+func TestDotenvTemplateUnixBackslashFilenameBlocked(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("backslash is a path separator on windows")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+
+	backslashFile := filepath.Join(root, `prod\.env.example`)
+	writeDotenvFixture(t, backslashFile)
+	plainFile := filepath.Join(root, "proj", ".env.example")
+	writeDotenvFixture(t, plainFile)
+
+	pc := New(config.MCPToolPolicy{
+		Enabled: true,
+		Rules:   DefaultToolPolicyRules(),
+	})
+	pc.EnableLocalPathIdentity(root)
+
+	for _, tc := range []struct {
+		name      string
+		path      string
+		wantMatch bool
+	}{
+		{"literal backslash filename stays blocked", backslashFile, true},
+		{"bare backslash filename stays blocked", `prod\.env.example`, true},
+		{"ordinary template path stays allowed", plainFile, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req, err := json.Marshal(map[string]any{
+				"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+				"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": tc.path}},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			v := pc.CheckRequest(req)
+			if got := slices.Contains(v.Rules, "Credential File Access"); got != tc.wantMatch {
+				t.Errorf("path %q: credential match=%v (rules=%v), want %v", tc.path, got, v.Rules, tc.wantMatch)
+			}
+		})
+	}
+}
+
+func TestDotenvTemplateUnreadableBaseFailsClosed(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX directory permission test requires unix")
+	}
+	root := t.TempDir()
+	t.Setenv("HOME", root)
+
+	readableBase := filepath.Join(root, "readable")
+	unreadableBase := filepath.Join(root, "unreadable")
+	writeDotenvFixture(t, filepath.Join(readableBase, ".env.example"))
+	if err := os.MkdirAll(unreadableBase, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	origInfo, err := os.Stat(unreadableBase)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origMode := origInfo.Mode().Perm()
+	t.Cleanup(func() { _ = os.Chmod(unreadableBase, origMode) })
+	if err := os.Chmod(unreadableBase, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(filepath.Join(unreadableBase, ".env.example")); err == nil || os.IsNotExist(err) {
+		t.Skip("environment ignores 0000 directory permissions (e.g. root)")
+	}
+
+	req, err := json.Marshal(map[string]any{
+		"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+		"params": map[string]any{"name": "read_file", "arguments": map[string]any{"path": ".env.example"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	pcBlocked := New(config.MCPToolPolicy{
+		Enabled: true,
+		Rules:   DefaultToolPolicyRules(),
+	})
+	pcBlocked.EnableLocalPathIdentity(readableBase, unreadableBase)
+	vBlocked := pcBlocked.CheckRequest(req)
+	if !slices.Contains(vBlocked.Rules, "Credential File Access") {
+		t.Fatalf("expected unreadable base to fail closed for bare .env.example, got verdict %+v", vBlocked)
+	}
+
+	pcAllowed := New(config.MCPToolPolicy{
+		Enabled: true,
+		Rules:   DefaultToolPolicyRules(),
+	})
+	pcAllowed.EnableLocalPathIdentity(readableBase)
+	vAllowed := pcAllowed.CheckRequest(req)
+	if slices.Contains(vAllowed.Rules, "Credential File Access") {
+		t.Fatalf("expected readable base alone to allow bare .env.example, got verdict %+v", vAllowed)
 	}
 }

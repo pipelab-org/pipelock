@@ -5,6 +5,7 @@ package policy
 
 import (
 	"encoding/json"
+	"path/filepath"
 	"regexp"
 	"strings"
 
@@ -136,7 +137,7 @@ func maskDotenvTemplateBase(candidate string) string {
 			continue
 		}
 		start := len(candidate) - len(tpl)
-		if start > 0 && candidate[start-1] != '/' && candidate[start-1] != '\\' {
+		if start > 0 && candidate[start-1] != '/' && (candidate[start-1] != '\\' || filepath.Separator != '\\') {
 			continue
 		}
 		return candidate[:start+1] + "x" + candidate[start+2:]
