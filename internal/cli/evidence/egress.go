@@ -58,8 +58,11 @@ inspect, or traffic that doesn't go through Pipelock.
 
 The output names destination hosts, so treat it as private. It doesn't include
 what a finding matched, but a hostname can contain a secret Pipelock didn't
-recognize. --details adds run IDs and the rule and permission names recorded
-with findings. Don't put secrets in those names.
+recognize. Values forwarded under an exemption count as sent unchanged, or
+rewritten if redaction changed them. --details adds run IDs, rule and permission
+names, and exemption references such as exemption.suppress.<pattern> and
+exemption.disabled.<pattern>, exemption.exempt_domains.<pattern>, and
+exemption.sigv4_route. Don't put secrets in those names.
 
 The command fails if there is no evidence, if any of it fails verification, or
 if any of it is signed by a key you didn't trust. It doesn't fail for other

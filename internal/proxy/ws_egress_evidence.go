@@ -144,6 +144,11 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 			}
 			return redact && d.PlannedByteForm == egressevidence.ByteFormTransformed &&
 				(d.SiteID == SiteWSContentOriginal || d.SiteID == SiteWSContentNormalized || d.SiteID == SiteWSContentPostTransform)
+		case egressevidence.FindingExempt:
+			if d.PatternClass == egressevidence.PatternCoreFloor {
+				return httpSigV4CoreExemption(cfg, d, sc)
+			}
+			return httpConfiguredExemption(cfg, d, sc)
 		case egressevidence.FindingAuthorize:
 			if d.DestinationRedaction != nil || d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
 				return false
@@ -470,6 +475,17 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 		t.recordIncompleteInspection()
 		return
 	}
+	for _, exemption := range result.Exemptions {
+		origin := egressevidence.PolicyOriginOperator
+		if exemption.BuiltIn {
+			origin = egressevidence.PolicyOriginBuiltin
+		}
+		t.exemption(SiteWSURLTarget, exemption.PatternName, exemption.Kind, origin, egressevidence.ByteFormOriginal)
+	}
+	if result.Allowed && result.IsStructuralExemption() {
+		t.record(SiteWSURLTarget, egressevidence.PatternCoreFloor, "AWS Access ID", egressevidence.FindingExempt, egressevidence.ByteFormOriginal,
+			egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef})
+	}
 	if !result.Allowed && (result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP) {
 		cls := egressevidence.PatternConfigured
 		if result.Scanner == scanner.ScannerCoreDLP {
@@ -480,6 +496,20 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	for _, m := range result.WarnMatches {
 		t.finding(SiteWSURLTarget, egressevidence.PatternConfigured, m.PatternName, false)
 	}
+}
+
+func (t *wsEgressTracker) exemption(site egressevidence.SiteID, pattern, kind string, origin egressevidence.PolicyOrigin, form egressevidence.ByteForm) {
+	if t == nil || config.IsCoreDLPPatternName(pattern) {
+		return
+	}
+	t.record(site, egressevidence.PatternConfigured, pattern, egressevidence.FindingExempt, form, egressevidence.Authorization{
+		Kind: egressevidence.AuthorizationExemption, Origin: origin, Ref: httpExemptionRef(kind, pattern),
+	})
+}
+
+func (t *wsEgressTracker) sigV4Exemption(site egressevidence.SiteID) {
+	t.record(site, egressevidence.PatternCoreFloor, "AWS Access ID", egressevidence.FindingExempt, egressevidence.ByteFormOriginal,
+		egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef})
 }
 
 func (t *wsEgressTracker) session(site egressevidence.SiteID, res ceeResult) {

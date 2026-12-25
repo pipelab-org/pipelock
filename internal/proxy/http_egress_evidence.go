@@ -5,6 +5,8 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"net/http/httptrace"
@@ -14,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -50,7 +53,7 @@ var (
 
 const (
 	issuerCookieRef   = "issuer.cookie"
-	sigV4ExemptionRef = "exemption.sigv4"
+	sigV4ExemptionRef = "exemption.sigv4_route"
 
 	// HTTPProxyEgressScope labels operator reports emitted by the fetch,
 	// forward, CONNECT, and TLS-intercept wiring.
@@ -187,13 +190,16 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 			content := d.Location == ev.LocationBody && d.SiteID != httpA2ABody.site(d.Transport).ID
 			return d.Authorization.Kind == ev.AuthorizationNone && (d.PlannedByteForm == ev.ByteFormOriginal || (redact && content && d.PlannedByteForm == ev.ByteFormTransformed))
 		case ev.FindingExempt:
-			return d.Location == ev.LocationURL &&
+			if d.Location == ev.LocationURL &&
 				d.PlannedByteForm == ev.ByteFormOriginal &&
 				d.PatternClass == ev.PatternCoreFloor &&
-				d.RuleID == egressRuleID(sigV4ExemptionRef) &&
+				d.RuleID == egressRuleID("AWS Access ID") &&
 				d.Authorization.Kind == ev.AuthorizationExemption &&
 				d.Authorization.Origin == ev.PolicyOriginBuiltin &&
-				d.Authorization.Ref == sigV4ExemptionRef
+				d.Authorization.Ref == sigV4ExemptionRef && httpSigV4URLRoute(sc, d.DestinationRef) {
+				return true
+			}
+			return httpConfiguredExemption(cfg, d, sc)
 		case ev.FindingAuthorize:
 			wantForm := ev.ByteFormOriginal
 			if proxyOnlyHeader {
@@ -214,6 +220,190 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 		}
 		return false
 	}
+}
+
+func httpExemptionRef(kind, pattern string) string {
+	prefix := "exemption." + kind + "."
+	slug := strings.TrimPrefix(egressRuleID(pattern), "dlp.")
+	limit := 128 - len(prefix)
+	if len(slug) > limit {
+		digest := sha256.Sum256([]byte(pattern))
+		suffix := "-" + hex.EncodeToString(digest[:4])
+		slug = slug[:limit-len(suffix)] + suffix
+	}
+	return prefix + slug
+}
+
+func httpConfiguredExemption(cfg *config.Config, d ev.Decision, sc *scanner.Scanner) bool {
+	if cfg == nil || d.Authorization.Kind != ev.AuthorizationExemption || d.DestinationRedaction != nil || d.DestinationRef == "" ||
+		(d.PlannedByteForm != ev.ByteFormOriginal && d.PlannedByteForm != ev.ByteFormTransformed) ||
+		!httpExemptionSiteMatches(d) {
+		return false
+	}
+	if d.PatternClass == ev.PatternCoreFloor {
+		return httpSigV4CoreExemption(cfg, d, sc)
+	}
+	if d.PatternClass != ev.PatternConfigured {
+		return false
+	}
+	patterns := make([]config.DLPPattern, 0, len(cfg.DLP.Patterns))
+	patterns = append(patterns, cfg.DLP.Patterns...)
+	for _, profile := range cfg.Agents {
+		if profile.DLP != nil {
+			patterns = append(patterns, profile.DLP.Patterns...)
+		}
+	}
+	for _, pattern := range patterns {
+		if pattern.Name == "" || config.IsCoreDLPPatternName(pattern.Name) || egressRuleID(pattern.Name) != d.RuleID {
+			continue
+		}
+		kind := strings.TrimPrefix(d.Authorization.Ref, "exemption.")
+		kind, _, _ = strings.Cut(kind, ".")
+		if d.Authorization.Ref != httpExemptionRef(kind, pattern.Name) {
+			continue
+		}
+		origin := ev.PolicyOriginOperator
+		if kind == "exempt_domains" && pattern.Compiled {
+			origin = ev.PolicyOriginBuiltin
+		}
+		if d.Authorization.Origin != origin {
+			continue
+		}
+		switch kind {
+		case "exempt_domains":
+			if d.Location == ev.LocationURL && len(pattern.ExemptDomains) > 0 && destination.MatchesDomainList(d.DestinationRef, pattern.ExemptDomains) {
+				return true
+			}
+		case "disabled":
+			if d.Location == ev.LocationBody || d.Location == ev.LocationHeader {
+				if d.Location == ev.LocationBody && cfg.RequestBodyScanning.Enabled && containsExact(cfg.RequestBodyScanning.DisablePatterns, pattern.Name) {
+					return true
+				}
+				if d.Location == ev.LocationHeader && cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders && containsExact(cfg.RequestBodyScanning.DisablePatterns, pattern.Name) {
+					return true
+				}
+			}
+			if d.Location == ev.LocationFrame && d.Transport == ev.TransportWebSocket && containsExact(cfg.RequestBodyScanning.DisablePatterns, pattern.Name) {
+				return true
+			}
+		case "suppress":
+			if d.Location == ev.LocationBody && cfg.RequestBodyScanning.Enabled && configuredSuppressesHost(pattern.Name, d.DestinationRef, cfg.Suppress) {
+				return true
+			}
+			if d.Location == ev.LocationHeader && cfg.RequestBodyScanning.Enabled && cfg.RequestBodyScanning.ScanHeaders && configuredSuppressesHost(pattern.Name, d.DestinationRef, cfg.Suppress) {
+				return true
+			}
+			if d.Location == ev.LocationFrame && d.Transport == ev.TransportWebSocket && configuredSuppressesHost(pattern.Name, d.DestinationRef, cfg.Suppress) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func httpExemptionSiteMatches(d ev.Decision) bool {
+	switch d.Location {
+	case ev.LocationURL:
+		return d.SiteID == httpTarget.site(d.Transport).ID || d.SiteID == httpRedirectURL.site(d.Transport).ID ||
+			d.Transport == ev.TransportReverse && d.SiteID == SiteReverseURLTarget ||
+			d.Transport == ev.TransportWebSocket && d.SiteID == SiteWSURLTarget
+	case ev.LocationBody:
+		return d.SiteID == httpBodyOriginal.site(d.Transport).ID ||
+			d.Transport == ev.TransportReverse && d.SiteID == SiteReverseBodyOriginal ||
+			d.Transport == ev.TransportWebSocket && d.SiteID == SiteWSContentOriginal
+	case ev.LocationHeader:
+		return d.SiteID == httpHeaders.site(d.Transport).ID ||
+			d.Transport == ev.TransportReverse && d.SiteID == SiteReverseHeader ||
+			d.Transport == ev.TransportWebSocket && d.SiteID == SiteWSHeader
+	case ev.LocationFrame:
+		return d.Transport == ev.TransportWebSocket && d.SiteID == SiteWSContentOriginal
+	default:
+		return false
+	}
+}
+
+func httpSigV4CoreExemption(cfg *config.Config, d ev.Decision, sc *scanner.Scanner) bool {
+	if cfg == nil || d.Authorization.Kind != ev.AuthorizationExemption || d.Authorization.Origin != ev.PolicyOriginBuiltin ||
+		d.Authorization.Ref != sigV4ExemptionRef || d.DestinationRedaction != nil || d.DestinationRef == "" || d.PlannedByteForm != ev.ByteFormOriginal ||
+		!httpExemptionSiteMatches(d) {
+		return false
+	}
+	if d.Location == ev.LocationURL {
+		return d.RuleID == egressRuleID("AWS Access ID") && httpSigV4URLRoute(sc, d.DestinationRef)
+	}
+	if d.RuleID != egressRuleID("AWS Access ID") {
+		return false
+	}
+	switch d.Location {
+	case ev.LocationHeader:
+		headerSiteMatches := d.SiteID == httpHeaders.site(d.Transport).ID || d.Transport == ev.TransportWebSocket && d.SiteID == SiteWSHeader
+		if !headerSiteMatches {
+			return false
+		}
+		sampleCredential := strings.Join([]string{"AKIA", "IOSFOD", "NN7EXAMPLE", "/20261225/us-east-1/s3/aws4_request"}, "")
+		sample := "AWS4-HMAC-SHA256 Credential=" + sampleCredential + ", SignedHeaders=host, Signature=" + strings.Repeat("a", 64)
+		return scanner.ScrubSigV4AuthorizationForTarget(sample, "https://"+d.DestinationRef) != sample
+	case ev.LocationBody:
+		bodySiteMatches := d.SiteID == httpBodyOriginal.site(d.Transport).ID ||
+			d.Transport == ev.TransportReverse && d.SiteID == SiteReverseBodyOriginal ||
+			d.Transport == ev.TransportWebSocket && d.SiteID == SiteWSContentOriginal
+		if !bodySiteMatches || !cfg.RequestBodyScanning.Enabled {
+			return false
+		}
+		today := time.Now().UTC().Format("2006-01-02")
+		for _, route := range cfg.RequestBodyScanning.SigV4CredentialRoutes {
+			if route.Host == d.DestinationRef && route.Expires >= today {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func httpSigV4URLRoute(sc *scanner.Scanner, host string) bool {
+	if sc == nil || host == "" {
+		return false
+	}
+	date := time.Now().UTC().Format("20060102")
+	query := url.Values{
+		"X-Amz-Algorithm":     {"AWS4-HMAC-SHA256"},
+		"X-Amz-Credential":    {"AKIAIOSFODNN7EXAMPLE/" + date + "/us-east-1/s3/aws4_request"},
+		"X-Amz-Date":          {date + "T120000Z"},
+		"X-Amz-Expires":       {"300"},
+		"X-Amz-SignedHeaders": {"host"},
+		"X-Amz-Signature":     {strings.Repeat("a", 64)},
+	}
+	u := (&url.URL{Scheme: schemeHTTPS, Host: host, Path: "/object", RawQuery: query.Encode()}).String()
+	result := sc.Scan(context.Background(), u)
+	return result.Allowed && result.IsStructuralExemption()
+}
+
+func configuredSuppressesHost(pattern, host string, entries []config.SuppressEntry) bool {
+	for _, entry := range entries {
+		if !strings.EqualFold(entry.Rule, pattern) || strings.TrimSpace(entry.Path) == "" {
+			continue
+		}
+		parsed, err := url.Parse(entry.Path)
+		if err == nil && parsed.Hostname() != "" {
+			if destination.MatchesDomainList(host, []string{parsed.Hostname()}) {
+				return true
+			}
+			continue
+		}
+		// Path-scoped suppression is evaluated against the full request URL by
+		// the producer. The signed schema intentionally carries only the host.
+		return true
+	}
+	return false
+}
+
+func containsExact(values []string, value string) bool {
+	for _, candidate := range values {
+		if candidate == value {
+			return true
+		}
+	}
+	return false
 }
 
 // httpAudiencePermitViews lists the pattern sets whose audience permits the
@@ -309,6 +499,7 @@ func (p *Proxy) profileServerScanner(policy httpEgressPolicy) *scanner.Scanner {
 
 type httpEgressTracker struct {
 	reverseEgressTracker
+	cfg           *config.Config
 	policyRelease func()
 	transport     ev.Transport
 	mismatchRun   *egresswriter.Run
@@ -373,6 +564,7 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 			return &httpEgressTracker{failed: true, policyStale: stale, transport: tr, reverseEgressTracker: reverseEgressTracker{ctx: ctx, required: true, sc: sc, upstream: u}}
 		}
 		t := &httpEgressTracker{
+			cfg:       cfg,
 			transport: tr,
 			liveRun:   loadRun,
 			reverseEgressTracker: reverseEgressTracker{
@@ -434,6 +626,40 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 			}
 		}
 		return t
+	}
+}
+
+func (t *httpEgressTracker) exemption(site httpEgressSite, pattern, kind string, origin ev.PolicyOrigin, form ev.ByteForm) {
+	if t == nil || config.IsCoreDLPPatternName(pattern) {
+		return
+	}
+	t.record(site, ev.PatternConfigured, pattern, ev.FindingExempt, form, ev.Authorization{
+		Kind: ev.AuthorizationExemption, Origin: origin, Ref: httpExemptionRef(kind, pattern),
+	})
+}
+
+func recordDroppedHTTPExemptions(t *httpEgressTracker, site httpEgressSite, dropped []droppedBodyDLPMatch, result *BodyScanResult, form ev.ByteForm) {
+	for _, drop := range dropped {
+		if result != nil && result.dlpDropWasTransformed(drop) {
+			form = ev.ByteFormTransformed
+		} else if result != nil {
+			form = ev.ByteFormOriginal
+		}
+		switch drop.reason {
+		case "suppressed":
+			t.exemption(site, drop.match.PatternName, "suppress", ev.PolicyOriginOperator, form)
+		case "disabled":
+			t.exemption(site, drop.match.PatternName, "disabled", ev.PolicyOriginOperator, form)
+		case "sigv4_route":
+			if t != nil {
+				t.record(site, ev.PatternCoreFloor, "AWS Access ID", ev.FindingExempt, form, ev.Authorization{
+					Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginBuiltin, Ref: sigV4ExemptionRef,
+				})
+			}
+			continue
+		default:
+			continue
+		}
 	}
 }
 
@@ -756,8 +982,15 @@ func (t *httpEgressTracker) urlResult(site httpEgressSite, result scanner.Result
 		t.incomplete()
 	}
 	t.audience(site, result.CredentialAudienceAllows)
+	for _, exemption := range result.Exemptions {
+		origin := ev.PolicyOriginOperator
+		if exemption.BuiltIn {
+			origin = ev.PolicyOriginBuiltin
+		}
+		t.exemption(site, exemption.PatternName, exemption.Kind, origin, ev.ByteFormOriginal)
+	}
 	if result.Allowed && result.IsStructuralExemption() && !hasActionsResultsGrant(result.CredentialAudienceAllows) {
-		t.record(site, ev.PatternCoreFloor, sigV4ExemptionRef, ev.FindingExempt, ev.ByteFormOriginal, ev.Authorization{
+		t.record(site, ev.PatternCoreFloor, "AWS Access ID", ev.FindingExempt, ev.ByteFormOriginal, ev.Authorization{
 			Kind:   ev.AuthorizationExemption,
 			Origin: ev.PolicyOriginBuiltin,
 			Ref:    sigV4ExemptionRef,

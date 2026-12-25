@@ -677,6 +677,7 @@ Use your own recorder directory and public key if they are somewhere else. It wo
 | Unknown | The record can't say what was sent. |
 
 Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
+Values forwarded under an exemption count as sent unchanged, or rewritten when redaction changed them. With `--details`, exemption references include `exemption.suppress.<pattern>`, `exemption.disabled.<pattern>`, `exemption.exempt_domains.<pattern>`, and `exemption.sigv4_route`.
 
 Read the status before the counts:
 

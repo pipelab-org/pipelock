@@ -1578,6 +1578,7 @@ func newInterceptHandler(
 					redaction = currentRedactionRuntimeForConfig(ic.Config, nil)
 				}
 			}
+			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
@@ -1599,6 +1600,7 @@ func newInterceptHandler(
 				PatternActions:   ic.Config.RequestBodyScanning.PatternActions,
 				AudienceSurface:  "body",
 				OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+					droppedBody = append(droppedBody, droppedBodyDLPMatch{match: match, reason: reason})
 					if ic.Logger != nil {
 						ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)
 					}
@@ -1627,6 +1629,11 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
+			droppedForm := egressevidence.ByteFormOriginal
+			if result.RedactedDLPOnly {
+				droppedForm = egressevidence.ByteFormTransformed
+			}
+			recordDroppedHTTPExemptions(evidence, httpBodyOriginal, droppedBody, &result, droppedForm)
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)
 			evidence.check(bodyCheckStatus)
@@ -1991,8 +1998,10 @@ func newInterceptHandler(
 				}
 			}
 			var headerObservation httpEgressObservation
+			var droppedHeaders []droppedBodyDLPMatch
 			headerCheck := ic.Metrics.BeginEgressCheck()
 			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
+				droppedHeaders = append(droppedHeaders, droppedBodyDLPMatch{match: match, reason: reason})
 				if ic.Logger != nil {
 					ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", reason)
 				}
@@ -2010,6 +2019,7 @@ func newInterceptHandler(
 				}
 				return nil
 			})
+			recordDroppedHTTPExemptions(evidence, httpHeaders, droppedHeaders, nil, egressevidence.ByteFormOriginal)
 			headerCheckStatus := headerObservation.header(headerResult)
 			headerCheck.Finish(headerCheckStatus)
 			evidence.check(headerCheckStatus)

@@ -381,6 +381,64 @@ func TestAuthorizeWebSocketEgressDecision(t *testing.T) {
 	}
 }
 
+func TestAuthorizeWebSocketConfiguredExemption(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.DisablePatterns = []string{"BenignMarker"}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "BenignMarker", Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	reg, err := WebSocketEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize := AuthorizeWebSocketEgressDecision(reg, cfg, sc)
+	site, ok := reg.Lookup(SiteWSHeader)
+	if !ok {
+		t.Fatal("WebSocket header site missing")
+	}
+	d := wsTestIntent(site)
+	d.RuleID = egressRuleID("BenignMarker")
+	d.FindingDisposition = egressevidence.FindingExempt
+	d.PlannedByteForm = egressevidence.ByteFormOriginal
+	d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginOperator, Ref: httpExemptionRef("disabled", "BenignMarker")}
+	if !authorize(d) {
+		t.Fatal("configured WebSocket header exemption rejected")
+	}
+	d.Authorization.Ref = httpExemptionRef("disabled", "OtherPattern")
+	if authorize(d) {
+		t.Fatal("unconfigured WebSocket exemption reference accepted")
+	}
+	d.Authorization.Ref = httpExemptionRef("disabled", "AWS Access ID")
+	d.PatternClass = egressevidence.PatternCoreFloor
+	d.RuleID = egressRuleID("AWS Access ID")
+	if authorize(d) {
+		t.Fatal("operator exemption for core pattern accepted")
+	}
+}
+
+func TestWebSocketEgressEvidenceConfiguredExemption(t *testing.T) {
+	f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.Suppress = []config.SuppressEntry{{Rule: "Marker", Path: "*"}}
+	})
+	run := f.start(t, "exempt")
+	c := f.dial(t)
+	if got := wsEvidenceEcho(t, c, wsMarker); got != wsMarker {
+		t.Fatalf("exempt frame changed: %q", got)
+	}
+	_ = c.Close()
+	f.pair(t, run, SiteWSContentOriginal, egressevidence.FindingExempt, egressevidence.ByteFormOriginal)
+	ds := readSignedReverseDecisions(t, f.dir, run.Session())
+	if len(ds) != 2 || ds[0].RuleID != egressRuleID("Marker") ||
+		ds[0].Authorization.Kind != egressevidence.AuthorizationExemption ||
+		ds[0].Authorization.Origin != egressevidence.PolicyOriginOperator ||
+		ds[0].Authorization.Ref != httpExemptionRef("suppress", "Marker") {
+		t.Fatalf("unexpected WebSocket exemption decision: %+v", ds)
+	}
+}
+
 func TestWebSocketEgressEvidenceCleartext(t *testing.T) {
 	f := newWSEvidenceFixture(t, nil)
 	run := f.start(t, "cleartext")

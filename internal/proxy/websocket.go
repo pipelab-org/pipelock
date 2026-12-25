@@ -32,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
@@ -1622,6 +1623,11 @@ scanHeaders:
 			scanVal := val
 			if key == headerNameAuthorization {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(val, targetURL)
+				if scanVal != val {
+					wsEgressFromContext(ctx).record(SiteWSHeader, egressevidence.PatternCoreFloor, "AWS Access ID", egressevidence.FindingExempt, egressevidence.ByteFormOriginal, egressevidence.Authorization{
+						Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef,
+					})
+				}
 			}
 			resultCheck := p.metrics.BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, scanVal)
@@ -1634,6 +1640,16 @@ scanHeaders:
 				matches, allows := sc.FilterHeaderDLPMatches(result.Matches, targetURL, key, scanVal)
 				audienceAllows = append(audienceAllows, allows...)
 				matches = filterBodyDLPMatches(matches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
+					kind := ""
+					switch dropReason {
+					case "suppressed":
+						kind = "suppress"
+					case "disabled":
+						kind = "disabled"
+					}
+					if kind != "" {
+						wsEgressFromContext(ctx).exemption(SiteWSHeader, match.PatternName, kind, egressevidence.PolicyOriginOperator, egressevidence.ByteFormOriginal)
+					}
 					if p.logger != nil {
 						p.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", dropReason)
 					}
@@ -2576,6 +2592,20 @@ func (r *wsRelay) recordClientFrameDroppedDLP(match scanner.TextDLPMatch, reason
 	}
 	r.droppedDLP[key] = struct{}{}
 	r.droppedDLPMu.Unlock()
+	if r.egress != nil {
+		kind := ""
+		switch reason {
+		case "suppressed":
+			kind = "suppress"
+		case "disabled":
+			kind = "disabled"
+		case "sigv4_route":
+			r.egress.sigV4Exemption(SiteWSContentOriginal)
+		}
+		if kind != "" {
+			r.egress.exemption(SiteWSContentOriginal, match.PatternName, kind, egressevidence.PolicyOriginOperator, egressevidence.ByteFormOriginal)
+		}
+	}
 	if r.proxy.logger != nil {
 		actx := newHTTPAuditContext(r.auditProvenanceCtx(), r.proxy.logger, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent})
 		r.proxy.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)

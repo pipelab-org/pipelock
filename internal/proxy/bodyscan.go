@@ -901,6 +901,10 @@ type BodyScanResult struct {
 	CredentialAudienceReceiptErr error
 	// CredentialAudienceMismatches explains only the surviving DLP findings.
 	CredentialAudienceMismatches []scanner.CredentialAudienceMismatch
+	// transformedDLPDrops identifies exempt values seen before redaction that
+	// no longer match after the rewritten body was scanned. Keys are in-memory
+	// match identities only and are never serialized.
+	transformedDLPDrops map[string]struct{}
 }
 
 func (r BodyScanResult) withAudienceExplanation(reason string) string {
@@ -1247,6 +1251,17 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	// Record it once per request so the dropped-match metric and dlp_warn
 	// evidence count findings, not scan passes.
 	onDropped := onceBodyDLPDrops(req.OnDroppedDLP)
+	var preRedactionDrops, postRedactionDrops []droppedBodyDLPMatch
+	trackDrops := func(dst *[]droppedBodyDLPMatch) func(scanner.TextDLPMatch, string) {
+		return func(match scanner.TextDLPMatch, reason string) {
+			*dst = append(*dst, droppedBodyDLPMatch{match: match, reason: reason})
+			if onDropped != nil {
+				onDropped(match, reason)
+			}
+		}
+	}
+	preRedactionOnDropped := trackDrops(&preRedactionDrops)
+	postRedactionOnDropped := trackDrops(&postRedactionDrops)
 	var preRedactionDLP []scanner.TextDLPMatch
 	if req.RedactMatcher != nil {
 		extracted := extractBodyTextForDLP(buf, req)
@@ -1261,9 +1276,9 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			// before forwarding, and a credential that survives redaction is
 			// collected again by the post-redaction scan below.
 			for _, view := range bodyDLPExtractionViews(buf, extracted, nil) {
-				preRedactionDLP = append(preRedactionDLP, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, onDropped, audienceSurface, nil)...)
+				preRedactionDLP = append(preRedactionDLP, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, preRedactionOnDropped, audienceSurface, nil)...)
 			}
-			preRedactionDLP = append(preRedactionDLP, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, onDropped, audienceSurface, nil)...)
+			preRedactionDLP = append(preRedactionDLP, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, extracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabled, allowEmbeddedSigV4, preRedactionOnDropped, audienceSurface, nil)...)
 		}
 	}
 
@@ -1386,14 +1401,18 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	if len(texts) == 0 && len(dlpExtracted.Texts) == 0 && len(fileTexts) == 0 && fileInspection.unread == "" && fileInspection.limit == "" {
 		if len(preRedactionDLP) > 0 {
 			return finish(buf, BodyScanResult{
-				Clean:           false,
-				Action:          requestBodyDLPAction(preRedactionDLP, req.Action, req.PatternActions),
-				DLPMatches:      preRedactionDLP,
-				RedactedDLPOnly: redactReport != nil && redactReport.Applied,
-				RedactionReport: redactReport,
+				Clean:               false,
+				Action:              requestBodyDLPAction(preRedactionDLP, req.Action, req.PatternActions),
+				DLPMatches:          preRedactionDLP,
+				RedactedDLPOnly:     redactReport != nil && redactReport.Applied,
+				RedactionReport:     redactReport,
+				transformedDLPDrops: transformedBodyDLPDropKeys(preRedactionDrops, postRedactionDrops),
 			})
 		}
-		return finish(buf, BodyScanResult{Clean: true, RedactionReport: redactReport})
+		return finish(buf, BodyScanResult{
+			Clean: true, RedactionReport: redactReport,
+			transformedDLPDrops: transformedBodyDLPDropKeys(preRedactionDrops, postRedactionDrops),
+		})
 	}
 
 	var result BodyScanResult
@@ -1550,10 +1569,10 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		if ctx.Err() != nil {
 			break
 		}
-		matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, onDropped, audienceSurface, collectAudienceAllow)...)
+		matches = append(matches, scanBodyTextViewsForDLPWithAudience(ctx, req.Scanner, view, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, postRedactionOnDropped, audienceSurface, collectAudienceAllow)...)
 	}
 	if ctx.Err() == nil {
-		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, dlpExtracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, onDropped, audienceSurface, collectAudienceAllow)...)
+		matches = append(matches, scanProviderOpaqueTextsForDLPWithAudience(ctx, req.Scanner, dlpExtracted.ProviderOpaqueTexts, req.suppressTarget(), req.Suppress, disabledDLP, allowEmbeddedSigV4, postRedactionOnDropped, audienceSurface, collectAudienceAllow)...)
 	}
 	applyUnreadUpload()
 	matches = uniqueBodyDLPMatches(matches)
@@ -1698,6 +1717,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	}
 
 	if result.FileInspectionIncomplete != "" || len(result.DLPMatches) > 0 || len(result.InjectionMatches) > 0 || len(result.AddressFindings) > 0 || result.EntropyFinding != nil {
+		result.transformedDLPDrops = transformedBodyDLPDropKeys(preRedactionDrops, postRedactionDrops)
 		result.Clean = false
 		result.Action = action
 		result.RedactionReport = redactReport
@@ -1723,7 +1743,10 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		return finish(buf, result)
 	}
 
-	return finish(buf, BodyScanResult{Clean: true, RedactionReport: redactReport})
+	return finish(buf, BodyScanResult{
+		Clean: true, RedactionReport: redactReport,
+		transformedDLPDrops: transformedBodyDLPDropKeys(preRedactionDrops, postRedactionDrops),
+	})
 }
 
 func unscannedRequestBodyResult(coding string) ([]byte, BodyScanResult) {
@@ -2396,6 +2419,14 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		audienceAllows = append(audienceAllows, allows...)
 		return filterBodyDLPMatches(matches, target, suppress, disabled, collectDropped)
 	}
+	reportScanExemptions := func(result scanner.TextDLPResult) {
+		if onDropped == nil {
+			return
+		}
+		for _, exemption := range result.Exemptions {
+			onDropped(scanner.TextDLPMatch{PatternName: exemption.PatternName, Severity: config.SeverityCritical}, exemption.Kind)
+		}
+	}
 	if views.rawJSON != "" {
 		allMatches = append(allMatches, filterMatches(sc.ScanJSONCardRuns(ctx, views.rawJSON))...)
 	}
@@ -2409,6 +2440,7 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 		} else {
 			result = sc.ScanRequestFieldForDLP(ctx, text, cards[i])
 		}
+		reportScanExemptions(result)
 		if len(result.Findings()) > 0 {
 			if matches := filterMatches(result.Findings()); len(matches) > 0 {
 				allMatches = append(allMatches, matches...)
@@ -2478,6 +2510,9 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, strings.Join(sorted, bodyDLPJoinSeparator), extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator))
 		}
 	})
+	reportScanExemptions(ordered)
+	reportScanExemptions(raw)
+	reportScanExemptions(result)
 	replayOrdered()
 	if len(ordered.Findings()) > 0 {
 		allMatches = append(allMatches, filterMatches(ordered.Findings())...)
@@ -2545,6 +2580,40 @@ func bodyDLPDropKey(m scanner.TextDLPMatch) string {
 	return bodyDLPMatchKey(m)
 }
 
+func transformedBodyDLPDropKeys(before, after []droppedBodyDLPMatch) map[string]struct{} {
+	if len(before) == 0 {
+		return nil
+	}
+	post := make(map[string]struct{}, len(after))
+	for _, drop := range after {
+		post[bodyDLPDropIdentityKey(drop)] = struct{}{}
+	}
+	var transformed map[string]struct{}
+	for _, drop := range before {
+		key := bodyDLPDropIdentityKey(drop)
+		if _, stillPresent := post[key]; stillPresent {
+			continue
+		}
+		if transformed == nil {
+			transformed = make(map[string]struct{})
+		}
+		transformed[key] = struct{}{}
+	}
+	return transformed
+}
+
+func bodyDLPDropIdentityKey(drop droppedBodyDLPMatch) string {
+	return bodyDLPDropKey(drop.match) + "\x00" + drop.match.Bundle + "\x00" + drop.match.BundleVersion + "\x00" + drop.reason
+}
+
+func (r BodyScanResult) dlpDropWasTransformed(drop droppedBodyDLPMatch) bool {
+	if len(r.transformedDLPDrops) == 0 {
+		return false
+	}
+	_, ok := r.transformedDLPDrops[bodyDLPDropIdentityKey(drop)]
+	return ok
+}
+
 // onceBodyDLPDrops wraps a dropped-match callback so each distinct dropped
 // value reaches it once per request, however many scan passes or fields report
 // it. Fields are not part of the identity: the joined-body pass reports matches
@@ -2557,7 +2626,7 @@ func onceBodyDLPDrops(onDropped func(scanner.TextDLPMatch, string)) func(scanner
 	}
 	seen := make(map[string]struct{})
 	return func(m scanner.TextDLPMatch, reason string) {
-		key := bodyDLPDropKey(m) + "\x00" + m.Bundle + "\x00" + m.BundleVersion + "\x00" + reason
+		key := bodyDLPDropIdentityKey(droppedBodyDLPMatch{match: m, reason: reason})
 		if _, ok := seen[key]; ok {
 			return
 		}
@@ -3636,6 +3705,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		values := unselectedHeaders[canonical]
 		for _, value := range values {
 			scanVal := headerValueForDLP(canonical, value, target, len(values))
+			if scanVal != value {
+				collectDropped(scanner.TextDLPMatch{PatternName: "AWS Access ID", Severity: config.SeverityCritical}, "sigv4_route")
+			}
 			if observed != nil && scanVal != value {
 				observed.found = true
 			}
@@ -3679,6 +3751,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 
 		for _, v := range values {
 			scanVal := headerValueForDLP(name, v, target, len(values))
+			if scanVal != v {
+				collectDropped(scanner.TextDLPMatch{PatternName: "AWS Access ID", Severity: config.SeverityCritical}, "sigv4_route")
+			}
 			if observed != nil && scanVal != v {
 				observed.found = true
 			}
@@ -3803,8 +3878,10 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		metricAgent = e.actx.Agent()
 	}
 	var headerObservation httpEgressObservation
+	var dropped []droppedBodyDLPMatch
 	headerCheck := p.metrics.BeginEgressCheck()
 	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
+		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 		if e.logger != nil {
 			e.logger.LogDLPDropped(e.actx, match.PatternName, match.Severity, "header", reason)
 		}
@@ -3817,6 +3894,10 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		}
 		return p.recordCredentialAudienceAllows(e.cfg, e.actx, allows, TransportForward, e.actx.Method(), e.target, e.actx.RequestID(), e.actx.Agent(), selected)
 	})
+	recordDroppedHTTPExemptions(e.egress, httpHeaders, dropped, nil, egressevidence.ByteFormOriginal)
+	if e.egress != nil && e.egress.failed {
+		return false, false, "", errors.New("egress evidence unavailable")
+	}
 	status := headerObservation.header(headerResult)
 	headerCheck.Finish(status)
 	e.egress.check(status)

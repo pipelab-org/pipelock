@@ -1,10 +1,10 @@
 # Secret-egress evidence contract v1: additive foundation
 
-Status: candidate interface. With the legacy flight recorder and a signing key,
-the reverse-proxy, WebSocket, MCP, fetch, forward-proxy, `CONNECT` and intercepted
-HTTP boundaries emit this contract, and its declared payload maturity stays
-fixture-only. This document doesn't claim a complete classification-site census,
-durability guarantees, transport parity, or release readiness.
+Status: live additive interface. With the legacy flight recorder and a signing
+key, the reverse-proxy, WebSocket, MCP, fetch, forward-proxy, `CONNECT` and
+intercepted HTTP boundaries emit this contract. This document doesn't claim a
+complete classification-site census, durability guarantees, transport parity,
+or release readiness.
 
 `pipelock evidence egress` reads these records offline and summarizes them by
 destination. It shows registered agent-hook checks as `out_of_scope` from a
@@ -153,8 +153,9 @@ synchronous filesystem call into a supposedly bounded writer.
 ## Signed fixture format
 
 No new field is added to signed-v1 records or their unsigned `ext`. The explicit
-EvidenceReceipt v2 payload kind `secret_egress_decision_v1` is registered as
-`fixture_only`. It requires the same-named critical feature in addition to
+EvidenceReceipt v2 payload kind `secret_egress_decision_v1` is live. Its receipt
+payload is built by `internal/contract/runtime.BuildSecretEgressDecisionReceipt`
+and signed and persisted by the egress writer. It requires the same-named critical feature in addition to
 `canonicalization`, a canonical envelope `policy_hash`, and the `receipt-signing`
 purpose. The existing v2 signature and canonicalization recipe is unchanged.
 
@@ -196,8 +197,7 @@ receipt command accepts typed v2 files. The ordinary main-CLI single-v1-receipt
 lane remains unchanged. The new-kind Python lane is the in-repository reference
 implementation. The ordinary legacy corpus continues to run against its separately pinned published
 Python verifier. New-kind conformance here does not claim that the published
-Python package has been updated; that consumer and its coordinated release/pin
-remain a prerequisite before live feature support is claimed.
+Python package has been updated.
 
 ## Runtime and release acceptance
 

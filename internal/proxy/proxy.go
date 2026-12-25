@@ -5997,6 +5997,15 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	if evidence != nil {
 		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
 	}
+	if evidence != nil && evidence.failed {
+		blockedErr := newReceiptEmissionBlockedRequest(egresswriter.ErrWriterUnavailable)
+		p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
+		p.metrics.RecordBlocked(parsed.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
+		writeBlockedJSON(w,
+			blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
+			http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: blockedErr.reason})
+		return
+	}
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
 		if refuseReceiptCapacity(w, err) {

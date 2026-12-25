@@ -175,6 +175,11 @@ func AuthorizeReverseEgressDecision(
 				return true
 			}
 			return allowRedact && d.SiteID == SiteReverseBodyOriginal && d.PlannedByteForm == egressevidence.ByteFormTransformed
+		case egressevidence.FindingExempt:
+			if d.PatternClass == egressevidence.PatternCoreFloor {
+				return httpSigV4CoreExemption(cfg, d, sc)
+			}
+			return httpConfiguredExemption(cfg, d, sc)
 		default:
 			return false
 		}
@@ -292,6 +297,7 @@ type pendingReverseDecision struct {
 
 type reverseEgressTracker struct {
 	required             bool
+	cfg                  *config.Config
 	ctx                  context.Context
 	sc                   *scanner.Scanner
 	policySc             *scanner.Scanner // server-policy scanner when sc is a named profile's
@@ -342,7 +348,7 @@ func (rp *ReverseProxyHandler) newReverseEgressTracker(ctx context.Context, snap
 		pins = map[*egresswriter.Run]func(){run: snap.releaseEgressRun}
 	}
 	return &reverseEgressTracker{
-		run: run, required: required, ctx: ctx, sc: snap.sc,
+		run: run, required: required, ctx: ctx, sc: snap.sc, cfg: snap.cfg,
 		rotateOnCapacity: rp.egressRotateFn,
 		runPins:          pins,
 		upstream:         rp.upstream,
@@ -616,6 +622,75 @@ func (t *reverseEgressTracker) recordActiveAudienceAllows(ctx context.Context, a
 		return nil
 	}
 	return t.recordAudienceAllows(ctx, t.activeSite, allows)
+}
+
+func recordReverseDroppedExemptions(t *reverseEgressTracker, siteID egressevidence.SiteID, dropped []droppedBodyDLPMatch, result *BodyScanResult, form egressevidence.ByteForm) error {
+	if t == nil {
+		return nil
+	}
+	for _, drop := range dropped {
+		if result != nil && result.dlpDropWasTransformed(drop) {
+			form = egressevidence.ByteFormTransformed
+		} else if result != nil {
+			form = egressevidence.ByteFormOriginal
+		}
+		switch drop.reason {
+		case "suppressed":
+			if err := t.recordForward(outcomeWriteContext(t.ctx), siteID, egressevidence.PatternConfigured, drop.match.PatternName,
+				egressevidence.FindingExempt, form, egressevidence.Authorization{
+					Kind:   egressevidence.AuthorizationExemption,
+					Origin: egressevidence.PolicyOriginOperator, Ref: httpExemptionRef("suppress", drop.match.PatternName),
+				}); err != nil {
+				return err
+			}
+		case "disabled":
+			if err := t.recordForward(outcomeWriteContext(t.ctx), siteID, egressevidence.PatternConfigured, drop.match.PatternName,
+				egressevidence.FindingExempt, form, egressevidence.Authorization{
+					Kind:   egressevidence.AuthorizationExemption,
+					Origin: egressevidence.PolicyOriginOperator, Ref: httpExemptionRef("disabled", drop.match.PatternName),
+				}); err != nil {
+				return err
+			}
+		case "sigv4_route":
+			if err := t.recordForward(outcomeWriteContext(t.ctx), siteID, egressevidence.PatternCoreFloor, "AWS Access ID",
+				egressevidence.FindingExempt, form, egressevidence.Authorization{
+					Kind:   egressevidence.AuthorizationExemption,
+					Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef,
+				}); err != nil {
+				return err
+			}
+			continue
+		default:
+			continue
+		}
+	}
+	return nil
+}
+
+func recordReverseURLExemptions(t *reverseEgressTracker, siteID egressevidence.SiteID, result scanner.Result) error {
+	for _, exemption := range result.Exemptions {
+		origin := egressevidence.PolicyOriginOperator
+		if exemption.BuiltIn {
+			origin = egressevidence.PolicyOriginBuiltin
+		}
+		if err := t.recordForward(outcomeWriteContext(t.ctx), siteID, egressevidence.PatternConfigured, exemption.PatternName,
+			egressevidence.FindingExempt, egressevidence.ByteFormOriginal, egressevidence.Authorization{
+				Kind:   egressevidence.AuthorizationExemption,
+				Origin: origin, Ref: httpExemptionRef(exemption.Kind, exemption.PatternName),
+			}); err != nil {
+			return err
+		}
+	}
+	if result.Allowed && result.IsStructuralExemption() {
+		if err := t.recordForward(outcomeWriteContext(t.ctx), siteID, egressevidence.PatternCoreFloor, "AWS Access ID",
+			egressevidence.FindingExempt, egressevidence.ByteFormOriginal, egressevidence.Authorization{
+				Kind:   egressevidence.AuthorizationExemption,
+				Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef,
+			}); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func outcomeWriteContext(ctx context.Context) context.Context {

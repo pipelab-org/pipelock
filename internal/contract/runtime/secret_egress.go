@@ -17,11 +17,11 @@ import (
 // ErrInvalidSecretEgressInput rejects malformed fixture builder input.
 var ErrInvalidSecretEgressInput = errors.New("contract runtime: invalid secret-egress decision receipt input")
 
-// SecretEgressDecisionInput supplies explicit facts and context for a fixture-
-// only unsigned receipt. Registry is immutable and mandatory. PolicyHash names
+// SecretEgressDecisionInput supplies explicit facts and context for an
+// unsigned receipt. Registry is immutable and mandatory. PolicyHash names
 // the resolved policy inputs but this builder does not resolve authority or
-// rewrite-fallback references against that policy. A production signing adapter
-// must do that before signing; this constructor is not registered as an emitter.
+// rewrite-fallback references against that policy. The production egress writer
+// resolves authority before calling this builder and signs its result.
 type SecretEgressDecisionInput struct {
 	Decision         egressevidence.Decision
 	Registry         *egressevidence.Registry
@@ -40,8 +40,8 @@ type SecretEgressDecisionInput struct {
 // immutable registry and constructs an unsigned EvidenceReceipt v2. EventID
 // and Timestamp are caller-supplied and mandatory; ChainPrevHash must be
 // nonempty (receipt.GenesisHash for the first event); the receipt event ID must be
-// distinct from action and decision IDs. No signing, persistence, forwarding,
-// coverage declaration or admission change occurs here.
+// distinct from action and decision IDs. This function does not sign, persist,
+// forward, or declare coverage.
 func BuildSecretEgressDecisionReceipt(in SecretEgressDecisionInput) (contractreceipt.EvidenceReceipt, error) {
 	if err := in.Decision.ValidateAt(in.Registry); err != nil {
 		return contractreceipt.EvidenceReceipt{}, fmt.Errorf("%w: decision: %w", ErrInvalidSecretEgressInput, err)

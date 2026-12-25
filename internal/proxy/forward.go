@@ -1909,6 +1909,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	// A declared trailer is request content even when the body is empty;
 	// scan it so the trailer refusal applies, as on the reverse path.
 	if cfg.RequestBodyScanning.Enabled && r.Body != nil && (r.Body != http.NoBody || len(r.Trailer) > 0) {
+		var droppedBody []droppedBodyDLPMatch
 		bodyReq := BodyScanRequest{
 			AuditMode:        !cfg.EnforceEnabled(),
 			Body:             r.Body,
@@ -1930,6 +1931,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			PatternActions:   cfg.RequestBodyScanning.PatternActions,
 			AudienceSurface:  "body",
 			OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+				droppedBody = append(droppedBody, droppedBodyDLPMatch{match: match, reason: reason})
 				if p.logger != nil {
 					p.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)
 				}
@@ -1948,6 +1950,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		applyBodyScanRedaction(&bodyReq, p.currentRedactionRuntimeFor(cfg))
 		bodyCheck := p.metrics.BeginEgressCheck()
 		buf, bodyResult := scanRequestBody(requestFieldContext(r.Context(), agent, clientIP, id.Auth), bodyReq)
+		droppedForm := egressevidence.ByteFormOriginal
+		if bodyResult.RedactedDLPOnly {
+			droppedForm = egressevidence.ByteFormTransformed
+		}
+		recordDroppedHTTPExemptions(evidence, httpBodyOriginal, droppedBody, &bodyResult, droppedForm)
 		bodyCheckStatus := egressBodyResult(bodyResult)
 		bodyCheck.Finish(bodyCheckStatus)
 		evidence.check(bodyCheckStatus)

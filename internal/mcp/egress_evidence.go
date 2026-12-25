@@ -156,6 +156,12 @@ func AuthorizeMCPEgressDecision(
 			return !hidden && d.DestinationRedaction == nil &&
 				mode == ee.TransportMCPHTTPListener && d.SiteID == ee.SiteID(string(mode)+headersSite) && d.PlannedByteForm == ee.ByteFormOriginal &&
 				d.Authorization.Kind == ee.AuthorizationPermit && permits[d.Authorization.Ref] == d.Authorization.Origin
+		case ee.FindingExempt:
+			return !hidden && d.DestinationRedaction == nil && mode == ee.TransportMCPHTTPListener &&
+				d.SiteID == ee.SiteID(string(mode)+headersSite) && d.Location == ee.LocationHeader &&
+				d.PatternClass == ee.PatternCoreFloor && d.RuleID == mcpRuleID("AWS Access ID") &&
+				d.Authorization.Kind == ee.AuthorizationExemption && d.Authorization.Origin == ee.PolicyOriginBuiltin &&
+				d.Authorization.Ref == "exemption.sigv4_route" && d.PlannedByteForm == ee.ByteFormOriginal && mcpSigV4HeaderRoute(upstream)
 		}
 		return false
 	}
@@ -188,6 +194,15 @@ func mcpHeaderPermits(cfg *config.Config, u *url.URL) map[string]ee.PolicyOrigin
 		}
 	}
 	return refs
+}
+
+func mcpSigV4HeaderRoute(upstream *url.URL) bool {
+	if upstream == nil || !strings.EqualFold(upstream.Scheme, "https") {
+		return false
+	}
+	credential := strings.Join([]string{"AKIA", "IOSFOD", "NN7EXAMPLE", "/20261225/us-east-1/s3/aws4_request"}, "")
+	sample := "AWS4-HMAC-SHA256 Credential=" + credential + ", SignedHeaders=host, Signature=" + strings.Repeat("a", 64)
+	return scanner.ScrubSigV4AuthorizationForTarget(sample, upstream.String()) != sample
 }
 
 // mcpRuleID turns a rule/pattern label into a bounded symbolic identifier
@@ -588,6 +603,9 @@ func (t *mcpEgressTracker) decision(f mcpFinding, action string, forward bool) e
 	case f.auth.Kind == ee.AuthorizationPermit:
 		d.FindingDisposition = ee.FindingAuthorize
 		d.PlannedByteForm = ee.ByteFormOriginal
+	case f.auth.Kind == ee.AuthorizationExemption:
+		d.FindingDisposition = ee.FindingExempt
+		d.PlannedByteForm = ee.ByteFormOriginal
 	case t.redacted && (f.suffix == argumentsSite || f.suffix == splitSite || f.suffix == rawSite):
 		d.FindingDisposition = ee.FindingRedact
 		d.PlannedByteForm = ee.ByteFormTransformed
@@ -943,6 +961,9 @@ func (t *mcpEgressTracker) outgoingHeaders(r *http.Request, sc *scanner.Scanner)
 			scanVal := value
 			if http.CanonicalHeaderKey(name) == listenerAuthorization && len(values) == 1 {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
+				if scanVal != value {
+					t.add(mcpFinding{suffix: headersSite, pattern: "AWS Access ID", auth: ee.Authorization{Kind: ee.AuthorizationExemption, Origin: ee.PolicyOriginBuiltin, Ref: "exemption.sigv4_route"}})
+				}
 			}
 			result := sc.ScanTextForDLPQuiet(r.Context(), scanVal)
 			remaining, allows := sc.FilterHTTPHeaderDLPMatches(result.Matches, target, name, scanVal, r.Method)

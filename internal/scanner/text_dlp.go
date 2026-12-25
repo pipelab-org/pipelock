@@ -483,6 +483,9 @@ type TextDLPResult struct {
 	Clean                bool           `json:"clean"`
 	Matches              []TextDLPMatch `json:"matches,omitempty"`
 	InformationalMatches []TextDLPMatch `json:"informational_matches,omitempty"` // warn-mode matches (non-blocking)
+	// Exemptions reports structurally validated SigV4 credentials scrubbed only
+	// from the scan copy. It never contains matched bytes or enters JSON.
+	Exemptions []DLPExemption `json:"-"`
 	// Incomplete reports that the scan context had ended by the time the
 	// scan returned. Findings already collected are preserved, but Clean is
 	// false because canceled component scans may have stopped early. Callers
@@ -678,6 +681,9 @@ func (s *Scanner) ScanRequestBodyTextPartsWithCardAtoms(ctx context.Context, par
 		result.InformationalMatches = append(result.InformationalMatches, match)
 		s.emitDLPWarns(ctx, []WarnMatch{{PatternName: match.PatternName, Severity: match.Severity}})
 		break
+	}
+	if len(detections) > 0 {
+		result.Exemptions = []DLPExemption{{PatternName: "AWS Access ID", Kind: "sigv4_route", BuiltIn: true}}
 	}
 	return result
 }
