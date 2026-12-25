@@ -2376,23 +2376,26 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 // legacyHostName reads a one-word host that isn't valid UTF-8 as Windows-1252,
 // applies the IDNA lookup mapping, and reports the result if it is an ASCII
 // name: a superscript one becomes a digit and a soft hyphen disappears. It
-// reports false when the mapping fails or needs a new xn-- label. The URL
-// standard fails to parse a web host that isn't valid UTF-8 (WHATWG URL 3.5).
+// reports false when the mapping fails or needs a new xn-- label, which means a
+// stray byte became a letter such as "â". The URL standard fails to parse a web
+// host that isn't valid UTF-8 (WHATWG URL 3.5).
 func legacyHostName(host string) (string, bool) {
 	text, err := charmap.Windows1252.NewDecoder().String(host)
 	if err != nil {
 		return "", false
 	}
+	// A host that spells xn-- is a name even when it doesn't map. The soft
+	// hyphen is the only byte here that the mapping drops.
+	spelled := strings.Contains(strings.ToLower(strings.ReplaceAll(text, "\u00ad", "")), "xn--")
 	name, err := legacyHostMapping.ToASCII(text)
-	if err != nil || name == "" {
+	switch {
+	case err == nil && name != "" && (spelled || !strings.HasPrefix(name, "xn--")):
+		return name, true
+	case spelled:
+		return host, true
+	default:
 		return "", false
 	}
-	// A new xn-- label means a stray byte became a letter such as "â". One that
-	// was already there is a name.
-	if strings.HasPrefix(name, "xn--") && !strings.Contains(strings.ToLower(text), "xn--") {
-		return "", false
-	}
-	return name, true
 }
 
 var legacyHostMapping = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false), idna.CheckHyphens(false))
@@ -2413,17 +2416,14 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate,
 	// holds. Test the parsed host: ToLower replaces bytes that aren't text.
 	if host := nestedParsed.Hostname(); c.recovered && !utf8.ValidString(host) && !strings.ContainsAny(host, ".:") {
 		name, ok := legacyHostName(host)
-		switch {
-		case ok:
-			port := nestedParsed.Port()
-			nestedHost, nestedParsed.Host = name, name
-			if port != "" {
-				nestedParsed.Host += ":" + port
-			}
-		case !strings.Contains(nestedHost, "xn--"):
+		if !ok {
 			return Result{Allowed: true}
 		}
-		// Bytes that spell an xn-- label are a name, even one that doesn't map.
+		port := nestedParsed.Port()
+		nestedHost, nestedParsed.Host = strings.ToLower(name), name
+		if port != "" {
+			nestedParsed.Host += ":" + port
+		}
 	}
 	if nestedHost == "" {
 		return Result{Allowed: true}
