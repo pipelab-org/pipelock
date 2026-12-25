@@ -23,7 +23,7 @@ func TestServerMetricsRequireDedicatedListener(t *testing.T) {
 	for _, value := range []string{"omitted", "null", "blank", "configured"} {
 		t.Run(value, func(t *testing.T) {
 			if value == "configured" {
-				testport.WithRetry(t, 1, func(addrs []string) error {
+				testport.WithAddrs(t, 1, func(addrs []string) error {
 					return exerciseServerMetricsDedicatedListener(t, value, addrs[0])
 				})
 				return
@@ -35,7 +35,7 @@ func TestServerMetricsRequireDedicatedListener(t *testing.T) {
 	}
 }
 
-func TestServerMetricsDedicatedListenerReturnsBindCollisionForRetry(t *testing.T) {
+func TestServerMetricsDedicatedListenerReportsOccupiedAddress(t *testing.T) {
 	blocker, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -43,8 +43,8 @@ func TestServerMetricsDedicatedListenerReturnsBindCollisionForRetry(t *testing.T
 	defer func() { _ = blocker.Close() }()
 
 	gotErr := exerciseServerMetricsDedicatedListener(t, "configured", blocker.Addr().String())
-	if !testport.IsBindCollision(gotErr) {
-		t.Fatalf("occupied metrics_listen error = %v, want bind collision so testport.WithRetry retries", gotErr)
+	if gotErr == nil || !strings.Contains(gotErr.Error(), "metrics_listen bind") {
+		t.Fatalf("occupied metrics_listen error = %v, want a metrics_listen bind error", gotErr)
 	}
 }
 
@@ -86,8 +86,8 @@ func exerciseServerMetricsDedicatedListener(t *testing.T, value, metricsAddr str
 	}()
 	// Wait for startupNotified rather than the Health banner: Start prints
 	// Health after binding the ephemeral fetch listener and before binding
-	// metrics_listen, so polling the banner races a metrics_listen bind
-	// collision and turns it into a health-poll timeout instead of a retry.
+	// metrics_listen, so polling the banner would report a metrics_listen
+	// bind error as a health-poll timeout.
 	select {
 	case <-s.startupNotified():
 	case startErr := <-done:

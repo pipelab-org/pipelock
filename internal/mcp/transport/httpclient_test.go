@@ -20,6 +20,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -935,7 +937,7 @@ func TestHTTPClient_DeleteSession_ServerError(t *testing.T) {
 }
 
 func TestHTTPClient_DeleteSession_ConnectionError(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			w.Header().Set("Mcp-Session-Id", "sess-conn-err")
 			w.Header().Set("Content-Type", "application/json")
@@ -983,7 +985,7 @@ func TestHTTPClient_DeleteSession_MalformedResponseLogsSentinel(t *testing.T) {
 }
 
 func TestHTTPClient_DeleteSession_ConnectionError_NilLog(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	srv := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method == http.MethodPost {
 			w.Header().Set("Mcp-Session-Id", "sess-nil-log")
 			w.Header().Set("Content-Type", "application/json")
@@ -1798,7 +1800,7 @@ func TestHTTPClient_GETStreamCarriesPipelockToken(t *testing.T) {
 }
 
 func TestHTTPClient_ObservesMessageRoundTrip(t *testing.T) {
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusAccepted)
 	}))
 	t.Cleanup(server.Close)

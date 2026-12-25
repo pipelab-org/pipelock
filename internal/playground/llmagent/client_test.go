@@ -14,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 func TestNew_Defaults(t *testing.T) {
@@ -238,7 +240,7 @@ func TestDoRequest_InvalidURL(t *testing.T) {
 
 func TestDoRequest_TransportError(t *testing.T) {
 	// Point at a server that is already closed: client.Do fails.
-	dead := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
+	dead := testport.NewServer(t, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {}))
 	url := dead.URL
 	dead.Close()
 

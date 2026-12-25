@@ -18,6 +18,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -674,7 +676,7 @@ func TestWebhookSink_SendInvalidURL(t *testing.T) {
 
 func TestWebhookSink_SendConnectionRefused(t *testing.T) {
 	// Start a server and immediately close it - the URL will refuse connections.
-	srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
+	srv := testport.NewServer(t, http.HandlerFunc(func(_ http.ResponseWriter, _ *http.Request) {}))
 	url := srv.URL
 	srv.Close()
 

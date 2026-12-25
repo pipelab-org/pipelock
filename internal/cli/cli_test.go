@@ -19,7 +19,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"syscall"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -57,11 +56,6 @@ func (b *cliTestBuffer) String() string {
 	return b.buf.String()
 }
 
-// The helpers below that watch errCh return errors instead of calling
-// t.Fatal. They run inside testport.WithRetry closures after the health gate,
-// where a run that lost its port to another listener exits with "address
-// already in use"; only a returned error lets WithRetry retry on a fresh port.
-
 // waitForCLIOutputResult polls buf for want until the run exits or the
 // deadline elapses.
 func waitForCLIOutputResult(buf *cliTestBuffer, errCh <-chan error, want string) error {
@@ -86,8 +80,7 @@ func waitForCLIOutputResult(buf *cliTestBuffer, errCh <-chan error, want string)
 	}
 }
 
-// runExitedError reports an early run exit, keeping cmdErr wrapped so
-// testport.IsBindCollision still sees a bind collision.
+// runExitedError reports an early run exit with cmdErr wrapped.
 func runExitedError(when string, cmdErr error, buf *cliTestBuffer) error {
 	dump := ""
 	if buf != nil {
@@ -829,7 +822,7 @@ func TestHealthcheckCmd_RegisteredInHelp(t *testing.T) {
 // TestRunCmd_Integration starts the proxy from a config file and verifies the
 // --mode flag overrides the file's mode (balanced -> strict) in /health.
 func TestRunCmd_Integration(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		// Write a balanced config; the --mode flag will override to strict
@@ -1024,7 +1017,7 @@ logging:
 }
 
 func TestRunCmd_ListenFlagOverride(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1189,7 +1182,7 @@ func TestGenerateDockerCompose_OpenhandsToStdout(t *testing.T) {
 }
 
 func TestRunCmd_WithAgentArgs(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1237,7 +1230,7 @@ func TestRunCmd_WithAgentArgs(t *testing.T) {
 
 func TestRunCmd_DefaultMode(t *testing.T) {
 	// Run with no config, no flags - should use default balanced mode.
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1308,7 +1301,7 @@ mode: "not-a-mode"
 
 func TestRunCmd_ModeFlag(t *testing.T) {
 	// Test that --mode strict works without a config file.
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		ctx, cancel := context.WithCancel(context.Background())
@@ -1353,7 +1346,7 @@ func TestRunCmd_ModeFlag(t *testing.T) {
 }
 
 func TestRunCmd_WithConfigHotReload(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1467,7 +1460,7 @@ logging:
 }
 
 func TestRunCmd_ReloadToAskMode(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1563,7 +1556,7 @@ response_scanning:
 }
 
 func TestRunCmd_WithAskModeApprover(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1624,7 +1617,7 @@ response_scanning:
 }
 
 func TestRunCmd_ForwardProxyBanner(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -1701,203 +1694,9 @@ forward_proxy:
 	})
 }
 
-// TestRunCmd_ReloadPostHealthBindCollisionRetries reproduces the order behind
-// a reload-test flake: another listener on the chosen port answers the health
-// gate, then the run exits with "address already in use". Reload preparation
-// must return that error before rewriting the startup config, so
-// testport.WithRetry reruns the attempt on a fresh port.
-// The first attempt starts the run only after the gate has passed, which pins
-// that order instead of leaving it to scheduling.
-func TestRunCmd_ReloadPostHealthBindCollisionRetries(t *testing.T) {
-	attempts := 0
-	testport.WithRetry(t, 1, func(addrs []string) error {
-		attempts++
-		addr := addrs[0]
-		collide := attempts == 1
-
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-
-		if collide {
-			ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", addr)
-			if err != nil {
-				return err
-			}
-			other := &http.Server{
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				}),
-				ReadHeaderTimeout: time.Second,
-			}
-			go func() { _ = other.Serve(ln) }()
-			defer func() { _ = other.Close() }()
-		}
-
-		dir := t.TempDir()
-		cfgPath := filepath.Join(dir, "test.yaml")
-		cfgContent := fmt.Sprintf(`version: 1
-mode: balanced
-fetch_proxy:
-  listen: "%s"
-  timeout_seconds: 5
-`, addr)
-		if err := os.WriteFile(cfgPath, []byte(cfgContent), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		cmd := rootCmd()
-		cmd.SetContext(ctx)
-		cmd.SetArgs([]string{"run", "--config", cfgPath})
-		stderr := &cliTestBuffer{}
-		cmd.SetOut(io.Discard)
-		cmd.SetErr(stderr)
-
-		errCh := make(chan error, 1)
-		start := func() {
-			go func() {
-				errCh <- cmd.Execute()
-			}()
-		}
-		if !collide {
-			start()
-		}
-
-		client := &http.Client{Timeout: time.Second}
-		healthURL := "http://" + addr + "/health"
-		if err := waitForRunHTTPWithinResult(5*time.Second, ctx, client, errCh, healthURL, func(resp *http.Response) bool {
-			return resp.StatusCode == http.StatusOK
-		}, "proxy health"); err != nil {
-			cancel()
-			return err
-		}
-		if collide {
-			start()
-		}
-
-		reloaded, err := prepareConfigReloadResult(t, stderr, errCh, cfgPath)
-		if err != nil {
-			cancel()
-			return err
-		}
-		updatedCfg := fmt.Sprintf(`version: 1
-mode: strict
-api_allowlist:
-  - "api.example.com"
-fetch_proxy:
-  listen: "%s"
-  timeout_seconds: 5
-`, addr)
-		if err := os.WriteFile(cfgPath, []byte(updatedCfg), 0o600); err != nil {
-			t.Fatal(err)
-		}
-
-		if err := awaitReloadCycleResult(reloaded, stderr, errCh); err != nil {
-			cancel()
-			return err
-		}
-		if err := waitForRunHTTPWithinResult(reloadWaitBackstop, ctx, client, errCh, healthURL, func(resp *http.Response) bool {
-			var health map[string]any
-			_ = json.NewDecoder(resp.Body).Decode(&health)
-			return health["mode"] == config.ModeStrict
-		}, "strict mode after hot reload"); err != nil {
-			cancel()
-			return err
-		}
-
-		cancel()
-		select {
-		case cmdErr := <-errCh:
-			if cmdErr != nil {
-				return fmt.Errorf("unexpected error: %w", cmdErr)
-			}
-		case <-time.After(testwait.Deadline(10 * time.Second)):
-			t.Fatal("run did not shut down")
-		}
-		return nil
-	})
-	if attempts != 2 {
-		t.Fatalf("attempts = %d, want 2: the post-health collision must be retried once", attempts)
-	}
-}
-
-func TestRunCmd_StatusPostHealthBindCollisionRetries(t *testing.T) {
-	attempts := 0
-	statusRequested := make(chan struct{})
-	testport.WithRetry(t, 1, func(addrs []string) error {
-		attempts++
-		if attempts > 1 {
-			return nil
-		}
-		ctx, cancel := context.WithCancel(context.Background())
-		defer cancel()
-		addr := addrs[0]
-		ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", addr)
-		if err != nil {
-			return err
-		}
-		cfgPath := filepath.Join(t.TempDir(), "test.yaml")
-		if err := os.WriteFile(cfgPath, []byte(fmt.Sprintf("version: 1\nmode: balanced\nfetch_proxy:\n  listen: %q\n", addr)), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		cmd := rootCmd()
-		cmd.SetContext(ctx)
-		cmd.SetArgs([]string{"run", "--config", cfgPath})
-		cmd.SetOut(io.Discard)
-		cmd.SetErr(&cliTestBuffer{})
-		errCh := make(chan error, 1)
-		var requested, start sync.Once
-		other := &http.Server{
-			Handler: http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-				if r.URL.Path == "/api/v1/killswitch/status" {
-					requested.Do(func() {
-						close(statusRequested)
-					})
-				}
-				w.WriteHeader(http.StatusOK)
-			}),
-			ReadHeaderTimeout: time.Second,
-		}
-		go func() { _ = other.Serve(ln) }()
-		defer func() { _ = other.Close() }()
-		client := &http.Client{Timeout: time.Second}
-		if err := waitForRunHTTPWithinResult(5*time.Second, ctx, client, errCh, "http://"+addr+"/health", func(resp *http.Response) bool {
-			return resp.StatusCode == http.StatusOK
-		}, "foreign listener health"); err != nil {
-			return err
-		}
-		return waitForRunRequestWithinResult(ctx, 5*time.Second, errCh, func(reqCtx context.Context) *http.Request {
-			req, _ := http.NewRequestWithContext(reqCtx, http.MethodGet, "http://"+addr+"/api/v1/killswitch/status", nil)
-			req.Header.Set("Authorization", "Bearer reload-token")
-			return req
-		}, client, func(resp *http.Response) bool {
-			start.Do(func() { go func() { errCh <- cmd.Execute() }() })
-			return resp.StatusCode == http.StatusServiceUnavailable
-		}, "kill switch status after foreign health")
-	})
-	if attempts != 2 {
-		t.Fatalf("attempts = %d, want 2", attempts)
-	}
-	select {
-	case <-statusRequested:
-	default:
-		t.Fatal("collision occurred before the status request")
-	}
-}
-
-// TestRunExitWaitErrorsKeepCollisionClass checks that the errCh wait helpers
-// keep a bind collision retryable and leave any other run exit fatal.
-func TestRunExitWaitErrorsKeepCollisionClass(t *testing.T) {
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = ln.Close() }()
-	_, bindErr := (&net.ListenConfig{}).Listen(context.Background(), "tcp4", ln.Addr().String())
-	if !errors.Is(bindErr, syscall.EADDRINUSE) {
-		t.Fatalf("second bind error = %v, want EADDRINUSE", bindErr)
-	}
-	collision := fmt.Errorf("fetch_proxy.listen bind %s: %w", ln.Addr(), bindErr)
-
+// TestRunExitWaitErrorsReportTheExit checks that every errCh wait helper fails
+// when the run exits and keeps the run's own error.
+func TestRunExitWaitErrorsReportTheExit(t *testing.T) {
 	waits := []struct {
 		name string
 		wait func(errCh <-chan error) error
@@ -1920,13 +1719,11 @@ func TestRunExitWaitErrorsKeepCollisionClass(t *testing.T) {
 		}},
 	}
 	exits := []struct {
-		name      string
-		cmdErr    error
-		retryable bool
+		name   string
+		cmdErr error
 	}{
-		{"bind collision", collision, true},
-		{"other failure", errors.New("config validation failed"), false},
-		{"clean exit", nil, false},
+		{"failure", errors.New("config validation failed")},
+		{"clean exit", nil},
 	}
 	for _, w := range waits {
 		for _, e := range exits {
@@ -1937,11 +1734,8 @@ func TestRunExitWaitErrorsKeepCollisionClass(t *testing.T) {
 				if got == nil {
 					t.Fatal("wait returned nil after the run exited")
 				}
-				if testport.IsBindCollision(got) != e.retryable {
-					t.Fatalf("IsBindCollision(%v) = %v, want %v", got, !e.retryable, e.retryable)
-				}
-				if e.retryable && !errors.Is(got, syscall.EADDRINUSE) {
-					t.Fatalf("wait error %v lost the wrapped EADDRINUSE", got)
+				if e.cmdErr != nil && !errors.Is(got, e.cmdErr) {
+					t.Fatalf("wait error %v lost the run error %v", got, e.cmdErr)
 				}
 			})
 		}
@@ -1997,7 +1791,7 @@ func checkPrepareConfigReloadResultWaitsForStartupBanner(t *testing.T) {
 // TestRunCmd_ReloadRejectsForwardProxyEnable verifies that enabling forward_proxy
 // via hot reload is rejected and the proxy keeps it disabled.
 func TestRunCmd_ReloadRejectsForwardProxyEnable(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()
@@ -2191,7 +1985,7 @@ func TestRunCmd_MCPListenInHelp(t *testing.T) {
 }
 
 func TestRunCmd_MCPListenBanner(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -2266,7 +2060,7 @@ func TestRunCmd_MCPListenStartupFailure(t *testing.T) {
 	defer blocker.Close() //nolint:errcheck // test
 	occupiedPort := blocker.Addr().String()
 
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		ctx, cancel := context.WithCancel(context.Background())
 		defer cancel()
 
@@ -2294,7 +2088,7 @@ func TestRunCmd_MCPListenStartupFailure(t *testing.T) {
 }
 
 func TestRunCmd_MCPListenReloadUsesResolvedConfigForWarnings(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -2396,7 +2190,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_MCPListenReloadStrictAllowsKillSwitchAPIToken(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -2578,7 +2372,7 @@ func TestGenerateDockerComposeCmd_WriteError(t *testing.T) {
 }
 
 func TestRunCmd_ReloadRejectsMetricsListenChange(t *testing.T) {
-	testport.WithRetry(t, 3, func(addrs []string) error {
+	testport.WithAddrs(t, 3, func(addrs []string) error {
 		mainAddr := addrs[0]
 		metricsAddr := addrs[1]
 		newMetricsAddr := addrs[2]
@@ -2664,7 +2458,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_ReloadLicenseKeyChange(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		dir := t.TempDir()
@@ -2748,7 +2542,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_ReloadLicenseNoSpuriousWarning(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		dir := t.TempDir()
@@ -2832,7 +2626,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_ReloadLicenseFileChange(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		dir := t.TempDir()
@@ -2921,7 +2715,7 @@ fetch_proxy:
 }
 
 func TestRunCmd_WebSocketBanner(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 
 		dir := t.TempDir()

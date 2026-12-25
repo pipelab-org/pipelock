@@ -14,7 +14,6 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
-	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -29,6 +28,7 @@ import (
 	"github.com/spf13/pflag"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -239,15 +239,7 @@ func RunObservedAccessOracle(t *testing.T, suite AccessOracle) {
 	fixtures := oracleFixtures(t)
 	fixture := fixtures[0]
 	calibrateEvidenceWatch(t, fixture)
-	var lc net.ListenConfig
-	listener, err := lc.Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	address := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	address := testport.AddrOn(t, "127.0.0.1")
 	var touched []string
 	var index, tested, excluded, cases int
 	seen := make(map[string]bool)

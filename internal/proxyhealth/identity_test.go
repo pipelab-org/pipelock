@@ -10,6 +10,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 )
@@ -79,7 +81,7 @@ func TestGetIdentityRejectsOriginsAndHeaders(t *testing.T) {
 	if _, err := GetIdentity(t.Context(), http.DefaultClient, "http://api.vendor.example", "bad\r\nvalue"); err == nil {
 		t.Fatal("invalid header accepted")
 	}
-	srv := httptest.NewServer(http.NotFoundHandler())
+	srv := testport.NewServer(t, http.NotFoundHandler())
 	srv.Close()
 	if _, err := GetIdentity(t.Context(), srv.Client(), srv.URL, ""); err == nil || strings.Contains(err.Error(), srv.URL) {
 		t.Fatal("network error missing or exposes target")

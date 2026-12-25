@@ -23,6 +23,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -1193,7 +1195,7 @@ func TestReverseProxy_UpstreamError(t *testing.T) {
 	cfg := reverseTestConfig()
 
 	// Create a server that immediately closes - simulates unreachable upstream.
-	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	upstream := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	upstreamURL, _ := url.Parse(upstream.URL)
@@ -1214,7 +1216,7 @@ func TestReverseProxy_UpstreamError(t *testing.T) {
 	ks := killswitch.New(cfg)
 
 	handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, logger, m, ks, nil, nil)
-	proxy := httptest.NewServer(handler)
+	proxy := testport.NewServer(t, handler)
 	defer proxy.Close()
 
 	resp := testGet(t, proxy.URL+"/api/data")

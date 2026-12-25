@@ -148,6 +148,7 @@ Webhook, syslog, and OTLP sinks queue events for asynchronous delivery without b
 - Test-count command: `go test -v ./... 2>&1 | grep -c -- '--- PASS:'`
 - Synchronization uses channels or poll-with-deadline, not `time.Sleep`.
 - Network tests bind `:0` and read back the selected address; fixed ports are checked by `scripts/check-test-stability.sh`.
+- Never close a `:0` listener and keep using its address: the kernel can hand that port to the next listener. For an address that must be known before the bind, or must refuse connections, use `internal/testport`.
 - Security-sensitive boolean defaults need tests for omitted, YAML null/blank, explicit false, explicit true, reload with change, and reload without change.
 - Transport claims need coverage for each applicable surface: fetch, forward proxy, CONNECT, WebSocket, MCP stdio, MCP HTTP/SSE. Document transport-specific exceptions.
 - Hot-reload tests cover first load, first reload, unrelated reload, downgrade/revocation, stale cached state, and preservation of runtime security state.

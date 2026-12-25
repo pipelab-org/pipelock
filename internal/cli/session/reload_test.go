@@ -16,6 +16,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 )
 
@@ -127,7 +129,7 @@ func TestReloadCommandOutputAndFailure(t *testing.T) {
 	out := validReloadTestOutcome()
 	out.CandidateSourceHash, out.AcceptedSourceHash = "defaults", ""
 	out.Reason = "configuration unchanged"
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_ = json.NewEncoder(w).Encode(out)
 	}))
 	defer srv.Close()

@@ -13,6 +13,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -46,10 +48,7 @@ func testServeUntilShutdownWaitsForInFlightHandlers(t *testing.T, cancelContext 
 			close(finished)
 		}),
 	}
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
+	ln := testport.Listen(t) // dialed below after it closes
 	addr := ln.Addr().String()
 	ctx, cancel := context.WithCancel(context.Background())
 	t.Cleanup(cancel)

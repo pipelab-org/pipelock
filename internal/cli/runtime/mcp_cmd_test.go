@@ -10,12 +10,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -410,7 +411,7 @@ func TestMCPProxyCmdWebSocketUpstreamConnectionFailureAfterSetup(t *testing.T) {
 	var out bytes.Buffer
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"--upstream", "ws://" + unavailableTCPAddr(t) + "/mcp"})
+	cmd.SetArgs([]string{"--upstream", "ws://" + testport.Addr(t) + "/mcp"})
 
 	err := cmd.Execute()
 	if err == nil {
@@ -439,7 +440,7 @@ func TestMCPProxyCmdHTTPReverseProxyStartsAndStopsWithContext(t *testing.T) {
 	cmd.SetErr(&stderr)
 	cmd.SetArgs([]string{
 		"--listen", "127.0.0.1:0",
-		"--upstream", "http://" + unavailableTCPAddr(t) + "/mcp",
+		"--upstream", "http://" + testport.Addr(t) + "/mcp",
 	})
 
 	done := make(chan error, 1)
@@ -458,20 +459,6 @@ func TestMCPProxyCmdHTTPReverseProxyStartsAndStopsWithContext(t *testing.T) {
 	case <-time.After(testwait.Deadline(lifecycleTimeout)):
 		t.Fatalf("mcp reverse proxy did not stop after context cancel\nstderr:\n%s", stderr.String())
 	}
-}
-
-func unavailableTCPAddr(t *testing.T) string {
-	t.Helper()
-
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve unavailable upstream address: %v", err)
-	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("close reserved upstream listener: %v", err)
-	}
-	return addr
 }
 
 // writeWordingConfig writes a config that turns the built-in wording rules on.

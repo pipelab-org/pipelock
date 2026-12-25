@@ -22,6 +22,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
@@ -213,7 +215,7 @@ func TestEgressProxyParentRefusals(t *testing.T) {
 		{"proxy auth required", http.StatusProxyAuthRequired},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			parent := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Proxy-Authenticate", "test-only-challenge")
 				w.WriteHeader(tc.status)
 			}))
@@ -674,10 +676,7 @@ func TestEgressProxyReload(t *testing.T) {
 
 func TestEgressProxyListenerLifetime(t *testing.T) {
 	lc := net.ListenConfig{}
-	ln, err := lc.Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	ln := testport.Listen(t) // closed and bound again below
 	t.Cleanup(func() { _ = ln.Close() })
 	addr := ln.Addr().String()
 	_, p, closeProxy := setupForwardProxyWithInstance(t, func(cfg *config.Config) {

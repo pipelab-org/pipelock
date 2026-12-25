@@ -242,7 +242,7 @@ func TestStartDeferredOperatorAPI_NoListenerWhenUnset(t *testing.T) {
 // it behind the admin bearer token.
 func TestStartDeferredOperatorAPI_ServesDeferredRoutes(t *testing.T) {
 	const token = "op-token"
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		return serveDeferredOperatorRoutes(t, token, addrs[0])
 	})
 }
@@ -337,7 +337,7 @@ func serveDeferredOperatorRoutes(t *testing.T, token, addr string) error {
 func TestStartDeferredOperatorAPI_UsesEnvAPIToken(t *testing.T) {
 	token := "op-env-" + "val"
 	t.Setenv(killswitch.EnvAPIToken, token)
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		cfg := &config.Config{}
 		cfg.KillSwitch.APIListen = addrs[0]
 		mgr := deferredOpTestManager(t)
