@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1213,4 +1215,95 @@ func TestLargeTextCanceledRepeat(t *testing.T) {
 			t.Errorf("%s: a canceled scan was complete: %+v", name, result)
 		}
 	}
+}
+
+type countingDeadlineContext struct {
+	context.Context
+	live  int
+	calls int
+}
+
+func (c *countingDeadlineContext) Err() error {
+	c.calls++
+	if c.calls <= c.live {
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+type proofDeadlineContext struct {
+	context.Context
+	errCalls  atomic.Int32
+	doneCalls atomic.Int32
+	done      chan struct{}
+	once      sync.Once
+}
+
+func (c *proofDeadlineContext) Done() <-chan struct{} {
+	c.doneCalls.Add(1)
+	return c.done
+}
+
+func (c *proofDeadlineContext) Err() error {
+	if c.errCalls.Add(1) == 1 {
+		return nil
+	}
+	c.once.Do(func() { close(c.done) })
+	return context.DeadlineExceeded
+}
+
+func TestScanTextDLPViewsLargeCardViewCancellationReturnsIncomplete(t *testing.T) {
+	s := inertTestScanner(t, false)
+	warm := strings.Repeat("each page holds up to fifty records. ", 1+largeTextPayoff/30)
+	if !s.ScanTextForDLP(t.Context(), warm).Clean {
+		t.Fatal("warm-up text was not clean")
+	}
+	// Short text (< largeTextMinBytes) paired with a large cardView (>= largeTextMinBytes).
+	cardView := strings.Repeat("0 ,\x1f, ", largeTextMinBytes)
+	ctx := &proofDeadlineContext{Context: t.Context(), done: make(chan struct{})}
+	res := s.scanTextDLPViewsWithAllowance(ctx, "short", cardView, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+	if !res.Incomplete {
+		t.Fatalf("cancellation during large cardView proof must return Incomplete, got %+v (Err calls=%d)", res, ctx.errCalls.Load())
+	}
+	if ctx.errCalls.Load() < 2 {
+		t.Fatalf("proof did not observe a mid-scan cancellation: Err calls=%d", ctx.errCalls.Load())
+	}
+	if got := ctx.doneCalls.Load(); got > 8 {
+		t.Fatalf("canceled large cardView fell through to full scan: Done checks=%d", got)
+	}
+}
+
+func TestCleanSeedPiecesHonorsCancellationWithoutShortPieceChatter(t *testing.T) {
+	s := inertTestScanner(t, false)
+	shortPieces := strings.Repeat("0 ", 5000)
+
+	t.Run("skips per-short-piece context polling", func(t *testing.T) {
+		ctx := &countingDeadlineContext{Context: t.Context(), live: 1 << 20}
+		proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(shortPieces))
+		if !proof.cleanSeedPieces(shortPieces, false) {
+			t.Fatal("short inert pieces should be proved clean")
+		}
+		if ctx.calls > 4 {
+			t.Fatalf("cleanSeedPieces polled ctx.Err %d times on short pieces, want <= 4", ctx.calls)
+		}
+	})
+
+	t.Run("fails closed when canceled before return", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(shortPieces))
+		if proof.cleanSeedPieces(shortPieces, false) {
+			t.Fatal("canceled cleanSeedPieces returned true")
+		}
+	})
+
+	t.Run("stops on cancellation across long segments", func(t *testing.T) {
+		longPiece := strings.Repeat("abcdefghij", 8)
+		longText := strings.Repeat(longPiece+" ", 200)
+		ctx := &countingDeadlineContext{Context: t.Context(), live: 1}
+		proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(longText))
+		if proof.cleanSeedPieces(longText, false) {
+			t.Fatal("cleanSeedPieces with mid-walk cancellation returned true")
+		}
+	})
 }
