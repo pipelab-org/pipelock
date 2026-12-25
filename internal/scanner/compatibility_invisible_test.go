@@ -52,7 +52,7 @@ func TestResponseCompatibilityFoldedInvisibles(t *testing.T) {
 
 func TestDLPCompatibilityFoldedInvisibles(t *testing.T) {
 	cfg := testConfig()
-	cfg.FetchProxy.Monitoring.MaxURLLength = configtest.Defaults().FetchProxy.Monitoring.MaxURLLength
+	cfg.FetchProxy.Monitoring.MaxURLLength = config.Defaults().FetchProxy.Monitoring.MaxURLLength
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)
 	credential := testAnthropicPrefix + strings.Repeat("a", 25)
