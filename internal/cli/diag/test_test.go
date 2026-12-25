@@ -926,3 +926,39 @@ func TestTestCmd_OptionalWordingVectors(t *testing.T) {
 		}
 	}
 }
+
+// Naming a category asks for it to be tested. If the optional rules behind it
+// are off, no vector runs, and a CI gate must not pass on that.
+func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	run := func(args ...string) (testReport, error) {
+		t.Helper()
+		cmd := testRoot()
+		buf := &strings.Builder{}
+		cmd.SetOut(buf)
+		cmd.SetErr(&strings.Builder{})
+		cmd.SetArgs(append([]string{"test", "--config", path, "--json"}, args...))
+		err := cmd.Execute()
+		var report testReport
+		if jsonErr := json.Unmarshal([]byte(buf.String()), &report); jsonErr != nil {
+			t.Fatalf("invalid JSON: %v", jsonErr)
+		}
+		return report, err
+	}
+	report, err := run("--category", "response_injection", "--fail-on-gap")
+	if !errors.Is(err, ErrGapsDetected) {
+		t.Fatalf("error = %v, want ErrGapsDetected", err)
+	}
+	if report.Passed+report.Failed != 0 || len(report.Gaps) != 1 || !strings.Contains(report.Gaps[0], "response_injection") {
+		t.Fatalf("report = %+v, want one response_injection gap and no executed vector", report)
+	}
+	if _, err := run("--category", "response_injection"); err != nil {
+		t.Errorf("without --fail-on-gap: %v", err)
+	}
+	if report, err := run("--category", "dlp", "--fail-on-gap"); err != nil || len(report.Gaps) != 0 {
+		t.Errorf("a category that ran: err = %v, gaps = %v", err, report.Gaps)
+	}
+}

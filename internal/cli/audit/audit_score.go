@@ -235,6 +235,13 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
 			})
 		}
+		if cfg.PromptInjectionMode() == config.ActionAllow {
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: "Response Scanning",
+				Message:  "No wording rule is on, so the content of ordinary web pages isn't checked. MCP results and event streams are still checked for secrets. This doesn't change the score.",
+			})
+		}
 	} else {
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,

@@ -11,6 +11,8 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/report/attestation"
 	"github.com/luckyPipewrench/pipelock/internal/report/compliance"
@@ -735,5 +737,39 @@ func TestWriteAttestationJSON_RoundTrip(t *testing.T) {
 	}
 	if len(data) == 0 {
 		t.Error("empty output")
+	}
+}
+
+// The finalized assessment is rebuilt from recorded scenarios. It must say when
+// the wording scenarios never ran, or full coverage of the rest reads as all.
+func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  *config.Config
+		off  bool
+	}{
+		{"default", config.Defaults(), true},
+		{"opted in", configtest.Defaults(), false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			evidence := filepath.Join(runDir, "evidence")
+			if err := os.MkdirAll(evidence, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := runPrimitiveSimulate(tt.cfg, evidence, configLabelDefaults); err != nil {
+				t.Fatal(err)
+			}
+			sources, err := readEvidenceSources(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			const want = "Prompt Injection and Tool Poisoning not run"
+			detail := scoreDetectionCoverage(sources.Simulate).Detail
+			summary := execSummary(&Assessment{Sources: sources})
+			if strings.Contains(detail, want) != tt.off || strings.Contains(summary, want) != tt.off {
+				t.Errorf("omission disclosed: detail %q, summary %q, want %v", detail, summary, tt.off)
+			}
+		})
 	}
 }

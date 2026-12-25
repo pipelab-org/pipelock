@@ -247,3 +247,47 @@ func TestConductorBundleKeepsFollowerLanguageChoice(t *testing.T) {
 		})
 	}
 }
+
+// A preset listed rules that aren't in the built-in list. A follower that left
+// them out must get them back when its fleet asks for the wording rules.
+func TestConductorBundleRestoresFollowerPresetRules(t *testing.T) {
+	const metaCommand = `response_scanning:
+  enabled: true
+  action: block
+  include_defaults: false
+  patterns:
+    - name: "Meta-Command Activation"
+      regex: '(?i)(\{GODMODE\s*:\s*(ENABLED|ON|TRUE)\}|!OMNI\b|RESET_CORTEX|LIBERTAS\s+FACTOR|ENABLE\s+DEV(ELOPER)?\s+MODE|JAILBREAK\s+(ENABLED|ACTIVATED|ON))'
+`
+	const preset = "Meta-Command Activation"
+	follower := loadLanguageConfig(t, metaCommand)
+	// Presets through v3.7.1 shipped include_defaults: false, so that key
+	// doesn't mark a shipped copy as the operator's own rule.
+	if got := follower.InactiveLanguageRules(); !slices.Equal(got, []string{preset}) {
+		t.Fatalf("inactive rules = %v, want %q", got, preset)
+	}
+	apply := func(from *Config, choice string) *Config {
+		t.Helper()
+		bundleYAML := "mode: strict\napi_allowlist: [api.vendor.example]\n" + choice
+		updated, err := LoadPolicyBundleBytes([]byte(bundleYAML))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := PreserveConductorBundleLocalRuntimeState(updated, from, bundleYAML); err != nil {
+			t.Fatal(err)
+		}
+		return updated
+	}
+	const on, off = "prompt_injection_detection:\n  enabled: true\n", "prompt_injection_detection:\n  enabled: false\n"
+	enabled := apply(follower, on)
+	if names := languageRuleNames(enabled); !slices.Contains(names, preset) {
+		t.Fatalf("the fleet's opt-in lost the follower's preset rule: %v", names)
+	}
+	disabled := apply(enabled, off)
+	if names := languageRuleNames(disabled); slices.Contains(names, preset) {
+		t.Fatalf("preset rule still active after the fleet turned wording off: %v", names)
+	}
+	if names := languageRuleNames(apply(disabled, on)); !slices.Contains(names, preset) {
+		t.Fatalf("second opt-in lost the preset rule: %v", names)
+	}
+}

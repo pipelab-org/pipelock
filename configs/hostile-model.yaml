@@ -6,7 +6,11 @@
 # safety refusals removed via weight ablation (e.g. OBLITERATUS), or any agent
 # where you cannot trust the model to refuse harmful requests.
 #
-# This preset enables every defense layer and sets all ambiguous decisions to block.
+# This preset turns on every defense layer except the optional prompt-injection
+# wording rules, and sets all ambiguous decisions to block. With those rules off, a
+# known attack phrase in a page or tool result reaches the model. To match known
+# phrases until the next feature release removes the rules, set
+# prompt_injection_detection.enabled: true. A reworded phrase still gets through.
 # The model won't protect you. The network layer will.
 
 version: 1

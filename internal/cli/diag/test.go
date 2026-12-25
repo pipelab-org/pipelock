@@ -96,7 +96,7 @@ Each vector exercises a specific scanner layer (DLP, blocklist, entropy,
 scheme enforcement, response scanning, MCP scanning). Vectors that target
 disabled scanners are skipped, and reported as configuration gaps. Vectors
 that need the optional built-in wording rules are skipped while those are off,
-and are not gaps.
+and are not gaps unless you name that category with --category.
 
 Use --fail-on-gap in CI to ensure skipped security categories fail the
 gate. Without it, a config that disables most scanners can still exit 0.
@@ -306,7 +306,7 @@ func runTests(
 	}
 
 	// Detect gaps -- categories fully skipped.
-	report.Gaps = detectGaps(skipSet, catFilter)
+	report.Gaps = dedup(append(detectGaps(skipSet, catFilter), untestedCategoryGaps(results, skipSet, catFilter)...))
 
 	if jsonOut {
 		if err := writeJSONReport(cmd, report); err != nil {
@@ -323,6 +323,30 @@ func runTests(
 		return ErrGapsDetected
 	}
 	return nil
+}
+
+// untestedCategoryGaps reports each category named with --category that ran no
+// vector. Naming a category asks for it to be tested, so one skipped entirely,
+// even for an optional check that is off, is a gap.
+func untestedCategoryGaps(results []testResult, skipSet map[string]string, catFilter map[string]bool) []string {
+	if catFilter == nil {
+		return nil
+	}
+	ran := make(map[string]bool)
+	for _, r := range results {
+		if r.status != statusSkip {
+			ran[r.vec.Category] = true
+		}
+	}
+	var gaps []string
+	for _, r := range results {
+		cat := r.vec.Category
+		if _, disabled := skipSet[cat]; !disabled && !ran[cat] {
+			gaps = append(gaps, fmt.Sprintf("%s: no vector ran: %s", cat, r.reason))
+			ran[cat] = true
+		}
+	}
+	return gaps
 }
 
 func detailOrReason(r testResult) string {

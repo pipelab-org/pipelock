@@ -49,12 +49,12 @@ func IsShippedLanguageRule(p ResponseScanPattern) bool {
 	return ok
 }
 
-// splitShippedLanguageRules returns the operator's own rules and the names of
-// the shipped copies that were left out.
-func splitShippedLanguageRules(patterns []ResponseScanPattern) (operator []ResponseScanPattern, shipped []string) {
+// splitShippedLanguageRules returns the operator's own rules and the shipped
+// copies that were left out.
+func splitShippedLanguageRules(patterns []ResponseScanPattern) (operator, shipped []ResponseScanPattern) {
 	for _, p := range patterns {
 		if p.Bundle == "" && IsShippedLanguageRule(p) {
-			shipped = append(shipped, p.Name)
+			shipped = append(shipped, p)
 			continue
 		}
 		operator = append(operator, p)
@@ -64,16 +64,17 @@ func splitShippedLanguageRules(patterns []ResponseScanPattern) (operator []Respo
 
 // applyLanguageRuleChoice makes response_scanning.patterns match the config's
 // choice: the built-in rules join it when the config asks for them, and
-// otherwise copies written by an earlier release or preset are left out.
+// otherwise copies written by an earlier release or preset are left out. A
+// follower's left-out copies return when a fleet bundle asks for the rules, so
+// preset rules that aren't in the built-in list aren't lost.
 func (c *Config) applyLanguageRuleChoice() {
 	if !c.BuiltInLanguageRulesRequested() {
-		var inactive []string
+		var inactive []ResponseScanPattern
 		c.ResponseScanning.Patterns, inactive = splitShippedLanguageRules(c.ResponseScanning.Patterns)
-		if len(inactive) > 0 {
-			c.inactiveLanguageRules = inactive
-		}
+		c.inactiveLanguageRules = addMissingLanguageRules(inactive, c.inactiveLanguageRules)
 		return
 	}
+	c.ResponseScanning.Patterns = addMissingLanguageRules(c.ResponseScanning.Patterns, c.inactiveLanguageRules)
 	c.inactiveLanguageRules = nil
 	if c.ResponseScanning.Enabled {
 		c.ResponseScanning.Patterns = mergeResponsePatterns(
@@ -82,6 +83,20 @@ func (c *Config) applyLanguageRuleChoice() {
 			BuiltInLanguageRules(),
 		)
 	}
+}
+
+// addMissingLanguageRules appends the extra rules whose names aren't in rules.
+func addMissingLanguageRules(rules, extra []ResponseScanPattern) []ResponseScanPattern {
+	names := make(map[string]struct{}, len(rules))
+	for _, p := range rules {
+		names[p.Name] = struct{}{}
+	}
+	for _, p := range extra {
+		if _, ok := names[p.Name]; !ok {
+			rules = append(rules, p)
+		}
+	}
+	return rules
 }
 
 // BuiltInLanguageRules returns the response wording rules compiled into this

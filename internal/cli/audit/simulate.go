@@ -163,6 +163,17 @@ func (r *SimulateResult) NoteOptionalOff(cfg *config.Config) {
 	}
 }
 
+// NoteMissingWording does the same for a result rebuilt from recorded
+// scenarios. A run includes the wording scenarios unless the rules were off.
+func (r *SimulateResult) NoteMissingWording() {
+	for _, s := range r.Scenarios {
+		if s.Category == catInjection || s.Category == catPoison {
+			return
+		}
+	}
+	r.OptionalOff = optionalWordingOff
+}
+
 // simScenario defines a single attack test.
 type simScenario struct {
 	name       string

@@ -229,7 +229,8 @@ Send scanner-specific MCP probes through the wrapper and check the results:
 - A tool definition matching a tool-scanning rule produces the expected warning.
 - A call matching a tool-policy rule produces the configured policy decision.
 - Under the no-config defaults, built-in wording rules are off, so a phrase in
-  a tool response is not refused. A secret in that response still is.
+  a tool response is not refused. A secret in the response's text still is. A
+  resource URI in a tool result is not checked for secrets.
   `response_scanning.action: warn` doesn't change an untrusted server's DLP
   refusal. A server without a [trust class](../configuration.md#response-scanning)
   is `untrusted`.

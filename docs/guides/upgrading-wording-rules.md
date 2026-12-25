@@ -23,7 +23,7 @@ Unless you opt in, these stop:
 - Browser Shield's hidden-trap words.
 - Wording rules in official `pipelock-*` rule bundles.
 
-These keep running: secret detection on everything the agent sends and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. With no wording rule on, the content of an ordinary web page isn't checked at all: Pipelock doesn't look for secrets in pages it fetches, before or after this change.
+These keep running: secret detection on the outgoing traffic Pipelock can read and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. As before, Pipelock can't read an HTTPS request body sent through a `CONNECT` tunnel unless `tls_interception` is on. With no wording rule on, the content of an ordinary web page isn't checked at all: Pipelock doesn't look for secrets in pages it fetches, before or after this change.
 
 Rules you write under `response_scanning.patterns` keep their actions. So do rules from bundles by other publishers. `prompt_injection_detection.enabled: false` turns your rules off as well, including hidden-trap word stripping.
 
@@ -76,6 +76,8 @@ prompt_injection_detection:
 prompt_injection_detection:
   action: block   # or warn; leave enabled unset
 ```
+
+Opting in turns on the list compiled into Pipelock. The v3.9.0 presets also listed a few phrases of their own, such as "Meta-Command Activation", and the new presets don't. If your config still lists them, opting in runs them too. If you generate a new preset, copy the ones you want from your old file.
 
 `action: warn` logs matches and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action, except that an unnamed or untrusted MCP server still blocks: MCP trust can tighten `response_scanning.action` and can't relax it. `enabled: false` wins over `action` and turns your rules off too.
 

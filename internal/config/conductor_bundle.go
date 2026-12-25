@@ -113,7 +113,7 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	if !sections["prompt_injection_detection"] {
 		newCfg.PromptInjectionDetection = clonePromptInjectionDetection(oldCfg.PromptInjectionDetection)
 	}
-	newCfg.inactiveLanguageRules = append([]string(nil), oldCfg.inactiveLanguageRules...)
+	newCfg.inactiveLanguageRules = cloneResponseScanPatterns(oldCfg.inactiveLanguageRules)
 	newCfg.applyLanguageRuleChoice()
 	newCfg.MCPInputScanning = oldCfg.MCPInputScanning
 	newCfg.MCPToolScanning = oldCfg.MCPToolScanning

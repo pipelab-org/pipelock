@@ -283,7 +283,7 @@ func (c *Config) Clone() *Config {
 		}
 	}
 	clone.PromptInjectionDetection = clonePromptInjectionDetection(c.PromptInjectionDetection)
-	clone.inactiveLanguageRules = slices.Clone(c.inactiveLanguageRules)
+	clone.inactiveLanguageRules = cloneResponseScanPatterns(c.inactiveLanguageRules)
 	clone.lapsedScannerExceptions = slices.Clone(c.lapsedScannerExceptions)
 	clone.ForwardProxy.ConnectPorts = slices.Clone(c.ForwardProxy.ConnectPorts)
 	clone.FetchProxy.Monitoring.PathEntropyExclusions = slices.Clone(c.FetchProxy.Monitoring.PathEntropyExclusions)

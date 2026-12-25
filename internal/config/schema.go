@@ -603,9 +603,10 @@ type Config struct {
 	// Load-time advisories only; never participate in effective policy identity.
 	mcpCompatibilityWarnings []Warning
 
-	// inactiveLanguageRules names shipped wording rules found in this config
+	// inactiveLanguageRules holds shipped wording rules found in this config
 	// that don't run because the config doesn't ask for the built-in rules.
-	inactiveLanguageRules []string
+	// They come back if a later policy asks for them.
+	inactiveLanguageRules []ResponseScanPattern
 
 	// Expired scanner declarations retained only for lifecycle diagnostics.
 	lapsedScannerExceptions []Warning

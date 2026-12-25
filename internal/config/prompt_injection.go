@@ -3,10 +3,7 @@
 
 package config
 
-import (
-	"fmt"
-	"slices"
-)
+import "fmt"
 
 // PromptInjectionDetection asks for, limits or turns off wording detection.
 // It does not control DLP, destinations, structural checks, or tool drift.
@@ -78,7 +75,11 @@ func (c *Config) InactiveLanguageRules() []string {
 	if c == nil {
 		return nil
 	}
-	return slices.Clone(c.inactiveLanguageRules)
+	var names []string
+	for _, p := range c.inactiveLanguageRules {
+		names = append(names, p.Name)
+	}
+	return names
 }
 
 // CopyLanguageRuleStateFrom keeps the record of shipped wording rules that
@@ -89,7 +90,7 @@ func (c *Config) CopyLanguageRuleStateFrom(src *Config) {
 		c.inactiveLanguageRules = nil
 		return
 	}
-	c.inactiveLanguageRules = slices.Clone(src.inactiveLanguageRules)
+	c.inactiveLanguageRules = cloneResponseScanPatterns(src.inactiveLanguageRules)
 }
 
 const (

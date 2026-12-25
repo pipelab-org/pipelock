@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -742,5 +743,23 @@ func TestJoinMax(t *testing.T) {
 				t.Errorf("got %q, want substring %q", got, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
+	const want = "ordinary web pages isn't checked"
+	for name, tt := range map[string]struct {
+		cfg  *config.Config
+		says bool
+	}{"default": {config.Defaults(), true}, "opted in": {configtest.Defaults(), false}} {
+		var findings []ScoreFinding
+		scoreResponseScanning(tt.cfg, &findings)
+		said := false
+		for _, f := range findings {
+			said = said || strings.Contains(f.Message, want)
+		}
+		if said != tt.says {
+			t.Errorf("%s: unchecked pages disclosed = %v, want %v: %+v", name, said, tt.says, findings)
+		}
 	}
 }
