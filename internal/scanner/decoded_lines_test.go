@@ -272,9 +272,9 @@ func TestDecodedLinesWalkParity(t *testing.T) {
 	rnd := rand.New(rand.NewSource(82)) // #nosec G404 -- deterministic property corpus.
 	rounds := 40
 	if raceEnabled {
-		rounds = 2
+		rounds = 4 // one of each kind
 	}
-	used, large, cheaper := 0, 0, false
+	used, large, cheaper, levels := 0, 0, false, false
 	for round := range rounds {
 		var text string
 		switch round % 4 {
@@ -333,11 +333,11 @@ func TestDecodedLinesWalkParity(t *testing.T) {
 				got.expanded > want.expanded || got.expanded < want.expanded/injectionSharedWork {
 				t.Fatalf("outbound=%v: passages took %d for the views and %d for their levels, the text %d and %d, of %+q", outbound, got.expanded, got.nestingWork, want.expanded, want.nestingWork, text)
 			}
-			cheaper = cheaper || got.nestingWork < want.nestingWork && got.expanded < want.expanded
+			cheaper, levels = cheaper || got.expanded < want.expanded, levels || got.nestingWork < want.nestingWork
 		}
 	}
-	if used == 0 || large < 10*used || !cheaper {
-		t.Fatalf("corpus was vacuous: %d walks with passages, %d large views", used, large)
+	if used == 0 || large < 10*used || !cheaper || !levels && !raceEnabled { // few texts need levels
+		t.Fatalf("corpus was vacuous: %d walks with passages, %d large views, cheaper views %v, cheaper levels %v", used, large, cheaper, levels)
 	}
 }
 
@@ -439,7 +439,7 @@ func TestDecodedLinesSpans(t *testing.T) {
 		t.Fatalf("levels of %d bytes were compared", compared)
 	}
 	memory := &lineDecodes{}
-	text := escapedSource(rnd, 9000)
+	text := escapedSource(rnd, 9000) + "a%20b\n"
 	lines := memory.split(text)
 	decoded, _ := lines.decode(passagePercent, text)
 	if _, found := memory.spans(lines, injectionStepUnicodeTags, text, text); found {

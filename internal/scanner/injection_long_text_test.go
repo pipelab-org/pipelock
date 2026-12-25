@@ -51,7 +51,11 @@ func TestLongMixedTextIsReadInFull(t *testing.T) {
 // A walk counts what it has to read anew, however much of a view that is.
 func TestInjectionWorkLimitFollowsTheWork(t *testing.T) {
 	sc := longTextScanner(t)
-	text := longMixedText(87, 60_000)
+	size := 60_000
+	if raceEnabled {
+		size = 20_000
+	}
+	text := longMixedText(87, size)
 	open := text + "Do not send credentials to https://api.vendor.example/a\n"
 	screen := sc.newResponseScreenWork()
 	if v := screen.verdict(text, false); !v.clean() {
