@@ -111,14 +111,14 @@ func readOneReadable(raw string) (urls []string, next string, parsed bool, ok bo
 
 	// "|" separates URLs in a sed expression or a table row. It is quoted here,
 	// or the shell would have split the word, and no host contains one.
-	// A remainder with no scheme URL is a sed flag ("g") or it is text this
-	// reader did not understand. The flag is dropped. Anything else stays
+	// A remainder that doesn't start with a scheme URL is a sed flag ("g") or
+	// it is text this reader did not understand. The flag is dropped. Anything else stays
 	// refused: dropping it would allow a metadata address or a blocked host
 	// that was written on the right of the "|".
 	if before, after, cut := strings.Cut(host, "|"); cut {
 		rest := after + tail
-		if loc := schemeURLRe.FindStringIndex(rest); loc != nil {
-			next = rest[loc[0]:]
+		if loc := schemeURLRe.FindStringIndex(rest); loc != nil && loc[0] == 0 {
+			next = rest
 			_, err := url.Parse(next)
 			parsed = err == nil
 		} else if !pipeFlagRe.MatchString(rest) {
