@@ -7,6 +7,8 @@ import (
 	"net/url"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 // upstreamURLClasses are the shapes an operator-supplied endpoint can take.
@@ -55,7 +57,7 @@ func TestRedactEndpointURLClasses(t *testing.T) {
 // nothing listens on. None of the output may carry the secret.
 func TestMCPProxyUpstreamURLClassesOmitSecret(t *testing.T) {
 	secret := "class-" + "pass-3Kw"
-	for _, c := range upstreamURLClasses(secret, unavailableTCPAddr(t)) {
+	for _, c := range upstreamURLClasses(secret, testport.Addr(t)) {
 		stdout, stderr, err := runMCPProxyCommandWithInput(t, []string{"proxy", "--upstream", c.raw},
 			`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}`+"\n")
 		out := stdout + stderr

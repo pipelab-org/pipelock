@@ -202,16 +202,7 @@ func TestRequestPolicyAuditAttackConnectInner(t *testing.T) {
 	// CONNECT copies into InterceptContext. Enforce true never opens the
 	// tunnel, so the inner oracle is that handler rather than bytes inside a
 	// TLS intercept session.
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = ln.Close() })
-	host, _, err := net.SplitHostPort(ln.Addr().String())
-	if err != nil {
-		t.Fatal(err)
-	}
-	_ = ln.Close()
+	const host = "127.0.0.1" // attackConnect listens here
 	connectRule := config.RequestPolicyRule{
 		Name: rpRuleName, Action: config.ActionBlock,
 		Route:  config.RequestPolicyRoute{Hosts: []string{host}, Methods: []string{http.MethodConnect}},
@@ -538,15 +529,7 @@ func TestRequestPolicyAuditAttackReload(t *testing.T) {
 	}
 	t.Run("H2_connect_snapshot", func(t *testing.T) {
 		t.Parallel()
-		ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
-		if err != nil {
-			t.Fatal(err)
-		}
-		host, _, err := net.SplitHostPort(ln.Addr().String())
-		if err != nil {
-			t.Fatal(err)
-		}
-		_ = ln.Close()
+		const host = "127.0.0.1" // attackConnect listens here
 		connectRule := config.RequestPolicyRule{
 			Name: rpRuleName, Action: config.ActionBlock,
 			Route:  config.RequestPolicyRoute{Hosts: []string{host}, Methods: []string{http.MethodConnect}},

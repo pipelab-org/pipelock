@@ -5,19 +5,17 @@ package cli
 
 import (
 	"context"
-	"encoding/json"
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
 
-	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -72,72 +70,35 @@ func TestRunHTTPWaitRequiresOwnedStartup(t *testing.T) {
 	})
 }
 
-func TestRunCmd_HealthBindCollisionRetries(t *testing.T) {
-	attempts := 0
-	collided := false
-	testport.WithRetry(t, 1, func(addrs []string) error {
-		attempts++
-		addr := addrs[0]
-		ctx, cancel := context.WithCancel(t.Context())
-		defer cancel()
-		client := &http.Client{Timeout: time.Second}
-		healthURL := "http://" + addr + "/health"
-		collide := !collided
-		if collide {
-			ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp4", addr)
-			if err != nil {
-				return err
-			}
-			foreign := &http.Server{
-				Handler: http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-					w.WriteHeader(http.StatusOK)
-				}),
-				ReadHeaderTimeout: time.Second,
-			}
-			go func() { _ = foreign.Serve(ln) }()
-			defer func() { _ = foreign.Close() }()
-			// Pin the misleading response before starting the real command.
-			if err := waitForRunHTTPWithinResult(5*time.Second, ctx, client, make(chan error), healthURL, func(resp *http.Response) bool {
-				return resp.StatusCode == http.StatusOK
-			}, "foreign health before command startup"); err != nil {
-				return err
-			}
-			collided = true
-		}
+// A listener that already owns the port can answer the health probe. The wait
+// must report the command's own bind error, not accept that answer.
+func TestRunCmd_OccupiedPortIsNotOwnedHealth(t *testing.T) {
+	foreign := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer foreign.Close()
+	addr := foreign.Listener.Addr().String()
 
-		cfgPath := filepath.Join(t.TempDir(), "test.yaml")
-		cfg := fmt.Sprintf("version: 1\nmode: balanced\nfetch_proxy:\n  listen: %q\nforward_proxy:\n  enabled: true\n", addr)
-		if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		stderr := &cliTestBuffer{}
-		cmd := rootCmd()
-		cmd.SetContext(ctx)
-		cmd.SetArgs([]string{"run", "--config", cfgPath})
-		cmd.SetOut(stderr)
-		cmd.SetErr(stderr)
-		errCh := make(chan error, 1)
-		go func() { errCh <- cmd.Execute() }()
-		err := waitForRunHTTPResult(ctx, client, cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}, healthURL, func(resp *http.Response) bool {
-			var health map[string]any
-			_ = json.NewDecoder(resp.Body).Decode(&health)
-			return resp.StatusCode == http.StatusOK && health["forward_proxy_enabled"] == true
-		}, "owned forward proxy health")
-		if err != nil {
-			return err
-		}
-		if collide {
-			return errors.New("accepted foreign health without reporting the command's bind collision")
-		}
-		cancel()
-		select {
-		case err := <-errCh:
-			return err
-		case <-time.After(testwait.Deadline(10 * time.Second)):
-			return errors.New("run did not shut down")
-		}
-	})
-	if !collided || attempts < 2 {
-		t.Fatalf("forced collision = %v, attempts = %d; want a collision and successful retry", collided, attempts)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	cfgPath := filepath.Join(t.TempDir(), "test.yaml")
+	cfg := fmt.Sprintf("version: 1\nmode: balanced\nfetch_proxy:\n  listen: %q\n", addr)
+	if err := os.WriteFile(cfgPath, []byte(cfg), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stderr := &cliTestBuffer{}
+	cmd := rootCmd()
+	cmd.SetContext(ctx)
+	cmd.SetArgs([]string{"run", "--config", cfgPath})
+	cmd.SetOut(stderr)
+	cmd.SetErr(stderr)
+	errCh := make(chan error, 1)
+	go func() { errCh <- cmd.Execute() }()
+	healthURL := foreign.URL + "/health"
+	err := waitForRunHTTPResult(ctx, foreign.Client(), cliTestRun{stderr: stderr, errCh: errCh, healthURL: healthURL}, healthURL, func(resp *http.Response) bool {
+		return resp.StatusCode == http.StatusOK
+	}, "owned health")
+	if err == nil || !strings.Contains(err.Error(), "fetch_proxy.listen bind") {
+		t.Fatalf("wait error = %v, want the command's bind error", err)
 	}
 }

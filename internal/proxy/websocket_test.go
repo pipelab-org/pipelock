@@ -25,6 +25,8 @@ import (
 	"time"
 	"unicode/utf8"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 
@@ -1109,15 +1111,7 @@ func TestWSProxyRequireReceipts_RedactedSuccessEmitsCloseSummary(t *testing.T) {
 }
 
 func TestWSProxyRequireReceipts_UpstreamDialFailureEmitsOutcome(t *testing.T) {
-	lc := net.ListenConfig{}
-	backendLn, err := lc.Listen(context.Background(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen backend: %v", err)
-	}
-	backendAddr := backendLn.Addr().String()
-	if closeErr := backendLn.Close(); closeErr != nil {
-		t.Fatalf("close backend listener: %v", closeErr)
-	}
+	backendAddr := testport.Addr(t)
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, p, proxyCleanup := setupWSProxyDefaultWithProxy(t, func(cfg *config.Config) {

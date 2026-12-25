@@ -25,7 +25,6 @@ import (
 	"io"
 	"math"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -33,6 +32,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	domsigning "github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -1390,14 +1391,7 @@ func TestRekorLogSubmitRejectsRequestFailures(t *testing.T) {
 	if _, err := (RekorLog{URL: "   ", Signer: priv}).Submit(checkpoint); err == nil || !strings.Contains(err.Error(), "rekor anchor URL is required") {
 		t.Fatalf("Submit blank URL err = %v, want required-URL error", err)
 	}
-	listener, err := new(net.ListenConfig).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("Listen: %v", err)
-	}
-	url := "http://" + listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	url := "http://" + testport.Addr(t)
 	if _, err := (RekorLog{URL: url, Signer: priv}).Submit(checkpoint); err == nil || !strings.Contains(err.Error(), "submit rekor entry") {
 		t.Fatalf("Submit connection err = %v, want submit error", err)
 	}

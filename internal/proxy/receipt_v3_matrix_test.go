@@ -29,6 +29,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/gobwas/ws"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
@@ -553,10 +555,7 @@ func v3ObservedResponse(exercise v3TransportExercise, reply *http.Response, body
 
 func exerciseV3Connect(t *testing.T, p *Proxy, exercise v3TransportExercise, observe func()) int {
 	t.Helper()
-	target, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
+	target := testport.ListenOn(t, "127.0.0.1") // the policy-block cases name this host
 	if exercise.upstreamError {
 		if err := target.Close(); err != nil {
 			t.Fatal(err)
