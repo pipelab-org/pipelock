@@ -222,3 +222,24 @@ func TestBoundaryCardRunsWithSpans_PreservesRepeatedOccurrences(t *testing.T) {
 		t.Fatalf("cold BoundaryCardRuns=%+v, want 1 deduplicated run for %s", cold, cardDigits)
 	}
 }
+
+func TestBoundaryCardRunsLeadingZerosAndFollowingCard(t *testing.T) {
+	zeros := strings.Repeat("0,\x1f,", 64) + "0"
+	if runs := BoundaryCardRuns(zeros); len(runs) != 0 {
+		t.Fatalf("all-zero numeric view produced runs: %+v", runs)
+	}
+	p1, p2, p3, p4 := "4111", "1111", "1111", "1111"
+	cardDigits := p1 + p2 + p3 + p4
+	withCard := zeros + ",\x1f," + p1 + ",\x1f," + p2 + ",\x1f," + p3 + ",\x1f," + p4
+	runs := BoundaryCardRuns(withCard)
+	found := false
+	for _, r := range runs {
+		if r.Digits == cardDigits {
+			found = true
+			break
+		}
+	}
+	if !found {
+		t.Fatalf("missing card %s after leading zeros: %+v", cardDigits, runs)
+	}
+}

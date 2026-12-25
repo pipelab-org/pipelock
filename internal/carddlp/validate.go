@@ -24,6 +24,28 @@ func ValidCardNumber(s string) bool {
 	return validCardDigits(digits[:n])
 }
 
+// ValidIssuerFirstDigit reports whether ASCII byte b can start any card number
+// accepted by ValidCardIssuer.
+func ValidIssuerFirstDigit(b byte) bool {
+	return b >= '2' && b <= '6' || b == '8'
+}
+
+// ValidCardDigitsASCII reports whether raw consists solely of ASCII digits that
+// form a valid issuer/Luhn card number, without allocating a string.
+func ValidCardDigitsASCII(raw []byte) bool {
+	if len(raw) < MinDigits || len(raw) > MaxDigits || !ValidIssuerFirstDigit(raw[0]) {
+		return false
+	}
+	var digits [MaxDigits]byte
+	for i, b := range raw {
+		if b < '0' || b > '9' {
+			return false
+		}
+		digits[i] = b - '0'
+	}
+	return validCardDigits(digits[:len(raw)])
+}
+
 func validCardDigits(digits []byte) bool {
 	n := len(digits)
 	if n < MinDigits || !ValidCardIssuer(digits, n) {

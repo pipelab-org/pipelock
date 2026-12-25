@@ -56,7 +56,11 @@ func (s *Scanner) scanAllCorroboratedCards(text string) []TextDLPMatch {
 }
 
 func (s *Scanner) scanCorroboratedCardView(text, key string) []TextDLPMatch {
-	if (key == "" || !carddlp.CorroboratedKey(key)) && !carddlp.MayBeCorroborated(text) {
+	if asciiText(text) && !hasMinimumASCIIDigits(text, carddlp.MinDigits) {
+		return nil
+	}
+	keyCorroborated := key != "" && carddlp.CorroboratedKey(key)
+	if !keyCorroborated && !carddlp.MayBeCorroborated(text) {
 		return nil
 	}
 	text = normalize.ForCardText(text)
@@ -67,7 +71,7 @@ func (s *Scanner) scanCorroboratedCardView(text, key string) []TextDLPMatch {
 			continue
 		}
 		carddlp.VisitWithKey(text, key, func(c carddlp.Candidate) bool {
-			if c.PublicExample || (!carddlp.CorroboratedKey(key) && !carddlp.Corroborated(text, c)) || !p.accepts(text, c.Start, c.End) {
+			if c.PublicExample || (!keyCorroborated && !carddlp.Corroborated(text, c)) || !p.accepts(text, c.Start, c.End) {
 				return false
 			}
 			m := p.textDLPFinding(text, "", c.Start, c.End, false)
