@@ -138,6 +138,83 @@ func EpochRootFromDir(dir string) (string, bool) {
 	return root, true
 }
 
+// PreviousEpochDir returns the immediately preceding evidence directory for a
+// managed epoch directory: <root> for epochs/000001, or <root>/epochs/<N-1>
+// for epochs/<N> when N > 1.
+func PreviousEpochDir(dir string) (string, bool) {
+	clean := filepath.Clean(dir)
+	n, ok := parseEpochNumber(filepath.Base(clean))
+	if !ok {
+		return "", false
+	}
+	parent := filepath.Dir(clean)
+	if filepath.Base(parent) != EpochsDirName {
+		return "", false
+	}
+	root := filepath.Dir(parent)
+	if root == parent {
+		return "", false
+	}
+	if n == 1 {
+		return root, true
+	}
+	return filepath.Join(parent, formatEpochNumber(n-1)), true
+}
+
+// EpochDirs returns all valid managed epoch directories under root/epochs in
+// ascending order, refusing symlinks inside root/epochs. If root/epochs does
+// not exist, it returns nil, nil.
+func EpochDirs(root string) ([]string, error) {
+	cleanRoot := filepath.Clean(root)
+	epochsDir := filepath.Join(cleanRoot, EpochsDirName)
+	info, err := os.Lstat(epochsDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return nil, fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
+	}
+	dirFile, err := OpenEvidenceDirectory(epochsDir)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = dirFile.Close() }()
+	entries, err := dirFile.ReadDir(-1)
+	if err != nil {
+		return nil, err
+	}
+	type numbered struct {
+		n    uint64
+		path string
+	}
+	var found []numbered
+	for _, entry := range entries {
+		if entry.Type()&fs.ModeSymlink != 0 {
+			return nil, fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, filepath.Join(epochsDir, entry.Name()))
+		}
+		if !entry.IsDir() {
+			continue
+		}
+		if n, valid := parseEpochNumber(entry.Name()); valid {
+			found = append(found, numbered{n: n, path: filepath.Join(epochsDir, entry.Name())})
+		}
+	}
+	// Insertion/sort by epoch number (epochs count is small).
+	for i := 1; i < len(found); i++ {
+		for j := i; j > 0 && found[j].n < found[j-1].n; j-- {
+			found[j], found[j-1] = found[j-1], found[j]
+		}
+	}
+	out := make([]string, len(found))
+	for i, item := range found {
+		out[i] = item.path
+	}
+	return out, nil
+}
+
 func isEvidenceShardName(name string) bool {
 	_, _, ok := evidencename.Parse(name)
 	return ok

@@ -7,9 +7,12 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"crypto/rand"
+	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
@@ -76,5 +79,70 @@ func TestEvidenceDoctorDetectsTamperAcrossEpochs(t *testing.T) {
 				t.Fatalf("evidence doctor missed tampered receipt in %s", tc.name)
 			}
 		})
+	}
+}
+
+func TestEvidenceDoctorContinuityAndExpireAcrossEpochs(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	root := t.TempDir()
+	ep1 := filepath.Join(root, recorder.EpochsDirName, "000001")
+	ep2 := filepath.Join(root, recorder.EpochsDirName, "000002")
+	for _, d := range []string{ep1, ep2} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Sequential runs crossing root -> epochs/000001 -> epochs/000002 must form
+	// one unbroken continuity lineage (3 chains, 2 linked, 0 unlinked).
+	runDoctorChain(t, root, priv, 1)
+	runDoctorChain(t, ep1, priv, 1)
+	runDoctorChain(t, ep2, priv, 1)
+
+	report, err := runEvidenceDoctor(root)
+	if err != nil {
+		t.Fatalf("runEvidenceDoctor: %v", err)
+	}
+	if len(report.Findings) != 0 {
+		t.Fatalf("unexpected findings: %+v", report.Findings)
+	}
+	if len(report.Continuity) != 1 {
+		t.Fatalf("continuity entries = %d, want 1 unified lineage: %+v", len(report.Continuity), report.Continuity)
+	}
+	c := report.Continuity[0]
+	if c.Chains != 3 || c.Linked != 2 || len(c.Unlinked) != 1 {
+		t.Fatalf("continuity = %d chains, %d linked, %d unlinked (%v); want 3, 2, 1 (genesis only)", c.Chains, c.Linked, len(c.Unlinked), c.Unlinked)
+	}
+
+	// Expire CLI must expire aged raw escrow sidecars in both root and epochs.
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	for _, d := range []string{root, ep1} {
+		sidecar := filepath.Join(d, "evidence-old-0.raw.enc")
+		if err := os.WriteFile(sidecar, []byte("enc"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(sidecar, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := expireCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetErr(&out)
+	cmd.SetArgs([]string{"--receipt-dir", root, "--retention-days", "7"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("evidence expire failed: %v\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "expired 2 old raw escrow sidecar(s)") {
+		t.Fatalf("unexpected expire output: %q", out.String())
+	}
+	for _, d := range []string{root, ep1} {
+		if _, err := os.Stat(filepath.Join(d, "evidence-old-0.raw.enc")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("sidecar still present in %s: %v", d, err)
+		}
 	}
 }

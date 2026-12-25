@@ -2070,63 +2070,96 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 
 	cutoff := time.Now().Add(-time.Duration(r.cfg.RetentionDays) * 24 * time.Hour)
 	dir := filepath.Clean(r.cfg.Dir)
+	return expireOldFilesInDir(dir, cutoff)
+}
 
-	dirs := []string{dir}
-	if root, ok := EpochRootFromDir(dir); ok {
-		dirs = []string{root}
-		epochsDir := filepath.Join(root, EpochsDirName)
-		if epochEntries, epErr := os.ReadDir(epochsDir); epErr == nil {
-			for _, ep := range epochEntries {
-				if ep.IsDir() && ep.Type()&fs.ModeSymlink == 0 {
-					if _, valid := parseEpochNumber(ep.Name()); valid {
-						dirs = append(dirs, filepath.Join(epochsDir, ep.Name()))
-					}
-				}
-			}
+// ExpireHistoricalEpochs removes aged raw escrow sidecars (never .jsonl chain
+// shards) across the evidence root and all earlier managed epoch directories
+// when this recorder writes inside an epoch directory. It is meant to run
+// outside the synchronous startup critical path so startup remains O(1) in
+// retained history even when retention_days > 0.
+func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
+	if r.nop || r.cfg.RetentionDays <= 0 {
+		return 0, nil
+	}
+	activeDir := filepath.Clean(r.cfg.Dir)
+	root, ok := EpochRootFromDir(activeDir)
+	if !ok {
+		return 0, nil
+	}
+	return ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
+}
+
+// ExpireOldFilesAcrossTree removes aged raw escrow sidecars across root and
+// all managed epoch directories under root/epochs, skipping skipDir if set.
+func ExpireOldFilesAcrossTree(root string, retentionDays int, skipDir string) (int, error) {
+	if retentionDays <= 0 {
+		return 0, nil
+	}
+	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	cleanRoot := filepath.Clean(root)
+	cleanSkip := ""
+	if skipDir != "" {
+		cleanSkip = filepath.Clean(skipDir)
+	}
+	dirs := []string{cleanRoot}
+	epochDirs, err := EpochDirs(cleanRoot)
+	if err != nil {
+		return 0, err
+	}
+	dirs = append(dirs, epochDirs...)
+	removed := 0
+	var expiryErrs []error
+	for _, targetDir := range dirs {
+		if cleanSkip != "" && filepath.Clean(targetDir) == cleanSkip {
+			continue
 		}
+		n, dirErr := expireOldFilesInDir(targetDir, cutoff)
+		removed += n
+		if dirErr != nil {
+			expiryErrs = append(expiryErrs, dirErr)
+		}
+	}
+	return removed, errors.Join(expiryErrs...)
+}
+
+func expireOldFilesInDir(dir string, cutoff time.Time) (int, error) {
+	dirEntries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, fmt.Errorf("reading evidence directory: %w", err)
 	}
 
 	removed := 0
 	var expiryErrs []error
-	for _, targetDir := range dirs {
-		dirEntries, err := os.ReadDir(targetDir)
-		if err != nil {
-			if targetDir == dir {
-				return 0, fmt.Errorf("reading evidence directory: %w", err)
-			}
-			expiryErrs = append(expiryErrs, fmt.Errorf("reading evidence directory %s: %w", targetDir, err))
+	for _, de := range dirEntries {
+		if de.IsDir() {
 			continue
 		}
-		for _, de := range dirEntries {
-			if de.IsDir() {
-				continue
-			}
-			name := de.Name()
-			if !isEvidenceFile(name) {
-				continue
-			}
-			if strings.HasSuffix(name, ".jsonl") {
-				continue
-			}
-			info, err := de.Info()
-			if err != nil {
-				continue
-			}
-			if info.ModTime().Before(cutoff) {
-				path := filepath.Join(targetDir, name)
-				// Collect the failure and keep going. Returning here let a single
-				// unremovable entry, such as one planted symlink or one sidecar the
-				// service cannot read, stop retention for every remaining file in
-				// the directory. The result was a directory that silently stopped
-				// pruning and could only be recovered by hand, which is the failure
-				// this whole change set exists to prevent.
-				removedFile, removeErr := removeExpiredEvidenceFile(path, cutoff)
-				switch {
-				case removeErr != nil:
-					expiryErrs = append(expiryErrs, fmt.Errorf("%s: %w", name, removeErr))
-				case removedFile:
-					removed++
-				}
+		name := de.Name()
+		if !isEvidenceFile(name) {
+			continue
+		}
+		if strings.HasSuffix(name, ".jsonl") {
+			continue
+		}
+		info, err := de.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			path := filepath.Join(dir, name)
+			// Collect the failure and keep going. Returning here let a single
+			// unremovable entry, such as one planted symlink or one sidecar the
+			// service cannot read, stop retention for every remaining file in
+			// the directory. The result was a directory that silently stopped
+			// pruning and could only be recovered by hand, which is the failure
+			// this whole change set exists to prevent.
+			removedFile, removeErr := removeExpiredEvidenceFile(path, cutoff)
+			switch {
+			case removeErr != nil:
+				expiryErrs = append(expiryErrs, fmt.Errorf("%s: %w", name, removeErr))
+			case removedFile:
+				removed++
 			}
 		}
 	}

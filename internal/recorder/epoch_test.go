@@ -290,12 +290,24 @@ func TestExpireOldFilesAcrossEpochs(t *testing.T) {
 	}
 	defer func() { _ = rec.Close() }()
 
+	// Synchronous startup expiry only touches the active epoch (O(1) in history).
 	removed, err := rec.ExpireOldFiles()
 	if err != nil {
 		t.Fatalf("ExpireOldFiles: %v", err)
 	}
-	if removed != 3 {
-		t.Fatalf("removed = %d, want 3 (root + ep1 + ep2)", removed)
+	if removed != 1 {
+		t.Fatalf("ExpireOldFiles removed = %d, want 1 (active ep2 only)", removed)
+	}
+	if _, err := os.Stat(filepath.Join(ep2, "evidence-old-0.raw.enc")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("expired sidecar still exists in active ep2: %v", err)
+	}
+	// Historical epochs are expired separately (background retention / CLI).
+	histRemoved, err := rec.ExpireHistoricalEpochs()
+	if err != nil {
+		t.Fatalf("ExpireHistoricalEpochs: %v", err)
+	}
+	if histRemoved != 2 {
+		t.Fatalf("ExpireHistoricalEpochs removed = %d, want 2 (root + ep1)", histRemoved)
 	}
 	for _, d := range []string{root, ep1, ep2} {
 		if _, err := os.Stat(filepath.Join(d, "evidence-keep-0.jsonl")); err != nil {

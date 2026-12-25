@@ -5,6 +5,9 @@ package main
 
 import (
 	"bytes"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -13,7 +16,9 @@ import (
 	"strings"
 	"testing"
 
+	actionreceipt "github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 // The run-chain fixtures are real evidence directories written by pipelock
@@ -44,26 +49,70 @@ func readRunChainFixture(t *testing.T, name string) string {
 	return strings.TrimSpace(string(data))
 }
 
+func emitSignedTestRun(t *testing.T, dir string, priv ed25519.PrivateKey) {
+	t.Helper()
+	if err := os.MkdirAll(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true}, nil, priv)
+	if err != nil {
+		t.Fatalf("recorder.New: %v", err)
+	}
+	session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+	if err != nil {
+		_ = rec.Close()
+		t.Fatalf("AcquireRunSession: %v", err)
+	}
+	em := actionreceipt.NewEmitter(actionreceipt.EmitterConfig{
+		Recorder:   rec,
+		PrivKey:    priv,
+		ConfigHash: strings.Repeat("a", 64),
+		Principal:  "local",
+		Actor:      "pipelock",
+		Session:    session,
+	})
+	if err := em.InitError(); err != nil {
+		_ = rec.Close()
+		t.Fatalf("NewEmitter: %v", err)
+	}
+	if err := em.EmitSessionOpen(); err != nil {
+		_ = rec.Close()
+		t.Fatalf("EmitSessionOpen: %v", err)
+	}
+	if err := em.EmitSessionClose("shutdown"); err != nil {
+		_ = rec.Close()
+		t.Fatalf("EmitSessionClose: %v", err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatalf("rec.Close: %v", err)
+	}
+}
+
 func TestChainDirManagedEpochs(t *testing.T) {
 	t.Parallel()
-	dir := t.TempDir()
-	for _, target := range []string{dir, filepath.Join(dir, "epochs", "000001")} {
-		if err := os.CopyFS(target, os.DirFS(filepath.Join(runChainFixtures, "valid"))); err != nil {
-			t.Fatal(err)
-		}
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
 	}
-	key := readRunChainFixture(t, "signer-key.hex")
+	dir := t.TempDir()
+	ep1 := filepath.Join(dir, "epochs", "000001")
+	emitSignedTestRun(t, dir, priv)
+	emitSignedTestRun(t, dir, priv)
+	emitSignedTestRun(t, ep1, priv)
+	emitSignedTestRun(t, ep1, priv)
+
+	key := hex.EncodeToString(pub)
 	args := []string{"chain", "--dir", dir, "--key", key}
-	stdout, stderr, code := runRoot(t, append(args, "--json", "--allow-prefix")...)
+	stdout, stderr, code := runRoot(t, append(args, "--json")...)
 	var report chainSetReport
 	if err := json.Unmarshal([]byte(stdout), &report); err != nil || code != 0 || !report.Valid ||
-		len(report.Chains) != 4 || len(report.Continuity.Linked) != 2 || len(report.Continuity.Unlinked) != 2 ||
+		len(report.Chains) != 4 || len(report.Continuity.Linked) != 3 || len(report.Continuity.Unlinked) != 1 ||
 		!strings.Contains(report.Chains[2].Path, "000001") {
-		t.Fatalf("expected one report for both locations, exit %d, error %v: %s %s", code, err, stdout, stderr)
+		t.Fatalf("expected one unified cross-epoch report (4 chains, 3 linked, 1 unlinked), exit %d, error %v: %s %s", code, err, stdout, stderr)
 	}
 	stdout, stderr, code = runRoot(t, args...)
-	if code != 3 || strings.Count(stdout, "RESTART CONTINUITY OK") != 2 {
-		t.Fatalf("expected both reports with unproven ends, exit %d: %s %s", code, stdout, stderr)
+	if code != 0 || strings.Count(stdout, "RESTART CONTINUITY OK") != 2 {
+		t.Fatalf("expected exit 0 with continuity ok, exit %d: %s %s", code, stdout, stderr)
 	}
 }
 

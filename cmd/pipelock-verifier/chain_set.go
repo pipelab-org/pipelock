@@ -134,13 +134,19 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 		}
 		return false, nil
 	}
-	baseReport, err := actionreceipt.VerifyBase(location.Dir, base, actionreceipt.BaseVerifyOptions{
-		TrustedKeys:                 trust.keys,
-		Endorsements:                trust.endorsements,
-		ExcludeReceiptGroupSessions: opts.excludeGroups,
-	})
-	if err != nil {
-		return true, evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", err))
+	var baseReport actionreceipt.BaseReport
+	if opts.sharedBaseReport != nil {
+		baseReport = *opts.sharedBaseReport
+	} else {
+		var err error
+		baseReport, err = actionreceipt.VerifyBase(location.Dir, base, actionreceipt.BaseVerifyOptions{
+			TrustedKeys:                 trust.keys,
+			Endorsements:                trust.endorsements,
+			ExcludeReceiptGroupSessions: opts.excludeGroups,
+		})
+		if err != nil {
+			return true, evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", err))
+		}
 	}
 	report := chainSetReport{
 		Path:   location.Dir,
@@ -234,13 +240,56 @@ func (report *chainSetReport) finish() {
 // Each directory has independent run links. Preserve each chain's path
 // and combine the reports only after its directory snapshot has settled.
 func runEpochChains(stdout, stderr io.Writer, locations []recorder.EvidenceLocation, trust chainTrust, opts chainOptions) error {
+	base := opts.sessionID
+	if b, ok := actionreceipt.RunSessionBase(base); ok {
+		base = b
+	}
+	dirs := make([]string, len(locations))
+	for i, loc := range locations {
+		dirs[i] = loc.Dir
+	}
+	sharedReport, sharedErr := actionreceipt.VerifyBaseDirs(dirs, base, actionreceipt.BaseVerifyOptions{
+		TrustedKeys:                 trust.keys,
+		Endorsements:                trust.endorsements,
+		ExcludeReceiptGroupSessions: true,
+	})
+	if sharedErr != nil {
+		return evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", sharedErr))
+	}
 	report := chainSetReport{
-		Path: locations[0].Root, Base: opts.sessionID, Valid: true,
-		Continuity: chainSetContinuity{Healthy: true, Linked: []chainSetLink{}, Unlinked: []string{}, Findings: []chainSetFinding{}},
+		Path: locations[0].Root, Base: opts.sessionID, Valid: sharedReport.Healthy(),
+		Continuity: chainSetContinuity{
+			Healthy:  sharedReport.Healthy(),
+			Linked:   []chainSetLink{},
+			Unlinked: sharedReport.Unlinked(),
+			Findings: []chainSetFinding{},
+		},
+	}
+	if report.Continuity.Unlinked == nil {
+		report.Continuity.Unlinked = []string{}
+	}
+	for _, c := range sharedReport.Chains {
+		if c.Link == nil {
+			continue
+		}
+		linkTrust := c.LinkTrust
+		if linkTrust == "" {
+			linkTrust = "untrusted"
+		}
+		report.Continuity.Linked = append(report.Continuity.Linked, chainSetLink{
+			Session:            c.Session,
+			PredecessorSession: c.Link.PredecessorSession,
+			PredecessorTailSeq: c.Link.PredecessorTailSeq,
+			Trust:              linkTrust,
+		})
+	}
+	for _, f := range sharedReport.Findings {
+		report.Continuity.Findings = append(report.Continuity.Findings, chainSetFinding{Kind: f.Kind, Session: f.Session, Detail: f.Detail, EvidenceChanged: f.EvidenceChanged})
 	}
 	var result error
 	for _, loc := range locations {
 		local := opts
+		local.sharedBaseReport = &sharedReport
 		var buf bytes.Buffer
 		if opts.jsonOutput {
 			local.legacyJSONSpool = &buf
@@ -253,7 +302,7 @@ func runEpochChains(stdout, stderr io.Writer, locations []recorder.EvidenceLocat
 			report.Valid = false
 		}
 		if buf.Len() != 0 {
-			if err := report.addLocation(buf.Bytes()); err != nil {
+			if err := report.addLocation(buf.Bytes(), true); err != nil {
 				return fmt.Errorf("decode epoch report: %w", err)
 			}
 		}
@@ -267,7 +316,7 @@ func runEpochChains(stdout, stderr io.Writer, locations []recorder.EvidenceLocat
 	return result
 }
 
-func (report *chainSetReport) addLocation(data []byte) error {
+func (report *chainSetReport) addLocation(data []byte, sharedContinuity bool) error {
 	var part chainSetReport
 	if err := json.Unmarshal(data, &part); err != nil {
 		return err
@@ -282,11 +331,13 @@ func (report *chainSetReport) addLocation(data []byte) error {
 		return nil
 	}
 	report.Chains = append(report.Chains, part.Chains...)
-	c := &report.Continuity
-	c.Healthy = c.Healthy && part.Continuity.Healthy
-	c.Linked = append(c.Linked, part.Continuity.Linked...)
-	c.Unlinked = append(c.Unlinked, part.Continuity.Unlinked...)
-	c.Findings = append(c.Findings, part.Continuity.Findings...)
+	if !sharedContinuity {
+		c := &report.Continuity
+		c.Healthy = c.Healthy && part.Continuity.Healthy
+		c.Linked = append(c.Linked, part.Continuity.Linked...)
+		c.Unlinked = append(c.Unlinked, part.Continuity.Unlinked...)
+		c.Findings = append(c.Findings, part.Continuity.Findings...)
+	}
 	return nil
 }
 

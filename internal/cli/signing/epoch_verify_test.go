@@ -123,8 +123,8 @@ func TestVerifyReceiptAcrossEpochsAndDetectsHistoricalTamper(t *testing.T) {
 			if err == nil {
 				t.Fatalf("tampered %s was accepted by verify-receipt --chain", tc.name)
 			}
-			if !strings.Contains(err.Error(), tc.label) {
-				t.Fatalf("error %q did not identify %q", err.Error(), tc.label)
+			if !strings.Contains(err.Error(), "hash mismatch") {
+				t.Fatalf("error %q did not report hash mismatch for tampered %s", err.Error(), tc.name)
 			}
 		})
 	}

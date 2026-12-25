@@ -56,7 +56,8 @@ type chainOptions struct {
 	groupForBase    bool
 	groupJSONSpool  io.Writer
 	legacyJSONSpool io.Writer
-	groupJSONCount  *uint64
+	groupJSONCount   *uint64
+	sharedBaseReport *actionreceipt.BaseReport
 	// sessionExplicit records that --session was given. Without it, a
 	// directory whose base has per-run chains is verified as a whole.
 	sessionExplicit bool

@@ -328,6 +328,33 @@ Examples:
 			}
 			if resolvedLocation != nil && cleanReport == "" {
 				explicit := cmd.Flags().Changed("session")
+				continuityDirs := make([]string, 0, len(resolvedLocations))
+				if len(resolvedLocations) > 1 {
+					for _, loc := range resolvedLocations {
+						continuityDirs = append(continuityDirs, loc.Dir)
+					}
+				} else if locationID != "" {
+					if allLocs, discErr := recorder.DiscoverEvidenceLocations(resolvedLocation.Root); discErr == nil && len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
+						for _, loc := range allLocs {
+							continuityDirs = append(continuityDirs, loc.Dir)
+						}
+					}
+				}
+				if len(continuityDirs) > 1 {
+					base := sessionID
+					if b, ok := receipt.RunSessionBase(base); ok {
+						base = b
+					}
+					sharedReport, sharedErr := receipt.VerifyBaseDirs(continuityDirs, base, receipt.BaseVerifyOptions{
+						TrustedKeys:                 trustedKeys,
+						Endorsements:                verifyOpts.RotationEndorsements,
+						ExcludeReceiptGroupSessions: true,
+					})
+					if sharedErr != nil {
+						return outputResult(out, evidenceReadError(fmt.Errorf("restart continuity check incomplete: %w", sharedErr)))
+					}
+					verifyOpts.SharedBaseReport = &sharedReport
+				}
 				var result error
 				for _, loc := range resolvedLocations {
 					locErr := verifyReceiptLocation(out, loc, trustedKeys, verifyOpts, explicit, wholeRecorder)
@@ -517,6 +544,7 @@ type verifyReceiptOptions struct {
 	RotationEndorsements []receipt.RotationEndorsement
 	ExcludeReceiptGroups bool
 	ReceiptGroupForBase  bool
+	SharedBaseReport     *receipt.BaseReport
 }
 
 // resolveOneReceiptSession keeps single-chain outputs unambiguous. The clean
@@ -601,11 +629,16 @@ func verifyWholeRecorderDirInner(out io.Writer, location recorder.EvidenceLocati
 		}
 		return fmt.Errorf("no recorder chains found for base %q", base)
 	}
-	report, err := receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
-		TrustedKeys: trustedKeys, Endorsements: opts.RotationEndorsements, ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
-	})
-	if err != nil {
-		return fmt.Errorf("restart continuity check incomplete: %w", err)
+	var report receipt.BaseReport
+	if opts.SharedBaseReport != nil {
+		report = *opts.SharedBaseReport
+	} else {
+		report, err = receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
+			TrustedKeys: trustedKeys, Endorsements: opts.RotationEndorsements, ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
+		})
+		if err != nil {
+			return fmt.Errorf("restart continuity check incomplete: %w", err)
+		}
 	}
 	if explicit {
 		sessions = []string{sessionID}
@@ -1613,14 +1646,19 @@ func verifyChainDirWithContinuityInner(out io.Writer, location recorder.Evidence
 		}
 		return verifyChainFromResolvedSessionDirDetailed(out, location, sessionID, trustedKeys, opts)
 	}
-	report, err := receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
-		TrustedKeys:                 trustedKeys,
-		Endorsements:                opts.RotationEndorsements,
-		ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
-	})
-	if err != nil {
-		_, _ = fmt.Fprintf(out, "RESTART CONTINUITY INCOMPLETE: %s: %v\n", location.Dir, err)
-		return fmt.Errorf("restart continuity check incomplete: %w", err)
+	var report receipt.BaseReport
+	if opts.SharedBaseReport != nil {
+		report = *opts.SharedBaseReport
+	} else {
+		report, err = receipt.VerifyBase(location.Dir, base, receipt.BaseVerifyOptions{
+			TrustedKeys:                 trustedKeys,
+			Endorsements:                opts.RotationEndorsements,
+			ExcludeReceiptGroupSessions: opts.ExcludeReceiptGroups,
+		})
+		if err != nil {
+			_, _ = fmt.Fprintf(out, "RESTART CONTINUITY INCOMPLETE: %s: %v\n", location.Dir, err)
+			return fmt.Errorf("restart continuity check incomplete: %w", err)
+		}
 	}
 	if (opts.ExpectedHead != "" || opts.ExpectedSeq != nil) && !explicit && len(chains) > 1 {
 		return configError(errors.New("endpoint pins require one selected run; pass --session"))
