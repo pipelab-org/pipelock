@@ -1172,6 +1172,20 @@ func TestValidateMergedAgent_ValidMCPToolPolicyAction(t *testing.T) {
 	}
 }
 
+func TestValidateMergedAgent_DeferMCPToolPolicyAction(t *testing.T) {
+	cfg := testConfig()
+	cfg.Defer.Enabled = false
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Action = config.ActionDefer
+	if err := ValidateMergedAgent("test", cfg); err == nil {
+		t.Fatal("expected error for mcp_tool_policy.action=defer when defer.enabled is false")
+	}
+	cfg.Defer.Enabled = true
+	if err := ValidateMergedAgent("test", cfg); err != nil {
+		t.Fatalf("expected valid when defer.enabled is true: %v", err)
+	}
+}
+
 func TestMergeAgentProfile_EnforceOverride(t *testing.T) {
 	cfg := testConfig()
 	cfg.Enforce = nil

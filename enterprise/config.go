@@ -551,9 +551,17 @@ func ValidateMergedAgent(name string, cfg *config.Config) error {
 		}
 	}
 	if cfg.MCPToolPolicy.Enabled && cfg.MCPToolPolicy.Action != "" {
-		validActions := map[string]bool{config.ActionBlock: true, config.ActionWarn: true, config.ActionRedirect: true}
+		validActions := map[string]bool{
+			config.ActionBlock:    true,
+			config.ActionWarn:     true,
+			config.ActionRedirect: true,
+			config.ActionDefer:    cfg.Defer.Enabled,
+		}
 		if !validActions[cfg.MCPToolPolicy.Action] {
-			return fmt.Errorf("agent %q: mcp_tool_policy.action must be %q, %q, or %q, got %q", name, config.ActionBlock, config.ActionWarn, config.ActionRedirect, cfg.MCPToolPolicy.Action)
+			if cfg.MCPToolPolicy.Action == config.ActionDefer {
+				return fmt.Errorf("agent %q: mcp_tool_policy.action %q requires defer.enabled: true", name, config.ActionDefer)
+			}
+			return fmt.Errorf("agent %q: mcp_tool_policy.action must be %q, %q, %q, or %q, got %q", name, config.ActionBlock, config.ActionWarn, config.ActionRedirect, config.ActionDefer, cfg.MCPToolPolicy.Action)
 		}
 	}
 	// Validate redirect profiles and rule references in agent policy.
