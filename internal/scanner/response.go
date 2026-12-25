@@ -39,9 +39,6 @@ type ResponseScanResult struct {
 	// InspectionIncomplete records a decoding bound reached without a content
 	// finding. Inbound delivery warns; outbound delivery refuses.
 	InspectionIncomplete bool
-	// blankUnassessed marks content with no readable text in it, scanned while
-	// no wording rule was on. Delivering nothing earns no clean-request recovery.
-	blankUnassessed bool
 	// ScanError records why scanning could not complete. It is deliberately
 	// separate from Matches: an incomplete scan must fail closed, but it is not
 	// evidence that response content matched a prompt-injection pattern.
@@ -154,8 +151,6 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 			Clean:         true,
 			StegoDensity:  density,
 			StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
-
-			blankUnassessed: !hasReadableBodyText(ctx, body),
 		}
 	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)
@@ -731,7 +726,7 @@ func (s *Scanner) scanResponseMatchesWithOptions(ctx context.Context, content, s
 	}
 
 	if s.PromptInjectionMode() == config.ActionAllow {
-		return ResponseScanResult{Clean: true, blankUnassessed: IsBlankInjectionView(content)}
+		return ResponseScanResult{Clean: true}
 	}
 
 	if options.decodeOnly {

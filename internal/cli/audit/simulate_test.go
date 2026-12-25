@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -368,6 +370,31 @@ func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
 	printSimulation(cmd, result)
 	if strings.Count(out.String(), optionalWordingOff) != 1 {
 		t.Errorf("output = %s", out.String())
+	}
+}
+
+// The JSON report names the skipped checks too.
+func TestSimulateCmd_JSONNamesSkippedWording(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := SimulateCmd()
+	var out bytes.Buffer
+	cmd.SetOut(&out)
+	cmd.SetArgs([]string{"--config", path, "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatal(err)
+	}
+	var report struct {
+		Total       int    `json:"total"`
+		OptionalOff string `json:"optional_checks_off"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+		t.Fatal(err)
+	}
+	if report.Total == 0 || report.OptionalOff != optionalWordingOff {
+		t.Errorf("report = %+v", report)
 	}
 }
 

@@ -38,7 +38,7 @@ func IsBlankInjectionView(content string) bool {
 func BlankViewAddsNoCoverage(view string, result ResponseScanResult) bool {
 	return result.Clean && !result.Failed() && !result.StegoDetected &&
 		len(result.Matches)+len(result.WarnedMatches)+len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 &&
-		(result.Assessment.Status == AssessmentNotAssessed || result.blankUnassessed) && IsBlankInjectionView(view)
+		result.Assessment.Status == AssessmentNotAssessed && IsBlankInjectionView(view)
 }
 
 // AssessmentStatus describes wording coverage, independently of delivery policy.
@@ -79,8 +79,10 @@ func (a InjectionAssessment) IsBenign() bool {
 // InspectionCompleted reports that inspection finished without a finding,
 // whether or not any wording rule was on. Decisions about traffic, such as
 // clean-request recovery, use it: they must not depend on an optional phrase
-// check. Failed, incomplete, blank and missing inspection never qualify, and
-// callers still withhold credit for findings of other controls.
+// check. With wording off nothing reads the words, so what the content says, or
+// whether it says anything, is no evidence either way. Failed, incomplete and
+// missing inspection never qualify, and callers still withhold credit for
+// findings of other controls.
 func (a InjectionAssessment) InspectionCompleted() bool {
 	switch a.Status {
 	case AssessmentBenign, AssessmentPartial, AssessmentOff:
@@ -118,7 +120,7 @@ func (a InjectionAssessment) Merge(b InjectionAssessment) InjectionAssessment {
 // RecoveryAssessment excludes delivery-only success and retained findings,
 // including findings accepted by warn, suppression or observe policy.
 func (r ResponseScanResult) RecoveryAssessment() InjectionAssessment {
-	if !r.Clean || r.Failed() || len(r.Matches)+len(r.WarnedMatches)+len(r.SuppressedMatches)+len(r.ObservedCoreMatches) != 0 || r.StegoDetected || r.blankUnassessed {
+	if !r.Clean || r.Failed() || len(r.Matches)+len(r.WarnedMatches)+len(r.SuppressedMatches)+len(r.ObservedCoreMatches) != 0 || r.StegoDetected {
 		return InjectionAssessment{Checker: r.Assessment.Checker, Status: AssessmentNotAssessed}
 	}
 	return r.Assessment

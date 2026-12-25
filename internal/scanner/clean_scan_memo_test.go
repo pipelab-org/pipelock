@@ -450,7 +450,7 @@ func TestCleanScanMemo_ResultFieldsAreAccountedFor(t *testing.T) {
 		t.Fatalf("TextDLPResult fields = %v, want %v: update ScanRequestFieldForDLP", got, want)
 	}
 	want := []string{
-		"Clean", "Matches", "Assessment", "WarnedMatches", "InspectionIncomplete", "blankUnassessed", "ScanError",
+		"Clean", "Matches", "Assessment", "WarnedMatches", "InspectionIncomplete", "ScanError",
 		"SuppressedMatches", "ObservedCoreMatches", "TransformedContent", "StegoDetected", "StegoDensity",
 	}
 	if got := fields(ResponseScanResult{}); !slices.Equal(got, want) {
