@@ -101,13 +101,71 @@ type declRecord struct {
 }
 
 type dirSnapshot struct {
-	tests     map[string]test       // key: file/pkg/name
-	decls     map[string]declRecord // key: isTest|pkg|kind|declKey
-	initSrcs  map[string][]string   // key: isTest|pkg -> sorted formatted init bodies
-	testMain  map[string]string     // key: pkg -> formatted TestMain body
-	implDecls []declRecord          // all top-level decls in built non-test .go files
-	testDecls []declRecord          // all non-Test* decls in built *_test.go files
-	allTests  []test                // all built Test* funcs in this dir
+	tests       map[string]test       // key: file/pkg/name
+	decls       map[string]declRecord // key: isTest|pkg|kind|declKey
+	initSrcs    map[string][]string   // key: isTest|pkg -> formatted init bodies
+	implImports []string              // sorted formatted import specs in built non-test .go files
+	testMain    map[string]string     // key: pkg -> formatted TestMain body
+	implDecls   []declRecord          // all top-level decls in built non-test .go files
+	testDecls   []declRecord          // all non-Test* decls in built *_test.go files
+	allTests    []test                // all built Test* funcs in this dir
+}
+
+// isPureZeroOrNilExpr reports whether expr is a side-effect-free compile-time
+// zero/nil assertion value such as (*T)(nil), T{}, &T{}, or nil.
+func isPureZeroOrNilExpr(expr ast.Expr) bool {
+	switch e := expr.(type) {
+	case *ast.Ident:
+		return e.Name == "nil"
+	case *ast.CompositeLit:
+		return len(e.Elts) == 0
+	case *ast.UnaryExpr:
+		if e.Op == token.AND {
+			lit, ok := e.X.(*ast.CompositeLit)
+			return ok && len(lit.Elts) == 0
+		}
+		return false
+	case *ast.CallExpr:
+		// Pointer type conversion (*T)(nil) cannot be a function call in Go syntax.
+		if len(e.Args) != 1 || e.Ellipsis.IsValid() {
+			return false
+		}
+		arg, ok := e.Args[0].(*ast.Ident)
+		if !ok || arg.Name != "nil" {
+			return false
+		}
+		paren, ok := e.Fun.(*ast.ParenExpr)
+		if !ok {
+			return false
+		}
+		_, isPtr := paren.X.(*ast.StarExpr)
+		return isPtr
+	default:
+		return false
+	}
+}
+
+// isCompileTimeBlankVar reports whether a package-level blank var spec is a
+// pure compile-time assertion (for example `var _ Handler = (*T)(nil)`) with
+// no runtime initialization side effects.
+func isCompileTimeBlankVar(spec *ast.ValueSpec) bool {
+	if len(spec.Names) == 0 {
+		return true
+	}
+	for _, n := range spec.Names {
+		if n.Name != "_" {
+			return false
+		}
+	}
+	if len(spec.Values) == 0 {
+		return true
+	}
+	for _, v := range spec.Values {
+		if !isPureZeroOrNilExpr(v) {
+			return false
+		}
+	}
+	return true
 }
 
 func git(args ...string) ([]byte, error) {
@@ -351,20 +409,27 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				snap.decls[sideTag+"|"+pkgName+"|func|"+declKey] = rec
 			case *ast.GenDecl:
 				if d.Tok == token.IMPORT {
-					// Blank imports run the imported package's initialization even
-					// when no declaration in this package changes. Preserve them in
-					// the init snapshot so consumers of this package are rechecked.
 					for _, spec := range d.Specs {
 						imp, ok := spec.(*ast.ImportSpec)
-						if !ok || imp.Name == nil || imp.Name.Name != "_" {
+						if !ok {
 							continue
 						}
 						formatted, err := formatAST(fset, imp)
 						if err != nil {
 							return nil, err
 						}
-						key := sideTag + "|" + pkgName
-						snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+						if !isTestFile {
+							// Track non-test import bindings so changing an import path
+							// or alias counts as a semantic impl change without flooding
+							// intra-package init_impact.
+							snap.implImports = append(snap.implImports, pkgName+"|"+formatted)
+						}
+						// Blank imports run the imported package's initialization even
+						// when no declaration in this package changes.
+						if imp.Name != nil && imp.Name.Name == "_" {
+							key := sideTag + "|" + pkgName
+							snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+						}
 					}
 					continue
 				}
@@ -437,10 +502,10 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						}
 						for _, name := range s.Names {
 							if name.Name == "_" {
-								// A package-level blank var initializer still runs at
-								// initialization time. It can change package behavior
-								// without adding a named declaration to the snapshot.
-								if d.Tok == token.VAR {
+								// Record runtime blank-var initializers (e.g. `var _ = side.Init()`)
+								// while skipping compile-time interface assertions like
+								// `var _ Handler = (*T)(nil)` that have no runtime effect.
+								if d.Tok == token.VAR && !isCompileTimeBlankVar(s) {
 									key := sideTag + "|" + pkgName
 									snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
 								}
@@ -467,6 +532,7 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 			}
 		}
 	}
+	sort.Strings(snap.implImports)
 	return snap, nil
 }
 
@@ -528,6 +594,9 @@ func fileInHeavyTree(file string, spec heavyTreeSpec) bool {
 }
 
 func dirHasImplChange(baseSnap, headSnap *dirSnapshot) bool {
+	if !slicesEqual(baseSnap.implImports, headSnap.implImports) {
+		return true
+	}
 	for key, srcs := range headSnap.initSrcs {
 		if !strings.HasPrefix(key, "impl|") {
 			continue
@@ -685,6 +754,11 @@ func selectNearCeilingConsumers(
 			if dir != "." {
 				selfImport = modPath + "/" + dir
 			}
+			// Deliberately inspect only the defining *_test.go file's direct
+			// imports rather than the consumer package's full transitive closure
+			// (which for integration packages like internal/mcp spans 100+ local
+			// packages and would run slow tests on unrelated PRs). Indirect
+			// slowdowns remain covered by the per-main-push 180s early warning.
 			importsChanged := false
 			for _, imp := range parsed.Imports {
 				impPath, err := strconv.Unquote(imp.Path.Value)

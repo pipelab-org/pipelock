@@ -436,12 +436,12 @@ def main() -> int:
     else:
         results = parse_events(sys.stdin)
         print_summary(results, label=args.label, top=args.top, top_tests=args.top_tests)
-    if has_failed_packages(results) and not args.allow_failed_packages:
-        return 1
     if args.warn_test_seconds > 0:
         nearing = tests_nearing_ceiling(results, args.warn_test_seconds, args.max_test_seconds)
         if nearing:
             report_tests_nearing_ceiling(nearing, args.warn_test_seconds, args.max_test_seconds)
+    if has_failed_packages(results) and not args.allow_failed_packages:
+        return 1
     if args.max_test_seconds > 0:
         over = tests_over_ceiling(results, args.max_test_seconds)
         if over:

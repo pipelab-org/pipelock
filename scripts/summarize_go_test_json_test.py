@@ -594,6 +594,14 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
                 with mock.patch.object(sys, "stderr", io.StringIO()):
                     self._run_main(["--warn-test-seconds", bad], self._ceiling_stream(1.0))
 
+    def test_warn_test_seconds_still_emits_on_failed_packages_preserving_exit_one(self):
+        status, out = self._run_main(
+            ["--max-test-seconds", "300", "--warn-test-seconds", "180"],
+            self._ceiling_stream(210.0, package_action="fail"),
+        )
+        self.assertEqual(status, 1)
+        self.assertIn("::warning title=Test nearing its time ceiling::example.com/pkg TestSlow", out)
+
     def test_main_allows_failed_packages_when_requested(self):
         lines = json.dumps(
             {"Action": "fail", "Package": "example.com/pkg", "Elapsed": 1}

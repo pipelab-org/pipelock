@@ -1699,6 +1699,7 @@ def measure_changed_tests(
         base_overrides: dict = {"trees": {}, "packages": {}}
         head_results: dict[str, dict] = {}
         head_stream_of: dict[str, Path] = {}
+        partial_head_streams: list[Path] = []
         base_streams: list[Path] = []
         measured: list[str] = []
         skipped: list[str] = []
@@ -1724,6 +1725,8 @@ def measure_changed_tests(
                 # package that keeps its recorded weight.
                 if measurement_recorded_failure(stream):
                     raise ValueError(f"changed-test race run failed: {package}; inspect {stream}") from None
+                if not base_side and stream.exists():
+                    partial_head_streams.append(stream)
                 raise
             if base_side:
                 base_seconds += clock() - pair_started
@@ -1880,8 +1883,12 @@ def measure_changed_tests(
             budget_status = check_budget(
                 tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
             )
+        ceiling_lines = json_out.read_text(encoding="utf-8").splitlines()
+        for partial in partial_head_streams:
+            if partial.exists():
+                ceiling_lines.extend(partial.read_text(encoding="utf-8").splitlines())
         head_ceiling_status = _check_race_test_ceilings(
-            json_out.read_text(encoding="utf-8").splitlines(),
+            ceiling_lines,
             max_test_seconds=max_test_seconds,
             warn_test_seconds=warn_test_seconds,
         )

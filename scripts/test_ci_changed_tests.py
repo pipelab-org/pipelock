@@ -2205,6 +2205,124 @@ class ImpactedTestsTest(unittest.TestCase):
                     [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
                 )
 
+    def test_compile_time_blank_var_assertion_does_not_flood_init_or_consumers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/lib/lib.go": (
+                    "package lib\ntype I interface{ F() int }\ntype T struct{}\nfunc (*T) F() int { return 1 }\n"
+                ),
+                "internal/lib/lib_test.go": (
+                    "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
+                ),
+                "internal/mcp/consumer_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n"
+                    "\t\"example.test/fixture/internal/lib\"\n)\n"
+                    "func TestSlowConsumer(t *testing.T) { var x lib.T; _ = x.F() }\n"
+                ),
+            })
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var _ I = (*T)(nil)\nfunc (*T) F() int { return 1 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "add compile-time interface check")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(selected["direct"], [])
+            self.assertEqual(selected["impacted"], [])
+
+    def test_named_import_retargeting_triggers_near_ceiling_without_init_flood(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/v1/b.go": "package backend\nfunc F() int { return 1 }\n",
+                "internal/v2/b.go": "package backend\nfunc F() int { return 2 }\n",
+                "internal/lib/lib.go": (
+                    "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
+                    "func F() int { return backend.F() }\n"
+                ),
+                "internal/lib/lib_test.go": (
+                    "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
+                ),
+                "internal/mcp/consumer_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n"
+                    "\t\"example.test/fixture/internal/lib\"\n)\n"
+                    "func TestSlowConsumer(t *testing.T) { _ = lib.F() }\n"
+                ),
+            })
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
+                "func F() int { return backend.F() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "retarget named import")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"]],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+    def test_deadline_killed_partial_head_stream_still_enforces_per_test_ceiling(self):
+        pkg = "example.test/internal/mcp"
+        direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestOver", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestStillRunning", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestOver": 100.0, "TestStillRunning": 10.0}},
+            "names": {tree: (["TestOver", "TestStillRunning"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestOver", "TestStillRunning"]}
+
+        def run_partial_then_timeout(command, stream, root, remaining):
+            # TestOver completes over 300s before the package hits the shared deadline.
+            for event in (
+                {"Action": "run", "Test": "TestOver"},
+                {"Action": "pass", "Test": "TestOver", "Elapsed": 325.0},
+                {"Action": "run", "Test": "TestStillRunning"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "partial-summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_partial_then_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("over test ceiling", summary_file.read_text(encoding="utf-8"))
+
     def test_measure_and_impacted_enforce_per_test_ceiling_and_early_warning(self):
         # Impacted test over 300s fails closed; 210s warns and passes.
         resolved = {"example.test/internal/mcp": ["TestSlowConsumer"]}
