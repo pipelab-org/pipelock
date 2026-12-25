@@ -53,7 +53,6 @@ import sys
 import tempfile
 import time
 from contextlib import contextmanager
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 
@@ -1199,6 +1198,10 @@ def measurement_base(base: str):
 class MeasurementDeadline(ValueError):
     """A package's measurement was still running when the shared deadline hit."""
 
+    def __init__(self, message: str, *, elapsed: float | None = None) -> None:
+        super().__init__(message)
+        self.elapsed = elapsed
+
 
 def measurement_recorded_failure(path: Path) -> bool:
     """Whether a deadline-killed run already recorded a test or package failure.
@@ -1227,13 +1230,17 @@ def measurement_recorded_failure(path: Path) -> bool:
 
 def run_measurement(command: list[str], stream, root: Path, remaining: float) -> int:
     """Bound compilation as well as tests, and reap descendants on timeout."""
+    started = time.monotonic()
     with subprocess.Popen(command, stdout=stream, cwd=root, start_new_session=True) as process:
         try:
             return process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
-            raise MeasurementDeadline("changed-test measurement timeout") from None
+            raise MeasurementDeadline(
+                "changed-test measurement timeout",
+                elapsed=max(0.0, time.monotonic() - started),
+            ) from None
         except BaseException:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
@@ -1242,7 +1249,7 @@ def run_measurement(command: list[str], stream, root: Path, remaining: float) ->
 
 def measured_selection(
     selected: dict[str, list[str]], whole: list[str], tags: str, path: Path,
-    root: Path, remaining_seconds,
+    root: Path, remaining_seconds, *, clock=time.monotonic,
 ) -> dict:
     if __package__:
         from .ci_test_durations import load_durations, partial_overrides, selection_path, tree_for_package
@@ -1266,7 +1273,14 @@ def measured_selection(
                 command.append("-run=" + exact_names_regex(names))
             command.append(package)
             print(f"Measuring {root}: " + shlex.join(command), flush=True)
-            if run_measurement(command, stream, root, remaining):
+            proc_started = clock()
+            try:
+                exit_code = run_measurement(command, stream, root, remaining)
+            except MeasurementDeadline as exc:
+                if exc.elapsed is None:
+                    exc.elapsed = max(0.0, clock() - proc_started)
+                raise
+            if exit_code:
                 raise ValueError(f"changed-test race run failed: {package}; inspect {path}")
     selection_path(path).write_text(
         json.dumps({"selected": selected, "whole": whole, "skipped": []}, indent=2, sort_keys=True) + "\n",
@@ -1413,132 +1427,12 @@ def write_changed_race_summary(
         stream.write("\n".join(lines) + "\n")
 
 
-def _parse_go_test_time(raw: object) -> datetime | None:
-    if not isinstance(raw, str) or not raw:
-        return None
-    normalized = re.sub(r"(\.\d{6})\d+", r"\1", raw.strip())
-    if normalized.endswith("Z"):
-        normalized = normalized[:-1] + "+00:00"
-    try:
-        parsed = datetime.fromisoformat(normalized)
-    except ValueError:
-        return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
-
-
-def _unfinished_top_level_test_durations(
-    lines,
-    *,
-    kill_elapsed: float | None = None,
-    started_utc: datetime | None = None,
-    killed_utc: datetime | None = None,
-) -> list[tuple[str, str, float]]:
-    """Estimate active runtime for top-level tests still running when killed by deadline."""
-    if __package__:
-        from .summarize_go_test_json import normalize_elapsed
-    else:
-        from summarize_go_test_json import normalize_elapsed
-
-    started_tests: set[tuple[str, str]] = set()
-    active_start: dict[tuple[str, str], datetime | None] = {}
-    active_accum: dict[tuple[str, str], float] = {}
-    paused: set[tuple[str, str]] = set()
-    completed_elapsed: dict[str, float] = {}
-    latest_time: dict[str, datetime] = {}
-
-    for raw_line in lines:
-        try:
-            event = json.loads(raw_line)
-        except json.JSONDecodeError:
-            continue
-        if not isinstance(event, dict):
-            continue
-        pkg = event.get("Package")
-        if not isinstance(pkg, str) or not pkg:
-            continue
-        ts = _parse_go_test_time(event.get("Time"))
-        if ts is not None and (pkg not in latest_time or ts > latest_time[pkg]):
-            latest_time[pkg] = ts
-        test = event.get("Test")
-        if not isinstance(test, str) or not test:
-            continue
-        action = event.get("Action")
-        if "/" in test:
-            # Go stops a top-level test's own timer before releasing parallel
-            # subtests (`=== CONT Parent/child`), so waiting on parallel
-            # children is excluded from the parent's Elapsed attribution.
-            if action == "cont":
-                parent_key = (pkg, test.split("/", 1)[0])
-                if parent_key in started_tests and parent_key not in paused:
-                    start_ts = active_start.pop(parent_key, None)
-                    if start_ts is not None and ts is not None:
-                        active_accum[parent_key] = active_accum.get(parent_key, 0.0) + max(
-                            0.0, (ts - start_ts).total_seconds()
-                        )
-                    paused.add(parent_key)
-            continue
-        key = (pkg, test)
-        if action == "run":
-            if key not in started_tests:
-                started_tests.add(key)
-                active_start[key] = ts
-                active_accum[key] = 0.0
-                paused.discard(key)
-        elif action == "pause" and key in started_tests:
-            start_ts = active_start.pop(key, None)
-            if start_ts is not None and ts is not None:
-                active_accum[key] = active_accum.get(key, 0.0) + max(0.0, (ts - start_ts).total_seconds())
-            paused.add(key)
-        elif action == "cont" and key in started_tests:
-            paused.discard(key)
-            active_start[key] = ts
-        elif action in {"pass", "fail", "skip"}:
-            started_tests.discard(key)
-            active_start.pop(key, None)
-            active_accum.pop(key, None)
-            paused.discard(key)
-            completed_elapsed[pkg] = completed_elapsed.get(pkg, 0.0) + normalize_elapsed(event.get("Elapsed", 0.0))
-
-    unfinished: list[tuple[str, str, float]] = []
-    skew = timedelta(seconds=5)
-    for key in sorted(started_tests):
-        pkg, test = key
-        accum = active_accum.get(key, 0.0)
-        if key in paused:
-            est = accum
-        else:
-            run_ts = active_start.get(key)
-            if run_ts is not None:
-                stream_span = max(0.0, (latest_time[pkg] - run_ts).total_seconds()) if pkg in latest_time else 0.0
-                if (
-                    started_utc is not None
-                    and killed_utc is not None
-                    and (started_utc - skew) <= run_ts <= (killed_utc + skew)
-                ):
-                    wall_span = max(0.0, (killed_utc - run_ts).total_seconds())
-                    current_span = max(stream_span, wall_span)
-                else:
-                    current_span = stream_span
-            elif kill_elapsed is not None:
-                current_span = max(0.0, kill_elapsed - completed_elapsed.get(pkg, 0.0))
-            else:
-                current_span = 0.0
-            est = accum + current_span
-        if kill_elapsed is not None:
-            est = min(kill_elapsed, est)
-        if est > 0:
-            unfinished.append((pkg, test, est))
-    return unfinished
-
-
 def _check_race_test_ceilings(
     lines,
     *,
     max_test_seconds: float = 0.0,
     warn_test_seconds: float = 0.0,
-    interrupted_streams: list[tuple[list[str], float, datetime, datetime]] | None = None,
+    interrupted_elapsed: float | None = None,
 ) -> int:
     """Check go test -json lines against per-test early-warning and hard ceilings."""
     if max_test_seconds <= 0 and warn_test_seconds <= 0:
@@ -1546,6 +1440,8 @@ def _check_race_test_ceilings(
     if __package__:
         from .summarize_go_test_json import (
             OVER_CEILING_STATUS,
+            _escape_gh_command as _escape_summary_gh_command,
+            format_duration,
             parse_events,
             report_tests_nearing_ceiling,
             report_tests_over_ceiling,
@@ -1555,6 +1451,8 @@ def _check_race_test_ceilings(
     else:
         from summarize_go_test_json import (
             OVER_CEILING_STATUS,
+            _escape_gh_command as _escape_summary_gh_command,
+            format_duration,
             parse_events,
             report_tests_nearing_ceiling,
             report_tests_over_ceiling,
@@ -1562,42 +1460,34 @@ def _check_race_test_ceilings(
             tests_over_ceiling,
         )
     results = parse_events(lines)
-    over_by_key: dict[tuple[str, str], float] = {}
-    nearing_by_key: dict[tuple[str, str], float] = {}
-    if max_test_seconds > 0:
-        for pkg, test, elapsed in tests_over_ceiling(results, max_test_seconds):
-            over_by_key[(pkg, test)] = max(over_by_key.get((pkg, test), 0.0), elapsed)
     if warn_test_seconds > 0:
-        for pkg, test, elapsed in tests_nearing_ceiling(results, warn_test_seconds, max_test_seconds):
-            nearing_by_key[(pkg, test)] = max(nearing_by_key.get((pkg, test), 0.0), elapsed)
-    for stream_lines, kill_elapsed, started_utc, killed_utc in interrupted_streams or ():
-        for pkg, test, est in _unfinished_top_level_test_durations(
-            stream_lines,
-            kill_elapsed=kill_elapsed,
-            started_utc=started_utc,
-            killed_utc=killed_utc,
-        ):
-            if max_test_seconds > 0 and est > max_test_seconds:
-                over_by_key[(pkg, test)] = max(over_by_key.get((pkg, test), 0.0), est)
-                nearing_by_key.pop((pkg, test), None)
-            elif warn_test_seconds > 0 and est > warn_test_seconds and (pkg, test) not in over_by_key:
-                nearing_by_key[(pkg, test)] = max(nearing_by_key.get((pkg, test), 0.0), est)
-    if warn_test_seconds > 0 and nearing_by_key:
-        nearing = sorted(
-            ((pkg, test, elapsed) for (pkg, test), elapsed in nearing_by_key.items()),
-            key=lambda item: item[2],
-            reverse=True,
-        )
-        report_tests_nearing_ceiling(nearing, warn_test_seconds, max_test_seconds)
-    if max_test_seconds > 0 and over_by_key:
-        over = sorted(
-            ((pkg, test, elapsed) for (pkg, test), elapsed in over_by_key.items()),
-            key=lambda item: item[2],
-            reverse=True,
-        )
-        report_tests_over_ceiling(over, max_test_seconds)
-        return OVER_CEILING_STATUS
-    return 0
+        nearing = tests_nearing_ceiling(results, warn_test_seconds, max_test_seconds)
+        if nearing:
+            report_tests_nearing_ceiling(nearing, warn_test_seconds, max_test_seconds)
+    status = 0
+    if max_test_seconds > 0:
+        over = tests_over_ceiling(results, max_test_seconds)
+        if over:
+            report_tests_over_ceiling(over, max_test_seconds)
+            status = OVER_CEILING_STATUS
+        if interrupted_elapsed is not None and interrupted_elapsed > max_test_seconds:
+            unfinished = sorted(
+                (package, test)
+                for package, result in results.items()
+                for test, test_result in result.tests.items()
+                if "/" not in test and test_result.action == "run"
+            )
+            for package, test in unfinished:
+                print(
+                    f"::error title=Unfinished test killed past time ceiling::"
+                    f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
+                    f"was still unfinished when the package hit the measurement deadline after "
+                    f"{format_duration(interrupted_elapsed)}, so compliance with the "
+                    f"{format_duration(max_test_seconds)} ceiling could not be verified. Split it into "
+                    "smaller top-level tests, make it faster, or rerun if hosted runners were slow."
+                )
+                status = OVER_CEILING_STATUS
+    return status
 
 
 def run_impacted_race_tests(
@@ -1647,17 +1537,17 @@ def run_impacted_race_tests(
         command.append("-run=" + exact_names_regex(names))
         command.append(package)
         print(f"Race-checking impacted tests: {shlex.join(command)}", flush=True)
-        pkg_started = clock()
-        pkg_started_utc = datetime.now(timezone.utc)
         deadline_hit = False
         exit_code = 0
-        interrupted: tuple[float, datetime, datetime] | None = None
+        interrupted_elapsed: float | None = None
         with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log_stream:
+            pkg_started = clock()
             try:
                 exit_code = run_measurement(command, log_stream, ROOT, remaining)
-            except MeasurementDeadline:
+            except MeasurementDeadline as exc:
                 deadline_hit = True
-                interrupted = (max(0.0, clock() - pkg_started), pkg_started_utc, datetime.now(timezone.utc))
+                interrupted_elapsed = exc.elapsed if exc.elapsed is not None else max(0.0, clock() - pkg_started)
+            elapsed = clock() - pkg_started
             log_stream.seek(0)
             output = log_stream.read()
         if output:
@@ -1669,7 +1559,7 @@ def run_impacted_race_tests(
                 out_lines,
                 max_test_seconds=max_test_seconds,
                 warn_test_seconds=warn_test_seconds,
-                interrupted_streams=[(out_lines, *interrupted)] if interrupted is not None else None,
+                interrupted_elapsed=interrupted_elapsed,
             )
             if out_lines
             else 0
@@ -1683,7 +1573,6 @@ def run_impacted_race_tests(
             )
             print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
             break
-        elapsed = clock() - pkg_started
         if exit_code != 0:
             failed.append(package)
             msg = f"{package} failed under -race (exit {exit_code})"
@@ -1855,7 +1744,7 @@ def measure_changed_tests(
         base_overrides: dict = {"trees": {}, "packages": {}}
         head_results: dict[str, dict] = {}
         head_stream_of: dict[str, Path] = {}
-        partial_head_streams: list[tuple[Path, float, datetime, datetime]] = []
+        head_ceiling_status = 0
         base_streams: list[Path] = []
         measured: list[str] = []
         skipped: list[str] = []
@@ -1864,60 +1753,45 @@ def measure_changed_tests(
         base_seconds = head_seconds = 0.0
         streams = iter(range(len(selected) * 2))
 
-        def check_failed_head_stream(
-            stream: Path,
-            *,
-            interrupted: tuple[float, datetime, datetime] | None = None,
-        ) -> None:
+        def check_head_stream(stream: Path, *, interrupted_elapsed: float | None = None) -> None:
+            nonlocal head_ceiling_status
             if not stream.exists():
                 return
             stream_lines = stream.read_text(encoding="utf-8", errors="replace").splitlines()
             if not stream_lines:
                 return
-            _check_race_test_ceilings(
+            status = _check_race_test_ceilings(
                 stream_lines,
                 max_test_seconds=max_test_seconds,
                 warn_test_seconds=warn_test_seconds,
-                interrupted_streams=[(stream_lines, *interrupted)] if interrupted is not None else None,
+                interrupted_elapsed=interrupted_elapsed,
             )
+            head_ceiling_status = max(head_ceiling_status, status)
 
-        def measure(
-            package: str,
-            base_side: bool,
-            budget_remaining=None,
-            *,
-            retain_partial_on_deadline: bool = False,
-        ) -> dict:
+        def measure(package: str, base_side: bool, budget_remaining=None) -> dict:
             nonlocal base_seconds, head_seconds
             index = next(streams)
             stream = json_out.with_suffix(f".{'base' if base_side else 'head'}.{index}.json")
             names = base_selected[package] if base_side else selected[package]
             pair_started = clock()
-            pair_started_utc = datetime.now(timezone.utc)
             try:
                 result = measured_selection(
                     {package: names}, [package] if package in whole else [], tags, stream,
                     base_root if base_side else ROOT, budget_remaining or remaining_seconds,
+                    clock=clock,
                 )
-            except MeasurementDeadline:
-                kill_elapsed = max(0.0, clock() - pair_started)
-                killed_utc = datetime.now(timezone.utc)
+            except MeasurementDeadline as exc:
+                if not base_side:
+                    check_head_stream(stream, interrupted_elapsed=exc.elapsed)
                 # A fail event already flushed has no exit code after the kill.
                 # That is a failed measurement on either side, not an unmeasured
                 # package that keeps its recorded weight.
                 if measurement_recorded_failure(stream):
-                    if not base_side:
-                        check_failed_head_stream(stream, interrupted=(kill_elapsed, pair_started_utc, killed_utc))
                     raise ValueError(f"changed-test race run failed: {package}; inspect {stream}") from None
-                if not base_side and stream.exists():
-                    if retain_partial_on_deadline:
-                        partial_head_streams.append((stream, kill_elapsed, pair_started_utc, killed_utc))
-                    else:
-                        check_failed_head_stream(stream, interrupted=(kill_elapsed, pair_started_utc, killed_utc))
                 raise
             except ValueError:
                 if not base_side:
-                    check_failed_head_stream(stream)
+                    check_head_stream(stream)
                 raise
             if base_side:
                 base_seconds += clock() - pair_started
@@ -1927,6 +1801,7 @@ def measure_changed_tests(
                 head_seconds += clock() - pair_started
                 head_stream_of[package] = stream
                 measured.append(package)
+                check_head_stream(stream)
             return result
 
         def keep_skipped_records(sides: tuple[dict, ...], unmeasured: dict[str, list[str]]) -> None:
@@ -1964,12 +1839,7 @@ def measure_changed_tests(
             # start, so it keeps its recorded weight the same way. A failing
             # test is not a deadline and still fails the gate.
             try:
-                head_results[package] = measure(
-                    package,
-                    base_side=False,
-                    budget_remaining=reserved_remaining,
-                    retain_partial_on_deadline=True,
-                )
+                head_results[package] = measure(package, base_side=False, budget_remaining=reserved_remaining)
             except MeasurementDeadline:
                 skipped.append(package)
         head_only: dict = {"trees": {}, "packages": {}}
@@ -2079,19 +1949,6 @@ def measure_changed_tests(
             budget_status = check_budget(
                 tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
             )
-        ceiling_lines = json_out.read_text(encoding="utf-8", errors="replace").splitlines()
-        interrupted_streams: list[tuple[list[str], float, datetime, datetime]] = []
-        for partial, kill_elapsed, started_utc, killed_utc in partial_head_streams:
-            if partial.exists():
-                partial_lines = partial.read_text(encoding="utf-8", errors="replace").splitlines()
-                ceiling_lines.extend(partial_lines)
-                interrupted_streams.append((partial_lines, kill_elapsed, started_utc, killed_utc))
-        head_ceiling_status = _check_race_test_ceilings(
-            ceiling_lines,
-            max_test_seconds=max_test_seconds,
-            warn_test_seconds=warn_test_seconds,
-            interrupted_streams=interrupted_streams,
-        )
         direct_issues: list[str] = []
         if budget_status != 0:
             direct_issues.append("over budget")
