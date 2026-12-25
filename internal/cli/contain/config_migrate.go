@@ -1326,7 +1326,10 @@ func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMod
 		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
 			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: path, dir: true, unchanged: true})
 		}
-		return ctx.env.chmod(path, mode)
+		if err := ctx.env.chmod(path, mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", path, err)
+		}
+		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %s: %w", path, err)
 	}
