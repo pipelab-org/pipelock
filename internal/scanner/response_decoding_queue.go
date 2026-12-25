@@ -35,6 +35,9 @@ type storedInjectionView struct {
 	lineage   int
 	nesting   injectionNesting
 	nestReady bool
+	// discount is what the walk left out of its work when it admitted the view,
+	// expecting to have most of it decoded already.
+	discount int
 }
 
 type injectionDecodeEdit struct {

@@ -241,6 +241,7 @@ type responseChunkMemo struct {
 	steps  []responseChunkStep // by chunk
 	bytes  int
 	exact  map[responseExactKey]*responseExactSteps
+	places int             // the length of all exact steps together
 	parts  []responseChunk // scratch
 }
 
@@ -312,6 +313,8 @@ const (
 	responseChunkMax      = 8192
 	responseChunkCost     = 512 // its place in the maps, for a few entries
 	responseChunkMemoSize = 6 << 20
+	// responseExactPlaces bounds the exact steps of all entries, 3 MiB of them.
+	responseExactPlaces = 1 << 18
 )
 
 // responseChunkEnd returns where the first chunk of text ends. A chunk ends
@@ -456,8 +459,13 @@ func (w *responseScreenWork) exactChunk(walk *responseScreenLaneWalk, chunk resp
 		clear(known.steps)
 		known.states = walk.states
 	}
-	if missing := len(memo.steps) - len(known.steps); missing > 0 {
+	if missing := len(memo.steps) - len(known.steps); missing > 0 && missing <= responseExactPlaces-memo.places {
 		known.steps = append(known.steps, make([]responseExactStep, missing)...)
+		memo.places += missing
+	}
+	if int(chunk.id) >= len(known.steps) {
+		w.read += len(chunk.text)
+		return walk.normalized(chunk.text, key.spaced)
 	}
 	step := &known.steps[chunk.id]
 	if step.known && step.from == walk.row {

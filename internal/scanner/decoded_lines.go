@@ -28,6 +28,7 @@ import (
 type lineDecodes struct {
 	passages map[string]*decodedPassage
 	views    int // large views expanded so far
+	read     int // bytes of the passages decoded so far
 	bytes    int
 	off      bool
 }
@@ -39,7 +40,9 @@ const (
 	// decodedPassageMin keeps the bookkeeping small beside the decoding.
 	decodedPassageMin  = 256
 	decodedPassageCost = 512 // its place in the map, for a few runs
-	lineDecodesSize    = 6 << 20
+	// lineDecodesSize holds what a conversation of 800 KB with escapes all over
+	// takes. Once it is used up, every later view is decoded in full.
+	lineDecodesSize = 12 << 20
 	// passageLineReach is how far a cut looks for the end of the last field.
 	passageLineReach = 16
 )
@@ -171,6 +174,7 @@ func (d *lineDecodes) split(text string) *decodedLines {
 				return nil
 			}
 			d.bytes += passage.size()
+			d.read += end
 			if d.passages == nil {
 				d.passages = make(map[string]*decodedPassage)
 			}

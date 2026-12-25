@@ -515,6 +515,10 @@ func (w *injectionWalk) reclaimNestingCache(needed int) {
 // When the visitor stops early, remainingPending reports whether any later
 // non-duplicate child would have counted as incomplete.
 func (w *injectionWalk) expandParent(ctx context.Context, head int, extended bool) (stopped, remainingPending bool) {
+	if w.overWork() {
+		w.incomplete = true
+		return false, false
+	}
 	parent := w.queue.decodeView(head)
 	w.compression.ctx = ctx
 	if len(parent.text) > maxDecodeTotalBytes {
@@ -535,9 +539,14 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	// reader gets the live context during expansion.
 	options := responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true,
-		compression: &w.compression, workSpent: w.expanded, usedSlots: len(w.queue.views),
-		lines: w.lines.of(parent.text),
+		compression: &w.compression, usedSlots: len(w.queue.views),
+		lines: w.passagesOf(head, parent.text),
 	}
+	if w.overWork() {
+		w.incomplete = true
+		return false, false
+	}
+	options.workSpent = w.expanded
 	if w.empty != nil {
 		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
 	}
@@ -589,6 +598,30 @@ func (w *injectionWalk) viewWork(size, fresh int) int {
 		return size
 	}
 	return min(size, fresh+size/injectionSharedWork)
+}
+
+// passagesOf returns the passages of a view about to be decoded, or nil. The view
+// was admitted at a discount. If the walk has to decode more of it than that
+// allowed for, because it remembers no passages yet or has no more room for them,
+// or because they end elsewhere than the stored parts, it counts for that much.
+func (w *injectionWalk) passagesOf(head int, text string) *decodedLines {
+	before := w.lines.read
+	lines := w.lines.of(text)
+	read := w.lines.read - before
+	if lines == nil {
+		read = len(text)
+	}
+	stored := &w.queue.views[head]
+	if more := min(stored.discount, read-(len(text)-stored.discount)); more > 0 {
+		stored.discount -= more
+		w.expanded += more
+	}
+	return lines
+}
+
+// overWork reports that the views admitted took more work than the walk may do.
+func (w *injectionWalk) overWork() bool {
+	return w.outbound && w.expanded > w.workLimit
 }
 
 // admit adds one decoded view and visits it. It reports false when the
@@ -741,11 +774,12 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	view = view.childOf(parent)
 	view.charged = charge
 	stored.lineage = head
-	queue.add(stored, view, digest)
 	if charge {
+		stored.discount = len(view.text) - work
 		*used += cost
 		w.expanded += work
 	}
+	queue.add(stored, view, digest)
 	if nested {
 		w.cachePendingNesting(parentNest)
 		w.cacheNesting(len(queue.views)-1, nesting)

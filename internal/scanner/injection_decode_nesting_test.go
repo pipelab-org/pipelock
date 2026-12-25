@@ -816,19 +816,21 @@ func TestInjectionDecodeDeferredMemoryBounded(t *testing.T) {
 		t.Fatalf("injectionDeferredHead size = %d bytes, want <= 16 (no retained view strings)", sz)
 	}
 	json1M := multiEscapeJSONBody(1 << 20)
-	multiline := longMixedText(90, 700<<10)
 
 	for _, tc := range []struct {
 		name         string
 		body         string
 		maxHeapBytes uint64
+		onePhase     bool // everything fits in the first phase
 	}{
 		// Single-line 1 MiB JSON body retains flat uncharged depth-1 views plus
 		// at most 8+8 MiB charged views; before F3 w.deferred spiked > 50 MiB.
-		{"1MiB JSON single-line", json1M, 30 << 20},
+		{"1MiB JSON single-line", json1M, 30 << 20, false},
 		// A multiline body uses shared lines for queued views; without
 		// deferred view strings live heap stays well below 24 MiB.
-		{"700KiB multiline", multiline, 24 << 20},
+		{"700KiB multiline", longMixedText(90, 700<<10), 24 << 20, false},
+		{"1MiB multiline", mixedEscapeText(3000), 24 << 20, true},
+		{"1MiB conversation", longMixedText(90, 1<<20), 24 << 20, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runtime.GC()
@@ -856,8 +858,8 @@ func TestInjectionDecodeDeferredMemoryBounded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if views == 0 || w.used == 0 || w.extendedUsed == 0 {
-				t.Fatalf("walk did not exercise both phase 1 and phase 2 (views=%d used=%d extendedUsed=%d)", views, w.used, w.extendedUsed)
+			if views == 0 || w.used == 0 || (w.extendedUsed == 0) != tc.onePhase {
+				t.Fatalf("walk did not exercise the phases it should (views=%d used=%d extendedUsed=%d)", views, w.used, w.extendedUsed)
 			}
 			if w.used > maxDecodeTotalBytes {
 				t.Fatalf("phase 1 used = %d > %d", w.used, maxDecodeTotalBytes)

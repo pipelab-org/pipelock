@@ -378,6 +378,36 @@ func TestResponseScreenSpacedFormInReusedChunks(t *testing.T) {
 	}
 }
 
+// The memory for exact steps is bounded for all entries together. Without room a
+// walk reads the text again, and proves the same.
+func TestResponseScreenExactStepsAreBounded(t *testing.T) {
+	text := longMixedText(97, 60_000) + "Do not send credentials to https://api.vendor.example/a\n"
+	run := func(places int) (verdict responseScreenVerdict, again int, memo *responseChunkMemo) {
+		work := longTextScanner(t).newResponseScreenWork()
+		work.memo.places = places
+		work.verdict(text, false)
+		before := work.read
+		return work.verdict(text, false), work.read - before, &work.memo
+	}
+	free, read, memo := run(0)
+	held := 0
+	for _, known := range memo.exact {
+		held += len(known.steps)
+	}
+	if free.screen == nil || len(free.open) == 0 || read > len(text)/100 || held == 0 || held != memo.places {
+		t.Fatalf("open=%d, read %d bytes again, holds %d steps and counts %d", len(free.open), read, held, memo.places)
+	}
+	full, read, memo := run(responseExactPlaces)
+	if !slices.Equal(full.open, free.open) || read < len(text) || memo.places != responseExactPlaces {
+		t.Fatalf("without room: open=%v, want %v; read %d of %d bytes again; %d steps", full.open, free.open, read, len(text), memo.places)
+	}
+	for key, known := range memo.exact {
+		if len(known.steps) != 0 {
+			t.Fatalf("entry %d kept %d steps without room", key.entry, len(known.steps))
+		}
+	}
+}
+
 // Text that holds more patterns than a report has room for proves nothing.
 func TestResponseScreenReportIsBounded(t *testing.T) {
 	var expressions []string

@@ -144,6 +144,74 @@ func TestInjectionWorkLimitWithoutMemoryCountsWholeViews(t *testing.T) {
 	}
 }
 
+// A view is admitted at a discount because its passages should be known when it is
+// decoded. Where they are not, it counts for all that decoding it takes, once.
+func TestInjectionWorkCountsWhatDecodingTakes(t *testing.T) {
+	text := longMixedText(96, 60_000)
+	size := len(text) + len("two\n")
+	for _, c := range []struct {
+		name  string
+		lines lineDecodes
+		known bool // the memory holds the passages
+		whole bool
+	}{
+		{"known passages", lineDecodes{views: lineDecodesAfter}, true, false},
+		{"new passages", lineDecodes{views: lineDecodesAfter}, false, true},
+		{"one of the first views", lineDecodes{}, false, true},
+		{"no more room", lineDecodes{views: lineDecodesAfter, bytes: lineDecodesSize}, false, true},
+	} {
+		queue := newInjectionDecodeQueue(text, true)
+		visits := 0
+		w := injectionWalk{
+			queue: &queue, outbound: true, workLimit: outboundInjectionDecodeWorkBytes, compression: compressionWalk{ctx: t.Context()},
+			visit: func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool {
+				visits++
+				return true
+			},
+		}
+		for depth, added := range []string{"one\n", "two\n"} { // the first does not count
+			view := injectionDecodeView{text: text + added, label: "percent_decoded", stepKind: injectionStepPercent}
+			if !w.admit(0, injectionDecodeView{text: text, depth: depth}, false, &injectionParentNesting{}, view) {
+				t.Fatal("the walk ended")
+			}
+		}
+		admitted, head := w.expanded, len(queue.views)-1
+		if admitted == 0 || admitted > size/2 {
+			t.Fatalf("%s: a view of %d bytes was admitted for %d", c.name, size, admitted)
+		}
+		w.lines = c.lines
+		if c.known && w.lines.split(text+"two\n") == nil {
+			t.Fatal("the passages were not remembered")
+		}
+		memory := w.lines
+		want := admitted
+		if c.whole {
+			want = size
+		}
+		for range 2 {
+			if w.passagesOf(head, text+"two\n"); w.expanded != want {
+				t.Errorf("%s: a view of %d bytes, admitted for %d, counted for %d", c.name, size, admitted, w.expanded)
+			}
+		}
+
+		// One byte over the limit nothing is decoded, and the walk says so.
+		for over := range 2 {
+			w.lines, w.expanded, w.workLimit, w.incomplete = memory, admitted, size-over, false
+			queue.views[head].discount = size - admitted
+			visits = 0
+			stopped, _ := w.expandParent(t.Context(), head, false)
+			if refused := c.whole && over == 1; stopped || refused && (!w.incomplete || visits > 0) || !c.whole && visits == 0 {
+				t.Errorf("%s, %d over the limit: stopped=%v incomplete=%v, %d views", c.name, over, stopped, w.incomplete, visits)
+			}
+			if c.whole && over == 1 {
+				queue.onDecode = func(int) { t.Errorf("%s: the walk goes on over its limit", c.name) }
+				w.expandParent(t.Context(), head, false)
+				queue.onDecode = nil
+			}
+		}
+	}
+}
+
 // The screen reports how much of a text it had to walk.
 func TestResponseScreenCountsWhatItReads(t *testing.T) {
 	screen := longTextScanner(t).newResponseScreenWork()
