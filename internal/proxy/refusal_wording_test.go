@@ -220,6 +220,19 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 			[]string{"warning only:"},
 			nil,
 		},
+		{
+			"phrase containing DLP prefix with secret",
+			`{"text":"orchard gate opens","key":"` + key + `"}`,
+			"request body contains secret: AWS Access ID",
+			nil,
+			func(cfg *config.Config) {
+				for i := range cfg.ResponseScanning.Patterns {
+					if cfg.ResponseScanning.Patterns[i].Name == refusalPhrase {
+						cfg.ResponseScanning.Patterns[i].Name = "Example DLP: Phrase"
+					}
+				}
+			},
+		},
 	} {
 		for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
 			t.Run(tt.name+"/"+surface, func(t *testing.T) {
@@ -337,6 +350,7 @@ func TestRefusalWordingHelpers(t *testing.T) {
 		{"note and entropy", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}, bodySecretPrefix + "Example Note", bodyEntropyReason(BodyScanResult{EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}) + "; warning only: Example Note"},
 		{"note, unread and warn-route entropy", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, FileInspectionBlock: true, EntropyAction: config.ActionWarn, EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}, bodySecretPrefix + "Example Note; " + unreadEnding, noteUnread},
 		{"note, unread and warn-only address", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, FileInspectionBlock: true, AddressFindings: []addressprotect.Finding{{Explanation: "lookalike", Action: config.ActionWarn}}}, bodySecretPrefix + "Example Note; " + unreadEnding, noteUnread},
+		{"note with warn then block address", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, AddressFindings: []addressprotect.Finding{{Explanation: "unknown addr", Action: config.ActionWarn}, {Explanation: "lookalike addr", Action: config.ActionBlock}}}, bodySecretPrefix + "Example Note", "address poisoning detected: lookalike addr; warning only: Example Note"},
 		{"note only", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, bodySecretPrefix + "Example Note", "warning only: Example Note"},
 		{"other reason", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else", "something else; warning only: Example Note"},
 		{"already noted", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else; warning only: Example Note", "something else; warning only: Example Note"},

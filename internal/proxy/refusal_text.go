@@ -7,7 +7,6 @@ import (
 	"slices"
 	"strings"
 
-	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -52,7 +51,8 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 			case r.injectionEnforces(cfg):
 				cause = "request body contains prompt injection: " + strings.Join(responseMatchNames(r.InjectionMatches), ", ") + rest
 			case r.addressEnforces():
-				cause = "address poisoning detected: " + r.AddressFindings[0].Explanation + rest
+				explanation, _ := r.enforcingAddressExplanation()
+				cause = "address poisoning detected: " + explanation + rest
 			case r.entropyEnforces(cfg):
 				cause = bodyEntropyReason(r) + rest
 			}
@@ -66,7 +66,7 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 				return (scanner.TextDLPMatch{PatternName: name}).IsInspectionLimit()
 			})
 		}
-		if len(appendedSecrets) > 0 && !strings.Contains(reason, bodySecretPrefix) && !strings.Contains(reason, reverseBodySecretPrefix) {
+		if len(appendedSecrets) > 0 && !hasBodySecretClause(reason) {
 			reason = appendReasonNote(reason, bodySecretPrefix+strings.Join(appendedSecrets, ", "))
 		}
 		if len(warning) > 0 && !strings.Contains(reason, scanner.RefusalWarningNote) {
@@ -74,6 +74,17 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 		}
 	}
 	return reason
+}
+
+// hasBodySecretClause reports whether reason already contains a DLP secret
+// clause at the start or after a "; " separator.
+func hasBodySecretClause(reason string) bool {
+	for _, prefix := range []string{bodySecretPrefix, reverseBodySecretPrefix} {
+		if strings.HasPrefix(reason, prefix) || strings.Contains(reason, "; "+prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // enforcingDLPNames lists the patterns a reader should treat as what stopped
@@ -103,24 +114,34 @@ func (r BodyScanResult) hasNonDLPBlockingCause(cfg *config.Config) bool {
 
 // injectionEnforces reports whether prompt-injection matches enforce a block.
 func (r BodyScanResult) injectionEnforces(cfg *config.Config) bool {
-	if len(r.InjectionMatches) == 0 {
-		return false
-	}
-	if cfg != nil {
-		return cfg.RequestBodyScanning.Action == config.ActionBlock
-	}
-	return true
+	return shouldHardBlockBodyPromptInjection(r, "", cfg)
 }
 
-// addressEnforces reports whether address-protection findings enforce a block.
+// addressEnforces reports whether any address-protection finding enforces a block.
 func (r BodyScanResult) addressEnforces() bool {
+	_, ok := r.enforcingAddressExplanation()
+	return ok
+}
+
+// enforcingAddressExplanation returns the explanation for the first blocking
+// address-protection finding, or the first finding when actions are unset.
+func (r BodyScanResult) enforcingAddressExplanation() (string, bool) {
 	if len(r.AddressFindings) == 0 {
-		return false
+		return "", false
 	}
-	if action := addressprotect.StrictestAction(r.AddressFindings); action != "" {
-		return action == config.ActionBlock
+	hasAction := false
+	for _, f := range r.AddressFindings {
+		if f.Action != "" {
+			hasAction = true
+			if f.Action == config.ActionBlock {
+				return f.Explanation, true
+			}
+		}
 	}
-	return true
+	if !hasAction {
+		return r.AddressFindings[0].Explanation, true
+	}
+	return "", false
 }
 
 // entropyEnforces reports whether the entropy finding's own policy blocks.
