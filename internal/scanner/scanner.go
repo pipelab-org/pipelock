@@ -2373,24 +2373,29 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	return Result{Allowed: true}
 }
 
-// legacyHostName reads a host that isn't valid UTF-8 the way software that
-// assumes Windows-1252 would, applies the IDNA lookup mapping, and reports the
-// result if it is an ASCII name: a superscript one becomes a digit and a soft
-// hyphen disappears. Otherwise the host names nothing. The URL standard fails to
-// parse it (WHATWG URL 3.5).
+// legacyHostName reads a one-word host that isn't valid UTF-8 the way software
+// that assumes Windows-1252 would, applies the IDNA lookup mapping, and reports
+// the result if the stray bytes left an ASCII name: a superscript one becomes a
+// digit and a soft hyphen disappears. Otherwise the host names nothing. The URL
+// standard fails to parse it (WHATWG URL 3.5).
 func legacyHostName(host string) (string, bool) {
 	text, err := charmap.Windows1252.NewDecoder().String(host)
 	if err != nil {
 		return "", false
 	}
 	name, err := legacyHostMapping.ToASCII(text)
-	if err != nil || name == "" || strings.Contains(name, "xn--") {
+	if err != nil || name == "" {
+		return "", false
+	}
+	// A new xn-- label means a stray byte became a letter such as "â". One that
+	// was already there is a name.
+	if strings.HasPrefix(name, "xn--") && !strings.Contains(strings.ToLower(text), "xn--") {
 		return "", false
 	}
 	return name, true
 }
 
-var legacyHostMapping = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false))
+var legacyHostMapping = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false), idna.CheckHyphens(false))
 
 func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate, runDNSSSRF bool, seen map[string]struct{}) Result {
 	position := c.position
@@ -2403,9 +2408,10 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate,
 		return Result{Allowed: true}
 	}
 	nestedHost := strings.ToLower(nestedParsed.Hostname())
-	// Test the parsed host: ToLower replaces bytes that aren't text. An IPv6
-	// literal reaches its address whatever its zone holds.
-	if host := nestedParsed.Hostname(); c.strayBytes && !utf8.ValidString(host) && !strings.Contains(host, ":") {
+	// Only a single word can be ignored. A dotted host was meant as a name or an
+	// address, and an IPv6 literal reaches its address whatever its zone holds.
+	// Test the parsed host: ToLower replaces bytes that aren't text.
+	if host := nestedParsed.Hostname(); c.strayBytes && !utf8.ValidString(host) && !strings.ContainsAny(host, ".:") {
 		name, ok := legacyHostName(host)
 		if !ok {
 			return Result{Allowed: true}

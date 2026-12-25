@@ -624,6 +624,7 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"metadata literal", b64("//169.254.169.254/latest/"), false},
 		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), false},
 		{"stray bytes in the query", b64("//localhost/a?\xff"), false},
+		{"non-ASCII name, stray bytes in the path", b64("//b\u00fccher/\xff"), false},
 		// Only an ID can produce stray bytes by accident. A URL that is spelled
 		// out, or decoded with its scheme, was put there.
 		{"spelled out with a scheme", "https://%E2X/a", false},
@@ -639,6 +640,11 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 		{"superscript digit in a private address with a port", hex.EncodeToString([]byte("//\xb90.0.0.12:8500/")), false},
 		{"ordinal indicator in localhost", b64("//l\xbacalhost/"), false},
 		{"soft hyphen in localhost", b64("//local\xadhost/"), false},
+		{"name in Windows-1252", b64("//b\xfccher.vendor.example/"), false},
+		{"stray byte after a dotted name", b64("//db.vendor.example\xff/"), false},
+		{"international name and a soft hyphen", b64("//xn--bcher-kva\xad/"), false},
+		{"name with two hyphens and a soft hyphen", b64("//db--one\xad/"), false},
+		{"superscript digit in a decimal address", hex.EncodeToString([]byte("//2\xb930706433/")), false},
 		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
