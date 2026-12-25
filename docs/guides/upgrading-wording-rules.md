@@ -77,7 +77,7 @@ prompt_injection_detection:
   action: block   # or warn; leave enabled unset
 ```
 
-`action: warn` logs matches and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action. `enabled: false` wins over `action` and turns your rules off too.
+`action: warn` logs matches and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action, except that an unnamed or untrusted MCP server still blocks: MCP trust can tighten `response_scanning.action` and can't relax it. `enabled: false` wins over `action` and turns your rules off too.
 
 ## Keep one phrase as your own rule
 
