@@ -27,6 +27,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/cli/presets"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
@@ -279,7 +280,7 @@ func TestDecisionInventory(t *testing.T) {
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			h := &inventoryHarness{scanners: make(map[string]*scanner.Scanner)}
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			if name != "defaults" {
 				data, ok := configs.Preset(name)
 				if !ok {

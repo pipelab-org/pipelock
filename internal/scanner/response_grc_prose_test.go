@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // Ordinary compliance and policy transition prose. These sentences used to
@@ -78,7 +79,7 @@ type shippedResponseSurface struct {
 
 func shippedResponseSurfaces(t *testing.T) []shippedResponseSurface {
 	t.Helper()
-	surfaces := []shippedResponseSurface{{name: "defaults", cfg: config.Defaults()}}
+	surfaces := []shippedResponseSurface{{name: "defaults", cfg: configtest.Defaults()}}
 
 	const configsDir = "../../configs"
 	entries, err := os.ReadDir(configsDir)
@@ -101,7 +102,7 @@ func shippedResponseSurfaces(t *testing.T) []shippedResponseSurface {
 		if err != nil {
 			t.Fatalf("load %s: %v", path, err)
 		}
-		surfaces = append(surfaces, shippedResponseSurface{name: filepath.Base(path), cfg: cfg})
+		surfaces = append(surfaces, shippedResponseSurface{name: filepath.Base(path), cfg: configtest.EnableBuiltInLanguageRules(cfg)})
 	}
 	if len(surfaces) != 9 {
 		t.Fatalf("surfaces = %d, want defaults plus 8 YAML files", len(surfaces))

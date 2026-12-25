@@ -15,6 +15,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -24,7 +25,7 @@ const observeTestTarget = "https://docs.vendor.example/guide"
 
 func observeMCPScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.CoreObserveExceptions = []config.CoreObserveException{{
 		Host:    "docs.vendor.example",
@@ -96,7 +97,7 @@ func TestMCPResponseReportsObservedCoreFinding(t *testing.T) {
 // same payload on the same path with no exception produces no observation, so
 // the case above is attributable to the exception.
 func TestMCPResponseReportsNothingWithoutAnException(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	// Defaults() sets the response action to warn, which returns Clean=false
 	// and still FORWARDS. Asserting Clean alone would therefore call a

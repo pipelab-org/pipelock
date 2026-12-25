@@ -618,6 +618,12 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		receiptVerdict = config.ActionBlock
 		result.Blocked = &BlockedRequest{ID: verdict.ID, IsNotification: isRPCNotification(verdict.ID), ErrorCode: -32600, ErrorMessage: "pipelock: " + eval.DoWReason}
 		return result
+	case blockingGateToolDefinition:
+		blocked, reason := toolDefinitionCallDenial(opts, eval, logW)
+		denialAudit = reason
+		receiptVerdict = config.ActionBlock
+		result.Blocked = &blocked
+		return result
 	case blockingGateChain:
 		_, _ = fmt.Fprintf(logW, "pipelock: chain detected: %s (severity=%s, action=%s)\n",
 			eval.ChainPatternName, eval.ChainSeverity, eval.ChainAction)

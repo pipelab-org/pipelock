@@ -16,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func ptrBool(v bool) *bool { return &v }
@@ -293,7 +294,7 @@ func TestMergeIntoConfig_RestoresCompiledStandardFallbackAfterStandardBundleRemo
 		Regex: `(?i)user-response`,
 	}
 
-	firstLoad := config.Defaults()
+	firstLoad := configtest.Defaults()
 	firstLoad.Rules.RulesDir = rulesDir
 	firstLoad.DLP.Patterns = append(firstLoad.DLP.Patterns, userDLP)
 	firstLoad.ResponseScanning.Patterns = append(firstLoad.ResponseScanning.Patterns, userResponse)
@@ -302,7 +303,7 @@ func TestMergeIntoConfig_RestoresCompiledStandardFallbackAfterStandardBundleRemo
 		t.Fatalf("first-load merge errors: %v", firstResult.Errors)
 	}
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Rules.RulesDir = rulesDir
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, userDLP)
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, userResponse)
@@ -474,7 +475,7 @@ func TestConvertToolPoison_Empty(t *testing.T) {
 }
 
 func TestMergeIntoConfig_NoBundles_StandardSourceCompiled(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Rules.RulesDir = t.TempDir()
 	result := MergeIntoConfig(cfg, "1.0.0")
 	if result.StandardDLP != StandardSourceCompiled {
@@ -511,7 +512,7 @@ func TestMergeIntoConfig_SignedStandardBundleReplacesCompiledFallback(t *testing
 	}
 	setupKeyring(t, pub)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Rules.RulesDir = t.TempDir()
 	bundleDir := filepath.Join(cfg.Rules.RulesDir, StandardBundleName)
 	if err := os.MkdirAll(bundleDir, 0o750); err != nil {
@@ -742,7 +743,7 @@ func TestMergeIntoConfig_NonexistentDir(t *testing.T) {
 // are updated, preventing silent drift that would cause duplicate scanning.
 func TestCompiledStandardNames_SyncWithDefaults(t *testing.T) {
 	t.Parallel()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 
 	// Core DLP names (from scanner/core.go).
 	coreDLP := map[string]bool{

@@ -50,6 +50,7 @@ func receiptCommandProbes(t *testing.T, root *cobra.Command) map[string][]testre
 		"doctor":                                 {dir("--config", "$config", "--no-color")},
 		"evidence compact":                       {sessionDir},
 		"evidence doctor":                        {dir("$dir")},
+		"evidence egress":                        {dir("--receipt-dir", "$dir", "--trusted-signer", "inline=$pub")},
 		"evidence expire":                        {receiptDir, dir("--config", "$config")},
 		"evidence inspect-epochs":                {dir("--receipt-dir", "$dir", "--session", "proxy", "--key", "$pub", "--out", "$tmp/pin.json")},
 		"evidence inventory-legacy-epochs":       {dir("--receipt-dir", "$dir", "--session", "proxy", "--out", "$tmp/inventory.json")},

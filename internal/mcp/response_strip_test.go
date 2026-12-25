@@ -18,6 +18,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -204,7 +205,7 @@ func TestResponseStripUnhandledStrings(t *testing.T) {
 }
 
 func TestResponseStripScanOptions(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Action = config.ActionStrip
 	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Response marker", Regex: "RESPONSE_MARKER"}}

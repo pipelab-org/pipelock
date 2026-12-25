@@ -17,6 +17,8 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestScanTextForDLP_VerifiedImageDataURLDoesNotTripAWSAccessID(t *testing.T) {
@@ -125,7 +127,7 @@ func TestScanTextForDLP_LiteralSecretInsideVerifiedImageStillBlocks(t *testing.T
 }
 
 func TestScanResponse_VerifiedImageDataURLDoesNotMaskPromptInjection(t *testing.T) {
-	s := MustNew(testConfig())
+	s := MustNew(configtest.EnableBuiltInLanguageRules(testConfig()))
 	imageURL := dataURLForPNGBytes(t, randomPNG(t, 7))
 
 	if result := s.ScanResponse(context.Background(), imageURL); !result.Clean {

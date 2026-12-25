@@ -55,6 +55,30 @@ func (s ReadScope) matches(r receipt.EvidenceReceipt) bool {
 // retries are idempotent. A malformed or unauthenticated chain yields no
 // trusted result. A verified chain with missing phases retains its counts.
 func ReadDecisions(scope ReadScope, records [][]byte) (DecisionSummary, error) {
+	return readDecisions(scope, records, nil)
+}
+
+// ReadDecisionRecords verifies like ReadDecisions and also returns the latest
+// signed record of each decision, in the order the decisions first appeared.
+// A decision whose outcome was never recorded is returned as its intent.
+func ReadDecisionRecords(scope ReadScope, records [][]byte) ([]egressevidence.Decision, DecisionSummary, error) {
+	var out []egressevidence.Decision
+	index := make(map[string]int)
+	summary, err := readDecisions(scope, records, func(d egressevidence.Decision) {
+		if i, ok := index[d.DecisionID]; ok {
+			out[i] = d
+			return
+		}
+		index[d.DecisionID] = len(out)
+		out = append(out, d)
+	})
+	if err != nil {
+		return nil, DecisionSummary{}, err
+	}
+	return out, summary, nil
+}
+
+func readDecisions(scope ReadScope, records [][]byte, visit func(egressevidence.Decision)) (DecisionSummary, error) {
 	scope.PolicyHash = receipt.NormalizePolicyHash(scope.PolicyHash)
 	if len(scope.PublicKey) != ed25519.PublicKeySize || scope.LastHash == "" || receipt.ValidatePolicyHash(scope.PolicyHash) != nil ||
 		strings.TrimSpace(scope.Principal) == "" || strings.TrimSpace(scope.Actor) == "" {
@@ -91,6 +115,9 @@ func ReadDecisions(scope ReadScope, records [][]byte) (DecisionSummary, error) {
 		}
 		if !summary.add(decisions, p.Decision) {
 			return DecisionSummary{}, errors.New("conflicting egress decision")
+		}
+		if visit != nil {
+			visit(p.Decision)
 		}
 	}
 	result := chain.Result()
