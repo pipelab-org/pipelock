@@ -881,6 +881,10 @@ type BodyScanResult struct {
 	RedactedDLPOnly bool
 	HeaderName      string // set when a header triggered the match
 	Reason          string // human-readable block reason
+	// BodyBytes is the size of the body as received, before decompression, or
+	// zero when it was not read to its end. It only describes the request in
+	// the audit log: a refusal returns no body to measure.
+	BodyBytes int
 	// RedactionReport is populated when ActionRedact ran against the body.
 	// Nil when the feature is disabled or the body was blocked before
 	// reaching the redaction step. Receipt emitters serialize a summary
@@ -1044,6 +1048,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
 	dlpFinished := false
+	received := 0
 	var endTurn func()
 	defer func() {
 		if endTurn != nil {
@@ -1063,6 +1068,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		}
 		observed.found = observed.found || len(audienceAllows) > 0
 		final.observed = observed
+		final.BodyBytes = received
 		final.CredentialAudienceMismatches = scanner.TextDLPCredentialAudienceMismatches(final.DLPMatches, req.suppressTarget(), req.audienceSurface())
 		// An audience allow is evidence that a credential was delivered. A
 		// pre-redaction DLP pass can collect one before redaction, content
@@ -1131,6 +1137,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			Reason: fmt.Sprintf("request body exceeds max_body_bytes (%d)", req.MaxBytes),
 		}
 	}
+	received = len(raw)
 
 	buf := raw
 	var wire []byte

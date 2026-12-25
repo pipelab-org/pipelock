@@ -2104,7 +2104,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// failed closed, never forward the partially-consumed request.
 			if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(bodyResult, buf) {
 				evidence.body(bodyResult, true)
-				p.logger.LogBlocked(actx, scannerLabel, reason)
+				p.logger.LogBlockedDetail(actx, scannerLabel, reason, audit.BlockDetail{BodyBytes: bodyResult.BodyBytes})
 				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 					ActionID:            actionID,
 					Verdict:             config.ActionBlock,
