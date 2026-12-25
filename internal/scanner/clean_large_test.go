@@ -340,9 +340,13 @@ func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
 	// With these every large text gets the full scan. Any other configuration that
 	// ends up there has lost the proof.
 	fullScan := []string{
-		"custom_short_2", "custom_non_ascii_literal", "custom_non_ascii_greek", "custom_keywords", "card_replaced_luhn",
+		"custom_short_2", "custom_keywords", "card_replaced_luhn",
 		"custom_extra_luhn", "custom_empty_optional", "custom_empty_star", "secrets_file_short_zero_nibble", "secrets_file_non_ascii",
 	}
+	// These name one character outside ASCII. A text with any other gets the full
+	// scan, so how many are proved depends on the texts drawn. What they prove is
+	// covered by TestLargeTextRulesThatNameOneCharacter.
+	oneCharacter := []string{"custom_non_ascii_literal", "custom_non_ascii_greek", "custom_foreign_letter"}
 	seed, rounds := parseInertSeedAndRounds(12, 6, 11)
 	for idx, tc := range cleanProofConfigCases() {
 		if skipConfigUnderRace(idx) {
@@ -379,10 +383,46 @@ func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
 				}
 			}
 			t.Logf("eligible=%v proved=%d dirty=%d missed=%d", eligible, proved, dirty, missed)
-			if rounds >= 6 && (proved == 0) != slices.Contains(fullScan, tc.name) {
+			if rounds >= 6 && (proved == 0) != slices.Contains(fullScan, tc.name) && !slices.Contains(oneCharacter, tc.name) {
 				t.Fatalf("proved %d of %d large texts", proved, rounds)
 			}
 		})
+	}
+}
+
+// TestLargeTextRulesThatNameOneCharacter: such a rule keeps the proof for texts
+// without other characters outside ASCII, and only for those.
+func TestLargeTextRulesThatNameOneCharacter(t *testing.T) {
+	seen := 0
+	for _, tc := range cleanProofConfigCases() {
+		if !slices.Contains([]string{"custom_non_ascii_literal", "custom_non_ascii_greek", "custom_foreign_letter"}, tc.name) {
+			continue
+		}
+		seen++
+		plain, s := buildScannerPair(t, tc.build(t))
+		// The words of prose, read as encoded data, decode to characters of any
+		// script. Brackets and quotes keep code from being read so.
+		filler := ordinaryText(testrand.New(5, 9), "code", largeTextMinBytes)
+		value := filler + tc.planted[0] + " " + filler
+		found := "other scripts"
+		if plain.scanTextDLPViewsFull(t.Context(), value, value, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{}).Clean {
+			found = "" // normalization drops the accent the rule asks for
+		}
+		for _, c := range []struct {
+			name, text, why string
+		}{
+			{"no other script", filler + filler, ""},
+			{"another letter", filler + "\u05d0 " + filler, "other scripts"},
+			{"the value", value, found},
+		} {
+			proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 2*len(c.text))
+			if clean := proof.cleanField(c.text, c.text); clean != (c.why == "") || proof.why != c.why {
+				t.Errorf("%s, %s: clean %v, declined by %q", tc.name, c.name, clean, proof.why)
+			}
+		}
+	}
+	if seen != 3 {
+		t.Fatalf("%d of the three rules are left", seen)
 	}
 }
 
@@ -699,9 +739,16 @@ func TestLargeTextBoundsDerivedTexts(t *testing.T) {
 		proof.cleanField(text, text)
 		return proof
 	}
-	stacked := prove(stackedEscapes(linesWithCuts, 1<<16, 60))
+	stacked := prove(stackedEscapes(linesWithCuts, 1<<16, 120))
 	if stacked.why != "too many derived texts" && stacked.why != "escapes" || stacked.bytes > stacked.bound {
-		t.Fatalf("60 layers: declined by %q after %d of %d bytes", stacked.why, stacked.bytes, stacked.bound)
+		t.Fatalf("120 layers: declined by %q after %d of %d bytes", stacked.why, stacked.bytes, stacked.bound)
+	}
+	// The largest text there is, with its card view, may derive 16 times its size.
+	verdicts := &inertVerdicts{c: s.inertSegmentsFor("")}
+	for size, times := range map[int]int{1 << 20: 32, maxDecodeTotalBytes: 32, 2 * maxDecodeTotalBytes: 16} {
+		if proof := newLargeText(t.Context(), verdicts, cleanTextPolicy{}, size); proof.bound != times*size+largeTextSlack {
+			t.Fatalf("a text of %d bytes may derive %d", size, proof.bound)
+		}
 	}
 	nested := strings.Repeat("each page holds up to fifty records, then the next one starts.\n\tlevel=info path=C:\\\\tmp\\\\run ", 1<<10)
 	for range 5 {
@@ -713,6 +760,21 @@ func TestLargeTextBoundsDerivedTexts(t *testing.T) {
 	}
 	if proof := prove(nested); proof.why != "" || proof.bytes > proof.bound*3/4 {
 		t.Fatalf("JSON in JSON: declined by %q after %d of %d bytes", proof.why, proof.bytes, proof.bound)
+	}
+	// Each of these alone takes little. Together, their escapes are undone in many
+	// orders, and a joined conversation is one text without a card view.
+	page := "\tif path == \"\" {\n\t\treturn fmt.Errorf(\"no path for %s\\n\", name)\n\t}\n" +
+		"<p class=\"lead\">Pages &amp; records &lt;fifty&gt; each&nbsp;day.</p>\n" +
+		"see https://docs.vendor.example/a%20b/list?q=page%26size&amp;sort=up for more\n" +
+		"Subject: =?utf-8?Q?notes?= width=3D100 soft=\nbreak here\n"
+	encoded, err := json.Marshal(map[string]string{"content": strings.Repeat(page, 1<<10)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	mixed := string(encoded)
+	proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(mixed))
+	if !proof.cleanField(mixed, "") || proof.bytes > proof.bound*3/4 {
+		t.Fatalf("code, markup, links and mail: declined by %q after %d of %d bytes", proof.why, proof.bytes, proof.bound)
 	}
 }
 

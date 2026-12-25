@@ -322,7 +322,7 @@ func (fb *FragmentBuffer) AppendAndScanOwnedInGroup(ctx context.Context, owner i
 	fb.maybeCleanupLocked(time.Now())
 	result := fb.appendWithSnapshotLocked(owner.Key(), group.Key(), streamKey.Key(), FragmentPiece{Data: payload}, nil, &snapshot)
 	fb.mu.Unlock()
-	matches := fb.scanBatchObserved(ctx, sc, snapshot, fragmentStreamKindData+streamKey.Key(), &result)
+	matches := fb.scanBatchObserved(ctx, sc, snapshot, owner.Key(), fragmentStreamKindData+streamKey.Key(), &result)
 	return result.finishScan(ctx), matches
 }
 
@@ -400,7 +400,7 @@ func (fb *FragmentBuffer) AppendAndScanOwnedBatch(ctx context.Context, owner ide
 	}
 	matches := make([][]DLPMatch, len(snapshots))
 	for i, item := range appends {
-		matches[i] = fb.scanBatchObserved(ctx, sc, snapshots[i], fragmentStreamKindData+item.Stream.Key(), &result)
+		matches[i] = fb.scanBatchObserved(ctx, sc, snapshots[i], owner.Key(), fragmentStreamKindData+item.Stream.Key(), &result)
 	}
 	return result.finishScan(ctx), matches
 }
@@ -758,7 +758,7 @@ func (fb *FragmentBuffer) AppendAndScanPathSegmentsOwned(ctx context.Context, ow
 	result := fb.appendPathSegmentsWithSnapshot(owner, streamKey, segments, &snapshots, &snapshotKeys)
 	var matches []DLPMatch
 	for i, fragments := range snapshots {
-		matches = append(matches, fb.scanBatchObserved(ctx, sc, fragments, snapshotKeys[i], &result)...)
+		matches = append(matches, fb.scanBatchObserved(ctx, sc, fragments, owner.Key(), snapshotKeys[i], &result)...)
 	}
 	return result.finishScan(ctx), matches
 }
@@ -1936,10 +1936,14 @@ func (m *fragmentCleanMemo) store(key fragmentCleanKey, text string) {
 }
 
 func (fb *FragmentBuffer) scanBatchWithCleanMemo(ctx context.Context, sc *Scanner, fragments []fragment, stream string) []DLPMatch {
-	return fb.scanBatchObserved(ctx, sc, fragments, stream, nil)
+	return fb.scanBatchObserved(ctx, sc, fragments, "", stream, nil)
 }
 
-func (fb *FragmentBuffer) scanBatchObserved(ctx context.Context, sc *Scanner, fragments []fragment, stream string, result *FragmentAppendResult) []DLPMatch {
+func (fb *FragmentBuffer) scanBatchObserved(ctx context.Context, sc *Scanner, fragments []fragment, owner, stream string, result *FragmentAppendResult) []DLPMatch {
+	if owner == "" { // unclassified: the stream is its own owner
+		owner = stream
+	}
+	ctx = sc.withHistoryScope(ctx, owner)
 	fb.mu.Lock()
 	limit := 4 * fb.maxBytes
 	fb.mu.Unlock()
