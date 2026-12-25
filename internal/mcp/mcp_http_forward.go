@@ -586,6 +586,9 @@ func RunHTTPProxy(
 					} else {
 						prepared, finish = lockAndClaimDeferredRelease(&upstreamMu, heldOpts, deferredGeneration, res)
 					}
+					if block, reason := deferredDefinitionRefusal(heldOpts, deferredReq.authorityFrame, &prepared, safeLogW); block != nil {
+						gateBlock, gateAudit = block, reason
+					}
 					if prepared.FinalDecision == config.ActionAllow {
 						if reason := mcpTaskReleaseRefusal(fwdOpts, deferredReq.authorityFrame, deferredReq.taskTaint, false); reason != "" {
 							prepared.FinalDecision = config.ActionBlock
@@ -1028,6 +1031,7 @@ func RunHTTPProxy(
 			}
 			if awaitReply {
 				decision.Outcome.Method = frame.Method
+				decision.Outcome.firstToolListPage = frame.isFirstToolListPage()
 				decision.Outcome.Receipt = decision.Outcome.Receipt.InheritAdmission(admission)
 				registration, trackingErr = trackMCPAdmittedOutcome(safeLogW, fwdOpts, tracker, frame.ID, decision.Outcome, effect != nil)
 				if trackingErr != nil {
