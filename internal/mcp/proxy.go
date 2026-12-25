@@ -1393,6 +1393,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				if isToolsList {
 					recoveryAssessment = toolsListRecoveryAssessment(recoveryAssessment, toolResult)
 				}
+				// A tool list, or any other answer to a request for one, earns
+				// credit only when wording rules read all of it.
+				if !recoveryAssessment.IsBenign() && (isToolsList || trackedToolList || isToolsListResponse(line)) {
+					recoveryAssessment = scanner.InjectionAssessment{Checker: recoveryAssessment.Checker, Status: scanner.AssessmentNotAssessed}
+				}
 				recordCleanSession(rec, adaptiveCfg, true, adaptiveRecoveryContextWithWarnContext(adaptiveRecoveryContext{
 					assessment: recoveryAssessment,
 					sessionKey: opts.adaptiveSessionKey(),

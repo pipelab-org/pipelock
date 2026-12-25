@@ -163,6 +163,9 @@ func buildResponseExplainReport(ctx context.Context, cfg *config.Config, cfgLabe
 	for _, w := range bundleResult.Warnings {
 		report.Notes = append(report.Notes, escapeExplainEventTerminalControls("rule bundle warning: "+w))
 	}
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		report.Notes = append(report.Notes, explainNoWordingRuleNote)
+	}
 	cfg.Internal = nil
 	sc, err := scanner.New(cfg)
 	if err != nil {
