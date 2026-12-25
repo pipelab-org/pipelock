@@ -25,6 +25,9 @@ const (
 	// BitcoinWIFRegex follows the mainnet Base58Check lengths documented at
 	// https://en.bitcoin.it/wiki/Wallet_import_format (51 or 52 characters).
 	BitcoinWIFRegex = `(?:5[1-9A-HJ-NP-Za-km-z]{50}|[KL][1-9A-HJ-NP-Za-km-z]{51})`
+	// ExtendedPrivateKeyRegex matches BIP-32/49/84 and SLIP-132 Base58Check
+	// extended private key shapes (xprv/yprv/zprv/tprv/Yprv/Zprv, 111 chars).
+	ExtendedPrivateKeyRegex = `[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}`
 )
 
 // Compiled credential-audience carriers. A zero mask means every scanned
@@ -501,9 +504,9 @@ var defaultDLPPatternSet = []DLPPattern{
 	// Bitcoin WIF: base58check. Uncompressed (5 + 50 base58 = 51 chars) or
 	// compressed (K/L + 51 base58 = 52 chars). Mainnet only; testnet deferred.
 	{Name: "Bitcoin WIF Private Key", Regex: BitcoinWIFRegex, Severity: SeverityCritical, Validator: ValidatorWIF},
-	// Extended private keys (BIP-32/49/84): xprv/yprv/zprv (mainnet) + tprv (testnet).
-	// 111 total chars, base58check encoded.
-	{Name: "Extended Private Key", Regex: `[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}`, Severity: SeverityCritical},
+	// Extended private keys (BIP-32/49/84 and SLIP-132): xprv/yprv/zprv/Yprv/Zprv (mainnet) + tprv (testnet).
+	// 111 total chars, 78-byte payload + 4-byte SHA-256d Base58Check encoded.
+	{Name: "Extended Private Key", Regex: ExtendedPrivateKeyRegex, Severity: SeverityCritical, Validator: ValidatorXprv},
 	// Ethereum/EVM private keys: 0x-prefixed 64-char hex (256-bit).
 	// Requires 0x to avoid SHA-256 hash false positives. (?i) auto-prefix covers 0X.
 	{Name: "Ethereum Private Key", Regex: `0x[0-9a-f]{64}\b`, Severity: SeverityCritical},

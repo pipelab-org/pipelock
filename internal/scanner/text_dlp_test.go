@@ -853,7 +853,7 @@ func TestScanTextForDLP(t *testing.T) {
 		},
 		{
 			name:        "Extended Private Key (xprv) in text",
-			text:        "Master key: xprv" + strings.Repeat("A", 107),
+			text:        "Master key: " + syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11),
 			wantClean:   false,
 			wantPattern: "Extended Private Key",
 		},

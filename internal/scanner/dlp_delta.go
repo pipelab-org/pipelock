@@ -1111,16 +1111,20 @@ func (info *dlpDeltaPattern) admitsSlice(sub string) bool {
 }
 
 func provePatternCleanOnRanges(p *compiledPattern, info *dlpDeltaPattern, text string, ranges []regexpWindowRange, joinedView bool) bool {
-	if p.wifOverlapRetry {
+	if p.wifOverlapRetry || p.xprvOverlapRetry {
 		if p.validate == nil || p.validateJoined != nil || p.credentialURLWhitespaceGrammar || p.genericCard || (joinedView && (p.validateAt != nil || p.skipSpan != nil)) {
 			return false
+		}
+		finder := firstWIFCandidate
+		if p.xprvOverlapRetry {
+			finder = firstXprvCandidate
 		}
 		for _, w := range ranges {
 			sub := text[w.start:w.end]
 			if !info.admitsSlice(sub) || !p.admitsView(sub) {
 				continue
 			}
-			if _, _, found := firstWIFCandidate(sub, func(start, end int) bool {
+			if _, _, found := finder(sub, func(start, end int) bool {
 				return p.accepts(sub, start, end)
 			}); found {
 				return false

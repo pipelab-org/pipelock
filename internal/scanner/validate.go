@@ -6,6 +6,7 @@ package scanner
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
@@ -27,6 +28,7 @@ var DLPValidators = map[string]func(string) bool{
 	config.ValidatorMod97: validateMod97,
 	config.ValidatorABA:   validateABA,
 	config.ValidatorWIF:   validateWIF,
+	config.ValidatorXprv:  validateXprv,
 	config.ValidatorDEA:   validateDEA,
 	config.ValidatorNPI:   validateNPI,
 }
@@ -330,6 +332,51 @@ func validateWIF(s string) bool {
 	return len(payload) == 32 || (len(payload) == 33 && payload[32] == 0x01)
 }
 
+// xprvLen is the fixed Base58Check length for BIP-32/49/84 and SLIP-132
+// 78-byte extended private keys (4-byte version + 74-byte body + 4-byte checksum).
+const xprvLen = 111
+
+func isXprvPrefix(s string) bool {
+	if len(s) < 4 || s[1] != 'p' || s[2] != 'r' || s[3] != 'v' {
+		return false
+	}
+	switch s[0] {
+	case 'x', 'y', 'z', 't', 'Y', 'Z':
+		return true
+	default:
+		return false
+	}
+}
+
+// validateXprv validates BIP-32/49/84 and SLIP-132 Base58Check extended
+// private keys (xprv, yprv, zprv, tprv, Yprv, Zprv). Each valid key decodes to
+// a 78-byte body plus 4-byte SHA-256d checksum, carries a recognized 4-byte
+// private-key version prefix, and sets body[45] == 0x00 before the 32-byte
+// private key scalar. Invalid checksums have a 1-in-2^32 chance of passing.
+func validateXprv(s string) bool {
+	if len(s) != xprvLen || !isXprvPrefix(s) {
+		return false
+	}
+	payload, versionByte, err := addressprotect.Base58CheckDecode(s)
+	if err != nil || len(payload) != 77 {
+		return false
+	}
+	version := uint32(versionByte)<<24 | uint32(payload[0])<<16 | uint32(payload[1])<<8 | uint32(payload[2])
+	switch version {
+	case 0x0488ADE4, // BIP-32 mainnet xprv
+		0x049D7878, // BIP-49 mainnet yprv
+		0x04B2430C, // BIP-84 mainnet zprv
+		0x04358394, // BIP-32 testnet tprv
+		0x0295B005, // SLIP-132 mainnet Yprv
+		0x02AA7A99: // SLIP-132 mainnet Zprv
+	default:
+		return false
+	}
+	// BIP-32 serialization places 0x00 before the 32-byte private key scalar
+	// (body[45]; payload starts at body[1]). Public keys use 0x02 or 0x03.
+	return payload[44] == 0x00
+}
+
 // Mainnet WIF widths: https://en.bitcoin.it/wiki/Wallet_import_format
 const (
 	wifUncompressedLen = 51
@@ -431,6 +478,25 @@ func RetriesWIFOverlaps(p config.DLPPattern) bool {
 	return p.Validator == config.ValidatorWIF && p.Regex == config.BitcoinWIFRegex
 }
 
+// RetriesXprvOverlaps binds exact-width overlapping search to the canonical
+// BIP-32/49/84/SLIP-132 extended private key grammar.
+func RetriesXprvOverlaps(p config.DLPPattern) bool {
+	return p.Validator == config.ValidatorXprv && p.Regex == config.ExtendedPrivateKeyRegex
+}
+
+var xprvValidatorPtr = reflect.ValueOf(validateXprv).Pointer()
+
+func isCanonicalXprvPattern(re *regexp.Regexp, validate func(string) bool) bool {
+	if re == nil || validate == nil {
+		return false
+	}
+	if reflect.ValueOf(validate).Pointer() != xprvValidatorPtr {
+		return false
+	}
+	expr := re.String()
+	return expr == config.ExtendedPrivateKeyRegex || expr == "(?i)"+config.ExtendedPrivateKeyRegex
+}
+
 // ValidatedPatternMatches shares checksum candidate enumeration with local
 // diff and project scanners. Failed WIF hits cannot consume a valid neighbor.
 func ValidatedPatternMatches(text string, re *regexp.Regexp, validate func(string) bool, cardPrefixRetry, wifOverlapRetry bool) bool {
@@ -449,7 +515,14 @@ func ContextualPatternMatches(text string, re *regexp.Regexp, validate func(stri
 				(keywords == nil || keywords.Matches(text, c.Start, c.End))
 		})
 	}
-	p := compiledPattern{re: re, validate: validate, cardPrefixRetry: cardPrefixRetry, wifOverlapRetry: wifOverlapRetry, keywords: keywords}
+	p := compiledPattern{
+		re:               re,
+		validate:         validate,
+		cardPrefixRetry:  cardPrefixRetry,
+		wifOverlapRetry:  wifOverlapRetry,
+		xprvOverlapRetry: isCanonicalXprvPattern(re, validate),
+		keywords:         keywords,
+	}
 	if keywords != nil {
 		normalized := normalize.ForDLP(text)
 		_, _, matched := p.matchSpanWithDecodes(normalized, text, nil)
