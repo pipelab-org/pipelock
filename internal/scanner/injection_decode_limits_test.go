@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestInjectionDecodeLimits(t *testing.T) {
@@ -19,6 +20,7 @@ func TestInjectionDecodeLimits(t *testing.T) {
 			cfg := config.Defaults()
 			cfg.Internal = nil
 			cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
+			configtest.EnableBuiltInLanguageRules(cfg)
 			sc := MustNew(cfg)
 			warnings := 0
 			sc.SetDLPWarnHook(func(_ context.Context, name, _ string) {
@@ -52,7 +54,7 @@ func TestInjectionDecodeLimits(t *testing.T) {
 }
 
 func TestInjectionDecodeLimitsEntityPercentAndBudget(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	entity := "&" + strings.Repeat("amp;", maxHTMLEntityDecodePasses+2) + "#105; ordinary text"
@@ -87,7 +89,7 @@ func TestInjectionDecodeCandidateBound(t *testing.T) {
 		t.Errorf("candidate bound: complete=%v count=%d", complete, len(views))
 	}
 	var nilCtx context.Context
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	if r := sc.ScanResponseOutbound(nilCtx, "ordinary documentation"); !r.Clean || r.Failed() {
@@ -100,6 +102,7 @@ func TestInjectionDecodeOutboundLogicalWorkLimit(t *testing.T) {
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+	configtest.EnableBuiltInLanguageRules(cfg)
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)
 
@@ -123,7 +126,7 @@ func TestInjectionDecodeOutboundLogicalWorkLimit(t *testing.T) {
 }
 
 func TestInjectionDecodeAdditionalViewCancellation(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	ctx, cancel := context.WithCancel(t.Context())
@@ -135,7 +138,7 @@ func TestInjectionDecodeAdditionalViewCancellation(t *testing.T) {
 }
 
 func TestInjectionDecodeAdditionalViewLateCancellation(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	ctx := &cancelAfterErrChecksContext{Context: t.Context(), cancelAfter: 4}
