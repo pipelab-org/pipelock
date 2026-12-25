@@ -712,7 +712,7 @@ type Proxy struct {
 	reloadTailCheck      receipt.TailCheckCache                // evidence shards reload already validated; each reload re-checks only changed bytes
 	receiptEmitterPtr    atomic.Pointer[receipt.Emitter]       // v1 action receipt emitter (nil = disabled)
 	v2EmitterPtr         atomic.Pointer[proxydecision.Emitter] // v2 proxy_decision emitter, dual-emitted with v1 (nil = disabled)
-	v2EmitFailLog        v2EmitFailureLog                      // rate-limits the repeated error line from a latched v2 emitter; reset on reload
+	v2EmitFailLog        receipt.FailureLog                    // rate-limits the repeated error line from a latched v2 emitter; reset on reload
 	receiptGroupPtr      atomic.Pointer[receiptGroupRuntime]   // paired per-shard emitters; nil uses the legacy single chain
 	receiptKeyPath       string                                // active signing key path, for reload comparison
 	receiptKeysMu        sync.Mutex                            // guards receiptKeysHeld
@@ -2950,7 +2950,7 @@ func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func()
 	}
 	// The emitter may be a different one now: its first failure must be logged
 	// with its cause, not counted against the previous emitter's latch.
-	p.v2EmitFailLog.reset()
+	p.v2EmitFailLog.Reset()
 
 	// Apply enabled CEE components before publishing their config. A stricter
 	// budget therefore cannot briefly run with the old, more permissive limit.

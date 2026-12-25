@@ -56,6 +56,7 @@ func newMCPClientWriter(out io.Writer, opts MCPProxyOpts) *syncWriter {
 // syncWriter wraps an io.Writer with a mutex to make concurrent writes safe.
 // Used in RunProxy where multiple goroutines write to clientOut and logW.
 type syncWriter struct {
+	receiptFailures receipt.FailureLog
 	// admit guards retired. mu is held only across the caller write, which may
 	// block. The two locks stay split so retirement can publish the flag
 	// while a write is blocked inside the caller's writer.

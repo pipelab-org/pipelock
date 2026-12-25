@@ -15,7 +15,9 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
@@ -638,7 +640,28 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 	if logW == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(logW, "pipelock: receipt emission failed: %v\n", err)
+	// Only repeated writer outages share a log window. Never coalesce an
+	// individual audit gap or use the error text as a map key.
+	var cause string
+	switch {
+	case errors.Is(err, proxydecision.ErrEmitterUnhealthy):
+		cause = "v2_emitter_unhealthy"
+	case errors.Is(err, receipt.ErrEmitterUnhealthy):
+		cause = "emitter_unhealthy"
+	case errors.Is(err, ael.ErrUnavailable):
+		cause = "native_ael_admission"
+	}
+	var limiter *receipt.FailureLog
+	if writer, ok := logW.(*syncWriter); ok && cause != "" {
+		limiter = &writer.receiptFailures
+	}
+	switch action, count := limiter.Observe(cause); action {
+	case receipt.LogFailureFull:
+		_, _ = fmt.Fprintf(logW, "pipelock: receipt emission failed: %v\n", err)
+	case receipt.LogFailureSummary:
+		_, _ = fmt.Fprintf(logW, "pipelock: repeated receipt emission failure cause=%s count=%d window=%s\n", cause, count, receipt.FailureSummaryInterval)
+	case receipt.SuppressFailure:
+	}
 	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {
 		logBlockReceiptAuditGap(logW, err)
 	}

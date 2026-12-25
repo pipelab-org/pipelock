@@ -25,8 +25,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -1357,5 +1359,82 @@ func TestNativeSSEPOSTPendingRegistration(t *testing.T) {
 	tracker.TrackOutcome(id, outcome)
 	if opts.nativeSSEPending() {
 		t.Fatal("a later request reused the answered POST's ID")
+	}
+}
+
+func TestRepeatedReceiptFailureDiagnostics(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+10)
+			if err := emitter.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			var hits atomic.Int32
+			upstream := httptest.NewServer(receiptBoundaryUpstream(&hits, false, nil, nil))
+			t.Cleanup(upstream.Close)
+			m := metrics.New()
+			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, RequireReceipts: required, Metrics: m}
+			var log *bytes.Buffer
+			// Read only after the listener has drained.
+			t.Cleanup(func() {
+				if log == nil {
+					return
+				}
+				if got := strings.Count(log.String(), "pipelock: receipt emission failed: "+ael.ErrUnavailable.Error()); got != 1 {
+					t.Errorf("got %d full admission errors, want 1", got)
+				}
+				want := 0
+				if required {
+					want = 5
+				}
+				if got := strings.Count(log.String(), "audit_gap=true"); got != want {
+					t.Errorf("got %d audit gaps, want %d", got, want)
+				}
+			})
+			baseURL, log := startListenerProxyWithOpts(t, upstream.URL, opts)
+			for i := range 5 {
+				status, _ := postToolsCall(t, baseURL)
+				if required {
+					if status != http.StatusServiceUnavailable || hits.Load() != 0 {
+						t.Fatalf("required: status=%d hits=%d", status, hits.Load())
+					}
+				} else if status != http.StatusOK || hits.Load() != int32(i+1) {
+					t.Fatalf("optional: status=%d hits=%d", status, hits.Load())
+				}
+			}
+			stats := httptest.NewRecorder()
+			m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+			if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="ael_admission"} 5`+"\n") {
+				t.Error("expected all five failures in the admission counter")
+			}
+		})
+	}
+}
+
+func TestReceiptFailureLogWindows(t *testing.T) {
+	now := time.Unix(1, 0)
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log}
+	writer.receiptFailures.Now = func() time.Time { return now }
+	for _, err := range []error{ael.ErrUnavailable, receipt.ErrEmitterUnhealthy, proxydecision.ErrEmitterUnhealthy} {
+		for range 3 {
+			logReceiptEmitFailure(writer, fmt.Errorf("emit: %w", err), false, config.ActionAllow)
+		}
+		if got := strings.Count(log.String(), "emit: "+err.Error()); got != 1 {
+			t.Fatalf("full lines for %v = %d, want 1", err, got)
+		}
+	}
+	now = now.Add(time.Minute)
+	logReceiptEmitFailure(writer, ael.ErrUnavailable, false, config.ActionAllow)
+	if !strings.Contains(log.String(), "cause=native_ael_admission count=3 window=1m0s") {
+		t.Errorf("missing summary: %s", log.String())
+	}
+	log.Reset()
+	for range 2 {
+		logReceiptEmitFailure(writer, errors.New("fresh error"), false, config.ActionBlock)
+		logReceiptEmitFailure(&syncWriter{w: &log}, ael.ErrUnavailable, false, config.ActionAllow)
+	}
+	if strings.Count(log.String(), "fresh error") != 2 || strings.Count(log.String(), ael.ErrUnavailable.Error()) != 2 {
+		t.Errorf("fresh errors or independent writers suppressed: %s", log.String())
 	}
 }

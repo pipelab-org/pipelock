@@ -113,7 +113,7 @@ type ReverseProxyHandler struct {
 
 // v2EmitFailLog returns the owning Proxy's v2 emit-failure limiter. Without an
 // owner it is nil, which logs every failure.
-func (rp *ReverseProxyHandler) v2EmitFailLog() *v2EmitFailureLog {
+func (rp *ReverseProxyHandler) v2EmitFailLog() *receipt.FailureLog {
 	if rp == nil || rp.owner == nil {
 		return nil
 	}

@@ -141,56 +141,56 @@ func TestReceiptFailureClass_EmitterUnhealthy(t *testing.T) {
 func TestV2EmitFailureLog_Observe(t *testing.T) {
 	t.Parallel()
 	clock := newFakeLimiterClock()
-	l := &v2EmitFailureLog{now: clock.Now}
+	l := &receipt.FailureLog{Now: clock.Now}
 
-	if v, n := l.observe("other"); v != v2EmitFailureLogFull || n != 0 {
+	if v, n := l.Observe("other"); v != receipt.LogFailureFull || n != 0 {
 		t.Fatalf("first = (%v, %d), want full line", v, n)
 	}
 	for i := 0; i < 3; i++ {
-		if v, _ := l.observe("other"); v != v2EmitFailureSuppress {
+		if v, _ := l.Observe("other"); v != receipt.SuppressFailure {
 			t.Fatalf("repeat %d = %v, want suppressed", i, v)
 		}
 	}
 	// A different cause is its own event and is never hidden by another's.
-	if v, _ := l.observe("durability"); v != v2EmitFailureLogFull {
+	if v, _ := l.Observe("durability"); v != receipt.LogFailureFull {
 		t.Fatalf("new cause = %v, want full line", v)
 	}
 
-	clock.Advance(v2EmitFailureSummaryInterval - time.Nanosecond)
-	if v, _ := l.observe("other"); v != v2EmitFailureSuppress {
+	clock.Advance(receipt.FailureSummaryInterval - time.Nanosecond)
+	if v, _ := l.Observe("other"); v != receipt.SuppressFailure {
 		t.Fatalf("just before the window closes = %v, want suppressed", v)
 	}
 	clock.Advance(time.Nanosecond)
-	v, n := l.observe("other")
-	if v != v2EmitFailureLogSummary || n != 5 {
+	v, n := l.Observe("other")
+	if v != receipt.LogFailureSummary || n != 5 {
 		t.Fatalf("window closed = (%v, %d), want summary of 5 (3 + 1 + this one)", v, n)
 	}
 	// The summary restarts the window.
-	if v, _ := l.observe("other"); v != v2EmitFailureSuppress {
+	if v, _ := l.Observe("other"); v != receipt.SuppressFailure {
 		t.Fatalf("after summary = %v, want suppressed", v)
 	}
 
-	l.reset()
-	if v, _ := l.observe("other"); v != v2EmitFailureLogFull {
+	l.Reset()
+	if v, _ := l.Observe("other"); v != receipt.LogFailureFull {
 		t.Fatalf("after reset = %v, want a full line", v)
 	}
 }
 
 func TestV2EmitFailureLog_NilNeverSuppresses(t *testing.T) {
 	t.Parallel()
-	var l *v2EmitFailureLog
+	var l *receipt.FailureLog
 	for i := 0; i < 3; i++ {
-		if v, _ := l.observe("other"); v != v2EmitFailureLogFull {
+		if v, _ := l.Observe("other"); v != receipt.LogFailureFull {
 			t.Fatalf("nil limiter call %d = %v, want full line", i, v)
 		}
 	}
-	l.reset()
+	l.Reset()
 }
 
 func TestV2EmitFailureLog_ConcurrentCountsEveryFailure(t *testing.T) {
 	t.Parallel()
 	clock := newFakeLimiterClock()
-	l := &v2EmitFailureLog{now: clock.Now}
+	l := &receipt.FailureLog{Now: clock.Now}
 	const workers, perWorker = 16, 50
 
 	var wg sync.WaitGroup
@@ -201,7 +201,7 @@ func TestV2EmitFailureLog_ConcurrentCountsEveryFailure(t *testing.T) {
 		go func() {
 			defer wg.Done()
 			for j := 0; j < perWorker; j++ {
-				if v, _ := l.observe("other"); v == v2EmitFailureLogFull {
+				if v, _ := l.Observe("other"); v == receipt.LogFailureFull {
 					mu.Lock()
 					full++
 					mu.Unlock()
@@ -213,10 +213,10 @@ func TestV2EmitFailureLog_ConcurrentCountsEveryFailure(t *testing.T) {
 	if full != 1 {
 		t.Fatalf("full lines = %d, want exactly 1 under concurrency", full)
 	}
-	clock.Advance(v2EmitFailureSummaryInterval)
-	v, n := l.observe("other")
-	if v != v2EmitFailureLogSummary || n != workers*perWorker {
-		t.Fatalf("summary = (%v, %d), want (%v, %d): the first failure was logged, every other counted once", v, n, v2EmitFailureLogSummary, workers*perWorker)
+	clock.Advance(receipt.FailureSummaryInterval)
+	v, n := l.Observe("other")
+	if v != receipt.LogFailureSummary || n != workers*perWorker {
+		t.Fatalf("summary = (%v, %d), want (%v, %d): the first failure was logged, every other counted once", v, n, receipt.LogFailureSummary, workers*perWorker)
 	}
 }
 
@@ -224,7 +224,7 @@ func TestLogV2EmitFailure_LatchedEmitterLogsOnceThenSummarizes(t *testing.T) {
 	t.Parallel()
 	logger, path := newFileAuditLogger(t)
 	clock := newFakeLimiterClock()
-	limiter := &v2EmitFailureLog{now: clock.Now}
+	limiter := &receipt.FailureLog{Now: clock.Now}
 	opts := receipt.EmitOpts{Verdict: config.ActionAllow, RequestID: "req-1"}
 	err := latchedV2Error(errors.New(causeDiskFull))
 
@@ -245,7 +245,7 @@ func TestLogV2EmitFailure_LatchedEmitterLogsOnceThenSummarizes(t *testing.T) {
 		t.Fatalf("first line %q carries the raw cause; only fixed labels are logged", first)
 	}
 
-	clock.Advance(v2EmitFailureSummaryInterval)
+	clock.Advance(receipt.FailureSummaryInterval)
 	logV2EmitFailure(logger, limiter, opts, err)
 	lines = auditEventsNamed(t, path, auditEventError)
 	if len(lines) != 2 {
@@ -269,7 +269,7 @@ func TestLogV2EmitFailure_LatchedEmitterLogsOnceThenSummarizes(t *testing.T) {
 func TestLogV2EmitFailure_NonLatchedFailureAlwaysLogs(t *testing.T) {
 	t.Parallel()
 	logger, path := newFileAuditLogger(t)
-	limiter := &v2EmitFailureLog{now: newFakeLimiterClock().Now}
+	limiter := &receipt.FailureLog{Now: newFakeLimiterClock().Now}
 	opts := receipt.EmitOpts{Verdict: config.ActionBlock, RequestID: "req-2"}
 	fresh := fmt.Errorf("%w: %w", errV2ReceiptEmit, errors.New(causeDiskFull))
 
@@ -325,7 +325,7 @@ func TestProxy_LatchedV2EmitterErrorLogIsRateLimited(t *testing.T) {
 		Actor:     "pipelock",
 	}))
 	clock := newFakeLimiterClock()
-	p.v2EmitFailLog.now = clock.Now
+	p.v2EmitFailLog.Now = clock.Now
 
 	emit := func(id string) {
 		t.Helper()
@@ -357,7 +357,7 @@ func TestProxy_LatchedV2EmitterErrorLogIsRateLimited(t *testing.T) {
 	}
 	assertMetricsContain(t, m, fmt.Sprintf(`pipelock_receipt_emit_failures_total{reason="record"} %d`, n))
 
-	clock.Advance(v2EmitFailureSummaryInterval)
+	clock.Advance(receipt.FailureSummaryInterval)
 	emit("req-summary")
 	lines = auditEventsNamed(t, path, auditEventError)
 	if len(lines) != 3 {
@@ -370,7 +370,7 @@ func TestProxy_LatchedV2EmitterErrorLogIsRateLimited(t *testing.T) {
 	assertMetricsContain(t, m, fmt.Sprintf(`pipelock_receipt_emit_failures_total{reason="record"} %d`, n+1))
 
 	// Reload swaps the emitter; its first failure must be logged in full.
-	p.v2EmitFailLog.reset()
+	p.v2EmitFailLog.Reset()
 	emit("req-after-reset")
 	lines = auditEventsNamed(t, path, auditEventError)
 	if len(lines) != 4 || !strings.Contains(auditErrorText(lines[3]), "failure=emitter_unhealthy") ||
@@ -770,7 +770,7 @@ func TestNormalProxiedRequestWithLatchedV2EmitterLogsBoundedErrors(t *testing.T)
 		Principal: "local",
 		Actor:     "pipelock",
 	}))
-	p.v2EmitFailLog.now = newFakeLimiterClock().Now
+	p.v2EmitFailLog.Now = newFakeLimiterClock().Now
 
 	client := forwardHTTPClient(t, proxyAddr)
 	const requests = 12
