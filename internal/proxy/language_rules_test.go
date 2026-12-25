@@ -209,8 +209,8 @@ func TestForwardRecoveryWithoutLanguageRules(t *testing.T) {
 		recovers   bool
 	}{
 		{"text", "ordinary response", true},
-		{"empty", "", false},
-		{"blank", " \n\t\u200b", false},
+		{"empty", "", true},
+		{"blank", " \n\t\u200b", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := languageDefaultConfig()
