@@ -33,31 +33,6 @@ func decideShellCommand(t *testing.T, mode, command string, blocklist ...string)
 
 // Text the extractor picks up is often not a URL as written: the shell still
 // has to expand it, or it is JSON, a format string or a sed expression.
-func TestOpenExpansions(t *testing.T) {
-	t.Parallel()
-	for _, tc := range []struct {
-		in      string
-		command int
-		param   int
-	}{
-		{in: `print(get('`, command: 0, param: 0},
-		{in: `curl $(echo "`, command: 1, param: 0},
-		{in: `curl $(echo "$(echo "`, command: 2, param: 0},
-		{in: `curl $(echo "foo)bar" "`, command: 1, param: 0},
-		{in: `curl ${U:-"`, command: 0, param: 1},
-		{in: `curl ${U:-${V:-"`, command: 0, param: 2},
-		{in: `curl ${H} "`, command: 0, param: 0},
-		{in: `echo '$(echo "`, command: 0, param: 0},
-	} {
-		t.Run(tc.in, func(t *testing.T) {
-			gotC, gotP := openExpansions(tc.in)
-			if gotC != tc.command || gotP != tc.param {
-				t.Fatalf("openExpansions(%q) = %d, %d; want %d, %d", tc.in, gotC, gotP, tc.command, tc.param)
-			}
-		})
-	}
-}
-
 func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 	for _, command := range []string{
 		`echo '{"baseUrl":"https://api.vendor.example"}' > config.json`,
@@ -86,10 +61,12 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`echo '{"https://api.vendor.example":"primary","https://b.vendor.example":["x"]}'`,
 		`ssh box 'curl "http://api.vendor.example/"'`,
 		`ssh box 'curl "http://api.vendor.example" | jq .'`,
-		// A ")" after the quote is a call, not a shell closer, unless $( is open.
+		// A ")" after the quote is a call unless a shell expansion opened earlier.
 		// Joining it would invent metadata.google.internal.
 		`python3 -c "print(get('https://metadata.google').internal)"`,
 		`node -e 'fetch("https://metadata.google").internal'`,
+		"node -e 'const n=`a${x}.b`; fetch(\"https://api.vendor.example\").then(d=>console.log(`${d.a}.${d.b}`))'",
+		"bash -c 'echo ${A:-https://a.vendor.example} ${B:-https://b.vendor.example} ${C:-https://c.vendor.example} ${D:-https://d.vendor.example} ${E}.a ${E}.b ${E}.c ${E}.d'",
 	} {
 		t.Run(command, func(t *testing.T) {
 			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example"); d.Outcome != Allow {
@@ -152,6 +129,17 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"quoted host in a nested substitution", `ssh box 'curl $(echo "$(echo "http://x")").blocked.example/'`, scanner.ScannerBlocklist},
 		{"quoted host in a default", `ssh box 'curl ${U:-"http://x"}.blocked.example/'`, scanner.ScannerBlocklist},
 		{"quoted host in a nested default", `ssh box 'curl ${U:-${V:-"http://x"}}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host after a subshell", `ssh box 'curl $( (true); echo "http://x").blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a subshell", `ssh box 'curl $( (echo "http://x")).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host after a case pattern", `ssh box 'curl $(case a in a) echo "http://x";;esac).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, then a command", `ssh box 'curl $(echo "http://x";true).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, then a pipe", `ssh box 'curl $(echo "http://x"|cat).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, then a spaced pipe", `ssh box 'curl $(echo "http://x" | { cat;}).blocked.example/'`, scanner.ScannerBlocklist},
+		{"host printed by printf", `ssh box 'curl $(printf %s http://x ).blocked.example/'`, scanner.ScannerBlocklist},
+		{"unquoted metadata name in a substitution", `ssh box 'curl $(printf %s http://metadata)%2egoogle.internal/'`, scanner.ScannerParser},
+		{"quoted host in a brace list", `ssh box 'curl {a,"http://x"}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host first in a brace list", `ssh box 'curl {"http://metadata",a}.google.internal/'`, scanner.ScannerSSRFMetadata},
+		{"quoted host in backticks", "ssh box 'curl `echo \"http://x\"`.blocked.example/'", scanner.ScannerBlocklist},
 		{"quoted host after a tab escape", `ssh box 'curl "http://x\t"%2eblocked.example/'`, scanner.ScannerParser},
 		{"shell escape spells a letter", `bash -c 'curl http://metadata.google.i\nternal'`, scanner.ScannerSSRFMetadata},
 		{"joined host with a port", `python3 -c "get('https://x.bloc\tked.example:443/')"`, scanner.ScannerBlocklist},

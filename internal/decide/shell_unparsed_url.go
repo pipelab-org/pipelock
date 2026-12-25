@@ -238,14 +238,13 @@ func removeLineEscapes(text string) string {
 // shellReadings returns the hosts a shell makes of text, beyond the host that a
 // script would read. A shell removes quotes and joins what is on either side.
 // Outside quotes it also drops a backslash and keeps the letter, so \n is an n.
-// commandDepth and paramDepth count $( and ${ still open in the text before
-// this host. Only those closers are deleted; a ")" or "}" in Python, Node or
-// JSON is not one of them.
-func shellReadings(text string, commandDepth, paramDepth int) []string {
-	hosts := []string{quoteJoinedHost(text, commandDepth, paramDepth)}
+// expansion is the rest of the line when a $(, ${ or backtick opened before this
+// host, and "" when none did. A brace list counts as one.
+func shellReadings(text, expansion string) []string {
+	hosts := append([]string{quoteJoinedHost(text)}, expansionHosts(expansion)...)
 	if flat := removeLineEscapes(text); flat != text {
 		plain := strings.ReplaceAll(text, `\`, "")
-		hosts = append(hosts, quoteJoinedHost(flat, commandDepth, paramDepth), leadingHostRe.FindString(plain), quoteJoinedHost(plain, commandDepth, paramDepth))
+		hosts = append(hosts, quoteJoinedHost(flat), leadingHostRe.FindString(plain), quoteJoinedHost(plain))
 	}
 	return slices.DeleteFunc(hosts, func(h string) bool { return h == "" })
 }
@@ -253,86 +252,92 @@ func shellReadings(text string, commandDepth, paramDepth int) []string {
 // leadingHostRe matches the host at the start of text.
 var leadingHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?`)
 
-// expFrame is one $( or ${ whose closer is still ahead. Quotes outside it are
-// restored when it closes: bash suspends them for the body.
-type expFrame struct {
-	kind     byte
-	inSingle bool
-	inDouble bool
+// Limits on how far expansionHosts looks, so a long line of URLs stays cheap.
+const (
+	maxExpansionText    = 1024
+	maxExpansionClosers = 32
+)
+
+// openExpansion returns the rest of the line from host when a shell expansion
+// opened in prefix, so what follows the expansion can be joined to the host. A
+// brace list, {a,"x"}.y.example, is one shell word, so only a "{" since the last
+// space counts for that.
+func openExpansion(prefix, rest, host string) string {
+	field := prefix[strings.LastIndexAny(prefix, " \t\n")+1:]
+	if !strings.Contains(field, "{") && !strings.Contains(prefix, "$(") &&
+		!strings.Contains(prefix, "${") && !strings.Contains(prefix, "`") {
+		return ""
+	}
+	i := strings.Index(rest, host)
+	if host == "" || i < 0 {
+		return ""
+	}
+	line, _, _ := strings.Cut(rest[i:], "\n")
+	return line[:min(len(line), maxExpansionText)]
 }
 
-// openExpansions counts unclosed $( and ${ introductions in prefix.
-// Quotes are tracked so a ")" inside them is not a closer, and so a $(
-// inside double quotes still counts. Single-quoted text hides both.
-func openExpansions(prefix string) (commandDepth, paramDepth int) {
-	var stack []expFrame
-	inSingle, inDouble := false, false
-	for i := 0; i < len(prefix); i++ {
-		c := prefix[i]
-		if inSingle {
-			if c == '\'' {
-				inSingle = false
-			}
+// expansionHosts returns the hosts a shell can build when the host is what an
+// expansion prints: $(echo "x" | cat).y.example is x.y.example. Closers aren't
+// matched to their openers, because a subshell or a case pattern would need a
+// shell parser and a wrong count hides a host. Text after any closer on the
+// line is joined instead, and a host that nothing builds is only scanned.
+func expansionHosts(line string) []string {
+	head := leadingHostRe.FindString(line)
+	if head == "" {
+		return nil
+	}
+	rest := line[len(head):]
+	if end := strings.TrimLeft(rest, `"'\`); end != "" && strings.IndexByte("/?#", end[0]) >= 0 {
+		return nil // The expansion prints a path too, so nothing joins the host.
+	}
+	heads := []string{head}
+	if joined := quoteJoinedHost(line); joined != "" {
+		heads = append(heads, joined)
+	}
+	var hosts []string
+	for range maxExpansionClosers {
+		i := strings.IndexAny(rest, ")}`")
+		if i < 0 {
+			break
+		}
+		rest = rest[i+1:]
+		// What follows the next URL joins that one.
+		if next := strings.Index(rest, "://"); next >= 0 {
+			rest = rest[:next]
+		}
+		glued := rest
+		if end := strings.IndexAny(glued, " \t;|&<>(/?#:"); end >= 0 {
+			glued = glued[:end]
+		}
+		glued = shellSyntaxRe.ReplaceAllString(glued, "")
+		// A variable between two dots leaves both; it can only have held a label.
+		glued = gluedHostRe.FindString(strings.ReplaceAll(glued, "..", "."))
+		if glued == "" {
 			continue
 		}
-		if c == '\\' && i+1 < len(prefix) {
-			n := prefix[i+1]
-			if !inDouble || n == '$' || n == '`' || n == '"' || n == '\\' || n == '\n' {
-				i++
-				continue
-			}
-		}
-		switch {
-		case inDouble && c == '"':
-			inDouble = false
-			continue
-		case !inDouble && c == '\'':
-			inSingle = true
-			continue
-		case !inDouble && c == '"':
-			inDouble = true
-			continue
-		}
-		if c == '$' && i+1 < len(prefix) && (prefix[i+1] == '(' || prefix[i+1] == '{') {
-			stack = append(stack, expFrame{kind: prefix[i+1], inSingle: inSingle, inDouble: inDouble})
-			inSingle, inDouble = false, false
-			i++
-			continue
-		}
-		if inDouble {
-			continue
-		}
-		if len(stack) == 0 {
-			continue
-		}
-		top := stack[len(stack)-1]
-		if (c == ')' && top.kind == '(') || (c == '}' && top.kind == '{') {
-			stack = stack[:len(stack)-1]
-			inSingle, inDouble = top.inSingle, top.inDouble
+		for _, h := range heads {
+			hosts = append(hosts, h+glued)
 		}
 	}
-	for _, frame := range stack {
-		if frame.kind == '(' {
-			commandDepth++
-		} else {
-			paramDepth++
-		}
-	}
-	return commandDepth, paramDepth
+	return hosts
 }
+
+// shellSyntaxRe matches what disappears from a word: a variable, which may be
+// empty, and quotes, backslashes and closers.
+var shellSyntaxRe = regexp.MustCompile(`\$\{?[A-Za-z0-9_]*\}?|["'\\)}` + "`" + `]`)
+
+// gluedHostRe matches the part of a host at the start of text, with its escapes.
+var gluedHostRe = regexp.MustCompile(`^(?:[A-Za-z0-9._~+=!*-]|[^\x00-\x7F]|%[0-9A-Fa-f]{2})+`)
 
 // quotedHostRe matches a host whose text is closed by a quote.
 var quotedHostRe = regexp.MustCompile(`^((?:[A-Za-z0-9._-]|[^\x00-\x7F])+(?::[0-9]+)?)[).,;}]*\\*["']`)
 
 // quoteJoinedHost returns the host a shell builds when text goes on after a
-// closing quote: the quote disappears and "x".y.example is one name. It is also
-// how $(echo "x").y.example reads. It returns "" when nothing is joined.
-// A script means the quote as an end, so callers scan both readings.
-// commandDepth and paramDepth are the unclosed $( and ${ counts from
-// openExpansions. A ")" or "}" closes one of those and disappears. Any other
-// ")" or "}", and a "]", stays in the word, so it ends this reading: deleting
-// it would turn get("https://metadata.google").internal into the metadata name.
-func quoteJoinedHost(text string, commandDepth, paramDepth int) string {
+// closing quote: the quote disappears and "x".y.example is one name. It returns
+// "" when nothing is joined. A script means the quote as an end, so callers scan
+// both readings. A closer ends this one, so the ".status" in
+// get("https://api.example").status isn't read as part of a second host.
+func quoteJoinedHost(text string) string {
 	m := quotedHostRe.FindStringSubmatch(text)
 	if m == nil {
 		return ""
@@ -344,23 +349,10 @@ walk:
 	for i := 0; i < len(rest); i++ {
 		switch c := rest[i]; c {
 		case '"', '\'':
-		case ')':
-			if commandDepth == 0 {
-				break walk
-			}
-			commandDepth--
-		case '}':
-			if paramDepth == 0 {
-				break walk
-			}
-			paramDepth--
-		case ']':
-			// A shell keeps "]". It is not a quote and it does not close $( or ${.
-			break walk
 		case '(':
 			// A method call, as in get("...").json(). A shell can't join this.
 			return ""
-		case ',', ';', ':', '|', '&', '<', '>':
+		case ')', '}', ']', '`', ',', ';', ':', '|', '&', '<', '>', '/', '?', '#', ' ', '\t':
 			break walk
 		case '\\':
 			end := i
