@@ -194,6 +194,47 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 	}
 }
 
+// A relay keeps the config it was opened with. After a reload the wording must
+// follow that config too, or it calls the match that blocked a warning.
+func TestRefusalWordingUsesRelayConfig(t *testing.T) {
+	opened, reloaded := refusalConfig(), refusalConfig()
+	for _, cfg := range []*config.Config{opened, reloaded} {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+	}
+	reloaded.RequestBodyScanning.PatternActions = map[string]string{"Team Marker": config.ActionWarn}
+	var log bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(opened)
+	t.Cleanup(sc.Close)
+	p, err := New(reloaded, logger, scanner.MustNew(reloaded), metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	var wire bytes.Buffer
+	if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(`{"key":"AKIA`+"Q9W8E7R6T5Y4U3I2"+`","memo":"marker-4821"}`)); err != nil {
+		t.Fatal(err)
+	}
+	relay := &wsRelay{
+		proxy: p, cfg: opened, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
+		maxMsg: opened.WebSocketProxy.MaxMessageBytes, scanText: true,
+		clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
+		upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
+		t.Fatal("relay delivered the body")
+	}
+	if got := log.String(); !strings.Contains(got, "Team Marker") || strings.Contains(got, scanner.RefusalWarningNote+"Team Marker") {
+		t.Errorf("wording followed the reloaded config: %s", got)
+	}
+}
+
 // Adaptive scoring counts a repeated denial once, by its reason text. Clearer
 // wording for a person must not turn one denial into two.
 func TestRefusalWordingKeepsScoredReason(t *testing.T) {
@@ -276,6 +317,11 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	escalatedReason := bodySecretPrefix + refusalNote + ", Custom Token"
 	if got, want := escalated.refusalText(escalatedReason, "api.vendor.example", warnCfg), bodySecretPrefix+"Custom Token; warning only: "+refusalNote; got != want {
 		t.Errorf("escalated warning = %q, want %q", got, want)
+	}
+	// A failed scan stopped this one, so the configured warning did not.
+	escalated.ScanError = "context canceled"
+	if got, want := escalated.refusalText(escalatedReason, "api.vendor.example", warnCfg), "warning only: "+refusalNote+", Custom Token; request body scan failed: context canceled"; got != want {
+		t.Errorf("failed scan = %q, want %q", got, want)
 	}
 	noted := appendReasonNote(unread, "warning only: "+refusalNote)
 	if !scanner.IsUnreadBodyReason(noted) {

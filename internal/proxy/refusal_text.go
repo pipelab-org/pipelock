@@ -60,13 +60,14 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 }
 
 // enforcingDLPNames lists the patterns a reader should treat as what stopped
-// the request. Configured warn actions use the same decision as the block,
-// and only when at least one match still enforces. Otherwise a match counts
-// unless the scanner itself marked it informational.
+// the request. Configured warn actions use the same decision as the block, but
+// only when something else stopped it: another match or a failed scan.
+// Otherwise a warning was escalated, and a match counts unless the scanner
+// itself marked it informational.
 func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) []string {
-	if cfg != nil && slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
+	if cfg != nil && (r.ScanError != "" || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
 		return r.matchEnforces(m, hostname, cfg)
-	}) {
+	})) {
 		return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), func(m scanner.TextDLPMatch) bool {
 			return !r.matchEnforces(m, hostname, cfg)
 		}))
