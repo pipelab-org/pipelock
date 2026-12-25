@@ -12,6 +12,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/dialfallback"
@@ -83,18 +85,12 @@ func TestSSRFSafeDialContext_FallsBackToNextValidatedAddress(t *testing.T) {
 }
 
 func TestSSRFSafeDialContext_AllAddressesUnreachableNamesHost(t *testing.T) {
-	// Reserve a port, then close it so nothing listens.
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	_, port, _ := net.SplitHostPort(ln.Addr().String())
-	_ = ln.Close()
+	port := testport.Port(t)
 
 	p := dialFallbackProxy(t, "127.0.0.2", "127.0.0.1")
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
-	_, err = p.ssrfSafeDialContext(ctx, "tcp", net.JoinHostPort(dialFallbackHost, port))
+	_, err := p.ssrfSafeDialContext(ctx, "tcp", net.JoinHostPort(dialFallbackHost, port))
 	if err == nil {
 		t.Fatal("expected error when every address is unreachable")
 	}

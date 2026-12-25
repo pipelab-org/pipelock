@@ -5,11 +5,17 @@ package runtime
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
+	"os"
+	"os/exec"
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 
 	anchorpkg "github.com/luckyPipewrench/pipelock/internal/anchor"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -121,7 +127,24 @@ func TestAutoAnchorStreamingTamperedMiddle(t *testing.T) {
 }
 
 func TestAutoAnchorStreamingMemoryBound(t *testing.T) {
-	// Do not parallelize: GC and heap accounting are process-wide. Measure live
+	// Heap accounting is process-wide, so work left by earlier tests moves the
+	// numbers. Measure in a fresh process that runs only this test.
+	const helperEnv = "PIPELOCK_TEST_AUTO_ANCHOR_MEMORY"
+	if os.Getenv(helperEnv) != "1" {
+		ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(2*time.Minute))
+		defer cancel()
+		child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestAutoAnchorStreamingMemoryBound$", "-test.v") // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
+		child.Env = append(os.Environ(), helperEnv+"=1")
+		output, err := child.CombinedOutput()
+		if err != nil {
+			t.Fatalf("memory measurement: %v\n%s", err, output)
+		}
+		if !bytes.Contains(output, []byte("materialized_peak=")) {
+			t.Fatalf("child process did not measure anything:\n%s", output)
+		}
+		return
+	}
+	// Measure live
 	// heap after GC at fixed intervals, not TotalAlloc (streaming still allocates
 	// transient parsing/signature buffers per receipt). Larger receipt payloads
 	// keep the retained chain above 4 MiB without thousands of signatures. The

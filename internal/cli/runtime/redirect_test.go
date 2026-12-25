@@ -5,10 +5,8 @@ package runtime
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -16,6 +14,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 const redirectStatusError = "error"
@@ -393,18 +393,7 @@ func TestExecuteFetchProxy_InvalidJSON(t *testing.T) {
 }
 
 func TestExecuteFetchProxy_ConnectionRefused(t *testing.T) {
-	// Reserve an ephemeral port and close it so the subsequent request
-	// is guaranteed to be refused (avoids assuming port 1 is unused).
-	ctx := context.Background()
-	lc := &net.ListenConfig{}
-	ln, err := lc.Listen(ctx, "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve closed port: %v", err)
-	}
-	endpoint := "http://" + ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close reserved port: %v", err)
-	}
+	endpoint := "http://" + testport.Addr(t)
 
 	cmd := InternalRedirectCmd()
 	var buf bytes.Buffer

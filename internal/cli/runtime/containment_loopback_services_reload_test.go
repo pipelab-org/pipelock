@@ -9,6 +9,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
@@ -129,7 +131,7 @@ func loadServerTestConfig(t *testing.T, body string) (*config.Config, error) {
 func TestServer_ReloadWarnsOnContainmentLoopbackServicesChangeWithoutRejecting(t *testing.T) {
 	t.Setenv(config.ContainmentManagedEnvKey, config.ContainmentManagedEnvValue)
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	metricsAddr := reserveTCPAddress(t, "127.0.0.1")
+	metricsAddr := testport.Addr(t)
 	configWithService := func(port int) string {
 		return "mode: balanced\n" +
 			"metrics_listen: " + metricsAddr + "\n" +
@@ -420,7 +422,7 @@ func TestServer_ReloadDoesNotPromiseReconciliationForARejectedCandidate(t *testi
 func TestServer_ReloadWarnsOnContainmentPublishedServicesChange(t *testing.T) {
 	t.Setenv(config.ContainmentManagedEnvKey, config.ContainmentManagedEnvValue)
 	expiresAt := time.Now().UTC().Add(time.Hour).Format(time.RFC3339)
-	metricsAddr := reserveTCPAddress(t, "127.0.0.1")
+	metricsAddr := testport.Addr(t)
 	configWithPublication := func(port int) string {
 		return "mode: balanced\n" +
 			"metrics_listen: " + metricsAddr + "\n" +

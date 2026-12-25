@@ -42,6 +42,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 
 	"github.com/luckyPipewrench/pipelock/internal/signing"
@@ -83,8 +85,8 @@ func TestMain(m *testing.M) {
 func TestLiveProofBehavioralBaselineEnforcement(t *testing.T) {
 	bin := buildPipelock(t)
 	upstream := startLiveHTTPServer(t, liveHTTPHandler(t, nil))
-	proxyAddr := freeTCPAddr(t)
-	apiAddr := freeTCPAddr(t)
+	proxyAddr := testport.Addr(t)
+	apiAddr := testport.Addr(t)
 	work := t.TempDir()
 	profileDir := filepath.Join(work, "profiles")
 	cfgPath := filepath.Join(work, "pipelock.yaml")
@@ -118,8 +120,8 @@ func TestLiveProofTaintCrossRequestEnforcement(t *testing.T) {
 	bin := buildPipelock(t)
 	var publishHits atomic.Int64
 	upstream := startLiveHTTPServer(t, liveHTTPHandler(t, &publishHits))
-	proxyAddr := freeTCPAddr(t)
-	apiAddr := freeTCPAddr(t)
+	proxyAddr := testport.Addr(t)
+	apiAddr := testport.Addr(t)
 	work := t.TempDir()
 	cfgPath := filepath.Join(work, "pipelock.yaml")
 	writeFile(t, cfgPath, taintConfig(proxyAddr, apiAddr, filepath.Join(work, "audit.log")))
@@ -150,7 +152,7 @@ func TestLiveProofTaintCrossRequestEnforcement(t *testing.T) {
 func TestLiveProofDeferredCascade(t *testing.T) {
 	bin := buildPipelock(t)
 	upstream := startLiveMCPHTTPServer(t)
-	apiAddr := freeTCPAddr(t)
+	apiAddr := testport.Addr(t)
 	work := t.TempDir()
 	evidenceDir := filepath.Join(work, "evidence")
 	keyPath := writeLiveProofSigningKey(t, filepath.Join(work, "flight-recorder.key"))
@@ -251,8 +253,8 @@ func TestLiveProofDeferredCascade(t *testing.T) {
 func TestLiveProofRestartRecoveryDurability(t *testing.T) {
 	bin := buildPipelock(t)
 	upstream := startLiveHTTPServer(t, liveHTTPHandler(t, nil))
-	proxyAddr := freeTCPAddr(t)
-	apiAddr := freeTCPAddr(t)
+	proxyAddr := testport.Addr(t)
+	apiAddr := testport.Addr(t)
 	work := t.TempDir()
 	profileDir := filepath.Join(work, "profiles")
 	cfgPath := filepath.Join(work, "pipelock.yaml")
@@ -1177,20 +1179,6 @@ func readFlightRecorderResolutionSources(t *testing.T, dir string) []string {
 
 func yq(s string) string {
 	return strconv.Quote(filepath.ToSlash(s))
-}
-
-func freeTCPAddr(t *testing.T) string {
-	t.Helper()
-
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Skipf("cannot reserve ephemeral TCP address: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("close ephemeral listener: %v", err)
-	}
-	return addr
 }
 
 func writeFile(t *testing.T, path, content string) {

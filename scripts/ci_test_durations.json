@@ -12908,7 +12908,6 @@
   "github.com/luckyPipewrench/pipelock/scripts/deadlinescaling": 1.1,
   "github.com/luckyPipewrench/pipelock/scripts/receipt-load": 389.8,
   "github.com/luckyPipewrench/pipelock/scripts/request-bench": 197.6,
-  "github.com/luckyPipewrench/pipelock/scripts/teststability": 1.0,
   "github.com/luckyPipewrench/pipelock/sdk/audit-packet": 1.2,
   "github.com/luckyPipewrench/pipelock/sdk/conformance": 30.0,
   "github.com/luckyPipewrench/pipelock/test/ws-helper": 0.1,
