@@ -101,93 +101,15 @@ type declRecord struct {
 }
 
 type dirSnapshot struct {
-	tests       map[string]test       // key: file/pkg/name
-	decls       map[string]declRecord // key: isTest|pkg|kind|declKey
-	initSrcs    map[string][]string   // key: isTest|pkg -> formatted init bodies
-	implImports []string              // sorted formatted import specs in built non-test .go files
-	testMain    map[string]string     // key: pkg -> formatted TestMain body
-	implDecls   []declRecord          // all top-level decls in built non-test .go files
-	testDecls   []declRecord          // all non-Test* decls in built *_test.go files
-	allTests    []test                // all built Test* funcs in this dir
-}
-
-// isSimpleTypeName reports whether expr is a syntactic type name (T, pkg.T, or
-// generic T[...]/pkg.T[...]) so (*T)(nil) cannot be confused with dereferencing
-// an arbitrary expression like (*(&fn))(nil).
-func isSimpleTypeName(expr ast.Expr) bool {
-	switch t := expr.(type) {
-	case *ast.Ident:
-		return true
-	case *ast.SelectorExpr:
-		_, ok := t.X.(*ast.Ident)
-		return ok
-	case *ast.IndexExpr:
-		return isSimpleTypeName(t.X)
-	case *ast.IndexListExpr:
-		return isSimpleTypeName(t.X)
-	default:
-		return false
-	}
-}
-
-// isPureZeroOrNilExpr reports whether expr is a side-effect-free compile-time
-// zero/nil assertion value such as (*T)(nil), T{}, &T{}, or nil.
-func isPureZeroOrNilExpr(expr ast.Expr) bool {
-	switch e := expr.(type) {
-	case *ast.Ident:
-		return e.Name == "nil"
-	case *ast.CompositeLit:
-		return len(e.Elts) == 0
-	case *ast.UnaryExpr:
-		if e.Op == token.AND {
-			lit, ok := e.X.(*ast.CompositeLit)
-			return ok && len(lit.Elts) == 0
-		}
-		return false
-	case *ast.CallExpr:
-		// Pointer type conversion (*T)(nil) with a simple type name cannot call a function.
-		if len(e.Args) != 1 || e.Ellipsis.IsValid() {
-			return false
-		}
-		arg, ok := e.Args[0].(*ast.Ident)
-		if !ok || arg.Name != "nil" {
-			return false
-		}
-		paren, ok := e.Fun.(*ast.ParenExpr)
-		if !ok {
-			return false
-		}
-		star, isPtr := paren.X.(*ast.StarExpr)
-		return isPtr && isSimpleTypeName(star.X)
-	default:
-		return false
-	}
-}
-
-// isCompileTimeBlankVar reports whether a package-level blank var spec is a
-// pure compile-time assertion (for example `var _ Handler = (*T)(nil)`) with
-// no runtime initialization side effects.
-func isCompileTimeBlankVar(spec *ast.ValueSpec) bool {
-	if len(spec.Names) == 0 {
-		return true
-	}
-	for _, n := range spec.Names {
-		if n.Name != "_" {
-			return false
-		}
-	}
-	if len(spec.Values) == 0 {
-		return true
-	}
-	if spec.Type == nil {
-		return false
-	}
-	for _, v := range spec.Values {
-		if !isPureZeroOrNilExpr(v) {
-			return false
-		}
-	}
-	return true
+	tests         map[string]test       // key: file/pkg/name
+	decls         map[string]declRecord // key: isTest|pkg|kind|declKey
+	initSrcs      map[string][]string   // key: isTest|pkg -> formatted init bodies and blank imports
+	implImports   []string              // sorted file-scoped formatted import specs in built non-test .go files
+	implBlankVars []string              // sorted file-scoped formatted blank var initializers in built non-test .go files
+	testMain      map[string]string     // key: pkg -> formatted TestMain body
+	implDecls     []declRecord          // all top-level decls in built non-test .go files
+	testDecls     []declRecord          // all non-Test* decls in built *_test.go files
+	allTests      []test                // all built Test* funcs in this dir
 }
 
 func git(args ...string) ([]byte, error) {
@@ -524,12 +446,13 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						}
 						for _, name := range s.Names {
 							if name.Name == "_" {
-								// Record runtime blank-var initializers (e.g. `var _ = side.Init()`)
-								// while skipping compile-time interface assertions like
-								// `var _ Handler = (*T)(nil)` that have no runtime effect.
-								if d.Tok == token.VAR && !isCompileTimeBlankVar(s) {
-									key := sideTag + "|" + pkgName
-									snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+								// Track non-test blank var initializers separately from initSrcs so
+								// compile-time assertions like `var _ I = (*T)(nil)` never flood
+								// intra-package init_impact, while every runtime blank initializer
+								// (including typed forms like `var _ int = (*ptr)(nil)`) still
+								// triggers dirHasImplChange for near-ceiling consumer checks.
+								if !isTestFile && d.Tok == token.VAR && len(s.Values) > 0 {
+									snap.implBlankVars = append(snap.implBlankVars, file+"|"+pkgName+"|"+formatted)
 								}
 								continue
 							}
@@ -555,6 +478,7 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		}
 	}
 	sort.Strings(snap.implImports)
+	sort.Strings(snap.implBlankVars)
 	return snap, nil
 }
 
@@ -617,6 +541,9 @@ func fileInHeavyTree(file string, spec heavyTreeSpec) bool {
 
 func dirHasImplChange(baseSnap, headSnap *dirSnapshot) bool {
 	if !slicesEqual(baseSnap.implImports, headSnap.implImports) {
+		return true
+	}
+	if !slicesEqual(baseSnap.implBlankVars, headSnap.implBlankVars) {
 		return true
 	}
 	for key, srcs := range headSnap.initSrcs {

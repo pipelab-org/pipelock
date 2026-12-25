@@ -2205,7 +2205,7 @@ class ImpactedTestsTest(unittest.TestCase):
                     [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
                 )
 
-    def test_compile_time_blank_var_assertion_does_not_flood_init_or_consumers(self):
+    def test_compile_time_blank_var_assertion_does_not_flood_init_impact_and_runtime_blank_vars_trigger_consumers(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             durations_path = root / "durations.json"
@@ -2215,7 +2215,10 @@ class ImpactedTestsTest(unittest.TestCase):
             git = self._init_repo(root, {
                 "go.mod": "module example.test/fixture\n\ngo 1.26\n",
                 "internal/lib/lib.go": (
-                    "package lib\ntype I interface{ F() int }\ntype T struct{}\nfunc (*T) F() int { return 1 }\n"
+                    "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                    "var fn = func(*int) int { return 9 }\n"
+                    "var ptr = &fn\n"
+                    "func (*T) F() int { return 1 }\n"
                 ),
                 "internal/lib/lib_test.go": (
                     "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
@@ -2226,8 +2229,11 @@ class ImpactedTestsTest(unittest.TestCase):
                     "func TestSlowConsumer(t *testing.T) { var x lib.T; _ = x.F() }\n"
                 ),
             })
+            # Adding `var _ I = (*T)(nil)` must NEVER flood intra-package init_impact.
             (root / "internal/lib/lib.go").write_text(
                 "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var fn = func(*int) int { return 9 }\n"
+                "var ptr = &fn\n"
                 "var _ I = (*T)(nil)\nfunc (*T) F() int { return 1 }\n"
             )
             git("add", ".")
@@ -2236,18 +2242,27 @@ class ImpactedTestsTest(unittest.TestCase):
                 self._select(root, "--durations-file", str(durations_path)).stdout
             )
             self.assertEqual(selected["direct"], [])
-            self.assertEqual(selected["impacted"], [])
+            self.assertEqual(
+                [x for x in selected["impacted"] if x["package"] == "./internal/lib"],
+                [],
+            )
 
-            # Untyped parenthesized dereference call (*(&fn))(nil) IS a runtime initializer.
+            # Adding ONLY `var _ int = (*ptr)(nil)` (with ptr already declared in base)
+            # must trigger near_ceiling_consumer without flooding intra-package init_impact.
             (root / "internal/lib/lib.go").write_text(
                 "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
-                "var _ I = (*T)(nil)\nvar fn = func(*int) int { return 9 }\n"
-                "var _ = (*(&fn))(nil)\nfunc (*T) F() int { return 1 }\n"
+                "var fn = func(*int) int { return 9 }\n"
+                "var ptr = &fn\n"
+                "var _ I = (*T)(nil)\nvar _ int = (*ptr)(nil)\nfunc (*T) F() int { return 1 }\n"
             )
             git("add", ".")
-            git("commit", "-m", "add parenthesized deref runtime blank var")
+            git("commit", "-m", "add typed deref runtime blank var only")
             selected = json.loads(
                 self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [x for x in selected["impacted"] if x["package"] == "./internal/lib"],
+                [],
             )
             self.assertEqual(
                 [(item["package"], item["name"], item["reason"])
@@ -2350,6 +2365,28 @@ class ImpactedTestsTest(unittest.TestCase):
             self.assertEqual(status, 3)
             self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
             self.assertIn("over test ceiling", summary_file.read_text(encoding="utf-8"))
+
+        # Impacted-run deadline kill mid-UTF-8 still emits incomplete diagnosis cleanly.
+        def run_impacted_utf8_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestOver"}) + "\n")
+            stream.flush()
+            with open(stream.fileno(), "ab", closefd=False) as raw:
+                raw.write(b'{"Action":"output","Output":"\xe2\x82')
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "impacted-utf8-summary.md"
+            with patch.object(planner, "run_measurement", side_effect=run_impacted_utf8_timeout), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    {pkg: ["TestOver"]}, [], "", lambda: 300.0,
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
 
     def test_measure_and_impacted_enforce_per_test_ceiling_and_early_warning(self):
         # Impacted test over 300s fails closed; 210s warns and passes.

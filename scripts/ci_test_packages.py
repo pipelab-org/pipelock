@@ -1500,7 +1500,7 @@ def run_impacted_race_tests(
         command.append(package)
         print(f"Race-checking impacted tests: {shlex.join(command)}", flush=True)
         pkg_started = clock()
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log_stream:
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log_stream:
             try:
                 exit_code = run_measurement(command, log_stream, ROOT, remaining)
             except MeasurementDeadline:
