@@ -96,6 +96,30 @@ func TestHeldFormatCheckEndsWithTheLock(t *testing.T) {
 	}
 }
 
+// A second writer relies on the held check for shard content only. A profile
+// name, or profile content in a ceremony log, still refuses it.
+func TestHeldFormatCheckStillRefusesNextWriter(t *testing.T) {
+	for name, content := range map[string]string{
+		"11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl": "",
+		"activation-receipts.jsonl": evidencename.ReceiptProfilePrefix + "v3+json\"}\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			heldRecorder(t, dir)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte(content), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := WithEvidenceWriterCeremonyLock(dir, func() error { return nil }); !errors.Is(err, ErrLegacyEvidenceFormat) {
+				t.Errorf("next write = %v, want refusal", err)
+			}
+			if rec, err := New(Config{Enabled: true, Dir: dir}, nil, nil); !errors.Is(err, ErrLegacyEvidenceFormat) {
+				_ = rec.Close()
+				t.Errorf("next recorder = %v, want refusal", err)
+			}
+		})
+	}
+}
+
 // A replaced directory is a different one, whatever its path.
 func TestHeldFormatCheckFollowsTheDirectory(t *testing.T) {
 	parent := t.TempDir()

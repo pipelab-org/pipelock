@@ -117,20 +117,20 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 	return file, info, nil
 }
 
-// admitLockedEvidenceDir checks the format of the directory lock holds, unless
-// this process already holds a check of it, and records the check. It reads the
-// locked directory itself. The caller goes on to use path, so path must still
-// name that directory; one swapped in while locking was neither locked nor read.
+// admitLockedEvidenceDir checks the format of the directory lock holds and
+// records the check. A check this process already holds settles only the
+// content of the shards; every name and any other candidate is still checked.
+// It reads the locked directory itself. The caller goes on to use path, so path
+// must still name that directory; one swapped in while locking was neither
+// locked nor read.
 func admitLockedEvidenceDir(lock *os.File, info os.FileInfo, path string) error {
-	if !evidenceDirFormatHeld(info) {
-		entries, err := lock.ReadDir(-1)
-		if err != nil {
-			return fmt.Errorf("checking legacy evidence directory format: %w", err)
-		}
-		slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
-		if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, nil, lock); err != nil {
-			return err
-		}
+	entries, err := lock.ReadDir(-1)
+	if err != nil {
+		return fmt.Errorf("checking legacy evidence directory format: %w", err)
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	if err := refuseReceiptDirectoryEntriesOpened(path, entries, EvidenceReadMode{}, heldShardCheck(info), lock); err != nil {
+		return err
 	}
 	current, err := os.Stat(filepath.Clean(path))
 	if err != nil {
