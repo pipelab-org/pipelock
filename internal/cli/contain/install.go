@@ -1708,13 +1708,16 @@ func stepStagePipelockConfig(opts installOpts) step {
 					stagedErr = err
 				}
 			}
-			if err := errors.Join(stagedErr, cleanupMigratedConfigArtifacts(env, migrated)); err != nil {
-				return err
+			if err := cleanupMigratedConfigArtifacts(env, migrated); err != nil {
+				// Config or binary undo may already have queued a restart.
+				// Their restored versions still need the previous companion files.
+				env.serviceRestartPending = false
+				return errors.Join(stagedErr, err)
 			}
 			if env.serviceFilesChanged {
-				return restartRestoredServiceIfNeeded(ctx, env)
+				return errors.Join(stagedErr, restartRestoredServiceIfNeeded(ctx, env))
 			}
-			return nil
+			return stagedErr
 		},
 	}
 }

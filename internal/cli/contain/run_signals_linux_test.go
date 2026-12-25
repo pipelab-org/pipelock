@@ -27,14 +27,15 @@ import (
 // fakeService stands in for a service PID 1 owns: the client exiting doesn't
 // stop it, only systemctl does.
 type fakeService struct {
-	mu      sync.Mutex
-	running bool
-	pending bool
-	ignores string // a signal the tool doesn't react to
-	calls   []string
-	showErr error
-	ended   chan struct{}
-	called  chan struct{} // one entry per signal sent
+	mu                  sync.Mutex
+	running             bool
+	pending             bool
+	ignores             string // a signal the tool doesn't react to
+	calls               []string
+	showErr             error
+	ended               chan struct{}
+	called              chan struct{} // one entry per signal sent
+	inactiveObservation chan struct{}
 }
 
 func (f *fakeService) systemctl(_ context.Context, args ...string) (string, error) {
@@ -49,6 +50,10 @@ func (f *fakeService) systemctl(_ context.Context, args ...string) (string, erro
 		}
 		if f.pending {
 			return "ActiveState=inactive\nJob=17", nil
+		}
+		if f.inactiveObservation != nil {
+			close(f.inactiveObservation)
+			f.inactiveObservation = nil
 		}
 		return "ActiveState=inactive\nJob=", nil
 	}
@@ -340,13 +345,14 @@ func TestServiceAdmittedAfterTheInterruptIsStopped(t *testing.T) {
 		{name: "stale success"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := &fakeService{}
+			inactive := make(chan struct{})
+			f := &fakeService{inactiveObservation: inactive}
 			useFakeService(t, f, func(<-chan struct{}) error {
 				f.mu.Lock()
 				f.running = false
 				f.mu.Unlock()
 				interruptSelf(t)
-				<-time.After(4 * containedStopPoll)
+				<-inactive
 				f.mu.Lock()
 				f.running = true
 				f.mu.Unlock()

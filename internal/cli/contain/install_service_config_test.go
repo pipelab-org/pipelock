@@ -515,6 +515,36 @@ func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
 	if !env.serviceRestartPending && !runnerSaw(runner, "systemctl restart pipelock") {
 		t.Fatal("the proxy keeps running with the CA that was rolled back")
 	}
+
+	// The staged candidate is not used by the service. Failure to remove it
+	// must still be reported, but cannot prevent a restart with restored files.
+	replaced = stage(true, false)
+	remove := env.removeFile
+	env.removeFile = func(path string) error {
+		if path == stagedPipelockConfigPath(env) {
+			return os.ErrPermission
+		}
+		return remove(path)
+	}
+	env.deferServiceRestart = true
+	env.serviceRestartPending = false
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || !env.serviceRestartPending {
+		t.Fatalf("undo = %v, restart pending = %t; want removal error and a restart", err, env.serviceRestartPending)
+	}
+
+	env.removeFile = remove
+	replaced = stage(true, false)
+	rename := env.rename
+	env.rename = func(from, to string) error {
+		if to == filepath.Join(env.configDir, "tls", "ca.pem") {
+			return os.ErrPermission
+		}
+		return rename(from, to)
+	}
+	env.serviceRestartPending = true // An earlier config or binary restore requested it.
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || env.serviceRestartPending {
+		t.Fatalf("undo = %v, restart pending = %t; want restore error without restarting", err, env.serviceRestartPending)
+	}
 }
 
 func TestFailedCAKeyMigrationRestoresCertificate(t *testing.T) {
