@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2041,15 +2042,16 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				case blockCause == bodyBlockCauseEntropy:
 					reason = bodyEntropyReason(bodyResult)
 				case blockCause == bodyBlockCauseDLP:
-					reason = fmt.Sprintf("request body contains secret: %s", strings.Join(patternNames, ", "))
+					reason = bodyDLPReason(bodySecretPrefix, bodyResult.DLPMatches)
 				case len(injectionNames) > 0:
 					reason = fmt.Sprintf("request body contains prompt injection: %s", strings.Join(injectionNames, ", "))
 				case len(patternNames) > 0:
-					reason = fmt.Sprintf("request body contains secret: %s", strings.Join(patternNames, ", "))
+					reason = bodyDLPReason(bodySecretPrefix, bodyResult.DLPMatches)
 				case bodyResult.EntropyFinding != nil:
 					reason = bodyEntropyReason(bodyResult)
 				}
 			}
+			reason = bodyResult.withScanFailure(reason)
 			limitDetail, limitOnly := bodyInspectionLimitDetail(bodyResult, blockCause)
 			if limitDetail != "" {
 				reason = limitDetail
@@ -4223,6 +4225,36 @@ func dlpMatchNames(matches []scanner.TextDLPMatch) []string {
 		names = append(names, m.PatternName)
 	}
 	return names
+}
+
+// bodySecretPrefix starts a refusal for a secret in a request body.
+const bodySecretPrefix = "request body contains secret: "
+
+// splitDLPNames separates the patterns that can refuse a request from those
+// that only warn. A pattern found both ways counts as one that can refuse.
+func splitDLPNames(matches []scanner.TextDLPMatch) (enforcing, warning []string) {
+	enforcing = dlpMatchNames(slices.DeleteFunc(slices.Clone(matches), scanner.TextDLPMatch.IsInformational))
+	for _, name := range dlpMatchNames(matches) {
+		if !slices.Contains(enforcing, name) {
+			warning = append(warning, name)
+		}
+	}
+	return enforcing, warning
+}
+
+// bodyDLPReason is the one wording for a request body's DLP findings. Calling a
+// warn-only match a secret sends the reader after the wrong value, and dropping
+// it would lose its only record on some transports, so it is named apart.
+func bodyDLPReason(prefix string, matches []scanner.TextDLPMatch) string {
+	enforcing, warning := splitDLPNames(matches)
+	var parts []string
+	if len(enforcing) > 0 {
+		parts = append(parts, prefix+strings.Join(enforcing, ", "))
+	}
+	if len(warning) > 0 {
+		parts = append(parts, "warning only: "+strings.Join(warning, ", "))
+	}
+	return strings.Join(parts, "; ")
 }
 
 // responseMatchNames extracts pattern names from a slice of response scanner matches.

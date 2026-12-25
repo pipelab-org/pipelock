@@ -3041,11 +3041,8 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	case blockCause == bodyBlockCauseEntropy:
 		reason = contentEntropyReason(result.EntropyFinding)
 	}
-	if reason == "" {
-		patternNames := dlpMatchNames(result.DLPMatches)
-		if len(patternNames) > 0 {
-			reason = fmt.Sprintf("request body contains secret: %s", strings.Join(patternNames, ", "))
-		}
+	if reason == "" && len(result.DLPMatches) > 0 && !scanner.OnlyInformational(result.DLPMatches) {
+		reason = bodyDLPReason(bodySecretPrefix, result.DLPMatches)
 	}
 	if reason == "" && len(result.AddressFindings) > 0 {
 		reason = fmt.Sprintf("address poisoning: %s", result.AddressFindings[0].Explanation)
@@ -3059,6 +3056,10 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	if reason == "" && result.RedactionBlockReason != "" {
 		reason = "redaction blocked request: " + string(result.RedactionBlockReason)
 	}
+	if reason == "" && len(result.DLPMatches) > 0 {
+		reason = bodyDLPReason(bodySecretPrefix, result.DLPMatches)
+	}
+	reason = result.withScanFailure(reason)
 	if reason == "" {
 		reason = "request body contains secret patterns"
 	}

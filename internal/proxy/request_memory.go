@@ -195,7 +195,7 @@ func liveMemory() (bytes, cycle uint64) {
 func requestMemoryResult(partial BodyScanResult) BodyScanResult {
 	reason := scanner.RequestMemoryReason
 	if len(partial.DLPMatches) > 0 && !scanner.OnlyInformational(partial.DLPMatches) {
-		reason = appendUnreadUpload("request body contains secret: "+strings.Join(dlpMatchNames(partial.DLPMatches), ", "), reason)
+		reason = appendUnreadUpload(bodyDLPReason(bodySecretPrefix, partial.DLPMatches), reason)
 	} else if len(partial.InjectionMatches) > 0 {
 		reason = appendUnreadUpload("request body contains prompt injection: "+strings.Join(responseMatchNames(partial.InjectionMatches), ", "), reason)
 	} else if len(partial.AddressFindings) > 0 {

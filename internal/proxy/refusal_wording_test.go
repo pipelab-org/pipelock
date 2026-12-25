@@ -1,0 +1,184 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bytes"
+	"context"
+	"encoding/base64"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+const (
+	refusalPhrase = "Example Phrase"
+	refusalNote   = "Example Note"
+)
+
+// refusalConfig adds a phrase that blocks and a DLP pattern that only warns.
+func refusalConfig() *config.Config {
+	cfg := testScannerConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.DNS.HostOverrides = map[string][]string{"api.vendor.example": {"93.184.216.34"}}
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionBlock
+	cfg.RequestBodyScanning.ContentEntropyEnabled = false
+	cfg.AdaptiveEnforcement.Enabled = false
+	cfg.ResponseScanning.Enabled = true
+	cfg.ResponseScanning.Patterns = append(slices.Clone(cfg.ResponseScanning.Patterns),
+		config.ResponseScanPattern{Name: refusalPhrase, Regex: `(?i)orchard\s+gate\s+opens`})
+	cfg.DLP.Patterns = append(slices.Clone(cfg.DLP.Patterns),
+		config.DLPPattern{Name: refusalNote, Regex: `team-note-\d{4}`, Severity: "low", Action: config.ActionWarn})
+	return cfg
+}
+
+// refuse sends one body through a transport and returns what the caller reads
+// (for a WebSocket, which only gets a close code, the logged reason).
+func refuse(t *testing.T, surface, body string) string {
+	t.Helper()
+	cfg := refusalConfig()
+	var log bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	m := metrics.New()
+	p, err := New(cfg, logger, sc, m)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+		t.Errorf("%s forwarded the body", surface)
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{}, Body: io.NopCloser(strings.NewReader("")), Request: r}, nil
+	})
+	p.client = &http.Client{Transport: rt}
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/notes", strings.NewReader(body))
+	r.Header.Set("Content-Type", "application/json")
+	w := httptest.NewRecorder()
+	switch surface {
+	case "forward":
+		p.handleForwardHTTP(w, r)
+	case "intercept":
+		newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "refusal", Proxy: p}, rt).ServeHTTP(w, r)
+	case "reverse":
+		server := reverseTestSetup(t, cfg, func(http.ResponseWriter, *http.Request) { t.Error("reverse forwarded the body") })
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/notes", strings.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := server.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		w.Code = resp.StatusCode
+		if _, err := io.Copy(w.Body, resp.Body); err != nil {
+			t.Fatal(err)
+		}
+	case "websocket":
+		var wire bytes.Buffer
+		if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(body)); err != nil {
+			t.Fatal(err)
+		}
+		relay := &wsRelay{
+			proxy: p, cfg: cfg, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
+			maxMsg: cfg.WebSocketProxy.MaxMessageBytes, scanText: true,
+			clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
+			upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+		}
+		ctx, cancel := context.WithCancel(t.Context())
+		defer cancel()
+		if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
+			t.Fatal("websocket delivered the body")
+		}
+		return log.String()
+	}
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("%s status = %d: %s", surface, w.Code, w.Body)
+	}
+	return w.Body.String()
+}
+
+// A refusal names what stopped the request. A pattern set to warn is never
+// called a secret, and stays on the record.
+func TestRefusalNamesWhatStoppedIt(t *testing.T) {
+	const note = "team-note-4821"
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	// Unpacks past the inspection limit, so the scan itself also fails.
+	oversized := base64.StdEncoding.EncodeToString(gzipUpload(t, strings.Repeat(" ", 9<<20)))
+	unread := base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd"))
+	for _, tt := range []struct {
+		name, body, want string
+		wantNot          []string
+	}{
+		{"secret", `{"key":"` + key + `","memo":"` + note + `"}`, "request body contains secret: AWS Access ID; warning only: " + refusalNote, nil},
+		{"phrase", `{"text":"orchard gate opens","memo":"` + note + `"}`, "request body contains prompt injection: " + refusalPhrase, []string{"contains secret"}},
+		{"unread file", `{"contentBytes":"` + unread + `","memo":"` + note + `"}`, "; warning only: " + refusalNote, []string{"contains secret"}},
+		{"phrase and failed scan", `{"text":"orchard gate opens","file":"` + oversized + `"}`, "prompt injection: " + refusalPhrase + "; request body scan failed: ", nil},
+	} {
+		for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
+			t.Run(tt.name+"/"+surface, func(t *testing.T) {
+				refusal := refuse(t, surface, tt.body)
+				if surface == "reverse" {
+					// This path has its own shorter prefix.
+					refusal = strings.Replace(refusal, "DLP: ", bodySecretPrefix, 1)
+					refusal = strings.Replace(refusal, "prompt injection: ", "request body contains prompt injection: ", 1)
+				}
+				if !strings.Contains(refusal, tt.want) || slices.ContainsFunc(tt.wantNot, func(s string) bool { return strings.Contains(refusal, s) }) {
+					t.Errorf("refusal names the wrong finding: %s", refusal)
+				}
+			})
+		}
+	}
+}
+
+func TestRefusalWordingHelpers(t *testing.T) {
+	note := scanner.TextDLPMatch{PatternName: refusalNote, Warn: true}
+	key := scanner.TextDLPMatch{PatternName: "Example Key"}
+	keyWarning := scanner.TextDLPMatch{PatternName: "Example Key", Warn: true}
+	for _, tt := range []struct {
+		matches []scanner.TextDLPMatch
+		want    string
+	}{
+		{[]scanner.TextDLPMatch{note, keyWarning, key}, "request body contains secret: Example Key; warning only: Example Note"},
+		{[]scanner.TextDLPMatch{key}, "request body contains secret: Example Key"},
+		{[]scanner.TextDLPMatch{note}, "warning only: Example Note"},
+		{nil, ""},
+	} {
+		if got := bodyDLPReason(bodySecretPrefix, tt.matches); got != tt.want {
+			t.Errorf("reason = %q, want %q", got, tt.want)
+		}
+	}
+	failed := BodyScanResult{ScanError: "limit reached"}
+	for reason, want := range map[string]string{
+		"":        "request body scan failed: limit reached",
+		"found X": "found X; request body scan failed: limit reached",
+		"request body scan failed: limit reached": "request body scan failed: limit reached",
+	} {
+		if got := failed.withScanFailure(reason); got != want {
+			t.Errorf("withScanFailure(%q) = %q, want %q", reason, got, want)
+		}
+	}
+	if got := (BodyScanResult{}).withScanFailure("found X"); got != "found X" {
+		t.Errorf("finished scan changed the reason: %q", got)
+	}
+}

@@ -2651,17 +2651,18 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		reason = bodyEntropyReason(result)
 	}
 	if reason == "" && blockCause == bodyBlockCauseDLP {
-		reason = fmt.Sprintf("DLP: %s", strings.Join(patternNames, ", "))
+		reason = bodyDLPReason("DLP: ", result.DLPMatches)
 	}
 	if reason == "" && len(injectionNames) > 0 {
 		reason = fmt.Sprintf("prompt injection: %s", strings.Join(injectionNames, ", "))
 	}
 	if reason == "" && len(patternNames) > 0 {
-		reason = fmt.Sprintf("DLP: %s", strings.Join(patternNames, ", "))
+		reason = bodyDLPReason("DLP: ", result.DLPMatches)
 	}
 	if reason == "" && result.EntropyFinding != nil {
 		reason = bodyEntropyReason(result)
 	}
+	reason = result.withScanFailure(reason)
 	if reason == "" {
 		reason = "request body contains secret patterns"
 	}
