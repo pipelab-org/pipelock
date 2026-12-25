@@ -124,6 +124,12 @@ func wrapMCPServer(server map[string]interface{}, exe, configFile string, sandbo
 	if serverType == vsTypeStdio {
 		originalCmd, _ := server[mcpFieldCommand].(string)
 		if originalCmd == "" {
+			if url, _ := server[mcpFieldURL].(string); url != "" && typeOmitted {
+				// The entry could rely on the client's own sign-in, which
+				// wrapping would end, and nothing in it says so either way.
+				return nil, nil, errors.New("it has a url but no type or command, so it is left as is and Pipelock doesn't check its traffic. " +
+					"If this client doesn't sign in to the server itself, replace the entry with one that runs: pipelock mcp proxy --upstream URL")
+			}
 			return nil, nil, fmt.Errorf("stdio server missing command")
 		}
 		originalArgs := interfaceSliceToStrings(server[mcpFieldArgs])

@@ -83,14 +83,16 @@ configurations are stored in a `_pipelock` metadata field for clean removal.
 
 **Environment variables:** If your MCP server config has an `env` block, pipelock adds `--env KEY` flags so the child process receives allowed values. The proxy refuses code-loading and other blocked names at startup. See [child environment restrictions](sandbox.md#child-environment-restrictions) before passing runtime settings; ordinary credentials can still pass through.
 
-**HTTP/SSE servers** without custom headers are converted to stdio with
+**HTTP/SSE servers** with a `type` and no custom headers are converted to stdio with
 `--upstream`. Servers with authentication headers (e.g., `Authorization`) are
 skipped with a warning, because the JetBrains installer does not move header
 values into a protected file. Wrap such a server by hand instead: put one
 `Header-Name: value` per line in a file with mode `0600` and run
 `pipelock mcp proxy --upstream <url> --header-file <path>`.
 
-`pipelock jetbrains install` converts remote entries that have no `headers`, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
+The installer leaves an entry with a `url` and no `type` as it is and prints a warning. Pipelock doesn't check that server's traffic. If the IDE doesn't sign in to the server itself, replace the entry with one that runs `pipelock mcp proxy --upstream <url>`.
+
+`pipelock jetbrains install` converts remote entries that have a `type` and no `headers`, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 
 ## Limitations
 
