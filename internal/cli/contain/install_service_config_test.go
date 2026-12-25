@@ -595,6 +595,9 @@ func TestRerunFixesOwnershipOfUnchangedMigratedFiles(t *testing.T) {
 				t.Errorf("%s: %s was not given to the proxy account", run, name)
 			}
 		}
+		if !slices.Contains(env.serviceFiles, filepath.Join(env.configDir, "tls", "ca.pem")) {
+			t.Errorf("%s: files to compare with the proxy's start = %v", run, env.serviceFiles)
+		}
 		if env.serviceFilesChanged != (run == "first") {
 			t.Errorf("%s: files changed = %v", run, env.serviceFilesChanged)
 		}

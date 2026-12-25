@@ -356,6 +356,7 @@ func TestStepEnableSystemUnit_SkipsWhenActive(t *testing.T) {
 	runner.on(argvFor(testSystemctl, "daemon-reload"), "", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+	runner.on(serviceStartQuery, time.Now().Add(time.Hour).UTC().Format(systemdTimeLayout), 0, nil)
 	s := stepEnableSystemUnit()
 	applied, err := s.apply(context.Background(), env)
 	if err != nil {
@@ -391,6 +392,67 @@ func TestStepEnableSystemUnit_RestartsActiveServiceAfterRuntimeChange(t *testing
 			}
 			if !runnerSawSystemctl(runner, "restart", "pipelock") {
 				t.Fatalf("changed %s did not restart active service: %v", changed.name, runner.calls)
+			}
+		})
+	}
+}
+
+const (
+	serviceStartQuery = "env TZ=UTC systemctl show --property=ExecMainStartTimestamp --value pipelock"
+	systemdTimeLayout = "Mon 2006-01-02 15:04:05 MST"
+)
+
+// An install killed after it wrote a file and before it restarted the proxy
+// leaves nothing for the next one to change. Only the running proxy's start
+// time shows that it still holds the old file.
+func TestStepEnableSystemUnit_RestartsProxyOlderThanItsFiles(t *testing.T) {
+	started := time.Date(2026, 1, 2, 3, 4, 5, 0, time.UTC)
+	since := started.Format(systemdTimeLayout) + "\n"
+	binary := func(env *installEnv) string { return env.pipelockTarget }
+	for _, tc := range []struct {
+		name  string
+		file  func(*installEnv) string
+		wrote time.Duration // after the proxy started
+		start string
+		code  int
+		want  bool
+	}{
+		{name: "nothing newer", file: binary, wrote: -time.Second, start: since},
+		{name: "written in the second it started", file: binary, wrote: 900 * time.Millisecond, start: since},
+		{name: "binary", file: binary, wrote: time.Second, start: since, want: true},
+		{name: "unit", file: func(env *installEnv) string { return env.systemUnitPath }, wrote: time.Second, start: since, want: true},
+		{name: "CA", file: func(env *installEnv) string { return filepath.Join(env.configDir, "tls", "ca.pem") }, wrote: time.Second, start: since, want: true},
+		{name: "CA key", file: func(env *installEnv) string { return filepath.Join(env.configDir, "tls", "ca-key.pem") }, wrote: time.Second, start: since, want: true},
+		{name: "other file the config names", file: func(env *installEnv) string {
+			env.serviceFiles = []string{filepath.Join(env.configDir, "license.token")}
+			return env.serviceFiles[0]
+		}, wrote: time.Second, start: since, want: true},
+		{name: "config, which the proxy reloads", file: managedPipelockConfigPath, wrote: time.Second, start: since},
+		{name: "no start time", file: binary, wrote: -time.Second, start: "\n", want: true},
+		{name: "systemctl failed", file: binary, wrote: -time.Second, start: since, code: 1, want: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			seedProspectiveServiceBinary(t, env)
+			path := tc.file(env)
+			if path != env.pipelockTarget {
+				mustWriteFile(t, path, "data")
+			}
+			old := started.Add(-time.Hour)
+			if err := os.Chtimes(env.pipelockTarget, old, old); err != nil {
+				t.Fatal(err)
+			}
+			wrote := started.Add(tc.wrote)
+			if err := os.Chtimes(path, wrote, wrote); err != nil {
+				t.Fatal(err)
+			}
+			runner.on(argvFor(testSystemctl, "is-active", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			runner.on(serviceStartQuery, tc.start, tc.code, nil)
+
+			applied, err := stepEnableSystemUnit().apply(t.Context(), env)
+			if err != nil || applied != tc.want || runnerSawSystemctl(runner, "restart", "pipelock") != tc.want {
+				t.Fatalf("apply = %v, %v; want restart %v: %v", applied, err, tc.want, runner.calls)
 			}
 		})
 	}

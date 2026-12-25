@@ -253,7 +253,9 @@ type installEnv struct {
 	// serviceFilesChanged covers files the config names, such as the CA. They
 	// are copied to fixed paths, so replacing one leaves the config identical.
 	serviceFilesChanged bool
-	serviceUnitChanged  bool
+	// serviceFiles lists those files, whether or not this attempt changed them.
+	serviceFiles       []string
+	serviceUnitChanged bool
 	// systemdVersion is the running systemd major version read from
 	// `systemctl --version` before the unit is rendered. Zero means unknown,
 	// which renders the legacy simple unit because that shape loads everywhere.

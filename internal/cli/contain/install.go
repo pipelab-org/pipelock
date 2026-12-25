@@ -147,6 +147,7 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.serviceBinaryChanged = false
 	env.serviceConfigChanged = false
 	env.serviceFilesChanged = false
+	env.serviceFiles = nil
 	env.serviceUnitChanged = false
 	env.installServiceWasActive = false
 	env.installServiceStateKnown = false
@@ -1694,6 +1695,12 @@ func stepStagePipelockConfig(opts installOpts) step {
 			env.serviceReadOnlyPaths = paths
 			// Only a file whose content changed needs a restart.
 			env.serviceFilesChanged = slices.ContainsFunc(migrated, func(a migratedConfigArtifact) bool { return !a.dir && !a.unchanged })
+			env.serviceFiles = nil
+			for _, artifact := range migrated {
+				if !artifact.dir {
+					env.serviceFiles = append(env.serviceFiles, artifact.path)
+				}
+			}
 			staged = true
 			// Report the mutation even when nothing was migrated. Staging
 			// writes a file, and a step that reports no mutation is left off
@@ -2549,6 +2556,11 @@ func stepEnableSystemUnit() step {
 			env.installServiceWasActive = wasActive
 			env.installServiceStateKnown = true
 			runtimeChanged := env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
+			if wasActive && !runtimeChanged {
+				// An install killed before its restart left new files behind
+				// that this attempt found already in place.
+				runtimeChanged = serviceStartedBeforeItsFiles(ctx, env)
+			}
 			if wasActive && wasEnabled {
 				if !runtimeChanged {
 					return false, nil
@@ -2594,6 +2606,36 @@ func stepEnableSystemUnit() step {
 			return nil
 		},
 	}
+}
+
+// serviceStartedBeforeItsFiles reports whether the binary, the unit, the CA or
+// another file the config names was written after the running proxy started. An
+// unknown start time or file time counts as yes: a needless restart is safer
+// than a proxy that signs with a CA the browser no longer trusts. The config
+// itself is left out because the proxy reloads it when it changes.
+func serviceStartedBeforeItsFiles(ctx context.Context, env *installEnv) bool {
+	// systemctl prints the time in its own time zone, as an abbreviation that
+	// cannot be parsed reliably, so ask for UTC.
+	out, code, err := env.runCmd(ctx, "env", "TZ=UTC", "systemctl", "show", "--property=ExecMainStartTimestamp", "--value", "pipelock")
+	if err != nil || code != 0 {
+		return true
+	}
+	started, err := time.Parse("Mon 2006-01-02 15:04:05 MST", strings.TrimSpace(out))
+	if err != nil {
+		return true
+	}
+	files := append([]string{
+		env.pipelockTarget, env.systemUnitPath,
+		filepath.Join(env.configDir, "tls", "ca.pem"), filepath.Join(env.configDir, "tls", "ca-key.pem"),
+	}, env.serviceFiles...)
+	return slices.ContainsFunc(files, func(path string) bool {
+		info, err := env.stat(path)
+		if errors.Is(err, os.ErrNotExist) {
+			return false
+		}
+		// systemd reports whole seconds.
+		return err != nil || info.ModTime().Truncate(time.Second).After(started)
+	})
 }
 
 func validateProspectivePipelockConfig(ctx context.Context, env *installEnv) error {
