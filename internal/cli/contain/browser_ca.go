@@ -264,6 +264,23 @@ func markerOwnedBy(env *installEnv, db, fingerprint string) (bool, error) {
 	return true, nil
 }
 
+// markerFingerprint returns the certificate the ownership marker records for
+// this database, or "" when there is no marker.
+func markerFingerprint(env *installEnv, db string) (string, error) {
+	data, err := env.readFile(browserCAMarkerPath(env))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", nil
+	}
+	if err != nil {
+		return "", fmt.Errorf("read browser CA ownership marker: %w", err)
+	}
+	lines := strings.Split(string(data), "\n")
+	if len(lines) != 4 || lines[2] == "" || !bytes.Equal(data, browserCAMarkerBody(db, lines[2])) {
+		return "", fmt.Errorf("browser CA ownership marker does not describe %s; refusing to change trust state", db)
+	}
+	return lines[2], nil
+}
+
 func writeBrowserCAMarker(env *installEnv, db, fingerprint string) error {
 	path := browserCAMarkerPath(env)
 	if err := env.mkdirAll(filepath.Dir(path), modeDirSystem); err != nil {
@@ -445,6 +462,9 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 	if err != nil {
 		return err
 	}
+	if state.present && state.trust != browserCATrustArgs {
+		return fmt.Errorf("the CA in %s has trust %q, which install did not set; refusing to replace operator-managed trust", db, state.trust)
+	}
 	if state.present && !state.exact {
 		if err := removeManagedBrowserCA(ctx, env); err != nil {
 			return err
@@ -470,16 +490,10 @@ func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 	if !nssDatabaseExists(env.stat, db) {
 		return removeBrowserCAMarker(env)
 	}
-	caPEM, err := env.readFile(filepath.Clean(env.caExportPath))
-	if err != nil {
-		return fmt.Errorf("read Pipelock CA before removing browser trust: %w", err)
-	}
-	fingerprint, err := firstCertFingerprint(caPEM)
-	if err != nil {
-		return fmt.Errorf("parse Pipelock CA before removing browser trust: %w", err)
-	}
-	owned, err := markerOwnedBy(env, db, fingerprint)
-	if err != nil || !owned {
+	// Ask the record, not the exported CA: an install that stopped partway
+	// through a CA change has already exported the next one.
+	fingerprint, err := markerFingerprint(env, db)
+	if err != nil || fingerprint == "" {
 		return err
 	}
 	if err := resolveCertutil(env.lookPath); err != nil {

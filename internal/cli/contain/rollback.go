@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -147,10 +148,8 @@ func rollbackActions(opts rollbackOpts) []step {
 		// not destroy operator trust state it did not create.
 		actionRestorePath("pipelock CA export", func(e *installEnv) string { return e.caExportPath }),
 		actionRestorePath("combined CA bundle", func(e *installEnv) string { return e.caBundlePath }),
-		// Browser-trust removal recomputes the CA fingerprint from the export,
-		// so it must execute BEFORE the restores put the pre-install bytes
-		// back. runUndo walks this slice in reverse, so executing first means
-		// sitting at a HIGHER index: below the restores, not above them.
+		// Browser trust goes before the CA files it was made from. runUndo
+		// walks this slice in reverse, so that means a HIGHER index.
 		actionRemoveBrowserCATrust(),
 		actionRemoveNetworkNamespace(),
 		actionRemoveNFTRules(),
@@ -527,6 +526,23 @@ func actionDisablePipelockService() step {
 // actionRemoveNFTRules deletes the table, removes the rules file, and removes
 // the Pipelock-owned boot-time unit. It never disables a distro nftables.service:
 // the operator may have had that enabled before our install.
+// deleteNFTTable removes the live rules. A table that isn't there, or a host
+// without nft, is already done. Any other failure keeps the rules file, so the
+// next rollback can try again.
+func deleteNFTTable(ctx context.Context, env *installEnv) error {
+	table := env.nftTableOrDefault()
+	out, code, err := env.runCmd(ctx, nftExecutable(env), "delete", "table", "inet", table)
+	switch {
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return nil
+	case err != nil:
+		return fmt.Errorf("delete nft table inet %s: %w", table, err)
+	case code != 0 && !strings.Contains(out, "No such file or directory"):
+		return fmt.Errorf("delete nft table inet %s exited %d: %s", table, code, oneLine(out))
+	}
+	return nil
+}
+
 func actionRemoveNFTRules() step {
 	return step{
 		name: "remove-nft-rules",
@@ -551,7 +567,9 @@ func actionRemoveNFTRules() step {
 					return fmt.Errorf("disable expiry unit %s: %w", expiryUnit, err)
 				}
 			}
-			_, _, _ = env.runCmd(ctx, nftExecutable(env), "delete", "table", "inet", env.nftTableOrDefault())
+			if err := deleteNFTTable(ctx, env); err != nil {
+				return err
+			}
 			if err := env.removeFile(env.nftRulesPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("remove %s: %w", env.nftRulesPath, err)
 			}

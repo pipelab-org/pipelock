@@ -505,11 +505,7 @@ func TestContainedCommandRelaysRegularFiles(t *testing.T) {
 	}
 	duplicate := os.NewFile(uintptr(fd), combined.Name())
 	t.Cleanup(func() { _ = duplicate.Close() })
-	combinedError := combined
-	if _, err := unix.FcntlInt(combined.Fd(), unix.F_DUPFD_QUERY, fd); err == nil {
-		combinedError = duplicate
-	}
-	run(open("in2", "hello\n"), combined, combinedError)
+	run(open("in2", "hello\n"), combined, duplicate)
 	if got := read(combined); got != "out hello\nerr hello\ndone\n" {
 		t.Errorf("combined output lost its order: %q", got)
 	}
@@ -572,5 +568,44 @@ func TestContainedCommandBoundsRegularFileRelayAfterExit(t *testing.T) {
 	case <-timer.C:
 		_ = barrierWrite.Close()
 		t.Fatalf("run waited for a descendant that inherited the output pipe: %v", <-done)
+	}
+}
+
+// Stable releases with kernels older than 6.10 only have the second way.
+func TestSameOutputDescriptionIsRecognisedOnOldAndNewKernels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	open := func() *os.File {
+		t.Helper()
+		file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	first, second := open(), open()
+	fd, err := unix.FcntlInt(first.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := os.NewFile(uintptr(fd), path)
+	t.Cleanup(func() { _ = duplicate.Close() })
+	known := 0
+	for name, same := range map[string]func(a, b uintptr) (bool, bool){"fcntl": sameDescriptionByFcntl, "kcmp": sameDescriptionByKcmp} {
+		shared, ok := same(first.Fd(), duplicate.Fd())
+		if !ok {
+			t.Logf("%s is unavailable on this kernel", name)
+			continue
+		}
+		known++
+		if !shared {
+			t.Errorf("%s missed a duplicated descriptor", name)
+		}
+		if shared, _ := same(first.Fd(), second.Fd()); shared {
+			t.Errorf("%s joined two separate opens of one file", name)
+		}
+	}
+	if known == 0 {
+		t.Skip("this kernel can't compare descriptors")
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"slices"
@@ -610,6 +611,35 @@ func TestRollbackKeepsUnknownFilesInDisplayStateDir(t *testing.T) {
 	env.readDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrPermission }
 	if err := actionRemoveDisplayStateDir().undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
 		t.Fatalf("unreadable directory: %v", err)
+	}
+}
+
+func TestRollbackReportsFirewallRulesItCouldNotDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name, out string
+		code      int
+		err       error
+		wantErr   bool
+	}{
+		{name: "deleted"},
+		{name: "already gone", out: "Error: No such file or directory", code: 1},
+		{name: "nft not installed", err: exec.ErrNotFound},
+		{name: "refused", out: "Error: Operation not permitted", code: 1, wantErr: true},
+		{name: "could not run", err: errors.New("fork failed"), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			mustWriteFile(t, env.nftRulesPath, "rules\n")
+			runner.on(nftExecutable(env)+" delete table inet "+env.nftTableOrDefault(), tc.out, tc.code, tc.err)
+			err := actionRemoveNFTRules().undo(t.Context(), env)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error = %v", err, tc.wantErr)
+			}
+			// Kept rules let the next rollback try again.
+			if _, statErr := os.Stat(env.nftRulesPath); (statErr == nil) != tc.wantErr {
+				t.Fatalf("rules file: %v", statErr)
+			}
+		})
 	}
 }
 

@@ -159,13 +159,30 @@ func relayRegularFiles(cmd *exec.Cmd) {
 
 // Share a pipe for dup'd descriptors (`> log 2>&1`). Two independent opens
 // can name the same inode and still have different offsets or append flags.
-// Kernels without F_DUPFD_QUERY retain the separate file streams.
 func sharedOutputFile(stdout, stderr *os.File) bool {
 	if stdout == stderr {
 		return true
 	}
-	same, err := unix.FcntlInt(stdout.Fd(), unix.F_DUPFD_QUERY, int(stderr.Fd()))
-	return err == nil && same == 1
+	if shared, known := sameDescriptionByFcntl(stdout.Fd(), stderr.Fd()); known {
+		return shared
+	}
+	shared, known := sameDescriptionByKcmp(stdout.Fd(), stderr.Fd())
+	return known && shared
+}
+
+// sameDescriptionByFcntl needs Linux 6.10, newer than many stable releases ship.
+func sameDescriptionByFcntl(a, b uintptr) (shared, known bool) {
+	same, err := unix.FcntlInt(a, unix.F_DUPFD_QUERY, int(b))
+	return same == 1, err == nil
+}
+
+// sameDescriptionByKcmp covers older kernels built with CONFIG_KCMP. KCMP_FILE
+// is 0 in linux/kcmp.h; the call returns 0 for the same open file description.
+func sameDescriptionByKcmp(a, b uintptr) (shared, known bool) {
+	const kcmpFile = 0
+	pid := uintptr(os.Getpid())
+	order, _, errno := unix.Syscall6(unix.SYS_KCMP, pid, pid, kcmpFile, a, b, 0)
+	return order == 0, errno == 0
 }
 
 func regularFile(stream any) *os.File {

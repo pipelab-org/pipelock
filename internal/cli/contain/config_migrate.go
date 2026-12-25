@@ -556,7 +556,7 @@ func keepFilesystemEnforcement(env *installEnv, dst string, data []byte) ([]byte
 	if err != nil {
 		return nil, err
 	}
-	if getMappingPath(documentMapping(candidate), filesystemModePath) != nil {
+	if filesystemModeSet(candidate) {
 		return data, nil
 	}
 	installedData, err := env.readFile(dst)
@@ -590,6 +590,25 @@ func keepFilesystemEnforcement(env *installEnv, dst string, data []byte) ([]byte
 	return injectFreshFilesystemMode(data)
 }
 
+// filesystemModeSet reports whether the config sets the mode at all, including
+// to null and through a YAML merge key, which only decoding resolves. A section
+// of the wrong type sets nothing; whoever reads it next names the problem.
+func filesystemModeSet(root *yaml.Node) bool {
+	if getMappingPath(documentMapping(root), filesystemModePath) != nil {
+		return true
+	}
+	var set struct {
+		Containment struct {
+			Filesystem map[string]yaml.Node `yaml:"filesystem"`
+		} `yaml:"containment"`
+	}
+	if err := root.Decode(&set); err != nil {
+		return false
+	}
+	_, ok := set.Containment.Filesystem["mode"]
+	return ok
+}
+
 func injectFreshFilesystemMode(data []byte) ([]byte, error) {
 	root, err := parseSingleYAMLDocument(data)
 	if err != nil {
@@ -599,7 +618,7 @@ func injectFreshFilesystemMode(data []byte) ([]byte, error) {
 	if mapping == nil {
 		return nil, errors.New("pipelock config must be a YAML mapping")
 	}
-	if getMappingPath(mapping, filesystemModePath) != nil {
+	if filesystemModeSet(root) {
 		return data, nil
 	}
 	containment, err := ensureYAMLMapping(mapping, "containment")

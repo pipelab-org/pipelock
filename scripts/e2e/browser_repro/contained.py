@@ -106,7 +106,7 @@ class Runner:
         self.started = int(time.time())
         self.created_drop_in_dir = False
         self.created_config_dir = False
-        self.installed = False
+        self.install_started = False
 
     def record(self, name, detail=None):
         self.cancellation.check()
@@ -156,9 +156,9 @@ class Runner:
             self.command(f"tls-init-{name}", self.as_operator(pipelock, "tls", "init", "--out", str(authority)))
             candidate = self.output / f"pipelock-{name}.json"
             write_json(candidate, configuration(signing_key, authority, self.operator.pw_name))
+            self.install_started = True
             self.command(f"install-{name}", [self.args.pipelock, "contain", "install", "--config", candidate, "--pipelock-binary",
                                              self.args.pipelock, "--operator-user", self.operator.pw_name], timeout=180)
-            self.installed = True
             self.verify(f"installed_{name}")
         # Only the proxy service learns to trust the generated origin's authority.
         DROP_IN.parent.mkdir(mode=0o755)
@@ -411,11 +411,10 @@ class Runner:
                         path.unlink(missing_ok=True)
                 with contextlib.suppress(OSError):
                     DROP_IN.parent.rmdir()
-            if self.installed:
+            if self.install_started:
                 self.command("rollback", [self.args.pipelock, "contain", "rollback", "--keep-data=false"], timeout=180)
             elif self.created_config_dir:
-                # The installer owns undo after a failed install. Remove only
-                # the files and directories this script staged beforehand.
+                # Nothing was installed. Remove only what this script staged.
                 (CONFIG_DIR / "contain" / "tools.list").unlink(missing_ok=True)
                 for directory in (CONFIG_DIR / "contain", CONFIG_DIR):
                     if directory.is_dir() and not any(directory.iterdir()):

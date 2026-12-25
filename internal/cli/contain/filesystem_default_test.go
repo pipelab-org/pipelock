@@ -73,6 +73,8 @@ func TestReplacingConfigKeepsFilesystemEnforcement(t *testing.T) {
 		{name: "null section, as init writes it", installed: enforced, candidate: "containment:\n  filesystem: null\n", wantEnforce: true},
 		{name: "installed through an alias", installed: "x: &m enforce\ncontainment:\n  filesystem:\n    mode: *m\n", candidate: "mode: strict\n", wantEnforce: true},
 		{name: "explicit off", installed: enforced, candidate: "containment:\n  filesystem:\n    mode: off\n"},
+		{name: "off through a merge key", installed: enforced, candidate: "off: &o {mode: \"off\"}\ncontainment:\n  filesystem:\n    <<: *o\n"},
+		{name: "off through a merge key higher up", installed: enforced, candidate: "c: &c {filesystem: {mode: \"off\"}}\ncontainment:\n  <<: *c\n"},
 		{name: "never enforced", installed: "mode: balanced\n", candidate: "mode: strict\n"},
 		{name: "installed config unreadable as YAML", installed: "mode: [\n", candidate: "mode: strict\n", wantEnforce: true},
 		{name: "invalid installed mode", installed: "containment:\n  filesystem:\n    mode: enforc\n", candidate: "mode: strict\n", wantEnforce: true},
@@ -94,5 +96,23 @@ func TestReplacingConfigKeepsFilesystemEnforcement(t *testing.T) {
 				t.Fatalf("notice = %q, want carried = %v", out.String(), carried)
 			}
 		})
+	}
+}
+
+func TestFreshInstallKeepsAMergedFilesystemMode(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	candidate := "containment:\n  filesystem:\n    <<: {mode: \"off\"}\n"
+	got, err := applyFreshFilesystemDefault(env, []byte(candidate))
+	if err != nil || string(got) != candidate {
+		t.Fatalf("config = %q err = %v, want the operator's own setting untouched", got, err)
+	}
+}
+
+func TestUnreadableInstalledConfigStopsTheInstall(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	mustWriteFile(t, managedPipelockConfigPath(env), "mode: strict\n")
+	env.readFile = func(string) ([]byte, error) { return nil, os.ErrPermission }
+	if got, err := applyFreshFilesystemDefault(env, []byte("mode: strict\n")); !errors.Is(err, os.ErrPermission) || got != nil {
+		t.Fatalf("config = %q err = %v, want the read error and no config", got, err)
 	}
 }

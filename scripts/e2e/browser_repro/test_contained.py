@@ -116,7 +116,7 @@ class GuardTests(unittest.TestCase):
                         path.touch()
                 runner = object.__new__(contained.Runner)
                 runner.args = SimpleNamespace(pipelock="/test/pipelock")
-                runner.created_drop_in_dir = runner.installed = True
+                runner.created_drop_in_dir = runner.install_started = True
                 with patch.multiple(contained, WORK_ROOT=workspace, DROP_IN=paths["drop-in"],
                                     UPSTREAM_BUNDLE=paths["upstream-bundle"]), \
                         patch("contained.existing_installation", return_value=[str(drop_in_dir)]), \
@@ -129,6 +129,35 @@ class GuardTests(unittest.TestCase):
                 record.assert_not_called()
                 self.assertFalse(workspace.exists())
                 self.assertEqual(list(drop_in_dir.iterdir()), [paths[leftover]])
+
+    def test_failed_install_attempt_is_rolled_back(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            (root / "workspace").mkdir()
+            key = root / "keys/signer/agents/recorder/id_ed25519"
+            key.parent.mkdir(parents=True)
+            key.with_suffix(".pub").write_text("public")
+            runner = object.__new__(contained.Runner)
+            runner.args = SimpleNamespace(pipelock="/test/pipelock", node="/test/node")
+            runner.operator = SimpleNamespace(pw_name="operator", pw_uid=os.getuid())
+            runner.output, runner.keys = root, root / "keys"
+            runner.created_drop_in_dir = runner.created_config_dir = runner.install_started = False
+            ran = []
+
+            def command(name, *_args, **_options):
+                ran.append(name)
+                if name == "install-first":
+                    raise subprocess.TimeoutExpired("install", 180)
+
+            with patch.multiple(contained, WORK_ROOT=root / "workspace", CONFIG_DIR=root / "config"), \
+                    patch("contained.configuration", return_value={}), \
+                    patch("contained.existing_installation", return_value=[]), \
+                    patch("contained.existing_units", return_value=[]), \
+                    patch.object(runner, "command", side_effect=command), patch.object(runner, "record"):
+                with self.assertRaises(subprocess.TimeoutExpired):
+                    runner.install(root / "upstream")
+                runner.remove()
+            self.assertEqual(ran[-1], "rollback")
 
     def test_operator_release_marker_uses_the_runner_owned_directory(self):
         with tempfile.TemporaryDirectory() as temporary:
