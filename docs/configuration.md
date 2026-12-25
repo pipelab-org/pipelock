@@ -1876,8 +1876,8 @@ reports it again.
 Session binding isn't a second line of defense against tools introduced by a
 forwarded `tools/list`. Any forwarded `tools/list` commits all its tool names
 (including withheld names and scan-warned tools) into the session's recorded
-list. Only `action: block` (with `detect_drift: true`) or `mcp_tool_policy`
-stops calls to a withheld name.
+list. To stop calls to a withheld name, use `action: block` (with
+`detect_drift: true`) or an `mcp_tool_policy` blocking rule.
 
 Separately, to refuse direct calls to names that have never appeared in any
 forwarded `tools/list` once the session has recorded a list, enable
@@ -2438,7 +2438,7 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 For MCP `tools/call` requests, session binding checks tool names only. The proxy records the name list from forwarded `tools/list` responses and adds names from later lists. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
 
-Session binding also checks A2A method calls against a separate A2A method inventory; an MCP `tools/list` response doesn't populate that inventory. MCP input handling rejects JSON-RPC batch requests unconditionally before session binding runs, and the internal binding gate helper also maps any batch reaching it to `unknown_tool_action` as a defense-in-depth fallback.
+Session binding also covers A2A method calls sent through the MCP proxy or listener. It checks them against an A2A method list kept apart from the tool list, and an MCP `tools/list` response doesn't populate it. Pipelock doesn't currently record an A2A method list from any source, so every A2A method call is handled by `no_baseline_action`. JSON-RPC batch requests are rejected whatever the session binding settings are.
 
 ```yaml pipelock-fragment
 # pipelock-fragment-id: mcp-session-binding
@@ -2452,11 +2452,11 @@ mcp_session_binding:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Enable session binding |
-| `unknown_tool_action` | `"warn"` | Action on a `tools/call` missing `params.name`, a tool name absent from the session's recorded tool list, or an A2A method absent from an established A2A method inventory; also the defense-in-depth fallback for batch requests (`warn` or `block`) |
-| `no_baseline_action` | `"warn"` | Action on a named `tools/call` before the session records a tool list, on any A2A method call without an established A2A method inventory, or on any such call whose request has no retained client state (such as stateless or anonymous HTTP reverse-listener requests without an authenticated principal or retained session partition) (`warn` or `block`) |
+| `unknown_tool_action` | `"warn"` | Action on a `tools/call` missing `params.name` or naming a tool absent from the session's recorded tool list (`warn` or `block`) |
+| `no_baseline_action` | `"warn"` | Action on a named `tools/call` before the session records a tool list or from a request with no retained client state (such as an anonymous HTTP reverse-listener request without a retained session partition), and on every A2A method call (`warn` or `block`) |
 | `listener_require_state_token` | `false` | When `true`, the HTTP reverse listener refuses stateful requests that present neither an authenticated principal nor a Pipelock-issued session token. Omitted, YAML null, and `false` keep the v3.3 compatibility path. |
 
-In enforcement mode, `no_baseline_action: block` refuses every `tools/call` from callers with no retained client state (such as anonymous or tokenless HTTP reverse-listener requests without a retained session partition), even after a valid `tools/list`. It also refuses A2A method calls when no A2A method inventory is established. On the HTTP reverse listener, configure authenticated principals (or set `listener_require_state_token: true` and issue tokens for legacy clients) when per-client binding must persist across requests.
+In enforcement mode, `no_baseline_action: block` refuses every named `tools/call` from callers with no retained client state (such as anonymous or tokenless HTTP reverse-listener requests without a retained session partition), even after a valid `tools/list`. It also refuses every A2A method call, so leave it at `warn` if A2A calls go through the MCP proxy or listener. On the HTTP reverse listener, use authenticated principals when per-client binding must persist across requests. Legacy clients can also keep state through `Mcp-Session-Id` (the default) or, with `listener_require_state_token: true`, through the session token Pipelock returns on `initialize`.
 
 With `enforce: false`, Pipelock treats `block` from `unknown_tool_action` or `no_baseline_action` as `warn`. [Adaptive enforcement](#adaptive-enforcement) can upgrade warnings after a session escalates.
 
