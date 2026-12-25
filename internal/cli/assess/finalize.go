@@ -676,7 +676,7 @@ func reconstructSimulateResult(scenarios []audit.ScenarioResult) *audit.Simulate
 		pct = (passed * 100) / applicable
 	}
 
-	return &audit.SimulateResult{
+	result := &audit.SimulateResult{
 		Total:       total,
 		Passed:      passed,
 		Failed:      failed,
@@ -685,6 +685,8 @@ func reconstructSimulateResult(scenarios []audit.ScenarioResult) *audit.Simulate
 		Grade:       gradeFromPercentage(pct),
 		Scenarios:   scenarios,
 	}
+	result.NoteMissingWording()
+	return result
 }
 
 // splitJSONLines splits raw bytes into non-empty lines suitable for JSON parsing.

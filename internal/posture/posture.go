@@ -396,6 +396,9 @@ func RenderProofMarkdown(c *Capsule) string {
 		_, _ = fmt.Fprintf(&b, "- Passed: %d / %d\n", s.Passed, s.Total)
 		_, _ = fmt.Fprintf(&b, "- Failed: %d\n", s.Failed)
 		_, _ = fmt.Fprintf(&b, "- Known limitations: %d\n", s.KnownLimits)
+		if s.OptionalOff != "" {
+			_, _ = fmt.Fprintf(&b, "- %s\n", s.OptionalOff)
+		}
 	} else {
 		_, _ = fmt.Fprintf(&b, "- No scenarios executed.\n")
 	}
@@ -622,7 +625,9 @@ func collectSimulateEvidence(cfg *config.Config) (audit.SimulateResult, error) {
 	defer sc.Close()
 
 	scenarios := audit.BuildSimScenarios(cfg, sc)
-	return audit.RunSimulation(scenarios, "", cfg.Mode), nil
+	result := audit.RunSimulation(scenarios, "", cfg.Mode)
+	result.NoteOptionalOff(cfg)
+	return result, nil
 }
 
 func collectFlightRecorderEvidence(cfg *config.Config) (FlightRecorderCounts, error) {

@@ -281,6 +281,7 @@ func runPrimitiveSimulate(cfg *config.Config, evidenceDir, configFile string) er
 		cfgLabel = ""
 	}
 	simResult := cliaudit.RunSimulation(scenarios, cfgLabel, simCfg.Mode)
+	simResult.NoteOptionalOff(&simCfg)
 
 	// Write evidence: one line per ScenarioResult.
 	var lines []any

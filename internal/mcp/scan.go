@@ -1096,7 +1096,7 @@ func ScanStreamResult(r io.Reader, w io.Writer, sc *scanner.Scanner, jsonOutput 
 
 		verdict, lineFound := scanStreamResponse([]byte(line), sc, toolCfg)
 		verdict.Line = lineNum
-		verdict.Scanned = scanVerdictScopes([]byte(line), toolCfg, verdict)
+		verdict.Scanned = scanVerdictScopes([]byte(line), toolCfg, verdict, sc.PromptInjectionMode() == config.ActionAllow)
 
 		// An Unscanned field family (e.g. tool scanning explicitly disabled)
 		// is not a protocol error, but the line still was not fully
@@ -1246,7 +1246,7 @@ func scanStreamResponseObject(line []byte, sc *scanner.Scanner, toolCfg *tools.T
 	return verdict, !verdict.Clean && verdict.Error == ""
 }
 
-func scanVerdictScopes(line []byte, toolCfg *tools.ToolScanConfig, verdict jsonrpc.ScanVerdict) []string {
+func scanVerdictScopes(line []byte, toolCfg *tools.ToolScanConfig, verdict jsonrpc.ScanVerdict, wordingOff bool) []string {
 	// An incomplete scan completed no scope. Listing response injection and DLP
 	// on an error verdict claims two checks finished when the line was never
 	// fully inspected.
@@ -1254,6 +1254,10 @@ func scanVerdictScopes(line []byte, toolCfg *tools.ToolScanConfig, verdict jsonr
 		return nil
 	}
 	scopes := []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP}
+	if wordingOff {
+		// No wording rule was on, so nothing read the text for injection.
+		scopes = scopes[1:]
+	}
 	if toolCfg != nil && hasScannableToolsList(line) {
 		scopes = append(scopes, jsonrpc.ScanScopeToolScanning)
 	}
