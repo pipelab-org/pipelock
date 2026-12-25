@@ -19,6 +19,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 const (
@@ -599,7 +601,7 @@ func TestOrderEventConstants(t *testing.T) {
 
 func TestPolarClient_GetSubscription_NetworkError(t *testing.T) {
 	// Closed server causes a network error on client.Do.
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	srv := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 	}))
 	srv.Close()

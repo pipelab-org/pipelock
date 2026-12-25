@@ -617,15 +617,7 @@ func TestBuildEmitSinks_AllThreeSinks(t *testing.T) {
 // waitForPortOrCommandExitResult polls a TCP address while also surfacing early
 // command failures. It avoids hiding startup bind/config errors behind a
 // generic readiness timeout.
-func waitForPortOrCommandExitResult(addr string, cmdErr <-chan error, stderr fmt.Stringer, upstreams ...*httptest.Server) error {
-	// A live upstream is not evidence that RunCmd bound its listener. Keep this
-	// failure retryable even when the command has not reported its bind error yet.
-	for _, upstream := range upstreams {
-		if addr == upstream.Listener.Addr().String() {
-			return fmt.Errorf("runtime listener %s is occupied by a test upstream: %w", addr, syscall.EADDRINUSE)
-		}
-	}
-
+func waitForPortOrCommandExitResult(addr string, cmdErr <-chan error, stderr fmt.Stringer) error {
 	dialer := &net.Dialer{Timeout: 50 * time.Millisecond}
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
@@ -704,9 +696,6 @@ func doMCPPostWithStartupRetry(
 		case <-ctx.Done():
 			return nil, fmt.Errorf("mcp listener POST: %w\nstderr:\n%s", lastErr, stderr.String())
 		case err := <-cmdErr:
-			// Returned, never t.Fatalf: a bind collision surfaces here, and only a
-			// returned error reaches testport.WithRetry's collision retry. A fatal
-			// call ends the test in place and silently voids that retry.
 			return nil, fmt.Errorf("RunCmd exited before MCP listener accepted POST: %w\nlast POST error: %w\nstderr:\n%s", err, lastErr, stderr.String())
 		case <-time.After(20 * time.Millisecond):
 		}
@@ -719,20 +708,6 @@ func acceptHTTPStatusOK(resp *http.Response) bool {
 
 func acceptMCPInitializeResponse(resp *http.Response) bool {
 	return acceptHTTPStatusOK(resp) && resp.Header.Get("Mcp-Session-Id") != ""
-}
-
-func TestWaitForPortOrCommandExitResult_RejectsUpstream(t *testing.T) {
-	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		w.WriteHeader(http.StatusOK)
-	}))
-	defer srv.Close()
-
-	// No command error is available: accepting this port would mistake the
-	// upstream for the runtime listener before the bind failure is delivered.
-	err := waitForPortOrCommandExitResult(srv.Listener.Addr().String(), make(chan error), &strings.Builder{}, srv)
-	if !testport.IsBindCollision(err) {
-		t.Fatalf("readiness error = %v, want retryable upstream collision", err)
-	}
 }
 
 func TestDoMCPPostWithStartupRetry_RejectsResponseAfterCommandExit(t *testing.T) {
@@ -758,7 +733,7 @@ func TestDoMCPPostWithStartupRetry_RejectsResponseAfterCommandExit(t *testing.T)
 				_ = resp.Body.Close()
 				t.Fatal("accepted an upstream response after RunCmd exited")
 			}
-			if !errors.Is(err, bindErr) || !testport.IsBindCollision(err) {
+			if !errors.Is(err, bindErr) {
 				t.Fatalf("POST error = %v, want command bind error", err)
 			}
 			wantRequests := int32(1)
@@ -808,22 +783,10 @@ func TestDoMCPPostWithStartupRetry_RetriesRejectedResponse(t *testing.T) {
 	}
 }
 
-// A command that exits before the listener is ready has to come back as a
-// returned error. testport.WithRetry reads that error to decide whether a bind
-// collision should be retried on another port, and a fatal call here would end
-// the test in place and silently void the retry.
+// A command that exits before the listener is ready comes back as an error that
+// carries the command's failure and its stderr.
 func TestDoMCPPostWithStartupRetry_ReturnsEarlyCommandExit(t *testing.T) {
-	// Bind and release a port so the address is well-formed but nothing answers,
-	// which keeps the helper retrying until cmdErr fires.
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve address: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release address: %v", err)
-	}
+	addr := testport.Addr(t)
 	cmdErr := make(chan error, 1)
 	cmdErr <- errors.New("listen tcp: address already in use")
 	var stderr strings.Builder
@@ -847,15 +810,7 @@ func TestDoMCPPostWithStartupRetry_ReturnsEarlyCommandExit(t *testing.T) {
 // that branch costs the helper's internal timeout in wall clock; it waits on the
 // context deadline rather than sleeping.
 func TestDoMCPPostWithStartupRetry_ReturnsOnDeadline(t *testing.T) {
-	lc := net.ListenConfig{}
-	ln, err := lc.Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve address: %v", err)
-	}
-	addr := ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("release address: %v", err)
-	}
+	addr := testport.Addr(t)
 
 	// Never written to, so only the deadline can end the loop.
 	cmdErr := make(chan error, 1)
@@ -906,7 +861,7 @@ func doGet(t *testing.T, client *http.Client, url string) *http.Response {
 }
 
 func TestRunCmd_MetricsPortIsolation(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		mainAddr := addrs[0]
 		metricsAddr := addrs[1]
 
@@ -1002,9 +957,6 @@ logging:
 		select {
 		case err := <-cmdErr:
 			if err != nil {
-				// A different listener can answer the readiness probe after the
-				// test releases mainAddr. Let WithRetry choose a new address when
-				// our command then loses the bind race.
 				return fmt.Errorf("RunCmd returned error after readiness: %w", err)
 			}
 		case <-time.After(testwait.Deadline(5 * time.Second)):
@@ -1015,8 +967,6 @@ logging:
 }
 
 func TestRunCmd_RedactionWiresMCPListenerAndReverseProxy(t *testing.T) {
-	// Bind fixtures before selecting runtime addresses so they cannot claim a
-	// released testport address while RunCmd is starting.
 	secret := "AKIA" + "IOSFODNN7EXAMPLE"
 
 	var reverseBody atomic.Value
@@ -1058,7 +1008,7 @@ func TestRunCmd_RedactionWiresMCPListenerAndReverseProxy(t *testing.T) {
 	}))
 	defer mcpUpstream.Close()
 
-	testport.WithRetry(t, 3, func(addrs []string) error {
+	testport.WithAddrs(t, 3, func(addrs []string) error {
 		mainAddr := addrs[0]
 		reverseAddr := addrs[1]
 		mcpAddr := addrs[2]
@@ -1126,15 +1076,15 @@ logging:
 			cmdErr <- cmd.Execute()
 		}()
 
-		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr, reverseUpstream, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
-		if err := waitForPortOrCommandExitResult(reverseAddr, cmdErr, &stderr, reverseUpstream, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(reverseAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
-		if err := waitForPortOrCommandExitResult(mcpAddr, cmdErr, &stderr, reverseUpstream, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
@@ -1251,7 +1201,7 @@ func TestRunCmd_MCPListenerBlocksCoreCredentialWithoutRedaction(t *testing.T) {
 	}))
 	defer mcpUpstream.Close()
 
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		mainAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -1302,11 +1252,11 @@ logging:
 			cmdErr <- cmd.Execute()
 		}()
 
-		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
-		if err := waitForPortOrCommandExitResult(mcpAddr, cmdErr, &stderr, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
@@ -1365,7 +1315,7 @@ func TestRunCmd_MCPListenerWiresDoWBudget(t *testing.T) {
 	}))
 	defer mcpUpstream.Close()
 
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		mainAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -1414,7 +1364,7 @@ logging:
 			cmdErr <- cmd.Execute()
 		}()
 
-		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
@@ -1452,7 +1402,7 @@ func TestRunCmd_MCPListenerResponseTrustReasoning(t *testing.T) {
 	}))
 	defer mcpUpstream.Close()
 
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		mainAddr := addrs[0]
 		mcpAddr := addrs[1]
 
@@ -1500,11 +1450,11 @@ logging:
 			cmdErr <- cmd.Execute()
 		}()
 
-		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
-		if err := waitForPortOrCommandExitResult(mcpAddr, cmdErr, &stderr, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}
@@ -1989,7 +1939,7 @@ func TestRunCmd_EarlyBindErrorJoinsListenerGoroutines(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		fetchAddr := addrs[0]
 
 		cfgYAML := fmt.Sprintf(`version: 1
@@ -2038,12 +1988,6 @@ logging:
 		if strings.Contains(err.Error(), "reverse_proxy.listen bind") {
 			return nil // the guarded early-error path ran with the MCP goroutine live
 		}
-		// A fetch bind conflict is a port TOCTOU (another process grabbed the
-		// testport-provided address), not the scenario under test — signal
-		// testport to retry with fresh ports rather than failing.
-		if strings.Contains(err.Error(), "bind") {
-			return err
-		}
 		t.Errorf("expected reverse_proxy bind error, got: %v", err)
 		return nil
 	})
@@ -2061,7 +2005,7 @@ func TestRunCmd_MCPListenerAskModeShutdown(t *testing.T) {
 	}))
 	defer mcpUpstream.Close()
 
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		mainAddr := addrs[0]
 
 		cfgYAML := fmt.Sprintf(`version: 1
@@ -2101,7 +2045,7 @@ logging:
 			cmdErr <- cmd.Execute()
 		}()
 
-		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr, mcpUpstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mainAddr, cmdErr, &stderr); err != nil {
 			cancel()
 			return err
 		}

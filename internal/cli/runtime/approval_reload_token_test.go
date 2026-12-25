@@ -185,7 +185,7 @@ func TestServerMCPListenerTaintRemedyMatchesReachability(t *testing.T) {
 		t.Fatalf("write listener token: %v", err)
 	}
 
-	testport.WithRetry(t, 2, func(addrs []string) (runErr error) {
+	testport.WithAddrs(t, 2, func(addrs []string) (runErr error) {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			body, _ := io.ReadAll(r.Body)
@@ -243,7 +243,7 @@ logging:
 				runErr = fmt.Errorf("listener stop: %w", stopErr)
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 

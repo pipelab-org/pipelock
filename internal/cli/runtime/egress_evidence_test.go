@@ -24,6 +24,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
@@ -36,17 +38,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
-
-func freeLoopbackAddr(t *testing.T) string {
-	t.Helper()
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := ln.Addr().String()
-	_ = ln.Close()
-	return addr
-}
 
 func writeTestReceiptSigningKey(t *testing.T, dir string) string {
 	t.Helper()
@@ -157,9 +148,9 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 		tmp := t.TempDir()
 		recDir := filepath.Join(tmp, "recorder")
 		keyPath := writeTestReceiptSigningKey(t, tmp)
-		proxyAddr := freeLoopbackAddr(t)
-		metricsAddr := freeLoopbackAddr(t)
-		rpAddr := freeLoopbackAddr(t)
+		proxyAddr := testport.Addr(t)
+		metricsAddr := testport.Addr(t)
+		rpAddr := testport.Addr(t)
 
 		cfgYAML := strings.Join([]string{
 			"mode: balanced",
@@ -300,9 +291,9 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 		tmp := t.TempDir()
 		recDir := filepath.Join(tmp, "recorder")
 		keyPath := writeTestReceiptSigningKey(t, tmp)
-		proxyAddr := freeLoopbackAddr(t)
-		metricsAddr := freeLoopbackAddr(t)
-		rpAddr := freeLoopbackAddr(t)
+		proxyAddr := testport.Addr(t)
+		metricsAddr := testport.Addr(t)
+		rpAddr := testport.Addr(t)
 
 		cfgYAML := strings.Join([]string{
 			"mode: balanced",
@@ -361,9 +352,9 @@ func TestServerEgressEvidenceLifecycle(t *testing.T) {
 
 	t.Run("default_no_recorder_keeps_unverified_and_writes_nothing", func(t *testing.T) {
 		tmp := t.TempDir()
-		proxyAddr := freeLoopbackAddr(t)
-		metricsAddr := freeLoopbackAddr(t)
-		rpAddr := freeLoopbackAddr(t)
+		proxyAddr := testport.Addr(t)
+		metricsAddr := testport.Addr(t)
+		rpAddr := testport.Addr(t)
 
 		cfgYAML := strings.Join([]string{
 			"mode: balanced",
@@ -1345,7 +1336,7 @@ func TestServerReloadAbortsOnEgressPrepareFailure(t *testing.T) {
 			"  header_mode: all",
 			"reverse_proxy:",
 			"  enabled: true",
-			"  listen: " + freeLoopbackAddr(t),
+			"  listen: " + testport.Addr(t),
 			"  upstream: " + upstream.URL,
 			"flight_recorder:",
 			"  enabled: true",
@@ -1363,7 +1354,7 @@ func TestServerReloadAbortsOnEgressPrepareFailure(t *testing.T) {
 		var outBuf, errBuf bytes.Buffer
 		srv, err := NewServer(ServerOpts{
 			ConfigFile:    cfgPath,
-			Listen:        freeLoopbackAddr(t),
+			Listen:        testport.Addr(t),
 			ListenChanged: true,
 			Stdout:        &outBuf,
 			Stderr:        &errBuf,
@@ -1597,7 +1588,7 @@ func TestServerReloadAbortsOnEgressPrepareFailure(t *testing.T) {
 		var outBuf, errBuf bytes.Buffer
 		srv, err := NewServer(ServerOpts{
 			ConfigFile:    cfgPath,
-			Listen:        freeLoopbackAddr(t),
+			Listen:        testport.Addr(t),
 			ListenChanged: true,
 			Stdout:        &outBuf,
 			Stderr:        &errBuf,

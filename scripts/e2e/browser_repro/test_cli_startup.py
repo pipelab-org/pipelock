@@ -23,7 +23,7 @@ import unittest
 import urllib.request
 
 from run import (
-    Cancellation, Process, config_for, isolated_environment,
+    PROXY_PORTS, Cancellation, Process, config_for, isolated_environment,
     owned_proxy_address, proxy_command, wait_owned_proxy, write_json,
 )
 
@@ -173,8 +173,7 @@ class CLIStartupTests(unittest.TestCase):
             address = wait_owned_proxy(child, self.opener, Cancellation(), expected_address=expected)
             self.assertRegex(listen, r"^127\.0\.0\.1:[1-9][0-9]{0,4}$")
             port = int(listen.rsplit(":", 1)[1])
-            self.assertGreaterEqual(port, 49152)
-            self.assertLessEqual(port, 65535)
+            self.assertIn(port, PROXY_PORTS)
             self.assertEqual(address, expected, child.diagnostics())
             self.assertEqual(owned_proxy_address(*child.output_snapshot("stdout")), expected)
             with self.opener.open(address + "/health", timeout=2) as response:

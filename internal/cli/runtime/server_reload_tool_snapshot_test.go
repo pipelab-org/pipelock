@@ -38,7 +38,7 @@ func TestServerReloadToolPoisonSnapshotAfterConcurrentRequest(t *testing.T) {
 		t.Run(testCase.name, func(t *testing.T) {
 			xdgDataHome := t.TempDir()
 			t.Setenv("XDG_DATA_HOME", xdgDataHome)
-			testport.WithRetry(t, 2, func(addrs []string) error {
+			testport.WithAddrs(t, 2, func(addrs []string) error {
 				var bundleDir string
 				wantInitialPatterns, wantFinalPatterns := 0, 1
 				if testCase.removeBundle {
@@ -103,7 +103,7 @@ logging:
 						t.Error("listener did not stop after cancellation")
 					}
 				}()
-				if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+				if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 					return err
 				}
 
@@ -147,9 +147,6 @@ logging:
 					defer reloader.Done()
 					reloadDone <- s.Reload(next)
 				}()
-				// Report an early reload return as an error rather than
-				// ending the test, so testport.WithRetry can still see a
-				// bind collision.
 				var earlyReloadErr error
 				earlyReload := false
 				testwait.For(t, 5*time.Second, func() bool {

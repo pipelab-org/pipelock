@@ -5,12 +5,12 @@ package runtime
 
 import (
 	"bytes"
-	"context"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 func TestHealthcheckCmd(t *testing.T) {
@@ -68,14 +68,7 @@ func TestHealthcheckCmd(t *testing.T) {
 func TestHealthcheckCmdReportsConnectionFailure(t *testing.T) {
 	t.Parallel()
 
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("reserve unavailable healthcheck address: %v", err)
-	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatalf("close reserved healthcheck listener: %v", err)
-	}
+	addr := testport.Addr(t)
 
 	cmd := HealthcheckCmd()
 	cmd.SilenceUsage = true
@@ -84,7 +77,7 @@ func TestHealthcheckCmdReportsConnectionFailure(t *testing.T) {
 	cmd.SetOut(&out)
 	cmd.SetErr(&out)
 
-	err = cmd.Execute()
+	err := cmd.Execute()
 	if err == nil || !strings.Contains(err.Error(), "health check failed") {
 		t.Fatalf("healthcheck command err = %v, want connection failure", err)
 	}

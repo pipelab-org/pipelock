@@ -60,11 +60,7 @@ func TestIdentityE2EHelperProcess(t *testing.T) {
 		}
 		e2eHeldFile = f
 	}
-	port := os.Getenv(e2ePortEnv)
-	if port == "" {
-		port = "0"
-	}
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(e2eLoopbackHost, port))
+	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", net.JoinHostPort(e2eLoopbackHost, os.Getenv(e2ePortEnv)))
 	if err != nil {
 		_, _ = fmt.Fprintln(os.Stderr, "listen:", err)
 		os.Exit(2)
@@ -169,15 +165,23 @@ func startIdentityE2EServer(t *testing.T, o identityE2EServerOpts) *identityE2ES
 	t.Helper()
 	ctx, cancel := context.WithCancel(context.Background())
 	cmd := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestIdentityE2EHelperProcess$") // #nosec G204 G702 -- test re-execs its own binary with a fixed run filter
-	env := append(os.Environ(), e2eHelperEnv+"=1")
+	port := strconv.Itoa(o.Port)
+	if o.Port == 0 {
+		// A later server can take over this port, so nothing else may get it.
+		var err error
+		if _, port, err = net.SplitHostPort(testport.AddrOn(t, e2eLoopbackHost)); err != nil {
+			cancel()
+			t.Fatal(err)
+		}
+	}
+	// The identity check refuses a server whose environment carries control
+	// variables, such as NODE_EXTRA_CA_CERTS, so don't pass on the caller's.
+	env := []string{"PATH=" + os.Getenv("PATH"), "HOME=" + os.Getenv("HOME"), "TMPDIR=" + os.Getenv("TMPDIR"), e2eHelperEnv + "=1", e2ePortEnv + "=" + port}
 	if o.Hold != "" {
 		env = append(env, e2eHoldEnv+"="+o.Hold)
 	}
 	if o.Token != "" {
 		env = append(env, e2eAuthEnv+"="+o.Token)
-	}
-	if o.Port != 0 {
-		env = append(env, e2ePortEnv+"="+strconv.Itoa(o.Port))
 	}
 	cmd.Env = env
 	s := &identityE2EServer{cmd: cmd, cancel: cancel, stderr: &syncBuffer{}}
@@ -452,7 +456,7 @@ func TestServerRunListenerVerifiedLocalServiceFollowsRegistration(t *testing.T) 
 	upstream := genuine.url(config.MCPIdentitySchemeHTTP)
 	cfgPath := e2eSessionAckConfig(t, reg, listenerTransport(upstream))
 
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		text, err := os.ReadFile(filepath.Clean(cfgPath))
 		if err != nil {

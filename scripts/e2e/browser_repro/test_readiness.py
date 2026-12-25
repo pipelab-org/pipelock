@@ -34,7 +34,7 @@ class ProxyReadinessTests(unittest.TestCase):
             self.assertEqual(command[:-1], ["/candidate", "run", "--config", "/generated-config.json", "--listen"])
             host, port = command[-1].rsplit(":", 1)
             self.assertEqual(host, "127.0.0.1")
-            self.assertTrue(49152 <= int(port) <= 65535)
+            self.assertTrue(10240 <= int(port) < 32768)
         for address in ("127.0.0.1:0", "127.0.0.1:65536", "0.0.0.0:8080", "localhost:8080", "[::1]:8080"):
             with self.subTest(address=address), self.assertRaises(ValueError):
                 proxy_command("/candidate", "/generated-config.json", address)

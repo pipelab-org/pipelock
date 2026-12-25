@@ -89,10 +89,7 @@ func TestSandboxMetricsListenerAndAgentRoutes(t *testing.T) {
 					metricsAddr = reserved
 					configuredAddr := metricsAddr
 					if mode == "hostname-drift" {
-						_, port, splitErr := net.SplitHostPort(metricsAddr)
-						if splitErr != nil {
-							t.Fatal(splitErr)
-						}
+						port := testport.Port(t)
 						metricsAddr = net.JoinHostPort("127.0.0.2", port)
 						configuredAddr = net.JoinHostPort("metrics.vendor.example", port)
 						var lookups atomic.Int32
@@ -198,7 +195,7 @@ curl --max-time 5 --noproxy '*' --fail -s "$HTTP_PROXY/fetch?url=$1" > origin-re
 				}
 				return
 			}
-			testport.WithRetry(t, 1, func(addrs []string) error {
+			testport.WithAddrs(t, 1, func(addrs []string) error {
 				return run(addrs[0])
 			})
 		})

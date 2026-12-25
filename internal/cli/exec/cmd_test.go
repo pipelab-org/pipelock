@@ -13,7 +13,6 @@ import (
 	"errors"
 	"fmt"
 	"math/big"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -22,6 +21,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	"github.com/spf13/cobra"
 
@@ -135,14 +136,7 @@ func TestFailClosedNeverLaunches(t *testing.T) {
 
 func TestHealthDown(t *testing.T) {
 	t.Parallel()
-	listener, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	addr := listener.Addr().String()
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
+	addr := testport.Addr(t)
 	launched := false
 	cmd := newCmd(dependencies{launch: func(_ *cobra.Command, _, _ []string) error { launched = true; return nil }})
 	cmd.SetArgs([]string{"--proxy-url", "http://" + addr, "--", "must-never-start"})
