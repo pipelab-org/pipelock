@@ -53,6 +53,7 @@ func TestJetbrainsInstall_StdioServer(t *testing.T) {
 	// We test the dry-run output parsing instead.
 	// For a real test, we'd need to chdir, but dry-run is sufficient.
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 
 	// Test the global path resolves correctly.
 	path, err := junieConfigPath(true)
@@ -947,6 +948,7 @@ func TestJetbrainsInstall_WarnsOnFalseCoverageClaim(t *testing.T) {
 	}
 
 	t.Setenv("HOME", dir)
+	t.Setenv("USERPROFILE", dir)
 	t.Chdir(dir)
 
 	cmd := jetbrainsInstallCmd()

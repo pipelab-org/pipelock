@@ -56,16 +56,20 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 		}
 		return appendReasonNote(cause, note)
 	}
+	if len(enforcing) == 0 && reason != "" && !strings.Contains(reason, scanner.RefusalWarningNote) {
+		return appendReasonNote(reason, note)
+	}
 	return reason
 }
 
 // enforcingDLPNames lists the patterns a reader should treat as what stopped
 // the request. Configured warn actions use the same decision as the block, but
-// only when something else stopped it: another match or a failed scan.
-// Otherwise a warning was escalated, and a match counts unless the scanner
-// itself marked it informational.
+// only when something else stopped it: another match, a failed scan, an unread
+// or undecodable upload, or a non-DLP finding. Otherwise a warning was
+// escalated, and a match counts unless the scanner itself marked it
+// informational.
 func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) []string {
-	if cfg != nil && (r.ScanError != "" || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
+	if cfg != nil && (r.hasNonDLPBlockingCause() || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
 		return r.matchEnforces(m, hostname, cfg)
 	})) {
 		return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), func(m scanner.TextDLPMatch) bool {
@@ -73,6 +77,14 @@ func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) [
 		}))
 	}
 	return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), scanner.TextDLPMatch.IsInformational))
+}
+
+// hasNonDLPBlockingCause reports whether something other than a DLP match can
+// stop this request on its own, so a configured warn-only DLP match is not
+// mistaken for an escalated secret block.
+func (r BodyScanResult) hasNonDLPBlockingCause() bool {
+	return r.ScanError != "" || r.FileInspectionBlock || r.UnscannedEncoding ||
+		len(r.InjectionMatches) > 0 || len(r.AddressFindings) > 0 || r.EntropyFinding != nil
 }
 
 // matchEnforces reports whether this match's own policy stops the request.

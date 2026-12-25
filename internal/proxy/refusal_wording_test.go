@@ -170,6 +170,30 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
 			},
 		},
+		{
+			"configured warn and unread",
+			`{"contentBytes":"` + unread + `","memo":"marker-4821"}`,
+			"; warning only: Team Marker",
+			[]string{"contains secret"},
+			func(cfg *config.Config) {
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+				cfg.RequestBodyScanning.PatternActions = map[string]string{"Team Marker": config.ActionWarn}
+			},
+		},
+		{
+			"configured warn and entropy",
+			`{"blob":"aB3dE6gH9jK2mN5pQ8sT1vW4yZ7cF0iL3oR6uX9bE2hK5nQ8tW1zA4dG7jM0pS3vY6","memo":"marker-4821"}`,
+			"; warning only: Team Marker",
+			[]string{"contains secret"},
+			func(cfg *config.Config) {
+				cfg.RequestBodyScanning.ContentEntropyEnabled = true
+				cfg.RequestBodyScanning.ContentEntropyAction = config.ActionBlock
+				cfg.RequestBodyScanning.ContentEntropyThreshold = 4.0
+				cfg.RequestBodyScanning.ContentEntropyMinLength = 32
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+				cfg.RequestBodyScanning.PatternActions = map[string]string{"Team Marker": config.ActionWarn}
+			},
+		},
 	} {
 		for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
 			t.Run(tt.name+"/"+surface, func(t *testing.T) {
@@ -183,7 +207,7 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 					t.Errorf("refusal names the wrong finding: %s", refusal)
 				}
 				suffix := scanner.IncompleteFileGovernedSuffix
-				if tt.name == "unread file" && !strings.Contains(refusal, suffix) {
+				if strings.Contains(tt.name, "unread") && !strings.Contains(refusal, suffix) {
 					t.Errorf("unread refusal dropped its clause: %s", refusal)
 				}
 				if strings.Contains(refusal, suffix) && strings.LastIndex(refusal, "warning only:") > strings.LastIndex(refusal, suffix) {
@@ -286,7 +310,8 @@ func TestRefusalWordingHelpers(t *testing.T) {
 		{"note and address", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, AddressFindings: address}, bodySecretPrefix + "Example Note", "address poisoning detected: lookalike; warning only: Example Note"},
 		{"note and entropy", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}, bodySecretPrefix + "Example Note", bodyEntropyReason(BodyScanResult{EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}) + "; warning only: Example Note"},
 		{"note only", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, bodySecretPrefix + "Example Note", "warning only: Example Note"},
-		{"other reason", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else", "something else"},
+		{"other reason", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else", "something else; warning only: Example Note"},
+		{"already noted", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else; warning only: Example Note", "something else; warning only: Example Note"},
 	} {
 		if got := tt.result.refusalText(tt.reason, "", nil); got != tt.want {
 			t.Errorf("%s: text = %q, want %q", tt.name, got, tt.want)
