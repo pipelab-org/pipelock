@@ -261,17 +261,13 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 		return mcpResourceURIParserFinding("missing resources/read params")
 	}
 	if err := redact.NoDuplicateJSONKeys(trimmed); err != nil {
-		return []scanner.Result{{
-			Allowed: false,
-			Reason:  "duplicate resource URI key",
-			Scanner: scanner.ScannerParser,
-		}}
+		return mcpResourceURIParserFinding("resources/read params: " + messageParseRefusalReason(err))
 	}
 	var req struct {
 		URI string `json:"uri"`
 	}
 	if err := json.Unmarshal(trimmed, &req); err != nil {
-		return mcpResourceURIParserFinding(fmt.Sprintf("invalid resources/read params: %v", err))
+		return mcpResourceURIParserFinding("invalid resources/read params: expected an object with a string uri")
 	}
 	uri := strings.TrimSpace(req.URI)
 	if uri == "" {

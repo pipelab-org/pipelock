@@ -51,15 +51,27 @@ func TestMalformedResponseRefusalsOmitServerText(t *testing.T) {
 	}
 }
 
-// So does a refusal of a resource request or of a signed card.
-func TestMalformedResourceAndCardRefusalsOmitTheText(t *testing.T) {
-	const marker = "sender-chosen-text"
+func TestMalformedResourceRefusalsNameTheProblem(t *testing.T) {
+	marker := "sender-chosen" + "-text"
 	sc := testScannerWithAction(t, "block")
-	params := `{"uri":"https://api.vendor.example/","` + marker + `":1,"` + marker + `":2}`
-	found := scanMCPResourceURI(t.Context(), methodResourcesRead, []byte(params), sc)
-	if len(found) != 1 || found[0].Allowed || found[0].Reason != "duplicate resource URI key" {
-		t.Errorf("resource request: %+v, want one refusal without the key", found)
+	for _, tt := range []struct {
+		name, params, reason string
+	}{
+		{"duplicate member", `{"uri":"https://api.vendor.example/","` + marker + `":1,"` + marker + `":2}`, "resources/read params: duplicate JSON object key"},
+		{"invalid syntax", `{"uri":` + marker + `}`, "resources/read params: invalid JSON"},
+		{"wrong URI type", `{"uri":{"` + marker + `":1}}`, "invalid resources/read params: expected an object with a string uri"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			found := scanMCPResourceURI(t.Context(), methodResourcesRead, []byte(tt.params), sc)
+			if len(found) != 1 || found[0].Allowed || found[0].Reason != tt.reason {
+				t.Errorf("resource request: %+v, want one refusal with %q", found, tt.reason)
+			}
+		})
 	}
+}
+
+func TestMalformedSignedCardRefusalOmitsServerText(t *testing.T) {
+	const marker = "sender-chosen-text"
 	card := VerifyAgentCardSignatures([]byte(`{"signatures":[{}],"name":1} "`+marker+`"`), "https://api.vendor.example", nil)
 	if card.Outcome != SigOutcomeFailed || card.Reason != "a2a: ambiguous card structure: cannot parse signed card" {
 		t.Errorf("signed card: %+v, want a failure without the text", card)
