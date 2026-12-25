@@ -439,6 +439,35 @@ func TestRefusalWordingKeepsScoredReason(t *testing.T) {
 	}
 }
 
+func TestRefusalWordingMemoryStopKeepsSemicolonInPatternName(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		limit string
+	}{
+		{name: "json", limit: scanner.UninspectableJSONNumberPattern},
+		{name: "decoder", limit: scanner.UninspectableEncodedContentPattern},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "Review marker; " + tc.limit
+			result := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{
+				PatternName: name,
+				Severity:    config.SeverityHigh,
+			}}})
+			text := result.refusalText(result.Reason, "api.vendor.example", refusalConfig())
+			guidance, ok := scanner.GuidanceForResultWithPatterns(scanner.ScannerBodyDLP, text, []string{name})
+			if !ok || guidance.Immutable || !strings.Contains(guidance.OperatorKnob, "suppress:") || !strings.Contains(guidance.OperatorKnob, "more memory") {
+				t.Fatal("expected guidance for a configurable finding and a memory stop")
+			}
+
+			actualLimit := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: tc.limit}}})
+			guidance, ok = scanner.GuidanceForResult(scanner.ScannerBodyDLP, actualLimit.Reason)
+			if !ok || !guidance.Immutable || !strings.Contains(guidance.OperatorKnob, "more memory") {
+				t.Fatal("expected immutable guidance for an actual inspection limit and a memory stop")
+			}
+		})
+	}
+}
+
 func TestRefusalWordingHelpers(t *testing.T) {
 	note := scanner.TextDLPMatch{PatternName: refusalNote, Warn: true}
 	key := scanner.TextDLPMatch{PatternName: "Example Key"}

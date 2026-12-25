@@ -94,8 +94,8 @@ In both commands, `<config>` is the path the installer prints. `mcp proxy` doesn
 ## Limitations
 
 - **Header passthrough:** the installer cannot wrap HTTP/SSE servers that send
-  custom headers. Wrap them by hand with `pipelock mcp proxy --header-file`, as
-  above, or use a server that reads its credentials from the environment.
+  custom headers. Use the manual command above with `--header-file` and the
+  selected `--config` when the installer reports a config path.
 - **Project-local configs** are not visible to `pipelock discover`. The default
   user-level install (omit `--project`) is visible to discover.
 - **IDE restart required** after install or remove. Junie reads MCP config at

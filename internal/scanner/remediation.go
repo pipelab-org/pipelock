@@ -176,10 +176,15 @@ func findingBeforeUnread(reason string) (findingAndUnread, bool) {
 	}
 	switch {
 	case strings.HasPrefix(reason, secretAndUnreadPrefix):
-		// A fixed JSON inspection limit is not lifted by suppression. Other
-		// clauses follow the names, and a configured name can contain "; ",
-		// so compare every part with the fixed limit names.
-		names := strings.ReplaceAll(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "), "; ", ", ")
+		// A configured pattern name can contain "; ". Strip only the
+		// clauses the body-refusal formatter appends after its name list.
+		names, _ := CutRefusalNotes(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
+		for _, clause := range []string{
+			IncompleteFileGovernedSuffix, RequestMemoryReason, injectionAndUnreadPrefix + " ",
+			compressionLimitReason, compressionKindReasonPrefix,
+		} {
+			names, _, _ = strings.Cut(names, "; "+clause)
+		}
 		if finding, ok := inspectionLimitUnreadFinding(names); ok {
 			return finding, true
 		}
@@ -682,7 +687,7 @@ func compressionInspectionGuidance(reason string) (RemediationGuidance, bool) {
 					Immutable:    true,
 				}, true
 			}
-			if !strings.HasPrefix(clause, "compressed content (") || !strings.HasSuffix(clause, ") cannot be inspected") {
+			if !strings.HasPrefix(clause, compressionKindReasonPrefix) || !strings.HasSuffix(clause, ") cannot be inspected") {
 				continue
 			}
 			if _, combined := findingBeforeUnread(reason); combined {
@@ -871,7 +876,7 @@ func isCompressionReasonEnvelope(reason string) bool {
 		"response scan incomplete: ",
 		injectionInspectionPrefix,
 		compressionLimitReason,
-		"compressed content (",
+		compressionKindReasonPrefix,
 	} {
 		if strings.HasPrefix(reason, prefix) {
 			return true
