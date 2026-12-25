@@ -3781,9 +3781,11 @@ func newInterceptHandler(
 		// finding was detected; warn/strip paths indicate suspicious traffic and
 		// must not contribute to score decay. Responses from scan-exempt hosts
 		// earn no credit, matching the forward and fetch paths. Adaptive-neutral
-		// URL results and rate-exempt tunnel downloads earn none either, so
-		// uncounted downloads cannot decay threat scores beyond the rate ceiling.
-		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && !rateExemptDownload && recoveryAssessment.IsBenign() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved {
+		// URL results earn none either, including rate findings in audit mode.
+		// Rate-exempt tunnel downloads are capped per base domain at the request
+		// ceiling so uncounted page loads cannot decay threat scores faster than
+		// max_requests_per_minute.
+		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && recoveryAssessment.IsBenign() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved && (!rateExemptDownload || ic.Scanner.AllowAdaptiveCleanCredit(ic.TargetHost)) {
 			recordCleanForAdaptiveScope(ic.Recorder, interceptAdaptiveScope(ic), &ic.Config.AdaptiveEnforcement, true, adaptiveRecoveryContext{
 				assessment: recoveryAssessment,
 				sessionKey: sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth),

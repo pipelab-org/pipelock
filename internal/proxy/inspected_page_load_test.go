@@ -109,8 +109,12 @@ func runPageLoad(t *testing.T, inspect, h2 bool, limit int, mode string) pageLoa
 			atomic.AddInt32(&out.failed, 1)
 			return
 		}
-		_, _ = io.Copy(io.Discard, resp.Body)
+		_, copyErr := io.Copy(io.Discard, resp.Body)
 		_ = resp.Body.Close()
+		if copyErr != nil {
+			atomic.AddInt32(&out.failed, 1)
+			return
+		}
 		if resp.StatusCode == http.StatusTooManyRequests {
 			atomic.AddInt32(&out.refused, 1)
 		} else if resp.StatusCode != http.StatusOK {
@@ -249,7 +253,9 @@ func (c *tunnelClient) send(method, path string, body io.Reader, header ...strin
 		return tunnelReply{}, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	_, _ = io.Copy(io.Discard, resp.Body)
+	if _, err := io.Copy(io.Discard, resp.Body); err != nil {
+		return tunnelReply{}, err
+	}
 	return tunnelReply{status: resp.StatusCode, reason: resp.Header.Get("X-Pipelock-Block-Reason")}, nil
 }
 
@@ -494,63 +500,79 @@ func TestInspectedDownloadRefusals(t *testing.T) {
 	})
 }
 
-// TestInspectedDownloadDoesNotEarnAdaptiveCleanCredit verifies that rate-exempt
-// tunnel downloads do not earn adaptive clean-request credit, whereas counted
-// requests (POST in balanced mode or GET in strict mode) still do.
-func TestInspectedDownloadDoesNotEarnAdaptiveCleanCredit(t *testing.T) {
-	const host = "assets.vendor.example"
-	const targetURL = "https://" + host + "/app.js"
-	run := func(t *testing.T, mode, method string) bool {
-		t.Helper()
-		_, _, cfg, _, logger, m := testInterceptSetup(t)
-		enforce := true
-		cfg.Enforce = &enforce
-		cfg.Mode = mode
-		if mode == config.ModeStrict {
-			cfg.APIAllowlist = []string{host}
-		}
-		cfg.AdaptiveEnforcement.Enabled = true
-		cfg.AdaptiveEnforcement.DecayPerCleanRequest = 1
-		cfg.AdaptiveEnforcement.CleanRequestsToDeescalate = 1
-		sc := scanner.MustNew(cfg)
-		t.Cleanup(sc.Close)
-		rec := &interceptMockRecorder{}
-		rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
-			return &http.Response{
-				StatusCode: http.StatusOK,
-				Header:     http.Header{"Content-Type": {"text/plain"}},
-				Body:       io.NopCloser(strings.NewReader("ordinary page")),
-				Request:    r,
-			}, nil
-		})
-		h := newInterceptHandler(&InterceptContext{
-			TargetHost: host, TargetPort: "443",
-			Config: cfg, Scanner: sc, Logger: logger, Metrics: m,
-			Recorder: rec, KillSwitch: killswitch.New(cfg), ClientIP: "192.0.2.10",
-		}, rt)
-		var body io.Reader
-		if method == http.MethodPost {
-			body = strings.NewReader("payload")
-		}
-		w := httptest.NewRecorder()
-		h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, targetURL, body))
-		if w.Code != http.StatusOK {
-			t.Fatalf("mode=%s method=%s status=%d, want 200", mode, method, w.Code)
-		}
-		return rec.cleanCalled
-	}
+// TestInspectedDownloadCapsAdaptiveCleanCredit verifies that rate-exempt
+// tunnel downloads cannot earn adaptive clean-request credit past the
+// per-base-domain max_requests_per_minute ceiling, while staying within that
+// ceiling still grants recovery and leaves request-rate slots untouched.
+func TestInspectedDownloadCapsAdaptiveCleanCredit(t *testing.T) {
+	const limit = 2
+	for _, mode := range []string{config.ModeBalanced, config.ModeAudit} {
+		t.Run(mode, func(t *testing.T) {
+			_, _, cfg, _, logger, m := testInterceptSetup(t)
+			enforce := mode != config.ModeAudit
+			cfg.Enforce = &enforce
+			cfg.Mode = mode
+			cfg.FetchProxy.Monitoring.MaxReqPerMinute = limit
+			cfg.AdaptiveEnforcement.Enabled = true
+			cfg.AdaptiveEnforcement.DecayPerCleanRequest = 1
+			cfg.AdaptiveEnforcement.CleanRequestsToDeescalate = 1
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
 
-	if run(t, config.ModeBalanced, http.MethodGet) {
-		t.Fatal("balanced rate-exempt GET earned adaptive clean credit")
+			var cleanCredits int
+			rec := &countingCleanRecorder{onClean: func() { cleanCredits++ }}
+			rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+				return &http.Response{
+					StatusCode: http.StatusOK,
+					Header:     http.Header{"Content-Type": {"text/plain"}},
+					Body:       io.NopCloser(strings.NewReader("ordinary page")),
+					Request:    r,
+				}, nil
+			})
+			send := func(host, method string, body io.Reader) int {
+				t.Helper()
+				h := newInterceptHandler(&InterceptContext{
+					TargetHost: host, TargetPort: "443",
+					Config: cfg, Scanner: sc, Logger: logger, Metrics: m,
+					Recorder: rec, KillSwitch: killswitch.New(cfg), ClientIP: "192.0.2.10",
+				}, rt)
+				w := httptest.NewRecorder()
+				h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, "https://"+host+"/app.js", body))
+				return w.Code
+			}
+
+			// Rotate subdomains of the same base domain; all share one cap.
+			hosts := []string{"a.vendor.example", "b.vendor.example", "c.vendor.example", "d.vendor.example", "e.vendor.example"}
+			for _, host := range hosts {
+				if code := send(host, http.MethodGet, nil); code != http.StatusOK {
+					t.Fatalf("download to %s status=%d, want 200", host, code)
+				}
+			}
+			if cleanCredits != limit {
+				t.Fatalf("rate-exempt downloads earned %d clean credits, want cap %d", cleanCredits, limit)
+			}
+
+			// Counted POST requests are unaffected by the download credit cap
+			// and still consume normal request-rate slots.
+			if code := send("a.vendor.example", http.MethodPost, strings.NewReader("payload")); code != http.StatusOK {
+				t.Fatalf("counted POST status=%d, want 200", code)
+			}
+			if cleanCredits != limit+1 {
+				t.Fatalf("counted POST did not earn clean credit: got %d, want %d", cleanCredits, limit+1)
+			}
+		})
 	}
-	if run(t, config.ModeAudit, http.MethodGet) {
-		t.Fatal("audit rate-exempt GET earned adaptive clean credit")
-	}
-	if !run(t, config.ModeBalanced, http.MethodPost) {
-		t.Fatal("balanced counted POST did not earn adaptive clean credit")
-	}
-	if !run(t, config.ModeStrict, http.MethodGet) {
-		t.Fatal("strict counted GET did not earn adaptive clean credit")
+}
+
+type countingCleanRecorder struct {
+	interceptMockRecorder
+	onClean func()
+}
+
+func (r *countingCleanRecorder) RecordClean(decay float64) {
+	r.interceptMockRecorder.RecordClean(decay)
+	if r.onClean != nil {
+		r.onClean()
 	}
 }
 

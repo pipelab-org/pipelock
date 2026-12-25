@@ -375,14 +375,15 @@ type Scanner struct {
 	// unless Options.ShellPrivateLiterals is set. IsIPAllowlisted consults it
 	// before the non-overridable refusal so the core floor can let those
 	// literals through. See shellPrivateLiteralNets.
-	shellPrivateCIDRs []*net.IPNet
-	trustedDomains    []string // SSRF-exempt domains (wildcard via MatchDomain)
-	destinationGrants destination.GrantSet
-	rawAPIAllowlist   []string // full api_allowlist for SSRF hint generation (all modes)
-	rateLimiter       *RateLimiter
-	dataBudget        *DataBudget
-	envSecrets        []string // filtered high-entropy env var values
-	fileSecrets       []string // loaded from secrets_file config
+	shellPrivateCIDRs  []*net.IPNet
+	trustedDomains     []string // SSRF-exempt domains (wildcard via MatchDomain)
+	destinationGrants  destination.GrantSet
+	rawAPIAllowlist    []string // full api_allowlist for SSRF hint generation (all modes)
+	rateLimiter        *RateLimiter
+	cleanCreditLimiter *RateLimiter
+	dataBudget         *DataBudget
+	envSecrets         []string // filtered high-entropy env var values
+	fileSecrets        []string // loaded from secrets_file config
 	// knownSecretWindows holds the partial-match windows for every configured
 	// env and file secret, keyed by the secret. It is built once here because
 	// the lists are fixed for a scanner's lifetime (a reload builds a new
@@ -730,6 +731,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	// Initialize rate limiter if enabled
 	if cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0 {
 		s.rateLimiter = NewRateLimiter(cfg.FetchProxy.Monitoring.MaxReqPerMinute)
+		s.cleanCreditLimiter = NewRateLimiter(cfg.FetchProxy.Monitoring.MaxReqPerMinute)
 	}
 
 	// Compile DLP patterns - must succeed since config.Validate checks these.
@@ -1383,6 +1385,9 @@ func (s *Scanner) Close() {
 	if s.rateLimiter != nil {
 		s.rateLimiter.Close()
 	}
+	if s.cleanCreditLimiter != nil {
+		s.cleanCreditLimiter.Close()
+	}
 
 	drainDone := make(chan struct{})
 	go func() {
@@ -1409,6 +1414,9 @@ func (s *Scanner) Close() {
 func (s *Scanner) tearDown() {
 	if s.rateLimiter != nil {
 		s.rateLimiter.Close()
+	}
+	if s.cleanCreditLimiter != nil {
+		s.cleanCreditLimiter.Close()
 	}
 	if s.dataBudget != nil {
 		s.dataBudget.Close()
@@ -1527,6 +1535,20 @@ func (s *Scanner) ScanWithReservation(ctx context.Context, rawURL string, reserv
 func (s *Scanner) ScanTunnelDownload(ctx context.Context, rawURL string) Result {
 	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{rateExempt: true})
 	return result
+}
+
+// AllowAdaptiveCleanCredit reports whether a rate-exempt tunnel download to
+// rawHost is within the per-base-domain per-minute ceiling for adaptive
+// clean-request credit. It uses a separate sliding window sized to
+// max_requests_per_minute so uncounted downloads cannot decay adaptive threat
+// scores faster than the request ceiling while leaving request-rate slots
+// untouched for counted requests.
+func (s *Scanner) AllowAdaptiveCleanCredit(rawHost string) bool {
+	if s == nil || s.cleanCreditLimiter == nil {
+		return true
+	}
+	host := strings.TrimSuffix(strings.Trim(strings.ToLower(strings.TrimSpace(rawHost)), "[]"), ".")
+	return s.cleanCreditLimiter.CheckAndRecord(baseDomain(host))
 }
 
 // ScanWebSocket runs the URL pipeline on the client-supplied ws/wss target.
