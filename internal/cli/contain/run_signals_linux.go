@@ -30,21 +30,25 @@ const (
 // containedAgentSystemctl runs systemctl for one contained service. Variable
 // for tests.
 var containedAgentSystemctl = func(ctx context.Context, args ...string) (string, error) {
-	cmd := exec.CommandContext(ctx, containSystemctlPath)
-	cmd.Args = append([]string{containSystemctlPath}, args...)
-	out, err := cmd.Output()
+	out, code, err := lifecycleSystemctl(ctx, args...)
+	if err == nil && code != 0 {
+		err = fmt.Errorf("systemctl exited %d: %s", code, oneLine(out))
+	}
 	return strings.TrimSpace(string(out)), err
 }
 
-// runContainedAgentUntilStopped runs the systemd-run client and doesn't return
-// while the tool's service is still running. PID 1 owns that service, so a
-// client that dies, for example because Ctrl-C reached the whole foreground
-// process group, would otherwise leave the tool running with nobody watching.
+// runContainedAgentUntilStopped supervises the tool's service even if its
+// systemd-run client dies. PID 1 owns the service, so a Ctrl-C that reaches the
+// launcher and client can leave the tool running. Report a cleanup error if
+// the manager cannot confirm that it stopped.
 //
 // An interrupt goes to the tool first, as it would in a terminal. killClient
 // ends cmd; cmd must not be tied to ctx, or cancelling it would drop the client
 // before its service has stopped.
 func runContainedAgentUntilStopped(ctx context.Context, killClient context.CancelFunc, cmd *exec.Cmd, unit string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
 	signals := make(chan os.Signal, 2)
 	for _, sig := range []os.Signal{os.Interrupt, syscall.SIGTERM, syscall.SIGHUP} {
 		// Notify would undo nohup, or a shell that starts background jobs with
@@ -63,12 +67,16 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 	// signal, knows nothing about how the tool ended.
 	var clientErr error
 	var received os.Signal
+	var cancelErr error
 	clientLost := false
 	select {
 	case clientErr = <-done:
 		clientLost = true
 		if clientErr == nil {
-			return nil
+			clientErr = confirmContainedClientSuccess(stopCtx, unit)
+			if clientErr == nil {
+				return ctx.Err()
+			}
 		}
 		select {
 		case received = <-signals:
@@ -76,23 +84,33 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 		}
 	case received = <-signals:
 	case <-ctx.Done():
+		cancelErr = ctx.Err()
 	}
 	if !clientLost {
 		select {
 		case clientErr = <-done:
 			clientLost = true
+			if clientErr == nil {
+				clientErr = confirmContainedClientSuccess(stopCtx, unit)
+				if clientErr == nil {
+					return cancelErr
+				}
+			}
 		case <-time.After(containedStopPoll):
 		}
 	}
 
 	stopErr := stopContainedService(stopCtx, unit, received, signals)
 	if clientLost {
-		return interruptedError(errors.Join(clientErr, stopErr), received)
+		return interruptedError(errors.Join(clientErr, stopErr, cancelErr), received)
 	}
 	select {
 	case clientErr = <-done:
 		// It waited for the service, so this is the tool's own status.
-		return errors.Join(clientErr, stopErr)
+		if clientErr == nil && stopErr == nil {
+			clientErr = confirmContainedClientSuccess(stopCtx, unit)
+		}
+		return errors.Join(clientErr, stopErr, cancelErr)
 	case <-time.After(containedInterruptGrace):
 	}
 	// The signal came before systemd had the service, or the client is stuck.
@@ -100,7 +118,24 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 	killClient()
 	clientErr = <-done
 	stopErr = errors.Join(stopErr, stopContainedService(stopCtx, unit, syscall.SIGKILL, signals))
-	return interruptedError(errors.Join(clientErr, stopErr), received)
+	return interruptedError(errors.Join(clientErr, stopErr, cancelErr), received)
+}
+
+// The PTY client can leave its event loop on a signal with a cached success
+// result while the service itself is still running.
+func confirmContainedClientSuccess(ctx context.Context, unit string) error {
+	state, err := containedServiceState(ctx, unit)
+	if err != nil {
+		return err
+	}
+	switch state {
+	case "inactive":
+		return nil
+	case "failed":
+		return fmt.Errorf("contained service %s failed", unit)
+	default:
+		return fmt.Errorf("systemd-run client exited before contained service %s stopped", unit)
+	}
 }
 
 // interruptedError reports the signal that ended the run, not how the client
@@ -123,12 +158,11 @@ func (e *containedInterruptError) Error() string {
 
 func (e *containedInterruptError) Unwrap() error { return e.err }
 
-// stopContainedService returns once the service isn't running. received is
-// passed on first when there is one.
+// stopContainedService forwards the signal, then confirms the resulting stop.
 func stopContainedService(ctx context.Context, unit string, received os.Signal, more <-chan os.Signal) error {
 	running, err := containedServiceRunning(ctx, unit)
-	if err != nil || !running {
-		return err
+	if err == nil && !running {
+		return nil
 	}
 	sig, ok := received.(syscall.Signal)
 	if !ok {
@@ -136,44 +170,74 @@ func stopContainedService(ctx context.Context, unit string, received os.Signal, 
 	}
 	if sig != syscall.SIGKILL {
 		_, _ = containedAgentSystemctl(ctx, "kill", "--kill-whom=all", fmt.Sprintf("--signal=%d", int(sig)), unit)
-		if stopped, err := waitContainedServiceStopped(ctx, unit, containedInterruptGrace, more); err != nil || stopped {
-			return err
+		if stopped, err := waitContainedServiceStopped(ctx, unit, containedInterruptGrace, more); err == nil && stopped {
+			return nil
 		}
 	}
 	_, killErr := containedAgentSystemctl(ctx, "kill", "--kill-whom=all", "--signal=SIGKILL", unit)
-	stopped, err := waitContainedServiceStopped(ctx, unit, containedStopTimeout, nil)
-	if err != nil || stopped {
-		return err
+	if running, err := containedServiceRunning(ctx, unit); err == nil && !running {
+		return nil
 	}
-	return errors.Join(fmt.Errorf("the contained tool is still running in %s; stop it with: sudo systemctl stop %s", unit, unit), killErr)
+	// A signal cannot cancel an enqueued start with no process yet. A stop
+	// job replaces the pending start and covers a failed signal request.
+	_, stopErr := containedAgentSystemctl(ctx, "stop", "--no-block", unit)
+	stopped, err := waitContainedServiceStopped(ctx, unit, containedStopTimeout, nil)
+	if err == nil && stopped {
+		return nil
+	}
+	return errors.Join(fmt.Errorf("%w for %s. Run sudo systemctl stop %s", errContainedCleanupUnconfirmed, unit, unit), killErr, stopErr, err)
 }
 
 func waitContainedServiceStopped(ctx context.Context, unit string, limit time.Duration, more <-chan os.Signal) (bool, error) {
-	deadline := time.After(limit)
+	waitCtx, cancel := context.WithTimeout(ctx, limit)
+	defer cancel()
 	ticker := time.NewTicker(containedStopPoll)
 	defer ticker.Stop()
 	for {
-		running, err := containedServiceRunning(ctx, unit)
-		if err != nil || !running {
-			return !running, err
+		running, err := containedServiceRunning(waitCtx, unit)
+		if err != nil {
+			return false, err
+		}
+		if !running {
+			return true, nil
 		}
 		select {
 		case <-more:
 			return false, nil
-		case <-deadline:
-			return false, nil
+		case <-waitCtx.Done():
+			return false, waitCtx.Err()
 		case <-ticker.C:
 		}
 	}
 }
 
 func containedServiceRunning(ctx context.Context, unit string) (bool, error) {
-	ctx, cancel := context.WithTimeout(ctx, containedStopTimeout)
-	defer cancel()
-	state, err := containedAgentSystemctl(ctx, "show", "--property=ActiveState", "--value", unit)
+	state, err := containedServiceState(ctx, unit)
+	return state != "inactive" && state != "failed", err
+}
+
+func containedServiceState(ctx context.Context, unit string) (string, error) {
+	out, err := containedAgentSystemctl(ctx, "show", "--all", "--property=ActiveState,Job", unit)
 	if err != nil {
-		return false, fmt.Errorf("can't tell whether the contained tool in %s has stopped (check: systemctl status %s): %w", unit, unit, err)
+		return "", fmt.Errorf("can't tell whether the contained tool in %s has stopped (check: systemctl status %s): %w", unit, unit, err)
 	}
-	// A service systemd no longer knows reads as inactive.
-	return state != "inactive" && state != "failed", nil
+	var state, job string
+	var sawJob bool
+	for line := range strings.SplitSeq(out, "\n") {
+		key, value, _ := strings.Cut(line, "=")
+		switch key {
+		case "ActiveState":
+			state = value
+		case "Job":
+			job, sawJob = value, true
+		}
+	}
+	if state == "" || !sawJob {
+		return "", fmt.Errorf("can't tell whether the contained tool in %s has stopped: incomplete manager state", unit)
+	}
+	// An inactive unit with a pending job can still start.
+	if job != "" {
+		return "pending", nil
+	}
+	return state, nil
 }

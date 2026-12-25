@@ -29,6 +29,7 @@ import (
 type fakeService struct {
 	mu      sync.Mutex
 	running bool
+	pending bool
 	ignores string // a signal the tool doesn't react to
 	calls   []string
 	showErr error
@@ -44,9 +45,17 @@ func (f *fakeService) systemctl(_ context.Context, args ...string) (string, erro
 			return "", f.showErr
 		}
 		if f.running {
-			return "active", nil
+			return "ActiveState=active\nJob=", nil
 		}
-		return "inactive", nil
+		if f.pending {
+			return "ActiveState=inactive\nJob=17", nil
+		}
+		return "ActiveState=inactive\nJob=", nil
+	}
+	if args[0] == "stop" {
+		f.pending = false
+		f.calls = append(f.calls, "stop")
+		return "", nil
 	}
 	sig := strings.TrimPrefix(args[2], "--signal=")
 	f.calls = append(f.calls, sig)
@@ -73,10 +82,13 @@ func useFakeService(t *testing.T, f *fakeService, client func(ended <-chan struc
 	guard := make(chan os.Signal, 8)
 	signal.Notify(guard, os.Interrupt)
 	t.Cleanup(func() { signal.Stop(guard) })
-	oldRun, oldCtl := runContainedAgentCommand, containedAgentSystemctl
-	t.Cleanup(func() { runContainedAgentCommand, containedAgentSystemctl = oldRun, oldCtl })
+	oldRun, oldCtl, oldCleanup := runContainedAgentCommand, containedAgentSystemctl, containedAgentSystemdCleanup
+	t.Cleanup(func() {
+		runContainedAgentCommand, containedAgentSystemctl, containedAgentSystemdCleanup = oldRun, oldCtl, oldCleanup
+	})
 	containedAgentSystemctl = f.systemctl
 	runContainedAgentCommand = func(*exec.Cmd) error { return client(f.ended) }
+	containedAgentSystemdCleanup = func(context.Context, string) {}
 }
 
 func interruptSelf(t *testing.T) {
@@ -167,12 +179,26 @@ func TestSecondInterruptKillsAToolThatIgnoresTheFirst(t *testing.T) {
 func TestCancelledRunStopsTheTool(t *testing.T) {
 	f := &fakeService{}
 	ctx, cancel := context.WithCancel(t.Context())
-	useFakeService(t, f, func(ended <-chan struct{}) error { cancel(); <-ended; return errors.New("client ended") })
-	if err := runUntilStopped(ctx, t, func() {}); err == nil {
-		t.Fatal("a cancelled run reported success")
+	useFakeService(t, f, func(ended <-chan struct{}) error { cancel(); <-ended; return nil })
+	if err := runUntilStopped(ctx, t, func() {}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("a cancelled run reported %v, want context.Canceled", err)
 	}
 	if got := f.signals(); !slices.Equal(got, []string{"15"}) || f.running {
 		t.Fatalf("signals = %v, running = %v", got, f.running)
+	}
+}
+
+func TestAlreadyCancelledRunDoesNotLaunch(t *testing.T) {
+	f := &fakeService{}
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	started := false
+	useFakeService(t, f, func(<-chan struct{}) error {
+		started = true
+		return nil
+	})
+	if err := runUntilStopped(ctx, t, func() {}); !errors.Is(err, context.Canceled) || started {
+		t.Fatalf("err = %v, client started = %v, want cancellation before launch", err, started)
 	}
 }
 
@@ -183,9 +209,56 @@ func TestUnknownServiceStateIsReported(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "can't tell whether the contained tool") || !strings.Contains(err.Error(), "lost connection") {
 		t.Fatalf("err = %v", err)
 	}
+	if got := f.signals(); !slices.Equal(got, []string{"15", "SIGKILL", "stop"}) || f.running {
+		t.Fatalf("signals = %v, running = %v, want cleanup attempted despite unknown state", got, f.running)
+	}
 }
 
-// The signal can arrive before systemd has the service, with the client alive.
+func TestUnavailableManagerLeavesCleanupUnconfirmed(t *testing.T) {
+	f := &fakeService{}
+	useFakeService(t, f, func(<-chan struct{}) error { return errors.New("lost connection") })
+	containedAgentSystemctl = func(context.Context, ...string) (string, error) {
+		return "", errors.New("no bus")
+	}
+	err := runUntilStopped(t.Context(), t, func() {})
+	if !errors.Is(err, errContainedCleanupUnconfirmed) || !strings.Contains(err.Error(), "sudo systemctl stop unit") {
+		t.Fatalf("err = %v, want explicit unconfirmed cleanup for unit", err)
+	}
+}
+
+func TestPendingStartIsCancelled(t *testing.T) {
+	f := &fakeService{}
+	useFakeService(t, f, func(<-chan struct{}) error { return nil })
+	f.running, f.pending = false, true
+	more := make(chan os.Signal, 1)
+	more <- os.Interrupt
+	if err := stopContainedService(t.Context(), "unit", os.Interrupt, more); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.signals(); !slices.Equal(got, []string{"2", "SIGKILL", "stop"}) || f.pending {
+		t.Fatalf("signals = %v, job pending = %v, want the queued start cancelled", got, f.pending)
+	}
+}
+
+func TestNonzeroToolExitRetainsCleanupDiagnostic(t *testing.T) {
+	f := &fakeService{showErr: errors.New("no bus")}
+	useFakeService(t, f, func(<-chan struct{}) error {
+		return exec.CommandContext(t.Context(), "/bin/sh", "-c", "exit 7").Run()
+	})
+	current := testContainedAgentUser()
+	env := &probeEnv{
+		agentUserName: current.Username,
+		launchPath:    defaultLaunchScript,
+		lookupUser:    func(string) (*user.User, error) { return current, nil },
+		groupIDs:      func(*user.User) ([]string, error) { return []string{current.Gid}, nil },
+	}
+	err := launchContainedAgent(t.Context(), env, []string{"claude"}, nil, io.Discard, io.Discard)
+	if cliutil.ExitCodeOf(err) != 7 || !strings.Contains(err.Error(), "sudo systemctl stop") {
+		t.Fatalf("err = %v, want exit status 7 and cleanup diagnostic", err)
+	}
+}
+
+// The service can appear during cancellation, after the first state check.
 func TestInterruptBeforeTheServiceExistsEndsTheClient(t *testing.T) {
 	f := &fakeService{}
 	killed := make(chan struct{})
@@ -195,6 +268,9 @@ func TestInterruptBeforeTheServiceExistsEndsTheClient(t *testing.T) {
 		f.mu.Unlock()
 		interruptSelf(t)
 		<-killed
+		f.mu.Lock()
+		f.running = true
+		f.mu.Unlock()
 		return errors.New("client killed")
 	})
 	err := runUntilStopped(t.Context(), t, sync.OnceFunc(func() { close(killed) }))
@@ -202,13 +278,33 @@ func TestInterruptBeforeTheServiceExistsEndsTheClient(t *testing.T) {
 	if !errors.As(err, &interrupted) || interrupted.signal != syscall.SIGINT {
 		t.Fatalf("err = %v, want an interrupted run", err)
 	}
+	if got := f.signals(); !slices.Equal(got, []string{"SIGKILL"}) || f.running {
+		t.Fatalf("signals = %v, running = %v, want cleanup after the client was reaped", got, f.running)
+	}
 }
 
-func TestSuccessfulRunAsksSystemdNothing(t *testing.T) {
-	f := &fakeService{showErr: errors.New("asked")}
+func TestSuccessfulRunLeavesStoppedServiceAlone(t *testing.T) {
+	f := &fakeService{}
 	useFakeService(t, f, func(<-chan struct{}) error { return nil })
+	f.running = false
 	if err := runUntilStopped(t.Context(), t, func() {}); err != nil {
 		t.Fatal(err)
+	}
+	if got := f.signals(); len(got) != 0 {
+		t.Fatalf("signals = %v, want no signal after clean exit", got)
+	}
+}
+
+func TestZeroClientStatusDoesNotHideRunningService(t *testing.T) {
+	f := &fakeService{}
+	// In PTY mode systemd-run can leave its event loop on SIGTERM while its
+	// cached unit Result still says success.
+	useFakeService(t, f, func(<-chan struct{}) error { return nil })
+	if err := runUntilStopped(t.Context(), t, func() {}); err == nil || !strings.Contains(err.Error(), "client exited before") {
+		t.Fatalf("err = %v, want early client exit", err)
+	}
+	if got := f.signals(); !slices.Equal(got, []string{"15"}) || f.running {
+		t.Fatalf("signals = %v, running = %v, want service cleanup", got, f.running)
 	}
 }
 

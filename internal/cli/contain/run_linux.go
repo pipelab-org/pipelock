@@ -36,15 +36,10 @@ var runContainedAgentLifecycleCommand = launchContainedAgentLifecycle
 
 var (
 	containedAgentSystemdStatus = func(ctx context.Context, unit string) (string, error) {
-		cmd := exec.CommandContext(ctx, "/usr/bin/systemctl")
-		cmd.Args = []string{"/usr/bin/systemctl", "show", unit, "--property=ExecMainCode", "--property=ExecMainStatus", "--value"}
-		out, err := cmd.Output()
-		return string(out), err
+		return containedAgentSystemctl(ctx, "show", unit, "--property=ExecMainCode", "--property=ExecMainStatus", "--value")
 	}
 	containedAgentSystemdCleanup = func(ctx context.Context, unit string) {
-		cmd := exec.CommandContext(ctx, "/usr/bin/systemctl")
-		cmd.Args = []string{"/usr/bin/systemctl", "reset-failed", unit}
-		_ = cmd.Run()
+		_, _ = containedAgentSystemctl(ctx, "reset-failed", unit)
 	}
 )
 
@@ -138,6 +133,10 @@ func launchContainedAgent(
 		commandOpts.ctx = clientCtx
 		var cmd *exec.Cmd
 		cmd, systemdUnit = containedAgentCommand(commandOpts)
+		cmd.Env = lifecycleManagerEnvironment()
+		if term, ok := os.LookupEnv("TERM"); ok {
+			cmd.Env = append(cmd.Env, "TERM="+term)
+		}
 		runErr = runContainedAgentUntilStopped(ctx, killClient, cmd, systemdUnit)
 		defer containedAgentSystemdCleanup(context.WithoutCancel(ctx), systemdUnit)
 	}
@@ -145,13 +144,20 @@ func launchContainedAgent(
 	if errors.As(runErr, &interrupted) {
 		return cliutil.ExitCodeError(128+int(interrupted.signal), runErr)
 	}
+	reportRunCause := env.lifecycle != nil || errors.Is(runErr, errContainedCleanupUnconfirmed)
 	var systemdExitErr *exec.ExitError
 	if env.lifecycle == nil && errors.As(runErr, &systemdExitErr) && systemdExitErr.ExitCode() == 255 {
 		status, statusErr := containedAgentSystemdStatus(context.WithoutCancel(ctx), systemdUnit)
 		if statusErr != nil {
+			if reportRunCause {
+				statusErr = errors.Join(statusErr, runErr)
+			}
 			return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("inspect contained agent status: %w", statusErr))
 		}
 		if signal, ok := systemdMainSignal(status); ok {
+			if reportRunCause {
+				return cliutil.ExitCodeError(128+int(signal), fmt.Errorf("contained agent terminated by signal %s: %w", signal, runErr))
+			}
 			return cliutil.ExitCodeError(128+int(signal), fmt.Errorf("contained agent terminated by signal %s", signal))
 		}
 	}
@@ -160,7 +166,7 @@ func launchContainedAgent(
 		if errors.As(runErr, &exitErr) {
 			if status, ok := exitErr.Sys().(syscall.WaitStatus); ok && status.Signaled() {
 				signal := status.Signal()
-				if env.lifecycle != nil {
+				if reportRunCause {
 					return cliutil.ExitCodeError(128+int(signal), fmt.Errorf("contained agent terminated by signal %s: %w", signal, runErr))
 				}
 				return cliutil.ExitCodeError(128+int(signal), fmt.Errorf("contained agent terminated by signal %s", signal))
@@ -169,7 +175,7 @@ func launchContainedAgent(
 			if exitCode < 0 {
 				return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("contained agent exited without status: %w", runErr))
 			}
-			if env.lifecycle != nil {
+			if reportRunCause {
 				return cliutil.ExitCodeError(exitCode, fmt.Errorf("contained agent exited with status %d: %w", exitCode, runErr))
 			}
 			return cliutil.ExitCodeError(exitCode, fmt.Errorf("contained agent exited with status %d", exitCode))

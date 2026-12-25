@@ -45,7 +45,7 @@ sudo pipelock contain run -- codex --ask-for-approval never
 
 Input and output can be a terminal, a pipe or a file. The installed `plk-*` wrappers hand a redirected file straight to systemd, which SELinux refuses for files in home and temporary directories, so on Fedora and other SELinux systems pipe their output instead: `plk-claude | tee session.log`.
 
-Interrupting `contain run` with Ctrl-C, SIGTERM or SIGHUP passes the signal to the tool. If the tool hasn't stopped after 5 seconds, or you interrupt again, its service is killed. `contain run` returns once the service has stopped, and still writes the workspace change statement. It exits with the tool's own status, or 128 plus the signal number when the interrupt ended the launch itself.
+For `contain run` without `--lifecycle-output`, a Ctrl-C, SIGTERM or SIGHUP received by Pipelock is forwarded to the tool's service. Pipelock asks systemd to kill the service if it still has work after 5 seconds or you interrupt again. On a pseudo-terminal, Ctrl-C goes through the terminal to the tool. `contain run` reports a cleanup error with the unit name if systemd can't confirm the service stopped. In that case, the workspace change statement is unavailable. Once cleanup is confirmed, normal workspace reporting applies. The command returns the tool's status when available, or 128 plus the signal number when the interrupt ended the launcher.
 
 Before it starts the tool, `contain run` fails closed unless every containment probe passes:
 

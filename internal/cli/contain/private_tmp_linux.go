@@ -7,13 +7,13 @@ package contain
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
 	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,8 +21,6 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
-
-var privateTmpUnitSequence atomic.Uint64
 
 var (
 	privateTmpCanaryRoot = isRoot
@@ -102,9 +100,11 @@ func supplementaryGroupIDs(groups []uint32, primary uint32) []string {
 func containedAgentPrivateTmpCommand(opts containedAgentCommandOptions) (*exec.Cmd, string) {
 	command := append([]string{defaultLaunchScript}, opts.args...)
 	launchEnv := containLaunchEnv(opts.agentUserName, opts.homeDir, opts.proxyPort, opts.postureProofPath, opts.display)
-	unit := fmt.Sprintf("pipelock-contain-%d-%d", os.Getpid(), privateTmpUnitSequence.Add(1))
-	if opts.lifecycleUnit != "" {
-		unit = opts.lifecycleUnit
+	unit := opts.lifecycleUnit
+	if unit == "" {
+		// An earlier transient unit can outlive its launcher PID. Give each
+		// launch a fresh name before using it for manager-side cleanup.
+		unit = "pipelock-contain-" + rand.Text() + ".service"
 	}
 	cmd := exec.CommandContext(opts.ctx, systemdRunPath)
 	display := opts.display
