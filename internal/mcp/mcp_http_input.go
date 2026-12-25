@@ -948,7 +948,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	errMsg := ""
 	if verdict.Clean && policyVerdict.Matched {
 		errCode = -32002
-		errMsg = errPolicyBlocked
+		errMsg = policyBlockedMessage(policyVerdict)
 	}
 	if bindingReason != "" && bindingAction == config.ActionBlock {
 		errCode = -32000

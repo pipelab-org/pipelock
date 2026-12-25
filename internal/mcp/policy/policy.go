@@ -215,6 +215,7 @@ type Verdict struct {
 	Matched          bool
 	Action           string   // effective action (from rule override or default)
 	Rules            []string // names of matched rules
+	DecidingRules    []string // matched rules whose own action is Action
 	RedirectProfile  string   // redirect profile key (set when action=redirect)
 	ResolutionPolicy config.DeferResolutionPolicy
 	// Notes explain a cause the rule name does not show, such as a protected
@@ -554,7 +555,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		credentialViews[matchArgs[0]] = views
 	}
 
-	var matchedRules, incompleteRules []string
+	var matchedRules, incompleteRules, decidingRules []string
 	uninspectableMatch := false
 	routedMatch := false
 	strictest := ""
@@ -721,6 +722,12 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		}
 		prev := strictest
 		strictest = StricterAction(strictest, action)
+		if strictest != prev {
+			decidingRules = nil
+		}
+		if action == strictest {
+			decidingRules = appendUniqueRule(decidingRules, matchedRule)
+		}
 		if strictest != prev && action == config.ActionRedirect {
 			redirectProfile = rule.RedirectProfile
 		}
@@ -731,7 +738,10 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 
 	if len(incompleteRules) > 0 {
 		matchedRules = append(matchedRules, incompletePairCheckRule)
-		strictest = StricterAction(strictest, pc.incompleteAction())
+		if prev := strictest; StricterAction(prev, pc.incompleteAction()) != prev {
+			strictest = pc.incompleteAction()
+			decidingRules = nil
+		}
 		reason := "could not rule out a match across every token pair for: "
 		if len(views) > 0 && views[0].unreadable {
 			// Every view carries the flag; see buildArgViews.
@@ -756,6 +766,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		Matched:          true,
 		Action:           strictest,
 		Rules:            matchedRules,
+		DecidingRules:    decidingRules,
 		RedirectProfile:  redirectProfile,
 		ResolutionPolicy: resolutionPolicy,
 		Notes:            linkNotes,
@@ -1604,6 +1615,12 @@ func mergeVerdicts(a, b Verdict) Verdict {
 	if StricterAction(a.Action, b.Action) != a.Action {
 		out = b
 	}
+	if a.Action == b.Action {
+		out.DecidingRules = nil
+		for _, r := range append(slices.Clone(a.DecidingRules), b.DecidingRules...) {
+			out.DecidingRules = appendUniqueRule(out.DecidingRules, r)
+		}
+	}
 	out.Rules = nil
 	for _, r := range append(slices.Clone(a.Rules), b.Rules...) {
 		out.Rules = appendUniqueRule(out.Rules, r)
@@ -1712,7 +1729,7 @@ func (pc *Config) checkBatch(line []byte, caller requestCaller) Verdict {
 		return Verdict{}
 	}
 
-	var allRules, allNotes, allIncomplete []string
+	var allRules, allNotes, allIncomplete, decidingRules []string
 	ruleDecision := true
 	strictest := ""
 	redirectProfile := ""
@@ -1729,6 +1746,14 @@ func (pc *Config) checkBatch(line []byte, caller requestCaller) Verdict {
 			}
 			prev := strictest
 			strictest = StricterAction(strictest, v.Action)
+			if strictest != prev {
+				decidingRules = nil
+			}
+			if v.Action == strictest {
+				for _, rule := range v.DecidingRules {
+					decidingRules = appendUniqueRule(decidingRules, rule)
+				}
+			}
 			// Track redirect profile from the verdict that set the effective action.
 			if strictest != prev && v.Action == config.ActionRedirect {
 				redirectProfile = v.RedirectProfile
@@ -1755,6 +1780,7 @@ func (pc *Config) checkBatch(line []byte, caller requestCaller) Verdict {
 		Matched:          true,
 		Action:           strictest,
 		Rules:            allRules,
+		DecidingRules:    decidingRules,
 		Notes:            allNotes,
 		IncompleteRules:  allIncomplete,
 		RuleDecision:     ruleDecision,
@@ -2124,7 +2150,7 @@ const (
 func DefaultToolPolicyRules() []config.ToolPolicyRule {
 	rules := []config.ToolPolicyRule{
 		{
-			Name:        "Destructive File Delete",
+			Name:        destructiveFileDeleteRule,
 			ToolPattern: `(?i)^(bash|shell|exec|run_command|execute|terminal|bash_exec)$`,
 			ArgPattern:  `(?i)\brm(?:\s+[^\s;|&]+)*?\s+(-[a-z]*[rf][a-z]*\b|--(?:recursive|force)\b)`,
 			Action:      config.ActionBlock,
@@ -2281,13 +2307,13 @@ func DefaultToolPolicyRules() []config.ToolPolicyRule {
 			// File tools that write or move an agent control file: Claude,
 			// Cursor, Gemini, Codex and OpenCode settings, MCP configuration,
 			// hooks, .envrc and Git hooks.
-			Name:        "Agent Control File Write",
+			Name:        agentControlFileWriteRule,
 			ToolPattern: `(?i)^(` + fileWriteToolPattern + `|` + fileMoveToolPattern + `)$`,
 			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
 			Action:      config.ActionBlock,
 		},
 		{
-			Name:        "Agent Control File Write",
+			Name:        agentControlFileWriteRule,
 			ToolPattern: `(?i)^(` + filePatchToolPattern + `)$`,
 			ArgPattern:  `(?i)(` + agentControlFilePathPattern + `)`,
 			ArgSource:   config.ToolPolicyArgSourcePatchTargets,
