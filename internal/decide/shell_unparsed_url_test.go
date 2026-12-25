@@ -109,6 +109,7 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"blocked host joined across newline escape", `curl 'http://bloc\nked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across tab escape", `curl 'http://bloc\tked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across cr escape", `curl 'http://bloc\rked.example/'`, scanner.ScannerBlocklist},
+		{"joined host with a port", `python3 -c "get('https://x.bloc\tked.example:443/')"`, scanner.ScannerBlocklist},
 		{"joined host, hex dot", `python3 -c "get('https://x.bloc\tked\x2eexample/')"`, scanner.ScannerParser},
 		{"joined host, unicode dot", `echo '{"u":"https://x.bloc\tked\u002eexample/"}'`, scanner.ScannerParser},
 		{"joined host, percent dot", `echo '{"u":"https://x.bloc\tked%2eexample/"}'`, scanner.ScannerParser},
