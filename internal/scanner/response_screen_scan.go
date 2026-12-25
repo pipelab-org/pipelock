@@ -5,7 +5,6 @@ package scanner
 
 import (
 	"crypto/sha256"
-	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -164,23 +163,20 @@ func (w *responseScreenWork) verdict(text string, lasting bool) responseScreenVe
 		return responseScreenVerdict{}
 	}
 	w.steps += len(text) / responseScreenBytesPerStep
+	chunks := w.memo.split(text, lasting)
+	defer clear(chunks) // the memory of the scan must not keep the text alive
 	run := responseScreenRun{walk: w.walk()}
-	for rest := text; rest != ""; {
-		n := len(rest)
-		if len(text) >= responseChunkMinText {
-			n = responseChunkEnd(rest)
-		}
-		if !w.chunk(&run, rest[:n], len(text) >= responseChunkMinText, lasting) {
+	for _, chunk := range chunks {
+		if !w.chunk(&run, chunk) {
 			return responseScreenVerdict{}
 		}
-		rest = rest[n:]
 	}
 	if !run.walk.end(&run.report) || run.apart && !run.spaced.end(&run.report) {
 		return responseScreenVerdict{}
 	}
 	verdict := responseScreenVerdict{screen: w.screen, source: text}
 	for _, id := range run.report.entries[:run.report.count] {
-		if !w.exactlyEmpty(id, text, false, lasting) || run.differs && !w.exactlyEmpty(id, text, true, lasting) {
+		if !w.exactlyEmpty(id, chunks, run.differs) {
 			verdict.open = append(verdict.open, id)
 		}
 	}
@@ -236,26 +232,32 @@ const responseScreenMeetBytes = 64
 // remembers that step and a later view walks only the chunks that changed.
 // A key names the exact bytes of the chunk and the state of every lane. The
 // memory belongs to one scan, like its other scratch.
+//
+// A chunk nearly always starts in the state it started in before, so one step is
+// kept for each chunk and for each entry in a chunk.
 type responseChunkMemo struct {
-	chunks map[string]uint32 // each distinct chunk is kept once
+	ids    map[string]uint32 // each distinct chunk is kept once
 	states [responseScreenLanes]*responseScreenStates
-	steps  map[responseChunkKey]responseChunkStep
+	steps  []responseChunkStep // by chunk
 	bytes  int
-
-	// exact holds where the walks of single entries went, in the generation of
-	// their lane that lanes names. Steps of an earlier one would keep it alive,
-	// and a long text may fill a lane many times.
-	exact map[responseExactKey]uint32
-	lanes map[uint16]*responseScreenStates
+	exact  map[responseExactKey]*responseExactSteps
+	places int             // the length of all exact steps together
+	parts  []responseChunk // scratch
 }
 
-type responseChunkKey struct {
-	chunk uint32
-	at    responseScreenPosition
+// responseChunk is a chunk of the text being screened.
+type responseChunk struct {
+	text string
+	id   uint32
+	// known reports that the chunk has an id. Without one nothing is remembered.
+	known bool
 }
 
 type responseChunkStep struct {
-	at      responseScreenPosition
+	from, to responseScreenPosition
+	known    bool
+	// same reports that the two normalized forms of the chunk are one text.
+	same    bool
 	differs bool
 	report  responseScreenReport
 }
@@ -285,11 +287,24 @@ func (r *responseScreenRun) move(to responseScreenPosition) {
 	}
 }
 
+// The walks of an entry through the spaced form of a text are kept apart from
+// those through the primary one, except in chunks whose forms are the same.
 type responseExactKey struct {
-	chunk  uint32
 	entry  uint16
 	spaced bool
-	row    uint32
+}
+
+// responseExactSteps holds where the walks of one entry went, by chunk, in one
+// generation of its lane. Steps of an earlier one would keep it alive, and a long
+// text may fill a lane many times.
+type responseExactSteps struct {
+	states *responseScreenStates
+	steps  []responseExactStep
+}
+
+type responseExactStep struct {
+	from, to uint32
+	known    bool
 }
 
 const (
@@ -298,7 +313,8 @@ const (
 	responseChunkMax      = 8192
 	responseChunkCost     = 512 // its place in the maps, for a few entries
 	responseChunkMemoSize = 6 << 20
-	responseChunkMaxSteps = 1 << 14
+	// responseExactPlaces bounds the exact steps of all entries, 3 MiB of them.
+	responseExactPlaces = 1 << 18
 )
 
 // responseChunkEnd returns where the first chunk of text ends. A chunk ends
@@ -318,10 +334,25 @@ func responseChunkEnd(text string) int {
 	return len(text)
 }
 
+// split cuts text into chunks. The result is valid until the next call.
+func (m *responseChunkMemo) split(text string, lasting bool) []responseChunk {
+	m.parts = m.parts[:0]
+	if len(text) < responseChunkMinText {
+		return append(m.parts, responseChunk{text: text})
+	}
+	for rest := text; rest != ""; {
+		chunk := responseChunk{text: rest[:responseChunkEnd(rest)]}
+		chunk.id, chunk.known = m.id(chunk.text, lasting)
+		m.parts = append(m.parts, chunk)
+		rest = rest[len(chunk.text):]
+	}
+	return m.parts
+}
+
 // id names a chunk by its bytes. It reports false when the chunk is new and
 // the scan's memory is used up.
 func (m *responseChunkMemo) id(text string, lasting bool) (uint32, bool) {
-	if id, ok := m.chunks[text]; ok {
+	if id, ok := m.ids[text]; ok {
 		return id, true
 	}
 	size := responseChunkCost
@@ -335,44 +366,41 @@ func (m *responseChunkMemo) id(text string, lasting bool) (uint32, bool) {
 	if !lasting {
 		text = strings.Clone(text) // a key must not keep a whole view alive
 	}
-	if m.chunks == nil {
-		m.chunks = make(map[string]uint32)
+	if m.ids == nil {
+		m.ids = make(map[string]uint32)
 	}
-	id := uint32(len(m.chunks)) // #nosec G115 -- bounded by responseChunkMemoSize.
-	m.chunks[text] = id
+	id := uint32(len(m.ids)) // #nosec G115 -- bounded by responseChunkMemoSize.
+	m.ids[text] = id
+	m.steps = append(m.steps, responseChunkStep{})
 	return id, true
 }
 
-func (w *responseScreenWork) chunk(run *responseScreenRun, text string, remember, lasting bool) bool {
+func (w *responseScreenWork) chunk(run *responseScreenRun, chunk responseChunk) bool {
 	from, ok := run.position()
-	if !remember || !ok {
-		return run.feed(text)
+	if !chunk.known || !ok {
+		w.read += len(chunk.text)
+		return run.feed(chunk.text)
 	}
 	memo := &w.memo
 	if run.walk.states != memo.states {
 		clear(memo.steps)
 		memo.states = run.walk.states
 	}
-	id, ok := memo.id(text, lasting)
-	if !ok {
-		return run.feed(text)
-	}
-	key := responseChunkKey{id, from}
-	if step, ok := memo.steps[key]; ok {
-		run.move(step.at)
+	step := &memo.steps[chunk.id]
+	if step.known && step.from == from {
+		run.move(step.to)
 		run.differs = run.differs || step.differs
 		return run.report.merge(&step.report)
 	}
+	w.read += len(chunk.text)
 	part := responseScreenRun{walk: run.walk, spaced: run.spaced, apart: run.apart}
-	if !part.feed(text) {
+	if !part.feed(chunk.text) {
 		return false
 	}
 	if to, ok := part.position(); ok && part.walk.states == memo.states {
-		if memo.steps == nil {
-			memo.steps = make(map[responseChunkKey]responseChunkStep)
-		}
-		if len(memo.steps) < responseChunkMaxSteps {
-			memo.steps[key] = responseChunkStep{at: to, differs: part.differs, report: part.report}
+		*step = responseChunkStep{
+			from: from, to: to, known: true, differs: part.differs, report: part.report,
+			same: step.same || !from.apart && !part.differs,
 		}
 	}
 	run.walk, run.spaced, run.apart = part.walk, part.spaced, part.apart
@@ -380,54 +408,79 @@ func (w *responseScreenWork) chunk(run *responseScreenRun, text string, remember
 	return run.report.merge(&part.report)
 }
 
-// keepExact remembers where a walk of one entry went within a generation of states.
-func (m *responseChunkMemo) keepExact(key responseExactKey, states *responseScreenStates, row uint32) {
-	if m.exact == nil {
-		m.exact, m.lanes = make(map[responseExactKey]uint32), make(map[uint16]*responseScreenStates)
-	}
-	if m.lanes[key.entry] != states {
-		maps.DeleteFunc(m.exact, func(old responseExactKey, _ uint32) bool { return old.entry == key.entry })
-		m.lanes[key.entry] = states
-	}
-	if len(m.exact) < responseChunkMaxSteps {
-		m.exact[key] = row
-	}
-}
-
-// exactlyEmpty walks text through the automaton of an entry's unrelaxed
+// exactlyEmpty walks a text through the automaton of an entry's unrelaxed
 // expressions and reports whether that proves them absent from its normalized
-// or spaced form.
-func (w *responseScreenWork) exactlyEmpty(id uint16, text string, spaced, lasting bool) bool {
-	lane := w.screen.exactLane(id)
+// form and, where the forms differ, from the spaced one.
+func (w *responseScreenWork) exactlyEmpty(entry uint16, chunks []responseChunk, differs bool) bool {
+	lane := w.screen.exactLane(entry)
 	if lane == nil {
 		return false
 	}
-	walk := responseScreenLaneWalk{lane: lane, work: w, states: lane.states()}
-	memo := &w.memo
-	for rest := text; rest != ""; {
-		if len(text) < responseChunkMinText {
-			if !walk.normalized(rest, spaced) {
-				return false
-			}
-			break
+	primary := responseScreenLaneWalk{lane: lane, work: w, states: lane.states()}
+	// The spaced form has its own walk only where that can make a difference.
+	spaced, apart := primary, false
+	for _, chunk := range chunks {
+		same := !differs || chunk.known && w.memo.steps[chunk.id].same
+		before := primary
+		if !w.exactChunk(&primary, chunk, responseExactKey{entry: entry}) {
+			return false
 		}
-		n := responseChunkEnd(rest)
-		chunk, known := memo.id(rest[:n], lasting)
-		key := responseExactKey{chunk: chunk, entry: id, spaced: spaced, row: walk.row}
-		from := walk.states
-		if row, ok := memo.exact[key]; known && ok && memo.lanes[id] == from {
-			walk.row = row
-		} else {
-			if !walk.normalized(rest[:n], spaced) {
-				return false
-			}
-			if known && walk.states == from {
-				memo.keepExact(key, from, walk.row)
-			}
+		switch {
+		case same && (!apart || spaced == before):
+			spaced, apart = primary, false
+			continue
+		case !apart:
+			spaced = before
 		}
-		rest = rest[n:]
+		if !w.exactChunk(&spaced, chunk, responseExactKey{entry: entry, spaced: !same}) {
+			return false
+		}
+		apart = spaced != primary
 	}
-	return walk.end()
+	return primary.end() && (!apart || spaced.end())
+}
+
+// exactChunk takes a walk of one entry through a chunk.
+func (w *responseScreenWork) exactChunk(walk *responseScreenLaneWalk, chunk responseChunk, key responseExactKey) bool {
+	if !chunk.known {
+		w.read += len(chunk.text)
+		return walk.normalized(chunk.text, key.spaced)
+	}
+	memo := &w.memo
+	known := memo.exact[key]
+	if known == nil {
+		known = &responseExactSteps{}
+		if memo.exact == nil {
+			memo.exact = make(map[responseExactKey]*responseExactSteps)
+		}
+		memo.exact[key] = known
+	}
+	if known.states != walk.states {
+		clear(known.steps)
+		known.states = walk.states
+	}
+	if missing := len(memo.steps) - len(known.steps); missing > 0 && missing <= responseExactPlaces-memo.places {
+		known.steps = append(known.steps, make([]responseExactStep, missing)...)
+		memo.places += missing
+	}
+	if int(chunk.id) >= len(known.steps) {
+		w.read += len(chunk.text)
+		return walk.normalized(chunk.text, key.spaced)
+	}
+	step := &known.steps[chunk.id]
+	if step.known && step.from == walk.row {
+		walk.row = step.to
+		return true
+	}
+	w.read += len(chunk.text)
+	from, states := walk.row, walk.states
+	if !walk.normalized(chunk.text, key.spaced) {
+		return false
+	}
+	if walk.states == states {
+		*step = responseExactStep{from: from, to: walk.row, known: true}
+	}
+	return true
 }
 
 // apply returns the memo a screened text is scanned with. The passes of a
