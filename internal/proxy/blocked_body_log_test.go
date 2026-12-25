@@ -236,3 +236,32 @@ func TestTrailerRefusalLogsFullyReadBodySize(t *testing.T) {
 		})
 	}
 }
+
+func TestReverseUnreadBodyBlockOmitsAddressText(t *testing.T) {
+	const addressPrefix = "0x742daa"
+	body := "Rar!\x1a\x07\x01\x00 " + addressPrefix + "aaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "f2bd3e"
+	events := blockedBodyEvents(t, "reverse", body, blockedBodyTestOptions{
+		header: http.Header{"Content-Type": {"application/octet-stream"}},
+		tune: func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(true)
+			cfg.RequestBodyScanning.Action = config.ActionBlock
+			cfg.AddressProtection.Enabled = true
+			cfg.AddressProtection.Action = config.ActionBlock
+			cfg.AddressProtection.UnknownAction = config.ActionAllow
+			cfg.AddressProtection.Similarity.PrefixLength = 4
+			cfg.AddressProtection.Similarity.SuffixLength = 4
+			cfg.AddressProtection.Chains.ETH = ptrBool(true)
+			cfg.AddressProtection.AllowedAddresses = []string{"0x742d35cc6634c0532925a3b844bc9e7595f2bd3e"}
+		},
+	})
+	if len(events) != 1 || events[0]["body_bytes"] != float64(len(body)) {
+		t.Fatalf("expected one block event with the received size, got %v", events)
+	}
+	reason, _ := events[0]["reason"].(string)
+	if !strings.Contains(reason, "address poisoning") || !strings.Contains(reason, "RAR upload not fully read") {
+		t.Fatal("audit reason lost a refusal diagnostic")
+	}
+	if strings.Contains(reason, addressPrefix) {
+		t.Fatal("audit reason contains a fragment of the address supplied in the body")
+	}
+}

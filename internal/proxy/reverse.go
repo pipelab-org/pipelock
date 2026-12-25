@@ -2736,7 +2736,12 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		// Record the refusal alongside any finding events already logged.
 		if isFailClosedBodyResult(result, bodyBytes) {
 			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
-			rp.logger.LogBlockedDetail(blockCtx, layer, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})
+			auditReason := reason
+			if len(result.AddressFindings) > 0 && result.AddressFindings[0].Explanation != "" {
+				// The address diagnostic can include literal bytes from the body.
+				auditReason = strings.Replace(auditReason, result.AddressFindings[0].Explanation, "destination address failed its check", 1)
+			}
+			rp.logger.LogBlockedDetail(blockCtx, layer, auditReason, audit.BlockDetail{BodyBytes: result.BodyBytes})
 		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, layer)
