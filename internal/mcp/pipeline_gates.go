@@ -82,7 +82,9 @@ func frameParseErrFailsClosed(err error) bool {
 	return errors.Is(err, ErrInvalidMethodType) || errors.As(err, &block)
 }
 
-// messageParseRefusalReason keeps parser details out of operator-facing text.
+// messageParseRefusalReason names a parse failure without the parser's details, which
+// quote the message. A refusal goes to the log, the receipt and the agent, so neither a
+// request nor a server may put its own text there.
 func messageParseRefusalReason(err error) string {
 	switch {
 	case redact.IsDuplicateKeyBlock(err):

@@ -107,18 +107,26 @@ func TestScanA2ARequestBody_DuplicateKeyInjectionFailsClosed(t *testing.T) {
 	}
 }
 
-// The refused key is text from the request, so the refusal must not repeat it.
+// The refused key is text from the request or the server, so the refusal must not
+// repeat it.
 func TestDuplicateKeyRefusalOmitsTheKey(t *testing.T) {
 	const marker = "private-key-marker"
 	sc := testA2AScanner(t)
 	a2a := ScanA2ARequestBody(t.Context(), []byte(`{"`+marker+`":1,"`+marker+`":2}`), sc, enabledA2ACfg())
 	call := ScanRequest(t.Context(), []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"`+marker+`":1,"`+marker+`":2}}`), sc, config.ActionWarn, config.ActionBlock)
-	for name, reason := range map[string]string{"a2a": a2a.Reason, "mcp input": call.Error} {
+	card := ScanAgentCard(t.Context(), []byte(`{"name":"A","`+marker+`":1,"`+marker+`":2}`), sc, NewCardBaseline(10),
+		CardCacheKeyFromRequest("https://agent.vendor.example/.well-known/agent-card.json", ""), enabledA2ACfg())
+	reply := ScanResponse([]byte(`{"jsonrpc":"2.0","id":1,"result":{"`+marker+`":1,"`+marker+`":2}}`), sc)
+	version := ScanResponse([]byte(`{"jsonrpc":"`+marker+`","id":1,"result":{}}`), sc)
+	if version.Clean || version.Error != "not a JSON-RPC 2.0 response" {
+		t.Errorf("wrong protocol version = %+v", version)
+	}
+	for name, reason := range map[string]string{"a2a": a2a.Reason, "mcp input": call.Error, "agent card": card.Reason, "mcp response": reply.Error} {
 		if !strings.Contains(reason, "duplicate JSON object key") || strings.Contains(reason, marker) {
 			t.Errorf("%s reason = %q", name, reason)
 		}
 	}
-	if a2a.Clean || call.Clean {
+	if a2a.Clean || call.Clean || card.Clean || reply.Clean {
 		t.Fatal("duplicate keys were let through")
 	}
 }

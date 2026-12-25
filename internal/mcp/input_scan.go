@@ -263,7 +263,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 	if err := redact.NoDuplicateJSONKeys(trimmed); err != nil {
 		return []scanner.Result{{
 			Allowed: false,
-			Reason:  fmt.Sprintf("duplicate resource URI key: %v", err),
+			Reason:  "duplicate resource URI key",
 			Scanner: scanner.ScannerParser,
 		}}
 	}
@@ -282,7 +282,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 		return nil
 	}
 	if err != nil {
-		return mcpResourceURIParserFinding(fmt.Sprintf("invalid resource URL host: %v", err))
+		return mcpResourceURIParserFinding("invalid resource URL host")
 	}
 	// Preserve checks on a submitted HTTP(S) URL without consuming a second
 	// rate-limit slot. The resolved view below records the actual request.
