@@ -136,6 +136,16 @@ func TestHeldFormatCheckStillRefuses(t *testing.T) {
 				t.Skip(err)
 			}
 		}, refused: ErrEvidenceRefused},
+		"ceremony log content": {prepare: func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "activation-receipts.jsonl"), []byte(evidencename.ReceiptProfilePrefix+"v3+json\"}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, refused: ErrLegacyEvidenceFormat},
+		"receipt group content": {prepare: func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, "receipt-group-stopped.json"), []byte(evidencename.ReceiptProfilePrefix+"v3+json\"}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, refused: ErrLegacyEvidenceFormat},
 	} {
 		t.Run(name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -147,7 +157,7 @@ func TestHeldFormatCheckStillRefuses(t *testing.T) {
 				t.Fatalf("batch read = %v, want %v", err, tc.refused)
 			}
 			_, healthErr := EvidenceDirectoryHealthForDir(dir, 0)
-			if name == "profile name" && !errors.Is(healthErr, ErrLegacyEvidenceFormat) {
+			if (name == "profile name" || name == "ceremony log content" || name == "receipt group content") && !errors.Is(healthErr, ErrLegacyEvidenceFormat) {
 				t.Fatalf("health = %v, want refusal", healthErr)
 			}
 		})

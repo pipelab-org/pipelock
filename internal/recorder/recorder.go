@@ -2192,7 +2192,7 @@ func EvidenceDirectoryHealthForDir(dir string, retentionDays int) (EvidenceDirec
 	}
 	var settled func(string) bool
 	if evidencePathFormatHeld(dir) {
-		settled = func(string) bool { return true }
+		settled = settledEvidenceShard
 	}
 	if err := refuseReceiptDirectoryEntriesExcept(dir, dirEntries, EvidenceReadMode{}, settled); err != nil {
 		return health, err

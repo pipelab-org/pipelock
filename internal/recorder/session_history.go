@@ -304,10 +304,7 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 	// by the verifier that needs them, not by this search.
 	var scope evidenceScanScope
 	if evidencePathFormatHeld(dir) {
-		scope = evidenceScanScope{nativeRunsOpaque: true, settled: func(name string) bool {
-			_, _, ok := evidencename.Parse(name)
-			return ok
-		}}
+		scope = evidenceScanScope{nativeRunsOpaque: true, settled: settledEvidenceShard}
 	}
 	location, err := resolveEvidenceLocationScoped(dir, "", scope)
 	if err != nil {

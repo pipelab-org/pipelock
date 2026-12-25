@@ -198,6 +198,14 @@ func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func()
 	return discoverEvidenceLocationsScoped(root, evidenceScanScope{}, beforeRootOpen, afterRootOpen, modes...)
 }
 
+// settledEvidenceShard reports a recorder shard whose content the held format
+// check already accepted. Ceremony logs and receipt-group files are not
+// shards. A caller that does not open them still has to probe their content.
+func settledEvidenceShard(name string) bool {
+	_, _, ok := evidencename.Parse(name)
+	return ok
+}
+
 // evidenceScanScope narrows a discovery whose caller already established part
 // of what it would find. The zero value narrows nothing.
 type evidenceScanScope struct {
