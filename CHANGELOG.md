@@ -13,7 +13,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **`pipelock init` asks before reusing a signing key it did not create.** When `--output` points into a folder that already holds a flight recorder signing key, init uses the key only if this account's `pipelock init` created it. Otherwise it stops before writing anything. Rerun with `--reuse-signing-key` if the key is yours; a key made by an earlier release outside the default config folder needs this once. The default `pipelock init` location is unchanged.
+- **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory.
 
 ### Fixed
 
