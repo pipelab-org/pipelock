@@ -179,6 +179,7 @@ func coreInternalCIDRDefs() []string {
 		"192.168.0.0/16",   // private class C (RFC 1918)
 		"169.254.0.0/16",   // link-local / cloud metadata (RFC 3927)
 		"168.63.129.16/32", // Azure WireServer metadata
+		"192.0.0.192/32",   // Oracle Compute Classic metadata
 		"100.64.0.0/10",    // carrier-grade NAT (RFC 6598)
 		"224.0.0.0/4",      // IPv4 multicast
 		"::/128",           // IPv6 unspecified
@@ -837,7 +838,7 @@ func (s *Scanner) mergedSSRFCIDRs() []*net.IPNet {
 // diagnostics (hints, config mismatch classification). This function only
 // serves as the safety net for the disabled case.
 //
-// Only checks IP literals (standard dotted-decimal, hex, octal, decimal
+// Checks published metadata names, then IP literals (standard dotted-decimal, hex, octal, decimal
 // integer). Hostname-based SSRF (where DNS resolves to a private IP) remains
 // config-gated because it requires DNS resolution.
 //
@@ -847,6 +848,18 @@ func (s *Scanner) checkCoreSSRFLiteral(dest destination.Destination) Result {
 	hostname := dest.Host
 	if s.core == nil {
 		return Result{Allowed: true}
+	}
+
+	// A published metadata name is refused before any lookup, so a check that
+	// never resolves names gives the same answer as one that does. Like the
+	// address, no allowlist or trusted domain exempts it.
+	if destination.IsCloudMetadataHost(hostname) {
+		return Result{
+			Allowed: false,
+			Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+			Scanner: ScannerSSRFMetadata,
+			Score:   1.0,
+		}
 	}
 
 	// When SSRF is active, checkSSRF handles everything (including core

@@ -148,6 +148,7 @@ func TestMetadataSafeDialContext_BlocksEmbeddedAndDirectMetadata(t *testing.T) {
 		"169.254.169.254:80",
 		"168.63.129.16:80",
 		"100.100.100.200:80",
+		"192.0.0.192:80",
 	}
 	for _, tc := range []struct {
 		name    string
@@ -171,6 +172,10 @@ func TestMetadataSafeDialContext_BlocksEmbeddedAndDirectMetadata(t *testing.T) {
 				return nil, nil
 			})
 			for _, addr := range literals {
+				_, err := dial(context.Background(), "tcp", addr)
+				assertMetadataDialBlock(t, err)
+			}
+			for _, addr := range []string{"metadata.google.internal:80", "metadata\u3002google\u3002internal:80"} {
 				_, err := dial(context.Background(), "tcp", addr)
 				assertMetadataDialBlock(t, err)
 			}

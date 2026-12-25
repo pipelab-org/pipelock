@@ -78,6 +78,7 @@ func TestIsCloudMetadataIP(t *testing.T) {
 		"169.254.169.254", // AWS / Azure / GCP IMDS
 		"168.63.129.16",   // Azure WireServer
 		"100.100.100.200", // Alibaba Cloud ECS
+		"192.0.0.192",     // Oracle Compute Classic
 		"fd00:ec2::254",   // AWS IMDSv6
 		// Fixed layouts of those same endpoints. The outer address is not itself
 		// in the metadata tables.
@@ -96,6 +97,7 @@ func TestIsCloudMetadataIP(t *testing.T) {
 	}
 
 	notMetadata := []string{
+		"192.0.0.191", "192.0.0.9",
 		"93.184.216.34", "10.0.0.1", "127.0.0.1", "::1", "169.254.1.1",
 		"64:ff9b::808:808", "64:ff9b::a00:1", "64:ff9b::a9fe:101",
 		"64:ff9b:1::808:808", "64:ff9b:1:abcd:0:5431:808:808", "64:ff9b:1::a9fe:a9fe",
@@ -447,5 +449,24 @@ func TestDecisionStrings(t *testing.T) {
 	}
 	if !(Decision{Effect: EffectDeny}).Matched() {
 		t.Error("a deny decision must report as matched")
+	}
+}
+
+func TestIsCloudMetadataHost(t *testing.T) {
+	for host, want := range map[string]bool{
+		"metadata.google.internal":              true,
+		"Metadata.Google.Internal.":             true,
+		"metadata\u3002google\u3002internal":    true,
+		"\uff4detadata.google.internal":         true,
+		"metadata.google.internal.example":      false,
+		"metadata.google.internal.vendor.local": false,
+		"docs.metadata.google.internal":         false,
+		"google.internal":                       false,
+		"metadata":                              false,
+		"":                                      false,
+	} {
+		if got := IsCloudMetadataHost(host); got != want {
+			t.Errorf("IsCloudMetadataHost(%q) = %v, want %v", host, got, want)
+		}
 	}
 }

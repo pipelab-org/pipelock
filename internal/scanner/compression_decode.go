@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"maps"
 	"slices"
 	"strings"
 	"sync"
@@ -71,7 +72,7 @@ type compressionWalk struct {
 	// hashing each twice cost more than decoding it.
 	parents      map[[32]byte]compressionParent
 	shortParents map[string]compressionParent // of at most compressionShortView bytes
-	attempted    map[[32]byte]struct{}
+	attempted    map[[32]byte]int             // compressed texts opened, numbered in order
 }
 
 // compressionShortView bounds what one key of shortParents can pin.
@@ -79,6 +80,21 @@ const compressionShortView = 1 << 10
 
 func (w *compressionWalk) candidatesExhausted() bool {
 	return w != nil && (len(w.attempted) >= maxDecodeCandidates || w.boundaryScans >= maxDecodeCandidates) && w.issue.limited
+}
+
+func (w *compressionWalk) attempts() int {
+	if w == nil {
+		return 0
+	}
+	return len(w.attempted)
+}
+
+// forgetSince lets the texts opened after the first n be opened again, for a
+// caller that dropped what they held. What reading them cost and any refusal stay.
+func (w *compressionWalk) forgetSince(n int) {
+	if w != nil {
+		maps.DeleteFunc(w.attempted, func(_ [32]byte, number int) bool { return number >= n })
+	}
 }
 
 // zlibConfirmBytes bounds the output of a confirmation read for an
@@ -161,9 +177,9 @@ func (w *compressionWalk) inspect(raw []byte, depth, spent, slots int) fileinspe
 		return fileinspect.Result{}
 	}
 	if w.attempted == nil {
-		w.attempted = make(map[[32]byte]struct{})
+		w.attempted = make(map[[32]byte]int)
 	}
-	w.attempted[key] = struct{}{}
+	w.attempted[key] = len(w.attempted)
 	limits := fileinspect.Limits{
 		MaxBytes: max(0, maxDecodeTotalBytes-w.used-spent),
 		MaxDepth: responseDecodeMaxDepth - depth,

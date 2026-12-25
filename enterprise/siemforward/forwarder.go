@@ -31,6 +31,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/dialfallback"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -442,6 +443,9 @@ type resolvedHostPolicy struct {
 // name-based localhost plaintext exemption (namedLocalhost) requires every
 // resolved answer to be loopback so DNS cannot retarget it off-box.
 func validateResolvedHost(ctx context.Context, resolver scanner.Resolver, host string, internal func(net.IP) bool, policy resolvedHostPolicy) error {
+	if destination.IsCloudMetadataHost(host) {
+		return fmt.Errorf("SSRF blocked: %s is a cloud metadata endpoint", host)
+	}
 	if ip := scanner.ParseIPLiteral(host); ip != nil {
 		if scanner.IsNonOverridableSSRFTarget(ip) {
 			return fmt.Errorf("SSRF blocked: destination is a non-overridable IP %s (metadata, link-local, multicast, and unspecified addresses are never permitted)", host)
@@ -1011,6 +1015,9 @@ func (f *Forwarder) safeDialContext(ctx context.Context, network, addr string) (
 	}
 	if canonicalHost(host) != canonicalHost(f.target.Hostname()) {
 		return nil, fmt.Errorf("siem forwarder refused unexpected destination host %q", host)
+	}
+	if destination.IsCloudMetadataHost(host) {
+		return nil, fmt.Errorf("SSRF blocked: %s is a cloud metadata endpoint", host)
 	}
 	if f.targetLiteral != nil {
 		literalIP := f.targetLiteral
