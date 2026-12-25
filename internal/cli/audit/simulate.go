@@ -101,6 +101,10 @@ type SimulateResult struct {
 // optionalWordingOff is the line shown when the wording scenarios don't run.
 const optionalWordingOff = "Prompt Injection and Tool Poisoning not run: built-in prompt-injection wording rules are off"
 
+// recordedWordingMissing is the same line for recorded results, which show that
+// the wording scenarios are absent but not why.
+const recordedWordingMissing = "Prompt Injection and Tool Poisoning not run: the recorded results have no such scenarios"
+
 // SimulateCmd returns the "simulate" subcommand.
 func SimulateCmd() *cobra.Command {
 	var configFile string
@@ -169,7 +173,7 @@ func (r *SimulateResult) NoteOptionalOff(cfg *config.Config) {
 }
 
 // NoteMissingWording does the same for a result rebuilt from recorded
-// scenarios. A run includes the wording scenarios unless the rules were off.
+// scenarios, without claiming which setting left the wording scenarios out.
 // Totals without a scenario list don't show which checks ran.
 func (r *SimulateResult) NoteMissingWording() {
 	if len(r.Scenarios) == 0 {
@@ -180,7 +184,7 @@ func (r *SimulateResult) NoteMissingWording() {
 			return
 		}
 	}
-	r.OptionalOff = optionalWordingOff
+	r.OptionalOff = recordedWordingMissing
 }
 
 // simScenario defines a single attack test.

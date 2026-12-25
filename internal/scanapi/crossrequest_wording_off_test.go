@@ -101,6 +101,16 @@ func TestCrossRequestFragment_WordingOffKeepsSplitSecretDetection(t *testing.T) 
 		}
 	})
 
+	t.Run("both halves in refused requests", func(t *testing.T) {
+		h := newWordingOffCrossRequestHandler(t, config.ActionBlock)
+		first, status := postScanAPI(t, h, wordingScanBody(t, crossReqAWSPart1, "s"))
+		requireWordingRefusal(t, first, status)
+		second, status := postScanAPI(t, h, wordingScanBody(t, crossReqAWSPart2, "s"))
+		if status != http.StatusOK || second.Decision != DecisionDeny || !slices.Contains(fragmentContributors(second), first.ScanID) {
+			t.Fatalf("completing request: status %d, %+v; want deny naming %q", status, second, first.ScanID)
+		}
+	})
+
 	t.Run("warn-only match doesn't answer for the wording", func(t *testing.T) {
 		h := newWordingOffCrossRequestHandler(t, config.ActionWarn)
 		if first, status := postScanAPI(t, h, dlpScanBody(t, crossReqStripePart1, "s")); status != http.StatusOK || first.Decision != DecisionAllow {
