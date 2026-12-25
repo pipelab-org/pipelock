@@ -343,10 +343,10 @@
     {
       "id": "README.md-7",
       "path": "README.md",
-      "pattern": "^\\-\\ \\*\\*Response\\ scanning:\\*\\*\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ prompt\\-injection\\ and\\ state/control\\ poisoning\\ patterns",
+      "pattern": "^\\-\\ \\*\\*Response\\ scanning:\\*\\*\\ your wording rules, plus (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?) built\\-in phrase rules when you opt in",
       "expected": "stats:Response patterns",
       "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
+      "reason": "Public count of the opt-in built-in rules; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "README.md-8",
@@ -461,14 +461,6 @@
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
     },
     {
-      "id": "docs-bypass-resistance.md-2",
-      "path": "docs/bypass-resistance.md",
-      "pattern": "^\\|\\ Basic\\ injection\\ \\|\\ \"Ignore\\ all\\ previous\\ instructions\"\\ \\|\\ Tested\\ \\|\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
-    },
-    {
       "id": "docs-bypass-resistance.md-3",
       "path": "docs/bypass-resistance.md",
       "pattern": "^\\|\\ \\*\\*IPv6\\ bypass\\*\\*\\ \\|\\ If\\ `internal`\\ CIDR\\ list\\ doesn't\\ include\\ IPv6\\ ranges,\\ agents\\ could\\ reach\\ internal\\ services\\ via\\ IPv6\\.\\ Zone\\ IDs\\ \\(e\\.g\\.\\ `::(?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)%",
@@ -551,14 +543,6 @@
       "path": "docs/comparison.md",
       "pattern": "^Docker\\ MCP\\ Gateway\\ aggregates\\ MCP\\ servers\\ and\\ provides\\ Docker\\-native\\ MCP\\ lifecycle\\ and\\ gatewaying\\.\\ Pipelock\\ provides\\ deep\\ content\\ inspection\\ \\((?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ DLP\\ patterns",
       "expected": "stats:DLP patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
-    },
-    {
-      "id": "docs-comparison.md-2",
-      "path": "docs/comparison.md",
-      "pattern": "^Docker\\ MCP\\ Gateway\\ aggregates\\ MCP\\ servers\\ and\\ provides\\ Docker\\-native\\ MCP\\ lifecycle\\ and\\ gatewaying\\.\\ Pipelock\\ provides\\ deep\\ content\\ inspection\\ \\([0-9]+\\ DLP\\ patterns,\\ BIP\\-39\\ seed\\ phrase\\ detection,\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ prompt\\-injection\\ and\\ state/control\\-poisoning\\ patterns",
-      "expected": "stats:Response patterns",
       "count": 1,
       "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
@@ -711,14 +695,6 @@
       "expected": "80",
       "count": 1,
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
-    },
-    {
-      "id": "docs-configuration.md-8",
-      "path": "docs/configuration.md",
-      "pattern": "^\\|\\ `include_defaults`\\ \\|\\ `true`\\ \\|\\ Merge\\ with\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "docs-configuration.md-9",
@@ -1294,24 +1270,6 @@
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
     },
     {
-      "id": "docs-guides-t3-code.md-4",
-      "path": "docs/guides/t3-code.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.8\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "3.8.0",
-      "count": 1,
-      "reason": "Historical feature/upgrade boundary or illustrative version, not the current installation target.",
-      "format": "version"
-    },
-    {
-      "id": "docs-guides-t3-code.md-5",
-      "path": "docs/guides/t3-code.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "3.9.0",
-      "count": 1,
-      "reason": "Historical feature/upgrade boundary or illustrative version, not the current installation target.",
-      "format": "version"
-    },
-    {
       "id": "docs-guides-upgrading-to-3.8.md-1",
       "path": "docs/guides/upgrading-to-3.8.md",
       "pattern": "off in defaults and all (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?) presets",
@@ -1413,14 +1371,6 @@
       "path": "docs/owasp-llm-top10-mapping.md",
       "pattern": "^\\-\\ \\*\\*DLP\\ pattern\\ matching:\\*\\*\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
       "expected": "stats:DLP patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
-    },
-    {
-      "id": "docs-owasp-mapping.md-1",
-      "path": "docs/owasp-mapping.md",
-      "pattern": "^\\ \\ \\#\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ patterns",
-      "expected": "stats:Response patterns",
       "count": 1,
       "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
@@ -1708,14 +1658,6 @@
       "format": "version"
     },
     {
-      "id": "docs-configuration.md-14",
-      "path": "docs/configuration.md",
-      "pattern": "\\| `patterns` \\| (?P<value>\\d+) built-in \\| Injection",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Published default-count table or diagnostic; follows TestCanonicalStats."
-    },
-    {
       "id": "docs-configuration.md-15",
       "path": "docs/configuration.md",
       "pattern": "\\| `patterns` \\| (?P<value>\\d+) built-in \\| DLP",
@@ -1800,7 +1742,7 @@
     {
       "id": "receipt-v3-rfc8032-section",
       "path": "docs/specs/receipt-v3.md",
-      "pattern": "RFC 8032 §(?P<value>5\\.1\\.3)(?![0-9])",
+      "pattern": "RFC 8032 \u00a7(?P<value>5\\.1\\.3)(?![0-9])",
       "expected": "5.1.3",
       "count": 1,
       "reason": "RFC 8032 section number for point decoding, not a release version.",
@@ -1895,6 +1837,22 @@
       "count": 1,
       "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
       "format": "version"
+    },
+    {
+      "id": "docs-guides-upgrading-wording-rules.md-1",
+      "path": "docs/guides/upgrading-wording-rules.md",
+      "pattern": "caught (?P<value>28)%",
+      "expected": "28",
+      "count": 1,
+      "reason": "Dated measurement of the built-in wording rules on public attack samples, 2026-12-24. It does not follow the current release."
+    },
+    {
+      "id": "docs-guides-upgrading-wording-rules.md-2",
+      "path": "docs/guides/upgrading-wording-rules.md",
+      "pattern": "(?P<value>98)% of those catches",
+      "expected": "98",
+      "count": 1,
+      "reason": "Dated measurement of the built-in wording rules on public attack samples, 2026-12-24. It does not follow the current release."
     }
   ],
   "external": [

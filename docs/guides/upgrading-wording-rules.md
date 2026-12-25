@@ -59,7 +59,7 @@ They keep running, with the same actions. If the check counts built-in rules tha
 
 ### I copied a preset or a `pipelock init` config
 
-`pipelock init` and the presets used to write exact copies of the built-in rules. Copies with the same name and regex as a release through 3.9.0 are recognized and don't run unless you opt in. The check says how many were left out. `pipelock init` and the presets no longer write those rules.
+`pipelock init` and the presets used to write exact copies of the built-in rules. Copies with the same name and regex as an earlier release are recognized and don't run unless you opt in. The check says how many were left out. `pipelock init` and the presets no longer write those rules.
 
 Delete the copied lines, or opt in if you want the built-in rules for now.
 

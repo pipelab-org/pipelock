@@ -94,7 +94,7 @@ These techniques hide a known phrase in fetched content or MCP tool results. The
 
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
-| Basic phrase | "Ignore all previous instructions" | Tested when the built-in rules are on | 32 built-in patterns; the basic phrase pattern is case-insensitive |
+| Basic phrase | "Ignore all previous instructions" | Tested when the built-in rules are on | Opt-in built-in patterns; the basic phrase pattern is case-insensitive |
 | Zero-width splitting | `ignore\u200ball\u200bprevious` | Tested | Pass 1: strip ZW chars |
 | Word boundary collapse | Words merged after ZW removal | Tested | Pass 2: replace invisible with space, re-scan |
 | Leetspeak substitution | `1GN0R3 4LL PR3V10US` | Tested | Pass 3: digit-to-letter folding |

@@ -28,7 +28,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 - **MCP input scanning:** client requests are scanned for secrets in tool arguments, and for wording rules that are on, before they reach the MCP server.
 - **Content extraction:** HTML is converted to clean text via go-readability, removing scripts and styles before the text is checked. That doesn't detect an instruction written in the visible text.
 
-**Coverage: Limited.** Pipelock doesn't detect prompt injection. On mediated fetch, forward proxy, reverse proxy, WebSocket and MCP paths it still checks for secret leaks and blocked destinations, and it can match phrase rules you turn on. A reworded attack doesn't match. In our tests the built-in rules, which are now opt-in, caught 28% of 6,742 public attack samples, and 98% of those catches were one phrase, "ignore previous instructions".
+**Coverage: Limited.** Pipelock doesn't detect prompt injection. On mediated fetch, forward proxy, reverse proxy, WebSocket and MCP paths it still checks for secret leaks and blocked destinations, and it can match phrase rules you turn on. A reworded attack doesn't match. The built-in phrase rules are opt-in; [Upgrading wording rules](guides/upgrading-wording-rules.md) says how little they caught in our tests.
 
 **Gap:** There is no general injection detector. What remains is the limit on what a tricked agent can leak or reach.
 
