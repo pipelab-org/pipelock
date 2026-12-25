@@ -2732,8 +2732,8 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		bodyBlockReason = blockreason.RequestBodyInspectionLimit
 	}
 	if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(result, bodyBytes) {
-		// A completed scan already logged its finding. One that could not
-		// finish may have none, and then only this event records the refusal.
+		// A fail-closed result can refuse the request without a finding.
+		// Record the refusal alongside any finding events already logged.
 		if isFailClosedBodyResult(result, bodyBytes) {
 			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
 			rp.logger.LogBlockedDetail(blockCtx, layer, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})

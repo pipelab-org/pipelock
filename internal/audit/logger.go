@@ -333,8 +333,8 @@ type BlockDetail struct {
 	MatchView string
 	// RemediationHint overrides generic scanner guidance for a specific path.
 	RemediationHint string
-	// BodyBytes is the size of a refused request body as received. Zero, for a
-	// body that was not read to its end, omits the field.
+	// BodyBytes is the size of a refused request body as received. Zero omits
+	// the field for an empty body or a body that was not read to its end.
 	BodyBytes int
 }
 

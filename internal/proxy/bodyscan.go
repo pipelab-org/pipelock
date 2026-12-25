@@ -881,9 +881,9 @@ type BodyScanResult struct {
 	RedactedDLPOnly bool
 	HeaderName      string // set when a header triggered the match
 	Reason          string // human-readable block reason
-	// BodyBytes is the size of the body as received, before decompression, or
-	// zero when it was not read to its end. It only describes the request in
-	// the audit log: a refusal returns no body to measure.
+	// BodyBytes is the size of the body as received, before decompression.
+	// Zero means the body was empty or not read to its end. A refusal may
+	// leave no replayable body to measure.
 	BodyBytes int
 	// RedactionReport is populated when ActionRedact ran against the body.
 	// Nil when the feature is disabled or the body was blocked before
@@ -1116,6 +1116,11 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		}
 		return nil, result
 	}
+	// A read below the overflow sentinel reached the end, even if the
+	// subsequent trailer check refuses the request.
+	if len(raw) <= req.MaxBytes {
+		received = len(raw)
+	}
 	if len(req.Trailer) != 0 {
 		// A Trailer header is hop-by-hop, but removing that header does not clear
 		// Request.Trailer. The values become available only after the body drain
@@ -1137,7 +1142,6 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			Reason: fmt.Sprintf("request body exceeds max_body_bytes (%d)", req.MaxBytes),
 		}
 	}
-	received = len(raw)
 
 	buf := raw
 	var wire []byte

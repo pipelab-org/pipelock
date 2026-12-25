@@ -221,3 +221,18 @@ func TestBlockedBodyDiagnosticsOmitPrivateInput(t *testing.T) {
 		}
 	}
 }
+
+func TestTrailerRefusalLogsFullyReadBodySize(t *testing.T) {
+	const body = "test payload"
+	withTrailer := func(r *http.Request) {
+		r.Trailer = http.Header{"X-Example": {"placeholder"}}
+	}
+	for _, surface := range []string{"forward", "intercept", "reverse"} {
+		t.Run(surface, func(t *testing.T) {
+			events := blockedBodyEvents(t, surface, body, blockedBodyTestOptions{prepare: withTrailer})
+			if len(events) != 1 || events[0]["body_bytes"] != float64(len(body)) {
+				t.Fatalf("block events = %v, want one with body_bytes %d", events, len(body))
+			}
+		})
+	}
+}
