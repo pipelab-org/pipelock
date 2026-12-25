@@ -5,7 +5,12 @@ package policy
 
 import (
 	"encoding/json"
+	"path/filepath"
+	"regexp"
+	"slices"
 	"strings"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
@@ -44,15 +49,24 @@ var shippedCredentialWriteRuleShapes = func() map[string]config.ToolPolicyRule {
 	return out
 }()
 
-// matchSingleCredentialArgument applies the shipped public-key boundary to one
-// submitted string and each of its local identities independently. Aliases of
-// that string must not manufacture a second argument. Each candidate still uses
-// the full normalization and pairwise checks, so shell text remains blocked.
+type credentialArgumentValues struct {
+	submitted, expanded []string
+	raw                 json.RawMessage
+	views               []argView
+}
+
+// Use the same word boundaries as the Reverse Shell rule, including path
+// separators and quotes. A template name does not establish safe contents.
+var credentialTransferClient = regexp.MustCompile(`(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:scp|sftp|rsync|rclone|nc|ncat|netcat|socat|ftp|lftp|tftp|ssh|telnet|curl|wget|aws\s+s3|gsutil|gh\s+gist)(?:$|[\s;|&()<>\x60\x22\x27])`)
+
+// matchCredentialArguments applies the shipped exceptions before building the
+// matching views. For one value, aliases are evaluated independently so they
+// cannot create a second argument for the public-key exception.
 //
 // Recognize only the two shipped argument patterns (the hostile preset adds
 // Kubernetes and Docker locations). A custom pattern, scoped rule, or patch rule
 // retains the ordinary matcher, even if it uses the same rule name.
-func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []string, raw json.RawMessage, memo candidateViews, pathValues bool) (matched, incomplete, handled bool) {
+func (pc *Config) matchCredentialArguments(rule *CompiledRule, values credentialArgumentValues, memo candidateViews, pathValues bool) (matched, incomplete, handled bool) {
 	if rule.Name != "Credential File Access" || rule.ArgPattern == nil || rule.ArgKey != nil || rule.ArgSource != "" {
 		return false, false, false
 	}
@@ -67,6 +81,7 @@ func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []strin
 		pattern != `(?i)(`+sensitiveFilePathPattern+`|\.kube[\\/]?config|\.docker[\\/]?config)` {
 		return false, false, false
 	}
+	args, expanded, raw := values.submitted, values.expanded, values.raw
 	var keys []string
 	if len(raw) != 0 {
 		extracted := jsonrpc.ExtractStringsFromJSONResult(raw)
@@ -79,9 +94,9 @@ func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []strin
 			return false, false, false
 		}
 	}
-	if len(args) != 1 {
-		return false, false, false
-	}
+	maskFilenames := pathValues || !slices.ContainsFunc(values.views, func(view argView) bool {
+		return credentialTransferClient.MatchString(view.joined)
+	})
 	// A JSON key is not an alias of the value, but it is text the tool may act
 	// on. Any key that names a protected path on its own keeps the block, so the
 	// exception can only narrow what the value alone would match.
@@ -93,15 +108,203 @@ func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []strin
 			return true, incomplete, true
 		}
 	}
-	argViews, _ := pc.localPaths.expandNoted(args, pathValues)
-	for _, candidate := range argViews {
-		m, inc := pc.credentialCandidateMatches(rule, candidate, memo, !pathValues)
+	for _, alias := range pc.credentialShellAliases(args, pathValues) {
+		m, inc := pc.credentialCandidateMatches(rule, maskCredentialValue(alias, true, maskFilenames), memo, true)
+		incomplete = incomplete || inc
+		if m {
+			return true, incomplete, true
+		}
+	}
+	if len(args) != 1 {
+		masked := slices.Clone(expanded)
+		for i, value := range masked {
+			masked[i] = maskCredentialValue(value, pathValues, maskFilenames)
+		}
+		if !incomplete && slices.Equal(masked, expanded) {
+			return false, false, false
+		}
+		views := buildArgViews(append(masked, keyViews...), false, nil, !pathValues)
+		matched, inc := matchArgViews(rule.ArgPattern, views...)
+		return matched, incomplete || inc, true
+	}
+	candidates, _ := pc.localPaths.expandNoted(args, pathValues)
+	for _, candidate := range candidates {
+		m, inc := pc.credentialCandidateMatches(rule, maskCredentialValue(candidate, pathValues, maskFilenames), memo, !pathValues)
 		incomplete = incomplete || inc
 		if m {
 			return true, incomplete, true
 		}
 	}
 	return false, incomplete, true
+}
+
+const dotenvDelimiters = "'\"`;|&()<>"
+
+var dotenvTokens = regexp.MustCompile(`(?:process|import\\?\.meta)\\?\.env|\.env\.(?:example|sample|template|dist)`)
+
+// maskDotenvTokens changes only the e in a recognized .env marker. Keeping its
+// word class and every delimiter intact lets the existing views inspect the
+// same shell syntax and prevents the mask from welding adjacent text together.
+func maskDotenvTokens(value string, pathValue, maskFilenames bool) string {
+	var masked []byte
+	forEachDotenvToken(value, pathValue, func(_, end int, token string) {
+		if !maskFilenames && token[0] == '.' {
+			return
+		}
+		if masked == nil {
+			masked = []byte(value)
+		}
+		if token[0] == '.' {
+			masked[end-len(token)+1] = 'x'
+		} else {
+			masked[end-len(".env")+1] = 'x'
+		}
+	})
+	if masked == nil {
+		return value
+	}
+	return string(masked)
+}
+
+// Visit the exact spans that qualify for masking in this reading.
+func forEachDotenvToken(value string, pathValue bool, visit func(start, end int, token string)) {
+	var quotedWords map[int]int
+	for _, span := range dotenvTokens.FindAllStringIndex(value, -1) {
+		start, end := span[0], span[1]
+		token := value[start:end]
+		before := strings.TrimRight(value[:start], "'\"")
+		after := value[end:]
+		prev, _ := utf8.DecodeLastRuneInString(before)
+		next, _ := utf8.DecodeRuneInString(after)
+		if token[0] == '.' {
+			tail := strings.TrimLeft(after, "'\"")
+			tailStart, _ := utf8.DecodeRuneInString(tail)
+			if before != "" && !dotenvDelimiter(prev) && !strings.ContainsRune("/\\=", prev) ||
+				tail != "" && !dotenvDelimiter(tailStart) {
+				continue
+			}
+		} else {
+			if dotenvIdentifierRune(prev) || strings.ContainsRune("$.\\/", prev) ||
+				dotenvIdentifierRune(next) || next == '/' {
+				continue
+			}
+			if strings.ContainsRune(token, '\\') || next == '\\' {
+				// In a pathname a backslash can be a directory separator.
+				if pathValue {
+					continue
+				}
+				if quotedWords == nil {
+					quotedWords = quotedDotenvWords(value)
+				}
+				wordEnd, ok := quotedWords[start]
+				if !ok || end > wordEnd || !dotenvRegexMember.MatchString(value[end:wordEnd]) {
+					continue
+				}
+			}
+		}
+		visit(start, end, token)
+	}
+}
+
+func dotenvDelimiter(r rune) bool {
+	return unicode.IsSpace(r) || strings.ContainsRune(dotenvDelimiters, r)
+}
+
+func dotenvIdentifierRune(r rune) bool {
+	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
+}
+
+// Resolve distinct literal operands together so they share the local identity
+// lookup and its protected-directory indexes for this call.
+func (pc *Config) credentialShellAliases(args []string, pathValues bool) []string {
+	if pathValues || pc.localPaths == nil {
+		return nil
+	}
+	var operands []string
+	seen := make(map[string]struct{})
+	add := func(value string) {
+		if _, ok := seen[value]; !ok {
+			seen[value] = struct{}{}
+			operands = append(operands, value)
+		}
+	}
+	for _, arg := range args {
+		var operandEnd int
+		forEachDotenvToken(arg, false, func(start, end int, token string) {
+			if start < operandEnd {
+				return
+			}
+			// Read literal spellings even when the shell word reader rejects
+			// the command. Equals separates the value of a flag or assignment.
+			for start > 0 {
+				r, size := utf8.DecodeLastRuneInString(arg[:start])
+				if dotenvDelimiter(r) || r == '=' {
+					break
+				}
+				start -= size
+			}
+			for end < len(arg) {
+				r, size := utf8.DecodeRuneInString(arg[end:])
+				if dotenvDelimiter(r) || r == '=' {
+					break
+				}
+				end += size
+			}
+			operandEnd = end
+			// An escaped reference qualifies for masking only as a regex
+			// search. A path reader could mistake its escapes for separators.
+			if token[0] == '.' || !strings.ContainsRune(arg[start:end], '\\') {
+				add(arg[start:end])
+			}
+		})
+		// Keep whole literal words as well, including quoted paths with spaces.
+		words, _ := shellProofWords(arg)
+		for _, word := range words {
+			if word.literal && strings.HasPrefix(filepath.Base(word.value), ".env.") {
+				if _, ok := seen[word.value]; !ok && maskDotenvTokens(word.value, true, true) != word.value {
+					add(word.value)
+				}
+			}
+		}
+	}
+	aliases, _ := pc.localPaths.expandNoted(operands, true)
+	return aliases[len(operands):]
+}
+
+var dotenvRegexMember = regexp.MustCompile(`^(?:\\\.(?:[A-Za-z_][A-Za-z_0-9]*|\[[A-Za-z_0-9-]+\][+*?]?))*$`)
+
+// Replacing escaped dots with two ordinary bytes preserves word boundaries,
+// quote boundaries and offsets. The shell reader can then check the quoting.
+func quotedDotenvWords(value string) map[int]int {
+	words, _ := shellProofWords(strings.ReplaceAll(value, `\.`, ".."))
+	quoted := make(map[int]int)
+	for _, word := range words {
+		if word.literal && word.end-word.start >= 2 {
+			quote := value[word.start]
+			if (quote == '\'' || quote == '"') && value[word.end-1] == quote {
+				quoted[word.start+1] = word.end - 1
+			}
+		}
+	}
+	return quoted
+}
+
+// A slash at the start of a sed substitution search is a delimiter, while in
+// an ordinary argument it may name a directory. Limit this reading to an
+// explicit, quoted substitution script in the first operand of sed.
+var sedDotenvSearch = regexp.MustCompile(`^[ \t]*sed[ \t]+(?:-i[ \t]+)?(?:'s/([^/'\r\n]+)/[^/'\r\n]*/'|"s/([^/"$` + "`" + `\\\r\n]+)/[^/"$` + "`" + `\\\r\n]*/")[ \t]`)
+
+func maskCredentialValue(value string, pathValue, maskFilenames bool) string {
+	if !pathValue {
+		if span := sedDotenvSearch.FindStringSubmatchIndex(value); span != nil {
+			start, end := span[2], span[3]
+			if start < 0 {
+				start, end = span[4], span[5]
+			}
+			value = value[:start] + maskDotenvTokens(value[start:end], true, maskFilenames) + value[end:]
+		}
+	}
+	return maskDotenvTokens(value, pathValue, maskFilenames)
 }
 
 // candidateViews holds the views of single candidate strings for one request.

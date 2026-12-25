@@ -25,6 +25,10 @@
       "target": "FuzzScanResponse"
     },
     {
+      "package": "./internal/mcp/policy",
+      "target": "FuzzDotenvTokenMaskPreservesCredentialMatch"
+    },
+    {
       "package": "./internal/normalize",
       "target": "FuzzInertMatchesFullPipeline"
     },

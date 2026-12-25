@@ -661,11 +661,11 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 				argPatternMatched, pairIncomplete = matchArgViews(rule.ArgPattern, ruleViews[:]...)
 			}
 		}
-		// The shipped credential exception describes one submitted value. JSON
-		// keys and local aliases are not additional arguments to that value.
-		// Keep the shared pairwise matcher unchanged for every other rule and
-		// for calls with more than one string value.
-		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled {
+		// Apply the shipped name exceptions to submitted values. JSON keys
+		// and other rules keep their ordinary matching.
+		if matched, incomplete, handled := pc.matchCredentialArguments(rule, credentialArgumentValues{
+			submitted: argStrings, expanded: matchArgs, raw: proofShape, views: ruleViews,
+		}, credentialViews, pathValues); handled {
 			if candidateViewsOverflow(credentialViews) {
 				return uninspectableShellConstructionVerdict()
 			}
