@@ -4121,7 +4121,7 @@ func recordA2AContentEntropyTelemetry(logger *audit.Logger, m *metrics.Metrics, 
 func readForwardBodyForProtocolScan(body io.Reader, contentEncoding string, maxBytes int, trailer http.Header) (wire, inspected []byte, decoded bool, err error) {
 	coding, codingErr := responseencoding.ParseRequestCoding([]string{contentEncoding})
 	if codingErr != nil {
-		return nil, nil, false, errors.New(unscannedRequestBodyReason(coding))
+		return nil, nil, false, errors.New(unscannedRequestBodyReason(knownUnsupportedCoding(contentEncoding)))
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(body, int64(maxBytes)+1))

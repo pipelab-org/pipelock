@@ -1096,7 +1096,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	// Every other coding keeps the unread-body refusal.
 	coding, codingErr := responseencoding.ParseRequestCoding([]string{req.ContentEncoding})
 	if codingErr != nil {
-		return unscannedRequestBodyResult(coding)
+		return unscannedRequestBodyResult(knownUnsupportedCoding(req.ContentEncoding))
 	}
 
 	// Read body with +1 byte to detect overflow. The same limit bounds the
@@ -1738,8 +1738,18 @@ func unscannedRequestBodyResult(coding string) ([]byte, BodyScanResult) {
 	}
 }
 
-// The coding is empty when parsing rejected the header, and a known token
-// when the decoder rejected the body. The raw header can carry private input.
+// knownUnsupportedCoding names a registered coding that Pipelock does not
+// decode, so a refusal can say which one a client has to turn off. Anything
+// else in the header is the client's own text and is not repeated.
+func knownUnsupportedCoding(header string) string {
+	switch coding := strings.ToLower(strings.TrimSpace(header)); coding {
+	case "br", "compress", "zstd":
+		return coding
+	}
+	return ""
+}
+
+// The coding is empty when the header held anything but one known token.
 func unscannedRequestBodyReason(coding string) string {
 	if coding == "" {
 		return "request body uses Content-Encoding that is unsupported or stacked; " + scanner.UnscannedEncodingSuffix

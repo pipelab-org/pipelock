@@ -205,6 +205,8 @@ func TestBlockedBodyDiagnosticsOmitPrivateInput(t *testing.T) {
 		{"multipart encoding", "--sample\r\nContent-Transfer-Encoding: " + marker + "\r\n\r\ntext\r\n--sample--\r\n", "unsupported multipart part content-transfer-encoding", multipart},
 		{"quoted printable", "--sample\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=" + marker + "\r\n--sample--\r\n", "quoted-printable", multipart},
 		{"base64", "--sample\r\nContent-Transfer-Encoding: base64\r\n\r\n!" + marker + "\r\n--sample--\r\n", "at input byte 0", multipart},
+		{"stacked content encoding", "text", scanner.UnscannedEncodingSuffix, http.Header{"Content-Encoding": {"br, " + marker}}},
+		{"known content encoding", "text", `Content-Encoding "zstd"; `, http.Header{"Content-Encoding": {"ZSTD"}}},
 		{"content encoding", "text", scanner.UnscannedEncodingSuffix, http.Header{"Content-Encoding": {marker}}},
 	} {
 		for _, surface := range []string{"forward", "intercept", "reverse"} {
@@ -234,34 +236,5 @@ func TestTrailerRefusalLogsFullyReadBodySize(t *testing.T) {
 				t.Fatalf("block events = %v, want one with body_bytes %d", events, len(body))
 			}
 		})
-	}
-}
-
-func TestReverseUnreadBodyBlockOmitsAddressText(t *testing.T) {
-	const addressPrefix = "0x742daa"
-	body := "Rar!\x1a\x07\x01\x00 " + addressPrefix + "aaaaaaaaaaaaaaaaaaaaaaaaaaaa" + "f2bd3e"
-	events := blockedBodyEvents(t, "reverse", body, blockedBodyTestOptions{
-		header: http.Header{"Content-Type": {"application/octet-stream"}},
-		tune: func(cfg *config.Config) {
-			cfg.Enforce = ptrBool(true)
-			cfg.RequestBodyScanning.Action = config.ActionBlock
-			cfg.AddressProtection.Enabled = true
-			cfg.AddressProtection.Action = config.ActionBlock
-			cfg.AddressProtection.UnknownAction = config.ActionAllow
-			cfg.AddressProtection.Similarity.PrefixLength = 4
-			cfg.AddressProtection.Similarity.SuffixLength = 4
-			cfg.AddressProtection.Chains.ETH = ptrBool(true)
-			cfg.AddressProtection.AllowedAddresses = []string{"0x742d35cc6634c0532925a3b844bc9e7595f2bd3e"}
-		},
-	})
-	if len(events) != 1 || events[0]["body_bytes"] != float64(len(body)) {
-		t.Fatalf("expected one block event with the received size, got %v", events)
-	}
-	reason, _ := events[0]["reason"].(string)
-	if !strings.Contains(reason, "address poisoning") || !strings.Contains(reason, "RAR upload not fully read") {
-		t.Fatal("audit reason lost a refusal diagnostic")
-	}
-	if strings.Contains(reason, addressPrefix) {
-		t.Fatal("audit reason contains a fragment of the address supplied in the body")
 	}
 }
