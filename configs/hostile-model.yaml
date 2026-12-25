@@ -570,9 +570,11 @@ mcp_tool_policy:
       arg_pattern: '(?i)\b(printenv|env\b|set\b|export\s+-p)'
       action: block
 
-# Session binding checks tool names and warns by default.
+# Session binding checks tool names (and A2A methods against a separate inventory) and warns by default.
 # Set unknown_tool_action: block to refuse unlisted names after a list is recorded.
-# Set no_baseline_action: block to refuse named calls before that point.
+# Set no_baseline_action: block to refuse named calls before a list is recorded; caution: this also blocks
+# requests with no retained client state (such as stateless/anonymous HTTP listener calls) and A2A calls
+# without an A2A method inventory.
 mcp_session_binding:
   enabled: true
 

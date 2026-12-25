@@ -2436,7 +2436,9 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 ## MCP Session Binding
 
-For MCP tool calls, session binding checks names only. The proxy records the name list from forwarded `tools/list` responses and adds names from later lists. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
+For MCP `tools/call` requests, session binding checks tool names only. The proxy records the name list from forwarded `tools/list` responses and adds names from later lists. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
+
+Session binding also checks A2A method calls against a separate A2A method inventory; an MCP `tools/list` response doesn't populate that inventory. MCP input handling rejects JSON-RPC batch requests unconditionally before session binding runs, and the internal binding gate helper also maps any batch reaching it to `unknown_tool_action` as a defense-in-depth fallback.
 
 ```yaml pipelock-fragment
 # pipelock-fragment-id: mcp-session-binding
@@ -2450,9 +2452,11 @@ mcp_session_binding:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Enable session binding |
-| `unknown_tool_action` | `"warn"` | Action on a missing name or a name absent from an established list (`warn` or `block`) |
-| `no_baseline_action` | `"warn"` | Action on a named call before the session has an established name list (`warn` or `block`) |
+| `unknown_tool_action` | `"warn"` | Action on a `tools/call` missing `params.name`, a tool name absent from the session's recorded tool list, or an A2A method absent from an established A2A method inventory; also the defense-in-depth fallback for batch requests (`warn` or `block`) |
+| `no_baseline_action` | `"warn"` | Action on a named `tools/call` before the session records a tool list, on any A2A method call without an established A2A method inventory, or on any such call whose request has no retained client state (such as stateless or anonymous HTTP reverse-listener requests without an authenticated principal or retained session partition) (`warn` or `block`) |
 | `listener_require_state_token` | `false` | When `true`, the HTTP reverse listener refuses stateful requests that present neither an authenticated principal nor a Pipelock-issued session token. Omitted, YAML null, and `false` keep the v3.3 compatibility path. |
+
+In enforcement mode, `no_baseline_action: block` refuses every `tools/call` from callers with no retained client state (such as anonymous or tokenless HTTP reverse-listener requests without a retained session partition), even after a valid `tools/list`. It also refuses A2A method calls when no A2A method inventory is established. On the HTTP reverse listener, configure authenticated principals (or set `listener_require_state_token: true` and issue tokens for legacy clients) when per-client binding must persist across requests.
 
 With `enforce: false`, Pipelock treats `block` from `unknown_tool_action` or `no_baseline_action` as `warn`. [Adaptive enforcement](#adaptive-enforcement) can upgrade warnings after a session escalates.
 
