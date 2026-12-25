@@ -17,6 +17,9 @@ const closeRecordKind = "close"
 // ErrCapacity means the run is closing so its native evidence stays verifiable.
 var ErrCapacity = errors.New("native AEL stream reached capacity; restart required")
 
+// ErrUnavailable means the native writer cannot accept another reservation.
+var ErrUnavailable = errors.New("native AEL emitter unavailable")
+
 // ErrRecordTooLarge identifies an encoded line above its permitted size.
 var ErrRecordTooLarge = errors.New("native AEL record exceeds limit")
 
@@ -86,16 +89,19 @@ func (e *Emitter) Reserve(records int, recordLimit int64) (*Lease, error) {
 	}
 	e.mu.Lock()
 	defer e.mu.Unlock()
-	if e.lastErr != nil {
-		return nil, fmt.Errorf("native AEL emitter unhealthy: %w", e.lastErr)
-	}
-	if !e.opened || e.closed {
-		return nil, errors.New("native AEL run is not active")
-	}
 	c := e.capacity
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if c.stopping || int64(records) > e.availableBytes()/recordLimit {
+	if c.stopping {
+		return nil, ErrCapacity
+	}
+	if e.lastErr != nil {
+		return nil, fmt.Errorf("%w: %w", ErrUnavailable, e.lastErr)
+	}
+	if !e.opened || e.closed {
+		return nil, ErrUnavailable
+	}
+	if int64(records) > e.availableBytes()/recordLimit {
 		c.stopLocked()
 		return nil, ErrCapacity
 	}

@@ -148,6 +148,11 @@ TLS-intercepted CONNECT inner HTTP requests, WebSocket, reverse proxy, MCP
 stdio, and MCP HTTP. Block-path receipts stay best-effort because the action is
 already denied.
 
+With `receipt_format: v3`, an admission whose write started and failed can
+still withhold the action in best-effort mode. If the writer cannot establish a
+successor stream or record the required repair, later admissions require a
+verified restart.
+
 The same rule covers DLP's credential-audience allow and the issuer-cookie and
 issuer-query allows on TLS-intercepted requests: when DLP or entropy scanning
 lets a value through because it matches its compiled issuer audience or a value
@@ -157,10 +162,10 @@ forwarded. A confirmation failure blocks with reason `receipt_emission_failed`.
 The layer is `credential_audience_receipt` for the credential-audience allow and
 `issuer_allow_receipt` for the issuer-cookie and issuer-query allows, so either
 can be told apart from an admission-receipt failure, which uses layer
-`receipt_emission`. With `require_receipts` off, these allow records stay
-best-effort like every other receipt on this page.
+`receipt_emission`. With `require_receipts` off, these allow records are
+best-effort subject to the v3 admission behavior above.
 
-MCP startup requests (`initialize` and `tools/list`), clean tool calls, and supported A2A calls receive correlated intent and outcome receipts in both recording modes. Best-effort mode appends the intent before forwarding and attempts the matching outcome only after the intent append succeeds. It allows forwarding when a receipt fails and writes without a disk sync. An interruption can leave an intent open, and power loss can erase unsynced evidence. The `notifications/initialized` notification receives a durable forwarding receipt and does not claim a server response. Required recording still blocks forwarding when the recorder fails.
+MCP startup requests (`initialize` and `tools/list`), clean tool calls, and supported A2A calls receive correlated intent and outcome receipts in both recording modes. Legacy best-effort recording appends the intent before forwarding and attempts the matching outcome only after the intent append succeeds. It allows forwarding when a receipt fails and writes without a disk sync. An interruption can leave an intent open, and power loss can erase unsynced evidence. The `notifications/initialized` notification receives a durable forwarding receipt and does not claim a server response. Required recording still blocks forwarding when the recorder fails.
 
 An MCP call can pass the input scan, get its intent receipt, and still be refused before Pipelock sends it. The stdio-to-HTTP bridge and the HTTP listener check the upstream against the live contract for every call, so a contract promoted mid-session can deny one. That call's outcome receipt has `verdict: block` under the intent's action ID, with `layer: mcp_contract` and `status=blocked` in its pattern. Tool calls sent as notifications get the same outcome even though no response goes back. The HTTP listener does the same when its `x-mcp-header` contract check refuses a current-protocol call after the input scan, including a call for a tool whose contract it first had to look up: the outcome has `verdict: block` and `layer: mcp_header_contract`, and its pattern gives the reason (`tool_header_contract_unavailable`, `tool_header_contract_invalid`, `mcp_param_header_mismatch`, or `tool_header_contract_wait_ended` when the request ended first). Intent/outcome pairing in the completeness checks matches on action ID and doesn't read the verdict, so a refused call counts as a closed pair, the same as a sent one. The completeness result doesn't tell them apart; the outcome receipt does, through its block verdict, its refusing layer and `status=blocked`.
 

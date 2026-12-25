@@ -42,7 +42,7 @@ func (o MCPProxyOpts) admitNativeRequest() (receipt.EmitOpts, error) {
 		admission, err = o.receiptEmitter().AdmitNative(receipt.EmitOpts{}, nativeMCPRequestRecords)
 	}
 	if err != nil {
-		return receipt.EmitOpts{}, err
+		return admission, err
 	}
 	return admission.ReserveNativeTerminal()
 }

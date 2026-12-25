@@ -595,9 +595,24 @@ func RunHTTPListenerProxy(
 		}
 		admission, admissionErr := requestBaseOpts.admitNativeRequest()
 		if admissionErr != nil {
-			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-			http.Error(w, admissionErr.Error(), http.StatusServiceUnavailable)
-			return
+			if errors.Is(admissionErr, ael.ErrCapacity) {
+				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
+				http.Error(w, ael.ErrCapacity.Error(), http.StatusServiceUnavailable)
+				return
+			}
+			writerUnavailable := errors.Is(admissionErr, ael.ErrUnavailable)
+			required := requestBaseOpts.requireReceipts()
+			logReceiptEmitFailure(safeLogW, admissionErr, required, config.ActionBlock)
+			if writerUnavailable {
+				requestBaseOpts.Metrics.RecordEmitFailure(receipt.FailReasonAEL)
+			}
+			if !writerUnavailable || required || requestBaseOpts.receiptEffects.enabled {
+				denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
+				http.Error(w, requiredReceiptFailureMessage(nil), http.StatusServiceUnavailable)
+				return
+			}
+			// Optional legacy recording can lose evidence. Keep the selected
+			// shard and continue inspection with no reservation on the failed writer.
 		}
 		requestBaseOpts.nativeAdmission = admission
 		defer admission.ReleaseNativeAdmission()
