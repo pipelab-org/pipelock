@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/testport"
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestCgroupMemory(t *testing.T) {
@@ -164,7 +165,7 @@ func TestRunCmdReportsMemoryLimitOnceAccepted(t *testing.T) {
 			if err := os.WriteFile(path, []byte(tc.config), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), time.Minute)
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(time.Minute))
 			defer cancel()
 			child := exec.CommandContext(ctx, os.Args[0], "-test.run=^TestRunCmdReportsMemoryLimitOnceAccepted$") // #nosec G204 G702 -- test re-execs its own binary with fixed arguments
 			child.Env = append(os.Environ(), configEnv+"="+path, listenEnv+"="+testport.Addr(t), "GOMEMLIMIT=4GiB", "HOME="+filepath.Dir(path))
