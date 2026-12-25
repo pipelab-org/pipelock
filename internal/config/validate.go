@@ -4842,6 +4842,7 @@ var nonOverridableSSRFRanges = func() []*net.IPNet {
 		"169.254.0.0/16",     // IPv4 link-local (contains 169.254.169.254 IMDS)
 		"168.63.129.16/32",   // Azure WireServer metadata
 		"100.100.100.200/32", // Alibaba Cloud ECS metadata
+		"192.0.0.192/32",     // Oracle Compute Classic metadata
 		"fd00:ec2::254/128",  // AWS IMDSv6
 		"fe80::/10",          // IPv6 link-local
 		"224.0.0.0/4",        // IPv4 multicast

@@ -10,6 +10,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -40,6 +41,9 @@ func newMetadataSafeDialContext(
 				return nil, mcpMetadataDialBlock(host, ip)
 			}
 			return dialContext(ctx, network, addr)
+		}
+		if destination.IsCloudMetadataHost(host) {
+			return nil, &MetadataDialBlockError{Host: host}
 		}
 
 		var sc *scanner.Scanner
@@ -98,6 +102,9 @@ type MetadataDialBlockError struct {
 }
 
 func (e *MetadataDialBlockError) Error() string {
+	if len(e.IP) == 0 {
+		return fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint (ssrf_metadata)", e.Host)
+	}
 	return fmt.Sprintf("SSRF blocked: %s resolves to cloud metadata endpoint %s (ssrf_metadata)", e.Host, e.IP)
 }
 

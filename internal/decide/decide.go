@@ -6,11 +6,13 @@ package decide
 import (
 	"context"
 	"encoding/json"
+	"net/url"
 	"slices"
 	"strconv"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -109,6 +111,9 @@ type Evidence struct {
 	core bool
 	// inspectionIncomplete marks a scan refusal rather than a completed finding.
 	inspectionIncomplete bool
+	// decidingRule marks a policy rule whose own action is the policy verdict,
+	// so advice in the refusal comes from the rule that refused.
+	decidingRule bool
 }
 
 // Decision is the result of evaluating an Action.
@@ -195,7 +200,7 @@ func decideShell(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, p
 		return buildDecision(cfg, evidence)
 	}
 	for _, rawURL := range urls {
-		found := shellDestinationEvidence(ctx, sc, rawURL)
+		found := shellDestinationEvidence(ctx, cfg, sc, rawURL)
 		for i := range found {
 			// A cancelled context or a deadline is a refusal, including when
 			// enforce is off. Skipping it would allow the command.
@@ -299,10 +304,32 @@ func decideWebFetch(ctx context.Context, cfg *config.Config, sc *scanner.Scanner
 // maps the scheme the way the WebSocket proxy does, and the core floor reads
 // the mapped HTTP form. Every other destination takes the same URL pipeline
 // as WebFetch.
-func shellDestinationEvidence(ctx context.Context, sc *scanner.Scanner, rawURL string) []Evidence {
+//
+// Text that is not a URL as written is judged by the host it names when it has
+// one of the shapes readableDestinations knows. Strict mode refuses it, because
+// text the shell has yet to expand can't be compared with the allowlist.
+func shellDestinationEvidence(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, rawURL string) []Evidence {
+	if _, err := url.Parse(rawURL); err != nil && cfg.Mode != config.ModeStrict {
+		if readable, ok := readableDestinations(rawURL); ok {
+			evidence := coreFloorEvidence(sc, rawURL)
+			for _, target := range readable {
+				evidence = append(evidence, shellDestinationEvidence(ctx, cfg, sc, target)...)
+			}
+			return evidence
+		}
+	}
 	host := shellDestinationHost(rawURL)
 	if ip := scanner.ParseIPLiteral(host); ip != nil && shellHookMetadataOrLinkLocal(ip) {
 		return shellHookFloorEvidence(host, ip)
+	}
+	if destination.IsCloudMetadataHost(host) {
+		return []Evidence{{
+			Scanner:  scanner.ScannerSSRFMetadata,
+			Pattern:  "SSRF blocked: " + host + " is a cloud metadata endpoint",
+			Severity: config.SeverityCritical,
+			Action:   config.ActionBlock,
+			core:     true,
+		}}
 	}
 	floorURL := rawURL
 	var result scanner.Result
@@ -358,17 +385,25 @@ func scanDestinationEvidence(result scanner.Result, sc *scanner.Scanner, floorUR
 	// names the credential, which is why the request stays denied in audit
 	// mode even though the earlier stage alone would only warn.
 	if !core {
-		if floor := sc.ScanURLCoreFloor(floorURL); !floor.Allowed {
-			evidence = append(evidence, Evidence{
-				Scanner:  floor.Scanner,
-				Pattern:  floor.Reason,
-				Severity: config.SeverityCritical,
-				Action:   config.ActionBlock,
-				core:     true,
-			})
-		}
+		evidence = append(evidence, coreFloorEvidence(sc, floorURL)...)
 	}
 	return evidence
+}
+
+// coreFloorEvidence runs only the core credential floor on rawURL, which also
+// reads text that does not parse as a URL.
+func coreFloorEvidence(sc *scanner.Scanner, rawURL string) []Evidence {
+	floor := sc.ScanURLCoreFloor(rawURL)
+	if floor.Allowed {
+		return nil
+	}
+	return []Evidence{{
+		Scanner:  floor.Scanner,
+		Pattern:  floor.Reason,
+		Severity: config.SeverityCritical,
+		Action:   config.ActionBlock,
+		core:     true,
+	}}
 }
 
 func decideWrite(cfg *config.Config, sc *scanner.Scanner, policyCfg *policy.Config, p *WritePayload) Decision {
@@ -518,13 +553,29 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 		}
 	}
 	names := messageRuleNames(deciding)
+	guidance := refusalGuidance(deciding)
 	return Decision{
 		Outcome:         Deny,
 		Evidence:        evidence,
-		UserMessage:     "pipelock: blocked (" + summary + ")",
-		AgentMessage:    blockedAgentMessage(names),
-		safeUserMessage: safeDecisionMessage("blocked", names),
+		UserMessage:     "pipelock: blocked (" + summary + ")" + guidance,
+		AgentMessage:    blockedAgentMessage(names) + guidance,
+		safeUserMessage: safeDecisionMessage("blocked", names) + guidance,
 	}
+}
+
+// refusalGuidance returns the reason and next step for the policy rules that
+// decided a block, with a leading space, or "".
+func refusalGuidance(deciding []Evidence) string {
+	var rules []string
+	for _, e := range deciding {
+		if e.Scanner == scanner.DecidePolicyLabel && e.decidingRule {
+			rules = append(rules, e.Pattern)
+		}
+	}
+	if text := policy.RefusalGuidance(rules); text != "" {
+		return " " + text
+	}
+	return ""
 }
 
 func evidenceRequiresBlock(e Evidence) bool {
@@ -678,6 +729,8 @@ func evidenceFromPolicy(verdict policy.Verdict) []Evidence {
 			Severity: sev,
 			Detail:   detail,
 			Action:   action,
+
+			decidingRule: slices.Contains(verdict.DecidingRules, rule),
 		})
 	}
 	return ev
