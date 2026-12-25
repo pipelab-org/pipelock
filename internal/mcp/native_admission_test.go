@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -217,6 +218,12 @@ printf '%s\n' "$2"
 
 func newNativeMCPEmitter(t *testing.T, slots int64) (*receipt.Emitter, string) {
 	t.Helper()
+	slot := ael.ActivityRecordLimit(len(receipt.ActionUnclassified), 36)
+	return newNativeMCPEmitterWithCapacity(t, ael.NewCapacity(slots*slot+2048))
+}
+
+func newNativeMCPEmitterWithCapacity(t *testing.T, capacity *ael.Capacity) (*receipt.Emitter, string) {
+	t.Helper()
 	_, key, err := ed25519.GenerateKey(nil)
 	if err != nil {
 		t.Fatal(err)
@@ -231,8 +238,6 @@ func newNativeMCPEmitter(t *testing.T, slots int64) (*receipt.Emitter, string) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	slot := ael.ActivityRecordLimit(len(receipt.ActionUnclassified), 36)
-	capacity := ael.NewCapacity(slots*slot + 2048)
 	e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, PrivKey: key, Session: session, NativeCapacity: capacity})
 	if err := e.EmitSessionOpen(); err != nil {
 		t.Fatal(err)
@@ -332,6 +337,7 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 	type upstreamRequest struct{ method, body string }
 	request := make(chan upstreamRequest, 1)
 	closed := make(chan struct{})
+	lateEvent := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bytes, _ := io.ReadAll(r.Body)
 		request <- upstreamRequest{method: r.Method, body: string(bytes)}
@@ -339,6 +345,15 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 		_, _ = io.WriteString(w, "data: "+reply+"\n\n")
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			return
+		}
+		if method == http.MethodGet {
+			select {
+			case <-lateEvent:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+			_ = http.NewResponseController(w).Flush()
 		}
 		<-r.Context().Done()
 		close(closed)
@@ -348,6 +363,10 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 	opts := MCPProxyOpts{
 		Scanner: sc, Transport: "mcp_http",
 		ReceiptEmitter: e, RequireReceipts: true, AuthorityDestination: upstream.URL,
+	}
+	if method == http.MethodGet {
+		// The next unadmitted event must end a standalone GET before grace.
+		opts.ListenerShutdownTimeout = time.Minute
 	}
 	clientRead, clientWrite := io.Pipe()
 	defer func() { _ = clientRead.Close() }()
@@ -378,6 +397,7 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 	if _, err := e.ReserveNativeRecords(nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
 		t.Fatalf("new unit after reservation: %v", err)
 	}
+	close(lateEvent)
 	select {
 	case <-closed:
 	case <-ctx.Done():
@@ -390,6 +410,14 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 		}
 	case <-ctx.Done():
 		t.Fatal("HTTP bridge did not return after capacity stop")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the stream did not end before the test deadline")
+	}
+	select {
+	case <-e.NativeCapacity().Drained():
+	default:
+		t.Fatal("the stream did not release its admission")
 	}
 	records := verifyMCPNativeClose(t, e, dir)
 	entries, err := recorder.QuerySession(dir, e.Session(), &recorder.QueryFilter{Type: "action_receipt"})
@@ -438,7 +466,7 @@ func TestDeferredNativeReservationSettlesAtCapacity(t *testing.T) {
 	})
 	t.Cleanup(func() { manager.ResolveAll(config.ActionBlock, deferred.SourceCancel) })
 	opts := MCPProxyOpts{ReceiptEmitter: e, Transport: transportMCPStdio, DeferManager: manager, RequireReceipts: true}
-	admission, err := opts.admitNativeRequest()
+	admission, err := opts.admitNativeRequest(io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -459,7 +487,7 @@ func TestDeferredNativeReservationSettlesAtCapacity(t *testing.T) {
 		t.Fatal(err)
 	}
 	admission.ReleaseNativeAdmission()
-	if _, err := opts.admitNativeRequest(); !errors.Is(err, ael.ErrCapacity) {
+	if _, err := opts.admitNativeRequest(io.Discard); !errors.Is(err, ael.ErrCapacity) {
 		t.Fatalf("new unit after held reservation: %v", err)
 	}
 	watchCapacityDeferrals(ctx, opts)
@@ -481,6 +509,154 @@ func TestDeferredNativeReservationSettlesAtCapacity(t *testing.T) {
 		t.Fatalf("deferred cancel: wrote %d native records, want 1", records)
 	}
 	assertMCPNativeRecordBudget(t, "deferred cancel", records, nativeMCPPendingRecords)
+}
+
+func TestNativeWriterOutageMCPAdmissions(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+10)
+			if err := emitter.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, RequireReceipts: required}
+			blocked := make(chan BlockedRequest, 1)
+			var stdio, bridge bytes.Buffer
+			ForwardScannedInput(transport.NewStdioReader(strings.NewReader(cleanToolsCallRequest+"\n")),
+				transport.NewStdioWriter(&stdio), io.Discard, config.ActionWarn, config.ActionBlock,
+				blocked, nil, NewRequestTracker(), opts)
+			if required {
+				select {
+				case denial, ok := <-blocked:
+					if !ok || denial.ErrorMessage != "pipelock: receipt emission failed" {
+						t.Errorf("stdio refusal: %s", denial.ErrorMessage)
+					}
+				default:
+					t.Error("stdio failed to refuse")
+				}
+				if stdio.Len() != 0 {
+					t.Error("stdio reached upstream")
+				}
+			} else if !strings.Contains(stdio.String(), `"method":"tools/call"`) {
+				t.Error("stdio lost an allowed call")
+			}
+			if !required {
+				opts.InputCfg = &InputScanConfig{Enabled: true, Action: config.ActionBlock}
+				blockedInput := strings.Replace(cleanToolsCallRequest, "hi", testGHPPrefix+strings.Repeat("a", 40), 1)
+				stdio.Reset()
+				blocked = make(chan BlockedRequest, 1)
+				ForwardScannedInput(transport.NewStdioReader(strings.NewReader(blockedInput+"\n")),
+					transport.NewStdioWriter(&stdio), io.Discard, config.ActionWarn, config.ActionBlock,
+					blocked, nil, NewRequestTracker(), opts)
+				select {
+				case denial, ok := <-blocked:
+					reply := blockRequestResponse(denial)
+					if !ok || !bytes.Contains(reply, []byte(`"code":-32001`)) || stdio.Len() != 0 {
+						t.Errorf("stdio input block during outage: reply=%s forwarded=%t", reply, stdio.Len() != 0)
+					}
+				default:
+					t.Error("stdio lost its input block")
+				}
+			}
+
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, cleanToolsCallResponse)
+			}))
+			t.Cleanup(upstream.Close)
+			err := RunHTTPProxy(t.Context(), strings.NewReader(cleanToolsCallRequest+"\n"), &bridge, io.Discard, upstream.URL, nil, opts)
+			if required {
+				if !errors.Is(err, ael.ErrUnavailable) || !strings.Contains(bridge.String(), "pipelock: receipt emission failed") ||
+					strings.Contains(bridge.String(), "native AEL") {
+					t.Errorf("HTTP bridge refusal: %v, %s", err, &bridge)
+				}
+			} else if err != nil || !strings.Contains(bridge.String(), `"result"`) {
+				t.Errorf("HTTP bridge lost an allowed call: %v, %s", err, &bridge)
+			}
+		})
+	}
+}
+
+func TestNativeWriterOutageSettlesMCPReplyAfterCapacityStop(t *testing.T) {
+	for _, sse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("sse=%t", sse), func(t *testing.T) {
+			e, _ := newNativeMCPEmitter(t, 2*nativeMCPRequestRecords)
+			capacity := e.NativeCapacity()
+			sibling, _ := newNativeMCPEmitterWithCapacity(t, capacity)
+			scanner, _ := nativeMCPFindingScanner(t, e)
+			opts := MCPProxyOpts{Scanner: scanner, ReceiptEmitter: e, nativeStdio: true}
+			var streamAdmission receipt.EmitOpts
+			if sse {
+				var err error
+				streamAdmission, err = opts.admitNativeRequest(io.Discard)
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer streamAdmission.ReleaseNativeAdmission()
+			}
+			if err := e.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			tracker := NewRequestTracker()
+			var upstream bytes.Buffer
+			blocked := make(chan BlockedRequest, 1)
+			ForwardScannedInput(transport.NewStdioReader(strings.NewReader(cleanToolsCallRequest+"\n")),
+				transport.NewStdioWriter(&upstream), io.Discard, config.ActionWarn, config.ActionBlock, blocked, nil, tracker, opts)
+			if !strings.Contains(upstream.String(), `"method":"tools/call"`) {
+				t.Fatalf("call was not delivered upstream: %s", &upstream)
+			}
+			if _, err := sibling.ReserveNativeRecords(3 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
+				t.Fatalf("sibling reservation = %v, want capacity stop", err)
+			}
+			const reply = `{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"fixture reply finding"}]}}`
+			const notification = `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"late notification"}}`
+			input := notification + "\n" + reply
+			if sse {
+				opts.nativeStdio, opts.nativeSSE = false, true
+				opts.nativeSSEPending = tracker.HasPending
+				opts.nativeAdmission = streamAdmission
+			}
+			var output bytes.Buffer
+			found, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(input+"\n")),
+				transport.NewStdioWriter(&output), io.Discard, tracker, opts)
+			if err != nil || !found || !strings.Contains(output.String(), reply) || strings.Contains(output.String(), notification) {
+				t.Fatalf("admitted reply after stop: found=%t err=%v output=%q", found, err, output.String())
+			}
+			streamAdmission.ReleaseNativeAdmission()
+			select {
+			case <-capacity.Drained():
+			default:
+				t.Fatal("response did not settle its capacity admission")
+			}
+		})
+	}
+}
+
+func TestNativeWriterOutageMCPStreamEvent(t *testing.T) {
+	const event = `{"jsonrpc":"2.0","method":"notifications/message","params":{"level":"info","data":"ordinary response"}}`
+	emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+nativeMCPEventRecords+10)
+	opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, nativeSSE: true}
+	admission, err := opts.admitNativeRequest(io.Discard)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer admission.ReleaseNativeAdmission()
+	opts.nativeAdmission = admission
+	if err := emitter.AbortNativeAEL(); err != nil {
+		t.Fatal(err)
+	}
+	var out bytes.Buffer
+	_, err = ForwardScanned(transport.NewStdioReader(strings.NewReader(event+"\n")),
+		transport.NewStdioWriter(&out), io.Discard, NewRequestTracker(), opts)
+	if err != nil || !strings.Contains(out.String(), "ordinary response") {
+		t.Errorf("SSE event during optional outage: %v, %s", err, &out)
+	}
+	opts.RequireReceipts = true
+	out.Reset()
+	_, err = ForwardScanned(transport.NewStdioReader(strings.NewReader(event+"\n")),
+		transport.NewStdioWriter(&out), io.Discard, NewRequestTracker(), opts)
+	if !errors.Is(err, ael.ErrUnavailable) || out.Len() != 0 {
+		t.Errorf("SSE event during required outage: %v, %s", err, &out)
+	}
 }
 
 func TestNativeCapacityRefusesMCPBridgesBeforeUpstream(t *testing.T) {
@@ -527,6 +703,35 @@ func TestNativeCapacityRefusesMCPBridgesBeforeUpstream(t *testing.T) {
 		t.Fatalf("refused bridges reached upstream %d times", hits.Load())
 	}
 	verifyMCPNativeClose(t, e, dir)
+}
+
+func TestNativeAdmissionDenialClientText(t *testing.T) {
+	const (
+		storagePath = "/var/lib/example/receipts/native.jsonl"
+		generic     = "pipelock: receipt emission failed"
+	)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"registration", errMCPOutcomeRegistration, errMCPOutcomeRegistration.Error()},
+		{"invalid lease", ael.ErrInvalidLease, ael.ErrInvalidLease.Error()},
+		{"capacity", ael.ErrCapacity, ael.ErrCapacity.Error()},
+		{"unavailable writer", ael.ErrUnavailable, generic},
+		{"unknown error", errors.New("storage failure"), generic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("opening %s: %w", storagePath, tc.err)
+			denial := nativeAdmissionDenial([]byte("1"), err)
+			if denial.ErrorMessage != tc.want {
+				t.Errorf("client message = %q, want %q", denial.ErrorMessage, tc.want)
+			}
+			if reply := blockRequestResponse(denial); bytes.Contains(reply, []byte(storagePath)) {
+				t.Errorf("storage path in client response: %s", reply)
+			}
+		})
+	}
 }
 
 func TestNativeCapacityTrackedRequestsKeepTheirOwnReservation(t *testing.T) {
@@ -945,4 +1150,212 @@ func assertNativeMCPOutcome(t *testing.T, e *receipt.Emitter, dir, want string) 
 // sandboxTestCommand builds the fixed shell command these tests run under the sandbox.
 func sandboxTestCommand(ctx context.Context, args []string) *exec.Cmd {
 	return exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec // fixed test command
+}
+
+func TestNativeCapacitySSEPostPreservesAdmittedReply(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listener bool
+		waived   bool
+		action   string
+	}{
+		{name: "bridge/leased", action: config.ActionWarn},
+		{name: "bridge/waived", waived: true, action: config.ActionWarn},
+		{name: "bridge/blocked", action: config.ActionBlock},
+		{name: "bridge/no_reply"},
+		{name: "bridge/waived_no_reply", waived: true},
+		{name: "listener/leased", listener: true, action: config.ActionWarn},
+		{name: "listener/waived", listener: true, waived: true, action: config.ActionWarn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emitter, dir := newNativeMCPEmitter(t, 2*nativeMCPRequestRecords)
+			capacity := emitter.NativeCapacity()
+			sibling, _ := newNativeMCPEmitterWithCapacity(t, capacity)
+			if tc.waived {
+				if err := emitter.AbortNativeAEL(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			const finding = "fixture reply finding"
+			const late = "late fixture notification"
+			reply := makeResponse(1, finding)
+			notification := makeNotification("notifications/message", map[string]string{"data": late})
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Action = firstNonEmpty(tc.action, config.ActionWarn)
+			cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: finding, Regex: finding}}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			obs := &mcpResponseCaptureObserver{got: make(chan capture.ResponseVerdictRecord, 4)}
+
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(8*time.Second))
+			defer cancel()
+			stopped := make(chan time.Time, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				request, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != http.MethodPost || string(request) != cleanToolsCallRequest {
+					t.Errorf("upstream request = %s %q, %v", r.Method, request, err)
+					return
+				}
+				stopped <- time.Now()
+				if _, err := sibling.ReserveNativeRecords(3 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
+					t.Errorf("sibling reservation = %v, want capacity stop", err)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", notification)
+				if tc.action != "" {
+					// The reply can finish. The following notification must end the stream promptly.
+					_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", reply, notification)
+				}
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Error(err)
+					return
+				}
+				<-r.Context().Done()
+			}))
+			t.Cleanup(upstream.Close)
+
+			grace := time.Minute
+			if tc.action == "" {
+				grace = time.Second
+			}
+			opts := MCPProxyOpts{
+				Scanner: sc, CaptureObs: obs, ReceiptEmitter: emitter, RequireReceipts: !tc.waived,
+				ListenerShutdownTimeout: grace,
+			}
+			var output string
+			if tc.listener {
+				baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/", strings.NewReader(cleanToolsCallRequest))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				resp, err := upstream.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					t.Fatalf("listener response = %d %q, %v", resp.StatusCode, body, readErr)
+				}
+				output = string(body)
+			} else {
+				var out bytes.Buffer
+				err := RunHTTPProxy(ctx, strings.NewReader(cleanToolsCallRequest), &out, io.Discard, upstream.URL, nil, opts)
+				if !errors.Is(err, ael.ErrCapacity) {
+					t.Fatalf("bridge result = %v, output=%q", err, out.String())
+				}
+				output = out.String()
+			}
+			if ctx.Err() != nil {
+				t.Fatal("POST did not end before the test deadline")
+			}
+			select {
+			case <-capacity.Drained():
+			case <-ctx.Done():
+				t.Fatal("native admissions did not drain")
+			}
+			if strings.Contains(output, late) {
+				t.Fatalf("refused notification reached the client: %q", output)
+			}
+			switch tc.action {
+			case "":
+				if elapsed := time.Since(<-stopped); output != "" || elapsed < grace {
+					t.Fatalf("missing reply returned before capacity grace: elapsed=%v output=%q", elapsed, output)
+				}
+			case config.ActionWarn:
+				if !strings.Contains(output, reply) {
+					t.Fatalf("admitted reply did not reach the client: %q", output)
+				}
+			case config.ActionBlock:
+				if strings.Contains(output, finding) || !strings.Contains(output, `"id":1`) || !strings.Contains(output, `"error"`) {
+					t.Fatalf("response finding did not produce a correlated denial: %q", output)
+				}
+			}
+			if tc.action != "" {
+				select {
+				case verdict := <-obs.got:
+					if verdict.EffectiveAction != tc.action || len(verdict.RawFindings) != 1 || verdict.RawFindings[0].PatternName != finding {
+						t.Fatalf("response scan verdict = %+v", verdict)
+					}
+				default:
+					t.Fatal("admitted reply did not reach the response scanner")
+				}
+			}
+			if !tc.waived {
+				verifyMCPNativeClose(t, emitter, dir)
+				assertNativeSSEPostOutcome(t, emitter, dir, tc.action)
+			}
+		})
+	}
+}
+
+func assertNativeSSEPostOutcome(t *testing.T, emitter *receipt.Emitter, dir, action string) {
+	t.Helper()
+	entries, err := recorder.QuerySession(dir, emitter.Session(), &recorder.QueryFilter{Type: "action_receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var intentID string
+	var decisions []receipt.ActionRecord
+	for _, entry := range entries.Entries {
+		signed, err := receipt.Unmarshal(entry.RawDetail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := signed.ActionRecord
+		switch record.DecisionPhase {
+		case receipt.DecisionPhaseIntent:
+			intentID = record.ActionID
+		case receipt.DecisionPhaseOutcome:
+			decisions = append(decisions, record)
+		}
+	}
+	reason := "mcp_response_scan"
+	if action == "" {
+		reason = nativeCapacityReason
+	}
+	var outcomes int
+	for _, record := range decisions {
+		if record.ActionID == intentID {
+			outcomes++
+			if !strings.Contains(record.Pattern, "reason="+reason) {
+				t.Errorf("POST outcome = %q, want reason %s", record.Pattern, reason)
+			}
+		}
+	}
+	if intentID == "" || outcomes != 1 {
+		t.Fatalf("POST intent = %q, correlated outcomes = %d", intentID, outcomes)
+	}
+}
+
+func TestNativeSSEPOSTPendingRegistration(t *testing.T) {
+	tracker := NewRequestTracker()
+	id := []byte("1")
+	outcome := TrackedRequestOutcome{}
+	registration := tracker.trackOutcome(id, outcome)
+	opts := (MCPProxyOpts{}).withNativePOSTStream(tracker, id, registration)
+	if !opts.nativeSSEPending() {
+		t.Fatal("the POST's own registration is pending")
+	}
+
+	duplicate := (MCPProxyOpts{}).withNativePOSTStream(tracker, id, tracker.trackOutcome(id, outcome))
+	if duplicate.nativeSSEPending() {
+		t.Fatal("a duplicate POST borrowed the original POST's registration")
+	}
+	tracker.TrackOutcome([]byte("2"), outcome)
+	tracker.Consume(id)
+	if opts.nativeSSEPending() {
+		t.Fatal("an unrelated pending request kept the answered POST open")
+	}
+	tracker.TrackOutcome(id, outcome)
+	if opts.nativeSSEPending() {
+		t.Fatal("a later request reused the answered POST's ID")
+	}
 }

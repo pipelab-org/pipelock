@@ -28,7 +28,7 @@ func TestHTTPListenerCapacitySettlesAlreadyOpenSSE(t *testing.T) {
 	for _, tc := range []struct {
 		name       string
 		sendResult bool
-	}{{"before first event", false}, {"after admitted result", true}} {
+	}{{"no reply before grace", false}, {"after admitted result", true}} {
 		t.Run(tc.name, func(t *testing.T) {
 			e, dir := newNativeMCPEmitter(t, nativeMCPRequestRecords+nativeMCPEventRecords+4)
 			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(4*time.Second))
@@ -71,7 +71,8 @@ func TestHTTPListenerCapacitySettlesAlreadyOpenSSE(t *testing.T) {
 			}))
 			defer upstream.Close()
 
-			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: e, RequireReceipts: true, ListenerShutdownTimeout: 2 * time.Second}
+			const grace = time.Second
+			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: e, RequireReceipts: true, ListenerShutdownTimeout: grace}
 			baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
 			req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/", strings.NewReader(cleanToolsCallRequest))
 			if err != nil {
@@ -115,6 +116,7 @@ func TestHTTPListenerCapacitySettlesAlreadyOpenSSE(t *testing.T) {
 					t.Fatal("client did not receive the admitted SSE result")
 				}
 			}
+			stopStarted := time.Now()
 			if _, err := e.ReserveNativeRecords(2 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
 				t.Fatalf("stop = %v, want %v", err, ael.ErrCapacity)
 			}
@@ -141,8 +143,13 @@ func TestHTTPListenerCapacitySettlesAlreadyOpenSSE(t *testing.T) {
 					t.Fatal(got.closeErr)
 				}
 				if !tc.sendResult {
-					if got.readErr != nil || got.status != http.StatusServiceUnavailable || got.body != ael.ErrCapacity.Error()+"\n" {
-						t.Fatalf("pre-SSE refusal = %d %q, %v", got.status, got.body, got.readErr)
+					if elapsed := time.Since(stopStarted); elapsed < grace {
+						t.Fatalf("listener ended before capacity grace: %v", elapsed)
+					}
+					// Grace also expires the downstream socket, so a 503 can race the close.
+					if !errors.Is(got.readErr, io.EOF) &&
+						(got.readErr != nil || got.status != http.StatusServiceUnavailable || got.body != ael.ErrCapacity.Error()+"\n") {
+						t.Fatalf("pre-SSE cutoff = %d %q, %v", got.status, got.body, got.readErr)
 					}
 				} else if !errors.Is(got.readErr, io.ErrUnexpectedEOF) || strings.Contains(got.body, "late fixture") {
 					t.Fatalf("post-result cutoff = %q, %v", got.body, got.readErr)

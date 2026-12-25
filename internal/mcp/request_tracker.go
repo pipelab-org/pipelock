@@ -279,6 +279,18 @@ func (t *RequestTracker) claimRejectedOutcome(id json.RawMessage, expected *requ
 	return request.outcome, true
 }
 
+// hasPendingRegistration reports whether this send still owns its reply.
+func (t *RequestTracker) hasPendingRegistration(id json.RawMessage, registration *requestRegistration) bool {
+	if t == nil || registration == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req, ok := t.pending[canonicalID(id)]
+	return ok && req.registration == registration &&
+		(req.outcome.readyToCorrelate == nil || req.outcome.readyToCorrelate.Load())
+}
+
 // takeOwnedOutcome transfers only the registration created for this intent.
 func (t *RequestTracker) takeOwnedOutcome(id json.RawMessage, registration *requestRegistration) (TrackedRequestOutcome, bool) {
 	if t == nil || registration == nil {
