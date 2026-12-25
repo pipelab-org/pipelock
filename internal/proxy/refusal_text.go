@@ -7,6 +7,7 @@ import (
 	"slices"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -19,15 +20,17 @@ const (
 // refusalText is the body refusal a person reads in the response and the log.
 // The reason it starts from stays as it is on the receipt and in adaptive
 // scoring, which counts a repeated denial by that exact text.
-func (r BodyScanResult) refusalText(reason string) string {
-	return r.withAudienceExplanation(r.withScanFailure(r.nameWhatStopped(reason)))
+func (r BodyScanResult) refusalText(reason, hostname string, cfg *config.Config) string {
+	return r.withAudienceExplanation(r.withScanFailure(r.nameWhatStopped(reason, hostname, cfg)))
 }
 
-// nameWhatStopped separates patterns that only warn from the secrets a reason
-// lists. Calling a warn-only match a secret sends the reader after the wrong
-// value. Dropping it would lose its only log entry on some transports.
-func (r BodyScanResult) nameWhatStopped(reason string) string {
-	enforcing := dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), scanner.TextDLPMatch.IsInformational))
+// nameWhatStopped separates patterns that did not stop the request from the
+// secrets a reason lists. Calling a warn-only match a secret sends the reader
+// after the wrong value. Dropping it would lose its only log entry on some
+// transports. A configured warn is separated only when another match still
+// enforces; an escalated warning keeps naming its secret.
+func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Config) string {
+	enforcing := r.enforcingDLPNames(hostname, cfg)
 	warning := slices.DeleteFunc(dlpMatchNames(r.DLPMatches), func(name string) bool { return slices.Contains(enforcing, name) })
 	if len(warning) == 0 {
 		return reason
@@ -54,6 +57,31 @@ func (r BodyScanResult) nameWhatStopped(reason string) string {
 		return appendReasonNote(cause, note)
 	}
 	return reason
+}
+
+// enforcingDLPNames lists the patterns a reader should treat as what stopped
+// the request. Configured warn actions use the same decision as the block,
+// and only when at least one match still enforces. Otherwise a match counts
+// unless the scanner itself marked it informational.
+func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) []string {
+	if cfg != nil && slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
+		return r.matchEnforces(m, hostname, cfg)
+	}) {
+		return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), func(m scanner.TextDLPMatch) bool {
+			return !r.matchEnforces(m, hostname, cfg)
+		}))
+	}
+	return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), scanner.TextDLPMatch.IsInformational))
+}
+
+// matchEnforces reports whether this match's own policy stops the request.
+// Core patterns and inspection limits stay enforcing through the existing
+// hard-block and action decisions.
+func (r BodyScanResult) matchEnforces(m scanner.TextDLPMatch, hostname string, cfg *config.Config) bool {
+	one := r
+	one.DLPMatches = []scanner.TextDLPMatch{m}
+	return requestBodyDLPAction(one.DLPMatches, cfg.RequestBodyScanning.Action, cfg.RequestBodyScanning.PatternActions) == config.ActionBlock ||
+		shouldHardBlockBodyCriticalDLP(one, hostname, cfg)
 }
 
 // withScanFailure says when the scan itself also failed. A failed scan refuses

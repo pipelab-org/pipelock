@@ -52,7 +52,15 @@ func refusalConfig() *config.Config {
 // (for a WebSocket, which only gets a close code, the logged reason).
 func refuse(t *testing.T, surface, body string, rec *SessionState) string {
 	t.Helper()
+	return refuseTuned(t, surface, body, rec, nil)
+}
+
+func refuseTuned(t *testing.T, surface, body string, rec *SessionState, tune func(*config.Config)) string {
+	t.Helper()
 	cfg := refusalConfig()
+	if tune != nil {
+		tune(cfg)
+	}
 	cfg.AdaptiveEnforcement.Enabled = rec != nil
 	var log bytes.Buffer
 	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
@@ -136,15 +144,36 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 	for _, tt := range []struct {
 		name, body, want string
 		wantNot          []string
+		tune             func(*config.Config)
 	}{
-		{"secret", `{"key":"` + key + `","memo":"` + note + `"}`, "request body contains secret: AWS Access ID; warning only: " + refusalNote, nil},
-		{"phrase", `{"text":"orchard gate opens","memo":"` + note + `"}`, "request body contains prompt injection: " + refusalPhrase, []string{"contains secret"}},
-		{"unread file", `{"contentBytes":"` + unread + `","memo":"` + note + `"}`, "; warning only: " + refusalNote, []string{"contains secret"}},
-		{"phrase and failed scan", `{"text":"orchard gate opens","file":"` + oversized + `"}`, "prompt injection: " + refusalPhrase + "; request body scan failed: ", nil},
+		{"secret", `{"key":"` + key + `","memo":"` + note + `"}`, "request body contains secret: AWS Access ID; warning only: " + refusalNote, nil, nil},
+		{"phrase", `{"text":"orchard gate opens","memo":"` + note + `"}`, "request body contains prompt injection: " + refusalPhrase, []string{"contains secret"}, nil},
+		{"unread file", `{"contentBytes":"` + unread + `","memo":"` + note + `"}`, "; warning only: " + refusalNote, []string{"contains secret"}, nil},
+		{"phrase and failed scan", `{"text":"orchard gate opens","file":"` + oversized + `"}`, "prompt injection: " + refusalPhrase + "; request body scan failed: ", nil, nil},
+		{
+			"configured warn",
+			`{"key":"` + key + `","memo":"marker-4821"}`,
+			"request body contains secret: AWS Access ID; warning only: Team Marker",
+			[]string{"contains secret: Team Marker", "contains secret: AWS Access ID, Team Marker", "contains secret: Team Marker, AWS Access ID"},
+			func(cfg *config.Config) {
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+				cfg.RequestBodyScanning.PatternActions = map[string]string{"Team Marker": config.ActionWarn}
+			},
+		},
+		{
+			"default warn",
+			`{"key":"` + key + `","memo":"marker-4821"}`,
+			"request body contains secret: AWS Access ID; warning only: Team Marker",
+			[]string{"contains secret: Team Marker", "contains secret: AWS Access ID, Team Marker", "contains secret: Team Marker, AWS Access ID"},
+			func(cfg *config.Config) {
+				cfg.RequestBodyScanning.Action = config.ActionWarn
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Team Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+			},
+		},
 	} {
 		for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
 			t.Run(tt.name+"/"+surface, func(t *testing.T) {
-				refusal := refuse(t, surface, tt.body, nil)
+				refusal := refuseTuned(t, surface, tt.body, nil, tt.tune)
 				if surface == "reverse" {
 					// This path has its own shorter prefix.
 					refusal = strings.Replace(refusal, "DLP: ", bodySecretPrefix, 1)
@@ -218,7 +247,7 @@ func TestRefusalWordingHelpers(t *testing.T) {
 		{"note only", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, bodySecretPrefix + "Example Note", "warning only: Example Note"},
 		{"other reason", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else", "something else"},
 	} {
-		if got := tt.result.refusalText(tt.reason); got != tt.want {
+		if got := tt.result.refusalText(tt.reason, "", nil); got != tt.want {
 			t.Errorf("%s: text = %q, want %q", tt.name, got, tt.want)
 		}
 	}
@@ -237,6 +266,17 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	if got := (BodyScanResult{}).withScanFailure("found X"); got != "found X" {
 		t.Errorf("finished scan changed the reason: %q", got)
 	}
+	// Nothing here enforces, so an escalated warning still names the secret.
+	warnCfg := refusalConfig()
+	warnCfg.RequestBodyScanning.Action = config.ActionWarn
+	escalated := BodyScanResult{DLPMatches: []scanner.TextDLPMatch{
+		{PatternName: refusalNote, Warn: true},
+		{PatternName: "Custom Token", Severity: config.SeverityHigh},
+	}}
+	escalatedReason := bodySecretPrefix + refusalNote + ", Custom Token"
+	if got, want := escalated.refusalText(escalatedReason, "api.vendor.example", warnCfg), bodySecretPrefix+"Custom Token; warning only: "+refusalNote; got != want {
+		t.Errorf("escalated warning = %q, want %q", got, want)
+	}
 	noted := appendReasonNote(unread, "warning only: "+refusalNote)
 	if !scanner.IsUnreadBodyReason(noted) {
 		t.Errorf("warning hid the unread upload: %s", noted)
@@ -252,7 +292,7 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	}
 	// A configured name can hold the separator the notes use.
 	named := bodySecretPrefix + "Acme; Production, " + scanner.UninspectableEncodedContentPattern
-	for _, reason := range []string{named, named + "; warning only: " + refusalNote} {
+	for _, reason := range []string{named, named + "; warning only: " + refusalNote, named + "; " + scanner.IncompleteFileGovernedSuffix} {
 		if guidance, ok := scanner.GuidanceForResult(scanner.ScannerBodyDLP, reason); !ok || !guidance.Immutable {
 			t.Errorf("guidance for %q = %+v ok=%v", reason, guidance, ok)
 		}
