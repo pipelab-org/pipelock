@@ -16,6 +16,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -51,7 +52,7 @@ func TestResponseStripTransportInvariant(t *testing.T) {
 						t.Fatalf("refused response exposed upstream content: %s", body)
 					}
 				}
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.Internal = nil
 				cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 				cfg.ResponseScanning.Action = config.ActionStrip
@@ -167,7 +168,7 @@ func TestResponseStripFetchTitle(t *testing.T) {
 				_, _ = io.WriteString(w, `<html><head><title>`+tc.title+`</title></head><body><article><p>`+strings.Repeat("Ordinary reference content about gardening and plants. ", 30)+`</p></article></body></html>`)
 			}))
 			defer backend.Close()
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 			cfg.ResponseScanning.Action = config.ActionStrip

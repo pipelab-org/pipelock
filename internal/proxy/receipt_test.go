@@ -24,6 +24,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -1525,7 +1526,7 @@ func TestProxy_ReceiptEmission_PostFetchResponseScan(t *testing.T) {
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -1719,7 +1720,7 @@ func TestProxy_ReceiptEmission_PostFetchShieldOversize(t *testing.T) {
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.Patterns = nil
@@ -1962,7 +1963,7 @@ func TestProxy_ReceiptEmission_ForwardSizeExemptResponseScanBlock(t *testing.T) 
 		Actor:      "test",
 	})
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionBlock

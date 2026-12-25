@@ -18,6 +18,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -284,7 +285,7 @@ func TestNativeHeaderWarningsBoundSignedEvidence(t *testing.T) {
 	}
 	const pattern = "fixture advisory"
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/path", nil)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.RequestBodyScanning.Enabled = true
 	cfg.RequestBodyScanning.ScanHeaders = true

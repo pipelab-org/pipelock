@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // Expressions chosen independently of the optimizer's own fixtures. Each one
@@ -310,7 +311,7 @@ func TestResponseOptimizerScanDifferential(t *testing.T) {
 		seed, _ = strconv.ParseInt(raw, 10, 64)
 	}
 	rnd := rand.New(rand.NewSource(seed)) // #nosec G404 -- deterministic, reproducible differential corpus.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.ResponseScanning.Enabled = true

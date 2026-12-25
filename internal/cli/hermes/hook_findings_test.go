@@ -11,12 +11,13 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func TestHookCollectsFindings(t *testing.T) {
 	t.Parallel()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)

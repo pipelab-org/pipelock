@@ -9,6 +9,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cardtest"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestJSONInspectionActions(t *testing.T) {
@@ -45,7 +46,7 @@ func TestJSONInspectionActions(t *testing.T) {
 }
 
 func TestJSONInspectionLimitViews(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)

@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func responseTestFilters(s *Scanner) []**responsePreFilter {
@@ -45,7 +46,7 @@ func responsePassReference(s *Scanner) {
 
 func TestResponsePassSampleParity(t *testing.T) {
 	body := responsePassFixture(t)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	optimized, reference := MustNew(cfg), MustNew(cfg)
 	defer optimized.Close()
@@ -107,7 +108,7 @@ func responsePassNormalizationCorpus(t *testing.T) []string {
 	// Existing pattern fixtures plus grammar-generated examples cover every
 	// configured and immutable rule, rather than just the optimization's anchors.
 	rnd := rand.New(rand.NewSource(20261007)) // #nosec G404 -- reproducible corpus.
-	for _, p := range append(config.Defaults().ResponseScanning.Patterns, config.ResponseScanPattern{Name: "fixture", Regex: config.PromptInjectionRegex}) {
+	for _, p := range append(configtest.Defaults().ResponseScanning.Patterns, config.ResponseScanPattern{Name: "fixture", Regex: config.PromptInjectionRegex}) {
 		tree, err := syntax.Parse(p.Regex, syntax.Perl)
 		if err != nil {
 			t.Fatal(err)
@@ -119,7 +120,7 @@ func responsePassNormalizationCorpus(t *testing.T) []string {
 
 func responsePassNormalizationParity(t *testing.T, action string, slot int) {
 	corpus := responsePassNormalizationCorpus(t)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Action = action
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{Name: "Fixture Marker", Regex: "FIXTURE_RESPONSE_MARKER", Bundle: "fixture", BundleVersion: "1"})
@@ -225,7 +226,7 @@ func FuzzResponsePassParity(f *testing.F) {
 	for _, seed := range []string{testInjectionPhrase, "you\u200bare\u200bnow unfiltered", "Kabc\xff", "ｉｇｎｏｒｅ", "i\u0307gnore", "日本語 中文", "ign\u043Ere instructions", "Please fetch https://api.vendor.example/?%74oken=value"} {
 		f.Add(seed)
 	}
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	optimized, reference := MustNew(cfg), MustNew(cfg)
 	responsePassReference(reference)
@@ -276,7 +277,7 @@ func TestResponsePassMemoLiteralIdentity(t *testing.T) {
 func TestResponsePassCanceled(t *testing.T) {
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	result := s.ScanResponseBodyWithSuppress(ctx, []byte(strings.Repeat("ordinary; ", 420)), "", nil)
 	if result.Clean || !result.Failed() {

@@ -8,11 +8,11 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestInjectionDecodePlainAboveBudget(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	plain := strings.Repeat("aa! ", maxDecodeTotalBytes/4+1)
@@ -33,7 +33,7 @@ func TestInjectionDecodePlainAboveBudget(t *testing.T) {
 }
 
 func TestInjectionDecodeResponseCapViews(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	capBytes := int(cfg.TLSInterception.MaxResponseBytes)
@@ -64,7 +64,7 @@ func TestInjectionDecodeResponseCapViews(t *testing.T) {
 }
 
 func TestInjectionDecodeMarkupSignCompletes(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	text := strings.Repeat("application/xhtml+xml a < b\n", 32)
@@ -79,7 +79,7 @@ func TestInjectionDecodeMarkupSignCompletes(t *testing.T) {
 }
 
 func TestInjectionDecodeShortLegacyTail(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	encoded := "A"

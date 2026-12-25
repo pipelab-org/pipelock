@@ -14,6 +14,7 @@ import (
 	"golang.org/x/text/unicode/norm"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -240,7 +241,7 @@ func TestKoreanInjectionRecomposes(t *testing.T) {
 
 func newEncodedCredentialScanner(t *testing.T, emptyPatterns bool) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	cfg.FetchProxy.Monitoring.MaxURLLength = 4096
@@ -443,7 +444,7 @@ func TestEntityEscapedThenEncodedKey(t *testing.T) {
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			tc.mutate(cfg)
 			s := MustNew(cfg)

@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -193,7 +194,7 @@ func TestResponsePreFilter_BareTopLevelAlternationCannotSkipBranch(t *testing.T)
 }
 
 func TestScanResponse_CustomBareTopLevelAlternationCannotSkipBranch(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{
 		{Name: "custom alternation", Regex: `(?i)foo-secret-\w+|bar-secret-\w+`},
@@ -214,7 +215,7 @@ func TestScanResponse_CustomBareTopLevelAlternationCannotSkipBranch(t *testing.T
 }
 
 func TestResponsePreFilter_DefaultPatternsRemainGated(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 
 	groups := []struct {
@@ -258,7 +259,7 @@ func TestResponsePreFilter_PatternsToCheckAreDeterministicAndUnique(t *testing.T
 }
 
 func TestExtractResponseKeywords_PropertyOnRealPatterns(t *testing.T) {
-	s, err := New(config.Defaults())
+	s, err := New(configtest.Defaults())
 	if err != nil {
 		t.Fatalf("new scanner: %v", err)
 	}
@@ -433,7 +434,7 @@ func TestResponsePatternCanMatch_DoesNotCoupleToPatternName(t *testing.T) {
 }
 
 func TestResponsePatternRequiredLiterals_AttachedOnlyToCanonicalRegex(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := MustNew(cfg)
@@ -453,7 +454,7 @@ func TestResponsePatternRequiredLiterals_AttachedOnlyToCanonicalRegex(t *testing
 		t.Fatalf("canonical required literals = %v, want [http:// https://]", got)
 	}
 
-	replacementCfg := config.Defaults()
+	replacementCfg := configtest.Defaults()
 	replacementCfg.Internal = nil
 	replacementCfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	replacementCfg.ResponseScanning.Patterns = []config.ResponseScanPattern{
@@ -501,7 +502,7 @@ func TestMarkdownLinkCredentialExfilRegexRequiresHTTPURL(t *testing.T) {
 }
 
 func TestMarkdownLinkCredentialExfilVariantsRequireHTTPURL(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	s := MustNew(cfg)
@@ -582,7 +583,7 @@ func requireCompiledResponsePattern(t *testing.T, patterns []*compiledPattern, n
 
 func TestPerPassPreFilterConstruction(t *testing.T) {
 	// Verify that opt-space and vowel-fold pre-filters are built independently.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Enabled = true

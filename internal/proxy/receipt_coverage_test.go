@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -2291,6 +2292,7 @@ func TestReceiptCoverage_WSInjectionBlock_EmitsReceipt(t *testing.T) {
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupWSProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Enforce = ptrBool(true)
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionBlock
@@ -2531,6 +2533,7 @@ func TestReceiptCoverage_ForwardA2AResponseBlock_EmitsReceipt(t *testing.T) {
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupForwardProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Enforce = ptrBool(true)
 		cfg.A2AScanning.Enabled = true
 		cfg.A2AScanning.Action = config.ActionBlock
@@ -2753,6 +2756,7 @@ func TestReceiptCoverage_ForwardA2AStreamFinding_EmitsReceipt(t *testing.T) {
 
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupForwardProxyWithReceipts(t, rph, func(cfg *config.Config) {
+		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Enforce = ptrBool(true)
 		cfg.A2AScanning.Enabled = true
 		cfg.A2AScanning.Action = config.ActionBlock

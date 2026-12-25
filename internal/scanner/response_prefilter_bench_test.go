@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func BenchmarkResponseBodyBundles(b *testing.B) {
@@ -24,7 +24,7 @@ func BenchmarkResponseBodyBundles(b *testing.B) {
 			b.Fatal(err)
 		}
 		b.Run(name, func(b *testing.B) {
-			s := MustNew(config.Defaults())
+			s := MustNew(configtest.Defaults())
 			defer s.Close()
 			b.ResetTimer()
 			for i := range b.N {
@@ -49,7 +49,7 @@ func BenchmarkResponseBodyEchartsRepeat(b *testing.B) {
 	if err != nil {
 		b.Fatal(err)
 	}
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	if result := s.ScanResponseBodyWithSuppress(context.Background(), body, "", nil); !result.Clean {
 		b.Fatal("fixture should be clean")

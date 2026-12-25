@@ -22,6 +22,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -58,7 +59,7 @@ func TestStreamInjectionAdjacency(t *testing.T) {
 		for _, action := range []string{config.ActionBlock, config.ActionWarn} {
 			for _, kind := range []string{"websocket", "sse"} {
 				t.Run(kind+"/"+action+"/"+tc.name, func(t *testing.T) {
-					cfg := config.Defaults()
+					cfg := configtest.Defaults()
 					cfg.Internal = nil
 					cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 					cfg.APIAllowlist = nil

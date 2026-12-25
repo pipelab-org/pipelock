@@ -12,12 +12,13 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func neutralSSEScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)

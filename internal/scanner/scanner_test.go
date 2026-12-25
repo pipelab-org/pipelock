@@ -26,6 +26,7 @@ import (
 	"unsafe"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 const (
@@ -7524,7 +7525,7 @@ func TestNewConcurrentResponseFilters(t *testing.T) {
 	var builds sync.WaitGroup
 	for _, word := range []string{"silver", "copper"} {
 		builds.Go(func() {
-			cfg := testConfig()
+			cfg := configtest.EnableBuiltInLanguageRules(testConfig())
 			cfg.ResponseScanning.Enabled = true
 			cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "color", Regex: word + `\s+signal`}}
 			sc, err := New(cfg)

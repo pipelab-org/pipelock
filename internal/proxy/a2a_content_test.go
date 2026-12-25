@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestProxyA2AContentEveryFieldAndKey(t *testing.T) {
@@ -22,7 +23,7 @@ func TestProxyA2AContentEveryFieldAndKey(t *testing.T) {
 						name, text = "benign", "hello from a peer"
 					}
 					t.Run(surface+"/"+direction+"/"+field+"/"+name, func(t *testing.T) {
-						cfg := config.Defaults()
+						cfg := configtest.Defaults()
 						cfg.Internal = nil
 						cfg.A2AScanning.Enabled = true
 						cfg.A2AScanning.Action = config.ActionBlock

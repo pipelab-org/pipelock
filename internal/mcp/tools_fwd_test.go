@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -574,7 +575,7 @@ func TestForwardScanned_ToolsListWarnWriteFailureDoesNotAlterExistingBaseline(t 
 func TestForwardScanned_ToolsListBlockedWithoutToolScanning(t *testing.T) {
 	// Complementary test: without tool scanning enabled, the general scanner
 	// blocks the same tools/list response that the above test forwards.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Enabled = true

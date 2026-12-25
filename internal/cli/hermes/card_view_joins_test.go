@@ -9,13 +9,14 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func TestCardViewsKeepHookNonCardJoins(t *testing.T) {
 	secret := "zQ8xR4kP" + "2mN7wL9vT3jH"
 	t.Setenv("PIPELOCK_JOIN_TEST_SECRET", secret)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = true
 	cfg.ResponseScanning.Action = config.ActionBlock

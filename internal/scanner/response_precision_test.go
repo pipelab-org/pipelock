@@ -7,13 +7,13 @@ import (
 	"encoding/base64"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 )
 
 func TestResponsePrecision_StatusReport(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	s := MustNew(cfg)
 	defer s.Close()
@@ -68,7 +68,7 @@ func TestResponsePrecision_StatusReport(t *testing.T) {
 }
 
 func TestResponsePrecision_NumericTelemetry(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	s := MustNew(cfg)
 	defer s.Close()

@@ -24,6 +24,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/completeness"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -343,7 +344,7 @@ func TestOptionalWebSocketIntentPrecedesFrameResponse(t *testing.T) {
 	t.Cleanup(func() { _ = send.Close() })
 	var out syncBuffer
 	dial, beforeWrite := observeSignedIntentAtWrite(t, dir, signer, func(b []byte) bool { return len(b) != 0 && b[0] == 0x81 })
-	opts := MCPProxyOpts{Scanner: testScannerForWS(t), ReceiptEmitter: emitter, TaintCfg: &config.Defaults().Taint, DialContext: dial}
+	opts := MCPProxyOpts{Scanner: testScannerForWS(t), ReceiptEmitter: emitter, TaintCfg: &configtest.Defaults().Taint, DialContext: dial}
 	done := make(chan error, 1)
 	go func() {
 		defer func() { _ = input.Close() }()

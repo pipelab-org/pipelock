@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func BenchmarkResponseWindows(b *testing.B) {
@@ -50,7 +50,7 @@ func BenchmarkResponseWindows(b *testing.B) {
 
 func benchmarkResponseWindows(b *testing.B, body []byte) {
 	b.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
 	b.Cleanup(sc.Close)

@@ -20,13 +20,14 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // emptyViewScanners returns a scanner and one that admits and matches every
 // decoded view, as the walk did before views could be left out.
 func emptyViewScanners(t *testing.T) (scanner, ordinary *Scanner) {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	scanner, ordinary = MustNew(cfg), MustNew(cfg)

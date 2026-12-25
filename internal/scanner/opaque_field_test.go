@@ -13,7 +13,7 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func opaqueFieldNoise(n int) string {
@@ -26,7 +26,7 @@ func opaqueFieldNoise(n int) string {
 
 func opaqueFieldScanner(t *testing.T) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)

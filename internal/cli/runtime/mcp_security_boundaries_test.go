@@ -33,6 +33,8 @@ func TestMCPScanCmdRestoresRequiredScanningAndFailsOnInjection(t *testing.T) {
 
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 	configYAML := `mode: balanced
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: false
   action: block

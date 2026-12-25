@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -38,7 +39,7 @@ func strictScanner(t *testing.T) (*config.Config, *scanner.Scanner) {
 		t.Fatal(err)
 	}
 	cfg.Internal = nil
-	sc := scanner.MustNew(cfg)
+	sc := scanner.MustNew(configtest.EnableBuiltInLanguageRules(cfg))
 	t.Cleanup(sc.Close)
 	return cfg, sc
 }
@@ -238,7 +239,7 @@ func TestUpstreamMCPContentDoesNotEscalateSession(t *testing.T) {
 	})
 
 	t.Run("stripped response", func(t *testing.T) {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.Internal = nil
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionStrip

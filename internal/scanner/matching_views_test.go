@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestMatchingViewWhitespacePositions(t *testing.T) {
@@ -120,7 +121,7 @@ func TestMatchingViewHitBudget(t *testing.T) {
 }
 
 func TestMatchingViewDLPParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns,
@@ -244,7 +245,7 @@ func TestMatchingViewSegmentWalkParity(t *testing.T) {
 }
 
 func TestMatchingViewResponseParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = true
 	custom := []config.ResponseScanPattern{
@@ -358,7 +359,7 @@ func FuzzMatchingViewDeltaParity(f *testing.F) {
 }
 
 func TestMatchingViewDecodedResponseParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns,

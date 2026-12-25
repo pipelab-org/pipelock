@@ -18,6 +18,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -126,7 +127,7 @@ func TestReverseCEEFragmentReassemblesAcrossRequests(t *testing.T) {
 // --- Control 3: taint observed on a response affects a later request ----------
 
 func TestReverseWordingResponseBlockDoesNotLatchTaint(t *testing.T) {
-	cfg := reverseParityBaseConfig(t)
+	cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 	cfg.ResponseScanning.Action = config.ActionBlock
 	cfg.CrossRequestDetection.Enabled = false // isolate the taint control
 	if !cfg.Taint.Enabled {
@@ -262,7 +263,7 @@ func TestReverseSSEWordingWarningDoesNotLatchTaint(t *testing.T) {
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := reverseParityBaseConfig(t)
+			cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 			cfg.CrossRequestDetection.Enabled = false // isolate the taint control
 			if !cfg.Taint.Enabled {
 				t.Fatal("precondition: taint must be enabled by default")

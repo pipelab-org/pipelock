@@ -8,11 +8,11 @@ import (
 	"testing"
 	"unicode/utf8"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestStreamDynamicWidthParity(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	prepared := 0
 	for _, pf := range []*responsePreFilter{sc.core.responsePreFilter, sc.responsePreFilter, sc.responseOptSpacePreFilter, sc.responseVowelFoldPreFilter} {

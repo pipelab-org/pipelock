@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 var responseDeltaExpressions = []string{
@@ -110,7 +111,7 @@ func TestResponseDeltaMatchParity(t *testing.T) {
 func TestResponseDeltaWalkParity(t *testing.T) {
 	const fixtureName = "Fixture Marker"
 	const target = "https://docs.vendor.example/fixture"
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
@@ -228,7 +229,7 @@ func TestResponseDeltaQueueRoundTrip(t *testing.T) {
 
 func TestResponseDeltaSampleParity(t *testing.T) {
 	body := responsePassFixture(t)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	sc, full := MustNew(cfg), MustNew(cfg)
 	t.Cleanup(sc.Close)
