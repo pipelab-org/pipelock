@@ -532,6 +532,8 @@ func auditRemediation(category string) string {
 		return "Add DLP patterns or enable env leak scanning with `dlp: {scan_env: true}`."
 	case "Response Scanning":
 		return "Enable response scanning with `response_scanning: {enabled: true, action: block}`."
+	case audit.CategoryPhraseCheck:
+		return "Optional. Set `prompt_injection_detection: {enabled: true}` to run the built-in phrase check, or leave it off."
 	case "MCP Tool Scanning":
 		return "Enable MCP tool scanning with `mcp_tool_scanning: {enabled: true, action: block}`."
 	case "MCP Tool Policy":
