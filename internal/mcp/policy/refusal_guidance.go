@@ -3,7 +3,11 @@
 
 package policy
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
 
 const (
 	agentControlFileWriteRule = "Agent Control File Write"
@@ -18,6 +22,16 @@ var refusalGuidance = map[string]string{
 		"Tell the user the exact change you need and ask them to make it.",
 	destructiveFileDeleteRule: "Recursive and forced deletes can't be undone. " +
 		"Delete named files without -r or -f, or ask the user to run this command.",
+}
+
+// RefusalGuidance returns the reason and next step for the rules that decided a
+// refusal, or "". A rule that only warned did not refuse the call, so its advice
+// would point at the wrong thing.
+func (v Verdict) RefusalGuidance() string {
+	if v.Action != config.ActionBlock && v.Action != config.ActionAsk {
+		return ""
+	}
+	return RefusalGuidance(v.DecidingRules)
 }
 
 // RefusalGuidance returns the reason and next step for each rule in rules that

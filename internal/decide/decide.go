@@ -111,6 +111,9 @@ type Evidence struct {
 	core bool
 	// inspectionIncomplete marks a scan refusal rather than a completed finding.
 	inspectionIncomplete bool
+	// decidingRule marks a policy rule whose own action is the policy verdict,
+	// so advice in the refusal comes from the rule that refused.
+	decidingRule bool
 }
 
 // Decision is the result of evaluating an Action.
@@ -565,7 +568,7 @@ func buildDecision(cfg *config.Config, evidence []Evidence) Decision {
 func refusalGuidance(deciding []Evidence) string {
 	var rules []string
 	for _, e := range deciding {
-		if e.Scanner == scanner.DecidePolicyLabel {
+		if e.Scanner == scanner.DecidePolicyLabel && e.decidingRule {
 			rules = append(rules, e.Pattern)
 		}
 	}
@@ -726,6 +729,8 @@ func evidenceFromPolicy(verdict policy.Verdict) []Evidence {
 			Severity: sev,
 			Detail:   detail,
 			Action:   action,
+
+			decidingRule: slices.Contains(verdict.DecidingRules, rule),
 		})
 	}
 	return ev

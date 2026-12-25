@@ -178,9 +178,9 @@ func isRequiredReceiptHandshakeNotification(method string, id json.RawMessage) b
 const errPolicyBlocked = "pipelock: request blocked by tool call policy"
 
 // policyBlockedMessage is errPolicyBlocked with the reason and next step for the
-// matched built-in rules that have one.
+// built-in rules that decided the refusal and have one.
 func policyBlockedMessage(verdict policy.Verdict) string {
-	if guidance := policy.RefusalGuidance(verdict.Rules); guidance != "" {
+	if guidance := verdict.RefusalGuidance(); guidance != "" {
 		return errPolicyBlocked + ". " + guidance
 	}
 	return errPolicyBlocked
