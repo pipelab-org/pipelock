@@ -2413,14 +2413,17 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate,
 	// holds. Test the parsed host: ToLower replaces bytes that aren't text.
 	if host := nestedParsed.Hostname(); c.recovered && !utf8.ValidString(host) && !strings.ContainsAny(host, ".:") {
 		name, ok := legacyHostName(host)
-		if !ok {
+		switch {
+		case ok:
+			port := nestedParsed.Port()
+			nestedHost, nestedParsed.Host = name, name
+			if port != "" {
+				nestedParsed.Host += ":" + port
+			}
+		case !strings.Contains(nestedHost, "xn--"):
 			return Result{Allowed: true}
 		}
-		port := nestedParsed.Port()
-		nestedHost, nestedParsed.Host = name, name
-		if port != "" {
-			nestedParsed.Host += ":" + port
-		}
+		// Bytes that spell an xn-- label are a name, even one that doesn't map.
 	}
 	if nestedHost == "" {
 		return Result{Allowed: true}

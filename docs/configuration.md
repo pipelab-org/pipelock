@@ -466,8 +466,8 @@ Pipelock ignores such a host only when it is a single word, with no dot or colon
 bytes don't map to a plain ASCII name when read as Windows-1252 and normalized the way a
 DNS lookup would. If they do, that name goes through the checks above. A letter such as `â`
 that would need a new `xn--` label doesn't count as plain ASCII. The exception doesn't cover
-a host that is text, has a dot, or is an IPv6 address, or a value that was spelled out or
-decoded with its own scheme.
+a host that is text, has a dot, already has an `xn--` label, or is an IPv6 address, or a
+value that was spelled out or decoded with its own scheme.
 There is no cap on how many query components are examined; parsing and literal-IP
 checks need no I/O and are bounded by the URL length limit. Every nested DNS lookup a
 request needs shares one resolution budget equal to the single-lookup SSRF ceiling, and

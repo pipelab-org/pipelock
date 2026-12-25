@@ -604,48 +604,48 @@ func TestScan_NestedURLSchemeRelativeFollowsTheParser(t *testing.T) {
 func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 	t.Parallel()
 	b64 := func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
-	for _, tc := range []struct {
-		name, value string
-		wantAllowed bool
-	}{
+	const allowed, blocked, lookupFailed = "allowed", "blocked", "lookup failed"
+	for _, tc := range []struct{ name, value, want string }{
 		// IDs from load-test runs that were refused.
-		{"load test ID", "s1-r27c1c50e3ef65a2038644274e76138d1-w000000", true},
-		{"load test ID, next request", "s1-r27c1c50e3ef65a2038644274e76138d1-w000001", true},
-		{"earlier load test ID", "s1-r29a21ff03fc1c266b06305842f74c16e-w000000", true},
-		{"UUID", "2f2fe8aa-76d0-42ba-b43c-c42859d5edad", true},
-		{"stray bytes as host", b64("//\xe2X"), true},
-		{"stray bytes as host and port", b64("//\xe2X:80/a"), true},
+		{"load test ID", "s1-r27c1c50e3ef65a2038644274e76138d1-w000000", allowed},
+		{"load test ID, next request", "s1-r27c1c50e3ef65a2038644274e76138d1-w000001", allowed},
+		{"earlier load test ID", "s1-r29a21ff03fc1c266b06305842f74c16e-w000000", allowed},
+		{"UUID", "2f2fe8aa-76d0-42ba-b43c-c42859d5edad", allowed},
+		{"stray bytes as host", b64("//\xe2X"), allowed},
+		{"stray bytes as host and port", b64("//\xe2X:80/a"), allowed},
 
 		// A host that is text gets every check, whatever surrounds it.
-		{"internal name", b64("//localhost/a"), false},
-		{"unresolvable name", b64("//tmp/a"), false},
-		{"non-ASCII name", b64("//b\u00fccher.vendor.example/a"), false},
-		{"private literal", b64("//10.0.0.12/a"), false},
-		{"metadata literal", b64("//169.254.169.254/latest/"), false},
-		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), false},
-		{"stray bytes in the query", b64("//localhost/a?\xff"), false},
-		{"non-ASCII name, stray bytes in the path", b64("//b\u00fccher/\xff"), false},
+		{"internal name", b64("//localhost/a"), blocked},
+		{"unresolvable name", b64("//tmp/a"), lookupFailed},
+		{"non-ASCII name", b64("//b\u00fccher.vendor.example/a"), lookupFailed},
+		{"private literal", b64("//10.0.0.12/a"), blocked},
+		{"metadata literal", b64("//169.254.169.254/latest/"), blocked},
+		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), blocked},
+		{"stray bytes in the query", b64("//localhost/a?\xff"), blocked},
+		{"non-ASCII name, stray bytes in the path", b64("//b\u00fccher/\xff"), lookupFailed},
 		// The exception covers only a bare "//" that decoding produced, not a URL
 		// that is spelled out or decoded with its scheme.
-		{"spelled out with a scheme", "https://%E2X/a", false},
-		{"spelled out without a scheme", "//%E2X/a", false},
-		{"decoded with a scheme", b64("https://\xe2X/a"), false},
-		{"decoded with escapes", b64("//%E2X/a"), false},
+		{"spelled out with a scheme", "https://%E2X/a", lookupFailed},
+		{"spelled out without a scheme", "//%E2X/a", lookupFailed},
+		{"decoded with a scheme", b64("https://\xe2X/a"), lookupFailed},
+		{"decoded with escapes", b64("//%E2X/a"), lookupFailed},
 
 		// The zone doesn't change the address, and software that assumes
 		// Windows-1252 reads some of these bytes as part of a plain name.
-		{"IPv6 loopback, stray bytes in the zone", b64("//[::1%25\xff]/"), false},
-		{"mapped metadata address, stray bytes in the zone", b64("//[::ffff:169.254.169.254%25\xff]/"), false},
-		{"superscript digit in the metadata address", hex.EncodeToString([]byte("//\xb969.254.169.254/")), false},
-		{"superscript digit in a private address with a port", hex.EncodeToString([]byte("//\xb90.0.0.12:8500/")), false},
-		{"ordinal indicator in localhost", b64("//l\xbacalhost/"), false},
-		{"soft hyphen in localhost", b64("//local\xadhost/"), false},
-		{"name in Windows-1252", b64("//b\xfccher.vendor.example/"), false},
-		{"stray byte after a dotted name", b64("//db.vendor.example\xff/"), false},
-		{"international name and a soft hyphen", b64("//xn--bcher-kva\xad/"), false},
-		{"name with two hyphens and a soft hyphen", b64("//db--one\xad/"), false},
-		{"superscript digit in a decimal address", hex.EncodeToString([]byte("//2\xb930706433/")), false},
-		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), false},
+		{"IPv6 loopback, stray bytes in the zone", b64("//[::1%25\xff]/"), blocked},
+		{"mapped metadata address, stray bytes in the zone", b64("//[::ffff:169.254.169.254%25\xff]/"), blocked},
+		{"superscript digit in the metadata address", hex.EncodeToString([]byte("//\xb969.254.169.254/")), lookupFailed},
+		{"superscript digit in a private address with a port", hex.EncodeToString([]byte("//\xb90.0.0.12:8500/")), lookupFailed},
+		{"ordinal indicator in localhost", b64("//l\xbacalhost/"), blocked},
+		{"soft hyphen in localhost", b64("//local\xadhost/"), blocked},
+		{"name in Windows-1252", b64("//b\xfccher.vendor.example/"), lookupFailed},
+		{"stray byte after a dotted name", b64("//db.vendor.example\xff/"), lookupFailed},
+		{"international name and a soft hyphen", b64("//xn--bcher-kva\xad/"), blocked},
+		{"international name that doesn't map", b64("//xn--bcher-kva\xff/"), lookupFailed},
+		{"uppercase international name that doesn't map", b64("//XN--BCHER-KVA\xff/"), lookupFailed},
+		{"name with two hyphens and a soft hyphen", b64("//db--one\xad/"), lookupFailed},
+		{"superscript digit in a decimal address", hex.EncodeToString([]byte("//2\xb930706433/")), blocked},
+		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), blocked},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
@@ -656,9 +656,16 @@ func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 			result := scanNestedWith(t, nestedURLSSRFConfig(), nestedURLOuterHost+"?u="+value, &countingResolver{hosts: map[string][]string{
 				"mirror.vendor.example": {"93.184.216.34"},
 				"localhost":             {"127.0.0.1"},
+				"xn--bcher-kva":         {"127.0.0.1"},
 			}})
-			if result.Allowed != tc.wantAllowed {
-				t.Fatalf("allowed = %v, want %v (scanner %s, reason %q)", result.Allowed, tc.wantAllowed, result.Scanner, result.Reason)
+			got := blocked
+			if result.Allowed {
+				got = allowed
+			} else if result.Class == ClassInfrastructureError {
+				got = lookupFailed
+			}
+			if got != tc.want {
+				t.Fatalf("got %s, want %s (scanner %s, reason %q)", got, tc.want, result.Scanner, result.Reason)
 			}
 		})
 	}
