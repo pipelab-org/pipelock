@@ -9,6 +9,7 @@ import (
 	"crypto/ed25519"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
@@ -103,6 +104,66 @@ func TestVerifyPredecessorAELRefusesOversizedSealedRun(t *testing.T) {
 	}
 	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, ael.ErrStreamTooLarge) {
 		t.Fatalf("oversized predecessor = %v, want %v", err, ael.ErrStreamTooLarge)
+	}
+}
+
+// walkStopped walks one stopped session of dir.
+func walkStopped(dir string) recorder.SessionHistoryWalk {
+	return func(session string, consume func(recorder.Entry) error) error {
+		return recorder.WalkSessionHistory(dir, session, consume)
+	}
+}
+
+// Every start re-verifies the stopped runs nobody continued yet. That work may
+// grow with those runs and, separately, with the files in the folder, but
+// never with their product: listing the folder once per run made a start take
+// seconds after a busy day. Allocations stand in for time so a loaded machine
+// cannot change the result.
+func TestVerifyPredecessorAELListsFolderOncePerStart(t *testing.T) {
+	_, key := generateTestKey(t)
+	cost := func(stopped, unrelated int) float64 {
+		dir := t.TempDir()
+		for range stopped {
+			rec := newTestRecorder(t, dir, key)
+			session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Built directly so no run links another: each stays unverified.
+			emitter := NewEmitter(EmitterConfig{Recorder: rec, PrivKey: key, Session: session})
+			emitter.linked = true
+			if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("fixture complete"), emitter.EmitTranscriptRoot(session), rec.Close()); err != nil {
+				t.Fatal(err)
+			}
+		}
+		for i := range unrelated {
+			name := fmt.Sprintf("evidence-other-%d-0.jsonl", i)
+			if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		verified := make(map[string]bool)
+		options := verification.Options{Progress: func(p verification.Progress) error {
+			if p.Kind == "native_ael" {
+				verified[p.Session] = true
+			}
+			return nil
+		}}
+		allocs := testing.AllocsPerRun(3, func() {
+			if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, options, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if len(verified) != stopped {
+			t.Fatalf("verified %d native runs, want all %d", len(verified), stopped)
+		}
+		return allocs
+	}
+	const unrelated = 150
+	one := cost(1, unrelated) - cost(1, 0)
+	many := cost(8, unrelated) - cost(8, 0)
+	if one <= 0 || many > 2*one {
+		t.Fatalf("%d unrelated files cost %.0f allocations with 1 stopped run and %.0f with 8; the folder is listed per run", unrelated, one, many)
 	}
 }
 
@@ -222,7 +283,7 @@ func TestVerifyPredecessorAELLostHeartbeat(t *testing.T) {
 	if err := os.Rename(filepath.Join(dir, "evidence-"+session+"-0.jsonl"), filepath.Join(dir, "evidence-"+other+"-0.jsonl")); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := missingReceipts(dir, other, verification.Options{}); err == nil || !strings.Contains(err.Error(), "recorder_session") {
+	if _, err := missingReceipts(other, walkStopped(dir)); err == nil || !strings.Contains(err.Error(), "recorder_session") {
 		t.Fatalf("wrong session: %v", err)
 	}
 }
@@ -313,7 +374,7 @@ func TestVerifyPredecessorAELRefusesRemovedReceipt(t *testing.T) {
 		t.Fatal(err)
 	}
 	rewriteReceipts(t, dir, session, func(e []recorder.Entry) []recorder.Entry { return append(e[:1:1], e[2:]...) })
-	if missing, err := missingReceipts(dir, session, verification.Options{}); err != nil || missing != 1 {
+	if missing, err := missingReceipts(session, walkStopped(dir)); err != nil || missing != 1 {
 		t.Fatalf("fixture gap = %d, %v", missing, err)
 	}
 	if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); !errors.Is(err, errReceiptRemoved) {
