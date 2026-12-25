@@ -147,22 +147,20 @@ func readOneReadable(raw string) (urls []string, next string, parsed bool, ok bo
 	return urls, next, parsed, true
 }
 
-// trimURLClosers drops the brace that ends ${BASE:-https://host}. A path may
-// follow the brace, but nothing else may, because the shell would join it to
-// the host. A backtick is not dropped here: it closes Markdown only when one
-// also stands immediately before the scheme, which this string does not show,
-// and anywhere else it starts a command substitution.
-// trimMarkdownCloser drops one trailing backtick when a backtick stands
-// immediately before the scheme in word. That pair wraps a Markdown link.
-// A trailing backtick with no opener starts a command substitution, so it
-// stays in the text and the shape is refused.
+// trimMarkdownCloser drops the backtick that closes a Markdown link, with any
+// sentence punctuation after it. It does so only when a backtick stands right
+// before the scheme in word. Any other backtick starts a command substitution,
+// so it stays in the text and the shape is refused.
 func trimMarkdownCloser(word string, start int, raw string) string {
 	if start <= 0 || start > len(word) || word[start-1] != '`' {
 		return raw
 	}
-	return strings.TrimSuffix(raw, "`")
+	return strings.TrimSuffix(strings.TrimRight(raw, ".,;:)"), "`")
 }
 
+// trimURLClosers drops the brace that ends ${BASE:-https://host}. A path may
+// follow the brace, but nothing else may, because the shell would join it to
+// the host.
 func trimURLClosers(host string) string {
 	if strings.Count(host, "}") == strings.Count(host, "{")+1 {
 		return strings.TrimSuffix(host, "}")

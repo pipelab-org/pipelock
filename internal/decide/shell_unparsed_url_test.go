@@ -51,6 +51,7 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`printf 'https://api.vendor.example/items/%s\n' 12`,
 		`sed -i 's|http://old.vendor.example|https://new.vendor.example|g' README.md`,
 		"git commit -m 'Use `https://api.vendor.example` as the base'",
+		"git commit -m 'Use `https://api.vendor.example`.'",
 		`echo '| docs | https://docs.vendor.example|' >> t.md`,
 		`echo "https://{tenant}.vendor.example/x"`,
 		`python3 -c "print(get('https://api.vendor.example').status)"`,
