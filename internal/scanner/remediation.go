@@ -1086,7 +1086,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
 		}
-		if reason == RequestMemoryReason {
+		if base, _ := CutRefusalNotes(reason); base == RequestMemoryReason {
 			return requestMemoryGuidance(), true
 		}
 		return GuidanceFor(label)

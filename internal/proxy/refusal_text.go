@@ -21,7 +21,7 @@ const (
 // The reason it starts from stays as it is on the receipt and in adaptive
 // scoring, which counts a repeated denial by that exact text.
 func (r BodyScanResult) refusalText(reason, hostname string, cfg *config.Config) string {
-	return r.refusalTextWithPromptBlock(reason, hostname, cfg, false)
+	return r.refusalTextWithPromptBlock(reason, hostname, cfg, r.injectionEnforces(cfg))
 }
 
 // refusalTextWithPromptBlock formats a refusal when the caller already decided
@@ -55,7 +55,7 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 			// Every listed pattern only warns, so something else stopped it.
 			cause := strings.TrimPrefix(rest, "; ")
 			switch {
-			case promptInjectionBlocked || r.injectionEnforces(cfg):
+			case promptInjectionBlocked:
 				cause = "request body contains prompt injection: " + strings.Join(responseMatchNames(r.InjectionMatches), ", ") + rest
 			case r.addressEnforces():
 				explanation, _ := r.enforcingAddressExplanation()
@@ -97,7 +97,7 @@ func hasBodySecretClause(reason string) bool {
 // escalated, and a match counts unless the scanner itself marked it
 // informational.
 func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config, promptInjectionBlocked bool) []string {
-	if cfg != nil && (promptInjectionBlocked || r.hasNonDLPBlockingCause(cfg) || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
+	if cfg != nil && (r.hasNonDLPBlockingCause(cfg, promptInjectionBlocked) || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
 		return r.matchEnforces(m, hostname, cfg)
 	})) {
 		return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), func(m scanner.TextDLPMatch) bool {
@@ -110,9 +110,14 @@ func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config, p
 // hasNonDLPBlockingCause reports whether something other than a DLP match can
 // stop this request on its own, so a configured warn-only DLP match is not
 // mistaken for an escalated secret block.
-func (r BodyScanResult) hasNonDLPBlockingCause(cfg *config.Config) bool {
-	return r.ScanError != "" || r.FileInspectionBlock || r.UnscannedEncoding ||
-		r.injectionEnforces(cfg) || r.addressEnforces() || r.entropyEnforces(cfg)
+func (r BodyScanResult) hasNonDLPBlockingCause(cfg *config.Config, promptInjectionBlocked bool) bool {
+	return r.ScanError != "" || r.FileInspectionBlock || r.UnscannedEncoding || r.isRequestMemoryStop() ||
+		promptInjectionBlocked || r.addressEnforces() || r.entropyEnforces(cfg)
+}
+
+// isRequestMemoryStop reports whether the scan stopped for proxy memory limits.
+func (r BodyScanResult) isRequestMemoryStop() bool {
+	return r.Reason == scanner.RequestMemoryReason || strings.HasSuffix(r.Reason, "; "+scanner.RequestMemoryReason)
 }
 
 // injectionEnforces reports whether prompt-injection matches enforce a block.

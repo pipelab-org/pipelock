@@ -347,6 +347,50 @@ func TestRefusalWordingUsesLiveConfigForReloadedPromptInjection(t *testing.T) {
 	}
 }
 
+// When a reload downgrades prompt-injection blocking to warn on an already-open
+// WebSocket relay, an unread upload refusal must name the unread upload rather
+// than the warn-only prompt phrase.
+func TestRefusalWordingLiveWarnUnreadUsesLivePromptDecision(t *testing.T) {
+	opened, reloaded := refusalConfig(), refusalConfig()
+	reloaded.RequestBodyScanning.Action = config.ActionWarn
+	var log bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(opened)
+	t.Cleanup(sc.Close)
+	p, err := New(reloaded, logger, scanner.MustNew(reloaded), metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	unread := base64.StdEncoding.EncodeToString([]byte("\x28\xb5\x2f\xfd"))
+	var wire bytes.Buffer
+	if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(`{"contentBytes":"`+unread+`","text":"orchard gate opens","memo":"team-note-4821"}`)); err != nil {
+		t.Fatal(err)
+	}
+	relay := &wsRelay{
+		proxy: p, cfg: opened, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
+		maxMsg: opened.WebSocketProxy.MaxMessageBytes, scanText: true,
+		clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
+		upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
+		t.Fatal("relay delivered the unread body")
+	}
+	got := log.String()
+	if strings.Contains(got, "request body contains prompt injection:") {
+		t.Errorf("reloaded warn-only prompt phrase was named as blocking cause: %s", got)
+	}
+	if !strings.Contains(got, scanner.IncompleteFileGovernedSuffix) || !strings.Contains(got, scanner.RefusalWarningNote+refusalNote) {
+		t.Errorf("unread refusal missing unread clause or warning note: %s", got)
+	}
+}
+
 // Adaptive scoring counts a repeated denial once, by its reason text. Clearer
 // wording for a person must not turn one denial into two.
 func TestRefusalWordingKeepsScoredReason(t *testing.T) {
@@ -451,6 +495,19 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	}
 	if got, want := auditResult.refusalText(bodySecretPrefix+"Custom Token", "api.vendor.example", auditCfg), "warning only: Custom Token; request body scan failed: limit reached"; got != want {
 		t.Errorf("audit mode failed scan = %q, want %q", got, want)
+	}
+	// A memory-stop refusal keeps warn-only DLP patterns as warnings and preserves
+	// request-memory remediation guidance.
+	memCfg := refusalConfig()
+	memCfg.DLP.Patterns = append(memCfg.DLP.Patterns, config.DLPPattern{Name: "Review Marker", Regex: `rev-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+	memCfg.RequestBodyScanning.PatternActions = map[string]string{"Review Marker": config.ActionWarn}
+	memResult := requestMemoryResult(BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: "Review Marker", Severity: config.SeverityHigh}}})
+	memText := memResult.refusalText(memResult.Reason, "api.vendor.example", memCfg)
+	if want := scanner.RequestMemoryReason + "; warning only: Review Marker"; memText != want {
+		t.Errorf("memory stop = %q, want %q", memText, want)
+	}
+	if guidance, ok := scanner.GuidanceForResult(scanner.ScannerParser, memText); !ok || !strings.Contains(guidance.OperatorKnob, "memory") {
+		t.Errorf("memory-stop guidance lost after note: %+v ok=%v", guidance, ok)
 	}
 	noted := appendReasonNote(unread, "warning only: "+refusalNote)
 	if !scanner.IsUnreadBodyReason(noted) {
