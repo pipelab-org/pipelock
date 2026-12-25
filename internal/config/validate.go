@@ -2773,8 +2773,28 @@ func (c *Config) validateMCPDataClassLabels() error {
 	return nil
 }
 
+// validateBuiltInRules checks a section that names an action but no rules. The
+// built-in rules carry no redirect or resolver profile, so they can only warn
+// or block.
+func (p MCPToolPolicy) validateBuiltInRules() error {
+	switch p.Action {
+	case ActionWarn, ActionBlock:
+	default:
+		return fmt.Errorf("invalid mcp_tool_policy action %q without rules: the built-in rules support warn or block; add rules, or set enabled: false to turn the policy off", p.Action)
+	}
+	switch p.OnIncompleteCheck {
+	case "", ActionWarn, ActionBlock:
+		return nil
+	default:
+		return fmt.Errorf("invalid mcp_tool_policy on_incomplete_check %q: must be warn or block", p.OnIncompleteCheck)
+	}
+}
+
 func (c *Config) validateMCPToolPolicy() error {
 	// Validate MCP tool policy config
+	if c.MCPToolPolicy.BuiltInRules {
+		return c.MCPToolPolicy.validateBuiltInRules()
+	}
 	if !c.MCPToolPolicy.Enabled {
 		return nil
 	}

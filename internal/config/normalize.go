@@ -110,6 +110,8 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 	warnAmbiguousMCPDisable("mcp_tool_scanning", cfg.MCPToolScanning.Enabled, cfg.MCPToolScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_policy", cfg.MCPToolPolicy.Enabled, cfg.MCPToolPolicy.Action, len(cfg.MCPToolPolicy.Rules) != 0)
 
+	applyMCPOmittedEnabled(raw, cfg)
+
 	dlp, _ := raw["dlp"].(map[string]interface{})
 	setBoolDefault(dlp, "scan_env", &cfg.DLP.ScanEnv)
 
@@ -221,6 +223,50 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 
 	conductor, _ := raw["conductor"].(map[string]interface{})
 	setBoolDefault(conductor, "honor_remote_kill_switch", &cfg.Conductor.HonorRemoteKillSwitch)
+}
+
+// applyMCPOmittedEnabled keeps an MCP section on when the file configures it
+// without saying `enabled`. A plain bool reads that as false, and false plus an
+// action is how an operator turns a section off, so writing only `action: warn`
+// used to disable the scanner it was meant to tune. Only an explicit
+// `enabled: false` turns a section off.
+func applyMCPOmittedEnabled(raw map[string]interface{}, cfg *Config) {
+	omitted := func(section map[string]interface{}, key string) bool {
+		return section != nil && section[key] == nil
+	}
+
+	input, _ := raw["mcp_input_scanning"].(map[string]interface{})
+	if omitted(input, "enabled") && cfg.MCPInputScanning.Action != "" {
+		cfg.MCPInputScanning.Enabled = true
+	}
+
+	tools, _ := raw["mcp_tool_scanning"].(map[string]interface{})
+	if omitted(tools, "enabled") && cfg.MCPToolScanning.Action != "" {
+		cfg.MCPToolScanning.Enabled = true
+		// Leaving the section out also turns drift detection on, so naming an
+		// action must not lose it.
+		if omitted(tools, "detect_drift") {
+			cfg.MCPToolScanning.DetectDrift = true
+		}
+	}
+
+	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
+	if omitted(policy, "enabled") {
+		if len(cfg.MCPToolPolicy.Rules) > 0 {
+			cfg.MCPToolPolicy.Enabled = true
+		} else if cfg.MCPToolPolicy.Action != "" {
+			cfg.MCPToolPolicy.BuiltInRules = true
+		}
+	}
+
+	agents, _ := raw["agents"].(map[string]interface{})
+	for name, profile := range cfg.Agents {
+		agent, _ := agents[name].(map[string]interface{})
+		policy, _ := agent["mcp_tool_policy"].(map[string]interface{})
+		if profile.MCPToolPolicy != nil && omitted(policy, "enabled") && len(profile.MCPToolPolicy.Rules) > 0 {
+			profile.MCPToolPolicy.Enabled = true
+		}
+	}
 }
 
 // validateExplicitEntropyThreshold rejects a configured non-positive path
