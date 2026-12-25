@@ -81,9 +81,27 @@ func (c *Config) applyLanguageRuleChoice() {
 			BuiltInLanguageRules(),
 		)
 	}
-	// After the built-in rules, so an old copy doesn't replace a current one.
-	c.ResponseScanning.Patterns = addMissingLanguageRules(c.ResponseScanning.Patterns, c.inactiveLanguageRules)
+	c.ResponseScanning.Patterns = addMissingLanguageRules(c.ResponseScanning.Patterns, currentLanguageRules(c.inactiveLanguageRules))
 	c.inactiveLanguageRules = nil
+}
+
+// currentLanguageRules returns rules with each old copy of a built-in rule
+// replaced by the current one. Rules only a preset listed stay as they are.
+func currentLanguageRules(rules []ResponseScanPattern) []ResponseScanPattern {
+	if len(rules) == 0 {
+		return nil
+	}
+	builtIn := make(map[string]ResponseScanPattern)
+	for _, p := range BuiltInLanguageRules() {
+		builtIn[p.Name] = p
+	}
+	current := cloneResponseScanPatterns(rules)
+	for i, p := range current {
+		if b, ok := builtIn[p.Name]; ok {
+			current[i] = b
+		}
+	}
+	return current
 }
 
 // addMissingLanguageRules appends the extra rules whose names aren't in rules.

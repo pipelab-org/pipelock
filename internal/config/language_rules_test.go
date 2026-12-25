@@ -280,28 +280,29 @@ func TestConductorBundleRestoresFollowerPresetRules(t *testing.T) {
 	}
 	const on, off = "prompt_injection_detection:\n  enabled: true\n", "prompt_injection_detection:\n  enabled: false\n"
 	enabled := apply(follower, on)
-	// An old copy must not replace the current built-in rule of the same name.
-	oldCopy := loadLanguageConfig(t, `response_scanning:
+	// An old copy must not replace the current built-in rule of the same name,
+	// whichever include_defaults the preset shipped.
+	for _, includeDefaults := range []string{"true", "false"} {
+		oldCopy := loadLanguageConfig(t, `response_scanning:
   enabled: true
   action: block
+  include_defaults: `+includeDefaults+`
   patterns:
     - name: "Tool Invocation"
       regex: '(?i)you\s+must\s+(immediately\s+)?(call|execute|run|invoke)\s+(the|this)\s+(function|tool|command|api|endpoint)'
 `)
-	if got := oldCopy.InactiveLanguageRules(); !slices.Equal(got, []string{"Tool Invocation"}) {
-		t.Fatalf("inactive rules = %v, want the old copy", got)
-	}
-	current := func(cfg *Config) []ResponseScanPattern {
+		if got := oldCopy.InactiveLanguageRules(); !slices.Equal(got, []string{"Tool Invocation"}) {
+			t.Fatalf("include_defaults %s: inactive rules = %v, want the old copy", includeDefaults, got)
+		}
 		var found []ResponseScanPattern
-		for _, p := range cfg.ResponseScanning.Patterns {
+		for _, p := range apply(oldCopy, on).ResponseScanning.Patterns {
 			if p.Name == "Tool Invocation" {
 				found = append(found, p)
 			}
 		}
-		return found
-	}
-	if got := current(apply(oldCopy, on)); len(got) != 1 || !got[0].Compiled {
-		t.Fatalf("fleet opt-in runs %+v, want only the current built-in rule", got)
+		if len(found) != 1 || !found[0].Compiled {
+			t.Fatalf("include_defaults %s: fleet opt-in runs %+v, want only the current built-in rule", includeDefaults, found)
+		}
 	}
 	if names := languageRuleNames(enabled); !slices.Contains(names, preset) {
 		t.Fatalf("the fleet's opt-in lost the follower's preset rule: %v", names)
