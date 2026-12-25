@@ -51,10 +51,46 @@ var (
 
 // readableDestinations returns the destinations named by raw, a scheme URL that
 // url.Parse refuses, or ok=false when raw has none of the known shapes.
-func readableDestinations(raw string) (urls []string, ok bool) {
+// A "|" list is walked in a loop. More destinations than
+// maxShellDestinationURLs is a refusal, the same cap as one command: a long
+// list must not be scanned past the point where the command would already
+// have been denied, and it must not grow the call stack.
+func readableDestinations(raw string) ([]string, bool) {
+	var out []string
+	cur := raw
+	for {
+		urls, next, parsed, ok := readOneReadable(cur)
+		if !ok {
+			return nil, false
+		}
+		n := len(urls)
+		if parsed {
+			n++
+		}
+		if len(out)+n > maxShellDestinationURLs {
+			return nil, false
+		}
+		out = append(out, urls...)
+		if next == "" || parsed {
+			if parsed {
+				out = append(out, next)
+			}
+			return out, true
+		}
+		if len(next) >= len(cur) {
+			return nil, false
+		}
+		cur = next
+	}
+}
+
+// readOneReadable reads the destination at the start of raw. next is the
+// scheme URL after a "|" in the host, and parsed reports that next is already
+// a URL url.Parse accepts. ok is false when this piece is not a known shape.
+func readOneReadable(raw string) (urls []string, next string, parsed bool, ok bool) {
 	scheme, prefixLen, _, found := leadingScheme(raw)
 	if !found {
-		return nil, false
+		return nil, "", false, false
 	}
 	auth := authority(raw)
 	tail := raw[prefixLen+len(auth):]
@@ -63,7 +99,7 @@ func readableDestinations(raw string) (urls []string, ok bool) {
 	if at := strings.LastIndexByte(auth, '@'); at >= 0 {
 		userinfo, host = auth[:at], auth[at+1:]
 		if !userinfoRe.MatchString(userinfo) {
-			return nil, false
+			return nil, "", false, false
 		}
 		userinfo = plainExpansionRe.ReplaceAllString(userinfo, "$$$1") + "@"
 	}
@@ -72,16 +108,13 @@ func readableDestinations(raw string) (urls []string, ok bool) {
 	// or the shell would have split the word, and no host contains one.
 	if before, after, cut := strings.Cut(host, "|"); cut {
 		if loc := schemeURLRe.FindStringIndex(after + tail); loc != nil {
-			next := (after + tail)[loc[0]:]
-			if _, err := url.Parse(next); err == nil {
-				urls = append(urls, next)
-			} else if urls, ok = readableDestinations(next); !ok {
-				return nil, false
-			}
+			next = (after + tail)[loc[0]:]
+			_, err := url.Parse(next)
+			parsed = err == nil
 		}
 		host, tail = before, ""
 	}
-	host = trimURLClosers(host, tail)
+	host = trimURLClosers(host)
 	host = unknownPortRe.ReplaceAllString(host, "")
 	if m := defaultHostRe.FindStringSubmatch(host); m != nil {
 		host = m[1]
@@ -99,7 +132,7 @@ func readableDestinations(raw string) (urls []string, ok bool) {
 			placeholderRe.ReplaceAllString(plainExpansionRe.ReplaceAllString(host, ""), "$1"),
 		}
 	default:
-		return nil, false
+		return nil, "", false, false
 	}
 	for _, h := range hosts {
 		if h == "" || h[0] == ':' {
@@ -107,27 +140,84 @@ func readableDestinations(raw string) (urls []string, ok bool) {
 		}
 		target := scheme + "://" + userinfo + h + escapeStrayPercents(tail)
 		if _, err := url.Parse(target); err != nil {
-			return nil, false
+			return nil, "", false, false
 		}
 		urls = append(urls, target)
 	}
-	return urls, true
+	return urls, next, parsed, true
 }
 
-// trimURLClosers drops punctuation that closes the text around a URL: a
-// Markdown backtick, or the brace that ends ${BASE:-https://host}. A path may
+// trimURLClosers drops the brace that ends ${BASE:-https://host}. A path may
 // follow the brace, but nothing else may, because the shell would join it to
-// the host.
-func trimURLClosers(host, tail string) string {
-	if tail == "" {
-		if trimmed := strings.TrimRight(host, "`.,;:)"); strings.HasSuffix(strings.TrimRight(host, ".,;:)"), "`") {
-			return trimmed
-		}
+// the host. A backtick is not dropped here: it closes Markdown only when one
+// also stands immediately before the scheme, which this string does not show,
+// and anywhere else it starts a command substitution.
+// trimMarkdownCloser drops one trailing backtick when a backtick stands
+// immediately before the scheme in word. That pair wraps a Markdown link.
+// A trailing backtick with no opener starts a command substitution, so it
+// stays in the text and the shape is refused.
+func trimMarkdownCloser(word string, start int, raw string) string {
+	if start <= 0 || start > len(word) || word[start-1] != '`' {
+		return raw
 	}
+	return strings.TrimSuffix(raw, "`")
+}
+
+func trimURLClosers(host string) string {
 	if strings.Count(host, "}") == strings.Count(host, "{")+1 {
 		return strings.TrimSuffix(host, "}")
 	}
 	return host
+}
+
+// hostJoiningEscapes returns the host formed by removing \n, \r and \t from
+// host, the way a JSON or source-text decoder turns those escapes into
+// characters that a URL parser then strips. The result is cut at the first
+// byte that cannot appear in a host. It returns "" when nothing was removed
+// or no host remains. Callers scan this reading as well as the reading that
+// stops at the escape.
+func hostJoiningEscapes(host string) string {
+	if !strings.Contains(host, `\`) {
+		return ""
+	}
+	var b strings.Builder
+	removed := false
+	for i := 0; i < len(host); {
+		if host[i] == '\\' && i+1 < len(host) {
+			switch host[i+1] {
+			case 'n', 'r', 't':
+				removed = true
+				i += 2
+				continue
+			}
+		}
+		b.WriteByte(host[i])
+		i++
+	}
+	if !removed {
+		return ""
+	}
+	flat := b.String()
+	n := 0
+	for n < len(flat) {
+		c := flat[n]
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+			n++
+			continue
+		}
+		break
+	}
+	if n < len(flat) && flat[n] == ':' {
+		p := n + 1
+		for p < len(flat) && flat[p] >= '0' && flat[p] <= '9' {
+			p++
+		}
+		n = p
+	}
+	if n == 0 {
+		return ""
+	}
+	return flat[:n]
 }
 
 // scriptTextHostRe matches a host followed by what ends a URL in a script, JSON

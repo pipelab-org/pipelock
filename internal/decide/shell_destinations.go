@@ -974,7 +974,8 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 		for _, loc := range schemeURLRe.FindAllStringIndex(word, -1) {
 			match := word[loc[0]:loc[1]]
 			var over bool
-			urls, over = addDestination(urls, seen, strings.TrimRight(match, ".,);"))
+			match = trimMarkdownCloser(word, loc[0], strings.TrimRight(match, ".,);"))
+			urls, over = addDestination(urls, seen, match)
 			if over {
 				return nil, true
 			}
@@ -982,13 +983,24 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 			// quoting kept inside the word, which can end the match inside
 			// the userinfo: 'http://a.example<x@169.254.169.254/' connects
 			// to 169.254.169.254. Scan the authority curl would read too.
+			// A backslash-n, backslash-r or backslash-t ends one reading of
+			// that host and is deleted in the other: JSON and source text
+			// turn the escape into a character some URL parsers strip, so
+			// "bloc\nked" is also "blocked".
 			full := word[loc[0]:]
 			if i := strings.IndexAny(full, " \t\n"); i >= 0 {
 				full = full[:i]
 			}
-			h := scriptTextHost(authorityHost(full))
+			full = trimMarkdownCloser(word, loc[0], full)
+			host := authorityHost(full)
+			h := scriptTextHost(host)
 			if h != "" && h != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+h); over {
+					return nil, true
+				}
+			}
+			if joined := hostJoiningEscapes(host); joined != "" && joined != h && joined != authorityHost(match) {
+				if urls, over = addDestination(urls, seen, "http://"+joined); over {
 					return nil, true
 				}
 			}
@@ -1072,7 +1084,11 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 			// branches below add only hosts curl would connect to.
 			urlLike := wasAmbiguous && !isOptionWord(word) && (hasLeadingScheme(word) || strings.Contains(word, "@"))
 			if !urlLike && (!wasAmbiguous || !isOptionWord(word)) {
-				if wasAmbiguous && looksLikeHostOperand(word) && literalOrMetadataHost(operandHost(word)) && add(word) {
+				// A published metadata name is scanned even when it is not an
+				// ASCII host operand. Unicode dots and fullwidth letters are
+				// that name, and an unknown option must not hide them.
+				if wasAmbiguous && literalOrMetadataHost(operandHost(word)) &&
+					(looksLikeHostOperand(word) || destination.IsCloudMetadataHost(operandHost(word))) && add(word) {
 					return nil, true
 				}
 				continue
@@ -1127,6 +1143,9 @@ func appendCurlWgetHosts(urls []string, seen map[string]struct{}, words []string
 			continue
 		}
 		if !looksLikeHostOperand(word) {
+			if destination.IsCloudMetadataHost(operandHost(word)) && add(word) {
+				return nil, true
+			}
 			continue
 		}
 		if add(word) {
@@ -1176,8 +1195,11 @@ func rawMetadataLiterals(text string) []string {
 	return out
 }
 
-// dottedNameRe matches a dotted host name inside other text.
-var dottedNameRe = regexp.MustCompile(`[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+\.?`)
+// dottedNameRe matches a dotted host name inside other text. The separators
+// include the dots IDNA maps to "." (ideographic and fullwidth), and the
+// labels include Unicode letters, so a metadata name in another spelling is
+// still found. IsCloudMetadataHost decides; a longer name is not that host.
+var dottedNameRe = regexp.MustCompile(`[\p{L}\p{N}-]+(?:[.\x{3002}\x{FF0E}\x{FF61}][\p{L}\p{N}-]+)+[.\x{3002}\x{FF0E}\x{FF61}]?`)
 
 // literalOrMetadataHost reports whether host is an IP literal or a published
 // metadata name, so a word that could be an option's value is still scanned.
