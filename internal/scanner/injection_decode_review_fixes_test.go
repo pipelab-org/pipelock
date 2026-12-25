@@ -25,9 +25,10 @@ func TestInjectionDecodeFindingPrecedesLimit(t *testing.T) {
 	text := "&" + strings.Repeat("amp;", maxHTMLEntityDecodePasses+2) + " " + percent.String()
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		t.Run(mode, func(t *testing.T) {
-			cfg := configtest.Defaults()
+			cfg := config.Defaults()
 			cfg.Internal = nil
 			cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
+			configtest.EnableBuiltInLanguageRules(cfg)
 			sc := MustNew(cfg)
 			warnings := 0
 			sc.SetDLPWarnHook(func(_ context.Context, name, _ string) {

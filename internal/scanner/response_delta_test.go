@@ -111,7 +111,7 @@ func TestResponseDeltaMatchParity(t *testing.T) {
 func TestResponseDeltaWalkParity(t *testing.T) {
 	const fixtureName = "Fixture Marker"
 	const target = "https://docs.vendor.example/fixture"
-	cfg := configtest.Defaults()
+	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
@@ -137,6 +137,7 @@ func TestResponseDeltaWalkParity(t *testing.T) {
 	}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
+		configtest.EnableBuiltInLanguageRules(cfg)
 		sc, full := MustNew(cfg), MustNew(cfg)
 		// The pure reference: no prefilter, literal index, windows, chains,
 		// delta or negative-proof reuse, so normalized children are matched
