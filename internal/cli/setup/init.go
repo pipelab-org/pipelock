@@ -168,9 +168,11 @@ creates a certificate authority beside the config. pipelock exec offers it to th
 program it starts, and a program that ignores that setting may fail to open HTTPS
 sites. The system trust store is not changed.
 
-Init signs its records with a key beside the config. It reuses a key it created
-earlier. It refuses any other key it finds there, because a project folder can
-arrive with one. Pass --reuse-signing-key if that key is yours.`,
+Init signs its records with a key beside the config. Outside the default
+config folder, it refuses a key it has no record of creating or accepting,
+because a project folder can arrive with one. Pass --reuse-signing-key if
+that key is yours. Later runs reuse it when that record was saved. A valid
+key already in the default config folder is reused without that flag.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, initOptions{

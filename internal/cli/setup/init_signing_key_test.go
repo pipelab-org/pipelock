@@ -188,3 +188,18 @@ func TestInitWithoutUserConfigDir(t *testing.T) {
 		t.Fatalf("rerun with the named flag: %v", err)
 	}
 }
+
+func TestInitHelpStatesDefaultFolderException(t *testing.T) {
+	long := strings.Join(strings.Fields(InitCmd().Long), " ")
+	for _, phrase := range []string{
+		"Outside the default config folder",
+		"no record of creating or accepting",
+		"--" + reuseSigningKeyFlag,
+		"when that record was saved",
+		"default config folder is reused",
+	} {
+		if !strings.Contains(long, phrase) {
+			t.Fatalf("init help = %q, missing %q", long, phrase)
+		}
+	}
+}
