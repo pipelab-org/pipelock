@@ -74,8 +74,6 @@ func (c *Config) applyLanguageRuleChoice() {
 		c.inactiveLanguageRules = addMissingLanguageRules(inactive, c.inactiveLanguageRules)
 		return
 	}
-	c.ResponseScanning.Patterns = addMissingLanguageRules(c.ResponseScanning.Patterns, c.inactiveLanguageRules)
-	c.inactiveLanguageRules = nil
 	if c.ResponseScanning.Enabled {
 		c.ResponseScanning.Patterns = mergeResponsePatterns(
 			c.ResponseScanning.IncludeDefaults,
@@ -83,6 +81,9 @@ func (c *Config) applyLanguageRuleChoice() {
 			BuiltInLanguageRules(),
 		)
 	}
+	// After the built-in rules, so an old copy doesn't replace a current one.
+	c.ResponseScanning.Patterns = addMissingLanguageRules(c.ResponseScanning.Patterns, c.inactiveLanguageRules)
+	c.inactiveLanguageRules = nil
 }
 
 // addMissingLanguageRules appends the extra rules whose names aren't in rules.

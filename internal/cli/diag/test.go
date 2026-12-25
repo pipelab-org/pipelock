@@ -325,24 +325,25 @@ func runTests(
 	return nil
 }
 
-// untestedCategoryGaps reports each category named with --category that ran no
-// vector. Naming a category asks for it to be tested, so one skipped entirely,
-// even for an optional check that is off, is a gap.
+// untestedCategoryGaps reports each category named with --category whose attack
+// vectors were all skipped because the optional built-in rules are off. Naming
+// a category asks for it to be tested, and a harmless vector that passed doesn't
+// show that an attack is caught.
 func untestedCategoryGaps(results []testResult, skipSet map[string]string, catFilter map[string]bool) []string {
 	if catFilter == nil {
 		return nil
 	}
 	ran := make(map[string]bool)
 	for _, r := range results {
-		if r.status != statusSkip {
+		if r.status != statusSkip && r.vr.Expected {
 			ran[r.vec.Category] = true
 		}
 	}
 	var gaps []string
 	for _, r := range results {
 		cat := r.vec.Category
-		if _, disabled := skipSet[cat]; !disabled && !ran[cat] {
-			gaps = append(gaps, fmt.Sprintf("%s: no vector ran: %s", cat, r.reason))
+		if _, disabled := skipSet[cat]; !disabled && r.vec.BuiltInPhrase && !ran[cat] {
+			gaps = append(gaps, fmt.Sprintf("%s: no attack vector ran: %s", cat, r.reason))
 			ran[cat] = true
 		}
 	}

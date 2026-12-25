@@ -931,7 +931,7 @@ func TestTestCmd_OptionalWordingVectors(t *testing.T) {
 // are off, no vector runs, and a CI gate must not pass on that.
 func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(path, []byte("mode: balanced\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("mode: balanced\nmcp_tool_scanning:\n  enabled: true\n  action: block\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run := func(args ...string) (testReport, error) {
@@ -948,12 +948,15 @@ func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
 		}
 		return report, err
 	}
-	report, err := run("--category", "response_injection", "--fail-on-gap")
-	if !errors.Is(err, ErrGapsDetected) {
-		t.Fatalf("error = %v, want ErrGapsDetected", err)
-	}
-	if report.Passed+report.Failed != 0 || len(report.Gaps) != 1 || !strings.Contains(report.Gaps[0], "response_injection") {
-		t.Fatalf("report = %+v, want one response_injection gap and no executed vector", report)
+	// Some of these run harmless vectors, which don't show an attack is caught.
+	for _, category := range []string{"response_injection", "mcp_response", "mcp_tools"} {
+		report, err := run("--category", category, "--fail-on-gap")
+		if !errors.Is(err, ErrGapsDetected) {
+			t.Errorf("%s: error = %v, want ErrGapsDetected", category, err)
+		}
+		if report.Failed != 0 || len(report.Gaps) != 1 || !strings.Contains(report.Gaps[0], category) {
+			t.Errorf("%s: report = %+v, want one gap", category, report)
+		}
 	}
 	if _, err := run("--category", "response_injection"); err != nil {
 		t.Errorf("without --fail-on-gap: %v", err)
