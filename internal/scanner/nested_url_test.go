@@ -688,6 +688,24 @@ func TestScan_NestedURLStrayByteAddressWithoutDNS(t *testing.T) {
 	}
 }
 
+// A grant names one port, so mapping a disguised name must keep the port it
+// was sent with. Dropping it would match the grant for 443.
+func TestScan_NestedURLStrayByteNameKeepsItsPort(t *testing.T) {
+	t.Parallel()
+	cfg := nestedURLSSRFConfig()
+	cfg.DestinationGrants = []config.DestinationGrant{{Protocol: "tcp", Host: "localhost", Port: 443}}
+	for value, wantAllowed := range map[string]bool{"//l\xbacalhost/": true, "//l\xbacalhost:8500/": false} {
+		raw := nestedURLOuterHost + "?u=" + hex.EncodeToString([]byte(value))
+		result := scanNestedWith(t, cfg, raw, &countingResolver{hosts: map[string][]string{
+			"mirror.vendor.example": {"93.184.216.34"},
+			"localhost":             {"127.0.0.1"},
+		}})
+		if result.Allowed != wantAllowed || result.Class == ClassInfrastructureError {
+			t.Errorf("%q: allowed = %v, want %v (reason %q)", value, result.Allowed, wantAllowed, result.Reason)
+		}
+	}
+}
+
 // Round 2 finding 4: the query key is attacker-chosen and must not steer operator
 // guidance. A parameter named "metadata" must not turn a private-IP block into the
 // immutable cloud-metadata explanation that says there is no allow knob.
