@@ -764,3 +764,20 @@ func TestMCPFrozenToolAuditResource(t *testing.T) {
 		})
 	}
 }
+
+func TestDuplicateKeyRefusalInMCPResponseDiagnostics(t *testing.T) {
+	var log, out bytes.Buffer
+	marker := "response" + "-member-marker"
+	line := `{"jsonrpc":"2.0","id":9,"result":{"` + marker + `":1,"` + marker + `":2}}` + "\n"
+	_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(line)), transport.NewStdioWriter(&out), &log, nil,
+		MCPProxyOpts{Scanner: testScannerWithAction(t, config.ActionBlock)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), `"id":9`) || !strings.Contains(out.String(), "upstream response is not unambiguous JSON") {
+		t.Fatalf("expected correlated refusal, got %q", out.String())
+	}
+	if strings.Contains(log.String(), marker) || !strings.Contains(log.String(), "duplicate JSON object key") {
+		t.Fatalf("unexpected response diagnostic %q", log.String())
+	}
+}
