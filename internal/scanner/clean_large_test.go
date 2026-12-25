@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -1229,6 +1231,27 @@ func (c *countingDeadlineContext) Err() error {
 	return context.DeadlineExceeded
 }
 
+type proofDeadlineContext struct {
+	context.Context
+	errCalls  atomic.Int32
+	doneCalls atomic.Int32
+	done      chan struct{}
+	once      sync.Once
+}
+
+func (c *proofDeadlineContext) Done() <-chan struct{} {
+	c.doneCalls.Add(1)
+	return c.done
+}
+
+func (c *proofDeadlineContext) Err() error {
+	if c.errCalls.Add(1) == 1 {
+		return nil
+	}
+	c.once.Do(func() { close(c.done) })
+	return context.DeadlineExceeded
+}
+
 func TestScanTextDLPViewsLargeCardViewCancellationReturnsIncomplete(t *testing.T) {
 	s := inertTestScanner(t, false)
 	warm := strings.Repeat("each page holds up to fifty records. ", 1+largeTextPayoff/30)
@@ -1237,10 +1260,16 @@ func TestScanTextDLPViewsLargeCardViewCancellationReturnsIncomplete(t *testing.T
 	}
 	// Short text (< largeTextMinBytes) paired with a large cardView (>= largeTextMinBytes).
 	cardView := strings.Repeat("0 ,\x1f, ", largeTextMinBytes)
-	ctx := &countingDeadlineContext{Context: t.Context(), live: 1}
+	ctx := &proofDeadlineContext{Context: t.Context(), done: make(chan struct{})}
 	res := s.scanTextDLPViewsWithAllowance(ctx, "short", cardView, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
 	if !res.Incomplete {
-		t.Fatalf("cancellation during large cardView proof must return Incomplete, got %+v (calls=%d)", res, ctx.calls)
+		t.Fatalf("cancellation during large cardView proof must return Incomplete, got %+v (Err calls=%d)", res, ctx.errCalls.Load())
+	}
+	if ctx.errCalls.Load() < 2 {
+		t.Fatalf("proof did not observe a mid-scan cancellation: Err calls=%d", ctx.errCalls.Load())
+	}
+	if got := ctx.doneCalls.Load(); got > 8 {
+		t.Fatalf("canceled large cardView fell through to full scan: Done checks=%d", got)
 	}
 }
 
