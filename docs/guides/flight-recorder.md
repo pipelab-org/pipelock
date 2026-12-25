@@ -705,7 +705,7 @@ What the report can't tell you:
 - A check can only report secrets it recognizes.
 - It reads the legacy receipt format. It refuses the directory when v3 evidence is in a directory it can check. If a subdirectory can't be checked, the command names it in a warning and the status is `unverified`, unless the report is already `invalid`. Symlinks aren't followed, so a subdirectory that contains one counts as unchecked. If the evidence directory, its `egress-evidence` folder or the `recorder` folder inside that can't be read, the command fails without a report.
 
-The report names destination hosts, so treat it as private. It doesn't include the bytes that matched. If Pipelock recognized a secret in a hostname, the record left the hostname out and the report shows it as withheld. A hostname with a secret Pipelock didn't recognize is shown as it is. Add `--details` for run IDs and the rule and permission names from your configuration, or `--json` for scripts. Don't put secrets in those names.
+The report names destination hosts, so treat it as private. It doesn't include the bytes that matched. If Pipelock recognized a secret in a hostname, the record left the hostname out and the report shows it as withheld. A hostname with a secret Pipelock didn't recognize is shown as it is. Add `--details` for run IDs and the rule and permission names recorded with findings, or `--json` for scripts. Don't put secrets in those names.
 
 ## Find a tool call in the evidence viewer
 

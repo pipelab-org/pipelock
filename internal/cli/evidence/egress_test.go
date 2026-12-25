@@ -435,6 +435,10 @@ func writeClosedEgressRun(t *testing.T, dir string) string {
 }
 
 func TestEgressCommandArguments(t *testing.T) {
+	cmd := egressCmd()
+	if !strings.Contains(cmd.Long, "rule and permission names recorded") || strings.Contains(cmd.Long, "from your configuration") {
+		t.Fatalf("egress help doesn't describe detail labels accurately:\n%s", cmd.Long)
+	}
 	dir, signer := t.TempDir(), egressTestSigner(t)
 	for name, args := range map[string][]string{
 		"no key":     {"--receipt-dir", dir},

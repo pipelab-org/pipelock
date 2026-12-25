@@ -58,8 +58,8 @@ inspect, or traffic that doesn't go through Pipelock.
 
 The output names destination hosts, so treat it as private. It doesn't include
 what a finding matched, but a hostname can contain a secret Pipelock didn't
-recognize. --details adds run IDs and the rule and permission names from your
-configuration, so don't put secrets in those names.
+recognize. --details adds run IDs and the rule and permission names recorded
+with findings. Don't put secrets in those names.
 
 The command fails if there is no evidence, if any of it fails verification, or
 if any of it is signed by a key you didn't trust. It doesn't fail for other
