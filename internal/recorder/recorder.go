@@ -2075,9 +2075,7 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 
 // ExpireHistoricalEpochs removes aged raw escrow sidecars (never .jsonl chain
 // shards) across the evidence root and all earlier managed epoch directories
-// when this recorder writes inside an epoch directory. It is meant to run
-// outside the synchronous startup critical path so startup remains O(1) in
-// retained history even when retention_days > 0.
+// when this recorder writes inside an epoch directory.
 func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
 	if r.nop || r.cfg.RetentionDays <= 0 {
 		return 0, nil
@@ -2087,7 +2085,39 @@ func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
 	if !ok {
 		return 0, nil
 	}
-	return ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
+	removed, err := ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
+	if err == nil {
+		_ = touchEpochLastExpiryMarker(filepath.Join(root, EpochsDirName))
+	}
+	return removed, err
+}
+
+// ExpireHistoricalEpochsIfDue runs ExpireHistoricalEpochs only when the
+// epochs/.last-expiry marker is absent or at least interval old. Steady-state
+// startups within interval perform a single Lstat with zero directory reads.
+func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, error) {
+	if r.nop || r.cfg.RetentionDays <= 0 {
+		return 0, nil
+	}
+	activeDir := filepath.Clean(r.cfg.Dir)
+	root, ok := EpochRootFromDir(activeDir)
+	if !ok {
+		return 0, nil
+	}
+	epochsDir := filepath.Join(root, EpochsDirName)
+	due, err := checkEpochLastExpiryMarker(epochsDir, interval)
+	if err != nil || !due {
+		return 0, err
+	}
+	// Claim the sweep window before walking historical epochs so concurrent
+	// startups do not stampede. Remove the marker if the sweep fails so the
+	// next startup retries.
+	_ = touchEpochLastExpiryMarker(epochsDir)
+	removed, err := ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
+	if err != nil {
+		_ = os.Remove(filepath.Join(epochsDir, epochLastExpiryFileName))
+	}
+	return removed, err
 }
 
 // ExpireOldFilesAcrossTree removes aged raw escrow sidecars across root and

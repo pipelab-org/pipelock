@@ -388,3 +388,91 @@ func TestExpireOldFilesAcrossEpochs(t *testing.T) {
 		}
 	}
 }
+
+func TestExpireHistoricalEpochsIfDue(t *testing.T) {
+	root := t.TempDir()
+	epochsDir := filepath.Join(root, EpochsDirName)
+	ep1 := filepath.Join(epochsDir, "000001")
+	ep2 := filepath.Join(epochsDir, "000002")
+	for _, d := range []string{ep1, ep2} {
+		if err := os.MkdirAll(d, 0o750); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	oldTime := time.Now().Add(-10 * 24 * time.Hour)
+	writeAgedSidecar := func(dir, name string) string {
+		p := filepath.Join(dir, name)
+		if err := os.WriteFile(p, []byte("old-raw"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(p, oldTime, oldTime); err != nil {
+			t.Fatal(err)
+		}
+		return p
+	}
+	writeAgedSidecar(root, "evidence-old-root-0.raw.enc")
+	writeAgedSidecar(ep1, "evidence-old-ep1-0.raw.enc")
+
+	rec, err := New(Config{Enabled: true, Dir: ep2, RetentionDays: 7, SignCheckpoints: false}, nil, nil)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	defer func() { _ = rec.Close() }()
+
+	// First call runs because .last-expiry does not exist yet.
+	removed, err := rec.ExpireHistoricalEpochsIfDue(time.Hour)
+	if err != nil {
+		t.Fatalf("first ExpireHistoricalEpochsIfDue: %v", err)
+	}
+	if removed != 2 {
+		t.Fatalf("first removed = %d, want 2", removed)
+	}
+
+	// Second call within interval skips historical sweep in O(1).
+	extra := writeAgedSidecar(root, "evidence-old-root-2.raw.enc")
+	removed, err = rec.ExpireHistoricalEpochsIfDue(time.Hour)
+	if err != nil {
+		t.Fatalf("throttled ExpireHistoricalEpochsIfDue: %v", err)
+	}
+	if removed != 0 {
+		t.Fatalf("throttled removed = %d, want 0", removed)
+	}
+	if _, err := os.Stat(extra); err != nil {
+		t.Fatalf("expected extra sidecar to remain while throttled: %v", err)
+	}
+
+	// Aging the marker past interval triggers a fresh sweep.
+	markerPath := filepath.Join(epochsDir, epochLastExpiryFileName)
+	stale := time.Now().Add(-2 * time.Hour)
+	if err := os.Chtimes(markerPath, stale, stale); err != nil {
+		t.Fatal(err)
+	}
+	removed, err = rec.ExpireHistoricalEpochsIfDue(time.Hour)
+	if err != nil {
+		t.Fatalf("due ExpireHistoricalEpochsIfDue: %v", err)
+	}
+	if removed != 1 {
+		t.Fatalf("due removed = %d, want 1", removed)
+	}
+
+	// Non-regular marker (directory or symlink) must fail closed.
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(markerPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); !errors.Is(err, ErrEvidenceRefused) {
+		t.Fatalf("directory marker err = %v, want ErrEvidenceRefused", err)
+	}
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink("/dev/null", markerPath); err != nil {
+		t.Skip(err)
+	}
+	if _, err := rec.ExpireHistoricalEpochsIfDue(time.Hour); !errors.Is(err, ErrEvidenceRefused) {
+		t.Fatalf("symlink marker err = %v, want ErrEvidenceRefused", err)
+	}
+}

@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -21,7 +22,9 @@ const defaultFlightRecorderRetentionInterval = 24 * time.Hour
 type expireFunc func(*recorder.Recorder) (int, error)
 
 func defaultExpire(rec *recorder.Recorder) (int, error) {
-	return rec.ExpireOldFiles()
+	activeRemoved, activeErr := rec.ExpireOldFiles()
+	histRemoved, histErr := rec.ExpireHistoricalEpochsIfDue(defaultFlightRecorderRetentionInterval)
+	return activeRemoved + histRemoved, errors.Join(activeErr, histErr)
 }
 
 func runFlightRecorderExpiryOnce(rec *recorder.Recorder, logW io.Writer, expire expireFunc) {

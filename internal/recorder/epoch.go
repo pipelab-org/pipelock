@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/directorysync"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
@@ -25,6 +26,12 @@ const (
 	// current active epoch number (e.g. "000001\n") so startup selects the
 	// active epoch in O(1) without scanning all historical epoch directories.
 	epochCurrentFileName = "current"
+
+	// epochLastExpiryFileName records the last completed historical-epoch
+	// retention sweep under epochs/ so startup automatic expiry runs when due
+	// (including in short-lived MCP sessions) without scanning all historical
+	// epochs on every start.
+	epochLastExpiryFileName = ".last-expiry"
 
 	// DefaultEpochMaxShards bounds how many legacy evidence shard files live in
 	// one active directory before new runs roll into the next epoch directory.
@@ -279,6 +286,20 @@ func ResolveActiveEpochDir(root string, maxShards int) (string, error) {
 	if !rootInfo.IsDir() {
 		return "", fmt.Errorf("evidence root %q is not a directory", root)
 	}
+
+	// Fast O(1) path once root is already epoch-managed: root is a frozen
+	// historical location (epoch 0), so avoid enumerating O(N_root) historical
+	// flat shards on every startup. Verifiers and doctor still inspect root.
+	epochsDir := filepath.Join(resolvedRoot, EpochsDirName)
+	if epochsInfo, statErr := os.Lstat(epochsDir); statErr == nil {
+		if epochsInfo.Mode()&fs.ModeSymlink != 0 || !epochsInfo.IsDir() {
+			return "", fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
+		}
+		return resolveActiveInEpochsDir(epochsDir, maxShards)
+	} else if !errors.Is(statErr, fs.ErrNotExist) {
+		return "", fmt.Errorf("checking evidence epochs directory: %w", statErr)
+	}
+
 	rootFile, err := OpenEvidenceDirectory(resolvedRoot)
 	if err != nil {
 		return "", fmt.Errorf("opening evidence directory: %w", err)
@@ -296,34 +317,29 @@ func ResolveActiveEpochDir(root string, maxShards int) (string, error) {
 		return "", err
 	}
 
-	var hasEpochs bool
 	shardCount := 0
 	for _, entry := range rootEntries {
 		name := entry.Name()
 		if name == EpochsDirName {
 			if entry.Type()&fs.ModeSymlink != 0 || !entry.IsDir() {
-				return "", fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, filepath.Join(resolvedRoot, EpochsDirName))
+				return "", fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
 			}
-			hasEpochs = true
-			continue
+			return resolveActiveInEpochsDir(epochsDir, maxShards)
 		}
 		if !entry.IsDir() && entry.Type().IsRegular() && isEvidenceShardName(name) {
 			shardCount++
 		}
 	}
 
-	if !hasEpochs {
-		if shardCount < maxShards {
-			return resolvedRoot, nil
-		}
-		epochsDir := filepath.Join(resolvedRoot, EpochsDirName)
-		if err := createEpochDirIfAbsent(epochsDir); err != nil {
-			return "", fmt.Errorf("creating evidence epochs directory: %w", err)
-		}
-		_ = directorysync.Sync(resolvedRoot)
+	if shardCount < maxShards {
+		return resolvedRoot, nil
 	}
+	if err := createEpochDirIfAbsent(epochsDir); err != nil {
+		return "", fmt.Errorf("creating evidence epochs directory: %w", err)
+	}
+	_ = directorysync.Sync(resolvedRoot)
 
-	return resolveActiveInEpochsDir(filepath.Join(resolvedRoot, EpochsDirName), maxShards)
+	return resolveActiveInEpochsDir(epochsDir, maxShards)
 }
 
 func readEpochCurrentHint(epochsDir string) (uint64, bool, error) {
@@ -342,7 +358,11 @@ func readEpochCurrentHint(epochsDir string) (uint64, bool, error) {
 }
 
 func writeEpochCurrentHint(epochsDir string, epoch uint64) error {
-	tmp, err := os.CreateTemp(epochsDir, ".current-*.tmp")
+	return writeEpochAtomicFile(epochsDir, epochCurrentFileName, ".current-*.tmp", formatEpochNumber(epoch)+"\n")
+}
+
+func writeEpochAtomicFile(epochsDir, targetName, tmpPattern, content string) error {
+	tmp, err := os.CreateTemp(epochsDir, tmpPattern)
 	if err != nil {
 		return err
 	}
@@ -357,7 +377,7 @@ func writeEpochCurrentHint(epochsDir string, epoch uint64) error {
 		_ = tmp.Close()
 		return err
 	}
-	if _, err := fmt.Fprintf(tmp, "%s\n", formatEpochNumber(epoch)); err != nil {
+	if _, err := tmp.WriteString(content); err != nil {
 		_ = tmp.Close()
 		return err
 	}
@@ -368,11 +388,37 @@ func writeEpochCurrentHint(epochsDir string, epoch uint64) error {
 	if err := tmp.Close(); err != nil {
 		return err
 	}
-	if err := os.Rename(tmpPath, filepath.Join(epochsDir, epochCurrentFileName)); err != nil {
+	if err := os.Rename(tmpPath, filepath.Join(epochsDir, targetName)); err != nil {
 		return err
 	}
 	ok = true
 	return nil
+}
+
+func checkEpochLastExpiryMarker(epochsDir string, interval time.Duration) (due bool, err error) {
+	markerPath := filepath.Join(epochsDir, epochLastExpiryFileName)
+	info, statErr := os.Lstat(markerPath)
+	if errors.Is(statErr, fs.ErrNotExist) {
+		return true, nil
+	}
+	if statErr != nil {
+		return false, fmt.Errorf("checking epoch expiry marker %s: %w", markerPath, statErr)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return false, fmt.Errorf("%w: non-regular epoch expiry marker %s", ErrEvidenceRefused, markerPath)
+	}
+	if interval <= 0 {
+		return true, nil
+	}
+	age := time.Since(info.ModTime())
+	if age >= 0 && age < interval {
+		return false, nil
+	}
+	return true, nil
+}
+
+func touchEpochLastExpiryMarker(epochsDir string) error {
+	return writeEpochAtomicFile(epochsDir, epochLastExpiryFileName, ".last-expiry-*.tmp", time.Now().UTC().Format(time.RFC3339Nano)+"\n")
 }
 
 func probeEpochDir(epochsDir string, epoch uint64) (exists bool, err error) {
