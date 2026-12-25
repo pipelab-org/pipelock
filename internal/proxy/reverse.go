@@ -2651,18 +2651,17 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		reason = bodyEntropyReason(result)
 	}
 	if reason == "" && blockCause == bodyBlockCauseDLP {
-		reason = bodyDLPReason("DLP: ", result.DLPMatches)
+		reason = fmt.Sprintf("DLP: %s", strings.Join(patternNames, ", "))
 	}
 	if reason == "" && len(injectionNames) > 0 {
 		reason = fmt.Sprintf("prompt injection: %s", strings.Join(injectionNames, ", "))
 	}
 	if reason == "" && len(patternNames) > 0 {
-		reason = bodyDLPReason("DLP: ", result.DLPMatches)
+		reason = fmt.Sprintf("DLP: %s", strings.Join(patternNames, ", "))
 	}
 	if reason == "" && result.EntropyFinding != nil {
 		reason = bodyEntropyReason(result)
 	}
-	reason = result.withScanFailure(reason)
 	if reason == "" {
 		reason = "request body contains secret patterns"
 	}
@@ -2671,7 +2670,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		reason = limitDetail
 	}
 	receiptPattern := reason
-	reason = result.withAudienceExplanation(reason)
+	reason = result.refusalText(reason)
 	clientIP, _ := r.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := r.Context().Value(ctxKeyRequestID).(string)
 	actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})

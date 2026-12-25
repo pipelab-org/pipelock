@@ -1693,29 +1693,24 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		result.Clean = false
 		result.Action = action
 		result.RedactionReport = redactReport
-		// An informational match is not why the request stops, so it is named last.
-		hasSecret := len(result.DLPMatches) > 0 && !scanner.OnlyInformational(result.DLPMatches)
 		if result.FileInspectionIncomplete != "" && containsCoreFloorMatch(result.DLPMatches) {
 			result.Reason = ""
-		} else if result.FileInspectionIncomplete != "" && hasSecret {
+		} else if result.FileInspectionIncomplete != "" && len(result.DLPMatches) > 0 {
 			// A non-core secret and an unread file share one free-text reason.
 			// The secret finding is first. Callers copy Reason into the receipt
 			// Pattern, so this needs no schema change.
-			result.Reason = bodyDLPReason(bodySecretPrefix, result.DLPMatches) + "; " + result.FileInspectionIncomplete
+			result.Reason = fmt.Sprintf("request body contains secret: %s; %s", strings.Join(dlpMatchNames(result.DLPMatches), ", "), result.FileInspectionIncomplete)
 		} else if result.FileInspectionIncomplete != "" && len(result.InjectionMatches) > 0 {
 			// The same order holds for an injection finding: the finding is
 			// named first, so an injection block isn't reported as an unread file.
 			result.Reason = fmt.Sprintf("request body contains prompt injection: %s; %s", strings.Join(responseMatchNames(result.InjectionMatches), ", "), result.FileInspectionIncomplete)
 		}
-		if len(result.AddressFindings) > 0 && !hasSecret && len(result.InjectionMatches) == 0 {
+		if len(result.AddressFindings) > 0 && len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 {
 			result.Reason = fmt.Sprintf("address poisoning detected: %s", result.AddressFindings[0].Explanation)
 			result.Reason = appendUnreadUpload(result.Reason, result.FileInspectionIncomplete)
 		}
-		if result.EntropyFinding != nil && !hasSecret && len(result.InjectionMatches) == 0 && len(result.AddressFindings) == 0 {
+		if result.EntropyFinding != nil && len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 && len(result.AddressFindings) == 0 {
 			result.Reason = appendUnreadUpload(bodyEntropyReason(result), result.FileInspectionIncomplete)
-		}
-		if result.Reason != "" && !hasSecret && len(result.DLPMatches) > 0 {
-			result.Reason = appendReasonNote(result.Reason, bodyDLPReason(bodySecretPrefix, result.DLPMatches))
 		}
 		return finish(buf, result)
 	}
@@ -2156,38 +2151,6 @@ func appendUnreadUpload(reason, incomplete string) string {
 		return reason
 	}
 	return reason + "; " + incomplete
-}
-
-// appendReasonNote records note on reason. An unread upload and an undecoded
-// body are recognized by their ending, so the note sits in front of that ending.
-func appendReasonNote(reason, note string) string {
-	if note == "" {
-		return reason
-	}
-	if reason == "" {
-		return note
-	}
-	for _, suffix := range []string{scanner.IncompleteFileGovernedSuffix, scanner.UnscannedEncodingSuffix} {
-		if reason == suffix || strings.HasSuffix(reason, "; "+suffix) {
-			head := strings.TrimSuffix(reason, suffix)
-			head = strings.TrimSuffix(head, "; ")
-			if head == "" {
-				return note + "; " + suffix
-			}
-			return head + "; " + note + "; " + suffix
-		}
-	}
-	return reason + "; " + note
-}
-
-// withScanFailure says when the scan itself also failed. A failed scan refuses
-// the request on its own, so a reason naming only a finding would leave the
-// reader to fix that and be refused again.
-func (r BodyScanResult) withScanFailure(reason string) string {
-	if r.ScanError == "" || strings.Contains(reason, r.ScanError) {
-		return reason
-	}
-	return appendReasonNote(reason, scanner.RefusalScanFailedNote+r.ScanError)
 }
 
 func bodyEntropyReason(result BodyScanResult) string {

@@ -1727,29 +1727,29 @@ func newInterceptHandler(
 					// warns can ride along with it. Without a single blocking
 					// finding, keep the injection, secret, entropy order.
 					injectionNames := responseMatchNames(result.InjectionMatches)
+					patternNames := dlpMatchNames(result.DLPMatches)
 					switch {
 					case blockCause == bodyBlockCauseEntropy:
 						reason = bodyEntropyReason(result)
 					case blockCause == bodyBlockCauseDLP:
-						reason = bodyDLPReason(bodySecretPrefix, result.DLPMatches)
+						reason = fmt.Sprintf("request body contains secret: %s", strings.Join(patternNames, ", "))
 					case len(injectionNames) > 0:
 						reason = fmt.Sprintf("request body contains prompt injection: %s", strings.Join(injectionNames, ", "))
-					case len(result.DLPMatches) > 0:
-						reason = bodyDLPReason(bodySecretPrefix, result.DLPMatches)
+					case len(patternNames) > 0:
+						reason = fmt.Sprintf("request body contains secret: %s", strings.Join(patternNames, ", "))
 					case result.EntropyFinding != nil:
 						reason = bodyEntropyReason(result)
 					default:
-						reason = bodyDLPReason(bodySecretPrefix, result.DLPMatches)
+						reason = fmt.Sprintf("request body contains secret: %s", strings.Join(patternNames, ", "))
 					}
 				}
 
-				reason = result.withScanFailure(reason)
 				limitDetail, limitOnly := bodyInspectionLimitDetail(result, blockCause)
 				if limitDetail != "" {
 					reason = limitDetail
 				}
 				receiptPattern := reason
-				reason = result.withAudienceExplanation(reason)
+				reason = result.refusalText(reason)
 
 				// DLP-only exemption: DLP pattern findings on adaptive-exempt
 				// destinations should not feed escalation scoring or get action

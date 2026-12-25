@@ -18,10 +18,12 @@ import (
 	"github.com/gobwas/ws"
 	"github.com/gobwas/ws/wsutil"
 
+	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 const (
@@ -48,9 +50,10 @@ func refusalConfig() *config.Config {
 
 // refuse sends one body through a transport and returns what the caller reads
 // (for a WebSocket, which only gets a close code, the logged reason).
-func refuse(t *testing.T, surface, body string) string {
+func refuse(t *testing.T, surface, body string, rec *SessionState) string {
 	t.Helper()
 	cfg := refusalConfig()
+	cfg.AdaptiveEnforcement.Enabled = rec != nil
 	var log bytes.Buffer
 	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
 	if err != nil {
@@ -73,11 +76,15 @@ func refuse(t *testing.T, surface, body string) string {
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/notes", strings.NewReader(body))
 	r.Header.Set("Content-Type", "application/json")
 	w := httptest.NewRecorder()
+	var recorder session.Recorder
+	if rec != nil {
+		recorder = rec
+	}
 	switch surface {
 	case "forward":
 		p.handleForwardHTTP(w, r)
 	case "intercept":
-		newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "refusal", Proxy: p}, rt).ServeHTTP(w, r)
+		newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, ClientIP: "192.0.2.1", RequestID: "refusal", Proxy: p, Recorder: recorder}, rt).ServeHTTP(w, r)
 	case "reverse":
 		server := reverseTestSetup(t, cfg, func(http.ResponseWriter, *http.Request) { t.Error("reverse forwarded the body") })
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, server.URL+"/notes", strings.NewReader(body))
@@ -100,7 +107,7 @@ func refuse(t *testing.T, surface, body string) string {
 			t.Fatal(err)
 		}
 		relay := &wsRelay{
-			proxy: p, cfg: cfg, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
+			proxy: p, cfg: cfg, scanner: sc, rec: recorder, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
 			maxMsg: cfg.WebSocketProxy.MaxMessageBytes, scanText: true,
 			clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
 			upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
@@ -137,7 +144,7 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 	} {
 		for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
 			t.Run(tt.name+"/"+surface, func(t *testing.T) {
-				refusal := refuse(t, surface, tt.body)
+				refusal := refuse(t, surface, tt.body, nil)
 				if surface == "reverse" {
 					// This path has its own shorter prefix.
 					refusal = strings.Replace(refusal, "DLP: ", bodySecretPrefix, 1)
@@ -158,21 +165,61 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 	}
 }
 
+// Adaptive scoring counts a repeated denial once, by its reason text. Clearer
+// wording for a person must not turn one denial into two.
+func TestRefusalWordingKeepsScoredReason(t *testing.T) {
+	key := "AKIA" + "Q9W8E7R6T5Y4U3I2"
+	oversized := base64.StdEncoding.EncodeToString(gzipUpload(t, strings.Repeat(" ", 9<<20)))
+	cfg := refusalConfig()
+	cfg.AdaptiveEnforcement.Enabled = true
+	policy, scope := cfg.CanonicalPolicyHash(), adaptiveScopeForHost("api.vendor.example")
+	for _, tt := range []struct{ name, body, label, scored, shown string }{
+		{"secret and warning", `{"key":"` + key + `","memo":"team-note-4821"}`, scannerLabelBodyDLP, bodySecretPrefix + "AWS Access ID, " + refusalNote, scanner.RefusalWarningNote},
+		{"phrase and failed scan", `{"text":"orchard gate opens","file":"` + oversized + `"}`, scanner.ScannerContext, "request body contains prompt injection: " + refusalPhrase, scanner.RefusalScanFailedNote},
+	} {
+		for _, surface := range []string{"intercept", "websocket"} {
+			t.Run(tt.name+"/"+surface, func(t *testing.T) {
+				rec := &SessionState{airlock: *NewAirlockState()}
+				if refusal := refuse(t, surface, tt.body, rec); !strings.Contains(refusal, tt.shown) {
+					t.Fatalf("refusal lacks %q: %s", tt.shown, refusal)
+				}
+				if rec.ScopedThreatScore(scope) == 0 {
+					t.Fatal("refusal was not scored")
+				}
+				if rec.NoteClassifiedDenial(scope, tt.label, tt.scored, policy) {
+					t.Errorf("scored under another reason than %q", tt.scored)
+				}
+			})
+		}
+	}
+}
+
 func TestRefusalWordingHelpers(t *testing.T) {
 	note := scanner.TextDLPMatch{PatternName: refusalNote, Warn: true}
 	key := scanner.TextDLPMatch{PatternName: "Example Key"}
 	keyWarning := scanner.TextDLPMatch{PatternName: "Example Key", Warn: true}
+	unreadEnding := "RAR upload not fully read; " + scanner.IncompleteFileGovernedSuffix
+	noteUnread := "RAR upload not fully read; warning only: Example Note; " + scanner.IncompleteFileGovernedSuffix
+	phrase := []scanner.ResponseMatch{{PatternName: refusalPhrase}}
+	address := []addressprotect.Finding{{Explanation: "lookalike"}}
 	for _, tt := range []struct {
-		matches []scanner.TextDLPMatch
-		want    string
+		name         string
+		result       BodyScanResult
+		reason, want string
 	}{
-		{[]scanner.TextDLPMatch{note, keyWarning, key}, "request body contains secret: Example Key; warning only: Example Note"},
-		{[]scanner.TextDLPMatch{key}, "request body contains secret: Example Key"},
-		{[]scanner.TextDLPMatch{note}, "warning only: Example Note"},
-		{nil, ""},
+		{"secret and note", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note, key}}, bodySecretPrefix + "Example Note, Example Key", bodySecretPrefix + "Example Key; warning only: Example Note"},
+		{"pattern found both ways", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{keyWarning, key}}, bodySecretPrefix + "Example Key", bodySecretPrefix + "Example Key"},
+		{"reverse", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{key, note}}, "DLP: Example Key, Example Note", "DLP: Example Key; warning only: Example Note"},
+		{"secret, note and unread", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{key, note}}, bodySecretPrefix + "Example Key, Example Note; " + unreadEnding, bodySecretPrefix + "Example Key; warning only: Example Note; " + unreadEnding},
+		{"note and unread", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, bodySecretPrefix + "Example Note; " + unreadEnding, noteUnread},
+		{"note, phrase and unread", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, InjectionMatches: phrase}, bodySecretPrefix + "Example Note; " + unreadEnding, "request body contains prompt injection: Example Phrase; " + noteUnread},
+		{"note and address", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, AddressFindings: address}, bodySecretPrefix + "Example Note", "address poisoning detected: lookalike; warning only: Example Note"},
+		{"note and entropy", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}, EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}, bodySecretPrefix + "Example Note", bodyEntropyReason(BodyScanResult{EntropyFinding: &ContentEntropyFinding{Entropy: 5, Threshold: 4.5, Length: 100}}) + "; warning only: Example Note"},
+		{"note only", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, bodySecretPrefix + "Example Note", "warning only: Example Note"},
+		{"other reason", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{note}}, "something else", "something else"},
 	} {
-		if got := bodyDLPReason(bodySecretPrefix, tt.matches); got != tt.want {
-			t.Errorf("reason = %q, want %q", got, tt.want)
+		if got := tt.result.refusalText(tt.reason); got != tt.want {
+			t.Errorf("%s: text = %q, want %q", tt.name, got, tt.want)
 		}
 	}
 	failed := BodyScanResult{ScanError: "limit reached"}
