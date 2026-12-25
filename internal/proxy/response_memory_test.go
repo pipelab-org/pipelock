@@ -839,14 +839,14 @@ func TestResponseMemoryStalledClient(t *testing.T) {
 }
 
 func TestResponseMemoryLimitAndDeadline(t *testing.T) {
-	old := processResponses.Load()
-	defer processResponses.Store(old)
+	old, oldRequests := processResponses.Load(), processRequests.Load()
+	defer func() { processResponses.Store(old); processRequests.Store(oldRequests) }()
 	for _, tc := range []struct{ limit, reads, scans int64 }{
 		{responseBaseline + 400<<20, 100 << 20, 300 << 20},
 		{responseBaseline + 30<<20, responseReadFloor, 8 << 20},
 		{1 << 20, responseReadFloor, 0},
 	} {
-		SetResponseMemoryLimit(tc.limit)
+		SetMemoryLimits(tc.limit, tc.limit)
 		if q := processResponses.Load(); q.readLimit != tc.reads || q.scanLimit != tc.scans {
 			t.Fatalf("limit %d gave %d for reads and %d for scans", tc.limit, q.readLimit, q.scanLimit)
 		}

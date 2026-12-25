@@ -1150,6 +1150,26 @@ func TestParserBodySizeGuidance(t *testing.T) {
 			}
 		})
 	}
+	if got, ok := GuidanceForResult(ScannerParser, RequestMemoryReason); !ok || !IsUnreadBodyReason(RequestMemoryReason) ||
+		!strings.Contains(got.OperatorKnob, "raise the memory limit") || got.AgentReason != protectiveCeilingAgentReason {
+		t.Fatalf("memory guidance = %#v, found %v", got, ok)
+	}
+	memory := requestMemoryGuidance()
+	for finding, agent := range map[string]string{
+		secretAndUnreadPrefix + " Example Key":                           secretAgentReason,
+		injectionAndUnreadPrefix + " Jailbreak":                          promptInjectionAgentReason,
+		secretAndUnreadPrefix + " " + UninspectableEncodedContentPattern: decodeInspectionLimitGuidance().AgentReason,
+	} {
+		reason := finding + "; " + RequestMemoryReason
+		got, ok := GuidanceForResult("body_dlp", reason)
+		if !ok || !strings.HasSuffix(got.OperatorKnob, " "+memory.OperatorKnob) || !strings.Contains(got.OperatorKnob, "then a scan stopped for memory.") ||
+			strings.Contains(got.OperatorKnob, "upload") || got.AgentReason != agent+" "+memory.AgentReason {
+			t.Errorf("%q = %#v, found %v", reason, got, ok)
+		}
+		if hint, ok := FindingAndUnreadAgentReason(reason); !ok || hint != got.AgentReason {
+			t.Errorf("%q agent hint = %q, found %v", reason, hint, ok)
+		}
+	}
 	for _, reason := range []string{
 		"invalid JSON request body",
 		"error reading request body: request body exceeds max_body_bytes (1024)",
