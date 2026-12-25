@@ -87,7 +87,8 @@ func (t *ToolDef) UnmarshalJSON(data []byte) error {
 
 // toolsListResult is the result payload of an MCP tools/list response.
 type toolsListResult struct {
-	Tools []ToolDef `json:"tools"`
+	Tools      []ToolDef       `json:"tools"`
+	NextCursor json.RawMessage `json:"nextCursor"`
 }
 
 // ToolScanMatch describes a finding in a specific tool definition.
@@ -233,7 +234,7 @@ type ToolScanConfig struct {
 	// ServerRevision is the registered identity revision of a verified local
 	// session launch. It is shown in candidates; it is not part of any check.
 	ServerRevision string
-	// Now overrides the clock for acknowledgment expiry. Nil means time.Now.
+	// Now overrides the clock for acknowledgment and inventory expiry. Nil means time.Now.
 	Now func() time.Time
 	// schemaOrder supplies schema map iteration order in tests. Nil keeps
 	// Go's own map order.
@@ -353,21 +354,12 @@ type ToolBaseline struct {
 	hasBaseline            bool                // true after first SetKnownTools call
 	hasA2A                 bool                // true after first SetKnownA2AMethods call
 	driftEpoch             uint64              // increments when operator reset clears drift state
-	// driftEstablished is true once a first tools/list inventory has FINISHED
-	// being evaluated against this baseline (EndInventoryResponse), not when
-	// it began. It is captured ONCE per response, before that response's own
-	// tools are evaluated, so a same-response sibling promoted earlier in the
-	// loop never makes a later sibling of the SAME first-ever response read as
-	// "new after baseline". It is reset by an operator drift reset exactly
-	// like the rest of drift state.
-	driftEstablished bool
-	// firstInventoriesInFlight counts responses that began while the baseline
-	// was unestablished and have not ended yet. On a listener-wide shared
-	// baseline, two clients whose first tools/list responses overlap in time
-	// are BOTH first inventories: neither may read the other's not-yet-promoted
-	// names as introduced after the baseline. The baseline becomes established
-	// when the last of them ends. The window is bounded by the evaluation
-	// itself because every Begin is paired with a deferred End.
+	// A terminal page settles the shared inventory once overlapping evaluations
+	// finish. The deadline bounds even a continuous stream of overlapping pages.
+	driftEstablished         bool
+	terminalSeen             bool
+	inventoryDeadline        time.Time
+	inventoryClock           func() time.Time
 	firstInventoriesInFlight int
 }
 
@@ -378,13 +370,11 @@ type InventoryResponse struct {
 	tb    *ToolBaseline
 	epoch uint64
 	first bool
+	more  bool
 	ended bool
 }
 
-// End records that the tools/list response this token represents has finished
-// evaluating. When it was a first inventory and it is the last in-flight first
-// inventory of its drift epoch, the baseline becomes established. A token from
-// a superseded epoch changes nothing: the reset already cleared the count.
+// End records a completed evaluation. A reset invalidates outstanding tokens.
 func (r *InventoryResponse) End() {
 	if r == nil || r.tb == nil {
 		return
@@ -404,7 +394,8 @@ func (r *InventoryResponse) End() {
 	if r.tb.firstInventoriesInFlight > 0 {
 		r.tb.firstInventoriesInFlight--
 	}
-	if r.tb.firstInventoriesInFlight == 0 {
+	r.tb.terminalSeen = r.tb.terminalSeen || !r.more
+	if r.tb.terminalSeen && r.tb.firstInventoriesInFlight == 0 {
 		r.tb.driftEstablished = true
 	}
 }
@@ -731,7 +722,9 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 	if !exists {
 		key := sha256.Sum256([]byte(name))
 		previous, seen := tb.rejected[key]
-		established := in.EstablishedBeforeResponse
+		// An evaluation may straddle expiry. Check again at admission so
+		// a slow scan cannot carry first-inventory privileges past the limit.
+		established := in.EstablishedBeforeResponse || tb.inventoryExpiredLocked()
 		withheld := established && in.BlockNewTools
 		current := rejectionFingerprint{definition: hash, findings: in.findingDigest}
 		repeat := seen && previous == current && in.RejectedByScan
@@ -931,25 +924,14 @@ func (tb *ToolBaseline) resetDriftStateLocked() {
 	tb.descs = make(map[string]string)
 	tb.params = make(map[string][]string)
 	tb.driftEstablished = false
+	tb.terminalSeen = false
+	tb.inventoryDeadline = time.Time{}
+	tb.inventoryClock = nil
 	tb.firstInventoriesInFlight = 0
 }
 
-// BeginInventoryResponse records, atomically, that a valid tools/list
-// inventory is about to be evaluated and reports whether one had already
-// FINISHED being evaluated before it. The FIRST valid inventory establishes
-// the drift baseline whether or not it carries any tools: an empty first
-// inventory must not leave the baseline unestablished, or an upstream could
-// bootstrap with an empty list and then introduce a new name that reads as
-// another initial inventory. Establishment happens when that first inventory
-// ends, not when it begins: on a shared listener baseline, a second client's
-// first tools/list that arrives while the first is still being evaluated is
-// also a first inventory and must not read the first one's not-yet-promoted
-// names as new. Every first inventory in flight at once contributes to the
-// baseline, and the baseline is established when the last of them ends. The
-// returned established value is passed as EstablishedBeforeResponse for every
-// tool in that response. The caller must End the token, normally by defer,
-// however the evaluation exits. A nil baseline reports false and records
-// nothing.
+// BeginInventoryResponse starts an unpaginated inventory. Overlapping
+// evaluations contribute together. Each token must be ended exactly once.
 func (tb *ToolBaseline) BeginInventoryResponse() (*InventoryResponse, bool) {
 	resp, established, _ := tb.BeginInventoryResponseAtEpoch(nil)
 	return resp, established
@@ -963,6 +945,18 @@ func (tb *ToolBaseline) BeginInventoryResponse() (*InventoryResponse, bool) {
 // inventory after the reset is treated as the first one again. A nil expected
 // epoch skips the comparison.
 func (tb *ToolBaseline) BeginInventoryResponseAtEpoch(expected *uint64) (resp *InventoryResponse, established, epochChanged bool) {
+	return tb.beginInventoryPage(expected, false, nil)
+}
+
+// Match the listener's 120-second private discovery budget. The two
+// deadlines are independent so private discovery cannot prolong admission.
+const initialInventoryWindow = 120 * time.Second
+
+func (tb *ToolBaseline) inventoryExpiredLocked() bool {
+	return !tb.inventoryDeadline.IsZero() && !tb.inventoryClock().Before(tb.inventoryDeadline)
+}
+
+func (tb *ToolBaseline) beginInventoryPage(expected *uint64, more bool, now func() time.Time) (*InventoryResponse, bool, bool) {
 	if tb == nil {
 		return nil, false, false
 	}
@@ -971,26 +965,30 @@ func (tb *ToolBaseline) BeginInventoryResponseAtEpoch(expected *uint64) (resp *I
 	if expected != nil && tb.driftEpoch != *expected {
 		return nil, false, true
 	}
-	established = tb.driftEstablished
-	resp = &InventoryResponse{tb: tb, epoch: tb.driftEpoch, first: !established}
-	if !established {
+	if !tb.driftEstablished && tb.inventoryExpiredLocked() {
+		tb.driftEstablished = true
+	}
+	if !tb.driftEstablished {
+		if tb.inventoryDeadline.IsZero() {
+			if now == nil {
+				now = time.Now
+			}
+			tb.inventoryClock = now
+			tb.inventoryDeadline = now().Add(initialInventoryWindow)
+		}
 		tb.firstInventoriesInFlight++
 	}
-	return resp, established, false
+	return &InventoryResponse{tb: tb, epoch: tb.driftEpoch, first: !tb.driftEstablished, more: more}, tb.driftEstablished, false
 }
 
-// HasDriftBaseline reports whether the drift baseline has ever been
-// established (any definition promoted since creation or the last operator
-// reset). Callers evaluating a whole tools/list response must capture this
-// ONCE before iterating that response's tools and pass the same value to
-// every DefinitionEvaluation in it; see EstablishedBeforeResponse.
+// HasDriftBaseline includes idle expiry without requiring a timer or a write.
 func (tb *ToolBaseline) HasDriftBaseline() bool {
 	if tb == nil {
 		return false
 	}
 	tb.mu.Lock()
 	defer tb.mu.Unlock()
-	return tb.driftEstablished
+	return tb.driftEstablished || tb.inventoryExpiredLocked()
 }
 
 // DriftEpoch returns the generation of the drift baseline. A listener captures
@@ -2382,17 +2380,22 @@ func tryParseToolsList(result json.RawMessage) []ToolDef {
 }
 
 func parseToolsList(result json.RawMessage) ([]ToolDef, error) {
+	page, err := parseToolsPage(result)
+	return page.Tools, err
+}
+
+func parseToolsPage(result json.RawMessage) (toolsListResult, error) {
 	if len(result) == 0 || string(result) == jsonrpc.Null {
-		return nil, nil
+		return toolsListResult{}, nil
 	}
 
 	var tl toolsListResult
 	if err := json.Unmarshal(result, &tl); err != nil {
-		return nil, err
+		return toolsListResult{}, err
 	}
 
 	if len(tl.Tools) == 0 {
-		return nil, nil
+		return toolsListResult{NextCursor: tl.NextCursor}, nil
 	}
 
 	for _, t := range tl.Tools {
@@ -2403,10 +2406,10 @@ func parseToolsList(result json.RawMessage) ([]ToolDef, error) {
 		// conforming MCP client can safely use. Treating it as ignorable would
 		// also make the response-scanner carve-out an injection bypass: the
 		// malformed entry is still forwarded, but neither scanner sees it.
-		return nil, errors.New("tool definition is missing required name")
+		return toolsListResult{}, errors.New("tool definition is missing required name")
 	}
 
-	return tl.Tools, nil
+	return tl, nil
 }
 
 // checkToolPoison runs tool-specific poisoning patterns against normalized text.
@@ -2621,19 +2624,20 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: ToolsListMalformedDetail, RPCID: rpc.ID}
 	}
 
-	tools, err := parseToolsList(rpc.Result)
+	page, err := parseToolsPage(rpc.Result)
 	if err != nil {
 		// A malformed tool definition cannot be parsed into a complete
 		// inspectable inventory. Unknown extension fields are preserved and
 		// scanned by ToolDef.UnmarshalJSON, so they do not take this path.
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: "tools/list result is not a complete tool inventory", RPCID: rpc.ID}
 	}
+	// JSON has already been decoded. Only a string (including "") signals
+	// more pages. Null and invalid cursor types cannot prolong admission.
+	more := (method == "" || method == methodToolsList) && len(page.NextCursor) > 0 && page.NextCursor[0] == '"'
+	tools := page.Tools
 	if tools == nil {
-		// tools/list response with empty or all-unnamed tools - still a tools/list,
-		// just nothing to scan for poisoning. It is still a valid inventory, so
-		// it establishes the drift baseline: otherwise an upstream could
-		// bootstrap with an empty list and introduce a new name afterwards that
-		// read as another initial inventory, bypassing new_tool_admission: withhold.
+		// Empty pages participate in the same window. An empty terminal page
+		// must settle it just like a populated one.
 		if cfg != nil && cfg.DetectDrift && !cfg.ContractDiscovery {
 			driftBaseline := cfg.DriftBaseline
 			if driftBaseline == nil {
@@ -2646,11 +2650,11 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 			// reset landing after the listener captured its epoch would bind
 			// only one of the two shapes. The failure direction of dropping
 			// it is forward-instead-of-refuse, so it is handled, not ignored.
-			resp, _, epochChanged := driftBaseline.BeginInventoryResponseAtEpoch(cfg.ExpectedDriftEpoch)
+			resp, _, epochChanged := driftBaseline.beginInventoryPage(cfg.ExpectedDriftEpoch, more, cfg.Now)
 			if epochChanged {
 				return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID}
 			}
-			// An empty inventory has nothing to evaluate; it is complete now.
+			// An empty page has no definitions to evaluate.
 			resp.End()
 		}
 		return ToolScanResult{IsToolsList: true, Clean: true, RPCID: rpc.ID}
@@ -2669,7 +2673,7 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: resourceLimit, RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Assessment: incompleteDescriptionAssessment}
 	}
 
-	matches, observations, capacityExceeded, epochChanged, assessment := scanToolDefsAssessed(ctx, tools, sc, cfg)
+	matches, observations, capacityExceeded, epochChanged, assessment := scanToolDefsAssessed(ctx, tools, sc, cfg, more)
 	if epochChanged {
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: incompleteDescriptionAssessment}
 	}
@@ -2953,13 +2957,13 @@ func incompleteOr(a scanner.InjectionAssessment, stopped bool) scanner.Injection
 var incompleteDescriptionAssessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentIncomplete}
 
 func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool) {
-	matches, observations, capacityExceeded, epochChanged, _ = scanToolDefsAssessed(ctx, tools, sc, cfg)
+	matches, observations, capacityExceeded, epochChanged, _ = scanToolDefsAssessed(ctx, tools, sc, cfg, false)
 	return matches, observations, capacityExceeded, epochChanged
 }
 
 // scanToolDefsAssessed is scanToolDefsContext plus the aggregate wording
 // assessment of every tool's description text.
-func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment) {
+func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig, more bool) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment) {
 	assessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentNotAssessed}
 	if cfg.HeaderContractsOnly {
 		return nil, nil, false, false, assessment
@@ -3004,7 +3008,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	if cfg.ContractDiscovery {
 		establishedBeforeResponse = driftBaselineForResponse.HasDriftBaseline()
 	} else if cfg.DetectDrift {
-		resp, established, epochChanged := driftBaselineForResponse.BeginInventoryResponseAtEpoch(cfg.ExpectedDriftEpoch)
+		resp, established, epochChanged := driftBaselineForResponse.beginInventoryPage(cfg.ExpectedDriftEpoch, more, cfg.Now)
 		if epochChanged {
 			return nil, nil, false, true, incompleteOr(assessment, true)
 		}
