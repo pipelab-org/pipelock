@@ -311,7 +311,7 @@ func TestResponseOptimizerScanDifferential(t *testing.T) {
 		seed, _ = strconv.ParseInt(raw, 10, 64)
 	}
 	rnd := rand.New(rand.NewSource(seed)) // #nosec G404 -- deterministic, reproducible differential corpus.
-	cfg := configtest.Defaults()
+	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.ResponseScanning.Enabled = true
@@ -322,6 +322,7 @@ func TestResponseOptimizerScanDifferential(t *testing.T) {
 	pairs := map[string]pair{}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
+		configtest.EnableBuiltInLanguageRules(cfg)
 		sc, ordinary, reference := MustNew(cfg), MustNew(cfg), MustNew(cfg)
 		ordinary.responseVerdicts.screen.off = true // the matcher's own path
 		t.Cleanup(sc.Close)
