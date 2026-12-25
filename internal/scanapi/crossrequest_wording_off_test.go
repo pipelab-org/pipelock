@@ -4,10 +4,12 @@
 package scanapi
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"slices"
 	"testing"
+	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -147,4 +149,32 @@ func TestCrossRequestFragment_WordingOffKeepsSplitSecretDetection(t *testing.T) 
 			t.Fatalf("other session: status %d, %+v; want allow", status, resp)
 		}
 	})
+}
+
+// A request that ended before anything ran is an error, not a refusal of its
+// kind: the caller may retry a timeout but not a disabled kind.
+func TestWordingRefusalReportsEndedRequest(t *testing.T) {
+	canceled, cancel := context.WithCancel(t.Context())
+	cancel()
+	expired, stop := context.WithDeadline(t.Context(), time.Unix(0, 0))
+	defer stop()
+	for name, tt := range map[string]struct {
+		ctx    context.Context
+		status int
+		code   string
+	}{
+		"canceled": {canceled, http.StatusInternalServerError, "request_canceled"},
+		"expired":  {expired, http.StatusServiceUnavailable, errorCodeScanDeadlineExceeded},
+	} {
+		t.Run(name, func(t *testing.T) {
+			h := newWordingOffCrossRequestHandler(t, config.ActionBlock)
+			resp, status := h.executeScan(tt.ctx, &Request{Kind: KindPromptInjection, Input: Input{Content: "release notes"}})
+			if status != tt.status || resp.Decision != "" || len(resp.Errors) != 1 || resp.Errors[0].Code != tt.code {
+				t.Fatalf("status %d, %+v; want %d %s without a decision", status, resp, tt.status, tt.code)
+			}
+			if resp.Assessment == nil || resp.Assessment.Status != scanner.AssessmentIncomplete {
+				t.Errorf("assessment = %+v, want incomplete", resp.Assessment)
+			}
+		})
+	}
 }

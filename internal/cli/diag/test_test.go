@@ -962,11 +962,21 @@ func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
 		t.Errorf("a category that ran: err = %v, gaps = %v", err, report.Gaps)
 	}
 
+	// Secret attacks run in mcp_input too. They don't cover its skipped phrase
+	// attack, which failed this gate before phrase vectors were skipped.
+	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\nmcp_input_scanning:\n  enabled: true\n  action: block\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	report, err := run("--category", "mcp_input", "--fail-on-gap")
+	if !errors.Is(err, ErrGapsDetected) || report.Passed == 0 || report.Failed != 0 || len(report.Gaps) != 1 || !strings.Contains(report.Gaps[0], "mcp_input") {
+		t.Errorf("mcp_input: err = %v, report = %+v, want passing secret attacks and one gap", err, report)
+	}
+
 	// With the scanner off too, the reason names both settings.
 	if err := os.WriteFile(path, []byte("prompt_injection_detection:\n  enabled: false\nresponse_scanning:\n  enabled: false\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	report, err := run("--category", "response_injection")
+	report, err = run("--category", "response_injection")
 	if err != nil || len(report.Vectors) == 0 {
 		t.Fatalf("err = %v, report = %+v", err, report)
 	}
