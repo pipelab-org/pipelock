@@ -263,9 +263,6 @@ func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[st
 		}
 		if len(policy.Rules) > 0 {
 			policy.Enabled = true
-			if policy.Action == "" {
-				policy.Action = ActionWarn
-			}
 		} else if policy.Action != "" {
 			policy.BuiltInRules = true
 		}
@@ -478,6 +475,11 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.MCPToolPolicy.Enabled && c.MCPToolPolicy.Action == "" {
 		c.MCPToolPolicy.Action = ActionWarn
+	}
+	for _, profile := range c.Agents {
+		if p := profile.MCPToolPolicy; p != nil && p.Enabled && p.Action == "" {
+			p.Action = ActionWarn
+		}
 	}
 	if c.Defer.TimeoutSeconds <= 0 {
 		c.Defer.TimeoutSeconds = 2

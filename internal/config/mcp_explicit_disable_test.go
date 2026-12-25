@@ -608,3 +608,21 @@ func TestMCPProfileOmittedEnabledValidatesActiveRules(t *testing.T) {
 		})
 	}
 }
+
+func TestEnabledAgentToolPolicyActionDefaultsToWarn(t *testing.T) {
+	cfg, err := LoadBytes([]byte(`mode: balanced
+agents:
+  reviewer:
+    mcp_tool_policy:
+      enabled: true
+      rules:
+        - name: shell
+          tool_pattern: "^bash$"
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := cfg.Agents["reviewer"].MCPToolPolicy.Action; got != ActionWarn {
+		t.Fatalf("action = %q, want %q", got, ActionWarn)
+	}
+}
