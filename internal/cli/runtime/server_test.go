@@ -380,6 +380,8 @@ func writeServerTestConfigWithWebhook(t *testing.T, webhookURL, mode string, all
 	return writeServerTestConfig(t, strings.Join([]string{
 		"version: 1",
 		"mode: " + mode,
+		"prompt_injection_detection:",
+		"  enabled: true",
 		"api_allowlist:",
 		"  - api.vendor.example",
 		"rules:",
@@ -2271,7 +2273,7 @@ func TestServer_Reload_BundleResolutionErrorRejectsBalancedCoverageDrop(t *testi
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, buf := newTestServer(t, nil)
+	s, buf := newTestServer(t, wordingServerOpts(t))
 	oldLive := s.proxy.CurrentConfig()
 	oldScanner := s.proxy.ScannerPtr().Load()
 	requireBundlePatternSelected(t, oldLive.DLP.Patterns, oldLive.ResponseScanning.Patterns)
@@ -2310,7 +2312,7 @@ func TestServer_Reload_CleanBundleResolutionStillApplies(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, _ := newTestServer(t, nil)
+	s, _ := newTestServer(t, wordingServerOpts(t))
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
 
 	reloaded := configtest.Defaults()
@@ -2331,6 +2333,7 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
 	s, buf := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
 		o.Mode = config.ModeStrict
 		o.ModeChanged = true
 	})
@@ -2374,7 +2377,7 @@ func TestServer_Reload_BalancedToStrictCleanBundleRemovalRejects(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, _ := newTestServer(t, nil)
+	s, _ := newTestServer(t, wordingServerOpts(t))
 	oldLive := s.proxy.CurrentConfig()
 	oldScanner := s.proxy.ScannerPtr().Load()
 	requireBundlePatternSelected(t, oldLive.DLP.Patterns, oldLive.ResponseScanning.Patterns)
@@ -2685,6 +2688,7 @@ func TestServer_Reload_StrictBundleResolutionErrorStillUsesStrictDowngradeGate(t
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
 	s, _ := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
 		o.Mode = config.ModeStrict
 		o.ModeChanged = true
 	})
@@ -2989,6 +2993,7 @@ func TestServer_Reload_StrictAllowsRuleBundleResolvedReloadAndRejectsRealDowngra
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
 	s, _ := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
 		o.Mode = config.ModeStrict
 		o.ModeChanged = true
 	})
@@ -3171,7 +3176,7 @@ func TestServer_StartupPartialStandardBundleKeepsResponseFallback(t *testing.T) 
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, false) // DLP-only standard bundle
 
-	s, _ := newTestServer(t, nil)
+	s, _ := newTestServer(t, wordingServerOpts(t))
 	live := s.proxy.CurrentConfig()
 
 	// DLP came from the bundle...
@@ -4664,4 +4669,12 @@ func TestStartupLookupLine(t *testing.T) {
 	if got := startupLookupLine(cfg, "pipelock.yaml"); got != "" {
 		t.Fatalf("no audit file printed a lookup line: %q", got)
 	}
+}
+
+// wordingServerOpts starts the server on a config that asks for the built-in
+// wording rules, so official bundle response rules are resolved.
+func wordingServerOpts(t *testing.T) func(*ServerOpts) {
+	t.Helper()
+	path := writeServerTestConfig(t, "api_allowlist: [api.vendor.example]\nprompt_injection_detection:\n  enabled: true\n")
+	return func(o *ServerOpts) { o.ConfigFile = path }
 }

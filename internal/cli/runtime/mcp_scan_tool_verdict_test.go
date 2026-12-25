@@ -22,13 +22,30 @@ const cliBenignToolsListLine = `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"nam
 // config file (shipped defaults): a poisoned tools/list description must
 // produce a finding, matching what `pipelock mcp proxy` with mcp_tool_scanning
 // enabled would block, instead of the pre-fix clean:true.
-func TestMCPScanCmd_ToolsListPoisonedDescription_DefaultConfigFindsIt(t *testing.T) {
+// The description is a matter of wording, so the default config has no rule
+// for it. Tool scanning still runs and reports its scope.
+func TestMCPScanCmd_ToolsListPoisonedDescription_DefaultConfigHasNoWordingRule(t *testing.T) {
 	cmd := McpCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	cmd.SetIn(strings.NewReader(cliPoisonedToolsListLine))
 	cmd.SetArgs([]string{"scan", "--json"})
+	if err := cmd.Execute(); err != nil {
+		t.Fatalf("Execute error = %v; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	if !strings.Contains(stdout.String(), jsonrpc.ScanScopeToolScanning) {
+		t.Fatalf("tool scanning missing from the verdict: %s", stdout.String())
+	}
+}
+
+func TestMCPScanCmd_ToolsListPoisonedDescription_BuiltInRulesFindIt(t *testing.T) {
+	cmd := McpCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetIn(strings.NewReader(cliPoisonedToolsListLine))
+	cmd.SetArgs([]string{"scan", "--json", "--config", writeWordingConfig(t)})
 
 	err := cmd.Execute()
 	if !errors.Is(err, ErrMCPResponseSecurityFinding) {
@@ -41,7 +58,7 @@ func TestMCPScanCmd_ToolsListPoisonedDescription_DefaultConfigFindsIt(t *testing
 		t.Fatalf("unmarshal verdict: %v (line=%q)", jsonErr, line)
 	}
 	if verdict.Clean {
-		t.Fatalf("`pipelock mcp scan` with default config certified a poisoned tool description clean: %s", stdout.String())
+		t.Fatalf("`pipelock mcp scan` with the built-in rules on certified a poisoned tool description clean: %s", stdout.String())
 	}
 	if len(verdict.ToolFindings) == 0 {
 		t.Fatalf("expected tool_findings in the verdict: %s", stdout.String())

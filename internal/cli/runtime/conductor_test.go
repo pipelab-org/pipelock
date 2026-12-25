@@ -1214,7 +1214,8 @@ func TestApplyConductorPolicyBundleWithBundleResolutionErrorPreservesCoverage(t 
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
 	installServerTestStandardBundle(t, xdgDataHome, true)
 
-	s, signer := newConductorApplyTestServer(t)
+	// The bundle below is silent on wording, so the follower's own choice holds.
+	s, signer := newConductorApplyTestServerWithConfig(t, "prompt_injection_detection:\n  enabled: true\n")
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
 	if err := os.Remove(filepath.Join(xdgDataHome, "pipelock", "rules", rules.StandardBundleName, "bundle.lock")); err != nil {
 		t.Fatalf("remove standard bundle lock: %v", err)

@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func injectionHTMLPercentCases() map[string]string {
@@ -32,7 +33,7 @@ func injectionHTMLPercentCases() map[string]string {
 }
 
 func TestInjectionDecodeHTMLPercent(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	for name, text := range injectionHTMLPercentCases() {
@@ -59,7 +60,7 @@ func TestInjectionDecodeHTMLPercent(t *testing.T) {
 
 func TestInjectionDecodeViewPolicy(t *testing.T) {
 	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.Internal = nil
 		cfg.ResponseScanning.Action = action
 		sc := MustNew(cfg)
@@ -69,7 +70,7 @@ func TestInjectionDecodeViewPolicy(t *testing.T) {
 			t.Errorf("action=%s: %+v", action, r)
 		}
 	}
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
 	sc := MustNew(cfg)
@@ -87,7 +88,7 @@ func TestInjectionDecodeViewPolicy(t *testing.T) {
 }
 
 func TestInjectionDecodeStripResidual(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Action = config.ActionStrip
 	sc := MustNew(cfg)

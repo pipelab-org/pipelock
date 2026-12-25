@@ -210,7 +210,7 @@ func TestScanResponse_DetectsPromptInjection(t *testing.T) {
 }
 
 func TestScanResponse_DetectsExternalDataTransferDirective(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Action = config.ActionBlock
 	sc := scanner.MustNew(cfg)
@@ -1243,7 +1243,7 @@ func TestScanToolsListNonToolFields_SiblingAndErrorInjection(t *testing.T) {
 	// Covers lines 137 (sibling text newline join) and 150-156 (RPCError scanning).
 	// A result with a non-tools sibling field sets text first, then the error
 	// field appends with a newline separator.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -1266,7 +1266,7 @@ func TestScanToolsListNonToolFields_SiblingAndErrorInjection(t *testing.T) {
 func TestScanToolsListNonToolFields_NonStandardErrorShape(t *testing.T) {
 	// Covers lines 157-161 (error fallback when RPCError unmarshal fails).
 	// Error is a plain string, not a standard {code, message, data} object.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock
@@ -1286,7 +1286,7 @@ func TestScanToolsListNonToolFields_NonStandardErrorShape(t *testing.T) {
 func TestScanToolsListNonToolFields_ParamsWithSiblingText(t *testing.T) {
 	// Covers lines 168-170 (params newline join when text already set from siblings).
 	// A result with a non-tools sibling populates text, then params appends.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock

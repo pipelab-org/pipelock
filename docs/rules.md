@@ -279,7 +279,7 @@ Every bundle rule matches regardless of case. Pipelock adds `(?i)` to a rule reg
 
 Tool-poison rules with `scan_field: description` scan the tool's `description` and `description` fields nested in its input schema. Built-in scanning still covers every other agent-visible tool field, but those fields do not trigger description-scoped bundle rules.
 
-Every tool-poison rule is a phrase rule, whichever field it reads (`description` or the tool `name`), so `prompt_injection_detection` governs all of them: `enabled: false` skips them, `action: warn` logs a warning and delivers the listing, and a match never latches hostile session taint.
+Every tool-poison rule is a phrase rule, whichever field it reads (`description` or the tool `name`). Official `pipelock-*` bundle wording rules, including these, run only when [`prompt_injection_detection`](configuration.md#prompt-injection-wording-detection) asks for the built-in rules. A bundle from any other publisher is one you chose, and its rules run with your policy. `enabled: false` skips every wording rule, including yours. `action: warn` logs a warning and delivers the listing. A match never latches hostile session taint.
 
 Bundle rules are deny-only. A `pattern.exempt_domains` field is accepted for compatibility but ignored, and the loader reports a warning naming the rule when it sees one. Configure exemptions in the local Pipelock config instead.
 

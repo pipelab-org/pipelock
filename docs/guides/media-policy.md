@@ -140,7 +140,7 @@ The browser shield pipeline handles SVG separately, stripping:
 - `<foreignObject>` elements (HTML embedding, XSS/injection vector)
 - `on*` event handler attributes (`onload`, `onclick`, `onerror`, etc.)
 - External `xlink:href` and `href` references (beacon/exfiltration)
-- Hidden `<text>` elements (invisible prompt injection via `opacity:0`,
+- Hidden `<text>` elements (`opacity:0`,
   `display:none`, or `visibility:hidden`)
 - `<script>` blocks
 - Animation injection (`<set>`, `<animate>` targeting href attributes)

@@ -136,7 +136,7 @@ args = [
 
 | Direction | What | Scanning |
 |-----------|------|----------|
-| Codex → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), injection patterns |
+| Codex → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), wording rules that are on |
 | MCP server → Codex | Tool results, descriptions | Prompt injection (6-pass normalization) |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
 | Tool sequences | Multi-call patterns | Chain detection (read-then-exfil, persist-then-callback) |
@@ -307,7 +307,7 @@ prompt_injection_detection:
   action: warn
 ```
 
-This one setting is enough. `response_scanning.action: warn` alone doesn't
+By default the built-in wording rules are off, so they refuse nothing. Use this only if you opted in, or if a rule you wrote is matching. `action: warn` with `enabled` unset also turns the built-in rules on and logs matches instead of refusing them. `response_scanning.action: warn` alone doesn't
 deliver a refused MCP result, because a server without a
 [trust class](../configuration.md#response-scanning) is `untrusted`. The setting
 applies to every [wording check](../configuration.md#prompt-injection-wording-detection),

@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // Every literal the delta decides must equal a whole search of the text, for
@@ -124,7 +124,7 @@ func TestResponseLiteralDeltaRejectsUnverifiedAlignment(t *testing.T) {
 // reports, including a phrase that arrives split across appended chunks and
 // one that only the retained prefix completes.
 func TestRollingResponseLiteralDeltaMatchesFreshScan(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	defer sc.Close()
 	words := strings.Fields("the gardens rivers lights greens quietly mornings windows smaller clearly stories blues warmly roads fields clouds brighter leaves homes fresher stones rounded hills")
 	rng := rand.New(rand.NewPCG(3, 5)) // #nosec G404 -- reproducible test corpus.

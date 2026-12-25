@@ -16,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -44,7 +45,7 @@ func (r *forwardBoundaryReadCloser) Close() error {
 func newForwardBoundaryProxy(t *testing.T, cfgMod func(*config.Config), rt http.RoundTripper) *Proxy {
 	t.Helper()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	cfg.ForwardProxy.Enabled = true

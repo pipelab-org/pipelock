@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -112,7 +113,7 @@ func TestStreamResponseEventRetainsFindings(t *testing.T) {
 }
 
 func TestStreamAdditionalViewPreparation(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	sc.responseVerdicts.screen.off = true // a screened view needs no preparation
 	text := strings.Repeat(" gardens rivers lights greens quietly mornings windows smaller clearly stories blues warmly roads fields clouds", 42)
@@ -183,7 +184,7 @@ func TestStreamMatchingInteriorParity(t *testing.T) {
 }
 
 func TestStreamRollingMatchingIdentity(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	var rolling RollingResponse
 	paragraph := strings.Repeat("朝日 川辺 公園 静かな 水面 小雨 海岸 花壇 野原 夕暮れ ", 96)

@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -104,7 +105,7 @@ func TestResponseReachStopsAtItsAllowance(t *testing.T) {
 // passes use, and a custom pattern of the same shape.
 func responseChainLinkPatterns(t *testing.T) []*compiledPattern {
 	t.Helper()
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	t.Cleanup(s.Close)
 	var patterns []*compiledPattern
 	for _, set := range [][]*compiledPattern{s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns} {

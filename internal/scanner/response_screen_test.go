@@ -23,6 +23,7 @@ import (
 	"weak"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -91,22 +92,18 @@ func screenTestSets(expressions []string) (sets responseScreenSets, trees []*syn
 	return sets, trees
 }
 
-// screenPresetConfig is what a generated configuration loads: the preset's own
-// patterns beside the defaults, which are more and different from Defaults.
+// screenPresetConfig is a loaded preset that asks for the built-in rules.
 func screenPresetConfig(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Load(filepath.Join("..", "..", "configs", "balanced.yaml"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(cfg.ResponseScanning.Patterns) <= len(config.Defaults().ResponseScanning.Patterns) {
-		t.Fatal("the preset must add patterns to the defaults")
-	}
-	return cfg
+	return configtest.EnableBuiltInLanguageRules(cfg)
 }
 
 func TestResponseScreenProofsHoldForDefaultPatterns(t *testing.T) {
-	checkScreenProofsForConfig(t, config.Defaults())
+	checkScreenProofsForConfig(t, configtest.Defaults())
 }
 
 func TestResponseScreenProofsHoldForPresetPatterns(t *testing.T) {
@@ -454,7 +451,7 @@ func screenOrdinaryTexts(rnd *rand.Rand, size int) map[string]string {
 }
 
 func TestResponseScreenClearsOrdinaryText(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(63)) // #nosec G404 -- deterministic property corpus.
 	preset := MustNew(screenPresetConfig(t))
@@ -537,7 +534,7 @@ func TestResponseScreenScanParity(t *testing.T) {
 	}
 	for name, adjust := range configs {
 		t.Run(name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			if name == "preset" {
 				cfg = screenPresetConfig(t)
 			}
@@ -590,7 +587,7 @@ func TestResponseScreenScanParity(t *testing.T) {
 
 // Decode limits depend on the views a scan admits, not on how it matches them.
 func TestResponseScreenKeepsDecodeLimits(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	screened, ordinary := MustNew(cfg), MustNew(cfg)
 	defer screened.Close()
@@ -628,7 +625,7 @@ func TestResponseScreenKeepsDecodeLimits(t *testing.T) {
 // Scans share the automata. A lane that fills up starts over while other
 // walks still hold its earlier states.
 func TestResponseScreenConcurrentScans(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	sets := s.responseScreenSets()
 	screen := newResponseScreen(sets)
@@ -665,14 +662,14 @@ func TestResponseScreenConcurrentScans(t *testing.T) {
 }
 
 func TestResponseScreenBinding(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	const text = "the quarterly report marker follows"
 	first := s.boundResponseScreen()
 	if first == nil || s.boundResponseScreen() != first {
 		t.Fatal("a scanner must keep one screen for its patterns")
 	}
-	other := MustNew(config.Defaults())
+	other := MustNew(configtest.Defaults())
 	defer other.Close()
 	if other.boundResponseScreen() != first {
 		t.Fatal("equal pattern sets must share a screen")
@@ -701,7 +698,7 @@ func TestResponseScreenBinding(t *testing.T) {
 
 // Canceling reports the same error whether or not the view was proven.
 func TestResponseScreenCanceledScan(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	ctx, cancel := context.WithCancel(t.Context())
 	cancel()

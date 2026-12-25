@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -18,7 +19,7 @@ import (
 func TestScanResponseResourceURI(t *testing.T) {
 	for _, action := range []string{config.ActionWarn, config.ActionBlock} {
 		t.Run(action, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			cfg.DLP.ScanEnv = false
 			cfg.ResponseScanning.Action = action
@@ -121,7 +122,7 @@ func TestResponseEnvelopeRemainderDecodedFallback(t *testing.T) {
 func TestScanResponseResourceURIInjection(t *testing.T) {
 	for _, action := range []string{config.ActionWarn, config.ActionBlock, config.ActionStrip, config.ActionAsk} {
 		t.Run(action, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			cfg.ResponseScanning.Action = action
 			sc := scanner.MustNew(cfg)

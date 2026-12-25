@@ -13,7 +13,7 @@ import (
 	"testing"
 	"time"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -57,7 +57,7 @@ func readResponsePassFixture(path string) ([]byte, error) {
 
 func TestResponsePassCosts(t *testing.T) {
 	body := responsePassFixture(t)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	bodyScanner := MustNew(cfg)
 	defer bodyScanner.Close()
@@ -130,7 +130,7 @@ func TestResponsePassCosts(t *testing.T) {
 func BenchmarkResponsePassCold(b *testing.B) {
 	b.StopTimer()
 	body := responsePassFixture(b)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	b.ReportAllocs()
 	b.SetBytes(int64(len(body)))

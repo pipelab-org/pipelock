@@ -149,3 +149,27 @@ func TestInspectionCompletedMerge(t *testing.T) {
 		t.Error("an unknown assessment counts as completed")
 	}
 }
+
+// A remembered clean field must answer the same as the first scan of it.
+func TestRememberedBlankFieldStaysUnassessed(t *testing.T) {
+	s := languageTestScanner(t, config.Defaults(), false)
+	ctx := WithCleanScanScope(context.Background(), "agent")
+	for call := range 2 {
+		if s.ScanRequestFieldForInjection(ctx, " \n\u200b").RecoveryAssessment().InspectionCompleted() {
+			t.Errorf("call %d: a blank field counts as inspected", call)
+		}
+	}
+}
+
+// Blank hidden markup is skipped with or without wording rules, so it can't
+// cost a page its clean-request recovery.
+func TestBlankViewAddsNoCoverageWithoutLanguageRules(t *testing.T) {
+	for _, cfg := range []*config.Config{config.Defaults(), configtest.Defaults()} {
+		s := languageTestScanner(t, cfg, false)
+		for _, view := range []string{" ", " \n\u200b"} {
+			if !BlankViewAddsNoCoverage(view, s.ScanResponse(context.Background(), view)) {
+				t.Errorf("built-in=%v: blank view %q counts as missing coverage", cfg.BuiltInLanguageRulesRequested(), view)
+			}
+		}
+	}
+}

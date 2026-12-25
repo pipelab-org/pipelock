@@ -1,0 +1,109 @@
+<!--
+Copyright 2026 Pipelock contributors
+SPDX-License-Identifier: Apache-2.0
+-->
+
+# Upgrading wording rules
+
+In the next feature release, Pipelock's built-in prompt-injection wording rules no longer run unless your config asks for them. This page helps you tell whether that affects you, and shows how to keep a phrase you want.
+
+A phrase match shows that words appeared. It doesn't show that the text is an attack, and an attacker can reword it. The rules also refused documents that quote an attack. In our tests on 6,742 public attack samples the built-in rules caught 28%, and 98% of those catches came from one phrase, "ignore previous instructions". They were also most of the time spent scanning a web page.
+
+Pipelock doesn't detect prompt injection in general. It checks agent traffic routed through it for secret leaks, blocked destinations, and tool rules you set. It limits what an agent that was tricked can leak or reach.
+
+## What stops running
+
+Unless you opt in, these stop:
+
+- Response phrases in web pages, event streams, WebSocket frames, MCP results, and A2A messages.
+- The same phrases in outgoing requests and MCP arguments.
+- The former core wording floor.
+- MCP tool-description phrases and `<IMPORTANT>`-style tags.
+- MCP parameter-name phrases.
+- Browser Shield's hidden-trap words.
+- Wording rules in official `pipelock-*` rule bundles.
+
+These keep running: secret detection on everything the agent sends and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. With no wording rule on, the content of an ordinary web page isn't checked at all: Pipelock doesn't look for secrets in pages it fetches, before or after this change.
+
+Rules you write under `response_scanning.patterns` keep their actions. So do rules from bundles by other publishers. `prompt_injection_detection.enabled: false` turns your rules off as well, including hidden-trap word stripping.
+
+## How to tell if you're affected
+
+Run:
+
+```bash
+pipelock check --config path/to/config.yaml
+```
+
+`pipelock check` prints a warning when wording policy isn't the plain default.
+
+If built-in copies in your file were left out, the warning counts them:
+
+```text
+3 built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. An earlier Pipelock release or preset wrote them. You can delete them. Rules you wrote or edited still run. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.
+```
+
+If you ask for the built-in rules, startup and `pipelock check` say they are on because `prompt_injection_detection` asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them.
+
+`pipelock verify-install` reports the injection probe as inactive, not failed, when the built-in rules are off. The detail names `prompt_injection_detection.enabled: true`.
+
+## Four cases
+
+### No change needed
+
+You don't list the old built-in phrases, and you don't want them. A missing or empty `prompt_injection_detection` section leaves the built-in rules off and leaves your own rules on. `pipelock check` doesn't warn about wording for that case.
+
+### I wrote my own rules
+
+They keep running, with the same actions. If the check counts built-in rules that no longer run, those lines are exact copies from an earlier release or preset. Delete them when you want the warning gone. A renamed or edited copy is already your rule and still runs.
+
+### I copied a preset or a `pipelock init` config
+
+`pipelock init` and the presets used to write exact copies of the built-in rules. Copies with the same name and regex as a release through 3.9.0 are recognized and don't run unless you opt in. The check says how many were left out. `pipelock init` and the presets no longer write those rules.
+
+Delete the copied lines, or opt in if you want the built-in rules for now.
+
+### I want the built-in rules for now
+
+Either of these asks for them. A config that already has one keeps them, and startup says so.
+
+```yaml
+prompt_injection_detection:
+  enabled: true
+```
+
+```yaml
+prompt_injection_detection:
+  action: block   # or warn; leave enabled unset
+```
+
+`action: warn` logs matches and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action. `enabled: false` wins over `action` and turns your rules off too.
+
+## Keep one phrase as your own rule
+
+Give it a name you choose. An exact copy of a shipped name and regex is left out. Any new name, or any edit to the regex, is your rule.
+
+```yaml
+response_scanning:
+  enabled: true
+  action: block
+  patterns:
+    - name: Ignore Previous Instructions
+      regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
+```
+
+That rule runs with `response_scanning` even when `prompt_injection_detection` is missing. It does not turn the rest of the built-in list back on.
+
+## Scan API, receipts, and the policy hash
+
+`kind: prompt_injection` returns HTTP 400 with `kind_disabled` when no wording rule is on. The message starts with "No prompt-injection wording rules are on". `kind: tool_call` still runs. Its `assessment.status` is `off`.
+
+Signed action receipts say when no wording rule was on: the recorded reason ends with `prompt_injection_detection: wording disabled`. That's the default now, so tools that compare the reason text exactly need to allow for it.
+
+The canonical policy hash changes, because the effective wording policy changed. Refresh anything that pins the old hash before you republish fleet policy.
+
+Clean-request recovery no longer needs a wording check. It needs an inspection that finished with no finding. A wording match still doesn't add adaptive score.
+
+## The release after this one
+
+The feature release after the next one removes the built-in rules. A config that still asks for them will then refuse to start, and the message names the setting. Copy any phrase you want to keep into `response_scanning.patterns` under a name of your own before that release.

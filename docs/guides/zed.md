@@ -124,7 +124,7 @@ values never appear in `/proc/<pid>/cmdline`.
 
 | Direction | What | Scanning |
 |-----------|------|----------|
-| Zed → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), injection patterns |
+| Zed → MCP server | Tool call arguments | DLP (secrets, credentials, env vars), wording rules that are on |
 | MCP server → Zed | Tool results, descriptions | Prompt injection (default response patterns, 6-pass normalization) |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
 | Tool sequences | Multi-call patterns | Chain detection (read-then-exfil, persist-then-callback) |

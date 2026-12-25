@@ -633,7 +633,7 @@ curl -s "http://localhost:8888/fetch?url=https://example.com/?key=sk-ant-api03-f
 # Expected: blocked response
 ```
 
-For Docker Compose deployments, the [`examples/quickstart/`](../../examples/quickstart/) includes an automated verification suite that tests network isolation, DLP blocking, response injection detection, and MCP tool poisoning in one command:
+For Docker Compose deployments, the [`examples/quickstart/`](../../examples/quickstart/) includes an automated verification suite that tests network isolation, DLP blocking, an opted-in phrase rule, and changed-tool checks in one command:
 
 ```bash
 cd examples/quickstart

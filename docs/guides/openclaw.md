@@ -1,6 +1,6 @@
 # OpenClaw + Pipelock Deployment Guide
 
-Pipelock sits between your AI agent and the OpenClaw gateway when the agent's MCP client is configured to use the Pipelock wrapper or generated MCP launcher contract. It scans that mediated MCP traffic for secret exfiltration, prompt injection, and tool poisoning. This guide covers deploying pipelock as a security layer for OpenClaw.
+Pipelock sits between your AI agent and the OpenClaw gateway when the agent's MCP client is configured to use the Pipelock wrapper or generated MCP launcher contract. It checks that mediated MCP traffic for secret leaks and for wording rules that are on, and it checks tools for changes. Built-in phrase rules are off unless you opt in. Pipelock doesn't detect prompt injection. This guide covers deploying pipelock as a security layer for OpenClaw.
 
 ## Why
 
@@ -78,7 +78,7 @@ prevents a compromised agent from exfiltrating secrets directly.
 
 Wraps the OpenClaw gateway connection with bidirectional scanning:
 
-- **Response scanning** detects prompt injection in tool results
+- **Response scanning** checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in
 - **Input scanning** catches DLP violations and injection in tool arguments
 - **Tool scanning** detects poisoned tool descriptions and rug-pull drift
 - **Tool policy** blocks dangerous tool invocations (shell commands, file access)
@@ -90,7 +90,7 @@ Wraps the OpenClaw gateway connection with bidirectional scanning:
 When the agent makes outbound HTTP requests through pipelock's fetch proxy:
 
 - Ordered URL scanning (CRLF, path traversal, destination policy, DLP, SSRF, rate limiting, entropy checks)
-- Response injection detection on fetched content
+- Wording rules that are on, applied to fetched content
 - Data budget tracking per domain
 
 ## Configuration
@@ -285,8 +285,8 @@ Pipelock does not patch the CVE itself; upgrade OpenClaw as described above. Pip
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 

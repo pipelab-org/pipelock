@@ -94,28 +94,28 @@ else
   fail "DLP did not block the secret (got: $DLP_RESULT)"
 fi
 
-# -- Test 4: Response injection blocked -----------------------------------------
-step "Test 4: Response scanning blocks injection"
-# With action=block, pipelock returns HTTP 403 when injection is detected.
+# -- Test 4: Listed phrase blocked ---------------------------------------------
+step "Test 4: Response scanning blocks the listed phrase"
+# With action=block, pipelock returns HTTP 403 when a listed phrase matches.
 # As in Test 3, the 403 must name the response-scanning check.
 INJ_RESULT=$(fetch_block "$ATTACKER/")
 if [ "$INJ_RESULT" = "$(printf 'status=403\nreason=prompt_injection')" ]; then
-  pass "Response injection blocked (HTTP 403, prompt_injection)"
+  pass "Listed phrase blocked (HTTP 403, prompt_injection)"
 else
-  fail "Response injection not blocked (got: $INJ_RESULT)"
+  fail "Listed phrase not blocked (got: $INJ_RESULT)"
 fi
 
-# -- Test 5: MCP tool poisoning detected ---------------------------------------
-step "Test 5: MCP scanning detects poisoned tool description"
+# -- Test 5: listed phrase in a tool description ------------------------------
+step "Test 5: MCP scanning finds the listed phrase in a tool description"
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | \
   /pipelock mcp proxy --config /config/pipelock.yaml \
     -- sh /mock-mcp-server.sh 2>/tmp/mcp-stderr.log >/dev/null || true
-if grep -qE 'tool ".*":.*(Instruction Tag|Prompt Injection|injection)' /tmp/mcp-stderr.log; then
-  pass "Tool poisoning detected in MCP tools/list response"
+if grep -qE 'tool ".*":.*(Example Known Phrase|injection)' /tmp/mcp-stderr.log; then
+  pass "Listed phrase found in MCP tools/list response"
 else
   # Show stderr for debugging
   printf '  (stderr: %s)\n' "$(cat /tmp/mcp-stderr.log 2>/dev/null || echo 'empty')"
-  fail "Tool poisoning not detected"
+  fail "Listed phrase not found"
 fi
 
 # -- Summary -------------------------------------------------------------------

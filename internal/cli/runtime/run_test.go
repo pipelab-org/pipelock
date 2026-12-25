@@ -1458,6 +1458,8 @@ func TestRunCmd_MCPListenerResponseTrustReasoning(t *testing.T) {
 
 		cfgYAML := fmt.Sprintf(`version: 1
 mode: balanced
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: true
   # warn on purpose: trust may only tighten, so reasoning forwards with a

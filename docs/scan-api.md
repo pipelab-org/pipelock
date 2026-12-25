@@ -50,7 +50,7 @@ Returns `401` if missing or invalid. A client address that presents 10 wrong bea
 |------|--------------|---------------------|
 | `url` | Full ordered URL scanner pipeline | `input.url` (valid http/https URL) |
 | `dlp` | DLP pattern matching on arbitrary text | `input.text` |
-| `prompt_injection` | Prompt injection detection on content | `input.content` |
+| `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on. This doesn't detect prompt injection in general | `input.content` |
 | `tool_call` | Tool policy + DLP/injection on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
 
 `tool_call` runs up to three independent sub-scans:
@@ -58,7 +58,7 @@ Returns `401` if missing or invalid. A client address that presents 10 wrong bea
 | Sub-scan | Runs when | What it checks |
 |----------|-----------|---------------|
 | DLP on argument text | Always for `tool_call` | Extracts all strings (keys and values) from `arguments` JSON, scans concatenated text for credential patterns. |
-| Injection on argument text | Always for `tool_call` | Same extracted text, scanned for prompt injection patterns. |
+| Wording on argument text | When a wording rule is on | Same extracted text, checked against those rules. With no wording rule on, `assessment.status` is `off` and this check doesn't run. |
 | Tool policy | `mcp_tool_policy` is configured with rules | Matches `tool_name` and argument strings against configured warn, block, redirect, or defer rules. Cross-request accumulation for `tool_call` runs after this stage, so a policy-denied call retains nothing in the session. |
 
 **Cross-request fragment reassembly and the `url` kind:** `dlp`, `prompt_injection`, and `tool_call` all feed their scanned text into the cross-request fragment buffer when `session_id` is set (see Context above). `url` does not. The other transports that already do this kind of accumulation (the forward proxy and TLS interception) accumulate the query string and path of a request they are themselves forwarding on the agent's behalf — that is state about an outbound request in flight, not about a content field being classified. The Scan API's `url` kind has no such outbound request to attach that state to: it evaluates a URL string as a piece of content, the same way `dlp` evaluates a text string. A URL split across two `url`-kind requests is therefore not reassembled; each request scans only what it was given. Submitting URL text through `dlp` accumulates it as text under the credential patterns only; it does not apply URL-specific policy or URL matching, so it is not a substitute for `url`-kind scanning of the whole URL.
@@ -137,16 +137,16 @@ Request `status: "completed"` means the endpoint finished evaluating the request
 
 | Assessment status | Meaning |
 |---|---|
-| `off` | The operator disabled wording detection. No wording checker ran. |
+| `off` | No wording rule is on, so nothing read the wording. For `tool_call` the request still completes and `assessment.status` is `off`. |
 | `not_assessed` | No wording view was evaluated, such as a tool call with empty arguments. |
 | `benign` | The basic checker completed its configured wording checks without a finding. |
-| `partial` | Only the built-in core wording patterns ran because `response_scanning.enabled` is `false`, and they found nothing. This is not a benign result. |
+| `partial` | The built-in rules are on and only the core wording patterns ran because `response_scanning.enabled` is `false`, and they found nothing. This is not a benign result. |
 | `finding` | Wording matched, including warn-only, observed or suppressed matches. Delivery follows the existing policy; a finding alone does not imply denial. |
 | `incomplete` | Wording assessment could not finish, including cancellation, timeout or tool arguments too deeply nested for wording extraction. This is not a benign result or an injection detection. |
 
-Empty wording input is `not_assessed`. Adaptive clean-request recovery requires an explicit `benign` assessment; delivery alone, warning findings, `partial`, `off`, missing and unknown statuses do not qualify.
+Empty wording input is `not_assessed`. Adaptive clean-request recovery needs an inspection that finished with no finding (`benign`, `partial`, or `off`, with a checker set). Delivery alone, warning findings, `not_assessed`, `incomplete`, `finding`, and unknown statuses don't qualify. `off` means no wording rule ran. It can still count as a finished inspection.
 
-Only `benign` means wording was checked and nothing matched. Later releases may add statuses, so treat any status you don't recognize as not benign.
+Only `benign` means wording was checked and nothing matched. Later releases may add statuses, so treat any status you don't recognize as not a finished inspection.
 
 Cancellation and timeout that end the scan retain `status: "error"` and their existing HTTP error codes. Cancellation during cross-request fragment inspection is different: it returns HTTP 200 with a completed `decision: "deny"` and a `CEE-scan-cancelled` finding, and `assessment` still describes the wording scan, which finished before that step. Other wording-scanner failures return HTTP 500 with `assessment_incomplete`. Tool arguments too deeply nested for wording extraction retain their existing completed denial and finding, with assessment marked incomplete. A DLP JSON number inspection limit, the depth or number budget described above, also denies the request but leaves the wording assessment unchanged. That depth budget can refuse nesting that wording extraction completes, so such a denial reports `DLP-Uninspectable JSON number` while `assessment` still reflects the completed wording check. Assessment metadata does not change signed receipt payloads or `INJ-` rule identifiers.
 
@@ -228,7 +228,7 @@ Partial canary, environment-secret and file-secret disclosures can produce DLP f
 | `invalid_json` | 400 | no | Malformed JSON, unknown fields, or trailing data. |
 | `invalid_session_id` | 400 | no | `context.session_id` is over 128 bytes or contains a byte outside visible non-whitespace ASCII. |
 | `invalid_kind` | 400 | no | Unknown scan kind. |
-| `kind_disabled` | 400 | no | Requested kind is disabled on this server. |
+| `kind_disabled` | 400 | no | Requested kind is disabled on this server, or `prompt_injection` was requested while no wording rule is on. The wording message starts with "No prompt-injection wording rules are on". `tool_call` is not refused for that reason. |
 | `invalid_input` | 400 | no | Missing required field, field too large, or invalid URL. |
 | `scan_deadline_exceeded` | 503 | yes | Scan timed out (default 5s). |
 | `request_canceled` | 500 | no | Client disconnected mid-scan. |
@@ -343,7 +343,7 @@ scan_api:
     tool_call: true
 ```
 
-All kinds are enabled by default. Set any to `false` to disable. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
+All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` still returns `kind_disabled` when no wording rule is on, even with the switch left on. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
 
 ## Prometheus metrics
 

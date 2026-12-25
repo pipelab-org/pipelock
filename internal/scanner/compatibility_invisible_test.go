@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -51,7 +52,7 @@ func TestResponseCompatibilityFoldedInvisibles(t *testing.T) {
 
 func TestDLPCompatibilityFoldedInvisibles(t *testing.T) {
 	cfg := testConfig()
-	cfg.FetchProxy.Monitoring.MaxURLLength = config.Defaults().FetchProxy.Monitoring.MaxURLLength
+	cfg.FetchProxy.Monitoring.MaxURLLength = configtest.Defaults().FetchProxy.Monitoring.MaxURLLength
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)
 	credential := testAnthropicPrefix + strings.Repeat("a", 25)
@@ -115,7 +116,7 @@ func TestCoreResponseCompatibilityFoldedSeparator(t *testing.T) {
 	// The optional-whitespace variant cannot match "youarenowDAN" because DAN
 	// needs a word boundary, so the core rule depends on the spaced view.
 	// Without configured patterns only the immutable core rules remain.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Patterns = nil
 	s := MustNew(cfg)

@@ -1,8 +1,9 @@
 # Using Pipelock with Claude Code
 
-Pipelock sits between Claude Code and MCP servers, scanning every response for
-prompt injection before it reaches the agent. This guide covers both MCP proxy
-mode and HTTP fetch proxy mode.
+Pipelock sits between Claude Code and MCP servers. It checks mediated traffic
+for secret leaks, blocked destinations, and tool rules you set. It doesn't
+detect prompt injection. Built-in phrase rules are off unless you opt in.
+This guide covers both MCP proxy mode and HTTP fetch proxy mode.
 
 ## Quick Start
 
@@ -25,7 +26,7 @@ pipelock mcp proxy --config pipelock.yaml -- npx -y @modelcontextprotocol/server
 
 Pipelock wraps any MCP server as a stdio proxy with bidirectional scanning.
 Client requests are scanned for DLP leaks and injection in tool arguments.
-Server responses are scanned for prompt injection before forwarding to the client.
+Server responses are checked for secrets and for wording rules that are on before forwarding to the client.
 Tool descriptions are scanned for poisoned instructions and tracked for rug-pull changes.
 
 ```text
@@ -43,7 +44,7 @@ Claude Code  <-->  pipelock mcp proxy --upstream  <-->  Remote MCP Server
 1. Pipelock starts the MCP server as a child process (or connects to `--upstream` URL)
 2. Client requests (stdin) are scanned for DLP patterns, env leaks, and injection
 3. Clean requests are forwarded; flagged requests are blocked or warned per config
-4. Server responses (stdout) are scanned line-by-line for injection patterns
+4. Server responses (stdout) are scanned line-by-line for secrets and for wording rules that are on
 5. Clean responses are forwarded; threats trigger the configured action
 6. Server stderr is forwarded to pipelock's stderr for diagnostics
 
@@ -170,7 +171,7 @@ For another client, replace `claude` with the command that starts it. See [pipel
 | | Native HTTPS through the intercepting proxy | `mcp proxy --upstream` |
 |---|---|---|
 | Sign-in | The client handles OAuth. | Pipelock sends the static headers you supply. The client sees a local stdio server and its remote OAuth flow never starts. |
-| Scanned | HTTP request headers and bodies for secrets, and responses for prompt injection, according to your HTTP settings. This includes tool arguments in the request body. | MCP tool arguments, results and tool descriptions, with MCP tool policy and other [MCP checks](transport-modes.md#mcp-http-proxy-pipelock-mcp-proxy---upstream-url) as configured. |
+| Scanned | HTTP request headers and bodies for secrets, and responses for wording rules that are on, according to your HTTP settings. This includes tool arguments in the request body. | MCP tool arguments, results and tool descriptions, with MCP tool policy and other [MCP checks](transport-modes.md#mcp-http-proxy-pipelock-mcp-proxy---upstream-url) as configured. |
 | Outside these checks | The dedicated `mcp_input_scanning`, `mcp_tool_scanning` and `mcp_tool_policy` checks do not run. Configured [MCP HTTP taint rules](../configuration.md#taint-aware-policy-escalation-v21) can classify calls by method and tool. | The client's other HTTP traffic, such as model requests, is outside this wrapper. |
 | Signed receipt for a call | Names the HTTPS destination (scheme, host and port), HTTP method and verdict. The legacy outcome also records HTTP status and response bytes. | Names the MCP tool and verdict. V3 also records the MCP method and JSON-RPC request ID. |
 
@@ -288,7 +289,7 @@ echo '...' | pipelock claude hook --exit-code
 When using pipelock as an HTTP forward proxy, CONNECT tunnels are opaque by
 default: pipelock only sees the hostname, not the request body or response
 content. Enabling TLS interception closes this gap by performing a MITM on
-HTTPS connections, giving you full DLP and response injection detection through
+HTTPS connections, giving you DLP and, when a wording rule is on, phrase checks through
 CONNECT tunnels.
 
 To enable it:
@@ -373,9 +374,9 @@ Use an absolute path in `.mcp.json` if the relative path doesn't resolve:
 
 ### Input scanning and injection patterns
 
-MCP input scanning reuses your `response_scanning.patterns` for injection
-detection in tool arguments. If you configure custom injection patterns, they
-apply to both directions. DLP patterns work independently.
+MCP input scanning reuses your `response_scanning.patterns` for wording
+checks in tool arguments. A rule you write applies in both directions.
+Built-in phrase rules do not, unless you opt in. DLP patterns work independently.
 
 ### False positives
 
@@ -387,7 +388,7 @@ prompt_injection_detection:
   action: warn
 ```
 
-This one setting is enough. `response_scanning.action: warn` alone doesn't
+By default the built-in wording rules are off, so they refuse nothing. Use this only if you opted in, or if a rule you wrote is matching. `action: warn` with `enabled` unset also turns the built-in rules on and logs matches instead of refusing them. `response_scanning.action: warn` alone doesn't
 deliver a refused MCP result, because a server without a
 [trust class](../configuration.md#response-scanning) is `untrusted`. The setting
 applies to every [wording check](../configuration.md#prompt-injection-wording-detection),

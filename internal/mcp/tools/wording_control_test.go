@@ -62,7 +62,8 @@ func wordingPolicy(mode string) *config.PromptInjectionDetection {
 	case config.ActionWarn:
 		return &config.PromptInjectionDetection{Action: config.ActionWarn}
 	default:
-		return nil
+		enabled := true
+		return &config.PromptInjectionDetection{Enabled: &enabled}
 	}
 }
 

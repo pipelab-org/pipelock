@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // Pieces cover case-fold orbits with non-ASCII members, CJK, line and word
@@ -117,7 +117,7 @@ func TestResponseSuffixProofProducerAssets(t *testing.T) {
 	if root == "" {
 		t.Skip("set RESPONSE_BENCH_DIR")
 	}
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	type group struct {
 		pf       *responsePreFilter

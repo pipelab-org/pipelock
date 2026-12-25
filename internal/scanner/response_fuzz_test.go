@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 // Seeds that reach the 100-rune MatchText bound. TestFuzzMatchTextSeedsMatch
@@ -22,7 +23,7 @@ var (
 )
 
 func fuzzResponseScanner() *Scanner {
-	cfg := testConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(testConfig())
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionWarn
 	return MustNew(cfg)

@@ -8707,7 +8707,7 @@ func TestHTTPListener_BrowserAcceptEncodingRequestsIdentity(t *testing.T) {
 	}))
 	defer upstream.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock

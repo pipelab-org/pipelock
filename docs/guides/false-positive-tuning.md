@@ -186,7 +186,7 @@ selecting a blocking preset (strict/hostile presets already block):
 
 - **Narrowest first when the global action is `block`:** for an HTTPS request-body endpoint, add an exact,
   expiring `request_body_scanning.content_entropy_warn_routes` entry. The
-  entropy finding remains visible while DLP, prompt injection, address, body
+  entropy finding remains visible while DLP, wording rules, address, body
   size, and redirect checks keep their normal actions.
 - **Route with a random path segment:** when a service issues a per-request
   path (a bot-challenge POST under `/cdn-cgi/challenge/<random>`, say) and the

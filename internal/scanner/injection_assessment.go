@@ -38,7 +38,7 @@ func IsBlankInjectionView(content string) bool {
 func BlankViewAddsNoCoverage(view string, result ResponseScanResult) bool {
 	return result.Clean && !result.Failed() && !result.StegoDetected &&
 		len(result.Matches)+len(result.WarnedMatches)+len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 &&
-		result.Assessment.Status == AssessmentNotAssessed && IsBlankInjectionView(view)
+		(result.Assessment.Status == AssessmentNotAssessed || result.blankUnassessed) && IsBlankInjectionView(view)
 }
 
 // AssessmentStatus describes wording coverage, independently of delivery policy.

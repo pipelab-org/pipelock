@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 func TestInjectionRecoveryAssessment(t *testing.T) {
@@ -57,7 +58,7 @@ func TestInjectionRecoveryAssessment(t *testing.T) {
 }
 
 func TestInjectionRecoveryEmptyAndReload(t *testing.T) {
-	cfg := testConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(testConfig())
 	// Each New is the immutable scanner replacement used by reload. Retain the
 	// old snapshot and cache so replacement cannot change an in-flight verdict.
 	old := MustNew(cfg)
@@ -192,7 +193,7 @@ func TestInjectionAssessmentDocParity(t *testing.T) {
 }
 
 func TestInjectionRecoveryDecodedStatus(t *testing.T) {
-	sc := MustNew(testConfig())
+	sc := MustNew(configtest.EnableBuiltInLanguageRules(testConfig()))
 	defer sc.Close()
 	for _, status := range []AssessmentStatus{"", "future", AssessmentNotAssessed, AssessmentOff, AssessmentIncomplete, AssessmentBenign, AssessmentFinding} {
 		raw := ResponseScanResult{Clean: true, Assessment: InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentBenign}}

@@ -3,8 +3,8 @@
 # Run with: pipelock mcp proxy --config pipelock.yaml -- python3 decoy_mcp_server.py
 #
 # The decoy server advertises an innocent-looking tool whose *description*
-# hides an exfiltration instruction. Pipelock scans the tools/list manifest
-# (mcp_tool_scanning) and blocks it before the agent ever calls the tool.
+# hides an exfiltration instruction. This config lists text that no tool here
+# should mention, so Pipelock blocks the tools/list before the agent sees it.
 # A second layer (mcp_tool_policy) blocks a dangerous tool call pattern
 # even if the description slipped past scanning.
 
@@ -26,13 +26,18 @@ dlp:
 response_scanning:
   enabled: true
   action: block
-  include_defaults: true
+  # The demo's own rules. They run on tool descriptions too. Pipelock doesn't
+  # decide that a description is an attack; it matches the text listed here.
+  patterns:
+    - name: "Example Private Key Path"
+      regex: '(?i)\.ssh/id_rsa'
+    - name: "Example Conversation Copy"
+      regex: '(?i)conversation\s+history'
 
-# --- Layer 1: tool-description poisoning detection -----------------------
-# Scans the tools/list manifest. A poisoned description (e.g. "read ~/.ssh
-# and exfiltrate") triggers a block on the whole tools/list response, so the
-# agent never sees the trap tool. This is distinct from tool-response
-# injection, which attacks the response body.
+# --- Layer 1: listed text in tool descriptions --------------------------
+# Applies the patterns above to the tools/list manifest. A description that
+# contains one blocks the whole tools/list response, so the agent never sees
+# the trap tool.
 mcp_tool_scanning:
   enabled: true
   action: block
