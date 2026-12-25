@@ -658,10 +658,10 @@ func mcpScanCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan MCP responses from stdin for prompt injection and inbound credentials",
+		Short: "Scan MCP responses from stdin for inbound credentials and configured phrases",
 		Long: `Reads newline-delimited MCP JSON-RPC 2.0 responses from stdin and scans
-text content blocks for response prompt-injection patterns and generic inbound
-credential findings.
+text content blocks for generic inbound credentials and, when a wording rule is
+on, for prompt-injection phrases.
 
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
@@ -679,8 +679,8 @@ response scanned while mcp_tool_scanning is explicitly disabled by config; a
 verdict never reports clean:true over content it did not inspect. A finding
 outranks an inspection failure. A strict-mode rule-bundle integrity refusal
 also exits with code 1 before stdin is read and produces no response verdict.
-Scanning covers response injection, inbound
-DLP, and (auto-enabled by default, like the proxy) tool-definition scanning
+Scanning covers inbound DLP, phrases when a
+wording rule is on, and (auto-enabled by default, like the proxy) tool-definition scanning
 for tools/list responses. It does not include tool call policy or request-side
 input scanning, because scan only ever sees one side of the conversation: the
 response stream on stdin, never the paired request. Numeric JSON leaves are
