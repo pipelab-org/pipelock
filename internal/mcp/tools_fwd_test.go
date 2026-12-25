@@ -9,7 +9,9 @@ package mcp
 
 import (
 	"bytes"
+	"context"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -734,5 +736,102 @@ func TestForwardScanned_SchemaDepthGateMatchesEnvelopeExtraction(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func TestForwardScanned_InventoryRefusal(t *testing.T) {
+	const (
+		approved   = `[{"name":"status","inputSchema":{"type":"object"}}]`
+		unreadable = `[{"title":"Status"}]`
+		named      = `[{"name":"status","inputSchema":{"type":"object"}},{"name":"catalog","title":4}]`
+		newTool    = `[{"name":"catalog","inputSchema":{"type":"object"}}]`
+		catalog    = "catalog"
+		status     = "status"
+	)
+	for _, tc := range []struct {
+		name, inventory, diagnostic                                                            string
+		wantCatalog, wantStatus                                                                tools.DefinitionRefusal
+		cancelled, stale, private, untracked, provenance, inventoryFull, headerFull, driftFull bool
+	}{
+		{name: "unreadable definition", inventory: unreadable, diagnostic: "tool_definition_uninspectable", wantCatalog: tools.DefinitionInventoryUnreadable, wantStatus: tools.DefinitionInventoryUnreadable},
+		{name: "readable names", inventory: named, diagnostic: "tool_definition_uninspectable", wantCatalog: tools.DefinitionInventoryRefused},
+		{name: "inventory capacity", inventory: newTool, diagnostic: "tool_inventory_capacity", inventoryFull: true, wantCatalog: tools.DefinitionInventoryRefused},
+		{name: "header capacity", inventory: newTool, diagnostic: "tool_header_binding_capacity", headerFull: true, wantCatalog: tools.DefinitionInventoryRefused},
+		{name: "drift capacity", inventory: newTool, diagnostic: "tool_definition_baseline_capacity", driftFull: true, wantCatalog: tools.DefinitionInventoryRefused},
+		{name: "provenance policy", inventory: newTool, diagnostic: "tool provenance verification failed", provenance: true, wantCatalog: tools.DefinitionInventoryRefused},
+		{name: "cancelled", inventory: unreadable, diagnostic: "upstream response scan failed", cancelled: true},
+		{name: "stale epoch", inventory: unreadable, diagnostic: "tool_definition_uninspectable", stale: true},
+		{name: "private discovery", inventory: unreadable, diagnostic: "tool_definition_uninspectable", private: true},
+		{name: "untracked", inventory: unreadable, diagnostic: "tool_definition_uninspectable", untracked: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			baseline := tools.NewToolBaseline()
+			drift := tools.NewToolBaseline()
+			cfg := &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, Baseline: baseline, DriftBaseline: drift}
+			sc := testScannerWithAction(t, config.ActionWarn)
+			if !tools.ScanTools(makeToolsResponse(approved), sc, cfg).Clean {
+				t.Fatal("could not establish approved definition")
+			}
+			if tc.inventoryFull || tc.headerFull || tc.driftFull {
+				const inventoryLimit = 10000
+				names := make([]string, inventoryLimit)
+				for i := range names {
+					names[i] = fmt.Sprintf("item-%d", i)
+					if tc.driftFull {
+						drift.CheckAndUpdate(names[i], "approved")
+					}
+				}
+				if tc.headerFull {
+					defs := make([]tools.ToolDef, 0, len(names))
+					for _, name := range names {
+						defs = append(defs, tools.ToolDef{Name: name})
+					}
+					if err := baseline.SetToolHeaderBindings(defs); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if tc.inventoryFull {
+					if err := baseline.SetKnownTools(names); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			opts := buildTestOpts(sc, withToolCfg(cfg))
+			opts.toolContractDiscovery = tc.private
+			if tc.provenance {
+				opts.ProvenanceCfg = &config.MCPToolProvenance{Enabled: true, Action: config.ActionBlock}
+			}
+			if tc.stale {
+				epoch := drift.DriftEpoch()
+				cfg.ExpectedDriftEpoch = &epoch
+				if !drift.ResetDriftStateAtEpoch(epoch) {
+					t.Fatal("could not reset epoch")
+				}
+			}
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			if tc.cancelled {
+				cancel()
+			}
+			opts.WarnContext = ctx
+			var tracker *RequestTracker
+			if !tc.untracked {
+				tracker = NewStrictRequestTrackerFor([]byte("1"), methodToolsList)
+			}
+			var out strings.Builder
+			read := transport.NewStdioReader(bytes.NewReader(makeToolsResponse(tc.inventory)))
+			if _, err := ForwardScanned(read, transport.NewStdioWriter(&out), io.Discard, tracker, opts); err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(out.String(), tc.diagnostic) {
+				t.Fatalf("response = %q, want %q", out.String(), tc.diagnostic)
+			}
+			if got := cfg.RefusalForCall(catalog); got != tc.wantCatalog {
+				t.Errorf("catalog hold = %q, want %q", got, tc.wantCatalog)
+			}
+			if got := cfg.RefusalForCall(status); got != tc.wantStatus {
+				t.Errorf("status hold = %q, want %q", got, tc.wantStatus)
+			}
+		})
 	}
 }

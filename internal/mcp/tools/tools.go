@@ -166,6 +166,8 @@ type ExtraPoisonPattern struct {
 // Session binding fields are optional: when BindingUnknownAction is non-empty,
 // tools/call requests are validated against the baseline captured from tools/list.
 type ToolScanConfig struct {
+	// ResponseManagedRefusals delegates call holds to the correlated response verdict.
+	ResponseManagedRefusals bool
 	// HeaderContractsOnly collects structural inventory for HTTP header
 	// synthesis without enabling optional poisoning or drift checks. The bridge
 	// uses it only when the operator supplied no tool-scanning configuration;
@@ -181,8 +183,8 @@ type ToolScanConfig struct {
 	// Baseline holds the caller-scoped baseline for session binding. It is also
 	// the drift baseline unless DriftBaseline is set.
 	Baseline *ToolBaseline
-	// DriftBaseline, when set, is used only for definition-drift detection.
-	// It must never be used for session binding decisions.
+	// DriftBaseline, when set, owns definition-drift detection and the
+	// resulting call refusals. It must never be used for session binding.
 	DriftBaseline *ToolBaseline
 	// ExpectedDriftEpoch binds a response to the listener baseline generation
 	// captured before it was sent upstream. A response from before an operator
@@ -340,6 +342,11 @@ type ToolBaseline struct {
 	// Last untrusted fingerprint per name, for diagnostics only. Never consult
 	// this map for admission, inventory membership, or drift enforcement.
 	rejected               map[[32]byte]rejectionFingerprint
+	refusedKnown           map[string]definitionRefusalEntry
+	refusedUnknown         map[[32]byte]definitionRefusalEntry
+	refusalCapacityReached bool
+	refusalGeneration      uint64
+	unreadableInventory    uint64
 	mu                     sync.Mutex
 	hashes                 map[string]string         // tool name → SHA256(description + inputSchema)
 	structural             map[string]string         // tool name → digest of everything but the description
@@ -684,13 +691,14 @@ type DefinitionEvaluation struct {
 	// or rejected content becomes the approved comparison state and every
 	// later drift decision is measured against something we refused.
 	PromoteAccepted bool
+	trackRefusal    bool
 	// Classify returns the cue classes the change introduced. It runs while the
 	// baseline lock is held, so it must be pure and must not call back into the
 	// baseline.
 	Classify func(prevDesc string, structuralChanged bool) []string
 }
 
-func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluation {
+func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) (result DriftEvaluation) {
 	name, hash, desc := in.Name, in.Hash, in.Desc
 	params, structural := in.Params, in.Structural
 	promoteNew, promoteChanged, classify := in.PromoteNew, in.PromoteChanged, in.Classify
@@ -701,6 +709,9 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 	}
 
 	prevHash, exists := tb.hashes[name]
+	if in.trackRefusal && !in.ReadOnly {
+		defer func() { tb.recordDefinitionRefusalLocked(in, exists, result) }()
+	}
 	if !exists && len(tb.hashes) >= maxBaselineTools {
 		return DriftEvaluation{CapacityExceeded: true}
 	}
@@ -783,7 +794,7 @@ func (tb *ToolBaseline) EvaluateDefinition(in DefinitionEvaluation) DriftEvaluat
 
 	prevDesc := tb.descs[name]
 	prevStructural, hasPrevStructural := tb.structural[name]
-	result := DriftEvaluation{
+	result = DriftEvaluation{
 		Drifted:      true,
 		PreviousHash: prevHash,
 		Detail:       tb.diffSummaryLocked(name, desc, params),
@@ -919,6 +930,10 @@ func (tb *ToolBaseline) ResetDriftStateAtEpoch(expected uint64) bool {
 func (tb *ToolBaseline) resetDriftStateLocked() {
 	tb.driftEpoch++
 	tb.rejected = nil
+	tb.refusedKnown = nil
+	tb.refusedUnknown = nil
+	tb.refusalCapacityReached = false
+	tb.unreadableInventory = 0
 	tb.hashes = make(map[string]string)
 	tb.structural = make(map[string]string)
 	tb.descs = make(map[string]string)
@@ -2612,6 +2627,9 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 	// regardless of whether there are tool definitions to scan for poisoning.
 	switch ClassifyToolsListResult(rpc.Result) {
 	case ToolsListAbsent:
+		if method == methodToolsList && len(rpc.Result) != 0 && cfg.TracksDefinitionRefusals() && !cfg.ContractDiscovery {
+			return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_uninspectable", ResourceDetail: "tools/list result is missing its tool inventory", RPCID: rpc.ID}
+		}
 		return ToolScanResult{IsToolsList: false, Clean: true}
 	case ToolsListMalformed:
 		if method != "" && method != methodToolsList {
@@ -2678,7 +2696,7 @@ func scanToolsSingle(ctx context.Context, line []byte, sc *scanner.Scanner, cfg 
 		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_reset", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: incompleteDescriptionAssessment}
 	}
 	if capacityExceeded {
-		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_capacity", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Observations: observations, Assessment: incompleteDescriptionAssessment}
+		return ToolScanResult{IsToolsList: true, Clean: false, ResourceLimit: "tool_definition_baseline_capacity", RPCID: rpc.ID, ToolNames: names, ToolDefs: tools, Matches: matches, Observations: observations, Assessment: incompleteDescriptionAssessment}
 	}
 
 	if len(matches) == 0 {
@@ -3236,7 +3254,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			hash := hashTool(tool)
 			// A definition the agent never received must not become the
 			// baseline later scans compare against.
-			blocking := cfg.Action == "block"
+			blocking := cfg.Action == config.ActionBlock
 			// A stale acknowledgment refuses the whole response, so nothing
 			// in it reaches the agent. No definition in it may become a
 			// baseline, not even a scanner-clean new tool or a descriptive
@@ -3284,6 +3302,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				// hasFinding carries every earlier per-tool verdict in this
 				// loop: injection, poison, confusable name, exfil parameter.
 				PromoteAccepted: promoteAccepted,
+				trackRefusal:    blocking && !cfg.ResponseManagedRefusals,
 				Classify: func(prevDesc string, structuralChanged bool) []string {
 					return introducedDriftCues(prevDesc, tool.Description, structuralChanged)
 				},

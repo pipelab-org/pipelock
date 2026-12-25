@@ -60,9 +60,13 @@ type listenerStateMessageWriter struct {
 }
 
 func (w *listenerStateMessageWriter) WriteMessage(msg []byte) error {
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *listenerStateMessageWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	var writeErr error
 	if !w.state.commitIfActive(func() {
-		writeErr = w.writer.WriteMessage(msg)
+		writeErr = writeMCPMessageBefore(w.writer, msg, beforeWrite)
 	}) {
 		w.denied = true
 		dropMCPDenial(w.opts, mcpListenerAdmissionDenialAudit(), "response")
@@ -72,6 +76,10 @@ func (w *listenerStateMessageWriter) WriteMessage(msg []byte) error {
 }
 
 func (sw *sseMessageWriter) WriteMessage(msg []byte) error {
+	return sw.writeMessageBefore(msg, nil)
+}
+
+func (sw *sseMessageWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	sw.mu.Lock()
 	defer sw.mu.Unlock()
 	if sw.responseWriter != nil && sw.writeTimeout > 0 {
@@ -98,6 +106,9 @@ func (sw *sseMessageWriter) WriteMessage(msg []byte) error {
 			return fmt.Errorf("writing adaptive refusal: %w", err)
 		}
 	} else {
+		if beforeWrite != nil {
+			beforeWrite()
+		}
 		lines := bytes.Split(msg, []byte("\n"))
 		for _, line := range lines {
 			if _, err := (httpstream.Writer{Writer: sw.w}).Write([]byte("data: ")); err != nil {

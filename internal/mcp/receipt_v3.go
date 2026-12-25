@@ -648,6 +648,10 @@ type mcpV3ReplyWriter struct {
 var errMCPV3ReplyAdmission = errors.New("MCP reply receipt admission")
 
 func (w *mcpV3ReplyWriter) WriteMessage(msg []byte) error {
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *mcpV3ReplyWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	if w.finished {
 		return nil
 	}
@@ -670,7 +674,7 @@ func (w *mcpV3ReplyWriter) WriteMessage(msg []byte) error {
 		}
 		err = deliverMCPDeniedMessage(w.base, msg)
 	} else {
-		err = writeMCPForwardedMessage(w.base, msg)
+		err = writeMCPMessageBefore(w.base, msg, beforeWrite)
 	}
 	observed := err == nil && (w.streamFlushObserved == nil || (*w.streamFlushObserved && ctx.Err() == nil))
 	logMCPV3Error(w.log, confirmMCPV3Effect(ctx, token, observed))
