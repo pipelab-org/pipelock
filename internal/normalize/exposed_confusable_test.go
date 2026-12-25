@@ -95,7 +95,8 @@ func TestPublishedProfilesKeepPinnedConfusableOrder(t *testing.T) {
 // into ASCII, the live order turns into the same ASCII.
 func TestMarkRemovalFirstKeepsEveryASCIIMapping(t *testing.T) {
 	t.Parallel()
-	mapFirst := pipeline{stripFolded: true}
+	mapFirst := livePipeline
+	mapFirst.marksFirst = false
 	mapped, gained := 0, 0
 	for r := rune(utf8.RuneSelf); r <= utf8.MaxRune; r++ {
 		if !utf8.ValidRune(r) {

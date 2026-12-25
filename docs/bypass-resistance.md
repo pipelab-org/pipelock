@@ -46,7 +46,7 @@ These techniques use Unicode characters to break pattern matching.
 
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
-| Zero-width characters | `sk\u200b-ant` (ZW space in key) | Tested | 16 Unicode ranges stripped before matching |
+| Zero-width characters | `sk\u200b-ant` (ZW space in key) | Tested | Unicode `Default_Ignorable_Code_Point` and invisible format characters (`Cf`) stripped before matching |
 | Unicode Tags | U+E0020–U+E007E | Tested | Printable ASCII tags decoded beside the stripped view; framing tags dropped |
 | NFKC normalization bypass | `ﬁle` (fi ligature) | Tested | NFKC decomposition applied to all scanned text |
 | Homoglyphs (Cyrillic) | `аpi_kеy` (Cyrillic a and e) | Tested | 80+ confusable character mappings |

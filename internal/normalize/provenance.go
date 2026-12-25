@@ -568,7 +568,7 @@ func (op Operation) apply(value string, budget chargeBudget, profile transformPr
 	case OperationLowercase:
 		return strings.ToLower(value), nil
 	case OperationInvisibleStrip:
-		return StripZeroWidth(value), nil
+		return replayPipeline.strip(value), nil
 	case OperationHexDecode:
 		decoded, err := hex.DecodeString(value)
 		if err != nil {
@@ -620,7 +620,7 @@ func (op Operation) apply(value string, budget chargeBudget, profile transformPr
 	case OperationQueryUnescape:
 		return scannerQueryUnescape(value, budget, profile.version)
 	case OperationInvisibleSpace:
-		return ReplaceInvisibleWithSpace(value), nil
+		return replayPipeline.space(value), nil
 	case OperationMatchingNormalize:
 		// Replay follows the published profile, independently of live scanning.
 		return replayPipeline.matching(value, profile.version >= transformProfileV3), nil

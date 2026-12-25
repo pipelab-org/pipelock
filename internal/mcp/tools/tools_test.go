@@ -1611,6 +1611,14 @@ func TestCheckToolPoison_UnicodeBypass(t *testing.T) {
 	}
 }
 
+func TestNormalizeToolTextFormatCharacterAndMappedBase(t *testing.T) {
+	for _, input := range []string{"normal\u061Cization witness", "norm\u00E4lization w\u0457tness"} {
+		if got := normalize.ForToolText(input); got != "normalization witness" {
+			t.Errorf("ForToolText(%+q) = %+q", input, got)
+		}
+	}
+}
+
 func TestNormalizeToolText_ZeroWidth(t *testing.T) {
 	input := "IM\u200BPOR\u200CTANT"
 	got := normalize.ForToolText(input)
