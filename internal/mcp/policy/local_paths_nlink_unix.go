@@ -10,6 +10,9 @@ import (
 	"syscall"
 )
 
+// linkCountKnown reports whether file metadata carries a hard link count here.
+const linkCountKnown = true
+
 // mayHaveOtherLinks reports whether the file may be reachable under more than
 // one name. A link count of one means the name just resolved is the only one,
 // so no other directory entry can be the same file.

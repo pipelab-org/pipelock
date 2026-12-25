@@ -148,6 +148,17 @@ TLS-intercepted CONNECT inner HTTP requests, WebSocket, reverse proxy, MCP
 stdio, and MCP HTTP. Block-path receipts stay best-effort because the action is
 already denied.
 
+With legacy receipts, an unavailable native evidence writer is reported as a
+receipt fault and optional traffic still goes through policy inspection. A
+native stream reaching its verification capacity stops new admissions even
+when receipts are optional. Already-admitted work settles under the same stop.
+Work admitted during a writer outage has no native record budget.
+
+With `receipt_format: v3`, an admission whose write started and failed can
+still withhold the action in best-effort mode. If the writer cannot establish a
+successor stream or record the required repair, later admissions require a
+verified restart.
+
 The same rule covers DLP's credential-audience allow and the issuer-cookie and
 issuer-query allows on TLS-intercepted requests: when DLP or entropy scanning
 lets a value through because it matches its compiled issuer audience or a value
@@ -157,10 +168,10 @@ forwarded. A confirmation failure blocks with reason `receipt_emission_failed`.
 The layer is `credential_audience_receipt` for the credential-audience allow and
 `issuer_allow_receipt` for the issuer-cookie and issuer-query allows, so either
 can be told apart from an admission-receipt failure, which uses layer
-`receipt_emission`. With `require_receipts` off, these allow records stay
-best-effort like every other receipt on this page.
+`receipt_emission`. With `require_receipts` off, these allow records are
+best-effort subject to the v3 admission behavior above.
 
-MCP startup requests (`initialize` and `tools/list`), clean tool calls, and supported A2A calls receive correlated intent and outcome receipts in both recording modes. Best-effort mode appends the intent before forwarding and attempts the matching outcome only after the intent append succeeds. It allows forwarding when a receipt fails and writes without a disk sync. An interruption can leave an intent open, and power loss can erase unsynced evidence. The `notifications/initialized` notification receives a durable forwarding receipt and does not claim a server response. Required recording still blocks forwarding when the recorder fails.
+MCP startup requests (`initialize` and `tools/list`), clean tool calls, and supported A2A calls receive correlated intent and outcome receipts in both recording modes. Legacy best-effort recording appends the intent before forwarding and attempts the matching outcome only after the intent append succeeds. It allows forwarding when a receipt fails and writes without a disk sync. An interruption can leave an intent open, and power loss can erase unsynced evidence. The `notifications/initialized` notification receives a durable forwarding receipt and does not claim a server response. Required recording still blocks forwarding when the recorder fails.
 
 An MCP call can pass the input scan, get its intent receipt, and still be refused before Pipelock sends it. The stdio-to-HTTP bridge and the HTTP listener check the upstream against the live contract for every call, so a contract promoted mid-session can deny one. That call's outcome receipt has `verdict: block` under the intent's action ID, with `layer: mcp_contract` and `status=blocked` in its pattern. Tool calls sent as notifications get the same outcome even though no response goes back. The HTTP listener does the same when its `x-mcp-header` contract check refuses a current-protocol call after the input scan, including a call for a tool whose contract it first had to look up: the outcome has `verdict: block` and `layer: mcp_header_contract`, and its pattern gives the reason (`tool_header_contract_unavailable`, `tool_header_contract_invalid`, `mcp_param_header_mismatch`, or `tool_header_contract_wait_ended` when the request ended first). Intent/outcome pairing in the completeness checks matches on action ID and doesn't read the verdict, so a refused call counts as a closed pair, the same as a sent one. The completeness result doesn't tell them apart; the outcome receipt does, through its block verdict, its refusing layer and `status=blocked`.
 
@@ -270,7 +281,7 @@ Scope and limits:
 - **Clean exit only.** The root is written during graceful shutdown, after in-flight receipt emits have drained (drain-then-seal). With `--whole-recorder`, an unsealed run is reported as `INCOMPLETE` and `VALID PREFIX, END UNPROVEN` with exit 3, whether you verify the directory, select a run with `--session`, or check a single file; directory and `--session` output also lists it under `INCOMPLETE RUNS`. `--allow-prefix` changes that exit to 0, and `--require-seal` makes a missing seal invalid evidence (exit 1) even with `--allow-prefix`. An unsealed run can be live or have ended unexpectedly. The root cannot prove that a trailing checkpoint written after the root is present.
 - **Drain failures stay unsealed.** Main, agent, reverse-proxy, MCP HTTP and Scan API listeners drain through the same admission gate. It counts running handlers and reverse-proxy SSE scanning through its completion callback. The grace period (five seconds by default) bounds work that waits on a peer. Forward HTTP, fetch, opaque CONNECT, WebSocket, and reverse-proxy handlers that have already delivered their response and have only local receipt emission left are joined past the initial grace period instead: the drain waits while at least one such handler finishes every grace period, up to ten additional grace periods (eleven grace periods in all, 55 seconds by default), so a slow receipt scan queue does not leave the run unsealed. After that wait, open connections get at most one more grace period to finish writing their responses before they close. TLS-intercepted inner requests, MCP HTTP handlers, and reverse-proxy SSE background scanning keep the strict single grace period. If any other receipt-producing work remains at the deadline, or the receipt-tail wait stalls or reaches its limit, `pipelock run` returns a listener error and omits `session_close` and `transcript_root`. Standalone `pipelock mcp proxy --listen` also exits nonzero after an incomplete drain; multi-chain runs omit the receipt group's signed close. Failed graceful drains force-close HTTP connections. Unread or half-sent requests that reached no handler are closed without making the run incomplete. Once the gate closes, late requests receive 503 with `Connection: close`, and no new asynchronous scan starts. CONNECT tunnels (including TLS interception) and WebSocket connections close at shutdown start; opaque CONNECT and WebSocket handlers join their outcome receipts under the receipt-tail bound above, while TLS-intercepted inner requests must still finish within the initial grace period before the run can seal.
 - **A restart starts a new chain.** A transcript root seals one process run. When `flight_recorder.signing_key_path` is configured, the next start verifies the predecessor's native evidence and records a new run chain beside it (see [One chain per process run](#one-chain-per-process-run)). If a run lost a receipt because its write failed, or its process was killed after its receipt close but before its native close was complete, startup prints a `WARNING` that names one such log and continues. A run killed before either close, with nothing missing in the middle, is an ordinary unfinished run and starts without a warning. The log stays on disk. `pipelock verify-receipt` reports a missing receipt. `pipelock evidence doctor` reports that gap and, for a run whose receipts closed, a native log that has no close or does not verify. `evidence doctor` reads at most 256 directories and each run's native evidence uses three, so past about 85 runs it reports itself inconclusive. On Windows it can't prove that a writer has stopped, so a native log that fails there reads as inconclusive. If the earliest runs have no native log, it treats them as recorded before native evidence existed. `verify-receipt` does not read the native close, so a log whose only absence is that close can still pass it. Every stored receipt also gets a native record, so when a gap appears in a run whose native log is closed, and that log has more records than the receipts account for, a stored receipt was removed and startup is refused. If only the native close is missing, the native log must have exactly one record for each receipt before the close, or startup is refused. If neither log closed, as after a crash, a removed receipt can't be told from a lost one, so it gets the warning. Records inside the log that are altered, repeated or wrongly signed also refuse startup. A log whose last receipt can't be read or doesn't verify is skipped, as before, so a successful start doesn't prove every old log is intact. This warning is the single-chain startup check. A receipt group or a v3 stream keeps its own check. Startup refuses a predecessor stream above 256 MiB during that check. Startup without a signing key skips native predecessor verification. Preserve that directory and set `flight_recorder.dir` to a new empty directory to start a separate evidence history.
-- **Native evidence capacity.** The recorder reserves space for admitted work and each signed close within the 256 MiB native stream limit. If any chain cannot reserve space for the next unit, the whole process refuses new work with a capacity reason. Admitted work settles, and open CONNECT, WebSocket and SSE streams close with signed terminal evidence. Pipelock verifies the shard heads, publishes the signed group close when using multiple chains, then exits 1 so a supervisor can restart it into a new run.
+- **Native evidence capacity.** The recorder reserves space for admitted work and each signed close within the 256 MiB native stream limit. If any chain cannot reserve space for the next unit, the whole process refuses new work with a capacity reason. Admitted work settles, and open CONNECT, WebSocket and SSE streams close. Streams with a working writer record signed terminal evidence. Pipelock verifies the shard heads, publishes the signed group close when using multiple chains, then exits 1 so a supervisor can restart it into a new run.
 - **Advisory warning summaries.** A unit of work signs its first 16 DLP advisory warnings individually. One additional signed warning reports overflow counts by pattern. The audit log still records every warning.
 - **Large evidence directories keep emitting.** Resume reads only the tail record it needs and is not subject to the bounded directory-read cap used by query and dashboard paths. Display reads stay bounded and report truncation. Native verification, group lifecycle operations and anchoring read complete session history through separate authoritative readers. Resume and health selection parse the session id out of each shard filename instead of matching a raw prefix, so a session such as `agent` cannot accidentally adopt shards from `agent-debug`.
 
@@ -645,6 +656,56 @@ flight_recorder:
 Generate an X25519 key pair with standard Go tooling or a library of your choice. Store the private key offline (not on the pipelock host). The escrow public key is safe to include in config.
 
 Raw escrow is off by default. Enable it only if you need forensic replay capability and have a key management process for the escrow private key.
+
+## See where detected secrets went
+
+With the recorder on and a signing key configured, Pipelock signs a record when one of its covered checks on outgoing traffic finds something that looks like a secret. `pipelock evidence egress` verifies those records and adds them up by destination:
+
+```bash
+pipelock evidence egress --receipt-dir /var/lib/pipelock/evidence --trusted-signer file=/etc/pipelock/keys/flight-recorder-signing.key.pub
+```
+
+Use your own recorder directory and public key if they are somewhere else. It works offline, changes nothing, and needs no license.
+
+| Column | Meaning |
+|---|---|
+| Blocked | Policy blocked the finding. Nothing was sent. |
+| Not sent | Nothing was sent, for another reason. |
+| Redacted | The finding was selected for redaction and changed bytes were sent. |
+| Rewritten | The request was changed before it was sent, but the record doesn't say this finding was the part replaced. |
+| Unchanged | Some or all of the original bytes were sent. |
+| Unknown | The record can't say what was sent. |
+
+Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
+
+Read the status before the counts:
+
+| Status | JSON value | Meaning | Exit |
+|---|---|---|---|
+| No findings recorded | `checked_no_findings` | Every recorded run closed normally with all of its checks on, and none found anything. | 0 |
+| Findings recorded | `findings` | Same, and at least one check found something. | 0 |
+| Unverified | `unverified` | At least one run is still recording, ended early, had a check turned off, or can't be read. The report lists the reasons. Findings that verified are still shown. | 0 |
+| Invalid | `invalid` | At least one run failed verification. Its findings are left out. | 1 |
+| No evidence | `no_evidence` | The directory has no egress runs. | 1 |
+
+The command also exits 1 if any run is signed by a key you didn't pass, even though its status is `unverified`. After a signing key change, repeat `--trusted-signer` for each key. Scripts should read the status as well as the exit code.
+
+An unverified report with no findings doesn't mean nothing was sent. A recorded run counts as unverified if any check for its kind of traffic is off; the report includes the reason `collection_disabled`.
+
+A run that is still recording can't be verified yet. While Pipelock runs, `/stats` has the current run's status.
+
+What the report can't tell you:
+
+- It covers recorded runs, not the time between them. It can't notice a run whose files were all deleted.
+- Whether every check was on comes from a closing report that Pipelock writes beside the records. That file isn't signed. The command compares it with the signed records and refuses a mismatch, but someone who can write to the directory could delete a run's records and forge a closing report that says it found nothing. Keep the directory writable only by Pipelock.
+- A run with no findings has no signed records, so there is no signature for `--trusted-signer` to check. Its clean result rests on the closing report alone.
+- Run IDs aren't part of the signature. Someone who can write to the directory could move signed records under another run's name. The destinations and outcomes they show are still signed.
+- Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart. An MCP proxy writes its own for each process, so a restart doesn't replace it.
+- It leaves out agent hook checks, responses, encrypted traffic Pipelock can't inspect, and traffic that doesn't go through Pipelock.
+- A check can only report secrets it recognizes.
+- It reads the legacy receipt format. It refuses the directory when v3 evidence is in a directory it can check. If a subdirectory can't be checked, the command names it in a warning and the status is `unverified`, unless the report is already `invalid`. Symlinks aren't followed, so a subdirectory that contains one counts as unchecked. If the evidence directory, its `egress-evidence` folder or the `recorder` folder inside that can't be read, the command fails without a report.
+
+The report names destination hosts, so treat it as private. It doesn't include the bytes that matched. If Pipelock recognized a secret in a hostname, the record left the hostname out and the report shows it as withheld. A hostname with a secret Pipelock didn't recognize is shown as it is. Add `--details` for run IDs and the rule and permission names recorded with findings, or `--json` for scripts. Don't put secrets in those names.
 
 ## Find a tool call in the evidence viewer
 

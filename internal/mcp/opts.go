@@ -151,6 +151,7 @@ type MCPProxyOpts struct {
 	onLocalV3ReplyFailure func(error)
 	nativeAdmission       receipt.EmitOpts
 	nativeSSE             bool
+	nativeSSEPending      func() bool
 	nativeStdio           bool
 	// requestID is the proxy-minted ID of the HTTP request this copy serves. It
 	// is set only by the listener, which answers with it, so a refusal's audit
@@ -177,6 +178,8 @@ type MCPProxyOpts struct {
 	// JSON listener scanning writes to a buffer. Defer inventory admission until
 	// the real downstream write succeeds; streaming transports commit directly.
 	toolInventoryDelivery func(commit, release func())
+	// The JSON listener admits recovery at its downstream write boundary.
+	bufferedDefinitionRecovery func(confirm func())
 	// A bridge queues held-action decisions until its inventory lock is released.
 	// A release can itself acquire a header contract; resolving under the writer
 	// hold would deadlock. Private discovery never invokes this callback.

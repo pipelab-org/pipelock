@@ -367,7 +367,7 @@ integrations. Disabled by default; set `scan_api.listen` to enable.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `pipelock_receipt_emit_failures_total` | counter | `reason` | Signed action-receipt emission failures. A non-zero rate means receipts are not being recorded; check the flight-recorder signing key and chain state. `reason` values are `chain_init`, `sign`, `hash`, `marshal`, `record`, `ael`, `sync`, `durability_inherited`, `sealed`, `unavailable`, or `unknown`. `durability_inherited` is a receipt refused because an earlier sync on the same chain failed. |
+| `pipelock_receipt_emit_failures_total` | counter | `reason` | Signed action-receipt emission and native reservation failures. A non-zero rate signals degraded recording. Check the flight-recorder signing key, storage, and chain state. `reason` values are `chain_init`, `sign`, `hash`, `marshal`, `record`, `ael`, `ael_admission`, `sync`, `durability_inherited`, `sealed`, `unavailable`, or `unknown`. `ael_admission` counts failed reservations on an unavailable native writer separately from record writes. `durability_inherited` counts a receipt refused after an earlier sync failed on the same chain. |
 
 ## Capture System Metrics
 

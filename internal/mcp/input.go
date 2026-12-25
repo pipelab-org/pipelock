@@ -472,7 +472,7 @@ func ForwardScannedInput(
 			sendMCPDenial(opts, descriptor, br, out)
 		}
 		var admissionErr error
-		admission, admissionErr = opts.admitNativeRequest()
+		admission, admissionErr = opts.admitNativeRequest(logW)
 		if admissionErr != nil {
 			sendInputDenial(opts, nativeAdmissionAudit(), nativeAdmissionDenial(frame.ID, admissionErr), blockedCh)
 			return
@@ -973,6 +973,7 @@ func ForwardScannedInput(
 				}
 				if awaitReply {
 					outcome.Method = verdict.Method
+					outcome.firstToolListPage = frame.isFirstToolListPage()
 					if frame.ToolCallName == "browser_network_requests" && bytes.Equal(msg, frame.Raw) {
 						outcome.networkListing = opts.networkListingBinding()
 					}
@@ -1094,6 +1095,12 @@ func ForwardScannedInput(
 				ErrorCode:      -32600,
 				ErrorMessage:   "pipelock: " + eval.DoWReason,
 			}, blockedCh)
+			continue
+		case blockingGateToolDefinition:
+			var blocked BlockedRequest
+			blocked, denialAudit = toolDefinitionCallDenial(opts, eval, logW)
+			_ = emitToolReceipt(config.ActionBlock)
+			sendInputDenial(opts, denialAudit, blocked, blockedCh)
 			continue
 		case blockingGateFrozenTool:
 			frozenMsg := fmt.Sprintf("pipelock: input line %d: tools/call %q blocked by frozen tool inventory", lineNum, eval.FrozenToolName)
@@ -1807,6 +1814,8 @@ func ForwardScannedInput(
 				releaseHeldAdmission()
 				heldCallbacks.Done()
 			}
+			var definitionBlock *BlockedRequest
+			var definitionAudit mcpDenialAudit
 			heldAction := deferred.HeldAction{
 				DeferID:       actionID,
 				ActionID:      actionID,
@@ -1855,6 +1864,7 @@ func ForwardScannedInput(
 					// kill-switch claim and this write; see
 					// claimDeferredRelease for the ordering argument.
 					prepared, finish := lockAndClaimDeferredRelease(&forwardMu, heldOpts, deferredGeneration, res)
+					definitionBlock, definitionAudit = deferredDefinitionRefusal(heldOpts, heldAuthorityFrame, &prepared, logW)
 					if prepared.FinalDecision == config.ActionAllow {
 						if reason := mcpTaskReleaseRefusal(heldOpts, heldAuthorityFrame, taintDecision, false); reason != "" {
 							prepared.FinalDecision = config.ActionBlock
@@ -2004,6 +2014,14 @@ func ForwardScannedInput(
 					default:
 						if finishDeniedRelease != nil {
 							finishDeniedRelease()
+						}
+						if definitionBlock != nil && res.ResolutionSource == deferred.SourceToolInventory {
+							if heldNotification {
+								dropMCPDenial(denialOpts, definitionAudit, "input")
+							} else {
+								sendMCPDenial(denialOpts, definitionAudit, *definitionBlock, blockedCh)
+							}
+							return
 						}
 						if res.ResolutionSource == deferred.SourceKillSwitch {
 							denialAudit = mcpInputGateBlockAudit(scanner.AuditKillSwitch, mcpKillSwitchReason, audit.BlockClassProtective)

@@ -834,12 +834,14 @@ func (e *Emitter) AdmitNative(opts EmitOpts, records int) (EmitOpts, error) {
 		return opts, nil
 	}
 	lease, err := e.ReserveNativeRecords(records)
-	if err != nil {
-		return opts, err
+	if err == nil || errors.Is(err, aelpkg.ErrUnavailable) {
+		// A waived admission still routes warnings to the selected writer.
+		opts.nativeEmitter = e
 	}
-	opts.NativeLease = lease
-	opts.nativeEmitter = e
-	return opts, nil
+	if err == nil {
+		opts.NativeLease = lease
+	}
+	return opts, err
 }
 
 // ReserveNativeChild admits another unit on the same signed stream.
@@ -2028,7 +2030,12 @@ func indexRecorderFilesScoped(dir string, excluded map[string]bool) (evidenceInd
 	if err != nil {
 		return nil, fmt.Errorf("reading evidence directory: %w", err)
 	}
+	return indexRecorderEntries(dir, dirEntries, func(name, _ string) bool { return excluded[name] }), nil
+}
 
+// indexRecorderEntries groups the evidence shards of one listing by session,
+// leaving out those skip names by file name or session.
+func indexRecorderEntries(dir string, dirEntries []os.DirEntry, skip func(name, session string) bool) evidenceIndex {
 	// Match on parsed session EQUALITY, not on an "evidence-<session>-" prefix.
 	// This scan and the recorder's own resume scan read the same directory, so
 	// when they disagreed about membership the emitter could attribute another
@@ -2050,11 +2057,11 @@ func indexRecorderFilesScoped(dir string, excluded map[string]bool) (evidenceInd
 			continue
 		}
 		name := de.Name()
-		if excluded[name] || !strings.HasSuffix(name, ".jsonl") {
+		if !strings.HasSuffix(name, ".jsonl") {
 			continue
 		}
 		parsedSession, seqStart, ok := recorder.ParseEvidenceFilename(name)
-		if !ok {
+		if !ok || skip(name, parsedSession) {
 			continue
 		}
 		if currentSession != "" && currentSession != parsedSession {
@@ -2084,7 +2091,7 @@ func indexRecorderFilesScoped(dir string, excluded map[string]bool) (evidenceInd
 		}
 		ix[session] = files
 	}
-	return ix, nil
+	return ix
 }
 
 func isGroupSessionShards(shards []indexedRecorderShard) bool {

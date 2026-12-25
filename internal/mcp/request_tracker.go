@@ -51,8 +51,9 @@ type TrackedRequestOutcome struct {
 	handle         *mcpOutcomeHandle
 	// Method is the JSON-RPC method of the matching request, used by
 	// response-side A2A routing (Agent Card vs field-aware body scan).
-	Method          string
-	ownsNativeLease bool
+	Method            string
+	firstToolListPage bool
+	ownsNativeLease   bool
 	// pinned marks a v3 registration that must stay owned until its response
 	// correlates: capacity eviction refuses a newcomer instead of evicting it.
 	pinned           bool
@@ -234,6 +235,20 @@ func (t *RequestTracker) Validate(id json.RawMessage) bool {
 	return ok
 }
 
+// tracksToolList recognizes an attributable malformed inventory reply without
+// consuming the request or assigning its receipt to an ambiguous response.
+func (t *RequestTracker) tracksToolList(id json.RawMessage, expected *requestRegistration) bool {
+	if t == nil || canonicalID(id) == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.pending[canonicalID(id)]
+	return ok && r.outcome.Method == methodToolsList &&
+		(expected == nil || r.registration == expected) &&
+		(r.outcome.readyToCorrelate == nil || r.outcome.readyToCorrelate.Load())
+}
+
 // claimRejectedOutcome consumes a paired request when its attributable
 // response was denied. A legacy diagnostic retains the pending correlation
 // and can be written at most once.
@@ -262,6 +277,18 @@ func (t *RequestTracker) claimRejectedOutcome(id json.RawMessage, expected *requ
 	// still owns the response reservation until its correlation is consumed.
 	request.outcome.ownsNativeLease = false
 	return request.outcome, true
+}
+
+// hasPendingRegistration reports whether this send still owns its reply.
+func (t *RequestTracker) hasPendingRegistration(id json.RawMessage, registration *requestRegistration) bool {
+	if t == nil || registration == nil {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	req, ok := t.pending[canonicalID(id)]
+	return ok && req.registration == registration &&
+		(req.outcome.readyToCorrelate == nil || req.outcome.readyToCorrelate.Load())
 }
 
 // takeOwnedOutcome transfers only the registration created for this intent.

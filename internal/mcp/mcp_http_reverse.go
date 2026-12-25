@@ -593,10 +593,10 @@ func RunHTTPListenerProxy(
 			requestBaseOpts.v3DoorIdentity = listenerPrincipal.doorIdentity
 			requestBaseOpts.AuthorityActor = listenerPrincipal.actor
 		}
-		admission, admissionErr := requestBaseOpts.admitNativeRequest()
+		admission, admissionErr := requestBaseOpts.admitNativeRequest(safeLogW)
 		if admissionErr != nil {
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-			http.Error(w, admissionErr.Error(), http.StatusServiceUnavailable)
+			http.Error(w, receipt.NativeAdmissionRefusalText(admissionErr), http.StatusServiceUnavailable)
 			return
 		}
 		requestBaseOpts.nativeAdmission = admission
@@ -2505,6 +2505,7 @@ func RunHTTPListenerProxy(
 		}
 		// The response can settle against the request admission even if its
 		// SSE envelope arrives after capacity stopped admitting new events.
+		outcome.firstToolListPage = frame.isFirstToolListPage()
 		outcome.Receipt = outcome.Receipt.InheritAdmission(admission)
 		responseTracker.TrackOutcome(frame.ID, outcome)
 		upstreamIsSSE := transport.HasSingleSSEContentType(upResp.Header)
@@ -2567,6 +2568,7 @@ func RunHTTPListenerProxy(
 			revocableWriter := &listenerStateMessageWriter{state: clientState, writer: streamWriter, opts: reqOpts}
 			streamReader := &requestDoneReader{MessageReader: reader, tracker: responseTracker, release: releaseContract}
 			reqOpts.nativeSSE = true
+			reqOpts.nativeSSEPending = responseTracker.HasPending
 			foundInjection, scanErr := ForwardScanned(streamReader, effect.streamWriter(revocableWriter, streamWriter.flusher != nil && httpstream.CanObserveFlush(streamWriter.responseWriter)), safeLogW, responseTracker, reqOpts)
 			if errors.Is(scanErr, ael.ErrCapacity) {
 				streamOutcome := decision.Outcome
@@ -2662,6 +2664,8 @@ func RunHTTPListenerProxy(
 		w.opts.denialTerminal = &responseTerminal
 		var inventoryCommits []func()
 		var inventoryReleases []func()
+		var confirmDefinitions func()
+		reqOpts.bufferedDefinitionRecovery = func(confirm func()) { confirmDefinitions = confirm }
 		reqOpts.toolInventoryDelivery = func(commit, release func()) {
 			inventoryCommits = append(inventoryCommits, commit)
 			inventoryReleases = append(inventoryReleases, release)
@@ -2697,11 +2701,14 @@ func RunHTTPListenerProxy(
 				}
 				effect.wrote = true
 				cardAttempted = len(cardDeliveries) != 0 && !responseBlocked
+				if confirmDefinitions != nil && !responseBlocked {
+					confirmDefinitions()
+				}
 				n, err := w.writeBuffered(output)
 				if err != nil || n != len(output) {
 					return
 				}
-				if responseStatus != "" || !commitBeforeWrite || effect.send != nil || cardAttempted {
+				if responseStatus != "" || !commitBeforeWrite || effect.send != nil || cardAttempted || confirmDefinitions != nil {
 					// The known-length body needs no terminal chunk after
 					// this checked flush.
 					if err := http.NewResponseController(w.ResponseWriter).Flush(); err != nil {

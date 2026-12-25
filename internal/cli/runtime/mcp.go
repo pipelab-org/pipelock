@@ -931,6 +931,9 @@ Key-free evidence capture:
 			if !hasUpstream && !hasSubprocess {
 				return errors.New("specify --upstream URL or -- COMMAND [ARGS...]")
 			}
+			if !hasListen {
+				defer limitStdioProxyCPUs()()
+			}
 			// Headers and child-environment overrides are resolved once here and
 			// reused by the transport, so the server binding covers exactly
 			// what is sent.
@@ -1066,7 +1069,11 @@ Key-free evidence capture:
 				bootSC.Close()
 				return fmt.Errorf("edition init: %w", edErr)
 			}
-			defer ed.Close()
+			defer func() {
+				if ed != nil {
+					ed.Close()
+				}
+			}()
 
 			// Resolve agent: known name -> that profile, unknown -> error, empty -> _default.
 			resolved, found := ed.LookupProfile(agentName)
@@ -1082,6 +1089,13 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if !childProxy {
+				// Only the child proxy uses the edition's scanners and budgets. Holding
+				// them would keep a second set of scanner tables for the whole run.
+				ed.Close()
+				ed = nil
+				resolved = &edition.ResolvedAgent{Name: resolved.Name, Config: resolved.Config}
+			}
 			// Checked after resolution: only the resolved profile knows whether
 			// this launch is sandboxed (default_agent_identity, --agent, or a
 			// profile override of the global setting).
@@ -1331,6 +1345,7 @@ Key-free evidence capture:
 			}
 			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
 			defer heartbeatCancel()
+			startReturningIdleMemory(heartbeatCtx)
 			var heartbeatErrMu sync.Mutex
 			var heartbeatErr error
 			var groupFailureErr error
@@ -1361,6 +1376,7 @@ Key-free evidence capture:
 			}
 			var receiptWriter *v3.StreamWriter
 			var evidence *mcpEgressEvidenceManager
+			evidenceFailed := false
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
@@ -1549,9 +1565,7 @@ Key-free evidence capture:
 							return fmt.Errorf("required MCP egress evidence: %w", initErr)
 						}
 						cmd.PrintErrf("  MCP egress evidence unavailable: %v\n", initErr)
-						mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
-							return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
-						})
+						evidenceFailed = true
 					} else {
 						evidence = mgr
 						evidence.faultW = cmd.ErrOrStderr()
@@ -1564,7 +1578,7 @@ Key-free evidence capture:
 			if evidence == nil {
 				mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
 				mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
-					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
+					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: unrecordedEgressRun(evidenceFailed)}, true
 				})
 			}
 			if evidence != nil {

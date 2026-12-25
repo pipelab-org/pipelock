@@ -361,7 +361,7 @@ func RunHTTPProxy(
 		fwdOpts := fwdOpts // Each deferred closure retains this message's policy snapshot.
 		frame := ParseMCPFrame(msg)
 		var admissionErr error
-		admission, admissionErr = fwdOpts.admitNativeRequest()
+		admission, admissionErr = fwdOpts.admitNativeRequest(safeLogW)
 		if admissionErr != nil {
 			writeNativeAdmissionDenial(fwdOpts, safeLogW, safeClientOut, frame, admissionErr)
 			lastScanErr = admissionErr
@@ -586,6 +586,9 @@ func RunHTTPProxy(
 					} else {
 						prepared, finish = lockAndClaimDeferredRelease(&upstreamMu, heldOpts, deferredGeneration, res)
 					}
+					if block, reason := deferredDefinitionRefusal(heldOpts, deferredReq.authorityFrame, &prepared, safeLogW); block != nil {
+						gateBlock, gateAudit = block, reason
+					}
 					if prepared.FinalDecision == config.ActionAllow {
 						if reason := mcpTaskReleaseRefusal(fwdOpts, deferredReq.authorityFrame, deferredReq.taskTaint, false); reason != "" {
 							prepared.FinalDecision = config.ActionBlock
@@ -767,7 +770,7 @@ func RunHTTPProxy(
 							return
 						}
 						if transport.IsStreamingResponse(respReader) {
-							releaseOpts.nativeSSE = true
+							releaseOpts = releaseOpts.withNativePOSTStream(tracker, deferredReq.ID, registration)
 						}
 						acknowledged := transport.IsHTTPAcknowledgement(respReader)
 						if v3Hold && acknowledged && registration != nil {
@@ -1028,6 +1031,7 @@ func RunHTTPProxy(
 			}
 			if awaitReply {
 				decision.Outcome.Method = frame.Method
+				decision.Outcome.firstToolListPage = frame.isFirstToolListPage()
 				decision.Outcome.Receipt = decision.Outcome.Receipt.InheritAdmission(admission)
 				registration, trackingErr = trackMCPAdmittedOutcome(safeLogW, fwdOpts, tracker, frame.ID, decision.Outcome, effect != nil)
 				if trackingErr != nil {
@@ -1139,7 +1143,7 @@ func RunHTTPProxy(
 			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
 		}
 		if transport.IsStreamingResponse(respReader) {
-			fwdOpts.nativeSSE = true
+			fwdOpts = fwdOpts.withNativePOSTStream(tracker, frame.ID, registration)
 			fwdOpts.WarnContext = ctx
 		}
 		fwdOpts = fwdOpts.withV3POST(effect, registration)

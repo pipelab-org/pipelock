@@ -99,7 +99,7 @@ func RunWSProxy(
 		}
 	})
 	defer stopInputClose()
-	streamAdmission, err := opts.admitNativeRequest()
+	streamAdmission, err := opts.admitNativeRequest(safeLogW)
 	if err != nil {
 		return err
 	}
@@ -434,9 +434,7 @@ func RunWSProxy(
 
 		var admissionErr error
 		admission, admissionErr = streamAdmission.ReserveNativeChild(nativeMCPRequestRecords)
-		if admissionErr == nil {
-			admission, admissionErr = admission.ReserveNativeTerminal()
-		}
+		admission, admissionErr = wsOpts.resolveNativeRequest(safeLogW, admission, admissionErr)
 		if admissionErr != nil {
 			writeNativeAdmissionDenial(wsOpts, safeLogW, localClientOut, frame, admissionErr)
 			if errors.Is(admissionErr, ael.ErrCapacity) {
@@ -669,6 +667,7 @@ func a2aCardURLForWSUpstream(raw string) string {
 func registerWSTaskOutcome(logW io.Writer, opts MCPProxyOpts, tracker *RequestTracker, frame MCPFrame, decision httpInputDecision) (*requestRegistration, string, error) {
 	outcome := decision.Outcome
 	outcome.Method = frame.Method
+	outcome.firstToolListPage = frame.isFirstToolListPage()
 	outcome.Receipt = outcome.Receipt.InheritAdmission(opts.nativeAdmission)
 	registration, err := trackMCPAdmittedOutcome(logW, opts, tracker, frame.ID, outcome, false)
 	if err != nil {

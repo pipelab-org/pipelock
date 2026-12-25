@@ -409,3 +409,25 @@ func TestParseMCPFrame_ParityWithLegacyExtractors(t *testing.T) {
 		})
 	}
 }
+
+func TestIsFirstToolListPageCursor(t *testing.T) {
+	for _, tc := range []struct {
+		name, params string
+		want         bool
+	}{
+		{name: "absent", params: `{}`, want: true},
+		{name: "null", params: `{"cursor":null}`, want: true},
+		{name: "empty string", params: `{"cursor":""}`},
+		{name: "string", params: `{"cursor":"2"}`},
+		{name: "number", params: `{"cursor":0}`},
+		{name: "object", params: `{"cursor":{}}`},
+		{name: "alias", params: `{"Cursor":"2"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			frame := ParseMCPFrame([]byte(`{"jsonrpc":"2.0","id":1,"method":"tools/list","params":` + tc.params + `}`))
+			if got := frame.isFirstToolListPage(); got != tc.want {
+				t.Errorf("first page = %t, want %t", got, tc.want)
+			}
+		})
+	}
+}
