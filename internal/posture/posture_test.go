@@ -1740,7 +1740,7 @@ func TestSimulateEvidenceWithWordingOff(t *testing.T) {
 	if !slices.Equal(got, want) {
 		t.Errorf("signed simulate fields = %v, want %v", got, want)
 	}
-	if proof := RenderProofMarkdown(&Capsule{Evidence: EvidenceBundle{Simulate: evidence}}); !strings.Contains(proof, "Prompt Injection and Tool Poisoning not run") {
+	if proof := RenderProofMarkdown(&Capsule{Evidence: EvidenceBundle{Simulate: evidence}}); !strings.Contains(proof, "No Prompt Injection or Tool Poisoning scenarios in the recorded results") {
 		t.Errorf("the proof doesn't disclose the skipped checks:\n%s", proof)
 	}
 }

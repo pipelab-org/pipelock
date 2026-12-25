@@ -3908,7 +3908,7 @@ scan_api:
 | `kinds.prompt_injection` | `true` | Enable `prompt_injection` scan kind. |
 | `kinds.tool_call` | `true` | Enable `tool_call` scan kind. |
 
-All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
+All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on, unless its text completes a split secret that must be denied. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
 
 ## Address Protection
 

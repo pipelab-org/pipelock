@@ -861,12 +861,12 @@ func TestEvaluatePolicyWarnsWhenWordingChecksDidNotRun(t *testing.T) {
 		}
 		for _, policy := range []string{PolicyNone, PolicyEnterprise, PolicyStrict} {
 			_, warnings := EvaluatePolicy(policy, EvidenceBundle{Simulate: simulate}, VerifyOpts{})
-			if got := slices.Contains(warnings, warnWordingChecksNotRun); got == on {
+			if got := slices.Contains(warnings, warnWordingChecksNotRecorded); got == on {
 				t.Errorf("wording on = %v, %s warnings = %v", on, policy, warnings)
 			}
 		}
 	}
-	if _, warnings := EvaluatePolicy(PolicyEnterprise, EvidenceBundle{}, VerifyOpts{}); slices.Contains(warnings, warnWordingChecksNotRun) {
+	if _, warnings := EvaluatePolicy(PolicyEnterprise, EvidenceBundle{}, VerifyOpts{}); slices.Contains(warnings, warnWordingChecksNotRecorded) {
 		t.Errorf("no simulation at all was reported as wording off: %v", warnings)
 	}
 }
