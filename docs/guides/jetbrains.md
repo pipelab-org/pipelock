@@ -12,7 +12,7 @@ git clone --branch v3.9.0 --depth 1 https://github.com/pipelab-org/pipelock.git
 make -C pipelock install
 # or (macOS): brew install luckyPipewrench/tap/pipelock
 
-# 2. Wrap all Junie MCP servers (user-level)
+# 2. Wrap supported Junie MCP servers (user-level)
 pipelock jetbrains install
 
 # 3. Restart your JetBrains IDE
