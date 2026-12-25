@@ -10,7 +10,7 @@ import (
 	"fmt"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestInjectionDecodeWideUnicodeBody(t *testing.T) {

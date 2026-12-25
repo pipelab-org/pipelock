@@ -10,7 +10,7 @@ import (
 	"strconv"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func BenchmarkResponseBodyBundles(b *testing.B) {

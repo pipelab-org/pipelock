@@ -18,7 +18,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestScanTextForDLP_VerifiedImageDataURLDoesNotTripAWSAccessID(t *testing.T) {

@@ -7,7 +7,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 const credentialSolicitationName = "Credential " + "Solicitation"
