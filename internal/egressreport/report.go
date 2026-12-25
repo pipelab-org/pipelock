@@ -42,6 +42,10 @@ const (
 	StatusNoEvidence = "no_evidence"
 )
 
+// CoverageUnsignedReport marks coverage taken from the local closing report,
+// which anyone who can write to the evidence directory could replace.
+const CoverageUnsignedReport = "unsigned_closing_report"
+
 // Reasons this reader adds to the ones the live run recorded.
 const (
 	ReasonNoClosingReport    = "no_closing_report"
@@ -150,8 +154,12 @@ type Exclusion struct {
 
 // Report is the operator view. Details and Runs are filled only on request.
 type Report struct {
-	Version      int           `json:"version"`
-	Status       string        `json:"status"`
+	Version int    `json:"version"`
+	Status  string `json:"status"`
+	// CoverageSource names where the claim that every check was on comes from.
+	// Findings are signed. That claim is not.
+	CoverageSource string `json:"coverage_source"`
+
 	Totals       Counts        `json:"totals"`
 	Destinations []Destination `json:"destinations"`
 	Runs         RunCounts     `json:"runs"`
@@ -400,6 +408,15 @@ func (b *builder) readRun(location recorder.EvidenceLocation, session string, ha
 		}
 		return run
 	}
+	if !hasRecords && closing.Report.Status != StatusUnverified {
+		// Records are checked against these as they are read. Without any, the
+		// report has to stand on its own.
+		_, known := b.known[run.surface][closing.RegistryHash]
+		if !known || receipt.ValidatePolicyHash(receipt.NormalizePolicyHash(closing.PolicyHash)) != nil {
+			run.Reasons = []string{ReasonUnknownChecks}
+			return run
+		}
+	}
 	return run.applyClosing(closing.Report, summary)
 }
 
@@ -582,7 +599,7 @@ func (b *builder) rejectReusedRecords() {
 func (b *builder) summarize(hooks *ev.Registry, details bool) *Report {
 	slices.SortFunc(b.runs, func(x, y Run) int { return cmp.Compare(x.Session, y.Session) })
 	out := &Report{
-		Version: 1, Destinations: []Destination{},
+		Version: 1, CoverageSource: CoverageUnsignedReport, Destinations: []Destination{},
 		Runs: RunCounts{Total: len(b.runs), Reasons: make(map[string]int)},
 		Excluded: []Exclusion{{
 			Scope: "agent_hooks", State: string(ev.CoverageOutOfScope),

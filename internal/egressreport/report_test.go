@@ -467,6 +467,27 @@ func TestSignersAndCheckLists(t *testing.T) {
 	wantStatus(t, build(t, dir, key), StatusUnverified, ReasonUnknownChecks)
 }
 
+// A run without records has only its closing report to identify it, so that
+// report must name checks this version knows before its verdict counts.
+func TestEmptyRunNeedsKnownChecksAndPolicy(t *testing.T) {
+	key := newKey(t)
+	for name, alter := range map[string]func(*egresswriter.RunReport){
+		"unknown check list": func(d *egresswriter.RunReport) { d.RegistryHash = testPolicy },
+		"no check list":      func(d *egresswriter.RunReport) { d.RegistryHash = "" },
+		"bad policy":         func(d *egresswriter.RunReport) { d.PolicyHash = "x" },
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			f := openRun(t, dir, key)
+			doc := f.closeRun()
+			wantStatus(t, build(t, dir, key), StatusCheckedNoFindings)
+			alter(&doc)
+			f.writeReport(doc)
+			wantStatus(t, build(t, dir, key), StatusUnverified, ReasonUnknownChecks)
+		})
+	}
+}
+
 func TestRunsBesideV3Stream(t *testing.T) {
 	dir, key := t.TempDir(), newKey(t)
 	f := openRun(t, dir, key)
