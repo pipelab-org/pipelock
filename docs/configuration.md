@@ -1810,19 +1810,29 @@ It is reported again on every later `tools/list` until it is re-baselined.
 On the HTTP reverse listener, use the signed listener drift reset described
 below (`listener_drift_reset_file`). On stdio, sandboxed, WebSocket, and
 stdio-to-HTTP proxies the baseline is per process; restart the proxy to
-re-baseline. This never affects
-the first valid `tools/list` inventory a baseline ever receives: that
-response establishes the baseline for every name in it, matching the
-pre-existing `action` semantics for a first sighting. An empty inventory
-counts and establishes an empty baseline. A response that is not a readable
-`tools/list` result at all, because it failed or was malformed, establishes
-nothing and leaves the next valid inventory to do it. The baseline counts as
-established when that first inventory has finished being evaluated, not when
-it arrives. On the MCP HTTP listener the drift baseline is shared by every
-client, so two clients whose first `tools/list` responses overlap in time are
-both first inventories: each contributes its names, neither reads the other's
-names as new, and the baseline is established when the last of them finishes.
-A name that first appears after that point is withheld under `new_tool_admission: withhold`.
+re-baseline. The first valid `tools/list` inventory can span pages.
+Each page is scanned for content and changed definitions. Accepted pages
+reach the client immediately and add their names to session binding.
+
+The first readable inventory page starts a fixed 120-second window.
+A string `nextCursor`, including `""`, signals more pages. An absent,
+null or non-string cursor ends the list because it gives the client no
+usable continuation. A terminal page counts even if empty or refused
+after evaluation. A failed or unreadable result does not start the window.
+
+The HTTP listener shares the drift baseline across callers. While the
+window is open, any caller's list can contribute names, including a
+restarted list. Calls between pages do not interrupt discovery. The
+first terminal page settles the baseline once overlapping evaluations
+finish, even if another caller is still paging. A one-page list therefore
+settles immediately when its evaluation finishes.
+
+If an app never finishes paging, names it adds within those 120 seconds
+count as part of its first inventory. With `withhold`, names first seen
+after that deadline or after earlier settlement are withheld. Retries
+and private contract discovery cannot extend the deadline. The existing
+per-response size limits and 10,000-tool baseline limit still apply.
+An operator reset clears the baseline and its deadline.
 
 `new_tool_admission` governs baseline admission, not the response verdict. The vocabulary is deliberately different from `action`'s `warn`/`block` so the two controls can never be misread as the same knob. Read the pair together: whether the `tools/list` response carrying a new tool is delivered to the agent is decided by `action` alone. Under `action: block` the response is refused, so the agent never sees the new tool. Under `action: warn` the response is still forwarded and the agent can call the new tool; what `new_tool_admission: withhold` buys there is that the name never becomes approved, so it is reported on every later `tools/list` instead of being trusted after one sighting. Session binding is not a second line of defense for this, because a forwarded response commits its tool names into the binding inventory. Set `action: block` if a new tool must not reach the agent through the `tools/list` response. This does not stop a client that already knows the withheld name from sending `tools/call`; the call is forwarded when session binding is disabled or its unknown-tool action is `warn`. To block calls to names absent from the pinned inventory, also enable `mcp_session_binding` and set `unknown_tool_action: block`:
 
@@ -3369,7 +3379,8 @@ Entries that overlap cloud instance-metadata endpoints (for example
 multicast, or the unspecified address are rejected at config load, and the
 scanner refuses to exempt them at runtime even if configured. These addresses
 are a credential-theft and infrastructure boundary; there is no knob to open
-them.
+them. Google's published metadata name, `metadata.google.internal`, is refused by
+name as well, so the agent hooks refuse it without a DNS lookup.
 
 | Field | Default | Description |
 |-------|---------|-------------|
