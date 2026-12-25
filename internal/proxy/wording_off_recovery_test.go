@@ -39,9 +39,12 @@ func TestWordingOffRecoveryWithholdsNonCleanCredit(t *testing.T) {
 		section *config.PromptInjectionDetection
 	}{{"default", nil}, {"off", &config.PromptInjectionDetection{Enabled: &off}}} {
 		for _, transport := range []string{TransportForward, TransportFetch, "intercept", "reverse"} {
-			for _, kind := range []string{"clean", "clean_upload", "phrase", "dlp", "entropy", "exempt", "deep"} {
-				if transport == "reverse" && kind == "entropy" {
+			for _, kind := range []string{"clean", "clean_upload", "phrase", "dlp", "dlp_warn", "entropy", "exempt", "deep"} {
+				if transport == "reverse" && (kind == "entropy" || kind == "dlp_warn") {
 					continue // it only warns and there is no credit to withhold
+				}
+				if transport == TransportFetch && kind == "dlp_warn" {
+					continue // fetch sends no request body to warn about
 				}
 				t.Run(policy.name+"/"+transport+"/"+kind, func(t *testing.T) {
 					cfg := wordingOffRecoveryConfig()
@@ -55,6 +58,10 @@ func TestWordingOffRecoveryWithholdsNonCleanCredit(t *testing.T) {
 						requestBody = "ordinary request"
 					case "dlp":
 						requestBody = "token " + secret
+					case "dlp_warn":
+						// Built-in patterns can't warn, so the operator's own does.
+						requestBody = "ticket ACME-4471-QX"
+						cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Internal Ticket", Regex: `ACME-[0-9]{4}-QX`, Severity: config.SeverityHigh, Action: config.ActionWarn})
 					case "entropy":
 						requestBody = entropy
 					case "exempt":
