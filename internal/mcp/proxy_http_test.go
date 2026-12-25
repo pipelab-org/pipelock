@@ -2377,7 +2377,7 @@ func TestRunHTTPProxy_ScanErrorPropagated(t *testing.T) {
 	}))
 	defer srv.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = config.ActionBlock

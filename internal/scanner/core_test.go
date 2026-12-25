@@ -1007,9 +1007,9 @@ func TestResponsePatterns_MemoryPersistenceRemoved(t *testing.T) {
 				t.Errorf("%q joined the immutable core floor", name)
 			}
 		}
-		for _, pattern := range config.Defaults().ResponseScanning.Patterns {
+		for _, pattern := range configtest.Defaults().ResponseScanning.Patterns {
 			if pattern.Name == name {
-				t.Errorf("%q is still a default response pattern", name)
+				t.Errorf("%q is still a built-in response pattern", name)
 			}
 		}
 	}

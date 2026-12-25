@@ -110,11 +110,11 @@ func (c *Config) PromptInjectionNotice() string {
 	}
 	if c.OperatorLanguageMode() == ActionAllow {
 		notice := "Prompt-injection wording detection is disabled, including Browser Shield hidden-trap word stripping."
-		if n := len(c.ResponseScanning.Patterns); n > 0 {
-			notice += fmt.Sprintf(" That includes %d rule(s) of your own under response_scanning.patterns. To run them without the built-in rules, remove prompt_injection_detection and keep response_scanning on.", n)
+		if len(c.ResponseScanning.Patterns) > 0 {
+			notice += " Your own rules under response_scanning.patterns and rules from installed bundles are off too. To run them without the built-in rules, remove prompt_injection_detection and keep response_scanning on."
 		}
 		if n := len(c.InactiveLanguageRules()); n > 0 {
-			notice += fmt.Sprintf(" %d more listed there match rules an earlier Pipelock release or preset wrote. They don't run either, and you can delete them.", n)
+			notice += fmt.Sprintf(" %d rule(s) under response_scanning.patterns match rules an earlier Pipelock release or preset wrote. They don't run either, and you can delete them.", n)
 		}
 		return notice + " " + languageIndependentControls
 	}

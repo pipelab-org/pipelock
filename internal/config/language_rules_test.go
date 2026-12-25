@@ -142,7 +142,7 @@ func TestPromptInjectionNotice(t *testing.T) {
 	for section, want := range map[string]string{
 		"  enabled: true\n":  "next feature release removes them",
 		"  action: warn\n":   "logged without blocking",
-		"  enabled: false\n": "1 rule(s) of your own under response_scanning.patterns. To run them without the built-in rules, remove prompt_injection_detection and keep response_scanning on.",
+		"  enabled: false\n": "Your own rules under response_scanning.patterns and rules from installed bundles are off too. To run them without the built-in rules, remove prompt_injection_detection and keep response_scanning on.",
 	} {
 		got := loadLanguageConfig(t, ownLanguageYAML+"prompt_injection_detection:\n"+section).PromptInjectionNotice()
 		if !strings.Contains(got, want) {
@@ -151,7 +151,7 @@ func TestPromptInjectionNotice(t *testing.T) {
 	}
 	shipped := BuiltInLanguageRules()[0]
 	copied := loadLanguageConfig(t, fmt.Sprintf("response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: %q\n      regex: '%s'\n", shipped.Name, strings.ReplaceAll(shipped.Regex, "'", "''"))+"prompt_injection_detection:\n  enabled: false\n")
-	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "1 more listed there") {
+	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "1 rule(s) under response_scanning.patterns") {
 		t.Errorf("notice with wording off leaves out the skipped copy: %q", got)
 	}
 	// Whether an operator's rule runs depends on more than this notice can see,

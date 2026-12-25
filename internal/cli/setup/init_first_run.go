@@ -132,10 +132,20 @@ func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 }
 
 // initReceivedPhrase describes what reads received web data. With no wording
-// rule on, only the secret check on event streams reads its content.
+// rule on, only the secret check on event streams reads its content. The
+// built-in core rules run even with response scanning off, and a warn-only
+// phrase policy caps whatever action response scanning sets.
 func initReceivedPhrase(cfg *config.Config) string {
 	rs := cfg.ResponseScanning
+	coreOnly := !rs.Enabled && cfg.BuiltInLanguageMode() != config.ActionAllow
+	warnOnly := cfg.PromptInjectionMode() == config.ActionWarn
 	switch {
+	case coreOnly && warnOnly:
+		return "only the core phrase rules check it; matches are recorded but not stopped"
+	case coreOnly:
+		return "only the core phrase rules check it; matches are stopped"
+	case rs.Enabled && warnOnly:
+		return initScanPhrase(true, config.ActionWarn, true)
 	case cfg.PromptInjectionMode() != config.ActionAllow:
 		return initScanPhrase(rs.Enabled, rs.Action, true)
 	case rs.Enabled && rs.SSEStreaming.Enabled:

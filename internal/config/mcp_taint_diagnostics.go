@@ -44,7 +44,7 @@ func (c *Config) mcpPromptHitTaintNote() string {
 	switch c.PromptInjectionMode() {
 	case ActionAllow:
 		if c.OperatorLanguageMode() != ActionAllow {
-			return "no wording rule is on, so wording raises no hostile taint"
+			return "no phrase rule reads responses, so response wording raises no hostile taint"
 		}
 		return "prompt_injection_detection is off, so wording matches raise no hostile taint"
 	case ActionWarn:
