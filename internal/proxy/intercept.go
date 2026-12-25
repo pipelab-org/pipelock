@@ -2892,8 +2892,12 @@ func newInterceptHandler(
 			}
 			removeHopByHopHeaders(w.Header())
 			// The scanner drops comment lines, so the upstream length no longer
-			// matches what the client receives.
-			w.Header().Del("Content-Length")
+			// matches what the client receives. An HTTP/1.0 client keeps it: a
+			// short body is the only way it can tell a blocked stream from a
+			// finished one.
+			if r.ProtoAtLeast(1, 1) {
+				w.Header().Del("Content-Length")
+			}
 			if flushIssuedRedirect() {
 				return
 			}
