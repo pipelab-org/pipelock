@@ -99,4 +99,9 @@ func TestPromptInjectionRefusedWhenReloadTurnsWordingOff(t *testing.T) {
 	if status != http.StatusBadRequest || resp.Decision != "" || len(resp.Errors) != 1 || resp.Errors[0].Code != "kind_disabled" {
 		t.Fatalf("status %d: %+v", status, resp)
 	}
+	// Dropping only enabled: false can leave an action that turns the built-in
+	// rules on, so the advice is to drop the section.
+	if got := resp.Errors[0].Message; !strings.Contains(got, "To use only your own, remove prompt_injection_detection and add them") {
+		t.Errorf("refusal message = %q", got)
+	}
 }

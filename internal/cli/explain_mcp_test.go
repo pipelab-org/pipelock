@@ -287,8 +287,8 @@ func TestExplainMCPResponseCmd_ReportsNormalizedDLPView(t *testing.T) {
 	}
 }
 
-// A core rule's name can't be suppressed, so when a rule someone added shares
-// it, the advice is to rename that rule.
+// A match names its rule but not where the rule came from, so the note covers
+// a built-in core rule and one someone added under the same name.
 func TestExplainMCPResponseCmd_RuleSharingACoreName(t *testing.T) {
 	const rule = "response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: System Override\n      regex: purple elephant\n"
 	for _, section := range []string{"", "prompt_injection_detection:\n  enabled: true\n"} {
@@ -305,8 +305,10 @@ func TestExplainMCPResponseCmd_RuleSharingACoreName(t *testing.T) {
 		if err := cmd.Execute(); err == nil {
 			t.Fatal("expected a block")
 		}
-		if !strings.Contains(out.String(), "Rename your rule") || strings.Contains(out.String(), "core response floor finding") {
-			t.Errorf("section %q: advice doesn't fit the rule that matched: %s", section, out.String())
+		for _, want := range []string{"If the built-in rule matched", "rename it or change its regex"} {
+			if !strings.Contains(out.String(), want) {
+				t.Errorf("section %q: advice doesn't contain %q: %s", section, want, out.String())
+			}
 		}
 	}
 }

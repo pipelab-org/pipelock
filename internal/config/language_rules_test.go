@@ -142,7 +142,7 @@ func TestPromptInjectionNotice(t *testing.T) {
 	for section, want := range map[string]string{
 		"  enabled: true\n":  "next feature release removes them",
 		"  action: warn\n":   "logged without blocking",
-		"  enabled: false\n": "1 rule(s) of your own",
+		"  enabled: false\n": "1 rule(s) of your own under response_scanning.patterns. To run them without the built-in rules, remove prompt_injection_detection and keep response_scanning on.",
 	} {
 		got := loadLanguageConfig(t, ownLanguageYAML+"prompt_injection_detection:\n"+section).PromptInjectionNotice()
 		if !strings.Contains(got, want) {

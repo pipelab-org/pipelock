@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"slices"
 	"sort"
 	"strings"
 
@@ -425,16 +424,9 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	} else if !report.Allowed && len(verdict.DLPMatches) == 0 {
 		report.Remediation = mcpExplainRemediationFor(report.Patterns, serverName)
 		for _, pattern := range report.Patterns {
-			if !config.IsCoreResponsePatternName(pattern) {
-				continue
-			}
-			shared := slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
-				return strings.EqualFold(p.Name, pattern) && !config.IsShippedLanguageRule(p)
-			})
-			if shared {
-				report.Notes = append(report.Notes, "a rule you or a bundle added has the same name as the built-in core rule "+pattern+", and that name can't be suppressed. Rename your rule, or change its regex.")
-			} else {
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
+			if config.IsCoreResponsePatternName(pattern) {
+				// The match carries only a name, which a configured rule can share.
+				report.Notes = append(report.Notes, pattern+" is the name of a built-in core rule and cannot be suppressed through response_scanning. If the built-in rule matched, prompt_injection_detection.action: warn (or enabled: false) stops phrase matches from refusing responses. If a rule from your config or a bundle has this name and matched, rename it or change its regex.")
 			}
 		}
 	}
