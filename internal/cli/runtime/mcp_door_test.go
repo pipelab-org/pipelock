@@ -478,7 +478,8 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		writeDoorTools(w)
 	}))
 	defer upstream.Close()
-	testport.WithRetry(t, 1, func(addrs []string) (runErr error) {
+	port := testport.Port(t)
+	run := func() (runErr error) {
 		ctx, cancel := context.WithCancel(t.Context())
 		defer cancel()
 		cmd := McpCmd()
@@ -486,7 +487,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 		cmd.SetOut(io.Discard)
 		var stderr syncBuffer
 		cmd.SetErr(&stderr)
-		cmd.SetArgs([]string{"proxy", "--listen", strings.Replace(addrs[0], "127.0.0.1", "0.0.0.0", 1), "--upstream", upstream.URL, "--config", path})
+		cmd.SetArgs([]string{"proxy", "--listen", net.JoinHostPort("0.0.0.0", port), "--upstream", upstream.URL, "--config", path})
 		done := make(chan error, 1)
 		go func() { done <- cmd.Execute() }()
 		exited := false
@@ -506,7 +507,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 				}
 			}
 		}()
-		base := "http://" + addrs[0]
+		base := "http://" + net.JoinHostPort("127.0.0.1", port)
 		ready := func() bool {
 			req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/health", nil)
 			if err != nil {
@@ -519,8 +520,7 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 			_ = resp.Body.Close()
 			return resp.StatusCode == http.StatusOK
 		}
-		// A bind collision makes the command exit before it is ready; return that
-		// error so WithRetry can try another port instead of waiting out the deadline.
+		// Report an early exit instead of waiting out the deadline.
 		deadline := time.After(testwait.Deadline(10 * time.Second))
 		for !ready() {
 			select {
@@ -531,6 +531,19 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 				return fmt.Errorf("door command listener not ready; stderr %s", stderr.String())
 			case <-time.After(20 * time.Millisecond):
 			}
+		}
+		// A loopback listener answers on 127.0.0.1 too, so check the address the
+		// process logs, which it reads from the open socket.
+		listenLine := ""
+		for _, row := range strings.Split(stderr.String(), "\n") {
+			if rest, ok := strings.CutPrefix(row, "pipelock: MCP reverse proxy listening on "); ok {
+				listenLine = rest
+			}
+		}
+		host, _, splitErr := net.SplitHostPort(listenLine)
+		ip := net.ParseIP(host)
+		if splitErr != nil || ip == nil || ip.IsLoopback() {
+			return fmt.Errorf("listener address %q, want a non-loopback address; stderr %s", listenLine, stderr.String())
 		}
 		for _, auth := range []string{"", token} {
 			status, _ := runtimeDoorToolsList(t, ctx, base+"/", auth)
@@ -546,7 +559,10 @@ func TestMCPDoorCommandNonLoopback(t *testing.T) {
 			t.Fatalf("backend calls %d want 1", calls.Load())
 		}
 		return nil
-	})
+	}
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func TestMCPDoorCommandPolicyIsStartupOnly(t *testing.T) {

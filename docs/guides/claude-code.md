@@ -351,6 +351,15 @@ are no false positives for your workflow, switch to `claude-code` or
 
 ## Troubleshooting
 
+### Claude Code can't edit `.mcp.json` or its own settings
+
+This is deliberate. `.mcp.json`, `.claude/settings.json` and hook files decide
+which tools and commands an agent runs, so the bundled rules stop an agent's file
+tools from changing them. The refusal tells the agent to describe the change and
+ask you to make it. Edit the file yourself, then restart Claude Code. Shell commands
+aren't covered by this rule. See [Tool policy](tool-policy.md#shell-command-text)
+for the exact paths and limits.
+
 ### MCP server not starting
 
 Verify the command works without pipelock first:

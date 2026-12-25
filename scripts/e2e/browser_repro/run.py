@@ -502,13 +502,18 @@ def owned_proxy_address(output, total_bytes):
     return addresses[0] if addresses else None
 
 
+# Below the ranges Linux (32768), macOS and Windows (49152) assign to outgoing
+# connections by default, so one of those can't already hold the chosen port.
+PROXY_PORTS = range(10240, 32768)
+
+
 def proxy_command(pipelock, config, listen=None):
     """Let the CLI bind once; an occupied candidate fails closed, never retries."""
     if listen is None:
         # File-backed CLI configs require a nonzero port. Random selection is
         # not an availability/ownership check: only the CLI's exclusive bind
         # and its exact owned startup witness establish the listener identity.
-        listen = f"127.0.0.1:{49152 + secrets.randbelow(16384)}"
+        listen = f"127.0.0.1:{secrets.choice(PROXY_PORTS)}"
     if not re.fullmatch(r"127\.0\.0\.1:([1-9][0-9]{0,4})", listen) or int(listen.rsplit(":", 1)[1]) > 65535:
         raise ValueError("proxy listen address must be nonzero IPv4 loopback")
     return [str(pipelock), "run", "--config", str(config), "--listen", listen]

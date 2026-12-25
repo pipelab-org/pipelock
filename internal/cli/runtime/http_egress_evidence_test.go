@@ -25,6 +25,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -217,8 +219,8 @@ func testHTTPProxyEgressEndToEnd(t *testing.T, extra ...string) {
 	}
 
 	dir := t.TempDir()
-	metricsAddr := freeLoopbackAddr(t)
-	proxyAddr := freeLoopbackAddr(t)
+	metricsAddr := testport.Addr(t)
+	proxyAddr := testport.Addr(t)
 	cfgPath, recDir, roots := httpEgressFullConfig(t, dir, append(extra, "metrics_listen: "+metricsAddr)...)
 
 	var outBuf, errBuf bytes.Buffer
@@ -380,7 +382,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 	t.Run("recorder_off_leaves_stats_unchanged", func(t *testing.T) {
 		cfgPath := writeServerTestConfig(t, "mode: balanced\ndlp:\n  scan_env: false\n")
 		var stdout, stderr bytes.Buffer
-		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
+		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
 		if err != nil {
 			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
 		}
@@ -400,7 +402,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		keyPath := writeTestReceiptSigningKey(t, dir)
 		cfgPath := writeServerTestConfig(t, fmt.Sprintf("dlp:\n  scan_env: false\nflight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n  receipt_format: v3\n", filepath.Join(dir, "evidence"), keyPath))
 		var stdout, stderr bytes.Buffer
-		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
+		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
 		if err != nil {
 			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
 		}
@@ -426,7 +428,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		keyPath := writeTestReceiptSigningKey(t, dir)
 		cfgPath := writeServerTestConfig(t, fmt.Sprintf("dlp:\n  scan_env: false\nflight_recorder:\n  enabled: true\n  require_receipts: true\n  dir: %q\n  signing_key_path: %q\n", recDir, keyPath))
 		var stdout, stderr bytes.Buffer
-		_, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
+		_, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
 		if err == nil || !strings.Contains(err.Error(), "http proxy egress evidence writer") {
 			t.Fatalf("expected required startup to fail on the HTTP writer, got %v", err)
 		}
@@ -444,7 +446,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		keyPath := writeTestReceiptSigningKey(t, dir)
 		cfgPath := writeServerTestConfig(t, fmt.Sprintf("dlp:\n  scan_env: false\nflight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", recDir, keyPath))
 		var stdout, stderr bytes.Buffer
-		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
+		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
 		if err != nil {
 			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
 		}
@@ -476,7 +478,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		keyPath := writeTestReceiptSigningKey(t, dir)
 		cfgPath := writeServerTestConfig(t, fmt.Sprintf("dlp:\n  scan_env: false\nforward_proxy:\n  enabled: true\nflight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", recDir, keyPath))
 		var stdout, stderr bytes.Buffer
-		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
+		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
 		if err != nil {
 			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
 		}
@@ -538,7 +540,7 @@ func TestServerHTTPProxyEgressEvidenceStatsAndGuards(t *testing.T) {
 		keyPath := writeTestReceiptSigningKey(t, dir)
 		cfgPath := writeServerTestConfig(t, fmt.Sprintf("dlp:\n  scan_env: false\nwebsocket_proxy:\n  enabled: true\nflight_recorder:\n  enabled: true\n  dir: %q\n  signing_key_path: %q\n", recDir, keyPath))
 		var stdout, stderr bytes.Buffer
-		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
+		srv, err := NewServer(ServerOpts{ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr})
 		if err != nil {
 			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
 		}

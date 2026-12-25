@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -29,7 +31,7 @@ func TestObservationAuditURLRedaction(t *testing.T) {
 				t.Run(mode+"/"+transport+"/"+carrier, func(t *testing.T) {
 					secret := strings.Join([]string{"synthetic", "credential", "observation42"}, "-")
 					var calls atomic.Int32
-					origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					origin := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 						calls.Add(1)
 						_, _ = io.WriteString(w, "ordinary response")
 					}))

@@ -16,6 +16,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -322,6 +323,29 @@ func TestAssertResolvedIPsSafeDeniesImmutableRangesWithPrivateAllowed(t *testing
 				t.Fatalf("error = %q, want immutable-deny reason", err)
 			}
 		})
+	}
+}
+
+func TestSafeDialContextRefusesMetadataNameWithoutLookup(t *testing.T) {
+	t.Parallel()
+	target, err := url.Parse("https://metadata.google.internal/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := &Forwarder{
+		target: target,
+		resolver: resolverFunc(func(context.Context, string) ([]string, error) {
+			t.Fatal("metadata name was resolved")
+			return nil, nil
+		}),
+		dial: func(context.Context, string, string) (net.Conn, error) {
+			t.Fatal("metadata name was dialed")
+			return nil, nil
+		},
+	}
+	_, err = f.safeDialContext(t.Context(), "tcp", "metadata.google.internal:443")
+	if err == nil || !strings.Contains(err.Error(), "cloud metadata endpoint") {
+		t.Fatalf("safeDialContext = %v, want a metadata-name refusal", err)
 	}
 }
 

@@ -5,7 +5,6 @@
 
 import os
 import pathlib
-import shlex
 import shutil
 import subprocess
 import tempfile
@@ -14,26 +13,10 @@ import unittest
 
 SCRIPT = pathlib.Path(__file__).with_name("check-test-stability.sh")
 CI_WORKFLOW = pathlib.Path(__file__).resolve().parents[1] / ".github" / "workflows" / "ci.yaml"
-ANALYZER = pathlib.Path(__file__).with_name("teststability") / "main.go"
 
 SLEEP = "package example\nfunc f() { time.Sleep(1) }\n"
 
-RETRY_FATAL = """package example
 
-func TestReload(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
-		select {
-		case err := <-errCh:
-			t.Fatalf("run exited: %v", err)
-		case <-ready:
-		}
-		return nil
-	})
-}
-"""
-
-
-@unittest.skipUnless(shutil.which("go"), "go toolchain not on PATH")
 class StabilityTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -43,7 +26,6 @@ class StabilityTests(unittest.TestCase):
         (self.root / "scripts").mkdir()
         shutil.copyfile(SCRIPT, self.root / "scripts/check-test-stability.sh")
         self.git("init", "-q")
-        self.add_analyzer()
 
     def git(self, *args):
         return subprocess.run(
@@ -55,17 +37,12 @@ class StabilityTests(unittest.TestCase):
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_text(content, encoding="utf-8")
 
-    def run_gate(self, timeout=300):
+    def run_gate(self, timeout=60):
         return subprocess.run(
             ["bash", "scripts/check-test-stability.sh"],
             cwd=self.root, env=self.env, capture_output=True, text=True, timeout=timeout,
         )
 
-    def add_analyzer(self):
-        self.write("go.mod", "module example\n\ngo 1.26\n")
-        for source in sorted(ANALYZER.parent.glob("*.go")):
-            if not source.name.endswith("_test.go"):
-                self.write(f"scripts/teststability/{source.name}", source.read_text(encoding="utf-8"))
 
     def test_clean_new_root_and_root_level_file(self):
         self.write("new component/clean_test.go", "package example\n")
@@ -129,14 +106,6 @@ class StabilityTests(unittest.TestCase):
         tools.mkdir()
         for tool in ("bash", "git", "dirname", "mktemp", "rm", "cat", "grep"):
             (tools / tool).symlink_to(shutil.which(tool))
-        # Go may launch helper tools. Preserve their PATH while the shell
-        # gate itself runs with only grep available for searching.
-        self.write(
-            "bin/go",
-            "#!/bin/sh\nPATH=" + shlex.quote(self.env["PATH"])
-            + " exec " + shlex.quote(shutil.which("go")) + ' "$@"\n',
-        )
-        (tools / "go").chmod(0o700)
         self.env["PATH"] = str(tools)
         self.write("new component/clean_test.go", "package example\n")
         result = self.run_gate()
@@ -146,71 +115,12 @@ class StabilityTests(unittest.TestCase):
         self.assertEqual(result.returncode, 1, result.stderr)
         self.assertIn("new component/clean_test.go:2:", result.stderr)
 
-    def test_retry_callback_that_cannot_retry(self):
-        self.write("internal/reload_test.go", RETRY_FATAL)
-        result = self.run_gate(timeout=300)
-        self.assertEqual(result.returncode, 1, result.stderr)
-        self.assertIn("internal/reload_test.go:7:", result.stderr)
-        self.assertIn("testport.WithRetry callbacks must return run errors", result.stderr)
-
-        fixed = RETRY_FATAL.replace('t.Fatalf("run exited: %v", err)', "return err")
-        self.write("internal/reload_test.go", fixed)
-        result = self.run_gate(timeout=300)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_retry_finding_allowlist(self):
-        self.write("internal/reload_test.go", RETRY_FATAL)
-        self.write(
-            "scripts/test-stability-allowlist.txt",
-            'internal/reload_test.go:7:\t\t\tt.Fatalf("run exited: %v", err)\n',
-        )
-        result = self.run_gate(timeout=300)
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_retry_analyzer_parse_error_is_error(self):
-        self.write("internal/broken_test.go", "package example\nfunc (\n")
-        result = self.run_gate(timeout=300)
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("port retry analyzer exited with 2", result.stderr)
-
-    def test_retry_analyzer_without_go_is_error(self):
-        tools = self.root / "bin"
-        tools.mkdir()
-        for tool in ("bash", "git", "dirname", "mktemp", "rm", "cat", "grep"):
-            (tools / tool).symlink_to(shutil.which(tool))
-        self.env["PATH"] = str(tools)
-        self.write("internal/clean_test.go", "package example\n")
-        result = self.run_gate()
-        self.assertEqual(result.returncode, 127, result.stderr)
-        self.assertIn("go is not on PATH", result.stderr)
 
     def test_discovery_failure_is_error(self):
         shutil.rmtree(self.root / ".git")
         result = self.run_gate()
         self.assertEqual(result.returncode, 2)
         self.assertIn("cannot discover", result.stderr)
-
-    def test_missing_analyzer_fails_closed_and_restoring_it_passes(self):
-        analyzer = self.root / "scripts/teststability"
-        saved = self.root / "saved-teststability"
-        self.write("internal/clean_test.go", "package example\n")
-        self.assertEqual(self.run_gate().returncode, 0)
-
-        shutil.move(analyzer, saved)
-        result = self.run_gate()
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("port retry analyzer (scripts/teststability) is missing", result.stderr)
-
-        shutil.move(saved, analyzer)
-        result = self.run_gate()
-        self.assertEqual(result.returncode, 0, result.stderr)
-
-    def test_missing_analyzer_does_not_hide_a_retry_violation(self):
-        self.write("internal/reload_test.go", RETRY_FATAL)
-        shutil.rmtree(self.root / "scripts/teststability")
-        result = self.run_gate()
-        self.assertEqual(result.returncode, 2, result.stderr)
-        self.assertIn("is missing", result.stderr)
 
 
 class StabilityWiringTests(unittest.TestCase):
@@ -224,9 +134,6 @@ class StabilityWiringTests(unittest.TestCase):
         self.assertIn("run: bash scripts/check-test-stability.sh", step)
         self.assertNotIn("continue-on-error", step)
         self.assertNotIn("||", step)
-
-    def test_analyzer_ships_with_the_gate(self):
-        self.assertTrue(ANALYZER.is_file(), ANALYZER)
 
 
 if __name__ == "__main__":

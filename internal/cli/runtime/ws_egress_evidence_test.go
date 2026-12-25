@@ -16,6 +16,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -65,7 +67,7 @@ func TestServerWebSocketEgressEvidenceLifecycle(t *testing.T) {
 		"  scan_headers: true",
 		"reverse_proxy:",
 		"  enabled: true",
-		"  listen: " + freeLoopbackAddr(t),
+		"  listen: " + testport.Addr(t),
 		"  upstream: " + upstream.URL,
 		"flight_recorder:",
 		"  enabled: true",
@@ -84,7 +86,7 @@ func TestServerWebSocketEgressEvidenceLifecycle(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	srv, err := NewServer(ServerOpts{
 		ConfigFile:    cfgPath,
-		Listen:        freeLoopbackAddr(t),
+		Listen:        testport.Addr(t),
 		ListenChanged: true,
 		Stdout:        &stdout,
 		Stderr:        &stderr,
@@ -319,7 +321,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		}
 		var fOut, fErr bytes.Buffer
 		if _, err := NewServer(ServerOpts{
-			ConfigFile: failCfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &fOut, Stderr: &fErr,
+			ConfigFile: failCfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &fOut, Stderr: &fErr,
 		}); err == nil {
 			t.Fatal("expected NewServer to reject startup when required websocket egress evidence init fails")
 		}
@@ -341,7 +343,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			"  enabled: true",
 			"reverse_proxy:",
 			"  enabled: true",
-			"  listen: " + freeLoopbackAddr(t),
+			"  listen: " + testport.Addr(t),
 			"  upstream: " + upstream.URL,
 			"flight_recorder:",
 			"  enabled: true",
@@ -354,7 +356,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		}
 		var stdout, stderr bytes.Buffer
 		srv, err := NewServer(ServerOpts{
-			ConfigFile: cfgPath, Listen: freeLoopbackAddr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr,
+			ConfigFile: cfgPath, Listen: testport.Addr(t), ListenChanged: true, Stdout: &stdout, Stderr: &stderr,
 		})
 		if err != nil {
 			t.Fatalf("NewServer: %v\nstderr:\n%s", err, stderr.String())
@@ -437,7 +439,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		var stdout, stderr bytes.Buffer
 		srv, err := NewServer(ServerOpts{
 			ConfigFile:    cfgPath,
-			Listen:        freeLoopbackAddr(t),
+			Listen:        testport.Addr(t),
 			ListenChanged: true,
 			Stdout:        &stdout,
 			Stderr:        &stderr,
@@ -484,7 +486,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		var stdout2, stderr2 bytes.Buffer
 		srv2, err := NewServer(ServerOpts{
 			ConfigFile:    cfg2Path,
-			Listen:        freeLoopbackAddr(t),
+			Listen:        testport.Addr(t),
 			ListenChanged: true,
 			Stdout:        &stdout2,
 			Stderr:        &stderr2,
@@ -518,7 +520,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			"  scan_env: false",
 			"reverse_proxy:",
 			"  enabled: true",
-			"  listen: " + freeLoopbackAddr(t),
+			"  listen: " + testport.Addr(t),
 			"  upstream: http://127.0.0.1:1",
 			"websocket_proxy:",
 			"  enabled: true",
@@ -534,7 +536,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		var stdout, stderr bytes.Buffer
 		srv, err := NewServer(ServerOpts{
 			ConfigFile:    cfgPath,
-			Listen:        freeLoopbackAddr(t),
+			Listen:        testport.Addr(t),
 			ListenChanged: true,
 			Stdout:        &stdout,
 			Stderr:        &stderr,
@@ -603,7 +605,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 			"  scan_env: false",
 			"reverse_proxy:",
 			"  enabled: true",
-			"  listen: " + freeLoopbackAddr(t),
+			"  listen: " + testport.Addr(t),
 			"  upstream: http://127.0.0.1:1",
 			"websocket_proxy:",
 			"  enabled: true",
@@ -619,7 +621,7 @@ func TestServerWebSocketEgressEvidenceReloadRegistryAndRequiredGate(t *testing.T
 		var stdout, stderr bytes.Buffer
 		srv, err := NewServer(ServerOpts{
 			ConfigFile:    cfgPath,
-			Listen:        freeLoopbackAddr(t),
+			Listen:        testport.Addr(t),
 			ListenChanged: true,
 			Stdout:        &stdout,
 			Stderr:        &stderr,
