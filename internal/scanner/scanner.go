@@ -1927,6 +1927,16 @@ func (s *Scanner) checkMCPUpstreamMetadataSSRF(ctx context.Context, dest destina
 			Hint:    HintForScanner(ScannerContext),
 		}
 	}
+	// Refuse the published name before lookup. A resolver miss on this path
+	// is allowed for ordinary hosts, so the name cannot wait for DNS.
+	if destination.IsCloudMetadataHost(hostname) {
+		return Result{
+			Allowed: false,
+			Reason:  fmt.Sprintf("SSRF blocked: %s is a cloud metadata endpoint", hostname),
+			Scanner: ScannerSSRFMetadata,
+			Score:   1.0,
+		}
+	}
 	if literalIP := ParseIPLiteral(hostname); literalIP != nil {
 		if isCloudMetadataIP(literalIP) {
 			return Result{

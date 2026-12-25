@@ -175,6 +175,10 @@ func TestMetadataSafeDialContext_BlocksEmbeddedAndDirectMetadata(t *testing.T) {
 				_, err := dial(context.Background(), "tcp", addr)
 				assertMetadataDialBlock(t, err)
 			}
+			for _, addr := range []string{"metadata.google.internal:80", "metadata\u3002google\u3002internal:80"} {
+				_, err := dial(context.Background(), "tcp", addr)
+				assertMetadataDialBlock(t, err)
+			}
 		})
 	}
 
