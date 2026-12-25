@@ -176,15 +176,7 @@ func findingBeforeUnread(reason string) (findingAndUnread, bool) {
 	}
 	switch {
 	case strings.HasPrefix(reason, secretAndUnreadPrefix):
-		// A configured pattern name can contain "; ". Strip only the
-		// clauses the body-refusal formatter appends after its name list.
-		names, _ := CutRefusalNotes(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
-		for _, clause := range []string{
-			IncompleteFileGovernedSuffix, RequestMemoryReason, injectionAndUnreadPrefix + " ",
-			compressionLimitReason, compressionKindReasonPrefix,
-		} {
-			names, _, _ = strings.Cut(names, "; "+clause)
-		}
+		names := bodyRefusalNames(strings.TrimPrefix(reason, secretAndUnreadPrefix+" "))
 		if finding, ok := inspectionLimitUnreadFinding(names); ok {
 			return finding, true
 		}
@@ -755,6 +747,19 @@ func CutRefusalNotes(names string) (patterns, notes string) {
 	return names[:end], strings.TrimPrefix(names[end:], "; ")
 }
 
+// bodyRefusalNames reads the ", "-joined pattern names at the start of a body
+// refusal, for finding a fixed inspection limit among them. Clauses follow the
+// names after "; ", so each entry is read only up to it. A limit written after
+// "; " inside a configured pattern name is therefore not taken for the limit.
+func bodyRefusalNames(rest string) string {
+	names, _ := CutRefusalNotes(rest)
+	entries := strings.Split(names, ", ")
+	for i := range entries {
+		entries[i], _, _ = strings.Cut(entries[i], "; ")
+	}
+	return strings.Join(entries, ", ")
+}
+
 // inspectionLimitReasonNames reports whether a generated reason of one of the
 // known formats lists a pattern accepted by inNames.
 func inspectionLimitReasonNames(label, reason string, inNames func(string) bool) bool {
@@ -783,8 +788,7 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 		}
 	case ScannerBodyDLP:
 		if names, ok := strings.CutPrefix(reason, "request body contains secret: "); ok {
-			names, _ = CutRefusalNotes(names)
-			return inNames(names)
+			return inNames(bodyRefusalNames(names))
 		}
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
@@ -793,7 +797,7 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 				// without body refusal notes; WebSocket/reverse body DLP
 				// ("DLP: ") can carry trailing refusal notes after the names.
 				if prefix == "DLP: " {
-					names, _ = CutRefusalNotes(names)
+					names = bodyRefusalNames(names)
 				}
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")

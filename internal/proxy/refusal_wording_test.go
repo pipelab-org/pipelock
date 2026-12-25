@@ -468,6 +468,27 @@ func TestRefusalWordingMemoryStopKeepsSemicolonInPatternName(t *testing.T) {
 	}
 }
 
+func TestRefusalWordingClausesKeepTrailingInspectionLimit(t *testing.T) {
+	unread := "PDF upload not fully read: encrypted; " + scanner.IncompleteFileGovernedSuffix
+	for _, limit := range []string{scanner.UninspectableJSONNumberPattern, scanner.UninspectableEncodedContentPattern} {
+		for _, names := range []string{limit, "Example Key, " + limit} {
+			for _, tc := range []struct {
+				label  string
+				reason string
+			}{
+				{scanner.ScannerBodyDLP, appendUnreadUpload(bodySecretPrefix+names, unread)},
+				{scanner.ScannerBodyDLP, bodySecretPrefix + names + "; request body contains prompt injection: phrase"},
+				{scanner.ScannerDLP, reverseBodySecretPrefix + names + "; request body contains prompt injection: phrase"},
+			} {
+				guidance, ok := scanner.GuidanceForResult(tc.label, tc.reason)
+				if !ok || !guidance.Immutable || strings.Contains(guidance.OperatorKnob, "suppress:") {
+					t.Errorf("expected fixed-limit guidance for %q", tc.reason)
+				}
+			}
+		}
+	}
+}
+
 func TestRefusalWordingHelpers(t *testing.T) {
 	note := scanner.TextDLPMatch{PatternName: refusalNote, Warn: true}
 	key := scanner.TextDLPMatch{PatternName: "Example Key"}
