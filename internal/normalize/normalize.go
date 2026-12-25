@@ -552,7 +552,8 @@ func ConfusableToASCII(s string) string {
 
 // StripCombiningMarks removes Unicode combining marks (category Mn) that survive
 // NFKC normalization. NFD decomposition reverses NFKC composition so combining
-// marks can be stripped. Applied after NFKC + confusable mapping.
+// marks can be stripped. Applied after NFKC and before confusable mapping, which
+// can then map the base letter this exposes.
 func StripCombiningMarks(s string) string {
 	s = norm.NFD.String(s)
 	return strings.Map(func(r rune) rune {
@@ -586,7 +587,7 @@ func isDLPControl(r rune) bool {
 
 // ForDLP applies the standard DLP normalization pipeline: strip all control/
 // invisible characters, remove exotic whitespace used to split secrets, NFKC
-// decomposition, confusable-to-ASCII mapping, combining mark removal. Used
+// decomposition, combining mark removal, confusable-to-ASCII mapping. Used
 // across all DLP scanning paths (URL segments, MCP text, env leak detection).
 //
 // StripExoticWhitespace runs BEFORE NFKC because NFKC compatibility-decomposes
@@ -679,11 +680,28 @@ func forDLPASCIIControls(s string, first int) string {
 // forDLPFull is the complete ForDLP pipeline without fast paths. It is the
 // reference the segmented fast path is derived from and tested against.
 func forDLPFull(s string) string {
-	return dlpNormalizeFull(s, true)
+	return livePipeline.dlp(s)
 }
 
-// stripFolded is false only for replay of published transform profiles.
-func dlpNormalizeFull(s string, stripFolded bool) string {
+// pipeline fixes the choices that differ between live scanning and the
+// normalization that already published profiles pinned. Receipts name a
+// profile, so a published pipeline never changes.
+type pipeline struct {
+	// stripFolded removes invisible characters that compatibility folding
+	// produces, not only those present before it.
+	stripFolded bool
+	// marksFirst removes combining marks before mapping confusables, so a base
+	// letter that removal exposes is mapped too.
+	marksFirst bool
+}
+
+var (
+	livePipeline = pipeline{stripFolded: true, marksFirst: true}
+	// replayPipeline is the order evidence transform profiles v1 to v5 pin.
+	replayPipeline = pipeline{}
+)
+
+func (p pipeline) dlp(s string) string {
 	// These two stages only delete runes. Their union preserves the original
 	// order and strings.Map's malformed UTF-8 repair while walking once.
 	s = strings.Map(func(r rune) rune {
@@ -695,18 +713,23 @@ func dlpNormalizeFull(s string, stripFolded bool) string {
 	// The first stage already removed every rune StripControlChars removes, so
 	// the second strip can change only output that compatibility folding changed.
 	folded := norm.NFKC.String(s)
-	if stripFolded && folded != s {
+	if p.stripFolded && folded != s {
 		folded = StripControlChars(folded)
 	}
-	s = folded
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
-	return s
+	return p.foldLetters(folded)
+}
+
+// foldLetters removes combining marks and maps confusables to ASCII.
+func (p pipeline) foldLetters(s string) string {
+	if p.marksFirst {
+		return ConfusableToASCII(StripCombiningMarks(s))
+	}
+	return StripCombiningMarks(ConfusableToASCII(s))
 }
 
 // ForMatching applies the standard normalization pipeline for response/injection
-// scanning: strip invisible chars (preserve whitespace), NFKC, confusable mapping,
-// combining mark removal, whitespace normalization.
+// scanning: strip invisible chars (preserve whitespace), NFKC, combining mark
+// removal, confusable mapping, whitespace normalization.
 //
 //pipelock:provenance-transform matching_normalize
 func ForMatching(s string) string {
@@ -737,7 +760,7 @@ func decomposedMatchingFull(s string) string { return matchingNormalizeFull(s, f
 
 // matchingNormalizeFull is the complete matching pipeline without fast paths.
 func matchingNormalizeFull(s string, recompose bool) string {
-	return matchingPipelineFull(s, recompose, true)
+	return livePipeline.matching(s, recompose)
 }
 
 // ForMatchingSpaced is ForMatching with each control and invisible character
@@ -780,18 +803,15 @@ func foldsToInvisible(r rune) bool {
 	return bytes.ContainsFunc(decomposition, func(d rune) bool { return unicode.Is(InvisibleRanges, d) })
 }
 
-// stripFolded is false only for replay of published transform profiles.
-func matchingPipelineFull(s string, recompose, stripFolded bool) string {
+func (p pipeline) matching(s string, recompose bool) string {
 	s = StripZeroWidth(s)
 	// Compatibility folding can produce characters in InvisibleRanges. Output
 	// folding left unchanged has none, because the first strip removed them.
 	folded := norm.NFKC.String(s)
-	if stripFolded && folded != s {
+	if p.stripFolded && folded != s {
 		folded = StripZeroWidth(folded)
 	}
-	s = folded
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
+	s = p.foldLetters(folded)
 	if recompose {
 		s = norm.NFC.String(s)
 	}
@@ -937,8 +957,7 @@ func parseHex4(s string) (rune, bool) {
 func ForPolicy(s string) string {
 	s = ReplaceInvisibleWithSpace(s)
 	s = ReplaceInvisibleWithSpace(norm.NFKC.String(s))
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
+	s = livePipeline.foldLetters(s)
 	s = Whitespace(s)
 	return s
 }
@@ -957,7 +976,7 @@ func FoldVowels(s string) string {
 }
 
 // ForToolText applies normalization for MCP tool description scanning. Strips ALL
-// control chars and invisibles, then NFKC + confusable + marks + leetspeak +
+// control chars and invisibles, then NFKC + marks + confusable + leetspeak +
 // whitespace. More aggressive than ForMatching because tool descriptions have no
 // legitimate control chars - any present are evasion attempts.
 func ForToolText(s string) string {
@@ -986,8 +1005,7 @@ func replaceToolControlsWithSpace(s string) string {
 func toolTextNormalize(s string, controls func(string) string) string {
 	s = controls(s)
 	s = controls(norm.NFKC.String(s))
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
+	s = livePipeline.foldLetters(s)
 	s = Leetspeak(s)
 	s = Whitespace(s)
 	return s

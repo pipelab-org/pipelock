@@ -564,7 +564,7 @@ func (op Operation) apply(value string, budget chargeBudget, profile transformPr
 		return value, nil
 	case OperationDLPNormalize:
 		// Published transform profiles pin the strip-before-NFKC order.
-		return dlpNormalizeFull(value, false), nil
+		return replayPipeline.dlp(value), nil
 	case OperationLowercase:
 		return strings.ToLower(value), nil
 	case OperationInvisibleStrip:
@@ -623,7 +623,7 @@ func (op Operation) apply(value string, budget chargeBudget, profile transformPr
 		return ReplaceInvisibleWithSpace(value), nil
 	case OperationMatchingNormalize:
 		// Replay follows the published profile, independently of live scanning.
-		return matchingPipelineFull(value, profile.version >= transformProfileV3, false), nil
+		return replayPipeline.matching(value, profile.version >= transformProfileV3), nil
 	case OperationASCIIUpper:
 		return ASCIIUpper(value), nil
 	case OperationJSONUnicodeEscape:

@@ -51,7 +51,7 @@ These techniques use Unicode characters to break pattern matching.
 | NFKC normalization bypass | `ﬁle` (fi ligature) | Tested | NFKC decomposition applied to all scanned text |
 | Homoglyphs (Cyrillic) | `аpi_kеy` (Cyrillic a and e) | Tested | 80+ confusable character mappings |
 | Homoglyphs (Greek/Armenian/Cherokee) | `αpi`, `օverride` | Tested | Extended confusable map covers major scripts |
-| Combining marks | `e\u0306` (e + combining breve) | Tested | NFD decomposition then mark stripping |
+| Combining marks | `e\u0306` (e + combining breve) | Tested | NFD decomposition, mark stripping, then confusable mapping of the base letter |
 | Control characters | `sk\x00-ant` (null byte) | Tested | C0, C1, DEL all stripped before matching |
 | Leetspeak | `1GN0R3 4LL` | Tested | Digit-to-letter folding (response scanning) |
 | Vowel substitution | `instrocktoons` | Tested | Vowel folding pass in response scanning |
