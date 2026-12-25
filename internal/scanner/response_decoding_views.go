@@ -149,7 +149,8 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	deltaHead := -1
 	var walk injectionWalk
 	// The walk charges a view for what is new in it. Reading it has a limit of its
-	// own: the screen reads what it does not remember, the patterns all of it.
+	// own: the screen reads what it does not remember, the patterns all of it. A view
+	// the screen clears is read by then, so the last one may pass the limit.
 	read, unread, screened := 0, false, screen.read
 	defer func() {
 		// A cancellation or other scan error already decides the result; a
@@ -582,6 +583,14 @@ func (w *injectionWalk) deriveChildNesting(head int, parentText string, lines *d
 	return w.queue.stepNesting(parentText, lines, parentNesting, view, compress, budget)
 }
 
+// viewWork returns what a view counts for when fresh bytes of it are in no other.
+func (w *injectionWalk) viewWork(size, fresh int) int {
+	if w.lines.off {
+		return size
+	}
+	return min(size, fresh+size/injectionSharedWork)
+}
+
 // admit adds one decoded view and visits it. It reports false when the
 // visitor ended the walk.
 func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool, parentNest *injectionParentNesting, view injectionDecodeView) bool {
@@ -598,7 +607,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
 	charge := parent.depth > 0 && !htmlOfDecoded
 	if len(queue.views) >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes ||
-		(w.outbound && charge && len(view.text) > w.workLimit-w.expanded) {
+		(w.outbound && charge && w.viewWork(len(view.text), 0) > w.workLimit-w.expanded) {
 		w.drop(head, false, reported)
 		return true
 	}
@@ -677,6 +686,11 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		budget += w.nestCacheBytes
 	}
 	lines, fresh, cost, useLines := queue.lineCost(view.text, budget, !charge)
+	work := w.viewWork(len(view.text), fresh)
+	if w.outbound && charge && work > w.workLimit-w.expanded {
+		w.drop(head, false, reported)
+		return true
+	}
 	// Edits cost less memory than lines and more time. They are worth it where
 	// the lines hold much that is new.
 	sparse := charge && (!useLines || cost > len(view.text)/injectionLinesCheap) && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
@@ -730,12 +744,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	queue.add(stored, view, digest)
 	if charge {
 		*used += cost
-		if !w.lines.off {
-			fresh += len(view.text) / injectionSharedWork
-		} else {
-			fresh = len(view.text)
-		}
-		w.expanded += min(len(view.text), fresh)
+		w.expanded += work
 	}
 	if nested {
 		w.cachePendingNesting(parentNest)

@@ -137,7 +137,7 @@ func decodersStopAt(text string, at int) bool {
 // of returns the passages of a view about to be decoded, or nil when they are
 // not worth remembering.
 func (d *lineDecodes) of(text string) *decodedLines {
-	if d.off || len(text) < responseChunkMinText {
+	if !d.splits(text) {
 		return nil
 	}
 	if d.views++; d.views <= lineDecodesAfter {
@@ -146,9 +146,14 @@ func (d *lineDecodes) of(text string) *decodedLines {
 	return d.split(text)
 }
 
+// splits reports whether split would read the text.
+func (d *lineDecodes) splits(text string) bool {
+	return d != nil && !d.off && len(text) >= responseChunkMinText
+}
+
 // split returns the passages of a view, or nil when they no longer fit.
 func (d *lineDecodes) split(text string) *decodedLines {
-	if d.off || len(text) < responseChunkMinText {
+	if !d.splits(text) {
 		return nil
 	}
 	lines := make(decodedLines, 0, len(text)/decodedPassageMin+1)
@@ -527,67 +532,99 @@ func (l *decodedLines) visitShortCarriers(text string, visit func(run encodedRun
 	}
 }
 
+// injectionNestFirstWork is the share of a passage that finding what a decoder
+// replaced in it counts for. Later rounds of the decoder count in full.
+const injectionNestFirstWork = 2
+
 // spans returns what a decoder replaced in a view to make child of it, as
-// decodeStepSpans finds it from the whole text. What it replaced in a passage is
-// found once. It reports false where the passages do not tell.
-func (d *lineDecodes) spans(l *decodedLines, kind injectionDecodeStepKind, text, child string) ([]injectionDecodeSpan, bool) {
-	if d.off || l == nil {
-		return nil, false
-	}
-	var out []injectionDecodeSpan
-	ok := true
-	add := func(spans []injectionDecodeSpan, source, view int) {
-		for _, span := range spans {
-			span.sourceStart, span.sourceEnd = span.sourceStart+source, span.sourceEnd+source
-			span.viewStart, span.viewEnd = span.viewStart+view, span.viewEnd+view
-			out = appendInjectionDecodeSpan(out, span)
-		}
-	}
-	remembered := func(p *decodedPassage, decoder passageDecoder, decoded string, source, view int) {
-		if decoded == p.text {
-			return
-		}
-		if p.spans == nil {
-			p.spans = new([passageDecoders + 1][]injectionDecodeSpan)
-			d.bytes += int(unsafe.Sizeof(*p.spans))
-		}
-		if p.spans[decoder] == nil {
-			p.spans[decoder], _ = decodeStepSpans(kind, p.text, decoded)
-			d.bytes += cap(p.spans[decoder]) * int(unsafe.Sizeof(injectionDecodeSpan{}))
-		}
-		ok = ok && p.spans[decoder] != nil
-		add(p.spans[decoder], source, view)
-	}
+// decodeStepSpansWithBudget finds it from the whole text. What it replaced in a
+// passage is found once, and counts against budget then. It reports false where the
+// passages do not tell, and whether that is because the budget is spent.
+func (d *lineDecodes) spans(l *decodedLines, kind injectionDecodeStepKind, text, child string, budget *nestingWorkBudget) (out []injectionDecodeSpan, ok, exhausted bool) {
 	decoder, known := kind.passageDecoder()
-	source, view := 0, 0
-	switch {
-	case !known:
-		return nil, false
-	case decoder == passageMarkup:
+	if d.off || l == nil || !known {
+		return nil, false, false
+	}
+	type decodedPart struct {
+		passage         *decodedPassage // or nil for text the decoder read on through
+		sourceEnd, view int
+	}
+	parts := make([]decodedPart, 0, len(*l))
+	size := 0
+	if decoder == passageMarkup {
 		var markup strings.Builder
 		markup.Grow(len(child))
 		l.visitMarkup(text, &markup, func(p *decodedPassage, end int) {
-			if p != nil {
-				remembered(p, decoder, p.markup, source, view)
-			} else if part, decoded := text[source:end], markup.String()[view:]; part != decoded {
-				spans, found := decodeStepSpans(kind, part, decoded)
-				ok = ok && found
-				add(spans, source, view)
-			}
-			source, view = end, markup.Len()
+			parts = append(parts, decodedPart{p, end, size})
+			size = markup.Len()
 		})
-		ok = ok && markup.String() == child
-	default:
-		for _, p := range *l {
-			remembered(p, decoder, p.decoded[decoder], source, view)
-			source, view = source+len(p.text), view+len(p.decoded[decoder])
+		if markup.String() != child {
+			return nil, false, false
 		}
-		ok = ok && view == len(child)
+	} else {
+		end := 0
+		for _, p := range *l {
+			end += len(p.text)
+			parts = append(parts, decodedPart{p, end, size})
+			size += len(p.decoded[decoder])
+		}
+		if size != len(child) {
+			return nil, false, false
+		}
+	}
+	find := func(source, view string) ([]injectionDecodeSpan, bool) {
+		if !budget.charge(max(len(source), len(view)) / injectionNestFirstWork) {
+			exhausted = true
+			return nil, false
+		}
+		spans, found, spent := decodeStepSpansWithBudget(kind, source, view, budget)
+		exhausted = spent
+		return spans, found
+	}
+	ok = true
+	source := 0
+	for i, part := range parts {
+		viewEnd := size
+		if i+1 < len(parts) {
+			viewEnd = parts[i+1].view
+		}
+		before, after := text[source:part.sourceEnd], child[part.view:viewEnd]
+		var spans []injectionDecodeSpan
+		found := true
+		switch p := part.passage; {
+		case before == after:
+		case p == nil:
+			spans, found = find(before, after)
+		case p.spans != nil && p.spans[decoder] != nil:
+			spans = p.spans[decoder]
+		default:
+			if spans, found = find(p.text, after); found {
+				if p.spans == nil {
+					p.spans = new([passageDecoders + 1][]injectionDecodeSpan)
+					d.bytes += int(unsafe.Sizeof(*p.spans))
+				}
+				p.spans[decoder] = spans
+				d.bytes += cap(spans) * int(unsafe.Sizeof(injectionDecodeSpan{}))
+			}
+		}
+		if !found {
+			ok = false
+			break
+		}
+		for _, span := range spans {
+			span.sourceStart, span.sourceEnd = span.sourceStart+source, span.sourceEnd+source
+			span.viewStart, span.viewEnd = span.viewStart+part.view, span.viewEnd+part.view
+			out = appendInjectionDecodeSpan(out, span)
+		}
+		source = part.sourceEnd
 	}
 	if d.bytes > lineDecodesSize {
 		d.off, d.passages = true, nil
 	}
-	return out, ok && len(out) > 0
+	if !ok || len(out) == 0 {
+		return nil, false, exhausted
+	}
+	return out, true, false
 }
 
 // passageDecoder names the decoder that makes the views of a kind.

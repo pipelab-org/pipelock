@@ -206,7 +206,11 @@ func (q *injectionDecodeQueue) lineCost(text string, remaining int, seed bool) (
 			return nil, len(text), len(text), false
 		}
 	}
-	return lines, fresh, cost, len(lines) > 1
+	if len(lines) < 2 {
+		// The view is one part and is stored as it is, even where another holds it.
+		return nil, len(text), len(text), false
+	}
+	return lines, fresh, cost, true
 }
 
 // injectionLineEnd returns where the first part of text ends: after a line feed,
@@ -448,7 +452,8 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 
 // Putting together what a decoder replaced in a view from its passages is less
 // work than decoding the view, by these factors: with the passages at hand, and
-// with a text that first has to be cut into them.
+// with a text that first has to be cut into them. What was not found in a passage
+// before counts on top of that, by injectionNestFirstWork.
 const (
 	injectionNestLinesWork = 4
 	injectionNestReadWork  = 2
@@ -458,20 +463,25 @@ const (
 // the passages of the parent if they are known.
 func (q *injectionDecodeQueue) stepNesting(parent string, lines *decodedLines, nesting injectionNesting, view *injectionDecodeView, compress bool, budget *nestingWorkBudget) (injectionNesting, bool) {
 	cost := nestingStepWorkBytesFor(view.stepKind, len(parent), len(view.text))
-	if _, ok := view.stepKind.passageDecoder(); ok && q.passages != nil && !view.hasSpans {
+	if _, ok := view.stepKind.passageDecoder(); ok && !view.hasSpans && q.passages.splits(parent) {
 		share := injectionNestLinesWork
 		if lines == nil {
-			lines, share = q.passages.split(parent), injectionNestReadWork
+			share = injectionNestReadWork
 		}
-		if lines != nil {
-			if !budget.charge(cost / share) {
-				return injectionNesting{}, false
-			}
-			if view.spans, view.hasSpans = q.passages.spans(lines, view.stepKind, parent, view.text); view.hasSpans {
-				return deriveInjectionNestingForViewWithBudget(parent, nesting, view, compress, budget)
-			}
-			cost -= cost / share // a step never counts for more than the whole view
+		if !budget.charge(cost / share) {
+			return injectionNesting{}, false
 		}
+		if lines == nil {
+			lines = q.passages.split(parent)
+		}
+		spans, ok, exhausted := q.passages.spans(lines, view.stepKind, parent, view.text, budget)
+		if exhausted {
+			return injectionNesting{}, false
+		}
+		if view.spans, view.hasSpans = spans, ok; ok {
+			return deriveInjectionNestingForViewWithBudget(parent, nesting, view, compress, budget)
+		}
+		cost -= cost / share // the rest of the whole view
 	}
 	if !budget.charge(cost) {
 		return injectionNesting{}, false

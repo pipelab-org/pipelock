@@ -379,7 +379,7 @@ func TestDecodedLinesSpans(t *testing.T) {
 				decoded, _ = lines.decode(decoder, text)
 			}
 			want, ok := decodeStepSpans(kind, text, decoded)
-			got, found := memory.spans(lines, kind, text, decoded)
+			got, found, _ := memory.spans(lines, kind, text, decoded, nil)
 			if found != ok {
 				t.Fatalf("round %d, step %d: passages told what changed: %v, the text %v", round, kind, found, ok)
 			}
@@ -387,10 +387,10 @@ func TestDecodedLinesSpans(t *testing.T) {
 				continue
 			}
 			seen[kind]++
-			if again, _ := memory.spans(lines, kind, text, decoded); !reflect.DeepEqual(again, got) {
+			if again, _, _ := memory.spans(lines, kind, text, decoded, nil); !reflect.DeepEqual(again, got) {
 				t.Fatalf("round %d, step %d: the second answer differs", round, kind)
 			}
-			if _, found := memory.spans(lines, kind, text, decoded+"x"); found {
+			if _, found, _ := memory.spans(lines, kind, text, decoded+"x", nil); found {
 				t.Fatalf("round %d, step %d: spans of a view the decoder does not make", round, kind)
 			}
 			if kind != injectionStepHTMLText {
@@ -442,21 +442,21 @@ func TestDecodedLinesSpans(t *testing.T) {
 	text := escapedSource(rnd, 9000) + "a%20b\n"
 	lines := memory.split(text)
 	decoded, _ := lines.decode(passagePercent, text)
-	if _, found := memory.spans(lines, injectionStepUnicodeTags, text, text); found {
+	if _, found, _ := memory.spans(lines, injectionStepUnicodeTags, text, text, nil); found {
 		t.Fatal("a decoder that does not work in passages got spans")
 	}
 	memory.bytes = lineDecodesSize
-	if _, found := memory.spans(lines, injectionStepPercent, text, decoded); !found || !memory.off || memory.passages != nil {
+	if _, found, _ := memory.spans(lines, injectionStepPercent, text, decoded, nil); !found || !memory.off || memory.passages != nil {
 		t.Fatalf("spans over the limit: found %v, remembering stopped %v", found, memory.off)
 	}
-	if _, found := memory.spans(lines, injectionStepPercent, text, decoded); found {
+	if _, found, _ := memory.spans(lines, injectionStepPercent, text, decoded, nil); found {
 		t.Fatal("a memory that is full still answers")
 	}
 	memory = &lineDecodes{}
 	lines = memory.split(text)
 	decoded, _ = lines.decode(passagePercent, text)
 	before := memory.bytes
-	memory.spans(lines, injectionStepPercent, text, decoded)
+	memory.spans(lines, injectionStepPercent, text, decoded, nil)
 	held := 0
 	for _, p := range memory.passages {
 		if p.spans != nil {

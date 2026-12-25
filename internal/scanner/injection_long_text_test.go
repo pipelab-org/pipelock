@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"fmt"
 	"math/rand"
 	"reflect"
 	"strings"
@@ -194,31 +195,164 @@ func TestInjectionStoredPartsMeetAgain(t *testing.T) {
 	}
 }
 
-// Deriving levels from passages counts for a share of the step, and for no more
-// than the step where the passages do not tell.
-func TestInjectionNestingStepCostsAtMostTheView(t *testing.T) {
-	parent := escapedSource(rand.New(rand.NewSource(94)), 40_000) // #nosec G404 -- deterministic property corpus.
-	cost := func(child string, memory *lineDecodes, lines *decodedLines) int {
-		q := newInjectionDecodeQueue(parent, true)
-		q.passages = memory
-		work := 0
-		view := injectionDecodeView{text: child, stepKind: injectionStepPercent}
-		if _, ok := q.stepNesting(parent, lines, injectionNesting{}, &view, true, &nestingWorkBudget{used: &work, limit: 1 << 30}); !ok {
-			t.Fatal("the step ran out of work")
+// A view that is one part of another is stored as it is, and counts in full.
+func TestInjectionViewOfOnePartCountsInFull(t *testing.T) {
+	line := strings.Repeat("one long line of a table ", 240) + "\n"
+	text := strings.Repeat("a line of the text before it\n", 400) + line + "and one behind it\n"
+	q := newInjectionDecodeQueue(text, true)
+	stored, _ := q.prepare(text, maxDecodeTotalBytes, true)
+	if stored.lines == nil {
+		t.Fatal("the view was not stored in parts")
+	}
+	part := ""
+	for _, line := range stored.lines {
+		if len(line) > len(part) {
+			part = line
 		}
-		return work
 	}
-	memory := &lineDecodes{}
-	lines := memory.split(parent)
-	child, _ := lines.decode(passagePercent, parent)
-	whole := cost(child, nil, nil)
-	if at, cut := cost(child, memory, lines), cost(child, memory, nil); at > whole/injectionNestLinesWork || cut > whole/injectionNestReadWork || at < whole/8 || cut <= at {
-		t.Fatalf("a step of %d cost %d with its passages and %d without", whole, at, cut)
+	if len(part) < injectionLineMinView {
+		t.Fatalf("the longest part has %d bytes", len(part))
 	}
-	other := child + "x"
-	whole = cost(other, nil, nil)
-	if at, cut := cost(other, memory, lines), cost(other, memory, nil); at != whole || cut != whole {
-		t.Fatalf("a step the passages do not know cost %d and %d, and %d without them", at, cut, whole)
+	if again, cost := q.prepare(part, maxDecodeTotalBytes, false); again.lines != nil || cost != len(part) {
+		t.Fatalf("a view of %d bytes counted for %d, in parts: %v", len(part), cost, again.lines != nil)
+	}
+}
+
+// A view fits as long as what it counts for does, and no longer.
+func TestInjectionViewFitsByWhatItCountsFor(t *testing.T) {
+	text := longMixedText(95, 60_000)
+	admitted := func(remaining int, off bool) (charged, levels int, refused bool) {
+		queue := newInjectionDecodeQueue(text, true)
+		w := injectionWalk{
+			queue: &queue, outbound: true, workLimit: outboundInjectionDecodeWorkBytes, compression: compressionWalk{ctx: t.Context()},
+			visit: func(int, injectionDecodeView, injectionDecodeView, injectionDecodeAlignment, bool, *responseDeltaProof) bool {
+				return true
+			},
+		}
+		w.lines.off = off
+		admit := func(depth int, added string) {
+			view := injectionDecodeView{text: text + added, label: "percent_decoded", stepKind: injectionStepPercent}
+			if !w.admit(0, injectionDecodeView{text: text, depth: depth}, true, &injectionParentNesting{}, view) {
+				t.Fatal("the walk ended")
+			}
+		}
+		admit(0, "one\n") // is in the table, and does not count
+		w.expanded, w.nestingWork = w.workLimit-remaining, 0
+		before := len(queue.views)
+		admit(1, "two\n")
+		return w.expanded - (w.workLimit - remaining), w.nestingWork, len(queue.views) == before && w.incomplete
+	}
+	share, _, refused := admitted(outboundInjectionDecodeWorkBytes, false)
+	if refused || share > len(text)/2 {
+		t.Fatalf("a view of %d bytes counted for %d, refused: %v", len(text), share, refused)
+	}
+	whole := len(text) + len("two\n")
+	for _, c := range []struct {
+		remaining int
+		off       bool
+		refused   bool
+		unread    bool // is refused before any work on it
+	}{
+		{share, false, false, false},
+		{share - 1, false, true, false},
+		{whole/injectionSharedWork - 1, false, true, true},
+		{whole, true, false, false},
+		{whole - 1, true, true, true},
+	} {
+		charged, levels, refused := admitted(c.remaining, c.off)
+		if refused != c.refused || charged > c.remaining || refused && charged != 0 || (levels == 0) != c.unread {
+			t.Errorf("%d bytes left, without memory %v: charged %d and %d for its levels, refused %v", c.remaining, c.off, charged, levels, refused)
+		}
+	}
+}
+
+// Deriving levels from passages counts for a share of the step once the passages
+// hold what the decoder replaced. The step that finds it counts for that too: for as
+// much as the step without passages, give or take the least a decoder round counts for.
+func TestInjectionNestingStepCountsWhatItFinds(t *testing.T) {
+	rnd := rand.New(rand.NewSource(94)) // #nosec G404 -- deterministic property corpus.
+	lined := escapedSource(rnd, 40_000)
+	var rounds strings.Builder // every line takes the decoder several rounds
+	for at := range 900 {
+		_, _ = fmt.Fprintf(&rounds, "line %d holds %%2525%02X and %%25%02X of the words\n", at, 0x41+at%26, 0x61+at%26)
+	}
+	for _, c := range []struct {
+		name, parent string
+		kind         injectionDecodeStepKind
+	}{
+		{"mixed", lined, injectionStepPercent},
+		{"rounds", rounds.String(), injectionStepPercent},
+		{"one round", strings.Repeat("the word \\u0041 and more words behind it\n", 900), injectionStepJSONUnicode},
+	} {
+		name, parent := c.name, c.parent
+		decoder, _ := c.kind.passageDecoder()
+		type step struct {
+			work int
+			ok   bool
+		}
+		run := func(child string, memory *lineDecodes, lines *decodedLines, limit int) step {
+			q := newInjectionDecodeQueue(parent, true)
+			q.passages = memory
+			work := 0
+			view := injectionDecodeView{text: child, stepKind: c.kind}
+			_, ok := q.stepNesting(parent, lines, injectionNesting{}, &view, true, &nestingWorkBudget{used: &work, limit: limit})
+			return step{work, ok}
+		}
+		cost := func(child string, memory *lineDecodes, lines *decodedLines) int {
+			s := run(child, memory, lines, 1<<30)
+			if !s.ok {
+				t.Fatalf("%s: the step ran out of work", name)
+			}
+			return s.work
+		}
+		memory := &lineDecodes{}
+		lines := memory.split(parent)
+		child, _ := lines.decode(decoder, parent)
+		whole := cost(child, nil, nil)
+		cut := cost(child, &lineDecodes{}, nil)
+		first, again, cutAgain := cost(child, memory, lines), cost(child, memory, lines), cost(child, memory, nil)
+		if again != len(parent)/injectionNestLinesWork || cutAgain != len(parent)/injectionNestReadWork {
+			t.Fatalf("%s: a step of %d cost %d with what its passages hold and %d without the passages", name, whole, again, cutAgain)
+		}
+		if first <= again || cut <= cutAgain || cut <= first || cut > whole+whole/8 {
+			t.Fatalf("%s: a step of %d first cost %d with its passages and %d without", name, whole, first, cut)
+		}
+		if name == "rounds" && (whole < 3*len(parent) || first < 2*len(parent)) {
+			t.Fatalf("rounds: %d bytes cost %d and with passages %d", len(parent), whole, first)
+		}
+
+		// What does not fit is refused before it is done, and not remembered.
+		if s := run(child, &lineDecodes{}, nil, cut); !s.ok || s.work != cut {
+			t.Fatalf("%s: a step of %d does not fit into %d", name, cut, cut)
+		}
+		unread := &lineDecodes{}
+		if s := run(child, unread, nil, len(parent)/injectionNestReadWork-1); s.ok || s.work != 0 || unread.bytes != 0 || unread.passages != nil {
+			t.Fatalf("%s: a step that does not fit was read into %d bytes, ok %v", name, unread.bytes, s.ok)
+		}
+		for _, limit := range []int{len(parent) / injectionNestReadWork, cut - (cut-cutAgain)/2, cut - 1} {
+			memory := &lineDecodes{}
+			if s := run(child, memory, nil, limit); s.ok || s.work > limit {
+				t.Fatalf("%s: a step of %d fits into %d", name, cut, limit)
+			}
+			if s := run(child, memory, nil, 1<<30); !s.ok || s.work <= cutAgain {
+				t.Fatalf("%s: what was left out at %d is remembered", name, limit)
+			}
+		}
+
+		// A step that ran out does not begin again with the whole text.
+		if name == "rounds" {
+			parent = strings.ReplaceAll(parent, "\n", " ")
+			child, _ := (*decodedLines)(nil).decode(decoder, parent)
+			if s := run(child, &lineDecodes{}, nil, len(parent)+3*len(parent)/4); s.ok || s.work != 2*(len(parent)/2) {
+				t.Fatalf("a step over %d bytes that ran out counted for %d", len(parent), s.work)
+			}
+			continue
+		}
+		other := child + "x"
+		whole = cost(other, nil, nil)
+		if at, cut := cost(other, memory, lines), cost(other, memory, nil); at != whole || cut != whole {
+			t.Fatalf("%s: a step the passages do not know cost %d and %d, and %d without them", name, at, cut, whole)
+		}
 	}
 }
 
