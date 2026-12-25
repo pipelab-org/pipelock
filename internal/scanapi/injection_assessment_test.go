@@ -80,7 +80,7 @@ func TestInjectionAssessmentAPIIncomplete(t *testing.T) {
 	for _, kind := range []string{KindPromptInjection, KindToolCall} {
 		for _, deadline := range []bool{false, true} {
 			t.Run(kind+"/"+map[bool]string{false: "cancel", true: "deadline"}[deadline], func(t *testing.T) {
-				h := newTestHandler(t)
+				h := newWordingTestHandler(t)
 				ctx, cancel := context.WithCancel(t.Context())
 				cancel()
 				scanCtx := ctx

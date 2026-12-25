@@ -437,7 +437,8 @@ func TestCrossRequestFragment_ConcurrentRequestsSameSession(t *testing.T) {
 func TestCrossRequestFragment_PromptInjectionAndToolCallKindsParticipate(t *testing.T) {
 	h := newCrossRequestTestHandler(t, 65536, 100)
 	// prompt_injection is refused unless a wording rule is on.
-	configtest.EnableBuiltInLanguageRules(h.cfg)
+	h.scanner = scanner.MustNew(configtest.EnableBuiltInLanguageRules(h.cfg))
+	t.Cleanup(h.scanner.Close)
 
 	firstBody, err := json.Marshal(Request{
 		Kind:    KindPromptInjection,
