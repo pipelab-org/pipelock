@@ -770,7 +770,7 @@ func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			const want = "Prompt Injection and Tool Poisoning not run"
+			const want = "No Prompt Injection or Tool Poisoning scenarios in the recorded results"
 			detail := scoreDetectionCoverage(sources.Simulate).Detail
 			summary := execSummary(&Assessment{Sources: sources})
 			if strings.Contains(detail, want) != tt.off || strings.Contains(summary, want) != tt.off {

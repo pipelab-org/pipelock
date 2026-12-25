@@ -50,7 +50,7 @@ Returns `401` if missing or invalid. A client address that presents 10 wrong bea
 |------|--------------|---------------------|
 | `url` | Full ordered URL scanner pipeline | `input.url` (valid http/https URL) |
 | `dlp` | DLP pattern matching on arbitrary text | `input.text` |
-| `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on. This doesn't detect prompt injection in general | `input.content` |
+| `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on, unless its text completes a split secret that must be denied (see below). This doesn't detect prompt injection in general | `input.content` |
 | `tool_call` | Tool policy + DLP and any wording rules on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
 
 `tool_call` runs up to three independent sub-scans:
@@ -128,7 +128,7 @@ The Scan API has no DNS-message body input. Its `dlp` kind scans text, so submit
 | `duration_ms` | int | Wall-clock scan time in milliseconds. |
 | `engine_version` | string | Pipelock binary version. |
 | `assessment` | object | Wording-checker coverage for executed `prompt_injection` and `tool_call` scans, including cancellation and timeout. Contains `checker: "basic"` and a `status` described below. Other kinds and pre-scan errors omit it. |
-| `findings` | array | Present when `decision` is `warn` or `deny`. One entry per scanner match. |
+| `findings` | array | Present when `decision` is `warn` or `deny`, and on a `prompt_injection` refusal whose text completes a split secret that only warns. One entry per scanner match. |
 | `errors` | array | Present when `status` is `error`. |
 
 ### Wording assessment
@@ -345,7 +345,7 @@ scan_api:
     tool_call: true
 ```
 
-All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` still returns `kind_disabled` when no wording rule is on, even with the switch left on. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
+All kind switches are enabled by default. Set any to `false` to disable that kind. With the switch left on, `prompt_injection` still returns `kind_disabled` when no wording rule is on, unless its text completes a split secret that must be denied. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
 
 ## Prometheus metrics
 
