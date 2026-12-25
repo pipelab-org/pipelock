@@ -291,7 +291,7 @@ func TestExplainMCPResponseCmd_ReportsNormalizedDLPView(t *testing.T) {
 // it, the advice is to rename that rule.
 func TestExplainMCPResponseCmd_RuleSharingACoreName(t *testing.T) {
 	const rule = "response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: System Override\n      regex: purple elephant\n"
-	for section, builtInRuns := range map[string]bool{"": false, "prompt_injection_detection:\n  enabled: true\n": true} {
+	for _, section := range []string{"", "prompt_injection_detection:\n  enabled: true\n"} {
 		path := filepath.Join(t.TempDir(), "pipelock.yaml")
 		if err := os.WriteFile(path, []byte(rule+section), 0o600); err != nil {
 			t.Fatal(err)
@@ -305,7 +305,7 @@ func TestExplainMCPResponseCmd_RuleSharingACoreName(t *testing.T) {
 		if err := cmd.Execute(); err == nil {
 			t.Fatal("expected a block")
 		}
-		if !strings.Contains(out.String(), "rename your rule") || strings.Contains(out.String(), "core response floor finding") != builtInRuns {
+		if !strings.Contains(out.String(), "Rename your rule") || strings.Contains(out.String(), "core response floor finding") {
 			t.Errorf("section %q: advice doesn't fit the rule that matched: %s", section, out.String())
 		}
 	}

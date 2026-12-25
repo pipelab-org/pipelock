@@ -111,7 +111,7 @@ func (c *Config) PromptInjectionNotice() string {
 	if c.OperatorLanguageMode() == ActionAllow {
 		notice := "Prompt-injection wording detection is disabled, including Browser Shield hidden-trap word stripping."
 		if n := len(c.ResponseScanning.Patterns); n > 0 {
-			notice += fmt.Sprintf(" That includes %d rule(s) of your own under response_scanning.patterns; remove prompt_injection_detection to run them without the built-in rules.", n)
+			notice += fmt.Sprintf(" That includes %d rule(s) of your own under response_scanning.patterns. To run them without the built-in rules, remove prompt_injection_detection and keep response_scanning on.", n)
 		}
 		if n := len(c.InactiveLanguageRules()); n > 0 {
 			notice += fmt.Sprintf(" %d more listed there are copies an earlier Pipelock release or preset wrote. They don't run either, and you can delete them.", n)
@@ -119,11 +119,7 @@ func (c *Config) PromptInjectionNotice() string {
 		return notice + " " + languageIndependentControls
 	}
 	if n := len(c.InactiveLanguageRules()); n > 0 {
-		own := "Rules you wrote or edited still run."
-		if !c.ResponseScanning.Enabled {
-			own = "Response scanning is off, so rules you wrote or edited there don't run either."
-		}
-		return fmt.Sprintf("%d built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. An earlier Pipelock release or preset wrote them. You can delete them. %s To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.", n, own)
+		return fmt.Sprintf("%d built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. An earlier Pipelock release or preset wrote them. You can delete them. Rules you wrote or edited aren't affected. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.", n)
 	}
 	return ""
 }

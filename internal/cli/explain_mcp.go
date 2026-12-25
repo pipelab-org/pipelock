@@ -428,16 +428,13 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 			if !config.IsCoreResponsePatternName(pattern) {
 				continue
 			}
-			if cfg.BuiltInLanguageRulesRequested() {
-				if slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
-					return strings.EqualFold(p.Name, pattern) && !config.IsShippedLanguageRule(p)
-				}) {
-					report.Notes = append(report.Notes, "a rule you or a bundle added is also named "+pattern+", and it may be the one that matched. That name can't be suppressed: rename your rule, or change its regex.")
-				}
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
+			shared := slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
+				return strings.EqualFold(p.Name, pattern) && !config.IsShippedLanguageRule(p)
+			})
+			if shared {
+				report.Notes = append(report.Notes, "a rule you or a bundle added has the same name as the built-in core rule "+pattern+", and that name can't be suppressed. Rename your rule, or change its regex.")
 			} else {
-				// The core rules are off, so the match is a configured rule's.
-				report.Notes = append(report.Notes, "the built-in core rule named "+pattern+" isn't running, so a rule you or a bundle added under that name matched. That name can't be suppressed: rename your rule, or change its regex.")
+				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
 			}
 		}
 	}

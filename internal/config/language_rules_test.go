@@ -154,12 +154,11 @@ func TestPromptInjectionNotice(t *testing.T) {
 	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "1 more listed there") {
 		t.Errorf("notice with wording off leaves out the skipped copy: %q", got)
 	}
+	// Whether an operator's rule runs depends on more than this notice can see,
+	// such as response scanning and the MCP runtime's fallback.
 	copied.PromptInjectionDetection = nil
-	for enabled, want := range map[bool]string{true: "still run", false: "don't run either"} {
-		copied.ResponseScanning.Enabled = enabled
-		if got := copied.PromptInjectionNotice(); !strings.Contains(got, want) {
-			t.Errorf("response scanning %v: notice %q doesn't contain %q", enabled, got, want)
-		}
+	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "no longer run") || strings.Contains(got, "still run") {
+		t.Errorf("notice about skipped copies = %q", got)
 	}
 }
 
