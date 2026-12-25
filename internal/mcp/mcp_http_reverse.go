@@ -593,10 +593,10 @@ func RunHTTPListenerProxy(
 			requestBaseOpts.v3DoorIdentity = listenerPrincipal.doorIdentity
 			requestBaseOpts.AuthorityActor = listenerPrincipal.actor
 		}
-		admission, admissionErr := requestBaseOpts.admitNativeRequest()
+		admission, admissionErr := requestBaseOpts.admitNativeRequest(safeLogW)
 		if admissionErr != nil {
 			denialAudit = mcpOperationalBlockAudit(scanner.AuditReceiptEmission, "mcp_input", mcpReceiptEmissionReason)
-			http.Error(w, admissionErr.Error(), http.StatusServiceUnavailable)
+			http.Error(w, receipt.NativeAdmissionRefusalText(admissionErr), http.StatusServiceUnavailable)
 			return
 		}
 		requestBaseOpts.nativeAdmission = admission
@@ -2567,6 +2567,7 @@ func RunHTTPListenerProxy(
 			revocableWriter := &listenerStateMessageWriter{state: clientState, writer: streamWriter, opts: reqOpts}
 			streamReader := &requestDoneReader{MessageReader: reader, tracker: responseTracker, release: releaseContract}
 			reqOpts.nativeSSE = true
+			reqOpts.nativeSSEPending = responseTracker.HasPending
 			foundInjection, scanErr := ForwardScanned(streamReader, effect.streamWriter(revocableWriter, streamWriter.flusher != nil && httpstream.CanObserveFlush(streamWriter.responseWriter)), safeLogW, responseTracker, reqOpts)
 			if errors.Is(scanErr, ael.ErrCapacity) {
 				streamOutcome := decision.Outcome
