@@ -305,7 +305,7 @@ func TestExplainMCPResponseCmd_RuleSharingACoreName(t *testing.T) {
 		if err := cmd.Execute(); err == nil {
 			t.Fatal("expected a block")
 		}
-		for _, want := range []string{"If the built-in rule matched", "rename it or change its regex"} {
+		for _, want := range []string{"If the built-in rule matched", "rename it or change its regex", "rules.disabled"} {
 			if !strings.Contains(out.String(), want) {
 				t.Errorf("section %q: advice doesn't contain %q: %s", section, want, out.String())
 			}

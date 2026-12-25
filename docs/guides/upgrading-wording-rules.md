@@ -40,7 +40,7 @@ pipelock check --config path/to/config.yaml
 If built-in copies in your file were left out, the warning counts them:
 
 ```text
-3 built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. They match ones an earlier Pipelock release or preset wrote. You can delete them. Rules you wrote or edited aren't affected. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.
+3 built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. They match ones an earlier Pipelock release or preset wrote. You can delete them. Other rules there aren't affected. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.
 ```
 
 If you ask for the built-in rules, startup and `pipelock check` say they are on because `prompt_injection_detection` asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them.

@@ -119,7 +119,7 @@ func (c *Config) PromptInjectionNotice() string {
 		return notice + " " + languageIndependentControls
 	}
 	if n := len(c.InactiveLanguageRules()); n > 0 {
-		return fmt.Sprintf("%d built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. They match ones an earlier Pipelock release or preset wrote. You can delete them. Rules you wrote or edited aren't affected. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.", n)
+		return fmt.Sprintf("%d built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. They match ones an earlier Pipelock release or preset wrote. You can delete them. Other rules there aren't affected. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.", n)
 	}
 	return ""
 }
