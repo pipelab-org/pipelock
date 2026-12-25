@@ -239,7 +239,7 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevInfo,
 				Category: "Response Scanning",
-				Message:  "No wording rule is on, so the content of ordinary web pages isn't checked. MCP results and event streams are still checked for secrets. This doesn't change the score.",
+				Message:  "No wording rule is on, so ordinary web pages aren't checked for prompt-injection phrases. Other configured checks still run. This doesn't change the score.",
 			})
 		}
 	} else {

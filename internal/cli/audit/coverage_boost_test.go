@@ -748,7 +748,7 @@ func TestJoinMax(t *testing.T) {
 }
 
 func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
-	const want = "ordinary web pages isn't checked"
+	const want = "ordinary web pages aren't checked for prompt-injection phrases"
 	for name, tt := range map[string]struct {
 		cfg  *config.Config
 		says bool

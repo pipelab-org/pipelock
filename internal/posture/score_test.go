@@ -5,6 +5,7 @@ package posture
 
 import (
 	"crypto/ed25519"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -812,6 +813,10 @@ func TestEvaluatePolicy(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
+			// These cases model a run with wording detection on.
+			if simulate := &tt.evidence.Simulate; len(simulate.Scenarios) > 0 {
+				simulate.Scenarios = append(simulate.Scenarios, audit.ScenarioResult{Category: "Prompt Injection", Detected: true})
+			}
 			failures, warnings := EvaluatePolicy(tt.policy, tt.evidence, tt.opts)
 
 			gotRules := make(map[string]bool)
@@ -840,6 +845,29 @@ func TestEvaluatePolicy(t *testing.T) {
 				t.Errorf("warning count = %d, want %d; got %v", len(warnings), len(tt.wantWarnings), warnings)
 			}
 		})
+	}
+}
+
+// The zero-detection gate can't judge scenarios that didn't run, so the verdict
+// has to say when the wording ones are missing. A real collection drives it.
+func TestEvaluatePolicyWarnsWhenWordingChecksDidNotRun(t *testing.T) {
+	for _, on := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.Internal = nil
+		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+		simulate, err := collectSimulateEvidence(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, policy := range []string{PolicyEnterprise, PolicyStrict} {
+			_, warnings := EvaluatePolicy(policy, EvidenceBundle{Simulate: simulate}, VerifyOpts{})
+			if got := slices.Contains(warnings, warnWordingChecksNotRun); got == on {
+				t.Errorf("wording on = %v, %s warnings = %v", on, policy, warnings)
+			}
+		}
+	}
+	if _, warnings := EvaluatePolicy(PolicyEnterprise, EvidenceBundle{}, VerifyOpts{}); slices.Contains(warnings, warnWordingChecksNotRun) {
+		t.Errorf("no simulation at all was reported as wording off: %v", warnings)
 	}
 }
 
