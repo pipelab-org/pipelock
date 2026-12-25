@@ -784,10 +784,12 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
 			if names, ok := strings.CutPrefix(reason, prefix); ok {
-				// URL DLP emits severity; WebSocket DLP emits names only,
-				// optionally followed by its adaptive-enforcement annotation.
-				// A warning-only match or a scan failure follows the names.
-				names, _ = CutRefusalNotes(names)
+				// URL DLP ("DLP match: " / "core DLP match: ") emits severity
+				// without body refusal notes; WebSocket/reverse body DLP
+				// ("DLP: ") can carry trailing refusal notes after the names.
+				if prefix == "DLP: " {
+					names, _ = CutRefusalNotes(names)
+				}
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")
 				return inNames(names)

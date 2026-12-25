@@ -980,6 +980,41 @@ type explainEventSanitizer struct {
 
 const explainEventBodySecretPrefix = "request body contains secret: "
 
+func (s explainEventSanitizer) knownPatternList(names string) bool {
+	if names == "" {
+		return false
+	}
+	for name := range strings.SplitSeq(names, ", ") {
+		if !s.patternNames[name] {
+			return false
+		}
+	}
+	return true
+}
+
+func (s explainEventSanitizer) splitKnownNamesAndUnread(names string) (known, unread string, ok bool) {
+	if s.knownPatternList(names) {
+		return names, "", true
+	}
+	if !scanner.IsUnreadBodyReason(names) {
+		return "", "", false
+	}
+	for offset := 0; offset < len(names); {
+		idx := strings.Index(names[offset:], "; ")
+		if idx < 0 {
+			break
+		}
+		cut := offset + idx
+		candidate := names[:cut]
+		tail := names[cut+2:]
+		if s.knownPatternList(candidate) && scanner.IsUnreadBodyReason(tail) {
+			return candidate, tail, true
+		}
+		offset = cut + 2
+	}
+	return "", "", false
+}
+
 // reason renders a logged reason. Pipelock's own body refusal reads "contains
 // secret: NAME", which the redactor would otherwise take for a credential
 // assignment and hide. Log text is untrusted, so the phrase is shown only when
@@ -994,9 +1029,16 @@ func (s explainEventSanitizer) reason(value string) string {
 		return s.field(value)
 	}
 	names, notes := scanner.CutRefusalNotes(rest)
-	for name := range strings.SplitSeq(names, ", ") {
-		if !s.patternNames[name] {
-			return s.field(value)
+	known, unread, ok := s.splitKnownNamesAndUnread(names)
+	if !ok {
+		return s.field(value)
+	}
+	names = known
+	if unread != "" {
+		if notes != "" {
+			notes = unread + "; " + notes
+		} else {
+			notes = unread
 		}
 	}
 	if head != "" {

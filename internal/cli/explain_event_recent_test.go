@@ -1061,4 +1061,17 @@ func TestExplainEvent_BodySecretNameWithSemicolon(t *testing.T) {
 	if got := explainEventSecretName(report); got != "Acme; Production" {
 		t.Errorf("secret name = %q", got)
 	}
+	unreadClause := "RAR upload not fully read" + scanner.IncompleteFileGovernedSuffix
+	for _, reason := range []string{
+		"request body contains secret: Acme; Production; " + unreadClause,
+		"request body contains secret: Acme; Production; " + unreadClause + "; warning only: Stripe Key",
+	} {
+		if got := sanitizer.reason(reason); got != reason {
+			t.Errorf("reason with unread clause(%q) = %q", reason, got)
+		}
+	}
+	unknown := "request body contains secret: Unknown Pattern; " + unreadClause
+	if got := sanitizer.reason(unknown); got != explainEventRedacted {
+		t.Errorf("unknown pattern with unread clause = %q, want %q", got, explainEventRedacted)
+	}
 }
