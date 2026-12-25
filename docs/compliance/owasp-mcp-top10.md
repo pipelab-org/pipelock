@@ -58,15 +58,15 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Session binding:** `mcp_session_binding` remembers the tool names each session was shown and flags a call to any other name. It warns by default; set `unknown_tool_action: block` to refuse the call. It compares names only.
-- **Tool change detection:** `mcp_tool_scanning` with `detect_drift: true` catches changes to a tool's input schema when the list is delivered. With `new_tool_admission: withhold`, a tool added after the first list isn't accepted into the baseline.
+- **Session binding:** `mcp_session_binding` checks tool names against the session's recorded list. It warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the session has a recorded list. Before that, `no_baseline_action` governs named calls. See [MCP Session Binding](../configuration.md#mcp-session-binding).
+- **Tool change detection:** `mcp_tool_scanning` with `detect_drift: true` detects changes to a previously recorded tool's input schema while scanning `tools/list` responses. With `new_tool_admission: withhold`, names first seen after the initial inventory closes stay out of the drift baseline. The [initial inventory can span pages](../configuration.md#new-tool-admission).
 - **Tool policy rules:** `mcp_tool_policy` enforces pre-execution allow/deny rules on tool calls. Rules constrain which tools an agent can invoke and with what arguments, regardless of what the MCP server offers.
 - **Adaptive enforcement:** enforced findings raise a per-session risk score, and an escalated session can upgrade later warnings to blocks. Warnings on their own don't escalate a session.
 - **Per-agent budgets:** rate limiting and data budgets constrain how much each agent identity can do per time window.
 
 **Configuration:** `mcp_session_binding`, `mcp_tool_scanning`, `mcp_tool_policy`, `adaptive_enforcement`
 
-**Gap:** Pipelock detects scope expansion at runtime but doesn't manage server-side permission grants. Reducing over-provisioned OAuth scopes or capability declarations is a governance task outside the proxy layer.
+**Gap:** These checks cover tool names and definitions visible to the proxy. Review server-side permission grants, including OAuth scopes, separately.
 
 ---
 

@@ -83,7 +83,7 @@ Wraps the OpenClaw gateway connection with bidirectional scanning:
 - **Tool scanning** detects poisoned tool descriptions and rug-pull drift
 - **Tool policy** blocks dangerous tool invocations (shell commands, file access)
 - **Chain detection** catches suspicious tool call sequences (read-then-exfil patterns)
-- **Session binding** flags calls to tool names the session wasn't shown, and refuses them when `unknown_tool_action` is `block`
+- **Session binding** checks calls against the session's recorded tool names and warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the proxy has recorded a list.
 
 ### Layer 2: HTTP Proxy (fetch and forward)
 

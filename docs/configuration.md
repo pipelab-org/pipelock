@@ -2386,7 +2386,7 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 ## MCP Session Binding
 
-Remembers the tool names a session has been shown and checks each tool call against them. The first `tools/list` response starts the list, and names from later delivered responses are added to it. A call to any other name triggers `unknown_tool_action`. It compares names only; changes to a tool's definition are covered by [drift detection](#mcp-tool-scanning).
+For MCP tool calls, session binding checks names only. The proxy records the name list from forwarded `tools/list` responses and adds names from later lists. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
 
 ```yaml pipelock-fragment
 # pipelock-fragment-id: mcp-session-binding
@@ -2400,9 +2400,11 @@ mcp_session_binding:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Enable session binding |
-| `unknown_tool_action` | `"warn"` | Action on calls to tool names the session wasn't shown (`warn` or `block`) |
-| `no_baseline_action` | `"warn"` | Action if no baseline exists |
+| `unknown_tool_action` | `"warn"` | Action on a missing name or a name absent from an established list (`warn` or `block`) |
+| `no_baseline_action` | `"warn"` | Action on a named call before the session has an established name list (`warn` or `block`) |
 | `listener_require_state_token` | `false` | When `true`, the HTTP reverse listener refuses stateful requests that present neither an authenticated principal nor a Pipelock-issued session token. Omitted, YAML null, and `false` keep the v3.3 compatibility path. |
+
+With `enforce: false`, Pipelock treats `block` from `unknown_tool_action` or `no_baseline_action` as `warn`. [Adaptive enforcement](#adaptive-enforcement) can upgrade warnings after a session escalates.
 
 Tool baseline caps at 10,000 tools per session to prevent memory exhaustion.
 
