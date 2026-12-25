@@ -302,7 +302,7 @@ func readClosingReports(dir string) (map[string]*closingReport, []Run, error) {
 			if recorder.IsEvidenceUnavailable(err) {
 				status, reason = StatusUnverified, ReasonEvidenceUnreadable
 			}
-			bad = append(bad, Run{Session: name, Status: status, Reasons: []string{reason}})
+			bad = append(bad, Run{Session: safeReportSession(name), Status: status, Reasons: []string{reason}})
 			continue
 		}
 		if prior := out[doc.RunSession]; prior != nil {
@@ -312,6 +312,16 @@ func readClosingReports(dir string) (map[string]*closingReport, []Run, error) {
 		out[doc.RunSession] = &closingReport{RunReport: doc}
 	}
 	return out, bad, nil
+}
+
+// safeReportSession keeps --details from rendering an arbitrary malformed
+// report filename as though it were a Pipelock run ID.
+func safeReportSession(name string) string {
+	session, ok := strings.CutSuffix(name, egresswriter.ReportFileSuffix)
+	if ok && surfaceOf(session) != "" {
+		return session
+	}
+	return "invalid closing report"
 }
 
 func readClosingReport(path string) (egresswriter.RunReport, error) {

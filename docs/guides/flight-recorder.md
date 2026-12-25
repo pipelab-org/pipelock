@@ -659,7 +659,7 @@ Raw escrow is off by default. Enable it only if you need forensic replay capabil
 
 ## See where detected secrets went
 
-With the recorder on and a signing key configured, Pipelock signs a record each time a check on outgoing traffic finds something that looks like a secret. `pipelock evidence egress` verifies those records and adds them up by destination:
+With the recorder on and a signing key configured, Pipelock signs a record when an instrumented check on outgoing traffic finds something that looks like a secret. `pipelock evidence egress` verifies those records and adds them up by destination:
 
 ```bash
 pipelock evidence egress --receipt-dir /var/lib/pipelock/evidence --trusted-signer file=/etc/pipelock/keys/flight-recorder-signing.key.pub
@@ -690,7 +690,7 @@ Read the status before the counts:
 
 The command also exits 1 if any run is signed by a key you didn't pass, even though its status is `unverified`. After a signing key change, repeat `--trusted-signer` for each key. Scripts should read the status as well as the exit code.
 
-An unverified report with no findings doesn't mean nothing was sent. A run counts as unverified if any check for its kind of traffic is off, so a configuration that leaves some checks off always reports `unverified` with the reason `collection_disabled`.
+An unverified report with no findings doesn't mean nothing was sent. A recorded run counts as unverified if any check for its kind of traffic is off; the report includes the reason `collection_disabled`.
 
 A run that is still recording can't be verified yet. While Pipelock runs, `/stats` has the current run's status.
 
@@ -705,7 +705,7 @@ What the report can't tell you:
 - A check can only report secrets it recognizes.
 - It reads the legacy receipt format. It refuses the directory when v3 evidence is in a directory it can check. If a subdirectory can't be checked, the command names it in a warning and the status is `unverified`, unless the report is already `invalid`. Symlinks aren't followed, so a subdirectory that contains one counts as unchecked. If the evidence directory, its `egress-evidence` folder or the `recorder` folder inside that can't be read, the command fails without a report.
 
-The report names destination hosts, so treat it as private. It doesn't include what a finding matched. If Pipelock recognized a secret in a hostname, the record left the hostname out and the report shows it as withheld. A hostname with a secret Pipelock didn't recognize is shown as it is. Add `--details` for rule names and run IDs, or `--json` for scripts.
+The report names destination hosts, so treat it as private. It doesn't include the bytes that matched. If Pipelock recognized a secret in a hostname, the record left the hostname out and the report shows it as withheld. A hostname with a secret Pipelock didn't recognize is shown as it is. Add `--details` for configured rule and authorization labels plus run IDs; keep those labels free of secret values. Use `--json` for scripts.
 
 ## Find a tool call in the evidence viewer
 

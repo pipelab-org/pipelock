@@ -75,6 +75,26 @@ func TestEgressCommandAbsentAndInvalidEvidence(t *testing.T) {
 	}
 }
 
+func TestEgressDetailsDoNotPrintInvalidReportFilename(t *testing.T) {
+	const marker = "synthetic-secret-marker"
+	for _, args := range [][]string{
+		{"--details"}, {"--details", "--json"}, {"--json"}, {},
+	} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			dir := t.TempDir()
+			signer := writeClosedEgressRun(t, dir)
+			path := filepath.Join(dir, egresswriter.ReportDirName, marker+"-"+egresswriter.ReportFileSuffix)
+			if err := os.WriteFile(path, []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			out, err := runEgressCommand(t, append([]string{"--receipt-dir", dir, "--trusted-signer", signer}, args...)...)
+			if err == nil || strings.Contains(out, marker) {
+				t.Fatalf("err=%v report exposed invalid report filename:\n%s", err, out)
+			}
+		})
+	}
+}
+
 // Records signed by someone else are evidence this key can't vouch for, so a
 // script must not see success. Ordinary unverified runs still exit zero.
 func TestEgressExitCodes(t *testing.T) {
