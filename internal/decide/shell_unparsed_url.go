@@ -270,17 +270,20 @@ const (
 
 // expansionHosts collects the hosts that expansions can build in one command.
 type expansionHosts struct {
-	urls []string
-	seen map[string]struct{}
+	urls    []string
+	seen    map[string]struct{}
+	refused bool
 }
 
-// add records a host and reports false when there is no room for it.
+// add records a host. With no room for it the command is refused, because a host
+// that isn't scanned could be the one the shell builds. It reports false then.
 func (e *expansionHosts) add(host string) bool {
 	raw := "http://" + host
 	if _, ok := e.seen[raw]; ok {
 		return true
 	}
 	if len(e.urls) >= maxExpansionHosts {
+		e.refuse(host)
 		return false
 	}
 	if e.seen == nil {
@@ -294,6 +297,10 @@ func (e *expansionHosts) add(host string) bool {
 // refuse records a destination no reader accepts, so the command is refused as
 // one whose host can't be read. It is added past the limit too.
 func (e *expansionHosts) refuse(head string) {
+	if e.refused {
+		return
+	}
+	e.refused = true
 	e.urls = append(e.urls, "http://"+head+"${...}")
 }
 
@@ -335,7 +342,8 @@ func (r *expansionReader) advance(to int) {
 // When raw is a host url.Parse accepts, it is scanned as written, and the rest of
 // the line is read for joined hosts. When it isn't, only the looser reading in
 // scriptTextHost lets the command through, so nothing may be skipped: the rest of
-// the word is read, and text that can't be read refuses the command.
+// the word is read, and text that can't be read refuses the command. Reaching a
+// limit refuses it either way.
 func (r *expansionReader) read(start int, raw string) {
 	r.advance(start)
 	i := strings.Index(r.word[start:], raw)
@@ -384,7 +392,7 @@ func (r *expansionReader) read(start int, raw string) {
 }
 
 // join adds each head joined to the text after each closer in rest. It reports
-// false when some of that text can't be read.
+// false when some of that text can't be known. Past a limit it refuses the command.
 func (r *expansionReader) join(heads []string, rest string) bool {
 	readable := true
 	ticks := r.ticks
@@ -419,7 +427,8 @@ func (r *expansionReader) join(heads []string, rest string) bool {
 				continue // The next closer has the same text after it.
 			}
 			if closers = append(closers, i); len(closers) > maxFieldClosers {
-				return false
+				r.into.refuse(heads[0])
+				return true
 			}
 		}
 		for _, i := range closers {
@@ -435,7 +444,7 @@ func (r *expansionReader) join(heads []string, rest string) bool {
 			}
 			for _, h := range heads {
 				if !r.into.add(h + glue) {
-					return false
+					return true
 				}
 			}
 		}

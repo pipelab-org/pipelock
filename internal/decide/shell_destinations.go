@@ -1012,8 +1012,8 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, built *expansionH
 				}
 			}
 			for _, joined := range shellReadings(host) {
-				if urls, over = addDestination(urls, seen, "http://"+joined); over {
-					return nil, true
+				if !built.add(joined) {
+					break
 				}
 			}
 			expansions.read(loc[0], host)

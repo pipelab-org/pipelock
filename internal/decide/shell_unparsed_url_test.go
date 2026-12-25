@@ -304,6 +304,21 @@ func TestDecide_ShellExpansionPastCut(t *testing.T) {
 			scanner: scanner.ScannerParser,
 		},
 		{
+			name:    "more hosts than the limit, host parses",
+			command: `ssh box 'curl $(printf %s http://x ; echo "` + manyClosers.String() + `").blocked.example/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "more closers than the limit, host parses",
+			command: `ssh box 'curl $(printf %s http://x ;: "` + strings.Repeat(")a", 100) + `").blocked.example/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "more closers than the limit after a quoted host",
+			command: `ssh box 'curl $(echo "http://metadata.google"` + strings.Repeat(`)""`, 100) + `).internal/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
 			name:    "closer past the expansion window",
 			command: `ssh box 'curl $(echo "http://x";:"` + pad + `").blocked.example/'`,
 			scanner: scanner.ScannerBlocklist,
@@ -355,6 +370,25 @@ func TestDecide_ShellUnparsedURLAttributeCap(t *testing.T) {
 	b.WriteString("'")
 	if d := decideShellCommand(t, config.ModeBalanced, b.String()); d.Outcome != Allow {
 		t.Fatalf("refused %d attribute reads: %s", maxShellDestinationURLs, d.UserMessage)
+	}
+}
+
+// The host a shell would join is a second reading of the same URL, so it doesn't
+// use up the destination cap.
+func TestDecide_ShellUnparsedURLJoinedCap(t *testing.T) {
+	script := func(n int) string {
+		var b strings.Builder
+		b.WriteString("node -e '")
+		for i := range n {
+			fmt.Fprintf(&b, "fetch(\"https://api%d.vendor.example\"+path);", i)
+		}
+		return b.String() + "'"
+	}
+	if d := decideShellCommand(t, config.ModeBalanced, script(maxShellDestinationURLs)); d.Outcome != Allow {
+		t.Fatalf("refused %d joined URLs: %s", maxShellDestinationURLs, d.UserMessage)
+	}
+	if d := decideShellCommand(t, config.ModeBalanced, script(maxShellDestinationURLs+1)); d.Outcome != Deny {
+		t.Fatalf("allowed %d URLs", maxShellDestinationURLs+1)
 	}
 }
 
