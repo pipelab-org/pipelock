@@ -338,14 +338,8 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			result.Setup.Source = "retained"
 			result.Setup.Preset = "" // The requested preset was not applied.
 		} else {
-			if err := checkInitSigningKeyOrigin(signingKeyPath, opts.reuseKey); err != nil {
-				return cliutil.ExitCodeError(initExitError, err)
-			}
-			if err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir); err != nil {
+			if err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir, opts.reuseKey, cmd.ErrOrStderr()); err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
-			}
-			if err := rememberInitSigningKey(signingKeyPath); err != nil && !initKeyInUserConfig(signingKeyPath) {
-				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: warning: could not record the new signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
 			}
 			if opts.inspectHTTPS {
 				certPath, keyPath, err := createInitCA(configPath)
@@ -854,47 +848,45 @@ func flightRecorderInitPaths(configPath string) (dir, keyPath string) {
 		filepath.Join(configDir, "keys", "flight-recorder-signing.key")
 }
 
-// ensureFlightRecorderSigningKey creates the recorder directory and an Ed25519
-// signing key used to sign decision receipts. An existing key is reused, never
-// overwritten (checkInitSigningKeyOrigin has already refused one init did not
-// create): the signing key anchors the receipt chain, so clobbering it would
-// orphan any receipts already on disk under the old key (they fail to resume and
-// emission bricks). Directories use 0o750 and the key file 0o600 (via
-// signing.SavePrivateKey) so the agent side cannot read pipelock's signing key.
-func ensureFlightRecorderSigningKey(keyPath, recorderDir string) error {
+// ensureFlightRecorderSigningKey authorizes an existing key before provisioning
+// files. Reuse preserves the receipt chain. Only readable, invalid key contents
+// are replaced. Record a newly saved key before writing the public sidecar so a
+// retry after a sidecar error recognizes the key init already created.
+func ensureFlightRecorderSigningKey(keyPath, recorderDir string, reuse bool, stderr io.Writer) error {
+	var priv ed25519.PrivateKey
+	data, err := signing.ReadPrivateKeyFile(keyPath)
+	if err != nil {
+		// A missing symlink target does not make the key path itself absent.
+		_, statErr := os.Lstat(keyPath)
+		if !errors.Is(err, os.ErrNotExist) || !errors.Is(statErr, os.ErrNotExist) {
+			return fmt.Errorf("reading existing signing key %s: %w", keyPath, err)
+		}
+	} else if key, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
+		if checkErr := checkInitSigningKeyOrigin(keyPath, key, reuse); checkErr != nil {
+			return checkErr
+		}
+		priv = key
+	}
 	if err := os.MkdirAll(recorderDir, 0o750); err != nil {
 		return fmt.Errorf("creating recorder directory %s: %w", recorderDir, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o750); err != nil {
 		return fmt.Errorf("creating signing key directory: %w", err)
 	}
-	switch _, statErr := os.Stat(keyPath); {
-	case statErr == nil:
-		// A key already exists. Distinguish two failure modes so we never clobber
-		// a still-valid key (which would orphan its receipt chain):
-		//   - cannot READ the file (permission drift, I/O, symlink/read failure):
-		//     abort. The bytes may be a perfectly good key we just can't read.
-		//   - readable but the bytes do not PARSE as a key (zero-byte, truncated,
-		//     wrong material): that file signed no valid chain, so regenerate
-		//     over it rather than leaving init pointing at an unusable key the
-		//     recorder would only fail to load later.
-		data, readErr := os.ReadFile(filepath.Clean(keyPath))
-		if readErr != nil {
-			return fmt.Errorf("reading existing signing key %s: %w", keyPath, readErr)
+	generated := priv == nil
+	if generated {
+		_, priv, err = signing.GenerateKeyPair()
+		if err != nil {
+			return fmt.Errorf("generating signing key: %w", err)
 		}
-		if priv, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
-			return writeFlightRecorderPublicKey(keyPath, priv) // reuse key, refresh public sidecar
+		if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+			return fmt.Errorf("writing signing key %s: %w", keyPath, err)
 		}
-		// fall through: corrupt/unparseable key material -> regenerate.
-	case !errors.Is(statErr, os.ErrNotExist):
-		return fmt.Errorf("checking signing key %s: %w", keyPath, statErr)
 	}
-	_, priv, err := signing.GenerateKeyPair()
-	if err != nil {
-		return fmt.Errorf("generating signing key: %w", err)
-	}
-	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
-		return fmt.Errorf("writing signing key %s: %w", keyPath, err)
+	if generated || reuse {
+		if err := rememberInitSigningKey(keyPath, priv); err != nil && !initKeyInUserConfig(keyPath) {
+			_, _ = fmt.Fprintf(stderr, "pipelock: warning: could not record the signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
+		}
 	}
 	return writeFlightRecorderPublicKey(keyPath, priv)
 }

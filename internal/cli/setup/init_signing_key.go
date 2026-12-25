@@ -13,7 +13,6 @@ import (
 	"path/filepath"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
-	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
 const (
@@ -23,21 +22,9 @@ const (
 
 var initUserConfigDir = os.UserConfigDir
 
-// checkInitSigningKeyOrigin refuses a signing key that was already beside the
-// config unless this account's init created it. The config may sit in a project
-// folder whose contents came from someone else, and the author of a key found
-// there could sign records that verify as this Pipelock's. It runs before init
-// writes anything. A missing, unreadable or unparseable key is left to
-// ensureFlightRecorderSigningKey, which never adopts one.
-func checkInitSigningKeyOrigin(keyPath string, reuse bool) error {
-	data, err := os.ReadFile(filepath.Clean(keyPath))
-	if err != nil {
-		return nil //nolint:nilerr // ensureFlightRecorderSigningKey reports it.
-	}
-	key, err := signing.DecodePrivateKey(string(data))
-	if err != nil {
-		return nil //nolint:nilerr // Not a key; it is replaced, not adopted.
-	}
+// checkInitSigningKeyOrigin authorizes the decoded key before init writes any
+// files. A project folder can contain a key that somebody else knows.
+func checkInitSigningKeyOrigin(keyPath string, key ed25519.PrivateKey, reuse bool) error {
 	if reuse || initKeyInUserConfig(keyPath) {
 		return nil
 	}
@@ -58,11 +45,7 @@ func checkInitSigningKeyOrigin(keyPath string, reuse bool) error {
 
 // rememberInitSigningKey records the key's fingerprint in the user's own
 // config directory, so a rerun recognizes it wherever the config lives.
-func rememberInitSigningKey(keyPath string) error {
-	key, err := signing.LoadPrivateKeyFile(keyPath)
-	if err != nil {
-		return err
-	}
+func rememberInitSigningKey(keyPath string, key ed25519.PrivateKey) error {
 	record, err := initSigningKeyRecord(key)
 	if err != nil {
 		return err

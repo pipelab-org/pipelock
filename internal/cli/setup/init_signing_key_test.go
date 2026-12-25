@@ -128,15 +128,46 @@ func TestInitRerunKeepsItsOwnSigningKey(t *testing.T) {
 	}
 }
 
+func TestInitRetryAfterPublicKeyWriteFailure(t *testing.T) {
+	useInitUserConfig(t)
+	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	_, keyPath := flightRecorderInitPaths(configPath)
+	publicPath := keyPath + ".pub"
+	if err := os.MkdirAll(publicPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runInitAt(t, configPath); err == nil || !strings.Contains(err.Error(), "writing public signing key") {
+		t.Fatalf("first init error = %v, want the public key write failure", err)
+	}
+	first := readFileT(t, keyPath)
+	if _, err := os.Stat(configPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("first init should not have written the config: %v", err)
+	}
+	if err := os.Remove(publicPath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runInitAt(t, configPath); err != nil {
+		t.Fatalf("retry after clearing the public key path: %v", err)
+	}
+	if !bytes.Equal(readFileT(t, keyPath), first) {
+		t.Fatal("retry replaced the signing key from the first attempt")
+	}
+	assertFlightRecorderPublicKeySidecar(t, keyPath)
+}
+
 // A key in the user's own config directory may predate the records.
 func TestInitDefaultLocationReusesUnrecordedKey(t *testing.T) {
-	configPath := filepath.Join(useInitUserConfig(t), defaultConfigSubdir, "pipelock.yaml")
+	userConfig := useInitUserConfig(t)
+	configPath := filepath.Join(userConfig, defaultConfigSubdir, "pipelock.yaml")
 	keyPath, existing := plantSigningKey(t, configPath)
 	if _, err := runInitAt(t, configPath, "--force"); err != nil {
 		t.Fatalf("init in the default location: %v", err)
 	}
 	if !bytes.Equal(readFileT(t, keyPath), existing) {
 		t.Fatal("init replaced the existing key")
+	}
+	if _, err := os.Stat(filepath.Join(userConfig, defaultConfigSubdir, initSigningKeysDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("implicit default-location reuse should leave no provenance record: %v", err)
 	}
 }
 
