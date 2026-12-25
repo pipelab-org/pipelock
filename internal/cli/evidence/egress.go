@@ -11,6 +11,8 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"text/tabwriter"
@@ -65,7 +67,7 @@ format is refused.`,
 			// A failed verdict is a result, not a usage mistake. Usage text
 			// after the report would also break --json output.
 			cmd.SilenceUsage = true
-			return runEgress(cmd.OutOrStdout(), opts)
+			return runEgress(cmd.OutOrStdout(), cmd.ErrOrStderr(), opts)
 		},
 	}
 	cmd.Flags().StringVar(&opts.receiptDir, "receipt-dir", "", "flight-recorder evidence directory")
@@ -79,7 +81,7 @@ format is refused.`,
 	return cmd
 }
 
-func runEgress(w io.Writer, opts egressOptions) error {
+func runEgress(w, warnings io.Writer, opts egressOptions) error {
 	dir, err := validateReceiptDir(opts.receiptDir)
 	if err != nil {
 		return err
@@ -97,15 +99,8 @@ func runEgress(w io.Writer, opts egressOptions) error {
 		keys = append(keys, key)
 	}
 	report, err := egressreport.Build(egressreport.Options{Dir: dir, Keys: keys, Details: opts.details})
-	if errors.Is(err, recorder.ErrLegacyEvidenceFormat) || err == nil {
-		// Build only notices v3 in the directory it lists. A stream kept in a
-		// subdirectory would otherwise sit beside a legacy run and leave exit 0.
-		// The walk stops at its entry cap; that limit is not a refusal, or a
-		// large legacy directory could not be read.
-		refusal := receiptinput.RefuseTree(dir, "evidence egress", "the egress report")
-		if errors.Is(refusal, receiptinput.ErrUnsupported) {
-			return refusal
-		}
+	if refusal := refuseEgressV3(warnings, dir, err); refusal != nil {
+		return refusal
 	}
 	if err != nil {
 		return fmt.Errorf("egress report: %w", err)
@@ -121,6 +116,49 @@ func runEgress(w io.Writer, opts egressOptions) error {
 		return err
 	}
 	return egressVerdict(report)
+}
+
+// refuseEgressV3 refuses v3 evidence anywhere under dir. Build has already
+// screened every name in dir and its closing-report directory, however many
+// there are, so only the directories below them need a walk. The walk has an
+// entry cap, and starting it below the busy directories keeps a large legacy
+// recorder readable. A subdirectory it can't finish is named, not skipped
+// silently.
+func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
+	refuse := func(path string) error {
+		return receiptinput.RefuseTree(path, "evidence egress", "the egress report")
+	}
+	if buildErr != nil {
+		if errors.Is(buildErr, recorder.ErrLegacyEvidenceFormat) {
+			if refusal := refuse(dir); errors.Is(refusal, receiptinput.ErrUnsupported) {
+				return refusal
+			}
+		}
+		return nil
+	}
+	reports := filepath.Join(dir, egresswriter.ReportDirName)
+	for _, parent := range []string{dir, reports} {
+		entries, err := os.ReadDir(parent)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("check for v3 evidence: %w", err)
+		}
+		for _, entry := range entries {
+			path := filepath.Join(parent, entry.Name())
+			if !entry.IsDir() || path == reports {
+				continue
+			}
+			switch err := refuse(path); {
+			case errors.Is(err, receiptinput.ErrUnsupported):
+				return err
+			case err != nil:
+				_, _ = fmt.Fprintf(warnings, "WARNING: couldn't check %q for v3 evidence, which this report leaves out: %v\n", path, err)
+			}
+		}
+	}
+	return nil
 }
 
 // egressVerdict fails when evidence is absent or doesn't verify against the

@@ -95,23 +95,6 @@ func TestEgressExitCodes(t *testing.T) {
 	}
 }
 
-// A busy day leaves thousands of runs. The report has to read them all.
-func TestEgressCommandReadsLargeDirectory(t *testing.T) {
-	dir := t.TempDir()
-	const runs = recorder.MaxEvidenceReadDirectoryEntries + 1
-	for i := range runs {
-		name := fmt.Sprintf("%s%s.run.%032x%s", recorder.RunWriterLockPrefix, egresswriter.SessionHTTPProxy, i, recorder.RunWriterLockSuffix)
-		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
-	}
-	out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", egressTestSigner(t), "--json")
-	var report egressreport.Report
-	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Runs.Total != runs || report.Status != egressreport.StatusUnverified {
-		t.Fatalf("err=%v runs=%d status=%q", err, report.Runs.Total, report.Status)
-	}
-}
-
 // A v3 stream in a subdirectory must not sit beside a legacy run that exits 0.
 // The refusal walk gives up past its entry cap, and that cap must not by
 // itself reject a legacy directory.
@@ -132,18 +115,50 @@ func TestEgressCommandRefusesNestedV3AndReadsPastRefusalCap(t *testing.T) {
 		t.Fatalf("refused command wrote a report:\n%s", out)
 	}
 
-	wide := t.TempDir()
-	const runs = 16*recorder.MaxEvidenceReadDirectoryEntries + 1
-	for i := range runs {
-		name := fmt.Sprintf("%s%s.run.%032x%s", recorder.RunWriterLockPrefix, egresswriter.SessionHTTPProxy, i, recorder.RunWriterLockSuffix)
-		if err := os.WriteFile(filepath.Join(wide, name), nil, 0o600); err != nil {
-			t.Fatal(err)
-		}
+	// The same holds under the closing reports, however busy the recorder is.
+	if err := os.MkdirAll(filepath.Join(dir, egresswriter.ReportDirName), 0o750); err != nil {
+		t.Fatal(err)
 	}
+	if err := os.Rename(sub, filepath.Join(dir, egresswriter.ReportDirName, egresswriter.RecorderDirName)); err != nil {
+		t.Fatal(err)
+	}
+	const runs = 16*recorder.MaxEvidenceReadDirectoryEntries + 1
+	writeEgressLocks(t, dir, runs)
+	_, err = runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", egressTestSigner(t))
+	testreceipt.RequiresV3Refusal(t, err, "evidence egress", "the egress report")
+
+	wide := t.TempDir()
+	writeEgressLocks(t, wide, runs)
 	out, err = runEgressCommand(t, "--receipt-dir", wide, "--trusted-signer", egressTestSigner(t), "--json")
 	var report egressreport.Report
 	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Runs.Total != runs || report.Status != egressreport.StatusUnverified {
 		t.Fatalf("over refusal cap: err=%v runs=%d status=%q", err, report.Runs.Total, report.Status)
+	}
+}
+
+func writeEgressLocks(t *testing.T, dir string, count int) {
+	t.Helper()
+	for i := range count {
+		name := fmt.Sprintf("%s%s.run.%032x%s", recorder.RunWriterLockPrefix, egresswriter.SessionHTTPProxy, i, recorder.RunWriterLockSuffix)
+		if err := os.WriteFile(filepath.Join(dir, name), nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// A subdirectory too big to check doesn't fail the report, but it is named.
+func TestEgressCommandNamesUncheckedSubdirectory(t *testing.T) {
+	dir := t.TempDir()
+	writeEgressLocks(t, dir, 1)
+	archive := filepath.Join(dir, "archive")
+	if err := os.Mkdir(archive, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeEgressLocks(t, archive, 16*recorder.MaxEvidenceReadDirectoryEntries+1)
+	var out, warnings bytes.Buffer
+	err := runEgress(&out, &warnings, egressOptions{receiptDir: dir, trustedSigners: []string{egressTestSigner(t)}})
+	if err != nil || !strings.Contains(warnings.String(), archive) || !strings.Contains(out.String(), "UNVERIFIED") {
+		t.Fatalf("err=%v warnings=%q", err, warnings.String())
 	}
 }
 
