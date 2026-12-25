@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 )
@@ -349,6 +350,13 @@ func establishAgentBrowserCATrust(ctx context.Context, env *installEnv) (bool, e
 		return false, err
 	}
 	db := agentNSSDatabaseDir(agentHomeDir(env), env.stat)
+	recordedDB, _, err := recordedBrowserCA(env)
+	if err != nil {
+		return false, err
+	}
+	if recordedDB != "" && recordedDB != db {
+		return false, fmt.Errorf("browser trust is already managed in %s but Chromium now selects %s; run pipelock contain rollback --keep-users before reinstalling", recordedDB, db)
+	}
 	if err := ensureAgentConfigDir(env, db, uid, gid); err != nil {
 		return false, err
 	}
@@ -459,12 +467,18 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 	if previous == nil {
 		return removeManagedBrowserCA(ctx, env)
 	}
-	db, _, err := recordedBrowserCA(env)
+	db, recordedFingerprint, err := recordedBrowserCA(env)
 	if err != nil {
 		return err
 	}
 	if db == "" {
 		return errors.New("restore previous Pipelock CA: the browser CA ownership marker is gone")
+	}
+	if err := ensureSafeDirectory(env, db); err != nil {
+		return err
+	}
+	if err := ensureAgentConfigLeaf(env, filepath.Join(db, nssDatabaseFile)); err != nil {
+		return err
 	}
 	fingerprint, err := firstCertFingerprint(previous)
 	if err != nil {
@@ -477,16 +491,19 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 	if state.present && state.trust != browserCATrustArgs {
 		return fmt.Errorf("the CA in %s has trust %q, which install did not set; refusing to replace operator-managed trust", db, state.trust)
 	}
-	if state.present && !state.exact {
-		if err := removeManagedBrowserCA(ctx, env); err != nil {
-			return err
-		}
-	}
 	path := browserCAMarkerPath(env) + ".previous.pem"
 	if err := env.writeFile(path, previous, 0o600); err != nil {
 		return fmt.Errorf("stage previous Pipelock CA: %w", err)
 	}
-	restoreErr := addManagedBrowserCA(ctx, env, db, path, fingerprint)
+	var restoreErr error
+	if state.present && !state.exact {
+		// Keep the ownership record until the replacement takes over so a
+		// failed undo can still identify its database on retry.
+		restoreErr = removeManagedBrowserCAEntry(ctx, env, db, recordedFingerprint)
+	}
+	if restoreErr == nil {
+		restoreErr = addManagedBrowserCA(ctx, env, db, path, fingerprint)
+	}
 	if err := env.removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
 		restoreErr = errors.Join(restoreErr, err)
 	}
@@ -509,6 +526,13 @@ func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 	}
 	if err := ensureAgentConfigLeaf(env, filepath.Join(db, nssDatabaseFile)); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
+			account, lookupErr := env.lookupUser(env.agentUserName)
+			switch {
+			case lookupErr == nil && filepath.Clean(account.HomeDir) != agentHomeDir(env):
+				return fmt.Errorf("managed NSS database %s is missing and the agent home moved to %s; inspect the moved database before clearing the browser CA ownership record", db, account.HomeDir)
+			case lookupErr != nil && !errors.As(lookupErr, new(user.UnknownUserError)):
+				return fmt.Errorf("check agent home before clearing the browser CA ownership record: %w", lookupErr)
+			}
 			return removeBrowserCAMarker(env)
 		}
 		return err
@@ -516,6 +540,13 @@ func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 	if err := resolveCertutil(env.lookPath); err != nil {
 		return missingCertutilError(env.platformFamily)
 	}
+	if err := removeManagedBrowserCAEntry(ctx, env, db, fingerprint); err != nil {
+		return err
+	}
+	return removeBrowserCAMarker(env)
+}
+
+func removeManagedBrowserCAEntry(ctx context.Context, env *installEnv, db, fingerprint string) error {
 	state, err := inspectBrowserCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
 	if err != nil {
 		return err
@@ -531,7 +562,7 @@ func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 			return fmt.Errorf("remove Pipelock CA from %s: %w", db, err)
 		}
 	}
-	return removeBrowserCAMarker(env)
+	return nil
 }
 
 func stepEstablishBrowserCATrust() step {

@@ -202,27 +202,52 @@ func actionMaybeDeleteViewerUser(opts rollbackOpts) step {
 	}}
 }
 
-// operatorsRestoredUnit reports a unit file that an earlier rollback put back,
-// or that Pipelock never replaced: there is no backup, and it isn't one of ours.
-// Every Pipelock unit at these paths, in every release, has a Description
-// naming Pipelock. Stopping or deleting the operator's would undo the restore.
-func operatorsRestoredUnit(env *installEnv, path string) (bool, error) {
-	if _, err := env.lstat(filepath.Clean(path) + ".bak"); !errors.Is(err, os.ErrNotExist) {
-		return false, nil // restoreBackup handles a backup and any stat error.
+// operatorsRestoredUnit keeps units for which we have no backup or evidence
+// matching the generated unit at this path. A missing local file can resolve
+// to a vendor unit or an operator drop-in, so its name alone is insufficient.
+func operatorsRestoredUnit(env *installEnv, path, description, signature string) (bool, error) {
+	clean := filepath.Clean(path)
+	backup, backupErr := env.lstat(clean + ".bak")
+	if backupErr != nil && !errors.Is(backupErr, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect backup for %s: %w", clean, backupErr)
 	}
-	data, err := env.readFile(path)
+	if backupErr == nil && !backup.Mode().IsRegular() {
+		return false, fmt.Errorf("backup for %s is not a regular file; preserving the unit", clean)
+	}
+	info, err := env.lstat(clean)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		return backupErr != nil, nil
 	}
 	if err != nil {
-		return false, fmt.Errorf("read %s to see whether Pipelock wrote it: %w", path, err)
+		return false, fmt.Errorf("inspect %s: %w", clean, err)
 	}
-	for line := range strings.Lines(string(data)) {
-		if value, ok := strings.CutPrefix(line, "Description="); ok && strings.Contains(value, "Pipelock") {
-			return false, nil
+	if !info.Mode().IsRegular() {
+		if backupErr == nil {
+			return false, fmt.Errorf("%s is not a regular unit file; preserving it and its backup", clean)
 		}
+		return true, nil
 	}
-	return true, nil
+	if backupErr == nil {
+		return false, nil
+	}
+	data, err := env.readFile(clean)
+	if err != nil {
+		return false, fmt.Errorf("read %s to see whether Pipelock wrote it: %w", clean, err)
+	}
+	body := string(data)
+	managed := strings.HasPrefix(body, "[Unit]\nDescription="+description+"\n") &&
+		strings.Contains(body, signature)
+	return !managed, nil
+}
+
+func namespaceRollbackUnits(env *installEnv) []struct{ path, description, signature string } {
+	return []struct{ path, description, signature string }{
+		{env.namespaceForwarderServicePath, "Pipelock proxy listener inside the contained-agent network namespace", " contain netns-forward --listen "},
+		{env.proxyForwarderSocketPath, "Pipelock host doorway socket for the contained-agent namespace", "\nListenStream=" + containedDoorwaySocketPath + "\n"},
+		{env.proxyForwarderServicePath, "Forward contained-agent proxy connections to the host Pipelock listener", " contain netns-forward --systemd-listener --target-tcp "},
+		{env.networkNamespaceUnitPath, "Pipelock contained-agent network namespace", " > /run/pipelock-contain/agent-netns.id'\n"},
+		{env.ownedLoopbackAnchorUnitPath, "Pipelock contained loopback cgroup anchor", "\nSlice=pipelock_contained.slice\n"},
+	}
 }
 
 func actionRemoveNetworkNamespace() step {
@@ -263,35 +288,29 @@ func actionRemoveNetworkNamespace() step {
 					}
 				}
 			}
-			for _, path := range []string{env.namespaceForwarderServicePath, env.proxyForwarderSocketPath, env.proxyForwarderServicePath, env.networkNamespaceUnitPath} {
+			for _, candidate := range namespaceRollbackUnits(env) {
+				path := candidate.path
 				if path == "" {
 					continue
 				}
-				if mine, err := operatorsRestoredUnit(env, path); err != nil || mine {
+				if operatorUnit, err := operatorsRestoredUnit(env, path, candidate.description, candidate.signature); err != nil || operatorUnit {
 					errs = append(errs, err)
 					continue
 				}
 				unit := filepath.Base(path)
-				if err := runRevocationSystemctl(ctx, env, "disable", "--now", unit); err != nil {
+				disable := runRevocationSystemctl
+				if path == env.ownedLoopbackAnchorUnitPath {
+					// The old cgroup anchor is no longer part of containment.
+					disable = runSystemctlCleanupUnit
+				}
+				if err := disable(ctx, env, "disable", "--now", unit); err != nil {
 					errs = append(errs, fmt.Errorf("disable %s: %w", unit, err))
+					// Keep the local unit and backup for a retry. A later
+					// rollback does not claim an absent local unit by name.
+					continue
 				}
 				if err := restoreBackup(env, path); err != nil {
 					errs = append(errs, fmt.Errorf("restore %s: %w", path, err))
-				}
-			}
-			// Remove the prior release's cgroup anchor too. It is no longer a
-			// containment mechanism and must not survive as a second apparent
-			// source of truth after rollback or upgrade.
-			if path := env.ownedLoopbackAnchorUnitPath; path == "" {
-			} else if mine, err := operatorsRestoredUnit(env, path); err != nil || mine {
-				errs = append(errs, err)
-			} else {
-				unit := filepath.Base(path)
-				if err := runSystemctlCleanupUnit(ctx, env, "disable", "--now", unit); err != nil {
-					errs = append(errs, fmt.Errorf("disable legacy %s: %w", unit, err))
-				}
-				if err := restoreBackup(env, path); err != nil {
-					errs = append(errs, fmt.Errorf("restore legacy %s: %w", path, err))
 				}
 			}
 			if retainLoopbackInventory {

@@ -1334,10 +1334,14 @@ func TestBrowserCAReplacementFailuresAreReported(t *testing.T) {
 			}
 			// The attempt still knows the old CA, so undo can be retried.
 			env.runCmd = nss.run
-			if tc.name != "stage the old one" {
-				if err := step.undo(t.Context(), env); err != nil {
-					t.Fatalf("%s: retry = %v", tc.name, err)
+			if tc.name == "stage the old one" {
+				if _, ok := nss.entries[browserCANSSNickname]; !ok {
+					t.Fatal("staging the previous certificate failed after the working CA was removed")
 				}
+				env.writeFile = os.WriteFile
+			}
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatalf("%s: retry = %v", tc.name, err)
 			}
 			if leftovers, _ := filepath.Glob(browserCAMarkerPath(env) + ".*.pem"); len(leftovers) != 0 {
 				t.Fatalf("%s: undo left %v", tc.name, leftovers)
@@ -1361,4 +1365,60 @@ func TestBrowserCAReplacementFailuresAreReported(t *testing.T) {
 			t.Fatal("a certificate was removed without its ownership record")
 		}
 	})
+}
+
+func TestBrowserCARerunKeepsOwnershipWhenPreferredDatabaseChanges(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	legacy := nss.db
+	nss.db = filepath.Join(agentHomeDir(env), nssDBRelXDG())
+	mustWriteFile(t, filepath.Join(nss.db, nssDatabaseFile), "")
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(legacy, nssDatabaseFile), "")
+	other := &fakeNSS{db: legacy, entries: make(map[string]fakeNSSEntry)}
+	env.runCmd = other.run
+	if changed, err := establishAgentBrowserCATrust(t.Context(), env); changed || err == nil {
+		t.Errorf("rerun after preference changed returned changed=%v, err=%v", changed, err)
+	}
+	if db, _, err := recordedBrowserCA(env); db != nss.db || err != nil {
+		t.Errorf("ownership database = %q, %v, want %q", db, err, nss.db)
+	}
+	env.runCmd = nss.run
+	if err := removeManagedBrowserCA(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if len(nss.entries) != 0 || len(other.entries) != 0 {
+		t.Fatal("managed trust was stranded after removal")
+	}
+}
+
+func TestBrowserCARollbackKeepsOwnershipWhenAgentHomeMoves(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	oldHome := agentHomeDir(env)
+	newHome := filepath.Join(filepath.Dir(oldHome), "moved")
+	if err := os.Rename(oldHome, newHome); err != nil {
+		t.Fatal(err)
+	}
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		account, err := lookup(name)
+		if err == nil && name == env.agentUserName {
+			account.HomeDir = newHome
+		}
+		return account, err
+	}
+	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+		t.Fatal("rollback attempted to edit a database after the home moved")
+		return "", 0, nil
+	}
+	if err := actionRemoveBrowserCATrust().undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "agent home moved") {
+		t.Errorf("rollback error = %v", err)
+	}
+	if db, _, err := recordedBrowserCA(env); db != nss.db || err != nil || !env.preserveContainmentRecords {
+		t.Fatalf("ownership evidence was lost: db=%q err=%v preserve=%v", db, err, env.preserveContainmentRecords)
+	}
 }
