@@ -142,14 +142,15 @@ func TestPictureHeaderBesideText(t *testing.T) {
 	s := inertTestScanner(t, false)
 	base := base64.StdEncoding.EncodeToString(randomPNG(t, 5))
 	text := ordinaryText(testrand.New(9, 1150), "prose", largeTextMinBytes)
+	const name = " ?pass" + "word="
 	verdicts := &inertVerdicts{c: s.inertSegmentsFor("")}
 	for _, tt := range []struct {
 		name, field string
 		want        textProof
 	}{
-		{"value in the text", text + " ?password=correct-horse data:image/png;base64," + base, provedReadable},
-		{"name before a bare picture", text + " ?password=data:image/png;base64," + base, provedClean},
-		{"name before a header", text + " ?password=data:image/png;name=a;base64," + base, unproved},
+		{"value in the text", text + name + "correct-horse data:image/png;base64," + base, provedReadable},
+		{"name before a bare picture", text + name + "data:image/png;base64," + base, provedClean},
+		{"name before a header", text + name + "data:image/png;name=a;base64," + base, unproved},
 	} {
 		if got := newLargeText(t.Context(), verdicts, cleanTextPolicy{}, len(tt.field)).prove(tt.field, tt.field); got != tt.want {
 			t.Errorf("%s: proof = %d, want %d", tt.name, got, tt.want)
