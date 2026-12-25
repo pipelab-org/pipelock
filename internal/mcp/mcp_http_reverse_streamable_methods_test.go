@@ -10,7 +10,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -20,6 +19,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
@@ -545,14 +546,7 @@ func TestHTTPListener_GETStreamFailsClosedOnUpstreamError(t *testing.T) {
 }
 
 func TestHTTPListener_GETStreamFailsClosedOnUpstreamTransportError(t *testing.T) {
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	upstreamURL := "http://" + ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	upstreamURL := "http://" + testport.Addr(t)
 
 	baseURL, _ := startListenerProxyWithOpts(t, upstreamURL, MCPProxyOpts{Scanner: testScannerForHTTP(t)})
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, baseURL+"/", nil)
@@ -1588,14 +1582,7 @@ func TestHTTPListener_DELETEConvertsUpstreamServerErrorStatus(t *testing.T) {
 }
 
 func TestHTTPListener_DELETEFailsClosedOnUpstreamTransportError(t *testing.T) {
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatalf("listen: %v", err)
-	}
-	upstreamURL := "http://" + ln.Addr().String()
-	if err := ln.Close(); err != nil {
-		t.Fatalf("Close: %v", err)
-	}
+	upstreamURL := "http://" + testport.Addr(t)
 
 	baseURL, _ := startListenerProxyWithOpts(t, upstreamURL, MCPProxyOpts{Scanner: testScannerForHTTP(t)})
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodDelete, baseURL+"/", nil)

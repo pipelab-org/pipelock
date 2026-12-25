@@ -118,6 +118,8 @@ func TestScanMCPUpstreamCloudMetadataHardFloor(t *testing.T) {
 				"http://[fd00:ec2::254]/mcp",
 				"http://[::ffff:169.254.169.254]/mcp",
 				"http://metadata-mixed.vendor.example/mcp",
+				"http://metadata.google.internal/mcp",
+				"http://metadata\u3002google\u3002internal/mcp",
 			}
 			for _, target := range targets {
 				res := sc.ScanMCPUpstream(t.Context(), target)

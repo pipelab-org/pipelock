@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -214,7 +216,7 @@ func TestContractDiscoveryQuotesDriftParameterLogs(t *testing.T) {
 func TestContractDiscoveryKeepsCauseForOperator(t *testing.T) {
 	for _, mode := range []string{"network", "broken encoding"} {
 		t.Run(mode, func(t *testing.T) {
-			up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			up := testport.NewServer(t, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Encoding", "gzip")
 				_, _ = io.WriteString(w, "broken")
 			}))

@@ -2768,6 +2768,8 @@ func TestValidate_SSRFIPAllowlist_NonOverridable_Rejected(t *testing.T) {
 		{"IPv4-mapped metadata via superset /104", "::ffff:169.0.0.0/104"},
 		{"Azure WireServer /32", "168.63.129.16/32"},
 		{"IPv4-mapped Azure WireServer /128", "::ffff:168.63.129.16/128"},
+		{"Oracle Compute Classic /32", "192.0.0.192/32"},
+		{"Oracle Compute Classic via superset /24", "192.0.0.0/24"},
 		{"IPv4 link-local /16", "169.254.0.0/16"},
 		{"IPv4-mapped link-local /112", "::ffff:169.254.0.0/112"},
 		{"IPv6 link-local /10", "fe80::/10"},

@@ -83,37 +83,43 @@ func TestReverseProxy_MetadataSafeDialerBlocksMetadataButAllowsLoopback(t *testi
 	}
 	t.Cleanup(p.Close)
 
-	t.Run("metadata blocked", func(t *testing.T) {
-		upstreamURL, err := url.Parse("http://169.254.169.254")
-		if err != nil {
-			t.Fatalf("parse upstream: %v", err)
-		}
-		var cfgPtr atomic.Pointer[config.Config]
-		var scPtr atomic.Pointer[scanner.Scanner]
-		cfgPtr.Store(cfg)
-		scPtr.Store(sc)
-		handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), killswitch.New(cfg), nil, nil)
-		handler.SetSafeDialer(p.MetadataSafeDialer())
-		proxy := newIPv4Server(t, handler)
-		defer proxy.Close()
+	for _, target := range []string{"http://169.254.169.254", "http://metadata.google.internal"} {
+		t.Run("metadata blocked "+target, func(t *testing.T) {
+			upstreamURL, err := url.Parse(target)
+			if err != nil {
+				t.Fatalf("parse upstream: %v", err)
+			}
+			var cfgPtr atomic.Pointer[config.Config]
+			var scPtr atomic.Pointer[scanner.Scanner]
+			cfgPtr.Store(cfg)
+			scPtr.Store(sc)
+			handler := NewReverseProxy(upstreamURL, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), killswitch.New(cfg), nil, nil)
+			handler.SetSafeDialer(p.MetadataSafeDialer())
+			proxy := newIPv4Server(t, handler)
+			defer proxy.Close()
 
-		req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, proxy.URL, nil)
-		if err != nil {
-			t.Fatalf("new request: %v", err)
-		}
-		resp, err := reverseMetadataTestClient().Do(req)
-		if err != nil {
-			t.Fatalf("reverse proxy request: %v", err)
-		}
-		reason := resp.Header.Get("X-Pipelock-Block-Reason")
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
-		}
-		if reason != "ssrf_metadata" {
-			t.Fatalf("X-Pipelock-Block-Reason = %q, want ssrf_metadata", reason)
-		}
-	})
+			req, err := http.NewRequestWithContext(context.Background(), http.MethodGet, proxy.URL, nil)
+			if err != nil {
+				t.Fatalf("new request: %v", err)
+			}
+			resp, err := reverseMetadataTestClient().Do(req)
+			if err != nil {
+				t.Fatalf("reverse proxy request: %v", err)
+			}
+			reason := resp.Header.Get("X-Pipelock-Block-Reason")
+			_ = resp.Body.Close()
+			if resp.StatusCode != http.StatusForbidden {
+				t.Fatalf("status = %d, want %d", resp.StatusCode, http.StatusForbidden)
+			}
+			if reason != "ssrf_metadata" {
+				t.Fatalf("X-Pipelock-Block-Reason = %q, want ssrf_metadata", reason)
+			}
+		})
+	}
+	if _, err := p.MetadataSafeDialer()(context.Background(), "tcp", "metadata.google.internal:80"); err == nil ||
+		!strings.Contains(err.Error(), "metadata.google.internal is a cloud metadata endpoint") {
+		t.Errorf("dial error = %v, want the metadata name", err)
+	}
 
 	t.Run("loopback allowed", func(t *testing.T) {
 		var upstreamHit atomic.Bool

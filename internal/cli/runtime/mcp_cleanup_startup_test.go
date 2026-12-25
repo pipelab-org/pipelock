@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/testport"
 )
 
 const cleanupCapabilityReport = "session descendant cleanup"
@@ -124,13 +126,13 @@ func TestMCPProxyCmd_RemoteRoutesDoNotReportSubprocessCleanup(t *testing.T) {
 	}{
 		{
 			name:    "http upstream",
-			args:    []string{"proxy", "--upstream", "http://" + unavailableTCPAddr(t) + "/mcp"},
+			args:    []string{"proxy", "--upstream", "http://" + testport.Addr(t) + "/mcp"},
 			input:   `{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}` + "\n",
 			wantOut: "upstream HTTP request failed",
 		},
 		{
 			name:    "websocket upstream",
-			args:    []string{"proxy", "--upstream", "ws://" + unavailableTCPAddr(t) + "/mcp"},
+			args:    []string{"proxy", "--upstream", "ws://" + testport.Addr(t) + "/mcp"},
 			wantErr: "connect",
 		},
 		{
@@ -163,7 +165,7 @@ func TestMCPProxyCmd_RemoteRoutesDoNotReportSubprocessCleanup(t *testing.T) {
 // credential, with a server name set or not.
 func TestMCPProxyCmd_StartupDoesNotExposeBindingDigest(t *testing.T) {
 	password := "stdio-" + "pass-4Rv"
-	addr := unavailableTCPAddr(t)
+	addr := testport.Addr(t)
 	upstream := "http://ops:" + password + "@" + addr + "/mcp"
 	wsUpstream := "ws://ops:" + password + "@" + addr + "/mcp"
 	digest := regexp.MustCompile(`[0-9a-fA-F]{64}`)

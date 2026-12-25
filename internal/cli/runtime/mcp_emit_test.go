@@ -7,7 +7,6 @@ import (
 	"context"
 	"fmt"
 	"io"
-	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -184,12 +183,7 @@ func TestMCPProxyDeliversBlockedEventToWebhook(t *testing.T) {
 func TestMCPProxyRefusesStartWhenEmitSinkCannotBeBuilt(t *testing.T) {
 	// A valid tcp syslog address with nothing listening: the sink dials at
 	// construction, so building it fails with connection refused.
-	ln, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	closedAddr := ln.Addr().String()
-	_ = ln.Close()
+	closedAddr := testport.Addr(t)
 
 	configPath := writeMCPEmitConfig(t, fmt.Sprintf(`emit:
   syslog:
@@ -210,7 +204,7 @@ func TestMCPProxyRefusesStartWhenEmitSinkCannotBeBuilt(t *testing.T) {
 }
 
 func TestRunMCPListenerToolPolicyEmitsOneBlock(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		recorder := &webhookRecorder{}
 		webhook := httptest.NewServer(recorder)
@@ -263,7 +257,7 @@ emit:
 				t.Error("run MCP listener did not stop")
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, webhook, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 		body := postTokenlessListenerToolCall(t, mcpAddr, 1)

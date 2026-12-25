@@ -20,6 +20,7 @@ func TestShellHookMetadataOrLinkLocal(t *testing.T) {
 		{ip: "100.100.100.200", want: true},
 		{ip: "fd00:ec2::254", want: true},
 		{ip: "168.63.129.16", want: true},
+		{ip: "192.0.0.192", want: true},
 		{ip: "169.254.10.10", want: true},
 		{ip: "169.254.1.10", want: true},
 		{ip: "fe80::1", want: true},
