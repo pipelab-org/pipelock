@@ -302,3 +302,30 @@ func TestHeldCheckNeedsTheLockedDirectoryAtItsPath(t *testing.T) {
 		t.Fatal("a check of the locked directory was not credited to it alone")
 	}
 }
+
+// The bytes that were read have to be the locked directory. Replacing the
+// path with a clean directory after the lock is open does not make the
+// locked directory's profile content pass, and it does not credit either one.
+func TestFormatCreditReadsTheLockedDirectory(t *testing.T) {
+	parent := t.TempDir()
+	path := filepath.Join(parent, "evidence")
+	parked := filepath.Join(parent, "parked")
+	if err := os.Mkdir(path, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	hideProfileContent(t, path)
+	lock, info, err := openEvidenceCeremonyLock(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = releaseEvidenceWriterLock(lock) })
+	if err := errors.Join(os.Rename(path, parked), os.Mkdir(path, 0o750)); err != nil {
+		t.Fatal(err)
+	}
+	if err := creditOpenedEvidenceFormat(lock, info, path); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("credit of the locked directory = %v, want refusal", err)
+	}
+	if evidencePathFormatHeld(path) || evidencePathFormatHeld(parked) {
+		t.Fatal("credited a directory while refusing the locked one's format")
+	}
+}

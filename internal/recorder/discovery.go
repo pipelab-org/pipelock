@@ -70,11 +70,18 @@ func refuseReceiptDirectoryEntries(dir string, entries []fs.DirEntry, mode Evide
 // each legacy candidate that settled does not vouch for. A nil settled vouches
 // for nothing.
 func refuseReceiptDirectoryEntriesExcept(dir string, entries []fs.DirEntry, mode EvidenceReadMode, settled func(name string) bool) error {
+	return refuseReceiptDirectoryEntriesOpened(dir, entries, mode, settled, nil)
+}
+
+// refuseReceiptDirectoryEntriesOpened is refuseReceiptDirectoryEntriesExcept
+// using an already-open directory. A nil directory is opened from dir. The
+// caller keeps a directory it passed in.
+func refuseReceiptDirectoryEntriesOpened(dir string, entries []fs.DirEntry, mode EvidenceReadMode, settled func(name string) bool, already *os.File) error {
 	if !mode.allowsMixedReceiptProfiles() {
 		if name := evidencename.ReceiptProfileEntry(entries); name != "" {
 			return legacyEvidenceFormatError(filepath.Join(dir, name))
 		}
-		var directory *os.File
+		directory := already
 		for _, entry := range entries {
 			if entry.IsDir() || !entry.Type().IsRegular() || !evidencename.IsLegacyReceiptCandidate(entry.Name()) {
 				continue

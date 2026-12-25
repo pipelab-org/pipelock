@@ -9,6 +9,8 @@ import (
 	"io/fs"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 	"sync"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
@@ -124,13 +126,39 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 		_ = file.Close()
 		return nil, nil, fmt.Errorf("locking recorder against receipt ceremonies: %w", err)
 	}
+	if err := creditOpenedEvidenceFormat(file, info, dir); err != nil {
+		return nil, nil, errors.Join(err, unlockEvidenceFile(file), file.Close())
+	}
+	return file, info, nil
+}
+
+// creditOpenedEvidenceFormat credits a format check of the locked directory.
+// The check reads that directory, not the path: a directory that takes the
+// path after the lock is opened is a different directory and stays uncredited.
+func creditOpenedEvidenceFormat(lock *os.File, info os.FileInfo, path string) error {
 	if !evidenceDirFormatHeld(info) {
-		if err := checkLegacyEvidenceFormat(dir); err != nil {
-			return nil, nil, errors.Join(err, unlockEvidenceFile(file), file.Close())
+		if err := checkOpenedLegacyEvidenceFormat(lock, path); err != nil {
+			return err
 		}
 	}
-	holdCheckedEvidenceDir(file, info, dir)
-	return file, info, nil
+	holdCheckedEvidenceDir(lock, info, path)
+	return nil
+}
+
+// checkOpenedLegacyEvidenceFormat applies checkLegacyEvidenceFormat to the
+// directory lock already holds. The file is fresh from open; ReadDir consumes
+// it, and nothing else lists this descriptor.
+func checkOpenedLegacyEvidenceFormat(directory *os.File, path string) error {
+	entries, err := directory.ReadDir(-1)
+	if err != nil {
+		return fmt.Errorf("checking legacy evidence directory format: %w", err)
+	}
+	slices.SortFunc(entries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	asFS := make([]fs.DirEntry, len(entries))
+	for i, entry := range entries {
+		asFS[i] = entry
+	}
+	return refuseReceiptDirectoryEntriesOpened(path, asFS, EvidenceReadMode{}, nil, directory)
 }
 
 // checkLegacyEvidenceFormat refuses a legacy write into a directory that the
