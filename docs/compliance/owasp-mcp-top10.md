@@ -78,7 +78,7 @@ trigger fields.
 - **Tool description scanning:** `mcp_tool_scanning` can match phrase rules in tool definitions, including `<IMPORTANT>`-style tags, when the built-in wording rules are on. Those rules are off by default. A description that says a tool runs commands is not itself a finding, and `mcp_tool_policy` decides whether such a tool may be called. Changed-tool detection stays on.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
 - **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes after initial registration (per invocation on stdio; listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients). When a tool's description or schema changes, a drift alert fires.
-- **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.
+- **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are split into words (underscore/camelCase) and checked against the same built-in wording rules, so this is off by default too. This check doesn't look for secrets.
 
 **Configuration:** `mcp_tool_scanning`
 

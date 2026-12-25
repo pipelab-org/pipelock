@@ -726,9 +726,10 @@ type MCPInputScanning struct {
 	ResponseTimeoutSeconds int `yaml:"response_timeout_seconds"`
 }
 
-// MCPToolScanning configures scanning of MCP tool descriptions for poisoning
-// and drift detection. Scans tools/list responses for hidden instructions
-// in tool definitions and tracks description hashes to detect rug pulls.
+// MCPToolScanning configures scanning of tools/list responses. It tracks
+// definition hashes to detect rug pulls and checks tool names for lookalikes.
+// Phrase rules for descriptions and parameter names run only when
+// prompt_injection_detection turns wording rules on.
 type MCPToolScanning struct {
 	Enabled     bool   `yaml:"enabled"`
 	Action      string `yaml:"action"`       // warn, block
