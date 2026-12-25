@@ -551,7 +551,8 @@ func TestMCPProfileActionOnlyPolicyValidated(t *testing.T) {
 }
 
 func TestMCPProfileOmittedEnabledWithScalarNames(t *testing.T) {
-	cfg, err := LoadBytes([]byte(`agents:
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte(`agents:
   123:
     mcp_tool_policy: &rules
       rules: [{name: example, tool_pattern: '^example$', action: block}]
@@ -563,7 +564,10 @@ func TestMCPProfileOmittedEnabledWithScalarNames(t *testing.T) {
     mcp_tool_policy:
       <<: *rules
       enabled: false
-`))
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadForAuditLookup(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -610,7 +614,8 @@ func TestMCPProfileOmittedEnabledValidatesActiveRules(t *testing.T) {
 }
 
 func TestEnabledAgentToolPolicyActionDefaultsToWarn(t *testing.T) {
-	cfg, err := LoadBytes([]byte(`mode: balanced
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte(`mode: balanced
 agents:
   reviewer:
     mcp_tool_policy:
@@ -618,11 +623,20 @@ agents:
       rules:
         - name: shell
           tool_pattern: "^bash$"
-`))
+`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadForAuditLookup(path)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if got := cfg.Agents["reviewer"].MCPToolPolicy.Action; got != ActionWarn {
 		t.Fatalf("action = %q, want %q", got, ActionWarn)
+	}
+}
+
+func TestLoadPolicyBundleAcceptsEnabledEmptyAgentToolPolicy(t *testing.T) {
+	if _, err := LoadPolicyBundleBytes([]byte("agents: {worker: {mcp_tool_policy: {enabled: true}}}")); err != nil {
+		t.Fatalf("LoadPolicyBundleBytes rejected agent profile policy that main accepts: %v", err)
 	}
 }

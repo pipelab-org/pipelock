@@ -2790,7 +2790,7 @@ func (p MCPToolPolicy) validateBuiltInRules() error {
 	}
 }
 
-func (c *Config) validateMCPToolPolicy() error {
+func (c *Config) validateAgentMCPToolPolicies() error {
 	for name, profile := range c.Agents {
 		if profile.MCPToolPolicy == nil {
 			continue
@@ -2799,6 +2799,10 @@ func (c *Config) validateMCPToolPolicy() error {
 			return fmt.Errorf("agents.%s: %w", name, err)
 		}
 	}
+	return nil
+}
+
+func (c *Config) validateMCPToolPolicy() error {
 	return c.MCPToolPolicy.validate(c.Defer.Enabled)
 }
 

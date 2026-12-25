@@ -202,12 +202,20 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 		return nil, err
 	}
 
-	// Validate named-agent sandbox overrides before the enterprise license gate
-	// can strip named profiles. A configuration must not become valid merely
-	// because its currently unavailable edition would ignore the bad profile.
+	// Validate named-agent sandbox overrides and local agent MCP tool policies
+	// before the enterprise license gate can strip named profiles. A
+	// configuration must not become valid merely because its currently
+	// unavailable edition would ignore the bad profile. Conductor policy
+	// bundles do not carry active agent profiles and keep their existing
+	// loader acceptance.
 	if !opts.skipValidate && (opts.resolveLicense || opts.policyBundle || opts.fullValidate) {
 		if err := cfg.validateAgentSandboxOverrides(time.Now()); err != nil {
 			return nil, fmt.Errorf("invalid config: %w", err)
+		}
+		if !opts.policyBundle {
+			if err := cfg.validateAgentMCPToolPolicies(); err != nil {
+				return nil, fmt.Errorf("invalid config: %w", err)
+			}
 		}
 	}
 
