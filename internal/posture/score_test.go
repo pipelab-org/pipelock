@@ -859,7 +859,7 @@ func TestEvaluatePolicyWarnsWhenWordingChecksDidNotRun(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		for _, policy := range []string{PolicyEnterprise, PolicyStrict} {
+		for _, policy := range []string{PolicyNone, PolicyEnterprise, PolicyStrict} {
 			_, warnings := EvaluatePolicy(policy, EvidenceBundle{Simulate: simulate}, VerifyOpts{})
 			if got := slices.Contains(warnings, warnWordingChecksNotRun); got == on {
 				t.Errorf("wording on = %v, %s warnings = %v", on, policy, warnings)
