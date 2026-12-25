@@ -14,7 +14,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // Pieces cover case-fold orbits with non-ASCII members, CJK, line and word

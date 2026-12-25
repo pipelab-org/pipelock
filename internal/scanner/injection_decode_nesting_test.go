@@ -19,7 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // mixedEscapeParagraph holds independent escapes in different places: a JSON

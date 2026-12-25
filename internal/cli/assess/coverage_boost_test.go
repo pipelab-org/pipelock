@@ -12,7 +12,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/report/attestation"
 	"github.com/luckyPipewrench/pipelock/internal/report/compliance"

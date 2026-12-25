@@ -15,7 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // The decoder bounds below cap scan cost. Each test puts a credential just
