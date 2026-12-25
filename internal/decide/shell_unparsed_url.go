@@ -173,7 +173,7 @@ func trimURLClosers(host string) string {
 // hostJoiningEscapes returns the host formed by removing \n, \r and \t from
 // host, the way a JSON or source-text decoder turns those escapes into
 // characters that a URL parser then strips. The result is cut at the first
-// byte that cannot appear in a host. It returns "" when nothing was removed
+// byte that cannot appear in a host or spell part of one. It returns "" when nothing was removed
 // or no host remains. Callers scan this reading as well as the reading that
 // stops at the escape.
 func hostJoiningEscapes(host string) string {
@@ -201,7 +201,7 @@ func hostJoiningEscapes(host string) string {
 	n := 0
 	for n < len(flat) {
 		c := flat[n]
-		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' {
+		if (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-' || c >= utf8.RuneSelf {
 			n++
 			continue
 		}
@@ -215,11 +215,15 @@ func hostJoiningEscapes(host string) string {
 		n = p
 	}
 	// Another escape can spell more of the host, so the part read so far is not
-	// the whole name. Return all of it: the URL check reads or refuses it. An
-	// escaped quote ends the text.
-	if rest := flat[n:]; rest != "" && !strings.HasPrefix(rest, `\"`) && !strings.HasPrefix(rest, `\'`) &&
-		(rest[0] == '\\' || rest[0] == '%' || rest[0] >= utf8.RuneSelf) {
-		return flat
+	// the whole name. Keep it up to the next delimiter: the URL check reads or
+	// refuses it. An escaped quote ends the text.
+	rest := flat[n:]
+	if strings.HasPrefix(rest, "%") ||
+		(strings.HasPrefix(rest, `\`) && !strings.HasPrefix(rest, `\"`) && !strings.HasPrefix(rest, `\'`)) {
+		if end := strings.IndexAny(rest, "\"'`,;()[]{}<>"); end >= 0 {
+			rest = rest[:end]
+		}
+		return flat[:n] + rest
 	}
 	if n == 0 {
 		return ""

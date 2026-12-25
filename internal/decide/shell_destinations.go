@@ -1466,7 +1466,7 @@ func looksLikeHostOperand(word string) bool {
 		return false
 	}
 	host := word
-	if i := strings.IndexByte(word, '/'); i >= 0 {
+	if i := strings.IndexAny(word, "/?#"); i >= 0 {
 		host = word[:i]
 	}
 	if host == "" {

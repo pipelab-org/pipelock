@@ -113,6 +113,8 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"joined host, unicode dot", `echo '{"u":"https://x.bloc\tked\u002eexample/"}'`, scanner.ScannerParser},
 		{"joined host, percent dot", `echo '{"u":"https://x.bloc\tked%2eexample/"}'`, scanner.ScannerParser},
 		{"joined host, ideographic dot", "echo '{\"u\":\"https://x.bloc\\tked\u3002example/\"}'", scanner.ScannerBlocklist},
+		{"joined host, ideographic dot in a call", "python3 -c 'get(\"https://x.bloc\\tked\u3002example\")'", scanner.ScannerBlocklist},
+		{"joined host, encoded ideographic dot in a call", `python3 -c 'get("https://x.bloc\tked%E3%80%82example")'`, scanner.ScannerBlocklist},
 		{"backtick substitution joins a blocked host", "curl https://x` echo .blocked.example`", scanner.ScannerParser},
 		{"empty substitution before scheme", "curl ``https://x` echo .blocked.example`", scanner.ScannerParser},
 		{"credential in the path", `curl "https://api.vendor.example:${P}/` + key + `"`, scanner.ScannerCoreDLP},
