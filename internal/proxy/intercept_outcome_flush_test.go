@@ -93,8 +93,8 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 				rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
 					header := http.Header{"Content-Type": {contentType}}
 					if surface != "buffered" {
-						// Streaming retains the upstream framing; no length is
-						// synthesized by the intercept handler.
+						// An exempt response keeps the upstream framing. An event
+						// stream drops it. The handler synthesizes no length.
 						header.Set("Content-Length", strconv.Itoa(len(payload)))
 					}
 					return &http.Response{StatusCode: http.StatusOK, Header: header, Body: io.NopCloser(strings.NewReader(payload)), Request: r}, nil
@@ -127,9 +127,21 @@ func TestInterceptOutcomeResponseFlushBeforeReceipt(t *testing.T) {
 					resp, readErr := http.ReadResponse(bufio.NewReader(tlsConn), req)
 					if readErr == nil {
 						defer func() { _ = resp.Body.Close() }()
-						if resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(payload)) || len(resp.TransferEncoding) != 0 {
+						switch {
+						case surface == "sse" && (resp.StatusCode != http.StatusOK || resp.ContentLength != -1):
+							readErr = errors.New("event stream kept the upstream length or lost its success status")
+						case surface == "sse":
+							// The scanner can change the byte count, so the end
+							// of the stream follows the outcome. Its events don't
+							// wait for storage.
+							body := make([]byte, len(payload))
+							_, readErr = io.ReadFull(resp.Body, body)
+							if readErr == nil && string(body) != payload {
+								readErr = errors.New("unexpected event: " + string(body))
+							}
+						case resp.StatusCode != http.StatusOK || resp.ContentLength != int64(len(payload)) || len(resp.TransferEncoding) != 0:
 							readErr = errors.New("response missing exact framing or success status")
-						} else {
+						default:
 							var body []byte
 							body, readErr = io.ReadAll(resp.Body)
 							if readErr == nil && string(body) != payload {
