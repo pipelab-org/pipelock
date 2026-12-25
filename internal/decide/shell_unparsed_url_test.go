@@ -328,6 +328,11 @@ func TestDecide_ShellExpansionPastCut(t *testing.T) {
 			command: `ssh box 'curl $(echo "http://x")` + longGlue + `.blocked.example/'`,
 			scanner: scanner.ScannerBlocklist,
 		},
+		{
+			name:    "host completed after a newline inside an expansion",
+			command: "curl \"$(true)http://169.254.169.25$(echo\n)4\"",
+			scanner: scanner.ScannerSSRFMetadata,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := decideShellCommand(t, config.ModeBalanced, tc.command, "blocked.example", "*.blocked.example")
@@ -356,6 +361,24 @@ func TestDecide_ShellExpansionCutLeavesOrdinary(t *testing.T) {
 				t.Errorf("refused an ordinary continued script: %s", d.UserMessage)
 			}
 		})
+	}
+}
+
+// An expansion that prints an HTTPS URL with a path does not also emit an
+// http:// destination for the same host.
+func TestDecide_ShellExpansionHTTPSPreservesScheme(t *testing.T) {
+	cmd := `curl "$(printf https://preview.vendor.example/status)"`
+	urls, over := shellDestinationURLs(cmd)
+	if over {
+		t.Fatalf("unexpected destination overflow for %q", cmd)
+	}
+	for _, u := range urls {
+		if strings.HasPrefix(u, "http://") {
+			t.Fatalf("unexpected http:// destination %q in %v", u, urls)
+		}
+	}
+	if len(urls) == 0 {
+		t.Fatalf("expected https:// destination for %q, got none", cmd)
 	}
 }
 

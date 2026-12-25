@@ -321,7 +321,7 @@ type expansionReader struct {
 	inBrace bool // a "{" came since the last space: {a,"x"}.y is one word
 	ticks   int  // backticks before pos
 	joins   int  // continued-line breaks before pos
-	done    map[string]int
+	done    map[string]bool
 }
 
 func (r *expansionReader) advance(to int) {
@@ -340,11 +340,11 @@ func (r *expansionReader) advance(to int) {
 // read adds the hosts built from the URL at start. raw is the URL's host with
 // everything up to the next space, slash, "?" or "#".
 //
-// When raw is a host url.Parse accepts, it is scanned as written, and the rest of
-// the line is read for joined hosts. When it isn't, only the looser reading in
-// scriptTextHost lets the command through, so nothing may be skipped: the rest of
-// the word is read, and text that can't be read refuses the command. Reaching a
-// limit sets over either way.
+// When raw is a host url.Parse accepts, it is already scanned as written with
+// its original scheme, and the rest of the word is read for joined hosts. When
+// it isn't, only the looser reading in scriptTextHost lets the command through,
+// so text that can't be read refuses the command. Reaching a limit sets over
+// either way.
 func (r *expansionReader) read(start int, raw string) {
 	r.advance(start)
 	i := strings.Index(r.word[start:], raw)
@@ -354,16 +354,13 @@ func (r *expansionReader) read(start int, raw string) {
 	at := start + i
 	_, err := url.Parse("http://" + raw)
 	whole := err != nil
-	text, end := r.word[at:], len(r.word)
-	if whole {
-		if r.flat == "" {
-			r.flat = strings.ReplaceAll(r.word, lineJoin, "")
-		}
-		text = r.flat[at-r.joins*len(lineJoin):]
-	} else {
-		r.into.add(raw)
-		text, _, _ = strings.Cut(text, "\n")
-		end = at + len(text)
+	text := r.word[at:]
+	if r.flat == "" && strings.Contains(r.word, lineJoin) {
+		r.flat = strings.ReplaceAll(r.word, lineJoin, "")
+	}
+	if r.flat != "" {
+		joins := r.joins + strings.Count(r.word[start:at], lineJoin)
+		text = r.flat[at-joins*len(lineJoin):]
 	}
 	head := leadingHostRe.FindString(text)
 	if head == "" {
@@ -380,13 +377,13 @@ func (r *expansionReader) read(start int, raw string) {
 	// The first of several equal URLs has already read what follows the others.
 	// Only a URL read the same way counts, because the other way skips more.
 	key := fmt.Sprint(whole, heads)
-	if r.done[key] >= end {
+	if r.done[key] {
 		return
 	}
 	if r.done == nil {
-		r.done = make(map[string]int)
+		r.done = make(map[string]bool)
 	}
-	r.done[key] = end
+	r.done[key] = true
 	if !r.join(heads, rest) && whole {
 		r.into.refuse(head)
 	}
