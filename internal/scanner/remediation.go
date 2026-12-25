@@ -729,6 +729,13 @@ func isJSONInspectionLimitReason(label, reason string) bool {
 	return inspectionLimitReasonNames(label, reason, jsonInspectionLimitInNames)
 }
 
+// patternNamesBeforeNote keeps the comma-separated pattern names and drops a
+// warning-only match or a scan failure that follows them.
+func patternNamesBeforeNote(names string) string {
+	names, _, _ = strings.Cut(names, "; ")
+	return names
+}
+
 // inspectionLimitReasonNames reports whether a generated reason of one of the
 // known formats lists a pattern accepted by inNames.
 func inspectionLimitReasonNames(label, reason string, inNames func(string) bool) bool {
@@ -757,13 +764,15 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 		}
 	case ScannerBodyDLP:
 		if names, ok := strings.CutPrefix(reason, "request body contains secret: "); ok {
-			return inNames(names)
+			return inNames(patternNamesBeforeNote(names))
 		}
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
 			if names, ok := strings.CutPrefix(reason, prefix); ok {
 				// URL DLP emits severity; WebSocket DLP emits names only,
 				// optionally followed by its adaptive-enforcement annotation.
+				// A warning-only match or a scan failure follows the names.
+				names = patternNamesBeforeNote(names)
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")
 				return inNames(names)

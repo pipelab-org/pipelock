@@ -1715,7 +1715,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			result.Reason = appendUnreadUpload(bodyEntropyReason(result), result.FileInspectionIncomplete)
 		}
 		if result.Reason != "" && !hasSecret && len(result.DLPMatches) > 0 {
-			result.Reason += "; " + bodyDLPReason(bodySecretPrefix, result.DLPMatches)
+			result.Reason = appendReasonNote(result.Reason, bodyDLPReason(bodySecretPrefix, result.DLPMatches))
 		}
 		return finish(buf, result)
 	}
@@ -2158,6 +2158,28 @@ func appendUnreadUpload(reason, incomplete string) string {
 	return reason + "; " + incomplete
 }
 
+// appendReasonNote records note on reason. An unread upload and an undecoded
+// body are recognized by their ending, so the note sits in front of that ending.
+func appendReasonNote(reason, note string) string {
+	if note == "" {
+		return reason
+	}
+	if reason == "" {
+		return note
+	}
+	for _, suffix := range []string{scanner.IncompleteFileGovernedSuffix, scanner.UnscannedEncodingSuffix} {
+		if reason == suffix || strings.HasSuffix(reason, "; "+suffix) {
+			head := strings.TrimSuffix(reason, suffix)
+			head = strings.TrimSuffix(head, "; ")
+			if head == "" {
+				return note + "; " + suffix
+			}
+			return head + "; " + note + "; " + suffix
+		}
+	}
+	return reason + "; " + note
+}
+
 // withScanFailure says when the scan itself also failed. A failed scan refuses
 // the request on its own, so a reason naming only a finding would leave the
 // reader to fix that and be refused again.
@@ -2165,11 +2187,7 @@ func (r BodyScanResult) withScanFailure(reason string) string {
 	if r.ScanError == "" || strings.Contains(reason, r.ScanError) {
 		return reason
 	}
-	failure := "request body scan failed: " + r.ScanError
-	if reason == "" {
-		return failure
-	}
-	return reason + "; " + failure
+	return appendReasonNote(reason, "request body scan failed: "+r.ScanError)
 }
 
 func bodyEntropyReason(result BodyScanResult) string {

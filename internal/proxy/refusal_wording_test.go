@@ -146,6 +146,13 @@ func TestRefusalNamesWhatStoppedIt(t *testing.T) {
 				if !strings.Contains(refusal, tt.want) || slices.ContainsFunc(tt.wantNot, func(s string) bool { return strings.Contains(refusal, s) }) {
 					t.Errorf("refusal names the wrong finding: %s", refusal)
 				}
+				suffix := scanner.IncompleteFileGovernedSuffix
+				if tt.name == "unread file" && !strings.Contains(refusal, suffix) {
+					t.Errorf("unread refusal dropped its clause: %s", refusal)
+				}
+				if strings.Contains(refusal, suffix) && strings.LastIndex(refusal, "warning only:") > strings.LastIndex(refusal, suffix) {
+					t.Errorf("warning follows the unread clause: %s", refusal)
+				}
 			})
 		}
 	}
@@ -169,10 +176,12 @@ func TestRefusalWordingHelpers(t *testing.T) {
 		}
 	}
 	failed := BodyScanResult{ScanError: "limit reached"}
+	unread := "RAR upload not fully read; " + scanner.IncompleteFileGovernedSuffix
 	for reason, want := range map[string]string{
 		"":        "request body scan failed: limit reached",
 		"found X": "found X; request body scan failed: limit reached",
 		"request body scan failed: limit reached": "request body scan failed: limit reached",
+		unread: "RAR upload not fully read; request body scan failed: limit reached; " + scanner.IncompleteFileGovernedSuffix,
 	} {
 		if got := failed.withScanFailure(reason); got != want {
 			t.Errorf("withScanFailure(%q) = %q, want %q", reason, got, want)
@@ -180,5 +189,23 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	}
 	if got := (BodyScanResult{}).withScanFailure("found X"); got != "found X" {
 		t.Errorf("finished scan changed the reason: %q", got)
+	}
+	noted := appendReasonNote(unread, "warning only: "+refusalNote)
+	if !scanner.IsUnreadBodyReason(noted) {
+		t.Errorf("warning hid the unread upload: %s", noted)
+	}
+	guidance, ok := scanner.GuidanceForResult(scanner.ScannerBodyDLP, noted)
+	if !ok || !strings.Contains(guidance.AgentReason, "could not be fully read") {
+		t.Errorf("unread guidance = %+v ok=%v", guidance, ok)
+	}
+	limitReason := bodySecretPrefix + scanner.UninspectableJSONNumberPattern + "; warning only: " + refusalNote
+	limitGuidance, ok := scanner.GuidanceForResult(scanner.ScannerBodyDLP, limitReason)
+	if !ok || !limitGuidance.Immutable || !strings.Contains(limitGuidance.AgentReason, "JSON") {
+		t.Errorf("inspection-limit guidance = %+v ok=%v", limitGuidance, ok)
+	}
+	reverseLimit := "DLP: " + scanner.UninspectableJSONNumberPattern + "; warning only: " + refusalNote
+	reverseGuidance, ok := scanner.GuidanceForResult(scanner.ScannerDLP, reverseLimit)
+	if !ok || !reverseGuidance.Immutable {
+		t.Errorf("reverse inspection-limit guidance = %+v ok=%v", reverseGuidance, ok)
 	}
 }
