@@ -81,6 +81,17 @@ func (c *Config) InactiveLanguageRules() []string {
 	return slices.Clone(c.inactiveLanguageRules)
 }
 
+// CopyLanguageRuleStateFrom keeps the record of shipped wording rules that
+// are present but not running. A profile merge round-trips through YAML,
+// which cannot see that unexported record.
+func (c *Config) CopyLanguageRuleStateFrom(src *Config) {
+	if src == nil {
+		c.inactiveLanguageRules = nil
+		return
+	}
+	c.inactiveLanguageRules = slices.Clone(src.inactiveLanguageRules)
+}
+
 const (
 	builtInLanguageRemovalNotice = "Pipelock's built-in prompt-injection wording rules are on because prompt_injection_detection asks for them. They match known phrases and don't stop prompt injection in general. The next feature release removes them. To keep a phrase, add it as your own rule under response_scanning.patterns, with a name of your own."
 	languageIndependentControls  = "DLP and destination controls still apply to traffic leaving the machine through Pipelock; tool policy, drift, contracts, action limits and the kill switch remain active where configured."
