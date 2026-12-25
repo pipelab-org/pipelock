@@ -201,10 +201,9 @@ func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func()
 	return discoverEvidenceLocationsReusing(root, false, beforeRootOpen, afterRootOpen, modes...)
 }
 
-// heldShardCheck returns the shards a format check held on this directory
-// already read, or nil when it holds none. Pass the identity of the directory
-// that was opened for listing: the check covers files directly in that one
-// directory, not a folder below it or one that took its path.
+// heldShardCheck returns a predicate for shard names when this process holds
+// an admitted writer lock, or nil otherwise. Pass the identity of the listed
+// directory so the check applies only to shards directly in that directory.
 //
 // Ceremony logs and receipt-group files are not shards, so whoever lists them
 // still probes them.

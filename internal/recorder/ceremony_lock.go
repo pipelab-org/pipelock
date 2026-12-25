@@ -24,15 +24,15 @@ func legacyEvidenceFormatError(path string) error {
 	return &fs.PathError{Op: "check evidence format", Path: path, Err: evidencename.UnsupportedReceiptProfile(true)}
 }
 
-// checkedEvidenceDirs counts, per evidence directory, the writer locks this
-// process holds on a directory whose format it checked under such a lock.
+// checkedEvidenceDirs tracks this process's admitted writer locks by handle
+// and directory identity.
 //
-// Switching a directory to another receipt format needs the exclusive form of
-// that lock, so while a shared one is held continuously no writer can change
-// the answer, and repeating the check would only reopen every retained log.
-// Entries added by something that ignores the lock are outside this check,
-// exactly as they are once a start has finished; offline verification reads
-// every file and still refuses them.
+// A format switch requires the exclusive lock. While a shared lock is held
+// continuously, any shard a cooperating writer adds uses the legacy format.
+// Later admissions check every name and probe non-shard candidates again.
+// Reusing the shard check does not detect out-of-band changes to shard content,
+// including content added under a legacy shard name. Offline verification
+// probes those shards.
 var checkedEvidenceDirs struct {
 	sync.Mutex
 	held map[*os.File]os.FileInfo
