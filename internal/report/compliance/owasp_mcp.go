@@ -27,11 +27,12 @@ func OWASPMCPTop10() Framework {
 				Evidence: "Agent profiles, session profiling, and tool policy rules constrain privilege expansion.",
 			},
 			{
-				ID:       "MCP03",
-				Name:     "Tool Poisoning",
-				Status:   StatusCovered,
-				Features: []string{featureMCPToolScanning, featureMCPToolProvenance, featureBehavioralBaseline},
-				Evidence: "Tool scanning detects poisoned descriptions, provenance verifies signatures, baseline detects drift.",
+				ID:         "MCP03",
+				Name:       "Tool Poisoning",
+				Status:     StatusPartial,
+				Features:   []string{featureMCPToolScanning, featureMCPToolProvenance, featureBehavioralBaseline},
+				Evidence:   "Tool scanning detects changed definitions and lookalike names, provenance verifies signatures, baseline detects drift.",
+				Limitation: "A description that was poisoned from the start is not detected in general; the built-in wording rules are optional and off by default.",
 			},
 			{
 				ID:       "MCP04",

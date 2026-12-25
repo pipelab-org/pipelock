@@ -98,7 +98,7 @@ That rule runs with `response_scanning` even when `prompt_injection_detection` i
 
 `kind: prompt_injection` returns HTTP 400 with `kind_disabled` when no wording rule is on. The message starts with "No prompt-injection wording rules are on". `kind: tool_call` still runs. Its `assessment.status` is `off`.
 
-Signed action receipts say when no wording rule was on: the recorded reason ends with `prompt_injection_detection: wording disabled`. That's the default now, so tools that compare the reason text exactly need to allow for it.
+Signed action receipts keep the same reason text by default. The reason ends with `prompt_injection_detection: wording disabled` only when the config sets `enabled: false`, and with `wording warn-only` when it sets `action: warn`. A receipt with no such note doesn't show that a wording rule read the text. The policy hash on the receipt identifies the config that was running.
 
 The canonical policy hash changes, because the effective wording policy changed. Refresh anything that pins the old hash before you republish fleet policy.
 

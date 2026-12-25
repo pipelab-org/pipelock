@@ -120,6 +120,7 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 // No wording rule runs by default, so nothing about injected text is "covered".
 func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
 	partial := map[string]bool{
+		frameworkOWASPMCPTop10 + "/MCP03":       true,
 		frameworkOWASPMCPTop10 + "/MCP06":       true,
 		frameworkOWASPMCPTop10 + "/MCP10":       true,
 		frameworkOWASPAgenticTop10 + "/ASI01":   true,

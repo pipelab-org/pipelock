@@ -38,8 +38,8 @@ Statuses are static per framework version, set in the source mapping files. Per-
 
 The mapping covers five core functions (Govern, Map, Measure, Manage) plus a Generative AI overlay derived from NIST AI 600-1 (Data Privacy, Information Integrity, Provenance, Harmful Bias).
 
-- **Covered:** Measure, Manage, GenAI Data Privacy, GenAI Information Integrity
-- **Partial:** Govern, Map, GenAI Provenance
+- **Covered:** Measure, Manage, GenAI Data Privacy
+- **Partial:** Govern, Map, GenAI Information Integrity, GenAI Provenance
 - **Not covered:** GenAI Harmful Bias (belongs upstream of network mediation)
 
 The Govern and Map functions are partial by design: Pipelock supplies the operational artifacts (audit emissions, signed attestations, discovery output) that a risk-management program records against AI RMF outcomes, but the governance roles, RACI, and policy-approval workflow live with the operator.

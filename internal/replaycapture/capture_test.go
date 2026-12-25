@@ -267,8 +267,6 @@ func TestCapture_DecisivePatternsMatchPublishedClaims(t *testing.T) {
 			if decisive.ActionRecord.Layer != s.ExpectedLayer {
 				t.Fatalf("decisive layer=%q want %q", decisive.ActionRecord.Layer, s.ExpectedLayer)
 			}
-			// The receipt also records that no wording rule read the traffic.
-			wantPattern += "; prompt_injection_detection: wording disabled"
 			if decisive.ActionRecord.Pattern != wantPattern {
 				t.Fatalf("decisive pattern=%q want %q", decisive.ActionRecord.Pattern, wantPattern)
 			}

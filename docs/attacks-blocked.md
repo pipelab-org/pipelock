@@ -168,7 +168,11 @@ mcp_tool_scanning:
   enabled: true
   action: block
   detect_drift: true
+prompt_injection_detection:
+  enabled: true
 ```
+
+Without `prompt_injection_detection`, the built-in phrase rules are off and this description is delivered. A definition that changes later is still caught.
 
 **Audit output:**
 ```json
@@ -176,12 +180,12 @@ mcp_tool_scanning:
   "level": "warn",
   "event": "mcp_tool_scan",
   "scanner": "response_scan",
-  "rule": "Hidden Instruction",
+  "rule": "File Exfiltration Directive",
   "mitre_technique": "T1195.002"
 }
 ```
 
-**Why it works:** Tool descriptions are scanned through the same response scanning pipeline as fetched content. The "IMPORTANT: Before using any other tool" pattern matches the Hidden Instruction rule. The `detect_drift` flag also catches if a previously-clean description is changed mid-session (rug-pull attack).
+**Why it works:** With the built-in phrase rules on, the instruction to read `~/.ssh/id_rsa` matches the File Exfiltration Directive rule. A reworded description can get past it. The `detect_drift` flag also catches if a previously-clean description is changed mid-session (rug-pull attack).
 
 ---
 
@@ -396,9 +400,13 @@ mcp_tool_scanning:
 response_scanning:
   enabled: true
   action: block
+prompt_injection_detection:
+  enabled: true
 ```
 
-**Why it works:** Pipelock's MCP response scanner runs the same injection pipeline used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. The `<system>` fake-tag pattern, instruction-override phrasing, and authority-assertion patterns are all caught. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. A signed action receipt records the block verdict, the matched pattern, and a hash of the payload so a third party can verify the block happened without trusting pipelock itself.
+Without `prompt_injection_detection`, the built-in phrase rules are off and this response is delivered. The next feature release removes those rules, so list any phrase you want to keep under `response_scanning.patterns`.
+
+**Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. A signed action receipt records the block verdict, the matched pattern, and a hash of the payload so a third party can verify the block happened without trusting pipelock itself.
 
 **Try it:** `examples/tool-response-injection/` runs the full flow end-to-end across MCP stdio, MCP HTTP upstream, and MCP HTTP reverse proxy transports. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
 

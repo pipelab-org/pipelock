@@ -1396,8 +1396,6 @@ func runInterceptJWTSessionCookie(t *testing.T, action string, wantStatus int, w
 	t.Cleanup(upstream.Close)
 
 	cache, pool, cfg, _, _, m := testInterceptSetup(t)
-	// Keeps the receipt reason free of the wording-disabled note.
-	configtest.EnableBuiltInLanguageRules(cfg)
 	cfg.Mode = config.ModeStrict
 	cfg.RequestBodyScanning.Enabled = true
 	cfg.RequestBodyScanning.ScanHeaders = true
@@ -1482,8 +1480,6 @@ func runFetchJWTSessionCookie(t *testing.T, action string, wantStatus int, wantU
 
 	rph := newReceiptProxyHelper(t)
 	h := setupFetchProxyWithReceipts(t, rph, func(cfg *config.Config) {
-		// Keeps the receipt reason free of the wording-disabled note.
-		configtest.EnableBuiltInLanguageRules(cfg)
 		cfg.Mode = config.ModeStrict
 		cfg.APIAllowlist = []string{"127.0.0.1"}
 		cfg.RequestBodyScanning.Enabled = true

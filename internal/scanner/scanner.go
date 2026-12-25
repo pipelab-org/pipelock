@@ -5117,7 +5117,7 @@ func (s *Scanner) emitDLPWarns(ctx context.Context, matches []WarnMatch) {
 		return
 	}
 	if wc := DLPWarnContextFromCtx(ctx); wc.PromptInjectionMode == "" {
-		wc.PromptInjectionMode = s.PromptInjectionMode()
+		wc.PromptInjectionMode = s.OperatorLanguageMode()
 		ctx = WithDLPWarnContext(ctx, wc)
 	}
 	for _, m := range matches {

@@ -6,7 +6,9 @@ package receipt
 import "github.com/luckyPipewrench/pipelock/internal/config"
 
 // WithPromptInjectionMode binds runtime wording policy to the existing signed
-// pattern field. It adds no signed member or schema version. First snapshot
+// pattern field. Pass OperatorLanguageMode, so only a config that turns wording
+// rules off or caps them at warn adds a note and the default leaves the reason
+// as it was. It adds no signed member or schema version. First snapshot
 // wins, just as PolicyHash does, so a reload cannot relabel an earlier decision.
 func WithPromptInjectionMode(opts EmitOpts, mode string) EmitOpts {
 	if opts.promptInjectionModeSet {
