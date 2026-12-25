@@ -25,10 +25,12 @@ const maxHeldSSEBytes = transport.MaxLineSize
 // heldSSEEvent is a scanned event not yet delivered to the client.
 type heldSSEEvent struct {
 	deliver func() error
-	// end is the holdback's text count just after this event.
+	// end is the holdback's aggregate text count just after this event.
 	end int
-	// size is the event's payload and metadata in bytes.
+	// size is the event's payload and non-persisted metadata in bytes.
 	size int
+	// id is the event's persisted SSE id, counted once per contiguous run in held.
+	id string
 	// queued is the holdback's waiting time when this event was held.
 	queued time.Duration
 }
@@ -106,16 +108,22 @@ func (h *sseHoldback) next() (event []byte, readErr, deliverErr error) {
 }
 
 // add holds a scanned event and delivers the events that its text pushed out
-// of the rolling tails. text is the fewest bytes the event adds to any of them,
-// and size is what holding it costs. Every event counts for at least one byte
+// of the aggregate 4 KiB holdback window. text is the aggregate event text
+// count (per-field JSON tails advance per path and are bounded by the same
+// aggregate window), size is the event's payload and non-persisted metadata
+// bytes, and id is the persisted SSE event ID (counted once per contiguous run
+// of held events sharing the same ID). Every event counts for at least one byte
 // of text, which bounds how many are held.
-func (h *sseHoldback) add(text, size int, deliver func() error) error {
+func (h *sseHoldback) add(text, size int, id string, deliver func() error) error {
 	if !h.block {
 		return deliver()
 	}
 	h.text += max(text, 1)
 	h.bytes += size
-	h.held = append(h.held, heldSSEEvent{deliver: deliver, end: h.text, size: size, queued: h.waited})
+	if id != "" && (len(h.held) == 0 || h.held[len(h.held)-1].id != id) {
+		h.bytes += len(id)
+	}
+	h.held = append(h.held, heldSSEEvent{deliver: deliver, end: h.text, size: size, id: id, queued: h.waited})
 	return h.release(func(ev heldSSEEvent) bool {
 		return h.text-ev.end >= rollingTailSize || h.bytes > maxHeldSSEBytes
 	})
@@ -137,6 +145,9 @@ func (h *sseHoldback) release(due func(heldSSEEvent) bool) error {
 		h.held[0] = heldSSEEvent{}
 		h.held = h.held[1:]
 		h.bytes -= ev.size
+		if ev.id != "" && (len(h.held) == 0 || h.held[0].id != ev.id) {
+			h.bytes -= len(ev.id)
+		}
 		if err := ev.deliver(); err != nil {
 			return err
 		}

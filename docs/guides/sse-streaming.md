@@ -92,9 +92,10 @@ wait at each such step.
 
 To deliver every event at once, set `action: warn`. Findings from the
 configured patterns are then logged instead of stopping the stream. The same
-holdback applies to A2A streams when the effective response action is block.
-A2A policy is set by `a2a_scanning.action`, and the HTTP proxy can apply a
-stricter response policy.
+holdback applies to A2A streams on the forward and TLS-intercepted HTTP proxy
+when the effective response action is block (`a2a_scanning.action`, or a
+stricter HTTP response policy). The reverse proxy uses the generic SSE scanner
+and `response_scanning.sse_streaming.action`.
 
 ## Transport coverage
 
@@ -117,7 +118,10 @@ WebSocket frames and stdio messages do not use this SSE holdback.
   delivered after 2 seconds of total upstream wait across one or more reads,
   or after about 4 KiB of later event text. Providers that wrap
   every token in a large JSON event reach 4 KiB after a few dozen tokens, so
-  the start of a long value can be delivered. Warn mode holds nothing back.
+  the start of a long value can be delivered. Similarly, per-field JSON
+  scanning tracks each JSON path separately, so unrelated text in other fields
+  can age an earlier event past the 4 KiB aggregate holdback window before a
+  later event completes a match on that field. Warn mode holds nothing back.
 - **Cross-event detection is bounded by a fixed-size rolling tail.** Fragments
   of a split payload are joined only while they fall within the tail window;
   payloads separated by more intervening bytes than the tail holds are not

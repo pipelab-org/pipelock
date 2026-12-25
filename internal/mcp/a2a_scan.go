@@ -1827,9 +1827,11 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		if marker := tails.marker(ErrA2AStreamFinding); marker != nil {
 			warnedFinding = errors.Join(warnedFinding, marker)
 		}
-		// Every tail grows by at least the extracted text.
+		// Aggregate rolling tails advance by at least the extracted text;
+		// per-field JSON tails advance per path and share the documented 4 KiB
+		// aggregate holdback window.
 		finding, id, eventType, retry := warnedFinding, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()
-		if err := holdback.add(len(currentText), len(event)+len(id)+len(eventType)+len(retry), func() error {
+		if err := holdback.add(len(currentText), len(event)+len(eventType)+len(retry), id, func() error {
 			return opts.Warning.deliverWarnedEvent(finding, func() (bool, error) {
 				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
 					return false, fmt.Errorf("a2a stream write: %w", err)

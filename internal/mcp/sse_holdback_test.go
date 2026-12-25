@@ -177,7 +177,7 @@ func TestSSEHoldback_ScanTimeDoesNotReleaseEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		h := newSSEHoldback(t.Context(), transport.NewSSEReader(strings.NewReader(sseEvents("second"))), true)
 		delivered := 0
-		if err := h.add(1, 1, func() error { delivered++; return nil }); err != nil {
+		if err := h.add(1, 1, "", func() error { delivered++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		// The next event has already arrived, but the scan before it was slow.
@@ -374,7 +374,7 @@ func TestSSEHoldback_HeldBytesAreBounded(t *testing.T) {
 	const size = maxHeldSSEBytes/2 + 1
 	delivered := 0
 	for i := range 4 {
-		if err := h.add(1, size, func() error { delivered++; return nil }); err != nil {
+		if err := h.add(1, size, "", func() error { delivered++; return nil }); err != nil {
 			t.Fatal(err)
 		}
 		if h.bytes > maxHeldSSEBytes || delivered != i {
@@ -382,6 +382,24 @@ func TestSSEHoldback_HeldBytesAreBounded(t *testing.T) {
 		}
 	}
 	if err := h.releaseAll(); err != nil || delivered != 4 || h.bytes != 0 {
+		t.Fatalf("err=%v delivered=%d held=%d", err, delivered, h.bytes)
+	}
+}
+
+func TestSSEHoldback_PersistedIDCountedOncePerRun(t *testing.T) {
+	h := newSSEHoldback(t.Context(), nil, true)
+	id := strings.Repeat("x", maxHeldSSEBytes/2)
+	delivered := 0
+	for range 3 {
+		if err := h.add(1, 10, id, func() error { delivered++; return nil }); err != nil {
+			t.Fatal(err)
+		}
+	}
+	wantBytes := len(id) + 30
+	if delivered != 0 || h.bytes != wantBytes {
+		t.Fatalf("delivered=%d held=%d, want 0 and %d", delivered, h.bytes, wantBytes)
+	}
+	if err := h.releaseAll(); err != nil || delivered != 3 || h.bytes != 0 {
 		t.Fatalf("err=%v delivered=%d held=%d", err, delivered, h.bytes)
 	}
 }

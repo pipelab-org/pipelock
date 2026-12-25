@@ -693,10 +693,11 @@ func ScanGenericSSEStreamWithOptions(
 		if marker := tails.marker(ErrSSEStreamFinding); marker != nil {
 			warnedFinding = errors.Join(warnedFinding, marker)
 		}
-		// The DLP tail grows by the rolling text and the payload tail by the
-		// data alone; the injection tails grow by at least as much.
+		// Aggregate rolling tails advance by at least eventTailBytes; per-field
+		// JSON tails advance per path and share the documented 4 KiB aggregate
+		// holdback window.
 		finding, id, eventType, retry := warnedFinding, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()
-		if err := holdback.add(eventTailBytes, len(event)+len(id)+len(eventType)+len(retry), func() error {
+		if err := holdback.add(eventTailBytes, len(event)+len(eventType)+len(retry), id, func() error {
 			return opts.deliverWarnedEvent(finding, func() (bool, error) {
 				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
 					return false, fmt.Errorf("sse stream write: %w", err)
