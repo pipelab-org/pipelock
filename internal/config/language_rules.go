@@ -64,9 +64,7 @@ func splitShippedLanguageRules(patterns []ResponseScanPattern) (operator, shippe
 
 // applyLanguageRuleChoice makes response_scanning.patterns match the config's
 // choice: the built-in rules join it when the config asks for them, and
-// otherwise copies written by an earlier release or preset are left out. A
-// follower's left-out copies return when a fleet bundle asks for the rules, so
-// preset rules that aren't in the built-in list aren't lost.
+// otherwise copies written by an earlier release or preset are left out.
 func (c *Config) applyLanguageRuleChoice() {
 	if !c.BuiltInLanguageRulesRequested() {
 		var inactive []ResponseScanPattern
@@ -81,27 +79,7 @@ func (c *Config) applyLanguageRuleChoice() {
 			BuiltInLanguageRules(),
 		)
 	}
-	c.ResponseScanning.Patterns = addMissingLanguageRules(c.ResponseScanning.Patterns, currentLanguageRules(c.inactiveLanguageRules))
 	c.inactiveLanguageRules = nil
-}
-
-// currentLanguageRules returns rules with each old copy of a built-in rule
-// replaced by the current one. Rules only a preset listed stay as they are.
-func currentLanguageRules(rules []ResponseScanPattern) []ResponseScanPattern {
-	if len(rules) == 0 {
-		return nil
-	}
-	builtIn := make(map[string]ResponseScanPattern)
-	for _, p := range BuiltInLanguageRules() {
-		builtIn[p.Name] = p
-	}
-	current := cloneResponseScanPatterns(rules)
-	for i, p := range current {
-		if b, ok := builtIn[p.Name]; ok {
-			current[i] = b
-		}
-	}
-	return current
 }
 
 // addMissingLanguageRules appends the extra rules whose names aren't in rules.

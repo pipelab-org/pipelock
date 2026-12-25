@@ -107,12 +107,9 @@ func PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg *Config, bundleYAML
 	if err := preserveConductorBundleResponseScanning(newCfg, oldCfg, sections["response_scanning"], rawBundleCfg.ResponseScanning.Patterns); err != nil {
 		return err
 	}
-	// A bundle that says nothing about wording detection keeps the follower's
-	// choice, so it can't turn off built-in rules the follower asked for or
-	// turn on ones it didn't.
-	if !sections["prompt_injection_detection"] {
-		newCfg.PromptInjectionDetection = clonePromptInjectionDetection(oldCfg.PromptInjectionDetection)
-	}
+	// Wording detection is the follower's choice: a signed bundle can't carry
+	// this section.
+	newCfg.PromptInjectionDetection = clonePromptInjectionDetection(oldCfg.PromptInjectionDetection)
 	newCfg.inactiveLanguageRules = cloneResponseScanPatterns(oldCfg.inactiveLanguageRules)
 	newCfg.applyLanguageRuleChoice()
 	newCfg.MCPInputScanning = oldCfg.MCPInputScanning

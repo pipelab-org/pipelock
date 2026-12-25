@@ -343,6 +343,13 @@ func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 	wording := opts.Scanner.PromptInjectionMode()
 	if wording == config.ActionAllow {
 		wording = "off"
+		toolCfg := opts.ToolCfg
+		if toolCfg == nil && opts.ToolCfgFn != nil {
+			toolCfg = opts.ToolCfgFn()
+		}
+		if mode := opts.Scanner.OperatorLanguageMode(); toolCfg != nil && len(toolCfg.ExtraPoison) > 0 && mode != config.ActionAllow {
+			wording = mode + " (tool definitions only)"
+		}
 	}
 	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)
 }
@@ -733,7 +740,11 @@ Examples:
 			announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
 			wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
 			if cfg.PromptInjectionNotice() == "" && sc.PromptInjectionMode() == config.ActionAllow {
-				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanNoWordingRules)
+				if cfg.MCPToolScanning.Enabled && len(bundleResult.ToolPoison) > 0 {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanToolWordingOnly)
+				} else {
+					_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanNoWordingRules)
+				}
 			}
 
 			// A nil toolCfg tells ScanStreamResult the operator explicitly
@@ -785,6 +796,9 @@ Examples:
 
 // mcpScanNoWordingRules keeps a clean text verdict from implying a phrase check.
 const mcpScanNoWordingRules = "pipelock: no wording rule is on, so prompt-injection phrases weren't checked"
+
+// mcpScanToolWordingOnly covers an installed bundle with only tool rules.
+const mcpScanToolWordingOnly = "pipelock: only tool definitions are checked for phrases, by rules from installed bundles; no wording rule reads other text"
 
 const mcpRequestAuditModeWarning = "pipelock: some configured MCP request block and ask actions are observed; other checks, floors, limits, redirect, defer and responses still apply"
 

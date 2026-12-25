@@ -239,7 +239,7 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevInfo,
 				Category: CategoryPhraseCheck,
-				Message:  "No wording rule is on, so ordinary web pages aren't checked for prompt-injection phrases. Other configured checks still run. This doesn't change the score.",
+				Message:  "This config has no wording rule on, so ordinary web pages aren't checked for prompt-injection phrases unless an installed bundle adds a rule. Other configured checks still run. This doesn't change the score.",
 			})
 		}
 	} else {

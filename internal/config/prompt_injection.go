@@ -113,6 +113,9 @@ func (c *Config) PromptInjectionNotice() string {
 		if n := len(c.ResponseScanning.Patterns); n > 0 {
 			notice += fmt.Sprintf(" That includes %d rule(s) of your own under response_scanning.patterns; remove prompt_injection_detection to run them without the built-in rules.", n)
 		}
+		if n := len(c.InactiveLanguageRules()); n > 0 {
+			notice += fmt.Sprintf(" %d more listed there are copies an earlier Pipelock release or preset wrote. They don't run either, and you can delete them.", n)
+		}
 		return notice + " " + languageIndependentControls
 	}
 	if n := len(c.InactiveLanguageRules()); n > 0 {

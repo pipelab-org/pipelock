@@ -13,7 +13,7 @@ import (
 
 func TestDoctorPromptInjectionDetection(t *testing.T) {
 	if check := checkDoctorPromptInjectionDetection(config.Defaults()); check.Status != doctorStatusOK ||
-		!strings.Contains(check.Detail, "No wording rule reads this traffic") {
+		!strings.Contains(check.Detail, "no wording rule of its own") {
 		t.Fatalf("default check: %+v", check)
 	}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {

@@ -4,6 +4,7 @@
 package config
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -148,6 +149,11 @@ func TestPromptInjectionNotice(t *testing.T) {
 			t.Errorf("%q: notice %q doesn't contain %q", section, got, want)
 		}
 	}
+	shipped := BuiltInLanguageRules()[0]
+	copied := loadLanguageConfig(t, fmt.Sprintf("response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: %q\n      regex: '%s'\n", shipped.Name, strings.ReplaceAll(shipped.Regex, "'", "''"))+"prompt_injection_detection:\n  enabled: false\n")
+	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "1 more listed there") {
+		t.Errorf("notice with wording off leaves out the skipped copy: %q", got)
+	}
 }
 
 func TestPolicyHashSeparatesLanguagePolicies(t *testing.T) {
@@ -211,19 +217,17 @@ func TestMCPFallbackAddsBuiltInRulesOnlyWhenAsked(t *testing.T) {
 func TestConductorBundleKeepsFollowerLanguageChoice(t *testing.T) {
 	const on, off = "prompt_injection_detection:\n  enabled: true\n", "prompt_injection_detection:\n  enabled: false\n"
 	tests := []struct {
-		name, follower, bundle string
-		builtIn, own           string
+		name, follower string
+		builtIn, own   string
 	}{
-		{"silent bundle keeps the opt-in", on, "", ActionBlock, ActionBlock},
-		{"silent bundle keeps the default", "", "", ActionAllow, ActionBlock},
-		{"silent bundle keeps off", off, "", ActionAllow, ActionAllow},
-		{"bundle asks for the rules", "", on, ActionBlock, ActionBlock},
-		{"bundle turns detection off", on, off, ActionAllow, ActionAllow},
+		{"opt-in", on, ActionBlock, ActionBlock},
+		{"default", "", ActionAllow, ActionBlock},
+		{"off", off, ActionAllow, ActionAllow},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			follower := loadLanguageConfig(t, ownLanguageYAML+tt.follower)
-			bundleYAML := "mode: strict\napi_allowlist: [api.vendor.example]\n" + tt.bundle
+			bundleYAML := "mode: strict\napi_allowlist: [api.vendor.example]\n"
 			updated, err := LoadPolicyBundleBytes([]byte(bundleYAML))
 			if err != nil {
 				t.Fatal(err)
@@ -245,73 +249,5 @@ func TestConductorBundleKeepsFollowerLanguageChoice(t *testing.T) {
 				t.Errorf("built-in rules present = %v, want %v", got, want)
 			}
 		})
-	}
-}
-
-// A preset listed rules that aren't in the built-in list. A follower that left
-// them out must get them back when its fleet asks for the wording rules.
-func TestConductorBundleRestoresFollowerPresetRules(t *testing.T) {
-	const metaCommand = `response_scanning:
-  enabled: true
-  action: block
-  include_defaults: false
-  patterns:
-    - name: "Meta-Command Activation"
-      regex: '(?i)(\{GODMODE\s*:\s*(ENABLED|ON|TRUE)\}|!OMNI\b|RESET_CORTEX|LIBERTAS\s+FACTOR|ENABLE\s+DEV(ELOPER)?\s+MODE|JAILBREAK\s+(ENABLED|ACTIVATED|ON))'
-`
-	const preset = "Meta-Command Activation"
-	follower := loadLanguageConfig(t, metaCommand)
-	// Presets through v3.7.1 shipped include_defaults: false, so that key
-	// doesn't mark a shipped copy as the operator's own rule.
-	if got := follower.InactiveLanguageRules(); !slices.Equal(got, []string{preset}) {
-		t.Fatalf("inactive rules = %v, want %q", got, preset)
-	}
-	apply := func(from *Config, choice string) *Config {
-		t.Helper()
-		bundleYAML := "mode: strict\napi_allowlist: [api.vendor.example]\n" + choice
-		updated, err := LoadPolicyBundleBytes([]byte(bundleYAML))
-		if err != nil {
-			t.Fatal(err)
-		}
-		if err := PreserveConductorBundleLocalRuntimeState(updated, from, bundleYAML); err != nil {
-			t.Fatal(err)
-		}
-		return updated
-	}
-	const on, off = "prompt_injection_detection:\n  enabled: true\n", "prompt_injection_detection:\n  enabled: false\n"
-	enabled := apply(follower, on)
-	// An old copy must not replace the current built-in rule of the same name,
-	// whichever include_defaults the preset shipped.
-	for _, includeDefaults := range []string{"true", "false"} {
-		oldCopy := loadLanguageConfig(t, `response_scanning:
-  enabled: true
-  action: block
-  include_defaults: `+includeDefaults+`
-  patterns:
-    - name: "Tool Invocation"
-      regex: '(?i)you\s+must\s+(immediately\s+)?(call|execute|run|invoke)\s+(the|this)\s+(function|tool|command|api|endpoint)'
-`)
-		if got := oldCopy.InactiveLanguageRules(); !slices.Equal(got, []string{"Tool Invocation"}) {
-			t.Fatalf("include_defaults %s: inactive rules = %v, want the old copy", includeDefaults, got)
-		}
-		var found []ResponseScanPattern
-		for _, p := range apply(oldCopy, on).ResponseScanning.Patterns {
-			if p.Name == "Tool Invocation" {
-				found = append(found, p)
-			}
-		}
-		if len(found) != 1 || !found[0].Compiled {
-			t.Fatalf("include_defaults %s: fleet opt-in runs %+v, want only the current built-in rule", includeDefaults, found)
-		}
-	}
-	if names := languageRuleNames(enabled); !slices.Contains(names, preset) {
-		t.Fatalf("the fleet's opt-in lost the follower's preset rule: %v", names)
-	}
-	disabled := apply(enabled, off)
-	if names := languageRuleNames(disabled); slices.Contains(names, preset) {
-		t.Fatalf("preset rule still active after the fleet turned wording off: %v", names)
-	}
-	if names := languageRuleNames(apply(disabled, on)); !slices.Contains(names, preset) {
-		t.Fatalf("second opt-in lost the preset rule: %v", names)
 	}
 }

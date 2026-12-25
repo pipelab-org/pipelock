@@ -99,8 +99,8 @@ func TestResponseInspectionDoesNotDependOnLanguageRules(t *testing.T) {
 }
 
 // Text encoded past the decoding limit can hide a secret from every check, so
-// sending it is refused whether or not a wording rule is on. Received text is
-// never refused for it, and enabled: false skips the walk as it always has.
+// sending it is refused whatever the wording setting says. Received text is
+// never refused for it.
 func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
 	encode := func(layers int) string {
 		text := "ordinary neutral text"
@@ -113,13 +113,12 @@ func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
 	disabled := config.Defaults()
 	disabled.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
 	for _, tt := range []struct {
-		name    string
-		cfg     *config.Config
-		refused bool
+		name string
+		cfg  *config.Config
 	}{
-		{"defaults", config.Defaults(), true},
-		{"built-in", configtest.Defaults(), true},
-		{"off", disabled, false},
+		{"defaults", config.Defaults()},
+		{"built-in", configtest.Defaults()},
+		{"off", disabled},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			s := languageTestScanner(t, tt.cfg, false)
@@ -128,8 +127,8 @@ func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
 				"text":  func(text string) ResponseScanResult { return s.ScanResponseOutbound(t.Context(), text) },
 				"field": func(text string) ResponseScanResult { return s.ScanRequestFieldForInjection(t.Context(), text) },
 			} {
-				if got := scan(deep); got.Failed() != tt.refused || got.Clean == tt.refused {
-					t.Errorf("%s past the limit: %+v, want refused %v", label, got, tt.refused)
+				if got := scan(deep); !got.Failed() || got.Clean {
+					t.Errorf("%s past the limit: %+v, want refused", label, got)
 				}
 				if got := scan(shallow); got.Failed() || !got.Clean {
 					t.Errorf("%s within the limit: %+v", label, got)

@@ -425,7 +425,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		report.Remediation = mcpExplainRemediationFor(report.Patterns, serverName)
 		for _, pattern := range report.Patterns {
 			if config.IsCoreResponsePatternName(pattern) {
-				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
+				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release. If you wrote a rule with this name under response_scanning.patterns, rename it and it can be suppressed.")
 			}
 		}
 	}

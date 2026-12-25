@@ -12,10 +12,10 @@ import (
 func checkDoctorPromptInjectionDetection(cfg *config.Config) doctorReportCheck {
 	check := doctorReportCheck{
 		Name: "prompt_injection_detection", Surface: doctorSurfaceConfig, Status: doctorStatusOK,
-		Detail: "Built-in prompt-injection wording rules are off, which is the default. No wording rule reads this traffic.",
+		Detail: "Built-in prompt-injection wording rules are off, which is the default. This config has no wording rule of its own. Rules from other publishers' bundles still run and aren't counted here.",
 	}
 	if cfg.PromptInjectionMode() != config.ActionAllow {
-		check.Detail = fmt.Sprintf("Built-in prompt-injection wording rules are off, which is the default. Your %d own rule(s) under response_scanning.patterns still run.", len(cfg.ResponseScanning.Patterns))
+		check.Detail = fmt.Sprintf("Built-in prompt-injection wording rules are off, which is the default. Your %d own rule(s) under response_scanning.patterns still run, and so do rules from other publishers' bundles.", len(cfg.ResponseScanning.Patterns))
 	}
 	if notice := cfg.PromptInjectionNotice(); notice != "" {
 		check.Status = doctorStatusWarn

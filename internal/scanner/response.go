@@ -520,8 +520,8 @@ func (s *Scanner) scanResponseWithSuppressMemo(ctx context.Context, content, sup
 	result := s.scanResponseMatchesWithOptions(ctx, content, suppressTarget, suppress, responseScanOptions{forceEncodedDecode: forceEncodedDecode, screen: screen}, memo)
 	// The walk also enforces the outbound decoding limit, which stops text
 	// encoded deeper than any check here can read, a secret included. It must
-	// not depend on having a wording rule, so only enabled: false skips it.
-	walk := s.PromptInjectionMode() != config.ActionAllow || outbound && s.OperatorLanguageMode() != config.ActionAllow
+	// not depend on having a wording rule.
+	walk := outbound || s.PromptInjectionMode() != config.ActionAllow
 	if (outbound || result.Clean && len(result.WarnedMatches) == 0) && !result.Failed() && walk {
 		var proof responseDeltaProof
 		if result.Clean && memo != nil && len(result.SuppressedMatches)+len(result.ObservedCoreMatches) == 0 {

@@ -1233,6 +1233,19 @@ func TestApplyConductorPolicyBundleWithBundleResolutionErrorPreservesCoverage(t 
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
 }
 
+// Wording detection is each follower's own choice. If signed bundles are ever
+// allowed to carry it, the merge must first learn to undo a bundle's choice.
+func TestApplyConductorPolicyBundleRefusesWordingSection(t *testing.T) {
+	s, signer := newConductorApplyTestServer(t)
+	bundle := signedRuntimePolicyBundle(t, signer, "wording-section", 1, "", "mode: strict\napi_allowlist:\n  - api.vendor.example\nprompt_injection_detection:\n  enabled: true\n")
+	if _, err := s.ApplyConductorPolicyBundle(bundle, ConductorApplyOptions{Resolver: signer.resolver()}); !errors.Is(err, conductor.ErrForbiddenBundleSection) {
+		t.Fatalf("apply = %v, want ErrForbiddenBundleSection", err)
+	}
+	if s.proxy.CurrentConfig().BuiltInLanguageRulesRequested() {
+		t.Fatal("a refused bundle turned the rules on")
+	}
+}
+
 func TestApplyConductorPolicyBundleFailsClosed(t *testing.T) {
 	if _, err := (*Server)(nil).ApplyConductorPolicyBundle(conductor.PolicyBundle{}, ConductorApplyOptions{}); err == nil {
 		t.Fatal("nil server ApplyConductorPolicyBundle() = nil, want error")

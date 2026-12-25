@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/filesentry"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -1276,6 +1277,15 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 			want := "response=block (dlp/trust), wording=" + tc.want + ", trust=untrusted, server=(unnamed)"
 			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc}); got != want {
 				t.Errorf("startup fields = %q, want %q", got, want)
+			}
+			// A bundle with only tool rules still reads tool definitions,
+			// unless wording is turned off altogether.
+			if tc.name == "default" {
+				want = strings.Replace(want, "wording=off", "wording=block (tool definitions only)", 1)
+			}
+			toolCfg := &tools.ToolScanConfig{ExtraPoison: []*tools.ExtraPoisonPattern{{}}}
+			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg}); got != want {
+				t.Errorf("startup fields with a tool rule = %q, want %q", got, want)
 			}
 		})
 	}
