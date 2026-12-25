@@ -189,8 +189,8 @@ func TestBlockedBodySizeIsTheReceivedSize(t *testing.T) {
 				if len(events) != 1 {
 					t.Fatalf("block events = %d, want 1: %v", len(events), events)
 				}
-				if got := events[0]["body_bytes"]; got != tt.want {
-					t.Errorf("body_bytes = %v, want %v", got, tt.want)
+				if got, present := events[0]["body_bytes"]; got != tt.want || present != (tt.want != nil) {
+					t.Errorf("body_bytes = %v (present %v), want %v", got, present, tt.want)
 				}
 			})
 		}

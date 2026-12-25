@@ -4,7 +4,6 @@
 package mcp
 
 import (
-	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
@@ -30,25 +29,22 @@ func TestMalformedResponseRefusalsOmitServerText(t *testing.T) {
 			return v
 		},
 	}
-	messages := map[string]string{
-		"key twice":     `{"jsonrpc":"2.0","id":1,"result":{"` + marker + `":1,"` + marker + `":2}}`,
-		"not JSON":      `{"jsonrpc":"2.0","id":1,"result":` + marker + `}`,
-		"wrong type":    `{"jsonrpc":{"` + marker + `":1},"id":1,"result":{}}`,
-		"wrong version": `{"jsonrpc":"` + marker + `","id":1,"result":{}}`,
-		"broken batch":  `[{"jsonrpc":"2.0","id":1,"result":{}},` + marker + `]`,
+	messages := map[string]struct{ message, reason string }{
+		"key twice":     {`{"jsonrpc":"2.0","id":1,"result":{"` + marker + `":1,"` + marker + `":2}}`, "duplicate JSON object key"},
+		"not JSON":      {`{"jsonrpc":"2.0","id":1,"result":` + marker + `}`, "invalid JSON"},
+		"wrong type":    {`{"jsonrpc":{"` + marker + `":1},"id":1,"result":{}}`, "invalid JSON"},
+		"wrong version": {`{"jsonrpc":"` + marker + `","id":1,"result":{}}`, "not a JSON-RPC 2.0 response"},
+		"broken batch":  {`[{"jsonrpc":"2.0","id":1,"result":{}},` + marker + `]`, "invalid JSON"},
 	}
 	for scan, run := range scans {
-		for name, message := range messages {
+		for name, tt := range messages {
 			t.Run(scan+"/"+name, func(t *testing.T) {
-				if scan == "a2a envelope" && message[0] == '[' {
+				if scan == "a2a envelope" && tt.message[0] == '[' {
 					t.Skip("a batch is checked member by member")
 				}
-				v := run([]byte(message))
-				if v.Clean || v.Error == "" {
-					t.Fatalf("not refused: %+v", v)
-				}
-				if strings.Contains(v.Error, marker) {
-					t.Errorf("the refusal repeats the message: %q", v.Error)
+				v := run([]byte(tt.message))
+				if v.Clean || v.Error != tt.reason {
+					t.Errorf("clean %v, reason %q, want a refusal with %q", v.Clean, v.Error, tt.reason)
 				}
 			})
 		}
@@ -61,11 +57,11 @@ func TestMalformedResourceAndCardRefusalsOmitTheText(t *testing.T) {
 	sc := testScannerWithAction(t, "block")
 	params := `{"uri":"https://api.vendor.example/","` + marker + `":1,"` + marker + `":2}`
 	found := scanMCPResourceURI(t.Context(), methodResourcesRead, []byte(params), sc)
-	if len(found) != 1 || found[0].Allowed || strings.Contains(found[0].Reason, marker) {
+	if len(found) != 1 || found[0].Allowed || found[0].Reason != "duplicate resource URI key" {
 		t.Errorf("resource request: %+v, want one refusal without the key", found)
 	}
 	card := VerifyAgentCardSignatures([]byte(`{"signatures":[{}],"name":1} "`+marker+`"`), "https://api.vendor.example", nil)
-	if card.Outcome != SigOutcomeFailed || strings.Contains(card.Reason, marker) {
+	if card.Outcome != SigOutcomeFailed || card.Reason != "a2a: ambiguous card structure: cannot parse signed card" {
 		t.Errorf("signed card: %+v, want a failure without the text", card)
 	}
 }
