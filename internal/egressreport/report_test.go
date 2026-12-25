@@ -63,10 +63,15 @@ func openRun(t *testing.T, dir string, key ed25519.PrivateKey) *fixtureRun {
 
 func openRunWith(t *testing.T, dir, recDir string, key ed25519.PrivateKey, reg *ev.Registry, base string) *fixtureRun {
 	t.Helper()
+	return openRunSharded(t, dir, recDir, key, reg, base, 0)
+}
+
+func openRunSharded(t *testing.T, dir, recDir string, key ed25519.PrivateKey, reg *ev.Registry, base string, maxEntries int) *fixtureRun {
+	t.Helper()
 	if err := os.MkdirAll(recDir, 0o750); err != nil {
 		t.Fatal(err)
 	}
-	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: recDir, SignCheckpoints: true}, nil, key)
+	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: recDir, SignCheckpoints: true, MaxEntriesPerFile: maxEntries}, nil, key)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -520,6 +525,41 @@ func TestRunsBesideV3Stream(t *testing.T) {
 	r := build(t, dir, key)
 	if r.Runs.Total != 2 || r.Totals.Findings != 1 {
 		t.Fatalf("nested runs not read: %+v", r.Runs)
+	}
+}
+
+// A long run spans several record files. All of them count, and losing any one
+// must cost the run its verdict.
+func TestRunAcrossSeveralFiles(t *testing.T) {
+	dir, key := t.TempDir(), newKey(t)
+	reg, err := proxy.HTTPProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	f := openRunSharded(t, dir, dir, key, reg, egresswriter.SessionHTTPProxy, 3)
+	for range 6 {
+		f.record(sentOriginal())
+	}
+	f.closeRun()
+	shards, err := filepath.Glob(filepath.Join(dir, "evidence-"+f.session+"-*.jsonl"))
+	if err != nil || len(shards) < 3 {
+		t.Fatalf("want several record files, got %d (%v)", len(shards), err)
+	}
+	r := build(t, dir, key)
+	wantStatus(t, r, StatusFindings)
+	if r.Totals.Unchanged != 6 {
+		t.Fatalf("totals %+v", r.Totals)
+	}
+	for _, shard := range shards {
+		raw := readFile(t, shard)
+		hasDecision := bytes.Contains(raw, []byte("secret_egress_decision_v1"))
+		if err := os.Remove(shard); err != nil {
+			t.Fatal(err)
+		}
+		if r := build(t, dir, key); hasDecision && r.Status != StatusInvalid {
+			t.Errorf("status %q after losing %s", r.Status, filepath.Base(shard))
+		}
+		writeFile(t, shard, raw)
 	}
 }
 
