@@ -27,8 +27,8 @@ func TestForDLPPrintableASCIIReferenceParity(t *testing.T) {
 			want = StripExoticWhitespace(want)
 			want = norm.NFKC.String(want)
 			want = StripControlChars(want)
-			want = ConfusableToASCII(want)
 			want = StripCombiningMarks(want)
+			want = ConfusableToASCII(want)
 			if got := ForDLP(input); got != want {
 				t.Fatalf("normalization differs for %q: got %q, want %q", input, got, want)
 			}
