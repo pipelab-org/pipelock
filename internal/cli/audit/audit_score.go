@@ -238,7 +238,7 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		if cfg.PromptInjectionMode() == config.ActionAllow {
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevInfo,
-				Category: "Response Scanning",
+				Category: CategoryPhraseCheck,
 				Message:  "No wording rule is on, so ordinary web pages aren't checked for prompt-injection phrases. Other configured checks still run. This doesn't change the score.",
 			})
 		}

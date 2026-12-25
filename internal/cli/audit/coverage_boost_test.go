@@ -756,7 +756,7 @@ func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 		scoreResponseScanning(tt.cfg, &findings)
 		said := false
 		for _, f := range findings {
-			said = said || strings.Contains(f.Message, want)
+			said = said || f.Category == CategoryPhraseCheck && strings.Contains(f.Message, want)
 		}
 		if said != tt.says {
 			t.Errorf("%s: unchecked pages disclosed = %v, want %v: %+v", name, said, tt.says, findings)
