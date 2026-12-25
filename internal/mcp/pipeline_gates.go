@@ -38,6 +38,7 @@ const (
 	blockingGateAirlockMissing = "airlock_unavailable"
 	blockingGateDoW            = "dow"
 	blockingGateFrozenTool     = "frozen_tool"
+	blockingGateToolDefinition = "tool_definition_refused"
 	blockingGateChain          = "chain"
 	blockingGateParseError     = "parse_error"
 	blockingGateTaintBlock     = "taint_block"
@@ -185,6 +186,8 @@ type MCPInputEvaluation struct {
 	// "session_binding:unknown_tool" (tools/call or A2A method not in
 	// the session baseline). Empty when binding did not fire.
 	BindingReason string
+
+	DefinitionRefusal tools.DefinitionRefusal
 
 	// FrozenToolName is the tool name that tripped the stdio frozen
 	// tool gate. Empty when the gate did not run or did not block.
@@ -444,6 +447,18 @@ type sessionBindingCheck struct {
 	EnforcementIdentity string
 }
 
+func applyToolDefinitionGate(opts MCPProxyOpts, frame MCPFrame, eval *MCPInputEvaluation) bool {
+	if !frame.IsToolsCall() {
+		return false
+	}
+	eval.DefinitionRefusal = opts.toolCfg().RefusalForCall(frame.ToolCallName)
+	if eval.DefinitionRefusal == "" {
+		return false
+	}
+	eval.BlockingGate = blockingGateToolDefinition
+	return true
+}
+
 func evaluateSessionBinding(check sessionBindingCheck) (action, reason string) {
 	method := check.Method
 	if method == "" {
@@ -663,7 +678,7 @@ func EvaluateMCPInputGates(
 
 	// DoW. Applies to tools/call by tool name and to A2A methods by the
 	// namespaced method identity.
-	if applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
+	if applyToolDefinitionGate(opts, frame, &eval) || applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
 		return eval
 	}
 
@@ -958,7 +973,7 @@ func evaluateMCPInputGatesStdio(
 
 	// DoW. Applies to tools/call by tool name and to A2A methods by the
 	// namespaced method identity.
-	if applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
+	if applyToolDefinitionGate(opts, frame, &eval) || applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
 		return eval
 	}
 
