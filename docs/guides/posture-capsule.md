@@ -102,7 +102,7 @@ Flags:
 
 Three named policies ship with the current `PolicyVersion = "2"`:
 
-- **`enterprise`** (default) requires no unprotected servers, no simulation category with zero detection, an active flight recorder, and recorded receipts fresh within `--max-receipt-age`. Zero discovered MCP servers produces a warning rather than a hard failure; other gates and the minimum score still apply. The zero-detection gate judges only the categories that ran. When built-in wording detection is off, the Prompt Injection and Tool Poisoning scenarios don't run, so they affect neither this gate nor the score, and verification adds a `wording_checks_not_run` warning under `enterprise` and `strict`.
+- **`enterprise`** (default) requires no unprotected servers, no simulation category with zero detection, an active flight recorder, and recorded receipts fresh within `--max-receipt-age`. Zero discovered MCP servers produces a warning rather than a hard failure; other gates and the minimum score still apply. The zero-detection gate judges only the categories that ran. When built-in wording detection is off, the Prompt Injection and Tool Poisoning scenarios don't run, so they affect neither this gate nor the score, and verification adds a `wording_checks_not_run` warning under every policy.
 - **`strict`** adds hard failures for zero discovered MCP servers, unknown discovery entries, and discovery parse errors. Capsules count file-only wrappers as unknown, so current file-only collection cannot pass this policy.
 - **`none`** skips named policy gates. Signature, validity, configured freshness, and minimum-score checks still apply. It doesn't verify MCP launch coverage.
 

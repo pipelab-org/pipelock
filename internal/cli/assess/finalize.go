@@ -755,9 +755,9 @@ func projectToSummary(a Assessment) Summary {
 	}
 
 	// DetectionPct from simulate.
-	detectionPct := 0
+	detectionPct, detectionNote := 0, ""
 	if a.Sources.Simulate != nil {
-		detectionPct = a.Sources.Simulate.Percentage
+		detectionPct, detectionNote = a.Sources.Simulate.Percentage, a.Sources.Simulate.OptionalOff
 	}
 
 	// CapReason from the effective cap reason (for the summary topline).
@@ -777,6 +777,7 @@ func projectToSummary(a Assessment) Summary {
 		TopFindings:   topFindings,
 		ServerCounts:  serverCounts,
 		DetectionPct:  detectionPct,
+		DetectionNote: detectionNote,
 		Signed:        a.Signed,
 		// Per-framework coverage counts, not the per-control mapping catalog.
 		// The free summary has always carried this rollup and keeps it; the

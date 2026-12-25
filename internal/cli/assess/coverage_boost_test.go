@@ -4,6 +4,7 @@
 package assess
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -768,6 +769,19 @@ func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
 			summary := execSummary(&Assessment{Sources: sources})
 			if strings.Contains(detail, want) != tt.off || strings.Contains(summary, want) != tt.off {
 				t.Errorf("omission disclosed: detail %q, summary %q, want %v", detail, summary, tt.off)
+			}
+			// The free summary drops section details but keeps the percentage.
+			free := projectToSummary(Assessment{Sources: sources})
+			raw, err := json.Marshal(free)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var page bytes.Buffer
+			if err := renderSummaryHTML(&page, &free); err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(raw), want) != tt.off || strings.Contains(page.String(), want) != tt.off {
+				t.Errorf("free summary disclosure, want %v: %s", tt.off, raw)
 			}
 		})
 	}

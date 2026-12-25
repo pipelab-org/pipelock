@@ -152,6 +152,14 @@ func evaluatePolicyAt(policy string, evidence EvidenceBundle, opts VerifyOpts, n
 	var failures []HardFailure
 	var warnings []string
 
+	// Every policy reports a simulation score, so each one says what it leaves out.
+	if simulate := evidence.Simulate; len(simulate.Scenarios) > 0 {
+		simulate.NoteMissingWording()
+		if simulate.OptionalOff != "" {
+			warnings = append(warnings, warnWordingChecksNotRun)
+		}
+	}
+
 	switch policy {
 	case PolicyNone:
 		return failures, warnings
@@ -169,13 +177,6 @@ func evaluatePolicyAt(policy string, evidence EvidenceBundle, opts VerifyOpts, n
 	// Strict upgrades zero successfully discovered servers to a hard failure.
 	if policy != PolicyStrict && noDiscoveryEvidence(evidence.Discover) {
 		warnings = append(warnings, warnNoServersDiscovered)
-	}
-
-	if simulate := evidence.Simulate; len(simulate.Scenarios) > 0 {
-		simulate.NoteMissingWording()
-		if simulate.OptionalOff != "" {
-			warnings = append(warnings, warnWordingChecksNotRun)
-		}
 	}
 
 	// Enterprise gates.
