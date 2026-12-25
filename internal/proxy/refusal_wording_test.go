@@ -305,8 +305,11 @@ func TestRefusalWordingUsesLiveConfigForReloadedPromptInjection(t *testing.T) {
 	opened, reloaded := refusalConfig(), refusalConfig()
 	for _, cfg := range []*config.Config{opened, reloaded} {
 		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Inventory Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
-		cfg.RequestBodyScanning.PatternActions = map[string]string{"Inventory Marker": config.ActionWarn}
 	}
+	// Only the opening config sets Inventory Marker to warn; the reload removes
+	// that override and enables prompt-injection blocking. DLP still follows the
+	// opening config, so Inventory Marker must stay warning-only.
+	opened.RequestBodyScanning.PatternActions = map[string]string{"Inventory Marker": config.ActionWarn}
 	enforceOff := false
 	opened.Enforce = &enforceOff
 	opened.RequestBodyScanning.Action = config.ActionWarn
@@ -435,6 +438,19 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	escalated.ScanError = "context canceled"
 	if got, want := escalated.refusalText(escalatedReason, "api.vendor.example", warnCfg), "warning only: "+refusalNote+", Custom Token; request body scan failed: context canceled"; got != want {
 		t.Errorf("failed scan = %q, want %q", got, want)
+	}
+	// In audit mode (enforce: false), a non-core block pattern does not enforce
+	// when a failed scan stops the request.
+	auditCfg := refusalConfig()
+	enforceOff := false
+	auditCfg.Enforce = &enforceOff
+	auditCfg.DLP.Patterns = append(auditCfg.DLP.Patterns, config.DLPPattern{Name: "Custom Token", Regex: `tok-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+	auditResult := BodyScanResult{
+		DLPMatches: []scanner.TextDLPMatch{{PatternName: "Custom Token", Severity: config.SeverityHigh}},
+		ScanError:  "limit reached",
+	}
+	if got, want := auditResult.refusalText(bodySecretPrefix+"Custom Token", "api.vendor.example", auditCfg), "warning only: Custom Token; request body scan failed: limit reached"; got != want {
+		t.Errorf("audit mode failed scan = %q, want %q", got, want)
 	}
 	noted := appendReasonNote(unread, "warning only: "+refusalNote)
 	if !scanner.IsUnreadBodyReason(noted) {

@@ -21,7 +21,14 @@ const (
 // The reason it starts from stays as it is on the receipt and in adaptive
 // scoring, which counts a repeated denial by that exact text.
 func (r BodyScanResult) refusalText(reason, hostname string, cfg *config.Config) string {
-	return r.withAudienceExplanation(r.withScanFailure(r.nameWhatStopped(reason, hostname, cfg)))
+	return r.refusalTextWithPromptBlock(reason, hostname, cfg, false)
+}
+
+// refusalTextWithPromptBlock formats a refusal when the caller already decided
+// a prompt-injection hard block under a different config (for example, a live
+// reloaded WebSocket config while DLP stays on the connection's opening config).
+func (r BodyScanResult) refusalTextWithPromptBlock(reason, hostname string, cfg *config.Config, promptInjectionBlocked bool) string {
+	return r.withAudienceExplanation(r.withScanFailure(r.nameWhatStopped(reason, hostname, cfg, promptInjectionBlocked)))
 }
 
 // nameWhatStopped separates patterns that did not stop the request from the
@@ -29,11 +36,11 @@ func (r BodyScanResult) refusalText(reason, hostname string, cfg *config.Config)
 // after the wrong value. Dropping it would lose its only log entry on some
 // transports. A configured warn is separated only when another match still
 // enforces; an escalated warning keeps naming its secret.
-func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Config) string {
+func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Config, promptInjectionBlocked bool) string {
 	if len(r.DLPMatches) == 0 {
 		return reason
 	}
-	enforcing := r.enforcingDLPNames(hostname, cfg)
+	enforcing := r.enforcingDLPNames(hostname, cfg, promptInjectionBlocked)
 	warning := slices.DeleteFunc(dlpMatchNames(r.DLPMatches), func(name string) bool { return slices.Contains(enforcing, name) })
 	if len(warning) > 0 {
 		note := scanner.RefusalWarningNote + strings.Join(warning, ", ")
@@ -48,7 +55,7 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 			// Every listed pattern only warns, so something else stopped it.
 			cause := strings.TrimPrefix(rest, "; ")
 			switch {
-			case r.injectionEnforces(cfg):
+			case promptInjectionBlocked || r.injectionEnforces(cfg):
 				cause = "request body contains prompt injection: " + strings.Join(responseMatchNames(r.InjectionMatches), ", ") + rest
 			case r.addressEnforces():
 				explanation, _ := r.enforcingAddressExplanation()
@@ -89,8 +96,8 @@ func hasBodySecretClause(reason string) bool {
 // or undecodable upload, or a non-DLP finding. Otherwise a warning was
 // escalated, and a match counts unless the scanner itself marked it
 // informational.
-func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config) []string {
-	if cfg != nil && (r.hasNonDLPBlockingCause(cfg) || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
+func (r BodyScanResult) enforcingDLPNames(hostname string, cfg *config.Config, promptInjectionBlocked bool) []string {
+	if cfg != nil && (promptInjectionBlocked || r.hasNonDLPBlockingCause(cfg) || slices.ContainsFunc(r.DLPMatches, func(m scanner.TextDLPMatch) bool {
 		return r.matchEnforces(m, hostname, cfg)
 	})) {
 		return dlpMatchNames(slices.DeleteFunc(slices.Clone(r.DLPMatches), func(m scanner.TextDLPMatch) bool {
@@ -160,8 +167,10 @@ func (r BodyScanResult) entropyEnforces(cfg *config.Config) bool {
 func (r BodyScanResult) matchEnforces(m scanner.TextDLPMatch, hostname string, cfg *config.Config) bool {
 	one := r
 	one.DLPMatches = []scanner.TextDLPMatch{m}
-	return requestBodyDLPAction(one.DLPMatches, cfg.RequestBodyScanning.Action, cfg.RequestBodyScanning.PatternActions) == config.ActionBlock ||
-		shouldHardBlockBodyCriticalDLP(one, hostname, cfg)
+	if cfg.EnforceEnabled() && requestBodyDLPAction(one.DLPMatches, cfg.RequestBodyScanning.Action, cfg.RequestBodyScanning.PatternActions) == config.ActionBlock {
+		return true
+	}
+	return shouldHardBlockBodyCriticalDLP(one, hostname, cfg)
 }
 
 // withScanFailure says when the scan itself also failed. A failed scan refuses
