@@ -128,6 +128,8 @@ func TestEgressReasonsAreExplained(t *testing.T) {
 		egresswriter.ReasonInterrupted, egresswriter.ReasonCoverageUnavailable, egresswriter.ReasonPublishFailed,
 		string(egressevidence.CoverageReasonMissingInterval), string(egressevidence.CoverageReasonCollectionDisabled),
 		string(egressevidence.CoverageReasonWriterUnavailable),
+		string(egressevidence.CoverageReasonReloadGap), string(egressevidence.CoverageReasonRestartGap),
+		string(egressevidence.CoverageReasonNotInstrumented), string(egressevidence.CoverageReasonReaderUnavailable),
 		egressreport.ReasonNoClosingReport, egressreport.ReasonNoReason, egressreport.ReasonUntrustedSigner,
 		egressreport.ReasonUnknownChecks, egressreport.ReasonRecordsChanged, egressreport.ReasonRecordsTooLarge,
 		egressreport.ReasonVerifyFailed, egressreport.ReasonRecordsMissing, egressreport.ReasonRecordsMismatch,

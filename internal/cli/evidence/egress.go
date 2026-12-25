@@ -132,6 +132,10 @@ var egressReasonText = map[string]string{
 	string(egressevidence.CoverageReasonMissingInterval):    "part of the run wasn't observed",
 	string(egressevidence.CoverageReasonCollectionDisabled): "one or more checks are turned off in the configuration",
 	string(egressevidence.CoverageReasonWriterUnavailable):  "the recorder was unhealthy for part of the run",
+	string(egressevidence.CoverageReasonReloadGap):          "a configuration reload cut off part of the run",
+	string(egressevidence.CoverageReasonRestartGap):         "a restart cut off part of the run",
+	string(egressevidence.CoverageReasonNotInstrumented):    "one or more checks don't record evidence",
+	string(egressevidence.CoverageReasonReaderUnavailable):  "evidence couldn't be read back during the run",
 
 	egressreport.ReasonNoClosingReport:    "ended without a closing report",
 	egressreport.ReasonNoReason:           "closed unverified; this Pipelock version didn't record why",
