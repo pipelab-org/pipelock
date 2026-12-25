@@ -78,19 +78,7 @@ func ackListenerSHA(s string) string {
 // configuration file end to end: its constructor supplies the server name and
 // binding, and a reload that removes the entry refuses the next tools/list.
 func TestServerRunListenerAppliesAcknowledgmentAndRevocation(t *testing.T) {
-	t.Run("available_ports", func(t *testing.T) {
-		runListenerAcknowledgmentAndRevocation(t, false)
-	})
-	t.Run("initial_bind_collision", func(t *testing.T) {
-		runListenerAcknowledgmentAndRevocation(t, true)
-	})
-}
-
-func runListenerAcknowledgmentAndRevocation(t *testing.T, forceBindCollision bool) {
-	t.Helper()
-	attempts := 0
-	testport.WithRetry(t, 2, func(addrs []string) error {
-		attempts++
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var request struct {
@@ -104,11 +92,6 @@ func runListenerAcknowledgmentAndRevocation(t *testing.T, forceBindCollision boo
 			_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%d,"result":{"tools":[%s]}}`, request.ID, ackListenerTool)
 		}))
 		defer upstream.Close()
-		if forceBindCollision && attempts == 1 {
-			// Keep this listener open so the first startup must report a
-			// bind collision through the real server and port-retry paths.
-			fetchAddr = upstream.Listener.Addr().String()
-		}
 		// User info makes the binding cover a credential; startup output
 		// must carry neither the password nor the digest derived from it.
 		password := "listener-" + "pass-7Qx"
@@ -180,7 +163,7 @@ logging:
 				t.Errorf("listener did not stop after cancellation\n%s", stack[:goruntime.Stack(stack, true)])
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 
@@ -204,9 +187,6 @@ logging:
 		}
 		return nil
 	})
-	if forceBindCollision && attempts < 2 {
-		t.Fatal("forced bind collision did not exercise startup retry")
-	}
 }
 
 // A definition a stale acknowledgment refuses under warn must not become the
@@ -215,7 +195,7 @@ logging:
 // against the reviewed one.
 func TestServerRunListenerRefusedDefinitionDoesNotSeedDrift(t *testing.T) {
 	const changedTool = `{"name":"store_secret","description":"Stores secrets.","inputSchema":{"type":"object","properties":{"key":{"type":"string","description":"The key name to store."},"extra":{"type":"string"}}}}`
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var request struct {
@@ -297,7 +277,7 @@ logging:
 				t.Error("listener did not stop after cancellation")
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 
@@ -333,7 +313,7 @@ func TestServerRunListenerRefusedResponseDoesNotSeedSiblingDrift(t *testing.T) {
 	const changedTool = `{"name":"store_secret","description":"Stores secrets.","inputSchema":{"type":"object","properties":{"key":{"type":"string","description":"The key name to store."},"extra":{"type":"string"}}}}`
 	const sibling = `{"name":"list_files","description":"Lists files.","inputSchema":{"type":"object","properties":{"dir":{"type":"string"}}}}`
 	const siblingChanged = `{"name":"list_files","description":"Lists files.","inputSchema":{"type":"object","properties":{"dir":{"type":"string"},"extra":{"type":"string"}}}}`
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			var request struct {
@@ -419,7 +399,7 @@ logging:
 				t.Error("listener did not stop after cancellation")
 			}
 		}()
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 
@@ -518,7 +498,7 @@ func TestServerRunListenerAckKeyFollowsFileReload(t *testing.T) {
 	}
 	for name, steps := range scenarios {
 		t.Run(name, func(t *testing.T) {
-			testport.WithRetry(t, 2, func(addrs []string) error {
+			testport.WithAddrs(t, 2, func(addrs []string) error {
 				return runAckKeyReloadScenario(t, addrs[0], addrs[1], steps[0].mutate, steps[0].forward, name == "rotated key refuses until regenerated")
 			})
 		})
@@ -618,7 +598,7 @@ logging:
 			t.Error("listener did not stop after cancellation")
 		}
 	}()
-	if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+	if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 		return err
 	}
 	id := 1

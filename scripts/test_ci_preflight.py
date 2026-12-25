@@ -859,7 +859,6 @@ class PreflightPlanTest(unittest.TestCase):
             ".github/workflows/release-tests.yaml": {"Go matrix policy"},
             "scripts/deadlinescaling/x.go": {"test deadline scaling policy", "config consumption policy", "clock literals policy"},
             "internal/testwait/x.go": {"test deadline scaling policy", "config consumption policy", "clock literals policy"},
-            "scripts/teststability/x.go": {"test stability policy", "config consumption policy", "clock literals policy"},
             "scripts/test-stability-allowlist.txt": {"test stability policy"},
             "scripts/config-consumption-allowlist.txt": {"config consumption policy"},
             "scripts/clock-literals-baseline.txt": {"clock literals policy"},

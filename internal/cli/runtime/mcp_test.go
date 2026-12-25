@@ -970,7 +970,7 @@ func TestMcpProxyCmd_HelpMentionsFlightRecorderReceipts(t *testing.T) {
 }
 
 func TestMcpProxyCmd_ToolCallBudgetBlocksOverLimit(t *testing.T) {
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		return runMCPProxyToolCallBudgetCase(t, addrs[0], nil)
 	})
 }
@@ -987,7 +987,7 @@ func TestMcpProxyCmd_EntropyFailureDoesNotStopServing(t *testing.T) {
 			Entropy:        failingRuntimeEntropyReader{},
 		})
 	}
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		return runMCPProxyToolCallBudgetCase(t, addrs[0], newAuditLogger)
 	})
 }
@@ -1185,10 +1185,8 @@ func TestStartDedicatedMetricsServerNoopAndNilCollector(t *testing.T) {
 
 func TestMCPProxyCmdRejectsMetricsListenerCollision(t *testing.T) {
 	// Both listeners share one concrete port so metrics fails after MCP binds
-	// it. A stolen port fails the MCP bind itself; that collision is retried.
-	// The expected metrics collision is also "address already in use", so it
-	// must come back as success or WithRetry would treat it as another try.
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	// it.
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 		configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 		configData := fmt.Sprintf("metrics_listen: %q\n", addr)
@@ -2024,7 +2022,8 @@ func runMCPProxyCommandWithInputAndCommand(t *testing.T, args []string, input st
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
-	var stdout, stderr bytes.Buffer
+	// The audit logger and the proxy both write to stderr.
+	var stdout, stderr syncBuffer
 	cmd.SetContext(ctx)
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)

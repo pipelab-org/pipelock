@@ -18,6 +18,8 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/luckyPipewrench/pipelock/internal/testport"
+
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -1541,17 +1543,11 @@ func TestCovNSDirectContainedProxyHealthRedirectStopsAtFirstHop(t *testing.T) {
 }
 
 func TestCovNSDirectContainedProxyHealthConnectionFailure(t *testing.T) {
-	// Bind, read back the ephemeral port, then close it immediately so the
-	// health check dials a definitely-closed loopback port.
-	listener, err := (&net.ListenConfig{}).Listen(context.Background(), "tcp", "127.0.0.1:0")
+	addr, err := net.ResolveTCPAddr("tcp", testport.AddrOn(t, "127.0.0.1"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	port := listener.Addr().(*net.TCPAddr).Port
-	if err := listener.Close(); err != nil {
-		t.Fatal(err)
-	}
-	err = directContainedProxyHealth(context.Background(), port)
+	err = directContainedProxyHealth(context.Background(), addr.Port)
 	if err == nil {
 		t.Fatal("directContainedProxyHealth() = nil, want a connection failure against a closed port")
 	}

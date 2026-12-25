@@ -21,7 +21,7 @@ import (
 )
 
 func TestServer_Reload_ListenerRequireStateTokenUpdatesRunningListener(t *testing.T) {
-	testport.WithRetry(t, 2, func(addrs []string) error {
+	testport.WithAddrs(t, 2, func(addrs []string) error {
 		fetchAddr, mcpAddr := addrs[0], addrs[1]
 		var upstreamCalls atomic.Int32
 		upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -85,7 +85,7 @@ logging:
 			}
 		}()
 
-		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf, upstream); err != nil {
+		if err := waitForPortOrCommandExitResult(mcpAddr, errCh, buf); err != nil {
 			return err
 		}
 

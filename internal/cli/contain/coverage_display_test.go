@@ -1489,7 +1489,7 @@ func TestCovDispRunNetnsForwardSystemdListenerFailureIsWrapped(t *testing.T) {
 
 func TestCovDispRunNetnsForwardLogsPerConnectionFailure(t *testing.T) {
 	staleDoorway := covDispStaleUnixSocket(t)
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		addr := addrs[0]
 		out := &lockedBuffer{}
 		ctx, cancel := context.WithCancel(context.Background())

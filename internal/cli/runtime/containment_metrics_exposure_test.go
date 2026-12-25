@@ -28,7 +28,7 @@ import (
 // operator has been told they are covered.
 func TestServer_ContainmentDeletedMetricsKeyDoesNotExposeMetricsOnTheProxyPort(t *testing.T) {
 	t.Setenv(config.ContainmentManagedEnvKey, config.ContainmentManagedEnvValue)
-	testport.WithRetry(t, 1, func(addrs []string) error {
+	testport.WithAddrs(t, 1, func(addrs []string) error {
 		fetchListen := addrs[0]
 		// The empty address is the deleted key: config.Load leaves it "".
 		// Start owns resource cleanup; the test cleanup cancels and joins Start.

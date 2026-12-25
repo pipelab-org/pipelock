@@ -33,7 +33,13 @@ Examples:
 			ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 			defer cancel()
 
-			resp, err := proxyhealth.Get(ctx, http.DefaultClient, "http://"+addr)
+			// One request, so keep no connection. A private transport also
+			// can't be cut off by other users of http.DefaultTransport.
+			client := &http.Client{Transport: &http.Transport{
+				Proxy:             http.ProxyFromEnvironment,
+				DisableKeepAlives: true,
+			}}
+			resp, err := proxyhealth.Get(ctx, client, "http://"+addr)
 			if err != nil {
 				return err
 			}

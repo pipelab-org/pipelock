@@ -51,17 +51,13 @@ func TestMCPSandboxMetricsDialUsesBoundAddress(t *testing.T) {
 		return
 	}
 	skipChildWithoutSandboxLaunch(t)
-	testport.WithRetry(t, 1, func(addrs []string) error {
-		return runMCPSandboxMetricsDial(t, addrs[0])
-	})
+	if err := runMCPSandboxMetricsDial(t, testport.Port(t)); err != nil {
+		t.Fatal(err)
+	}
 }
 
-func runMCPSandboxMetricsDial(t *testing.T, listenAddr string) error {
+func runMCPSandboxMetricsDial(t *testing.T, port string) error {
 	t.Helper()
-	_, port, err := net.SplitHostPort(listenAddr)
-	if err != nil {
-		return err
-	}
 	boundAddr := net.JoinHostPort("127.0.0.2", port)
 	// Answer the bound address until that listener is live, and a different
 	// local address afterwards, so the bridge's own lookup sees the drift.
@@ -97,9 +93,6 @@ done
 	cmd.SetArgs(args)
 	runErr := cmd.ExecuteContext(ctx)
 	stderr := output.String()
-	if testport.IsBindCollision(runErr) {
-		return runErr
-	}
 	if !strings.Contains(stderr, "metrics listening on "+boundAddr) {
 		return fmt.Errorf("metrics listener did not bind %s: %w\nstderr:\n%s", boundAddr, runErr, stderr)
 	}
