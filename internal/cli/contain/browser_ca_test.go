@@ -1423,35 +1423,125 @@ func TestBrowserCARollbackKeepsOwnershipWhenAgentHomeMoves(t *testing.T) {
 	}
 }
 
-func TestBrowserCAUndoKeepsNewCAWhenRetryRestartedFromPending(t *testing.T) {
+func newPendingRetryCAEnv(t *testing.T) (*installEnv, *fakeNSS, *fakeRunner, string, string) {
+	t.Helper()
 	env, nss := newBrowserCAEnv(t)
+	runner := newFakeRunner()
+	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == browserCACertutilName {
+			return nss.run(ctx, name, args...)
+		}
+		return runner.run(ctx, name, args...)
+	}
+	seedProspectiveServiceBinary(t, env)
+	mustWriteFile(t, env.systemCABundlePath, "SYSTEM\n")
+	oldCA := testPEMCA(t)
+	mustWriteFile(t, env.caExportPath, oldCA)
+	mustWriteFile(t, env.caBundlePath, "SYSTEM\n"+oldCA)
 	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
 		t.Fatal(err)
 	}
 	newCA := distinctTestCA(t)
-	newFP, err := firstCertFingerprint([]byte(newCA))
-	if err != nil {
-		t.Fatal(err)
+	for _, cert := range []string{"", filepath.Join(env.configDir, "tls", "ca.pem")} {
+		args := []string{"-n", "-u", env.proxyUserName, "--", env.pipelockTarget, "tls", "show-ca"}
+		if cert != "" {
+			args = append(args, "--cert", cert)
+		}
+		runner.on(argvFor("sudo", args...), newCA, 0, nil)
 	}
-	mustWriteFile(t, env.caExportPath, newCA)
-	env.pendingServiceRestarted = true
+	return env, nss, runner, oldCA, newCA
+}
 
-	step := stepEstablishBrowserCATrust()
-	if changed, err := step.apply(t.Context(), env); err != nil || !changed {
-		t.Fatalf("apply() = (%v, %v), want (true, nil)", changed, err)
+func TestBrowserCAUndoKeepsNewCAWhenRetryRestartedFromPending(t *testing.T) {
+	failStep := step{
+		name: "fail-later",
+		desc: "fail after CA trust steps",
+		apply: func(context.Context, *installEnv) (bool, error) {
+			return false, errors.New("later install step failed")
+		},
 	}
-	if err := step.undo(t.Context(), env); err != nil {
-		t.Fatalf("undo() = %v", err)
+	assertCA := func(t *testing.T, env *installEnv, nss *fakeNSS, wantCA string) {
+		t.Helper()
+		wantFP, err := firstCertFingerprint([]byte(wantCA))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := os.ReadFile(filepath.Clean(env.caExportPath))
+		if err != nil || !strings.Contains(string(exp), strings.TrimSpace(wantCA)) {
+			t.Fatalf("caExportPath does not match expected CA (err=%v)", err)
+		}
+		bundle, err := os.ReadFile(filepath.Clean(env.caBundlePath))
+		if err != nil || !strings.Contains(string(bundle), strings.TrimSpace(wantCA)) {
+			t.Fatalf("caBundlePath does not match expected CA (err=%v)", err)
+		}
+		entry, ok := nss.entries[browserCANSSNickname]
+		if !ok {
+			t.Fatal("browser CA missing from NSS store")
+		}
+		gotFP, err := firstCertFingerprint([]byte(entry.pem))
+		if err != nil || gotFP != wantFP {
+			t.Fatalf("NSS fingerprint = %q (err=%v), want %q", gotFP, err, wantFP)
+		}
+		if _, recFP, err := recordedBrowserCA(env); err != nil || recFP != wantFP {
+			t.Fatalf("recorded browser CA fingerprint = %q (err=%v), want %q", recFP, err, wantFP)
+		}
 	}
-	entry, ok := nss.entries[browserCANSSNickname]
-	if !ok {
-		t.Fatal("undo removed browser CA instead of keeping it aligned with the restarted proxy")
+
+	for _, enabled := range []string{"enabled", "disabled"} {
+		t.Run("pending_retry_"+enabled, func(t *testing.T) {
+			env, nss, runner, _, newCA := newPendingRetryCAEnv(t)
+			mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), enabled+"\n", 0, nil)
+
+			steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
+			if _, err := runSteps(t.Context(), env, env.out, steps); err == nil {
+				t.Fatal("expected error from failing later step")
+			}
+			assertCA(t, env, nss, newCA)
+		})
 	}
-	gotFP, err := firstCertFingerprint([]byte(entry.pem))
-	if err != nil || gotFP != newFP {
-		t.Fatalf("NSS fingerprint after pending-retry undo = %q (err=%v), want new CA %q", gotFP, err, newFP)
-	}
-	if _, recFP, err := recordedBrowserCA(env); err != nil || recFP != newFP {
-		t.Fatalf("recorded browser CA fingerprint = %q (err=%v), want %q", recFP, err, newFP)
-	}
+
+	t.Run("config_changed_restores_old_ca", func(t *testing.T) {
+		env, nss, runner, oldCA, _ := newPendingRetryCAEnv(t)
+		mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+		env.serviceConfigChanged = true
+		runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+		runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+
+		steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
+		if _, err := runSteps(t.Context(), env, env.out, steps); err == nil {
+			t.Fatal("expected error from failing later step")
+		}
+		assertCA(t, env, nss, oldCA)
+	})
+
+	t.Run("pending_retry_add_failure_reports_incomplete_undo", func(t *testing.T) {
+		env, nss, runner, _, newCA := newPendingRetryCAEnv(t)
+		mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+		runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+		runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+
+		inner := env.runCmd
+		failedAdd := false
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if name == browserCACertutilName && !failedAdd && strings.Contains(strings.Join(args, " "), " -A ") {
+				failedAdd = true
+				return "certutil: add failed", 255, nil
+			}
+			return inner(ctx, name, args...)
+		}
+
+		steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust()}
+		_, err := runSteps(t.Context(), env, env.out, steps)
+		if err == nil || !strings.Contains(err.Error(), "rollback incomplete") {
+			t.Fatalf("expected rollback incomplete error when -A fails on pending retry, got: %v", err)
+		}
+		// A rerun recovers cleanly and aligns all three CA surfaces on the new CA.
+		env.runCmd = inner
+		if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+			t.Fatalf("rerun establishAgentBrowserCATrust failed: %v", err)
+		}
+		assertCA(t, env, nss, newCA)
+	})
 }

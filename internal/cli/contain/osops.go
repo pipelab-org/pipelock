@@ -168,13 +168,15 @@ type installEnv struct {
 	// rollback, so actionRemoveSystemUnit keeps the unit file and its backup
 	// for a later retry.
 	preserveSystemUnit bool
-	// pendingServiceRestarted is set when stepEnableSystemUnit restarted the
-	// proxy solely from a prior interrupted attempt's pending install record
-	// without this attempt changing config or migrated files. Undo will not
-	// restore the old proxy CA, so CA trust steps stay aligned with the proxy.
+	// pendingServiceRestarted is set when stepEnableSystemUnit restarts the
+	// proxy from a pending install record without this attempt changing config
+	// or migrated files (for example a retry of an interrupted install or a
+	// binary/unit-only upgrade). Undo leaves config and CA files in place, so
+	// CA trust steps stay aligned with the running proxy.
 	pendingServiceRestarted bool
 	evidenceACLInvPath      string // operator evidence-read ACL inventory
 	previousBrowserCA       []byte // Pipelock CA this attempt replaced in the agent's browser store
+	browserCAReplaced       bool   // true only after replaceManagedBrowserCA added the new CA
 	viewerAccountMarkerPath string // records whether install created pipelock-viewer
 	// evidenceACLPreexisting records that the operator evidence ACL recorded
 	// in the inventory already covered this install's operator and dirs before

@@ -454,10 +454,15 @@ func replaceManagedBrowserCA(ctx context.Context, env *installEnv, db, caPath, f
 		return false, err
 	}
 	env.previousBrowserCA = []byte(current)
+	env.browserCAReplaced = false
 	if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-D", "-n", browserCANSSNickname); err != nil {
 		return true, fmt.Errorf("remove the previous Pipelock CA from %s: %w", db, err)
 	}
-	return true, addManagedBrowserCA(ctx, env, db, caPath, fingerprint)
+	if err := addManagedBrowserCA(ctx, env, db, caPath, fingerprint); err != nil {
+		return true, err
+	}
+	env.browserCAReplaced = true
+	return true, nil
 }
 
 // undoBrowserCATrust removes what this attempt added and, when it replaced an
@@ -468,10 +473,14 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 		return removeManagedBrowserCA(ctx, env)
 	}
 	if env.pendingServiceRestarted {
+		if !env.browserCAReplaced {
+			return errors.New("browser CA replacement did not complete after pending proxy restart; rerun install to restore browser CA trust")
+		}
 		// This retry restarted the proxy for a CA or config already written by
 		// an earlier interrupted attempt, so undo leaves the proxy on the new
 		// CA. Keep the updated NSS entry aligned with the running proxy.
 		env.previousBrowserCA = nil
+		env.browserCAReplaced = false
 		return nil
 	}
 	db, recordedFingerprint, err := recordedBrowserCA(env)
@@ -518,6 +527,7 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 		return fmt.Errorf("restore previous Pipelock CA: %w", restoreErr)
 	}
 	env.previousBrowserCA = nil
+	env.browserCAReplaced = false
 	return nil
 }
 
