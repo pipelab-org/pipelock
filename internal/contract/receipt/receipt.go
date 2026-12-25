@@ -41,10 +41,13 @@ const (
 )
 
 const (
-	canonicalizationJCSProfile         = "pipelock-jcs-rfc8785-nfc-v1"
-	canonicalizationJCSVersion         = "rfc8785"
-	canonicalizationHashAlg            = "sha256"
-	canonicalizationSigAlg             = "ed25519"
+	canonicalizationJCSProfile = "pipelock-jcs-rfc8785-nfc-v1"
+	canonicalizationJCSVersion = "rfc8785"
+	canonicalizationHashAlg    = "sha256"
+	canonicalizationSigAlg     = "ed25519"
+	// The redaction ruleset is a fixed envelope value every verifier compares
+	// exactly. It shares its spelling with normalize.SpanProfileV1 but does not
+	// name the normalization of a source span, and it doesn't move with it.
 	canonicalizationRedactionRulesetID = "pipelock-transform-v1"
 	canonicalizationRedactionVersion   = "1"
 	canonicalizationRedactionHash      = "sha256:541896788b42651a202448894583a847db9d1aa081c33a7e1f0512303d72527e"

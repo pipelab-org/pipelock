@@ -16,8 +16,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-const transformProfileV1 = "pipelock-transform-v1"
-
 // Recheck location strengths. A recheck that matched at the signed coordinates
 // is a strictly stronger claim than one that only found the sample somewhere in
 // the reproduced view, so the two are reported separately instead of collapsing
@@ -67,7 +65,8 @@ func recheckEvidenceReceiptSpan(r contractreceipt.EvidenceReceipt, sourcePath st
 		return recheckResult{Location: recheckLocationFailed}, fmt.Errorf("--recheck-span-index=%d outside source_spans length %d", spanIndex, len(payload.SourceSpans))
 	}
 	span := payload.SourceSpans[spanIndex]
-	if span.TransformProfile != transformProfileV1 {
+	profile, ok := normalize.LookupSpanProfile(span.TransformProfile)
+	if !ok {
 		return recheckResult{Location: recheckLocationFailed}, fmt.Errorf("unsupported transform_profile %q", span.TransformProfile)
 	}
 	if span.RedactedSample == "" {
@@ -77,7 +76,7 @@ func recheckEvidenceReceiptSpan(r contractreceipt.EvidenceReceipt, sourcePath st
 	if err != nil {
 		return recheckResult{Location: recheckLocationFailed}, fmt.Errorf("read recheck source: %w", err)
 	}
-	view, err := reproduceSpanView(string(source), span.NormalizedView)
+	view, err := reproduceSpanView(profile, string(source), span.NormalizedView)
 	if err != nil {
 		return recheckResult{Location: recheckLocationFailed}, err
 	}
@@ -170,9 +169,11 @@ func newRecheckReport(result recheckResult, signatureVerified bool) recheckRepor
 	return recheckReport{View: result.View, Location: result.Location, Signature: sig, Overall: overall}
 }
 
-func reproduceSpanView(source, view string) (string, error) {
+// reproduceSpanView rebuilds one normalized view of source with the
+// normalization the receipt's transform profile names.
+func reproduceSpanView(profile normalize.SpanProfile, source, view string) (string, error) {
 	if strings.HasPrefix(view, "leetspeak:") {
-		base, err := reproduceSpanView(source, strings.TrimPrefix(view, "leetspeak:"))
+		base, err := reproduceSpanView(profile, source, strings.TrimPrefix(view, "leetspeak:"))
 		if err != nil {
 			return "", err
 		}
@@ -180,7 +181,7 @@ func reproduceSpanView(source, view string) (string, error) {
 	}
 	for _, prefix := range []string{"invisible_spaced:", "vowel_fold:"} {
 		if strings.HasPrefix(view, prefix) && !strings.Contains(view, "unicode_tags_decoded") {
-			base, err := reproduceSpanView(source, strings.TrimPrefix(view, prefix))
+			base, err := reproduceSpanView(profile, source, strings.TrimPrefix(view, prefix))
 			if err != nil {
 				return "", err
 			}
@@ -196,41 +197,41 @@ func reproduceSpanView(source, view string) (string, error) {
 					return "", err
 				}
 				if decoded != "" {
-					return normalize.ForMatchingSpaced(decoded), nil
+					return profile.ForMatchingSpaced(decoded), nil
 				}
 				// Spacing must precede invisible-character stripping.
 				if encoding, ok := strings.CutPrefix(strings.TrimPrefix(view, prefix), "for_matching:"); ok {
 					if decoded, ok := scanner.DecodeTextEncoding(source, strings.TrimSuffix(encoding, "_decoded")); ok {
-						return normalize.ForMatchingSpaced(decoded), nil
+						return profile.ForMatchingSpaced(decoded), nil
 					}
 				}
-				return normalize.ForMatchingSpaced(base), nil
+				return profile.ForMatchingSpaced(base), nil
 			}
 			return normalize.FoldVowels(base), nil
 		}
 	}
 	if encoding, ok := strings.CutPrefix(view, "for_matching:"); ok {
 		if decoded, ok := scanner.DecodeTextEncoding(source, strings.TrimSuffix(encoding, "_decoded")); ok {
-			return normalize.ForMatching(decoded), nil
+			return profile.ForMatching(decoded), nil
 		}
 	}
 	switch {
 	case view == contractreceipt.NormalizedViewSanitizedTarget:
 		return source, nil
 	case view == contractreceipt.NormalizedViewForMatching:
-		return normalize.ForMatching(source), nil
+		return profile.ForMatching(source), nil
 	case view == contractreceipt.NormalizedViewInvisibleSpaced:
-		return normalize.ForMatchingSpaced(source), nil
+		return profile.ForMatchingSpaced(source), nil
 	case view == contractreceipt.NormalizedViewLeetspeak:
-		return normalize.Leetspeak(normalize.ForMatching(source)), nil
+		return normalize.Leetspeak(profile.ForMatching(source)), nil
 	case view == contractreceipt.NormalizedViewVowelFold:
-		return normalize.FoldVowels(normalize.ForMatching(source)), nil
+		return normalize.FoldVowels(profile.ForMatching(source)), nil
 	case view == contractreceipt.NormalizedViewUnicodeTagsDecoded:
-		return normalize.ForMatching(normalize.DecodeTags(source)), nil
+		return profile.ForMatching(normalize.DecodeTags(source)), nil
 	case view == "invisible_spaced:"+contractreceipt.NormalizedViewUnicodeTagsDecoded:
-		return normalize.ForMatchingSpaced(normalize.DecodeTags(source)), nil
+		return profile.ForMatchingSpaced(normalize.DecodeTags(source)), nil
 	case view == "vowel_fold:"+contractreceipt.NormalizedViewUnicodeTagsDecoded:
-		return normalize.FoldVowels(normalize.ForMatching(normalize.DecodeTags(source))), nil
+		return normalize.FoldVowels(profile.ForMatching(normalize.DecodeTags(source))), nil
 	case view == contractreceipt.NormalizedViewDLPNormalized || strings.HasPrefix(view, "dlp_normalized:"):
 		stages := strings.Split(view, ":")
 		for i := len(stages) - 1; i > 0; i-- {
@@ -259,19 +260,19 @@ func reproduceSpanView(source, view string) (string, error) {
 				}
 			}
 		}
-		return normalize.ForDLP(source), nil
+		return profile.ForDLP(source), nil
 	case view == contractreceipt.NormalizedViewBase64Decoded:
 		decoded, err := decodeWholeBase64(source)
 		if err != nil {
 			return "", err
 		}
-		return normalize.ForMatching(decoded), nil
+		return profile.ForMatching(decoded), nil
 	case view == contractreceipt.NormalizedViewHexDecoded:
 		decoded, err := decodeWholeHex(source)
 		if err != nil {
 			return "", err
 		}
-		return normalize.ForMatching(decoded), nil
+		return profile.ForMatching(decoded), nil
 	default:
 		return "", fmt.Errorf("unsupported normalized_view %q", view)
 	}
