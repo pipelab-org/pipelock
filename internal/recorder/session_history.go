@@ -257,15 +257,159 @@ func WalkSessionHistoryWithOptions(dir, sessionID string, options verification.O
 		return err
 	}
 	return walkSessionHistoryShards(location, sessionID, sessionHistoryWindow, func(shard SessionHistoryShard) error {
-		err := walkHistoryShardEntriesWithOptions(location, shard.Name, sessionID, options, consume)
-		if !shard.Final && errors.Is(err, ErrTornTail) {
-			return fmt.Errorf("receipt group session has a torn segment: %s", shard.Name)
-		}
-		if err != nil {
-			return fmt.Errorf("reading %s: %w", shard.Name, err)
-		}
-		return options.Check()
+		return walkStartupShard(location, shard, sessionID, options, consume)
 	})
+}
+
+func walkStartupShard(location EvidenceLocation, shard SessionHistoryShard, sessionID string, options verification.Options, consume func(Entry) error) error {
+	err := walkHistoryShardEntriesWithOptions(location, shard.Name, sessionID, options, consume)
+	if !shard.Final && errors.Is(err, ErrTornTail) {
+		return fmt.Errorf("receipt group session has a torn segment: %s", shard.Name)
+	}
+	if err != nil {
+		return fmt.Errorf("reading %s: %w", shard.Name, err)
+	}
+	return options.Check()
+}
+
+// SessionHistoryWalk walks one session of a WithSessionHistories batch, with
+// the shard selection and reader checks of WalkSessionHistoryWithOptions.
+type SessionHistoryWalk func(sessionID string, consume func(Entry) error) error
+
+// WithSessionHistories lets consume walk many stopped sessions of one
+// directory from a single listing. Walking them one at a time lists the whole
+// directory for each session, so the cost grows with sessions times files.
+//
+// The listing is repeated after consume returns, and a session that changed in
+// between takes precedence over consume's own error. As with
+// WithSessionHistorySnapshot, consume must defer verdicts and durable side
+// effects until this function returns successfully. Every named session must
+// already have no writer: one that is still growing reads as changed evidence.
+//
+// Shard names of the named sessions are held in memory for the whole batch.
+func WithSessionHistories(dir string, sessionIDs []string, options verification.Options, consume func(SessionHistoryWalk) error) error {
+	if consume == nil {
+		return errors.New("session history consumer is required")
+	}
+	wanted := make(map[string]bool, len(sessionIDs))
+	for _, id := range sessionIDs {
+		if err := validateHistorySessionID(id); err != nil {
+			return err
+		}
+		wanted[id] = true
+	}
+	location, err := ResolveEvidenceLocation(dir, "")
+	if err != nil {
+		return fmt.Errorf("resolve evidence location: %w", err)
+	}
+	if err := options.Check(); err != nil {
+		return err
+	}
+	before, err := listSessionHistories(location, wanted)
+	if err != nil {
+		return fmt.Errorf("reading evidence directory: %w", err)
+	}
+	err = consume(func(sessionID string, visit func(Entry) error) error {
+		if !wanted[sessionID] {
+			return fmt.Errorf("evidence session %q is not part of this batch", sessionID)
+		}
+		if visit == nil {
+			return errors.New("session entry consumer is required")
+		}
+		return before.walk(location, sessionID, options, visit)
+	})
+	if errors.Is(err, ErrEvidenceChanged) {
+		return err
+	}
+	after, listErr := listSessionHistories(location, wanted)
+	if errors.Is(listErr, ErrLegacyEvidenceFormat) {
+		return listErr
+	}
+	if listErr != nil {
+		return fmt.Errorf("%w: rechecking evidence directory: %s", ErrEvidenceChanged, listErr.Error())
+	}
+	if changed := before.unchanged(after); changed != nil {
+		return changed
+	}
+	return err
+}
+
+// sessionHistories is one listing of a batch: each session's ordered shards
+// and the inventory that binds them to the files seen.
+type sessionHistories struct {
+	directory os.FileInfo
+	sessions  map[string]*listedSessionHistory
+}
+
+type listedSessionHistory struct {
+	shards    []historyKey
+	inventory historyInventory
+}
+
+func listSessionHistories(location EvidenceLocation, wanted map[string]bool) (sessionHistories, error) {
+	list := sessionHistories{sessions: make(map[string]*listedSessionHistory, len(wanted))}
+	var err error
+	list.directory, err = eachHistoryShard(location, func(de os.DirEntry, sessionID string, seq uint64) error {
+		if !wanted[sessionID] {
+			return nil
+		}
+		info, err := historyShardInfo(de)
+		if err != nil {
+			return err
+		}
+		identity, err := historyFileIdentity(location, de.Name(), info)
+		if err != nil {
+			return err
+		}
+		session := list.sessions[sessionID]
+		if session == nil {
+			session = &listedSessionHistory{}
+			list.sessions[sessionID] = session
+		}
+		session.shards = append(session.shards, historyKey{name: de.Name(), seq: seq})
+		session.inventory.add(de.Name(), info, identity)
+		return nil
+	})
+	if err != nil {
+		return sessionHistories{}, err
+	}
+	for _, session := range list.sessions {
+		slices.SortFunc(session.shards, compareHistoryKeys)
+	}
+	return list, nil
+}
+
+func (s sessionHistories) walk(location EvidenceLocation, sessionID string, options verification.Options, consume func(Entry) error) error {
+	session := s.sessions[sessionID]
+	if session == nil {
+		return nil
+	}
+	names := make([]string, len(session.shards))
+	for i, k := range session.shards {
+		names[i] = k.name
+	}
+	if err := evidencename.CheckNoDuplicateSeqStart(names); err != nil {
+		return err
+	}
+	for i, k := range session.shards {
+		shard := SessionHistoryShard{Name: k.name, SeqStart: k.seq, Final: i == len(session.shards)-1}
+		if err := walkStartupShard(location, shard, sessionID, options, consume); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (s sessionHistories) unchanged(after sessionHistories) error {
+	same := os.SameFile(s.directory, after.directory) && len(s.sessions) == len(after.sessions)
+	for id, session := range s.sessions {
+		now := after.sessions[id]
+		same = same && now != nil && session.inventory.count == now.inventory.count && session.inventory.digest == now.inventory.digest
+	}
+	if !same {
+		return fmt.Errorf("%w: evidence session inventory changed during read", ErrEvidenceChanged)
+	}
+	return nil
 }
 
 // WalkHistorySessions visits every session in an evidence directory in name
@@ -765,106 +909,134 @@ func scanHistoryWindow(location EvidenceLocation, sessionID string, after *histo
 
 func scanHistoryWindowBound(location EvidenceLocation, sessionID string, after *historyKey, window int, prefix *historyPrefixBound) ([]historyKey, bool, historyInventory, error) {
 	var inventory historyInventory
-	directory, err := openEvidenceLocationDirectory(location)
-	if err != nil {
-		return nil, false, inventory, err
-	}
-	defer func() { _ = directory.Close() }()
-	inventory.directory, err = directory.Stat()
-	if err != nil {
-		return nil, false, inventory, err
-	}
 	h := make(historyMaxHeap, 0, min(window, sessionHistoryDirBatch))
 	retained := make(map[string]bool)
 	more := false
 	foundPrefix := false
+	directory, err := eachHistoryShard(location, func(de os.DirEntry, parsed string, seq uint64) error {
+		if sessionID != "" && parsed != sessionID {
+			return nil
+		}
+		name := de.Name()
+		k := historyKey{name: name, seq: seq}
+		if prefix != nil && k.seq > prefix.seq {
+			return nil
+		}
+		info, err := historyShardInfo(de)
+		if err != nil {
+			return err
+		}
+		if prefix != nil && name == prefix.name {
+			foundPrefix = true
+			if info.Size() < prefix.end {
+				return fmt.Errorf("%w: observed evidence file is shorter than its prefix", ErrEvidenceRefused)
+			}
+			identity, err := historyStableFileIdentity(location, name, info)
+			if err != nil {
+				return err
+			}
+			inventory.addMetadata(name + "\x00" + identity)
+		} else {
+			identity, err := historyFileIdentity(location, name, info)
+			if err != nil {
+				return err
+			}
+			inventory.add(name, info, identity)
+		}
+		if sessionID == "" {
+			k = historyKey{name: parsed}
+			if retained[k.name] {
+				return nil
+			}
+		}
+		if after != nil && !after.less(k) {
+			return nil
+		}
+		switch {
+		case len(h) < window:
+			heap.Push(&h, k)
+			retained[k.name] = true
+		case k.less(h[0]):
+			delete(retained, h[0].name)
+			h[0] = k
+			retained[k.name] = true
+			heap.Fix(&h, 0)
+			more = true
+		default:
+			more = true
+		}
+		return nil
+	})
+	inventory.directory = directory
+	if err != nil {
+		return nil, false, inventory, err
+	}
+	if prefix != nil && !foundPrefix {
+		return nil, false, inventory, fmt.Errorf("%w: observed evidence file is missing", ErrEvidenceRefused)
+	}
+	keys := []historyKey(h)
+	slices.SortFunc(keys, compareHistoryKeys)
+	return keys, more, inventory, nil
+}
+
+func compareHistoryKeys(a, b historyKey) int {
+	switch {
+	case a.less(b):
+		return -1
+	case b.less(a):
+		return 1
+	default:
+		return 0
+	}
+}
+
+// eachHistoryShard makes one pass over the evidence location and delivers every
+// recorder shard, in directory order, with its parsed session and sequence
+// start. It refuses a directory the receipt-profile verifier claims, and
+// returns the identity of the directory it read.
+func eachHistoryShard(location EvidenceLocation, visit func(de os.DirEntry, sessionID string, seq uint64) error) (os.FileInfo, error) {
+	directory, err := openEvidenceLocationDirectory(location)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = directory.Close() }()
+	info, err := directory.Stat()
+	if err != nil {
+		return nil, err
+	}
 	for {
 		batch, readErr := directory.ReadDir(sessionHistoryDirBatch)
 		if err := refuseReceiptDirectoryEntries(location.Dir, batch, location.ReadMode); err != nil {
-			return nil, false, inventory, err
+			return info, err
 		}
 		for _, de := range batch {
 			name := de.Name()
 			if location.ExcludedNames[name] {
 				continue
 			}
-			parsed, seq, ok := evidencename.Parse(name)
-			if !ok || (sessionID != "" && parsed != sessionID) || name != filepath.Base(name) {
+			sessionID, seq, ok := evidencename.Parse(name)
+			if !ok || name != filepath.Base(name) {
 				continue
 			}
-			k := historyKey{name: name, seq: seq}
-			if prefix != nil && k.seq > prefix.seq {
-				continue
-			}
-			info, err := de.Info()
-			if err != nil {
-				if errors.Is(err, os.ErrNotExist) {
-					err = fmt.Errorf("%w: listed shard disappeared: %s", ErrEvidenceChanged, err.Error())
-				}
-				return nil, false, inventory, err
-			}
-			if prefix != nil && name == prefix.name {
-				foundPrefix = true
-				if info.Size() < prefix.end {
-					return nil, false, inventory, fmt.Errorf("%w: observed evidence file is shorter than its prefix", ErrEvidenceRefused)
-				}
-				identity, err := historyStableFileIdentity(location, name, info)
-				if err != nil {
-					return nil, false, inventory, err
-				}
-				inventory.addMetadata(name + "\x00" + identity)
-			} else {
-				identity, err := historyFileIdentity(location, name, info)
-				if err != nil {
-					return nil, false, inventory, err
-				}
-				inventory.add(name, info, identity)
-			}
-			if sessionID == "" {
-				k = historyKey{name: parsed}
-				if retained[k.name] {
-					continue
-				}
-			}
-			if after != nil && !after.less(k) {
-				continue
-			}
-			switch {
-			case len(h) < window:
-				heap.Push(&h, k)
-				retained[k.name] = true
-			case k.less(h[0]):
-				delete(retained, h[0].name)
-				h[0] = k
-				retained[k.name] = true
-				heap.Fix(&h, 0)
-				more = true
-			default:
-				more = true
+			if err := visit(de, sessionID, seq); err != nil {
+				return info, err
 			}
 		}
 		if errors.Is(readErr, io.EOF) {
-			break
+			return info, nil
 		}
 		if readErr != nil {
-			return nil, false, inventory, readErr
+			return info, readErr
 		}
 	}
-	if prefix != nil && !foundPrefix {
-		return nil, false, inventory, fmt.Errorf("%w: observed evidence file is missing", ErrEvidenceRefused)
+}
+
+func historyShardInfo(de os.DirEntry) (os.FileInfo, error) {
+	info, err := de.Info()
+	if errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("%w: listed shard disappeared: %s", ErrEvidenceChanged, err.Error())
 	}
-	keys := []historyKey(h)
-	slices.SortFunc(keys, func(a, b historyKey) int {
-		switch {
-		case a.less(b):
-			return -1
-		case b.less(a):
-			return 1
-		default:
-			return 0
-		}
-	})
-	return keys, more, inventory, nil
+	return info, err
 }
 
 // historyMaxHeap keeps the greatest retained key at the root, so a smaller

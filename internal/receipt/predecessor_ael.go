@@ -23,11 +23,13 @@ import (
 // on disk. A stored receipt also gets a native record, so in a closed run a
 // receipt that was stored and later removed still refuses, as does other damage.
 func VerifyPredecessorAEL(dir, base string, options verification.Options, notice io.Writer) error {
-	incomplete, example := 0, ""
 	candidates, err := priorChainCandidates(dir, base, "")
 	if err != nil {
 		return err
 	}
+	// Writers must be gone before the batch is listed: a run that stops while
+	// its history is read would otherwise look like changed evidence.
+	var sessions []string
 	for _, candidate := range candidates {
 		if err := options.Check(); err != nil {
 			return err
@@ -42,16 +44,32 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 			// failure alone must not become a native startup refusal.
 			continue
 		}
-		absent, err := verifySessionAEL(dir, candidate.session, options)
-		if err != nil {
-			return fmt.Errorf("verify predecessor session %q native AEL: %w", candidate.session, err)
-		}
-		if absent != "" {
-			if incomplete == 0 {
-				example = candidate.session + " " + absent
+		sessions = append(sessions, candidate.session)
+	}
+	if len(sessions) == 0 {
+		return nil
+	}
+	incomplete, example := 0, ""
+	err = recorder.WithSessionHistories(dir, sessions, options, func(walk recorder.SessionHistoryWalk) error {
+		for _, session := range sessions {
+			if err := options.Check(); err != nil {
+				return err
 			}
-			incomplete++
+			absent, err := verifySessionAEL(dir, session, walk, options)
+			if err != nil {
+				return fmt.Errorf("verify predecessor session %q native AEL: %w", session, err)
+			}
+			if absent != "" {
+				if incomplete == 0 {
+					example = session + " " + absent
+				}
+				incomplete++
+			}
 		}
+		return nil
+	})
+	if err != nil {
+		return err
 	}
 	if incomplete != 0 && notice != nil {
 		_, _ = fmt.Fprintf(notice, "pipelock: WARNING %d earlier receipt log(s) are incomplete (%s); starting anyway, the logs are left on disk. To list missing receipts: pipelock verify-receipt --chain %q. To list missing native closes: pipelock evidence doctor %q\n", incomplete, example, dir, dir)
@@ -61,7 +79,7 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 
 // verifySessionAEL describes what is absent from an otherwise authentic session,
 // or returns "" when nothing is.
-func verifySessionAEL(dir, session string, options verification.Options) (string, error) {
+func verifySessionAEL(dir, session string, walk recorder.SessionHistoryWalk, options verification.Options) (string, error) {
 	type claim struct {
 		run, signer             string
 		complete, receiptClosed bool
@@ -70,7 +88,7 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 	var claims []claim
 	whole := new(WholeRecorderWalker)
 	chain := newChainKeysWalker()
-	err := recorder.WalkSessionHistoryWithOptions(dir, session, options, func(entry recorder.Entry) error {
+	err := walk(session, func(entry recorder.Entry) error {
 		if whole.EntryCount() == 0 && entry.Type == recorder.GroupGateEntryType {
 			return errGroupedPredecessor
 		}
@@ -123,7 +141,7 @@ func verifySessionAEL(dir, session string, options verification.Options) (string
 		// predecessor signed by an older key. The v1 walk authenticates
 		// the claims and their transitions before trusting any AEL signer.
 		if result := chain.Result(); !result.Valid {
-			missing, gapErr := missingReceipts(dir, session, options)
+			missing, gapErr := missingReceipts(session, walk)
 			if gapErr != nil {
 				return "", fmt.Errorf("invalid predecessor receipt chain: %s: %w", result.Error, gapErr)
 			}
@@ -174,10 +192,10 @@ var (
 // not verify. It succeeds only when absence is the whole problem: every receipt
 // present is signed by the session's one key, positions only move forward, and
 // each receipt that follows its direct predecessor still links to it.
-func missingReceipts(dir, session string, options verification.Options) (uint64, error) {
+func missingReceipts(session string, walk recorder.SessionHistoryWalk) (uint64, error) {
 	var next, missing uint64
 	v := chainVerifier{runNonces: make(map[string]string), closedRuns: make(map[string]bool)}
-	err := recorder.WalkSessionHistoryWithOptions(dir, session, options, func(entry recorder.Entry) error {
+	err := walk(session, func(entry recorder.Entry) error {
 		if entry.Type != recorderEntryType {
 			return nil
 		}
