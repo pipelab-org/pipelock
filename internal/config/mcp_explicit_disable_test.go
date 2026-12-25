@@ -542,3 +542,28 @@ func TestMCPActionWithoutEnabledFileReload(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPProfileOmittedEnabledWithScalarNames(t *testing.T) {
+	cfg, err := LoadPolicyBundleBytes([]byte(`agents:
+  123:
+    mcp_tool_policy: &rules
+      rules: [{name: example, tool_pattern: '^example$', action: block}]
+  true:
+    mcp_tool_policy: *rules
+  worker:
+    mcp_tool_policy: *rules
+  disabled:
+    mcp_tool_policy:
+      <<: *rules
+      enabled: false
+`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, want := range map[string]bool{"123": true, "true": true, "worker": true, "disabled": false} {
+		profile, ok := cfg.Agents[name]
+		if !ok || profile.MCPToolPolicy == nil || profile.MCPToolPolicy.Enabled != want {
+			t.Errorf("agent %q: missing policy or enabled does not match %t", name, want)
+		}
+	}
+}

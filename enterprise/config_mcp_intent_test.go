@@ -81,3 +81,24 @@ func TestMergeAgentProfileMCPExplicitDisable(t *testing.T) {
 		})
 	}
 }
+
+func TestMergeAgentProfileRetainsBuiltInToolPolicyIntent(t *testing.T) {
+	base, err := config.LoadPolicyBundleBytes([]byte("mcp_tool_policy: {action: block}"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	merged, err := MergeAgentProfile(base, &config.AgentProfile{Mode: config.ModeAudit})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, _ := merged.ResolveRuntime(config.RuntimeResolveOpts{
+		Mode: config.RuntimeMCPProxy,
+		DefaultToolPolicyRules: func() []config.ToolPolicyRule {
+			return []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$"}}
+		},
+	})
+	got := resolved.MCPToolPolicy
+	if !got.Enabled || got.Action != config.ActionBlock || len(got.Rules) != 1 {
+		t.Fatalf("agent merge lost built-in policy: enabled=%t action=%q rules=%d", got.Enabled, got.Action, len(got.Rules))
+	}
+}

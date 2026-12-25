@@ -73,15 +73,22 @@ func normalizeConductor(c *Conductor) {
 // which fields are actually present with a non-nil value, then default the rest.
 // It also records ambiguous legacy MCP settings without changing their defaults.
 func applySecurityDefaults(rawYAML []byte, cfg *Config) {
-	var raw map[string]interface{}
-	if err := yaml.Unmarshal(rawYAML, &raw); err != nil {
+	var sections struct {
+		// Match Config.Agents' string keys even when YAML infers a scalar
+		// type for an unquoted profile name.
+		Agents map[string]map[string]interface{} `yaml:"agents"`
+		Other  map[string]interface{}            `yaml:",inline"`
+	}
+	if err := yaml.Unmarshal(rawYAML, &sections); err != nil {
 		// Primary unmarshal already succeeded; treat parse errors as "all
 		// omitted" so we fail closed with every security default enabled. A nil
 		// map makes every section lookup below nil, and setBoolDefault turns a
 		// nil section into true, so this path and the normal path share one list
 		// and cannot drift apart.
-		raw = nil
+		sections.Agents = nil
+		sections.Other = nil
 	}
+	raw := sections.Other
 
 	setBoolDefault := func(section map[string]interface{}, key string, target *bool) {
 		if section == nil {
@@ -110,7 +117,7 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 	warnAmbiguousMCPDisable("mcp_tool_scanning", cfg.MCPToolScanning.Enabled, cfg.MCPToolScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_policy", cfg.MCPToolPolicy.Enabled, cfg.MCPToolPolicy.Action, len(cfg.MCPToolPolicy.Rules) != 0)
 
-	applyMCPOmittedEnabled(raw, cfg)
+	applyMCPOmittedEnabled(raw, sections.Agents, cfg)
 
 	dlp, _ := raw["dlp"].(map[string]interface{})
 	setBoolDefault(dlp, "scan_env", &cfg.DLP.ScanEnv)
@@ -230,7 +237,7 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 // action is how an operator turns a section off, so writing only `action: warn`
 // used to disable the scanner it was meant to tune. Only an explicit
 // `enabled: false` turns a section off.
-func applyMCPOmittedEnabled(raw map[string]interface{}, cfg *Config) {
+func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config) {
 	omitted := func(section map[string]interface{}, key string) bool {
 		return section != nil && section[key] == nil
 	}
@@ -259,10 +266,8 @@ func applyMCPOmittedEnabled(raw map[string]interface{}, cfg *Config) {
 		}
 	}
 
-	agents, _ := raw["agents"].(map[string]interface{})
 	for name, profile := range cfg.Agents {
-		agent, _ := agents[name].(map[string]interface{})
-		policy, _ := agent["mcp_tool_policy"].(map[string]interface{})
+		policy, _ := agents[name]["mcp_tool_policy"].(map[string]interface{})
 		if profile.MCPToolPolicy != nil && omitted(policy, "enabled") && len(profile.MCPToolPolicy.Rules) > 0 {
 			profile.MCPToolPolicy.Enabled = true
 		}

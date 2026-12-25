@@ -597,6 +597,9 @@ func deepCopyConfig(cfg *config.Config) (*config.Config, error) {
 	}
 	out.LicenseIntermediateCert = licenseIntermediateCert
 	out.LicenseIntermediateLoadError = licenseIntermediateLoadError
+	// The internal YAML copy does not run the config loader to recover
+	// action-only built-in policy intent from the omitted enabled field.
+	out.MCPToolPolicy.BuiltInRules = cfg.MCPToolPolicy.BuiltInRules
 	out.CopyMCPCompatibilityWarningsFrom(cfg)
 	out.CopyScannerExceptionDiagnosticsFrom(cfg)
 	// LicenseAgentsFeature is a runtime-derived bit (yaml:"-"), so the
