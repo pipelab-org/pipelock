@@ -343,6 +343,12 @@ func (e *Emitter) prepare(kind string, extra map[string]any, lease *Lease) (*Pre
 }
 
 func (e *Emitter) prepareLocked(kind string, extra map[string]any, lease *Lease) (*PreparedRecord, error) {
+	if lease != nil && lease.waived {
+		if lease.emitter != e || lease.released {
+			return nil, ErrInvalidLease
+		}
+		return nil, ErrUnavailable
+	}
 	if e.prepared != nil {
 		return nil, errors.New("native AEL stream has a pending record")
 	}

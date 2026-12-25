@@ -810,28 +810,27 @@ func queueRetainedStorageBytes(q *injectionDecodeQueue) (charged, total int) {
 
 // Deferred views store only unique parent head indices rather than uncompressed
 // view strings, keeping retained memory within the documented 8+8 MiB budget
-// even on 1 MiB multi-escape bodies that drop many views in phase 1.
+// even on large multi-escape bodies that drop many views in phase 1.
 func TestInjectionDecodeDeferredMemoryBounded(t *testing.T) {
 	if sz := unsafe.Sizeof(injectionDeferredHead{}); sz > 16 {
 		t.Fatalf("injectionDeferredHead size = %d bytes, want <= 16 (no retained view strings)", sz)
 	}
 	json1M := multiEscapeJSONBody(1 << 20)
-	multi1M := mixedEscapeText(3000)
-	if len(multi1M) < 1<<20 {
-		t.Fatalf("multiline fixture is %d bytes, want >= 1 MiB", len(multi1M))
-	}
 
 	for _, tc := range []struct {
 		name         string
 		body         string
 		maxHeapBytes uint64
+		onePhase     bool // everything fits in the first phase
 	}{
 		// Single-line 1 MiB JSON body retains flat uncharged depth-1 views plus
 		// at most 8+8 MiB charged views; before F3 w.deferred spiked > 50 MiB.
-		{"1MiB JSON single-line", json1M, 30 << 20},
-		// Multiline 1 MiB body uses shared lines for queued views; without
+		{"1MiB JSON single-line", json1M, 30 << 20, false},
+		// A multiline body uses shared lines for queued views; without
 		// deferred view strings live heap stays well below 24 MiB.
-		{"1MiB multiline", multi1M, 24 << 20},
+		{"700KiB multiline", longMixedText(90, 700<<10), 24 << 20, false},
+		{"1MiB multiline", mixedEscapeText(3000), 24 << 20, true},
+		{"1MiB conversation", longMixedText(90, 1<<20), 24 << 20, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			runtime.GC()
@@ -859,8 +858,8 @@ func TestInjectionDecodeDeferredMemoryBounded(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if views == 0 || w.used == 0 || w.extendedUsed == 0 {
-				t.Fatalf("walk did not exercise both phase 1 and phase 2 (views=%d used=%d extendedUsed=%d)", views, w.used, w.extendedUsed)
+			if views == 0 || w.used == 0 || (w.extendedUsed == 0) != tc.onePhase {
+				t.Fatalf("walk did not exercise the phases it should (views=%d used=%d extendedUsed=%d)", views, w.used, w.extendedUsed)
 			}
 			if w.used > maxDecodeTotalBytes {
 				t.Fatalf("phase 1 used = %d > %d", w.used, maxDecodeTotalBytes)
@@ -1596,7 +1595,11 @@ func TestInjectionDecodeQueueRetainedStorageCountsChargedLineClones(t *testing.T
 	if len(q.views) != 3 || q.views[2].lines == nil {
 		t.Fatalf("charged child was not stored with shared lines (views=%d lines=%d)", len(q.views), len(q.views[2].lines))
 	}
-	wantCharged := injectionPackedCost + len(q.views[2].lines)*injectionLineRefCost + len(freshLine) + injectionLineMapCost
+	freshPart := q.views[2].lines[len(q.views[2].lines)-1]
+	if !strings.HasSuffix(freshPart, freshLine) || len(freshPart) > len(freshLine)+injectionLineMax {
+		t.Fatalf("the fresh line is stored in a part of %d bytes", len(freshPart))
+	}
+	wantCharged := injectionPackedCost + len(q.views[2].lines)*injectionLineRefCost + len(freshPart) + injectionLineMapCost
 	charged, total := queueRetainedStorageBytes(&q)
 	if charged != wantCharged {
 		t.Fatalf("charged retained storage = %d, want %d (refs + fresh 64 KiB line)", charged, wantCharged)
@@ -2285,7 +2288,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 		if !ok || !compactParent.compressed {
 			t.Fatalf("expected compressed compact parent (ok=%v compressed=%v)", ok, compactParent.compressed)
 		}
-		compactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, compactParent, &htmlChildMeasure, true)
+		compactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, nil, compactParent, &htmlChildMeasure, true)
 		if !ok || compactChild.level <= responseDecodeMaxDepth {
 			t.Fatalf("expected compact child to exceed depth cap (ok=%v level=%d)", ok, compactChild.level)
 		}
@@ -2295,7 +2298,7 @@ func TestInjectionDecodeNestingRecomputationWorkBounded(t *testing.T) {
 			t.Fatal("exactNesting measurement failed")
 		}
 		exactParentCost := wMeasure.nestingWork - compactCost
-		exactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, exactParent, &htmlChildMeasure, false)
+		exactChild, ok := wMeasure.deriveChildNesting(headMeasure, parentMeasure.text, nil, exactParent, &htmlChildMeasure, false)
 		if !ok || exactChild.level > responseDecodeMaxDepth {
 			t.Fatalf("expected exact child within depth cap (ok=%v level=%d)", ok, exactChild.level)
 		}

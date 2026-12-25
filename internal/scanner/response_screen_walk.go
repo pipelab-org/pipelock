@@ -47,6 +47,7 @@ const (
 type responseScreenWork struct {
 	screen *responseScreen
 	steps  int // transitions the scan may still build
+	read   int // bytes walked, not counting remembered ones
 	memo   responseChunkMemo
 }
 
