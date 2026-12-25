@@ -2187,7 +2187,7 @@ func (r BodyScanResult) withScanFailure(reason string) string {
 	if r.ScanError == "" || strings.Contains(reason, r.ScanError) {
 		return reason
 	}
-	return appendReasonNote(reason, "request body scan failed: "+r.ScanError)
+	return appendReasonNote(reason, scanner.RefusalScanFailedNote+r.ScanError)
 }
 
 func bodyEntropyReason(result BodyScanResult) string {

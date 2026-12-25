@@ -978,53 +978,28 @@ type explainEventSanitizer struct {
 	patternNames map[string]bool
 }
 
-const (
-	explainEventBodySecretPrefix = "request body contains secret: "
-	explainEventWarningPrefix    = "warning only: "
-)
-
-// explainEventBodySecret splits Pipelock's own body refusal into the pattern
-// names and what follows them, such as a warning-only match or a failed scan.
-func explainEventBodySecret(reason string) (names, notes string, ok bool) {
-	rest, ok := strings.CutPrefix(reason, explainEventBodySecretPrefix)
-	if !ok {
-		return "", "", false
-	}
-	names, notes, _ = strings.Cut(rest, "; ")
-	return names, notes, true
-}
+const explainEventBodySecretPrefix = "request body contains secret: "
 
 // reason renders a logged reason. Pipelock's own body refusal reads "contains
 // secret: NAME", which the redactor would otherwise take for a credential
 // assignment and hide. Log text is untrusted, so the phrase is shown only when
-// every name in it is a pattern this config knows. What follows the names is
+// every name in it is a pattern this config knows. Notes after the names are
 // redacted like any other text.
 func (s explainEventSanitizer) reason(value string) string {
-	names, notes, ok := explainEventBodySecret(value)
-	if !ok || !s.knownPatterns(names) {
+	rest, ok := strings.CutPrefix(value, explainEventBodySecretPrefix)
+	if !ok {
 		return s.field(value)
 	}
-	shown := explainEventBodySecretPrefix + names
-	if warning, ok := strings.CutPrefix(notes, explainEventWarningPrefix); ok {
-		warned, rest, _ := strings.Cut(warning, "; ")
-		if s.knownPatterns(warned) {
-			shown += "; " + explainEventWarningPrefix + warned
-			notes = rest
+	names, notes := scanner.CutRefusalNotes(rest)
+	for name := range strings.SplitSeq(names, ", ") {
+		if !s.patternNames[name] {
+			return s.field(value)
 		}
 	}
 	if notes != "" {
-		shown += "; " + s.field(notes)
+		notes = "; " + s.field(notes)
 	}
-	return shown
-}
-
-func (s explainEventSanitizer) knownPatterns(names string) bool {
-	for name := range strings.SplitSeq(names, ", ") {
-		if !s.patternNames[name] {
-			return false
-		}
-	}
-	return true
+	return explainEventBodySecretPrefix + names + notes
 }
 
 func newExplainEventSanitizer(cfg *config.Config) (explainEventSanitizer, error) {

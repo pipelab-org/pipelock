@@ -203,6 +203,22 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	if !ok || !limitGuidance.Immutable || !strings.Contains(limitGuidance.AgentReason, "JSON") {
 		t.Errorf("inspection-limit guidance = %+v ok=%v", limitGuidance, ok)
 	}
+	// A configured name can hold the separator the notes use.
+	named := bodySecretPrefix + "Acme; Production, " + scanner.UninspectableEncodedContentPattern
+	for _, reason := range []string{named, named + "; warning only: " + refusalNote} {
+		if guidance, ok := scanner.GuidanceForResult(scanner.ScannerBodyDLP, reason); !ok || !guidance.Immutable {
+			t.Errorf("guidance for %q = %+v ok=%v", reason, guidance, ok)
+		}
+	}
+	for in, want := range map[string][2]string{
+		"Acme; Production": {"Acme; Production", ""},
+		"Acme; Production; warning only: A; request body scan failed: x": {"Acme; Production", "warning only: A; request body scan failed: x"},
+		"A; request body scan failed: x":                                 {"A", "request body scan failed: x"},
+	} {
+		if names, notes := scanner.CutRefusalNotes(in); names != want[0] || notes != want[1] {
+			t.Errorf("CutRefusalNotes(%q) = %q, %q", in, names, notes)
+		}
+	}
 	reverseLimit := "DLP: " + scanner.UninspectableJSONNumberPattern + "; warning only: " + refusalNote
 	reverseGuidance, ok := scanner.GuidanceForResult(scanner.ScannerDLP, reverseLimit)
 	if !ok || !reverseGuidance.Immutable {

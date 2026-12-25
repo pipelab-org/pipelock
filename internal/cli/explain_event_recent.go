@@ -234,8 +234,10 @@ func explainEventSecretName(report explainEventReport) string {
 	if report.PatternName != "" {
 		return report.PatternName
 	}
-	if names, _, ok := explainEventBodySecret(report.Reason); ok {
-		return names
+	if rest, ok := strings.CutPrefix(report.Reason, explainEventBodySecretPrefix); ok {
+		names, _ := scanner.CutRefusalNotes(rest)
+		// The notes may already have been redacted.
+		return strings.TrimSuffix(names, "; "+explainEventRedacted)
 	}
 	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
 		return m[1]

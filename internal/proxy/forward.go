@@ -4252,7 +4252,7 @@ func bodyDLPReason(prefix string, matches []scanner.TextDLPMatch) string {
 		parts = append(parts, prefix+strings.Join(enforcing, ", "))
 	}
 	if len(warning) > 0 {
-		parts = append(parts, "warning only: "+strings.Join(warning, ", "))
+		parts = append(parts, scanner.RefusalWarningNote+strings.Join(warning, ", "))
 	}
 	return strings.Join(parts, "; ")
 }

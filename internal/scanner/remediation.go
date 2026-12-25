@@ -729,11 +729,23 @@ func isJSONInspectionLimitReason(label, reason string) bool {
 	return inspectionLimitReasonNames(label, reason, jsonInspectionLimitInNames)
 }
 
-// patternNamesBeforeNote keeps the comma-separated pattern names and drops a
-// warning-only match or a scan failure that follows them.
-func patternNamesBeforeNote(names string) string {
-	names, _, _ = strings.Cut(names, "; ")
-	return names
+// Notes a request-body refusal can carry after its pattern names.
+const (
+	RefusalWarningNote    = "warning only: "
+	RefusalScanFailedNote = "request body scan failed: "
+)
+
+// CutRefusalNotes splits a refusal's pattern names from the notes after them.
+// It cuts only at a generated note, because a configured pattern name can
+// contain "; " itself.
+func CutRefusalNotes(names string) (patterns, notes string) {
+	end := len(names)
+	for _, note := range []string{RefusalWarningNote, RefusalScanFailedNote} {
+		if i := strings.Index(names, "; "+note); i >= 0 {
+			end = min(end, i)
+		}
+	}
+	return names[:end], strings.TrimPrefix(names[end:], "; ")
 }
 
 // inspectionLimitReasonNames reports whether a generated reason of one of the
@@ -764,7 +776,8 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 		}
 	case ScannerBodyDLP:
 		if names, ok := strings.CutPrefix(reason, "request body contains secret: "); ok {
-			return inNames(patternNamesBeforeNote(names))
+			names, _ = CutRefusalNotes(names)
+			return inNames(names)
 		}
 	case ScannerDLP, ScannerCoreDLP:
 		for _, prefix := range []string{"DLP match: ", "core DLP match: ", "DLP: "} {
@@ -772,7 +785,7 @@ func inspectionLimitReasonNames(label, reason string, inNames func(string) bool)
 				// URL DLP emits severity; WebSocket DLP emits names only,
 				// optionally followed by its adaptive-enforcement annotation.
 				// A warning-only match or a scan failure follows the names.
-				names = patternNamesBeforeNote(names)
+				names, _ = CutRefusalNotes(names)
 				names = strings.TrimSuffix(names, " (high)")
 				names = strings.TrimSuffix(names, " (escalated)")
 				return inNames(names)

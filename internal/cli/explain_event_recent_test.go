@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -162,7 +163,7 @@ func TestExplainEvent_BodySecretReasonWithNotes(t *testing.T) {
 		{secret + failed, secret + failed},
 		{secret + "; warning only: Stripe Key" + failed, secret + "; warning only: Stripe Key" + failed},
 		{secret + "; warning only: secret: hunter2", secret + "; [redacted]"},
-		{secret + "; warning only: Stripe Key; secret: hunter2", secret + "; warning only: Stripe Key; [redacted]"},
+		{secret + "; warning only: Stripe Key; secret: hunter2", secret + "; [redacted]"},
 	} {
 		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, tt.logged)
 		log := writeAuditLines(t, line)
@@ -996,5 +997,27 @@ func TestExplainEvent_PlainReasons(t *testing.T) {
 	out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, line))
 	if err != nil || !strings.Contains(out, "Pipelock stopped a request to an unrecorded destination: no reason recorded.") {
 		t.Errorf("sparse record: %v\n%s", err, out)
+	}
+}
+
+// A configured pattern name can hold the separator the refusal notes use.
+func TestExplainEvent_BodySecretNameWithSemicolon(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Acme; Production", Regex: `acme-\d{9}`, Severity: "high"})
+	sanitizer, err := newExplainEventSanitizer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{
+		"request body contains secret: Acme; Production",
+		"request body contains secret: Acme; Production, AWS Access ID; request body scan failed: context canceled",
+	} {
+		if got := sanitizer.reason(reason); got != reason {
+			t.Errorf("reason(%q) = %q", reason, got)
+		}
+	}
+	report := explainEventReport{Scanner: scanner.ScannerBodyDLP, Reason: "request body contains secret: Acme; Production; warning only: Stripe Key"}
+	if got := explainEventSecretName(report); got != "Acme; Production" {
+		t.Errorf("secret name = %q", got)
 	}
 }
