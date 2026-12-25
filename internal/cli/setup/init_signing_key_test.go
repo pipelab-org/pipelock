@@ -1,0 +1,159 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package setup
+
+import (
+	"bytes"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/signing"
+)
+
+// runInitAt runs init with its default checks against configPath and returns
+// stderr.
+func runInitAt(t *testing.T, configPath string, args ...string) (string, error) {
+	t.Helper()
+	cmd := InitCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetArgs(append([]string{"--output", configPath, "--scan-home", t.TempDir(), "--no-auditor"}, args...))
+	err := cmd.Execute()
+	return stderr.String(), err
+}
+
+func useInitUserConfig(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	stub(t, &initUserConfigDir, func() (string, error) { return dir, nil })
+	return dir
+}
+
+func plantSigningKey(t *testing.T, configPath string) (string, []byte) {
+	t.Helper()
+	_, keyPath := flightRecorderInitPaths(configPath)
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	_, key, err := signing.GenerateKeyPair()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := signing.SavePrivateKey(key, keyPath); err != nil {
+		t.Fatal(err)
+	}
+	return keyPath, readFileT(t, keyPath)
+}
+
+func readFileT(t *testing.T, path string) []byte {
+	t.Helper()
+	data, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return data
+}
+
+func TestInitRefusesSigningKeyItDidNotCreate(t *testing.T) {
+	for _, args := range [][]string{nil, {"--force"}, {"--inspect-https"}} {
+		t.Run(strings.Join(args, " "), func(t *testing.T) {
+			useInitUserConfig(t)
+			project := t.TempDir()
+			configPath := filepath.Join(project, "pipelock.yaml")
+			keyPath, planted := plantSigningKey(t, configPath)
+
+			_, err := runInitAt(t, configPath, args...)
+			if err == nil || !strings.Contains(err.Error(), "--"+reuseSigningKeyFlag) || !strings.Contains(err.Error(), keyPath) {
+				t.Fatalf("error = %v, want a refusal naming the key and --%s", err, reuseSigningKeyFlag)
+			}
+			// The refusal changes nothing: no config, no recorder, same key.
+			entries, readErr := os.ReadDir(project)
+			if readErr != nil {
+				t.Fatal(readErr)
+			}
+			if len(entries) != 1 || entries[0].Name() != "keys" {
+				t.Fatalf("refused init left %v in the project", entries)
+			}
+			if !bytes.Equal(readFileT(t, keyPath), planted) {
+				t.Fatal("refused init changed the key")
+			}
+
+			// The named remedy works, and later reruns need no flag.
+			if _, err := runInitAt(t, configPath, append(args, "--"+reuseSigningKeyFlag)...); err != nil {
+				t.Fatalf("explicit reuse: %v", err)
+			}
+			if _, err := runInitAt(t, configPath, "--force"); err != nil {
+				t.Fatalf("rerun after explicit reuse: %v", err)
+			}
+			if !bytes.Equal(readFileT(t, keyPath), planted) {
+				t.Fatal("explicit reuse replaced the key")
+			}
+		})
+	}
+}
+
+func TestInitRerunKeepsItsOwnSigningKey(t *testing.T) {
+	useInitUserConfig(t)
+	project := filepath.Join(t.TempDir(), "before")
+	configPath := filepath.Join(project, "pipelock.yaml")
+	if stderr, err := runInitAt(t, configPath); err != nil || stderr != "" {
+		t.Fatalf("first init: %v, stderr %q", err, stderr)
+	}
+	_, keyPath := flightRecorderInitPaths(configPath)
+	first := readFileT(t, keyPath)
+	if _, err := runInitAt(t, configPath, "--force"); err != nil {
+		t.Fatalf("rerun: %v", err)
+	}
+	if !bytes.Equal(readFileT(t, keyPath), first) {
+		t.Fatal("rerun replaced the key")
+	}
+
+	moved := filepath.Join(filepath.Dir(project), "after")
+	if err := os.Rename(project, moved); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runInitAt(t, filepath.Join(moved, "pipelock.yaml"), "--force"); err != nil {
+		t.Fatalf("rerun in the moved folder: %v", err)
+	}
+
+	// A different key swapped in later is not covered by the first one's record.
+	plantSigningKey(t, filepath.Join(moved, "pipelock.yaml"))
+	if _, err := runInitAt(t, filepath.Join(moved, "pipelock.yaml"), "--force"); err == nil {
+		t.Fatal("init reused a key swapped in after the first run")
+	}
+}
+
+// A key in the user's own config directory may predate the records.
+func TestInitDefaultLocationReusesUnrecordedKey(t *testing.T) {
+	configPath := filepath.Join(useInitUserConfig(t), defaultConfigSubdir, "pipelock.yaml")
+	keyPath, existing := plantSigningKey(t, configPath)
+	if _, err := runInitAt(t, configPath, "--force"); err != nil {
+		t.Fatalf("init in the default location: %v", err)
+	}
+	if !bytes.Equal(readFileT(t, keyPath), existing) {
+		t.Fatal("init replaced the existing key")
+	}
+}
+
+func TestInitWithoutUserConfigDir(t *testing.T) {
+	stub(t, &initUserConfigDir, func() (string, error) { return "", errors.New("no home") })
+	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	stderr, err := runInitAt(t, configPath)
+	if err != nil {
+		t.Fatalf("init must still work without a user config directory: %v", err)
+	}
+	if !strings.Contains(stderr, "--"+reuseSigningKeyFlag) {
+		t.Fatalf("stderr = %q, want a warning that a rerun needs --%s", stderr, reuseSigningKeyFlag)
+	}
+	if _, err := runInitAt(t, configPath, "--force"); err == nil || !strings.Contains(err.Error(), "no home") {
+		t.Fatalf("rerun error = %v, want a refusal naming the cause", err)
+	}
+	if _, err := runInitAt(t, configPath, "--force", "--"+reuseSigningKeyFlag); err != nil {
+		t.Fatalf("rerun with the named flag: %v", err)
+	}
+}

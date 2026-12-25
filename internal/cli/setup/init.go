@@ -137,6 +137,7 @@ func InitCmd() *cobra.Command {
 		scanHome     string
 		noAuditor    bool
 		inspectHTTPS bool
+		reuseKey     bool
 	)
 
 	cmd := &cobra.Command{
@@ -165,7 +166,11 @@ Examples:
 --inspect-https also lets Pipelock check what is inside HTTPS requests. It
 creates a certificate authority beside the config. pipelock exec offers it to the
 program it starts, and a program that ignores that setting may fail to open HTTPS
-sites. The system trust store is not changed.`,
+sites. The system trust store is not changed.
+
+Init signs its records with a key beside the config. It reuses a key it created
+earlier. It refuses any other key it finds there, because a project folder can
+arrive with one. Pass --reuse-signing-key if that key is yours.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, initOptions{
@@ -179,6 +184,7 @@ sites. The system trust store is not changed.`,
 				scanHome:     scanHome,
 				noAuditor:    noAuditor,
 				inspectHTTPS: inspectHTTPS,
+				reuseKey:     reuseKey,
 			})
 		},
 	}
@@ -193,6 +199,7 @@ sites. The system trust store is not changed.`,
 	cmd.Flags().StringVar(&scanHome, "scan-home", "", "override home directory for discovery (default: $HOME)")
 	cmd.Flags().BoolVar(&noAuditor, "no-auditor", false, "skip installing the evidence corpus auditor timer")
 	cmd.Flags().BoolVar(&inspectHTTPS, "inspect-https", false, "also inspect the contents of HTTPS requests from programs started with pipelock exec")
+	cmd.Flags().BoolVar(&reuseKey, reuseSigningKeyFlag, false, "use a signing key already beside the config that this account's init did not create")
 
 	cmd.AddCommand(SidecarCmd())
 
@@ -210,6 +217,7 @@ type initOptions struct {
 	scanHome     string
 	noAuditor    bool
 	inspectHTTPS bool
+	reuseKey     bool
 }
 
 func runInit(cmd *cobra.Command, opts initOptions) error {
@@ -330,8 +338,14 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			result.Setup.Source = "retained"
 			result.Setup.Preset = "" // The requested preset was not applied.
 		} else {
+			if err := checkInitSigningKeyOrigin(signingKeyPath, opts.reuseKey); err != nil {
+				return cliutil.ExitCodeError(initExitError, err)
+			}
 			if err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir); err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
+			}
+			if err := rememberInitSigningKey(signingKeyPath); err != nil && !initKeyInUserConfig(signingKeyPath) {
+				_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "pipelock: warning: could not record the new signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
 			}
 			if opts.inspectHTTPS {
 				certPath, keyPath, err := createInitCA(configPath)
@@ -842,7 +856,8 @@ func flightRecorderInitPaths(configPath string) (dir, keyPath string) {
 
 // ensureFlightRecorderSigningKey creates the recorder directory and an Ed25519
 // signing key used to sign decision receipts. An existing key is reused, never
-// overwritten: the signing key anchors the receipt chain, so clobbering it would
+// overwritten (checkInitSigningKeyOrigin has already refused one init did not
+// create): the signing key anchors the receipt chain, so clobbering it would
 // orphan any receipts already on disk under the old key (they fail to resume and
 // emission bricks). Directories use 0o750 and the key file 0o600 (via
 // signing.SavePrivateKey) so the agent side cannot read pipelock's signing key.
