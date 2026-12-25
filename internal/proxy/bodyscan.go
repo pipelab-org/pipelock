@@ -1096,7 +1096,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	// Every other coding keeps the unread-body refusal.
 	coding, codingErr := responseencoding.ParseRequestCoding([]string{req.ContentEncoding})
 	if codingErr != nil {
-		return unscannedRequestBodyResult(req.ContentEncoding)
+		return unscannedRequestBodyResult(coding)
 	}
 
 	// Read body with +1 byte to detect overflow. The same limit bounds the
@@ -1106,7 +1106,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		result := BodyScanResult{
 			Clean:  false,
 			Action: config.ActionBlock,
-			Reason: fmt.Sprintf("error reading request body: %v", err),
+			Reason: requestBodyReadFailureReason(err),
 		}
 		// A read that fails because the caller already went away is an
 		// unfinished scan, not a separate finding. Other read errors stay
@@ -1144,7 +1144,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	if coding != "" {
 		decoded, decErr := responseencoding.ReadDecoded(coding, raw, req.MaxBytes)
 		if decErr != nil {
-			return unscannedRequestBodyResult(req.ContentEncoding)
+			return unscannedRequestBodyResult(coding)
 		}
 		if len(decoded) > req.MaxBytes {
 			return nil, BodyScanResult{
@@ -1297,7 +1297,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			return finish(buf, BodyScanResult{
 				Clean:                false,
 				Action:               config.ActionBlock,
-				Reason:               fmt.Sprintf("redaction error: %v", err),
+				Reason:               "redaction error: rewrite failed",
 				RedactionBlockReason: redact.ReasonInternalError,
 			})
 		}
@@ -1725,12 +1725,34 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	return finish(buf, BodyScanResult{Clean: true, RedactionReport: redactReport})
 }
 
-func unscannedRequestBodyResult(contentEncoding string) ([]byte, BodyScanResult) {
+func unscannedRequestBodyResult(coding string) ([]byte, BodyScanResult) {
 	return nil, BodyScanResult{
 		Clean:             false,
 		Action:            config.ActionBlock,
-		Reason:            fmt.Sprintf("request body uses Content-Encoding %q; %s", contentEncoding, scanner.UnscannedEncodingSuffix),
+		Reason:            unscannedRequestBodyReason(coding),
 		UnscannedEncoding: true,
+	}
+}
+
+// The coding is empty when parsing rejected the header, and a known token
+// when the decoder rejected the body. The raw header can carry private input.
+func unscannedRequestBodyReason(coding string) string {
+	if coding == "" {
+		return "request body uses Content-Encoding that is unsupported or stacked; " + scanner.UnscannedEncodingSuffix
+	}
+	return fmt.Sprintf("request body uses Content-Encoding %q; %s", coding, scanner.UnscannedEncodingSuffix)
+}
+
+func requestBodyReadFailureReason(err error) string {
+	switch {
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		return "error reading request body: unexpected EOF"
+	case errors.Is(err, context.Canceled):
+		return "error reading request body: context canceled"
+	case errors.Is(err, context.DeadlineExceeded):
+		return "error reading request body: context deadline exceeded"
+	default:
+		return "error reading request body: read failed"
 	}
 }
 
@@ -1939,7 +1961,10 @@ func extractJSONBodyDLPStrings(body []byte, req BodyScanRequest) ([]string, []st
 			break
 		}
 		if err != nil {
-			return nil, nil, nil, nil, nil, nil, false, fmt.Errorf("decoding JSON body for DLP: %w", err)
+			if errors.Is(err, io.ErrUnexpectedEOF) {
+				return nil, nil, nil, nil, nil, nil, false, fmt.Errorf("decoding JSON body for DLP: %w", io.ErrUnexpectedEOF)
+			}
+			return nil, nil, nil, nil, nil, nil, false, fmt.Errorf("decoding JSON body for DLP: invalid JSON syntax")
 		}
 		if rootComplete {
 			return nil, nil, nil, nil, nil, nil, false, fmt.Errorf("decoding JSON body for DLP: multiple JSON values")
@@ -3098,8 +3123,11 @@ func extractMultipartWithFiles(body []byte, boundary string, maxBytes int, onPar
 			break
 		}
 		if err != nil {
-			// Parse error in multipart: fail-closed block.
-			return multipartText{}, fmt.Sprintf("multipart parse error: %v", err)
+			// The MIME reader may quote a line from the body.
+			if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+				return multipartText{}, "multipart parse error: body ended before the next part"
+			}
+			return multipartText{}, "multipart parse error: malformed part header or delimiter"
 		}
 		partCount++
 		if partCount > maxMultipartParts {
@@ -3127,7 +3155,7 @@ func extractMultipartWithFiles(body []byte, boundary string, maxBytes int, onPar
 				break
 			}
 			if err != nil {
-				return multipartText{}, fmt.Sprintf("multipart header read error: %v", err)
+				return multipartText{}, "multipart header read error: cannot read part header"
 			}
 			if name, value, found := strings.Cut(line, ":"); found {
 				tokens = append(tokens, name)
@@ -3184,7 +3212,10 @@ func extractMultipartWithFiles(body []byte, boundary string, maxBytes int, onPar
 		_ = part.Close()
 
 		if readErr != nil {
-			return multipartText{}, fmt.Sprintf("error reading multipart part: %v", readErr)
+			if errors.Is(readErr, io.ErrUnexpectedEOF) {
+				return multipartText{}, "error reading multipart part: unexpected EOF"
+			}
+			return multipartText{}, "error reading multipart part: read failed"
 		}
 		if len(partBody) > maxBytes {
 			return multipartText{}, fmt.Sprintf("multipart part exceeds max_body_bytes (%d)", maxBytes)
@@ -3225,7 +3256,7 @@ func extractMultipartWithFiles(body []byte, boundary string, maxBytes int, onPar
 			}
 			decoded, err := io.ReadAll(quotedprintable.NewReader(bytes.NewReader(partBody)))
 			if err != nil {
-				return multipartText{}, fmt.Sprintf("error decoding multipart part content-transfer-encoding %q: %v", cte, err)
+				return multipartText{}, `error decoding multipart part content-transfer-encoding "quoted-printable": invalid encoded data`
 			}
 			result = append(result, string(decoded))
 			if onPart != nil {
@@ -3240,7 +3271,7 @@ func extractMultipartWithFiles(body []byte, boundary string, maxBytes int, onPar
 				result = append(result, rawBody)
 			}
 		default:
-			return multipartText{}, fmt.Sprintf("unsupported multipart part content-transfer-encoding %q", cte)
+			return multipartText{}, "unsupported multipart part content-transfer-encoding"
 		}
 
 		// Include field name and filename in extracted text (can carry exfil data).

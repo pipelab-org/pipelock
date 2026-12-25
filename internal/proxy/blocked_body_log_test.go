@@ -26,9 +26,16 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+type blockedBodyTestOptions struct {
+	tune    func(*config.Config)
+	header  http.Header
+	prepare func(*http.Request)
+	marker  string
+}
+
 // blockedBodyEvents sends one body through a transport that must refuse it and
 // returns the block events the audit log recorded.
-func blockedBodyEvents(t *testing.T, surface, body string, tune func(*config.Config), header http.Header) []map[string]any {
+func blockedBodyEvents(t *testing.T, surface, body string, opts blockedBodyTestOptions) []map[string]any {
 	t.Helper()
 	cfg := testScannerConfig()
 	cfg.DLP.ScanEnv = false
@@ -38,8 +45,8 @@ func blockedBodyEvents(t *testing.T, surface, body string, tune func(*config.Con
 	cfg.RequestBodyScanning.ContentEntropyEnabled = false
 	cfg.AdaptiveEnforcement.Enabled = false
 	cfg.ResponseScanning.Enabled = true
-	if tune != nil {
-		tune(cfg)
+	if opts.tune != nil {
+		opts.tune(cfg)
 	}
 	var log bytes.Buffer
 	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
@@ -63,8 +70,11 @@ func blockedBodyEvents(t *testing.T, surface, body string, tune func(*config.Con
 	r := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "http://api.vendor.example/notes", strings.NewReader(body))
 	r.ContentLength = -1 // a length over the limit is refused before the read
 	r.Header.Set("Content-Type", "application/json")
-	for name, values := range header {
+	for name, values := range opts.header {
 		r.Header[name] = values
+	}
+	if opts.prepare != nil {
+		opts.prepare(r)
 	}
 	w := httptest.NewRecorder()
 	switch surface {
@@ -101,6 +111,14 @@ func blockedBodyEvents(t *testing.T, surface, body string, tune func(*config.Con
 	if w.Code != http.StatusForbidden {
 		t.Fatalf("%s status = %d, want 403: %s", surface, w.Code, w.Body)
 	}
+	if opts.marker != "" {
+		if strings.Contains(w.Body.String(), opts.marker) {
+			t.Error("client response contains private input marker")
+		}
+		if strings.Contains(log.String(), opts.marker) {
+			t.Error("audit log contains private input marker")
+		}
+	}
 	var events []map[string]any
 	for line := range strings.Lines(log.String()) {
 		var event map[string]any
@@ -123,7 +141,7 @@ func TestUnfinishedBodyScanLogsOneBlockWithSize(t *testing.T) {
 	body := `{"file":"` + oversized + `"}`
 	for _, surface := range []string{"forward", "intercept", "websocket", "reverse"} {
 		t.Run(surface, func(t *testing.T) {
-			events := blockedBodyEvents(t, surface, body, nil, nil)
+			events := blockedBodyEvents(t, surface, body, blockedBodyTestOptions{})
 			if len(events) != 1 {
 				t.Fatalf("block events = %d, want 1: %v", len(events), events)
 			}
@@ -140,9 +158,9 @@ func TestUnfinishedBodyScanLogsOneBlockWithSize(t *testing.T) {
 // A finding that blocks a WebSocket message takes a branch of its own.
 func TestWebSocketFindingBlockLogsSize(t *testing.T) {
 	body := `{"key":"` + "AKIA" + "Q9W8E7R6T5Y4U3I2" + `"}`
-	events := blockedBodyEvents(t, "websocket", body, func(cfg *config.Config) {
+	events := blockedBodyEvents(t, "websocket", body, blockedBodyTestOptions{tune: func(cfg *config.Config) {
 		cfg.RequestBodyScanning.Action = config.ActionBlock
-	}, nil)
+	}})
 	if len(events) != 1 || events[0]["body_bytes"] != float64(len(body)) {
 		t.Fatalf("block events = %v, want one with body_bytes %d", events, len(body))
 	}
@@ -164,12 +182,40 @@ func TestBlockedBodySizeIsTheReceivedSize(t *testing.T) {
 	} {
 		for _, surface := range []string{"forward", "intercept", "reverse"} {
 			t.Run(tt.name+"/"+surface, func(t *testing.T) {
-				events := blockedBodyEvents(t, surface, tt.body, small, tt.header)
+				events := blockedBodyEvents(t, surface, tt.body, blockedBodyTestOptions{tune: small, header: tt.header})
 				if len(events) != 1 {
 					t.Fatalf("block events = %d, want 1: %v", len(events), events)
 				}
 				if got := events[0]["body_bytes"]; got != tt.want {
 					t.Errorf("body_bytes = %v, want %v", got, tt.want)
+				}
+			})
+		}
+	}
+}
+
+func TestBlockedBodyDiagnosticsOmitPrivateInput(t *testing.T) {
+	marker := "private" + "-input-marker"
+	multipart := http.Header{"Content-Type": {"multipart/form-data; boundary=sample"}}
+	for _, tc := range []struct {
+		name, body, reason string
+		header             http.Header
+	}{
+		{"multipart header", "--sample\r\n" + marker + " no colon\r\n\r\ntext\r\n--sample--\r\n", "multipart parse error", multipart},
+		{"multipart encoding", "--sample\r\nContent-Transfer-Encoding: " + marker + "\r\n\r\ntext\r\n--sample--\r\n", "unsupported multipart part content-transfer-encoding", multipart},
+		{"quoted printable", "--sample\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=" + marker + "\r\n--sample--\r\n", "quoted-printable", multipart},
+		{"base64", "--sample\r\nContent-Transfer-Encoding: base64\r\n\r\n!" + marker + "\r\n--sample--\r\n", "at input byte 0", multipart},
+		{"content encoding", "text", scanner.UnscannedEncodingSuffix, http.Header{"Content-Encoding": {marker}}},
+	} {
+		for _, surface := range []string{"forward", "intercept", "reverse"} {
+			t.Run(tc.name+"/"+surface, func(t *testing.T) {
+				events := blockedBodyEvents(t, surface, tc.body, blockedBodyTestOptions{header: tc.header, marker: marker})
+				if len(events) != 1 {
+					t.Fatalf("got %d block events, want 1", len(events))
+				}
+				reason, _ := events[0]["reason"].(string)
+				if !strings.Contains(reason, tc.reason) {
+					t.Errorf("audit reason lacks %q", tc.reason)
 				}
 			})
 		}
