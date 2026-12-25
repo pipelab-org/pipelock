@@ -1521,7 +1521,9 @@ func (s *Scanner) ScanWithReservation(ctx context.Context, rawURL string, reserv
 // ScanTunnelDownload runs the ordinary URL pipeline for a bodyless read inside
 // an intercepted tunnel. The CONNECT already paid for the connection, so the
 // request neither consumes a rate-limit slot nor is refused by a full window.
-// Every other check, including the data budget, still applies.
+// Every other URL check still runs, including the response-byte data budget
+// when max_data_per_minute is configured (it is off by default and does not
+// bound outbound URL or header bytes).
 func (s *Scanner) ScanTunnelDownload(ctx context.Context, rawURL string) Result {
 	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{rateExempt: true})
 	return result

@@ -494,6 +494,66 @@ func TestInspectedDownloadRefusals(t *testing.T) {
 	})
 }
 
+// TestInspectedDownloadDoesNotEarnAdaptiveCleanCredit verifies that rate-exempt
+// tunnel downloads do not earn adaptive clean-request credit, whereas counted
+// requests (POST in balanced mode or GET in strict mode) still do.
+func TestInspectedDownloadDoesNotEarnAdaptiveCleanCredit(t *testing.T) {
+	const host = "assets.vendor.example"
+	const targetURL = "https://" + host + "/app.js"
+	run := func(t *testing.T, mode, method string) bool {
+		t.Helper()
+		_, _, cfg, _, logger, m := testInterceptSetup(t)
+		enforce := true
+		cfg.Enforce = &enforce
+		cfg.Mode = mode
+		if mode == config.ModeStrict {
+			cfg.APIAllowlist = []string{host}
+		}
+		cfg.AdaptiveEnforcement.Enabled = true
+		cfg.AdaptiveEnforcement.DecayPerCleanRequest = 1
+		cfg.AdaptiveEnforcement.CleanRequestsToDeescalate = 1
+		sc := scanner.MustNew(cfg)
+		t.Cleanup(sc.Close)
+		rec := &interceptMockRecorder{}
+		rt := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+			return &http.Response{
+				StatusCode: http.StatusOK,
+				Header:     http.Header{"Content-Type": {"text/plain"}},
+				Body:       io.NopCloser(strings.NewReader("ordinary page")),
+				Request:    r,
+			}, nil
+		})
+		h := newInterceptHandler(&InterceptContext{
+			TargetHost: host, TargetPort: "443",
+			Config: cfg, Scanner: sc, Logger: logger, Metrics: m,
+			Recorder: rec, KillSwitch: killswitch.New(cfg), ClientIP: "192.0.2.10",
+		}, rt)
+		var body io.Reader
+		if method == http.MethodPost {
+			body = strings.NewReader("payload")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), method, targetURL, body))
+		if w.Code != http.StatusOK {
+			t.Fatalf("mode=%s method=%s status=%d, want 200", mode, method, w.Code)
+		}
+		return rec.cleanCalled
+	}
+
+	if run(t, config.ModeBalanced, http.MethodGet) {
+		t.Fatal("balanced rate-exempt GET earned adaptive clean credit")
+	}
+	if run(t, config.ModeAudit, http.MethodGet) {
+		t.Fatal("audit rate-exempt GET earned adaptive clean credit")
+	}
+	if !run(t, config.ModeBalanced, http.MethodPost) {
+		t.Fatal("balanced counted POST did not earn adaptive clean credit")
+	}
+	if !run(t, config.ModeStrict, http.MethodGet) {
+		t.Fatal("strict counted GET did not earn adaptive clean credit")
+	}
+}
+
 // TestInspectedDownloadRescan: a URL allowed on the issuer rescan is still one
 // request. It uses no slot as a download and exactly one in strict mode.
 func TestInspectedDownloadRescan(t *testing.T) {

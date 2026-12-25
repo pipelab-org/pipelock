@@ -209,7 +209,7 @@ With `mode: strict`, all inner requests are subject to the rate check. With URL 
 
 A config reload starts fresh counters for new tunnels. Open tunnels keep their original mode and counters until they close. Reconnect to apply the new counting policy to an open tunnel.
 
-Downloads that qualify for adaptive clean-request credit can earn it beyond the rate ceiling. `pipelock policy replay` scans captured URLs against its own counters and can report a rate finding for a download that skipped the check live.
+Downloads that skip the rate check do not earn adaptive clean-request credit. `pipelock policy replay` scans captured URLs against its own counters and can report a rate finding for a download that skipped the check live.
 
 Native OAuth clients can generate random `state` and `nonce` values and register an HTTP loopback callback whose port changes between logins (RFC 6749 sections 4.1.1 and 10.12, RFC 8252 sections 7.3 and 8.3, OpenID Connect Core section 3.1.2.1). For an authorization endpoint you trust to handle these parameters as protocol data, configure an exact endpoint grant:
 

@@ -96,11 +96,11 @@ func interceptSizeExemptScanBudget(ic *InterceptContext) *sizeExemptScanBudget {
 // other request still counts, and strict mode counts all of them. An uncounted
 // request is scanned in full, but the limit no longer bounds how many of them,
 // or how much data in their URLs and headers, one open tunnel carries.
-func scanInterceptedURL(ctx context.Context, ic *InterceptContext, r *http.Request, targetURL string) scanner.Result {
+func scanInterceptedURL(ctx context.Context, ic *InterceptContext, r *http.Request, targetURL string) (scanner.Result, bool) {
 	if ic.Config.Mode != config.ModeStrict && isTunnelDownload(r) {
-		return ic.Scanner.ScanTunnelDownload(ctx, targetURL)
+		return ic.Scanner.ScanTunnelDownload(ctx, targetURL), true
 	}
-	return ic.Scanner.ScanWithReservation(ctx, targetURL, ic.RateReservation)
+	return ic.Scanner.ScanWithReservation(ctx, targetURL, ic.RateReservation), false
 }
 
 // isTunnelDownload reports whether r is a GET or HEAD that carries no body or
@@ -1033,7 +1033,7 @@ func newInterceptHandler(
 		evidence := ic.Proxy.newHTTPEgress(r.Context(), ic.Config, ic.Scanner, r.URL, egressevidence.TransportIntercept)
 		defer evidence.close()
 		urlCheck := ic.Metrics.BeginEgressCheck()
-		urlResult := scanInterceptedURL(interceptScanCtx, ic, r, targetURL)
+		urlResult, rateExemptDownload := scanInterceptedURL(interceptScanCtx, ic, r, targetURL)
 		urlCheckStatus := egressobserve.URL(urlResult)
 		urlCheck.Finish(urlCheckStatus)
 		evidence.checkURL(urlCheckStatus)
@@ -1198,7 +1198,7 @@ func newInterceptHandler(
 					allowCtx = replay.scanContext(allowCtx, r.URL, &replayUsed)
 				}
 				rescanCheck := ic.Metrics.BeginEgressCheck()
-				rescanned := scanInterceptedURL(allowCtx, ic, r, targetURL)
+				rescanned, _ := scanInterceptedURL(allowCtx, ic, r, targetURL)
 				rescanCheckStatus := egressobserve.URL(rescanned)
 				rescanCheck.Finish(rescanCheckStatus)
 				evidence.checkURL(rescanCheckStatus)
@@ -3781,8 +3781,9 @@ func newInterceptHandler(
 		// finding was detected; warn/strip paths indicate suspicious traffic and
 		// must not contribute to score decay. Responses from scan-exempt hosts
 		// earn no credit, matching the forward and fetch paths. Adaptive-neutral
-		// URL results earn none either, including rate findings in audit mode.
-		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && recoveryAssessment.IsBenign() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved {
+		// URL results and rate-exempt tunnel downloads earn none either, so
+		// uncounted downloads cannot decay threat scores beyond the rate ceiling.
+		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && !rateExemptDownload && recoveryAssessment.IsBenign() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved {
 			recordCleanForAdaptiveScope(ic.Recorder, interceptAdaptiveScope(ic), &ic.Config.AdaptiveEnforcement, true, adaptiveRecoveryContext{
 				assessment: recoveryAssessment,
 				sessionKey: sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth),
