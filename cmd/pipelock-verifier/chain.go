@@ -46,16 +46,16 @@ type chainOptions struct {
 	groupID          string
 	locationID       string
 	evidenceBindingOptions
-	jsonOutput      bool
-	asDir           bool
-	allowUnpinned   bool
-	allowPrefix     bool
-	expectSeq       uint64
-	expectFinalSeq  *uint64
-	excludeGroups   bool
-	groupForBase    bool
-	groupJSONSpool  io.Writer
-	legacyJSONSpool io.Writer
+	jsonOutput       bool
+	asDir            bool
+	allowUnpinned    bool
+	allowPrefix      bool
+	expectSeq        uint64
+	expectFinalSeq   *uint64
+	excludeGroups    bool
+	groupForBase     bool
+	groupJSONSpool   io.Writer
+	legacyJSONSpool  io.Writer
 	groupJSONCount   *uint64
 	sharedBaseReport *actionreceipt.BaseReport
 	// sessionExplicit records that --session was given. Without it, a
