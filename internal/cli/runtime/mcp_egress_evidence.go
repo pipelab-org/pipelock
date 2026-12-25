@@ -739,9 +739,9 @@ func (m *mcpEgressEvidenceManager) publishRetiredBounded(retired *egressGenerati
 		retired.pubTimedOut.Store(true)
 		if retired.activationSeq >= m.lastClosedSeq {
 			unverified := egresswriter.Report{
-				Start:  retired.run.Start(),
-				End:    end,
-				Status: egresswriter.StatusUnverified,
+				Start:   retired.run.Start(),
+				End:     end,
+				Status:  egresswriter.StatusUnverified,
 				Reasons: []string{egresswriter.ReasonPublishFailed},
 			}
 			m.lastClosed = &unverified
