@@ -273,17 +273,18 @@ type expansionHosts struct {
 	urls    []string
 	seen    map[string]struct{}
 	refused bool
+	over    bool // a limit was reached, so some hosts weren't read
 }
 
-// add records a host. With no room for it the command is refused, because a host
-// that isn't scanned could be the one the shell builds. It reports false then.
+// add records a host. With no room for it, it sets over and reports false: a host
+// that isn't scanned could be the one the shell builds.
 func (e *expansionHosts) add(host string) bool {
 	raw := "http://" + host
 	if _, ok := e.seen[raw]; ok {
 		return true
 	}
 	if len(e.urls) >= maxExpansionHosts {
-		e.refuse(host)
+		e.over = true
 		return false
 	}
 	if e.seen == nil {
@@ -295,7 +296,7 @@ func (e *expansionHosts) add(host string) bool {
 }
 
 // refuse records a destination no reader accepts, so the command is refused as
-// one whose host can't be read. It is added past the limit too.
+// one whose host can't be read.
 func (e *expansionHosts) refuse(head string) {
 	if e.refused {
 		return
@@ -343,7 +344,7 @@ func (r *expansionReader) advance(to int) {
 // the line is read for joined hosts. When it isn't, only the looser reading in
 // scriptTextHost lets the command through, so nothing may be skipped: the rest of
 // the word is read, and text that can't be read refuses the command. Reaching a
-// limit refuses it either way.
+// limit sets over either way.
 func (r *expansionReader) read(start int, raw string) {
 	r.advance(start)
 	i := strings.Index(r.word[start:], raw)
@@ -392,7 +393,7 @@ func (r *expansionReader) read(start int, raw string) {
 }
 
 // join adds each head joined to the text after each closer in rest. It reports
-// false when some of that text can't be known. Past a limit it refuses the command.
+// false when some of that text can't be known. Past a limit it sets over.
 func (r *expansionReader) join(heads []string, rest string) bool {
 	readable := true
 	ticks := r.ticks
@@ -427,7 +428,7 @@ func (r *expansionReader) join(heads []string, rest string) bool {
 				continue // The next closer has the same text after it.
 			}
 			if closers = append(closers, i); len(closers) > maxFieldClosers {
-				r.into.refuse(heads[0])
+				r.into.over = true
 				return true
 			}
 		}

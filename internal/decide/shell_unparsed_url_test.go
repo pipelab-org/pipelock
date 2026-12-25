@@ -296,27 +296,27 @@ func TestDecide_ShellExpansionPastCut(t *testing.T) {
 		{
 			name:    "more hosts than the limit",
 			command: `ssh box 'curl $(echo "http://x"|cat` + manyClosers.String() + `)'`,
-			scanner: scanner.ScannerParser,
+			scanner: scanner.DecideStructuralLabel,
 		},
 		{
 			name:    "more closers than the limit",
 			command: `ssh box 'curl $(echo "http://x"|cat` + strings.Repeat(")a", 100) + `.blocked.example/'`,
-			scanner: scanner.ScannerParser,
+			scanner: scanner.DecideStructuralLabel,
 		},
 		{
 			name:    "more hosts than the limit, host parses",
 			command: `ssh box 'curl $(printf %s http://x ; echo "` + manyClosers.String() + `").blocked.example/'`,
-			scanner: scanner.ScannerParser,
+			scanner: scanner.DecideStructuralLabel,
 		},
 		{
 			name:    "more closers than the limit, host parses",
 			command: `ssh box 'curl $(printf %s http://x ;: "` + strings.Repeat(")a", 100) + `").blocked.example/'`,
-			scanner: scanner.ScannerParser,
+			scanner: scanner.DecideStructuralLabel,
 		},
 		{
 			name:    "more closers than the limit after a quoted host",
 			command: `ssh box 'curl $(echo "http://metadata.google"` + strings.Repeat(`)""`, 100) + `).internal/'`,
-			scanner: scanner.ScannerParser,
+			scanner: scanner.DecideStructuralLabel,
 		},
 		{
 			name:    "closer past the expansion window",
@@ -370,6 +370,35 @@ func TestDecide_ShellUnparsedURLAttributeCap(t *testing.T) {
 	b.WriteString("'")
 	if d := decideShellCommand(t, config.ModeBalanced, b.String()); d.Outcome != Allow {
 		t.Fatalf("refused %d attribute reads: %s", maxShellDestinationURLs, d.UserMessage)
+	}
+}
+
+// A command past a limit wasn't read in full, so it is refused with enforcement
+// off too, the same as one past the destination cap.
+func TestDecide_ShellExpansionLimitWithoutEnforcement(t *testing.T) {
+	var joined strings.Builder
+	joined.WriteString("node -e '")
+	for i := range maxExpansionHosts + 1 {
+		fmt.Fprintf(&joined, "fetch(\"https://api.vendor.example\"+p%d);", i)
+	}
+	joined.WriteString("'")
+	cfg, sc := shellDestinationScanner(t, nil)
+	off := false
+	cfg.Enforce = &off
+	for name, command := range map[string]string{
+		"joined hosts": joined.String(),
+		"closers":      `ssh box 'curl $(printf %s http://x ;: "` + strings.Repeat(")a", maxFieldClosers+1) + `").vendor.example/'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := Decide(context.Background(), cfg, sc, nil, Action{
+				Source: "test",
+				Kind:   EventShellExecution,
+				Shell:  &ShellPayload{Command: command},
+			})
+			if d.Outcome != Deny {
+				t.Fatal("allowed a command that wasn't read in full")
+			}
+		})
 	}
 }
 

@@ -1017,6 +1017,9 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, built *expansionH
 				}
 			}
 			expansions.read(loc[0], host)
+			if built.over {
+				return nil, true
+			}
 			if joined := hostJoiningEscapes(host); joined != "" && joined != h && joined != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+joined); over {
 					return nil, true
@@ -1619,7 +1622,7 @@ var (
 func shellURLCapEvidence() Evidence {
 	return Evidence{
 		Scanner:              scanner.DecideStructuralLabel,
-		Pattern:              fmt.Sprintf("shell command names more than %d URLs or nests scripts %d deep", maxShellDestinationURLs, maxNestedShellDepth),
+		Pattern:              fmt.Sprintf("shell command names more than %d URLs, nests scripts %d deep or joins too many hosts to check", maxShellDestinationURLs, maxNestedShellDepth),
 		Severity:             config.SeverityHigh,
 		Detail:               "refusing to scan a subset of shell destinations",
 		Action:               config.ActionBlock,
