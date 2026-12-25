@@ -199,6 +199,25 @@ func TestExplainEvent_UnreadWarningSummary(t *testing.T) {
 	}
 }
 
+// When a non-DLP cause leads and a known secret clause follows after "; ",
+// explain event must preserve both instead of redacting the entire reason.
+func TestExplainEvent_AppendedBodySecretReason(t *testing.T) {
+	reason := "request body contains prompt injection: Example Phrase; request body contains secret: AWS Access ID; warning only: Example Note"
+	line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, reason)
+	log := writeAuditLines(t, line)
+	out, err := runExplainCmd(t, "event", "r", "--log", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Why:     "+reason+"\n") {
+		t.Errorf("want full reason in explain event output:\n%s", out)
+	}
+	got := recentJSON(t, "--log", log).Events
+	if len(got) != 1 || strings.Contains(got[0].Summary, "[redacted]") || !strings.Contains(got[0].Summary, "AWS Access ID") {
+		t.Errorf("summary redacted appended secret clause: %+v", got)
+	}
+}
+
 func TestExplainEventRecent_EmptyIsNotHealthy(t *testing.T) {
 	out, err := runExplainCmd(t, "event", "--log", writeAuditLines(t, `{"event":"startup"}`))
 	if err != nil {

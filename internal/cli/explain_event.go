@@ -986,8 +986,11 @@ const explainEventBodySecretPrefix = "request body contains secret: "
 // every name in it is a pattern this config knows. Notes after the names are
 // redacted like any other text.
 func (s explainEventSanitizer) reason(value string) string {
-	rest, ok := strings.CutPrefix(value, explainEventBodySecretPrefix)
+	head, rest, ok := strings.Cut(value, explainEventBodySecretPrefix)
 	if !ok {
+		return s.field(value)
+	}
+	if head != "" && !strings.HasSuffix(head, "; ") {
 		return s.field(value)
 	}
 	names, notes := scanner.CutRefusalNotes(rest)
@@ -996,10 +999,13 @@ func (s explainEventSanitizer) reason(value string) string {
 			return s.field(value)
 		}
 	}
+	if head != "" {
+		head = s.field(strings.TrimSuffix(head, "; ")) + "; "
+	}
 	if notes != "" {
 		notes = "; " + s.field(notes)
 	}
-	return explainEventBodySecretPrefix + names + notes
+	return head + explainEventBodySecretPrefix + names + notes
 }
 
 func newExplainEventSanitizer(cfg *config.Config) (explainEventSanitizer, error) {
