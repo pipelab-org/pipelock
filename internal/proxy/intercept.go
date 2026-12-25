@@ -3757,7 +3757,7 @@ func newInterceptHandler(
 		// must not contribute to score decay. Responses from scan-exempt hosts
 		// earn no credit, matching the forward and fetch paths. Adaptive-neutral
 		// URL results earn none either, including rate findings in audit mode.
-		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && recoveryAssessment.IsBenign() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved {
+		if structured == nil && ic.Recorder != nil && ic.Config.AdaptiveEnforcement.Enabled && !hasFinding && !interceptAuthenticatedArtifact && !interceptRespExempt && recoveryAssessment.InspectionCompleted() && !urlResult.IsAdaptiveNeutral() && !interceptPolicyObserved {
 			recordCleanForAdaptiveScope(ic.Recorder, interceptAdaptiveScope(ic), &ic.Config.AdaptiveEnforcement, true, adaptiveRecoveryContext{
 				assessment: recoveryAssessment,
 				sessionKey: sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth),
@@ -3817,7 +3817,7 @@ func newInterceptHandler(
 		// The client may half-close its request direction and still receive
 		// the complete response. Judge delivery by the write, not read-side EOF.
 		delivered := writeErr == nil && written == len(respBody)
-		if delivered && issuerProof.cleanEnforced && structured == nil && recoveryAssessment.IsBenign() {
+		if delivered && issuerProof.cleanEnforced && structured == nil && recoveryAssessment.InspectionCompleted() {
 			ic.rememberSlackIdentity(r, resp, respBody)
 		}
 		recordDeliveredIssuerCookies(ic, r, resp, delivered)

@@ -156,18 +156,18 @@ pipelock explain response --config /etc/pipelock/pipelock.yaml --json < saved-re
 
 Position, length and match SHA-256 index the named scanner view, not the raw stdin bytes, so slice that view rather than the saved file when you compare fingerprints. The report states the action the loaded config applies: under `response_scanning.action: warn` a match is reported as allowed with a note that runtime forwards the response and logs the finding. When `response_scanning.enabled` is `false`, a match on a core response pattern is reported as blocked whatever the action says, because runtime blocks it.
 
-Text output includes `Wording assessment: <status> (basic)`; JSON includes `assessment.checker` and `assessment.status`. Status is `off`, `not_assessed`, `benign`, `partial`, `finding` or `incomplete`. `partial` means only the built-in core patterns ran because response scanning is disabled. An allowed response can have wording detection off or a warning finding. A body without an inspectable wording view is not assessed. A scan failure reports incomplete and exits 2. These statuses describe the existing extracted wording views, not image pixels or a live stream.
+Text output includes `Wording assessment: <status> (basic)`; JSON includes `assessment.checker` and `assessment.status`. Status is `off`, `not_assessed`, `benign`, `partial`, `finding` or `incomplete`. `partial` means only the built-in core patterns ran because response scanning is disabled. An allowed response can have wording detection off or a warning finding. A body without an inspectable wording view is not assessed, unless wording detection is off. A scan failure reports incomplete and exits 2. These statuses describe the existing extracted wording views, not image pixels or a live stream.
 
 | Assessment status | Meaning |
 |---|---|
 | `off` | Wording detection is disabled. |
-| `not_assessed` | No wording view was evaluated, including empty input. |
+| `not_assessed` | No wording view was evaluated, including empty input while wording detection is on. |
 | `benign` | The built-in wording check completed without findings. |
-| `partial` | Only the built-in core patterns ran; this does not qualify for recovery. |
+| `partial` | Only the built-in core patterns ran. |
 | `finding` | Enforcing, warned, observed or suppressed wording findings were recorded. |
 | `incomplete` | Inspection failed. |
 
-Only an explicit `benign` assessment can qualify for adaptive clean-request recovery. Missing or unknown statuses never qualify. Delivery permission is separate from assessment.
+`benign`, `partial` and `off` mean inspection finished without a finding, so they can qualify for adaptive clean-request recovery. `finding`, `incomplete`, `not_assessed` and missing or unknown statuses never qualify. The other recovery conditions are in the [configuration reference](../configuration.md#adaptive-enforcement). Delivery permission is separate from assessment.
 
 
 This isn't a replay of a fetch HTML block. Fetch scans HTML after hidden-content extraction and readability and applies destination-scoped suppressions using the final response URL, so a saved HTML document can disagree with a live fetch verdict. Reconstruct the extracted text when diagnosing a fetch HTML block.

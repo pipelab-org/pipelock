@@ -50,18 +50,18 @@ Returns `401` if missing or invalid. A client address that presents 10 wrong bea
 |------|--------------|---------------------|
 | `url` | Full ordered URL scanner pipeline | `input.url` (valid http/https URL) |
 | `dlp` | DLP pattern matching on arbitrary text | `input.text` |
-| `prompt_injection` | Prompt injection detection on content | `input.content` |
-| `tool_call` | Tool policy + DLP/injection on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
+| `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on, unless the split-secret check denies it (see below). This doesn't detect prompt injection in general | `input.content` |
+| `tool_call` | Tool policy + DLP and any wording rules on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
 
 `tool_call` runs up to three independent sub-scans:
 
 | Sub-scan | Runs when | What it checks |
 |----------|-----------|---------------|
 | DLP on argument text | Always for `tool_call` | Extracts all strings (keys and values) from `arguments` JSON, scans concatenated text for credential patterns. |
-| Injection on argument text | Always for `tool_call` | Same extracted text, scanned for prompt injection patterns. |
+| Wording on argument text | When a wording rule is on | Same extracted text, checked against those rules. With no wording rule on, `assessment.status` is `off` and this check doesn't run. |
 | Tool policy | `mcp_tool_policy` is configured with rules | Matches `tool_name` and argument strings against configured warn, block, redirect, or defer rules. Cross-request accumulation for `tool_call` runs after this stage, so a policy-denied call retains nothing in the session. |
 
-**Cross-request fragment reassembly and the `url` kind:** `dlp`, `prompt_injection`, and `tool_call` all feed their scanned text into the cross-request fragment buffer when `session_id` is set (see Context above). `url` does not. The other transports that already do this kind of accumulation (the forward proxy and TLS interception) accumulate the query string and path of a request they are themselves forwarding on the agent's behalf — that is state about an outbound request in flight, not about a content field being classified. The Scan API's `url` kind has no such outbound request to attach that state to: it evaluates a URL string as a piece of content, the same way `dlp` evaluates a text string. A URL split across two `url`-kind requests is therefore not reassembled; each request scans only what it was given. Submitting URL text through `dlp` accumulates it as text under the credential patterns only; it does not apply URL-specific policy or URL matching, so it is not a substitute for `url`-kind scanning of the whole URL.
+**Cross-request fragment reassembly and the `url` kind:** `dlp`, `prompt_injection`, and `tool_call` all feed their scanned text into the cross-request fragment buffer when `session_id` is set (see Context above). That includes a `prompt_injection` request refused because no wording rule is on: its text still joins the buffer. If that check denies the request, because the text completes a secret or because the check couldn't finish, the answer is `deny` with `assessment.status: off` instead of the refusal. A request whose kind is switched off under `scan_api.kinds` adds nothing. `url` does not feed the buffer either. The other transports that already do this kind of accumulation (the forward proxy and TLS interception) accumulate the query string and path of a request they are themselves forwarding on the agent's behalf — that is state about an outbound request in flight, not about a content field being classified. The Scan API's `url` kind has no such outbound request to attach that state to: it evaluates a URL string as a piece of content, the same way `dlp` evaluates a text string. A URL split across two `url`-kind requests is therefore not reassembled; each request scans only what it was given. Submitting URL text through `dlp` accumulates it as text under the credential patterns only; it does not apply URL-specific policy or URL matching, so it is not a substitute for `url`-kind scanning of the whole URL.
 
 `tool_call` is an explicit on-demand scan request. It does not inherit the inline MCP proxy's `mcp_input_scanning.enabled` gate; that gate controls live MCP proxy traffic, not the Scan API. Disable API access to this kind with `scan_api.kinds.tool_call: false`.
 
@@ -89,7 +89,7 @@ The Scan API has no DNS-message body input. Its `dlp` kind scans text, so submit
 
 | Field | Behavior |
 |-------|----------|
-| `request_id` | Echoed in the response only in the post-scan path (allow, warn, deny, timeout, cancel). Not echoed on any pre-scan error, including validation errors (`invalid_kind`, `kind_disabled`, `invalid_input`) that do populate `kind`. The `request_id` copy happens after `executeScan` returns, not after parsing. |
+| `request_id` | Echoed in the response only in the post-scan path (allow, warn, deny, timeout, cancel). Not echoed on any pre-scan error, including validation errors (`invalid_kind`, `kind_disabled`, `invalid_input`) that do populate `kind`. The `request_id` copy happens after `executeScan` returns, not after parsing. A `prompt_injection` request refused because no wording rule is on is answered at that later point, so it does carry the ID. |
 | `session_id` | Opt-in cross-request fragment reassembly. When `cross_request_detection.enabled` and `cross_request_detection.fragment_reassembly.enabled` are both true, requests sharing the same `session_id` (and the same bearer token — see below) accumulate content in a per-session rolling buffer, so a DLP secret split across two or more `dlp`, `prompt_injection`, or `tool_call` requests is caught on the request that completes it. The `url` kind does not participate (see the note under Scan kinds). Omitting `session_id`, or running with cross-request detection disabled, is exactly today's stateless per-request behavior. Malformed values (over 128 bytes, or any byte outside visible non-whitespace ASCII) are rejected with `400 invalid_session_id`. Echoed back in the response on the same post-scan timing as `request_id`. Session identity is namespaced by a hash of the caller's bearer token, so two different tokens can never share or poison each other's session state even if they submit the same `session_id`. Capacity is counted per caller, not per session: `cross_request_detection.fragment_reassembly.max_sessions` bounds the number of callers with live fragment state, and all of one caller's sessions share one `max_buffer_bytes` budget, so a caller that opens many sessions evicts only its own oldest fragments and can't spend another caller's admission. Once the caller ledger is full, a NEW caller's request is denied outright (fails closed: the request "cannot be safely inspected" rather than being allowed uninspected) until a caller's fragments expire (`fragment_reassembly.window_minutes`), the config is reloaded with a larger `max_sessions`, or the process restarts; the Scan API exposes no per-session reset, and any config reload discards accumulated fragments. Session state is held in the memory of the Scan API instance that received the request: a deployment running more than one instance behind a load balancer must pin a caller's session to one instance, or halves that land on different instances are each treated as a first fragment. A completing match adds a `cross_request_fragment` finding whose `contributors` field lists the `scan_id` of every earlier request that contributed retained bytes. |
 | `agent_name` | Accepted metadata. Not used or echoed by the current handler. Reserved for future per-agent policy resolution. |
 
@@ -123,12 +123,12 @@ The Scan API has no DNS-message body input. Its `dlp` kind scans text, so submit
 | `decision` | string | `allow`, `warn`, or `deny`. Present when `status` is `completed`. Absent on errors. `warn` is additive: a matching `mcp_tool_policy` rule with `action: warn` would be forwarded by the live MCP proxy with an audit event, so this API reports `warn` rather than `deny` unless an earlier DLP or injection finding already decided `deny`. A completed cross-request fragment match (with `session_id`) also escalates a clean result to `warn` when `cross_request_detection.action: warn`, and to `deny` when it is `block`; a reassembled core credential always decides `deny`, whatever the action is; capacity, ownership, and cancellation failures always deny, and so does a reconstructed JSON document that exceeds the typed number or depth budget. On the `dlp` and `tool_call` kinds, informational card evidence under the piece-boundary rule above reports `warn`, with the finding message `Informational JSON card run detected (action=warn)`; every enforcing DLP finding decides `deny`. Consumers that need to fail on warnings must opt into that policy themselves. |
 | `kind` | string | Echoes the request kind. Populated at two handler phases: (1) post-parse validation errors (`invalid_session_id`, `invalid_kind`, `kind_disabled`, `invalid_input`) include `kind` because the body has been decoded. (2) Post-scan responses (allow, warn, deny, timeout, cancel) include `kind`. Empty on pre-parse errors: 401, 405, 429, 503 (kill switch), `read_error`, `body_too_large`, and `invalid_json` — including trailing-data cases where the body contained a valid kind. |
 | `scan_id` | string | Unique per-scan ID. Format: `scan-` + 16 lowercase hex characters (64 bits from crypto/rand). Example: `scan-a1b2c3d4e5f67890`. |
-| `request_id` | string | Echoed from `context.request_id` only in the post-`executeScan` path (allow, warn, deny, timeout, cancel). Absent on all pre-scan errors including validation errors (`invalid_kind`, `kind_disabled`, `invalid_input`) — those errors have `kind` but not `request_id` because `request_id` is copied after the scan, not after parsing. |
-| `session_id` | string | Echoed from `context.session_id` on the same post-scan timing as `request_id`. Absent when the request omitted `session_id`, or on any pre-scan error. |
+| `request_id` | string | Echoed from `context.request_id` only in the post-`executeScan` path (allow, warn, deny, timeout, cancel). Absent on all pre-scan errors including validation errors (`invalid_kind`, `kind_disabled`, `invalid_input`) — those errors have `kind` but not `request_id` because `request_id` is copied after the scan, not after parsing. A `prompt_injection` request refused because no wording rule is on is answered at that later point, so it does carry the ID. |
+| `session_id` | string | Echoed from `context.session_id` on the same post-scan timing as `request_id`. Absent when the request omitted `session_id`, or on any pre-scan error. The refusal described under `request_id` carries it too. |
 | `duration_ms` | int | Wall-clock scan time in milliseconds. |
 | `engine_version` | string | Pipelock binary version. |
 | `assessment` | object | Wording-checker coverage for executed `prompt_injection` and `tool_call` scans, including cancellation and timeout. Contains `checker: "basic"` and a `status` described below. Other kinds and pre-scan errors omit it. |
-| `findings` | array | Present when `decision` is `warn` or `deny`. One entry per scanner match. |
+| `findings` | array | Present when `decision` is `warn` or `deny`, and on a `prompt_injection` refusal whose text completes a split secret that only warns. One entry per scanner match. |
 | `errors` | array | Present when `status` is `error`. |
 
 ### Wording assessment
@@ -137,18 +137,18 @@ Request `status: "completed"` means the endpoint finished evaluating the request
 
 | Assessment status | Meaning |
 |---|---|
-| `off` | The operator disabled wording detection. No wording checker ran. |
+| `off` | No wording rule is on, so nothing read the wording. For `tool_call` the request still completes and `assessment.status` is `off`. |
 | `not_assessed` | No wording view was evaluated, such as a tool call with empty arguments. |
 | `benign` | The basic checker completed its configured wording checks without a finding. |
-| `partial` | Only the built-in core wording patterns ran because `response_scanning.enabled` is `false`, and they found nothing. This is not a benign result. |
+| `partial` | The built-in rules are on and only the core wording patterns ran because `response_scanning.enabled` is `false`, and they found nothing. This is not a benign result. |
 | `finding` | Wording matched, including warn-only, observed or suppressed matches. Delivery follows the existing policy; a finding alone does not imply denial. |
 | `incomplete` | Wording assessment could not finish, including cancellation, timeout or tool arguments too deeply nested for wording extraction. This is not a benign result or an injection detection. |
 
-Empty wording input is `not_assessed`. Adaptive clean-request recovery requires an explicit `benign` assessment; delivery alone, warning findings, `partial`, `off`, missing and unknown statuses do not qualify.
+Empty wording input is `not_assessed`, or `off` when no wording rule is on. Adaptive clean-request recovery needs an inspection that finished with no finding (`benign`, `partial`, or `off`, with a checker set). Delivery alone, warning findings, `not_assessed`, `incomplete`, `finding`, and unknown statuses don't qualify. `off` means no wording rule ran. It can still count as a finished inspection.
 
-Only `benign` means wording was checked and nothing matched. Later releases may add statuses, so treat any status you don't recognize as not benign.
+Only `benign` means wording was checked and nothing matched. Later releases may add statuses, so treat any status you don't recognize as not a finished inspection.
 
-Cancellation and timeout that end the scan retain `status: "error"` and their existing HTTP error codes. Cancellation during cross-request fragment inspection is different: it returns HTTP 200 with a completed `decision: "deny"` and a `CEE-scan-cancelled` finding, and `assessment` still describes the wording scan, which finished before that step. Other wording-scanner failures return HTTP 500 with `assessment_incomplete`. Tool arguments too deeply nested for wording extraction retain their existing completed denial and finding, with assessment marked incomplete. A DLP JSON number inspection limit, the depth or number budget described above, also denies the request but leaves the wording assessment unchanged. That depth budget can refuse nesting that wording extraction completes, so such a denial reports `DLP-Uninspectable JSON number` while `assessment` still reflects the completed wording check. Assessment metadata does not change signed receipt payloads or `INJ-` rule identifiers.
+Cancellation and timeout that end the scan retain `status: "error"` and their existing HTTP error codes. Cancellation during cross-request fragment inspection is different: it returns HTTP 200 with a completed `decision: "deny"` and a `CEE-scan-cancelled` finding, and `assessment` still describes the wording scan, which finished before that step, or is `off` when no wording rule is on. Other wording-scanner failures return HTTP 500 with `assessment_incomplete`. Tool arguments too deeply nested for wording extraction retain their existing completed denial and finding, with assessment marked incomplete. A DLP JSON number inspection limit, the depth or number budget described above, also denies the request but leaves the wording assessment unchanged. That depth budget can refuse nesting that wording extraction completes, so such a denial reports `DLP-Uninspectable JSON number` while `assessment` still reflects the completed wording check. Assessment metadata does not change signed receipt payloads or `INJ-` rule identifiers.
 
 ### Finding object
 
@@ -228,7 +228,7 @@ Partial canary, environment-secret and file-secret disclosures can produce DLP f
 | `invalid_json` | 400 | no | Malformed JSON, unknown fields, or trailing data. |
 | `invalid_session_id` | 400 | no | `context.session_id` is over 128 bytes or contains a byte outside visible non-whitespace ASCII. |
 | `invalid_kind` | 400 | no | Unknown scan kind. |
-| `kind_disabled` | 400 | no | Requested kind is disabled on this server. |
+| `kind_disabled` | 400 | no | Requested kind is disabled on this server, or `prompt_injection` was requested while no wording rule is on and the split-secret check didn't deny it. The wording message starts with "No prompt-injection wording rules are on". That refusal can carry `findings` when the text completes a split secret that only warns. `tool_call` is not refused for that reason. |
 | `invalid_input` | 400 | no | Missing required field, field too large, or invalid URL. |
 | `scan_deadline_exceeded` | 503 | yes | Scan timed out (default 5s). |
 | `request_canceled` | 500 | no | Client disconnected mid-scan. |
@@ -290,7 +290,9 @@ curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
   -d '{"kind":"dlp","input":{"text":"my key is ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx01"}}'
 ```
 
-### Scan content for prompt injection
+### Match content against wording rules
+
+This needs at least one wording rule on. Without one it returns `kind_disabled`, unless the split-secret check denies it.
 
 ```bash
 curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
@@ -343,7 +345,7 @@ scan_api:
     tool_call: true
 ```
 
-All kinds are enabled by default. Set any to `false` to disable. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
+All kind switches are enabled by default. Set any to `false` to disable that kind. With the switch left on, `prompt_injection` still returns `kind_disabled` when no wording rule is on, unless the split-secret check denies it. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
 
 ## Prometheus metrics
 
@@ -357,7 +359,7 @@ All kinds are enabled by default. Set any to `false` to disable. The listener on
 
 ## Integration patterns
 
-**CI/CD gate:** Call the scan API from a pipeline step. Check `decision` field. Fail the build on `deny`.
+**CI/CD gate:** Call the scan API from a pipeline step. Continue only on HTTP 200 with `status: completed` and a `decision` you accept. Fail the build on `deny` and on every error: an error response has no `decision`, and nothing was cleared.
 
 **Control plane evaluator:** Forward agent tool calls through the scan API before execution. Use `tool_call` kind with the tool name and arguments. The response tells you whether to proceed.
 
