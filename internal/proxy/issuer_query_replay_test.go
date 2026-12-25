@@ -215,7 +215,7 @@ func TestInterceptIssuerQueryReplayReload(t *testing.T) {
 	origin := "https://" + delegationSourceHost
 	seedURL := origin + replaySeedPath + "?" + replayFixtureQuery
 	replayURL := replayFixtureURL(origin, replayFixtureQuery)
-	send := e.openTunnel(replayFixtureAgent, delegationSourceHost)
+	send := e.openTunnel()
 	check := func(request func(string) int, target string, want int) {
 		t.Helper()
 		if got := request(target); got != want {

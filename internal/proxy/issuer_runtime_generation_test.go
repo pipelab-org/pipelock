@@ -20,7 +20,7 @@ import (
 // forward proxy does: the issuer runtime is snapshotted when the tunnel opens
 // and the tunnel keeps its configuration and scanner for its whole life.
 // The returned function sends one keep-alive request on that same tunnel.
-func (e *delegationEnv) openTunnel(agent, host string) func(rawURL string) int {
+func (e *delegationEnv) openTunnel() func(rawURL string) int {
 	e.t.Helper()
 	clientConn, proxyConn := net.Pipe()
 	ctx, cancel := context.WithCancel(context.Background())
@@ -28,13 +28,13 @@ func (e *delegationEnv) openTunnel(agent, host string) func(rawURL string) int {
 	cfg, sc := e.cfg, e.sc
 	go func() {
 		_ = interceptTunnel(ctx, proxyConn, &InterceptContext{
-			TargetHost: host, TargetPort: "443", Config: cfg, Scanner: sc, CertCache: e.cache,
+			TargetHost: delegationSourceHost, TargetPort: "443", Config: cfg, Scanner: sc, CertCache: e.cache,
 			Logger: e.logger, Metrics: e.m, ClientIP: "10.0.0.1", RequestID: "long-lived-tunnel",
-			UpstreamRT: e.rt, Proxy: e.p, Agent: agent, ActorAuth: envelope.ActorAuthBound,
+			UpstreamRT: e.rt, Proxy: e.p, Agent: "agent-one", ActorAuth: envelope.ActorAuthBound,
 			IssuerRuntime: e.p.issuerCookieRuntime.Load(),
 		})
 	}()
-	tlsConn := tls.Client(clientConn, &tls.Config{RootCAs: e.pool, ServerName: host})
+	tlsConn := tls.Client(clientConn, &tls.Config{RootCAs: e.pool, ServerName: delegationSourceHost})
 	e.t.Cleanup(func() { _ = tlsConn.Close() })
 	reader := bufio.NewReader(tlsConn)
 	return func(rawURL string) int {
@@ -69,7 +69,7 @@ func TestIssuerEvidenceSurvivesUnrelatedReloadOnOpenTunnel(t *testing.T) {
 
 	e := newSameOriginEnv(t, nil)
 	e.servePage(joinedDetailPath + "?" + query)
-	send := e.openTunnel("agent-one", delegationSourceHost)
+	send := e.openTunnel()
 	if got := send(page); got != http.StatusOK {
 		t.Fatalf("page status = %d, want 200", got)
 	}
@@ -118,7 +118,7 @@ func TestIssuerEvidenceSurvivesUnrelatedReloadOnOpenTunnel(t *testing.T) {
 	if got := send(issued); got != http.StatusForbidden {
 		t.Fatalf("after re-enable status = %d on the old tunnel, want 403: old evidence must not return", got)
 	}
-	fresh := e.openTunnel("agent-one", delegationSourceHost)
+	fresh := e.openTunnel()
 	if got := fresh(issued); got != http.StatusForbidden {
 		t.Fatalf("re-enabled fresh tunnel status = %d, want 403 before the page is seen again", got)
 	}

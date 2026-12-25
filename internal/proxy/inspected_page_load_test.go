@@ -516,7 +516,7 @@ func TestInspectedDownloadRescan(t *testing.T) {
 				cfg.FetchProxy.Monitoring.MaxReqPerMinute = tc.limit
 			})
 			e.servePage(joinedDetailPath + "?" + query)
-			send := e.openTunnel("agent-one", delegationSourceHost)
+			send := e.openTunnel()
 			if got := send(issued); got != http.StatusForbidden {
 				t.Fatalf("premise: unissued link status = %d, want 403", got)
 			}
