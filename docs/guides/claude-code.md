@@ -25,9 +25,9 @@ pipelock mcp proxy --config pipelock.yaml -- npx -y @modelcontextprotocol/server
 ## MCP Proxy Mode
 
 Pipelock wraps any MCP server as a stdio proxy with bidirectional scanning.
-Client requests are scanned for DLP leaks and injection in tool arguments.
+Client requests are scanned for DLP leaks, and by any wording rules that are on, in tool arguments.
 Server responses are checked for secrets and for wording rules that are on before forwarding to the client.
-Tool descriptions are scanned for poisoned instructions and tracked for rug-pull changes.
+Tool descriptions are tracked for rug-pull changes and lookalike names.
 
 ```text
 # Local subprocess (stdio)
@@ -257,7 +257,7 @@ This registers pipelock as a `PreToolUse` hook for security-relevant tools:
 | `Bash\|WebFetch\|Write\|Edit` | Built-in tools | Commands, URLs, file content for DLP and policy |
 | `Read`, `Grep` | Built-in file reads | File path against the same credential-path policy as other file reads (SSH private keys, AWS credentials, `/etc/shadow` and similar; SSH public keys stay allowed), plus DLP and injection on every argument. A `Grep` whose target (or, with no path, the working directory) is `~/.ssh` or `~/.aws`, sits inside one, or contains one, such as your home directory, is refused. A recursive search that reaches a `.env` or `.netrc` file elsewhere is not path-checked, because the hook sees the search target, not the files the search opens |
 | `NotebookEdit` | Built-in notebook edits | Notebook path and new cell content for DLP and policy, the same as `Write`/`Edit` |
-| `mcp__.*` | All MCP tools | Tool arguments for DLP and injection |
+| `mcp__.*` | All MCP tools | Tool arguments for DLP and wording rules that are on |
 
 ### Fail-closed defaults
 
@@ -372,7 +372,7 @@ Use an absolute path in `.mcp.json` if the relative path doesn't resolve:
 "args": ["mcp", "proxy", "--config", "/absolute/path/to/pipelock.yaml", "--", ...]
 ```
 
-### Input scanning and injection patterns
+### Input scanning and wording rules
 
 MCP input scanning reuses your `response_scanning.patterns` for wording
 checks in tool arguments. A rule you write applies in both directions.

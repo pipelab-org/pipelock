@@ -55,8 +55,8 @@ Pipelock scans three things:
 1. **Outbound requests.** Catches credentials leaking through tool arguments
    (API keys, tokens, private key material).
 2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
-3. **Tool descriptions.** Catches poisoned tool definitions and mid-session
-   rug-pull changes.
+3. **Tool descriptions.** Catches mid-session rug-pull changes and lookalike
+   tool names. Wording rules that are on read descriptions too.
 
 ## Integration Patterns
 
@@ -195,10 +195,10 @@ identifies several threats. Here's what Pipelock detects at runtime:
 | Threat | CrewAI's Guidance | Pipelock's Detection |
 |--------|-------------------|---------------------|
 | Credential exposure | "Use trusted servers" | DLP scanner catches 74 built-in credential patterns in tool arguments (API keys, tokens, private keys) |
-| Prompt injection via tool metadata | "Only connect to trusted servers" | Tool description scanning detects hidden instructions, exfiltration directives, cross-tool manipulation |
+| Prompt injection via tool metadata | "Only connect to trusted servers" | Changed-tool and lookalike-name checks. Phrase matching on descriptions is opt-in and doesn't detect prompt injection |
 | Tool behavior changes mid-session | Not addressed | Rug-pull detection tracks tool definition hashes per session, alerts on changes |
 | DNS exfiltration via subdomains | Not addressed | Dot-collapse scanning and subdomain entropy analysis |
-| Data exfiltration through responses | Not addressed | Response scanning with injection pattern matching |
+| Data exfiltration through responses | Not addressed | Secret checks on MCP tool results |
 
 CrewAI's `tool_filter` (allowlist/blocklist by name) controls which tools the
 agent sees. Pipelock scans what those tools actually say and do.

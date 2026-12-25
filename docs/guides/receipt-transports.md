@@ -15,7 +15,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `fetch` | Response size | `response_size` or `budget` | Response exceeds config limit or byte budget |
 | `fetch` | Shield oversize | `shield_oversize` | Shieldable response exceeded `browser_shield.max_shield_bytes`; pattern names the host, size, and remedies |
 | `fetch` | Media policy | `media_policy` | Blocked media type |
-| `fetch` | Response scan | `response_scan` | Prompt injection detected in response content |
+| `fetch` | Response scan | `response_scan` | Wording rule matched in response content |
 | `fetch` | Header DLP | `dlp_header` | Secret found in request headers |
 | `fetch` | Session profiling | `session_profiling` | Session recorder blocked the request |
 | `fetch` | Session deny | `session_deny` | Adaptive escalation block_all |
@@ -38,7 +38,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `websocket` | DLP | `dlp` | DLP match in text frame |
 | `websocket` | Address protection | `address_protection` | Address poisoning detected |
 | `websocket` | Cross-request | `cross_request` | CEE exfiltration in frame |
-| `websocket` | Injection | `response_scan` | Prompt injection in upstream frame |
+| `websocket` | Injection | `response_scan` | Wording rule matched in upstream frame |
 | `websocket` | Session close | `session_close` | Connection closed (verdict reflects blocked status) |
 | `websocket` | Response scan error | `response_scan_error` | Response could not be fully scanned; fail-closed block, not an injection finding |
 | `connect` | CONNECT deny / allow | scanner layer name, `airlock`, `kill_switch` | CONNECT tunnel admission decisions before interception |
@@ -47,7 +47,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `forward` | A2A header | `a2a_header` | A2A-Extensions header blocked URI |
 | `forward` | A2A stream | `a2a_stream` | SSE stream finding or compressed stream |
 | `forward` | A2A response | `a2a_response` | A2A response body finding |
-| `forward` | Response scan | `response_scan` | Prompt injection in response |
+| `forward` | Response scan | `response_scan` | Wording rule matched in response |
 | `forward` | Response scan error | `response_scan_error` | Response could not be fully scanned; fail-closed block, not an injection finding |
 | `forward` | Cross-request | `cross_request` | CEE exfiltration detection |
 | `forward` | Allow | (empty) | Successful forward |
@@ -60,7 +60,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `reverse` | Session profiling / deny | `session_profiling`, `session_deny` | Session recorder blocked the request or adaptive escalation block_all |
 | `reverse` | Cross-request | `cross_request` | CEE exfiltration detection |
 | `reverse` | Taint | `taint_policy` | Taint policy denial |
-| `reverse` | Response scan | `reverse_response_blocked` | Prompt injection or media-policy block in the upstream response |
+| `reverse` | Response scan | `reverse_response_blocked` | Wording-rule or media-policy block in the upstream response |
 | `reverse` | Response scan error | `response_scan_error` | Response could not be fully scanned; fail-closed block, not an injection finding |
 | `reverse` | Shield oversize | `shield_oversize` | Shieldable response exceeded `browser_shield.max_shield_bytes` |
 | `reverse` | Shield uninspectable | `shield_uninspectable` | Partial or undecodable shieldable response |
@@ -69,11 +69,11 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `reverse` | Budget | `request_scan_inflight_budget` | Scan admission capacity exhausted; 503 |
 | `reverse` | Allow | (empty) | Successful reverse-proxy request |
 | `mcp_stdio` | Input scan | `mcp_input_scanning` | DLP, injection, or tools/call redaction block |
-| `mcp_stdio` | Tool scan | `mcp_response_scan` | Poisoned `tools/list` response or schema drift (rug-pull) |
+| `mcp_stdio` | Tool scan | `mcp_response_scan` | Schema drift (rug-pull), lookalike tool name, or wording match in `tools/list` |
 | `mcp_stdio` | Tool policy | `mcp_tool_policy` | Pre-execution allow/deny/redirect decision |
 | `mcp_stdio` | Chain detection | `chain_detection` | Multi-call subsequence match |
 | `mcp_stdio` | Session binding | `session_binding` | Unknown tool appeared mid-session |
-| `mcp_stdio` | Response scan | `mcp_response_scan` | Prompt injection in tool result |
+| `mcp_stdio` | Response scan | `mcp_response_scan` | Secret or wording-rule match in tool result |
 | `mcp_stdio` | Cross-request | `cross_request` | CEE block; `pattern` is the matched DLP pattern name or a block-kind token (`entropy_budget`, `inspection_depth`, `session_capacity`, `fragment_owner_mismatch`) |
 | `mcp_http_upstream` | All of the above | same as stdio | Stdio client bridged to an upstream HTTP / SSE MCP server |
 | `mcp_http_listener` | All of the above | same as stdio | Listener-bound HTTP / SSE MCP proxy variant |
@@ -81,7 +81,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `mcp_http_listener` | A2A body block | `mcp_a2a_scanning` | A2A method body blocked by the A2A field scan or general content/DLP scan |
 | `mcp_ws` | All of the above | same as stdio | WebSocket MCP proxy variant |
 
-MCP response transports (`mcp_stdio`, `mcp_http`, `mcp_http_listener`, `mcp_ws`) emit `mcp_response_scan` for prompt-injection findings and `media_policy` when a tool result carries blocked base64 media in `content[].data`, `content[].blob`, or `content[].raw`.
+MCP response transports (`mcp_stdio`, `mcp_http`, `mcp_http_listener`, `mcp_ws`) emit `mcp_response_scan` for secret and wording-rule findings and `media_policy` when a tool result carries blocked base64 media in `content[].data`, `content[].blob`, or `content[].raw`.
 
 On the MCP HTTP listener, agent-to-agent (A2A) decision points — the A2A-Extensions header block and A2A method body blocks — now emit a policy-hash-bearing block receipt in the `mcp_a2a_scanning` layer, closing a parity gap where a blocked A2A action left no evidence while the forward proxy already recorded its A2A blocks. By default a synthetic action ID is minted only when an A2A request is actually blocked, so clean/allowed A2A and ordinary `tools/call` traffic emit nothing extra. Under `flight_recorder.require_receipts: true`, a clean A2A method allow additionally mints an action ID and emits an `allow` receipt (with the A2A method name, e.g. `SendMessage`, as `target`), so the provable-allow guarantee covers A2A allows the same way it already covers clean `tools/call` allows. If that required receipt cannot be emitted, the request is blocked fail-closed instead of forwarded.
 

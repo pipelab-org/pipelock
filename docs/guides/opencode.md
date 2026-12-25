@@ -53,7 +53,7 @@ MCP connection.
 |---|---|---|
 | OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy rules |
 | MCP server → OpenCode | Tool results, error responses | Secrets, and wording rules that are on, with 6-pass normalisation. Built-in phrase rules are off unless you opt in |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift |
+| Tool definitions | `tools/list` responses | Rug-pull drift, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, etc.) |
 | Session inventory | First-seen tool set | Inventory pinning across the session |
 
@@ -69,7 +69,7 @@ export HTTP_PROXY=http://127.0.0.1:8888
 export NO_PROXY=127.0.0.1,localhost
 ```
 
-This adds DLP / SSRF / response-injection scanning to outbound HTTP requests from OpenCode tool calls that honor the proxy settings. Use containment or another network boundary for tools that ignore proxy environment variables or open raw sockets directly.
+This adds DLP, SSRF, and response checks to outbound HTTP requests from OpenCode tool calls that honor the proxy settings. Use containment or another network boundary for tools that ignore proxy environment variables or open raw sockets directly.
 
 ## Choosing a Config
 

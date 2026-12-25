@@ -44,7 +44,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 |---|---|
 | `dlp_match` | DLP pattern matched in body, header, or URL. |
 | `body_entropy` | Body, WebSocket frame, or A2A payload content triggers the opaque high-entropy detector. |
-| `prompt_injection` | Response body, or an outbound request body, matched an injection pattern. |
+| `prompt_injection` | Response body, or an outbound request body, matched a wording rule that is on. |
 | `request_policy_deny` | A `request_policy` rule denied a named-dangerous outbound API operation. |
 | `redaction_failure` | Body could not be redacted safely; fail-closed. |
 | `media_policy` | Media policy rejected the response (binary type, EXIF, SVG refused for active content or failed validation, etc.). |
@@ -155,7 +155,7 @@ Two reason codes intentionally have no HTTP header emit site. They fire at the M
 
 | Reason | Where it fires | Why no HTTP header |
 |---|---|---|
-| `tool_poisoning` | `internal/mcp/proxy.go::blockResponseReason` on `tools/list` responses where a poisoned tool description is detected | The block surfaces as a JSON-RPC error in the MCP response stream, not an HTTP response. |
+| `tool_poisoning` | `internal/mcp/proxy.go::blockResponseReason` on `tools/list` responses where tool drift, a lookalike name or a wording match is found | The block surfaces as a JSON-RPC error in the MCP response stream, not an HTTP response. |
 | `tool_chain_blocked` | `internal/mcp/proxy_http.go` and `internal/mcp/input.go` when a chain matcher rejects a `tools/call` sequence | Same shape: JSON-RPC error in the MCP response stream, no HTTP response to attach a header to. |
 
 These exemptions are encoded in the `nonProductionEmitReasons` table inside `internal/blockreason/production_path_matrix_test.go`. A static analysis gate runs on every commit and fails the build if a new reason ships without a production emit site or a documented exemption — the vocabulary cannot drift away from shipped behavior.

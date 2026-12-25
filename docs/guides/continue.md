@@ -45,8 +45,8 @@ Each changed file receives a `0o600` `.bak` backup. Removal restores only entrie
 | Direction | Content |
 |---|---|
 | Continue → MCP server | Tool-call arguments, DLP and policy checks |
-| MCP server → Continue | Tool results and response-injection checks |
-| MCP definitions | Poisoned descriptions and schema changes |
+| MCP server → Continue | Tool results: secrets and wording rules that are on |
+| MCP definitions | Schema changes, lookalike names, wording rules that are on |
 
 For remote examples, use neutral endpoints such as `https://api.vendor.example/mcp`.
 

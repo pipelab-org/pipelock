@@ -3,7 +3,8 @@
 # Leak detection can retain selected environment and configured file values in memory.
 #
 # Use this for: most developers and companies running AI agents.
-# Blocks naive attacks, detects sophisticated ones, logs everything.
+# Checks for secret leaks, blocked destinations and risky tool calls, and logs.
+# Prompt-injection wording rules are off unless you opt in.
 
 version: 1
 
@@ -343,7 +344,7 @@ dlp:
 response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served
   # over HTTPS) that the proxy re-fetches, verifies against its official keyring,
-  # and releases without injection scanning. None are configured by default.
+  # and releases without wording-rule matching. None are configured by default.
   # Whether a rules-bundle fetch is actually refused depends on the enforcement
   # action below: `warn` records the finding and passes the body through, while
   # `ask` and `block` refuse it, as does adaptive enforcement after it escalates

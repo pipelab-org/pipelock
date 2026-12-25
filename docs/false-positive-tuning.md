@@ -22,7 +22,7 @@ Scanner types:
 | Scanner | What it checks |
 |---------|---------------|
 | `dlp` | Secret patterns (API keys, tokens, credentials, crypto keys) |
-| `response_scan` | Injection patterns in content returned to the agent |
+| `response_scan` | Wording-rule matches in content returned to the agent |
 | `entropy` | Path and query entropy (high-randomness URL segments); header reason `path_entropy` or `query_entropy`. Subdomain entropy reports separately as `subdomain_entropy`. |
 | `ssrf` | Private IPs, cloud metadata endpoints, DNS rebinding |
 | `tool_policy` | MCP tool call rules (destructive ops, credential access) |
@@ -182,7 +182,7 @@ fetch_proxy:
 
 The [monitoring configuration reference](configuration.md#fetch-proxy) includes threshold and whole-host exclusion examples. For a trusted publisher that uses high-entropy URLs by design, choose the narrowest exclusion that covers its routes. For an untrusted destination, keep the threshold and investigate the findings.
 
-Entropy-only URL, body, WebSocket, A2A/MCP content, and cross-request budget findings remain visible but do not raise the adaptive score or get upgraded by an elevated session. A configured `warn` still forwards opaque data, so it cannot prevent opaque exfiltration; choose `block` for an entropy detector that must deny it. Concrete DLP, injection, SSRF, policy, and structural hostname findings still score and upgrade. A session already at `block_all` denies every request.
+Entropy-only URL, body, WebSocket, A2A/MCP content, and cross-request budget findings remain visible but do not raise the adaptive score or get upgraded by an elevated session. A configured `warn` still forwards opaque data, so it cannot prevent opaque exfiltration; choose `block` for an entropy detector that must deny it. Concrete DLP, SSRF, policy, and structural hostname findings still score and upgrade. A wording match doesn't add adaptive score. A session already at `block_all` denies every request.
 
 ### Structural hostname-exfiltration signals
 
@@ -214,7 +214,7 @@ suppress:
 
 Suppressions apply per normalization pass to configurable patterns, so a suppressed match cannot mask a later encoded finding on the same body. Compiled core matches are never suppression candidates. Suppressed non-core findings still appear in logs with `suppressed: true`.
 
-**Whole-host trust: use `exempt_domains`, and know what it costs.** This is the broadest response-side control. Forward, TLS-intercepted, and reverse traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. For forward-proxy and TLS-intercepted traffic, an exempt host's complete response streams through untouched: no injection scan, and also no media metadata strip, no Browser Shield rewrite, and no response scan-cap block. Request-side DLP, redaction, SSRF, authority checks, and budget accounting still run. Reach for it when you trust the host wholesale or need large downloads byte-intact, not to silence one pattern.
+**Whole-host trust: use `exempt_domains`, and know what it costs.** This is the broadest response-side control. Forward, TLS-intercepted, and reverse traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. For forward-proxy and TLS-intercepted traffic, an exempt host's complete response streams through untouched: no wording check, and also no media metadata strip, no Browser Shield rewrite, and no response scan-cap block. Request-side DLP, redaction, SSRF, authority checks, and budget accounting still run. Reach for it when you trust the host wholesale or need large downloads byte-intact, not to silence one pattern.
 
 ```yaml
 response_scanning:
@@ -225,9 +225,9 @@ response_scanning:
     - "*.docs.vendor.example"
 ```
 
-With `response_scanning.enabled: false`, only the immutable core response floor scans responses; the configurable layer is off. `exempt_domains` still applies to that core floor: a core finding on a listed host is downgraded to `warn` and forwarded rather than blocked, so the list is not dormant. Remove the host if the core floor should still block there. If a host cannot be intercepted at all, for example because of certificate pinning, prefer `tls_interception.passthrough_domains` instead. See [configuration.md](configuration.md) for the full response-scanning reference.
+With `response_scanning.enabled: false`, the configurable layer is off. The core wording patterns still run if the config asks for the built-in rules, and `exempt_domains` still applies to them: a core finding on a listed host is downgraded to `warn` and forwarded rather than blocked, so the list is not dormant. Remove the host if the core floor should still block there. If a host cannot be intercepted at all, for example because of certificate pinning, prefer `tls_interception.passthrough_domains` instead. See [configuration.md](configuration.md) for the full response-scanning reference.
 
-Changing the whole response scanner to `warn` lets configurable injection findings through on every destination. Reserve that for a deliberate isolated audit trial; use the scoped correction above for an individual false positive and recheck both the legitimate response and a synthetic negative case.
+Changing the whole response scanner to `warn` lets configurable wording findings through on every destination. Reserve that for a deliberate isolated audit trial; use the scoped correction above for an individual false positive and recheck both the legitimate response and a synthetic negative case.
 
 ## Rolling out a new DLP pattern safely
 
@@ -287,7 +287,7 @@ cross_request_detection:
 | GET to an AWS S3 presigned URL (issuer's bucket) | dlp | AWS Access ID | None required — handled automatically. The scanner detects a structurally valid SigV4 query set (all six parameters required exactly once: `X-Amz-Algorithm=AWS4-HMAC-SHA256`, `X-Amz-Credential=<KeyID>/<YYYYMMDD>/<region>/<service>/aws4_request`, `X-Amz-Date`, `X-Amz-SignedHeaders`, `X-Amz-Signature`, `X-Amz-Expires` as a positive integer no greater than 604800) hosted on an `amazonaws.com` (or `amazonaws.com.cn`) endpoint, and exempts only the access-key component inside the credential value. `<region>` and `<service>` must be lowercase letters, digits and single hyphens, at most 64 characters each, and nothing may follow `aws4_request`; any other scope falls back to normal DLP (and redaction). The same access-key elsewhere in the URL — path, hostname, other query params, ordered subsequence concatenation — still blocks. Duplicate fields, mismatched scope dates, overlong key prefixes, non-AWS hosts, and bogus algorithms all fall back to normal DLP. SigV4 carve-outs are adaptive-neutral: they neither poison the threat score nor earn clean-decay. An `X-Amz-Expires` above 24h attaches an info-tier `SigV4 Long Expiry` warn finding for audit visibility but does not block; above 604800 seconds (7 days) the carve-out does not apply at all and the access-key ID blocks. |
 | WebSocket frames with encoded binary data | dlp | Environment Variable Secret | Add a `suppress` entry for `Environment Variable Secret` scoped to that upstream URL. Per-pattern `exempt_domains` only affects URL scans and does not apply to WebSocket frame content. |
 | Test fixtures containing fake secrets | dlp | (multiple) | Use `pipelock:ignore` inline comments for non-core rules. For core matches, construct synthetic values from fragments or use a narrow `git scan-diff --exclude` / Action `exclude-paths` entry; path exclusions remove all detection for the file, and generated pre-push hooks expose no exclusion option |
-| Security research site with injection examples | core_response | Credential Solicitation | Core response floor names cannot be suppressed. Declare a `response_scanning.core_observe_exceptions` entry for that host and pattern, or fix pattern precision; `exempt_domains` is the whole-host fallback |
+| Security research site with injection examples (built-in rules on) | core_response | Credential Solicitation | Core response floor names cannot be suppressed. Declare a `response_scanning.core_observe_exceptions` entry for that host and pattern, or fix pattern precision; `exempt_domains` is the whole-host fallback |
 | Hash-based object storage paths | entropy | (path entropy) | Add the storage host and path prefix to `path_entropy_exclusions` |
 
 ## Deliberate Audit Rollouts

@@ -638,7 +638,7 @@ func mcpCmdWithAuditLoggerFactory(newAuditLogger mcpAuditLoggerFactory) *cobra.C
 	cmd := &cobra.Command{
 		Use:   "mcp",
 		Short: "MCP (Model Context Protocol) security scanning",
-		Long: `Scan MCP JSON-RPC 2.0 responses for prompt injection and inbound generic credentials before they reach the agent.
+		Long: `Scan MCP JSON-RPC 2.0 responses for inbound generic credentials, and any wording rules that are on, before they reach the agent.
 
 Examples:
   mcp-server | pipelock mcp scan
@@ -658,10 +658,10 @@ func mcpScanCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan MCP responses from stdin for prompt injection and inbound credentials",
+		Short: "Scan MCP responses from stdin for inbound credentials and wording rules that are on",
 		Long: `Reads newline-delimited MCP JSON-RPC 2.0 responses from stdin and scans
-text content blocks for response prompt-injection patterns and generic inbound
-credential findings.
+text content blocks for generic inbound credentials, and for any wording rules
+that are on. The built-in prompt-injection wording rules are off by default.
 
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
@@ -831,12 +831,12 @@ func mcpProxyCmdWithReceiptWriter(newAuditLogger mcpAuditLoggerFactory, listener
 
 	cmd := &cobra.Command{
 		Use:   "proxy [flags] [-- COMMAND [ARGS...]]",
-		Short: "Proxy an MCP server, scanning responses for prompt injection",
+		Short: "Proxy an MCP server, scanning requests and responses",
 		Long: `Launches an MCP server subprocess and proxies its stdio transport with
 bidirectional scanning:
 
-  - Responses (server->client) are scanned for prompt injection before forwarding.
-  - Requests (client->server) are scanned for DLP leaks and injection in tool arguments.
+  - Responses (server->client) are scanned for credentials, and for any wording rules that are on.
+  - Requests (client->server) are scanned for secret leaks, and for any wording rules that are on.
 
 Response action is controlled by response_scanning.action (warn/block/strip; legacy ask is deprecated and fails closed as block).
 Request action is controlled by mcp_input_scanning.action (warn/block).

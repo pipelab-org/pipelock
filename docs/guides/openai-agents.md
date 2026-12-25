@@ -64,8 +64,8 @@ Pipelock scans three things:
 1. **Outbound requests.** Catches credentials leaking through tool arguments
    (API keys, tokens, private key material).
 2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
-3. **Tool descriptions.** Catches poisoned tool definitions and mid-session
-   rug-pull changes.
+3. **Tool descriptions.** Catches mid-session rug-pull changes and lookalike
+   tool names. Wording rules that are on read descriptions too.
 
 ## Integration Patterns
 

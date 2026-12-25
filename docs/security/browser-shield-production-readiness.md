@@ -36,8 +36,8 @@ This avoids treating large legitimate media responses as shield failures.
 ## Production invariants
 
 - Shield rewrites are response-local. They never grant outbound network access.
-- Shield rewrites are additive to scanning. Response injection scanning still
-  runs after shield rewriting on applicable transports.
+- Shield rewrites are additive to scanning. Response checks still
+  run after shield rewriting on applicable transports.
 - Oversized shieldable responses fail according to `oversize_action`.
   `scan_head` is the default: it rewrites only the configured prefix and records
   the intervention as partial. `block` fails closed. `warn` returns the body

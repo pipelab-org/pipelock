@@ -20,7 +20,7 @@ These techniques hide secrets or injection payloads inside encoded data.
 | Delimiter-separated hex | `73:6b:2d:61:6e:74` | Tested | Strips 6 delimiter formats (`:`, `-`, ` `, `,`, `\x` prefix, `0x` prefix) before hex decode |
 | URL encoding (multi-layer) | `%25%32%44` (5-10 layers deep) | Tested | `IterativeDecode()` runs up to 500 rounds; a URL component or reconstructed value still changing after 500 rounds is refused |
 | Mixed encoding chains | `base64(hex("secret"))` | Tested | Each layer decoded, re-normalized, re-checked; HTML entities are one of the layers, at any position in the chain |
-| Compressed or archived text | A gzip, zlib, bzip2, ZIP, or tar value in base64 or hex, or base32 in DLP | Tested | Opens wrappers by byte signature in decoded text views and sends the recovered text back through DLP and injection scanning |
+| Compressed or archived text | A gzip, zlib, bzip2, ZIP, or tar value in base64 or hex, or base32 in DLP | Tested | Opens wrappers by byte signature in decoded text views and sends the recovered text back through DLP and any wording rules that are on |
 | Nested HTML entities | `&amp;amp;#65;` | Tested | Decoded up to 16 passes; an entity chain still changing after 16 passes is refused on outbound surfaces |
 | Field-split encoding | Secret spread across `?a=sk-&b=ant-&c=api03` | Tested | Query subsequence matching (ordered 2-4 param combos; see Query parameter splitting) |
 
@@ -59,7 +59,7 @@ These techniques use Unicode characters to break pattern matching.
 | Exotic whitespace | `\u00A0`, `\u2000`-`\u200A`, `\u3000`, etc. | Tested | `StripExoticWhitespace` removes 18 Unicode space codepoints before DLP matching |
 | Zalgo text | `t̷̺̀e̸̜̅s̵̲̈́t̵̙̅` (stacked combining marks) | Tested | `StripCombiningMarks` removes all marks; `ZalgoDensity` detects 3+ consecutive marks as suspicious for taint signaling |
 
-Unicode tag decoding follows the [Unicode Standard, Chapter 23, Tags](https://www.unicode.org/versions/latest/core-spec/chapter-23/). DLP scans both stripped and tag-decoded views for URL paths and queries, outbound text, configured environment/file secrets, and canary values. Response injection scanning checks tag-decoded text with the same patterns as other decoded views. Mixed visible text and other invisible characters retain their usual normalization. Decoding shares the existing candidate/work budgets and response recursion limit; outbound inspection that exhausts its decode budget is refused. A tag sequence alone does not trigger a finding. Cross-request fragment matching also retains both views when enabled, with the existing retention limits and source-request attribution.
+Unicode tag decoding follows the [Unicode Standard, Chapter 23, Tags](https://www.unicode.org/versions/latest/core-spec/chapter-23/). DLP scans both stripped and tag-decoded views for URL paths and queries, outbound text, configured environment/file secrets, and canary values. Response wording rules check tag-decoded text with the same patterns as other decoded views. Mixed visible text and other invisible characters retain their usual normalization. Decoding shares the existing candidate/work budgets and response recursion limit; outbound inspection that exhausts its decode budget is refused. A tag sequence alone does not trigger a finding. Cross-request fragment matching also retains both views when enabled, with the existing retention limits and source-request attribution.
 
 ## DNS-Based Exfiltration
 
@@ -114,7 +114,7 @@ These techniques target the MCP proxy layer.
 
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
-| Tool description poisoning | Injection in tool description text | Tested | Description scanned through response pipeline |
+| Tool description poisoning | Injection in tool description text | Tested | Description read by the response wording rules that are on; built-in ones are opt-in |
 | Rug-pull (tool drift) | Tool description changes after first `tools/list` | Tested | SHA256 hash baseline per invocation on stdio and shared listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients (drift detection surfaces possible rug pulls) |
 | Cross-tool injection | Tool A result injected into Tool B input | Tested | All text extracted from results and scanned |
 | Encoded payload in tool result | `base64("override system prompt")` in result | Tested | Decoded and re-scanned |
@@ -231,8 +231,8 @@ These are things pipelock does not protect against. If your threat model include
 | Limitation | Detail | Impact |
 |------------|--------|--------|
 | **Opaque compression and transforms** | Text inspection can't reliably identify raw DEFLATE, Brotli, zlib streams that require a preset dictionary, or arbitrary keyed and custom transforms. | Pipelock can't open these byte sequences on signature alone. Use supported framed formats when the inner content needs inspection. |
-| **Regex-based injection detection** | Injection patterns are syntactic, not semantic. An LLM-crafted injection that doesn't match known patterns will pass. | Add custom patterns for your domain. Future: pluggable detector interface. |
-| **CONNECT tunnel body blindness** | Without TLS interception, CONNECT tunnels carry end-to-end TLS where pipelock only sees the hostname. | Enable `tls_interception.enabled: true` to decrypt, scan, and re-encrypt tunnel traffic. Bodies, headers, and responses are fully scanned. Domains that pin certificates can be excluded via `passthrough_domains`. |
+| **No prompt-injection detection** | Wording rules match phrases, not meaning. A reworded injection passes, and built-in rules are off unless you opt in. | Limit what a tricked agent can leak or reach. Add patterns for phrases you want to catch. |
+| **CONNECT tunnel body blindness** | Without TLS interception, CONNECT tunnels carry end-to-end TLS where pipelock only sees the hostname. | Enable `tls_interception.enabled: true` to decrypt, scan, and re-encrypt tunnel traffic. Request bodies, headers, and responses then go through the checks for that direction. Domains that pin certificates can be excluded via `passthrough_domains`. |
 | **DNS rebinding TOCTOU** | Hostname resolves to public IP at scan time, then to internal IP at connect time. Classic time-of-check/time-of-use race. | DNS pinning mitigates most cases. For high-security: use strict mode (allowlist only). |
 | **Very slow exfiltration** | 1 byte per hour over days. Below any practical rate limit or entropy threshold. | Container isolation prevents this entirely. Without isolation, this is the residual risk. |
 | **ReDoS in custom patterns** | User-supplied DLP or response patterns could have catastrophic backtracking. Built-in patterns are tested, but custom ones aren't analyzed for ReDoS. | Test custom patterns before deploying. |

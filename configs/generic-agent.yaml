@@ -2,7 +2,8 @@
 # Starting point for any AI coding agent. Customize for your environment.
 #
 # Use this for: agents where you want visibility before enforcement.
-# Warns on prompt injection (logs but does not block), allows broad
+# Mostly warns (logs but does not block). Prompt-injection wording rules are off
+# unless you opt in. Allows broad
 # coding domains, tolerant entropy threshold for diverse content.
 #
 # Tip: once you've tuned false positives, switch action to "block" or "strip".
@@ -350,7 +351,7 @@ dlp:
 response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served
   # over HTTPS) that the proxy re-fetches, verifies against its official keyring,
-  # and releases without injection scanning. None are configured by default,
+  # and releases without wording-rule matching. None are configured by default,
   # which is why fetching a rules bundle through this proxy is refused until an
   # operator adds one. See docs/rules.md, "Installing a bundle through a Pipelock
   # proxy", for the entry shape and what it does and does not relax.

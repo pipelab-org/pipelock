@@ -34,7 +34,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 - **Workspace integrity monitoring:** `pipelock integrity init/check/update` tracks SHA256 hashes of all workspace files. Any modification, addition, or deletion is detected and reported.
 - **Ed25519 signing:** manifests and files can be cryptographically signed. Tampered content fails verification.
-- **Response scanning:** fetched content (a common source of memory/context data) is scanned for prompt injection before the agent sees it.
+- **Response scanning:** fetched content (a common source of memory/context data) is checked by any wording rules that are on before the agent sees it.
 
 **Coverage: Partial.** Integrity monitoring catches file-level changes. Response scanning doesn't detect prompt injection. Phrase rules are opt-in.
 
@@ -49,8 +49,8 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 **Pipelock coverage:**
 
 - **Fetch proxy as controlled tool:** in an enforced deployment, the agent's network access is routed through the proxy. Each mediated fetch traverses the ordered URL scanner pipeline.
-- **MCP proxy:** `pipelock mcp proxy` wraps MCP servers and scans tool responses for injection payloads.
-- **Tool description scanning:** `tools/list` responses are scanned for poisoned descriptions containing hidden instructions, file exfiltration directives, or cross-tool manipulation. Rug-pull detection tracks SHA256 hashes per session and alerts on mid-session changes.
+- **MCP proxy:** `pipelock mcp proxy` wraps MCP servers and checks tool responses for secrets and for wording rules that are on.
+- **Tool description scanning:** `tools/list` responses are checked for lookalike tool names and by any wording rules that are on. Rug-pull detection tracks SHA256 hashes per session and alerts on mid-session changes.
 - **Deterministic policy and operator overrides:** suspicious requests are blocked deterministically when the configured action and enforcement mode require blocking (matched MCP tool-policy rules configured with `warn` log the finding and forward the call); verified invocations can receive explicit operator session task grants or use opt-in deferred MCP policy.
 
 **Coverage: Partial.** Controls the HTTP fetch tool, scans MCP requests for secret leaks, and enforces tool policy. Phrase rules for tool descriptions are opt-in and don't detect prompt injection. Does not restrict shell/filesystem operations.
@@ -113,7 +113,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 **Pipelock coverage:**
 
 - **Egress blocking:** even if an agent executes malicious code, outbound network access is restricted to allowed domains. Callback/exfil to attacker-controlled servers is blocked.
-- **MCP proxy scanning:** tool results are scanned for injection payloads before the agent processes them, reducing the chance of code injection through tool responses.
+- **MCP proxy scanning:** tool results are checked for secrets, and by wording rules that are on, before the agent processes them. That doesn't detect injected instructions in general.
 - **Content extraction:** HTML is converted to clean text via go-readability, removing scripts and executable content from fetched pages.
 
 **Coverage: Moderate.** Pipelock limits the blast radius of RCE by blocking exfiltration, but does not sandbox code execution itself.
@@ -130,7 +130,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 - **MCP response scanning:** `pipelock mcp proxy` checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
 - **MCP input scanning:** client requests are scanned for DLP leaks and for wording rules that are on in tool arguments.
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned descriptions. SHA256 baseline per session detects rug-pull definition changes.
+- **MCP tool scanning:** `tools/list` responses are checked by any wording rules that are on. SHA256 baseline per session detects rug-pull definition changes.
 - **Response scanning:** fetched web content is checked against wording rules that are on. It isn't checked for secrets.
 - **Configurable actions:** response scanning supports `block` (reject), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`. Input/tool scanning supports `block` or `warn`.
 

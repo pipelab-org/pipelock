@@ -153,13 +153,13 @@ Media policy also enforces on MCP tool results. MCP servers can return base64 pa
 
 Pipelock applies the HTTP media rules when the block declares an `image/*`, `audio/*`, or `video/*` MIME type, or when the decoded bytes match a supported media header.
 
-All three payload slots are evaluated. A malicious tool result can't stash blocked media in `blob` while keeping a benign value in `data`. Pure-media tool results (no `text` blocks) go directly to media policy and aren't fed as raw text into response-injection scanning. Pipelock checks the decoded bytes even when the server labels them as generic or non-media content. It validates the complete format header before overriding that label, so ordinary text that starts with a short media prefix isn't treated as media.
+All three payload slots are evaluated. A malicious tool result can't stash blocked media in `blob` while keeping a benign value in `data`. Pure-media tool results (no `text` blocks) go directly to media policy and aren't fed as raw text into response text scanning. Pipelock checks the decoded bytes even when the server labels them as generic or non-media content. It validates the complete format header before overriding that label, so ordinary text that starts with a short media prefix isn't treated as media.
 
 For a recognized media payload, Pipelock reads runs of readable text out of the decoded bytes and scans that text in place of the base64. A payload with no readable text stays out of text scanning. This is byte-level text recovery, not OCR or speech recognition, so it doesn't find instructions drawn in pixels or spoken in audio.
 
 Text recovered from media shares one inspection budget across the whole response: 10 MiB, the MCP message size limit, counted over every field and payload together. A response that runs past it is refused as an incomplete scan, even when the configured response action is `warn`, `strip`, or `ask`. `max_image_bytes` is a separate limit on each image and doesn't change this budget. If a server hits it, return fewer or smaller media payloads per response.
 
-Blocked MCP media returns a media-policy-specific JSON-RPC error to the client (distinct from the generic prompt-injection block response) so operators can tell the two enforcement paths apart.
+Blocked MCP media returns a media-policy-specific JSON-RPC error to the client (distinct from the response-scan block response) so operators can tell the two enforcement paths apart.
 
 ## Decompression bomb protection
 

@@ -18,7 +18,7 @@ The directories below contain `verify.sh`. A script's presence means a check is 
 | [Kill switch](kill-switch/README.md) | Activate and clear a sentinel-file traffic stop while health stays available | Local binary, Python HTTP fixture, `curl` |
 | [Hot reload](hot-reload/README.md) | Tighten policy without restarting the proxy | Local binary, Python HTTP fixture, `curl` |
 | [MCP tool policy](mcp-tool-policy/README.md) | Apply tool-name and argument rules before forwarding a call | Local binary and Python stdio MCP decoy |
-| [Tool poisoning honeypot](tool-poisoning-honeypot/README.md) | Block poisoned tool descriptions and a policy-denied call | Local binary and Python stdio MCP decoy |
+| [Tool poisoning honeypot](tool-poisoning-honeypot/README.md) | Block listed text in tool descriptions and a policy-denied call | Local binary and Python stdio MCP decoy |
 | [MCP media policy](mcp-media-policy/README.md) | Strip JPEG metadata and block audio/video results | Local binary and Python stdio MCP decoy |
 | [Learn and lock](learn-and-lock/README.md) | Learn a behavioral baseline, lock it, and deny a novel call | Local binary and Python stdio MCP decoy; baseline workflow |
 | [Receipt verification](receipt-verify/README.md) | Capture a signed block receipt and reject tampered evidence | Local binary, Python 3, `curl`; generates a signing key |

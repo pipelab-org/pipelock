@@ -6,14 +6,16 @@ Pipelock supports multiple proxy modes, each with different scanning capabilitie
 
 | Mode | Endpoint | Protocol | Content Inspection | Response Scanning | Best For |
 |------|----------|----------|-------------------|-------------------|----------|
-| Fetch | `/fetch?url=...` | HTTP | Full body | Injection detection | AI agents that need extracted text |
+| Fetch | `/fetch?url=...` | HTTP | Full body | Wording rules | AI agents that need extracted text |
 | CONNECT | `HTTPS_PROXY` | HTTPS tunnel | CONNECT metadata and handshake headers; no encrypted content | None | Standard HTTPS clients (no interception) |
-| CONNECT + TLS interception | `HTTPS_PROXY` | HTTPS tunnel (MITM) | Full body + headers | Injection detection | Full DLP on HTTPS traffic |
-| Absolute-URI | `HTTP_PROXY` | HTTP | Full URL | Injection detection (when enabled) | Plaintext HTTP clients |
-| WebSocket | `/ws?url=...` | WS/WSS | Bidirectional frames | DLP + injection (client→server), injection (server→client) | Real-time agent communication |
+| CONNECT + TLS interception | `HTTPS_PROXY` | HTTPS tunnel (MITM) | Full body + headers | Wording rules; DLP on event streams | DLP on HTTPS requests |
+| Absolute-URI | `HTTP_PROXY` | HTTP | Full URL | Wording rules; DLP on event streams | Plaintext HTTP clients |
+| WebSocket | `/ws?url=...` | WS/WSS | Bidirectional frames | DLP + wording rules (client→server), wording rules (server→client) | Real-time agent communication |
 | MCP stdio | `pipelock mcp proxy -- CMD` | stdio | Full messages | Full (6 layers) | Local MCP servers |
 | MCP HTTP | `pipelock mcp proxy --upstream URL` | HTTP | Full messages | Full (6 layers) | Remote MCP servers (HTTP) |
 | MCP WebSocket | `pipelock mcp proxy --upstream ws://...` | WS/WSS | Full messages | Full (6 layers) | Remote MCP servers (WS) |
+
+"Wording rules" in this table means the rules that are on. Built-in phrase rules are off unless you [opt in](upgrading-wording-rules.md), and your own patterns run when you write them.
 
 ## Detailed Breakdown
 
@@ -32,7 +34,7 @@ The highest-protection mode. Designed for AI agents that need web content.
 - `request_policy` route and operation checks, including followed redirect hops
 - Hidden-content scan built from the HTML parse tree: comments, `style` and `noscript` bodies, non-executable data `<script>` bodies, and text inside elements hidden by the `hidden` attribute or inline `display:none`/`visibility:hidden` (executable JavaScript bodies are not scanned as hidden text)
 - Readability text extraction (strips HTML, returns clean text)
-- Wording rules that are on, applied to extracted content. Built-in phrase rules are off unless you opt in
+- Wording rules that are on, applied to extracted content
 - Redirect chain: each hop traverses the ordered URL scanner pipeline
 
 **What the agent receives:** Extracted text content, not raw HTML. Hidden text is still checked for wording rules that are on, even though the agent never sees the markup.
@@ -60,12 +62,12 @@ Standard HTTP CONNECT proxy. Without TLS interception, pipelock cannot see the e
 - Request header DLP scanning
 - Authority enforcement (Host must match CONNECT target)
 - `request_policy` route and operation checks on the inner HTTP request
-- Response injection detection (buffered scan-then-send)
+- Wording rules that are on (buffered scan-then-send)
 - Compressed response bodies decoded (gzip/deflate) then scanned; undecodable encodings fail closed
 
 **What the agent receives:** Without interception: raw HTTPS response from the origin server. With interception: response re-encrypted by pipelock after scanning.
 
-**Use when:** Your agent or SDK uses `HTTPS_PROXY` natively. Enable TLS interception for full DLP and injection scanning. Without interception, controls use CONNECT metadata and tunnel accounting; the inner HTTPS content stays opaque.
+**Use when:** Your agent or SDK uses `HTTPS_PROXY` natively. Enable TLS interception to inspect HTTPS request content and responses. Without interception, controls use CONNECT metadata and tunnel accounting; the inner HTTPS content stays opaque.
 
 ```bash
 # Without TLS interception (CONNECT metadata and tunnel controls)
@@ -84,8 +86,8 @@ Handles plaintext HTTP requests where the client sends the full URL as the reque
 **Scanning:**
 - Ordered URL scan on the full URL
 - `request_policy` route and operation checks
-- Response injection scanning (buffer-then-scan-then-send); compressed responses decoded (gzip/deflate) then scanned, undecodable encodings fail closed
-- Response body buffered (up to MaxResponseMB), scanned for injection, then forwarded; oversized buffered responses are blocked fail-closed
+- Wording rules that are on (buffer-then-scan-then-send); compressed responses decoded (gzip/deflate) then scanned, undecodable encodings fail closed
+- Response body buffered (up to MaxResponseMB), checked, then forwarded; oversized buffered responses are blocked fail-closed
 - Data budget tracking on response size
 
 **What the agent receives:** Raw HTTP response from the origin server.
@@ -160,12 +162,12 @@ Wraps a local MCP server process with full bidirectional message scanning.
 **Scanning:**
 - Response scanning: secrets, and wording rules that are on, in tool results
 - Input scanning: DLP, and wording rules that are on, in tool arguments (when `mcp_input_scanning` enabled)
-- Tool scanning: poisoned description detection + rug-pull drift detection (when `mcp_tool_scanning` enabled)
+- Tool scanning: rug-pull drift, lookalike names, and wording rules that are on in descriptions (when `mcp_tool_scanning` enabled)
 - Tool policy: pre-execution allow/deny rules with shell obfuscation detection (when `mcp_tool_policy` enabled); it reads the command text, so values that only exist at run time aren't resolved ([limits](../bypass-resistance.md#architectural-limits))
 - Chain detection: suspicious tool call sequence patterns (when `tool_chain_detection` enabled)
 - Session binding: tool inventory pinning per session (when `mcp_session_binding` enabled)
 
-**What the agent receives:** MCP responses with injection warnings injected, or blocked entirely depending on config action.
+**What the agent receives:** MCP responses as sent, with matched text stripped, or an error, depending on the findings and configured actions.
 
 **Use when:** Running local MCP servers (filesystem, database, custom tools) and you want to scan all tool interactions.
 
@@ -258,19 +260,19 @@ Proxies a remote MCP server over WebSocket with the same scanning as stdio mode.
 
 ### CONNECT Tunnels: With and Without TLS Interception
 
-Without TLS interception (`tls_interception.enabled: false`, the default), CONNECT tunnels carry opaque encrypted bytes after the handshake. DLP can inspect CONNECT handshake headers when header scanning is enabled, but cannot inspect the inner HTTPS headers or bodies. Response injection scanning does not apply to encrypted responses.
+Without TLS interception (`tls_interception.enabled: false`, the default), CONNECT tunnels carry opaque encrypted bytes after the handshake. DLP can inspect CONNECT handshake headers when header scanning is enabled, but cannot inspect the inner HTTPS headers or bodies. It can't check encrypted responses either.
 
 With TLS interception enabled, pipelock performs a TLS MITM: it terminates TLS with the client (forged certificate), scans the decrypted traffic, then forwards to the upstream server over a separate TLS connection. This closes the body-blindness gap.
 
 **Without interception:**
-- DLP cannot detect secrets in HTTPS request/response bodies
-- Response injection scanning does not apply
+- DLP cannot detect secrets in HTTPS request bodies or event streams
+- Wording rules never see the responses
 - Controls can use CONNECT metadata, handshake headers, and tunnel accounting; encrypted request and response content remains opaque
 
 **With interception:**
 - Full request body DLP (JSON, form, multipart)
 - Request header DLP (Authorization, Cookie, etc.)
-- Response injection scanning (buffered, scan-then-send)
+- Wording rules that are on, for responses (buffered, scan-then-send), plus DLP on event streams
 - Authority enforcement (Host must match CONNECT target)
 
 If your agent handles secrets and you need content-level DLP on HTTPS traffic, either enable TLS interception or use the **fetch proxy** or **MCP proxy** modes.
@@ -281,8 +283,8 @@ If your agent handles secrets and you need content-level DLP on HTTPS traffic, e
 |---------|-------------|---------------------------|---------------------------|
 | URL scanning | Ordered pipeline | Ordered pipeline | Ordered pipeline |
 | DLP on request bodies | N/A | No (encrypted) | Yes |
-| DLP on responses | Yes | No (encrypted) | Yes |
-| Injection detection | Yes | No (encrypted) | Yes |
+| DLP on responses | No | No (encrypted) | Event streams only |
+| Wording rules on responses | Yes, when on | No (encrypted) | Yes, when on |
 | Agent receives | Extracted text | Raw HTTPS response | Raw HTTPS response (re-encrypted) |
 | TLS termination | Pipelock terminates | End-to-end | Pipelock MITM (forged cert) |
 | SDK compatibility | Requires `/fetch` API | Native `HTTPS_PROXY` | Native `HTTPS_PROXY` + CA trust |
@@ -296,12 +298,12 @@ The table below lists deny paths covered by signed action receipts. Under `fligh
 |-----------|-------------------|---------------------|---------------------------|--------------|
 | Fetch (`/fetch`) | URL scan, DLP, SSRF | Redirect block, response scan, audit-mode escalation, session profiling, header DLP, budget exhaustion, cross-request exfiltration | — | Direct emit to flight recorder |
 | CONNECT (no TLS intercept) | URL scan, URL DLP, SSRF, blocklist | — | Inner redirects are not visible | CONNECT decision receipts; excludes handshake-header DLP blocks and inner HTTPS content |
-| CONNECT + TLS interception | URL scan + full hostname DLP | Body DLP, header DLP, response injection | Authority mismatch | Full content receipts; required inner-request allows are durable before upstream |
+| CONNECT + TLS interception | URL scan + full hostname DLP | Body DLP, header DLP, response scan | Authority mismatch | Full content receipts; required inner-request allows are durable before upstream |
 | Absolute-URI (forward proxy) | URL scan, DLP, SSRF | Redirect block, response scan, audit-mode escalation, session profiling, header DLP, budget exhaustion, CEE | A2A header scan, A2A stream scan, A2A response body scan | Full content receipts |
-| WebSocket (`/ws`) | Handshake-time URL scan, DLP | Frame-level DLP, injection, address poisoning, CEE | Session close reason | Per-frame **block** receipts + session close (clean frames summarized, not individually receipted) |
-| MCP stdio | Input scan, tool scan, policy | Response injection, chain detection, session binding drift | Tool call, tool response, policy decision | Full content receipts |
-| MCP HTTP / SSE | Input scan, tool scan, policy | Response injection, chain detection, session binding drift | Tool call, tool response, policy decision | Full content receipts, stream-aware |
-| MCP HTTP reverse proxy | Input scan, tool scan, policy | Response injection, chain detection, session binding drift | Tool call, tool response, policy decision | Full content receipts |
+| WebSocket (`/ws`) | Handshake-time URL scan, DLP | Frame-level DLP, wording rules, address poisoning, CEE | Session close reason | Per-frame **block** receipts + session close (clean frames summarized, not individually receipted) |
+| MCP stdio | Input scan, tool scan, policy | Response scan, chain detection, session binding drift | Tool call, tool response, policy decision | Full content receipts |
+| MCP HTTP / SSE | Input scan, tool scan, policy | Response scan, chain detection, session binding drift | Tool call, tool response, policy decision | Full content receipts, stream-aware |
+| MCP HTTP reverse proxy | Input scan, tool scan, policy | Response scan, chain detection, session binding drift | Tool call, tool response, policy decision | Full content receipts |
 
 Receipt emission is best-effort by default on the async flight-recorder channel and survives config reload across all transports. Set `flight_recorder.require_receipts: true` to fail closed before allow-path proxy/MCP traffic is forwarded when the required receipt cannot be emitted; for TLS-intercepted CONNECT, the inner HTTP request's durable `intent` receipt is emitted before the upstream request. Block-path receipts stay best-effort because the action is already denied. Receipts chain via `chain_prev_hash` / `chain_seq` for tamper-evidence. See [`docs/guides/receipt-verification.md`](receipt-verification.md) for the verify CLI and the cross-implementation conformance suite.
 

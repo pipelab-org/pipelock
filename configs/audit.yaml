@@ -1,9 +1,9 @@
 # Pipelock config — audit preset
 # Logs ordinary findings; explicit tool rules, core, and transport safety still block.
-# Pipelock refuses MCP tool results that match injection wording. On generic
-# SSE streams it stops before the matching event. Earlier events can arrive.
-# To log wording matches without blocking on them across all transports,
-# set prompt_injection_detection.action: warn.
+# Built-in prompt-injection wording rules are off. If you turn them on or write
+# your own, matching MCP tool results are refused, and generic SSE streams stop
+# before the matching event (earlier events can arrive). To log wording matches
+# without blocking on them, set prompt_injection_detection.action: warn.
 # Malformed MCP messages are refused (mcp_input_scanning.on_parse_error: block).
 # Binary WebSocket frames are refused (websocket_proxy.allow_binary_frames: false).
 #
@@ -317,7 +317,7 @@ dlp:
 response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served
   # over HTTPS) that the proxy re-fetches, verifies against its official keyring,
-  # and releases without injection scanning. None are configured by default.
+  # and releases without wording-rule matching. None are configured by default.
   # Whether a rules-bundle fetch is actually refused depends on the enforcement
   # action below: `warn` records the finding and passes the body through, while
   # `ask` and `block` refuse it, as does adaptive enforcement after it escalates

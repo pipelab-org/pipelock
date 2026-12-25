@@ -208,7 +208,7 @@ How Pipelock maps to NIST AI Risk Management Framework functions, with EU AI Act
 | MANAGE 1.3 | Risk responses documented | Every block/allow decision logged with timestamp, category, action, URL, reason | Art. 12 |
 | MANAGE 2.2 | Mechanisms to disengage or deactivate | Kill switch API; config hot-reload to tighten controls; fail-closed defaults | Art. 14 |
 | MANAGE 2.3 | Procedures for appeal and human review | Authenticated operator task grants and opt-in deferred MCP resolution allow out-of-band operator review without interactive traffic prompts | Art. 14 |
-| MANAGE 3.1 | Third-party AI risks managed | MCP bidirectional scanning: server responses scanned for injection, client requests scanned for DLP/injection | Art. 9, 15 |
+| MANAGE 3.1 | Third-party AI risks managed | MCP bidirectional scanning: server responses checked for secrets, client requests scanned for DLP, opt-in wording rules on both | Art. 9, 15 |
 | MANAGE 4.1 | Post-deployment monitoring with incident response | Audit logs, kill switch, hot-reload for change management, Prometheus alerts, `/health` for K8s liveness | Art. 12 |
 
 ---
@@ -227,7 +227,7 @@ Mapping from individual Pipelock controls to both frameworks.
 | Env leak detection | Raw + base64 + hex, Shannon entropy > 3.0 | Art. 15(5) | MEASURE 2.6 |
 | Entropy analysis | Shannon entropy on URL path segments and query parameters | Art. 15(5) | MAP 2.1 |
 | Content scanning | Response scanning with zero-width stripping, NFKC, case-insensitive | Art. 15(5) | MAP 2.1, MEASURE 2.6 |
-| MCP bidirectional scanning | Request DLP/injection + response injection scanning | Art. 9(5), 15(5) | GOVERN 6.1, MANAGE 3.1 |
+| MCP bidirectional scanning | Request and result secret checks; opt-in wording rules | Art. 9(5), 15(5) | GOVERN 6.1, MANAGE 3.1 |
 | Operator override and stop controls | Kill switch API, authenticated session task grants, opt-in MCP `defer` (inline terminal `ask` retired) | Art. 14(4)(d-e) | GOVERN 2.1, MANAGE 2.2, 2.3 |
 | Structured audit logging | Zerolog JSON, event classification, agent attribution, log sanitization | Art. 12, 13, 26(6) | GOVERN 4.2, MEASURE 3.1, MANAGE 4.1 |
 | Prometheus metrics | Custom registry, `/metrics`, `/stats`, Grafana dashboard | Art. 12, 26(1) | MEASURE 1.1, 3.1 |

@@ -2,7 +2,8 @@
 # Optimized for Claude Code acting through MCP proxy or HTTP fetch proxy.
 #
 # Use this for: Claude Code with pipelock as MCP server wrapper.
-# Blocks prompt injection (unattended agent), allows broad coding domains,
+# Secret, destination and tool checks for an unattended agent (prompt-injection
+# wording rules are off unless you opt in), allows broad coding domains,
 # relaxed entropy (code has high-entropy strings like commit hashes).
 #
 # Example:
@@ -351,7 +352,7 @@ dlp:
 response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served
   # over HTTPS) that the proxy re-fetches, verifies against its official keyring,
-  # and releases without injection scanning. None are configured by default,
+  # and releases without wording-rule matching. None are configured by default,
   # which is why fetching a rules bundle through this proxy is refused until an
   # operator adds one. See docs/rules.md, "Installing a bundle through a Pipelock
   # proxy", for the entry shape and what it does and does not relax.

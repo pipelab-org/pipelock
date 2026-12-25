@@ -54,14 +54,14 @@ Pipelock protects against agent egress and tool-boundary failures that cross a b
 
 **Agent to proxy.** Pipelock is designed for capability separation: the agent has workspace access and secrets, while Pipelock has network access and performs policy decisions. This no-bypass property is deployment-enforced through process, user, container, network, or operating-system controls. Proxy scanning covers traffic routed through Pipelock. On supported Linux setups, `pipelock contain` can also block direct egress using a private network namespace, nftables, and managed identities when configured and its live restrictions are verified. This does not provide automatic whole-host coverage; filesystem confinement is a separate setting.
 
-**MCP client to MCP server.** When an MCP server is launched through `pipelock mcp proxy` or reached through a Pipelock MCP listener, Pipelock mediates the JSON-RPC boundary. Client requests are checked for DLP leaks, injection, tool policy, and session-binding failures before forwarding. Server responses and tool descriptions are checked before the agent consumes them.
+**MCP client to MCP server.** When an MCP server is launched through `pipelock mcp proxy` or reached through a Pipelock MCP listener, Pipelock mediates the JSON-RPC boundary. Client requests are checked for DLP leaks, tool policy, session-binding failures, and any wording rules that are on before forwarding. Server responses are checked for secrets and wording rules that are on, and tool descriptions for drift, lookalike names and those rules, before the agent consumes them.
 
 **Tool call to execution.** `mcp_tool_policy` evaluates MCP `tools/call` requests before they reach the server. These rules scope which tools may run and which argument patterns are allowed. This is tool-access scoping, not per-action credential minting.
 
 ### Threat Categories
 
 - Credential exfiltration through URLs, request bodies, headers, MCP tool arguments, or tool results
-- Prompt injection in fetched content, tool output, or MCP server responses
+- Prompt injection in fetched content, tool output, or MCP server responses. Pipelock doesn't detect it; it limits what a tricked agent can leak or reach
 - Tool misuse caused by malicious context, unsafe configuration, or overbroad tool access
 - Tool poisoning through malicious or drifting MCP tool descriptions
 - Data exfiltration through legitimate-looking egress channels
@@ -80,7 +80,7 @@ Severity is based on exploitability against shipped Pipelock versions, impact on
 
 - SSRF that reaches a metadata or private-network target through a wrapped transport despite SSRF protection
 - DLP bypass that leaks a real credential through the proxy or MCP boundary
-- Prompt-injection bypass that causes a blocked tool call to execute through a mediated MCP path
+- A tool-policy bypass that lets a blocked tool call execute through a mediated MCP path
 
 **Medium**
 
@@ -100,7 +100,8 @@ The following are in scope:
 
 - Bypass of URL scanning, including blocklist, DLP, entropy, and encoding-aware detection
 - SSRF in the fetch proxy or wrapped transports
-- Bypass of MCP response scanning and prompt-injection detection
+- Bypass of MCP response secret scanning, tool drift or lookalike-name checks, or tool policy
+- For [opt-in wording rules](docs/guides/upgrading-wording-rules.md) and your own patterns: an encoding, normalization or transport gap that keeps a configured rule from reading text it covers
 - Ed25519 signature forgery or verification bypass
 - Receipt hash-chain tampering that is not detected by the verifier
 - Integrity monitoring bypass, including undetected modification of monitored files
@@ -111,6 +112,7 @@ The following are in scope:
 
 The following are out of scope for this policy:
 
+- Rewording that gets prompt injection past a wording rule. The rules match phrases and don't detect prompt injection
 - Attacks that require direct network egress bypassing the proxy, unless a shipped containment mode claims to block that exact path and fails to do so
 - Operator social engineering
 - Vulnerabilities in wrapped third-party MCP servers, except for the effect on Pipelock's mediation boundary
@@ -144,9 +146,9 @@ Receipt emission is evidence by default, not enforcement by itself. `flight_reco
 
 **Receipts prove integrity, not completeness.** Signed receipts and hash chains make recorded mediated actions tamper-evident. They do not prove that every action on the host or network was mediated, and they do not prove that an action matched the user's intent.
 
-**Detection is not semantic understanding.** Pipelock uses boundary mediation, policy checks, scanners, and evidence verification. It does not perform general semantic analysis of model intent, source code behavior, or arbitrary retrieved content. New or deeper variants of homoglyph abuse, three-or-more-field splitting, parser differentials, steganography, timing channels, or encrypted exfiltration may require scanner, parser, or deployment updates.
+**Detection is not semantic understanding.** Pipelock uses boundary mediation, policy checks, scanners, and evidence verification. It doesn't detect prompt injection in general. It does not perform general semantic analysis of model intent, source code behavior, or arbitrary retrieved content. New or deeper variants of homoglyph abuse, three-or-more-field splitting, parser differentials, steganography, timing channels, or encrypted exfiltration may require scanner, parser, or deployment updates.
 
-**Compressed content has inspection limits.** The text scanners can open recognized gzip, zlib, bzip2, ZIP, and tar wrappers within fixed work limits. Raw DEFLATE, Brotli, zlib with preset dictionaries, and arbitrary keyed or custom transforms can remain opaque. Raw, multipart, and non-prefix binary uploads opened by the HTTP upload file reader supplement request DLP only and do not feed recovered file text into outbound prompt-injection scanning. An unreadable recognized HTTP upload or WebSocket client frame can be delivered under `request_body_scanning.action: warn` or `enforce: false`. See [the request-body upload policy](docs/configuration.md#request-body-scanning) and [encoding coverage](docs/bypass-resistance.md#encoding-evasion).
+**Compressed content has inspection limits.** The text scanners can open recognized gzip, zlib, bzip2, ZIP, and tar wrappers within fixed work limits. Raw DEFLATE, Brotli, zlib with preset dictionaries, and arbitrary keyed or custom transforms can remain opaque. Raw, multipart, and non-prefix binary uploads opened by the HTTP upload file reader supplement request DLP only and do not feed recovered file text into outbound wording rules. An unreadable recognized HTTP upload or WebSocket client frame can be delivered under `request_body_scanning.action: warn` or `enforce: false`. See [the request-body upload policy](docs/configuration.md#request-body-scanning) and [encoding coverage](docs/bypass-resistance.md#encoding-evasion).
 
 **Identity is mediator-attested.** Receipts bind the identity information observed or configured at the mediation boundary to the mediator's signature. That is not the same as agent non-repudiation or proof that a workload signed the action itself.
 

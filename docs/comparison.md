@@ -44,11 +44,11 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 | **DLP (secret detection)** | Regex + entropy + env scan + BIP-39 seed phrases | Regex (per-argument) | Regex (LLM proxy) | No |
 | **Crypto secret detection** | Yes (BIP-39, WIF, xprv, ETH hex) | No | No | No |
 | **SSRF protection** | Yes (DNS pinning); configured MCP upstreams allow local/private servers but block cloud metadata | No | N/A (kernel-level) | N/A |
-| **Prompt injection detection** | Yes (response scanning on fetched content + MCP results) | No | No | No |
+| **Prompt injection detection** | No. Opt-in wording rules match phrases you ask for | No | No | No |
 | **File integrity monitoring** | SHA256 manifests | No | Workspace checkpoints | Filesystem restrictions |
 | **Ed25519 signing** | Yes | No | No | No |
 | **WebSocket proxy** | Yes (frame scanning + fragment reassembly) | No | No | No |
-| **MCP scanning** | Yes (bidirectional + tool poisoning) | Yes (native proxy) | No | No |
+| **MCP scanning** | Yes (bidirectional + tool drift) | Yes (native proxy) | No | No |
 | **Operator approval / overrides** | Operator API task grants + opt-in MCP `defer` (inline terminal prompts retired) | Yes (OS dialogs) | No | No |
 | **Entropy analysis** | Shannon entropy on URLs | No | No | No |
 | **Rate limiting** | Per-domain sliding window | No | No | No |
@@ -80,7 +80,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 
 ### Use Pipelock when:
 - You need to **prevent credential exfiltration** from AI agents with API keys
-- You want **content inspection** (DLP, injection detection) on what agents fetch
+- You want **content inspection** (DLP on what agents send and on MCP results) at the network boundary
 - You need **audit logging** for network activity mediated by the proxy
 - You want a **single Go binary**. See [`go.mod`](../go.mod) (or run `make stats`) for the current direct Go module dependency count; a statically linked build doesn't need a separate Go runtime.
 - You're running agents in **CI/CD** and need machine-readable output
@@ -100,7 +100,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 - You're using **Claude Code** specifically (srt is built into it)
 - You need **OS-level process sandboxing** (sandbox-exec on macOS, bubblewrap on Linux)
 - You want domain-level allow/deny **without content inspection**
-- You don't need DLP, audit logging, or injection detection
+- You don't need DLP or audit logging
 
 ### Pipelock vs mcp-scan
 mcp-scan focuses on MCP-specific auditing and policy checks around server/tool risk. Pipelock scans mediated traffic with pattern matching, Unicode normalization, entropy analysis, and covers HTTP and WebSocket traffic in addition to MCP. They're complementary: mcp-scan for MCP-specific auditing and guardrails, Pipelock for deep content inspection across cross-transport agent egress.
@@ -113,10 +113,10 @@ Docker MCP Gateway aggregates MCP servers and provides Docker-native MCP lifecyc
 These tools operate at different layers and complement each other well.
 
 ### Pipelock + srt
-srt provides the OS sandbox (process isolation, filesystem restrictions). Pipelock provides content inspection (DLP, injection detection, audit logging). Use srt to prevent the agent from bypassing Pipelock, and Pipelock to inspect what passes through.
+srt provides the OS sandbox (process isolation, filesystem restrictions). Pipelock provides content inspection (DLP, tool policy, audit logging). Use srt to prevent the agent from bypassing Pipelock, and Pipelock to inspect what passes through.
 
 ### Pipelock + agentsh
-agentsh provides kernel-level enforcement (the agent literally cannot make unauthorized syscalls). Pipelock provides the content inspection layer (scanning what the agent fetches and detecting secrets in URLs). agentsh ensures the agent uses Pipelock; Pipelock ensures the content is safe.
+agentsh provides kernel-level enforcement (the agent literally cannot make unauthorized syscalls). Pipelock provides the content inspection layer (detecting secrets in what the agent sends and blocking destinations). agentsh ensures the agent uses Pipelock; Pipelock checks what passes through.
 
 ## Architecture Comparison
 
@@ -125,7 +125,7 @@ agentsh provides kernel-level enforcement (the agent literally cannot make unaut
 │  Layer 4: Application                                    │
 │  ┌──────────┐  ┌──────────┐                              │
 │  │ Pipelock │  │   AIP    │   Agent firewall: DLP,       │
-│  │          │  │          │   injection, scanning        │
+│  │          │  │          │   egress and tool rules      │
 │  └──────────┘  └──────────┘                              │
 ├─────────────────────────────────────────────────────────┤
 │  Layer 3: Shell / Process                                │

@@ -38,9 +38,9 @@ Scanning and local enforcement checks:
 | `fetch_dlp` | Fetch-path DLP blocks a secret-shaped payload. |
 | `forward_blocked` | Forward-proxy CONNECT blocklist enforcement works. |
 | `scanning_dlp` | MCP input scanning catches secret-shaped tool input. |
-| `scanning_injection` | Prompt-injection scanning fires on a hostile input. |
+| `scanning_injection` | A phrase the built-in wording rules know is blocked. Reported inactive when those rules are off. |
 | `scanning_policy` | MCP tool policy denies a blocked command. |
-| `scanning_websocket` | WebSocket frame scanning catches a hostile text frame. |
+| `scanning_websocket` | A WebSocket upgrade to a blocklisted host is refused. |
 | `browser_shield` | Browser Shield rewrites shieldable browser content. |
 | `file_sentry` | file_sentry detects a secret written to a watched workspace. |
 | `mcp_binary_integrity_smoke` | MCP binary-integrity manifest loading and hash verification work against the current Pipelock executable. It uses that executable's configured entry when present, otherwise an ephemeral self-test entry. This does not verify configured MCP server binaries. |

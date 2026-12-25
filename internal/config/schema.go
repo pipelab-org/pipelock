@@ -913,7 +913,7 @@ type ToolPolicyRule struct {
 
 const ToolPolicyArgSourcePatchTargets = "patch_targets"
 
-// ResponseScanning configures scanning of fetched page content for prompt injection.
+// ResponseScanning configures inspection of responses, and the wording rules run on them.
 type ResponseScanning struct {
 	Enabled                        bool                          `yaml:"enabled"`
 	Action                         string                        `yaml:"action"`              // strip, warn, block (legacy ask is deprecated and fails closed as block)

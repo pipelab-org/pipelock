@@ -57,11 +57,11 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned tool descriptions containing hidden instructions, file exfiltration directives, or cross-tool manipulation. SHA256 baseline per session detects rug-pull changes to tool definitions mid-session.
+- **MCP tool scanning:** `tools/list` responses are checked for lookalike tool names and by any wording rules that are on. SHA256 baseline per session detects rug-pull changes to tool definitions mid-session.
 - **Workspace integrity monitoring:** SHA256 manifests detect any file modification, addition, or removal in the workspace. A compromised plugin that modifies config files is detected.
 - **Ed25519 signing:** files and manifests can be signed for tamper-evident verification.
 
-**Coverage: Partial.** Detects poisoned MCP tool descriptions and workspace file tampering. Does not scan software dependencies or verify model provenance. For dependency scanning, see [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate).
+**Coverage: Partial.** Detects changed MCP tool definitions and workspace file tampering, not poisoned descriptions in general. Does not scan software dependencies or verify model provenance. For dependency scanning, see [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate).
 
 ---
 
@@ -79,7 +79,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **MCP response scanning:** tool results are scanned for injection payloads before the agent processes them. Catches cases where a tool returns content that would trick the agent into executing dangerous downstream actions.
+- **MCP response scanning:** tool results are checked for secrets, and by wording rules that are on, before the agent processes them. That doesn't detect injected instructions in general.
 - **Content extraction:** HTML is converted to clean text via go-readability, stripping scripts, iframes, and other executable content from fetched pages before the agent sees them.
 - **SSRF protection:** if an agent tries to use LLM-generated URLs to access internal services, the SSRF scanner blocks requests to private IP ranges, link-local addresses, and cloud metadata endpoints. DNS rebinding prevention validates resolved IPs.
 

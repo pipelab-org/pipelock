@@ -181,7 +181,7 @@ args = [
 |---|---|---|
 | Grok → MCP server | Tool call arguments | DLP, wording rules that are on, tool-policy rules |
 | MCP server → Grok | Tool results, descriptions | Prompt injection (response pipeline) |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
+| Tool definitions | `tools/list` responses | Rug-pull detection, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection |
 
 MCP stdio wrapping scans JSON-RPC directly and does **not** require TLS interception. Forward-proxy model HTTPS still needs interception for body DLP (next section).
@@ -242,7 +242,7 @@ Join [bypass-resistance](../bypass-resistance.md): unintercepted CONNECT carries
 |---|---|---|
 | CONNECT target hostname / destination policy / SSRF-class host checks | Visible and enforceable | Same, plus decrypted path |
 | Grok → model API request bodies, headers, prompts (DLP) | **Not visible** (opaque tunnel) | Scanned (DLP, URL/policy on decrypted traffic) |
-| Model API → Grok response bodies (injection checks) | **Not visible** | Scanned when bodies are visible |
+| Model API → Grok response bodies (wording rules that are on) | **Not visible** | Scanned when bodies are visible |
 | MCP JSON-RPC via `pipelock mcp proxy` | N/A on this table — scanned on the wrap path (no CONNECT MITM required) | Same |
 
 Tools and subprocesses that ignore proxy environment variables need `pipelock contain`, a sandbox, or another network boundary — cooperative proxying is not binary-enforced isolation.

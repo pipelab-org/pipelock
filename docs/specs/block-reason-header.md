@@ -77,7 +77,7 @@ Reason codes are lowercase snake_case. The v1 set is derived from existing pipel
 | `dlp_match` | Outbound payload matched a DLP pattern (secret, credential, PII). | `critical` | `none` |
 | `request_body_inspection_limit` | Request-body DLP could not finish inspecting encoded content or structured numeric data within its bound. The request was refused. Reduce the amount of content or encoding in the request before retrying. | `warn` | `none` |
 | `body_entropy` | Body, WebSocket frame, or A2A payload matched the opaque-content detector: entropy exceeded the configured ceiling or a long all-hex value was observed. | `warn` | `policy` |
-| `prompt_injection` | Inbound response, or an outbound request body (layer `body_prompt_injection`), matched an injection pattern. | `critical` | `none` |
+| `prompt_injection` | Inbound response, or an outbound request body (layer `body_prompt_injection`), matched a wording rule that is on. | `critical` | `none` |
 | `redaction_failure` | Outbound redaction stage encountered an unrecoverable parse error and fail-closed. | `critical` | `transient` |
 | `media_policy` | Image / audio / video policy block (size, type, count). | `warn` | `policy` |
 
@@ -87,7 +87,7 @@ Reason codes are lowercase snake_case. The v1 set is derived from existing pipel
 |---|---|---|---|
 | `tool_policy_deny` | An `mcp_tool_policy` rule denied the call. | `critical` | `policy` |
 | `tool_chain_blocked` | A configured tool-chain detection sequence triggered. | `critical` | `none` |
-| `tool_poisoning` | A poisoned tool description or rug-pull drift was detected. | `critical` | `none` |
+| `tool_poisoning` | Rug-pull drift, a lookalike tool name, or a wording-rule match in a tool description. | `critical` | `none` |
 | `session_binding` | The current call's tool inventory diverged from the session's pinned baseline, or the MCP listener refused client state: a stateful request without an authenticated principal or session token (`listener_session_token_required`), a verified principal refused at the listener registry limit (`listener_principal_state_capacity`, retry `transient`), or a legacy session token used on the current protocol (`legacy_listener_token_on_current_protocol`). | `critical` | `policy` |
 
 ### Posture / runtime layer

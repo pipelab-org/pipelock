@@ -51,7 +51,7 @@ Returns `401` if missing or invalid. A client address that presents 10 wrong bea
 | `url` | Full ordered URL scanner pipeline | `input.url` (valid http/https URL) |
 | `dlp` | DLP pattern matching on arbitrary text | `input.text` |
 | `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on. This doesn't detect prompt injection in general | `input.content` |
-| `tool_call` | Tool policy + DLP/injection on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
+| `tool_call` | Tool policy + DLP and any wording rules on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
 
 `tool_call` runs up to three independent sub-scans:
 
@@ -290,7 +290,9 @@ curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
   -d '{"kind":"dlp","input":{"text":"my key is ghp_xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx01"}}'
 ```
 
-### Scan content for prompt injection
+### Match content against wording rules
+
+This needs at least one wording rule on, or it returns `kind_disabled`.
 
 ```bash
 curl -s -X POST http://127.0.0.1:9090/api/v1/scan \

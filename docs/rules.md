@@ -1,6 +1,6 @@
 # Community Rules
 
-Pipelock ships with built-in DLP patterns, injection detection, and tool-poison scanners. Community rule bundles extend these defaults with additional detections that ship on a faster cadence than the core binary.
+Pipelock ships with built-in DLP patterns and tool scanning. Community rule bundles add detections that ship on a faster cadence than the core binary. Wording rules built into Pipelock or in official `pipelock-*` bundles are [opt-in](guides/upgrading-wording-rules.md); wording rules from other publishers' bundles run once installed.
 
 ## Installing a Bundle
 
@@ -39,9 +39,9 @@ response_scanning:
 
 `bundle_name` must equal the `name` field inside that bundle; the proxy refuses the artifact if they disagree, so the entry cannot be pointed at a different bundle later served from the same path.
 
-This is not a destination exemption and it does not turn scanning off for the host. The proxy buffers that one response, fetches the `.sig` sidecar itself with a fresh request, verifies the signature against its embedded official keyring, and releases the body only if the signer is in the official tier and the bundle's name matches. Everything else still applies: request-side DLP, an unsigned bundle, a third-party signer, a redirect, a non-443 port, a URL carrying a query string or userinfo, any method other than GET, and any other host or path are all still refused. Only injection matching on that verified artifact is skipped.
+This is not a destination exemption and it does not turn scanning off for the host. The proxy buffers that one response, fetches the `.sig` sidecar itself with a fresh request, verifies the signature against its embedded official keyring, and releases the body only if the signer is in the official tier and the bundle's name matches. Everything else still applies: request-side DLP, an unsigned bundle, a third-party signer, a redirect, a non-443 port, a URL carrying a query string or userinfo, any method other than GET, and any other host or path are all still refused. Only wording matching on that verified artifact is skipped.
 
-No entry ships enabled in any preset. A standing exception to injection scanning is the operator's decision to make, and an operator who never installs a rules bundle should not be carrying one.
+No entry ships enabled in any preset. A standing exception to wording checks is the operator's decision to make, and an operator who never installs a rules bundle should not be carrying one.
 
 ## Updating and Removing
 

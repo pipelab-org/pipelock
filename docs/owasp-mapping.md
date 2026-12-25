@@ -59,9 +59,9 @@ response_scanning:
 **Pipelock coverage:**
 
 - **Fetch proxy as a controlled tool:** instead of giving agents raw `curl`/`fetch`, the proxy is the only network tool. Every request goes through the full scanner pipeline.
-- **MCP response scanning:** tool results from MCP servers are scanned for injection payloads before the agent processes them.
-- **MCP input scanning:** client requests are scanned for DLP leaks and injection in tool arguments before reaching the server. Catches secrets or injection payloads being passed as tool call parameters.
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned descriptions containing hidden instructions. SHA256 baseline per session detects rug-pull definition changes.
+- **MCP response scanning:** tool results from MCP servers are checked for secrets, and by wording rules that are on, before the agent processes them.
+- **MCP input scanning:** client requests are scanned for DLP leaks, and by wording rules that are on, before reaching the server. Catches secrets being passed as tool call parameters.
+- **MCP tool scanning:** `tools/list` responses are checked by any wording rules that are on. SHA256 baseline per session detects rug-pull definition changes.
 - **Input validation:** URLs are validated, parsed, and scanned before any HTTP request is made. Malformed URLs are rejected.
 
 **Gap:** Pipelock controls the HTTP fetch tool, scans MCP traffic bidirectionally (requests, responses, and tool definitions), and with sandbox mode restricts filesystem and network access at the OS level (Landlock + network namespaces, plus seccomp on linux/amd64). Shell command content is inspected via tool policy rules with obfuscation detection; values that only exist when the command runs, such as a program name held in a variable, aren't resolved ([limits](bypass-resistance.md#architectural-limits)). Pipelock does not monitor in-process agent memory or context window manipulation.
@@ -88,8 +88,8 @@ response_scanning:
 **Pipelock coverage:**
 
 - **Workspace integrity monitoring:** SHA256 manifests detect any file modification, addition, or removal in the workspace. A compromised skill that modifies config files is detected.
-- **MCP response scanning:** compromised MCP servers that inject prompt injection payloads into tool results are detected.
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned tool descriptions (hidden instructions, file exfiltration directives, cross-tool manipulation). SHA256 baseline detects rug-pull changes to tool definitions mid-session.
+- **MCP response scanning:** tool results are checked for secrets and by any wording rules that are on. Injected instructions aren't detected in general.
+- **MCP tool scanning:** `tools/list` responses are checked for lookalike tool names and by any wording rules that are on. SHA256 baseline detects rug-pull changes to tool definitions mid-session.
 - **Ed25519 signing:** files and manifests can be signed for tamper-evident verification. Unsigned or re-signed files are flagged.
 
 **Gap:** No dependency scanning (use [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate) for that). No MCP server identity verification yet.
@@ -102,7 +102,7 @@ response_scanning:
 
 **Pipelock coverage:**
 
-- **MCP proxy scanning:** `pipelock mcp proxy` scans tool results before the agent sees them, catching injection payloads that could trick agents into executing malicious code.
+- **MCP proxy scanning:** `pipelock mcp proxy` checks tool results for secrets and runs wording rules that are on before the agent sees them. It doesn't detect injected instructions in general.
 - **Content extraction:** HTML is converted to clean text via go-readability, removing scripts, styles, and other executable content from fetched pages.
 - **DLP pattern matching:** detects API key formats in URLs and request bodies, which can indicate code execution results leaking secrets.
 
@@ -116,7 +116,7 @@ response_scanning:
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content (the most common knowledge source for coding agents) is scanned for injection before entering the agent's context.
+- **Response scanning:** fetched web content (the most common knowledge source for coding agents) is checked by wording rules that are on before entering the agent's context.
 - **Content extraction:** go-readability strips non-content elements, reducing the attack surface of fetched pages.
 - **Workspace integrity monitoring:** detects unauthorized modifications to memory files, config files, and other workspace data the agent reads.
 - **Session taint propagation:** when a contaminated session emits an A2A request body or MCP tool call through a proxied boundary, Pipelock records a `cross_agent` taint source. Hostile-level propagation feeds adaptive enforcement so sustained spread can escalate.

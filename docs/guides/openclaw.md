@@ -79,8 +79,8 @@ prevents a compromised agent from exfiltrating secrets directly.
 Wraps the OpenClaw gateway connection with bidirectional scanning:
 
 - **Response scanning** checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in
-- **Input scanning** catches DLP violations and injection in tool arguments
-- **Tool scanning** detects poisoned tool descriptions and rug-pull drift
+- **Input scanning** catches DLP violations in tool arguments, and runs wording rules that are on
+- **Tool scanning** detects rug-pull drift and lookalike tool names
 - **Tool policy** blocks dangerous tool invocations (shell commands, file access)
 - **Chain detection** catches suspicious tool call sequences (read-then-exfil patterns)
 - **Session binding** pins the tool inventory per session to prevent tool swapping
@@ -274,7 +274,7 @@ These controls apply when the relevant traffic passes through Pipelock. They do 
 | Sandbox disable via a mediated MCP tool call | Configured tool policy can deny matching tool invocations | MCP proxy |
 | Shell/exec operation via a mediated MCP tool call | Configured tool policy can deny matching tool names and arguments; direct gateway `node.invoke` calls bypass it | MCP proxy |
 | Data exfiltration via tool args | Input scanning catches secrets in outbound calls | MCP proxy |
-| Prompt injection in tool results | Response scanning detects injection attempts | MCP proxy |
+| Prompt injection in tool results | Not detected in general. Opt-in wording rules match listed phrases | MCP proxy |
 | Read-then-exfil tool sequences | Chain detection catches multi-step patterns | MCP proxy |
 | Outbound HTTP exfiltration | Ordered URL scanning, DLP on request URLs | HTTP proxy |
 

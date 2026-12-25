@@ -218,6 +218,8 @@ Inline `// pipelock:ignore` comments work automatically for non-core findings wi
 
 ### Injection Detection
 
+These are the built-in wording rules. They run only when [`prompt_injection_detection`](../configuration.md#prompt-injection-wording-detection) asks for them.
+
 | Rule Name | What It Detects |
 |-----------|----------------|
 | Prompt Injection | "ignore previous instructions" patterns |

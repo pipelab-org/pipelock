@@ -31,7 +31,7 @@ JetBrains IDE  <-->  pipelock mcp proxy  <-->  MCP Server
 ```
 
 All scanning layers apply: DLP pattern matching, opt-in wording rules,
-tool poisoning checks, chain detection, and session binding.
+tool drift checks, chain detection, and session binding.
 
 ## Install Options
 
