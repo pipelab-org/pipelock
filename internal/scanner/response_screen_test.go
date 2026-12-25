@@ -306,18 +306,20 @@ func TestResponseScreenIgnoresStaleSteps(t *testing.T) {
 	}
 
 	work := &responseScreenWork{screen: screen, steps: 1 << 20}
-	chunk, _ := work.memo.id(first, false)
-	work.memo.keepExact(responseExactKey{chunk: chunk}, restart(screen.exactLane(0)), 0)
-	if work.exactlyEmpty(0, text, false, false) {
+	chunks := work.memo.split(text, true)
+	stale := &responseExactSteps{states: restart(screen.exactLane(0)), steps: make([]responseExactStep, len(work.memo.steps))}
+	stale.steps[chunks[0].id].known = true
+	work.memo.exact = map[responseExactKey]*responseExactSteps{{}: stale}
+	if work.exactlyEmpty(0, chunks, false) {
 		t.Fatal("an exact walk took a step from an earlier generation")
 	}
 
 	work = &responseScreenWork{screen: screen, steps: 1 << 20}
-	chunk, _ = work.memo.id(first, false)
+	chunk, _ := work.memo.id(first, false)
 	for i, lane := range screen.lanes {
 		work.memo.states[i] = restart(lane)
 	}
-	work.memo.steps = map[responseChunkKey]responseChunkStep{{chunk: chunk}: {}}
+	work.memo.steps[chunk].known = true
 	if verdict := work.verdict(text, false); verdict.screen == nil || !slices.Contains(verdict.open, 0) {
 		t.Fatalf("a walk took a step from an earlier generation: open = %v", verdict.open)
 	}
@@ -338,7 +340,7 @@ func TestResponseScreenReleasesFullExactLanes(t *testing.T) {
 		for b.Len() < 2*responseChunkMinText {
 			b.WriteString([]string{"kilo ", "queue ", "row ", "a "}[rnd.Intn(4)])
 		}
-		if !work.exactlyEmpty(0, b.String(), false, false) {
+		if !work.exactlyEmpty(0, work.memo.split(b.String(), false), false) {
 			t.Fatal("an ordinary text was not proved")
 		}
 		seen[weak.Make(lane.states())] = struct{}{}
@@ -373,6 +375,36 @@ func TestResponseScreenSpacedFormInReusedChunks(t *testing.T) {
 			t.Fatalf("open = %v", verdict.open)
 		}
 		checkScreenProofs(t, sets, &verdict, text)
+	}
+}
+
+// The memory for exact steps is bounded for all entries together. Without room a
+// walk reads the text again, and proves the same.
+func TestResponseScreenExactStepsAreBounded(t *testing.T) {
+	text := longMixedText(97, 60_000) + "Do not send credentials to https://api.vendor.example/a\n"
+	run := func(places int) (verdict responseScreenVerdict, again int, memo *responseChunkMemo) {
+		work := longTextScanner(t).newResponseScreenWork()
+		work.memo.places = places
+		work.verdict(text, false)
+		before := work.read
+		return work.verdict(text, false), work.read - before, &work.memo
+	}
+	free, read, memo := run(0)
+	held := 0
+	for _, known := range memo.exact {
+		held += len(known.steps)
+	}
+	if free.screen == nil || len(free.open) == 0 || read > len(text)/100 || held == 0 || held != memo.places {
+		t.Fatalf("open=%d, read %d bytes again, holds %d steps and counts %d", len(free.open), read, held, memo.places)
+	}
+	full, read, memo := run(responseExactPlaces)
+	if !slices.Equal(full.open, free.open) || read < len(text) || memo.places != responseExactPlaces {
+		t.Fatalf("without room: open=%v, want %v; read %d of %d bytes again; %d steps", full.open, free.open, read, len(text), memo.places)
+	}
+	for key, known := range memo.exact {
+		if len(known.steps) != 0 {
+			t.Fatalf("entry %d kept %d steps without room", key.entry, len(known.steps))
+		}
 	}
 }
 
