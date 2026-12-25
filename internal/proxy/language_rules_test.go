@@ -202,7 +202,7 @@ func wsServerSending(t *testing.T, message string) string {
 }
 
 // A scored signal comes back down after clean requests with no wording rules.
-// Blank responses earn nothing.
+// Nothing reads the words, so a blank response counts like any other.
 func TestForwardRecoveryWithoutLanguageRules(t *testing.T) {
 	for _, tc := range []struct {
 		name, body string
