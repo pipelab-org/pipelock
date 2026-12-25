@@ -971,10 +971,17 @@ func shortClusterHasC(word string) bool {
 
 func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) ([]string, bool) {
 	for _, word := range words {
-		var over bool
 		for _, loc := range schemeURLRe.FindAllStringIndex(word, -1) {
 			match := word[loc[0]:loc[1]]
+			var over bool
 			match = strings.TrimRight(match, ".,);")
+			// The regex also stops at a space. Text after a "|" is read or
+			// refused, so hand the next field to the reader with the URL.
+			if strings.HasSuffix(match, "|") {
+				if next := strings.Fields(word[loc[0]+len(match):]); len(next) > 0 {
+					match += next[0]
+				}
+			}
 			urls, over = addDestination(urls, seen, match)
 			if over {
 				return nil, true
@@ -1004,58 +1011,8 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 				}
 			}
 		}
-		// The scheme match stops at a space, so a host written as the next
-		// "|" field never reaches the pipe reader. Check that field too.
-		if strings.Contains(word, "|") {
-			for _, host := range pipeSeparatedHosts(word) {
-				if urls, over = addDestination(urls, seen, "http://"+host); over {
-					return nil, true
-				}
-			}
-		}
 	}
 	return urls, false
-}
-
-// pipeSeparatedHosts returns hosts named in "|" fields of word, aside from a
-// scheme URL or a sed flag. A single word such as "notes" is left alone so a
-// table cell is not treated as a destination.
-func pipeSeparatedHosts(word string) []string {
-	var hosts []string
-	seen := make(map[string]struct{})
-	for _, field := range strings.Split(word, "|") {
-		host, ok := pipeFieldHost(field)
-		if !ok {
-			continue
-		}
-		if _, dup := seen[host]; dup {
-			continue
-		}
-		seen[host] = struct{}{}
-		hosts = append(hosts, host)
-	}
-	return hosts
-}
-
-func pipeFieldHost(field string) (string, bool) {
-	field = strings.TrimSpace(field)
-	if field == "" || strings.ContainsAny(field, " \t") || pipeFlagRe.MatchString(field) || hasLeadingScheme(field) {
-		return "", false
-	}
-	if at := strings.LastIndexByte(field, '@'); at >= 0 {
-		field = field[at+1:]
-	}
-	if i := strings.IndexAny(field, "/?#"); i >= 0 {
-		field = field[:i]
-	}
-	if field == "" || !readableHostRe.MatchString(field) {
-		return "", false
-	}
-	if strings.Contains(field, ".") || strings.Contains(field, ":") || field == "localhost" ||
-		scanner.ParseIPLiteral(field) != nil || destination.IsCloudMetadataHost(field) {
-		return field, true
-	}
-	return "", false
 }
 
 func addDestination(urls []string, seen map[string]struct{}, raw string) ([]string, bool) {

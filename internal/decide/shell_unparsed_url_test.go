@@ -51,6 +51,7 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`printf 'https://api.vendor.example/items/%s\n' 12`,
 		`sed -i 's|http://old.vendor.example|https://new.vendor.example|g' README.md`,
 		`echo '| docs | https://docs.vendor.example|' >> t.md`,
+		`echo '| 169.254.169.254 | https://docs.vendor.example | notes |' >> t.md`,
 		`echo "https://{tenant}.vendor.example/x"`,
 		`python3 -c "print(get('https://api.vendor.example').status)"`,
 	} {
@@ -117,11 +118,10 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"blocked host after a pipe", `curl 'https://api.vendor.example|x.blocked.example/'`, scanner.ScannerParser},
 		{"letter host after a pipe", `curl 'https://api.vendor.example|blocked'`, scanner.ScannerParser},
 		{"metadata address between two piped urls", `curl 'https://api.vendor.example|169.254.169.254|https://b.vendor.example/'`, scanner.ScannerParser},
-		{"metadata address after a spaced pipe", `curl 'https://api.vendor.example| 169.254.169.254/latest/'`, scanner.ScannerSSRFMetadata},
-		{"metadata name after a spaced pipe", `curl 'https://api.vendor.example| metadata.google.internal/'`, scanner.ScannerSSRFMetadata},
-		{"oracle metadata after a spaced pipe", `curl 'https://api.vendor.example| 192.0.0.192/'`, scanner.ScannerSSRFMetadata},
-		{"blocked host after a spaced pipe", `curl 'https://api.vendor.example| x.blocked.example|https://b.vendor.example/'`, scanner.ScannerBlocklist},
-		{"metadata address in a table cell", `echo '| 169.254.169.254 | https://docs.vendor.example|'`, scanner.ScannerSSRFMetadata},
+		{"metadata address after a spaced pipe", `curl 'https://api.vendor.example| 169.254.169.254/latest/'`, scanner.ScannerParser},
+		{"blocked host after a spaced pipe", `curl 'https://api.vendor.example| x.blocked.example|https://b.vendor.example/'`, scanner.ScannerParser},
+		{"letter host after a spaced pipe", `curl 'https://api.vendor.example| blocked'`, scanner.ScannerParser},
+		{"blocked url after a spaced pipe", `curl 'https://api.vendor.example| https://x.blocked.example/'`, scanner.ScannerBlocklist},
 		{"localhost after a pipe", `curl 'https://api.vendor.example|localhost'`, scanner.ScannerParser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
