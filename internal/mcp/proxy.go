@@ -1392,9 +1392,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				recoveryAssessment := verdict.Assessment
 				if isToolsList {
 					recoveryAssessment = toolsListRecoveryAssessment(recoveryAssessment, toolResult)
-				} else if toolCfg == nil && !recoveryAssessment.IsBenign() && (trackedToolList || isToolsListResponse(line)) {
-					// A tool list earns credit only when wording rules read all
-					// of it, whether or not tool scanning is on.
+				}
+				// A tool list, or any other answer to a request for one, earns
+				// credit only when wording rules read all of it.
+				if !recoveryAssessment.IsBenign() && (isToolsList || trackedToolList || isToolsListResponse(line)) {
 					recoveryAssessment = scanner.InjectionAssessment{Checker: recoveryAssessment.Checker, Status: scanner.AssessmentNotAssessed}
 				}
 				recordCleanSession(rec, adaptiveCfg, true, adaptiveRecoveryContextWithWarnContext(adaptiveRecoveryContext{
