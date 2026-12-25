@@ -300,7 +300,7 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 		Version:    cliutil.Version,
 		ServerName: serverName,
 		Target:     mcpResponseTargetDisplay(serverName),
-		Scanned:    []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP},
+		Scanned:    []string{jsonrpc.ScanScopeResponseDLP},
 	}
 
 	// Merge installed rule bundles exactly as the runtime scanner would so
@@ -311,6 +311,12 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	}
 	for _, w := range bundleResult.Warnings {
 		report.Notes = append(report.Notes, "rule bundle warning: "+w)
+	}
+
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		report.Notes = append(report.Notes, explainNoWordingRuleNote)
+	} else {
+		report.Scanned = []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP}
 	}
 
 	// MCP response scanning does not touch DNS; disabling the SSRF layer keeps
@@ -378,6 +384,8 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 	}
 
 	if verdict.Error != "" {
+		// Nothing finished, so no check is listed.
+		report.Scanned = nil
 		report.Error = verdict.Error
 		return report, nil
 	}
