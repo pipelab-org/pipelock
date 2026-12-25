@@ -153,7 +153,9 @@ func TestStandaloneChainDefaultGroupDirectoryJSON(t *testing.T) {
 		t.Fatalf("legacy JSON report=%+v err=%v", legacy, err)
 	}
 
-	addLegacyChainRun(t, filepath.Join(dir, recorder.EpochsDirName, "000001"), key)
+	// Only the pre-upgrade root uses the shared legacy session.
+	epoch := filepath.Join(dir, recorder.EpochsDirName, "000001")
+	emitSignedTestRun(t, epoch, key)
 	output, diagnostics, code := runRoot(t, "chain", dir, "--dir", "--json", "--allow-prefix", "--key", hex.EncodeToString(pub))
 	var combined struct {
 		Valid  bool                         `json:"valid"`
@@ -162,7 +164,10 @@ func TestStandaloneChainDefaultGroupDirectoryJSON(t *testing.T) {
 	}
 	if err := json.Unmarshal([]byte(output), &combined); err != nil || code != 0 || !combined.Valid ||
 		len(combined.Groups) != 1 || combined.Groups[0].Verdict != receipt.GroupValid ||
-		!combined.Legacy.Valid || len(combined.Legacy.Chains) != 2 {
+		!combined.Legacy.Valid || len(combined.Legacy.Chains) != 2 ||
+		combined.Legacy.Chains[0].Session != recorder.DefaultSessionBase ||
+		!strings.HasPrefix(combined.Legacy.Chains[1].Session, recorder.DefaultSessionBase+".run.") ||
+		!strings.Contains(combined.Legacy.Chains[1].Path, epoch) {
 		t.Fatalf("expected a group and two legacy chains, exit %d, error %v: %s %s", code, err, output, diagnostics)
 	}
 }

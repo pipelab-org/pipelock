@@ -328,22 +328,14 @@ func ResolveActiveEpochDir(root string, maxShards int) (string, error) {
 
 func readEpochCurrentHint(epochsDir string) (uint64, bool, error) {
 	hintPath := filepath.Join(epochsDir, epochCurrentFileName)
-	info, err := os.Lstat(hintPath)
-	if errors.Is(err, fs.ErrNotExist) {
+	// A missing, oversized or concurrently replaced hint can be rebuilt.
+	// A symlink or non-regular entry must never be replaced during recovery.
+	data, err := ReadEvidenceFileBounded(hintPath, 64)
+	if errors.Is(err, fs.ErrNotExist) || errors.Is(err, ErrEvidenceReadLimitExceeded) || errors.Is(err, ErrEvidenceChanged) {
 		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, err
-	}
-	if info.Mode()&fs.ModeSymlink != 0 {
-		return 0, false, fmt.Errorf("%w: symlink %s in epochs directory", ErrEvidenceRefused, hintPath)
-	}
-	if !info.Mode().IsRegular() || info.Size() > 64 {
-		return 0, false, nil
-	}
-	data, err := os.ReadFile(filepath.Clean(hintPath))
-	if err != nil {
-		return 0, false, nil
+		return 0, false, fmt.Errorf("reading epoch hint %s: %w", hintPath, err)
 	}
 	n, ok := parseEpochNumber(strings.TrimSpace(string(data)))
 	return n, ok, nil

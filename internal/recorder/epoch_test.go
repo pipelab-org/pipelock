@@ -117,6 +117,10 @@ func TestResolveActiveEpochDirConcurrentRotation(t *testing.T) {
 			t.Fatalf("worker %d got %q, want %q", i, results[i], wantEp1)
 		}
 	}
+	hint, err := os.ReadFile(filepath.Clean(filepath.Join(wantRoot, EpochsDirName, epochCurrentFileName)))
+	if err != nil || string(hint) != "000001\n" {
+		t.Fatalf("hint after concurrent rotation = %q, %v", hint, err)
+	}
 }
 
 func TestResolveActiveEpochDirCrashRecovery(t *testing.T) {
@@ -214,6 +218,20 @@ func TestResolveActiveEpochDirFailClosed(t *testing.T) {
 		}
 	})
 
+	t.Run("directory at epochs/current refuses before creating an epoch", func(t *testing.T) {
+		dir := t.TempDir()
+		epochsDir := filepath.Join(dir, EpochsDirName)
+		if err := os.MkdirAll(filepath.Join(epochsDir, epochCurrentFileName), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveActiveEpochDir(dir, 4); !errors.Is(err, ErrEvidenceRefused) {
+			t.Fatalf("err = %v, want ErrEvidenceRefused", err)
+		}
+		if _, err := os.Lstat(filepath.Join(epochsDir, "000001")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected epoch after refusal: %v", err)
+		}
+	})
+
 	t.Run("symlink at epochs/current refuses", func(t *testing.T) {
 		dir := t.TempDir()
 		epochsDir := filepath.Join(dir, EpochsDirName)
@@ -237,7 +255,7 @@ func TestResolveActiveEpochDirHintRecoveryAndAdvance(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// Stale hint pointing at 000001 must advance in O(1) probes to 000003 and update hint.
+	// A stale hint must advance to the newest epoch and update the hint.
 	if err := os.WriteFile(filepath.Join(epochsDir, epochCurrentFileName), []byte("000001\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -260,6 +278,10 @@ func TestResolveActiveEpochDirHintRecoveryAndAdvance(t *testing.T) {
 	got, err = ResolveActiveEpochDir(dir, 4)
 	if err != nil || filepath.Base(got) != "000003" {
 		t.Fatalf("corrupt hint got %q, %v; want 000003", got, err)
+	}
+	data, err = os.ReadFile(filepath.Clean(filepath.Join(epochsDir, epochCurrentFileName)))
+	if err != nil || string(data) != "000003\n" {
+		t.Fatalf("repaired hint = %q, %v; want 000003 followed by newline", data, err)
 	}
 }
 
