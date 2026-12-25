@@ -531,7 +531,7 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		}
 		if c.s.seedEnabled {
 			words, possible := seedprotect.Resume(text[skip:], c.s.seedMinWords, int(in.seeds))
-			if facts.out.seeds = uint8(min(words, stretchSeeds)); possible { //nolint:gosec // G115: at most stretchSeeds
+			if facts.out.seeds = uint8(min(words, stretchSeeds) & stretchSeeds); possible {
 				facts.out.seeds = stretchSeeds
 				facts.open |= openSeeds
 			}
