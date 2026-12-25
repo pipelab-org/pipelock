@@ -44,8 +44,9 @@ func TestResponseRuneMatchesPipelinesForEveryScalar(t *testing.T) {
 				t.Fatalf("U+%04X is not cut off from the text before it: %+q, want %+q", r, got, want)
 			}
 		}
-		if got := string(rune(form - responseRuneBase)); got != normalize.ForMatching(string(r)) || got != normalize.ForMatchingSpaced(string(r)) {
-			t.Fatalf("U+%04X form %+q, pipelines %+q", r, got, normalize.ForMatching(string(r)))
+		want := normalize.ForMatching(string(r))
+		if out := []rune(want); len(out) != 1 || form != responseRuneSame(out[0]) || normalize.ForMatchingSpaced(string(r)) != want {
+			t.Fatalf("U+%04X form %d, pipelines %+q", r, form, want)
 		}
 	}
 	if same < 1000 {

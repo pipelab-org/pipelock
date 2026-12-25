@@ -20,7 +20,7 @@ func TestCheckToolCallSeesPastUnicodeFormatCharacters(t *testing.T) {
 	for _, arg := range []string{
 		"normal\u061Cization witness",
 		"normalization\u206Awitness",
-		"normalization witn\u0451ss",
+		"normalization w\u0457tness",
 		// A mark inside a word and a separator between words, in one value.
 		"normal\u034Fization\u200Bwitness",
 	} {
