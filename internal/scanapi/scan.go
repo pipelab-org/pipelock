@@ -58,6 +58,12 @@ func (h *Handler) executeScan(ctx context.Context, req *Request) (Response, int)
 	case KindDLP:
 		return h.scanDLP(ctx, cfg, sc, req)
 	case KindPromptInjection:
+		// A wording check can't be answered when no wording rule is on. Refuse
+		// it rather than report text that nothing read as allowed. Ask the
+		// scanner that would run, because a reload can land after admission.
+		if sc.PromptInjectionMode() == config.ActionAllow {
+			return errorResponse(req.Kind, "kind_disabled", noWordingRulesMessage, false), http.StatusBadRequest
+		}
 		return h.scanPromptInjection(ctx, cfg, sc, req)
 	case KindToolCall:
 		return h.scanToolCall(ctx, cfg, sc, policyCfg, req)

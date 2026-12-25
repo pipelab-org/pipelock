@@ -732,6 +732,9 @@ Examples:
 			defer sc.Close()
 			announcePromptInjectionPolicy(cfg, nil, cmd.ErrOrStderr())
 			wirePromptInjectionStderr(sc, cmd.ErrOrStderr())
+			if cfg.PromptInjectionNotice() == "" && sc.PromptInjectionMode() == config.ActionAllow {
+				_, _ = fmt.Fprintln(cmd.ErrOrStderr(), mcpScanNoWordingRules)
+			}
 
 			// A nil toolCfg tells ScanStreamResult the operator explicitly
 			// disabled mcp_tool_scanning (RuntimeMCPScan auto-enables it
@@ -779,6 +782,9 @@ Examples:
 	cmd.Flags().BoolVar(&jsonOutput, "json", false, "output results as JSON (one object per line)")
 	return cmd
 }
+
+// mcpScanNoWordingRules keeps a clean text verdict from implying a phrase check.
+const mcpScanNoWordingRules = "pipelock: no wording rule is on, so prompt-injection phrases weren't checked"
 
 const mcpRequestAuditModeWarning = "pipelock: some configured MCP request block and ask actions are observed; other checks, floors, limits, redirect, defer and responses still apply"
 

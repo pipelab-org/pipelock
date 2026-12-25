@@ -93,7 +93,9 @@ type SimulateResult struct {
 	Mode        string           `json:"mode"`
 	Scenarios   []ScenarioResult `json:"scenarios"`
 	// OptionalOff names optional checks left out of the run and the score.
-	OptionalOff string `json:"optional_checks_off,omitempty"`
+	// Signed posture evidence embeds this struct, so it stays out of the JSON
+	// and `simulate --json` adds it.
+	OptionalOff string `json:"-"`
 }
 
 // optionalWordingOff is the line shown when the wording scenarios don't run.
@@ -142,7 +144,10 @@ Examples:
 			if jsonOutput {
 				enc := json.NewEncoder(cmd.OutOrStdout())
 				enc.SetIndent("", "  ")
-				return enc.Encode(result)
+				return enc.Encode(struct {
+					SimulateResult
+					OptionalOff string `json:"optional_checks_off,omitempty"`
+				}{result, result.OptionalOff})
 			}
 
 			printSimulation(cmd, result)

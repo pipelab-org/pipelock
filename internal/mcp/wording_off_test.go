@@ -12,8 +12,8 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -76,20 +76,29 @@ func TestMCPToolListEarnsNoRecoveryWithoutDescriptionCheck(t *testing.T) {
 	}
 }
 
-// The core wording rules read the descriptions when only the configurable
-// response layer is off, so that list can earn recovery.
-func TestMCPToolListReadByCoreRulesEarnsRecovery(t *testing.T) {
-	cfg := configtest.Defaults()
-	cfg.Internal = nil
-	cfg.ResponseScanning.Enabled = false
-	sc := scanner.MustNew(cfg)
-	t.Cleanup(sc.Close)
-	rec := &mockRecorder{}
-	list := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object"}}]}}`
-	_, _ = ForwardScanned(transport.NewStdioReader(strings.NewReader(list+"\n")), transport.NewStdioWriter(io.Discard), io.Discard, nil,
-		MCPProxyOpts{Scanner: sc, Rec: rec, AdaptiveCfg: adaptiveCfgEnabled()})
-	if rec.cleans == 0 {
-		t.Error("a tool list the core rules read earned no recovery")
+// Every answer to a tools/list request follows the same rule, an error included,
+// with or without tool scanning.
+func TestMCPToolListReplyEarnsNoRecoveryWithWordingOff(t *testing.T) {
+	for name, line := range map[string]string{
+		"error": `{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}`,
+		"list":  `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object"}}]}}`,
+		"empty": `{"jsonrpc":"2.0","id":1,"result":{"tools":[]}}`,
+	} {
+		for _, scanning := range []bool{true, false} {
+			opts := MCPProxyOpts{Scanner: wordingOffScanner(t), AdaptiveCfg: adaptiveCfgEnabled()}
+			if scanning {
+				opts.ToolCfg = &tools.ToolScanConfig{Action: config.ActionWarn, Baseline: tools.NewToolBaseline()}
+			}
+			rec := &mockRecorder{}
+			opts.Rec = rec
+			tracker := NewRequestTracker()
+			tracker.TrackRequest(json.RawMessage("1"), methodToolsList)
+			var out bytes.Buffer
+			_, _ = ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")), transport.NewStdioWriter(&out), io.Discard, tracker, opts)
+			if rec.cleans != 0 || out.Len() == 0 {
+				t.Errorf("%s, tool scanning %v: clean observations = %d, delivered %d bytes", name, scanning, rec.cleans, out.Len())
+			}
+		}
 	}
 }
 

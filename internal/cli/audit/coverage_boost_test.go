@@ -4,7 +4,6 @@
 package audit
 
 import (
-	"fmt"
 	"strings"
 	"testing"
 
@@ -748,7 +747,7 @@ func TestJoinMax(t *testing.T) {
 }
 
 func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
-	const want = "ordinary web pages isn't checked"
+	const want = "ordinary web pages aren't checked for prompt-injection phrases"
 	for name, tt := range map[string]struct {
 		cfg  *config.Config
 		says bool
@@ -761,26 +760,6 @@ func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 		}
 		if said != tt.says {
 			t.Errorf("%s: unchecked pages disclosed = %v, want %v: %+v", name, said, tt.says, findings)
-		}
-	}
-}
-
-// Configured rules count as active only when something runs them.
-func TestScoreResponseScanningCountsActiveRules(t *testing.T) {
-	layerOff := configtest.Defaults()
-	layerOff.ResponseScanning.Enabled = false
-	for name, tt := range map[string]struct {
-		cfg  *config.Config
-		want int
-	}{
-		"default":            {config.Defaults(), 0},
-		"built-in rules on":  {configtest.Defaults(), len(config.BuiltInLanguageRules())},
-		"response layer off": {layerOff, 0},
-	} {
-		var findings []ScoreFinding
-		detail := scoreResponseScanning(tt.cfg, &findings).Detail
-		if want := fmt.Sprintf(", %d active wording rules", tt.want); !strings.HasSuffix(detail, want) {
-			t.Errorf("%s: detail = %q, want %q", name, detail, want)
 		}
 	}
 }

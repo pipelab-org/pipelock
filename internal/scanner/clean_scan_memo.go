@@ -405,7 +405,6 @@ type cleanInjectionField struct {
 	assessment    InjectionAssessment
 	stegoDensity  int
 	stegoDetected bool
-	blank         bool // blankUnassessed
 	nilSlices     uint8
 }
 
@@ -437,8 +436,6 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 			Assessment:    field.assessment,
 			StegoDetected: field.stegoDetected,
 			StegoDensity:  field.stegoDensity,
-
-			blankUnassessed: field.blank,
 		}
 		if field.nilSlices&cleanScanNilMatches == 0 {
 			result.Matches = []ResponseMatch{}
@@ -463,7 +460,6 @@ func (s *Scanner) ScanRequestFieldForInjection(ctx context.Context, text string)
 			assessment:    result.Assessment,
 			stegoDensity:  result.StegoDensity,
 			stegoDetected: result.StegoDetected,
-			blank:         result.blankUnassessed,
 		}
 		if result.Matches == nil {
 			field.nilSlices |= cleanScanNilMatches

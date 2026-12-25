@@ -239,7 +239,7 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevInfo,
 				Category: "Response Scanning",
-				Message:  "No wording rule is on, so the content of ordinary web pages isn't checked. MCP results and event streams are still checked for secrets. This doesn't change the score.",
+				Message:  "No wording rule is on, so ordinary web pages aren't checked for prompt-injection phrases. Other configured checks still run. This doesn't change the score.",
 			})
 		}
 	} else {
@@ -249,12 +249,7 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			Message:  "Response scanning is disabled",
 		})
 	}
-	// The configured rules are compiled only while this layer is on.
-	active := len(cfg.ResponseScanning.Patterns)
-	if !cfg.ResponseScanning.Enabled || cfg.PromptInjectionMode() == config.ActionAllow {
-		active = 0
-	}
-	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, active)}
+	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: "action=" + cfg.ResponseScanning.Action}
 }
 
 // maxMCPToolScanningScore is the maximum points for tool scanning.

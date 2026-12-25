@@ -37,6 +37,9 @@ func TestMCPScanCmd_ToolsListPoisonedDescription_DefaultConfigHasNoWordingRule(t
 	if !strings.Contains(stdout.String(), jsonrpc.ScanScopeToolScanning) {
 		t.Fatalf("tool scanning missing from the verdict: %s", stdout.String())
 	}
+	if !strings.Contains(stderr.String(), mcpScanNoWordingRules) {
+		t.Fatalf("the unchecked wording isn't disclosed: %s", stderr.String())
+	}
 }
 
 func TestMCPScanCmd_ToolsListPoisonedDescription_BuiltInRulesFindIt(t *testing.T) {
@@ -50,6 +53,9 @@ func TestMCPScanCmd_ToolsListPoisonedDescription_BuiltInRulesFindIt(t *testing.T
 	err := cmd.Execute()
 	if !errors.Is(err, ErrMCPResponseSecurityFinding) {
 		t.Fatalf("Execute error = %v, want ErrMCPResponseSecurityFinding; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stderr.String(), mcpScanNoWordingRules) {
+		t.Fatalf("wording is on but reported as unchecked: %s", stderr.String())
 	}
 
 	var verdict jsonrpc.ScanVerdict
