@@ -400,19 +400,27 @@ func (c predecessorCandidate) available(dir string) bool {
 	if _, err := os.Lstat(filepath.Join(dir, ChainLinkFileName(c.session))); err == nil {
 		return false
 	}
-	if strings.Contains(c.session, ".run.") {
-		gone, err := recorder.EvidenceRunWriterGone(dir, c.session)
-		return err == nil && gone
-	}
-	gone, err := recorder.EvidenceWriterGone(c.latest)
+	// Several starts examine the same stopped runs together. The probe takes a
+	// momentary exclusive lock, so another start's probe looks like a live
+	// writer and this run would be skipped without being verified. A live
+	// writer holds its shared lock for the whole process, and a few short
+	// retries still see that.
+	gone, err := writerGoneForStart(dir, c)
 	return err == nil && gone
+}
+
+func candidateWriterGone(dir string, c predecessorCandidate) (bool, error) {
+	if strings.Contains(c.session, ".run.") {
+		return recorder.EvidenceRunWriterGone(dir, c.session)
+	}
+	return recorder.EvidenceWriterGone(c.latest)
 }
 
 // publishPredecessorLink finds the most recent chain of base whose writer is
 // gone and that has no link file yet, signs a link to its exact tail, and
-// publishes it as that predecessor's link file. It never blocks and visits
-// each candidate at most once. (nil, nil) means start unlinked, which is
-// correct when nothing is claimable. A lost publish race (EEXIST) moves on to
+// publishes it as that predecessor's link file. It does not wait for a live
+// writer to exit, and it visits each candidate at most once. (nil, nil) means
+// start unlinked, which is correct when nothing is claimable. A lost publish race (EEXIST) moves on to
 // the next candidate; any other publish failure stops and is returned, so the
 // caller starts unlinked and says why. notice receives one line per candidate
 // skipped for a reason an operator should see (a corrupt tail).
