@@ -1548,6 +1548,9 @@ func (s *Scanner) AllowAdaptiveCleanCredit(rawHost string) bool {
 		return true
 	}
 	host := strings.TrimSuffix(strings.Trim(strings.ToLower(strings.TrimSpace(rawHost)), "[]"), ".")
+	if ip := destination.ParseIPLiteral(host); ip != nil {
+		host = ip.String()
+	}
 	return s.cleanCreditLimiter.CheckAndRecord(baseDomain(host))
 }
 

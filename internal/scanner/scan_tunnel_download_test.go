@@ -40,3 +40,33 @@ func TestScanTunnelDownloadSkipsOnlyTheRateGate(t *testing.T) {
 		t.Fatalf("data budget: %+v", got)
 	}
 }
+
+func TestAllowAdaptiveCleanCreditCanonicalizesIPLiterals(t *testing.T) {
+	cfg := testConfig()
+	cfg.DLP.ScanEnv = false
+	cfg.FetchProxy.Monitoring.MaxReqPerMinute = 2
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+
+	// Alternate IPv4 spellings and IPv4-mapped IPv6 must share one allowance.
+	allowed := 0
+	for _, spelling := range []string{"192.0.2.1", "192.0.513", "0xc0000201", "::ffff:192.0.2.1"} {
+		if s.AllowAdaptiveCleanCredit(spelling) {
+			allowed++
+		}
+	}
+	if allowed != 2 {
+		t.Fatalf("IPv4 spelling variants earned %d clean credits, want cap 2", allowed)
+	}
+
+	// Expanded and bracketed IPv6 spellings must share one allowance.
+	v6Allowed := 0
+	for _, spelling := range []string{"[::1]", "0:0:0:0:0:0:0:1", "::1"} {
+		if s.AllowAdaptiveCleanCredit(spelling) {
+			v6Allowed++
+		}
+	}
+	if v6Allowed != 2 {
+		t.Fatalf("IPv6 spelling variants earned %d clean credits, want cap 2", v6Allowed)
+	}
+}
