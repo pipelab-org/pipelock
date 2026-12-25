@@ -1,6 +1,8 @@
-<h1 align="center">
+<p align="center">
   <img src="assets/pipelock-lockup.svg" alt="Pipelock" width="465">
-</h1>
+</p>
+
+<h1 align="center">Pipelock: open source AI agent firewall and MCP proxy</h1>
 
 <p align="center">
   <strong>Open-source AI agent firewall for <a href="https://pipelab.org/learn/verifiable-egress-control/">Verifiable Egress Control</a>.</strong>
@@ -39,6 +41,7 @@ Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/actio
 **Works with:** Claude Code · OpenAI Codex · Cline · OpenCode · Pi · Zed · Cursor · VS Code · JetBrains · OpenAI Agents SDK · Google ADK · AutoGen · CrewAI · LangGraph
 
 <p align="center">
+  <a href="#is-pipelock-what-youre-looking-for">Is it for you?</a> ·
   <a href="#the-problem">Problem</a> ·
   <a href="#verify-it-yourself">Verify</a> ·
   <a href="#quick-start">Quick Start</a> ·
@@ -57,6 +60,19 @@ Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/actio
 <p align="center">
   <strong>Try it in your browser at the <a href="https://pipelab.org/playground/">live playground</a>. If Pipelock earns it, <a href="https://github.com/pipelab-org/pipelock">star the repo</a> so other people find it.</strong>
 </p>
+
+---
+
+## Is Pipelock What You're Looking For?
+
+| If you want | Is it Pipelock? |
+|---|---|
+| An MCP proxy that reads the traffic | **Yes.** `pipelock mcp proxy` can scan tool descriptions, tool arguments, and server responses. Your settings determine what it checks and when it blocks. |
+| A proxy for Claude Code or Codex | **Yes,** for traffic you route through it. Set the proxy variables for network requests and wrap your MCP servers for tool calls. See the [Claude Code](docs/guides/claude-code.md) and [Codex](docs/guides/codex.md) setup guides. |
+| An MCP gateway | **Partly.** Each MCP proxy connects to one server or upstream. Pipelock doesn't combine servers or manage user sign-on. |
+| An LLM firewall | **No.** Pipelock scans network and tool traffic it can read, including request and response content when configured. It doesn't review model answers as a separate step. |
+
+Pipelock can't inspect traffic that goes around it. Use [containment](#containment) to restrict direct network access. HTTPS tunnels expose connection details. Their contents stay encrypted unless Pipelock [intercepts TLS](docs/guides/tls-interception.md).
 
 ---
 

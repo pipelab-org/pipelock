@@ -116,6 +116,7 @@ func (ic *InterceptContext) recordIssuerCookieAllows(ctx audit.LogContext, r *ht
 		return nil
 	}
 	reserved, err := ic.receiptShard.ReserveNativeChild(count)
+	reserved, err = ic.Proxy.resolveNativeAdmission(ic.Config, reserved, err)
 	if err != nil {
 		return err
 	}

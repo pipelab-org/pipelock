@@ -91,6 +91,15 @@ func TestNativeCapacityBoundsBestEffortFetchFinalFlush(t *testing.T) {
 }
 
 func TestNativeCapacityRecordsBestEffortDownloadCutoff(t *testing.T) {
+	testNativeCapacityDownloadCutoff(t, false)
+}
+
+func TestNativeWriterOutageHTTPDownloadCutoff(t *testing.T) {
+	testNativeCapacityDownloadCutoff(t, true)
+}
+
+func testNativeCapacityDownloadCutoff(t *testing.T, outage bool) {
+	t.Helper()
 	const host = "api.vendor.example"
 	for _, transport := range []string{TransportForward, "intercept"} {
 		t.Run(transport, func(t *testing.T) {
@@ -99,6 +108,13 @@ func TestNativeCapacityRecordsBestEffortDownloadCutoff(t *testing.T) {
 				cfg.ResponseScanning.Enabled = true
 				cfg.ResponseScanning.ExemptDomains = []string{host}
 			})
+			stopper := e
+			if outage {
+				stopper, _, _ = newNativeCapacityTestWriter(t, e.NativeCapacity())
+				if err := e.AbortNativeAEL(); err != nil {
+					t.Fatal(err)
+				}
+			}
 			p.shutdownGrace = 50 * time.Millisecond
 			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(3*time.Second))
 			defer cancel()
@@ -176,7 +192,7 @@ func TestNativeCapacityRecordsBestEffortDownloadCutoff(t *testing.T) {
 			if _, err := io.ReadFull(resp.Body, got); err != nil || string(got) != first[:prefixSize] || resp.StatusCode != http.StatusOK {
 				t.Fatalf("initial download: status=%d bytes=%d error=%v", resp.StatusCode, len(got), err)
 			}
-			if _, err := e.ReserveNativeRecords(2 * nativeRequestRecords); !errors.Is(err, ael.ErrCapacity) {
+			if _, err := stopper.ReserveNativeRecords(2 * nativeRequestRecords); !errors.Is(err, ael.ErrCapacity) {
 				t.Fatalf("stop = %v, want %v", err, ael.ErrCapacity)
 			}
 			select {
@@ -188,8 +204,10 @@ func TestNativeCapacityRecordsBestEffortDownloadCutoff(t *testing.T) {
 				t.Fatalf("download after cutoff: bytes=%d error=%v", n, err)
 			}
 			waitCapacityDrain(t, ctx, e)
-			verifyNativeCapacityClose(t, e, dir)
-			verifyNativeStreamOutcome(t, e, dir, transport, false)
+			if !outage {
+				verifyNativeCapacityClose(t, e, dir)
+				verifyNativeStreamOutcome(t, e, dir, transport, false)
+			}
 		})
 	}
 }

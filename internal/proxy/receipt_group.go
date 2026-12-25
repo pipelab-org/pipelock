@@ -10,6 +10,7 @@ import (
 	"net/http"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/httpstream"
@@ -102,7 +103,7 @@ func (p *Proxy) admitReceiptShard() receipt.EmitOpts {
 
 func (p *Proxy) reserveReceiptAdmission() (receipt.EmitOpts, error) {
 	p.reloadMu.RLock()
-	defer p.reloadMu.RUnlock()
+	cfg := p.CurrentConfig()
 	admission := p.admitReceiptShard()
 	var err error
 	if group := p.receiptGroupPtr.Load(); group != nil {
@@ -110,10 +111,44 @@ func (p *Proxy) reserveReceiptAdmission() (receipt.EmitOpts, error) {
 	} else {
 		admission, err = p.receiptEmitterPtr.Load().AdmitNative(admission, nativeRequestRecords)
 	}
+	p.reloadMu.RUnlock()
+	admission, err = p.resolveNativeAdmission(cfg, admission, err)
 	if err != nil {
-		return receipt.EmitOpts{}, err
+		return admission, err
 	}
 	return admission.ReserveNativeTerminal()
+}
+
+func (p *Proxy) resolveNativeAdmission(cfg *config.Config, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+	return receipt.ResolveNativeAdmission(admission, err, cfg != nil && cfg.FlightRecorder.RequireReceipts, p.v3ReceiptsEnabled(), func(err error) {
+		logNativeAdmissionError(p.logger, p.metrics, &p.v2EmitFailLog, err)
+	})
+}
+
+func (rp *ReverseProxyHandler) resolveNativeAdmission(cfg *config.Config, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
+	if rp.owner != nil {
+		return rp.owner.resolveNativeAdmission(cfg, admission, err)
+	}
+	return receipt.ResolveNativeAdmission(admission, err, cfg != nil && cfg.FlightRecorder.RequireReceipts, false, func(err error) {
+		logNativeAdmissionError(rp.logger, rp.metrics, nil, err)
+	})
+}
+
+func logNativeAdmissionError(logger *audit.Logger, metrics receipt.MetricsSink, limiter *v2EmitFailureLog, err error) {
+	if errors.Is(err, ael.ErrUnavailable) {
+		if metrics != nil {
+			metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)
+		}
+		switch verdict, count := limiter.observe("native_ael_admission"); verdict {
+		case v2EmitFailureSuppress:
+			return
+		case v2EmitFailureLogSummary:
+			err = fmt.Errorf("native receipt admission failed %d times in %s: %w", count, limiter.summaryInterval(), err)
+		}
+	}
+	if logger != nil {
+		logger.LogError(audit.NewRequestLogContext(""), err)
+	}
 }
 
 func (p *Proxy) receiptWarningContext(ctx context.Context, admission receipt.EmitOpts) (context.Context, func()) {
@@ -125,7 +160,7 @@ func (p *Proxy) receiptWarningContext(ctx context.Context, admission receipt.Emi
 }
 
 func refuseReceiptAdmission(w http.ResponseWriter, err error) {
-	writeHTTPError(w, err.Error(), http.StatusServiceUnavailable)
+	writeHTTPError(w, receipt.NativeAdmissionRefusalText(err), http.StatusServiceUnavailable)
 }
 
 func refuseReceiptCapacity(w http.ResponseWriter, err error) bool {

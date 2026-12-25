@@ -99,7 +99,7 @@ func RunWSProxy(
 		}
 	})
 	defer stopInputClose()
-	streamAdmission, err := opts.admitNativeRequest()
+	streamAdmission, err := opts.admitNativeRequest(safeLogW)
 	if err != nil {
 		return err
 	}
@@ -434,9 +434,7 @@ func RunWSProxy(
 
 		var admissionErr error
 		admission, admissionErr = streamAdmission.ReserveNativeChild(nativeMCPRequestRecords)
-		if admissionErr == nil {
-			admission, admissionErr = admission.ReserveNativeTerminal()
-		}
+		admission, admissionErr = wsOpts.resolveNativeRequest(safeLogW, admission, admissionErr)
 		if admissionErr != nil {
 			writeNativeAdmissionDenial(wsOpts, safeLogW, localClientOut, frame, admissionErr)
 			if errors.Is(admissionErr, ael.ErrCapacity) {

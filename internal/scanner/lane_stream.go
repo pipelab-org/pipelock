@@ -1165,11 +1165,14 @@ func (w *laneWork) cueNear(p *lanePacked, bit, offset int) bool {
 
 // cueAt follows the verifiers from bit on. Text that ends first is not accepted,
 // as in assembledScan.literal. A verifier still undecided after laneCueReach
-// bytes counts as accepted.
+// bytes counts as accepted: quietSpots reads no further around an escape.
 func (w *laneWork) cueAt(p *lanePacked, bit int) bool {
 	c := &w.l.cues
 	state := laneCueStart
 	for at := bit; at+8 <= p.end; at += 8 {
+		if at-bit == 8*laneCueReach {
+			return true
+		}
 		w.effort--
 		switch state = c.next[int(state)*c.width+int(c.classes[p.byteAt(at)])]; state {
 		case laneCueDead:

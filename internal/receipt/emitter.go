@@ -834,12 +834,14 @@ func (e *Emitter) AdmitNative(opts EmitOpts, records int) (EmitOpts, error) {
 		return opts, nil
 	}
 	lease, err := e.ReserveNativeRecords(records)
-	if err != nil {
-		return opts, err
+	if err == nil || errors.Is(err, aelpkg.ErrUnavailable) {
+		// A waived admission still routes warnings to the selected writer.
+		opts.nativeEmitter = e
 	}
-	opts.NativeLease = lease
-	opts.nativeEmitter = e
-	return opts, nil
+	if err == nil {
+		opts.NativeLease = lease
+	}
+	return opts, err
 }
 
 // ReserveNativeChild admits another unit on the same signed stream.

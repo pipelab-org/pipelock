@@ -75,6 +75,7 @@ func emitTrackedStreamError(ctx context.Context, logW io.Writer, tracker *Reques
 	}
 	standalone := !pending || outcome.Receipt.ActionID == ""
 	if standalone {
+		defer outcome.releaseNativeLease()
 		outcome.Receipt = mcpStreamReceipt(opts, http.MethodPost)
 	}
 	reason, status := httpstream.Reason(ctx, err), "incomplete"
@@ -85,7 +86,6 @@ func emitTrackedStreamError(ctx context.Context, logW io.Writer, tracker *Reques
 		status = "cancelled"
 	}
 	if standalone {
-		defer outcome.releaseNativeLease()
 		emitMCPStandaloneStreamReceipt(opts, logW, outcome.Receipt, status, reason)
 	} else {
 		outcome.settle(logW, opts, status, -1, reason)
@@ -109,6 +109,13 @@ func refuseListenerStreamCapacity(w http.ResponseWriter, r *http.Request, stream
 		return
 	}
 	_ = httpstream.Abort(r.Context(), ael.ErrCapacity)
+}
+
+// withNativePOSTStream scopes a shared bridge tracker to the send on this stream.
+func (o MCPProxyOpts) withNativePOSTStream(tracker *RequestTracker, id json.RawMessage, registration *requestRegistration) MCPProxyOpts {
+	o.nativeSSE = true
+	o.nativeSSEPending = func() bool { return tracker.hasPendingRegistration(id, registration) }
+	return o
 }
 
 // scanMCPHTTPResponse keeps the stream terminal reservation separate from

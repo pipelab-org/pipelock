@@ -31,8 +31,8 @@ import (
 // recovery modes, and the same reasons to decline. What it adds:
 //
 //   - Reassembly lanes are the packed symbols read from every bit offset, and
-//     every match in a view or lane has a printable run of segmentRun bytes
-//     that holds its literal (newSegmentPlan proves this from the patterns). So
+//     every match in a view or lane has a run of a few printable bytes that
+//     holds its literal (newSegmentPlan proves this from the patterns). So
 //     one word-parallel search for such runs covers a codec's lanes, and only
 //     the few runs found are read.
 //   - A run long enough for a pattern without a literal is settled with the
@@ -92,8 +92,8 @@ const (
 	segmentMaxViews = maxDecodeCandidates
 	// segmentDeadSymbols is the most symbols whose decodes need no look: three
 	// bytes, which hold at most a zlib header with nothing behind it, or one
-	// rune, and no rune normalizes to segmentRun printable characters
-	// (TestSegmentRuneBounds).
+	// rune, and no rune normalizes to segmentRun printable characters, or to fewer
+	// that matter (TestSegmentRuneBounds).
 	segmentDeadSymbols = 5
 	// segmentShortRuneRoom and segmentRuneRoom bound the printable characters a
 	// rune of two bytes, or of more, normalizes to (TestSegmentRuneBounds).
@@ -435,7 +435,7 @@ func (q *segmentScreen) viewTextInert(view *segmentBuffer, n, depth int, laned, 
 	if q.walked++; q.walked > segmentMaxViews || depth >= segmentMaxDepth {
 		return false
 	}
-	if n <= segmentPairBytes && q.p.pairKnownFree(n) && segmentPairQuiet(binary.BigEndian.Uint64(view[:]), binary.BigEndian.Uint64(view[8:]), n) {
+	if n <= q.p.pairBytes && q.p.pairKnownFree(n) && segmentPairQuiet(binary.BigEndian.Uint64(view[:]), binary.BigEndian.Uint64(view[8:]), n, q.p.run) {
 		return true
 	}
 	if (fileinspect.PrefixPossible(view[0], view[1]) || n >= segmentWrapperBytes) && decodedViewIsWrapper(view[:n]) {
@@ -575,9 +575,10 @@ func (q *segmentScreen) runsInert(view *segmentBuffer, n int, masks *[segmentMax
 		}
 		mask, next := &masks[block], masks[block+1].across
 		across := mask.across
-		// Four bytes can give segmentRun characters only with a rune of three.
+		// Four bytes can give segmentRun characters only with a rune of three. Three
+		// bytes give no run that matters (segmentRuneTexts).
 		starts := across &^ (across<<1 | last>>63) & (across>>1 | next<<63) & (across>>2 | next<<62) & (across>>3 | next<<61)
-		if !long {
+		if !long && q.p.run == segmentRun {
 			starts &= across>>4 | next<<60
 		}
 		last = across
@@ -596,7 +597,7 @@ func (q *segmentScreen) runsInert(view *segmentBuffer, n int, masks *[segmentMax
 				gives += segmentGives(&masks[next], 0, length)
 				high += length
 			}
-			if gives >= segmentRun && !q.runInert(view, low, high, n) {
+			if gives >= q.p.run && !q.runInert(view, low, high, n) {
 				return false
 			}
 		}
@@ -652,7 +653,7 @@ func (q *segmentScreen) runInert(view *segmentBuffer, low, high, n int) bool {
 				continue
 			}
 		}
-		if size+extra >= segmentRun {
+		if size+extra >= q.p.run {
 			if unsure {
 				return q.normalizedInert(view[:n])
 			}
@@ -662,7 +663,7 @@ func (q *segmentScreen) runInert(view *segmentBuffer, low, high, n int) bool {
 		}
 		size, extra, unsure = 0, 0, false
 	}
-	if size+extra < segmentRun {
+	if size+extra < q.p.run {
 		return true
 	}
 	if unsure {
@@ -693,7 +694,7 @@ func (q *segmentScreen) normalizedInert(view []byte) bool {
 		if i < len(normalized) && segmentClasses[normalized[i]]&segPrintable != 0 {
 			continue
 		}
-		if i-start >= segmentRun && !q.textInert(normalized[start:i]) {
+		if i-start >= q.p.run && !q.textInert(normalized[start:i]) {
 			return false
 		}
 		start = i + 1
@@ -929,19 +930,19 @@ func segmentCardFree(view []byte) bool {
 	return true
 }
 
-// segmentPairQuiet settles most views of up to segmentPairBytes bytes, given in
+// segmentPairQuiet settles most views of up to pairBytes bytes, given in
 // two words, the first byte on top. It reports that the view
 //
 //   - starts no wrapper;
 //   - has no character that starts an escape;
 //   - has no rune of three bytes or more, and no run of bytes that could give
-//     segmentRun printable characters, so that nothing matches it;
+//     run printable characters, so that nothing matches it;
 //   - has at most segmentDeadSymbols printable bytes, so that no decode of it
 //     matters, and too few digits and letters for cards, codes and phrases.
 //
 // Reading '+' as a space changes none of this: no wrapper has a space among its
 // first two bytes.
-func segmentPairQuiet(first, second uint64, n int) bool {
+func segmentPairQuiet(first, second uint64, n, run int) bool {
 	if n <= 8 {
 		first, second = first&(^uint64(0)<<(64-8*n)), 0
 	} else {
@@ -962,10 +963,10 @@ func segmentPairQuiet(first, second uint64, n int) bool {
 	if long != 0 || printable > segmentDeadSymbols {
 		return false
 	}
-	if printable+segmentShortRuneRoom*(bits.OnesCount64(short1)+bits.OnesCount64(short2)) >= segmentRun {
+	if printable+segmentShortRuneRoom*(bits.OnesCount64(short1)+bits.OnesCount64(short2)) >= run {
 		across1 := ^high1&segmentTops | short1 | short1>>8
 		across2 := ^high2&segmentTops | short2 | short2>>8 | short1<<56
-		if across1&(across1<<8|across2>>56)&(across1<<16|across2>>48)&(across1<<24|across2>>40)&(across1<<32|across2>>32) != 0 {
+		if segmentRuns(across1, across2, run) != 0 {
 			return false
 		}
 	}
@@ -988,10 +989,6 @@ func segmentPairQuiet(first, second uint64, n int) bool {
 	return segmentDead(view[:kept])
 }
 
-// segmentPairBytes is the most bytes that segmentPairQuiet takes. A run of
-// segmentRun bytes starts in the first word, whatever its bit offset.
-const segmentPairBytes = 12
-
 // segmentZeros has the top bit of a byte set if that byte, or one that a zero
 // byte below it borrows from, is zero. Other bits mean nothing.
 func segmentZeros(word uint64) uint64 { return (word - segmentOnes) &^ word }
@@ -1006,10 +1003,10 @@ func (p *segmentPlan) pairKnownFree(n int) bool { return !p.hasSecrets || n < p.
 
 // pairInert is segmentPairQuiet for the size bytes a short token packs to,
 // without storing them. With lanes it proves the token's lanes first: all are
-// quiet when none has a run of segmentRun printable bytes or a folded character
-// (lanesInert, which has the reasons).
+// quiet when none has a long enough run or a folded character (lanesInert, which
+// has the reasons).
 func (q *segmentScreen) pairInert(token []byte, codec, size int, lanes bool) bool {
-	if len(token)*segmentWidths[codec&7] > 8*segmentPairBytes+7 || !q.p.pairKnownFree(size) {
+	if len(token)*segmentWidths[codec&7] > 8*q.p.pairBytes+7 || !q.p.pairKnownFree(size) {
 		return false
 	}
 	q.walked++
@@ -1028,12 +1025,12 @@ func (q *segmentScreen) pairInert(token []byte, codec, size int, lanes bool) boo
 	first, second = first|second>>held, second<<(64-held)
 	if lanes {
 		starts := laneStarts[codec]
-		printable, following := segmentPrintable(first, second)&starts, segmentPrintable(second, 0)&starts
-		if segmentRuns(printable, following)|segmentFolds(first, second, 0)|segmentFolds(second, 0, 0) != 0 {
+		members, following := segmentRunBytes(first, second)&starts, segmentRunBytes(second, 0)&starts
+		if segmentRuns(members, following, q.p.run)|segmentFolds(first, second, 0)|segmentFolds(second, 0, 0) != 0 {
 			return false
 		}
 	}
-	return segmentPairQuiet(first, second, size)
+	return segmentPairQuiet(first, second, size, q.p.run)
 }
 
 // segmentWidths has the bits of a codec's symbols, segmentGroups the bytes of a
@@ -1226,7 +1223,7 @@ func (q *segmentScreen) base64Inert(token []byte, interior, lanes bool, codec, d
 	if !ordinary && !recovered && !lanes {
 		return true
 	}
-	if ordinary && size <= segmentPairBytes && q.pairInert(token, codec, size, lanes) {
+	if ordinary && size <= q.p.pairBytes && q.pairInert(token, codec, size, lanes) {
 		return true
 	}
 	view := &q.levels[depth+1].view
@@ -1287,7 +1284,7 @@ func (q *segmentScreen) token32Inert(token []byte, codec int, failed, lanes bool
 	if failed && !recovered && !lanes {
 		return true
 	}
-	if !failed && !recovered && size <= segmentPairBytes && q.pairInert(token, codec, complete, lanes) {
+	if !failed && !recovered && size <= q.p.pairBytes && q.pairInert(token, codec, complete, lanes) {
 		return true
 	}
 	view := &q.levels[depth+1].view
@@ -1402,20 +1399,19 @@ func (q *segmentScreen) outerInert(token []byte, view *segmentBuffer, depth int)
 }
 
 // lanesInert proves the lanes that start at the given bit offsets of a packed
-// token. Every match has a printable run of segmentRun bytes, unless one of
-// its characters is U+017F or U+212A, which (?i) folds to 's' and 'k'.
+// token. Every match has a run of q.p.run bytes, unless one of its characters is
+// U+017F or U+212A, which (?i) folds to 's' and 'k'.
 //
-// Bit i of each word below speaks for the byte that starts at bit i. A byte is
-// 0x20 to 0x7f when its first bit is clear and its second or third is set.
+// Bit i of each word below speaks for the byte that starts at bit i.
 func (q *segmentScreen) lanesInert(packed *segmentBuffer, total int, starts uint64) bool {
 	word, next := binary.BigEndian.Uint64(packed[0:]), binary.BigEndian.Uint64(packed[8:])
-	printable := segmentPrintable(word, next) & starts
+	members := segmentRunBytes(word, next) & starts
 	before := uint64(0)
 	for at := 0; at < total; at += 64 {
 		last := binary.BigEndian.Uint64(packed[at/8+16:])
-		following := segmentPrintable(next, last) & starts
+		following := segmentRunBytes(next, last) & starts
 		// Keep the first byte of each run.
-		for runs := segmentRuns(printable, following) &^ (printable>>8 | before<<56); runs != 0; runs &= runs - 1 {
+		for runs := segmentRuns(members, following, q.p.run) &^ (members>>8 | before<<56); runs != 0; runs &= runs - 1 {
 			if !q.laneRunInert(packed, at+bits.LeadingZeros64(runs&-runs), total) {
 				return false
 			}
@@ -1431,16 +1427,19 @@ func (q *segmentScreen) lanesInert(packed *segmentBuffer, total int, starts uint
 				return false
 			}
 		}
-		before, printable, word, next = printable, following, next, last
+		before, members, word, next = members, following, next, last
 	}
 	return true
 }
 
-// segmentRuns marks the bytes that start segmentRun printable ones, given the
-// printable bytes of one word and the next.
-func segmentRuns(printable, following uint64) uint64 {
-	return printable & (printable<<8 | following>>56) & (printable<<16 | following>>48) &
-		(printable<<24 | following>>40) & (printable<<32 | following>>32)
+// segmentRuns marks the bytes that start as many members of a run as run says,
+// which is segmentRun or one less, given the members in one word and the next.
+func segmentRuns(members, following uint64, run int) uint64 {
+	runs := members & (members<<8 | following>>56) & (members<<16 | following>>48) & (members<<24 | following>>40)
+	if run == segmentRun {
+		runs &= members<<32 | following>>32
+	}
+	return runs
 }
 
 // segmentFolds marks every bit of word that may belong to the start of U+017F
@@ -1465,7 +1464,7 @@ const (
 func (q *segmentScreen) foldInert(packed *segmentBuffer, bit, total int) bool {
 	read := func(bit int) (letter byte, width int) {
 		window := segmentWindow(packed, bit)
-		if b := byte(window >> 56); segmentClasses[b]&segPrintable != 0 {
+		if b := byte(window >> 56); segmentRunByte[b] {
 			return b, 8
 		}
 		if window>>48 == segmentLongS {
@@ -1507,11 +1506,14 @@ func (q *segmentScreen) foldInert(packed *segmentBuffer, bit, total int) bool {
 		q.text[size] = letter
 		at += width
 	}
-	return size < segmentRun || !q.p.spells(q.text[:size])
+	return size < q.p.run || !q.p.spells(q.text[:size])
 }
 
-func segmentPrintable(word, next uint64) uint64 {
-	return ^word & (word<<1 | next>>63 | word<<2 | next>>62)
+// segmentRunBytes marks the bytes 0x20 to 0x7f, whose first bit is clear and whose
+// second or third is set, and 0x08 to 0x0f, whose fifth is the first one set.
+// These include every segmentRunByte, and segmentRunSplits says which others.
+func segmentRunBytes(word, next uint64) uint64 {
+	return ^word & (word<<1 | next>>63 | word<<2 | next>>62 | ^(word<<3|next>>61)&(word<<4|next>>60))
 }
 
 // segmentWindow returns the bits from bit on, at least 57 of them.
@@ -1519,24 +1521,29 @@ func segmentWindow(packed *segmentBuffer, bit int) uint64 {
 	return binary.BigEndian.Uint64(packed[bit/8:]) << (bit % 8)
 }
 
-// laneRunInert reads the run whose first byte starts at bit. The masks count DEL
-// as printable, so it splits the run here.
+// segmentRunSplits reports a byte that segmentRunBytes marks though it ends a run.
+func segmentRunSplits(b byte) bool {
+	return !segmentRunByte[b] && (b >= 0x20 && b <= 0x7f || b >= 0x08 && b <= 0x0f)
+}
+
+// laneRunInert reads the run whose first byte starts at bit, and those behind it
+// that the masks do not tell from it.
 func (q *segmentScreen) laneRunInert(packed *segmentBuffer, bit, total int) bool {
 	for size, more := 0, true; more; bit += 8 {
 		b := byte(0)
 		if bit+8 <= total {
 			b = byte(segmentWindow(packed, bit) >> 56)
 		}
-		if segmentClasses[b]&segPrintable != 0 {
+		if segmentRunByte[b] {
 			q.text[size&segmentTallyMask] = b
 			size++
 			continue
 		}
 		text := q.text[:size]
-		if size >= segmentRun && (!q.textInert(text) || size >= q.p.cardRun && q.p.hasCardRun(text)) {
+		if size >= q.p.run && (!q.textInert(text) || size >= q.p.cardRun && q.p.hasCardRun(text)) {
 			return false
 		}
-		size, more = 0, b == 0x7f
+		size, more = 0, segmentRunSplits(b)
 	}
 	return true
 }

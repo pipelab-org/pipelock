@@ -242,17 +242,21 @@ func assembledCueVerifier(tree, anchors *syntax.Regexp, literals []string) (*reg
 // match only reaches a verifier that rejects it. leadingLiteralAnchors drops
 // the empty start of a language that can match nothing; require a consuming
 // match instead.
+//
+// A cue that is common in junk was extended into what follows it, so the plain
+// start "dx" stands for the cues "dx:", "dx=" and so on. The extended starts of
+// tree are compared then.
 func assembledLeadingCues(tree *syntax.Regexp, literals []string) bool {
-	leading, _ := leadingLiteralAnchors(tree)
-	if len(leading) == 0 || len(literals) == 0 || shapeMinLen(tree) == 0 {
+	if len(literals) == 0 || shapeMinLen(tree) == 0 {
 		return false
 	}
-	for _, start := range leading {
-		if !slices.ContainsFunc(literals, func(literal string) bool { return assembledFoldPrefix(start, literal) }) {
-			return false
-		}
+	covered := func(starts []string) bool {
+		return len(starts) > 0 && !slices.ContainsFunc(starts, func(start string) bool {
+			return !slices.ContainsFunc(literals, func(literal string) bool { return assembledFoldPrefix(start, literal) })
+		})
 	}
-	return true
+	leading, _ := leadingLiteralAnchors(tree)
+	return covered(leading) || covered(reassemblyExtendedLeadingLiterals(tree))
 }
 
 func assembledFoldPrefix(value, prefix string) bool {
@@ -260,8 +264,16 @@ func assembledFoldPrefix(value, prefix string) bool {
 	return len(want) > 0 && len(runes) >= len(want) && strings.EqualFold(string(runes[:len(want)]), prefix)
 }
 
+// assembledContinuationVerifier returns the verifier of tree's mandatory prefix.
+// It reads on through bounded repetitions where junk spells the longer prefix less
+// often, so dx[ :]{1,4}[A-Z][0-9]{2} needs its digits and not only "dx:". The text
+// in a lane is not uniform junk, and one chance hit admits the lane.
 func assembledContinuationVerifier(tree *syntax.Regexp) (*regexp.Regexp, int) {
-	prefix, _ := assembledMandatoryPrefix(tree)
+	prefix, _ := assembledMandatoryPrefix(tree, false)
+	longer, _ := assembledMandatoryPrefix(tree, true)
+	if size := reassemblyMaxBytes(longer); size > 0 && size <= maxReassembledTokenLen && 2*assembledJunkWeight(longer) < assembledJunkWeight(prefix) {
+		prefix = longer
+	}
 	size := reassemblyMaxBytes(prefix)
 	if size <= 0 || size > maxReassembledTokenLen || assembledJunkExposure*assembledJunkWeight(prefix) > 1 {
 		return nil, 0
@@ -276,29 +288,36 @@ func assembledContinuationVerifier(tree *syntax.Regexp) (*regexp.Regexp, int) {
 // unknown positions. A complete optional element is present or absent. Assertions are omitted because this local
 // view does not have the lane's true boundaries. Only full-lane matching checks
 // assertions and accepts findings.
-func assembledMandatoryPrefix(tree *syntax.Regexp) (*syntax.Regexp, bool) {
+//
+// With bounded, a repetition with an upper bound is retained whole, like an
+// optional element. The result then keeps the operators of tree as they are,
+// because expanding X{0,1000} nests deeper than the regexp parser accepts.
+func assembledMandatoryPrefix(tree *syntax.Regexp, bounded bool) (*syntax.Regexp, bool) {
 	empty := func() *syntax.Regexp { return &syntax.Regexp{Op: syntax.OpEmptyMatch} }
 	switch tree.Op {
 	case syntax.OpBeginLine, syntax.OpEndLine, syntax.OpBeginText, syntax.OpEndText,
 		syntax.OpWordBoundary, syntax.OpNoWordBoundary, syntax.OpEmptyMatch:
 		return empty(), true
 	case syntax.OpCapture:
-		return assembledMandatoryPrefix(tree.Sub[0])
+		return assembledMandatoryPrefix(tree.Sub[0], bounded)
 	case syntax.OpConcat, syntax.OpAlternate:
 		out := &syntax.Regexp{Op: tree.Op, Flags: tree.Flags}
 		complete := true
 		for _, sub := range tree.Sub {
-			prefix, full := assembledMandatoryPrefix(sub)
+			prefix, full := assembledMandatoryPrefix(sub, bounded)
 			out.Sub = append(out.Sub, prefix)
 			complete = complete && full
 			if !full && tree.Op == syntax.OpConcat {
 				break
 			}
 		}
+		if bounded {
+			return out, complete
+		}
 		return out.Simplify(), complete
 	case syntax.OpQuest:
 		// A bounded optional element is either wholly present or absent.
-		prefix, full := assembledMandatoryPrefix(tree.Sub[0])
+		prefix, full := assembledMandatoryPrefix(tree.Sub[0], bounded)
 		if !full {
 			return empty(), false
 		}
@@ -310,14 +329,25 @@ func assembledMandatoryPrefix(tree *syntax.Regexp) (*syntax.Regexp, bool) {
 		if tree.Op == syntax.OpPlus {
 			minimum = 1
 		}
-		if minimum == 0 {
+		whole := bounded && tree.Op == syntax.OpRepeat && tree.Max >= 0
+		if minimum == 0 && !whole {
 			return empty(), false
 		}
-		prefix, full := assembledMandatoryPrefix(tree.Sub[0])
+		prefix, full := assembledMandatoryPrefix(tree.Sub[0], bounded)
+		if !full && minimum == 0 {
+			return empty(), false
+		}
 		if !full {
 			return prefix, false
 		}
 		out := &syntax.Regexp{Op: syntax.OpRepeat, Flags: tree.Flags, Min: minimum, Max: minimum, Sub: []*syntax.Regexp{prefix}}
+		if whole {
+			out.Max = tree.Max
+			return out, true
+		}
+		if bounded {
+			return out, false
+		}
 		return out.Simplify(), tree.Op == syntax.OpRepeat && tree.Min == tree.Max
 	default:
 		return tree, true

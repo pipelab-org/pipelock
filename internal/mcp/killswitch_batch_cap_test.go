@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"fmt"
+	"io"
 	"strings"
 	"testing"
 
@@ -48,7 +49,7 @@ func TestKillSwitchBatchReceiptsAreCapped(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			emitter, dir := newNativeMCPEmitter(t, nativeMCPRequestRecords)
 			opts := MCPProxyOpts{ReceiptEmitter: emitter, Transport: transportMCPStdio}
-			admission, err := opts.admitNativeRequest()
+			admission, err := opts.admitNativeRequest(io.Discard)
 			if err != nil {
 				t.Fatal(err)
 			}

@@ -31,7 +31,7 @@ func TestDeferredReleaseCorrectiveReceiptPrecedesTerminalJournal(t *testing.T) {
 	if err := h.v1.EmitSessionOpen(); err != nil {
 		t.Fatal(err)
 	}
-	admission, err := opts.admitNativeRequest()
+	admission, err := opts.admitNativeRequest(io.Discard)
 	if err != nil {
 		t.Fatal(err)
 	}

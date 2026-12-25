@@ -238,6 +238,34 @@ func cleanProofConfigCases() []cleanProofConfigCase {
 			planted: []string{"secret code " + "987654", "secret  code  " + "123789"},
 		},
 		{
+			name: "custom_whitespace_no_literal",
+			build: withCustomPattern(config.DLPPattern{
+				Name: "Spaced Groups", Regex: `\b[1-8]\d{2}[\s\-](?:0[1-9]|[1-9]\d)[\s\-]\d{4}\b`, Severity: config.SeverityHigh,
+			}),
+			planted: []string{"219 " + "09 " + "9999", "219-" + "09-" + "9999", "219\t" + "09\n" + "9999", "219\u00a0" + "09-" + "9999"},
+		},
+		{
+			name: "custom_foreign_neighbor",
+			build: withCustomPattern(config.DLPPattern{
+				Name: "Number After Anything", Regex: `(?:^|[^0-9])(?:\+?1[\s\-\.]?)?[2-9]\d{2}[\s\-\.][2-9]\d{2}[\s\-\.]\d{4}\b`, Severity: config.SeverityHigh,
+			}),
+			planted: []string{"212 " + "555 " + "0147", "\u0436" + "212-" + "555-" + "0147", "+1 " + "212.555" + ".0147", "\u6f22" + "212 " + "555-" + "0147"},
+		},
+		{
+			name: "custom_short_label",
+			build: withCustomPattern(config.DLPPattern{
+				Name: "Short Labels", Regex: `(?i)\b(?:icd[\s_-]?10|dx|dl)[\s:#=]{1,4}[A-Z]\d{2}[0-9A-Z]?\b`, Severity: config.SeverityHigh,
+			}),
+			planted: []string{"dx: " + "E119", "DL\t#" + "K427", "icd-10 = " + "J45"},
+		},
+		{
+			name: "custom_foreign_letter",
+			build: withCustomPattern(config.DLPPattern{
+				Name: "Number After One Letter", Regex: `[\x{0429}\x{6f22}]\s?\d{7}`, Severity: config.SeverityHigh,
+			}),
+			planted: []string{"\u0429" + "4821907", "\u6f22 " + "7316284", "\u0416" + "4821907"},
+		},
+		{
 			name: "custom_literal_spaces",
 			build: withCustomPattern(config.DLPPattern{
 				Name: "Literal Spaces", Regex: `private token value [0-9]{6}`, Severity: config.SeverityHigh,

@@ -78,4 +78,14 @@ func TestReserveDurabilityConfirmsThenFailsSticky(t *testing.T) {
 	if _, err := e.ReserveDurability(); !errors.Is(err, injected) || !strings.Contains(err.Error(), "unhealthy") {
 		t.Fatalf("reservation after a failed sync = %v, want a sticky refusal", err)
 	}
+	limit := ActivityRecordLimit(16, 36)
+	if lease, err := e.Reserve(1, limit); lease != nil || !errors.Is(err, ErrUnavailable) || !errors.Is(err, injected) {
+		t.Fatalf("admission after a failed sync = %v, %v, want unavailable with the underlying failure", lease, err)
+	}
+	e.capacity.mu.Lock()
+	e.capacity.stopLocked()
+	e.capacity.mu.Unlock()
+	if lease, err := e.Reserve(1, limit); lease != nil || !errors.Is(err, ErrCapacity) {
+		t.Fatalf("admission after capacity stop = %v, %v, want capacity refusal", lease, err)
+	}
 }

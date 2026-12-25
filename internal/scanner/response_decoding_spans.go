@@ -481,8 +481,13 @@ func injectionHTMLTextWithSpans(text string, withSpans bool) (string, []injectio
 			if !errors.Is(z.Err(), io.EOF) {
 				return text, nil, false
 			}
-			if withSpans && srcPos != len(text) {
-				return out.String(), nil, false
+			if withSpans && srcPos < len(text) {
+				// The tokenizer reports no token for a tag that is never closed.
+				// What it held back is removed like any other tag.
+				spans = appendInjectionDecodeSpan(spans, injectionDecodeSpan{
+					sourceStart: srcPos, sourceEnd: len(text),
+					viewStart: out.Len(), viewEnd: out.Len(),
+				})
 			}
 			return out.String(), spans, true
 		}

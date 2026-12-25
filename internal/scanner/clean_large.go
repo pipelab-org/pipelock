@@ -128,10 +128,13 @@ const (
 	// largeTextGrowth bounds what one text can derive, as a multiple of its size.
 	// Each derived text costs its length and largeTextViewCost, so many tiny ones
 	// are bounded too: a log line can spell several. Logs, forms, source code and
-	// JSON inside JSON derive up to eleven times their size.
+	// JSON inside JSON derive up to eleven times their size, and a conversation with
+	// files of many kinds up to 25 times, for each order in which escapes are undone.
 	largeTextViewCost = 64
-	largeTextGrowth   = 16
+	largeTextGrowth   = 32
 	largeTextSlack    = 1 << 18 // for short texts
+	// largeTextMost bounds it for texts of several megabytes, whatever they hold.
+	largeTextMost = 32 * maxDecodeTotalBytes
 	// largeKeyBytes is the longest derived text that is kept as it is.
 	largeKeyBytes = 1 << 10
 	// largeCopiedBytes bounds the stretches one proof keeps of larger ones.
@@ -218,8 +221,9 @@ type largeTextFacts struct {
 	bytes  int          // in stretches, for a stream
 	older  stretchReads // for a stream
 
-	// known holds the stretches of a bound requester's earlier bodies, by digest.
-	// An agent sends its whole conversation again with every model call.
+	// known holds the stretches of a bound requester's earlier bodies, by digest,
+	// or those of an owner's request history. An agent sends its whole conversation
+	// again with every model call.
 	known *requesterStretches
 
 	// fields are the last few texts proved whole. A caller may scan two windows
@@ -255,6 +259,9 @@ func (s *Scanner) largeTextFacts(ctx context.Context, policy cleanTextPolicy) *l
 		facts := s.factsIn(&scope.passes.facts, policy, false)
 		if scope.body == nil && facts.known == nil {
 			facts.known = &requesterStretches{memo: &s.cleanStretches, requester: scope.requester, policy: policy}
+			if scope.history {
+				facts.known.memo = &s.historyStretches
+			}
 		}
 		return facts
 	}
@@ -444,7 +451,7 @@ func (r largeRole) covers(want largeRole) bool {
 
 func newLargeText(ctx context.Context, v *inertVerdicts, policy cleanTextPolicy, size int) *largeText {
 	v.c.prepare()
-	t := &largeText{v: v, c: v.c, caller: ctx, policy: policy, bound: largeTextGrowth*size + largeTextSlack}
+	t := &largeText{v: v, c: v.c, caller: ctx, policy: policy, bound: min(largeTextGrowth*size, largeTextMost) + largeTextSlack}
 	if t.upload = httpUploadCompressionFrom(ctx); t.upload != nil {
 		// The full scan records what it read of an upload's attachments and what it
 		// could not read. The proof reads with a record of its own, which has room

@@ -542,8 +542,11 @@ func visitQuotedPrintableTextRunsOf(source, decoded string, lines *decodedLines,
 	start, offset, nextRune, sourceStart := 0, 0, 0, 0
 	transformed := false
 	passage, cut := 0, len(source) // the next passage and where it starts
+	sound := false                 // the text up to there is UTF-8 without U+FFFD
 	if lines != nil {
 		cut = 0
+	} else {
+		sound = !strings.ContainsRune(source, utf8.RuneError) // finds invalid bytes too
 	}
 	for i := 0; i < len(source); {
 		if i == cut {
@@ -551,7 +554,17 @@ func visitQuotedPrintableTextRunsOf(source, decoded string, lines *decodedLines,
 			if i, offset = i+plain, offset+plain; i == len(source) {
 				break
 			}
-			cut, passage = i+len((*lines)[next].text), next+1
+			cut, passage, sound = i+len((*lines)[next].text), next+1, (*lines)[next].sound
+		}
+		if sound && offset >= nextRune && source[i] != '=' {
+			// Whole characters that stand for themselves change nothing here.
+			n := strings.IndexByte(source[i:cut], '=')
+			if n < 0 {
+				n = cut - i
+			}
+			i, offset = i+n, offset+n
+			nextRune = offset
+			continue
 		}
 		end := i + 1
 		if source[i] == '=' {

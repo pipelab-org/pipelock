@@ -25,6 +25,7 @@ var receiptEmitFailureReasons = map[string]bool{
 	// durability_inherited: refused or unconfirmed because an earlier sync on
 	// the same evidence stream failed; not a new storage failure.
 	"durability_inherited": true,
+	"ael_admission":        true,
 }
 
 var requiredReceiptBlockReasons = map[string]bool{

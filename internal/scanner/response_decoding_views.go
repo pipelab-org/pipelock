@@ -33,6 +33,16 @@ const (
 // through decoders and matchers. Bound those deeper views independently.
 const outboundInjectionDecodeWorkBytes = 4 * maxDecodeTotalBytes
 
+const (
+	// Most of a decoded copy is usually text that an earlier view holds too. While
+	// the walk remembers what the decoders made of it, decoding it again takes less
+	// than a quarter of the time. It is charged at that rate.
+	injectionSharedWork = 4
+	// injectionLinesCheap is the share of a view up to which storing it in lines
+	// is cheap.
+	injectionLinesCheap = 8
+)
+
 // Sparse retention lowers memory cost, but materialization and fallback
 // matching still consume logical bytes. Limit the discounted inbound views
 // in addition to the existing retained-byte, depth and candidate limits.
@@ -64,6 +74,7 @@ type injectionDecodeView struct {
 	sourceEnd   int
 	spans       []injectionDecodeSpan
 	hasSpans    bool
+	charged     bool // counts against the limits of the walk
 	proof       responseDeltaProof
 }
 
@@ -137,6 +148,10 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	var deltaParent *responseDeltaParent
 	deltaHead := -1
 	var walk injectionWalk
+	// The walk charges a view for what is new in it. Reading it has a limit of its
+	// own: the screen reads what it does not remember, the patterns all of it. A view
+	// the screen clears is read by then, so the last one may pass the limit.
+	read, unread, screened := 0, false, screen.read
 	defer func() {
 		// A cancellation or other scan error already decides the result; a
 		// decode limit reached before it must not replace that reason.
@@ -154,7 +169,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			}
 			return
 		}
-		if !walk.incomplete {
+		if !walk.incomplete && !unread {
 			return
 		}
 		// A content finding already decides the verdict. The limit is partial
@@ -200,18 +215,34 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		if outbound && len(result.Matches)+len(result.WarnedMatches) > 0 {
 			return true
 		}
+		charged := outbound && view.charged
+		if charged && read >= options.outboundWorkLimit {
+			unread = true
+			return true
+		}
 		// Proving the view empty needs neither its parent's proofs nor the
 		// matcher's buffers.
-		var screened responseScreenVerdict
+		var verdict responseScreenVerdict
 		if screen.screen != nil {
-			screened = screen.verdict(exciseVerifiedImageDataURLs(view.text), false)
+			verdict = screen.verdict(exciseVerifiedImageDataURLs(view.text), false)
 		}
+		if charged {
+			work := len(view.text)
+			if verdict.clean() {
+				work = min(work, screen.read-screened)
+			} else if work > options.outboundWorkLimit-read {
+				unread = true
+				return true
+			}
+			read += work
+		}
+		screened = screen.read
 		memo := newResponseMatchMemo(len(view.text))
-		if memo != nil && !screened.clean() {
+		if memo != nil && !verdict.clean() {
 			memo.chainWindows = chainWindows
 			memo.buffers = &buffers
 		}
-		if memo != nil && aligned && !screened.clean() {
+		if memo != nil && aligned && !verdict.clean() {
 			switch {
 			case alignment.index != head && alignment.base.proof.hasNegatives():
 				if alignment.index != alternateDeltaIndex {
@@ -230,7 +261,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		// Only the pure transformations cross walks. Each visitor still
 		// owns its matching buffers, negative proofs and suppression state.
 		var prepared *responseMatchMemo
-		if !outbound && options.event != nil && !screened.clean() {
+		if !outbound && options.event != nil && !verdict.clean() {
 			prepared = options.event.decoded(s, view.text)
 			if prepared != nil {
 				if memo == nil {
@@ -239,7 +270,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 				memo.normalized = prepared.normalized
 			}
 		}
-		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true, decoded: true, screened: &screened}, memo)
+		checked := s.scanResponseMatchesWithOptions(ctx, view.text, target, suppress, responseScanOptions{skipEncodedDecode: true, decoded: true, screened: &verdict}, memo)
 		if prepared != nil {
 			prepared.normalized = memo.normalized
 		}
@@ -274,6 +305,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	walk, err = runInjectionWalk(ctx, content, options, visit)
 	if again {
 		result, again, options.unmatched = initial, false, nil
+		read, unread, screened = 0, false, screen.read
 		alternateDeltaIndex, deltaHead = -1, -1
 		walk, err = runInjectionWalk(ctx, content, options, visit)
 	}
@@ -315,6 +347,7 @@ func runInjectionWalk(ctx context.Context, content string, options injectionWalk
 	if options.unmatched != nil {
 		w.empty = &injectionEmptyViews{ctx: ctx, unmatched: options.unmatched}
 	}
+	queue.passages = &w.lines
 	if stop, err := w.expand(ctx, 0, false); stop || err != nil {
 		w.incomplete = w.incomplete || w.pending > 0
 		return w, err
@@ -412,6 +445,7 @@ func (w *injectionWalk) expand(ctx context.Context, start int, extended bool) (b
 }
 
 type injectionParentNesting struct {
+	lines          *decodedLines // passages of the parent, or nil
 	nesting        injectionNesting
 	pending        []derivedInjectionNesting
 	ready          bool
@@ -481,6 +515,10 @@ func (w *injectionWalk) reclaimNestingCache(needed int) {
 // When the visitor stops early, remainingPending reports whether any later
 // non-duplicate child would have counted as incomplete.
 func (w *injectionWalk) expandParent(ctx context.Context, head int, extended bool) (stopped, remainingPending bool) {
+	if w.overWork() {
+		w.incomplete = true
+		return false, false
+	}
 	parent := w.queue.decodeView(head)
 	w.compression.ctx = ctx
 	if len(parent.text) > maxDecodeTotalBytes {
@@ -501,15 +539,20 @@ func (w *injectionWalk) expandParent(ctx context.Context, head int, extended boo
 	// reader gets the live context during expansion.
 	options := responseDecodeStepOptions{
 		applied: parent.applied, additionalInjection: true, recoverQP: true,
-		compression: &w.compression, workSpent: w.expanded, usedSlots: len(w.queue.views),
-		lines: w.lines.of(parent.text),
+		compression: &w.compression, usedSlots: len(w.queue.views),
+		lines: w.passagesOf(head, parent.text),
 	}
+	if w.overWork() {
+		w.incomplete = true
+		return false, false
+	}
+	options.workSpent = w.expanded
 	if w.empty != nil {
 		options.addsNothing = func(view injectionDecodeView) bool { return w.empty.addsNothing(parent, view) }
 	}
 	views, outcome := expandResponseDecodeStep(context.Background(), parent.text, options)
 	w.incomplete = w.incomplete || outcome.Truncated
-	var parentNest injectionParentNesting
+	parentNest := injectionParentNesting{lines: options.lines}
 	for i, view := range views {
 		if !w.admit(head, parent, nested, &parentNest, view) {
 			for _, rest := range views[i+1:] {
@@ -544,13 +587,41 @@ func (w *injectionWalk) drop(head int, deferrable, reported bool) {
 	w.incomplete = w.incomplete || reported
 }
 
-func (w *injectionWalk) deriveChildNesting(head int, parentText string, parentNesting injectionNesting, view *injectionDecodeView, compress bool) (injectionNesting, bool) {
-	stepCost := nestingStepWorkBytesFor(view.stepKind, len(parentText), len(view.text))
+func (w *injectionWalk) deriveChildNesting(head int, parentText string, lines *decodedLines, parentNesting injectionNesting, view *injectionDecodeView, compress bool) (injectionNesting, bool) {
 	budget := w.queue.stepBudget(head, &w.nestingWork, w.nestingLimit())
-	if !budget.charge(stepCost) {
-		return injectionNesting{}, false
+	return w.queue.stepNesting(parentText, lines, parentNesting, view, compress, budget)
+}
+
+// viewWork returns what a view counts for when fresh bytes of it are in no other.
+func (w *injectionWalk) viewWork(size, fresh int) int {
+	if w.lines.off {
+		return size
 	}
-	return deriveInjectionNestingForViewWithBudget(parentText, parentNesting, view, compress, budget)
+	return min(size, fresh+size/injectionSharedWork)
+}
+
+// passagesOf returns the passages of a view about to be decoded, or nil. The view
+// was admitted at a discount. If the walk has to decode more of it than that
+// allowed for, because it remembers no passages yet or has no more room for them,
+// or because they end elsewhere than the stored parts, it counts for that much.
+func (w *injectionWalk) passagesOf(head int, text string) *decodedLines {
+	before := w.lines.read
+	lines := w.lines.of(text)
+	read := w.lines.read - before
+	if lines == nil {
+		read = len(text)
+	}
+	stored := &w.queue.views[head]
+	if more := min(stored.discount, read-(len(text)-stored.discount)); more > 0 {
+		stored.discount -= more
+		w.expanded += more
+	}
+	return lines
+}
+
+// overWork reports that the views admitted took more work than the walk may do.
+func (w *injectionWalk) overWork() bool {
+	return w.outbound && w.expanded > w.workLimit
 }
 
 // admit adds one decoded view and visits it. It reports false when the
@@ -569,7 +640,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	htmlOfDecoded := view.label == injectionHTMLTextLabel && parent.depth == 1 && !strings.Contains(parent.applied, injectionHTMLTextLabel)
 	charge := parent.depth > 0 && !htmlOfDecoded
 	if len(queue.views) >= maxDecodeCandidates || len(view.text) > maxDecodeTotalBytes ||
-		(w.outbound && charge && len(view.text) > w.workLimit-w.expanded) {
+		(w.outbound && charge && w.viewWork(len(view.text), 0) > w.workLimit-w.expanded) {
 		w.drop(head, false, reported)
 		return true
 	}
@@ -596,7 +667,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 			parentNest.ready = true
 		}
 		var ok bool
-		nesting, ok = w.deriveChildNesting(head, parent.text, parentNest.nesting, &view, true)
+		nesting, ok = w.deriveChildNesting(head, parent.text, parentNest.lines, parentNest.nesting, &view, true)
 		if !ok {
 			w.drop(head, false, reported)
 			return true
@@ -617,7 +688,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 				parentNest.exact = exactParent
 				parentNest.exactReady = true
 			}
-			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.exact, &view, false)
+			exact, ok := w.deriveChildNesting(head, parent.text, parentNest.lines, parentNest.exact, &view, false)
 			if !ok {
 				w.drop(head, false, reported)
 				return true
@@ -647,8 +718,15 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	if w.extended && charge {
 		budget += w.nestCacheBytes
 	}
-	lineCount, cost, useLines := queue.lineCost(view.text, budget, !charge)
-	sparse := charge && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
+	lines, fresh, cost, useLines := queue.lineCost(view.text, budget, !charge)
+	work := w.viewWork(len(view.text), fresh)
+	if w.outbound && charge && work > w.workLimit-w.expanded {
+		w.drop(head, false, reported)
+		return true
+	}
+	// Edits cost less memory than lines and more time. They are worth it where
+	// the lines hold much that is new.
+	sparse := charge && (!useLines || cost > len(view.text)/injectionLinesCheap) && len(view.text) <= inboundSparseInjectionDecodeBytes-w.sparseExpanded
 	// In the second phase, a legacy transform of the whole view, such as
 	// quoted-printable decoding, aligns and packs like a labeled one. A
 	// decoded payload is new text, and its alignment fails on the length
@@ -679,7 +757,7 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 	case useSparse:
 		w.sparseExpanded += len(view.text)
 	case useLines:
-		stored = queue.storeLines(view.text, lineCount)
+		stored = queue.storeLines(lines, len(view.text))
 	default:
 		stored = storedInjectionView{size: len(view.text)}
 	}
@@ -694,12 +772,14 @@ func (w *injectionWalk) admit(head int, parent injectionDecodeView, nested bool,
 		alignment, aligned = queue.align(head, parent, view), true
 	}
 	view = view.childOf(parent)
+	view.charged = charge
 	stored.lineage = head
-	queue.add(stored, view, digest)
 	if charge {
+		stored.discount = len(view.text) - work
 		*used += cost
-		w.expanded += len(view.text)
+		w.expanded += work
 	}
+	queue.add(stored, view, digest)
 	if nested {
 		w.cachePendingNesting(parentNest)
 		w.cacheNesting(len(queue.views)-1, nesting)

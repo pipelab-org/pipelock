@@ -7,7 +7,6 @@ import (
 	"bytes"
 	"math/bits"
 	"slices"
-	"unicode/utf8"
 )
 
 // laneScreen decides quickly that terminal reassembly admits no lane of a
@@ -16,15 +15,15 @@ import (
 // A lane reads the text's codec symbols as bytes from one starting symbol, so a
 // codec's lanes are its packed symbols read at every bit offset its width
 // reaches. assembledLayer admits a lane when it spells a raw literal cue or
-// when a shape's member bytes run long enough. In printable ASCII either needs
-// a printable run: of the shortest cue's length, or of the shortest shape's.
-// The screen finds printable runs at all offsets with word operations and looks
-// for cues in the few that are long enough. It declines on the only other bytes a cue or
-// shape accepts, the case folds of 's' and 'k' outside ASCII.
+// when a shape's member bytes run long enough. In ASCII either needs a run of
+// printable or whitespace bytes: of the shortest cue's length, or of the shortest
+// shape's. The screen finds such runs at all offsets with word operations and
+// looks for cues in the few that are long enough. It declines on the only other
+// bytes a cue or shape accepts, the case folds of 's' and 'k' outside ASCII.
 type laneScreen struct {
 	cues     *literalAutomaton[int] // nil for the card class, which has only shapes
-	shortest int                    // printable bytes in the shortest cue
-	run      int                    // printable bytes that may hold a shape or an eligible short cue
+	shortest int                    // bytes in the shortest cue
+	run      int                    // bytes that may hold a shape or an eligible short cue
 }
 
 const (
@@ -37,16 +36,15 @@ const (
 // laneFoldedBytes are the UTF-8 bytes of U+017F and U+212A.
 var laneFoldedBytes = [...]byte{0xc5, 0xbf, 0xe2, 0x84, 0xaa}
 
-// newLaneScreen returns nil when the plan holds a cue or shape that the
-// printable-run argument does not cover.
+// newLaneScreen returns nil when the plan holds a cue or shape that the argument
+// about runs does not cover.
 func newLaneScreen(a *assembledPlan) *laneScreen {
 	cues := newLiteralAutomaton[int](128)
 	l := &laneScreen{cues: &cues, shortest: 8, run: maxReassembledTokenLen}
 	for _, cue := range a.cues {
-		// The printable start of a cue that holds whitespace is still
-		// necessary for it.
+		// The start of a cue that holds another byte is still necessary for it.
 		for i := range len(cue) {
-			if cue[i] < 0x20 || cue[i] > 0x7e {
+			if !segmentRunByte[cue[i]] {
 				cue = cue[:i]
 				break
 			}
@@ -63,7 +61,7 @@ func newLaneScreen(a *assembledPlan) *laneScreen {
 	l.cues.build()
 	for _, shape := range a.shapes {
 		for b, member := range shape.members {
-			if member && (b < 0x20 || b > 0x7e) && !slices.Contains(laneFoldedBytes[:], byte(b&0xff)) {
+			if member && !segmentRunByte[b] && !slices.Contains(laneFoldedBytes[:], byte(b&0xff)) {
 				return nil
 			}
 		}
@@ -92,7 +90,7 @@ func newCardLaneScreen(p *reassemblyPlan, a *assembledPlan) *laneScreen {
 			continue
 		}
 		for b, member := range shape.members {
-			if member && (b < 0x20 || b > 0x7e) {
+			if member && !segmentRunByte[b] {
 				return nil
 			}
 		}
@@ -164,27 +162,26 @@ func laneQuietCodec[T ~string | ~[]byte](l *laneScreen, codec int, text T) bool 
 }
 
 // quietBits screens the bytes at every bit position in starts at once: bit i of
-// each word below speaks for the byte that starts at bit i. A byte is 0x20 to
-// 0x7f when its first bit is clear and its second or third is set.
+// each word below speaks for the byte that starts at bit i.
 func (l *laneScreen) quietBits(stream *laneBits, size, total int, starts uint64) bool {
-	var printable laneBits
+	var members laneBits
 	for w := range size {
-		printable[w] = ^stream[w] & (stream.at(w, 1) | stream.at(w, 2)) & starts
+		members[w] = segmentRunBytes(stream[w], stream[w+1]) & starts
 	}
-	before := uint64(0) // the printable word before this one
+	before := uint64(0) // the members before this word
 	for w := range size {
-		runs := printable[w]
+		runs := members[w]
 		for k := 1; k < l.shortest && runs != 0; k++ {
 			at := w + k>>3
 			if at+1 >= laneWords {
 				runs = 0
 				break
 			}
-			runs &= printable.at(at, uint(k&7)*8)
+			runs &= members.at(at, uint(k&7)*8)
 		}
 		// Keep the first byte of each run.
-		runs &^= printable[w]>>8 | before<<56
-		before = printable[w]
+		runs &^= members[w]>>8 | before<<56
+		before = members[w]
 		for ; runs != 0; runs &= runs - 1 {
 			if !l.quietRun(stream, w<<6+bits.LeadingZeros64(runs&-runs), total) {
 				return false
@@ -209,7 +206,8 @@ func (l *laneScreen) quietBits(stream *laneBits, size, total int, starts uint64)
 	return true
 }
 
-// quietRun reads the printable run whose first byte starts at bit.
+// quietRun reads the run whose first byte starts at bit. It may go on over a few
+// other bytes that segmentRunBytes marks.
 func (l *laneScreen) quietRun(stream *laneBits, bit, total int) bool {
 	if l.cues == nil {
 		return bit+8*l.run > total // the run itself is long enough
@@ -217,7 +215,7 @@ func (l *laneScreen) quietRun(stream *laneBits, bit, total int) bool {
 	state := uint32(0)
 	for n := 1; bit+8 <= total; bit, n = bit+8, n+1 {
 		b := stream.byteAt(bit)
-		if b < 0x20 || b >= utf8.RuneSelf {
+		if !segmentRunByte[b] && !segmentRunSplits(b) {
 			return true
 		}
 		if n >= l.run {

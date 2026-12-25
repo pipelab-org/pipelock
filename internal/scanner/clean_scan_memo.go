@@ -211,6 +211,7 @@ type cleanScanScopeKey struct{}
 
 type cleanScanScope struct {
 	requester string
+	history   bool // requester owns a FragmentBuffer's history
 	body      *bodyFieldMemo
 	passes    *bodyProofs
 }
@@ -260,6 +261,13 @@ func (s *Scanner) WithBodyFieldMemo(ctx context.Context) context.Context {
 		injection: make(map[string]cleanInjectionField),
 	}
 	return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{body: body, passes: passes})
+}
+
+// withHistoryScope lets the scans of a FragmentBuffer's history share what they
+// prove, and lets the next ones for the same owner recall it. With each request
+// the history is read again from its start, and only its end is new.
+func (s *Scanner) withHistoryScope(ctx context.Context, owner string) context.Context {
+	return context.WithValue(ctx, cleanScanScopeKey{}, cleanScanScope{requester: owner, history: true, passes: &bodyProofs{owner: s}})
 }
 
 type cleanScanCompressionObserverKey struct{}

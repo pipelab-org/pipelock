@@ -21,11 +21,12 @@ import (
 
 const inertTestSecret = "Zq7Lm2Vx9Rb4" + "Tn8Wk3Hd6Yp1"
 
-func inertTestScanner(t testing.TB, secret bool) *Scanner {
+func inertTestScanner(t testing.TB, secret bool, rules ...segmentTestRule) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
-	cfg.Internal = nil
-	cfg.DLP.ScanEnv = false
+	cfg := defaultCleanProofConfig()
+	for _, rule := range rules {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: rule.name, Regex: rule.regex, Severity: config.SeverityHigh})
+	}
 	s, err := New(cfg)
 	if err != nil {
 		t.Fatal(err)
