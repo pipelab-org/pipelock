@@ -55,8 +55,12 @@ type stretchState struct {
 	known    [2]knownValueState // in the normalized text and in the text itself
 	canary   uint32             // in the text without separators
 	codes    uint32             // and in what its character codes spell
-	seeds    uint8              // neighbouring seed words read so far
+	seeds    uint8              // neighbouring seed words read so far, or stretchSeeds
 }
+
+// stretchSeeds is more seed words than any phrase needs. A stretch that has enough of
+// them for one is left with it, so the next stretch says whether they go on.
+const stretchSeeds = 0x7f
 
 // stretchText is a stretch as it is read.
 type stretchText struct {
@@ -82,6 +86,8 @@ const (
 	openCompactIBAN
 	openCards
 	openBreaks
+	openURL
+	openWIF
 	openSeeds
 	openPieces
 	openWrapper
@@ -278,7 +284,10 @@ func (c *textCensus) joins() bool {
 }
 
 // stretchedView is a view after all of its stretches were read.
-type stretchedView struct{ stretchFacts }
+type stretchedView struct {
+	stretchFacts
+	seeds []textByteSpan // where the view may hold a seed phrase
+}
 
 // screened reports that the patterns of a text can be read in stretches.
 func (t *largeText) screened(role largeRole) bool {
@@ -288,6 +297,7 @@ func (t *largeText) screened(role largeRole) bool {
 // readStretches runs the checks that can be made piecewise. It reports false when
 // one of them found something that no reading of the whole view would undo.
 func (t *largeText) readStretches(text string, role largeRole) (stretchedView, bool) {
+	role &^= largeReadable // what is known about a stretch does not depend on it
 	var view stretchedView
 	if t.screened(role) {
 		view.out.patterns[readPlain] = t.c.plan.screen.start()
@@ -296,8 +306,11 @@ func (t *largeText) readStretches(text string, role largeRole) (stretchedView, b
 			view.out.patterns[readCompact] = view.out.patterns[readPlain]
 		}
 	}
-	from := 0
+	from, words, phrase := 0, 0, false // words is where the current run of seed words began, or before
 	for _, end := range t.cuts.of(text) {
+		if view.out.seeds == 0 {
+			words = from
+		}
 		context := stretchContext(text, from)
 		facts := t.stretch(stretchText{text[from-context : end], uint8(context & 3)}, role, view.out, end-from == len(text))
 		if facts == nil || t.ctx.Err() != nil {
@@ -313,7 +326,16 @@ func (t *largeText) readStretches(text string, role largeRole) (stretchedView, b
 		}
 		view.out, view.open = role.reads(facts.out), view.open|facts.open
 		view.census.add(&facts.census)
-		from = end
+		found := facts.open&openSeeds != 0
+		switch {
+		case phrase: // it may go on, and end in this stretch
+			if view.seeds[len(view.seeds)-1].end = end; !found {
+				words = from
+			}
+		case found:
+			view.seeds = append(view.seeds, textByteSpan{words, end})
+		}
+		phrase, from = found, end
 	}
 	return view, true
 }
@@ -469,7 +491,7 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		// Patterns, cards and URLs are matched on normalized text. Escapes can
 		// spell bytes normalization changes, so match what it makes of them.
 		if flags&(byteForeign|byteControl) != 0 {
-			if normalize.ContainsTags(text) {
+			if hasTags(text) {
 				t.decline("tags")
 				return nil
 			}
@@ -482,16 +504,14 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		if role&largeRoot != 0 {
 			compact = compactTextDLPWhitespace(plain)
 		}
-		if t.screened(role) && !t.matchStretch(facts, plain, compact, skip, role&largeRoot != 0) {
-			t.decline("pattern")
-			return nil
+		if t.screened(role) {
+			t.matchStretch(facts, plain, compact, skip, role&largeRoot != 0)
 		}
 		if !c.cleanTrafficCards(plain) {
 			facts.open |= openCards
 		}
 		if !t.cleanURLs(plain) {
-			t.decline("URL")
-			return nil
+			facts.open |= openURL
 		}
 	}
 	if strings.ContainsAny(text, "\t\r\n") {
@@ -501,8 +521,7 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 			facts.open |= openBreaks
 		}
 		if !t.cleanURLs(projected) {
-			t.decline("URL")
-			return nil
+			facts.open |= openURL
 		}
 	}
 	if !t.cardsOnly {
@@ -512,8 +531,8 @@ func (t *largeText) readStretch(stretch stretchText, role largeRole, in stretchS
 		}
 		if c.s.seedEnabled {
 			words, possible := seedprotect.Resume(text[skip:], c.s.seedMinWords, int(in.seeds))
-			if facts.out.seeds = uint8(words & 0x7f); possible {
-				facts.out.seeds = 0
+			if facts.out.seeds = uint8(min(words, stretchSeeds)); possible { //nolint:gosec // G115: at most stretchSeeds
+				facts.out.seeds = stretchSeeds
 				facts.open |= openSeeds
 			}
 		}
@@ -553,21 +572,21 @@ func (t *largeText) readKnown(out *stretchState, plain, text string, role largeR
 }
 
 // matchStretch reads the patterns on every reading of a stretch.
-func (t *largeText) matchStretch(facts *stretchFacts, plain, compact string, skip int, root bool) bool {
+func (t *largeText) matchStretch(facts *stretchFacts, plain, compact string, skip int, root bool) {
 	plan, in := t.c.plan, facts.out.patterns
-	read := func(reading stretchReading, text string, skip int) bool {
+	read := func(reading stretchReading, text string, skip int) {
 		facts.hits[reading] = plan.screen.read(text[skip:], &facts.out.patterns[reading])
 		facts.size[reading] = len(text) - skip
 		if plan.checkIBAN && !cleanIBAN(text) {
 			facts.open |= openPlainIBAN << reading
 		}
-		return plan.cleanWIF(text)
+		if !plan.cleanWIF(text) {
+			facts.open |= openWIF
+		}
 	}
-	if !read(readPlain, plain, skip) {
-		return false
-	}
+	read(readPlain, plain, skip)
 	if !root {
-		return true
+		return
 	}
 	same := func(reading stretchReading) {
 		facts.hits[reading], facts.size[reading] = facts.hits[readPlain], facts.size[readPlain]
@@ -578,17 +597,17 @@ func (t *largeText) matchStretch(facts *stretchFacts, plain, compact string, ski
 	facts.differs[readDotless] = dotless != plain
 	if dotless == plain && in[readDotless] == in[readPlain] {
 		same(readDotless)
-	} else if !read(readDotless, dotless, skip) { // no context has a dot
-		return false
+	} else {
+		read(readDotless, dotless, skip) // no context has a dot
 	}
 	// The space of a context is gone from the compact text.
 	joined := min(skip, 2)
 	facts.differs[readCompact] = compact[joined:] != plain[skip:]
 	if compact[joined:] == plain[skip:] && in[readCompact] == in[readPlain] {
 		same(readCompact)
-		return true
+		return
 	}
-	return read(readCompact, compact, joined)
+	read(readCompact, compact, joined)
 }
 
 // pieceStretch proves the segments of a stretch, with and without the whitespace
@@ -616,14 +635,15 @@ func (t *largeText) pieceStretch(facts *stretchFacts, text, plain, compact strin
 
 // settleStretches decides over the whole view what its stretches left open.
 func (t *largeText) settleStretches(text string, role largeRole, view *stretchedView) bool {
-	if !role.unmatched() && !t.settleReadings(text, role, view) {
-		return false
+	if !t.settled(role) {
+		if check := t.stretchesFinding(text, role, view); check != "" && !t.finds(role, check) {
+			return false
+		}
 	}
-	if view.open&openBreaks != 0 && !t.cleanBreaks(text) {
-		return false
-	}
-	if view.open&openSeeds != 0 && !t.cardsOnly && t.c.s.textRunsHaveSeed(text) {
-		return t.decline("seed phrase")
+	for _, span := range view.seeds {
+		if !t.cardsOnly && t.c.s.textRunsHaveSeed(text[span.start:span.end]) {
+			return t.decline("seed phrase")
+		}
 	}
 	if view.open&openPieces != 0 && role&largeSegments != 0 {
 		if !t.cleanPieces(text, "", len(text)) {
@@ -636,7 +656,26 @@ func (t *largeText) settleStretches(text string, role largeRole, view *stretched
 	return true
 }
 
-func (t *largeText) settleReadings(text string, role largeRole, view *stretchedView) bool {
+// stretchesFinding names the check that fails on the text of the view itself.
+func (t *largeText) stretchesFinding(text string, role largeRole, view *stretchedView) string {
+	switch {
+	case view.open&openURL != 0:
+		return "URL"
+	case view.open&openWIF != 0:
+		return "pattern"
+	}
+	if !role.unmatched() {
+		if check := t.readingsFinding(text, role, view); check != "" {
+			return check
+		}
+	}
+	if view.open&openBreaks != 0 {
+		return t.breaksFinding(text)
+	}
+	return ""
+}
+
+func (t *largeText) readingsFinding(text string, role largeRole, view *stretchedView) string {
 	plain := ""
 	normalized := func() string {
 		if plain == "" {
@@ -645,10 +684,10 @@ func (t *largeText) settleReadings(text string, role largeRole, view *stretchedV
 		return plain
 	}
 	if view.open&openCards != 0 && !t.matchesNoCard(normalized()) {
-		return t.decline("card digits")
+		return "card digits"
 	}
 	if t.cardsOnly {
-		return true
+		return ""
 	}
 	for reading, name := range [...]string{"pattern", "pattern without dots", "pattern without spaces"} {
 		if reading != int(readPlain) && role&largeRoot == 0 {
@@ -665,7 +704,7 @@ func (t *largeText) settleReadings(text string, role largeRole, view *stretchedV
 		}
 		if !t.screened(role) {
 			if form, source := spelled(); (reading == int(readPlain) || form != normalized()) && !t.cleanPatterns(form, source) {
-				return t.decline(name)
+				return name
 			}
 			continue
 		}
@@ -680,8 +719,8 @@ func (t *largeText) settleReadings(text string, role largeRole, view *stretchedV
 		}
 		form, source := spelled()
 		if !t.settleFound(form, source, view.hits[reading], loose, iban) {
-			return t.decline(name)
+			return name
 		}
 	}
-	return true
+	return ""
 }
