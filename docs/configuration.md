@@ -1843,8 +1843,7 @@ On the HTTP reverse listener, use the signed listener drift reset described
 below (`listener_drift_reset_file`). On stdio, sandboxed, WebSocket, and
 stdio-to-HTTP proxies the baseline is per process; restart the proxy to
 re-baseline. The first valid `tools/list` inventory can span pages.
-Each page is scanned for content and changed definitions. Accepted pages
-reach the client immediately and add their names to session binding.
+Each page is scanned for content and changed definitions. A client can receive a page before the initial inventory closes. See [MCP Session Binding](#mcp-session-binding) for when a page adds names to the session's list.
 
 The first readable inventory page starts a fixed 120-second window.
 A string `nextCursor`, including `""`, signals more pages. An absent,
@@ -1869,17 +1868,11 @@ An operator reset clears the baseline and its deadline.
 `new_tool_admission` controls which names join the drift baseline. With
 tool scanning and drift detection enabled, `action: block` refuses the
 listing and blocks calls to the withheld name, even with session binding
-disabled. With `action: warn`, Pipelock forwards the listing and places no
-call hold. The name stays outside the drift baseline, so each later listing
-reports it again.
+disabled. With `action: warn`, tool scanning lets the listing proceed to
+response scanning and places no call hold. The name stays outside the drift
+baseline, so each later listing reports it again.
 
-Session binding isn't a second line of defense against tools introduced by a
-forwarded `tools/list`. A `tools/list` that passes or is warned commits all
-its tool names (including withheld names and scan-warned tools) into the
-session's recorded list. A `tools/list` that response scanning strips is
-forwarded without committing its names. To stop calls to a withheld name, use
-`action: block` (with `detect_drift: true`) or an `mcp_tool_policy` blocking
-rule.
+Withholding a name from the drift baseline can still leave it known to session binding. If Pipelock records the name from a delivered `tools/list`, session binding treats it as known even when tool scanning withheld it from drift detection or warned about its definition. To stop calls to a withheld name, use `action: block` (with `detect_drift: true`) or an `mcp_tool_policy` blocking rule.
 
 Separately, to refuse direct calls to names absent from the session's recorded
 tool list once a list is established, enable `mcp_session_binding` and set
@@ -2438,7 +2431,7 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 ## MCP Session Binding
 
-For MCP `tools/call` requests, session binding checks tool names only. The proxy records the name list from `tools/list` responses that pass or are warned, and adds names from later lists; a `tools/list` stripped by response scanning doesn't record its names. An empty upstream list by itself establishes no name list. On current-protocol HTTP, filtering out every definition for invalid header contracts can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
+For MCP `tools/call` requests, session binding checks tool names only. For clients with retained state, Pipelock records names from allowed `tools/list` replies, including replies forwarded with warnings, and adds names from later lists. When response scanning forwards a rewritten `tools/list` under its `strip` action, Pipelock leaves the session's recorded names as they were. An empty upstream list by itself establishes no name list. On current-protocol HTTP, Pipelock excludes names removed by header contract filtering. If filtering removes every definition, it can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
 
 Session binding also covers A2A method calls sent through the MCP proxy or listener. It checks them against an A2A method list kept apart from the tool list, and an MCP `tools/list` response doesn't populate it. Pipelock doesn't currently record an A2A method list from any source, so every A2A method call is handled by `no_baseline_action`. JSON-RPC batch requests are rejected whatever the session binding settings are.
 

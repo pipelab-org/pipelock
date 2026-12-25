@@ -39,7 +39,7 @@ pipelock cline install
 | MCP server → Cline | Tool results, error messages | Response injection patterns with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped) |
 | Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift across sessions |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, persist-then-callback, etc.) |
-| Session binding | Tool names in `tools/call` requests | When enabled, checks calls against names recorded from forwarded `tools/list` responses, including later ones. The default action is `warn`. |
+| Session binding | Tool names in `tools/call` requests | When enabled, checks calls against the session's [recorded tool names](../configuration.md#mcp-session-binding). The default action is `warn`. |
 
 `pipelock cline install` converts remote entries, so a server that uses the client's own sign-in can no longer sign in. Put that entry back to its original remote form after each install, and see [remote MCP sign-in](claude-code.md#remote-mcp-servers-that-use-the-clients-own-sign-in).
 
