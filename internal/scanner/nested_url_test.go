@@ -599,8 +599,8 @@ func TestScan_NestedURLSchemeRelativeFollowsTheParser(t *testing.T) {
 	}
 }
 
-// Decoding a random ID can yield "//" and stray bytes. Those bytes name no host,
-// so the request that carried the ID must not be refused for them.
+// Decoding a random ID can yield "//" and stray bytes. When they map to no plain
+// ASCII name, the request that carried the ID must not be refused for them.
 func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
 	t.Parallel()
 	b64 := func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
