@@ -57,6 +57,46 @@ func TestNewServer_FlightRecorderRetentionRunsAtStartup(t *testing.T) {
 	}
 }
 
+func TestFlightRecorderRetentionDefersHistoricalExpiryUntilShutdown(t *testing.T) {
+	root := t.TempDir()
+	active := filepath.Join(root, recorder.EpochsDirName, "000001")
+	if err := os.MkdirAll(active, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	historical := writeRetentionTestFile(t, root, "evidence-old-0.raw.enc", 48*time.Hour)
+	current := writeRetentionTestFile(t, active, "evidence-active-0.raw.enc", 48*time.Hour)
+	cfgPath := writeServerTestConfig(t, strings.Join([]string{
+		"mode: balanced",
+		"flight_recorder:",
+		"  enabled: true",
+		"  dir: " + strconv.Quote(root),
+		"  retention_days: 1",
+		"  sign_checkpoints: false",
+	}, "\n"))
+	s, _ := newTestServerForStart(t, func(o *ServerOpts) {
+		o.ConfigFile = cfgPath
+		o.Listen, o.ListenChanged = serverTestEphemeralListen, true
+	})
+	ctx, cancel := context.WithCancel(t.Context())
+	h := startServerAsync(ctx, s)
+	t.Cleanup(func() {
+		cancel()
+		if err := h.wait(); err != nil {
+			t.Errorf("server shutdown: %v", err)
+		}
+		if _, err := os.Stat(historical); !os.IsNotExist(err) {
+			t.Errorf("historical sidecar after shutdown: stat = %v, want absent", err)
+		}
+	})
+	waitServerReady(t, s, h)
+	if _, err := os.Stat(current); !os.IsNotExist(err) {
+		t.Errorf("active sidecar after startup: stat = %v, want absent", err)
+	}
+	if _, err := os.Stat(historical); err != nil {
+		t.Errorf("startup should leave historical sidecar for shutdown: %v", err)
+	}
+}
+
 func TestNewServer_FlightRecorderRetentionDisabledKeepsOldFiles(t *testing.T) {
 	dir := t.TempDir()
 	oldFile := writeRetentionTestFile(t, dir, "evidence-proxy-0.jsonl", 48*time.Hour)

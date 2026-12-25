@@ -628,7 +628,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			return nil, recErr
 		}
 		useV3 = recV3
-		startupExpire := opts.expiry()
+		startupExpire := opts.expireForTesting
 		if startupExpire == nil {
 			startupExpire = defaultStartupExpire
 		}
@@ -1028,15 +1028,6 @@ func (s *Server) requiredReceiptGroupError() error {
 		return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt group emission failed: %w", *failure)
 	}
 	return nil
-}
-
-// expiry returns the retention pass to run: the test override when set,
-// otherwise the real one.
-func (o ServerOpts) expiry() expireFunc {
-	if o.expireForTesting != nil {
-		return o.expireForTesting
-	}
-	return defaultExpire
 }
 
 // receiptResumeFailureNotice is the startup message for a receipt chain that
