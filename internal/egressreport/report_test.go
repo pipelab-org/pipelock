@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
+	"github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
@@ -509,6 +510,55 @@ func checkpointOnly(t *testing.T, session string) []byte {
 		t.Fatal(err)
 	}
 	return append(raw, '\n')
+}
+
+// Stopped runs are read together. One bad run in the batch must be refused on
+// its own, and a live one read separately, exactly as if each were read alone.
+func TestManyRunsAreJudgedSeparately(t *testing.T) {
+	dir, key := t.TempDir(), newKey(t)
+	var stopped []*fixtureRun
+	for range 4 {
+		f := openRun(t, dir, key)
+		f.record(sentOriginal())
+		f.closeRun()
+		stopped = append(stopped, f)
+	}
+	live := openRun(t, dir, key)
+	live.record(sentOriginal())
+	bad := stopped[1]
+	writeFile(t, bad.path(), bytes.ReplaceAll(readFile(t, bad.path()), []byte(testHost), []byte("ap1.vendor.example")))
+	r := build(t, dir, key)
+	wantStatus(t, r, StatusInvalid, ReasonVerifyFailed, egresswriter.ReasonRunOpen)
+	if r.Runs.Total != 5 || r.Runs.WithFindings != 3 || r.Runs.Invalid != 1 || r.Runs.Unverified != 1 || r.Totals.Findings != 4 {
+		t.Fatalf("runs %+v totals %+v", r.Runs, r.Totals)
+	}
+	for _, run := range r.RunList {
+		if (run.Status == StatusInvalid) != (run.Session == bad.session) {
+			t.Fatalf("wrong run refused: %+v", run)
+		}
+	}
+}
+
+func TestRunOverRecordLimitIsUnverified(t *testing.T) {
+	dir, key := t.TempDir(), newKey(t)
+	f := openRun(t, dir, key)
+	f.record(sentOriginal()) // one intent and one outcome
+	f.closeRun()
+	known, err := knownRegistries()
+	if err != nil {
+		t.Fatal(err)
+	}
+	pub := key.Public().(ed25519.PublicKey)
+	for limit, want := range map[int]int{2: 1, 1: 0} {
+		b := builder{keys: map[string]ed25519.PublicKey{receipt.SignerKeyID(pub): pub}, known: known, maxRecords: limit}
+		if err := b.readDir(dir); err != nil {
+			t.Fatal(err)
+		}
+		run := b.runs[0]
+		if run.Findings != want || slices.Contains(run.Reasons, ReasonRecordsTooLarge) != (want == 0) || run.Status != StatusUnverified {
+			t.Fatalf("limit %d: %+v", limit, run)
+		}
+	}
 }
 
 // MCP stores its runs under egress-evidence/recorder while v3 receipts are on.

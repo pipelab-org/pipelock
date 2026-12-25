@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/verification"
 )
 
 // Overall and per-run statuses. The first three match the live run reports.
@@ -198,7 +199,7 @@ func Build(o Options) (*Report, error) {
 	if err != nil {
 		return nil, err
 	}
-	b := builder{keys: make(map[string]ed25519.PublicKey, len(o.Keys)), known: known, reports: reports}
+	b := builder{keys: make(map[string]ed25519.PublicKey, len(o.Keys)), known: known, reports: reports, maxRecords: maxRunRecords}
 	for _, key := range o.Keys {
 		b.keys[receipt.SignerKeyID(key)] = key
 	}
@@ -222,6 +223,8 @@ type builder struct {
 	known   map[string]map[string]*ev.Registry
 	reports map[string]*closingReport
 	runs    []Run
+	// maxRecords is maxRunRecords outside tests.
+	maxRecords int
 }
 
 // knownRegistries lists, per session base, every check list this version can
@@ -386,13 +389,47 @@ func (b *builder) readDir(dir string) error {
 			}
 		}
 	}
-	for session, records := range hasRecords {
-		b.runs = append(b.runs, b.readRun(location, session, records))
-	}
+	b.readRuns(location, hasRecords)
 	return nil
 }
 
-func (b *builder) readRun(location recorder.EvidenceLocation, session string, hasRecords bool) Run {
+type sessionWalk = recorder.SessionHistoryWalk
+
+// readRuns reads every listed run. Reading one session lists and probes the
+// whole directory, so stopped runs share a single listing. A run that is still
+// being written, or a batch that didn't hold still, is read on its own.
+func (b *builder) readRuns(location recorder.EvidenceLocation, hasRecords map[string]bool) {
+	single := func(session string, consume func(recorder.Entry) error) error {
+		return recorder.WalkSessionHistoryResolved(location, session, consume)
+	}
+	var stopped, rest []string
+	for session, records := range hasRecords {
+		gone, err := recorder.EvidenceRunWriterGone(location.Dir, session)
+		if records && err == nil && gone {
+			stopped = append(stopped, session)
+			continue
+		}
+		rest = append(rest, session)
+	}
+	if len(stopped) > 1 {
+		var runs []Run
+		err := recorder.WithSessionHistories(location.Dir, stopped, verification.Options{}, func(walk sessionWalk) error {
+			for _, session := range stopped {
+				runs = append(runs, b.readRun(location, session, true, walk))
+			}
+			return nil
+		})
+		if err == nil {
+			b.runs = append(b.runs, runs...)
+			stopped = nil
+		}
+	}
+	for _, session := range append(rest, stopped...) {
+		b.runs = append(b.runs, b.readRun(location, session, hasRecords[session], single))
+	}
+}
+
+func (b *builder) readRun(location recorder.EvidenceLocation, session string, hasRecords bool, walk sessionWalk) Run {
 	run := Run{Session: session, Status: StatusUnverified, surface: surfaceOf(session)}
 	closing := b.reports[session]
 	if closing != nil {
@@ -405,7 +442,7 @@ func (b *builder) readRun(location recorder.EvidenceLocation, session string, ha
 	var summary egress.DecisionSummary
 	if hasRecords {
 		var failure *runFailure
-		summary, failure = b.verifyRecords(location, &run, closing)
+		summary, failure = b.verifyRecords(walk, &run, closing)
 		if failure != nil {
 			run.Status, run.Reasons = failure.status, []string{failure.reason}
 			return run
@@ -478,9 +515,9 @@ type runFailure struct{ status, reason string }
 
 func invalidRecords() *runFailure { return &runFailure{StatusInvalid, ReasonVerifyFailed} }
 
-func (b *builder) verifyRecords(location recorder.EvidenceLocation, run *Run, closing *closingReport) (egress.DecisionSummary, *runFailure) {
+func (b *builder) verifyRecords(walk sessionWalk, run *Run, closing *closingReport) (egress.DecisionSummary, *runFailure) {
 	var none egress.DecisionSummary
-	records, err := readRecords(location, run.Session)
+	records, err := readRecords(walk, run.Session, b.maxRecords)
 	switch {
 	case errors.Is(err, errTooManyRecords):
 		return none, &runFailure{StatusUnverified, ReasonRecordsTooLarge}
@@ -548,11 +585,11 @@ var errTooManyRecords = errors.New("run exceeds the report read limit")
 
 // readRecords returns one run's signed records. A live writer can append
 // during the read, so a changed file is read again before giving up.
-func readRecords(location recorder.EvidenceLocation, session string) (records [][]byte, err error) {
+func readRecords(walk sessionWalk, session string, limit int) (records [][]byte, err error) {
 	for range readAttempts {
 		records = nil
 		var chain recorder.ChainWalker
-		err = recorder.WalkSessionHistoryResolved(location, session, func(e recorder.Entry) error {
+		err = walk(session, func(e recorder.Entry) error {
 			if e.SessionID != session {
 				return recorder.EntrySessionError(e, session)
 			}
@@ -565,7 +602,7 @@ func readRecords(location recorder.EvidenceLocation, session string) (records []
 			if e.Type != receipt.EvidenceEntryType {
 				return errors.New("unexpected record type in an egress run")
 			}
-			if len(records) >= maxRunRecords {
+			if len(records) >= limit {
 				return errTooManyRecords
 			}
 			records = append(records, e.RawDetail)

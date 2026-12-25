@@ -144,6 +144,10 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 	reports, ael := filepath.Join(dir, egresswriter.ReportDirName), filepath.Join(dir, aelDirName)
 	listed := []string{dir, reports, filepath.Join(reports, egresswriter.RecorderDirName), ael}
 	for _, parent := range listed {
+		if info, err := os.Lstat(parent); parent == ael && err == nil && !info.IsDir() {
+			// Seen as an entry of dir above.
+			continue
+		}
 		entries, err := os.ReadDir(parent)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
@@ -162,20 +166,35 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 		}
 		for _, entry := range entries {
 			path := filepath.Join(parent, entry.Name())
+			if entry.Type()&os.ModeSymlink != 0 {
+				unchecked = append(unchecked, path)
+				continue
+			}
 			if !entry.IsDir() || slices.Contains(listed, path) {
 				continue
 			}
 			walkErr := receiptinput.RefuseTree(path, egressCommand, egressReader)
-			switch {
-			case errors.Is(walkErr, receiptinput.ErrUnsupported):
+			if errors.Is(walkErr, receiptinput.ErrUnsupported) {
 				return nil, walkErr
-			case walkErr != nil && !errors.Is(walkErr, os.ErrNotExist):
-				// A directory removed since the listing holds nothing to check.
+			}
+			if walkUnfinished(path, walkErr) {
 				unchecked = append(unchecked, path)
 			}
 		}
 	}
 	return unchecked, nil
+}
+
+// walkUnfinished reports whether a walk of path that returned err may have left
+// something unseen. A live recorder can remove path after it was listed, which
+// leaves nothing to see. If only something below path is gone, the walk stopped
+// there and never reached the rest.
+func walkUnfinished(path string, err error) bool {
+	if err == nil {
+		return false
+	}
+	_, statErr := os.Lstat(path)
+	return !errors.Is(err, os.ErrNotExist) || !errors.Is(statErr, os.ErrNotExist)
 }
 
 // egressVerdict fails when evidence is absent or doesn't verify against the

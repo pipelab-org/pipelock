@@ -194,6 +194,55 @@ func TestEgressCommandRefusesV3FileInBusySessionIndex(t *testing.T) {
 	}
 }
 
+// ael is Pipelock's own session index. A stray file of that name is harmless. A
+// link could lead anywhere, so it is neither followed nor taken as clean.
+func TestEgressCommandUnusualSessionIndex(t *testing.T) {
+	for _, tc := range []struct{ kind, status string }{
+		{"file", egressreport.StatusCheckedNoFindings},
+		{"symlink", egressreport.StatusUnverified},
+	} {
+		t.Run(tc.kind, func(t *testing.T) {
+			dir := t.TempDir()
+			signer := writeClosedEgressRun(t, dir)
+			index := filepath.Join(dir, aelDirName)
+			if tc.kind == "file" {
+				if err := os.WriteFile(index, nil, 0o600); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				outside := t.TempDir()
+				testreceipt.V3(t, outside, false)
+				if err := os.Symlink(outside, index); err != nil {
+					t.Skipf("symlinks unavailable: %v", err)
+				}
+			}
+			out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", signer, "--json")
+			var report egressreport.Report
+			if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Status != tc.status {
+				t.Fatalf("err=%v status=%q want %q", err, report.Status, tc.status)
+			}
+		})
+	}
+}
+
+// A walk that loses a directory partway hasn't seen the rest of the tree. Only
+// a tree that is gone altogether has nothing left to check.
+func TestUnfinishedEgressWalk(t *testing.T) {
+	present, gone := t.TempDir(), filepath.Join(t.TempDir(), "gone")
+	missing := fmt.Errorf("open child: %w", os.ErrNotExist)
+	for _, tc := range []struct {
+		path string
+		err  error
+		want bool
+	}{
+		{present, nil, false}, {present, missing, true}, {gone, missing, false}, {present, os.ErrPermission, true}, {gone, os.ErrPermission, true},
+	} {
+		if got := walkUnfinished(tc.path, tc.err); got != tc.want {
+			t.Errorf("%s %v: %v", filepath.Base(tc.path), tc.err, got)
+		}
+	}
+}
+
 // An empty directory with a subdirectory the walk could not finish must not
 // report confirmed absence. Invalid evidence stays invalid.
 func TestEgressCommandUncheckedSubdirectoryDoesNotConfirmAbsence(t *testing.T) {
