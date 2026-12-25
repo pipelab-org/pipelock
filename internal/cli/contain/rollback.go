@@ -202,6 +202,29 @@ func actionMaybeDeleteViewerUser(opts rollbackOpts) step {
 	}}
 }
 
+// operatorsRestoredUnit reports a unit file that an earlier rollback put back,
+// or that Pipelock never replaced: there is no backup, and it isn't one of ours.
+// Every Pipelock unit at these paths, in every release, has a Description
+// naming Pipelock. Stopping or deleting the operator's would undo the restore.
+func operatorsRestoredUnit(env *installEnv, path string) (bool, error) {
+	if _, err := env.lstat(filepath.Clean(path) + ".bak"); !errors.Is(err, os.ErrNotExist) {
+		return false, nil // restoreBackup handles a backup and any stat error.
+	}
+	data, err := env.readFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read %s to see whether Pipelock wrote it: %w", path, err)
+	}
+	for line := range strings.Lines(string(data)) {
+		if value, ok := strings.CutPrefix(line, "Description="); ok && strings.Contains(value, "Pipelock") {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
 func actionRemoveNetworkNamespace() step {
 	return step{
 		name: "remove-agent-network-namespace",
@@ -244,6 +267,10 @@ func actionRemoveNetworkNamespace() step {
 				if path == "" {
 					continue
 				}
+				if mine, err := operatorsRestoredUnit(env, path); err != nil || mine {
+					errs = append(errs, err)
+					continue
+				}
 				unit := filepath.Base(path)
 				if err := runRevocationSystemctl(ctx, env, "disable", "--now", unit); err != nil {
 					errs = append(errs, fmt.Errorf("disable %s: %w", unit, err))
@@ -255,7 +282,10 @@ func actionRemoveNetworkNamespace() step {
 			// Remove the prior release's cgroup anchor too. It is no longer a
 			// containment mechanism and must not survive as a second apparent
 			// source of truth after rollback or upgrade.
-			if path := env.ownedLoopbackAnchorUnitPath; path != "" {
+			if path := env.ownedLoopbackAnchorUnitPath; path == "" {
+			} else if mine, err := operatorsRestoredUnit(env, path); err != nil || mine {
+				errs = append(errs, err)
+			} else {
 				unit := filepath.Base(path)
 				if err := runSystemctlCleanupUnit(ctx, env, "disable", "--now", unit); err != nil {
 					errs = append(errs, fmt.Errorf("disable legacy %s: %w", unit, err))
