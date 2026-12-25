@@ -72,16 +72,13 @@ func openEvidenceLocationDirectory(location EvidenceLocation) (*os.File, error) 
 	return current, nil
 }
 
-func openEvidenceLocationFile(location EvidenceLocation, name string) (*os.File, os.FileInfo, error) {
+// openEvidenceFileIn opens a regular file by base name in a directory that
+// openEvidenceLocationDirectory opened.
+func openEvidenceFileIn(directory *os.File, name string) (*os.File, os.FileInfo, error) {
 	if name != filepath.Base(name) || name == "." || name == ".." {
 		return nil, nil, errors.New("evidence filename must be a base name")
 	}
-	directory, err := openEvidenceLocationDirectory(location)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = directory.Close() }()
-	file, err := openWindowsRelative(directory, name, false, true, filepath.Join(location.Dir, name))
+	file, err := openWindowsRelative(directory, name, false, true, filepath.Join(directory.Name(), name))
 	if err != nil {
 		return nil, nil, fmt.Errorf("open evidence file %q: %w", name, err)
 	}

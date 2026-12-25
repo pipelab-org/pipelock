@@ -33,6 +33,11 @@ var profileName = regexp.MustCompile(`\.receipt-v([0-9]+)\.jsonl$`)
 // ReceiptProfileVersion returns the digits of a "*.receipt-vN.jsonl" name,
 // whatever N is, so a later profile is claimed the same way v3 is.
 func ReceiptProfileVersion(name string) (version string, ok bool) {
+	// Every pass over an evidence folder asks this about every name, so settle
+	// the names the pattern cannot match without running it.
+	if !strings.HasSuffix(name, ".jsonl") || !strings.Contains(name, ".receipt-v") {
+		return "", false
+	}
 	match := profileName.FindStringSubmatch(name)
 	if match == nil {
 		return "", false
