@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestPrivateTmpSystemdRunArgs_ProtectsInteractiveAndPipedLaunches(t *testing.T) {
@@ -560,7 +562,7 @@ func TestContainedCommandBoundsRegularFileRelayAfterExit(t *testing.T) {
 	cmd.ExtraFiles = []*os.File{barrierRead}
 	done := make(chan error, 1)
 	go func() { done <- cmd.Run() }()
-	timer := time.NewTimer(5 * time.Second)
+	timer := time.NewTimer(testwait.Deadline(5 * time.Second))
 	defer timer.Stop()
 	select {
 	case err := <-done:
