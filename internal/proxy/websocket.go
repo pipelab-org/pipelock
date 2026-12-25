@@ -3079,6 +3079,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: scannerLabel,
 			Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
 			Agent: r.agent, AgentAuth: string(r.actorAuth), BodyBytes: result.BodyBytes,
+			Class: bodyBlockDetail(result).Class,
 		})
 		r.proxy.metrics.RecordWSScanHit(scannerLabel)
 		_ = r.emitFrameReceipt(boundaryUpstreamSend, r.clientFrameAdmission, receipt.EmitOpts{
@@ -3161,6 +3162,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 			Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: scannerLabel,
 			Reason: blockReason, ClientIP: r.clientIP, RequestID: r.requestID,
 			Agent: r.agent, AgentAuth: string(r.actorAuth), BodyBytes: result.BodyBytes,
+			Class: bodyBlockDetail(result).Class,
 		})
 		r.proxy.metrics.RecordWSScanHit(scannerLabel)
 		if result.Action == "" || hardBlock || action != originalAction {

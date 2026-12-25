@@ -79,7 +79,7 @@ The convention's `action` enum is `allow | block | warn | ask`. Pipelock's inter
 
 Suppression here means the `agent.threat.detection.*` attribute set is not appended; the underlying Pipelock log record still emits with its native fields. When the convention grows the vocabulary, suppression cases will be promoted.
 
-MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes. HTTP and forward-proxy blocks retain their existing convention projection, including rate-limit, budget, DNS, and allowlist blocks classified as protective or operational. The native HTTP record includes `block_class` when the refusal carries a class.
+MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes. When an HTTP or WebSocket body scan stops before it finishes and has no finding, the proxy still blocks the request and logs `scanner=context` and `block_class=infrastructure_error`. The record carries no MITRE technique or threat detection attributes. A finding made before the scan stopped still qualifies for threat detection. Rate-limit, budget, DNS, and allowlist blocks keep their existing attributes. The native HTTP record includes `block_class` when the refusal carries a class.
 
 `ask` is retained in the convention mapping for historical records and opt-in deferred approval channels (such as MCP `defer` with an external resolver) where a separate resolution event carries its own ActionID. Retired inline traffic `ask` settings terminate deterministically as `block`, so operators should not expect a subsequent human approval resolution event. The convention is intentionally silent on resolution chains.
 

@@ -711,6 +711,26 @@ func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 		result.RedactionBlockReason == ""
 }
 
+// bodyBlockDetail classifies only the audit event. A scan can stop after a
+// finding. Keep that evidence visible, but don't treat an inspection limit
+// stored in the match list as a detected credential.
+func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
+	detail := audit.BlockDetail{BodyBytes: result.BodyBytes}
+	if result.ScanError == "" {
+		return detail
+	}
+	for _, match := range result.DLPMatches {
+		if !match.IsInspectionLimit() && !match.IsInformational() {
+			return detail
+		}
+	}
+	result.DLPMatches = nil
+	if !bodyResultHasFinding(result) {
+		detail.Class = audit.BlockClassInfrastructureError
+	}
+	return detail
+}
+
 // bodyFailureLayer keeps scanner failures distinct from malformed or unread input.
 // Both retain the existing fail-closed body verdict and public parse_error reason.
 func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {

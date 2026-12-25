@@ -74,9 +74,12 @@ const (
 // matched rule did not come from a loaded bundle. Callers should pass
 // the build-time-injected Pipelock version (cliutil.Version).
 func agentThreatDetectionAttrs(event Event, binaryVersion string) []*commonpb.KeyValue {
-	// MCP operational refusals are not observed agent threats. HTTP and
-	// forward-proxy blocks retain their existing convention projection even
-	// when the audit logger classifies them as protective or operational.
+	// An unfinished body scan without a finding still emits the native block.
+	// Other HTTP classes retain their existing convention projection.
+	if (event.Type == eventTypeBlocked || event.Type == eventTypeWSBlocked) &&
+		event.Fields[fieldScanner] == "context" && event.Fields["block_class"] == "infrastructure_error" {
+		return nil
+	}
 	// The protocol field comes from the typed MCP audit context, including CEE.
 	protocol, _ := event.Fields["protocol"].(string)
 	if protocol == "mcp" {

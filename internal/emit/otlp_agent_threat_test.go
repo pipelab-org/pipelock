@@ -122,6 +122,20 @@ func TestAgentThreatDetectionAttrsOmitsOperationalBlocks(t *testing.T) {
 	}
 }
 
+func TestAgentThreatDetectionAttrsIncompleteInspection(t *testing.T) {
+	for _, kind := range []string{eventTypeBlocked, eventTypeWSBlocked} {
+		fields := map[string]any{fieldScanner: "context", "block_class": "infrastructure_error"}
+		event := Event{Type: kind, Fields: fields}
+		if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) != 0 {
+			t.Errorf("%s: incomplete scan projected as a threat", kind)
+		}
+		fields["block_class"] = "threat"
+		if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) == 0 {
+			t.Errorf("%s: lost finding from partial scan", kind)
+		}
+	}
+}
+
 func TestAgentThreatDetectionAttrsPreservesHTTPBlockProjection(t *testing.T) {
 	for _, tc := range []struct{ method, scanner, class string }{
 		{"GET", "ratelimit", "protective"},

@@ -148,6 +148,9 @@ func TestUnfinishedBodyScanLogsOneBlockWithSize(t *testing.T) {
 			if len(events) != 1 {
 				t.Fatalf("block events = %d, want 1: %v", len(events), events)
 			}
+			if events[0]["scanner"] != scanner.ScannerContext || events[0]["block_class"] != audit.BlockClassInfrastructureError || events[0]["mitre_technique"] != nil {
+				t.Errorf("unfinished inspection classified as a finding: %v", events[0])
+			}
 			if got := events[0]["body_bytes"]; got != float64(len(body)) {
 				t.Errorf("body_bytes = %v, want %d", got, len(body))
 			}
@@ -270,6 +273,28 @@ func TestTrailerRefusalLogsFullyReadBodySize(t *testing.T) {
 			events := blockedBodyEvents(t, surface, body, blockedBodyTestOptions{prepare: withTrailer})
 			if len(events) != 1 || events[0]["body_bytes"] != float64(len(body)) {
 				t.Fatalf("block events = %v, want one with body_bytes %d", events, len(body))
+			}
+		})
+	}
+}
+
+func TestBodyBlockDetailPreservesFindings(t *testing.T) {
+	limit := scanner.TextDLPMatch{PatternName: scanner.UninspectableEncodedContentPattern}
+	found := scanner.TextDLPMatch{PatternName: "example"}
+	for _, tc := range []struct {
+		name   string
+		result BodyScanResult
+		want   string
+	}{
+		{"unfinished", BodyScanResult{ScanError: "interrupted"}, audit.BlockClassInfrastructureError},
+		{"limit", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit}}, audit.BlockClassInfrastructureError},
+		{"mixed", BodyScanResult{ScanError: "interrupted", DLPMatches: []scanner.TextDLPMatch{limit, found}}, ""},
+		{"entropy", BodyScanResult{ScanError: "interrupted", EntropyFinding: &ContentEntropyFinding{}}, ""},
+		{"complete", BodyScanResult{DLPMatches: []scanner.TextDLPMatch{found}}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := bodyBlockDetail(tc.result).Class; got != tc.want {
+				t.Errorf("block class = %q, want %q", got, tc.want)
 			}
 		})
 	}
