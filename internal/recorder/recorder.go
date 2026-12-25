@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -364,8 +365,7 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 	lockTransferred := false
 	defer func() {
 		if !lockTransferred && ceremonyLock != nil {
-			_ = unlockEvidenceFile(ceremonyLock)
-			_ = ceremonyLock.Close()
+			_ = releaseEvidenceWriterLock(ceremonyLock)
 		}
 	}()
 
@@ -2187,11 +2187,22 @@ func EvidenceDirectoryHealthForDir(dir string, retentionDays int) (EvidenceDirec
 		RetentionDays:      retentionDays,
 		RetentionEnabled:   retentionDays > 0,
 	}
-	dirEntries, err := os.ReadDir(filepath.Clean(dir))
+	directory, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return health, fmt.Errorf("reading evidence directory: %w", err)
 	}
-	if err := refuseReceiptDirectoryEntries(dir, dirEntries, EvidenceReadMode{}); err != nil {
+	defer func() { _ = directory.Close() }()
+	info, err := directory.Stat()
+	if err != nil {
+		return health, fmt.Errorf("reading evidence directory: %w", err)
+	}
+	dirEntries, err := directory.ReadDir(-1)
+	if err != nil {
+		return health, fmt.Errorf("reading evidence directory: %w", err)
+	}
+	// Name order decides which of two equally large sessions is reported.
+	slices.SortFunc(dirEntries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	if err := refuseReceiptDirectoryEntriesExcept(dir, dirEntries, EvidenceReadMode{}, heldShardCheck(info)); err != nil {
 		return health, err
 	}
 	cutoff := time.Time{}

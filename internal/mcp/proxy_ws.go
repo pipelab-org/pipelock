@@ -667,6 +667,7 @@ func a2aCardURLForWSUpstream(raw string) string {
 func registerWSTaskOutcome(logW io.Writer, opts MCPProxyOpts, tracker *RequestTracker, frame MCPFrame, decision httpInputDecision) (*requestRegistration, string, error) {
 	outcome := decision.Outcome
 	outcome.Method = frame.Method
+	outcome.firstToolListPage = frame.isFirstToolListPage()
 	outcome.Receipt = outcome.Receipt.InheritAdmission(opts.nativeAdmission)
 	registration, err := trackMCPAdmittedOutcome(logW, opts, tracker, frame.ID, outcome, false)
 	if err != nil {
