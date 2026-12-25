@@ -102,7 +102,7 @@ func TestResponseBodyViewOfDrawingData(t *testing.T) {
 			bodyInjectionView{Kind: bodyViewImageMetadata, Text: imageInstruction + "\n\ufffd\nanother readable line"},
 		},
 		"webp ending in text": {
-			webpWithData("\xff\xff" + imageInstruction[:60]),
+			webpWithData(strings.Repeat("\xff", 40) + imageInstruction[:60]),
 			bodyInjectionView{Kind: bodyViewImageMetadata, Text: imageInstruction[:60]},
 		},
 		"webp with metadata": {
@@ -117,6 +117,38 @@ func TestResponseBodyViewOfDrawingData(t *testing.T) {
 			}
 			if got != tc.want {
 				t.Fatalf("view = %+v, want %+v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A file can parse as an image and still be mostly prose. It is read as text,
+// so instructions that no single run holds are found.
+func TestScanResponseBodyReadsMostlyTextDrawingDataAsText(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	s := MustNew(cfg)
+	prose := strings.Repeat("the harbor was calm at noon. ", 12)
+	for name, build := range map[string]func(string) []byte{
+		"webp": webpWithData,
+		"gif": func(text string) []byte {
+			blocks := "\x02\x44\x01"
+			for _, word := range strings.SplitAfter(strings.TrimSpace(text), " ") {
+				blocks += string([]byte{byte(len(word))}) + word //nolint:gosec // short words
+			}
+			return []byte("GIF89a\x01\x00\x01\x00\x80\x00\x00\x00\x00\x00\xff\xff\xff\x2c\x00\x00\x00\x00\x01\x00\x01\x00\x00\x02" + blocks + "\x00\x3b")
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			body := build(prose + strings.ReplaceAll(imageInstruction, " ", " \x01 ") + prose)
+			if !verifiedDrawingData(body) {
+				t.Fatal("fixture does not parse as drawing data")
+			}
+			if result := s.ScanResponseBodyWithSuppress(t.Context(), body, "", nil); result.Clean || result.Failed() {
+				t.Fatalf("instruction not found: %+v", result)
+			}
+			if result := s.ScanResponseBodyWithSuppress(t.Context(), build(prose), "", nil); !result.Clean {
+				t.Fatalf("ordinary text refused: %+v", result)
 			}
 		})
 	}

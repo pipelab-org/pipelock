@@ -78,19 +78,21 @@ func firstResponseBodyView(ctx context.Context, body []byte) (bodyInjectionView,
 	if hasResponseImageSignature(body) {
 		return bodyInjectionView{Kind: bodyViewUnverifiedImage, Text: string(body)}, nil
 	}
-	if verifiedDrawingData(body) {
-		runs, err := readableRuns(ctx, body)
-		if err != nil || runs == "" {
-			return bodyInjectionView{}, err
-		}
-		return bodyInjectionView{Kind: bodyViewImageMetadata, Text: runs}, nil
-	}
 	textual, err := isTextualResponseBody(ctx, body)
 	if err != nil {
 		return bodyInjectionView{}, err
 	}
 	if textual {
 		return bodyInjectionView{Kind: bodyViewText, Text: string(body), CanTransform: true}, nil
+	}
+	// Only after the text check: a file that is mostly prose reads as prose,
+	// even when it parses as an image.
+	if verifiedDrawingData(body) {
+		runs, err := readableRuns(ctx, body)
+		if err != nil || runs == "" {
+			return bodyInjectionView{}, err
+		}
+		return bodyInjectionView{Kind: bodyViewImageMetadata, Text: runs}, nil
 	}
 	decoded, wide, err := decodeLikelyWideResponseBody(ctx, body)
 	if err != nil {
