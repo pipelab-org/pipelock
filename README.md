@@ -261,7 +261,7 @@ For agents running uncensored or abliterated models, the [`hostile-model` preset
 | Secret in URL query params | Blocks unlisted hosts; scans allowed hosts | Blocks matching DLP; unrecognized data can pass | Core credentials block; other findings warn |
 | Encoded data in URL | Blocks unlisted hosts; scans allowed hosts | Decoded DLP and entropy checks; limited coverage | Core matches block; other findings warn |
 | DNS tunneling | Blocks unlisted hosts through the proxy | Limited DLP and entropy checks on hostnames | Core matches block; other findings warn |
-| Chunked exfiltration | Blocks unlisted hosts; configured limits apply | Counts connections and, inside inspected HTTPS, every request except plain downloads; budgets and fragment checks need configuration | Logs rate findings with `enforce: false`; other controls can still block |
+| Chunked exfiltration | Blocks unlisted hosts. Configured limits apply. | Counts fetches, plain HTTP requests, and new `CONNECT` tunnels. It also counts requests inside inspected HTTPS, except for [plain downloads](docs/configuration.md#fetch-proxy). Budgets and fragment checks need configuration. | Logs rate findings with `enforce: false`. Other controls can still block. |
 | Encrypted data in URL | Blocks unlisted hosts; scans allowed hosts | Entropy may block; some data passes | Ordinary findings warn |
 
 HTTPS inside CONNECT requires [TLS interception](docs/guides/tls-interception.md) for content scanning. CONNECT passthrough doesn't expose URL paths, query values or bodies. Pipelock checks hostnames in proxied requests; direct DNS needs containment. Audit safety checks can still refuse traffic. See [coverage limits](docs/bypass-resistance.md).

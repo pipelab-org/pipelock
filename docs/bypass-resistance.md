@@ -82,7 +82,7 @@ These techniques exfiltrate data in small pieces over time.
 
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
-| Many small requests | 1 byte per request, 1000 requests | Partial | Per-domain rate limiting (default 60/min) counts fetches, plain HTTP requests, new `CONNECT` tunnels, and every request inside an inspected tunnel except plain `GET` and `HEAD` downloads. Those are not limited, even when their URLs or headers carry data; strict mode does count them. Nothing inside an uninspected tunnel is limited |
+| Many small requests | 1 byte per request, 1000 requests | Partial | The per-domain request limit (default 60/min) counts fetches, plain HTTP requests, and new `CONNECT` tunnels. It also counts requests inside inspected tunnels. Outside strict mode, [plain `GET` and `HEAD` downloads](configuration.md#fetch-proxy) skip the limit even when their URLs or headers carry data. For uninspected tunnels, it counts only the outer `CONNECT`. |
 | Data budget exhaustion | Stay under rate limit, send lots of data | Tested | Per-domain byte budget (sliding 60-second window) |
 | Subdomain rotation for rate bypass | Different subdomains to reset counters | Tested | Rate limit keyed on base domain, not full hostname |
 | Query parameter splitting | `?a=sk-&b=ant-&c=api03` across params | Tested | Ordered query subsequence matching: combinations of 2-4 values for up to 20 non-empty values; above 20, every combination of 3 (up to 33 values) or 2 (up to 111 values); a URL with more values is refused, never truncated |
