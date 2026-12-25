@@ -62,7 +62,7 @@ func (h *Handler) executeScan(ctx context.Context, req *Request) (Response, int)
 		// it rather than report text that nothing read as allowed. Ask the
 		// scanner that would run, because a reload can land after admission.
 		if sc.PromptInjectionMode() == config.ActionAllow {
-			return errorResponse(req.Kind, "kind_disabled", noWordingRulesMessage, false), http.StatusBadRequest
+			return h.refuseWordingScan(ctx, cfg, sc, req)
 		}
 		return h.scanPromptInjection(ctx, cfg, sc, req)
 	case KindToolCall:
@@ -307,6 +307,29 @@ func embeddedURLTruncatedFinding() Finding {
 		Severity: "medium",
 		Message:  "Embedded URL scan stopped after bounded inspection limit",
 	}
+}
+
+// refuseWordingScan answers a prompt_injection request that no wording rule can
+// read. Split-secret detection doesn't depend on wording, so the text still
+// takes part in it. A match that must be denied is the answer. Anything less
+// stays a refusal, because allow or warn would say the wording was read.
+func (h *Handler) refuseWordingScan(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, req *Request) (Response, int) {
+	if err := ctx.Err(); err != nil {
+		return h.contextErrorResponse(req.Kind, err), h.contextErrorStatus(err)
+	}
+	refusal := errorResponse(req.Kind, "kind_disabled", noWordingRulesMessage, false)
+	resp := Response{
+		Status:     StatusCompleted,
+		Kind:       req.Kind,
+		ScanID:     refusal.ScanID,
+		Assessment: &scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentOff},
+	}
+	applyCrossRequestOutcome(&resp, h.runCrossRequest(ctx, cfg, sc, req, []byte(req.Input.Content), resp.ScanID), "prompt_injection")
+	if resp.Decision == DecisionDeny {
+		return resp, http.StatusOK
+	}
+	refusal.Findings = resp.Findings
+	return refusal, http.StatusBadRequest
 }
 
 func (h *Handler) scanPromptInjection(ctx context.Context, cfg *config.Config, sc *scanner.Scanner, req *Request) (Response, int) {
