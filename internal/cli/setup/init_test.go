@@ -205,7 +205,8 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 		useInitUserConfig(t)
 		configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 		keyPath, first := plantSigningKey(t, configPath)
-		if err := os.Chmod(keyPath, 0o644); err != nil { //nolint:gosec // Exercise refusal of a private key with unsafe permissions.
+		worldReadable := os.FileMode(0o644) // init must refuse a private key others can read
+		if err := os.Chmod(keyPath, worldReadable); err != nil {
 			t.Fatal(err)
 		}
 		_, err := runInitAt(t, configPath, "--reuse-signing-key")
