@@ -692,7 +692,7 @@ What the report can't tell you:
 - Pipelock only keeps the latest closing report for each proxy listener, so earlier runs show as unverified after a reload or restart.
 - It leaves out agent hook checks, responses, encrypted traffic Pipelock can't inspect, and traffic that doesn't go through Pipelock.
 - A check can only report secrets it recognizes.
-- It reads the legacy receipt format. It refuses a directory that uses `receipt_format: v3`.
+- It reads the legacy receipt format. It refuses the directory when v3 evidence is in it or in a subdirectory. A directory too large for that scan is still reported from the legacy files at the top.
 
 The report names destination hosts, so treat it as private. It never contains the secrets. If a hostname itself looked sensitive, the record left it out and the report shows it as withheld. Add `--details` for rule names and run IDs, or `--json` for scripts.
 
