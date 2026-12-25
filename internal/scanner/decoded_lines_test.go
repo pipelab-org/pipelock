@@ -13,6 +13,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"unsafe"
 )
 
 // lineEnds are pieces a decoder is in the middle of, or has just finished, when
@@ -266,14 +267,14 @@ type walkedView struct {
 }
 
 // A walk that remembers passages admits the same views in the same order, and
-// charges its limits alike.
+// charges its limits alike. Only decoding and nesting levels count as less work.
 func TestDecodedLinesWalkParity(t *testing.T) {
 	rnd := rand.New(rand.NewSource(82)) // #nosec G404 -- deterministic property corpus.
 	rounds := 40
 	if raceEnabled {
 		rounds = 2
 	}
-	used, large := 0, 0
+	used, large, cheaper := 0, 0, false
 	for round := range rounds {
 		var text string
 		switch round % 4 {
@@ -292,6 +293,7 @@ func TestDecodedLinesWalkParity(t *testing.T) {
 					ctx, options.outboundWorkLimit = context.WithValue(ctx, outboundInjectionContextKey{}, true), outboundInjectionDecodeWorkBytes
 				}
 				w, err := runInjectionWalk(ctx, text, options, func(head int, parent, view injectionDecodeView, _ injectionDecodeAlignment, _ bool, _ *responseDeltaProof) bool {
+					view.spans, view.hasSpans = nil, false // kept only while levels are found
 					views = append(views, walkedView{head, len(parent.text), view})
 					return true
 				})
@@ -321,16 +323,148 @@ func TestDecodedLinesWalkParity(t *testing.T) {
 				}
 			}
 			state := func(w injectionWalk) string {
-				return fmt.Sprint(w.used, w.extendedUsed, w.expanded, w.sparseExpanded, w.nestingWork, w.incomplete, w.pending, len(w.deferred), len(w.queue.views),
+				return fmt.Sprint(w.used, w.extendedUsed-w.nestCacheBytes, w.sparseExpanded, w.incomplete, w.pending, len(w.deferred), len(w.queue.views),
 					w.compression.issue, w.compression.touched, w.compression.boundaryScans, w.compression.used, len(w.compression.parents), len(w.compression.attempted))
 			}
 			if state(got) != state(want) {
 				t.Fatalf("outbound=%v: limits differ:\n got %s\nwant %s\ntext %+q", outbound, state(got), state(want), text)
 			}
+			if got.nestingWork > want.nestingWork || got.nestingWork < want.nestingWork/injectionNestLinesWork ||
+				got.expanded > want.expanded || got.expanded < want.expanded/injectionSharedWork {
+				t.Fatalf("outbound=%v: passages took %d for the views and %d for their levels, the text %d and %d, of %+q", outbound, got.expanded, got.nestingWork, want.expanded, want.nestingWork, text)
+			}
+			cheaper = cheaper || got.nestingWork < want.nestingWork && got.expanded < want.expanded
 		}
 	}
-	if used == 0 || large < 10*used {
+	if used == 0 || large < 10*used || !cheaper {
 		t.Fatalf("corpus was vacuous: %d walks with passages, %d large views", used, large)
+	}
+}
+
+// removedAtEdges are lines whose decoded text joins what stands around them.
+var removedAtEdges = []string{
+	"=\nafter a soft break the line goes on", "=\r\nafter another one", "<b>bold</b>", "text <i\nclass=\"a\">joined to this",
+	"<!-- one\ntwo --> z", "<\n", "text <script\nx>if (a<b) x\ny</script\n>joined", "+AGE-", "+-", "plain words end here", "&lt;b&gt; and %25 done",
+}
+
+// What a decoder replaced in a text is found from its passages as from the whole
+// text, whatever stands where they end. So are the nesting levels.
+func TestDecodedLinesSpans(t *testing.T) {
+	rnd := rand.New(rand.NewSource(84)) // #nosec G404 -- deterministic property corpus.
+	rounds := 400
+	if raceEnabled {
+		rounds = 20
+	}
+	kinds := []injectionDecodeStepKind{
+		injectionStepJSONUnicode, injectionStepUTF7, injectionStepHTMLEntity, injectionStepURLForm, injectionStepPercent, injectionStepQuotedPrintable, injectionStepHTMLText,
+	}
+	seen, compared := map[injectionDecodeStepKind]int{}, 0
+	for round := range rounds {
+		text := linedText(rnd, 5000+rnd.Intn(4000))
+		if round%2 == 0 {
+			source := strings.SplitAfter(escapedSource(rnd, 9000), "\n")
+			for range 12 {
+				source[rnd.Intn(len(source))] += removedAtEdges[rnd.Intn(len(removedAtEdges))] + "\n"
+			}
+			text = strings.Join(source, "")
+		}
+		memory := &lineDecodes{}
+		lines := memory.split(text)
+		for _, kind := range kinds {
+			decoder, _ := kind.passageDecoder()
+			decoded := ""
+			if decoder == passageMarkup {
+				decoded = lines.markupText(text)
+			} else {
+				decoded, _ = lines.decode(decoder, text)
+			}
+			want, ok := decodeStepSpans(kind, text, decoded)
+			got, found := memory.spans(lines, kind, text, decoded)
+			if found != ok {
+				t.Fatalf("round %d, step %d: passages told what changed: %v, the text %v", round, kind, found, ok)
+			}
+			if !ok {
+				continue
+			}
+			seen[kind]++
+			if again, _ := memory.spans(lines, kind, text, decoded); !reflect.DeepEqual(again, got) {
+				t.Fatalf("round %d, step %d: the second answer differs", round, kind)
+			}
+			if _, found := memory.spans(lines, kind, text, decoded+"x"); found {
+				t.Fatalf("round %d, step %d: spans of a view the decoder does not make", round, kind)
+			}
+			if kind != injectionStepHTMLText {
+				if !reflect.DeepEqual(got, want) {
+					t.Fatalf("round %d, step %d: %d spans, want %d, of %+q", round, kind, len(got), len(want), text)
+				}
+				continue
+			}
+			// Where the tokenizer changed a run of text in a way that cannot be
+			// told in detail, the span is the run, or its part in a passage.
+			if !validInjectionDecodeSpans(len(text), len(decoded), got) {
+				t.Fatalf("round %d: spans do not fit the text", round)
+			}
+			coarse := make([]bool, len(decoded))
+			for _, span := range want {
+				for at := span.viewStart; at < span.viewEnd && span.viewEnd-span.viewStart > 40; at++ {
+					coarse[at] = true
+				}
+			}
+			var b injectionNestBuilder
+			for at := 0; at < len(text); {
+				at = min(len(text), at+1+rnd.Intn(1<<rnd.Intn(10)))
+				b.add(at, max(0, rnd.Intn(8)-3))
+			}
+			parent := finishInjectionNesting(b.runs, len(text))
+			levels := func(spans []injectionDecodeSpan) []int {
+				return nestingLevels(deriveInjectionNestingFromSpansWithMode(len(text), parent, len(decoded), spans, true, false), len(decoded))
+			}
+			gotLevels, wantLevels := levels(got), levels(want)
+			for at := range decoded {
+				if !coarse[at] && gotLevels[at] != wantLevels[at] || gotLevels[at] > wantLevels[at] {
+					t.Fatalf("round %d: byte %d of %+q has level %d, want %d", round, at, decoded[max(0, at-60):min(len(decoded), at+20)], gotLevels[at], wantLevels[at])
+				}
+				if !coarse[at] {
+					compared++
+				}
+			}
+		}
+	}
+	for _, kind := range kinds {
+		if seen[kind] < rounds/4 {
+			t.Fatalf("step %d was compared %d times", kind, seen[kind])
+		}
+	}
+	if compared < 1000*rounds {
+		t.Fatalf("levels of %d bytes were compared", compared)
+	}
+	memory := &lineDecodes{}
+	text := escapedSource(rnd, 9000)
+	lines := memory.split(text)
+	decoded, _ := lines.decode(passagePercent, text)
+	if _, found := memory.spans(lines, injectionStepUnicodeTags, text, text); found {
+		t.Fatal("a decoder that does not work in passages got spans")
+	}
+	memory.bytes = lineDecodesSize
+	if _, found := memory.spans(lines, injectionStepPercent, text, decoded); !found || !memory.off || memory.passages != nil {
+		t.Fatalf("spans over the limit: found %v, remembering stopped %v", found, memory.off)
+	}
+	if _, found := memory.spans(lines, injectionStepPercent, text, decoded); found {
+		t.Fatal("a memory that is full still answers")
+	}
+	memory = &lineDecodes{}
+	lines = memory.split(text)
+	decoded, _ = lines.decode(passagePercent, text)
+	before := memory.bytes
+	memory.spans(lines, injectionStepPercent, text, decoded)
+	held := 0
+	for _, p := range memory.passages {
+		if p.spans != nil {
+			held += int(unsafe.Sizeof(*p.spans)) + cap(p.spans[passagePercent])*int(unsafe.Sizeof(injectionDecodeSpan{}))
+		}
+	}
+	if grown := memory.bytes - before; held == 0 || grown != held {
+		t.Fatalf("spans of %d bytes were counted as %d", held, grown)
 	}
 }
 

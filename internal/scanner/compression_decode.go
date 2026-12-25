@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/hex"
+	"hash/maphash"
 	"slices"
 	"strings"
 	"sync"
@@ -69,13 +70,26 @@ type compressionWalk struct {
 	// text graph. Digests keep metadata from pinning materialized or rejected
 	// views. The first maxDecodeCandidates short views are their own keys:
 	// hashing each twice cost more than decoding it.
-	parents      map[[32]byte]compressionParent
+	parents      map[compressionView]compressionParent
 	shortParents map[string]compressionParent // of at most compressionShortView bytes
 	attempted    map[[32]byte]struct{}
 }
 
 // compressionShortView bounds what one key of shortParents can pin.
 const compressionShortView = 1 << 10
+
+// compressionView names a view within one process. Two seeded 64-bit hashes tell
+// views apart as well as a digest does, and nobody can compute them in advance.
+type compressionView struct {
+	first, second uint64
+	size          int
+}
+
+var compressionViewSeeds = [2]maphash.Seed{maphash.MakeSeed(), maphash.MakeSeed()}
+
+func compressionViewOf(text string) compressionView {
+	return compressionView{maphash.String(compressionViewSeeds[0], text), maphash.String(compressionViewSeeds[1], text), len(text)}
+}
 
 func (w *compressionWalk) candidatesExhausted() bool {
 	return w != nil && (len(w.attempted) >= maxDecodeCandidates || w.boundaryScans >= maxDecodeCandidates) && w.issue.limited
@@ -100,7 +114,7 @@ func (w *compressionWalk) parent(text string) compressionParent {
 	if len(w.parents) == 0 {
 		return compressionParent{}
 	}
-	return w.parents[sum256String(text)]
+	return w.parents[compressionViewOf(text)]
 }
 
 func (w *compressionWalk) remember(text string, p compressionParent) {
@@ -114,9 +128,9 @@ func (w *compressionWalk) remember(text string, p compressionParent) {
 		}
 	}
 	if w.parents == nil {
-		w.parents = make(map[[32]byte]compressionParent)
+		w.parents = make(map[compressionView]compressionParent)
 	}
-	rememberCompressionParent(w.parents, sum256String(text), p)
+	rememberCompressionParent(w.parents, compressionViewOf(text), p)
 }
 
 func rememberCompressionParent[K comparable](parents map[K]compressionParent, key K, p compressionParent) {
