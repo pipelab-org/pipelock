@@ -56,8 +56,9 @@ type credentialArgumentValues struct {
 }
 
 // Use the same word boundaries as the Reverse Shell rule, including path
-// separators and quotes. A template name does not establish safe contents.
-var credentialTransferClient = regexp.MustCompile(`(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:scp|sftp|rsync|rclone|nc|ncat|netcat|socat|ftp|lftp|tftp|ssh|telnet|curl|wget|aws\s+s3|gsutil|gh\s+gist)(?:$|[\s;|&()<>\x60\x22\x27])`)
+// separators and quotes. Options can sit between a client and its subcommand.
+// A template name does not establish safe contents.
+var credentialTransferClient = regexp.MustCompile(`(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:scp|sftp|rsync|rclone|nc|ncat|netcat|socat|ftp|lftp|tftp|ssh|telnet|curl|wget|gsutil|s3cmd|(?:aws(?:\s+[^\s;|&]+)*?\s+s3(?:api)?|gcloud(?:\s+[^\s;|&]+)*?\s+storage|az(?:\s+[^\s;|&]+)*?\s+storage|gh(?:\s+[^\s;|&]+)*?\s+gist|(?:kubectl|docker|podman)(?:\s+[^\s;|&]+)*?\s+cp))(?:$|[\s;|&()<>\x60\x22\x27])`)
 
 // matchCredentialArguments applies the shipped exceptions before building the
 // matching views. For one value, aliases are evaluated independently so they
@@ -179,7 +180,7 @@ func forEachDotenvToken(value string, pathValue bool, visit func(start, end int,
 		if token[0] == '.' {
 			tail := strings.TrimLeft(after, "'\"")
 			tailStart, _ := utf8.DecodeRuneInString(tail)
-			if before != "" && !dotenvDelimiter(prev) && !strings.ContainsRune("/\\=", prev) ||
+			if before != "" && !dotenvTemplateStart(prev, pathValue) ||
 				tail != "" && !dotenvDelimiter(tailStart) {
 				continue
 			}
@@ -204,6 +205,22 @@ func forEachDotenvToken(value string, pathValue bool, visit func(start, end int,
 		}
 		visit(start, end, token)
 	}
+}
+
+// dotenvTemplateStart reports whether a template filename can begin after r.
+// Shell text joins an escaped dot or a closed substitution to the word before
+// it, so neither starts a name there. In a pathname a backslash can be a
+// directory separator.
+func dotenvTemplateStart(r rune, pathValue bool) bool {
+	switch r {
+	case '/', '=':
+		return true
+	case '\\':
+		return pathValue
+	case ')':
+		return false
+	}
+	return dotenvDelimiter(r)
 }
 
 func dotenvDelimiter(r rune) bool {
