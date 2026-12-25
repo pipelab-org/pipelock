@@ -550,6 +550,9 @@ func (m *decodingMemo) observeDecodedRecipe(key decodingMemoKey, views []decoded
 	recipe := &assembledDecodeRecipe{source: m.payloadSource(key.text), compressionSource: key.compressionSource, ctx: m.scanCtx, includeURL: key.includeURL, minPrefix: key.minPrefix, inbound: key.inbound, knownCredit: key.knownCredit, cache: m.recipeCache()}
 	var borrowed []*assembledPayload
 	for ordinal, view := range views {
+		if m.stopRequested() {
+			break
+		}
 		if existing := m.replayPayload(view.text); existing != nil {
 			if existing.current == "" {
 				existing.current = view.text

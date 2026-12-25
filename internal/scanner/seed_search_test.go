@@ -15,7 +15,7 @@ import (
 const otherSeedPhrase12 = "legal winner thank year wave sausage worth useful legal winner thank yellow"
 
 func TestSeedSearchFirstViewGivesTheFinding(t *testing.T) {
-	search := newSeedSearch(12, true)
+	search := newSeedSearch(12, true, func() bool { return false })
 	search.add("an ordinary sentence", "", "first")
 	search.add("my words are "+testSeedPhrase12, encodingHex, "second")
 	search.add(otherSeedPhrase12, encodingBase64, "third")
@@ -32,7 +32,7 @@ func TestSeedSearchFirstViewGivesTheFinding(t *testing.T) {
 }
 
 func TestSeedSearchKeepsOnlyViewsWithTags(t *testing.T) {
-	search := newSeedSearch(12, true)
+	search := newSeedSearch(12, true, func() bool { return false })
 	first, second := "a "+unicodeTags("one"), unicodeTags("two")+" b"
 	for _, view := range []string{"plain", first, first, strings.Repeat("x", 1<<16), testSeedPhrase12} {
 		search.add(view, "", "view")
@@ -50,7 +50,7 @@ func TestSeedSearchKeepsOnlyViewsWithTags(t *testing.T) {
 
 func TestSeedSearchReadsInvisibleSeparators(t *testing.T) {
 	joined := strings.ReplaceAll(testSeedPhrase12, " ", "\u200b")
-	search := newSeedSearch(12, true)
+	search := newSeedSearch(12, true, func() bool { return false })
 	search.add(joined, "", "raw")
 	if search.found != nil {
 		t.Fatal("the words are already apart in the raw view; the test proves nothing")
@@ -87,5 +87,28 @@ func TestScanTextForDLP_SeedFindingOrder(t *testing.T) {
 				t.Fatalf("findings = %+v, want one %q phrase", found, tc.encoded)
 			}
 		})
+	}
+}
+
+// A search whose scan was stopped keeps what it found and looks at nothing more.
+func TestSeedSearchStops(t *testing.T) {
+	phrase := strings.Repeat("abandon ", 11) + "about"
+	stopped := true
+	search := newSeedSearch(12, true, func() bool { return stopped })
+	search.add(phrase, "", "")
+	search.addSpaced(strings.ReplaceAll(phrase, " ", "\u200b"), "", "")
+	if search.found != nil || len(search.tested) != 0 || len(search.spaced) != 0 || len(search.takeTagged()) != 0 {
+		t.Fatalf("a stopped search looked at a view: %+v", search.found)
+	}
+	stopped = false
+	search.addSpaced(strings.ReplaceAll(phrase, " ", "\u200b"), "", "")
+	if search.found == nil {
+		t.Fatal("the phrase was not found")
+	}
+	found := search.found
+	stopped = true
+	search.add("other words "+phrase, "", "")
+	if search.found != found || len(search.tested) != 1 {
+		t.Fatal("a stopped search went on")
 	}
 }

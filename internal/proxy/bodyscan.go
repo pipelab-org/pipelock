@@ -703,6 +703,9 @@ func bodyBlockCauseLabel(cause bodyBlockCause, current string) string {
 // or malformed input. These failures use the existing parser/parse_error labels.
 func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 	unread := !result.Clean && bodyBytes == nil || result.UnscannedEncoding || (result.FileInspectionBlock && result.FileInspectionIncomplete != "")
+	if unread && result.IsMemoryStopOnly() {
+		return true // informational matches may be kept
+	}
 	return unread && result.ScanError == "" && len(result.DLPMatches) == 0 && len(result.InjectionMatches) == 0 &&
 		len(result.AddressFindings) == 0 && result.EntropyFinding == nil &&
 		result.RedactionBlockReason == ""
@@ -819,10 +822,18 @@ func (r BodyScanResult) IsWordingOnly() bool {
 		r.CredentialAudienceReceiptErr == nil
 }
 
-// bodyRefusalSignal keeps sig for a body refusal unless wording alone caused
-// it, in which case the refusal stands but neither scores nor resets recovery.
+// IsMemoryStopOnly reports a scan stopped for memory before it found anything
+// that is a reason to refuse. The proxy's own memory pressure says nothing about
+// the session.
+func (r BodyScanResult) IsMemoryStopOnly() bool {
+	return r.Reason == scanner.RequestMemoryReason
+}
+
+// bodyRefusalSignal keeps sig for a body refusal unless wording or a memory stop
+// alone caused it, in which case the refusal stands but neither scores nor
+// resets recovery.
 func bodyRefusalSignal(r BodyScanResult, sig session.SignalType) session.SignalType {
-	if r.IsWordingOnly() {
+	if r.IsWordingOnly() || r.IsMemoryStopOnly() {
 		return session.WordingRefusalSignal()
 	}
 	return sig
@@ -1028,12 +1039,23 @@ func requestFieldContext(ctx context.Context, agent, clientIP string, auth envel
 // BodyScanResult.InspectedBody is the decoded view that was scanned.
 // Fail-closed: oversized bodies, unsupported codings, and bodies that cannot
 // be decoded completely are always blocked.
-func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final BodyScanResult) {
+func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, final BodyScanResult) {
 	var observed httpEgressObservation
 	ctx = observed.withContext(ctx)
 	var audienceAllows []scanner.CredentialAudienceAllow
 	dlpFinished := false
+	var endTurn func()
 	defer func() {
+		if endTurn != nil {
+			endTurn() // after the check below, since it ends ctx
+		}
+	}()
+	defer func() {
+		// A redaction refusal stands by itself: more memory would not lift it.
+		if endTurn != nil && final.RedactionBlockReason == "" && errors.Is(context.Cause(ctx), errRequestMemory) {
+			replay, final = nil, requestMemoryResult(final)
+			dlpFinished = false
+		}
 		// Early returns can skip the final DLP context check. A cancellation
 		// during later processing cannot undo a completed DLP inspection.
 		if !dlpFinished && ctx.Err() != nil {
@@ -1166,6 +1188,16 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (_ []byte, final 
 		}
 		return finish(scanned, BodyScanResult{Clean: true})
 	}
+
+	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
+	if err != nil {
+		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error()}
+		if requestClientCanceled(ctx) {
+			result.ScanError = context.Canceled.Error()
+		}
+		return nil, result
+	}
+	ctx, endTurn = admitted, done
 
 	if websocketFrame {
 		var invalid bool

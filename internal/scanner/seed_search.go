@@ -19,6 +19,7 @@ import (
 type seedSearch struct {
 	minWords       int
 	verifyChecksum bool
+	stopped        func() bool // reports that the scan ends with what it has found
 
 	// Detection depends only on a view's text. Repeated decodes of one token
 	// give the same text, which is judged once.
@@ -29,10 +30,11 @@ type seedSearch struct {
 	found *TextDLPMatch
 }
 
-func newSeedSearch(minWords int, verifyChecksum bool) *seedSearch {
+func newSeedSearch(minWords int, verifyChecksum bool, stopped func() bool) *seedSearch {
 	return &seedSearch{
 		minWords:       minWords,
 		verifyChecksum: verifyChecksum,
+		stopped:        stopped,
 		tested:         make(map[[sha256.Size]byte]struct{}),
 		spaced:         make(map[[sha256.Size]byte]struct{}),
 	}
@@ -48,7 +50,7 @@ func firstSeen(seen map[[sha256.Size]byte]struct{}, text string) bool {
 }
 
 func (s *seedSearch) add(text, encoded, viewLabel string) {
-	if !firstSeen(s.tested, text) {
+	if s.stopped() || !firstSeen(s.tested, text) {
 		return
 	}
 	if normalize.ContainsTags(text) {
@@ -89,7 +91,7 @@ func (s *seedSearch) add(text, encoded, viewLabel string) {
 // pass.
 func (s *seedSearch) addSpaced(text, encoded, viewLabel string) {
 	// The spaced view is a function of text alone.
-	if !firstSeen(s.spaced, text) || !normalize.ContainsInvisible(text) {
+	if s.stopped() || !firstSeen(s.spaced, text) || !normalize.ContainsInvisible(text) {
 		return
 	}
 	if spaced := normalize.ForMatchingSpaced(text); spaced != normalize.ForMatching(text) {

@@ -237,6 +237,11 @@ func installForwardTestDialer(p *Proxy, upstreamAddr string) {
 	}
 }
 
+// proxyClientHangGuard ends a request that hangs and is no limit on a slow one:
+// a proxy's first scan builds its tables, which can take seconds with the race
+// detector on a busy runner.
+const proxyClientHangGuard = 30 * time.Second
+
 func forwardHTTPClient(t *testing.T, proxyAddr string) *http.Client {
 	t.Helper()
 	proxyURL, err := url.Parse("http://" + proxyAddr)
@@ -245,7 +250,7 @@ func forwardHTTPClient(t *testing.T, proxyAddr string) *http.Client {
 	}
 	return &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   5 * time.Second,
+		Timeout:   proxyClientHangGuard,
 	}
 }
 
@@ -1373,7 +1378,7 @@ func proxyClient(proxyAddr string) *http.Client {
 		Transport: &http.Transport{
 			Proxy: http.ProxyURL(proxyURL),
 		},
-		Timeout: 5 * time.Second,
+		Timeout: proxyClientHangGuard,
 	}
 }
 
@@ -3043,7 +3048,7 @@ func TestForwardHTTPBlocksNonAllowlistedGitPush(t *testing.T) {
 	}
 	client := &http.Client{
 		Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)},
-		Timeout:   2 * time.Second,
+		Timeout:   proxyClientHangGuard,
 	}
 	req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://github.com/acme/public.git/git-receive-pack", strings.NewReader("0000"))
 	if err != nil {
@@ -3156,7 +3161,7 @@ func TestForwardHTTPGitPushRedirectAllowlist(t *testing.T) {
 			if err != nil {
 				t.Fatalf("parse proxy URL: %v", err)
 			}
-			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: 2 * time.Second}
+			client := &http.Client{Transport: &http.Transport{Proxy: http.ProxyURL(proxyURL)}, Timeout: proxyClientHangGuard}
 			req, err := http.NewRequestWithContext(context.Background(), http.MethodPost, "http://git.vendor.example"+tt.requestPath, strings.NewReader("0000"))
 			if err != nil {
 				t.Fatalf("new request: %v", err)

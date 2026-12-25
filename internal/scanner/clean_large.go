@@ -74,8 +74,11 @@ func (t *largeText) decline(check string) bool {
 
 type largeView struct {
 	key  largeKey
-	text string // empty once a large one is proved
+	text string // empty while a large one waits with remake, and once it is proved
 	role largeRole
+	// remake makes the text again, so that copies of a large body do not all wait in
+	// memory at the same time.
+	remake func() string
 }
 
 // largeKey stands for a derived text. Stacked escapes make one nearly whole copy of
@@ -516,12 +519,15 @@ func (t *largeText) clean(text string) bool {
 	for ; t.next < len(t.views); t.next++ {
 		view := t.views[t.next]
 		large := view.key.text == ""
+		if view.remake != nil {
+			view.text = view.remake()
+		}
 		t.passing = large && view.text != text
 		if t.ctx.Err() != nil || !t.cleanView(view) {
 			return false
 		}
 		if large {
-			t.views[t.next].text = ""
+			t.views[t.next].text, t.views[t.next].remake = "", nil
 		}
 	}
 	return t.caller.Err() == nil
@@ -602,9 +608,32 @@ func (t *largeText) add(text string, role largeRole) bool {
 		t.queued = make(map[largeKey]largeRole)
 	}
 	t.queued[key] = role
-	t.views = append(t.views, largeView{key, text, role})
+	t.views = append(t.views, largeView{key: key, text: text, role: role})
 	t.bytes += len(text) + largeTextViewCost
 	return true
+}
+
+// addDecoded queues what decode makes, or nothing when that is empty.
+func (t *largeText) addDecoded(role largeRole, decode func() string) bool {
+	if scanContextDone(t.caller) {
+		return false
+	}
+	queued := len(t.views)
+	if !t.add(decode(), role) {
+		return false
+	}
+	if len(t.views) > queued && t.views[queued].key.text == "" {
+		t.views[queued].text, t.views[queued].remake = "", decode
+	}
+	return true
+}
+
+// unlessSame is decoded, or empty when it is text again.
+func unlessSame(decoded, text string) string {
+	if decoded == text {
+		return ""
+	}
+	return decoded
 }
 
 // cleanView proves one text and queues the texts its escapes produce.
@@ -684,11 +713,15 @@ func (t *largeText) cleanHosts(text string) bool {
 // matched only.
 func (t *largeText) addEscapes(text string, has byteFlags, role largeRole) bool {
 	root := role & largeSegments
-	if has&byteBackslash != 0 && !t.add(normalize.DecodeJSONUnicodeEscapes(text), largeMatched) {
+	if has&byteBackslash != 0 && !t.addDecoded(largeMatched, func() string { return normalize.DecodeJSONUnicodeEscapes(text) }) {
 		return false
 	}
 	if has&byteAmpersand != 0 {
-		if decoded, converged := decodeHTMLEntitiesChecked(text); !converged || decoded != text && !t.add(decoded, root) {
+		converged := true
+		if !t.addDecoded(root, func() (decoded string) {
+			decoded, converged = decodeHTMLEntitiesChecked(text)
+			return unlessSame(decoded, text)
+		}) || !converged {
 			return false
 		}
 	}
@@ -697,18 +730,20 @@ func (t *largeText) addEscapes(text string, has byteFlags, role largeRole) bool 
 		if t.c.hasSecrets {
 			known = root // known values are also looked for in each segment
 		}
-		if decoded := IterativeDecode(text); decoded != text && !t.add(decoded, known) {
+		if !t.addDecoded(known, func() string { return unlessSame(IterativeDecode(text), text) }) {
 			return false
 		}
 		if t.c.hasSecrets && has&bytePercent != 0 {
-			if decoded := iterativePercentDecode(text); decoded != text && !t.add(decoded, known) {
+			if !t.addDecoded(known, func() string { return unlessSame(iterativePercentDecode(text), text) }) {
 				return false
 			}
 		}
 	}
 	if has&bytePercent != 0 && role&largeRoot != 0 {
-		for _, dropped := range invalidPercentEscapeViews(text) {
-			if dropped != text && !t.add(IterativeDecode(dropped), largeLeaf) {
+		for _, extra := range invalidPercentExtras {
+			if !t.addDecoded(largeLeaf, func() string {
+				return IterativeDecode(unlessSame(dropInvalidPercent(text, extra), text))
+			}) {
 				return false
 			}
 		}
