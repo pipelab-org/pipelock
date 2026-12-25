@@ -369,6 +369,9 @@ type requesterStretches struct {
 // megabytes of text.
 const requesterStretchLimit = 1 << 12
 
+// historyStretchLimit covers a history of the default size in all its views.
+const historyStretchLimit = 1 << 10
+
 // requesterStretchHitBytes bounds the hits of each, which would otherwise grow with
 // the length of the stretch. Text rarely has more than ten in one.
 const requesterStretchHitBytes = 1 << 10
