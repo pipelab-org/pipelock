@@ -878,7 +878,7 @@ func (m *mcpEgressEvidenceManager) syncReportDirAsync(syncDirFn func(string) err
 }
 
 func (m *mcpEgressEvidenceManager) reportPath() string {
-	return filepath.Clean(filepath.Join(m.reportDir, string(m.mode)+"-"+m.processID+"-"+egressEvidenceReportFile))
+	return filepath.Clean(filepath.Join(m.reportDir, egresswriter.ReportFileMCP(m.mode, m.processID)))
 }
 
 func (m *mcpEgressEvidenceManager) writeReportFile(req reportWriteRequest) error {

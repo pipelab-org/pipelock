@@ -14,6 +14,10 @@ const (
 	RecorderDirName = "recorder"
 	// ReportFileSuffix ends every closing report's filename.
 	ReportFileSuffix = "last-report.json"
+	// ReportFileWebSocket and ReportFileHTTPProxy are the closing reports of
+	// those listeners. The reverse proxy's is ReportFileSuffix alone.
+	ReportFileWebSocket = "websocket-" + ReportFileSuffix
+	ReportFileHTTPProxy = "http-proxy-" + ReportFileSuffix
 
 	SessionReverseProxy = "egress"
 	SessionWebSocket    = "egress-ws"
@@ -43,6 +47,29 @@ const (
 	ReasonCoverageUnavailable = "coverage_unavailable"
 	ReasonPublishFailed       = "report_publish_failed"
 )
+
+// ReportFileMCP names one MCP process's closing report.
+func ReportFileMCP(mode egressevidence.Transport, processID string) string {
+	return string(mode) + "-" + processID + "-" + ReportFileSuffix
+}
+
+// KnownReason reports whether a run this version closed could give code as a
+// reason. Closing reports aren't signed, so a reader checks before showing one.
+func KnownReason(code string) bool {
+	switch code {
+	case ReasonRunOpen, ReasonRecordsUnreadable, ReasonDecisionsIncomplete, ReasonInterrupted,
+		ReasonCoverageUnavailable, ReasonPublishFailed:
+		return true
+	}
+	switch egressevidence.CoverageReason(code) {
+	case egressevidence.CoverageReasonMissingInterval, egressevidence.CoverageReasonNotInstrumented,
+		egressevidence.CoverageReasonCollectionDisabled, egressevidence.CoverageReasonWriterUnavailable,
+		egressevidence.CoverageReasonReaderUnavailable, egressevidence.CoverageReasonRestartGap,
+		egressevidence.CoverageReasonReloadGap:
+		return true
+	}
+	return false
+}
 
 // RunReport is the durable JSON summary of one run. The live writer creates it
 // unverified at startup and replaces it when the run is sealed (reload,

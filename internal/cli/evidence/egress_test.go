@@ -318,6 +318,28 @@ func TestEgressCommandNestedSymlinkIsUnverified(t *testing.T) {
 	}
 }
 
+// A file that vanishes after ael was listed leaves the check unfinished.
+func TestVanishedSessionIndexFileIsUnfinished(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "evidence-proxy-0.jsonl")
+	if err := os.WriteFile(path, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if finished, err := refuseListedV3(dir, entries); !finished || err != nil {
+		t.Fatalf("present: finished=%v err=%v", finished, err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if finished, err := refuseListedV3(dir, entries); finished || err != nil {
+		t.Fatalf("vanished: finished=%v err=%v", finished, err)
+	}
+}
+
 // A walk that loses a directory partway hasn't seen the rest of the tree. Only
 // a tree that is gone altogether has nothing left to check.
 func TestUnfinishedEgressWalk(t *testing.T) {
@@ -474,7 +496,7 @@ func TestEgressReasonsAreExplained(t *testing.T) {
 		string(egressevidence.CoverageReasonWriterUnavailable),
 		string(egressevidence.CoverageReasonReloadGap), string(egressevidence.CoverageReasonRestartGap),
 		string(egressevidence.CoverageReasonNotInstrumented), string(egressevidence.CoverageReasonReaderUnavailable),
-		egressreport.ReasonNoClosingReport, egressreport.ReasonNoReason, egressreport.ReasonUntrustedSigner,
+		egressreport.ReasonNoClosingReport, egressreport.ReasonNoReason, egressreport.ReasonUnknownReason, egressreport.ReasonUntrustedSigner,
 		egressreport.ReasonUnknownChecks, egressreport.ReasonRecordsChanged, egressreport.ReasonRecordsTooLarge,
 		egressreport.ReasonVerifyFailed, egressreport.ReasonRecordsMissing, egressreport.ReasonRecordsMismatch,
 		egressreport.ReasonRecordsReused, egressreport.ReasonBadClosingReport, egressreport.ReasonUncheckedDirectory, egressreport.ReasonEvidenceUnreadable,

@@ -35,8 +35,8 @@ import (
 const (
 	egressEvidenceSubdir       = egresswriter.ReportDirName
 	egressEvidenceReportFile   = egresswriter.ReportFileSuffix
-	wsEgressEvidenceReportFile = "websocket-" + egresswriter.ReportFileSuffix
-	httpEgressEvidenceReport   = "http-proxy-" + egresswriter.ReportFileSuffix
+	wsEgressEvidenceReportFile = egresswriter.ReportFileWebSocket
+	httpEgressEvidenceReport   = egresswriter.ReportFileHTTPProxy
 	egressEvidenceSession      = egresswriter.SessionReverseProxy
 	wsEgressEvidenceSession    = egresswriter.SessionWebSocket
 	httpEgressEvidenceSession  = egresswriter.SessionHTTPProxy

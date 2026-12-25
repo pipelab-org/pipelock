@@ -58,8 +58,8 @@ inspect, or traffic that doesn't go through Pipelock.
 
 The output names destination hosts, so treat it as private. It doesn't include
 what a finding matched, but a hostname can contain a secret Pipelock didn't
-recognize. --details adds configured rule and authorization labels plus run
-IDs; keep those labels free of secret values.
+recognize. --details adds run IDs and the rule and permission names from your
+configuration, so don't put secrets in those names.
 
 The command fails if there is no evidence, if any of it fails verification, or
 if any of it is signed by a key you didn't trust. It doesn't fail for other
@@ -163,14 +163,11 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 			return nil, fmt.Errorf("check for v3 evidence: %w", err)
 		}
 		if parent == ael {
-			claimed, claimErr := receiptinput.ClaimsDirectory(parent, entries)
-			if claimed {
-				return nil, receiptinput.UnsupportedDirectory(egressCommand, egressReader)
+			finished, err := refuseListedV3(parent, entries)
+			if err != nil {
+				return nil, err
 			}
-			// Only the first error comes back, so even a file that vanished
-			// can stand for another that couldn't be read. ael normally holds
-			// no such files.
-			if claimErr != nil {
+			if !finished {
 				unchecked = append(unchecked, parent)
 			}
 		}
@@ -193,6 +190,18 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 		}
 	}
 	return unchecked, nil
+}
+
+// refuseListedV3 refuses v3 files among entries of dir. finished is false if
+// any couldn't be read. Only the first error comes back, so even a file that
+// vanished can stand for another that couldn't be read. ael normally holds no
+// such files.
+func refuseListedV3(dir string, entries []os.DirEntry) (finished bool, err error) {
+	claimed, err := receiptinput.ClaimsDirectory(dir, entries)
+	if claimed {
+		return false, receiptinput.UnsupportedDirectory(egressCommand, egressReader)
+	}
+	return err == nil, nil
 }
 
 // walkUnfinished reports whether a walk of path that returned err may have left
@@ -247,6 +256,7 @@ var egressReasonText = map[string]string{
 
 	egressreport.ReasonNoClosingReport:    "ended without a closing report",
 	egressreport.ReasonNoReason:           "closed unverified; this Pipelock version didn't record why",
+	egressreport.ReasonUnknownReason:      "closed unverified for a reason this Pipelock version doesn't know",
 	egressreport.ReasonUntrustedSigner:    "signed by a key you didn't trust with --trusted-signer",
 	egressreport.ReasonUnknownChecks:      "written with a check list this Pipelock version doesn't know",
 	egressreport.ReasonRecordsChanged:     "records kept changing while being read",

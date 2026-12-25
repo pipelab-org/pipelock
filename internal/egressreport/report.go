@@ -20,6 +20,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
+
 	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/contract/receipt"
@@ -51,6 +53,7 @@ const CoverageUnsignedReport = "unsigned_closing_report"
 const (
 	ReasonNoClosingReport    = "no_closing_report"
 	ReasonNoReason           = "reason_not_recorded"
+	ReasonUnknownReason      = "reason_not_recognized"
 	ReasonUntrustedSigner    = "untrusted_signer"
 	ReasonUnknownChecks      = "unknown_check_list"
 	ReasonRecordsChanged     = "records_changed_while_reading"
@@ -302,7 +305,7 @@ func readClosingReports(dir string) (map[string]*closingReport, []Run, error) {
 			if recorder.IsEvidenceUnavailable(err) {
 				status, reason = StatusUnverified, ReasonEvidenceUnreadable
 			}
-			bad = append(bad, Run{Session: safeReportSession(name), Status: status, Reasons: []string{reason}})
+			bad = append(bad, Run{Session: reportFileLabel(name), Status: status, Reasons: []string{reason}})
 			continue
 		}
 		if prior := out[doc.RunSession]; prior != nil {
@@ -314,14 +317,21 @@ func readClosingReports(dir string) (map[string]*closingReport, []Run, error) {
 	return out, bad, nil
 }
 
-// safeReportSession keeps --details from rendering an arbitrary malformed
-// report filename as though it were a Pipelock run ID.
-func safeReportSession(name string) string {
-	session, ok := strings.CutSuffix(name, egresswriter.ReportFileSuffix)
-	if ok && surfaceOf(session) != "" {
-		return session
+// reportFileLabel returns the name of a closing report Pipelock could have
+// written, so an operator can find a damaged one. Any other name is text from
+// an unknown source, so it isn't shown.
+func reportFileLabel(name string) string {
+	switch name {
+	case egresswriter.ReportFileSuffix, egresswriter.ReportFileWebSocket, egresswriter.ReportFileHTTPProxy:
+		return name
 	}
-	return "invalid closing report"
+	for _, mode := range []ev.Transport{ev.TransportMCPStdio, ev.TransportMCPHTTPListener, ev.TransportMCPHTTPUpstream, ev.TransportMCPWS} {
+		id := strings.TrimSuffix(strings.TrimPrefix(name, string(mode)+"-"), "-"+egresswriter.ReportFileSuffix)
+		if parsed, err := uuid.Parse(id); err == nil && name == egresswriter.ReportFileMCP(mode, parsed.String()) {
+			return name
+		}
+	}
+	return "unrecognized closing report file"
 }
 
 func readClosingReport(path string) (egresswriter.RunReport, error) {
@@ -493,7 +503,15 @@ func (r Run) applyClosing(closing egresswriter.Report, summary egress.DecisionSu
 		if summary.Decisions < closing.Observed.Decisions || summary.Paired < closing.Observed.Paired {
 			return r.invalid(ReasonRecordsMismatch)
 		}
-		r.Reasons = slices.Clone(closing.Reasons)
+		r.Reasons = nil
+		for _, reason := range closing.Reasons {
+			if !egresswriter.KnownReason(reason) {
+				reason = ReasonUnknownReason
+			}
+			if !slices.Contains(r.Reasons, reason) {
+				r.Reasons = append(r.Reasons, reason)
+			}
+		}
 		if len(r.Reasons) == 0 {
 			r.Reasons = []string{ReasonNoReason}
 		}

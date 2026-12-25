@@ -9,6 +9,7 @@ import (
 	"crypto/rand"
 	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"slices"
@@ -730,5 +731,49 @@ func TestKnownRegistriesCoverEverySurface(t *testing.T) {
 		if surfaceOf(base+".run."+strings.Repeat("0", 32)) != base {
 			t.Errorf("%s sessions are not selected", base)
 		}
+	}
+}
+
+// A damaged closing report is named only if Pipelock could have written it.
+// Any other name in the directory is text from an unknown source.
+func TestReportFileLabel(t *testing.T) {
+	id := receiptcontent.NewGeneratedID().String()
+	for _, name := range []string{
+		egresswriter.ReportFileSuffix, egresswriter.ReportFileWebSocket, egresswriter.ReportFileHTTPProxy,
+		egresswriter.ReportFileMCP(ev.TransportMCPStdio, id), egresswriter.ReportFileMCP(ev.TransportMCPHTTPListener, id),
+		egresswriter.ReportFileMCP(ev.TransportMCPHTTPUpstream, id), egresswriter.ReportFileMCP(ev.TransportMCPWS, id),
+	} {
+		if got := reportFileLabel(name); got != name {
+			t.Errorf("%s shown as %q", name, got)
+		}
+	}
+	const marker = "synthetic-secret-marker"
+	for _, name := range []string{
+		marker + "-" + egresswriter.ReportFileSuffix,
+		egresswriter.ReportFileMCP(ev.TransportMCPStdio, marker),
+		egresswriter.ReportFileMCP(ev.TransportMCPStdio, id+marker),
+		egresswriter.ReportFileMCP(ev.TransportMCPStdio, "urn:uuid:"+id),
+		marker + egresswriter.ReportFileMCP(ev.TransportMCPWS, id),
+	} {
+		if got := reportFileLabel(name); got != "unrecognized closing report file" {
+			t.Errorf("%s shown as %q", name, got)
+		}
+	}
+}
+
+// Closing reports aren't signed, so a reason this version doesn't know isn't
+// repeated, and one this reader uses itself can't be claimed by the file.
+func TestUnknownClosingReasonsAreNotRepeated(t *testing.T) {
+	key := newKey(t)
+	dir := t.TempDir()
+	run := openRun(t, dir, key)
+	run.off[run.reg.All()[0].ID] = true
+	doc := run.closeRun()
+	doc.Report.Reasons = append(doc.Report.Reasons, "synthetic secret marker", "another marker", ReasonUntrustedSigner)
+	run.writeReport(doc)
+	report := build(t, dir, key)
+	want := map[string]int{string(ev.CoverageReasonCollectionDisabled): 1, ReasonUnknownReason: 1}
+	if report.Status != StatusUnverified || !maps.Equal(report.Runs.Reasons, want) {
+		t.Fatalf("status %q reasons %v, want %v", report.Status, report.Runs.Reasons, want)
 	}
 }
