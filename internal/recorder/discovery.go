@@ -23,10 +23,6 @@ var (
 	compactArchiveDirPattern = regexp.MustCompile(`^\.pipelock-evidence-archive-[0-9]{8}T[0-9]{6}\.[0-9]{9}Z$`)
 )
 
-// nativeRunsDirectory holds one folder per native run, beside the evidence
-// files. Package ael owns its layout and imports nothing from here.
-const nativeRunsDirectory = "ael"
-
 // EvidenceLocation identifies an evidence-file directory below an
 // operator-supplied evidence root. ID is empty for the legacy flat layout and
 // otherwise is a slash-separated path relative to the root.
@@ -195,7 +191,7 @@ func ResolveEvidenceRoot(root string) (string, error) {
 // discoverEvidenceLocations anchors traversal to an opened root. The optional
 // hooks let tests replace the pathname around the final root open.
 func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
-	return discoverEvidenceLocationsScoped(root, evidenceScanScope{}, beforeRootOpen, afterRootOpen, modes...)
+	return discoverEvidenceLocationsSettled(root, nil, beforeRootOpen, afterRootOpen, modes...)
 }
 
 // settledEvidenceShard reports a recorder shard whose content the held format
@@ -206,17 +202,9 @@ func settledEvidenceShard(name string) bool {
 	return ok
 }
 
-// evidenceScanScope narrows a discovery whose caller already established part
-// of what it would find. The zero value narrows nothing.
-type evidenceScanScope struct {
-	// settled names files in the root whose format needs no new content probe.
-	settled func(name string) bool
-	// nativeRunsOpaque lists the native run folder without descending into the
-	// runs, so the cost does not grow with every run ever recorded.
-	nativeRunsOpaque bool
-}
-
-func discoverEvidenceLocationsScoped(root string, scope evidenceScanScope, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
+// discoverEvidenceLocationsSettled skips the content probe of files directly in
+// root that settled vouches for. It searches every directory below as usual.
+func discoverEvidenceLocationsSettled(root string, settledInRoot func(name string) bool, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
 	cleanRoot, err := ResolveEvidenceRoot(root)
 	if err != nil {
 		return nil, err
@@ -270,9 +258,9 @@ func discoverEvidenceLocationsScoped(root string, scope evidenceScanScope, befor
 	var visit func(relPath string) error
 	visit = func(relPath string) error {
 		absoluteDir := filepath.Join(cleanRoot, filepath.FromSlash(relPath))
-		settled := scope.settled
-		if relPath != "." {
-			settled = nil
+		var settled func(name string) bool
+		if relPath == "." {
+			settled = settledInRoot
 		}
 		subdirectories, hasEvidence, readErr := inspectEvidenceDirectory(rootFS, relPath, absoluteDir, mode, settled)
 		if readErr != nil {
@@ -288,9 +276,6 @@ func discoverEvidenceLocationsScoped(root string, scope evidenceScanScope, befor
 		// A directory containing evidence is a location, not a chain boundary.
 		// Descendants can hold independent evidence files and must be discovered
 		// so a reader never mistakes a partial traversal for complete evidence.
-		if scope.nativeRunsOpaque && relPath == nativeRunsDirectory {
-			return nil
-		}
 		for _, name := range subdirectories {
 			if err := visit(path.Join(relPath, name)); err != nil {
 				return err
@@ -488,11 +473,11 @@ func isEvidenceRawSidecar(name string) bool {
 // location exists. It refuses an ambiguous root rather than silently choosing
 // a location.
 func ResolveEvidenceLocation(root, locationID string, modes ...EvidenceReadMode) (EvidenceLocation, error) {
-	return resolveEvidenceLocationScoped(root, locationID, evidenceScanScope{}, modes...)
+	return resolveEvidenceLocationSettled(root, locationID, nil, modes...)
 }
 
-func resolveEvidenceLocationScoped(root, locationID string, scope evidenceScanScope, modes ...EvidenceReadMode) (EvidenceLocation, error) {
-	locations, err := discoverEvidenceLocationsScoped(root, scope, nil, nil, modes...)
+func resolveEvidenceLocationSettled(root, locationID string, settledInRoot func(name string) bool, modes ...EvidenceReadMode) (EvidenceLocation, error) {
+	locations, err := discoverEvidenceLocationsSettled(root, settledInRoot, nil, nil, modes...)
 	if err != nil {
 		return EvidenceLocation{}, err
 	}

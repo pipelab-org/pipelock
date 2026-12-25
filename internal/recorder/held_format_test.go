@@ -7,6 +7,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
@@ -131,8 +132,8 @@ func TestHeldFormatCheckStillRefuses(t *testing.T) {
 			}
 		}, refused: ErrEvidenceRefused},
 		"symlink among the native runs": {prepare: func(t *testing.T, dir string) {
-			if err := errors.Join(os.Mkdir(filepath.Join(dir, nativeRunsDirectory), 0o750),
-				os.Symlink(os.DevNull, filepath.Join(dir, nativeRunsDirectory, "link"))); err != nil {
+			if err := errors.Join(os.Mkdir(filepath.Join(dir, "ael"), 0o750),
+				os.Symlink(os.DevNull, filepath.Join(dir, "ael", "link"))); err != nil {
 				t.Skip(err)
 			}
 		}, refused: ErrEvidenceRefused},
@@ -177,28 +178,28 @@ func TestUnheldReadersStayComplete(t *testing.T) {
 	}
 }
 
-// A second evidence folder is ambiguous for a start and for offline readers.
-// Inside a finished native run, only the offline readers look.
+// A held check covers files directly in the evidence folder. A second evidence
+// folder below it is still found, however deep, as offline readers find it.
 func TestNestedEvidenceUnderHeldLock(t *testing.T) {
-	for where, startRefuses := range map[string]bool{
-		"nested":            true,
-		nativeRunsDirectory: true,
-		filepath.Join(nativeRunsDirectory, "a-run"): false,
-	} {
+	for _, where := range []string{"nested", "ael", filepath.Join("ael", "a-run"), filepath.Join("ael", "a-run", "recorders")} {
 		t.Run(where, func(t *testing.T) {
 			dir := t.TempDir()
 			writeHistoryShard(t, dir, "stopped", 0, 2)
 			heldRecorder(t, dir)
+			if err := readBatch(dir, "stopped"); err != nil {
+				t.Fatal(err)
+			}
 			nested := filepath.Join(dir, where)
 			if err := os.MkdirAll(nested, 0o750); err != nil {
 				t.Fatal(err)
 			}
 			writeHistoryShard(t, nested, "other", 0, 1)
-			if err := readBatch(dir, "stopped"); (err != nil) != startRefuses {
-				t.Fatalf("start = %v, want refusal %v", err, startRefuses)
+			if err := readBatch(dir, "stopped"); err == nil || !strings.Contains(err.Error(), "multiple evidence locations") {
+				t.Fatalf("start = %v, want a refusal of the second folder", err)
 			}
-			if _, err := ResolveEvidenceLocation(dir, ""); err == nil {
-				t.Fatal("offline readers accepted a second evidence folder")
+			hideProfileContent(t, nested)
+			if err := readBatch(dir, "stopped"); !errors.Is(err, ErrLegacyEvidenceFormat) {
+				t.Fatalf("start = %v, want a refusal of nested profile content", err)
 			}
 		})
 	}

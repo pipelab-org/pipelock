@@ -298,22 +298,21 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 		}
 		wanted[id] = true
 	}
-	// A process recording into this directory already checked every shard in it
-	// and still holds the lock that keeps the format from changing. The reader
-	// below checks the records of the sessions it opens. Native runs are opened
-	// by the verifier that needs them, not by this search.
-	var scope evidenceScanScope
+	// A process recording into this directory already checked every shard
+	// directly in it, and still holds the lock that keeps the format from
+	// changing. The reader below checks the records of the sessions it opens.
+	var settled func(name string) bool
 	if evidencePathFormatHeld(dir) {
-		scope = evidenceScanScope{nativeRunsOpaque: true, settled: settledEvidenceShard}
+		settled = settledEvidenceShard
 	}
-	location, err := resolveEvidenceLocationScoped(dir, "", scope)
+	location, err := resolveEvidenceLocationSettled(dir, "", settled)
 	if err != nil {
 		return fmt.Errorf("resolve evidence location: %w", err)
 	}
 	if err := options.Check(); err != nil {
 		return err
 	}
-	before, err := listSessionHistories(location, wanted, scope.settled)
+	before, err := listSessionHistories(location, wanted, settled)
 	if err != nil {
 		return fmt.Errorf("reading evidence directory: %w", err)
 	}
@@ -329,7 +328,7 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 	if errors.Is(err, ErrEvidenceChanged) {
 		return err
 	}
-	after, listErr := listSessionHistories(location, wanted, scope.settled)
+	after, listErr := listSessionHistories(location, wanted, settled)
 	if errors.Is(listErr, ErrLegacyEvidenceFormat) {
 		return listErr
 	}
