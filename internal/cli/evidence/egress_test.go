@@ -194,6 +194,29 @@ func TestEgressCommandRefusesV3FileInBusySessionIndex(t *testing.T) {
 	}
 }
 
+// An empty directory with a subdirectory the walk could not finish must not
+// report confirmed absence. Invalid evidence stays invalid.
+func TestEgressCommandUncheckedSubdirectoryDoesNotConfirmAbsence(t *testing.T) {
+	dir := t.TempDir()
+	archive := filepath.Join(dir, "archive")
+	if err := os.Mkdir(archive, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	writeEgressLocks(t, archive, 16*recorder.MaxEvidenceReadDirectoryEntries+1)
+	var out, warnings bytes.Buffer
+	err := runEgress(&out, &warnings, egressOptions{receiptDir: dir, trustedSigners: []string{egressTestSigner(t)}, json: true})
+	var report egressreport.Report
+	if err != nil || !strings.Contains(warnings.String(), archive) || json.Unmarshal(out.Bytes(), &report) != nil ||
+		report.Status != egressreport.StatusUnverified || report.Runs.Reasons[egressreport.ReasonUncheckedDirectory] != 1 {
+		t.Fatalf("err=%v warnings=%q\n%s", err, warnings.String(), out.String())
+	}
+	text := &bytes.Buffer{}
+	if err := runEgress(text, io.Discard, egressOptions{receiptDir: dir, trustedSigners: []string{egressTestSigner(t)}}); err != nil ||
+		!strings.Contains(text.String(), "UNVERIFIED") || strings.Contains(text.String(), "NO EVIDENCE") {
+		t.Fatalf("text err=%v\n%s", err, text.String())
+	}
+}
+
 // Evidence that couldn't be checked is unavailable, never clean, in both
 // output formats.
 func TestEgressCommandUncheckedSubdirectoryIsUnverified(t *testing.T) {

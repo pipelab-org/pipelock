@@ -535,6 +535,19 @@ func TestBuildReadsRunsBesideV3ReceiptStream(t *testing.T) {
 	}
 }
 
+func TestNoteUncheckedDoesNotConfirmAbsence(t *testing.T) {
+	absent := &Report{Status: StatusNoEvidence, Runs: RunCounts{Reasons: map[string]int{}}}
+	absent.NoteUnchecked(2)
+	if absent.Status != StatusUnverified || absent.Runs.Reasons[ReasonUncheckedDirectory] != 2 {
+		t.Fatalf("absence: status=%s reasons=%v", absent.Status, absent.Runs.Reasons)
+	}
+	invalid := &Report{Status: StatusInvalid, Runs: RunCounts{Reasons: map[string]int{ReasonVerifyFailed: 1}}}
+	invalid.NoteUnchecked(1)
+	if invalid.Status != StatusInvalid || invalid.Runs.Reasons[ReasonUncheckedDirectory] != 1 || invalid.Runs.Reasons[ReasonVerifyFailed] != 1 {
+		t.Fatalf("invalid: status=%s reasons=%v", invalid.Status, invalid.Runs.Reasons)
+	}
+}
+
 func TestBuildRefusesReceiptV3(t *testing.T) {
 	dir, key := t.TempDir(), newKey(t)
 	openRun(t, dir, key).closeRun()

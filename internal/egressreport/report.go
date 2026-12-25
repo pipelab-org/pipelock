@@ -688,12 +688,14 @@ func (b *builder) summarize(hooks *ev.Registry, details bool) *Report {
 
 // NoteUnchecked records subdirectories that might hold evidence this report
 // can't read. The report can't call itself complete while there are any.
+// Invalid evidence stays invalid: that verdict already failed. Every other
+// status, including a claim that the directory holds no runs, is unverified.
 func (r *Report) NoteUnchecked(count int) {
 	if count == 0 {
 		return
 	}
 	r.Runs.Reasons[ReasonUncheckedDirectory] += count
-	if r.Status == StatusCheckedNoFindings || r.Status == StatusFindings {
+	if r.Status != StatusInvalid {
 		r.Status = StatusUnverified
 	}
 }
