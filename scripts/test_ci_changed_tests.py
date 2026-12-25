@@ -2172,6 +2172,39 @@ class ImpactedTestsTest(unittest.TestCase):
                 [("TestEnterpriseSlow", "near_ceiling_consumer")],
             )
 
+    def test_near_ceiling_consumer_detects_blank_import_and_initializer_changes(self):
+        for changed_source in (
+            "package lib\nimport _ \"example.test/fixture/internal/side\"\nfunc F() int { return 1 }\n",
+            "package lib\nimport \"example.test/fixture/internal/side\"\nvar _ = side.Init()\nfunc F() int { return 1 }\n",
+        ):
+            with self.subTest(changed_source=changed_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                durations_path = root / "durations.json"
+                durations_path.write_text(json.dumps({
+                    "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+                }), encoding="utf-8")
+                git = self._init_repo(root, {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nfunc F() int { return 1 }\n",
+                    "internal/side/side.go": "package side\nfunc Init() int { return 1 }\n",
+                    "internal/mcp/consumer_test.go": (
+                        "package mcp\nimport (\n\t\"testing\"\n"
+                        "\t\"example.test/fixture/internal/lib\"\n)\n"
+                        "func TestSlowConsumer(t *testing.T) { if lib.F() != 1 { t.Fatal(\"bad\") } }\n"
+                    ),
+                })
+                (root / "internal/lib/lib.go").write_text(changed_source, encoding="utf-8")
+                git("add", ".")
+                git("commit", "-m", "package initialization changed")
+                selected = json.loads(
+                    self._select(root, "--durations-file", str(durations_path)).stdout
+                )
+                self.assertEqual(
+                    [(item["package"], item["name"], item["reason"])
+                     for item in selected["impacted"]],
+                    [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+                )
+
     def test_measure_and_impacted_enforce_per_test_ceiling_and_early_warning(self):
         # Impacted test over 300s fails closed; 210s warns and passes.
         resolved = {"example.test/internal/mcp": ["TestSlowConsumer"]}

@@ -351,6 +351,21 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				snap.decls[sideTag+"|"+pkgName+"|func|"+declKey] = rec
 			case *ast.GenDecl:
 				if d.Tok == token.IMPORT {
+					// Blank imports run the imported package's initialization even
+					// when no declaration in this package changes. Preserve them in
+					// the init snapshot so consumers of this package are rechecked.
+					for _, spec := range d.Specs {
+						imp, ok := spec.(*ast.ImportSpec)
+						if !ok || imp.Name == nil || imp.Name.Name != "_" {
+							continue
+						}
+						formatted, err := formatAST(fset, imp)
+						if err != nil {
+							return nil, err
+						}
+						key := sideTag + "|" + pkgName
+						snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+					}
 					continue
 				}
 				genFormatted := ""
@@ -422,6 +437,13 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						}
 						for _, name := range s.Names {
 							if name.Name == "_" {
+								// A package-level blank var initializer still runs at
+								// initialization time. It can change package behavior
+								// without adding a named declaration to the snapshot.
+								if d.Tok == token.VAR {
+									key := sideTag + "|" + pkgName
+									snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+								}
 								continue
 							}
 							rec := declRecord{
