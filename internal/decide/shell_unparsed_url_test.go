@@ -211,6 +211,71 @@ func TestDecide_ShellQuoteBracketIsNotJoined(t *testing.T) {
 	}
 }
 
+// A cost cut must not drop a host the shell builds by continuing a line or by
+// putting the closer past the expansion window. The pre-quote hook refused
+// these because the raw authority was not a URL it could allow.
+func TestDecide_ShellExpansionPastCut(t *testing.T) {
+	pad := strings.Repeat("A", maxExpansionText)
+	longGlue := strings.Repeat("B", maxExpansionText)
+	for _, tc := range []struct {
+		name, command, scanner string
+	}{
+		{
+			name:    "backslash continuation joins a blocked host",
+			command: "ssh box 'curl $(echo \"http://x\")\\\n.blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "backslash continuation joins a metadata name",
+			command: "ssh box 'curl $(echo \"http://metadata.google\")\\\n.internal/'",
+			scanner: scanner.ScannerSSRFMetadata,
+		},
+		{
+			name:    "backslash continuation joins a metadata address",
+			command: "ssh box 'curl $(echo \"http://169.254.169\")\\\n.254/'",
+			scanner: scanner.ScannerSSRFMetadata,
+		},
+		{
+			name:    "closer past the expansion window",
+			command: `ssh box 'curl $(echo "http://x";:"` + pad + `").blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "glue past the expansion window",
+			command: `ssh box 'curl $(echo "http://x")` + longGlue + `.blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := decideShellCommand(t, config.ModeBalanced, tc.command, "blocked.example", "*.blocked.example")
+			if d.Outcome != Deny {
+				t.Fatalf("allowed %q", tc.command)
+			}
+			for _, e := range d.Evidence {
+				if e.Scanner == tc.scanner {
+					return
+				}
+			}
+			t.Errorf("denied without %s evidence: %+v", tc.scanner, d.Evidence)
+		})
+	}
+}
+
+// A finished substitution does not pull the next line into the host. An even
+// run of backslashes is not a continuation.
+func TestDecide_ShellExpansionCutLeavesOrdinary(t *testing.T) {
+	for _, command := range []string{
+		"ssh box 'curl $(echo \"https://api.vendor.example/x\")\necho done'",
+		"ssh box 'curl $(echo \"https://api.vendor.example/x\")\\\\\n. /etc/profile'",
+	} {
+		t.Run(command, func(t *testing.T) {
+			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example", "*.blocked.example"); d.Outcome != Allow {
+				t.Errorf("refused an ordinary continued script: %s", d.UserMessage)
+			}
+		})
+	}
+}
+
 // An attribute after a quoted URL is not a second host. Sixteen of them stay
 // inside the destination cap, the same as sixteen explicit URLs.
 func TestDecide_ShellUnparsedURLAttributeCap(t *testing.T) {

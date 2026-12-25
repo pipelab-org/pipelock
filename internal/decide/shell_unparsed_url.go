@@ -272,8 +272,89 @@ func openExpansion(prefix, rest, host string) string {
 	if host == "" || i < 0 {
 		return ""
 	}
-	line, _, _ := strings.Cut(rest[i:], "\n")
-	return line[:min(len(line), maxExpansionText)]
+	line, after, cut := strings.Cut(rest[i:], "\n")
+	if cut {
+		// A trailing odd backslash is a line continuation: the shell deletes
+		// it and the newline, and the next field is part of this host.
+		line = joinBackslashContinuation(line, after)
+	}
+	return expansionWindow(line)
+}
+
+// joinBackslashContinuation appends the next field when line ends in an
+// unescaped backslash. An even number of backslashes leaves the newline as
+// a word break, so the next line stays out of the host.
+func joinBackslashContinuation(line, after string) string {
+	n := 0
+	for n < len(line) && line[len(line)-1-n] == '\\' {
+		n++
+	}
+	if n%2 == 0 {
+		return line
+	}
+	line = line[:len(line)-1]
+	field, _, _ := strings.Cut(after, "\n")
+	if i := strings.IndexAny(field, " \t"); i >= 0 {
+		field = field[:i]
+	}
+	return line + field
+}
+
+// expansionWindow bounds a long line without dropping the end of a host.
+// The bytes past the cap are not copied whole: a closer and the one token
+// glued to it are kept, and a token that crosses the cap keeps its end.
+// The blocklist and metadata checks read that end. Cutting it off lets the
+// shell build a refused host the hook no longer sees.
+func expansionWindow(line string) string {
+	if len(line) <= maxExpansionText {
+		return line
+	}
+	var b strings.Builder
+	b.WriteString(line[:maxExpansionText])
+	rest := line[maxExpansionText:]
+	if strings.ContainsAny(line[:maxExpansionText], ")}`") {
+		rest = appendGlueTail(&b, rest)
+	}
+	for range maxExpansionClosers {
+		closer := strings.IndexAny(rest, ")}`")
+		if closer < 0 {
+			break
+		}
+		if delim := strings.IndexAny(rest, " \t;|&<>(/?#:"); delim >= 0 && delim < closer {
+			rest = rest[delim+1:]
+			continue
+		}
+		end := len(rest)
+		if d := strings.IndexAny(rest[closer+1:], " \t;|&<>(/?#:"); d >= 0 {
+			end = closer + 1 + d
+		}
+		b.WriteString(boundGlue(rest[closer:end]))
+		rest = rest[end:]
+	}
+	return b.String()
+}
+
+// appendGlueTail keeps the end of a host token that the cap split, and
+// returns the text after that token.
+func appendGlueTail(b *strings.Builder, rest string) string {
+	end := strings.IndexAny(rest, " \t;|&<>(/?#:")
+	if end < 0 {
+		end = len(rest)
+	}
+	b.WriteString(boundGlue(rest[:end]))
+	return rest[end:]
+}
+
+// boundGlue returns token, or its closer and its end when token is long.
+func boundGlue(token string) string {
+	if len(token) <= maxExpansionText {
+		return token
+	}
+	tail := token[len(token)-maxExpansionText:]
+	if token[0] == ')' || token[0] == '}' || token[0] == '`' {
+		return token[:1] + tail[1:]
+	}
+	return tail
 }
 
 // expansionHosts returns the hosts a shell can build when the host is what an
