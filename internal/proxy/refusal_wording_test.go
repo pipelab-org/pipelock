@@ -298,6 +298,52 @@ func TestRefusalWordingUsesRelayConfig(t *testing.T) {
 	}
 }
 
+// When a reload turns on prompt-injection enforcement for an already-open
+// WebSocket relay, the refusal wording must use that live config so a
+// warn-only DLP match is not called an enforcing secret.
+func TestRefusalWordingUsesLiveConfigForReloadedPromptInjection(t *testing.T) {
+	opened, reloaded := refusalConfig(), refusalConfig()
+	for _, cfg := range []*config.Config{opened, reloaded} {
+		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Inventory Marker", Regex: `marker-\d{4}`, Severity: config.SeverityHigh, Action: config.ActionBlock})
+		cfg.RequestBodyScanning.PatternActions = map[string]string{"Inventory Marker": config.ActionWarn}
+	}
+	enforceOff := false
+	opened.Enforce = &enforceOff
+	opened.RequestBodyScanning.Action = config.ActionWarn
+	var log bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(logger.Close)
+	sc := scanner.MustNew(opened)
+	t.Cleanup(sc.Close)
+	p, err := New(reloaded, logger, scanner.MustNew(reloaded), metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	var wire bytes.Buffer
+	if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(`{"text":"orchard gate opens","memo":"marker-4821"}`)); err != nil {
+		t.Fatal(err)
+	}
+	relay := &wsRelay{
+		proxy: p, cfg: opened, scanner: sc, hostname: "api.vendor.example", targetURL: "wss://api.vendor.example/notes",
+		maxMsg: opened.WebSocketProxy.MaxMessageBytes, scanText: true,
+		clientConn:   &receiptFrameConn{input: bytes.NewReader(wire.Bytes())},
+		upstreamConn: &receiptFrameConn{input: bytes.NewReader(nil)},
+	}
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	if _, _, _, blocked := relay.clientToUpstream(ctx, cancel, time.Minute); !blocked {
+		t.Fatal("relay delivered the body")
+	}
+	got := log.String()
+	if !strings.Contains(got, scanner.RefusalWarningNote+"Inventory Marker") || strings.Contains(got, bodySecretPrefix+"Inventory Marker") {
+		t.Errorf("reloaded prompt-injection refusal misclassified warn-only marker: %s", got)
+	}
+}
+
 // Adaptive scoring counts a repeated denial once, by its reason text. Clearer
 // wording for a person must not turn one denial into two.
 func TestRefusalWordingKeepsScoredReason(t *testing.T) {

@@ -239,11 +239,11 @@ func explainEventSecretName(report explainEventReport) string {
 		// The notes may already have been redacted.
 		return strings.TrimSuffix(names, "; "+explainEventRedacted)
 	}
-	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
-		return m[1]
-	}
 	if report.Scanner == scanner.ScannerBodyDLP && explainEventBodyNonSecretReason(report.Reason) {
 		return ""
+	}
+	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
+		return m[1]
 	}
 	return "secret or credential"
 }

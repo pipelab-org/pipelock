@@ -184,18 +184,22 @@ func TestExplainEvent_BodySecretReasonWithNotes(t *testing.T) {
 // An unread body refusal with a warning-only note must not be summarized as an
 // enforcing secret just because the audit record retains the body_dlp scanner.
 func TestExplainEvent_UnreadWarningSummary(t *testing.T) {
-	reason := "RAR upload not fully read: no reader; warning only: Example Note; " + scanner.IncompleteFileGovernedSuffix
-	line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"wss://a.vendor.example/notes","request_id":"r","reason":%q}`, reason)
-	log := writeAuditLines(t, line)
-	got := recentJSON(t, "--log", log).Events
-	if len(got) != 1 {
-		t.Fatalf("events = %+v, want 1", got)
-	}
-	if strings.Contains(got[0].Summary, "contains a secret") {
-		t.Errorf("unread warning summarized as secret: %q", got[0].Summary)
-	}
-	if !strings.Contains(got[0].Summary, "RAR upload not fully read") {
-		t.Errorf("summary dropped unread reason: %q", got[0].Summary)
+	for _, reason := range []string{
+		"RAR upload not fully read: no reader; warning only: Example Note; " + scanner.IncompleteFileGovernedSuffix,
+		"compressed content (zstd) cannot be inspected; warning only: Inventory DLP match: Format Marker; " + scanner.IncompleteFileGovernedSuffix,
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"wss://a.vendor.example/notes","request_id":"r","reason":%q}`, reason)
+		log := writeAuditLines(t, line)
+		got := recentJSON(t, "--log", log).Events
+		if len(got) != 1 {
+			t.Fatalf("reason %q: events = %+v, want 1", reason, got)
+		}
+		if strings.Contains(got[0].Summary, "contains a secret") {
+			t.Errorf("reason %q: unread warning summarized as secret: %q", reason, got[0].Summary)
+		}
+		if !strings.Contains(got[0].Summary, scanner.IncompleteFileGovernedSuffix) {
+			t.Errorf("reason %q: summary dropped unread reason: %q", reason, got[0].Summary)
+		}
 	}
 }
 

@@ -3066,8 +3066,13 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	}
 
 	receiptPattern := reason
-	// The block was decided under the connection's own config, not a reload.
-	reason = result.refusalText(reason, r.hostname, r.cfg)
+	// Match the config that decided the block: live cfg for a prompt-injection
+	// hard block after reload, otherwise the connection's opening config.
+	refusalCfg := r.cfg
+	if promptInjectionHardBlock {
+		refusalCfg = cfg
+	}
+	reason = result.refusalText(reason, r.hostname, refusalCfg)
 	defer func() { r.clientReceiptCfg = nil }()
 	if promptInjectionHardBlock || isFailClosedBodyResult(result, bodyBytes) {
 		if promptInjectionHardBlock {
