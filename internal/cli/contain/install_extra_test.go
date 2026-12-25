@@ -1573,6 +1573,49 @@ func TestActionDisablePipelockService_SkipsWhenAbsent(t *testing.T) {
 	}
 }
 
+func TestRollbackKeepsSystemUnitWhenDisableFails(t *testing.T) {
+	env, runner, out := newFakeEnv(t)
+	mustWriteFile(t, env.systemUnitPath, "[Service]\nExecStart=/usr/local/bin/pipelock run\n")
+	mustWriteFile(t, env.systemUnitPath+".bak", "[Service]\nExecStart=/usr/local/bin/pipelock old\n")
+	pendingPath := pendingServiceInstallPath(env)
+	mustWriteFile(t, pendingPath, pendingServiceInstallRecord)
+
+	disableKey := argvFor(testSystemctl, "disable", "--now", "pipelock")
+	runner.on(disableKey, "Failed to stop pipelock.service: Access denied.\n", 1, nil)
+
+	steps := []step{actionRemoveSystemUnit(), actionDisablePipelockService()}
+	if err := runUndo(t.Context(), env, out, steps); err == nil {
+		t.Fatal("expected rollback error when disabling pipelock.service fails")
+	}
+	if !env.preserveSystemUnit {
+		t.Fatal("expected preserveSystemUnit to be set after disable failure")
+	}
+	for _, kept := range []string{env.systemUnitPath, env.systemUnitPath + ".bak", pendingPath} {
+		if _, err := os.Stat(kept); err != nil {
+			t.Fatalf("failed disable removed %s: %v", kept, err)
+		}
+	}
+	if runnerSawSystemctl(runner, "daemon-reload") {
+		t.Fatalf("daemon-reload ran even though unit removal was skipped: %v", runner.calls)
+	}
+
+	// Once systemctl succeeds, a retry removes the unit, backup, and pending record.
+	env.preserveSystemUnit = false
+	runner.calls = nil
+	runner.on(disableKey, "", 0, nil)
+	if err := runUndo(t.Context(), env, out, steps); err != nil {
+		t.Fatalf("retry undo failed: %v", err)
+	}
+	for _, removed := range []string{env.systemUnitPath, env.systemUnitPath + ".bak", pendingPath} {
+		if _, err := os.Stat(removed); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry left %s behind: %v", removed, err)
+		}
+	}
+	if !runnerSawSystemctl(runner, "daemon-reload") {
+		t.Fatalf("retry did not run daemon-reload: %v", runner.calls)
+	}
+}
+
 func TestRunSystemctlCleanupUnit_OnlyToleratesNamedUnitAbsence(t *testing.T) {
 	const unit = "pipelock-containment-expiry.timer"
 	tests := []struct {

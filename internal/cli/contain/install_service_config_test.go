@@ -586,6 +586,71 @@ func TestPendingProxyInstallSurvivesFailedRestart(t *testing.T) {
 	}
 }
 
+func TestPendingProxyInstallCreateAndRemoveFailures(t *testing.T) {
+	t.Run("create failure leaves target and backup unchanged", func(t *testing.T) {
+		env, _, _ := newFakeEnv(t)
+		target := env.systemUnitPath
+		backup := target + ".bak"
+		const origTarget = "[Service]\nExecStart=/usr/local/bin/pipelock old\n"
+		const origBackup = "[Service]\nExecStart=/usr/local/bin/pipelock older\n"
+		mustWriteFile(t, target, origTarget)
+		mustWriteFile(t, backup, origBackup)
+
+		pendingPath := pendingServiceInstallPath(env)
+		baseWrite := env.writeFile
+		env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+			if path == pendingPath {
+				return os.ErrPermission
+			}
+			return baseWrite(path, data, mode)
+		}
+
+		changed, err := writeServiceInstallInput(env, target, []byte("[Service]\nExecStart=/usr/local/bin/pipelock new\n"), modeUnitFile)
+		if !errors.Is(err, os.ErrPermission) || changed {
+			t.Fatalf("writeServiceInstallInput() = (%v, %v), want (false, ErrPermission)", changed, err)
+		}
+		if got, err := os.ReadFile(filepath.Clean(target)); err != nil || string(got) != origTarget {
+			t.Fatalf("target changed after pending-record write failure: %q, %v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Clean(backup)); err != nil || string(got) != origBackup {
+			t.Fatalf("backup changed after pending-record write failure: %q, %v", got, err)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pending record should not exist after write failure: %v", err)
+		}
+	})
+
+	t.Run("remove failure keeps pending record for retry", func(t *testing.T) {
+		env, _, _ := newFakeEnv(t)
+		pendingPath := pendingServiceInstallPath(env)
+		mustWriteFile(t, pendingPath, pendingServiceInstallRecord)
+
+		baseRemove := env.removeFile
+		env.removeFile = func(path string) error {
+			if path == pendingPath {
+				return os.ErrPermission
+			}
+			return baseRemove(path)
+		}
+
+		if err := clearPendingServiceInstall(env); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("clearPendingServiceInstall() = %v, want ErrPermission", err)
+		}
+		pending, err := pendingServiceInstall(env)
+		if err != nil || !pending {
+			t.Fatalf("pending record unavailable for retry after remove failure: pending=%v err=%v", pending, err)
+		}
+
+		env.removeFile = baseRemove
+		if err := clearPendingServiceInstall(env); err != nil {
+			t.Fatalf("retry clearPendingServiceInstall() = %v", err)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry left pending record behind: %v", err)
+		}
+	})
+}
+
 func TestPendingProxyInstallRequiresResolvedServiceState(t *testing.T) {
 	for _, tc := range []struct {
 		state string

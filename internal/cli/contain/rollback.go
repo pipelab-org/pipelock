@@ -570,6 +570,9 @@ func actionRemoveSystemUnit() step {
 		name: "remove-system-unit",
 		desc: "remove /etc/systemd/system/pipelock.service",
 		undo: func(ctx context.Context, env *installEnv) error {
+			if env.preserveSystemUnit {
+				return fmt.Errorf("left %s in place so a later rollback can retry stopping pipelock.service", env.systemUnitPath)
+			}
 			if err := env.removeFile(env.systemUnitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("remove %s: %w", env.systemUnitPath, err)
 			}
@@ -590,6 +593,7 @@ func actionDisablePipelockService() step {
 		desc: "systemctl disable --now pipelock.service",
 		undo: func(ctx context.Context, env *installEnv) error {
 			if err := runSystemctlCleanupUnit(ctx, env, "disable", "--now", "pipelock"); err != nil {
+				env.preserveSystemUnit = true
 				return fmt.Errorf("disable pipelock service: %w", err)
 			}
 			return clearPendingServiceInstall(env)

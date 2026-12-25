@@ -1422,3 +1422,36 @@ func TestBrowserCARollbackKeepsOwnershipWhenAgentHomeMoves(t *testing.T) {
 		t.Fatalf("ownership evidence was lost: db=%q err=%v preserve=%v", db, err, env.preserveContainmentRecords)
 	}
 }
+
+func TestBrowserCAUndoKeepsNewCAWhenRetryRestartedFromPending(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	newCA := distinctTestCA(t)
+	newFP, err := firstCertFingerprint([]byte(newCA))
+	if err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, env.caExportPath, newCA)
+	env.pendingServiceRestarted = true
+
+	step := stepEstablishBrowserCATrust()
+	if changed, err := step.apply(t.Context(), env); err != nil || !changed {
+		t.Fatalf("apply() = (%v, %v), want (true, nil)", changed, err)
+	}
+	if err := step.undo(t.Context(), env); err != nil {
+		t.Fatalf("undo() = %v", err)
+	}
+	entry, ok := nss.entries[browserCANSSNickname]
+	if !ok {
+		t.Fatal("undo removed browser CA instead of keeping it aligned with the restarted proxy")
+	}
+	gotFP, err := firstCertFingerprint([]byte(entry.pem))
+	if err != nil || gotFP != newFP {
+		t.Fatalf("NSS fingerprint after pending-retry undo = %q (err=%v), want new CA %q", gotFP, err, newFP)
+	}
+	if _, recFP, err := recordedBrowserCA(env); err != nil || recFP != newFP {
+		t.Fatalf("recorded browser CA fingerprint = %q (err=%v), want %q", recFP, err, newFP)
+	}
+}

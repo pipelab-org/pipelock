@@ -164,9 +164,18 @@ type installEnv struct {
 	// failed. Rollback must not delete the config directory that holds the
 	// inventory a later attempt needs.
 	preserveContainmentRecords bool
-	evidenceACLInvPath         string // operator evidence-read ACL inventory
-	previousBrowserCA          []byte // Pipelock CA this attempt replaced in the agent's browser store
-	viewerAccountMarkerPath    string // records whether install created pipelock-viewer
+	// preserveSystemUnit is set when disabling pipelock.service fails during
+	// rollback, so actionRemoveSystemUnit keeps the unit file and its backup
+	// for a later retry.
+	preserveSystemUnit bool
+	// pendingServiceRestarted is set when stepEnableSystemUnit restarted the
+	// proxy solely from a prior interrupted attempt's pending install record
+	// without this attempt changing config or migrated files. Undo will not
+	// restore the old proxy CA, so CA trust steps stay aligned with the proxy.
+	pendingServiceRestarted bool
+	evidenceACLInvPath      string // operator evidence-read ACL inventory
+	previousBrowserCA       []byte // Pipelock CA this attempt replaced in the agent's browser store
+	viewerAccountMarkerPath string // records whether install created pipelock-viewer
 	// evidenceACLPreexisting records that the operator evidence ACL recorded
 	// in the inventory already covered this install's operator and dirs before
 	// the grant step ran, so rolling that step back must leave it in place.

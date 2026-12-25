@@ -1100,3 +1100,97 @@ func TestRollbackKeepsOperatorNamespaceUnitLoadedFromAnotherPath(t *testing.T) {
 		}
 	}
 }
+
+func TestRollbackUnitInspectionErrorsPreserveUnitAndContinue(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T, env *installEnv, runner *fakeRunner, unitPath, unit string)
+		wantErr string
+	}{
+		{
+			name: "fragment path systemctl exec error",
+			setup: func(_ *testing.T, _ *installEnv, runner *fakeRunner, _, unit string) {
+				runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), "", -1, errors.New("dbus unavailable"))
+			},
+			wantErr: "inspect loaded unit",
+		},
+		{
+			name: "fragment path systemctl nonzero exit",
+			setup: func(_ *testing.T, _ *installEnv, runner *fakeRunner, _, unit string) {
+				runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), "Failed to get properties\n", 1, nil)
+			},
+			wantErr: "inspect loaded unit",
+		},
+		{
+			name: "invalid relative fragment path",
+			setup: func(_ *testing.T, _ *installEnv, runner *fakeRunner, _, unit string) {
+				runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), "relative/unit.service\n", 0, nil)
+			},
+			wantErr: "unexpected fragment path",
+		},
+		{
+			name: "backup lstat error",
+			setup: func(t *testing.T, env *installEnv, _ *fakeRunner, unitPath, _ string) {
+				mustWriteFile(t, unitPath, renderContainedNetworkNamespaceUnit())
+				mustWriteFile(t, unitPath+".bak", "[Service]\nExecStart=/usr/bin/true\n")
+				baseLstat := env.lstat
+				env.lstat = func(path string) (os.FileInfo, error) {
+					if path == unitPath+".bak" {
+						return nil, os.ErrPermission
+					}
+					return baseLstat(path)
+				}
+			},
+			wantErr: "inspect backup",
+		},
+		{
+			name: "non-regular backup",
+			setup: func(t *testing.T, env *installEnv, _ *fakeRunner, unitPath, _ string) {
+				mustWriteFile(t, unitPath, renderContainedNetworkNamespaceUnit())
+				if err := os.MkdirAll(unitPath+".bak", 0o750); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "not a regular file",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			unitPath := env.networkNamespaceUnitPath
+			unit := filepath.Base(unitPath)
+			otherPath := env.proxyForwarderSocketPath
+			otherUnit := filepath.Base(otherPath)
+			mustWriteFile(t, otherPath, renderContainedProxySocketUnit(env.agentUserName))
+
+			tc.setup(t, env, runner, unitPath, unit)
+
+			err := actionRemoveNetworkNamespace().undo(t.Context(), env)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("undo() err = %v, want substring %q", err, tc.wantErr)
+			}
+			for _, flag := range []string{"disable --now ", "disable --runtime --now "} {
+				if runnerSaw(runner, "systemctl "+flag+unit) {
+					t.Errorf("rollback disabled inspected unit on error: %s", flag)
+				}
+			}
+			// Backup and unit file (when created by the case) must stay intact.
+			if tc.name == "backup lstat error" || tc.name == "non-regular backup" {
+				if _, statErr := os.Lstat(unitPath); statErr != nil {
+					t.Errorf("unit file removed despite inspection error: %v", statErr)
+				}
+				if _, statErr := os.Lstat(unitPath + ".bak"); statErr != nil {
+					t.Errorf("backup removed despite inspection error: %v", statErr)
+				}
+			}
+			// Cleanup must continue for the other managed unit.
+			if !runnerSaw(runner, "systemctl disable --now "+otherUnit) {
+				t.Errorf("rollback did not continue to disable %s: %v", otherUnit, runner.calls)
+			}
+			if _, statErr := os.Lstat(otherPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("rollback left other managed unit %s behind: %v", otherPath, statErr)
+			}
+		})
+	}
+}

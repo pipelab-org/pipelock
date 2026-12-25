@@ -2561,23 +2561,32 @@ func stepEnableSystemUnit() step {
 			preStateKnown = true
 			env.installServiceWasActive = wasActive
 			env.installServiceStateKnown = true
+			env.pendingServiceRestarted = false
 			pending, err := pendingServiceInstall(env)
 			if err != nil {
 				return false, err
 			}
+			pendingOnlyRestart := pending && !env.serviceConfigChanged && !env.serviceFilesChanged
 			runtimeChanged := pending || env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
 			if wasActive && wasEnabled {
 				if !runtimeChanged {
 					return false, nil
 				}
-				return true, runOrErr(ctx, env, "systemctl", "restart", "pipelock")
+				if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
+					return true, err
+				}
+				env.pendingServiceRestarted = pendingOnlyRestart
+				return true, nil
 			}
 			if wasActive {
 				if err := runOrErr(ctx, env, "systemctl", "enable", "pipelock"); err != nil {
 					return true, err
 				}
 				if runtimeChanged {
-					return true, runOrErr(ctx, env, "systemctl", "restart", "pipelock")
+					if err := runOrErr(ctx, env, "systemctl", "restart", "pipelock"); err != nil {
+						return true, err
+					}
+					env.pendingServiceRestarted = pendingOnlyRestart
 				}
 				return true, nil
 			}
@@ -2764,7 +2773,7 @@ func stepExportPipelockCA() step {
 			return changed, nil
 		},
 		undo: func(_ context.Context, env *installEnv) error {
-			if !wrote {
+			if !wrote || env.pendingServiceRestarted {
 				return nil
 			}
 			return restoreBackup(env, env.caExportPath)
@@ -2804,6 +2813,9 @@ func stepWriteCombinedCABundle() step {
 			return true, nil
 		},
 		undo: func(_ context.Context, env *installEnv) error {
+			if env.pendingServiceRestarted {
+				return nil
+			}
 			return restoreBackup(env, env.caBundlePath)
 		},
 	}

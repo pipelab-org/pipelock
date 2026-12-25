@@ -467,6 +467,13 @@ func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
 	if previous == nil {
 		return removeManagedBrowserCA(ctx, env)
 	}
+	if env.pendingServiceRestarted {
+		// This retry restarted the proxy for a CA or config already written by
+		// an earlier interrupted attempt, so undo leaves the proxy on the new
+		// CA. Keep the updated NSS entry aligned with the running proxy.
+		env.previousBrowserCA = nil
+		return nil
+	}
 	db, recordedFingerprint, err := recordedBrowserCA(env)
 	if err != nil {
 		return err
