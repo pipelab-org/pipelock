@@ -5,8 +5,10 @@ package scanner
 
 import (
 	"context"
+	"encoding/binary"
 	"strings"
 	"testing"
+	"unicode/utf16"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -20,6 +22,14 @@ func wordingOffScanner(t *testing.T) *Scanner {
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)
 	return s
+}
+
+func utf16Body(text string) []byte {
+	body := []byte{0xff, 0xfe}
+	for _, unit := range utf16.Encode([]rune(text)) {
+		body = binary.LittleEndian.AppendUint16(body, unit)
+	}
+	return body
 }
 
 func TestRecoveryAssessmentDoesNotNeedWordingRules(t *testing.T) {
@@ -38,6 +48,8 @@ func TestRecoveryAssessmentDoesNotNeedWordingRules(t *testing.T) {
 		{"body", s.ScanResponseBodyWithSuppress(ctx, []byte("an ordinary sentence"), "", nil), true},
 		{"blank text", s.ScanResponse(ctx, " \n\u200b"), false},
 		{"blank body", s.ScanResponseBodyWithSuppress(ctx, nil, "", nil), false},
+		{"wide text body", s.ScanResponseBodyWithSuppress(ctx, utf16Body("an ordinary sentence"), "", nil), true},
+		{"blank wide body", s.ScanResponseBodyWithSuppress(ctx, utf16Body(strings.Repeat(" \n", 40)), "", nil), false},
 		{"canceled", s.ScanResponse(canceled, "an ordinary sentence"), false},
 		{"hidden marks", s.ScanResponse(ctx, strings.Repeat("a\u0301\u0302\u0303\u0304\u0305\u0306", 40)), false},
 		{"no scan", ResponseScanResult{}, false},

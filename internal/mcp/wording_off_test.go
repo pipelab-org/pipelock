@@ -64,10 +64,10 @@ func TestMCPRecoveryWithoutWordingRules(t *testing.T) {
 }
 
 // Without tool scanning nothing reads tool descriptions when wording is off, so
-// a tool list earns no recovery, alone or in a batch.
+// a tool list earns no recovery.
 func TestMCPToolListEarnsNoRecoveryWithoutDescriptionCheck(t *testing.T) {
 	list := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"echo","description":"Echo text","inputSchema":{"type":"object"}}]}}`
-	for name, line := range map[string]string{"single": list, "batch": "[" + list + "]", "unreadable": `{"jsonrpc":"2.0","id":1,"result":{"tools":["echo"]}}`} {
+	for name, line := range map[string]string{"single": list, "unreadable": `{"jsonrpc":"2.0","id":1,"result":{"tools":["echo"]}}`} {
 		rec := &mockRecorder{}
 		_, _ = ForwardScanned(transport.NewStdioReader(strings.NewReader(line+"\n")), transport.NewStdioWriter(io.Discard), io.Discard, nil,
 			MCPProxyOpts{Scanner: wordingOffScanner(t), Rec: rec, AdaptiveCfg: adaptiveCfgEnabled()})

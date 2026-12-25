@@ -4,10 +4,6 @@
 package mcp
 
 import (
-	"bytes"
-	"encoding/json"
-	"slices"
-
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -34,14 +30,4 @@ func toolsListRecoveryAssessment(envelope scanner.InjectionAssessment, result to
 		return scanner.InjectionAssessment{Checker: merged.Checker, Status: scanner.AssessmentNotAssessed}
 	}
 	return merged
-}
-
-// carriesToolsList reports whether line is a tools/list response, or a batch
-// holding one.
-func carriesToolsList(line []byte) bool {
-	if !bytes.HasPrefix(bytes.TrimSpace(line), []byte("[")) {
-		return isToolsListResponse(line)
-	}
-	var batch []json.RawMessage
-	return json.Unmarshal(line, &batch) == nil && slices.ContainsFunc(batch, func(item json.RawMessage) bool { return isToolsListResponse(item) })
 }
