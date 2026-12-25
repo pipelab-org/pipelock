@@ -152,6 +152,34 @@ func TestExplainEvent_BodySecretReasonShownOnlyForKnownPatterns(t *testing.T) {
 	}
 }
 
+// A body refusal can name a warning-only match or a failed scan after the
+// secret. The summary names only the secret, and the rest stays untrusted text.
+func TestExplainEvent_BodySecretReasonWithNotes(t *testing.T) {
+	const secret = "request body contains secret: AWS Access ID"
+	const failed = "; request body scan failed: compressed content exceeds the inspection limit"
+	for _, tt := range []struct{ logged, want string }{
+		{secret + "; warning only: Stripe Key", secret + "; warning only: Stripe Key"},
+		{secret + failed, secret + failed},
+		{secret + "; warning only: Stripe Key" + failed, secret + "; warning only: Stripe Key" + failed},
+		{secret + "; warning only: secret: hunter2", secret + "; [redacted]"},
+		{secret + "; warning only: Stripe Key; secret: hunter2", secret + "; warning only: Stripe Key; [redacted]"},
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, tt.logged)
+		log := writeAuditLines(t, line)
+		out, err := runExplainCmd(t, "event", "r", "--log", log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "Why:     "+tt.want+"\n") || strings.Contains(out, "hunter2") {
+			t.Errorf("reason %q: want %q in\n%s", tt.logged, tt.want, out)
+		}
+		got := recentJSON(t, "--log", log).Events
+		if len(got) != 1 || !strings.HasSuffix(got[0].Summary, "looks like it contains a secret: AWS Access ID") {
+			t.Errorf("reason %q: summary = %+v", tt.logged, got)
+		}
+	}
+}
+
 func TestExplainEventRecent_EmptyIsNotHealthy(t *testing.T) {
 	out, err := runExplainCmd(t, "event", "--log", writeAuditLines(t, `{"event":"startup"}`))
 	if err != nil {

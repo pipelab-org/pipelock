@@ -234,7 +234,7 @@ func explainEventSecretName(report explainEventReport) string {
 	if report.PatternName != "" {
 		return report.PatternName
 	}
-	if names, ok := strings.CutPrefix(report.Reason, explainEventBodySecretPrefix); ok {
+	if names, _, ok := explainEventBodySecret(report.Reason); ok {
 		return names
 	}
 	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
