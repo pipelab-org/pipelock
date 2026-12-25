@@ -8,6 +8,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"encoding/hex"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"slices"
@@ -59,8 +60,16 @@ func writeDefaultLegacyRun(t *testing.T, dir string, key ed25519.PrivateKey) {
 }
 
 func TestVerifyReceiptDefaultGroupDirectoryAndMixedLegacy(t *testing.T) {
-	for _, whole := range []bool{false, true} {
-		t.Run(map[bool]string{false: "chain", true: "whole-recorder"}[whole], func(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		whole, epochs bool
+	}{
+		{name: "chain"},
+		{name: "whole-recorder", whole: true},
+		{name: "chain across epochs", epochs: true},
+		{name: "whole-recorder across epochs", whole: true, epochs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			pub, key, err := ed25519.GenerateKey(rand.Reader)
 			if err != nil {
 				t.Fatal(err)
@@ -83,8 +92,13 @@ func TestVerifyReceiptDefaultGroupDirectoryAndMixedLegacy(t *testing.T) {
 			writeDefaultLegacyRun(t, dir, key)
 
 			args := []string{"--chain", dir, "--key", hex.EncodeToString(pub)}
-			if whole {
+			if tc.whole {
 				args = append(args, "--whole-recorder")
+			}
+			epoch := filepath.Join(dir, recorder.EpochsDirName, "000001")
+			if tc.epochs {
+				writeDefaultLegacyRun(t, epoch, key)
+				args = append(args, "--json")
 			}
 			cmd := VerifyReceiptCmd()
 			var out bytes.Buffer
@@ -94,10 +108,24 @@ func TestVerifyReceiptDefaultGroupDirectoryAndMixedLegacy(t *testing.T) {
 			if err := cmd.Execute(); err != nil {
 				t.Fatalf("default directory verification: %v\n%s", err, out.String())
 			}
+			if tc.epochs {
+				var report struct {
+					Valid  bool             `json:"valid"`
+					Chains []chainCLIReport `json:"chains"`
+				}
+				if err := json.Unmarshal(out.Bytes(), &report); err != nil {
+					t.Fatal(err)
+				}
+				if !report.Valid || len(report.Chains) != 3 || report.Chains[0].Scope != "receipt_group" ||
+					!strings.Contains(report.Chains[2].Path, epoch) {
+					t.Fatalf("want signed group and both legacy sessions, got %s", out.String())
+				}
+				return
+			}
 			if !strings.Contains(out.String(), "GROUP_VALID") || !strings.Contains(out.String(), "(session proxy)") {
 				t.Fatalf("group or legacy result missing: %s", out.String())
 			}
-			if !whole {
+			if !tc.whole {
 				assertMixedGroupLabel(t, dir, hex.EncodeToString(pub), out.String(), "pass")
 			}
 		})

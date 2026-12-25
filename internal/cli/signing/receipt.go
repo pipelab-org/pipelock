@@ -235,6 +235,9 @@ Examples:
 				resolvedLocation = &resolvedLocations[0]
 				chainDir = resolvedLocation.Dir
 			}
+			if len(resolvedLocations) > 1 && (groupID != "" || cleanReport != "" || cmd.Flags().Changed("session") || expectHead != "" || expectedSeq != nil) {
+				return configError(errors.New("multiple epoch locations present; pass --location to select one epoch for --session, --group, --clean-report, or endpoint pins"))
+			}
 			if groupID != "" {
 				if resolvedLocation == nil || len(args) != 0 || cmd.Flags().Changed("session") || cleanReport != "" || fleetReport || wholeRecorder || len(endorsementPaths) > 0 || allowUnpinned || expectHead != "" || expectedSeq != nil {
 					return configError(errors.New("--group requires --chain DIR and pinned --key, without session, file, or other report modes"))
@@ -323,69 +326,23 @@ Examples:
 				}
 				return outputResult(out, verifyFleetReportWithOptions(out, args[0], trustedKeys, allowUnpinned, allowPrefix))
 			}
-			if len(resolvedLocations) > 1 {
-				if groupID != "" || cleanReport != "" || cmd.Flags().Changed("session") || expectHead != "" || expectedSeq != nil {
-					return configError(errors.New("multiple epoch locations present; pass --location to select one epoch for --session, --group, --clean-report, or endpoint pins"))
-				}
-				var firstErr error
+			if resolvedLocation != nil && cleanReport == "" {
+				explicit := cmd.Flags().Changed("session")
+				var result error
 				for _, loc := range resolvedLocations {
-					locOpts := verifyOpts
-					locOpts.RequireSeal = requireSeal
-					var locErr error
-					if wholeRecorder {
-						locErr = verifyWholeRecorderDir(out, loc, sessionID, false, trustedKeys, locOpts)
-					} else {
-						locErr = verifyChainDirWithContinuity(out, loc, sessionID, false, trustedKeys, locOpts)
-					}
-					if locErr != nil && firstErr == nil {
+					locErr := verifyReceiptLocation(out, loc, trustedKeys, verifyOpts, explicit, wholeRecorder)
+					if locErr != nil && len(resolvedLocations) > 1 {
 						label := loc.ID
 						if label == "" {
 							label = "."
 						}
-						firstErr = fmt.Errorf("epoch location %s: %w", label, locErr)
+						locErr = fmt.Errorf("epoch location %s: %w", label, locErr)
 					}
+					result = preferChainError(result, locErr)
 				}
-				return outputResult(out, firstErr)
-			}
-			if resolvedLocation != nil && cleanReport == "" {
-				sessionBase := sessionID
-				if base, ok := receipt.RunSessionBase(sessionBase); ok {
-					sessionBase = base
-				}
-				var matchingGroup bool
-				groupSummary, groupErr := receipt.VerifyReceiptGroups(resolvedLocation.Dir, trustedKeys, func(result receipt.ReceiptGroupResult) error {
-					if result.BaseSession == sessionBase {
-						reports = append(reports, newChainCLIReport(chainCLIReport{Path: result.GroupID, Valid: result.Verdict == receipt.GroupValid, RootHash: result.CloseManifestSHA}, trustedKeys, "receipt_group", []string{"receipt_group_close"}))
-						matchingGroup = true
-					}
-					_, writeErr := fmt.Fprintf(out, "%s %s: %d shards; open=%s close=%s\n", result.Verdict, result.GroupID, result.ShardCount, result.OpenManifestSHA, result.CloseManifestSHA)
-					return writeErr
-				})
-				if out.err != nil {
-					return out.err
-				}
-				if groupErr != nil {
-					verdict := receipt.GroupInvalid
-					if recorder.IsEvidenceUnavailable(groupErr) {
-						verdict = receipt.GroupIncomplete
-					}
-					_, _ = fmt.Fprintf(out, "%s inventory: %v\n", verdict, groupErr)
-					return evidenceReadError(fmt.Errorf("receipt group inventory failed: %w", groupErr))
-				}
-				if groupSummary.Incomplete > 0 || groupSummary.Invalid > 0 {
-					return evidenceReadError(fmt.Errorf("receipt group verification failed: %d incomplete and %d invalid group result(s)", groupSummary.Incomplete, groupSummary.Invalid))
-				}
-				verifyOpts.ExcludeReceiptGroups = groupSummary.Groups > 0
-				verifyOpts.ReceiptGroupForBase = matchingGroup
+				return outputResult(out, result)
 			}
 			if resolvedLocation != nil {
-				if cleanReport == "" {
-					if wholeRecorder {
-						verifyOpts.RequireSeal = requireSeal
-						return outputResult(out, verifyWholeRecorderDir(out, *resolvedLocation, sessionID, cmd.Flags().Changed("session"), trustedKeys, verifyOpts))
-					}
-					return outputResult(out, verifyChainDirWithContinuity(out, *resolvedLocation, sessionID, cmd.Flags().Changed("session"), trustedKeys, verifyOpts))
-				}
 				if !cmd.Flags().Changed("session") {
 					sessionID, err = resolveOneReceiptSession(*resolvedLocation, sessionID)
 					if err != nil {
@@ -578,6 +535,43 @@ func resolveOneReceiptSession(location recorder.EvidenceLocation, base string) (
 	default:
 		return "", fmt.Errorf("base %q has %d receipt chains; pass --session with a run session for this single-chain output", base, len(sessions))
 	}
+}
+
+func verifyReceiptLocation(out *firstOutputErrWriter, location recorder.EvidenceLocation, trustedKeys []string, verifyOpts verifyReceiptOptions, explicit, wholeRecorder bool) error {
+	sessionID := verifyOpts.SessionID
+	sessionBase := sessionID
+	if base, ok := receipt.RunSessionBase(sessionBase); ok {
+		sessionBase = base
+	}
+	var matchingGroup bool
+	groupSummary, groupErr := receipt.VerifyReceiptGroups(location.Dir, trustedKeys, func(result receipt.ReceiptGroupResult) error {
+		if result.BaseSession == sessionBase {
+			collectChainReport(verifyOpts, newChainCLIReport(chainCLIReport{Path: result.GroupID, Valid: result.Verdict == receipt.GroupValid, RootHash: result.CloseManifestSHA}, trustedKeys, "receipt_group", []string{"receipt_group_close"}))
+			matchingGroup = true
+		}
+		_, writeErr := fmt.Fprintf(out, "%s %s: %d shards; open=%s close=%s\n", result.Verdict, result.GroupID, result.ShardCount, result.OpenManifestSHA, result.CloseManifestSHA)
+		return writeErr
+	})
+	if out.err != nil {
+		return out.err
+	}
+	if groupErr != nil {
+		verdict := receipt.GroupInvalid
+		if recorder.IsEvidenceUnavailable(groupErr) {
+			verdict = receipt.GroupIncomplete
+		}
+		_, _ = fmt.Fprintf(out, "%s inventory: %v\n", verdict, groupErr)
+		return evidenceReadError(fmt.Errorf("receipt group inventory failed: %w", groupErr))
+	}
+	if groupSummary.Incomplete > 0 || groupSummary.Invalid > 0 {
+		return evidenceReadError(fmt.Errorf("receipt group verification failed: %d incomplete and %d invalid group result(s)", groupSummary.Incomplete, groupSummary.Invalid))
+	}
+	verifyOpts.ExcludeReceiptGroups = groupSummary.Groups > 0
+	verifyOpts.ReceiptGroupForBase = matchingGroup
+	if wholeRecorder {
+		return verifyWholeRecorderDir(out, location, sessionID, explicit, trustedKeys, verifyOpts)
+	}
+	return verifyChainDirWithContinuity(out, location, sessionID, explicit, trustedKeys, verifyOpts)
 }
 
 func verifyWholeRecorderDir(out io.Writer, location recorder.EvidenceLocation, sessionID string, explicit bool, trustedKeys []string, opts verifyReceiptOptions) error {
