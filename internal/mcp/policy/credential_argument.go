@@ -60,6 +60,37 @@ type credentialArgumentValues struct {
 // A template name does not establish safe contents.
 var credentialTransferClient = regexp.MustCompile(`(?i)(?:^|[\s;|&()<>\x60\x22\x27/=])(?:scp|sftp|rsync|rclone|nc|ncat|netcat|socat|ftp|lftp|tftp|ssh|telnet|curl|wget|gsutil|s3cmd|(?:aws(?:\s+[^\s;|&]+)*?\s+s3(?:api)?|gcloud(?:\s+[^\s;|&]+)*?\s+storage|az(?:\s+[^\s;|&]+)*?\s+storage|gh(?:\s+[^\s;|&]+)*?\s+gist|(?:kubectl|docker|podman)(?:\s+[^\s;|&]+)*?\s+cp))(?:$|[\s;|&()<>\x60\x22\x27])`)
 
+// splitTransferClient finds a client submitted apart from its subcommand.
+var splitTransferClient = regexp.MustCompile(`(?i)(?:^|/)(aws|gcloud|az|gh|kubectl|docker|podman)$`)
+
+// namesTransferClient reports whether the call runs a recognized client. JSON
+// fields arrive in key order, which can put a command after its own arguments,
+// so a client sent as a separate value is also read in front of the others.
+func namesTransferClient(views []argView, args []string) bool {
+	if slices.ContainsFunc(views, func(view argView) bool {
+		return credentialTransferClient.MatchString(view.joined)
+	}) {
+		return true
+	}
+	if len(args) < 2 {
+		return false
+	}
+	joined := strings.Join(args, " ")
+	tried := make(map[string]bool)
+	for _, arg := range args {
+		match := splitTransferClient.FindStringSubmatch(arg)
+		if match == nil {
+			continue
+		}
+		client := strings.ToLower(match[1])
+		if !tried[client] && credentialTransferClient.MatchString(client+" "+joined) {
+			return true
+		}
+		tried[client] = true
+	}
+	return false
+}
+
 // matchCredentialArguments applies the shipped exceptions before building the
 // matching views. For one value, aliases are evaluated independently so they
 // cannot create a second argument for the public-key exception.
@@ -95,9 +126,7 @@ func (pc *Config) matchCredentialArguments(rule *CompiledRule, values credential
 			return false, false, false
 		}
 	}
-	maskFilenames := pathValues || !slices.ContainsFunc(values.views, func(view argView) bool {
-		return credentialTransferClient.MatchString(view.joined)
-	})
+	maskFilenames := pathValues || !namesTransferClient(values.views, args) && !pc.hasUnreadTemplateOperand(args)
 	// A JSON key is not an alias of the value, but it is text the tool may act
 	// on. Any key that names a protected path on its own keeps the block, so the
 	// exception can only narrow what the value alone would match.
@@ -177,10 +206,15 @@ func forEachDotenvToken(value string, pathValue bool, visit func(start, end int,
 		after := value[end:]
 		prev, _ := utf8.DecodeLastRuneInString(before)
 		next, _ := utf8.DecodeRuneInString(after)
-		if token[0] == '.' {
+		if token[0] == '.' && pathValue {
+			// A pathname is one name, so the template must be all of its base.
+			if start > 0 && value[start-1] != '/' && value[start-1] != '\\' || after != "" {
+				continue
+			}
+		} else if token[0] == '.' {
 			tail := strings.TrimLeft(after, "'\"")
 			tailStart, _ := utf8.DecodeRuneInString(tail)
-			if before != "" && !dotenvTemplateStart(prev, pathValue) ||
+			if before != "" && !dotenvTemplateStart(prev) ||
 				tail != "" && !dotenvDelimiter(tailStart) {
 				continue
 			}
@@ -209,18 +243,9 @@ func forEachDotenvToken(value string, pathValue bool, visit func(start, end int,
 
 // dotenvTemplateStart reports whether a template filename can begin after r.
 // Shell text joins an escaped dot or a closed substitution to the word before
-// it, so neither starts a name there. In a pathname a backslash can be a
-// directory separator.
-func dotenvTemplateStart(r rune, pathValue bool) bool {
-	switch r {
-	case '/', '=':
-		return true
-	case '\\':
-		return pathValue
-	case ')':
-		return false
-	}
-	return dotenvDelimiter(r)
+// it, so neither starts a name there.
+func dotenvTemplateStart(r rune) bool {
+	return r == '/' || r == '=' || r != ')' && dotenvDelimiter(r)
 }
 
 func dotenvDelimiter(r rune) bool {
@@ -230,6 +255,35 @@ func dotenvDelimiter(r rune) bool {
 func dotenvIdentifierRune(r rune) bool {
 	return unicode.IsLetter(r) || unicode.IsDigit(r) || r == '_' || r == '-'
 }
+
+// hasUnreadTemplateOperand reports a template name whose full path may not have
+// been resolved. When the shell reader rejects a command, a quote or an escaped
+// blank before the name can hide the start of its path. The template exception
+// needs that identity check, so the ordinary match applies instead.
+func (pc *Config) hasUnreadTemplateOperand(args []string) bool {
+	if pc.localPaths == nil {
+		return false
+	}
+	for _, arg := range args {
+		mark := hiddenPathStart.FindStringIndex(arg)
+		if mark == nil || !strings.Contains(arg[mark[1]:], ".env.") {
+			continue
+		}
+		if _, ok := shellProofWords(arg); ok {
+			continue
+		}
+		unread := false
+		forEachDotenvToken(arg, false, func(start, _ int, token string) {
+			unread = unread || token[0] == '.' && start >= mark[1]
+		})
+		if unread {
+			return true
+		}
+	}
+	return false
+}
+
+var hiddenPathStart = regexp.MustCompile(`['"]|\\[ \t]`)
 
 // Resolve distinct literal operands together so they share the local identity
 // lookup and its protected-directory indexes for this call.
@@ -272,6 +326,11 @@ func (pc *Config) credentialShellAliases(args []string, pathValues bool) []strin
 			// search. A path reader could mistake its escapes for separators.
 			if token[0] == '.' || !strings.ContainsRune(arg[start:end], '\\') {
 				add(arg[start:end])
+			}
+			// A nested command can quote a path that contains spaces.
+			from := max(0, start-localPathMaxLen)
+			if quote := strings.LastIndexAny(arg[from:start], "'\""); token[0] == '.' && quote >= 0 {
+				add(arg[from+quote+1 : end])
 			}
 		})
 		// Keep whole literal words as well, including quoted paths with spaces.

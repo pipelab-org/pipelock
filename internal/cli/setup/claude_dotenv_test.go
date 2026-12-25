@@ -170,6 +170,8 @@ func TestDotenvCredentialPolicySurfaces(t *testing.T) {
 		{"path resembling a substitution", bash, map[string]any{"command": "cat 's/process.env.PORT/config.port/'"}, true},
 		{"quoted template suffix", bash, map[string]any{"command": "cat .env.example'.local'"}, true},
 		{"quoted template prefix", bash, map[string]any{"command": "cat prod'.env.example'"}, true},
+		{"path with words after the template", read, map[string]any{field: ".env.example backup"}, true},
+		{"path with words before the template", read, map[string]any{field: "x .env.example"}, true},
 		{"escaped template prefix", bash, map[string]any{"command": `cat prod\.env.example`}, true},
 		{"substituted template prefix", bash, map[string]any{"command": "cat $(echo prod).env.example"}, true},
 		{"template in backticks", bash, map[string]any{"command": "git commit -m 'update `.env.example`'"}, false},
