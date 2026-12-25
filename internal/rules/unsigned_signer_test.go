@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestVerifyIntegrity_UnsignedSignerIdentityRejected(t *testing.T) {
@@ -101,7 +102,7 @@ func TestMergeIntoConfig_UnsignedSignerPreservesCompiledFallback(t *testing.T) {
 
 	for _, name := range []string{StandardBundleName, "pipelock-community"} {
 		t.Run(name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Rules.RulesDir = t.TempDir()
 			beforeDLP := append([]config.DLPPattern(nil), cfg.DLP.Patterns...)
 			beforeResponse := append([]config.ResponseScanPattern(nil), cfg.ResponseScanning.Patterns...)

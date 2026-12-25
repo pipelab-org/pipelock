@@ -33,6 +33,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
@@ -147,7 +148,7 @@ func setupForwardProxyWithInstance(t *testing.T, cfgMod func(*config.Config)) (s
 func setupForwardProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config)) (string, *Proxy, func()) {
 	t.Helper()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil
@@ -5040,7 +5041,7 @@ func setupForwardProxyWithTLSLoggerInstance(t *testing.T, logger *audit.Logger, 
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil

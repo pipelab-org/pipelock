@@ -13,6 +13,7 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func benchConfig() *config.Config {
@@ -25,7 +26,7 @@ func benchConfig() *config.Config {
 }
 
 func benchResponseConfig() *config.Config {
-	cfg := benchConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(benchConfig())
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = "warn"
 	return cfg

@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // One character glued to a boundary-anchored credential must be a finding.
@@ -151,7 +151,7 @@ func gluedAnthropicKey() string {
 
 func gluedBoundaryScanner(t *testing.T) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	cfg.FetchProxy.Monitoring.EntropyThreshold = 0

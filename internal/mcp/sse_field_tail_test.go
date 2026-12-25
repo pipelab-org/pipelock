@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -77,7 +78,7 @@ func wordDeltas(s string) []string {
 
 func defaultStreamScanner(t *testing.T) (*scanner.Scanner, *config.Config) {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	return scanner.MustNew(cfg), cfg
 }
