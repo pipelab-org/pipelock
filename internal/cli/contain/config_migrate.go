@@ -1270,12 +1270,12 @@ func isDirectoryNotEmpty(err error) bool {
 }
 
 func backupAndWriteIfChanged(env *installEnv, path string, contents []byte, mode os.FileMode) (bool, error) {
-	artifact, err := writeConfigArtifact(env, path, contents, mode)
+	artifact, err := writeConfigArtifact(env, path, contents, mode, backupAndWriteTracked)
 	return err == nil && !artifact.unchanged, err
 }
 
 func (ctx *configMigrationContext) writeArtifact(path string, contents []byte, mode os.FileMode) error {
-	artifact, err := writeConfigArtifact(ctx.env, path, contents, mode)
+	artifact, err := writeConfigArtifact(ctx.env, path, contents, mode, writeServiceInstallInput)
 	if err != nil {
 		return err
 	}
@@ -1283,7 +1283,7 @@ func (ctx *configMigrationContext) writeArtifact(path string, contents []byte, m
 	return nil
 }
 
-func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.FileMode) (migratedConfigArtifact, error) {
+func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.FileMode, write func(*installEnv, string, []byte, os.FileMode) (bool, error)) (migratedConfigArtifact, error) {
 	clean := filepath.Clean(path)
 	artifact := migratedConfigArtifact{path: clean}
 	if info, err := env.lstat(clean); err == nil {
@@ -1307,7 +1307,7 @@ func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return artifact, fmt.Errorf("read existing %s: %w", clean, err)
 	}
-	backedUp, err := backupAndWriteTracked(env, clean, contents, mode)
+	backedUp, err := write(env, clean, contents, mode)
 	artifact.created = !backedUp
 	return artifact, err
 }

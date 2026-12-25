@@ -582,8 +582,8 @@ func actionRemoveSystemUnit() step {
 	}
 }
 
-// actionDisablePipelockService disables + stops the system service if
-// present. Missing service is fine.
+// actionDisablePipelockService disables and stops the system service if
+// present, then clears any pending install. Missing service is fine.
 func actionDisablePipelockService() step {
 	return step{
 		name: "disable-pipelock-service",
@@ -592,7 +592,7 @@ func actionDisablePipelockService() step {
 			if err := runSystemctlCleanupUnit(ctx, env, "disable", "--now", "pipelock"); err != nil {
 				return fmt.Errorf("disable pipelock service: %w", err)
 			}
-			return nil
+			return clearPendingServiceInstall(env)
 		},
 	}
 }

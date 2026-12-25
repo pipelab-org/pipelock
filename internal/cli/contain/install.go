@@ -147,7 +147,6 @@ func runInstall(ctx context.Context, env *installEnv, opts installOpts) error {
 	env.serviceBinaryChanged = false
 	env.serviceConfigChanged = false
 	env.serviceFilesChanged = false
-	env.serviceFiles = nil
 	env.serviceUnitChanged = false
 	env.installServiceWasActive = false
 	env.installServiceStateKnown = false
@@ -687,7 +686,7 @@ func stepWaitPipelockReady() step {
 			if status != statusPass {
 				return false, fmt.Errorf("installed proxy doorway failed readiness: %s", detail)
 			}
-			return false, nil
+			return false, clearPendingServiceInstall(env)
 		},
 	}
 }
@@ -1695,12 +1694,6 @@ func stepStagePipelockConfig(opts installOpts) step {
 			env.serviceReadOnlyPaths = paths
 			// Only a file whose content changed needs a restart.
 			env.serviceFilesChanged = slices.ContainsFunc(migrated, func(a migratedConfigArtifact) bool { return !a.dir && !a.unchanged })
-			env.serviceFiles = nil
-			for _, artifact := range migrated {
-				if !artifact.dir {
-					env.serviceFiles = append(env.serviceFiles, artifact.path)
-				}
-			}
 			staged = true
 			// Report the mutation even when nothing was migrated. Staging
 			// writes a file, and a step that reports no mutation is left off
@@ -1836,7 +1829,7 @@ func stepPromotePipelockConfig(opts installOpts) step {
 					"  WARN: --config %s differs from existing %s; overwriting (prior content saved to %s.bak)\n",
 					opts.configSource, dst, dst)
 			}
-			if err := backupAndWrite(env, dst, data, modeConfigSecret); err != nil {
+			if _, err := writeServiceInstallInput(env, dst, data, modeConfigSecret); err != nil {
 				return false, err
 			}
 			configWritten = true
@@ -2202,7 +2195,7 @@ func stepInstallPipelockBinary() step {
 			if err := quiesceManagedNamespaceRuntimeUnits(ctx, env, managedUnits, managedStates); err != nil {
 				return true, err
 			}
-			if err := backupAndWrite(env, env.pipelockTarget, data, modeWrapperExec); err != nil {
+			if _, err := writeServiceInstallInput(env, env.pipelockTarget, data, modeWrapperExec); err != nil {
 				return true, err
 			}
 			binaryWritten = true
@@ -2354,7 +2347,7 @@ func stepWriteSystemUnit() step {
 			if existing, err := env.readFile(env.systemUnitPath); err == nil && string(existing) == body {
 				return false, nil
 			}
-			if err := backupAndWrite(env, env.systemUnitPath, []byte(body), modeUnitFile); err != nil {
+			if _, err := writeServiceInstallInput(env, env.systemUnitPath, []byte(body), modeUnitFile); err != nil {
 				return false, err
 			}
 			env.serviceUnitChanged = true
@@ -2548,19 +2541,31 @@ func stepEnableSystemUnit() step {
 			}); err != nil {
 				return false, err
 			}
-			activeOut, _, _ := env.runCmd(ctx, "systemctl", "is-active", "pipelock")
+			activeOut, code, err := env.runCmd(ctx, "systemctl", "show", "--property=ActiveState", "--value", "pipelock")
+			if err != nil {
+				return false, fmt.Errorf("read pipelock service active state: %w", err)
+			}
+			if code != 0 {
+				return false, fmt.Errorf("read pipelock service active state: systemctl exited %d: %s", code, oneLine(activeOut))
+			}
+			switch strings.TrimSpace(activeOut) {
+			case systemctlActive, "reloading", "refreshing":
+				wasActive = true
+			case systemctlInactive, "failed":
+				wasActive = false
+			default:
+				return false, fmt.Errorf("pipelock service active state %q is unresolved; retry install once systemd reports a stable state", oneLine(activeOut))
+			}
 			enabledOut, _, _ := env.runCmd(ctx, "systemctl", "is-enabled", "pipelock")
-			wasActive = strings.TrimSpace(activeOut) == systemctlActive
 			wasEnabled = strings.TrimSpace(enabledOut) == systemctlEnabled
 			preStateKnown = true
 			env.installServiceWasActive = wasActive
 			env.installServiceStateKnown = true
-			runtimeChanged := env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
-			if wasActive && !runtimeChanged {
-				// An install killed before its restart left new files behind
-				// that this attempt found already in place.
-				runtimeChanged = serviceStartedBeforeItsFiles(ctx, env)
+			pending, err := pendingServiceInstall(env)
+			if err != nil {
+				return false, err
 			}
+			runtimeChanged := pending || env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged
 			if wasActive && wasEnabled {
 				if !runtimeChanged {
 					return false, nil
@@ -2608,34 +2613,63 @@ func stepEnableSystemUnit() step {
 	}
 }
 
-// serviceStartedBeforeItsFiles reports whether the binary, the unit, the CA or
-// another file the config names was written after the running proxy started. An
-// unknown start time or file time counts as yes: a needless restart is safer
-// than a proxy that signs with a CA the browser no longer trusts. The config
-// itself is left out because the proxy reloads it when it changes.
-func serviceStartedBeforeItsFiles(ctx context.Context, env *installEnv) bool {
-	// systemctl prints the time in its own time zone, as an abbreviation that
-	// cannot be parsed reliably, so ask for UTC.
-	out, code, err := env.runCmd(ctx, "env", "TZ=UTC", "systemctl", "show", "--property=ExecMainStartTimestamp", "--value", "pipelock")
-	if err != nil || code != 0 {
-		return true
+const pendingServiceInstallRecord = "Pipelock contain install: proxy runtime update pending\n"
+
+func pendingServiceInstallPath(env *installEnv) string {
+	// The system unit's directory is outside the writable trees of the proxy
+	// and the contained agent.
+	return env.systemUnitPath + ".install-pending"
+}
+
+func pendingServiceInstall(env *installEnv) (bool, error) {
+	path := pendingServiceInstallPath(env)
+	if err := ensureSafeDirectory(env, filepath.Dir(path)); err != nil {
+		return false, fmt.Errorf("inspect pending proxy install %s: %w", path, err)
 	}
-	started, err := time.Parse("Mon 2006-01-02 15:04:05 MST", strings.TrimSpace(out))
+	info, err := env.lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
+	}
 	if err != nil {
-		return true
+		return false, fmt.Errorf("inspect pending proxy install %s: %w", path, err)
 	}
-	files := append([]string{
-		env.pipelockTarget, env.systemUnitPath,
-		filepath.Join(env.configDir, "tls", "ca.pem"), filepath.Join(env.configDir, "tls", "ca-key.pem"),
-	}, env.serviceFiles...)
-	return slices.ContainsFunc(files, func(path string) bool {
-		info, err := env.stat(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return false
+	if !info.Mode().IsRegular() || info.Size() != int64(len(pendingServiceInstallRecord)) {
+		return false, fmt.Errorf("pending proxy install %s has an unrecognized file type or size", path)
+	}
+	body, err := env.readFile(path)
+	if err != nil {
+		return false, fmt.Errorf("read pending proxy install %s: %w", path, err)
+	}
+	if string(body) != pendingServiceInstallRecord {
+		return false, fmt.Errorf("pending proxy install %s has unrecognized contents", path)
+	}
+	return true, nil
+}
+
+func writeServiceInstallInput(env *installEnv, path string, data []byte, mode os.FileMode) (bool, error) {
+	// Persist the restart requirement before changing any startup input. A
+	// killed installer can leave identical inputs for the next attempt.
+	pending, err := pendingServiceInstall(env)
+	if err != nil {
+		return false, err
+	}
+	if !pending {
+		if err := env.writeFile(pendingServiceInstallPath(env), []byte(pendingServiceInstallRecord), modeConfigSecret); err != nil {
+			return false, fmt.Errorf("record pending proxy install: %w", err)
 		}
-		// systemd reports whole seconds.
-		return err != nil || info.ModTime().Truncate(time.Second).After(started)
-	})
+	}
+	return backupAndWriteTracked(env, path, data, mode)
+}
+
+func clearPendingServiceInstall(env *installEnv) error {
+	pending, err := pendingServiceInstall(env)
+	if err != nil || !pending {
+		return err
+	}
+	if err := env.removeFile(pendingServiceInstallPath(env)); err != nil {
+		return fmt.Errorf("clear pending proxy install: %w", err)
+	}
+	return nil
 }
 
 func validateProspectivePipelockConfig(ctx context.Context, env *installEnv) error {
