@@ -974,7 +974,7 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 		for _, loc := range schemeURLRe.FindAllStringIndex(word, -1) {
 			match := word[loc[0]:loc[1]]
 			var over bool
-			match = trimMarkdownCloser(word, loc[0], strings.TrimRight(match, ".,);"))
+			match = strings.TrimRight(match, ".,);")
 			urls, over = addDestination(urls, seen, match)
 			if over {
 				return nil, true
@@ -991,7 +991,6 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 			if i := strings.IndexAny(full, " \t\n"); i >= 0 {
 				full = full[:i]
 			}
-			full = trimMarkdownCloser(word, loc[0], full)
 			host := authorityHost(full)
 			h := scriptTextHost(host)
 			if h != "" && h != authorityHost(match) {

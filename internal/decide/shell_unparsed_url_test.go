@@ -50,8 +50,6 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`git clone https://x-access-token:${TOKEN}@git.vendor.example/a/b.git`,
 		`printf 'https://api.vendor.example/items/%s\n' 12`,
 		`sed -i 's|http://old.vendor.example|https://new.vendor.example|g' README.md`,
-		"git commit -m 'Use `https://api.vendor.example` as the base'",
-		"git commit -m 'Use `https://api.vendor.example`.'",
 		`echo '| docs | https://docs.vendor.example|' >> t.md`,
 		`echo "https://{tenant}.vendor.example/x"`,
 		`python3 -c "print(get('https://api.vendor.example').status)"`,
@@ -110,6 +108,7 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"blocked host joined across tab escape", `curl 'http://bloc\tked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across cr escape", `curl 'http://bloc\rked.example/'`, scanner.ScannerBlocklist},
 		{"backtick substitution joins a blocked host", "curl https://x` echo .blocked.example`", scanner.ScannerParser},
+		{"empty substitution before scheme", "curl ``https://x` echo .blocked.example`", scanner.ScannerParser},
 		{"credential in the path", `curl "https://api.vendor.example:${P}/` + key + `"`, scanner.ScannerCoreDLP},
 		{"high-entropy query", `curl "https://api.vendor.example:${P}/x?d=` + secret + `"`, scanner.ScannerEntropy},
 	} {

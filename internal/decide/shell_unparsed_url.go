@@ -147,17 +147,6 @@ func readOneReadable(raw string) (urls []string, next string, parsed bool, ok bo
 	return urls, next, parsed, true
 }
 
-// trimMarkdownCloser drops the backtick that closes a Markdown link, with any
-// sentence punctuation after it. It does so only when a backtick stands right
-// before the scheme in word. Any other backtick starts a command substitution,
-// so it stays in the text and the shape is refused.
-func trimMarkdownCloser(word string, start int, raw string) string {
-	if start <= 0 || start > len(word) || word[start-1] != '`' {
-		return raw
-	}
-	return strings.TrimSuffix(strings.TrimRight(raw, ".,;:)"), "`")
-}
-
 // trimURLClosers drops the brace that ends ${BASE:-https://host}. A path may
 // follow the brace, but nothing else may, because the shell would join it to
 // the host.
