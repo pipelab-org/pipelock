@@ -1771,7 +1771,7 @@ func rejectResponseKeys(frame MCPFrame, lineNum int, sc *scanner.Scanner, writer
 		verdict := responseKeyErrorVerdict(frame.Raw, frame.KeyValidationErr)
 		return writeUnparseableResponse(unparseableResponseOptions{frame: frame, detail: verdict.Error, lineNum: lineNum, sc: sc, writer: writer, logW: logW, opts: opts})
 	}
-	_, _ = fmt.Fprintf(logW, "pipelock: line %d: invalid or ambiguous JSON before tool processing: %v\n", lineNum, frame.KeyValidationErr)
+	_, _ = fmt.Fprintf(logW, "pipelock: line %d: invalid or ambiguous JSON before tool processing: %s\n", lineNum, messageParseRefusalReason(frame.KeyValidationErr))
 	denialAudit = mcpResponseInspectionBlockAudit("MCP response has ambiguous protocol keys")
 	id := recoverTopLevelJSONRPCID(frame.Raw)
 	reason := "upstream response is not unambiguous JSON"

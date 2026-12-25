@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"crypto/ed25519"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -107,5 +108,17 @@ func TestScanAgentCard_NoTrustedKeysSkipsVerification(t *testing.T) {
 	}
 	if res.SignatureVerified {
 		t.Fatal("verification should not run without trusted keys")
+	}
+}
+
+func TestScanAgentCard_CanonicalizationRefusalOmitsNumber(t *testing.T) {
+	marker := "1e" + "918273"
+	card := []byte(`{"name":"Vendor Agent","extensionNumber":` + marker + `,"signatures":[{"protected":"e30","signature":"AQ"}]}`)
+	res := ScanAgentCard(t.Context(), card, testA2AScanner(t), nil, CardCacheKeyFromRequest(testCardURL, ""), sigScanCfg(make(ed25519.PublicKey, ed25519.PublicKeySize), false))
+	if res.Clean || !res.SignatureFailed || res.Action != config.ActionBlock {
+		t.Fatalf("expected blocked card with failed signature, got %+v", res)
+	}
+	if strings.Contains(res.Reason, marker) {
+		t.Fatalf("refusal repeats number from card (%q)", res.Reason)
 	}
 }

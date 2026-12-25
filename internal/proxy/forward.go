@@ -2104,7 +2104,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// failed closed, never forward the partially-consumed request.
 			if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(bodyResult, buf) {
 				evidence.body(bodyResult, true)
-				p.logger.LogBlocked(actx, scannerLabel, reason)
+				p.logger.LogBlockedDetail(actx, scannerLabel, reason, audit.BlockDetail{BodyBytes: bodyResult.BodyBytes})
 				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 					ActionID:            actionID,
 					Verdict:             config.ActionBlock,
@@ -4121,12 +4121,12 @@ func recordA2AContentEntropyTelemetry(logger *audit.Logger, m *metrics.Metrics, 
 func readForwardBodyForProtocolScan(body io.Reader, contentEncoding string, maxBytes int, trailer http.Header) (wire, inspected []byte, decoded bool, err error) {
 	coding, codingErr := responseencoding.ParseRequestCoding([]string{contentEncoding})
 	if codingErr != nil {
-		return nil, nil, false, fmt.Errorf("request body uses Content-Encoding %q; compressed bodies cannot be scanned", contentEncoding)
+		return nil, nil, false, errors.New(unscannedRequestBodyReason(knownUnsupportedCoding(contentEncoding)))
 	}
 
 	raw, err := io.ReadAll(io.LimitReader(body, int64(maxBytes)+1))
 	if err != nil {
-		return nil, nil, false, fmt.Errorf("error reading request body: %w", err)
+		return nil, nil, false, errors.New(requestBodyReadFailureReason(err))
 	}
 	if len(raw) > maxBytes {
 		return nil, nil, false, fmt.Errorf("request body exceeds max_body_bytes (%d)", maxBytes)
@@ -4139,7 +4139,7 @@ func readForwardBodyForProtocolScan(body io.Reader, contentEncoding string, maxB
 	}
 	decodedBody, decErr := responseencoding.ReadDecoded(coding, raw, maxBytes)
 	if decErr != nil {
-		return nil, nil, false, fmt.Errorf("request body uses Content-Encoding %q; compressed bodies cannot be scanned", contentEncoding)
+		return nil, nil, false, errors.New(unscannedRequestBodyReason(coding))
 	}
 	if len(decodedBody) > maxBytes {
 		return nil, nil, false, fmt.Errorf("request body exceeds max_body_bytes (%d)", maxBytes)
