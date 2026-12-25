@@ -355,10 +355,19 @@ type predecessorCandidate struct {
 }
 
 func priorChainCandidates(dir, base, self string) ([]predecessorCandidate, error) {
-	ix, err := indexRecorderFiles(dir)
+	dirEntries, err := os.ReadDir(filepath.Clean(dir))
 	if err != nil {
-		return nil, fmt.Errorf("listing prior chains: %w", err)
+		return nil, fmt.Errorf("listing prior chains: reading evidence directory: %w", err)
 	}
+	// A run whose link file is already here is claimed for good, so it is left
+	// out before any per-file work. available still decides for the rest.
+	linked := make(map[string]bool)
+	for _, entry := range dirEntries {
+		if session, ok := chainLinkFilePredecessor(entry.Name()); ok {
+			linked[session] = true
+		}
+	}
+	ix := indexRecorderEntries(dir, dirEntries, func(_, session string) bool { return linked[session] })
 	candidates := make([]predecessorCandidate, 0, len(ix))
 	for _, s := range ix.sessions() {
 		if s == self || !isBaseChain(s, base) {
