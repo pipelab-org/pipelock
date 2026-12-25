@@ -121,6 +121,20 @@ acceptance and rejection before live emission. An older reader which does not
 understand the new kind must reject it explicitly. Existing v1 and v2 fixtures
 retain their original meaning and remain verifiable.
 
+A source span in `proxy_decision_with_spans` names the text normalization that
+produced its view in `transform_profile`. `pipelock-transform-v1` is the
+normalization through 3.9. `pipelock-transform-v2` maps look-alike letters after
+removing combining marks and strips the invisible characters Unicode defines.
+The receipt builder always writes the live profile. Published profiles never
+change, so a normalization change adds a new one, with test vectors in
+[`transform-profile`](../../sdk/conformance/testdata/transform-profile/).
+
+Every verifier checks the signature and shape of a span with any
+`pipelock-transform-vN` name. Rebuilding the view from source text
+(`pipelock-verifier receipt --recheck-source`) needs a build that knows the
+profile, and one that doesn't refuses the recheck. The envelope's
+`redaction_ruleset_id` is a separate fixed value.
+
 ### Receipt v3
 
 [Receipt v3](../specs/receipt-v3.md) records each step of a decision as a signed line in a hash-linked stream. In a new evidence directory, Pipelock defaults to ActionReceipt v1 and EvidenceReceipt v2. In Pipelock 3.9.0 and later, opt in with `flight_recorder.receipt_format: v3` and use one receipt chain and one writer per evidence directory.
