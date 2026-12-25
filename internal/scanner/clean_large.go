@@ -1204,7 +1204,10 @@ func (t *largeText) cleanSeedPieces(text string, whole bool) bool {
 		defer t.c.segments.Put(screen)
 	}
 	walkTextDLPSegments(normalize.ForMatching(text), func(piece string, _ int) bool {
-		if len(piece) < seedPieceMinLen || whole && piece == text || t.inertPiece(screen, piece) {
+		if len(piece) < seedPieceMinLen || whole && piece == text {
+			return true
+		}
+		if t.inertPiece(screen, piece) {
 			return t.ctx.Err() == nil
 		}
 		for _, d := range decodeEncodings(piece) {
@@ -1212,7 +1215,7 @@ func (t *largeText) cleanSeedPieces(text string, whole bool) bool {
 		}
 		return clean && t.ctx.Err() == nil
 	})
-	return clean
+	return clean && t.ctx.Err() == nil
 }
 
 // seedPieceMinLen is the shortest base64 text of inertSeedWords words with a
