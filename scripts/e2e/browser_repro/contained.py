@@ -372,7 +372,8 @@ class Runner:
         pid = self.command("proxy-pid", ["systemctl", "show", "--property=MainPID", "--value", "pipelock.service"]).stdout.strip()
         if not pid.isdigit() or pid == "0" or not filecmp.cmp(f"/proc/{pid}/exe", self.args.pipelock, shallow=False):
             raise CheckFailed(f"the running proxy (pid {pid}) is not the binary under test")
-        if left := existing_units(("pipelock-contain-[0-9]*.service",)):
+        # Everything under this name is a session, except the operator's viewer.
+        if left := [unit for unit in existing_units(("pipelock-contain-*.service",)) if "pipelock-contain-viewer" not in unit]:
             raise CheckFailed("a finished contained session is still running: " + ", ".join(left))
 
     def evidence(self, tls_fixture, browser):

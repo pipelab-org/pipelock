@@ -34,7 +34,7 @@ var containedAgentSystemctl = func(ctx context.Context, args ...string) (string,
 	if err == nil && code != 0 {
 		err = fmt.Errorf("systemctl exited %d: %s", code, oneLine(out))
 	}
-	return strings.TrimSpace(string(out)), err
+	return strings.TrimSpace(out), err
 }
 
 // runContainedAgentUntilStopped supervises the tool's service even if its

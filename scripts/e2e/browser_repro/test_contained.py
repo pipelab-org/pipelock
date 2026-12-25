@@ -84,6 +84,21 @@ class GuardTests(unittest.TestCase):
             with answer(*failure), self.assertRaises(subprocess.CalledProcessError):
                 contained.existing_units()
 
+    def test_a_leftover_session_fails_and_the_viewer_does_not(self):
+        runner = object.__new__(contained.Runner)
+        runner.args = SimpleNamespace(pipelock="/test/pipelock")
+        viewer = "pipelock-contain-viewer.service loaded active running Pipelock contained display viewer"
+        for left in ("pipelock-contain-4711-1.service loaded active running tool",
+                     "pipelock-contain-K7QXM2AAAABBBBCCCCDDDDEEEE.service loaded active running tool"):
+            with patch.object(runner, "command", return_value=SimpleNamespace(stdout="42\n")), \
+                    patch("contained.filecmp.cmp", return_value=True), patch("contained.existing_units") as units:
+                units.return_value = [viewer]
+                runner.require_candidate_proxy()
+                self.assertEqual(units.call_args.args, (("pipelock-contain-*.service",),))
+                units.return_value = [viewer, left]
+                with self.assertRaisesRegex(contained.CheckFailed, "still running: pipelock-contain-[4K]"):
+                    runner.require_candidate_proxy()
+
     def test_workspace_collision_never_starts_install_or_cleanup(self):
         with tempfile.TemporaryDirectory() as temporary:
             workspace = Path(temporary) / "workspace"
