@@ -511,11 +511,10 @@ func checkpointOnly(t *testing.T, session string) []byte {
 	return append(raw, '\n')
 }
 
-// A v3 directory needs the v3 verifier. Its findings must not be reported as
-// absent, even beside readable egress runs.
-// MCP records signed egress runs under egress-evidence/recorder while a v3
-// receipt stream holds the flight-recorder directory. Those runs are evidence.
-func TestBuildReadsRunsBesideV3ReceiptStream(t *testing.T) {
+// MCP stores its runs under egress-evidence/recorder while v3 receipts are on.
+// Once the v3 stream is gone from the root, those runs must still be read, not
+// reported as deleted. TestBuildRefusesReceiptV3 covers a root that holds v3.
+func TestBuildReadsNestedRecorderRuns(t *testing.T) {
 	dir, key := t.TempDir(), newKey(t)
 	reg, err := proxy.HTTPProxyEgressRegistry()
 	if err != nil {
@@ -548,6 +547,8 @@ func TestNoteUncheckedDoesNotConfirmAbsence(t *testing.T) {
 	}
 }
 
+// A v3 directory needs the v3 verifier. Its findings must not be reported as
+// absent, even beside readable egress runs.
 func TestBuildRefusesReceiptV3(t *testing.T) {
 	dir, key := t.TempDir(), newKey(t)
 	openRun(t, dir, key).closeRun()
