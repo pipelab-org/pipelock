@@ -91,6 +91,116 @@ func TestCapacityConcurrentAdmissionsLeaveVerifiableClose(t *testing.T) {
 	t.Logf("admitted=%d refused=%d bytes=%d ceiling=%d verified_records=%d", admitted, attempts-admitted, info.Size(), limit, head.RecordCount)
 }
 
+func TestWaivedReservationRacesCapacityStop(t *testing.T) {
+	e, _, _ := newIncrementalRun(t)
+	sibling, _, _ := newIncrementalRun(t)
+	const recordLimit = 1024
+	failure := errors.New("storage unavailable")
+	e.lastErr = failure
+	for range 128 {
+		capacity := NewCapacity(4096)
+		e.capacity, sibling.capacity = capacity, capacity
+		_, err := e.Reserve(1, recordLimit)
+		if !errors.Is(err, ErrUnavailable) || !errors.Is(err, failure) {
+			t.Fatalf("failed reservation = %v", err)
+		}
+		var waived *Lease
+		var waiverErr, stopErr error
+		start := make(chan struct{})
+		var wg sync.WaitGroup
+		wg.Go(func() {
+			<-start
+			waived, waiverErr = WaiveReservation(err)
+		})
+		wg.Go(func() {
+			<-start
+			_, stopErr = sibling.Reserve(100, recordLimit)
+		})
+		close(start)
+		wg.Wait()
+		if !errors.Is(stopErr, ErrCapacity) {
+			t.Fatalf("sibling reservation = %v", stopErr)
+		}
+		if waiverErr != nil {
+			if !errors.Is(waiverErr, ErrCapacity) || waived != nil {
+				t.Fatalf("waiver racing stop = %v, %v", waived, waiverErr)
+			}
+		} else {
+			if waived == nil || !waived.Stopping() {
+				t.Fatal("waiver lost its capacity stop")
+			}
+			child, err := waived.Split(1)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := waived.Reserve(1); !errors.Is(err, ErrCapacity) {
+				t.Fatalf("child after stop = %v", err)
+			}
+			waived.Release()
+			waived.Release()
+			select {
+			case <-capacity.Drained():
+				t.Fatal("drain passed an unsettled split")
+			default:
+			}
+			child.Release()
+			child.Release()
+		}
+		select {
+		case <-capacity.Drained():
+		default:
+			t.Fatal("capacity did not drain")
+		}
+	}
+}
+
+func TestWaivedReservationDoesNotWriteNativeChain(t *testing.T) {
+	e, _, _ := newIncrementalRun(t)
+	sibling, _, _ := newIncrementalRun(t, e.capacity)
+	path := filepath.Join(e.Dir(), "recorders", "pipelock.jsonl")
+	before, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	sequence, head := e.seq, e.prev
+	e.lastErr = errors.New("storage unavailable")
+	activity := Activity{Class: "read", Direction: "in", ID: "example"}
+	recordLimit := ActivityRecordLimit(len(activity.Class), len(activity.ID))
+	_, err = e.Reserve(1, recordLimit)
+	waived, err := WaiveReservation(err)
+	if err != nil || waived == nil {
+		t.Fatalf("waiving reservation = %v, %v", waived, err)
+	}
+	defer waived.Release()
+	if _, err := waived.Reserve(1); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("child reservation on unavailable stream = %v", err)
+	}
+	// The old lease cannot write even if the emitter is otherwise healthy.
+	e.lastErr = nil
+	if _, err := e.PrepareActivity(activity, waived); !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("emission with waived lease = %v", err)
+	}
+	if _, err := sibling.PrepareActivity(activity, waived); !errors.Is(err, ErrInvalidLease) {
+		t.Fatalf("emission with foreign waived lease = %v", err)
+	}
+	after, err := os.ReadFile(filepath.Clean(path))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) || e.seq != sequence || e.prev != head || e.reserved != 0 {
+		t.Error("waived emission changed the stream or its byte budget")
+	}
+	child, err := waived.Reserve(1)
+	if err != nil || child == nil {
+		t.Fatalf("child reservation on available stream = %v, %v", child, err)
+	}
+	child.Release()
+	waived.Release()
+	if _, err := e.PrepareActivity(activity, waived); !errors.Is(err, ErrInvalidLease) {
+		t.Fatalf("emission with released waived lease = %v", err)
+	}
+}
+
 func TestCapacityAccountsForPreparedRecordUntilCanceled(t *testing.T) {
 	e, _, _ := newIncrementalRun(t)
 	activity := Activity{Class: "read", Direction: "in", ID: "example"}
