@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 
@@ -428,6 +429,11 @@ func buildMCPExplainReportWithA2AContext(cfg *config.Config, cfgLabel, serverNam
 				continue
 			}
 			if cfg.BuiltInLanguageRulesRequested() {
+				if slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
+					return strings.EqualFold(p.Name, pattern) && !config.IsShippedLanguageRule(p)
+				}) {
+					report.Notes = append(report.Notes, "a rule you or a bundle added is also named "+pattern+", and it may be the one that matched. That name can't be suppressed: rename your rule, or change its regex.")
+				}
 				report.Notes = append(report.Notes, "core response floor finding "+pattern+" cannot be suppressed through response_scanning. To stop phrase matches from refusing responses, set prompt_injection_detection.action: warn (or enabled: false); otherwise the pattern precision needs a fix in a release.")
 			} else {
 				// The core rules are off, so the match is a configured rule's.

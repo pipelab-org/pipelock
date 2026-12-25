@@ -25,7 +25,7 @@ Unless you opt in, these stop:
 
 These keep running: secret detection on the outgoing traffic Pipelock can read and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. As before, Pipelock can't read an HTTPS request body sent through a `CONNECT` tunnel unless `tls_interception` is on. With no wording rule on, the content of an ordinary web page isn't checked at all: Pipelock doesn't look for secrets in pages it fetches, before or after this change.
 
-Rules you write under `response_scanning.patterns` keep their actions. So do rules from bundles by other publishers. `prompt_injection_detection.enabled: false` turns your rules off as well, including hidden-trap word stripping. In request bodies, WebSocket messages and MCP tool input, it used to turn off the limit on nested encoding too. There the limit now applies whatever this section says, because text encoded that deeply can hide a secret.
+Rules you write under `response_scanning.patterns` keep their actions. So do rules from bundles by other publishers. `prompt_injection_detection.enabled: false` turns your rules off as well, including hidden-trap word stripping. In request bodies, messages a client sends over WebSocket and MCP tool input, it used to turn off the limit on nested encoding too. There the limit now applies whatever this section says, because text encoded that deeply can hide a secret.
 
 ## How to tell if you're affected
 

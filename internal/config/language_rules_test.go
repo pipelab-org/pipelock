@@ -154,6 +154,13 @@ func TestPromptInjectionNotice(t *testing.T) {
 	if got := copied.PromptInjectionNotice(); !strings.Contains(got, "1 more listed there") {
 		t.Errorf("notice with wording off leaves out the skipped copy: %q", got)
 	}
+	copied.PromptInjectionDetection = nil
+	for enabled, want := range map[bool]string{true: "still run", false: "don't run either"} {
+		copied.ResponseScanning.Enabled = enabled
+		if got := copied.PromptInjectionNotice(); !strings.Contains(got, want) {
+			t.Errorf("response scanning %v: notice %q doesn't contain %q", enabled, got, want)
+		}
+	}
 }
 
 func TestPolicyHashSeparatesLanguagePolicies(t *testing.T) {

@@ -287,24 +287,27 @@ func TestExplainMCPResponseCmd_ReportsNormalizedDLPView(t *testing.T) {
 	}
 }
 
-// With the built-in rules off, a match under a core rule's name is a rule
-// someone added, so the advice is to rename it.
+// A core rule's name can't be suppressed, so when a rule someone added shares
+// it, the advice is to rename that rule.
 func TestExplainMCPResponseCmd_RuleSharingACoreName(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(path, []byte("response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: System Override\n      regex: purple elephant\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	cmd := explainMCPResponseCmd()
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetIn(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a purple elephant"}]}}`))
-	cmd.SetArgs([]string{"--config", path})
-	if err := cmd.Execute(); err == nil {
-		t.Fatal("expected a block")
-	}
-	if !strings.Contains(out.String(), "rename your rule") || strings.Contains(out.String(), "core response floor finding") {
-		t.Errorf("advice doesn't name the shared rule name: %s", out.String())
+	const rule = "response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: System Override\n      regex: purple elephant\n"
+	for section, builtInRuns := range map[string]bool{"": false, "prompt_injection_detection:\n  enabled: true\n": true} {
+		path := filepath.Join(t.TempDir(), "pipelock.yaml")
+		if err := os.WriteFile(path, []byte(rule+section), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cmd := explainMCPResponseCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetIn(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a purple elephant"}]}}`))
+		cmd.SetArgs([]string{"--config", path})
+		if err := cmd.Execute(); err == nil {
+			t.Fatal("expected a block")
+		}
+		if !strings.Contains(out.String(), "rename your rule") || strings.Contains(out.String(), "core response floor finding") != builtInRuns {
+			t.Errorf("section %q: advice doesn't fit the rule that matched: %s", section, out.String())
+		}
 	}
 }
 
