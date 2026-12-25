@@ -220,43 +220,33 @@ func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func()
 	mode := evidenceReadMode(modes)
 	locations := make([]EvidenceLocation, 0)
 	rootFS := rootHandle.FS()
-	err = fs.WalkDir(rootFS, ".", func(relPath string, entry fs.DirEntry, walkErr error) error {
-		if walkErr != nil {
-			return fmt.Errorf("read evidence path %q: %w", relPath, walkErr)
-		}
-		if entry.IsDir() && relPath != "." && isReservedEvidenceCeremonyDir(entry.Name()) {
-			return fs.SkipDir
-		}
-		entryInfo, infoErr := entry.Info()
-		if infoErr != nil {
-			return fmt.Errorf("stat evidence path %q: %w", relPath, infoErr)
-		}
-		if entryInfo.Mode()&fs.ModeSymlink != 0 {
-			return fmt.Errorf("%w: refuse symlink in evidence root: %q", ErrEvidenceRefused, relPath)
-		}
-		if !entryInfo.IsDir() {
-			return nil
-		}
-		hasEvidence, readErr := directoryHasEvidenceFiles(rootFS, relPath, filepath.Join(cleanRoot, filepath.FromSlash(relPath)), mode)
+	// Each directory is listed and each entry inspected once: startup runs this
+	// over a folder that holds one directory tree per retained run.
+	var visit func(relPath string) error
+	visit = func(relPath string) error {
+		absoluteDir := filepath.Join(cleanRoot, filepath.FromSlash(relPath))
+		subdirectories, hasEvidence, readErr := inspectEvidenceDirectory(rootFS, relPath, absoluteDir, mode)
 		if readErr != nil {
 			return fmt.Errorf("read evidence directory %q: %w", relPath, readErr)
 		}
-		if !hasEvidence {
-			return nil
+		if hasEvidence {
+			id := relPath
+			if relPath == "." {
+				id = ""
+			}
+			locations = append(locations, EvidenceLocation{Root: cleanRoot, ID: id, Dir: absoluteDir, ReadMode: mode})
 		}
-		id := ""
-		dir := cleanRoot
-		if relPath != "." {
-			id = relPath
-			dir = filepath.Join(cleanRoot, filepath.FromSlash(relPath))
-		}
-		locations = append(locations, EvidenceLocation{Root: cleanRoot, ID: id, Dir: dir, ReadMode: mode})
 		// A directory containing evidence is a location, not a chain boundary.
 		// Descendants can hold independent evidence files and must be discovered
 		// so a reader never mistakes a partial traversal for complete evidence.
+		for _, name := range subdirectories {
+			if err := visit(path.Join(relPath, name)); err != nil {
+				return err
+			}
+		}
 		return nil
-	})
-	if err != nil {
+	}
+	if err := visit("."); err != nil {
 		return nil, err
 	}
 	sort.Slice(locations, func(i, j int) bool { return locations[i].ID < locations[j].ID })
@@ -403,33 +393,37 @@ func validateEvidenceRootComponents(cleanRoot string) (fs.FileInfo, error) {
 	return rootInfo, nil
 }
 
-func directoryHasEvidenceFiles(rootFS fs.FS, dir, absoluteDir string, mode EvidenceReadMode) (bool, error) {
+// inspectEvidenceDirectory reports whether dir directly holds evidence files
+// and names the subdirectories to descend into. Every entry is inspected, so a
+// symlink or unreadable entry anywhere in the directory is refused.
+func inspectEvidenceDirectory(rootFS fs.FS, dir, absoluteDir string, mode EvidenceReadMode) (subdirectories []string, hasEvidence bool, err error) {
 	entries, err := fs.ReadDir(rootFS, dir)
 	if err != nil {
-		return false, err
+		return nil, false, err
 	}
 	if err := refuseReceiptDirectoryEntries(absoluteDir, entries, mode); err != nil {
-		return false, err
+		return nil, false, err
 	}
 	for _, entry := range entries {
-		entryInfo, infoErr := entry.Info()
-		if infoErr != nil {
-			return false, infoErr
+		name := entry.Name()
+		info, err := entry.Info()
+		if err != nil {
+			return nil, false, err
 		}
-		if entryInfo.Mode()&fs.ModeSymlink != 0 {
-			return false, fmt.Errorf("%w: refuse symlink in evidence directory: %q", ErrEvidenceRefused, path.Join(dir, entry.Name()))
+		if info.Mode()&fs.ModeSymlink != 0 {
+			return nil, false, fmt.Errorf("%w: refuse symlink in evidence directory: %q", ErrEvidenceRefused, path.Join(dir, name))
 		}
-		if entryInfo.IsDir() {
+		if info.IsDir() {
+			if !isReservedEvidenceCeremonyDir(name) {
+				subdirectories = append(subdirectories, name)
+			}
 			continue
 		}
-		if _, _, ok := ParseEvidenceFilename(entry.Name()); ok {
-			return true, nil
-		}
-		if isEvidenceRawSidecar(entry.Name()) {
-			return true, nil
+		if _, _, ok := ParseEvidenceFilename(name); ok || isEvidenceRawSidecar(name) {
+			hasEvidence = true
 		}
 	}
-	return false, nil
+	return subdirectories, hasEvidence, nil
 }
 
 func isEvidenceRawSidecar(name string) bool {

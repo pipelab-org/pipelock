@@ -4360,63 +4360,10 @@ func finishDecodePhases(s string, collected []decodedResult, seen *decodeSeen, o
 	// Existing decode results retain their admission order and budget. Tag
 	// segments expand afterward under the same ceilings, so extra views cannot
 	// displace a finding from the original graph.
-	tagViews, tagComplete := decodeTagSegmentViews(collected, seen, opts.includeURL, opts.minPrefix, opts.mode, opts.sources)
+	tagViews, tagComplete := decodeTagSegmentViews(s, collected, seen, opts)
 	collected = append(collected, tagViews...)
 	phasesComplete = phasesComplete && tagComplete
 	return collected, phasesComplete
-}
-
-// decodeTagSegmentViews discovers segments in every tag view, including tags
-// inside encoded segments and additional tag layers revealed during the walk.
-// Its queue is iterative; each distinct root and decoded result spends the
-// existing candidate and byte budgets before it contributes another expansion.
-// With keyword sources, each segment keeps its edge back to the tag view.
-func decodeTagSegmentViews(prior []decodedResult, seen *decodeSeen, includeURL bool, minPrefix int, mode decodeBudgetMode, sources *keywordDecodeSources) ([]decodedResult, bool) {
-	var queue []string
-	for _, d := range prior {
-		if d.encoding == encodingUnicodeTags {
-			queue = append(queue, d.text)
-		}
-	}
-	var out []decodedResult
-	consumed := 0
-	complete := true
-	for head := 0; head < len(queue); head++ {
-		for _, view := range textDLPEncodingSegmentViews(normalize.ForDLP(queue[head])) {
-			for _, segment := range textDLPSegments(view.text) {
-				if len(segment) < max(minPrefix, 10) || seen.has(segment) {
-					continue
-				}
-				if len(out) >= maxDecodeCandidates || len(segment) > maxDecodeTotalBytes-consumed {
-					return out, false
-				}
-				seen.add(segment)
-				before := len(out)
-				root := decodedResult{text: segment, encoding: encodingUnicodeTags}
-				if sources != nil {
-					sources.add(queue[head], view.text, "projection")
-					root.source = sources.add(view.text, segment, keywordSegment)
-				}
-				out = append(out, root)
-				var walked bool
-				out, walked = runDecodeWalk(mode, []string{segment}, nil, seen, includeURL, minPrefix, true, out, sources)
-				complete = complete && walked
-				for i := before; i < len(out); i++ {
-					if len(out[i].text) > maxDecodeTotalBytes-consumed {
-						return out[:i], false
-					}
-					consumed += len(out[i].text)
-					if out[i].encoding == encodingUnicodeTags {
-						queue = append(queue, out[i].text)
-					}
-				}
-				if !walked {
-					return out, false
-				}
-			}
-		}
-	}
-	return out, complete
 }
 
 // runDecodeWalk calls the walk for the scan direction directly, so a caller's
@@ -8309,6 +8256,24 @@ func (d *decodeSeen) add(text string) {
 		}
 	}
 	d.large[text] = struct{}{}
+}
+
+// remove drops a text this walk admitted and then did not finish. add refuses
+// a text the set already holds, so this cannot drop an older entry.
+func (d *decodeSeen) remove(text string) {
+	if d.large != nil {
+		delete(d.large, text)
+		return
+	}
+	for i, prior := range d.inline[:d.n] {
+		if prior != text {
+			continue
+		}
+		d.n--
+		d.inline[i] = d.inline[d.n]
+		d.inline[d.n] = ""
+		return
+	}
 }
 
 // base32FoldedDecodePossible reports whether base32PrefixPossible accepts
