@@ -59,6 +59,7 @@ var displayBudgetNames = map[string]bool{
 // to read complete history. Nothing they reach may name a display budget.
 var authoritativeRoots = []string{
 	"WithSessionHistorySnapshot",
+	"WithSessionHistories",
 	"WalkHistorySessions",
 	"WalkSessionHistory",
 	"WalkSessionHistoryResolved",

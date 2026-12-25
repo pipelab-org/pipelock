@@ -102,27 +102,7 @@ func checkLegacyEvidenceFormat(dir string) error {
 	if err != nil {
 		return fmt.Errorf("checking legacy evidence directory format: %w", err)
 	}
-	if err := refuseReceiptDirectoryEntries(resolved, entries, EvidenceReadMode{}); err != nil {
-		return err
-	}
-	var probeErr error
-	for _, entry := range entries {
-		name := entry.Name()
-		if entry.IsDir() || !entry.Type().IsRegular() || !evidencename.IsLegacyReceiptCandidate(name) {
-			continue
-		}
-		claimed, err := fileClaimsReceiptProfile(filepath.Join(resolved, name))
-		if claimed {
-			return legacyEvidenceFormatError(filepath.Join(resolved, name))
-		}
-		if probeErr == nil {
-			probeErr = err
-		}
-	}
-	if probeErr != nil {
-		return fmt.Errorf("checking legacy evidence directory format: %w", probeErr)
-	}
-	return nil
+	return refuseReceiptDirectoryEntries(resolved, entries, EvidenceReadMode{})
 }
 
 func fileClaimsReceiptProfile(path string) (bool, error) {
