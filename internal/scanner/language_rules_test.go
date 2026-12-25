@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -171,5 +172,49 @@ func TestBlankViewAddsNoCoverageWithoutLanguageRules(t *testing.T) {
 				t.Errorf("built-in=%v: blank view %q counts as missing coverage", cfg.BuiltInLanguageRulesRequested(), view)
 			}
 		}
+	}
+}
+
+// Text encoded past the decoding limit can hide a secret from every check, so
+// sending it is refused whether or not a wording rule is on. Received text is
+// never refused for it, and enabled: false skips the walk as it always has.
+func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
+	encode := func(layers int) string {
+		text := "ordinary neutral text"
+		for range layers {
+			text = base64.StdEncoding.EncodeToString([]byte(text))
+		}
+		return text
+	}
+	off := false
+	disabled := config.Defaults()
+	disabled.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	for _, tt := range []struct {
+		name    string
+		cfg     *config.Config
+		refused bool
+	}{
+		{"defaults", config.Defaults(), true},
+		{"built-in", configtest.Defaults(), true},
+		{"off", disabled, false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := languageTestScanner(t, tt.cfg, false)
+			deep, shallow := encode(responseDecodeMaxDepth+1), encode(1)
+			for label, scan := range map[string]func(string) ResponseScanResult{
+				"text":  func(text string) ResponseScanResult { return s.ScanResponseOutbound(t.Context(), text) },
+				"field": func(text string) ResponseScanResult { return s.ScanRequestFieldForInjection(t.Context(), text) },
+			} {
+				if got := scan(deep); got.Failed() != tt.refused || got.Clean == tt.refused {
+					t.Errorf("%s past the limit: %+v, want refused %v", label, got, tt.refused)
+				}
+				if got := scan(shallow); got.Failed() || !got.Clean {
+					t.Errorf("%s within the limit: %+v", label, got)
+				}
+			}
+			if got := s.ScanResponseBodyWithSuppress(t.Context(), []byte(deep), "", nil); got.Failed() {
+				t.Errorf("received text was refused: %+v", got)
+			}
+		})
 	}
 }
