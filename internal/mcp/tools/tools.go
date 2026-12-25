@@ -2983,8 +2983,11 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	if cfg.HeaderContractsOnly {
 		return nil, nil, false, false, assessment
 	}
-	wordingMode := sc.PromptInjectionMode()
-	if wordingMode == config.ActionAllow {
+	// wordingMode governs the phrase and parameter-name rules compiled into this
+	// package, textMode the response rules run over the same text, and
+	// extraMode the tool rules of bundles the operator installed.
+	wordingMode, textMode, extraMode := sc.BuiltInLanguageMode(), sc.PromptInjectionMode(), sc.OperatorLanguageMode()
+	if textMode == config.ActionAllow {
 		assessment.Status = scanner.AssessmentOff
 	}
 	// An absent assessment is missing evidence, not an identity element:
@@ -3079,7 +3082,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			hasFinding = true
 		}
 		var descriptionAssessment scanner.InjectionAssessment
-		if text != "" && wordingMode != config.ActionAllow {
+		if text != "" && textMode != config.ActionAllow {
 			// This is the dedicated tool scanner, whose action is independent of
 			// response scanning. The response path itself never scans tool
 			// descriptions, preserving the tools/list false-positive carve-out.
@@ -3089,7 +3092,8 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				hasFinding = true
 			}
 			descriptionAssessment = result.Assessment
-
+		}
+		if text != "" && wordingMode != config.ActionAllow {
 			// Tool-specific poisoning patterns on normalized text.
 			// Normalization prevents zero-width char and confusable bypasses.
 			poison := slices.Clone(pre.poison)
@@ -3139,7 +3143,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		// The operator cap applies only to wording findings, before drift
 		// admission. Structural collisions and acknowledgment refusals retain
 		// their existing behavior, as does drift below.
-		if text != "" && wordingMode != config.ActionAllow {
+		if text != "" && textMode != config.ActionAllow {
 			if len(match.ToolPoison) > structuralPoisonCount || len(match.Injection) > 0 {
 				descriptionAssessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding}
 			}
@@ -3209,7 +3213,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				}
 				// Every bundle tool-poison rule is a phrase rule, whichever
 				// field it reads, so the wording switch governs all of them.
-				if wordingMode == config.ActionAllow {
+				if extraMode == config.ActionAllow {
 					continue
 				}
 				var target [2]string
@@ -3225,7 +3229,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					if ep.ScanField != "name" {
 						addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
 					}
-					if wordingMode == config.ActionWarn {
+					if extraMode == config.ActionWarn {
 						sc.ReportInjectionWarnings(ctx, []string{ep.Name})
 						observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: []string{ep.Name}})
 						continue

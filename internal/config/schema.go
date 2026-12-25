@@ -603,6 +603,11 @@ type Config struct {
 	// Load-time advisories only; never participate in effective policy identity.
 	mcpCompatibilityWarnings []Warning
 
+	// inactiveLanguageRules holds shipped wording rules found in this config
+	// that don't run because the config doesn't ask for the built-in rules.
+	// They come back if a later policy asks for them.
+	inactiveLanguageRules []ResponseScanPattern
+
 	// Expired scanner declarations retained only for lifecycle diagnostics.
 	lapsedScannerExceptions []Warning
 
@@ -722,9 +727,10 @@ type MCPInputScanning struct {
 	ResponseTimeoutSeconds int `yaml:"response_timeout_seconds"`
 }
 
-// MCPToolScanning configures scanning of MCP tool descriptions for poisoning
-// and drift detection. Scans tools/list responses for hidden instructions
-// in tool definitions and tracks description hashes to detect rug pulls.
+// MCPToolScanning configures scanning of tools/list responses. It tracks
+// definition hashes to detect rug pulls and checks tool names for lookalikes.
+// Phrase rules for descriptions and parameter names run only when
+// prompt_injection_detection turns wording rules on.
 type MCPToolScanning struct {
 	Enabled     bool   `yaml:"enabled"`
 	Action      string `yaml:"action"`       // warn, block
@@ -909,12 +915,12 @@ type ToolPolicyRule struct {
 
 const ToolPolicyArgSourcePatchTargets = "patch_targets"
 
-// ResponseScanning configures scanning of fetched page content for prompt injection.
+// ResponseScanning configures inspection of responses, and the wording rules run on them.
 type ResponseScanning struct {
 	Enabled                        bool                          `yaml:"enabled"`
 	Action                         string                        `yaml:"action"`              // strip, warn, block (legacy ask is deprecated and fails closed as block)
 	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // deprecated no-op retained for backward-compatible config loading
-	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // nil/true: merge user patterns with defaults; false: user patterns only
+	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // with the built-in wording rules on, nil/true adds them to these patterns and false adds none
 	Patterns                       []ResponseScanPattern         `yaml:"patterns"`
 	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // responses from these hosts skip injection scanning (DLP still applies)
 	SizeExemptDomains              []string                      `yaml:"size_exempt_domains"`                                 // trusted hosts whose oversized responses get a larger bounded whole-buffer scan

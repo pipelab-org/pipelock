@@ -6,19 +6,22 @@ package configtest
 
 import "github.com/luckyPipewrench/pipelock/internal/config"
 
-// Defaults returns config.Defaults() with the built-in wording rules asked for.
-// Use it in tests about those rules, so each one says what it depends on.
+// Defaults returns config.Defaults() with the built-in language rules on. Use
+// it only for tests about those rules; every other test should run on the real
+// defaults, where they are off.
 func Defaults() *config.Config {
 	return EnableBuiltInLanguageRules(config.Defaults())
 }
 
-// EnableBuiltInLanguageRules asks for the built-in wording rules in cfg, as a
-// config with prompt_injection_detection.enabled: true does, and returns cfg.
+// EnableBuiltInLanguageRules turns the built-in language rules on in cfg, as
+// loading a config with prompt_injection_detection.enabled: true does, and
+// returns cfg.
 func EnableBuiltInLanguageRules(cfg *config.Config) *config.Config {
 	enabled := true
 	if cfg.PromptInjectionDetection == nil {
 		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{}
 	}
 	cfg.PromptInjectionDetection.Enabled = &enabled
+	cfg.ResponseScanning.Patterns = append(config.BuiltInLanguageRules(), cfg.ResponseScanning.Patterns...)
 	return cfg
 }

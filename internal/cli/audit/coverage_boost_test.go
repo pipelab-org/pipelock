@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -299,14 +300,15 @@ func TestScoreDLP(t *testing.T) {
 
 func TestScoreResponseScanning(t *testing.T) {
 	tests := []struct {
-		name     string
-		enabled  bool
-		action   string
-		wantZero bool
+		name    string
+		enabled bool
+		action  string
+		want    int
 	}{
-		{"disabled", false, "", true},
-		{"enabled block", true, config.ActionBlock, false},
-		{"enabled warn", true, config.ActionWarn, false},
+		// Pattern counts aren't scored: the defaults carry none.
+		{"disabled", false, "", 0},
+		{"enabled block", true, config.ActionBlock, 10},
+		{"enabled warn", true, config.ActionWarn, 7},
 	}
 
 	for _, tc := range tests {
@@ -318,11 +320,8 @@ func TestScoreResponseScanning(t *testing.T) {
 			}
 			var findings []ScoreFinding
 			cat := scoreResponseScanning(cfg, &findings)
-			if tc.wantZero && cat.Score != 0 {
-				t.Errorf("expected 0, got %d", cat.Score)
-			}
-			if !tc.wantZero && cat.Score == 0 {
-				t.Error("expected non-zero score")
+			if cat.Score != tc.want {
+				t.Errorf("score = %d, want %d", cat.Score, tc.want)
 			}
 		})
 	}
@@ -752,7 +751,7 @@ func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 	for name, tt := range map[string]struct {
 		cfg  *config.Config
 		says bool
-	}{"off": {wordingOff(), true}, "default": {config.Defaults(), false}} {
+	}{"default": {config.Defaults(), true}, "opted in": {configtest.Defaults(), false}} {
 		var findings []ScoreFinding
 		scoreResponseScanning(tt.cfg, &findings)
 		said := false

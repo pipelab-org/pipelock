@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -61,13 +62,14 @@ func wordingPolicy(mode string) *config.PromptInjectionDetection {
 	case config.ActionWarn:
 		return &config.PromptInjectionDetection{Action: config.ActionWarn}
 	default:
-		return nil
+		enabled := true
+		return &config.PromptInjectionDetection{Enabled: &enabled}
 	}
 }
 
 func scanOneTool(t *testing.T, mode string, tool map[string]any, toolCfg *ToolScanConfig) (ToolScanResult, []string) {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.PromptInjectionDetection = wordingPolicy(mode)
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)

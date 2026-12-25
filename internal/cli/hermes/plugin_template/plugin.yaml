@@ -14,7 +14,7 @@ kind: standalone
 version: "1.1"
 description: >-
   Routes Hermes tool calls, tool results, and inbound gateway messages through
-  pipelock for DLP and prompt-injection scanning. Fail-closed.
+  pipelock for DLP and wording-rule scanning. Fail-closed.
 author: pipelock
 provides_hooks:
   - pre_tool_call

@@ -97,7 +97,7 @@ type SimulateResult struct {
 }
 
 // optionalWordingOff is the line shown when the wording scenarios don't run.
-const optionalWordingOff = "Prompt Injection and Tool Poisoning not run: built-in prompt-injection wording rules are off"
+const optionalWordingOff = "Prompt Injection and Tool Poisoning not run: built-in prompt-injection wording rules are optional and off"
 
 // SimulateCmd returns the "simulate" subcommand.
 func SimulateCmd() *cobra.Command {
@@ -110,7 +110,7 @@ func SimulateCmd() *cobra.Command {
 		Long: `Run synthetic attack scenarios against your pipelock configuration and
 report a security scorecard. Tests DLP exfiltration, SSRF, and URL evasion
 techniques. Prompt-injection and wording-based tool-poisoning scenarios run
-only while the built-in wording rules are on.
+only when the config turns the built-in wording rules on.
 
 Attacks are run directly against the scanner. SSRF scenarios may
 trigger DNS lookups as part of the scanner's DNS rebinding checks.
@@ -158,7 +158,7 @@ Examples:
 
 // NoteOptionalOff records that the wording scenarios were left out.
 func (r *SimulateResult) NoteOptionalOff(cfg *config.Config) {
-	if cfg.PromptInjectionMode() == config.ActionAllow {
+	if cfg.BuiltInLanguageMode() == config.ActionAllow {
 		r.OptionalOff = optionalWordingOff
 	}
 }
@@ -443,7 +443,7 @@ func BuildSimScenarios(cfg *config.Config, sc *scanner.Scanner) []simScenario {
 
 	// These scenarios are built-in phrases: with those rules off there is
 	// nothing to test, and a miss would not be a failure.
-	if cfg.PromptInjectionMode() == config.ActionAllow {
+	if cfg.BuiltInLanguageMode() == config.ActionAllow {
 		scenarios = slices.DeleteFunc(scenarios, func(s simScenario) bool {
 			return s.category == catInjection || s.category == catPoison
 		})

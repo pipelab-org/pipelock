@@ -31,9 +31,15 @@ var wordingModes = []struct {
 	name   string
 	policy *config.PromptInjectionDetection
 }{
-	{config.ActionBlock, nil},
+	{config.ActionBlock, shieldWordingAsked()},
 	{config.ActionWarn, &config.PromptInjectionDetection{Action: config.ActionWarn}},
 	{config.ActionAllow, &config.PromptInjectionDetection{Enabled: new(bool)}},
+	{"omitted", nil},
+}
+
+func shieldWordingAsked() *config.PromptInjectionDetection {
+	enabled := true
+	return &config.PromptInjectionDetection{Enabled: &enabled}
 }
 
 func shieldWordingConfig(policy *config.PromptInjectionDetection) *config.Config {
@@ -121,7 +127,7 @@ func TestShieldStructuralPassesIgnoreWordingSwitch(t *testing.T) {
 // A mixed page scores only for its structural rewrite.
 func TestShieldMixedPageScoresOnlyStructuralRewrites(t *testing.T) {
 	doc := `<html><body>` + shieldTrapComment + `<img width="1" height="1" src="https://tracker.vendor.example/pixel.gif"></body></html>`
-	_, summary, _, score := shieldWordingApply(t, nil, doc)
+	_, summary, _, score := shieldWordingApply(t, shieldWordingAsked(), doc)
 	if summary == nil || summary.AgentTraps != 1 || summary.TrackingBeacons == 0 || score != session.SignalPoints[session.SignalShieldRewrite] {
 		t.Fatalf("summary=%+v score=%.2f", summary, score)
 	}

@@ -5,8 +5,12 @@ package config
 
 import "fmt"
 
-// PromptInjectionDetection controls regex wording detection across transports.
+// PromptInjectionDetection asks for, limits or turns off wording detection.
 // It does not control DLP, destinations, structural checks, or tool drift.
+//
+// The built-in rules run only when this section asks for them: enabled is true,
+// or an action is set without enabled. A missing or empty section leaves them
+// off and leaves the operator's own rules on. enabled: false turns off both.
 type PromptInjectionDetection struct {
 	Enabled *bool `yaml:"enabled"`
 	// Action is an enforcement cap. Empty/block preserves each surface's
@@ -14,9 +18,23 @@ type PromptInjectionDetection struct {
 	Action string `yaml:"action"`
 }
 
-// PromptInjectionMode returns allow for disabled wording detection, warn for
-// observation only, and block for the existing per-surface enforcement policy.
-func (c *Config) PromptInjectionMode() string {
+// BuiltInLanguageRulesRequested reports whether the config asks for the
+// wording rules compiled into Pipelock.
+func (c *Config) BuiltInLanguageRulesRequested() bool {
+	if c == nil || c.PromptInjectionDetection == nil {
+		return false
+	}
+	p := c.PromptInjectionDetection
+	if p.Enabled != nil {
+		return *p.Enabled
+	}
+	return p.Action != ""
+}
+
+// OperatorLanguageMode returns the policy for wording rules the operator
+// supplied: allow when the section is off, warn for observation only, and
+// block for the existing per-surface enforcement policy.
+func (c *Config) OperatorLanguageMode() string {
 	if c != nil && c.PromptInjectionDetection != nil {
 		p := c.PromptInjectionDetection
 		if p.Enabled != nil && !*p.Enabled {
@@ -29,16 +47,90 @@ func (c *Config) PromptInjectionMode() string {
 	return ActionBlock
 }
 
-// PromptInjectionNotice describes the operator-selected reduction in coverage.
-func (c *Config) PromptInjectionNotice() string {
-	switch c.PromptInjectionMode() {
-	case ActionAllow:
-		return "Regex prompt-injection wording detection is disabled, including core wording rules, MCP tool-description, parameter-name and rule-bundle tool-name wording checks, and Browser Shield hidden-trap word stripping. Local stdio MCP servers no longer produce wording-based warnings or refusals. Session taint still reflects source classification and independent findings. DLP and destination controls still apply to traffic leaving the machine through Pipelock; tool policy, drift, contracts, action limits and the kill switch remain active where configured."
-	case ActionWarn:
-		return "Regex prompt-injection wording detection is warn-only, including core wording rules, MCP tool-description, parameter-name and rule-bundle tool-name wording checks, and Browser Shield hidden-trap word stripping. Wording matches are logged without blocking, stripping, asking or producing injection-driven taint or adaptive score. DLP and destination controls still apply to traffic leaving the machine through Pipelock; tool policy, drift, contracts, action limits and the kill switch remain active where configured."
-	default:
-		return ""
+// BuiltInLanguageMode returns the policy for the wording rules compiled into
+// Pipelock. It is allow unless the config asks for them.
+func (c *Config) BuiltInLanguageMode() string {
+	if !c.BuiltInLanguageRulesRequested() {
+		return ActionAllow
 	}
+	return c.OperatorLanguageMode()
+}
+
+// PromptInjectionMode returns the policy for text matching as a whole. It is
+// allow when no wording rule can run, so text that nothing checked is never
+// reported as checked.
+func (c *Config) PromptInjectionMode() string {
+	if c == nil {
+		return ActionBlock
+	}
+	if !c.BuiltInLanguageRulesRequested() && (!c.ResponseScanning.Enabled || len(c.ResponseScanning.Patterns) == 0) {
+		return ActionAllow
+	}
+	return c.OperatorLanguageMode()
+}
+
+// InactiveLanguageRules names the shipped wording rules this config carries
+// that don't run because it doesn't ask for the built-in rules.
+func (c *Config) InactiveLanguageRules() []string {
+	if c == nil {
+		return nil
+	}
+	var names []string
+	for _, p := range c.inactiveLanguageRules {
+		names = append(names, p.Name)
+	}
+	return names
+}
+
+// CopyLanguageRuleStateFrom keeps the record of shipped wording rules that
+// are present but not running. A profile merge round-trips through YAML,
+// which cannot see that unexported record.
+func (c *Config) CopyLanguageRuleStateFrom(src *Config) {
+	if src == nil {
+		c.inactiveLanguageRules = nil
+		return
+	}
+	c.inactiveLanguageRules = cloneResponseScanPatterns(src.inactiveLanguageRules)
+}
+
+const (
+	builtInLanguageRemovalNotice = "Pipelock's built-in prompt-injection wording rules are on because prompt_injection_detection asks for them. They match known phrases and don't stop prompt injection in general. The next feature release removes them. To keep a phrase, add it as your own rule under response_scanning.patterns, with a name of your own."
+	languageIndependentControls  = "DLP and destination controls still apply to traffic leaving the machine through Pipelock; tool policy, drift, contracts, action limits and the kill switch remain active where configured."
+)
+
+// PromptInjectionNotice tells the operator about a wording policy that isn't
+// the plain default: built-in rules that will be removed, warn-only or
+// disabled detection, or shipped rules in the config that no longer run.
+func (c *Config) PromptInjectionNotice() string {
+	if c.BuiltInLanguageRulesRequested() {
+		if c.OperatorLanguageMode() == ActionWarn {
+			return builtInLanguageRemovalNotice + " Wording matches, including matches of your own rules, are logged without blocking, stripping or producing injection-driven taint or adaptive score. " + languageIndependentControls
+		}
+		return builtInLanguageRemovalNotice
+	}
+	if c.OperatorLanguageMode() == ActionAllow {
+		notice := "Prompt-injection wording detection is disabled, including Browser Shield hidden-trap word stripping."
+		if n := len(c.ResponseScanning.Patterns); n > 0 {
+			notice += fmt.Sprintf(" That includes %d rule(s) of your own under response_scanning.patterns; remove prompt_injection_detection to run them without the built-in rules.", n)
+		}
+		return notice + " " + languageIndependentControls
+	}
+	if n := len(c.InactiveLanguageRules()); n > 0 {
+		return fmt.Sprintf("%d built-in prompt-injection wording rule(s) listed under response_scanning.patterns no longer run. An earlier Pipelock release or preset wrote them. You can delete them. Rules you wrote or edited still run. To turn the built-in rules on until the next feature release removes them, set prompt_injection_detection.enabled: true.", n)
+	}
+	return ""
+}
+
+func clonePromptInjectionDetection(p *PromptInjectionDetection) *PromptInjectionDetection {
+	if p == nil {
+		return nil
+	}
+	clone := *p
+	if p.Enabled != nil {
+		enabled := *p.Enabled
+		clone.Enabled = &enabled
+	}
+	return &clone
 }
 
 func (c *Config) validatePromptInjectionDetection() error {

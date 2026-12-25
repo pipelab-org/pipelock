@@ -154,7 +154,7 @@ func drainReceiptConfig(t *testing.T, chains int) (string, string) {
 	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
 		t.Fatal(err)
 	}
-	return dir, writeServerTestConfig(t, fmt.Sprintf("mode: balanced\nflight_recorder:\n  enabled: true\n  dir: %s\n  signing_key_path: %s\n  sign_checkpoints: true\n  receipt_chains: %d\n", strconv.Quote(dir), strconv.Quote(keyPath), chains))
+	return dir, writeServerTestConfig(t, fmt.Sprintf("mode: balanced\nprompt_injection_detection: {enabled: true}\nflight_recorder:\n  enabled: true\n  dir: %s\n  signing_key_path: %s\n  sign_checkpoints: true\n  receipt_chains: %d\n", strconv.Quote(dir), strconv.Quote(keyPath), chains))
 }
 
 func drainListenerAddress(t *testing.T, log *syncBuffer, prefix string) string {

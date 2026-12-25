@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -435,6 +436,8 @@ func TestCrossRequestFragment_ConcurrentRequestsSameSession(t *testing.T) {
 
 func TestCrossRequestFragment_PromptInjectionAndToolCallKindsParticipate(t *testing.T) {
 	h := newCrossRequestTestHandler(t, 65536, 100)
+	// prompt_injection is refused unless a wording rule is on.
+	configtest.EnableBuiltInLanguageRules(h.cfg)
 
 	firstBody, err := json.Marshal(Request{
 		Kind:    KindPromptInjection,

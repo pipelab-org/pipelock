@@ -22,6 +22,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
 const (
@@ -38,7 +39,7 @@ func cleanMemoContext() context.Context {
 
 func cleanMemoScanner(t *testing.T, mutate func(*config.Config)) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	if mutate != nil {

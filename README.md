@@ -308,12 +308,12 @@ Canonical comparison hub: [AI runtime security comparison](https://pipelab.org/c
 
 | Threat | Coverage |
 |--------|----------|
-| ASI01 Agent Goal Hijack | **Strong:** bidirectional MCP + response scanning |
+| ASI01 Agent Goal Hijack | **Partial:** tool policy and session taint limit what a tricked agent can do. Phrase rules are opt-in and don't detect prompt injection |
 | ASI02 Tool Misuse | **Partial:** proxy as controlled tool, MCP scanning |
 | ASI03 Identity & Privilege Abuse | **Strong:** capability separation + SSRF protection; configured MCP upstreams allow local/private servers but still block cloud metadata endpoints |
 | ASI04 Supply Chain Vulnerabilities | **Partial:** integrity monitoring + MCP scanning |
 | ASI05 Unexpected Code Execution | **Moderate:** tool policy, sandbox containment, fail-closed defaults |
-| ASI06 Memory & Context Poisoning | **Moderate:** injection detection + session taint propagation |
+| ASI06 Memory & Context Poisoning | **Partial:** session taint from where content came from. Phrase rules are opt-in and don't detect prompt injection |
 | ASI07 Insecure Inter-Agent Communication | **Partial:** MCP/A2A scanning, agent ID, integrity, signing |
 | ASI08 Cascading Failures | **Moderate:** fail-closed architecture, rate limiting |
 | ASI09 Human-Agent Trust Exploitation | **Partial:** kill switch, operator task grants, opt-in MCP defer, audit logging |
@@ -333,10 +333,10 @@ Pipelock is an [AI egress proxy](https://pipelab.org/learn/ai-egress-proxy/) and
 
 - **Ordered URL scanner pipeline:** URL length and parsing checks, scheme validation, CRLF and path-traversal detection, allowlist and blocklist policy, immutable literal-IP SSRF and core-DLP floors, configured DLP, path, query and subdomain entropy analysis, nested URL destinations in query parameters, DNS SSRF and rebinding protection, per-domain rate limits, data budgets, and final context checks. DLP runs before DNS resolution, so secrets are caught before a DNS query leaves the proxy. See [docs/bypass-resistance.md](docs/bypass-resistance.md).
 - **DLP:** 74 built-in patterns for API keys, tokens, credentials, cryptocurrency keys, environment secrets, and financial identifiers with checksum validation. BIP-39 seed phrase detection uses dictionary lookup, sliding windows, and SHA-256 checksum validation.
-- **Response scanning:** 32 built-in prompt-injection and state/control poisoning patterns, plus 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`).
-- **Wording policy:** `prompt_injection_detection` controls supported regex wording checks separately from DLP and independent security controls. Omitted configuration retains existing behavior; off and warn-only reduce coverage as described in the [configuration contract](docs/configuration.md#prompt-injection-wording-detection).
+- **Response scanning:** your wording rules, plus 32 built-in phrase rules when you opt in, with 6-pass normalization for zero-width characters, homoglyphs, leetspeak, optional whitespace, vowel folding, base64, and hex. Actions are `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`).
+- **Wording policy:** the built-in phrase rules are off unless `prompt_injection_detection` asks for them. A missing section leaves your own rules on. `enabled: false` turns both off. See the [configuration contract](docs/configuration.md#prompt-injection-wording-detection) and [upgrading wording rules](docs/guides/upgrading-wording-rules.md).
 - **Large JSON responses:** forward HTTP, intercepted HTTPS and reverse proxy paths can inspect oversized complete JSON within bounded memory budgets. This is explicitly partial field and adjacent-pair inspection, with its limits recorded in evidence. See [response scanning](docs/configuration.md#response-scanning).
-- **Streaming SSE:** `text/event-stream` responses from LLM gateways and MCP HTTP/SSE flow token by token with per-event and rolling cross-event DLP and injection scanning. A detection terminates the stream fail-closed. See [SSE streaming guide](docs/guides/sse-streaming.md).
+- **Streaming SSE:** `text/event-stream` responses from LLM gateways and MCP HTTP/SSE flow token by token with per-event and rolling cross-event secret checks, and with wording rules when one is on. A finding terminates the stream when that rule's action is block. See [SSE streaming guide](docs/guides/sse-streaming.md).
 - **Request body scanning:** headers and bodies are scanned before they leave the protected path across JSON, form data, raw text, reverse proxy requests, TLS-intercepted CONNECT traffic, and outbound WebSocket client frames.
 - **Request redaction:** optional JSON rewriting replaces matched secret values with typed placeholders such as `<pl:aws-access-key:1>` across HTTP, WebSocket, and MCP `tools/call` arguments. Receipts record the active profile and per-class counts instead of plaintext secrets.
 - **Address protection:** ETH, BTC, SOL, and BNB address validation catches lookalike destination swaps using prefix/suffix fingerprinting and an operator allowlist.
@@ -663,7 +663,7 @@ python3 demo.py    # needs python3 + cryptography + pipelock on PATH
 
 </div>
 
-Pipelock's built-in DLP, injection, and tool-poison detection is strong out of the box. Community rule bundles let you go further: add your own patterns for the exfiltration shapes, secret formats, and injection tricks your stack sees, sign them, and ship them on a cadence you control instead of waiting for a release.
+Pipelock's built-in secret detection is on by default. Phrase rules are opt-in, and official `pipelock-*` bundles don't add their wording rules unless you opt in. Community rule bundles from other publishers still add the rules you install: your own patterns for the exfiltration shapes, secret formats, and phrases your stack sees, signed and shipped on a cadence you control.
 
 Install the official bundle in one line:
 
@@ -693,6 +693,7 @@ Full docs directory: [docs/](docs/)
 
 | Document | What's In It |
 |----------|-------------|
+| [Upgrading wording rules](docs/guides/upgrading-wording-rules.md) | Built-in phrase rules are opt-in, how to tell if a config is affected, and how to keep one phrase |
 | [Upgrading to 3.9](docs/guides/upgrading-to-3.9.md) | Removed built-in wording patterns, outbound wording and taint changes, integrity manifests, chart memory and receipt v3 readers |
 | [Upgrading to 3.8](docs/guides/upgrading-to-3.8.md) | Metrics listener, registry migration, exception expiry, effective policy, containment and evidence consumers |
 | [Upgrading to 3.7](docs/guides/upgrading-to-3.7.md) | Earlier receipt completion, containment restart and verifier compatibility changes |

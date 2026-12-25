@@ -12,6 +12,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 	"github.com/luckyPipewrench/pipelock/internal/report/attestation"
 	"github.com/luckyPipewrench/pipelock/internal/report/compliance"
@@ -747,8 +748,8 @@ func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
 		cfg  *config.Config
 		off  bool
 	}{
-		{"off", wordingOff(), true},
-		{"default", config.Defaults(), false},
+		{"default", config.Defaults(), true},
+		{"opted in", configtest.Defaults(), false},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			runDir := t.TempDir()
@@ -771,12 +772,4 @@ func TestAssessmentDisclosesOmittedWordingScenarios(t *testing.T) {
 			}
 		})
 	}
-}
-
-// wordingOff is a config with wording detection turned off.
-func wordingOff() *config.Config {
-	off := false
-	cfg := config.Defaults()
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
-	return cfg
 }

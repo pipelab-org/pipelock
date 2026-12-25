@@ -84,7 +84,7 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 	p("  For web requests that go through this proxy:")
 	p("    Web address    %s", address)
 	p("    Data sent      %s", initScanPhrase(cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action, cfg.EnforceEnabled()))
-	p("    Data received  %s", initScanPhrase(cfg.ResponseScanning.Enabled, cfg.ResponseScanning.Action, true))
+	p("    Data received  %s", initReceivedPhrase(cfg))
 	if exempt := len(cfg.TLSInterception.PassthroughDomains); cfg.TLSInterception.Enabled && exempt > 0 {
 		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate, except the %d configured passthrough entries", exempt)
 	} else if cfg.TLSInterception.Enabled {
@@ -128,6 +128,22 @@ func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 		return "checked; problems are removed"
 	default:
 		return "checked; most problems are recorded but not stopped"
+	}
+}
+
+// initReceivedPhrase describes what reads received web data. With no wording
+// rule on, only the secret check on event streams reads its content.
+func initReceivedPhrase(cfg *config.Config) string {
+	rs := cfg.ResponseScanning
+	switch {
+	case cfg.PromptInjectionMode() != config.ActionAllow:
+		return initScanPhrase(rs.Enabled, rs.Action, true)
+	case rs.Enabled && rs.SSEStreaming.Enabled:
+		return "only event streams are checked, for secrets; other content is not"
+	case rs.Enabled:
+		return "content is not checked"
+	default:
+		return "not checked"
 	}
 }
 

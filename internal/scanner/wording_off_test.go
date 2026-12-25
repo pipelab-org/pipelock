@@ -8,16 +8,13 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 )
 
-// wordingOffScanner has wording detection turned off.
+// wordingOffScanner has no wording rule on, which is the default.
 func wordingOffScanner(t *testing.T) *Scanner {
 	t.Helper()
-	off := false
-	cfg := testConfig()
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
-	s := MustNew(cfg)
+	s := MustNew(testConfig())
 	t.Cleanup(s.Close)
 	return s
 }
@@ -88,7 +85,7 @@ func TestRememberedBlankFieldStaysUnassessed(t *testing.T) {
 // Blank hidden markup is skipped with or without wording rules, so it can't
 // cost a page its clean-request recovery.
 func TestBlankViewAddsNoCoverageWithoutWordingRules(t *testing.T) {
-	for _, s := range []*Scanner{wordingOffScanner(t), MustNew(testConfig())} {
+	for _, s := range []*Scanner{wordingOffScanner(t), MustNew(configtest.EnableBuiltInLanguageRules(testConfig()))} {
 		t.Cleanup(s.Close)
 		for _, view := range []string{" ", " \n\u200b"} {
 			if !BlankViewAddsNoCoverage(view, s.ScanResponse(context.Background(), view)) {

@@ -390,7 +390,7 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 	var findings []ConfigSemanticFinding
 
 	// These entries name built-in core rules only.
-	if len(cfg.ResponseScanning.CoreObserveExceptions) > 0 && cfg.PromptInjectionMode() == config.ActionAllow {
+	if len(cfg.ResponseScanning.CoreObserveExceptions) > 0 && cfg.BuiltInLanguageMode() == config.ActionAllow {
 		findings = append(findings, newConfigSemanticFinding(
 			ConfigSemanticKindInert,
 			ConfigScopeCoreObserveExceptions,

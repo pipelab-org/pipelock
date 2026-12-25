@@ -62,8 +62,8 @@ func TestCatalog_ReturnsFrameworks(t *testing.T) {
 func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 	wantVersions := map[string]int{
 		frameworkEUAIAct:           2,
-		frameworkOWASPAgenticTop10: 2,
-		frameworkMITREATLAS:        2,
+		frameworkOWASPAgenticTop10: 3,
+		frameworkMITREATLAS:        3,
 	}
 	seenVersions := make(map[string]int)
 	var sawA14, sawASI02, sawASI09, sawATLAS14 bool
@@ -114,5 +114,34 @@ func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 	}
 	if !sawA14 || !sawASI02 || !sawASI09 || !sawATLAS14 {
 		t.Fatalf("missing expected controls: A14=%t ASI02=%t ASI09=%t ATLAS14=%t", sawA14, sawASI02, sawASI09, sawATLAS14)
+	}
+}
+
+// No wording rule runs by default, so nothing about injected text is "covered".
+func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
+	partial := map[string]bool{
+		frameworkOWASPMCPTop10 + "/MCP03":       true,
+		frameworkOWASPMCPTop10 + "/MCP06":       true,
+		frameworkOWASPMCPTop10 + "/MCP10":       true,
+		frameworkOWASPAgenticTop10 + "/ASI01":   true,
+		frameworkMITREATLAS + "/ATLAS04":        true,
+		frameworkMITREATLAS + "/ATLAS06":        true,
+		frameworkMITREATLAS + "/ATLAS08":        true,
+		frameworkNISTAIRMF + "/GENAI_INTEGRITY": true,
+	}
+	seen := 0
+	for _, f := range Catalog() {
+		for _, c := range f.Controls {
+			if !partial[f.ID+"/"+c.ID] {
+				continue
+			}
+			seen++
+			if c.Status != StatusPartial || c.Limitation == "" {
+				t.Errorf("%s/%s = %q, limitation %q", f.ID, c.ID, c.Status, c.Limitation)
+			}
+		}
+	}
+	if seen != len(partial) {
+		t.Errorf("checked %d controls, want %d", seen, len(partial))
 	}
 }

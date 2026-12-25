@@ -225,7 +225,7 @@ const maxResponseScanningScore = 10
 func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCategory {
 	score := 0
 	if cfg.ResponseScanning.Enabled {
-		score += 7 // inspection on; the number of wording rules is not scored
+		score += 7 // inspection on; wording rules are optional and not scored
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
 			score += 3 // findings are enforced (legacy ask fails closed as block)
 		} else {
@@ -246,14 +246,10 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "Response Scanning",
-			Message:  "Response scanning is disabled — prompt injection in tool results won't be detected",
+			Message:  "Response scanning is disabled",
 		})
 	}
-	active := len(cfg.ResponseScanning.Patterns)
-	if cfg.PromptInjectionMode() == config.ActionAllow {
-		active = 0
-	}
-	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, active)}
+	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("action=%s, %d active wording rules", cfg.ResponseScanning.Action, len(cfg.ResponseScanning.Patterns))}
 }
 
 // maxMCPToolScanningScore is the maximum points for tool scanning.
@@ -273,14 +269,14 @@ func scoreMCPToolScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCat
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "MCP Tool Scanning",
-				Message:  fmt.Sprintf("Tool scanning action is %q — poisoned tool descriptions won't be blocked", cfg.MCPToolScanning.Action),
+				Message:  fmt.Sprintf("Tool scanning action is %q — flagged tool definitions won't be blocked", cfg.MCPToolScanning.Action),
 			})
 		}
 	} else {
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "MCP Tool Scanning",
-			Message:  "MCP tool scanning is disabled — tool poisoning and rug-pull attacks won't be detected",
+			Message:  "MCP tool scanning is disabled — changed tool definitions (rug pulls) won't be detected",
 		})
 	}
 	return ScoreCategory{Name: "MCP Tool Scanning", Score: min(score, maxMCPToolScanningScore), MaxScore: maxMCPToolScanningScore, Detail: fmt.Sprintf("action=%s", cfg.MCPToolScanning.Action)}
@@ -403,7 +399,7 @@ func scoreMCPInputScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevInfo,
 			Category: "MCP Input Scanning",
-			Message:  "MCP input scanning is disabled — agent-to-server DLP and injection checks are off",
+			Message:  "MCP input scanning is disabled — agent-to-server DLP checks are off",
 		})
 	}
 	return ScoreCategory{Name: "MCP Input Scanning", Score: min(score, maxMCPInputScanningScore), MaxScore: maxMCPInputScanningScore}

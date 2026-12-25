@@ -97,7 +97,7 @@ func hookCmd() *cobra.Command {
 		Long: `Bridges a single Hermes Agent hook event into pipelock's scanner pipeline.
 
 Reads a JSON Hermes hook event on stdin, runs the appropriate scan (DLP and
-prompt-injection), and writes a JSON decision to stdout. Fail-closed: any
+any wording rules that are on), and writes a JSON decision to stdout. Fail-closed: any
 error path emits a block decision.
 
 This is the subprocess entrypoint the bundled Python plugin invokes (installed

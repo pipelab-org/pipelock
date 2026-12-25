@@ -1259,7 +1259,8 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 	for _, tc := range []struct {
 		name, yaml, want string
 	}{
-		{"default", "", "block"},
+		{"default", "", "off"},
+		{"built-in rules on", "prompt_injection_detection:\n  enabled: true\n", "block"},
 		{"global off", "prompt_injection_detection:\n  enabled: false\n", "off"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -2077,6 +2078,8 @@ func writeMCPProxyConfig(t *testing.T, evidenceDir, keyPath string, enabled bool
 
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 	content := fmt.Sprintf(`mode: balanced
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: true
   action: block

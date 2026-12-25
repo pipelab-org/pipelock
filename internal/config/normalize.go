@@ -379,13 +379,8 @@ func (c *Config) ApplyDefaults() {
 	// Merge default response scanning patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).
-	if c.ResponseScanning.Enabled {
-		c.ResponseScanning.Patterns = mergeResponsePatterns(
-			c.ResponseScanning.IncludeDefaults,
-			c.ResponseScanning.Patterns,
-			Defaults().ResponseScanning.Patterns,
-		)
-	}
+	// Both apply only when the config asks for the built-in rules.
+	c.applyLanguageRuleChoice()
 	// Merge default DLP patterns with user patterns.
 	// include_defaults (nil/true): defaults load first, user patterns override by name.
 	// include_defaults (false): only user patterns are used (full override).

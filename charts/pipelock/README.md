@@ -1,6 +1,6 @@
 # Pipelock Helm chart
 
-Pipelock is an agent firewall: a network proxy that sits between AI agents and the internet and scans every HTTP, WebSocket, and MCP message for credential leaks, prompt injection, SSRF, and tool poisoning. This chart deploys the proxy by default and also supports Enterprise Conductor, standalone fleet-sink, and Conductor follower topologies.
+Pipelock is an agent firewall: a network proxy that sits between AI agents and the internet and checks HTTP, WebSocket, and MCP traffic that is routed through it for credential leaks, blocked destinations, and tool rules you set. It doesn't detect prompt injection. Phrase rules are opt-in. This chart deploys the proxy by default and also supports Enterprise Conductor, standalone fleet-sink, and Conductor follower topologies.
 
 ## TL;DR
 

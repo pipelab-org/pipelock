@@ -150,7 +150,9 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 	var walk injectionWalk
 	// The walk charges a view for what is new in it. Reading it has a limit of its
 	// own: the screen reads what it does not remember, the patterns all of it. A view
-	// the screen clears is read by then, so the last one may pass the limit.
+	// the screen clears is read by then, so the last one may pass the limit. With no
+	// wording rule on, nothing reads a view, and only the walk's own limit applies.
+	readsWording := s.PromptInjectionMode() != config.ActionAllow
 	read, unread, screened := 0, false, screen.read
 	defer func() {
 		// A cancellation or other scan error already decides the result; a
@@ -215,7 +217,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		if outbound && len(result.Matches)+len(result.WarnedMatches) > 0 {
 			return true
 		}
-		charged := outbound && view.charged
+		charged := outbound && view.charged && readsWording
 		if charged && read >= options.outboundWorkLimit {
 			unread = true
 			return true

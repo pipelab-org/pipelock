@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -29,7 +30,7 @@ func TestInjectionAssessmentAPI(t *testing.T) {
 	} {
 		for _, kind := range []string{KindPromptInjection, KindToolCall} {
 			t.Run(tt.name+"/"+kind, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.Internal = nil
 				cfg.ScanAPI.Auth.BearerTokens = []string{testToken}
 				enabled := tt.mode != config.ActionAllow
@@ -98,7 +99,7 @@ func TestInjectionAssessmentAPIIncomplete(t *testing.T) {
 }
 
 func TestInjectionAssessmentAPIEmptyToolArguments(t *testing.T) {
-	h := newTestHandler(t)
+	h := newWordingTestHandler(t)
 	result, status := h.executeScan(t.Context(), &Request{Kind: KindToolCall, Input: Input{ToolName: "notes"}})
 	if status != http.StatusOK || result.Decision != DecisionAllow || result.Assessment == nil || result.Assessment.Status != scanner.AssessmentNotAssessed {
 		t.Fatalf("empty arguments claimed wording assessment: HTTP %d %+v", status, result)

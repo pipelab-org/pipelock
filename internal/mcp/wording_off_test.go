@@ -17,13 +17,11 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// wordingOffScanner has wording detection turned off.
+// wordingOffScanner has no wording rule on, which is the default.
 func wordingOffScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	off := false
 	cfg := config.Defaults()
 	cfg.Internal = nil
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	return sc
@@ -68,7 +66,7 @@ func TestMCPScanScopesOmitWordingWhenOff(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sc   *scanner.Scanner
 		want bool
-	}{"off": {wordingOffScanner(t), false}, "default": {testScanner(t), true}} {
+	}{"off": {wordingOffScanner(t), false}, "built-in rules on": {testScanner(t), true}} {
 		var out bytes.Buffer
 		if _, _, err := ScanStreamResult(strings.NewReader(textResultLine(t, "ordinary response")+"\n"), &out, tc.sc, true, nil); err != nil {
 			t.Fatal(err)

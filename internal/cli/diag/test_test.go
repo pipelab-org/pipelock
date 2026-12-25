@@ -13,6 +13,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/config/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/projectscan"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/spf13/cobra"
@@ -486,7 +487,7 @@ mcp_tool_scanning:
 
 func TestTestCmd_AllVectorsRunDefaultConfig(t *testing.T) {
 	// Run every vector directly with default config and verify expected outcomes.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -646,7 +647,7 @@ func TestTestCmd_FailOnGap_NoGaps(t *testing.T) {
 	// Verify --fail-on-gap succeeds when the config has no gaps.
 	// Build the full config programmatically (config.Load doesn't
 	// populate DLP patterns; config.Defaults does).
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -691,6 +692,8 @@ func TestTestCmd_CleanAllowlistDenialsAreSkipped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	// Run every vector so only the allowlist skips anything.
+	configtest.EnableBuiltInLanguageRules(cfg)
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 
@@ -785,7 +788,7 @@ func TestTestCmd_ColorOutput(t *testing.T) {
 	cmd.SetOut(buf)
 
 	// Run directly with color=true.
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.DLP.ScanEnv = false
@@ -910,25 +913,25 @@ func TestTestCmd_AuditSuggestedEntropy(t *testing.T) {
 
 // Wording vectors run only when their rules do; skipping them is not a gap.
 func TestTestCmd_OptionalWordingVectors(t *testing.T) {
-	on := config.Defaults()
+	optedIn := configtest.Defaults()
 	for _, v := range buildTestVectors(nil) {
 		if !v.BuiltInPhrase && !v.NeedsWording {
 			continue
 		}
-		if optionalWordingSkip(wordingOff(), v) == "" {
+		if optionalWordingSkip(config.Defaults(), v) == "" {
 			t.Errorf("%s runs with the built-in rules off", v.Name)
 		}
-		if reason := optionalWordingSkip(on, v); reason != "" {
-			t.Errorf("%s skipped with the rules on: %s", v.Name, reason)
+		if reason := optionalWordingSkip(optedIn, v); reason != "" {
+			t.Errorf("%s skipped when opted in: %s", v.Name, reason)
 		}
 	}
 }
 
-// Naming a category asks for it to be tested. If the rules behind it
+// Naming a category asks for it to be tested. If the optional rules behind it
 // are off, no vector runs, and a CI gate must not pass on that.
 func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pipelock.yaml")
-	if err := os.WriteFile(path, []byte("mode: balanced\nprompt_injection_detection:\n  enabled: false\nmcp_tool_scanning:\n  enabled: true\n  action: block\n"), 0o600); err != nil {
+	if err := os.WriteFile(path, []byte("mode: balanced\nmcp_tool_scanning:\n  enabled: true\n  action: block\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	run := func(args ...string) (testReport, error) {
@@ -961,12 +964,4 @@ func TestTestCmd_FailOnGap_NamedCategoryRanNothing(t *testing.T) {
 	if report, err := run("--category", "dlp", "--fail-on-gap"); err != nil || len(report.Gaps) != 0 {
 		t.Errorf("a category that ran: err = %v, gaps = %v", err, report.Gaps)
 	}
-}
-
-// wordingOff is a config with wording detection turned off.
-func wordingOff() *config.Config {
-	off := false
-	cfg := config.Defaults()
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
-	return cfg
 }
