@@ -1438,7 +1438,7 @@ func TestMCPV3ListenerLocalReplyKeepsNativeLease(t *testing.T) {
 	reservation := make(chan error, 1)
 	writerOpts := mcpMatrixWriterOptions(t, row, surface, nil, func(count int) {
 		if count == 2 {
-			probe, err := opts.admitNativeRequest()
+			probe, err := opts.admitNativeRequest(io.Discard)
 			probe.ReleaseNativeAdmission()
 			reservation <- err
 		}
