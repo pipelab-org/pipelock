@@ -901,7 +901,7 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 			}
 		}
 	}
-	if live && len(text) >= largeTextMinBytes && scanContextDone(ctx) {
+	if live && (len(text) >= largeTextMinBytes || len(cardView) >= largeTextMinBytes) && scanContextDone(ctx) {
 		// The stop came during the proof. The full scan would take it for one that
 		// was there from the start, which it ignores, and read everything. That is
 		// quick for a short text, and can find something.
