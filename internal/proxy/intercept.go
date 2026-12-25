@@ -38,6 +38,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
+	"github.com/luckyPipewrench/pipelock/internal/reqpolicy"
 	"github.com/luckyPipewrench/pipelock/internal/responseencoding"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -87,6 +88,30 @@ func interceptSizeExemptScanBudget(ic *InterceptContext) *sizeExemptScanBudget {
 		ic.sizeExemptScanBudget = &sizeExemptScanBudget{}
 	}
 	return ic.sizeExemptScanBudget
+}
+
+// scanInterceptedURL runs the URL pipeline for one request inside an intercepted
+// tunnel. Without interception only the CONNECT counts against the per-domain
+// request limit, so one page's files must not each count here either. Every
+// other request still counts, and strict mode counts all of them. An uncounted
+// request is scanned in full, but the limit no longer bounds how many of them,
+// or how much data in their URLs and headers, one open tunnel carries.
+func scanInterceptedURL(ctx context.Context, ic *InterceptContext, r *http.Request, targetURL string) scanner.Result {
+	if ic.Config.Mode != config.ModeStrict && isTunnelDownload(r) {
+		return ic.Scanner.ScanTunnelDownload(ctx, targetURL)
+	}
+	return ic.Scanner.ScanWithReservation(ctx, targetURL, ic.RateReservation)
+}
+
+// isTunnelDownload reports whether r is a GET or HEAD that carries no body or
+// trailers, asks for no protocol upgrade and names no other method in an
+// override header. The caller must settle an unknown-length HTTP/2 body first;
+// one that is still undecided counts as a body. Hints such as Sec-Fetch-Dest
+// are not used: the client chooses them and they prove nothing.
+func isTunnelDownload(r *http.Request) bool {
+	return (r.Method == http.MethodGet || r.Method == http.MethodHead) &&
+		!requestHasBody(r) && len(r.Header.Values("Upgrade")) == 0 &&
+		!reqpolicy.HasMethodOverride(r.Header)
 }
 
 // InterceptContext carries shared state for TLS-intercepted tunnel processing.
@@ -1008,7 +1033,7 @@ func newInterceptHandler(
 		evidence := ic.Proxy.newHTTPEgress(r.Context(), ic.Config, ic.Scanner, r.URL, egressevidence.TransportIntercept)
 		defer evidence.close()
 		urlCheck := ic.Metrics.BeginEgressCheck()
-		urlResult := ic.Scanner.ScanWithReservation(interceptScanCtx, targetURL, ic.RateReservation)
+		urlResult := scanInterceptedURL(interceptScanCtx, ic, r, targetURL)
 		urlCheckStatus := egressobserve.URL(urlResult)
 		urlCheck.Finish(urlCheckStatus)
 		evidence.checkURL(urlCheckStatus)
@@ -1173,7 +1198,7 @@ func newInterceptHandler(
 					allowCtx = replay.scanContext(allowCtx, r.URL, &replayUsed)
 				}
 				rescanCheck := ic.Metrics.BeginEgressCheck()
-				rescanned := ic.Scanner.ScanWithReservation(allowCtx, targetURL, ic.RateReservation)
+				rescanned := scanInterceptedURL(allowCtx, ic, r, targetURL)
 				rescanCheckStatus := egressobserve.URL(rescanned)
 				rescanCheck.Finish(rescanCheckStatus)
 				evidence.checkURL(rescanCheckStatus)

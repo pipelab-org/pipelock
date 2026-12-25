@@ -222,6 +222,8 @@ func TestInterceptRateLimitNoSignal(t *testing.T) {
 		t.Run(fmt.Sprintf("enforce_%t", enforce), func(t *testing.T) {
 			_, _, cfg, _, logger, m := testInterceptSetup(t)
 			cfg.Enforce = &enforce
+			cfg.Mode = config.ModeStrict // strict counts every inspected request
+			cfg.APIAllowlist = []string{"api.vendor.example"}
 			cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
 			cfg.AdaptiveEnforcement.Enabled = true
 			sc := scanner.MustNew(cfg)

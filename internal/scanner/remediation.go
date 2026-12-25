@@ -397,7 +397,7 @@ var remediationGuidance = map[string]RemediationGuidance{
 		AgentReason:  protectedAddressAgentReason,
 	},
 	ScannerRateLimit: {
-		OperatorKnob: "This is a protective ceiling, not a threat detection. It counts requests per base domain, so every subdomain of a site shares one budget. Raise `fetch_proxy.monitoring.max_requests_per_minute`, retry after the window, or with named agent profiles (Pro) raise it for one agent with `agents.<name>.rate_limit.max_requests_per_minute`; an agent `rate_limit` block replaces both per-minute ceilings, so set `max_data_per_minute` there too if one is configured.",
+		OperatorKnob: "This is a protective ceiling, not a threat detection. It counts requests per base domain, so every subdomain of a site shares one budget. Inside inspected HTTPS tunnels, downloads count only in strict mode. Raise `fetch_proxy.monitoring.max_requests_per_minute`, retry after the window, or with named agent profiles (Pro) raise it for one agent with `agents.<name>.rate_limit.max_requests_per_minute`; an agent `rate_limit` block replaces both per-minute ceilings, so set `max_data_per_minute` there too if one is configured.",
 		AgentReason:  protectiveCeilingAgentReason,
 	},
 	ScannerLength: {

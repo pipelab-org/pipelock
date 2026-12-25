@@ -1516,6 +1516,15 @@ func (s *Scanner) ScanWithReservation(ctx context.Context, rawURL string, reserv
 	return result
 }
 
+// ScanTunnelDownload runs the ordinary URL pipeline for a bodyless read inside
+// an intercepted tunnel. The CONNECT already paid for the connection, so the
+// request neither consumes a rate-limit slot nor is refused by a full window.
+// Every other check, including the data budget, still applies.
+func (s *Scanner) ScanTunnelDownload(ctx context.Context, rawURL string) Result {
+	result, _ := s.scanWithRateRecording(ctx, rawURL, scanOptions{rateExempt: true})
+	return result
+}
+
 // ScanWebSocket runs the URL pipeline on the client-supplied ws/wss target.
 // The byte ceiling applies before the handshake scheme is mapped to HTTP(S),
 // so normalization cannot consume part of the configured URL allowance.
@@ -1555,6 +1564,7 @@ func (s *Scanner) ScanURLDLP(ctx context.Context, rawURL string) Result {
 
 type scanOptions struct {
 	recordRate      bool
+	rateExempt      bool // skip the rate gate; the tunnel's CONNECT paid for it
 	websocket       bool
 	mcpUpstream     bool
 	dlpOnly         bool
@@ -1850,13 +1860,16 @@ func (s *Scanner) scan(ctx context.Context, rawURL string, options scanOptions, 
 		}
 
 		// Rate limit check (per-domain)
-		result, reservation := s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
-		if reservation != nil && minted != nil {
-			*minted = reservation
-		}
-		decisions.record(urlRateLimit, result)
-		if !result.Allowed {
-			return result
+		if !options.rateExempt {
+			var reservation *RateReservation
+			result, reservation = s.checkRateLimitWithReservation(hostname, options.recordRate, options.reservation, options.mintReservation)
+			if reservation != nil && minted != nil {
+				*minted = reservation
+			}
+			decisions.record(urlRateLimit, result)
+			if !result.Allowed {
+				return result
+			}
 		}
 
 		// Data budget check (per-domain sliding window)

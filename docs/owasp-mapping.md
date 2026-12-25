@@ -145,7 +145,7 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 
 **Pipelock coverage:**
 
-- **Per-domain rate limiting:** sliding window rate limiter prevents bulk requests from one agent overwhelming external services.
+- **Per-domain rate limiting:** a sliding window limits how many counted requests per minute go to one site. Requests inside an uninspected HTTPS tunnel are not counted, and downloads inside an inspected one count only in strict mode.
 - **Response size limits:** `max_response_mb` caps the size of fetched content, preventing memory exhaustion.
 - **Request timeouts:** configurable per-request timeout prevents hanging connections that block agent pipelines.
 - **Structured logging:** mediated scanner and policy events are logged with zerolog, supporting diagnosis of observed failure chains across agents.
@@ -180,7 +180,7 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 - **Capability separation:** in an enforced deployment, agent internet access goes through the proxy. The proxy may retain selected environment and configured secret-file values in memory for leak detection; protect that process and its inputs.
 - **Configurable enforcement modes:** strict (block on detection, tight thresholds), balanced (warn on detection, default thresholds), audit (warn on ordinary findings while explicit tool-policy rules and safety protections can block).
 - **Domain blocklist:** known exfiltration targets (pastebin, transfer.sh) are explicitly blocked.
-- **Rate limiting:** per-domain sliding window prevents bulk data transfer even to allowed domains.
+- **Rate limiting:** a per-domain sliding window limits how many counted requests per minute go to one site. It does not limit how much data each request carries, so it does not prevent bulk transfer. Requests inside an uninspected HTTPS tunnel are not counted, and downloads inside an inspected one count only in strict mode.
 - **Environment variable leak detection:** detects the proxy's own env var values in outbound traffic, including base64, hex and base32 encodings. Contiguous partial disclosures of 16 bytes or more match in plain or decoded text when the value is long and random enough to be eligible (URL values match only in their credential-bearing parts); decimal character-code matching requires the whole value.
 - **Entropy analysis:** flags high-entropy strings that look like encoded secrets.
 - **URL length limits:** unusually long URLs (potential data exfiltration) are flagged.

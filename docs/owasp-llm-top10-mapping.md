@@ -140,7 +140,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **Per-domain rate limiting:** sliding window rate limiter prevents bulk requests from one agent overwhelming external services.
+- **Per-domain rate limiting:** a sliding window limits how many counted requests per minute go to one site. Requests inside an uninspected HTTPS tunnel are not counted, and downloads inside an inspected one count only in strict mode.
 - **Response size limits:** `max_response_mb` caps the size of fetched content.
 - **Request timeouts:** configurable per-request timeout prevents hanging connections.
 - **Data budget:** per-domain and global byte budgets limit total data transfer.

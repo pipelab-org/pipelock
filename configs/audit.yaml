@@ -27,7 +27,9 @@ fetch_proxy:
   monitoring:
     max_url_length: 8000 # RFC 9110 section 4.1 URI interoperability recommendation
     entropy_threshold: 4.5
-    max_requests_per_minute: 0
+    # Audit mode logs a request over this limit and still sends it. 0 does not turn
+    # the limit off: 0 and an omitted value both mean 60.
+    max_requests_per_minute: 60
     blocklist:
       - "*.pastebin.com"
       - "*.hastebin.com"

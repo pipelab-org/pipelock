@@ -82,7 +82,7 @@ These techniques exfiltrate data in small pieces over time.
 
 | Technique | Example | Status | How |
 |-----------|---------|----------|-----|
-| Many small requests | 1 byte per request, 1000 requests | Tested | Per-domain rate limiting (default 60/min) |
+| Many small requests | 1 byte per request, 1000 requests | Partial | Per-domain rate limiting (default 60/min) counts fetches, plain HTTP requests, new `CONNECT` tunnels, and requests that send something inside an inspected tunnel. Not limited: `GET` and `HEAD` downloads inside an open inspected tunnel (strict mode does count these), and anything inside a tunnel that is not inspected |
 | Data budget exhaustion | Stay under rate limit, send lots of data | Tested | Per-domain byte budget (sliding 60-second window) |
 | Subdomain rotation for rate bypass | Different subdomains to reset counters | Tested | Rate limit keyed on base domain, not full hostname |
 | Query parameter splitting | `?a=sk-&b=ant-&c=api03` across params | Tested | Ordered query subsequence matching: combinations of 2-4 values for up to 20 non-empty values; above 20, every combination of 3 (up to 33 values) or 2 (up to 111 values); a URL with more values is refused, never truncated |

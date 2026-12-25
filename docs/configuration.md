@@ -190,7 +190,7 @@ fetch_proxy:
 | `user_agent` | `Pipelock Fetch/1.0` | User-Agent header sent upstream |
 | `monitoring.max_url_length` | `8000` | URLs longer than this many bytes are blocked before parsing; the default follows [RFC 9110 §4.1](https://www.rfc-editor.org/rfc/rfc9110.html#section-4.1). The entire admitted URL is scanned. Explicit smaller limits remain supported. `/ws` counts the supplied ws/wss target before handshake normalization. |
 | `monitoring.entropy_threshold` | `4.5` | Shannon entropy threshold for path segments. A configured value must be greater than 0; omit the field to take the default. No upper bound is enforced. |
-| `monitoring.max_requests_per_minute` | `60` | Per-base-domain rate limit; every subdomain shares one budget. Per-agent override: `agents.<name>.rate_limit` (Pro), which replaces both ceilings |
+| `monitoring.max_requests_per_minute` | `60` | Per-base-domain rate limit; every subdomain shares one budget. `0` means `60`, not unlimited. Downloads inside inspected HTTPS tunnels count only in strict mode (see below). Per-agent override: `agents.<name>.rate_limit` (Pro), which replaces both ceilings |
 | `monitoring.max_data_per_minute` | `0` | Per-base-domain byte budget (0 = disabled); every subdomain shares one budget. Per-agent override: `agents.<name>.rate_limit` (Pro), which replaces both ceilings |
 | `monitoring.blocklist` | 6 domains | Blocked exfiltration targets. Omit the field to keep the shipped list; override to replace it, or set an empty list to disable it. Removing entries on hot reload is a security downgrade: strict mode and required-contract modes refuse it, so apply it with a restart |
 | `monitoring.subdomain_entropy_exclusions` | `files.pythonhosted.org`, `pypi.org`, `objects.githubusercontent.com` | Domains excluded from subdomain and path entropy checks; override to replace defaults, or set an empty list to disable exclusions entirely (query entropy still checked) |
@@ -201,7 +201,16 @@ fetch_proxy:
 | `monitoring.path_entropy_exclusions` | 6 vendor routes | Host and route exemptions for the URL-path entropy gate only. The shipped Google rules exempt one ID segment. Operator entries use literal path prefixes by default. Subdomain entropy, query entropy, DLP and SSRF still apply. An omitted scheme matches HTTPS. An explicit `http` entry matches that cleartext route only, and the path is visible on the network. The two schemes do not exempt each other. Optional `expires` is temporary and capped at 180 days. Ships with Google Docs, Sheets, Slides, Forms and Drive file routes and the Cloudflare challenge route; your own entries are added to the shipped routes, and an empty list disables them |
 | `monitoring.query_entropy_param_exclusions` | `[]` | Exact HTTPS endpoint+parameter query-value entropy exclusions; DLP, SSRF, query-key entropy, adjacent parameters, path/subdomain entropy, rate limits, and data budgets still apply. Optional `expires` is temporary and capped at 180 days |
 
-For TLS-intercepted CONNECT, the CONNECT scan consumes a request slot. One eligible inner HTTP request may use that same committed slot; each later inner request consumes another slot. Pages whose logical requests exceed `monitoring.max_requests_per_minute` for a base domain still reach the configured ceiling.
+**What counts inside inspected HTTPS.** Opening the tunnel (`CONNECT`) uses one request slot, with or without inspection. After that, in `balanced` and `audit` mode:
+
+- A `GET` or `HEAD` does not count if it has no body or trailers, asks for no protocol upgrade and carries no method-override header. A page or a package install is not refused for its number of files.
+- Every other request counts. The first one may use the slot the `CONNECT` paid for.
+
+With `mode: strict`, every request inside the tunnel counts, so a page with more files than the limit is cut off part way.
+
+**What this gives up:** outside strict mode, `max_requests_per_minute` does not limit how many downloads one open tunnel carries, or how much data an agent puts in their URLs and headers. It will not stop an agent that loops on downloads from one site over an open connection. Each download still gets every other check with its configured action, so a blocked destination or a secret found in the URL is still refused. For a limit on every request, use `mode: strict`.
+
+An open tunnel keeps the mode it started with after a config reload. A reload also starts the counts again from zero.
 
 Native OAuth clients can generate random `state` and `nonce` values and register an HTTP loopback callback whose port changes between logins (RFC 6749 sections 4.1.1 and 10.12, RFC 8252 sections 7.3 and 8.3, OpenID Connect Core section 3.1.2.1). For an authorization endpoint you trust to handle these parameters as protocol data, configure an exact endpoint grant:
 

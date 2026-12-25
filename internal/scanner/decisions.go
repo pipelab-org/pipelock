@@ -7,7 +7,9 @@ package scanner
 type Decision uint8
 
 const (
-	// DecisionNotEvaluated means the pipeline returned before entering this check.
+	// DecisionNotEvaluated means the check did not run: the pipeline returned
+	// first, or the check does not apply to this request (the rate limit for a
+	// download inside an intercepted tunnel). It is never an allow.
 	DecisionNotEvaluated Decision = 0
 	// DecisionAllowed means the check returned an allow, including configured bypasses.
 	DecisionAllowed Decision = 1 << iota

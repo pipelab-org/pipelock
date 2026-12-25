@@ -5397,6 +5397,8 @@ func TestConnectTLSInterceptRateLimit(t *testing.T) {
 					backendPool.AddCert(upstreamCA)
 					proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 						cfg.Enforce = &enforce
+						cfg.Mode = config.ModeStrict // strict counts every inspected request
+						cfg.APIAllowlist = []string{"localhost", "127.0.0.1"}
 						cfg.FetchProxy.Monitoring.MaxReqPerMinute = limit
 					}, backendPool)
 					defer cleanup()
@@ -5477,6 +5479,8 @@ func TestConnectTLSInterceptWebSocketUpgradeUsesInnerRequestAccounting(t *testin
 			proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 				enforce := true
 				cfg.Enforce = &enforce
+				cfg.Mode = config.ModeStrict // strict counts every inspected request
+				cfg.APIAllowlist = []string{"localhost", "127.0.0.1"}
 				cfg.FetchProxy.Monitoring.MaxReqPerMinute = limit
 			}, backendPool)
 			defer cleanup()
@@ -5554,6 +5558,8 @@ func TestConnectTLSInterceptConcurrentHTTP2UsesReservationOnce(t *testing.T) {
 	proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 		enforce := true
 		cfg.Enforce = &enforce
+		cfg.Mode = config.ModeStrict // strict counts every inspected request
+		cfg.APIAllowlist = []string{"localhost", "127.0.0.1"}
 		cfg.FetchProxy.Monitoring.MaxReqPerMinute = 1
 	}, backendPool)
 	defer cleanup()
