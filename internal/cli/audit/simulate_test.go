@@ -412,7 +412,7 @@ func TestSimulateCmd_JSONNamesSkippedWording(t *testing.T) {
 
 // A result rebuilt from recorded scenarios has no config, so what ran decides.
 func TestNoteMissingWording(t *testing.T) {
-	for category, want := range map[string]string{catInjection: "", catPoison: "", catEvasion: optionalWordingOff} {
+	for category, want := range map[string]string{catInjection: "", catPoison: "", catEvasion: recordedWordingMissing} {
 		result := SimulateResult{Scenarios: []ScenarioResult{{Category: category}}}
 		result.NoteMissingWording()
 		if result.OptionalOff != want {
