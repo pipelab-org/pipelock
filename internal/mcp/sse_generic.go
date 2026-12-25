@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -695,7 +696,7 @@ func ScanGenericSSEStreamWithOptions(
 		// The DLP tail grows by the rolling text and the payload tail by the
 		// data alone; the injection tails grow by at least as much.
 		finding, id, eventType, retry := warnedFinding, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()
-		if err := holdback.add(eventTailBytes, func() error {
+		if err := holdback.add(eventTailBytes, len(event)+len(id)+len(eventType)+len(retry), func() error {
 			return opts.deliverWarnedEvent(finding, func() (bool, error) {
 				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
 					return false, fmt.Errorf("sse stream write: %w", err)
@@ -708,16 +709,23 @@ func ScanGenericSSEStreamWithOptions(
 	}
 }
 
-// endSSEStream delivers held events only when the upstream ends cleanly.
+// endSSEStream delivers what is held when the upstream ends or its connection
+// breaks: no later event can complete a match with it, and some servers drop the
+// connection right after their last event. A canceled stream delivers nothing.
+// Neither does one that ends at a reader limit, because the text past the limit
+// arrived and was not scanned.
 func endSSEStream(ctx context.Context, holdback *sseHoldback, readErr error, label string) error {
-	if !errors.Is(readErr, io.EOF) {
-		return fmt.Errorf("%s: %w", label, readErr)
-	}
+	eof := errors.Is(readErr, io.EOF)
+	broken := errors.Is(readErr, transport.ErrIncompleteResponse) && !errors.Is(readErr, bufio.ErrTooLong)
 	// EOF can race with cancellation while the read is in flight.
-	if err := ctx.Err(); err != nil {
-		return err
+	deliverErr := ctx.Err()
+	if deliverErr == nil && (eof || broken) {
+		deliverErr = holdback.releaseAll()
 	}
-	return holdback.releaseAll()
+	if eof {
+		return deliverErr
+	}
+	return fmt.Errorf("%s: %w", label, errors.Join(readErr, deliverErr))
 }
 
 func (o GenericSSEScanOptions) deliverWarnedEvent(finding error, deliver func() (bool, error)) error {

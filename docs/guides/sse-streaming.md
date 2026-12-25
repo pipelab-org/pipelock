@@ -76,11 +76,14 @@ until one of these happens:
 - About 4 KiB of later event text has followed it.
 - Pipelock has spent 2 seconds waiting for more data from the upstream since
   the event was held. Time spent scanning does not count.
-- The stream ends normally. Pipelock then delivers everything it still holds.
+- The stream ends, or the upstream connection breaks. Pipelock then delivers
+  everything it still holds.
+- The held events add up to more than 10 MB. The oldest are then delivered
+  early.
 
 If a later event completes a match first, Pipelock terminates the stream and
-the held events are never delivered. An upstream read error also discards
-any events still held.
+the held events are never delivered. The same happens when an event exceeds a
+size limit, because Pipelock could not scan the text past it.
 
 Block mode delivers text behind the upstream. The delay depends on how fast
 the provider sends event text and how long scanning and delivery take. If the

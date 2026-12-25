@@ -1829,7 +1829,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		// Every tail grows by at least the extracted text.
 		finding, id, eventType, retry := warnedFinding, reader.LastEventID(), reader.LastEventType(), reader.LastRetry()
-		if err := holdback.add(len(currentText), func() error {
+		if err := holdback.add(len(currentText), len(event)+len(id)+len(eventType)+len(retry), func() error {
 			return opts.Warning.deliverWarnedEvent(finding, func() (bool, error) {
 				if err := writeSSEEvent(w, event, id, eventType, retry); err != nil {
 					return false, fmt.Errorf("a2a stream write: %w", err)

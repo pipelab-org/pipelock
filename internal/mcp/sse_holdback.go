@@ -17,11 +17,18 @@ import (
 // never deliver that event.
 const sseHoldbackWait = 2 * time.Second
 
+// maxHeldSSEBytes bounds the memory of held events. An event can carry far more
+// metadata or non-text payload than the text that ages it out, so past this the
+// oldest events are released early. It is the most one event may hold.
+const maxHeldSSEBytes = transport.MaxLineSize
+
 // heldSSEEvent is a scanned event not yet delivered to the client.
 type heldSSEEvent struct {
 	deliver func() error
 	// end is the holdback's text count just after this event.
 	end int
+	// size is the event's payload and metadata in bytes.
+	size int
 	// queued is the holdback's waiting time when this event was held.
 	queued time.Duration
 }
@@ -44,6 +51,7 @@ type sseHoldback struct {
 	block  bool
 	held   []heldSSEEvent
 	text   int
+	bytes  int
 	waited time.Duration
 }
 
@@ -98,15 +106,19 @@ func (h *sseHoldback) next() (event []byte, readErr, deliverErr error) {
 }
 
 // add holds a scanned event and delivers the events that its text pushed out
-// of the rolling tails. text is the fewest bytes the event adds to any of them.
-// Every event counts for at least one byte, which bounds how many are held.
-func (h *sseHoldback) add(text int, deliver func() error) error {
+// of the rolling tails. text is the fewest bytes the event adds to any of them,
+// and size is what holding it costs. Every event counts for at least one byte
+// of text, which bounds how many are held.
+func (h *sseHoldback) add(text, size int, deliver func() error) error {
 	if !h.block {
 		return deliver()
 	}
 	h.text += max(text, 1)
-	h.held = append(h.held, heldSSEEvent{deliver: deliver, end: h.text, queued: h.waited})
-	return h.release(func(ev heldSSEEvent) bool { return h.text-ev.end >= rollingTailSize })
+	h.bytes += size
+	h.held = append(h.held, heldSSEEvent{deliver: deliver, end: h.text, size: size, queued: h.waited})
+	return h.release(func(ev heldSSEEvent) bool {
+		return h.text-ev.end >= rollingTailSize || h.bytes > maxHeldSSEBytes
+	})
 }
 
 // releaseAll delivers everything held. It is for the end of the stream, when
@@ -124,9 +136,10 @@ func (h *sseHoldback) release(due func(heldSSEEvent) bool) error {
 		ev := h.held[0]
 		h.held[0] = heldSSEEvent{}
 		h.held = h.held[1:]
+		h.bytes -= ev.size
 		if err := ev.deliver(); err != nil {
 			return err
 		}
 	}
-	return h.ctx.Err()
+	return nil
 }
