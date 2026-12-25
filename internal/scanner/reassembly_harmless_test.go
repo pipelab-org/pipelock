@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestReassemblyHarmlessTraffic(t *testing.T) {
@@ -60,7 +61,7 @@ func TestReassemblyHarmlessTraffic(t *testing.T) {
 }
 
 func TestReassemblyRandomBinaryResponse(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)

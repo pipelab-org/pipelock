@@ -637,7 +637,7 @@ func TestCore_ResponsePatterns_Regression(t *testing.T) {
 
 func TestCore_ResponsePatterns_ExternalDataTransferFalsePositives(t *testing.T) {
 	t.Parallel()
-	cfg := testConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(testConfig())
 	cfg.ResponseScanning.Enabled = false
 	s := MustNew(cfg)
 	defer s.Close()
@@ -726,7 +726,7 @@ func TestCore_ResponsePatterns_EncodedQueryStripAction(t *testing.T) {
 
 func TestCore_MarkdownLinkCredentialExfiltrationBenignProseClean(t *testing.T) {
 	t.Parallel()
-	cfg := testConfig()
+	cfg := configtest.EnableBuiltInLanguageRules(testConfig())
 	cfg.ResponseScanning.Enabled = false
 	s := MustNew(cfg)
 	defer s.Close()

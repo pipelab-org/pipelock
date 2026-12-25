@@ -3826,7 +3826,7 @@ func TestScanResponse_StateControlNewlineBypass(t *testing.T) {
 }
 
 func TestScanResponse_StateControlNoFalsePositives(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	s := MustNew(cfg)
@@ -4166,7 +4166,7 @@ func TestSkillPoisoningCorpus(t *testing.T) {
 // future`, `exfiltrat\w*`, the covert-exfil verb additions). None of the
 // shipped patterns may fire on these strings.
 func TestSkillPoisoningFalsePositives(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Enabled = true
 	cfg.Internal = nil
 	s := MustNew(cfg)

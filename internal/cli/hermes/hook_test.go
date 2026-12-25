@@ -92,7 +92,7 @@ func TestHook_AllowsBenignDiagnosticResults(t *testing.T) {
 				t.Fatalf("marshal payload: %v", err)
 			}
 
-			decision, err := runHookCLI(t, string(payload))
+			decision, err := runHookCLIWithBuiltInRules(t, string(payload))
 			if err != nil {
 				t.Fatalf("ExecuteContext: %v", err)
 			}
