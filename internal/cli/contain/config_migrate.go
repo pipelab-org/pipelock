@@ -103,25 +103,25 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 	}
 
 	if err := migrateScalarFile(ctx, mapping, []string{"license_file"}, filepath.Join(env.configDir, "license.token"), modeConfigSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateFlightRecorderSigningKey(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateSaltSource(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateTLSCA(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	// The agent can reach the main proxy listener by design. Keeping /metrics
 	// and /stats there gives a contained process an oracle for scanner hits,
@@ -132,11 +132,11 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 	proxyPort := effectiveProxyPort(mapping, env.proxyPort)
 	metricsExposure, err := containmentMetricsExposureFromMapping(mapping)
 	if err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if metricsListen == "" {
 		if metricsExposure != nil {
-			return nil, nil, fmt.Errorf("containment.metrics_exposure requires an explicit non-loopback metrics_listen; set metrics_listen or remove the exposure policy")
+			return nil, ctx.artifacts, fmt.Errorf("containment.metrics_exposure requires an explicit non-loopback metrics_listen; set metrics_listen or remove the exposure policy")
 		}
 		// The value we are about to write gets the same check as one the
 		// operator wrote. It is a fixed port, so on a host whose proxy already
@@ -145,33 +145,33 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 		// come up disabled and the reason points at a line the operator never
 		// typed.
 		if err := config.ValidateContainmentMetricsExposure(containMetricsListen, proxyPort, metricsExposure, time.Now()); err != nil {
-			return nil, nil, fmt.Errorf("cannot migrate %s: the default containment metrics listener %s collides with this host's proxy port %d; "+
+			return nil, ctx.artifacts, fmt.Errorf("cannot migrate %s: the default containment metrics listener %s collides with this host's proxy port %d; "+
 				"set metrics_listen to another loopback port, or move fetch_proxy.listen: %w",
 				"metrics_listen", containMetricsListen, proxyPort, err)
 		}
 		setMappingScalar(mapping, "metrics_listen", containMetricsListen)
 	} else if err := config.ValidateContainmentMetricsExposure(metricsListen, proxyPort, metricsExposure, time.Now()); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	loopbackServices, err := containmentLoopbackServicesFromMapping(mapping)
 	if err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	// An expired declaration is a lapsed grant: staging the config must not
 	// refuse because of it, or an operator cannot re-run install to retire it.
 	// Malformed, duplicate, and proxy-port entries still refuse.
 	if _, _, err := config.ResolveContainmentLoopbackServices(loopbackServices, proxyPort, time.Now()); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 
 	if err := migrateContainWritablePaths(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	migrateRedirectProfiles(ctx, mapping)
 
 	out, err := encodeYAML(root)
 	if err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	return out, ctx.artifacts, nil
 }
@@ -623,6 +623,7 @@ func injectFreshFilesystemMode(data []byte) ([]byte, error) {
 	if filesystemModeSet(root) {
 		return data, nil
 	}
+	disambiguateYAMLAnchors(root)
 	containment, err := ensureYAMLMapping(mapping, "containment")
 	if err != nil {
 		return nil, err
@@ -640,6 +641,11 @@ func ensureYAMLMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		return nil, fmt.Errorf("containment config %q must be a mapping to set filesystem.mode", key)
 	}
 	if n := mappingValue(parent, key); n != nil {
+		if n.Kind == yaml.AliasNode {
+			// The override belongs to this section, not to other users of
+			// the same mapping.
+			*n = *copyYAMLValue(n.Alias)
+		}
 		if n.Kind == yaml.ScalarNode && (n.Tag == "!!null" || strings.TrimSpace(n.Value) == "" || n.Value == "~" || n.Value == "null") {
 			n.Kind = yaml.MappingNode
 			n.Tag = "!!map"
@@ -667,11 +673,61 @@ func ensureYAMLMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		}
 		for _, name := range slices.Sorted(maps.Keys(values)) {
 			value := values[name]
-			n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, &value)
+			n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, copyYAMLValue(&value))
 		}
 	}
 	parent.Content = append(parent.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, n)
 	return n, nil
+}
+
+// disambiguateYAMLAnchors preserves the parser's alias bindings even when a
+// mapping is copied to a point where the original anchor name was reused.
+func disambiguateYAMLAnchors(root *yaml.Node) {
+	used := make(map[string]bool)
+	var anchored []*yaml.Node
+	var aliases []*yaml.Node
+	var collect func(*yaml.Node)
+	collect = func(node *yaml.Node) {
+		if node.Anchor != "" {
+			used[node.Anchor] = false
+			anchored = append(anchored, node)
+		}
+		if node.Kind == yaml.AliasNode {
+			aliases = append(aliases, node)
+		}
+		for _, child := range node.Content {
+			collect(child)
+		}
+	}
+	collect(root)
+	next := 0
+	for _, node := range anchored {
+		for used[node.Anchor] {
+			next++
+			name := "pipelock-" + strconv.Itoa(next)
+			if _, exists := used[name]; !exists {
+				node.Anchor = name
+			}
+		}
+		used[node.Anchor] = true
+	}
+	for _, node := range aliases {
+		node.Value = node.Alias.Anchor
+	}
+}
+
+// The original tree still declares the anchors. Keep aliases to it and do
+// not redeclare anchors in the copy.
+func copyYAMLValue(node *yaml.Node) *yaml.Node {
+	copied := *node
+	copied.Anchor = ""
+	if len(node.Content) > 0 {
+		copied.Content = make([]*yaml.Node, len(node.Content))
+		for i, child := range node.Content {
+			copied.Content[i] = copyYAMLValue(child)
+		}
+	}
+	return &copied
 }
 
 func operatorHomeDir(env *installEnv) (string, error) {

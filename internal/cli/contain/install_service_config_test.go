@@ -517,6 +517,30 @@ func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
 	}
 }
 
+func TestFailedCAKeyMigrationRestoresCertificate(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	originalLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return originalLookup(name)
+	}
+	oldCA := filepath.Join(env.configDir, "tls", "ca.pem")
+	mustWriteFile(t, oldCA, "old CA\n")
+	ca := filepath.Join(home, "ca.pem")
+	mustWriteFile(t, ca, "new CA\n")
+	key := filepath.Join(home, "missing-key.pem")
+	src := writePreflightConfig(t, "candidate.yaml", "tls_interception:\n  enabled: true\n  ca_cert: "+ca+"\n  ca_key: "+key+"\n")
+	if _, err := stepStagePipelockConfig(installOpts{configSource: src}).apply(t.Context(), env); err == nil || !strings.Contains(err.Error(), "tls_interception.ca_key") {
+		t.Fatalf("expected CA-key migration failure, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Clean(oldCA)); err != nil || string(got) != "old CA\n" {
+		t.Fatalf("managed CA after failed migration = %q, %v", got, err)
+	}
+}
+
 func TestInstallDryRunDefersStaleUnitFilesWithoutReloading(t *testing.T) {
 	env, runner, out := newPreflightInstallEnv(t)
 	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")

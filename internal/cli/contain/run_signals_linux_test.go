@@ -332,23 +332,33 @@ func TestLateInterruptKeepsTheFinishedToolsStatus(t *testing.T) {
 
 // The client gets the service admitted after the first look, then fails.
 func TestServiceAdmittedAfterTheInterruptIsStopped(t *testing.T) {
-	f := &fakeService{}
-	useFakeService(t, f, func(<-chan struct{}) error {
-		f.mu.Lock()
-		f.running = false
-		f.mu.Unlock()
-		interruptSelf(t)
-		<-time.After(4 * containedStopPoll)
-		f.mu.Lock()
-		f.running = true
-		f.mu.Unlock()
-		return errors.New("lost connection")
-	})
-	if err := runUntilStopped(t.Context(), t, func() {}); err == nil {
-		t.Fatal("a failed launch reported success")
-	}
-	if f.running {
-		t.Fatal("the tool is still running")
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{name: "client error", err: errors.New("lost connection")},
+		{name: "stale success"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := &fakeService{}
+			useFakeService(t, f, func(<-chan struct{}) error {
+				f.mu.Lock()
+				f.running = false
+				f.mu.Unlock()
+				interruptSelf(t)
+				<-time.After(4 * containedStopPoll)
+				f.mu.Lock()
+				f.running = true
+				f.mu.Unlock()
+				return tc.err
+			})
+			if err := runUntilStopped(t.Context(), t, func() {}); err == nil {
+				t.Fatal("a failed launch reported success")
+			}
+			if f.running {
+				t.Fatal("the tool is still running")
+			}
+		})
 	}
 }
 

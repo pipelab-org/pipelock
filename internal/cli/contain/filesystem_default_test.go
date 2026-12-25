@@ -154,6 +154,52 @@ func TestInheritedContainmentValuesKeepTheirSpelling(t *testing.T) {
 	}
 }
 
+func TestInheritedContainmentAliasKeepsItsOriginalBinding(t *testing.T) {
+	const candidate = `logging: {format: &setting json}
+<<: {containment: {published_services: [{name: example, reason: *setting}]}}
+mode: &setting strict
+`
+	got, err := injectFreshFilesystemMode([]byte(candidate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Containment struct {
+			Services []struct{ Reason string } `yaml:"published_services"`
+		}
+	}
+	if err := yaml.Unmarshal(got, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	if services := decoded.Containment.Services; len(services) != 1 || services[0].Reason != "json" {
+		t.Fatalf("published services = %+v in %s", services, got)
+	}
+}
+
+func TestInheritedFilesystemAliasPreservesItsMapping(t *testing.T) {
+	const candidate = `<<:
+  - containment:
+      filesystem: *filesystem
+`
+	// An earlier anchor supplies the inherited map. The nested key must
+	// survive the installer adding mode to the resulting effective map.
+	got, err := injectFreshFilesystemMode([]byte("profile: &filesystem {setting: 007}\n" + candidate))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var decoded struct {
+		Profile     map[string]string
+		Containment struct{ Filesystem map[string]string }
+	}
+	if err := yaml.Unmarshal(got, &decoded); err != nil {
+		t.Fatal(err)
+	}
+	filesystem := decoded.Containment.Filesystem
+	if filesystem["setting"] != "007" || filesystem["mode"] != "enforce" || decoded.Profile["mode"] != "" {
+		t.Fatalf("unexpected filesystem override in %s", got)
+	}
+}
+
 func TestUnreadableInstalledConfigStopsTheInstall(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
 	mustWriteFile(t, managedPipelockConfigPath(env), "mode: strict\n")

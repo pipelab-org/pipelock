@@ -82,13 +82,6 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 		case received = <-signals:
 		case <-time.After(containedStopPoll):
 		}
-		// A tool that had already finished keeps its own status.
-		var exit *exec.ExitError
-		if errors.As(clientErr, &exit) && exit.Exited() {
-			if running, err := containedServiceRunning(stopCtx, unit); err == nil && !running {
-				return clientErr
-			}
-		}
 	case received = <-signals:
 	case <-ctx.Done():
 		cancelErr = ctx.Err()
@@ -107,20 +100,29 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 		}
 	}
 
+	// A tool that finished on its own keeps its status even if the
+	// signal raced with the client's result.
+	var exit *exec.ExitError
+	if clientLost && cancelErr == nil && errors.As(clientErr, &exit) && exit.Exited() {
+		if running, err := containedServiceRunning(stopCtx, unit); err == nil && !running {
+			return clientErr
+		}
+	}
+
 	stopErr := stopContainedService(stopCtx, unit, received, signals)
 	if clientLost {
 		return interruptedError(errors.Join(clientErr, stopErr, cancelErr), received)
 	}
 	select {
 	case clientErr = <-done:
-		// It waited for the service, so this is the tool's own status.
-		switch {
-		case stopErr != nil:
-		case clientErr == nil:
-			clientErr = confirmContainedClientSuccess(stopCtx, unit)
-		default:
-			// It may have submitted the service after the first look, then failed.
-			stopErr = stopContainedService(stopCtx, unit, received, signals)
+		if stopErr == nil {
+			if clientErr == nil {
+				clientErr = confirmContainedClientSuccess(stopCtx, unit)
+			}
+			if clientErr != nil {
+				// The client may have submitted the service after the first look.
+				stopErr = stopContainedService(stopCtx, unit, received, signals)
+			}
 		}
 		return errors.Join(clientErr, stopErr, cancelErr)
 	case <-time.After(containedInterruptGrace):
