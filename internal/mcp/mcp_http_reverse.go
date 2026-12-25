@@ -2567,6 +2567,7 @@ func RunHTTPListenerProxy(
 			revocableWriter := &listenerStateMessageWriter{state: clientState, writer: streamWriter, opts: reqOpts}
 			streamReader := &requestDoneReader{MessageReader: reader, tracker: responseTracker, release: releaseContract}
 			reqOpts.nativeSSE = true
+			reqOpts.nativeSSEPending = responseTracker.HasPending
 			foundInjection, scanErr := ForwardScanned(streamReader, effect.streamWriter(revocableWriter, streamWriter.flusher != nil && httpstream.CanObserveFlush(streamWriter.responseWriter)), safeLogW, responseTracker, reqOpts)
 			if errors.Is(scanErr, ael.ErrCapacity) {
 				streamOutcome := decision.Outcome

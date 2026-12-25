@@ -587,6 +587,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				eventAdmission, admissionErr = streamAdmission.ReserveNativeChild(nativeMCPEventRecords)
 				eventAdmission, admissionErr = opts.resolveNativeAdmission(logW, eventAdmission, admissionErr)
 				if admissionErr != nil {
+					if errors.Is(admissionErr, ael.ErrCapacity) && opts.nativeSSEPending != nil && opts.nativeSSEPending() {
+						continue // Refuse the event and keep reading for this POST's admitted reply.
+					}
 					return foundInjection, admissionErr
 				}
 				admission = eventAdmission

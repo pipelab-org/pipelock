@@ -23,6 +23,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
+	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -336,6 +337,7 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 	type upstreamRequest struct{ method, body string }
 	request := make(chan upstreamRequest, 1)
 	closed := make(chan struct{})
+	lateEvent := make(chan struct{})
 	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		bytes, _ := io.ReadAll(r.Body)
 		request <- upstreamRequest{method: r.Method, body: string(bytes)}
@@ -343,6 +345,15 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 		_, _ = io.WriteString(w, "data: "+reply+"\n\n")
 		if err := http.NewResponseController(w).Flush(); err != nil {
 			return
+		}
+		if method == http.MethodGet {
+			select {
+			case <-lateEvent:
+			case <-r.Context().Done():
+				return
+			}
+			_, _ = fmt.Fprintf(w, "data: %s\n\n", reply)
+			_ = http.NewResponseController(w).Flush()
 		}
 		<-r.Context().Done()
 		close(closed)
@@ -352,6 +363,10 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 	opts := MCPProxyOpts{
 		Scanner: sc, Transport: "mcp_http",
 		ReceiptEmitter: e, RequireReceipts: true, AuthorityDestination: upstream.URL,
+	}
+	if method == http.MethodGet {
+		// The next unadmitted event must end a standalone GET before grace.
+		opts.ListenerShutdownTimeout = time.Minute
 	}
 	clientRead, clientWrite := io.Pipe()
 	defer func() { _ = clientRead.Close() }()
@@ -382,6 +397,7 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 	if _, err := e.ReserveNativeRecords(nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
 		t.Fatalf("new unit after reservation: %v", err)
 	}
+	close(lateEvent)
 	select {
 	case <-closed:
 	case <-ctx.Done():
@@ -394,6 +410,14 @@ func testHTTPBridgeNativeCapacityClosesStream(t *testing.T, method string) {
 		}
 	case <-ctx.Done():
 		t.Fatal("HTTP bridge did not return after capacity stop")
+	}
+	if ctx.Err() != nil {
+		t.Fatal("the stream did not end before the test deadline")
+	}
+	select {
+	case <-e.NativeCapacity().Drained():
+	default:
+		t.Fatal("the stream did not release its admission")
 	}
 	records := verifyMCPNativeClose(t, e, dir)
 	entries, err := recorder.QuerySession(dir, e.Session(), &recorder.QueryFilter{Type: "action_receipt"})
@@ -587,9 +611,8 @@ func TestNativeWriterOutageSettlesMCPReplyAfterCapacityStop(t *testing.T) {
 			const notification = `{"jsonrpc":"2.0","method":"notifications/message","params":{"data":"late notification"}}`
 			input := notification + "\n" + reply
 			if sse {
-				// SSE preserves parity for a correlated reply at the head of the stream.
-				input = reply
 				opts.nativeStdio, opts.nativeSSE = false, true
+				opts.nativeSSEPending = tracker.HasPending
 				opts.nativeAdmission = streamAdmission
 			}
 			var output bytes.Buffer
@@ -1127,4 +1150,212 @@ func assertNativeMCPOutcome(t *testing.T, e *receipt.Emitter, dir, want string) 
 // sandboxTestCommand builds the fixed shell command these tests run under the sandbox.
 func sandboxTestCommand(ctx context.Context, args []string) *exec.Cmd {
 	return exec.CommandContext(ctx, args[0], args[1:]...) //nolint:gosec // fixed test command
+}
+
+func TestNativeCapacitySSEPostPreservesAdmittedReply(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		listener bool
+		waived   bool
+		action   string
+	}{
+		{name: "bridge/leased", action: config.ActionWarn},
+		{name: "bridge/waived", waived: true, action: config.ActionWarn},
+		{name: "bridge/blocked", action: config.ActionBlock},
+		{name: "bridge/no_reply"},
+		{name: "bridge/waived_no_reply", waived: true},
+		{name: "listener/leased", listener: true, action: config.ActionWarn},
+		{name: "listener/waived", listener: true, waived: true, action: config.ActionWarn},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			emitter, dir := newNativeMCPEmitter(t, 2*nativeMCPRequestRecords)
+			capacity := emitter.NativeCapacity()
+			sibling, _ := newNativeMCPEmitterWithCapacity(t, capacity)
+			if tc.waived {
+				if err := emitter.AbortNativeAEL(); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			const finding = "fixture reply finding"
+			const late = "late fixture notification"
+			reply := makeResponse(1, finding)
+			notification := makeNotification("notifications/message", map[string]string{"data": late})
+			cfg := config.Defaults()
+			cfg.Internal = nil
+			cfg.ResponseScanning.Enabled = true
+			cfg.ResponseScanning.Action = firstNonEmpty(tc.action, config.ActionWarn)
+			cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: finding, Regex: finding}}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			obs := &mcpResponseCaptureObserver{got: make(chan capture.ResponseVerdictRecord, 4)}
+
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(8*time.Second))
+			defer cancel()
+			stopped := make(chan time.Time, 1)
+			upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				request, err := io.ReadAll(r.Body)
+				if err != nil || r.Method != http.MethodPost || string(request) != cleanToolsCallRequest {
+					t.Errorf("upstream request = %s %q, %v", r.Method, request, err)
+					return
+				}
+				stopped <- time.Now()
+				if _, err := sibling.ReserveNativeRecords(3 * nativeMCPRequestRecords); !errors.Is(err, ael.ErrCapacity) {
+					t.Errorf("sibling reservation = %v, want capacity stop", err)
+					return
+				}
+				w.Header().Set("Content-Type", "text/event-stream")
+				_, _ = fmt.Fprintf(w, "data: %s\n\n", notification)
+				if tc.action != "" {
+					// The reply can finish. The following notification must end the stream promptly.
+					_, _ = fmt.Fprintf(w, "data: %s\n\ndata: %s\n\n", reply, notification)
+				}
+				if err := http.NewResponseController(w).Flush(); err != nil {
+					t.Error(err)
+					return
+				}
+				<-r.Context().Done()
+			}))
+			t.Cleanup(upstream.Close)
+
+			grace := time.Minute
+			if tc.action == "" {
+				grace = time.Second
+			}
+			opts := MCPProxyOpts{
+				Scanner: sc, CaptureObs: obs, ReceiptEmitter: emitter, RequireReceipts: !tc.waived,
+				ListenerShutdownTimeout: grace,
+			}
+			var output string
+			if tc.listener {
+				baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, baseURL+"/", strings.NewReader(cleanToolsCallRequest))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Header.Set("Content-Type", "application/json")
+				req.Header.Set("Accept", "application/json, text/event-stream")
+				resp, err := upstream.Client().Do(req)
+				if err != nil {
+					t.Fatal(err)
+				}
+				body, readErr := io.ReadAll(resp.Body)
+				_ = resp.Body.Close()
+				if resp.StatusCode != http.StatusOK || !errors.Is(readErr, io.ErrUnexpectedEOF) {
+					t.Fatalf("listener response = %d %q, %v", resp.StatusCode, body, readErr)
+				}
+				output = string(body)
+			} else {
+				var out bytes.Buffer
+				err := RunHTTPProxy(ctx, strings.NewReader(cleanToolsCallRequest), &out, io.Discard, upstream.URL, nil, opts)
+				if !errors.Is(err, ael.ErrCapacity) {
+					t.Fatalf("bridge result = %v, output=%q", err, out.String())
+				}
+				output = out.String()
+			}
+			if ctx.Err() != nil {
+				t.Fatal("POST did not end before the test deadline")
+			}
+			select {
+			case <-capacity.Drained():
+			case <-ctx.Done():
+				t.Fatal("native admissions did not drain")
+			}
+			if strings.Contains(output, late) {
+				t.Fatalf("refused notification reached the client: %q", output)
+			}
+			switch tc.action {
+			case "":
+				if elapsed := time.Since(<-stopped); output != "" || elapsed < grace {
+					t.Fatalf("missing reply returned before capacity grace: elapsed=%v output=%q", elapsed, output)
+				}
+			case config.ActionWarn:
+				if !strings.Contains(output, reply) {
+					t.Fatalf("admitted reply did not reach the client: %q", output)
+				}
+			case config.ActionBlock:
+				if strings.Contains(output, finding) || !strings.Contains(output, `"id":1`) || !strings.Contains(output, `"error"`) {
+					t.Fatalf("response finding did not produce a correlated denial: %q", output)
+				}
+			}
+			if tc.action != "" {
+				select {
+				case verdict := <-obs.got:
+					if verdict.EffectiveAction != tc.action || len(verdict.RawFindings) != 1 || verdict.RawFindings[0].PatternName != finding {
+						t.Fatalf("response scan verdict = %+v", verdict)
+					}
+				default:
+					t.Fatal("admitted reply did not reach the response scanner")
+				}
+			}
+			if !tc.waived {
+				verifyMCPNativeClose(t, emitter, dir)
+				assertNativeSSEPostOutcome(t, emitter, dir, tc.action)
+			}
+		})
+	}
+}
+
+func assertNativeSSEPostOutcome(t *testing.T, emitter *receipt.Emitter, dir, action string) {
+	t.Helper()
+	entries, err := recorder.QuerySession(dir, emitter.Session(), &recorder.QueryFilter{Type: "action_receipt"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var intentID string
+	var decisions []receipt.ActionRecord
+	for _, entry := range entries.Entries {
+		signed, err := receipt.Unmarshal(entry.RawDetail)
+		if err != nil {
+			t.Fatal(err)
+		}
+		record := signed.ActionRecord
+		switch record.DecisionPhase {
+		case receipt.DecisionPhaseIntent:
+			intentID = record.ActionID
+		case receipt.DecisionPhaseOutcome:
+			decisions = append(decisions, record)
+		}
+	}
+	reason := "mcp_response_scan"
+	if action == "" {
+		reason = nativeCapacityReason
+	}
+	var outcomes int
+	for _, record := range decisions {
+		if record.ActionID == intentID {
+			outcomes++
+			if !strings.Contains(record.Pattern, "reason="+reason) {
+				t.Errorf("POST outcome = %q, want reason %s", record.Pattern, reason)
+			}
+		}
+	}
+	if intentID == "" || outcomes != 1 {
+		t.Fatalf("POST intent = %q, correlated outcomes = %d", intentID, outcomes)
+	}
+}
+
+func TestNativeSSEPOSTPendingRegistration(t *testing.T) {
+	tracker := NewRequestTracker()
+	id := []byte("1")
+	outcome := TrackedRequestOutcome{}
+	registration := tracker.trackOutcome(id, outcome)
+	opts := (MCPProxyOpts{}).withNativePOSTStream(tracker, id, registration)
+	if !opts.nativeSSEPending() {
+		t.Fatal("the POST's own registration is pending")
+	}
+
+	duplicate := (MCPProxyOpts{}).withNativePOSTStream(tracker, id, tracker.trackOutcome(id, outcome))
+	if duplicate.nativeSSEPending() {
+		t.Fatal("a duplicate POST borrowed the original POST's registration")
+	}
+	tracker.TrackOutcome([]byte("2"), outcome)
+	tracker.Consume(id)
+	if opts.nativeSSEPending() {
+		t.Fatal("an unrelated pending request kept the answered POST open")
+	}
+	tracker.TrackOutcome(id, outcome)
+	if opts.nativeSSEPending() {
+		t.Fatal("a later request reused the answered POST's ID")
+	}
 }

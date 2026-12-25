@@ -767,7 +767,7 @@ func RunHTTPProxy(
 							return
 						}
 						if transport.IsStreamingResponse(respReader) {
-							releaseOpts.nativeSSE = true
+							releaseOpts = releaseOpts.withNativePOSTStream(tracker, deferredReq.ID, registration)
 						}
 						acknowledged := transport.IsHTTPAcknowledgement(respReader)
 						if v3Hold && acknowledged && registration != nil {
@@ -1139,7 +1139,7 @@ func RunHTTPProxy(
 			fwdOpts.finishV3HTTPAcknowledgement(ctx, safeLogW, effect, tracker, frame.ID, registration)
 		}
 		if transport.IsStreamingResponse(respReader) {
-			fwdOpts.nativeSSE = true
+			fwdOpts = fwdOpts.withNativePOSTStream(tracker, frame.ID, registration)
 			fwdOpts.WarnContext = ctx
 		}
 		fwdOpts = fwdOpts.withV3POST(effect, registration)
