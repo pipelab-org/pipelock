@@ -235,7 +235,14 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
 			})
 		}
-		if cfg.PromptInjectionMode() == config.ActionAllow {
+		switch cfg.PromptInjectionMode() {
+		case config.ActionWarn:
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: CategoryPhraseCheck,
+				Message:  "prompt_injection_detection.action is warn, so phrase matches are logged and never stopped, whatever response_scanning.action says. This doesn't change the score.",
+			})
+		case config.ActionAllow:
 			bundles := " unless an installed bundle adds a rule"
 			if cfg.OperatorLanguageMode() == config.ActionAllow {
 				bundles = "" // enabled: false turns those off too

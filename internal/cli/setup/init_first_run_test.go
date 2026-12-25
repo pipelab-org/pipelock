@@ -180,7 +180,7 @@ func TestInitCoverageFollowsConfig(t *testing.T) {
 	const (
 		stopped    = "checked; problems are stopped"
 		recorded   = "checked; most problems are recorded but not stopped"
-		removed    = "checked; problems are removed"
+		removed    = "checked; problems are removed, or stopped if they can't be"
 		unchecked  = "not checked"
 		coreOnly   = "only the core phrase rules check it; matches are stopped"
 		addrOn     = "stopped if it contains a secret or points somewhere unsafe"
@@ -597,13 +597,29 @@ func TestInitExplainStepUsesTheResolverLookupUses(t *testing.T) {
 // On the real defaults no wording rule reads received data, and the summary
 // must not say it is blocked or logged for content.
 func TestInitReceivedPhraseWithoutWordingRules(t *testing.T) {
+	const bundles = ", unless an installed rule bundle adds a phrase rule"
 	cfg := config.Defaults()
-	if got, want := initReceivedPhrase(cfg), "only event streams are checked, for secrets; other content is not"; got != want {
+	if got, want := initReceivedPhrase(cfg), "only event streams are checked, for secrets; other content is not"+bundles; got != want {
 		t.Errorf("default = %q, want %q", got, want)
 	}
 	cfg.ResponseScanning.SSEStreaming.Enabled = false
-	if got, want := initReceivedPhrase(cfg), "content is not checked"; got != want {
+	if got, want := initReceivedPhrase(cfg), "content is not checked"+bundles; got != want {
 		t.Errorf("no stream scanning = %q, want %q", got, want)
+	}
+	// This turns off rules from bundles too.
+	off := false
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	if got, want := initReceivedPhrase(cfg), "content is not checked"; got != want {
+		t.Errorf("phrases off = %q, want %q", got, want)
+	}
+}
+
+func TestInitReceivedPhraseWithCoreObserveException(t *testing.T) {
+	cfg := configtest.Defaults()
+	cfg.ResponseScanning.Enabled = false
+	cfg.ResponseScanning.CoreObserveExceptions = []config.CoreObserveException{{Host: "docs.vendor.example"}}
+	if got, want := initReceivedPhrase(cfg), "only the core phrase rules check it; matches are stopped, except those listed in core_observe_exceptions"; got != want {
+		t.Errorf("phrase = %q, want %q", got, want)
 	}
 }
 

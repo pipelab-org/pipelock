@@ -4,6 +4,7 @@
 package audit
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -743,6 +744,21 @@ func TestJoinMax(t *testing.T) {
 				t.Errorf("got %q, want substring %q", got, tc.wantSub)
 			}
 		})
+	}
+}
+
+func TestScoreResponseScanningDisclosesWarnOnlyPhrases(t *testing.T) {
+	for action, want := range map[string]bool{config.ActionWarn: true, config.ActionBlock: false} {
+		cfg := configtest.Defaults()
+		cfg.PromptInjectionDetection.Action = action
+		var findings []ScoreFinding
+		scoreResponseScanning(cfg, &findings)
+		said := slices.ContainsFunc(findings, func(f ScoreFinding) bool {
+			return f.Category == CategoryPhraseCheck && strings.Contains(f.Message, "logged and never stopped")
+		})
+		if said != want {
+			t.Errorf("%s: warn-only phrases disclosed = %v, want %v: %+v", action, said, want, findings)
+		}
 	}
 }
 

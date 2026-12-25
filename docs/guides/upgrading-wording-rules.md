@@ -45,7 +45,7 @@ If built-in copies in your file were left out, the warning counts them:
 
 If you ask for the built-in rules, startup and `pipelock check` say they are on because `prompt_injection_detection` asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them.
 
-`pipelock verify-install` reports the injection probe as inactive, not failed, when the built-in rules are off and `response_scanning` is on. With `response_scanning` off, the probe fails, as before. The detail names `prompt_injection_detection.enabled: true`.
+`pipelock verify-install` reports the injection probe as inactive, not failed, when the built-in rules are off and `response_scanning` is on. The detail then names `prompt_injection_detection.enabled: true`. With `response_scanning` off, the probe fails, as before.
 
 ## Four cases
 
@@ -98,7 +98,7 @@ That rule runs with `response_scanning` even when `prompt_injection_detection` i
 
 ## Scan API, receipts, and the policy hash
 
-`kind: prompt_injection` returns HTTP 400 with `kind_disabled` when no wording rule is on. The message starts with "No prompt-injection wording rules are on". `kind: tool_call` still runs. Its `assessment.status` is `off`.
+`kind: prompt_injection` returns HTTP 400 with `kind_disabled` when no wording rule is on. The message starts with "No prompt-injection wording rules are on". The one exception is text that completes a split secret, which is still denied. `kind: tool_call` still runs. Its `assessment.status` is `off`.
 
 Signed action receipts keep the same reason text by default. The reason ends with `prompt_injection_detection: wording disabled` only when the config sets `enabled: false`, and with `wording warn-only` when it sets `action: warn`. A receipt with no such note doesn't show that a wording rule read the text. The policy hash on the receipt identifies the config that was running.
 

@@ -2390,14 +2390,7 @@ func TestRunHTTPProxy_ScanErrorPropagated(t *testing.T) {
 	defer cancel()
 
 	err := RunHTTPProxy(ctx, stdin, &stdout, &stderr, srv.URL, nil, MCPProxyOpts{Scanner: sc})
-	// lastScanErr should be returned when injection was blocked.
-	if err == nil {
-		t.Log("scan error was nil (block action may not propagate as error)")
-	}
-	// Verify scan error was logged.
-	if !strings.Contains(stderr.String(), "scan error") && !strings.Contains(stderr.String(), "pipelock") {
-		t.Log("stderr:", stderr.String())
-	}
+	t.Logf("err=%v stdout=%s stderr=%s", err, stdout.String(), stderr.String())
 }
 
 func TestRunHTTPProxy_ReadError(t *testing.T) {

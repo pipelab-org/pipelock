@@ -125,7 +125,7 @@ func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 	case action == config.ActionAsk || (action == config.ActionBlock && blockApplies):
 		return "checked; problems are stopped"
 	case action == config.ActionStrip:
-		return "checked; problems are removed"
+		return "checked; problems are removed, or stopped if they can't be"
 	default:
 		return "checked; most problems are recorded but not stopped"
 	}
@@ -134,14 +134,21 @@ func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 // initReceivedPhrase describes what reads received web data. With no wording
 // rule on, only the secret check on event streams reads its content. The
 // built-in core rules run even with response scanning off, and a warn-only
-// phrase policy caps whatever action response scanning sets.
+// phrase policy caps whatever action response scanning sets. Init doesn't load
+// rule bundles, so it can't say that none of them reads content.
 func initReceivedPhrase(cfg *config.Config) string {
 	rs := cfg.ResponseScanning
+	bundles := ""
+	if cfg.OperatorLanguageMode() != config.ActionAllow {
+		bundles = ", unless an installed rule bundle adds a phrase rule"
+	}
 	coreOnly := !rs.Enabled && cfg.BuiltInLanguageMode() != config.ActionAllow
 	warnOnly := cfg.PromptInjectionMode() == config.ActionWarn
 	switch {
 	case coreOnly && warnOnly:
 		return "only the core phrase rules check it; matches are recorded but not stopped"
+	case coreOnly && len(rs.CoreObserveExceptions) > 0:
+		return "only the core phrase rules check it; matches are stopped, except those listed in core_observe_exceptions"
 	case coreOnly:
 		return "only the core phrase rules check it; matches are stopped"
 	case rs.Enabled && warnOnly:
@@ -149,9 +156,9 @@ func initReceivedPhrase(cfg *config.Config) string {
 	case cfg.PromptInjectionMode() != config.ActionAllow:
 		return initScanPhrase(rs.Enabled, rs.Action, true)
 	case rs.Enabled && rs.SSEStreaming.Enabled:
-		return "only event streams are checked, for secrets; other content is not"
+		return "only event streams are checked, for secrets; other content is not" + bundles
 	case rs.Enabled:
-		return "content is not checked"
+		return "content is not checked" + bundles
 	default:
 		return "not checked"
 	}
