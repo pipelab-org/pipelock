@@ -195,12 +195,13 @@ Examples:
 				syscall.SIGTERM,
 			)
 			defer cancel()
-			configureResponseMemory(cmd.ErrOrStderr())
+			memoryNote := configureResponseMemory()
 			opts.StartupVerification.Context = ctx
 			srv, err := NewServer(opts)
 			if err != nil {
 				return err
 			}
+			_, _ = fmt.Fprint(cmd.ErrOrStderr(), memoryNote)
 
 			return srv.Start(ctx)
 		},

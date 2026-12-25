@@ -1083,16 +1083,19 @@ func TestRunHTTPProxy_DriftOnlyNewToolAdmissionIsRetained(t *testing.T) {
 			var calls atomic.Int32
 			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("Content-Type", "application/json")
-				if calls.Add(1) == 1 {
+				switch calls.Add(1) {
+				case 1:
 					_, _ = w.Write([]byte(newToolAdmissionBaseline))
-					return
+				case 2:
+					_, _ = w.Write([]byte(newToolAdmissionCandidate))
+				default:
+					_, _ = w.Write([]byte(newToolAdmissionCallResult))
 				}
-				_, _ = w.Write([]byte(newToolAdmissionCandidate))
 			}))
 			defer srv.Close()
 
 			var stdout, stderr bytes.Buffer
-			err := RunHTTPProxy(context.Background(), strings.NewReader(jsonToolsList+"\n"+`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"), &stdout, &stderr, srv.URL, nil, MCPProxyOpts{
+			err := RunHTTPProxy(context.Background(), strings.NewReader(jsonToolsList+"\n"+`{"jsonrpc":"2.0","id":2,"method":"tools/list"}`+"\n"+newToolAdmissionCall+"\n"), &stdout, &stderr, srv.URL, nil, MCPProxyOpts{
 				Scanner: testScannerForHTTP(t),
 				ToolCfg: &tools.ToolScanConfig{Action: config.ActionBlock, DetectDrift: true, NewToolAdmission: tt.admission},
 			})
@@ -1105,6 +1108,13 @@ func TestRunHTTPProxy_DriftOnlyNewToolAdmissionIsRetained(t *testing.T) {
 			}
 			if got := strings.Contains(output, `"error"`); got != tt.wantErrorResult {
 				t.Fatalf("client-visible error result = %t, want %t; output: %s", got, tt.wantErrorResult, output)
+			}
+			wantCalls := int32(3)
+			if tt.wantErrorResult {
+				wantCalls = 2
+			}
+			if got := calls.Load(); got != wantCalls {
+				t.Fatalf("upstream request count = %d, want %d; output: %s", got, wantCalls, output)
 			}
 		})
 	}

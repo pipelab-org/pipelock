@@ -302,6 +302,8 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 
 	// Build per-invocation opts with session-specific recorder.
 	inputOpts := opts.withV3Session()
+	inputOpts.ToolCfg = fwdToolCfg
+	inputOpts.ToolCfgFn = nil
 	defer inputOpts.settleV3Session(sessionCtx, safeLogW)
 	inputOpts.Rec = rec
 	inputOpts.WarnContext = sessionCtx
