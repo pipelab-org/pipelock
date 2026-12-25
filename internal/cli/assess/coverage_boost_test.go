@@ -483,6 +483,12 @@ func TestProjectToSummary_DetectionPct(t *testing.T) {
 	if summary.DetectionPct != 88 {
 		t.Errorf("DetectionPct = %d, want 88", summary.DetectionPct)
 	}
+
+	// A partial run has no percentage to show, which isn't the same as 0%.
+	a.Sources.Simulate = nil
+	if summary := projectToSummary(a); summary.DetectionNote != "Attack simulation not run" {
+		t.Errorf("DetectionNote = %q without a simulation", summary.DetectionNote)
+	}
 }
 
 func TestProjectToSummary_ServerCounts(t *testing.T) {

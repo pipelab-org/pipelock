@@ -267,6 +267,10 @@ func runTests(
 		report.Total++
 
 		if reason, skipped := skipSet[v.Category]; skipped {
+			// Turning the scanner on alone wouldn't run these.
+			if wording := optionalWordingSkip(cfg, v); wording != "" {
+				reason += "; " + wording
+			}
 			report.Skipped++
 			results = append(results, testResult{vec: v, status: statusSkip, reason: reason})
 			continue

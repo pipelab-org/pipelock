@@ -755,7 +755,7 @@ func projectToSummary(a Assessment) Summary {
 	}
 
 	// DetectionPct from simulate.
-	detectionPct, detectionNote := 0, ""
+	detectionPct, detectionNote := 0, "Attack simulation not run"
 	if a.Sources.Simulate != nil {
 		detectionPct, detectionNote = a.Sources.Simulate.Percentage, a.Sources.Simulate.OptionalOff
 	}
