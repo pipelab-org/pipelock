@@ -531,7 +531,7 @@ type dlpLiteralMisses struct {
 const literalDeltaWidth = 64
 
 func (m *decodingMemo) literalDelta(text, lower string) (*dlpLiteralMisses, []regexpWindowRange) {
-	if m == nil || !m.reassemblyDeferred || len(lower) < 128<<10 || len(lower) > 1<<20 {
+	if m == nil || !m.reassemblyDeferred && !m.readableOnly || len(lower) < 128<<10 || len(lower) > 1<<20 {
 		return nil, nil
 	}
 	if m.literalMisses == nil {
