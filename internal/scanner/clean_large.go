@@ -133,6 +133,8 @@ const (
 	largeTextViewCost = 64
 	largeTextGrowth   = 32
 	largeTextSlack    = 1 << 18 // for short texts
+	// largeTextMost bounds it for texts of several megabytes, whatever they hold.
+	largeTextMost = 32 * maxDecodeTotalBytes
 	// largeKeyBytes is the longest derived text that is kept as it is.
 	largeKeyBytes = 1 << 10
 	// largeCopiedBytes bounds the stretches one proof keeps of larger ones.
@@ -449,7 +451,7 @@ func (r largeRole) covers(want largeRole) bool {
 
 func newLargeText(ctx context.Context, v *inertVerdicts, policy cleanTextPolicy, size int) *largeText {
 	v.c.prepare()
-	t := &largeText{v: v, c: v.c, caller: ctx, policy: policy, bound: largeTextGrowth*size + largeTextSlack}
+	t := &largeText{v: v, c: v.c, caller: ctx, policy: policy, bound: min(largeTextGrowth*size, largeTextMost) + largeTextSlack}
 	if t.upload = httpUploadCompressionFrom(ctx); t.upload != nil {
 		// The full scan records what it read of an upload's attachments and what it
 		// could not read. The proof reads with a record of its own, which has room
