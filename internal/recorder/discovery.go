@@ -191,20 +191,29 @@ func ResolveEvidenceRoot(root string) (string, error) {
 // discoverEvidenceLocations anchors traversal to an opened root. The optional
 // hooks let tests replace the pathname around the final root open.
 func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
-	return discoverEvidenceLocationsSettled(root, nil, beforeRootOpen, afterRootOpen, modes...)
+	return discoverEvidenceLocationsReusing(root, false, beforeRootOpen, afterRootOpen, modes...)
 }
 
-// settledEvidenceShard reports a recorder shard whose content the held format
-// check already accepted. Ceremony logs and receipt-group files are not
-// shards. A caller that does not open them still has to probe their content.
-func settledEvidenceShard(name string) bool {
-	_, _, ok := evidencename.Parse(name)
-	return ok
+// heldShardCheck returns the shards a format check held on this directory
+// already read, or nil when it holds none. Pass the identity of the directory
+// that was opened for listing: the check covers files directly in that one
+// directory, not a folder below it or one that took its path.
+//
+// Ceremony logs and receipt-group files are not shards, so whoever lists them
+// still probes them.
+func heldShardCheck(directory os.FileInfo) func(name string) bool {
+	if !evidenceDirFormatHeld(directory) {
+		return nil
+	}
+	return func(name string) bool {
+		_, _, ok := evidencename.Parse(name)
+		return ok
+	}
 }
 
-// discoverEvidenceLocationsSettled skips the content probe of files directly in
-// root that settled vouches for. It searches every directory below as usual.
-func discoverEvidenceLocationsSettled(root string, settledInRoot func(name string) bool, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
+// discoverEvidenceLocationsReusing can reuse a held format check for the
+// shards directly in root. It searches every directory below as usual.
+func discoverEvidenceLocationsReusing(root string, reuseHeldCheck bool, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
 	cleanRoot, err := ResolveEvidenceRoot(root)
 	if err != nil {
 		return nil, err
@@ -259,8 +268,8 @@ func discoverEvidenceLocationsSettled(root string, settledInRoot func(name strin
 	visit = func(relPath string) error {
 		absoluteDir := filepath.Join(cleanRoot, filepath.FromSlash(relPath))
 		var settled func(name string) bool
-		if relPath == "." {
-			settled = settledInRoot
+		if reuseHeldCheck && relPath == "." {
+			settled = heldShardCheck(rootedInfo)
 		}
 		subdirectories, hasEvidence, readErr := inspectEvidenceDirectory(rootFS, relPath, absoluteDir, mode, settled)
 		if readErr != nil {
@@ -473,11 +482,11 @@ func isEvidenceRawSidecar(name string) bool {
 // location exists. It refuses an ambiguous root rather than silently choosing
 // a location.
 func ResolveEvidenceLocation(root, locationID string, modes ...EvidenceReadMode) (EvidenceLocation, error) {
-	return resolveEvidenceLocationSettled(root, locationID, nil, modes...)
+	return resolveEvidenceLocationReusing(root, locationID, false, modes...)
 }
 
-func resolveEvidenceLocationSettled(root, locationID string, settledInRoot func(name string) bool, modes ...EvidenceReadMode) (EvidenceLocation, error) {
-	locations, err := discoverEvidenceLocationsSettled(root, settledInRoot, nil, nil, modes...)
+func resolveEvidenceLocationReusing(root, locationID string, reuseHeldCheck bool, modes ...EvidenceReadMode) (EvidenceLocation, error) {
+	locations, err := discoverEvidenceLocationsReusing(root, reuseHeldCheck, nil, nil, modes...)
 	if err != nil {
 		return EvidenceLocation{}, err
 	}

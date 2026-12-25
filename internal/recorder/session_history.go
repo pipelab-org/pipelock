@@ -298,25 +298,14 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 		}
 		wanted[id] = true
 	}
-	// A process recording into this directory already checked every shard
-	// directly in it, and still holds the lock that keeps the format from
-	// changing. The reader below checks the records of the sessions it opens.
-	// A location below this directory was not part of that check.
-	var settled func(name string) bool
-	if evidencePathFormatHeld(dir) {
-		settled = settledEvidenceShard
-	}
-	location, err := resolveEvidenceLocationSettled(dir, "", settled)
+	location, err := resolveEvidenceLocationReusing(dir, "", true)
 	if err != nil {
 		return fmt.Errorf("resolve evidence location: %w", err)
-	}
-	if location.ID != "" {
-		settled = nil
 	}
 	if err := options.Check(); err != nil {
 		return err
 	}
-	before, err := listSessionHistories(location, wanted, settled)
+	before, err := listSessionHistories(location, wanted)
 	if err != nil {
 		return fmt.Errorf("reading evidence directory: %w", err)
 	}
@@ -332,7 +321,7 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 	if errors.Is(err, ErrEvidenceChanged) {
 		return err
 	}
-	after, listErr := listSessionHistories(location, wanted, settled)
+	after, listErr := listSessionHistories(location, wanted)
 	if errors.Is(listErr, ErrLegacyEvidenceFormat) {
 		return listErr
 	}
@@ -357,10 +346,10 @@ type listedSessionHistory struct {
 	inventory historyInventory
 }
 
-func listSessionHistories(location EvidenceLocation, wanted map[string]bool, settled func(name string) bool) (sessionHistories, error) {
+func listSessionHistories(location EvidenceLocation, wanted map[string]bool) (sessionHistories, error) {
 	list := sessionHistories{sessions: make(map[string]*listedSessionHistory, len(wanted))}
 	var err error
-	list.directory, err = eachHistoryShard(location, settled, func(de os.DirEntry, sessionID string, seq uint64) error {
+	list.directory, err = eachHistoryShard(location, true, func(de os.DirEntry, sessionID string, seq uint64) error {
 		if !wanted[sessionID] {
 			return nil
 		}
@@ -924,7 +913,7 @@ func scanHistoryWindowBound(location EvidenceLocation, sessionID string, after *
 	retained := make(map[string]bool)
 	more := false
 	foundPrefix := false
-	directory, err := eachHistoryShard(location, nil, func(de os.DirEntry, parsed string, seq uint64) error {
+	directory, err := eachHistoryShard(location, false, func(de os.DirEntry, parsed string, seq uint64) error {
 		if sessionID != "" && parsed != sessionID {
 			return nil
 		}
@@ -1006,7 +995,7 @@ func compareHistoryKeys(a, b historyKey) int {
 // start. It refuses a directory the receipt-profile verifier claims, without
 // probing the content of files settled vouches for, and
 // returns the identity of the directory it read.
-func eachHistoryShard(location EvidenceLocation, settled func(name string) bool, visit func(de os.DirEntry, sessionID string, seq uint64) error) (os.FileInfo, error) {
+func eachHistoryShard(location EvidenceLocation, reuseHeldCheck bool, visit func(de os.DirEntry, sessionID string, seq uint64) error) (os.FileInfo, error) {
 	directory, err := openEvidenceLocationDirectory(location)
 	if err != nil {
 		return nil, err
@@ -1015,6 +1004,10 @@ func eachHistoryShard(location EvidenceLocation, settled func(name string) bool,
 	info, err := directory.Stat()
 	if err != nil {
 		return nil, err
+	}
+	var settled func(name string) bool
+	if reuseHeldCheck {
+		settled = heldShardCheck(info)
 	}
 	for {
 		batch, readErr := directory.ReadDir(sessionHistoryDirBatch)

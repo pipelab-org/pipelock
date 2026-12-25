@@ -19,6 +19,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -2186,15 +2187,22 @@ func EvidenceDirectoryHealthForDir(dir string, retentionDays int) (EvidenceDirec
 		RetentionDays:      retentionDays,
 		RetentionEnabled:   retentionDays > 0,
 	}
-	dirEntries, err := os.ReadDir(filepath.Clean(dir))
+	directory, err := os.Open(filepath.Clean(dir))
 	if err != nil {
 		return health, fmt.Errorf("reading evidence directory: %w", err)
 	}
-	var settled func(string) bool
-	if evidencePathFormatHeld(dir) {
-		settled = settledEvidenceShard
+	defer func() { _ = directory.Close() }()
+	info, err := directory.Stat()
+	if err != nil {
+		return health, fmt.Errorf("reading evidence directory: %w", err)
 	}
-	if err := refuseReceiptDirectoryEntriesExcept(dir, dirEntries, EvidenceReadMode{}, settled); err != nil {
+	dirEntries, err := directory.ReadDir(-1)
+	if err != nil {
+		return health, fmt.Errorf("reading evidence directory: %w", err)
+	}
+	// Name order decides which of two equally large sessions is reported.
+	slices.SortFunc(dirEntries, func(a, b os.DirEntry) int { return strings.Compare(a.Name(), b.Name()) })
+	if err := refuseReceiptDirectoryEntriesExcept(dir, dirEntries, EvidenceReadMode{}, heldShardCheck(info)); err != nil {
 		return health, err
 	}
 	cutoff := time.Time{}

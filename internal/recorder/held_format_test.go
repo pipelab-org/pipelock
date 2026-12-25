@@ -16,6 +16,13 @@ import (
 
 const hiddenProfileShard = "evidence-hidden-0.jsonl"
 
+// evidencePathFormatHeld reports whether this process holds a format check on
+// the directory now at dir.
+func evidencePathFormatHeld(dir string) bool {
+	info, err := os.Stat(dir)
+	return err == nil && evidenceDirFormatHeld(info)
+}
+
 // hideProfileContent puts receipt-profile content under a legacy shard name.
 func hideProfileContent(t *testing.T, dir string) {
 	t.Helper()
@@ -240,5 +247,58 @@ func TestNestedCeremonyContentUnderHeldLock(t *testing.T) {
 	}
 	if err := readBatch(dir, "stopped"); !errors.Is(err, ErrLegacyEvidenceFormat) {
 		t.Fatalf("batch = %v, want refusal of a nested ceremony log", err)
+	}
+}
+
+// The held check belongs to the directory that was opened. A listing of any
+// other directory probes every shard, however that directory came to be read.
+func TestHeldCheckIsDecidedOnTheListedDirectory(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "evidence")
+	heldRecorder(t, dir)
+	moved := filepath.Join(parent, "moved")
+	if err := errors.Join(os.Rename(dir, moved), os.Mkdir(dir, 0o750)); err != nil {
+		t.Fatal(err)
+	}
+	hideProfileContent(t, dir)
+	hideProfileContent(t, moved)
+	list := func(dir string, reuse bool) error {
+		_, err := eachHistoryShard(EvidenceLocation{Root: dir, Dir: dir}, reuse, func(os.DirEntry, string, uint64) error { return nil })
+		return err
+	}
+	if err := list(dir, true); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("directory that took the checked path = %v, want refusal", err)
+	}
+	if err := list(moved, true); err != nil {
+		t.Fatalf("checked directory under a new path = %v", err)
+	}
+	if err := list(moved, false); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("listing that does not reuse the check = %v, want refusal", err)
+	}
+}
+
+// The check reads the directory by path and is credited to the locked one. If
+// another directory has the path by then, nothing is credited.
+func TestHeldCheckNeedsTheLockedDirectoryAtItsPath(t *testing.T) {
+	parent := t.TempDir()
+	dir, locked := filepath.Join(parent, "evidence"), filepath.Join(parent, "locked")
+	if err := os.Mkdir(dir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	lock, info, err := openEvidenceCeremonyLock(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = releaseEvidenceWriterLock(lock) })
+	if err := errors.Join(os.Rename(dir, locked), os.Mkdir(dir, 0o750)); err != nil {
+		t.Fatal(err)
+	}
+	holdCheckedEvidenceDir(lock, info, dir)
+	if evidencePathFormatHeld(dir) || evidencePathFormatHeld(locked) {
+		t.Fatal("a check of one directory was credited to another")
+	}
+	holdCheckedEvidenceDir(lock, info, locked)
+	if evidencePathFormatHeld(dir) || !evidencePathFormatHeld(locked) {
+		t.Fatal("a check of the locked directory was not credited to it alone")
 	}
 }

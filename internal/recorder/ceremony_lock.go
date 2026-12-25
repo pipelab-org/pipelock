@@ -36,7 +36,13 @@ var checkedEvidenceDirs struct {
 	held map[*os.File]os.FileInfo
 }
 
-func holdCheckedEvidenceDir(lock *os.File, dir os.FileInfo) {
+// holdCheckedEvidenceDir credits a check of the directory at path to the locked
+// directory. The check read it by path, so if another directory is there by
+// now, the lock says nothing about what was read and nothing is credited.
+func holdCheckedEvidenceDir(lock *os.File, dir os.FileInfo, path string) {
+	if checked, err := os.Stat(filepath.Clean(path)); err != nil || !os.SameFile(checked, dir) {
+		return
+	}
 	checkedEvidenceDirs.Lock()
 	defer checkedEvidenceDirs.Unlock()
 	if checkedEvidenceDirs.held == nil {
@@ -63,13 +69,6 @@ func evidenceDirFormatHeld(dir os.FileInfo) bool {
 		}
 	}
 	return false
-}
-
-// evidencePathFormatHeld reports evidenceDirFormatHeld for a path. A path that
-// cannot be read vouches for nothing.
-func evidencePathFormatHeld(dir string) bool {
-	info, err := os.Stat(filepath.Clean(dir))
-	return err == nil && evidenceDirFormatHeld(info)
 }
 
 var tryAcquireEvidenceCeremonyLock = tryLockEvidenceFileForExpiry
@@ -130,7 +129,7 @@ func acquireEvidenceWriterCeremonyLock(dir string) (*os.File, os.FileInfo, error
 			return nil, nil, errors.Join(err, unlockEvidenceFile(file), file.Close())
 		}
 	}
-	holdCheckedEvidenceDir(file, info)
+	holdCheckedEvidenceDir(file, info, dir)
 	return file, info, nil
 }
 
