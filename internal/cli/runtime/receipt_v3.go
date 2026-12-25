@@ -82,6 +82,9 @@ func openRuntimeRecorder(cfg *config.Config, recCfg recorder.Config, sc *scanner
 	}
 
 	if fr.ReceiptFormat == config.ReceiptFormatV3 {
+		if _, err := v3.DirectoryHasV3(fr.Dir); err != nil {
+			return nil, false, err
+		}
 		return openOperationalV3()
 	}
 	if fr.ReceiptChainCount() > 1 {
