@@ -1713,6 +1713,9 @@ func stepStagePipelockConfig(opts installOpts) step {
 				// Config or binary undo may already have queued a restart.
 				// Their restored versions still need the previous companion files.
 				env.serviceRestartPending = false
+				if cleanupErr == nil {
+					cleanupErr = errors.New("could not confirm migrated config files were restored")
+				}
 				return errors.Join(stagedErr, cleanupErr)
 			}
 			var restartErr error

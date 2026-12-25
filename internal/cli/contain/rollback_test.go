@@ -1070,3 +1070,33 @@ func TestRollbackRemovesTheFirstReleasesDoorwaySocket(t *testing.T) {
 		t.Fatalf("the old doorway socket was taken for the operator's: %v", err)
 	}
 }
+
+func TestRollbackKeepsOperatorDoorwaySocketWithSimilarPath(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	path := env.proxyForwarderSocketPath
+	body := strings.Replace(renderContainedProxySocketUnit(env.agentUserName), containedDoorwaySocketPath, "/run/pipelock-agent-proxy-local.sock", 1)
+	mustWriteFile(t, path, body)
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || string(got) != body || runnerSaw(runner, "systemctl disable --now "+filepath.Base(path)) {
+		t.Fatalf("rollback touched the operator's socket: %q, %v", got, err)
+	}
+}
+
+func TestRollbackKeepsOperatorNamespaceUnitLoadedFromAnotherPath(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	unit := filepath.Base(env.networkNamespaceUnitPath)
+	fragment := filepath.Join(t.TempDir(), unit)
+	mustWriteFile(t, fragment, "[Service]\nExecStart=/usr/bin/true\n")
+	runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), fragment+"\n", 0, nil)
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"disable --now ", "disable --runtime --now "} {
+		if runnerSaw(runner, "systemctl "+flag+unit) {
+			t.Errorf("rollback disabled the operator's loaded unit: %s", flag)
+		}
+	}
+}

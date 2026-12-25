@@ -4,6 +4,7 @@
 package contain
 
 import (
+	"errors"
 	"os"
 	"os/user"
 	"path/filepath"
@@ -742,13 +743,16 @@ func TestEnsureMigratedDirRejectsSymlinkParent(t *testing.T) {
 	if err := os.Symlink(realParent, linkParent); err != nil {
 		t.Skipf("symlink unavailable: %v", err)
 	}
-	ctx := &configMigrationContext{env: env}
-	err := ensureMigratedDir(ctx, filepath.Join(linkParent, "child"), modeDirPrivate)
-	if err == nil {
-		t.Fatal("expected symlink parent rejection")
+	existing := filepath.Join(realParent, "existing")
+	if err := os.Mkdir(existing, 0o750); err != nil {
+		t.Fatal(err)
 	}
-	if !strings.Contains(err.Error(), "symlink parent") {
-		t.Fatalf("err: %v", err)
+	ctx := &configMigrationContext{env: env}
+	for _, name := range []string{"missing", "existing"} {
+		err := ensureMigratedDir(ctx, filepath.Join(linkParent, name), modeDirPrivate)
+		if err == nil || !strings.Contains(err.Error(), "symlink parent") {
+			t.Errorf("%s child: expected symlink parent rejection, got %v", name, err)
+		}
 	}
 }
 
@@ -1125,5 +1129,53 @@ func TestMigrateTLSCA_FollowsPipelockHome(t *testing.T) {
 				t.Fatalf("migrated CA = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestUndoNewMigratedFileKeepsOlderBackup(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	src := filepath.Join(t.TempDir(), "source")
+	dest := filepath.Join(env.configDir, "migrated-file")
+	mustWriteFile(t, src, "candidate\n")
+	mustWriteFile(t, dest+".bak", "older backup\n")
+	ctx := &configMigrationContext{env: env}
+	if err := copyConfigFile(ctx, src, dest, modeConfigSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupMigratedConfigArtifacts(env, ctx.artifacts); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(dest); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("rollback populated a previously missing destination: %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Clean(dest + ".bak")); err != nil || string(got) != "older backup\n" {
+		t.Errorf("older backup changed: %q, %v", got, err)
+	}
+	if !migratedFilesRestored(env, ctx.artifacts) {
+		t.Error("rollback did not recognize the original absent destination")
+	}
+}
+
+func TestUndoReplacedMigratedFileRefusesMissingBackup(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	src := filepath.Join(t.TempDir(), "source")
+	dest := filepath.Join(env.configDir, "migrated-file")
+	mustWriteFile(t, src, "candidate\n")
+	mustWriteFile(t, dest, "previous\n")
+	ctx := &configMigrationContext{env: env}
+	if err := copyConfigFile(ctx, src, dest, modeConfigSecret); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(dest + ".bak"); err != nil {
+		t.Fatal(err)
+	}
+	if err := cleanupMigratedConfigArtifacts(env, ctx.artifacts); err == nil {
+		t.Error("undo succeeded despite the missing prior version")
+	}
+	if migratedFilesRestored(env, ctx.artifacts) {
+		t.Error("undo allowed a restart without the prior version")
+	}
+	if got, err := os.ReadFile(filepath.Clean(dest)); err != nil || string(got) != "candidate\n" {
+		t.Errorf("undo removed the only remaining file: %q, %v", got, err)
 	}
 }

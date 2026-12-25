@@ -531,10 +531,16 @@ func sha256HexOfFile(path string) (string, error) {
 //
 // If path doesn't exist, no .bak is created; the new file is written as-is.
 func backupAndWrite(env *installEnv, path string, contents []byte, mode os.FileMode) error {
+	_, err := backupAndWriteTracked(env, path, contents, mode)
+	return err
+}
+
+// backupAndWriteTracked reports whether the new file replaced a prior live file.
+func backupAndWriteTracked(env *installEnv, path string, contents []byte, mode os.FileMode) (bool, error) {
 	clean := filepath.Clean(path)
 	backedUp, err := backupCurrentToBak(env, clean)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := env.writeFile(clean, contents, mode); err != nil {
 		var restoreErr error
@@ -548,11 +554,11 @@ func backupAndWrite(env *installEnv, path string, contents []byte, mode os.FileM
 				env.failedWriteRestores = make(map[string]bool)
 			}
 			env.failedWriteRestores[clean] = backedUp
-			return errors.Join(fmt.Errorf("write %s: %w", clean, err), restoreErr)
+			return false, errors.Join(fmt.Errorf("write %s: %w", clean, err), restoreErr)
 		}
-		return fmt.Errorf("write %s: %w", clean, err)
+		return false, fmt.Errorf("write %s: %w", clean, err)
 	}
-	return nil
+	return backedUp, nil
 }
 
 // retryFailedWriteRestores finishes only cleanup that backupAndWrite tried and

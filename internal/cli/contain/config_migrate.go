@@ -69,6 +69,8 @@ func agentListenerFromConfigBytes(data []byte) (string, error) {
 type migratedConfigArtifact struct {
 	path string
 	dir  bool
+	// A newly created file has no backup from this attempt.
+	created bool
 	// unchanged files were already in place, perhaps from an install that was
 	// killed before it set their owner. Undo leaves them alone.
 	unchanged bool
@@ -827,11 +829,11 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("existing target %s is not a regular file", dest)
 		}
-		if err := ctx.env.chmod(dest, modePinSecret); err != nil {
-			return fmt.Errorf("chmod %s: %w", dest, err)
-		}
 		if err := ensureMigratedDir(ctx, filepath.Dir(dest), migrationDirMode(ctx.env, filepath.Dir(dest))); err != nil {
 			return err
+		}
+		if err := ctx.env.chmod(dest, modePinSecret); err != nil {
+			return fmt.Errorf("chmod %s: %w", dest, err)
 		}
 		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: true})
 		if _, err := signing.LoadPrivateKeyFile(dest); err != nil {
@@ -860,10 +862,8 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 	if err != nil {
 		return fmt.Errorf("generate signing key: %w", err)
 	}
-	if wrote, err := backupAndWriteIfChanged(ctx.env, dest, []byte(signing.EncodePrivateKey(priv)), modePinSecret); err != nil {
+	if err := ctx.writeArtifact(dest, []byte(signing.EncodePrivateKey(priv)), modePinSecret); err != nil {
 		return err
-	} else {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: !wrote})
 	}
 	return writeFlightRecorderPublicKeyForContain(ctx, dest)
 }
@@ -878,10 +878,8 @@ func writeFlightRecorderPublicKeyForContain(ctx *configMigrationContext, keyPath
 		return fmt.Errorf("derive public key for %s: %w", keyPath, err)
 	}
 	pubPath := keyPath + ".pub"
-	if wrote, err := backupAndWriteIfChanged(ctx.env, pubPath, []byte(pubHex+"\n"), modeConfigSecret); err != nil {
+	if err := ctx.writeArtifact(pubPath, []byte(pubHex+"\n"), modeConfigSecret); err != nil {
 		return fmt.Errorf("write public signing key %s: %w", pubPath, err)
-	} else {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: pubPath, unchanged: !wrote})
 	}
 	return nil
 }
@@ -1153,12 +1151,7 @@ func copyConfigFile(ctx *configMigrationContext, src, dest string, mode os.FileM
 	if err := ensureMigratedDir(ctx, filepath.Dir(dest), migrationDirMode(ctx.env, filepath.Dir(dest))); err != nil {
 		return err
 	}
-	if wrote, err := backupAndWriteIfChanged(ctx.env, dest, data, mode); err != nil {
-		return err
-	} else {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: !wrote})
-	}
-	return nil
+	return ctx.writeArtifact(dest, data, mode)
 }
 
 func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
@@ -1217,12 +1210,7 @@ func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
 		if !os.SameFile(info, after) || !after.Mode().IsRegular() {
 			return fmt.Errorf("source %s changed during migration; retry after quiescing config writes", path)
 		}
-		if wrote, err := backupAndWriteIfChanged(ctx.env, target, data, modeConfigSecret); err != nil {
-			return err
-		} else {
-			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: target, unchanged: !wrote})
-		}
-		return nil
+		return ctx.writeArtifact(target, data, modeConfigSecret)
 	})
 }
 
@@ -1232,15 +1220,17 @@ func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
 func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) bool {
 	for _, artifact := range artifacts {
 		clean := filepath.Clean(artifact.path)
-		if artifact.dir || artifact.unchanged || env.restoredBackups[clean] {
+		if artifact.dir || artifact.unchanged {
 			continue
 		}
-		// A backup still waiting means the earlier file is missing, not absent.
-		for _, path := range []string{clean, clean + ".bak"} {
-			if _, err := env.lstat(path); !errors.Is(err, os.ErrNotExist) {
-				return false
+		if artifact.created {
+			if _, err := env.lstat(clean); errors.Is(err, os.ErrNotExist) {
+				continue
 			}
+		} else if env.restoredBackups[clean] {
+			continue
 		}
+		return false
 	}
 	return true
 }
@@ -1253,13 +1243,16 @@ func cleanupMigratedConfigArtifacts(env *installEnv, artifacts []migratedConfigA
 			continue
 		}
 		var err error
-		if artifact.dir {
+		if artifact.dir || artifact.created {
 			err = env.removeFile(artifact.path)
-			if errors.Is(err, os.ErrNotExist) || isDirectoryNotEmpty(err) {
+			if errors.Is(err, os.ErrNotExist) || (artifact.dir && isDirectoryNotEmpty(err)) {
 				err = nil
 			}
 		} else {
-			err = restoreBackup(env, artifact.path)
+			err = restoreBackupIfPresent(env, artifact.path)
+			if err == nil && !env.restoredBackups[filepath.Clean(artifact.path)] {
+				err = fmt.Errorf("backup for migrated file %s is missing", artifact.path)
+			}
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -1277,34 +1270,52 @@ func isDirectoryNotEmpty(err error) bool {
 }
 
 func backupAndWriteIfChanged(env *installEnv, path string, contents []byte, mode os.FileMode) (bool, error) {
+	artifact, err := writeConfigArtifact(env, path, contents, mode)
+	return err == nil && !artifact.unchanged, err
+}
+
+func (ctx *configMigrationContext) writeArtifact(path string, contents []byte, mode os.FileMode) error {
+	artifact, err := writeConfigArtifact(ctx.env, path, contents, mode)
+	if err != nil {
+		return err
+	}
+	ctx.artifacts = append(ctx.artifacts, artifact)
+	return nil
+}
+
+func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.FileMode) (migratedConfigArtifact, error) {
 	clean := filepath.Clean(path)
+	artifact := migratedConfigArtifact{path: clean}
 	if info, err := env.lstat(clean); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("%s is a symlink; refusing privileged write", clean)
+			return artifact, fmt.Errorf("%s is a symlink; refusing privileged write", clean)
 		}
 		if info.IsDir() {
-			return false, fmt.Errorf("%s is a directory", clean)
+			return artifact, fmt.Errorf("%s is a directory", clean)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("stat existing %s: %w", clean, err)
+		return artifact, fmt.Errorf("stat existing %s: %w", clean, err)
 	}
 	if existing, err := env.readFile(clean); err == nil {
 		if bytesEqual(existing, contents) {
 			if err := env.chmod(clean, mode); err != nil {
-				return false, fmt.Errorf("chmod %s: %w", clean, err)
+				return artifact, fmt.Errorf("chmod %s: %w", clean, err)
 			}
-			return false, nil
+			artifact.unchanged = true
+			return artifact, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("read existing %s: %w", clean, err)
+		return artifact, fmt.Errorf("read existing %s: %w", clean, err)
 	}
-	if err := backupAndWrite(env, clean, contents, mode); err != nil {
-		return false, err
-	}
-	return true, nil
+	backedUp, err := backupAndWriteTracked(env, clean, contents, mode)
+	artifact.created = !backedUp
+	return artifact, err
 }
 
 func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMode) error {
+	if err := rejectSymlinkParents(ctx.env, path); err != nil {
+		return err
+	}
 	if info, err := ctx.env.lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%s is a symlink; refusing to create migrated directory", path)
@@ -1318,9 +1329,6 @@ func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMod
 		return ctx.env.chmod(path, mode)
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %s: %w", path, err)
-	}
-	if err := rejectSymlinkParents(ctx.env, path); err != nil {
-		return err
 	}
 	for _, dir := range missingDirs(ctx, path) {
 		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dir, dir: true})

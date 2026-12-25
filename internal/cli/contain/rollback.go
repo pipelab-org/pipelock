@@ -203,9 +203,9 @@ func actionMaybeDeleteViewerUser(opts rollbackOpts) step {
 }
 
 // operatorsRestoredUnit keeps unit files that have no backup and don't match
-// what Pipelock generates for this path. A unit whose file is gone can still be
-// running or enabled for this boot, so that one is stopped by name.
-func operatorsRestoredUnit(env *installEnv, path, description, signature string) (bool, error) {
+// what Pipelock generates for this path. A missing file can still have runtime
+// enablement, but systemd may have loaded an operator unit from another path.
+func operatorsRestoredUnit(ctx context.Context, env *installEnv, path, description, signature string) (bool, error) {
 	clean := filepath.Clean(path)
 	backup, backupErr := env.lstat(clean + ".bak")
 	if backupErr != nil && !errors.Is(backupErr, os.ErrNotExist) {
@@ -216,7 +216,27 @@ func operatorsRestoredUnit(env *installEnv, path, description, signature string)
 	}
 	info, err := env.lstat(clean)
 	if errors.Is(err, os.ErrNotExist) {
-		return false, nil
+		unit := filepath.Base(clean)
+		probeCtx, cancel := revocationCommandContext(ctx)
+		defer cancel()
+		out, code, execErr := env.runCmd(probeCtx, "systemctl", "show", "--property=FragmentPath", "--value", unit)
+		if execErr != nil {
+			return false, fmt.Errorf("inspect loaded unit %s: %w", unit, execErr)
+		}
+		if code != 0 {
+			return false, fmt.Errorf("inspect loaded unit %s (exit %d): %s", unit, code, truncateForErr(out))
+		}
+		fragment := strings.TrimSpace(out)
+		if fragment == "" || fragment == clean {
+			return false, nil
+		}
+		if !filepath.IsAbs(fragment) || strings.ContainsAny(fragment, "\r\n") {
+			return false, fmt.Errorf("unexpected fragment path for %s: %q", unit, fragment)
+		}
+		if backupErr == nil {
+			return false, fmt.Errorf("unit %s is loaded from %s; preserving it and the backup at %s.bak", unit, fragment, clean)
+		}
+		return true, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("inspect %s: %w", clean, err)
@@ -235,17 +255,21 @@ func operatorsRestoredUnit(env *installEnv, path, description, signature string)
 		return false, fmt.Errorf("read %s to see whether Pipelock wrote it: %w", clean, err)
 	}
 	body := string(data)
-	managed := strings.HasPrefix(body, "[Unit]\nDescription="+description+"\n") &&
-		strings.Contains(body, signature)
-	return !managed, nil
+	if !strings.HasPrefix(body, "[Unit]\nDescription="+description+"\n") {
+		return true, nil
+	}
+	if clean == env.proxyForwarderSocketPath {
+		listen, err := singleListenStream(body)
+		// v3.6.0 used the flat path before the socket moved into a directory.
+		return err != nil || (listen != containedDoorwaySocketPath && listen != "/run/pipelock-agent-proxy.sock"), nil
+	}
+	return !strings.Contains(body, signature), nil
 }
 
 func namespaceRollbackUnits(env *installEnv) []struct{ path, description, signature string } {
-	// Each signature has to match every release's unit. The doorway socket was
-	// /run/pipelock-agent-proxy.sock before it moved into a directory.
 	return []struct{ path, description, signature string }{
 		{env.namespaceForwarderServicePath, "Pipelock proxy listener inside the contained-agent network namespace", " contain netns-forward --listen "},
-		{env.proxyForwarderSocketPath, "Pipelock host doorway socket for the contained-agent namespace", "\nListenStream=/run/pipelock-agent-proxy"},
+		{env.proxyForwarderSocketPath, "Pipelock host doorway socket for the contained-agent namespace", ""},
 		{env.proxyForwarderServicePath, "Forward contained-agent proxy connections to the host Pipelock listener", " contain netns-forward --systemd-listener --target-tcp "},
 		{env.networkNamespaceUnitPath, "Pipelock contained-agent network namespace", " > /run/pipelock-contain/agent-netns.id'\n"},
 		{env.ownedLoopbackAnchorUnitPath, "Pipelock contained loopback cgroup anchor", "\nSlice=pipelock_contained.slice\n"},
@@ -295,7 +319,7 @@ func actionRemoveNetworkNamespace() step {
 				if path == "" {
 					continue
 				}
-				if operatorUnit, err := operatorsRestoredUnit(env, path, candidate.description, candidate.signature); err != nil || operatorUnit {
+				if operatorUnit, err := operatorsRestoredUnit(ctx, env, path, candidate.description, candidate.signature); err != nil || operatorUnit {
 					errs = append(errs, err)
 					continue
 				}
