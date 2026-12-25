@@ -39,8 +39,8 @@ type ResponseScanResult struct {
 	// InspectionIncomplete records a decoding bound reached without a content
 	// finding. Inbound delivery warns; outbound delivery refuses.
 	InspectionIncomplete bool
-	// blankUnassessed marks text with no wording in it, scanned while no
-	// wording rule was on. Delivering nothing earns no clean-request recovery.
+	// blankUnassessed marks content with no readable text in it, scanned while
+	// no wording rule was on. Delivering nothing earns no clean-request recovery.
 	blankUnassessed bool
 	// ScanError records why scanning could not complete. It is deliberately
 	// separate from Matches: an incomplete scan must fail closed, but it is not
@@ -141,9 +141,7 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 		if err != nil {
 			return ResponseScanResult{Clean: false, ScanError: err.Error()}
 		}
-		blank := IsBlankInjectionView(string(body))
 		if ok {
-			blank = blank || IsBlankInjectionView(wide)
 			wideDensity, err := zalgoDensityContext(ctx, wide)
 			if err != nil {
 				return s.ScanResponseWithSuppress(ctx, "", suppressTarget, suppress)
@@ -157,7 +155,7 @@ func (s *Scanner) scanResponseBodyWithSuppress(ctx context.Context, body []byte,
 			StegoDensity:  density,
 			StegoDetected: density >= normalize.ZalgoSuspiciousThreshold,
 
-			blankUnassessed: blank,
+			blankUnassessed: !hasReadableBodyText(ctx, body),
 		}
 	}
 	key, eligible := s.responseVerdicts.key(body, suppressTarget, suppress)
