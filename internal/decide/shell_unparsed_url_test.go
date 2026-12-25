@@ -55,6 +55,18 @@ func TestDecide_ShellUnparsedURLHarmless(t *testing.T) {
 		`echo '| 169.254.169.254 | https://docs.vendor.example | notes |' >> t.md`,
 		`echo "https://{tenant}.vendor.example/x"`,
 		`python3 -c "print(get('https://api.vendor.example').status)"`,
+		`python3 -c "print(get('https://api.vendor.example').json()['id'])"`,
+		`node -e 'fetch("https://api.vendor.example"+path)'`,
+		`node -e 'fetch("https://api.vendor.example").then(r=>r.text())'`,
+		`echo '{"https://api.vendor.example":"primary","https://b.vendor.example":["x"]}'`,
+		`ssh box 'curl "http://api.vendor.example/"'`,
+		`ssh box 'curl "http://api.vendor.example" | jq .'`,
+		// A ")" after the quote is a call unless a shell expansion opened earlier.
+		// Joining it would invent metadata.google.internal.
+		`python3 -c "print(get('https://metadata.google').internal)"`,
+		`node -e 'fetch("https://metadata.google").internal'`,
+		"node -e 'const n=`a${x}.b`; fetch(\"https://api.vendor.example\").then(d=>console.log(`${d.a}.${d.b}`))'",
+		"bash -c 'echo ${A:-https://a.vendor.example} ${B:-https://b.vendor.example} ${C:-https://c.vendor.example} ${D:-https://d.vendor.example} ${E}.a ${E}.b ${E}.c ${E}.d'",
 	} {
 		t.Run(command, func(t *testing.T) {
 			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example"); d.Outcome != Allow {
@@ -109,6 +121,27 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"blocked host joined across newline escape", `curl 'http://bloc\nked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across tab escape", `curl 'http://bloc\tked.example/'`, scanner.ScannerBlocklist},
 		{"blocked host joined across cr escape", `curl 'http://bloc\rked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, percent dot", `ssh box 'curl "http://x"%2eblocked.example/'`, scanner.ScannerParser},
+		{"quoted metadata name, percent dot", `ssh box 'curl "http://metadata"%2egoogle.internal/'`, scanner.ScannerParser},
+		{"quoted host, ideographic dot", "ssh box 'curl \"http://x\"\u3002blocked.example/'", scanner.ScannerBlocklist},
+		{"quoted host, plus sign", `ssh box 'curl "http://x"+.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a substitution", `ssh box 'curl $(echo "http://x").blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a nested substitution", `ssh box 'curl $(echo "$(echo "http://x")").blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a default", `ssh box 'curl ${U:-"http://x"}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a nested default", `ssh box 'curl ${U:-${V:-"http://x"}}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host after a subshell", `ssh box 'curl $( (true); echo "http://x").blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host in a subshell", `ssh box 'curl $( (echo "http://x")).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host after a case pattern", `ssh box 'curl $(case a in a) echo "http://x";;esac).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, then a command", `ssh box 'curl $(echo "http://x";true).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, then a pipe", `ssh box 'curl $(echo "http://x"|cat).blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host, then a spaced pipe", `ssh box 'curl $(echo "http://x" | { cat;}).blocked.example/'`, scanner.ScannerBlocklist},
+		{"host printed by printf", `ssh box 'curl $(printf %s http://x ).blocked.example/'`, scanner.ScannerBlocklist},
+		{"unquoted metadata name in a substitution", `ssh box 'curl $(printf %s http://metadata)%2egoogle.internal/'`, scanner.ScannerParser},
+		{"quoted host in a brace list", `ssh box 'curl {a,"http://x"}.blocked.example/'`, scanner.ScannerBlocklist},
+		{"quoted host first in a brace list", `ssh box 'curl {"http://metadata",a}.google.internal/'`, scanner.ScannerSSRFMetadata},
+		{"quoted host in backticks", "ssh box 'curl `echo \"http://x\"`.blocked.example/'", scanner.ScannerBlocklist},
+		{"quoted host after a tab escape", `ssh box 'curl "http://x\t"%2eblocked.example/'`, scanner.ScannerParser},
+		{"shell escape spells a letter", `bash -c 'curl http://metadata.google.i\nternal'`, scanner.ScannerSSRFMetadata},
 		{"joined host with a port", `python3 -c "get('https://x.bloc\tked.example:443/')"`, scanner.ScannerBlocklist},
 		{"joined host, hex dot", `python3 -c "get('https://x.bloc\tked\x2eexample/')"`, scanner.ScannerParser},
 		{"joined host, unicode dot", `echo '{"u":"https://x.bloc\tked\u002eexample/"}'`, scanner.ScannerParser},
@@ -157,6 +190,257 @@ func TestDecide_ShellUnparsedURLStrictStaysRefused(t *testing.T) {
 		if d := decideShellCommand(t, config.ModeStrict, command); d.Outcome != Deny {
 			t.Errorf("strict mode allowed %q", command)
 		}
+	}
+}
+
+// A "]" or "}" after a closing quote is part of the shell word. Curl rejects
+// that word as a hostname. Deleting the bracket invents x.blocked.example,
+// which a wildcard blocklist would refuse. A real ${...} or $(...) join is
+// covered by the still-checked cases.
+func TestDecide_ShellQuoteBracketIsNotJoined(t *testing.T) {
+	for _, command := range []string{
+		`ssh box 'curl "http://x"].blocked.example/'`,
+		`ssh box 'curl "http://x"}.blocked.example/'`,
+	} {
+		t.Run(command, func(t *testing.T) {
+			d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example", "*.blocked.example")
+			if d.Outcome != Allow {
+				t.Fatalf("refused a bracket the shell keeps: %s", d.UserMessage)
+			}
+		})
+	}
+}
+
+// Distance, separators, continued lines and other URLs between a host and the
+// closer must not hide what the shell joins to it.
+func TestDecide_ShellExpansionPastCut(t *testing.T) {
+	pad := strings.Repeat("A", 1024)
+	longGlue := strings.Repeat("B", 1024)
+	var manyClosers strings.Builder
+	for i := range maxExpansionHosts + 1 {
+		fmt.Fprintf(&manyClosers, " ).h%d", i)
+	}
+	for _, tc := range []struct {
+		name, command, scanner string
+	}{
+		{
+			name:    "backslash continuation joins a blocked host",
+			command: "ssh box 'curl $(echo \"http://x\")\\\n.blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "backslash continuation joins a metadata name",
+			command: "ssh box 'curl $(echo \"http://metadata.google\")\\\n.internal/'",
+			scanner: scanner.ScannerSSRFMetadata,
+		},
+		{
+			name:    "backslash continuation joins a metadata address",
+			command: "ssh box 'curl $(echo \"http://169.254.169\")\\\n.254/'",
+			scanner: scanner.ScannerSSRFMetadata,
+		},
+		{
+			name:    "two continued lines",
+			command: "ssh box 'curl $(echo \"http://x\")\\\n\\\n.blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "continued pipeline",
+			command: "ssh box 'curl $(echo \"http://x\"|\\\n cat|\\\ncat).blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "pipeline over two lines",
+			command: "ssh box 'curl $(echo \"http://x\"|\ncat).blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "many separators",
+			command: `ssh box 'curl $(echo "http://x";` + strings.Repeat(":;", 700) + `:).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "many subshells",
+			command: `ssh box 'curl $(echo "http://x";` + strings.Repeat("(:);", 400) + `:).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "another URL before the closer",
+			command: `ssh box 'curl $( (echo "http://x")|cat;: http://y).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "a scheme separator before the closer",
+			command: `ssh box 'curl $( (echo "http://x");:://).blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "unknown text joined to the host",
+			command: `ssh box 'curl $(echo "http://x"|cat).$(cat name)/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "unknown text joined to a repeated URL",
+			command: `ssh box 'echo ${A} "http://x"; curl $(echo "http://x"|cat).$(cat name)/'`,
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "continued line before the URL",
+			command: "ssh box 'echo \\\n a; curl $(echo \"http://x\"|\\\ncat).blocked.example/'",
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "unknown text in backticks joined to the host",
+			command: "ssh box 'curl $(echo \"http://x\"|cat).`cat name`/'",
+			scanner: scanner.ScannerParser,
+		},
+		{
+			name:    "more hosts than the limit",
+			command: `ssh box 'curl $(echo "http://x"|cat` + manyClosers.String() + `)'`,
+			scanner: scanner.DecideStructuralLabel,
+		},
+		{
+			name:    "more closers than the limit",
+			command: `ssh box 'curl $(echo "http://x"|cat` + strings.Repeat(")a", 100) + `.blocked.example/'`,
+			scanner: scanner.DecideStructuralLabel,
+		},
+		{
+			name:    "more hosts than the limit, host parses",
+			command: `ssh box 'curl $(printf %s http://x ; echo "` + manyClosers.String() + `").blocked.example/'`,
+			scanner: scanner.DecideStructuralLabel,
+		},
+		{
+			name:    "more closers than the limit, host parses",
+			command: `ssh box 'curl $(printf %s http://x ;: "` + strings.Repeat(")a", 100) + `").blocked.example/'`,
+			scanner: scanner.DecideStructuralLabel,
+		},
+		{
+			name:    "more closers than the limit after a quoted host",
+			command: `ssh box 'curl $(echo "http://metadata.google"` + strings.Repeat(`)""`, 100) + `).internal/'`,
+			scanner: scanner.DecideStructuralLabel,
+		},
+		{
+			name:    "closer past the expansion window",
+			command: `ssh box 'curl $(echo "http://x";:"` + pad + `").blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "glue past the expansion window",
+			command: `ssh box 'curl $(echo "http://x")` + longGlue + `.blocked.example/'`,
+			scanner: scanner.ScannerBlocklist,
+		},
+		{
+			name:    "host completed after a newline inside an expansion",
+			command: "curl \"$(true)http://169.254.169.25$(echo\n)4\"",
+			scanner: scanner.ScannerSSRFMetadata,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			d := decideShellCommand(t, config.ModeBalanced, tc.command, "blocked.example", "*.blocked.example")
+			if d.Outcome != Deny {
+				t.Fatalf("allowed %q", tc.command)
+			}
+			for _, e := range d.Evidence {
+				if e.Scanner == tc.scanner {
+					return
+				}
+			}
+			t.Errorf("denied without %s evidence: %+v", tc.scanner, d.Evidence)
+		})
+	}
+}
+
+// A finished substitution does not pull the next line into the host. An even
+// run of backslashes is not a continuation.
+func TestDecide_ShellExpansionCutLeavesOrdinary(t *testing.T) {
+	for _, command := range []string{
+		"ssh box 'curl $(echo \"https://api.vendor.example/x\")\necho done'",
+		"ssh box 'curl $(echo \"https://api.vendor.example/x\")\\\\\n. /etc/profile'",
+	} {
+		t.Run(command, func(t *testing.T) {
+			if d := decideShellCommand(t, config.ModeBalanced, command, "blocked.example", "*.blocked.example"); d.Outcome != Allow {
+				t.Errorf("refused an ordinary continued script: %s", d.UserMessage)
+			}
+		})
+	}
+}
+
+// An expansion that prints an HTTPS URL with a path does not also emit an
+// http:// destination for the same host.
+func TestDecide_ShellExpansionHTTPSPreservesScheme(t *testing.T) {
+	cmd := `curl "$(printf https://preview.vendor.example/status)"`
+	urls, over := shellDestinationURLs(cmd)
+	if over {
+		t.Fatalf("unexpected destination overflow for %q", cmd)
+	}
+	for _, u := range urls {
+		if strings.HasPrefix(u, "http://") {
+			t.Fatalf("unexpected http:// destination %q in %v", u, urls)
+		}
+	}
+	if len(urls) == 0 {
+		t.Fatalf("expected https:// destination for %q, got none", cmd)
+	}
+}
+
+// An attribute after a quoted URL is not a second host. Sixteen of them stay
+// inside the destination cap, the same as sixteen explicit URLs.
+func TestDecide_ShellUnparsedURLAttributeCap(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("python3 -c '")
+	for i := 0; i < maxShellDestinationURLs; i++ {
+		fmt.Fprintf(&b, "get(\"https://api%d.vendor.example\").status;", i)
+	}
+	b.WriteString("'")
+	if d := decideShellCommand(t, config.ModeBalanced, b.String()); d.Outcome != Allow {
+		t.Fatalf("refused %d attribute reads: %s", maxShellDestinationURLs, d.UserMessage)
+	}
+}
+
+// A command past a limit wasn't read in full, so it is refused with enforcement
+// off too, the same as one past the destination cap.
+func TestDecide_ShellExpansionLimitWithoutEnforcement(t *testing.T) {
+	var joined strings.Builder
+	joined.WriteString("node -e '")
+	for i := range maxExpansionHosts + 1 {
+		fmt.Fprintf(&joined, "fetch(\"https://api.vendor.example\"+p%d);", i)
+	}
+	joined.WriteString("'")
+	cfg, sc := shellDestinationScanner(t, nil)
+	off := false
+	cfg.Enforce = &off
+	for name, command := range map[string]string{
+		"joined hosts": joined.String(),
+		"closers":      `ssh box 'curl $(printf %s http://x ;: "` + strings.Repeat(")a", maxFieldClosers+1) + `").vendor.example/'`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			d := Decide(context.Background(), cfg, sc, nil, Action{
+				Source: "test",
+				Kind:   EventShellExecution,
+				Shell:  &ShellPayload{Command: command},
+			})
+			if d.Outcome != Deny {
+				t.Fatal("allowed a command that wasn't read in full")
+			}
+		})
+	}
+}
+
+// The host a shell would join is a second reading of the same URL, so it doesn't
+// use up the destination cap.
+func TestDecide_ShellUnparsedURLJoinedCap(t *testing.T) {
+	script := func(n int) string {
+		var b strings.Builder
+		b.WriteString("node -e '")
+		for i := range n {
+			fmt.Fprintf(&b, "fetch(\"https://api%d.vendor.example\"+path);", i)
+		}
+		return b.String() + "'"
+	}
+	if d := decideShellCommand(t, config.ModeBalanced, script(maxShellDestinationURLs)); d.Outcome != Allow {
+		t.Fatalf("refused %d joined URLs: %s", maxShellDestinationURLs, d.UserMessage)
+	}
+	if d := decideShellCommand(t, config.ModeBalanced, script(maxShellDestinationURLs+1)); d.Outcome != Deny {
+		t.Fatalf("allowed %d URLs", maxShellDestinationURLs+1)
 	}
 }
 

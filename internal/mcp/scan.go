@@ -1712,7 +1712,8 @@ type ProvenanceVerdict struct {
 	// Results contains per-tool verification outcomes.
 	Results []provenance.VerificationResult
 	// Error describes why blocking was triggered (empty when clean or warn-only).
-	Error string
+	Error       string
+	configError bool
 }
 
 // VerifyToolsListProvenance runs cryptographic provenance verification on a
@@ -1729,9 +1730,10 @@ func VerifyToolsListProvenance(response []byte, cfg *config.MCPToolProvenance) P
 	vcfg, err := mapProvenanceConfig(cfg)
 	if err != nil {
 		return ProvenanceVerdict{
-			Block:  true,
-			Action: cfg.Action,
-			Error:  fmt.Sprintf("provenance config error: %v", err),
+			Block:       true,
+			Action:      cfg.Action,
+			Error:       fmt.Sprintf("provenance config error: %v", err),
+			configError: true,
 		}
 	}
 

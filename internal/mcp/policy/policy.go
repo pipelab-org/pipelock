@@ -534,6 +534,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 	// added to the values matched.
 	proof := proveGitBuiltins(proofArgs, jsonArgCarriers(proofShape, proofArgs), gitTool)
 	pathValues := pathValueToolName.MatchString(policyToolName) || pathValueToolName.MatchString(baselineToolName)
+	fileRead := fileReadToolName.MatchString(policyToolName) || fileReadToolName.MatchString(baselineToolName)
 	matchArgs, linkNotes, truncatedPaths := pc.expandToolPaths(argStrings, proofShape, pathValues, nil)
 	if truncatedPaths {
 		return uninspectableJSONDepthVerdict()
@@ -665,7 +666,7 @@ func (pc *Config) checkToolCallWithArgs(toolName string, argStrings []string, ra
 		// keys and local aliases are not additional arguments to that value.
 		// Keep the shared pairwise matcher unchanged for every other rule and
 		// for calls with more than one string value.
-		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues); handled {
+		if matched, incomplete, handled := pc.matchSingleCredentialArgument(rule, argStrings, rawArgs, credentialViews, pathValues, fileRead); handled {
 			if candidateViewsOverflow(credentialViews) {
 				return uninspectableShellConstructionVerdict()
 			}

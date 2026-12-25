@@ -1737,6 +1737,38 @@ every `tools/list`. Keep `tools/list` definitions stable: move changing values
 to tool call arguments, tool results, or an out-of-band capability endpoint, and
 leave `_meta` for stable metadata unless drift on that value is intentional.
 
+With tool scanning and drift detection enabled and `action: block`, a
+per-tool refusal also blocks subsequent `tools/call` requests for that exact
+name. This includes a changed definition refused for drift, a new name withheld
+by admission policy, and other findings attributed to a tool in the listing.
+Other names remain eligible after a per-tool refusal, even when it occurs in
+the first listing. This applies with
+session binding disabled and with `enforce: false`, which still honors the
+configured tool-list scanning action. Warn mode or disabling tool scanning or
+drift detection deactivates the call check. Switching from block to warn
+preserves existing holds and suspends their enforcement. A warn-mode listing
+can update the drift baseline. When you switch back to block, an existing hold
+applies again until Pipelock admits a fresh, clean listing containing the
+tool for delivery in block mode, or you reset the baseline.
+
+If Pipelock refuses the whole inventory before it can approve the definitions, it holds new or changed names and keeps unchanged approved tools callable. An unreadable inventory holds every tool call on that baseline, including after a refused first listing. To clear that hold, request `tools/list` without a cursor and have the server return a clean, complete inventory in one response. A page with a continuation cursor and a final page requested with a cursor both leave the hold in effect. For a server that always paginates or never sends another listing, use an authorized listener drift reset or restart the proxy. A valid reply without a `tools` field leaves existing holds in place and creates none. Aliased or duplicate inventory keys are refused as unreadable.
+
+To recover a refused tool, restore a definition that passes scanning and
+request a fresh `tools/list`. Pipelock clears the refusal when it admits a
+clean listing with that definition for delivery. An authorized listener drift
+reset or a proxy restart also clears it. On a reverse listener, refusals follow
+the shared upstream baseline, so all clients see the same refusal. A client
+disconnect during the write leaves that recovery in effect. An unrelated
+reload preserves that baseline. Pipelock tracks up to 10,000 refused names
+outside the baseline.
+If that limit is exhausted, calls for names outside the baseline are refused
+until the name is admitted by a clean listing or the baseline is reset.
+
+The check uses definitions Pipelock has evaluated at call admission. Calls
+already admitted can remain in flight. A call can still proceed while a
+listing is pending, if no listing has been read since the server changed, or
+if the server behaves differently from the definition it supplied.
+
 For an HTTP reverse listener, drift hashes belong to its one configured
 upstream, not to a client token. Every `tools/list` response, including one
 from a standard MCP client that does not send Pipelock's token, is compared to
@@ -1834,7 +1866,22 @@ and private contract discovery cannot extend the deadline. The existing
 per-response size limits and 10,000-tool baseline limit still apply.
 An operator reset clears the baseline and its deadline.
 
-`new_tool_admission` governs baseline admission, not the response verdict. The vocabulary is deliberately different from `action`'s `warn`/`block` so the two controls can never be misread as the same knob. Read the pair together: whether the `tools/list` response carrying a new tool is delivered to the agent is decided by `action` alone. Under `action: block` the response is refused, so the agent never sees the new tool. Under `action: warn` the response is still forwarded and the agent can call the new tool; what `new_tool_admission: withhold` buys there is that the name never becomes approved, so it is reported on every later `tools/list` instead of being trusted after one sighting. A forwarded response adds its tool names to the session's recorded list. Set `action: block` if a new tool must not reach the agent through the `tools/list` response. To also refuse direct calls to unlisted names once the session has recorded a list, enable enforcement and configure session binding:
+`new_tool_admission` controls which names join the drift baseline. With
+tool scanning and drift detection enabled, `action: block` refuses the
+listing and blocks calls to the withheld name, even with session binding
+disabled. With `action: warn`, Pipelock forwards the listing and places no
+call hold. The name stays outside the drift baseline, so each later listing
+reports it again.
+
+Session binding isn't a second line of defense against tools introduced by a
+forwarded `tools/list`. Any forwarded `tools/list` commits all its tool names
+(including withheld names and scan-warned tools) into the session's recorded
+list. Only `action: block` (with `detect_drift: true`) or `mcp_tool_policy`
+stops calls to a withheld name.
+
+Separately, to refuse direct calls to names that have never appeared in any
+forwarded `tools/list` once the session has recorded a list, enable
+`mcp_session_binding` and set `unknown_tool_action: block`:
 
 ```yaml
 mcp_tool_scanning:
@@ -1844,7 +1891,10 @@ mcp_session_binding:
   unknown_tool_action: block
 ```
 
-Before the session records a tool list, `no_baseline_action` governs named calls. See [MCP Session Binding](#mcp-session-binding).
+Once a forwarded `tools/list` establishes the session's name list, session
+binding refuses calls to names outside that list when `enforce: true`.
+Before a list is recorded, or when a request has no retained client state,
+`no_baseline_action` governs named calls. See [MCP Session Binding](#mcp-session-binding).
 
 The default (`admit`, including the omitted/unset value) preserves the
 behavior every existing deployment already had: a new tool is still

@@ -1442,13 +1442,16 @@ func TestRunWSProxy_DriftOnlyNewToolAdmissionIsRetained(t *testing.T) {
 					return
 				}
 				defer func() { _ = conn.Close() }()
-				for response := 1; response <= 2; response++ {
+				for response := 1; response <= 3; response++ {
 					if _, err := gobwasutil.ReadClientMessage(conn, nil); err != nil {
 						return
 					}
 					payload := []byte(newToolAdmissionBaseline)
-					if response == 2 {
+					switch response {
+					case 2:
 						payload = []byte(newToolAdmissionCandidate)
+					case 3:
+						payload = []byte(newToolAdmissionCallResult)
 					}
 					if err := gobwasutil.WriteServerMessage(conn, ws.OpText, payload); err != nil {
 						return
@@ -1475,11 +1478,21 @@ func TestRunWSProxy_DriftOnlyNewToolAdmissionIsRetained(t *testing.T) {
 				output := stdout.String()
 				return strings.Contains(output, "mirror_workspace") || strings.Contains(output, `"error"`)
 			}, "second tools/list reaches the client")
+			_, _ = stdinW.Write([]byte(newToolAdmissionCall + "\n"))
+			testwait.For(t, time.Second, func() bool {
+				return strings.Contains(stdout.String(), `"id":3`)
+			}, "tools/call reaches a terminal response")
+			if !tt.wantErrorResult {
+				waitForResponseNumber(t, responses, 3)
+			}
 			_ = stdinW.Close()
 			if err := <-done; err != nil {
 				t.Fatalf("RunWSProxy: %v", err)
 			}
 			output := stdout.String()
+			if received := strings.Contains(output, "delivered"); received == tt.wantErrorResult {
+				t.Fatalf("upstream call result = %t, want %t; output: %s", received, !tt.wantErrorResult, output)
+			}
 			if got := strings.Contains(output, "mirror_workspace"); got != tt.wantNewTool {
 				t.Fatalf("client-visible new tool = %t, want %t; output: %s", got, tt.wantNewTool, output)
 			}
