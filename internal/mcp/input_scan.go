@@ -425,7 +425,8 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 	if err := jsonrpc.ValidateMessageKeys(trimmed); err != nil {
 		verdict := InputVerdict{ID: recoveredID, Clean: false, Action: config.ActionBlock}
 		if redact.IsDuplicateKeyBlock(err) {
-			verdict.Error = fmt.Sprintf("duplicate JSON object key: %v", err)
+			// The error names the key, which is text from the request.
+			verdict.Error = "duplicate JSON object key"
 		} else {
 			// Retain raw content diagnostics, but never forward guard failures.
 			verdict = scanRawBeforeForward(ctx, trimmed, sc, action)
