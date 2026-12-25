@@ -67,20 +67,17 @@ func openEvidenceLocationDirectory(location EvidenceLocation) (*os.File, error) 
 	return file, nil
 }
 
-func openEvidenceLocationFile(location EvidenceLocation, name string) (*os.File, os.FileInfo, error) {
+// openEvidenceFileIn opens a regular file by base name in a directory that
+// openEvidenceLocationDirectory opened.
+func openEvidenceFileIn(directory *os.File, name string) (*os.File, os.FileInfo, error) {
 	if name != filepath.Base(name) || name == "." || name == ".." {
 		return nil, nil, errors.New("evidence filename must be a base name")
 	}
-	directory, err := openEvidenceLocationDirectory(location)
-	if err != nil {
-		return nil, nil, err
-	}
-	defer func() { _ = directory.Close() }()
 	fd, err := unix.Openat(int(directory.Fd()), name, unix.O_RDONLY|unix.O_CLOEXEC|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, nil, fmt.Errorf("open evidence file %q: %w", name, err)
 	}
-	file := os.NewFile(uintptr(fd), filepath.Join(location.Dir, name))
+	file := os.NewFile(uintptr(fd), filepath.Join(directory.Name(), name))
 	if file == nil {
 		_ = unix.Close(fd)
 		return nil, nil, errors.New("open evidence file: invalid file descriptor")
