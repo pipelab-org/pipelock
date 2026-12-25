@@ -47,6 +47,11 @@ var (
 
 	// userinfoRe matches userinfo built from literal text and $NAME.
 	userinfoRe = regexp.MustCompile(`^(?:[A-Za-z0-9._~:-]|` + plainExpansion + `)*$`)
+
+	// pipeFlagRe matches the flags glued on after a sed expression's last
+	// "|", such as the g in s|http://old.example|https://new.example|g.
+	// Any other remainder is a host the list did not read.
+	pipeFlagRe = regexp.MustCompile(`^[A-Za-z]*$`)
 )
 
 // readableDestinations returns the destinations named by raw, a scheme URL that
@@ -106,11 +111,18 @@ func readOneReadable(raw string) (urls []string, next string, parsed bool, ok bo
 
 	// "|" separates URLs in a sed expression or a table row. It is quoted here,
 	// or the shell would have split the word, and no host contains one.
+	// A remainder with no scheme URL is a sed flag ("g") or it is text this
+	// reader did not understand. The flag is dropped. Anything else stays
+	// refused: dropping it would allow a metadata address or a blocked host
+	// that was written on the right of the "|".
 	if before, after, cut := strings.Cut(host, "|"); cut {
-		if loc := schemeURLRe.FindStringIndex(after + tail); loc != nil {
-			next = (after + tail)[loc[0]:]
+		rest := after + tail
+		if loc := schemeURLRe.FindStringIndex(rest); loc != nil {
+			next = rest[loc[0]:]
 			_, err := url.Parse(next)
 			parsed = err == nil
+		} else if !pipeFlagRe.MatchString(rest) {
+			return nil, "", false, false
 		}
 		host, tail = before, ""
 	}
