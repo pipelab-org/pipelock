@@ -432,6 +432,27 @@ func runChainInner(stdout, stderr io.Writer, target string, opts chainOptions) e
 			}
 			return runEpochChains(stdout, stderr, locations, trust, opts)
 		}
+		if opts.locationID != "" {
+			if allLocs, discErr := recorder.DiscoverEvidenceLocations(locations[0].Root); discErr == nil && len(allLocs) > 1 && recorder.IsEpochManagedLocations(allLocs) {
+				dirs := make([]string, 0, len(allLocs))
+				for _, loc := range allLocs {
+					dirs = append(dirs, loc.Dir)
+				}
+				base := opts.sessionID
+				if b, ok := actionreceipt.RunSessionBase(base); ok {
+					base = b
+				}
+				sharedReport, sharedErr := actionreceipt.VerifyBaseDirs(dirs, base, actionreceipt.BaseVerifyOptions{
+					TrustedKeys:                 trust.keys,
+					Endorsements:                trust.endorsements,
+					ExcludeReceiptGroupSessions: true,
+				})
+				if sharedErr != nil {
+					return evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", sharedErr))
+				}
+				opts.sharedBaseReport = &sharedReport
+			}
+		}
 		return runChainLocation(stdout, stderr, target, locations[0], trust, opts)
 	}
 	if opts.locationID != "" {

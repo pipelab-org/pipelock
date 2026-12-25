@@ -2084,8 +2084,22 @@ func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
 // absent or at least interval old. A nonpositive interval forces a sweep
 // but still checks the marker. A fresh marker costs only a single Lstat.
 func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, error) {
+	return r.ExpireHistoricalEpochsIfDueContext(context.Background(), interval)
+}
+
+// ExpireHistoricalEpochsIfDueContext behaves like ExpireHistoricalEpochsIfDue
+// but stops between historical epoch directories if ctx is cancelled or its
+// deadline expires, leaving the completion marker untouched so the next due
+// run can finish remaining directories.
+func (r *Recorder) ExpireHistoricalEpochsIfDueContext(ctx context.Context, interval time.Duration) (int, error) {
 	if r.nop || r.cfg.RetentionDays <= 0 {
 		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	activeDir := filepath.Clean(r.cfg.Dir)
 	root, ok := EpochRootFromDir(activeDir)
@@ -2117,7 +2131,7 @@ func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, err
 			return 0, err
 		}
 	}
-	removed, err := ExpireOldFilesAcrossTree(root, r.cfg.RetentionDays, activeDir)
+	removed, err := ExpireOldFilesAcrossTreeContext(ctx, root, r.cfg.RetentionDays, activeDir)
 	if err != nil {
 		return removed, err
 	}
@@ -2130,8 +2144,21 @@ func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, err
 // ExpireOldFilesAcrossTree removes aged raw escrow sidecars across root and
 // all managed epoch directories under root/epochs, skipping skipDir if set.
 func ExpireOldFilesAcrossTree(root string, retentionDays int, skipDir string) (int, error) {
+	return ExpireOldFilesAcrossTreeContext(context.Background(), root, retentionDays, skipDir)
+}
+
+// ExpireOldFilesAcrossTreeContext removes aged raw escrow sidecars across root
+// and all managed epoch directories under root/epochs, stopping between
+// directories if ctx is done.
+func ExpireOldFilesAcrossTreeContext(ctx context.Context, root string, retentionDays int, skipDir string) (int, error) {
 	if retentionDays <= 0 {
 		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
 	}
 	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
 	cleanRoot := filepath.Clean(root)
@@ -2148,6 +2175,9 @@ func ExpireOldFilesAcrossTree(root string, retentionDays int, skipDir string) (i
 	removed := 0
 	var expiryErrs []error
 	for _, targetDir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return removed, errors.Join(append(expiryErrs, err)...)
+		}
 		if cleanSkip != "" && filepath.Clean(targetDir) == cleanSkip {
 			continue
 		}
@@ -2181,6 +2211,9 @@ func expireOldFilesInDir(dir string, cutoff time.Time) (int, error) {
 		}
 		info, err := de.Info()
 		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				expiryErrs = append(expiryErrs, fmt.Errorf("stat %s: %w", name, err))
+			}
 			continue
 		}
 		if info.ModTime().Before(cutoff) {

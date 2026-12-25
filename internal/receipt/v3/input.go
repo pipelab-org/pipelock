@@ -247,12 +247,16 @@ func discover(paths []string, opts Options, skip string) (files []inputFile, leg
 			return nil, nil, nil, 0, err
 		}
 		paths = nil
+		seenSessionDir := make(map[string]string)
 		for _, entry := range entries {
 			path := filepath.Join(dir, entry.Name())
 			_, isInventory := inventoryID(entry.Name())
 			if evidencename.ClaimsReceiptName(entry.Name()) || isInventory || legacyCandidate(entry.Name()) {
 				if !entry.Type().IsRegular() {
 					return nil, nil, nil, 0, fmt.Errorf("evidence path is not a regular file: %s", path)
+				}
+				if sess, _, ok := recorder.ParseEvidenceFilename(entry.Name()); ok {
+					seenSessionDir[sess] = dir
 				}
 				paths = append(paths, path)
 			} else {
@@ -276,6 +280,12 @@ func discover(paths []string, opts Options, skip string) (files []inputFile, leg
 					path := filepath.Join(epDir, entry.Name())
 					if !entry.Type().IsRegular() {
 						return nil, nil, nil, 0, fmt.Errorf("evidence path is not a regular file: %s", path)
+					}
+					if sess, _, ok := recorder.ParseEvidenceFilename(entry.Name()); ok {
+						if prevDir, dup := seenSessionDir[sess]; dup && prevDir != epDir {
+							return nil, nil, nil, 0, fmt.Errorf("duplicate session %q across evidence directories", sess)
+						}
+						seenSessionDir[sess] = epDir
 					}
 					paths = append(paths, path)
 				}

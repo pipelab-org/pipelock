@@ -20,7 +20,7 @@ func TestMixedReceiptProfileOptIns(t *testing.T) {
 	// Entries bind the caller as well as the opted-in function. Allow internal
 	// mode propagation only in the recorder's own implementation.
 	want := map[string]int{
-		"internal/receipt/group_inventory.go:resolveGroupLocation:ResolveEvidenceLocation":                    1,
+		"internal/receipt/group_inventory.go:resolveGroupLocation:ResolveVerifyLocations":                     1,
 		"internal/receipt/group_legacy_index_wasm.go:indexRecorderFilesExcludingGroupsSpill:EvidenceLocation": 1,
 		"internal/receipt/v3/legacy.go:verifyLegacy:EvidenceLocation":                                         1,
 		"internal/receipt/v3/legacy.go:legacyContinuityLabelDirs:VerifyBase":                                  1,

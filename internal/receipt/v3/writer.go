@@ -225,14 +225,18 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 	if err := w.prepareStart(ctx, keys); err != nil {
 		return nil, err
 	}
-	if err := w.publishOpen(ctx); err != nil {
-		return nil, err
-	}
-	if err := recorder.MarkEpochsV3Switched(w.dir); err != nil {
-		if w.active.file != nil {
-			err = errors.Join(err, w.active.file.Close())
+	createdV3Marker, markErr := recorder.MarkEpochsV3Switched(w.dir)
+	if markErr != nil {
+		if createdV3Marker {
+			recorder.ClearEpochsV3Switched(w.dir)
 		}
-		return nil, fmt.Errorf("mark epoch directory switched to v3: %w", err)
+		return nil, fmt.Errorf("mark epoch directory switched to v3: %w", markErr)
+	}
+	if err := w.publishOpen(ctx); err != nil {
+		if createdV3Marker {
+			recorder.ClearEpochsV3Switched(w.dir)
+		}
+		return nil, err
 	}
 	w.gate <- struct{}{}
 	repairErr := w.replayActionRepairs(ctx, true)

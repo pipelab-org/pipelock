@@ -307,6 +307,12 @@ func runEpochChains(stdout, stderr io.Writer, locations []recorder.EvidenceLocat
 			}
 		}
 	}
+	if !sharedReport.Healthy() {
+		report.Valid = false
+		if result == nil || cliutil.ExitCodeOf(result) == endproof.ExitPrefix {
+			result = cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New("restart continuity findings present"))
+		}
+	}
 	if opts.jsonOutput && (len(report.Chains) != 0 || !report.Valid) {
 		report.finish()
 		if err := json.NewEncoder(opts.legacyJSONSpool).Encode(report); err != nil {

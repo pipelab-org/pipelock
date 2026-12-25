@@ -367,6 +367,9 @@ Examples:
 					}
 					result = preferChainError(result, locErr)
 				}
+				if verifyOpts.SharedBaseReport != nil && !verifyOpts.SharedBaseReport.Healthy() && (result == nil || cliutil.ExitCodeOf(result) == endproof.ExitPrefix) {
+					result = cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New("restart continuity findings present"))
+				}
 				return outputResult(out, result)
 			}
 			if resolvedLocation != nil {

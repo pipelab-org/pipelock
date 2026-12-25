@@ -429,34 +429,51 @@ func touchEpochLastExpiryMarker(epochsDir string) error {
 	return writeEpochAtomicFile(epochsDir, epochLastExpiryFileName, ".last-expiry-*.tmp", time.Now().UTC().Format(time.RFC3339Nano)+"\n")
 }
 
-// MarkEpochsV3Switched records an O(1) marker inside root/epochs/ once a v3
-// receipt stream is committed in root so future legacy restarts refuse without
-// scanning O(N_root) historical flat shards. No-op when root has no epochs/.
-func MarkEpochsV3Switched(root string) error {
+// MarkEpochsV3Switched records an O(1) durable marker inside root/epochs/
+// before a v3 receipt stream is committed in root so future legacy restarts
+// refuse without scanning O(N_root) historical flat shards. No-op when root
+// has no epochs/. Returns created=true if this call created the marker.
+func MarkEpochsV3Switched(root string) (bool, error) {
 	if strings.TrimSpace(root) == "" {
-		return nil
+		return false, nil
 	}
 	epochsDir := filepath.Join(filepath.Clean(root), EpochsDirName)
 	info, err := os.Lstat(epochsDir)
 	if errors.Is(err, fs.ErrNotExist) {
-		return nil
+		return false, nil
 	}
 	if err != nil {
-		return fmt.Errorf("checking epochs directory for v3 marker: %w", err)
+		return false, fmt.Errorf("checking epochs directory for v3 marker: %w", err)
 	}
 	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
-		return fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
+		return false, fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
 	}
 	markerPath := filepath.Join(epochsDir, epochV3SwitchedFileName)
 	if mInfo, mErr := os.Lstat(markerPath); mErr == nil {
 		if mInfo.Mode()&fs.ModeSymlink != 0 || !mInfo.Mode().IsRegular() {
-			return fmt.Errorf("%w: non-regular v3 marker %s", ErrEvidenceRefused, markerPath)
+			return false, fmt.Errorf("%w: non-regular v3 marker %s", ErrEvidenceRefused, markerPath)
 		}
-		return nil
+		return false, nil
 	} else if !errors.Is(mErr, fs.ErrNotExist) {
-		return fmt.Errorf("checking v3 marker %s: %w", markerPath, mErr)
+		return false, fmt.Errorf("checking v3 marker %s: %w", markerPath, mErr)
 	}
-	return writeEpochAtomicFile(epochsDir, epochV3SwitchedFileName, ".v3-switched-*.tmp", "v3\n")
+	if err := writeEpochAtomicFile(epochsDir, epochV3SwitchedFileName, ".v3-switched-*.tmp", "v3\n"); err != nil {
+		return false, err
+	}
+	if err := directorysync.Sync(epochsDir); err != nil {
+		return true, fmt.Errorf("sync epochs directory for v3 marker: %w", err)
+	}
+	return true, nil
+}
+
+// ClearEpochsV3Switched removes the v3 marker if an opening commit aborted
+// cleanly before any v3 stream file was written.
+func ClearEpochsV3Switched(root string) {
+	if strings.TrimSpace(root) == "" {
+		return
+	}
+	markerPath := filepath.Join(filepath.Clean(root), EpochsDirName, epochV3SwitchedFileName)
+	_ = os.Remove(markerPath)
 }
 
 func checkEpochV3SwitchedMarker(epochsDir string) error {

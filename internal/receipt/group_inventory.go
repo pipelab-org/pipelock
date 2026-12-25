@@ -528,10 +528,15 @@ func indexAELClaimsForSession(dir, session, currentGroupID, predecessorGroupID s
 // Group manifests and their shards share a directory. A managed epoch
 // below that directory has its own inventory, checked by the root verifier.
 func resolveGroupLocation(dir string, excluded map[string]bool) (recorder.EvidenceLocation, error) {
+	var (
+		locations []recorder.EvidenceLocation
+		err       error
+	)
 	if len(excluded) != 0 {
-		return recorder.ResolveEvidenceLocation(dir, "", recorder.MixedReceiptProfiles)
+		locations, err = recorder.ResolveVerifyLocations(dir, "", recorder.MixedReceiptProfiles)
+	} else {
+		locations, err = recorder.ResolveVerifyLocations(dir, "")
 	}
-	locations, err := recorder.ResolveVerifyLocations(dir, "")
 	if err != nil {
 		return recorder.EvidenceLocation{}, err
 	}

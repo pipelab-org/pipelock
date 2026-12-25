@@ -14,7 +14,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
-const defaultFlightRecorderRetentionInterval = 24 * time.Hour
+const (
+	defaultFlightRecorderRetentionInterval = 24 * time.Hour
+	shutdownHistoricalExpiryTimeout        = 2 * time.Second
+)
 
 // expireFunc performs one expiry pass. It is a parameter rather than a
 // package-level variable so tests substitute it per call: a mutable package
@@ -25,8 +28,14 @@ func defaultStartupExpire(rec *recorder.Recorder) (int, error) {
 	return rec.ExpireOldFiles()
 }
 
-func defaultHistoricalExpire(rec *recorder.Recorder) (int, error) {
-	return rec.ExpireHistoricalEpochsIfDue(defaultFlightRecorderRetentionInterval)
+func defaultShutdownHistoricalExpire(rec *recorder.Recorder) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownHistoricalExpiryTimeout)
+	defer cancel()
+	removed, err := rec.ExpireHistoricalEpochsIfDueContext(ctx, defaultFlightRecorderRetentionInterval)
+	if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) {
+		return removed, nil
+	}
+	return removed, err
 }
 
 func defaultExpire(rec *recorder.Recorder) (int, error) {
@@ -79,7 +88,7 @@ func startFlightRecorderRetention(
 				runFlightRecorderExpiryOnce(rec, logW, expire)
 			case <-ctx.Done():
 				if expire == nil {
-					runFlightRecorderExpiryOnce(rec, logW, defaultHistoricalExpire)
+					runFlightRecorderExpiryOnce(rec, logW, defaultShutdownHistoricalExpire)
 				}
 				return
 			}

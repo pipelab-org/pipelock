@@ -506,8 +506,8 @@ func TestMarkEpochsV3SwitchedRefusesLegacyRestart(t *testing.T) {
 	if err := writeEpochCurrentHint(epochsDir, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := MarkEpochsV3Switched(root); err != nil {
-		t.Fatalf("MarkEpochsV3Switched: %v", err)
+	if created, err := MarkEpochsV3Switched(root); err != nil || !created {
+		t.Fatalf("MarkEpochsV3Switched = %t, %v; want true, nil", created, err)
 	}
 	if _, err := ResolveActiveEpochDir(root, 4); !errors.Is(err, ErrLegacyEvidenceFormat) {
 		t.Fatalf("ResolveActiveEpochDir after v3 switch = %v, want ErrLegacyEvidenceFormat", err)
@@ -524,7 +524,7 @@ func TestMarkEpochsV3SwitchedRefusesLegacyRestart(t *testing.T) {
 	if _, err := ResolveActiveEpochDir(root, 4); !errors.Is(err, ErrEvidenceRefused) {
 		t.Fatalf("directory v3 marker = %v, want ErrEvidenceRefused", err)
 	}
-	if err := MarkEpochsV3Switched(root); !errors.Is(err, ErrEvidenceRefused) {
+	if _, err := MarkEpochsV3Switched(root); !errors.Is(err, ErrEvidenceRefused) {
 		t.Fatalf("MarkEpochsV3Switched on directory marker = %v, want ErrEvidenceRefused", err)
 	}
 }

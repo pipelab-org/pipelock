@@ -723,7 +723,14 @@ func VerifyBaseDirs(dirs []string, base string, opts BaseVerifyOptions, modes ..
 	endorsed := make(map[string]bool)
 	if !opts.LinksOnly {
 		betweenVerificationReads(dirs[0])
-		reread := &evidenceReread{dir: dirs[0], excluded: opts.ExcludedNames}
+		rereadByDir := make(map[string]*evidenceReread, len(dirs))
+		sessionDir := make(map[string]string, len(ix))
+		for _, d := range dirs {
+			rereadByDir[d] = &evidenceReread{dir: d, excluded: opts.ExcludedNames}
+			for sess := range ixByDir[d] {
+				sessionDir[sess] = d
+			}
+		}
 		endorsable := make(map[string]bool)
 		crossUsed := make(map[int]bool)
 		for _, s := range sessions {
@@ -753,7 +760,15 @@ func VerifyBaseDirs(dirs []string, base string, opts BaseVerifyOptions, modes ..
 					own = append(own, e)
 				}
 			}
-			verifyBaseChain(reread, ix, data[s], opts.TrustedKeys, own, endorsed[s], add, addChanged)
+			sDir := sessionDir[s]
+			if sDir == "" {
+				sDir = dirs[0]
+			}
+			sIx := ixByDir[sDir]
+			if sIx == nil {
+				sIx = ix
+			}
+			verifyBaseChain(rereadByDir[sDir], sIx, data[s], opts.TrustedKeys, own, endorsed[s], add, addChanged)
 		}
 		resolved := make(map[string]bool)
 		pending := sessions

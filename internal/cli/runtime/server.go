@@ -811,10 +811,14 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	}
 	// V3 owns its directory exclusively. The reverse evidence adapter emits
 	// EvidenceReceipt v2 and cannot share or extend a v3 stream.
+	activeRecDir := ""
+	if s.recorder != nil {
+		activeRecDir = s.recorder.Dir()
+	}
 	var egressMgr *egressEvidenceManager
 	var egressErr error
 	if !useV3 {
-		egressMgr, egressErr = newEgressEvidenceManager(cfg, recPrivKey, sc, m)
+		egressMgr, egressErr = newEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
 	}
 	if egressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {
@@ -843,7 +847,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	var wsEgressMgr *egressEvidenceManager
 	var wsEgressErr error
 	if !useV3 {
-		wsEgressMgr, wsEgressErr = newWebSocketEgressEvidenceManager(cfg, recPrivKey, sc, m)
+		wsEgressMgr, wsEgressErr = newWebSocketEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
 	}
 	if wsEgressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {
@@ -869,7 +873,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	var httpEgressMgr *egressEvidenceManager
 	var httpEgressErr error
 	if !useV3 {
-		httpEgressMgr, httpEgressErr = newHTTPProxyEgressEvidenceManager(cfg, recPrivKey, sc, m)
+		httpEgressMgr, httpEgressErr = newHTTPProxyEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
 	}
 	if httpEgressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {

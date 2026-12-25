@@ -10,6 +10,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -119,30 +120,35 @@ func TestEvidenceDoctorContinuityAndExpireAcrossEpochs(t *testing.T) {
 	}
 
 	// Expire CLI must expire aged raw escrow sidecars in both root and epochs.
-	oldTime := time.Now().Add(-10 * 24 * time.Hour)
-	for _, d := range []string{root, ep1} {
-		sidecar := filepath.Join(d, "evidence-old-0.raw.enc")
-		if err := os.WriteFile(sidecar, []byte("enc"), 0o600); err != nil {
-			t.Fatal(err)
+	t.Run("expire across root and epochs", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("expiry directory locking is Unix-only")
 		}
-		if err := os.Chtimes(sidecar, oldTime, oldTime); err != nil {
-			t.Fatal(err)
+		oldTime := time.Now().Add(-10 * 24 * time.Hour)
+		for _, d := range []string{root, ep1} {
+			sidecar := filepath.Join(d, "evidence-old-0.raw.enc")
+			if err := os.WriteFile(sidecar, []byte("enc"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(sidecar, oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
 		}
-	}
-	cmd := expireCmd()
-	var out bytes.Buffer
-	cmd.SetOut(&out)
-	cmd.SetErr(&out)
-	cmd.SetArgs([]string{"--receipt-dir", root, "--retention-days", "7"})
-	if err := cmd.Execute(); err != nil {
-		t.Fatalf("evidence expire failed: %v\n%s", err, out.String())
-	}
-	if !strings.Contains(out.String(), "expired 2 old raw escrow sidecar(s)") {
-		t.Fatalf("unexpected expire output: %q", out.String())
-	}
-	for _, d := range []string{root, ep1} {
-		if _, err := os.Stat(filepath.Join(d, "evidence-old-0.raw.enc")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("sidecar still present in %s: %v", d, err)
+		cmd := expireCmd()
+		var out bytes.Buffer
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"--receipt-dir", root, "--retention-days", "7"})
+		if err := cmd.Execute(); err != nil {
+			t.Fatalf("evidence expire failed: %v\n%s", err, out.String())
 		}
-	}
+		if !strings.Contains(out.String(), "expired 2 old raw escrow sidecar(s)") {
+			t.Fatalf("unexpected expire output: %q", out.String())
+		}
+		for _, d := range []string{root, ep1} {
+			if _, err := os.Stat(filepath.Join(d, "evidence-old-0.raw.enc")); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("sidecar still present in %s: %v", d, err)
+			}
+		}
+	})
 }

@@ -50,13 +50,14 @@ const (
 )
 
 type egressEvidenceScopeConfig struct {
-	scope          string
-	session        string
-	reportFile     string
-	destinationID  string
-	buildRegistry  func(*config.Config) (*egressevidence.Registry, error)
-	buildAuthorize func(*egressevidence.Registry, *config.Config, *scanner.Scanner) func(egressevidence.Decision) bool
-	siteEnabled    func(*config.Config, egressevidence.SiteID) bool
+	scope             string
+	session           string
+	reportFile        string
+	destinationID     string
+	activeRecorderDir string
+	buildRegistry     func(*config.Config) (*egressevidence.Registry, error)
+	buildAuthorize    func(*egressevidence.Registry, *config.Config, *scanner.Scanner) func(egressevidence.Decision) bool
+	siteEnabled       func(*config.Config, egressevidence.SiteID) bool
 }
 
 var (
@@ -301,6 +302,7 @@ func newEgressEvidenceManager(
 	recPrivKey ed25519.PrivateKey,
 	sc *scanner.Scanner,
 	m *metrics.Metrics,
+	activeRecorderDir ...string,
 ) (*egressEvidenceManager, error) {
 	if cfg == nil || !cfg.ReverseProxy.Enabled || strings.TrimSpace(cfg.ReverseProxy.Upstream) == "" {
 		return nil, nil
@@ -325,6 +327,9 @@ func newEgressEvidenceManager(
 		},
 		siteEnabled: reverseProxySiteEnabled,
 	}
+	if len(activeRecorderDir) > 0 {
+		scopeCfg.activeRecorderDir = strings.TrimSpace(activeRecorderDir[0])
+	}
 	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, upstreamURL, scopeCfg)
 }
 
@@ -333,6 +338,7 @@ func newWebSocketEgressEvidenceManager(
 	recPrivKey ed25519.PrivateKey,
 	sc *scanner.Scanner,
 	m *metrics.Metrics,
+	activeRecorderDir ...string,
 ) (*egressEvidenceManager, error) {
 	if cfg == nil || !cfg.WebSocketProxy.Enabled {
 		return nil, nil
@@ -349,6 +355,9 @@ func newWebSocketEgressEvidenceManager(
 		buildAuthorize: proxy.AuthorizeWebSocketEgressDecision,
 		siteEnabled:    webSocketSiteEnabled,
 	}
+	if len(activeRecorderDir) > 0 {
+		scopeCfg.activeRecorderDir = strings.TrimSpace(activeRecorderDir[0])
+	}
 	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, nil, scopeCfg)
 }
 
@@ -361,6 +370,7 @@ func newHTTPProxyEgressEvidenceManager(
 	recPrivKey ed25519.PrivateKey,
 	sc *scanner.Scanner,
 	m *metrics.Metrics,
+	activeRecorderDir ...string,
 ) (*egressEvidenceManager, error) {
 	if cfg == nil {
 		return nil, nil
@@ -378,6 +388,9 @@ func newHTTPProxyEgressEvidenceManager(
 		},
 		buildAuthorize: proxy.AuthorizeHTTPProxyEgressDecision,
 		siteEnabled:    proxy.HTTPProxyEgressSiteEnabled,
+	}
+	if len(activeRecorderDir) > 0 {
+		scopeCfg.activeRecorderDir = strings.TrimSpace(activeRecorderDir[0])
 	}
 	return newScopedEgressEvidenceManager(cfg, recPrivKey, sc, m, nil, scopeCfg)
 }
@@ -400,7 +413,9 @@ func newScopedEgressEvidenceManager(
 		return nil, fmt.Errorf("egress evidence directory: %w", err)
 	}
 	recDir := baseDir
-	if cfg.FlightRecorder.ReceiptChainCount() == 1 {
+	if scopeCfg.activeRecorderDir != "" {
+		recDir = filepath.Clean(scopeCfg.activeRecorderDir)
+	} else if cfg.FlightRecorder.ReceiptChainCount() == 1 {
 		activeDir, err := recorder.ResolveActiveEpochDir(baseDir, recorder.DefaultEpochMaxShards)
 		if err != nil {
 			return nil, fmt.Errorf("egress evidence active epoch: %w", err)
