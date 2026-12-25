@@ -11,7 +11,8 @@ import (
 // Coordinates are decoded-byte offsets in one RFC 4648 codec and phase of
 // an exact source view. Sorted disjoint intervals retain holes, so confirming
 // a later window cannot pay for an unvisited earlier window.
-// One text scan owns one terminal allowance across all of its typed views.
+// One text scan owns one terminal allowance, and a second one for a typed card
+// view that differs from the text; see scanTextDLPParts.
 type assembledAllowance struct {
 	used         int
 	charged      map[string]*assembledCharges

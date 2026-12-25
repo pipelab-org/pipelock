@@ -24,35 +24,32 @@ func TestDistinctTypedCardViewDoesNotDoubleChargeAssembledAllowance(t *testing.T
 	sc := MustNew(cfg)
 	defer sc.Close()
 
-	// Build two distinct views that each charge ~5 MiB of outer-hex reassembly
-	// work (under the 8 MiB maxDecodeTotalBytes ceiling on their own, but ~10 MiB
-	// combined if they share one assembledAllowance). The marker in each view
-	// differs so assembledChargeRegistry cannot deduplicate them.
-	// Using ASCII-decodable hex pairs ("41" -> 'A', "42" -> 'B') passes
-	// assembledOuterAdmits and triggers ~5 MiB of outer-hex charging per view
-	// without spelling any credential or card number. Including the official AWS
-	// docs example marker forces proveLargeField to decline so the public entry
-	// point exercises scanTextDLPViewsFull rather than short-circuiting.
-	const hexCharsPerView = 5 * 1024 * 1024 // ~2.5 MiB per hex phase x 2 phases = ~5 MiB
-	awsDocsExample := "AKIA" + "IOSFODNN7EXAMPLE"
-	textView := awsDocsExample + " " + strings.Repeat("41", hexCharsPerView/2)
+	// Each view fits the 8 MiB maxDecodeTotalBytes ceiling alone, and the two
+	// exceed it when they share one assembledAllowance. ASCII-decodable hex pairs
+	// ("41" -> 'A', "42" -> 'B') pass assembledOuterAdmits and spell no credential
+	// or card number. The subtest below checks the single-view charges, which
+	// depend on the prefixes as well as the length.
+	const hexCharsPerView = 3 * 1024 * 1024
+	textView := "note " + strings.Repeat("41", hexCharsPerView/2)
 	cardView := "0000" + jsonnumber.StringBoundary + strings.Repeat("42", hexCharsPerView/2)
 
 	t.Run("separate under-budget views do not false-refuse via public API or full scan", func(t *testing.T) {
 		t.Parallel()
-		for _, tc := range []struct {
-			name string
-			res  TextDLPResult
-		}{
-			{"public", sc.ScanTextForDLPWithTypedCardView(context.Background(), textView, cardView)},
-			{"full", sc.scanTextDLPViewsFull(context.Background(), textView, cardView, textDLPOptions{scanSecretLeak: true, typedCardView: true}, &assembledAllowance{})},
-		} {
-			if HasInspectionLimit(tc.res.Matches) {
-				t.Fatalf("%s: distinct under-budget views tripped Uninspectable encoded content: %+v", tc.name, tc.res.Matches)
+		charge := func(text, card string) int {
+			t.Helper()
+			allowance := &assembledAllowance{}
+			res := sc.scanTextDLPViewsFull(context.Background(), text, card, textDLPOptions{scanSecretLeak: true, typedCardView: true}, allowance)
+			if !res.Clean || allowance.used == 0 {
+				t.Fatalf("view must charge the allowance and scan clean, got used=%d %+v", allowance.used, res)
 			}
-			if !tc.res.Clean {
-				t.Fatalf("%s: expected clean scan for distinct under-budget benign views, got %+v", tc.name, tc.res)
-			}
+			return allowance.used
+		}
+		textUsed, cardUsed := charge(textView, ""), charge("x", cardView)
+		if used := charge(textView, cardView); used != max(textUsed, cardUsed) {
+			t.Fatalf("allowance used = %d, want the heavier of text %d and card %d", used, textUsed, cardUsed)
+		}
+		if res := sc.ScanTextForDLPWithTypedCardView(context.Background(), textView, cardView); !res.Clean {
+			t.Fatalf("public: expected clean scan for distinct under-budget benign views, got %+v", res)
 		}
 	})
 

@@ -1068,11 +1068,11 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 		if text != cardView || s.hasGenericCardPatterns() {
 			memoAllowance := allowance
 			if text != cardView && cardView != "" {
-				// Distinct text and typed card views (such as sorted JSON text vs.
-				// source-ordered JoinCardAtoms) cannot deduplicate byte charges in
-				// assembledChargeRegistry. Seeding a separate allowance from the
-				// caller's starting count preserves each view's 8 MiB ceiling and
-				// any pre-spent caller limit without double-charging one budget.
+				// A typed card view that differs from the text (such as sorted JSON
+				// text and source-ordered JoinCardAtoms) repeats most of its bytes at
+				// other offsets, so assembledChargeRegistry can charge them twice.
+				// Its own allowance, seeded from the caller's starting count, keeps
+				// the 8 MiB ceiling on each view and any limit the caller already spent.
 				typedCardAllowance = &assembledAllowance{used: startUsed}
 				memoAllowance = typedCardAllowance
 			}
