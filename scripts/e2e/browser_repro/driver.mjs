@@ -166,8 +166,13 @@ class Browser {
     await this.call('Input.dispatchMouseEvent',{type:'mousePressed',...box,button:'left',clickCount:1});
     await this.call('Input.dispatchMouseEvent',{type:'mouseReleased',...box,button:'left',clickCount:1});}
   async type(selector,text){await this.click(selector);await this.call('Input.insertText',{text});}
+  unfinishedRequests(){
+    return [...this.requests.values()].slice(-24).map(({start,received_bytes=0,...entry})=>({...entry,received_bytes}));
+  }
   async close(){
     if(this.reported)return;
+    // Chromium can emit loadingFailed for pending requests during Browser.close.
+    const unfinished=this.requestsAtFailure??this.unfinishedRequests();
     const wasRunning=!this.exited;let closeError=null;let forced=false;let acknowledged=false;
     try{if(wasRunning){await this.call('Browser.close',{},null);acknowledged=true;}}
     catch(error){closeError=error.message;}
@@ -185,8 +190,7 @@ class Browser {
       stdout:this.logs.stdout.toString('utf8'),stderr:this.logs.stderr.toString('utf8'),
       retained_bytes:{stdout:this.logs.stdout.length,stderr:this.logs.stderr.length},
       truncated:{stdout:this.evidence.stdout_bytes>this.logs.stdout.length,stderr:this.evidence.stderr_bytes>this.logs.stderr.length},routes:Object.fromEntries(this.routes),
-      // A stalled page is only explained by what it was still waiting for.
-      unfinished_requests:[...this.requests.values()].slice(-24).map(({start,...entry})=>entry),browser_errors:this.errors});
+      unfinished_requests:unfinished,browser_errors:this.errors});
     if(!this.closeObserved){
       // Preserve the failed EOF witness; close only our known descriptors so the
       // outer repository supervisor can reap any remaining descendants.
@@ -308,7 +312,8 @@ async function runTLS() {
       // Explain a stall or refusal from what the browser actually saw. The probe
       // matrix below still runs: its results say whether only the browser path failed.
       report.cases.push({name:'tls_cdn_page_rendered',status:'fail',failure:String(error.message||error).slice(0,512)});
-      const snapshot={routes:{},pending:[...browser.requests.values()].map(item=>({route:item.route,status:item.status??null}))};
+      browser.requestsAtFailure=browser.unfinishedRequests();
+      const snapshot={routes:{},pending:browser.requestsAtFailure};
       for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
       try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
       tlsReport.failure_snapshot=snapshot;
