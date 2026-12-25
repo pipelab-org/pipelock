@@ -24,6 +24,10 @@ var initUserConfigDir = os.UserConfigDir
 
 // checkInitSigningKeyOrigin authorizes the decoded key before init writes any
 // files. A project folder can contain a key that somebody else knows.
+//
+// It trusts the user's own config directory, for the default key and for the
+// record of keys init made. Whoever can write there can already replace the
+// default config and its key, so a record grants them nothing new.
 func checkInitSigningKeyOrigin(keyPath string, key ed25519.PrivateKey, reuse bool) error {
 	if reuse || initKeyInUserConfig(keyPath) {
 		return nil
@@ -36,7 +40,7 @@ func checkInitSigningKeyOrigin(keyPath string, key ed25519.PrivateKey, reuse boo
 	}
 	refusal := fmt.Errorf("%s already holds a signing key that this account has no record of creating with pipelock init; "+
 		"whoever made it could sign records that verify as this Pipelock's. If the key is yours, rerun with --%s. "+
-		"Otherwise choose another --output, or move the key away and rerun", keyPath, reuseSigningKeyFlag)
+		"Otherwise choose an --output in another folder", keyPath, reuseSigningKeyFlag)
 	if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("%w (reading the record: %w)", refusal, err)
 	}
