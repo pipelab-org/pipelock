@@ -160,7 +160,10 @@ func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) 
 			if claimed {
 				return nil, receiptinput.UnsupportedDirectory(egressCommand, egressReader)
 			}
-			if claimErr != nil && !errors.Is(claimErr, os.ErrNotExist) {
+			// Only the first error comes back, so even a file that vanished
+			// can stand for another that couldn't be read. ael normally holds
+			// no such files.
+			if claimErr != nil {
 				unchecked = append(unchecked, parent)
 			}
 		}

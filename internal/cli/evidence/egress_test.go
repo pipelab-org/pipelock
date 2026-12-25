@@ -225,6 +225,28 @@ func TestEgressCommandUnusualSessionIndex(t *testing.T) {
 	}
 }
 
+// A file in ael that looks like evidence but can't be read is unchecked.
+func TestEgressCommandUnreadableSessionIndexFile(t *testing.T) {
+	dir := t.TempDir()
+	signer := writeClosedEgressRun(t, dir)
+	path := filepath.Join(dir, aelDirName, "evidence-proxy-0.jsonl")
+	if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("{}\n"), 0o000); err != nil {
+		t.Fatal(err)
+	}
+	if file, err := os.Open(filepath.Clean(path)); err == nil {
+		_ = file.Close()
+		t.Skip("this user can read files without permission")
+	}
+	out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", signer, "--json")
+	var report egressreport.Report
+	if err != nil || json.Unmarshal([]byte(out), &report) != nil || report.Status != egressreport.StatusUnverified {
+		t.Fatalf("err=%v status=%q", err, report.Status)
+	}
+}
+
 // A walk that loses a directory partway hasn't seen the rest of the tree. Only
 // a tree that is gone altogether has nothing left to check.
 func TestUnfinishedEgressWalk(t *testing.T) {
