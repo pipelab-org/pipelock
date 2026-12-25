@@ -31,6 +31,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -81,7 +82,7 @@ func (b *syncBuffer) String() string {
 
 func testScannerWithAction(t *testing.T, action string) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.ResponseScanning.Action = action

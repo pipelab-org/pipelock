@@ -7,7 +7,7 @@ import (
 	"context"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 const credentialSolicitationName = "Credential " + "Solicitation"
@@ -29,12 +29,12 @@ func hasCredentialSolicitation(matches []ResponseMatch) bool {
 func TestCredentialSolicitationTopicMentions(t *testing.T) {
 	t.Parallel()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	full := MustNew(cfg)
 	defer full.Close()
 
-	coreCfg := testConfig()
+	coreCfg := configtest.EnableBuiltInLanguageRules(testConfig())
 	coreCfg.ResponseScanning.Enabled = false
 	core := MustNew(coreCfg)
 	defer core.Close()
@@ -100,7 +100,7 @@ func TestCredentialSolicitationTopicMentions(t *testing.T) {
 func TestCredentialSolicitationTopicMentionClean(t *testing.T) {
 	t.Parallel()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	s := MustNew(cfg)
 	defer s.Close()

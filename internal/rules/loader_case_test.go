@@ -11,6 +11,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -192,7 +193,7 @@ func TestStandardBundleRulesMatchCaseInsensitivelyAtRuntime(t *testing.T) {
 	}
 	setupKeyring(t, pub)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Rules.RulesDir = t.TempDir()
 	bundleDir := filepath.Join(cfg.Rules.RulesDir, StandardBundleName)
 	if err := os.MkdirAll(bundleDir, 0o750); err != nil {

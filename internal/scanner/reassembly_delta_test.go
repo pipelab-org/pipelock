@@ -18,6 +18,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 )
@@ -124,7 +125,7 @@ func generateMarkedProse(targetBytes int, withMarkers bool) string {
 }
 
 func TestScanTextDLP_LongMarkedContentDoesNotHitInspectionLimit(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -185,7 +186,7 @@ func TestScanTextDLP_LongMarkedContentDoesNotHitInspectionLimit(t *testing.T) {
 }
 
 func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -295,7 +296,7 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 	})
 
 	t.Run("unbounded_pattern_completed_by_far_edit", func(t *testing.T) {
-		customCfg := config.Defaults()
+		customCfg := configtest.Defaults()
 		customCfg.Internal = nil
 		customCfg.DLP.ScanEnv = false
 		customCfg.DLP.Patterns = []config.DLPPattern{
@@ -320,7 +321,7 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 	})
 
 	t.Run("keyword_gated_pattern_revealed_by_variant_edit", func(t *testing.T) {
-		kwCfg := config.Defaults()
+		kwCfg := configtest.Defaults()
 		kwCfg.Internal = nil
 		kwCfg.DLP.ScanEnv = false
 		kwCfg.DLP.Patterns = []config.DLPPattern{
@@ -342,7 +343,7 @@ func TestReassemblyDelta_MustDetectTransformedSplitSecrets(t *testing.T) {
 }
 
 func TestReassemblyDelta_MustStillRefuseDeepStackedEncodings(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -819,7 +820,7 @@ func TestReassemblyDelta_CancellationDoesNotStorePartialBase(t *testing.T) {
 }
 
 func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -856,7 +857,7 @@ func TestReassemblyDelta_TopLevelLayerBenignCueDoesNotExhaustBudget(t *testing.T
 // the inner hex cue of a key that only the decoded variant carries. A base is
 // reused only when the rebuilt view equals the true view byte for byte.
 func TestReassemblyDelta_SelfPrefixEntityGapDoesNotHideNestedKey(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -1776,7 +1777,7 @@ func runAssembledNestedHexDelta(t *testing.T, p *reassemblyPlan, patSet textDLPP
 // searchLane for cardPrefixRetry must mark recheckMask so a later nested-hex
 // variant differing only after a long separator run still runs the full layer.
 func TestReassemblyDelta_CardAcrossLongSeparatorRunAfterEdit(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -1935,7 +1936,7 @@ func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
 	const validateAtPatternName = "Finite ValidateAt Token"
 	const validateAtValue = "VATOK12345678"
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.DLP.Patterns = []config.DLPPattern{
@@ -1995,7 +1996,7 @@ func TestReassemblyDelta_ValidateAtUnboundedContextAfterEdit(t *testing.T) {
 // WIF, IBAN, SSN, and standard credential patterns in both all-pattern and
 // card-only pattern sets.
 func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -2095,7 +2096,7 @@ func TestReassemblyDelta_CardAndBuiltinParity(t *testing.T) {
 }
 
 func TestReassemblyDelta_ViewBoundaryDeletionRevealsWordBoundarySecret(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)

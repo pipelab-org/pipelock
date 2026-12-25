@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -99,7 +100,7 @@ func TestReverseBlockSignalClassifiedDenialFingerprint(t *testing.T) {
 
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := reverseParityBaseConfig(t)
+			cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 			cfg.CrossRequestDetection.Enabled = false
 			cfg.Taint.Enabled = false
 			cfg.SessionProfiling.Enabled = true
