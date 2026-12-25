@@ -33,6 +33,11 @@ const (
 	// epochs on every start.
 	epochLastExpiryFileName = ".last-expiry"
 
+	// epochV3SwitchedFileName records that the evidence root has committed a
+	// v3 receipt stream, allowing ResolveActiveEpochDir to refuse legacy
+	// restarts in O(1) without enumerating O(N_root) historical flat shards.
+	epochV3SwitchedFileName = ".v3-switched"
+
 	// DefaultEpochMaxShards bounds how many legacy evidence shard files live in
 	// one active directory before new runs roll into the next epoch directory.
 	// Keeping each active directory small bounds startup format probing,
@@ -295,6 +300,9 @@ func ResolveActiveEpochDir(root string, maxShards int) (string, error) {
 		if epochsInfo.Mode()&fs.ModeSymlink != 0 || !epochsInfo.IsDir() {
 			return "", fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
 		}
+		if err := checkEpochV3SwitchedMarker(epochsDir); err != nil {
+			return "", err
+		}
 		return resolveActiveInEpochsDir(epochsDir, maxShards)
 	} else if !errors.Is(statErr, fs.ErrNotExist) {
 		return "", fmt.Errorf("checking evidence epochs directory: %w", statErr)
@@ -419,6 +427,51 @@ func checkEpochLastExpiryMarker(epochsDir string, interval time.Duration) (due b
 
 func touchEpochLastExpiryMarker(epochsDir string) error {
 	return writeEpochAtomicFile(epochsDir, epochLastExpiryFileName, ".last-expiry-*.tmp", time.Now().UTC().Format(time.RFC3339Nano)+"\n")
+}
+
+// MarkEpochsV3Switched records an O(1) marker inside root/epochs/ once a v3
+// receipt stream is committed in root so future legacy restarts refuse without
+// scanning O(N_root) historical flat shards. No-op when root has no epochs/.
+func MarkEpochsV3Switched(root string) error {
+	if strings.TrimSpace(root) == "" {
+		return nil
+	}
+	epochsDir := filepath.Join(filepath.Clean(root), EpochsDirName)
+	info, err := os.Lstat(epochsDir)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking epochs directory for v3 marker: %w", err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+		return fmt.Errorf("%w: %s must be a directory", ErrEvidenceRefused, epochsDir)
+	}
+	markerPath := filepath.Join(epochsDir, epochV3SwitchedFileName)
+	if mInfo, mErr := os.Lstat(markerPath); mErr == nil {
+		if mInfo.Mode()&fs.ModeSymlink != 0 || !mInfo.Mode().IsRegular() {
+			return fmt.Errorf("%w: non-regular v3 marker %s", ErrEvidenceRefused, markerPath)
+		}
+		return nil
+	} else if !errors.Is(mErr, fs.ErrNotExist) {
+		return fmt.Errorf("checking v3 marker %s: %w", markerPath, mErr)
+	}
+	return writeEpochAtomicFile(epochsDir, epochV3SwitchedFileName, ".v3-switched-*.tmp", "v3\n")
+}
+
+func checkEpochV3SwitchedMarker(epochsDir string) error {
+	markerPath := filepath.Join(epochsDir, epochV3SwitchedFileName)
+	info, err := os.Lstat(markerPath)
+	if errors.Is(err, fs.ErrNotExist) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("checking v3 marker %s: %w", markerPath, err)
+	}
+	if info.Mode()&fs.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return fmt.Errorf("%w: non-regular v3 marker %s", ErrEvidenceRefused, markerPath)
+	}
+	return fmt.Errorf("%w: directory switched to receipt-v3 (%s)", ErrLegacyEvidenceFormat, markerPath)
 }
 
 func probeEpochDir(epochsDir string, epoch uint64) (exists bool, err error) {

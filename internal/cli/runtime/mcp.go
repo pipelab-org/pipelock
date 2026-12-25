@@ -1422,7 +1422,7 @@ Key-free evidence capture:
 				if recErr != nil {
 					return recErr
 				}
-				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultExpire)
+				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				defer func() { _ = rec.Close() }()
 				var runSession string
 				if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
@@ -1439,7 +1439,7 @@ Key-free evidence capture:
 				}
 				retentionCtx, retentionCancel := context.WithCancel(cmd.Context())
 				var retentionWG sync.WaitGroup
-				startFlightRecorderRetention(retentionCtx, &retentionWG, rec, cmd.ErrOrStderr(), defaultFlightRecorderRetentionInterval, defaultExpire)
+				startFlightRecorderRetention(retentionCtx, &retentionWG, rec, cmd.ErrOrStderr(), defaultFlightRecorderRetentionInterval, nil)
 				defer func() {
 					retentionCancel()
 					retentionWG.Wait()

@@ -21,6 +21,7 @@ import (
 	contract "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
 	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
 type Head struct {
@@ -256,6 +257,28 @@ func discover(paths []string, opts Options, skip string) (files []inputFile, leg
 				paths = append(paths, path)
 			} else {
 				ignored++
+			}
+		}
+		// Include legacy receipt candidates stored in managed epoch
+		// subdirectories (epochs/000001, ...) so v3 cutover and verification
+		// see the complete pre-cutover legacy corpus.
+		epochDirs, epErr := recorder.EpochDirs(dir)
+		if epErr != nil {
+			return nil, nil, nil, 0, fmt.Errorf("discover evidence epochs: %w", epErr)
+		}
+		for _, epDir := range epochDirs {
+			epEntries, err := os.ReadDir(epDir)
+			if err != nil {
+				return nil, nil, nil, 0, fmt.Errorf("read evidence epoch directory: %w", err)
+			}
+			for _, entry := range epEntries {
+				if legacyCandidate(entry.Name()) {
+					path := filepath.Join(epDir, entry.Name())
+					if !entry.Type().IsRegular() {
+						return nil, nil, nil, 0, fmt.Errorf("evidence path is not a regular file: %s", path)
+					}
+					paths = append(paths, path)
+				}
 			}
 		}
 		// A claimed root is verified from its own files. A descendant directory

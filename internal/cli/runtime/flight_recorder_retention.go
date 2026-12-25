@@ -21,6 +21,14 @@ const defaultFlightRecorderRetentionInterval = 24 * time.Hour
 // seam is shared state, and these tests run in parallel.
 type expireFunc func(*recorder.Recorder) (int, error)
 
+func defaultStartupExpire(rec *recorder.Recorder) (int, error) {
+	return rec.ExpireOldFiles()
+}
+
+func defaultHistoricalExpire(rec *recorder.Recorder) (int, error) {
+	return rec.ExpireHistoricalEpochsIfDue(defaultFlightRecorderRetentionInterval)
+}
+
 func defaultExpire(rec *recorder.Recorder) (int, error) {
 	activeRemoved, activeErr := rec.ExpireOldFiles()
 	histRemoved, histErr := rec.ExpireHistoricalEpochsIfDue(defaultFlightRecorderRetentionInterval)
@@ -70,6 +78,9 @@ func startFlightRecorderRetention(
 			case <-ticker.C:
 				runFlightRecorderExpiryOnce(rec, logW, expire)
 			case <-ctx.Done():
+				if expire == nil {
+					runFlightRecorderExpiryOnce(rec, logW, defaultHistoricalExpire)
+				}
 				return
 			}
 		}

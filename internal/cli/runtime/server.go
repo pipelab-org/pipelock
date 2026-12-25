@@ -628,7 +628,11 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			return nil, recErr
 		}
 		useV3 = recV3
-		runFlightRecorderExpiryOnce(rec, opts.Stderr, opts.expiry())
+		startupExpire := opts.expiry()
+		if startupExpire == nil {
+			startupExpire = defaultStartupExpire
+		}
+		runFlightRecorderExpiryOnce(rec, opts.Stderr, startupExpire)
 		s.recorder = rec
 		var runSession string
 		if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {

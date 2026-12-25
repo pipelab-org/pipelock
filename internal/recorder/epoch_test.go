@@ -497,6 +497,38 @@ func TestExpireHistoricalEpochsIfDue(t *testing.T) {
 	}
 }
 
+func TestMarkEpochsV3SwitchedRefusesLegacyRestart(t *testing.T) {
+	root := t.TempDir()
+	epochsDir := filepath.Join(root, EpochsDirName)
+	if err := os.MkdirAll(filepath.Join(epochsDir, "000001"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeEpochCurrentHint(epochsDir, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := MarkEpochsV3Switched(root); err != nil {
+		t.Fatalf("MarkEpochsV3Switched: %v", err)
+	}
+	if _, err := ResolveActiveEpochDir(root, 4); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("ResolveActiveEpochDir after v3 switch = %v, want ErrLegacyEvidenceFormat", err)
+	}
+
+	// Non-regular marker (directory or symlink) must fail closed with ErrEvidenceRefused.
+	markerPath := filepath.Join(epochsDir, epochV3SwitchedFileName)
+	if err := os.Remove(markerPath); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Mkdir(markerPath, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ResolveActiveEpochDir(root, 4); !errors.Is(err, ErrEvidenceRefused) {
+		t.Fatalf("directory v3 marker = %v, want ErrEvidenceRefused", err)
+	}
+	if err := MarkEpochsV3Switched(root); !errors.Is(err, ErrEvidenceRefused) {
+		t.Fatalf("MarkEpochsV3Switched on directory marker = %v, want ErrEvidenceRefused", err)
+	}
+}
+
 func TestHistoricalExpiryMarkerWriteError(t *testing.T) {
 	root := t.TempDir()
 	epochs := filepath.Join(root, EpochsDirName)
