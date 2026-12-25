@@ -223,10 +223,11 @@ will actually take effect.
 
 `--json` emits the same report as a structured object (`scanned`,
 `scanner`, `patterns`, and a `remediation.suppress_entries` array) for scripting.
-The `scanned` field is `["response_injection", "response_dlp"]`, including on
-clean reports. The DLP scope covers generic inbound credential patterns and
-intentionally skips agent-owned environment and file-secret matching; scripts
-must not treat `allowed: true` as a tool-policy verdict.
+The `scanned` field lists the scopes the report checked. It includes
+`response_injection` when a wording rule is on and always includes
+`response_dlp`. The DLP scope covers generic inbound credential patterns and
+intentionally skips agent-owned environment and file-secret matching. Scripts
+shouldn't treat the `allowed` field as a tool-policy verdict.
 
 ## Security model
 
