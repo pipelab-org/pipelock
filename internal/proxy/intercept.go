@@ -2980,17 +2980,24 @@ func newInterceptHandler(
 					}))
 				}
 			}
-			// Emit outcome for the completed client-visible SSE stream. In
-			// block mode headers are already sent, so the final HTTP status is
-			// still the upstream status and the close reason carries the block.
+			// A first-event block can leave the upstream status buffered.
+			// Preserve it, but never send a normal end to a blocked stream.
+			abortBlockedStream := func() {
+				if flusher != nil {
+					flusher.Flush()
+				}
+				_ = httpstream.Abort(r.Context(), streamErr)
+			}
 			if streamErr == nil || (IsSSEStreamFinding(streamErr) && sseAction == config.ActionWarn) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream")
 			} else if IsSSEStreamScanError(streamErr) {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, "response_scan_error")
+				abortBlockedStream()
 			} else if errors.Is(streamErr, context.Canceled) || errors.Is(streamErr, context.DeadlineExceeded) {
 				emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, "sse_stream_cancelled")
 			} else {
 				emitOutcome(sseAllowReceipt, config.ActionBlock, resp.StatusCode, -1, sseLayer)
+				abortBlockedStream()
 			}
 			return
 		}
