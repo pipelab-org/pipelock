@@ -2373,11 +2373,11 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	return Result{Allowed: true}
 }
 
-// legacyHostName reads a one-word host that isn't valid UTF-8 the way software
-// that assumes Windows-1252 would, applies the IDNA lookup mapping, and reports
-// the result if the stray bytes left an ASCII name: a superscript one becomes a
-// digit and a soft hyphen disappears. Otherwise the host names nothing. The URL
-// standard fails to parse it (WHATWG URL 3.5).
+// legacyHostName reads a one-word host that isn't valid UTF-8 as Windows-1252,
+// applies the IDNA lookup mapping, and reports the result if it is an ASCII
+// name: a superscript one becomes a digit and a soft hyphen disappears. It
+// reports false when the mapping fails or needs a new xn-- label. The URL
+// standard fails to parse any host that isn't valid UTF-8 (WHATWG URL 3.5).
 func legacyHostName(host string) (string, bool) {
 	text, err := charmap.Windows1252.NewDecoder().String(host)
 	if err != nil {
