@@ -1376,6 +1376,7 @@ Key-free evidence capture:
 			}
 			var receiptWriter *v3.StreamWriter
 			var evidence *mcpEgressEvidenceManager
+			evidenceFailed := false
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
@@ -1564,9 +1565,7 @@ Key-free evidence capture:
 							return fmt.Errorf("required MCP egress evidence: %w", initErr)
 						}
 						cmd.PrintErrf("  MCP egress evidence unavailable: %v\n", initErr)
-						mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
-							return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
-						})
+						evidenceFailed = true
 					} else {
 						evidence = mgr
 						evidence.faultW = cmd.ErrOrStderr()
@@ -1579,7 +1578,7 @@ Key-free evidence capture:
 			if evidence == nil {
 				mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
 				mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
-					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
+					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: unrecordedEgressRun(evidenceFailed)}, true
 				})
 			}
 			if evidence != nil {
