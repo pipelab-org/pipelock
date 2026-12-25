@@ -100,9 +100,17 @@ func trackMCPAdmittedOutcome(logW io.Writer, opts MCPProxyOpts, tracker *Request
 }
 
 func nativeAdmissionDenial(id json.RawMessage, err error) BlockedRequest {
+	message := receipt.NativeAdmissionRefusalText(err)
+	// Only fixed request-tracking errors can add specific client text.
+	switch {
+	case errors.Is(err, errMCPOutcomeRegistration):
+		message = errMCPOutcomeRegistration.Error()
+	case errors.Is(err, ael.ErrInvalidLease):
+		message = ael.ErrInvalidLease.Error()
+	}
 	return BlockedRequest{
 		ID: id, IsNotification: isRPCNotification(id),
-		LogMessage: err.Error(), ErrorCode: -32007, ErrorMessage: receipt.NativeAdmissionRefusalText(err),
+		LogMessage: err.Error(), ErrorCode: -32007, ErrorMessage: message,
 		ErrorData: mcpBlockReasonData(blockreason.ReceiptEmissionFailed),
 	}
 }

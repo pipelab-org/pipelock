@@ -622,6 +622,35 @@ func TestNativeCapacityRefusesMCPBridgesBeforeUpstream(t *testing.T) {
 	verifyMCPNativeClose(t, e, dir)
 }
 
+func TestNativeAdmissionDenialClientText(t *testing.T) {
+	const (
+		storagePath = "/var/lib/example/receipts/native.jsonl"
+		generic     = "pipelock: receipt emission failed"
+	)
+	for _, tc := range []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"registration", errMCPOutcomeRegistration, errMCPOutcomeRegistration.Error()},
+		{"invalid lease", ael.ErrInvalidLease, ael.ErrInvalidLease.Error()},
+		{"capacity", ael.ErrCapacity, ael.ErrCapacity.Error()},
+		{"unavailable writer", ael.ErrUnavailable, generic},
+		{"unknown error", errors.New("storage failure"), generic},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			err := fmt.Errorf("opening %s: %w", storagePath, tc.err)
+			denial := nativeAdmissionDenial([]byte("1"), err)
+			if denial.ErrorMessage != tc.want {
+				t.Errorf("client message = %q, want %q", denial.ErrorMessage, tc.want)
+			}
+			if reply := blockRequestResponse(denial); bytes.Contains(reply, []byte(storagePath)) {
+				t.Errorf("storage path in client response: %s", reply)
+			}
+		})
+	}
+}
+
 func TestNativeCapacityTrackedRequestsKeepTheirOwnReservation(t *testing.T) {
 	const request = `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"echo","arguments":{}}}`
 	const trackingRefusal = "could not reserve a pending receipt outcome for this request ID"
