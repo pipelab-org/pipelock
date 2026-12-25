@@ -104,17 +104,23 @@ func (r BodyScanResult) nameWhatStopped(reason, hostname string, cfg *config.Con
 				case r.entropyEnforces(cfg):
 					cause = bodyEntropyReason(r) + rest
 				}
+				// If nothing else stopped the request, an adaptive escalation
+				// upgraded this prompt warning to a block; keep naming the phrase.
+				if cause == "" && r.ScanError == "" && !r.FileInspectionBlock && !r.UnscannedEncoding && !r.isRequestMemoryStop() {
+					dlpWarn := slices.DeleteFunc(dlpMatchNames(r.DLPMatches), func(name string) bool { return slices.Contains(enforcing, name) })
+					if len(dlpWarn) > 0 {
+						return appendReasonNote(reason, scanner.RefusalWarningNote+strings.Join(dlpWarn, ", "))
+					}
+					return reason
+				}
 				return appendReasonNote(cause, note)
 			}
 		}
 	}
 	if reason != "" {
-		appendedSecrets := enforcing
-		if r.ScanError != "" {
-			appendedSecrets = slices.DeleteFunc(slices.Clone(enforcing), func(name string) bool {
-				return (scanner.TextDLPMatch{PatternName: name}).IsInspectionLimit()
-			})
-		}
+		appendedSecrets := slices.DeleteFunc(slices.Clone(enforcing), func(name string) bool {
+			return (scanner.TextDLPMatch{PatternName: name}).IsInspectionLimit()
+		})
 		if len(appendedSecrets) > 0 && !hasBodySecretClause(reason) {
 			reason = appendReasonNote(reason, bodySecretPrefix+strings.Join(appendedSecrets, ", "))
 		}

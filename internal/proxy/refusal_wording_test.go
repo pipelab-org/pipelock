@@ -531,6 +531,26 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	if guidance, ok := scanner.GuidanceForResult(scanner.ScannerParser, memText); !ok || !strings.Contains(guidance.OperatorKnob, "memory") {
 		t.Errorf("memory-stop guidance lost after note: %+v ok=%v", guidance, ok)
 	}
+	// An inspection-limit match with empty ScanError must not be appended as a
+	// secret, while a real secret beside that limit still appears.
+	limitOnly := BodyScanResult{DLPMatches: []scanner.TextDLPMatch{{PatternName: scanner.UninspectableJSONNumberPattern}}}
+	if got := limitOnly.refusalText("JSON number exceeds exponent limit", "api.vendor.example", refusalConfig()); strings.Contains(got, bodySecretPrefix) {
+		t.Errorf("inspection limit with empty ScanError called a secret: %q", got)
+	}
+	limitAndSecret := BodyScanResult{DLPMatches: []scanner.TextDLPMatch{
+		{PatternName: scanner.UninspectableJSONNumberPattern},
+		{PatternName: "AWS Access ID", Severity: config.SeverityCritical},
+	}}
+	if got, want := limitAndSecret.refusalText("JSON number exceeds exponent limit", "api.vendor.example", refusalConfig()), "JSON number exceeds exponent limit; "+bodySecretPrefix+"AWS Access ID"; got != want {
+		t.Errorf("limit plus secret = %q, want %q", got, want)
+	}
+	// An adaptively escalated prompt-only warning (no other blocking cause) must
+	// keep naming the phrase rather than relabeling it as warning-only.
+	promptOnly := BodyScanResult{InjectionMatches: phrase}
+	promptReason := "request body contains prompt injection: " + refusalPhrase
+	if got := promptOnly.refusalText(promptReason, "api.vendor.example", warnCfg); got != promptReason {
+		t.Errorf("escalated prompt-only warning = %q, want %q", got, promptReason)
+	}
 	noted := appendReasonNote(unread, "warning only: "+refusalNote)
 	if !scanner.IsUnreadBodyReason(noted) {
 		t.Errorf("warning hid the unread upload: %s", noted)
