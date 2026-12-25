@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"context"
 	"fmt"
 	"time"
 
@@ -38,6 +39,7 @@ type heldSSEEvent struct {
 // and shares the client connection. Only the read of the next event runs
 // beside it, and only while something is held.
 type sseHoldback struct {
+	ctx    context.Context
 	reader *transport.SSEReader
 	block  bool
 	held   []heldSSEEvent
@@ -52,8 +54,8 @@ type sseRead struct {
 
 // newSSEHoldback returns a holdback that delivers every event at once unless
 // block is set.
-func newSSEHoldback(reader *transport.SSEReader, block bool) *sseHoldback {
-	return &sseHoldback{reader: reader, block: block}
+func newSSEHoldback(ctx context.Context, reader *transport.SSEReader, block bool) *sseHoldback {
+	return &sseHoldback{ctx: ctx, reader: reader, block: block}
 }
 
 // next returns the next upstream event, delivering held events whose wait runs
@@ -116,6 +118,9 @@ func (h *sseHoldback) releaseAll() error {
 // release delivers held events in order while due reports true.
 func (h *sseHoldback) release(due func(heldSSEEvent) bool) error {
 	for len(h.held) > 0 && due(h.held[0]) {
+		if err := h.ctx.Err(); err != nil {
+			return err
+		}
 		ev := h.held[0]
 		h.held[0] = heldSSEEvent{}
 		h.held = h.held[1:]
@@ -123,5 +128,5 @@ func (h *sseHoldback) release(due func(heldSSEEvent) bool) error {
 			return err
 		}
 	}
-	return nil
+	return h.ctx.Err()
 }

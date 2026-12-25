@@ -1583,7 +1583,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 	fieldInjRolling := scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
 	eventCtx, nextEventDecodes, releaseEventDecodes := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseEventDecodes()
-	holdback := newSSEHoldback(reader, a2aDefaultAction(cfg) != config.ActionWarn)
+	holdback := newSSEHoldback(ctx, reader, a2aDefaultAction(cfg) != config.ActionWarn)
 
 	for {
 		nextEventDecodes()

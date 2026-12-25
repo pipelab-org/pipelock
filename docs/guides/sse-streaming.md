@@ -79,17 +79,19 @@ until one of these happens:
 - The stream ends normally. Pipelock then delivers everything it still holds.
 
 If a later event completes a match first, Pipelock terminates the stream and
-the held events are never delivered.
+the held events are never delivered. An upstream read error also discards
+any events still held.
 
-Block mode therefore delivers text slightly behind the upstream. The whole
-response does not take longer, because the remaining events are delivered when
-the stream ends. How far behind depends on how much event text the provider
-sends per second. A slow stream can run a little over 2 seconds behind; a fast
-one usually stays under a second or two.
+Block mode delivers text behind the upstream. The delay depends on how fast
+the provider sends event text and how long scanning and delivery take. If the
+upstream waits for a client reply before proceeding, the holdback can add a
+wait at each such step.
 
 To deliver every event at once, set `action: warn`. Findings from the
 configured patterns are then logged instead of stopping the stream. The same
-holdback applies to A2A streams, which follow `a2a_scanning.action`.
+holdback applies to A2A streams when the effective response action is block.
+A2A policy is set by `a2a_scanning.action`, and the HTTP proxy can apply a
+stricter response policy.
 
 ## Transport coverage
 
@@ -100,13 +102,17 @@ holdback applies to A2A streams, which follow `a2a_scanning.action`.
 | Reverse proxy | No streaming path; all responses buffered at 1 MB | All `text/event-stream` streamed and scanned; non-SSE responses continue to use the buffered path |
 | A2A | Already streamed with field-aware walker + cross-event rolling-tail detection | Unchanged; generic SSE now also has rolling-tail detection |
 
+The holdback is part of the HTTP proxy SSE response scanner. The MCP proxy
+scans JSON-RPC messages separately, including when they arrive over SSE.
+WebSocket frames and stdio messages do not use this SSE holdback.
+
 ## Known limitations
 
 - **The holdback is limited, so part of a split value can still be delivered.**
   Pipelock can't take back an event it has delivered. Block mode always stops
-  the event that completes a match, but an earlier part gets through when the
-  upstream pauses for more than 2 seconds in the middle of the value, or when
-  more than about 4 KiB of event text separates the parts. Providers that wrap
+  the event that completes a match. An earlier event can already have been
+  delivered after 2 seconds of total upstream wait across one or more reads,
+  or after about 4 KiB of later event text. Providers that wrap
   every token in a large JSON event reach 4 KiB after a few dozen tokens, so
   the start of a long value can be delivered. Warn mode holds nothing back.
 - **Cross-event detection is bounded by a fixed-size rolling tail.** Fragments

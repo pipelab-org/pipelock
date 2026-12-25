@@ -85,6 +85,7 @@ func TestSSEHoldback_LaterTextReleasesEarlierEvents(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				pr, pw := io.Pipe()
+				defer func() { _ = pw.Close() }()
 				var out syncBuffer
 				done := make(chan error, 1)
 				go func() { done <- scan(t.Context(), pr, &out, GenericSSEScanOptions{}) }()
@@ -174,7 +175,7 @@ func TestSSEHoldback_SteadySmallEventsAreDelayedAtMostTheWait(t *testing.T) {
 
 func TestSSEHoldback_ScanTimeDoesNotReleaseEvents(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
-		h := newSSEHoldback(transport.NewSSEReader(strings.NewReader(sseEvents("second"))), true)
+		h := newSSEHoldback(t.Context(), transport.NewSSEReader(strings.NewReader(sseEvents("second"))), true)
 		delivered := 0
 		if err := h.add(1, func() error { delivered++; return nil }); err != nil {
 			t.Fatal(err)
@@ -245,6 +246,35 @@ func TestSSEHoldback_DeliveryFailureEndsSilentStream(t *testing.T) {
 	})
 }
 
+func TestSSEHoldback_CanceledDuringDeliveryDropsRemainingEvents(t *testing.T) {
+	sc := testA2AScanner(t)
+	t.Cleanup(sc.Close)
+	first := sseEvents(sseTextDelta("first"))
+	second := sseEvents(sseTextDelta("second"))
+	for name, scan := range holdbackScans(sc) {
+		t.Run(name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			var out strings.Builder
+			w := sseWriterFunc(func(p []byte) (int, error) {
+				n, err := out.Write(p)
+				if out.Len() >= len(first) {
+					cancel()
+				}
+				return n, err
+			})
+			err := scan(ctx, strings.NewReader(first+second), w, GenericSSEScanOptions{})
+			if !errors.Is(err, context.Canceled) || out.String() != first {
+				t.Fatalf("err=%v out=%q, want cancellation after delivering the first event", err, out.String())
+			}
+		})
+	}
+}
+
+type sseWriterFunc func([]byte) (int, error)
+
+func (f sseWriterFunc) Write(p []byte) (int, error) { return f(p) }
+
 func TestSSEHoldback_StreamEnd(t *testing.T) {
 	sc := testA2AScanner(t)
 	t.Cleanup(sc.Close)
@@ -254,14 +284,8 @@ func TestSSEHoldback_StreamEnd(t *testing.T) {
 		t.Run(name+"/read error", func(t *testing.T) {
 			var out syncBuffer
 			err := scan(t.Context(), &sseErrReader{payload: []byte(first), err: boom}, &out, GenericSSEScanOptions{})
-			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream read") || out.String() != first {
-				t.Fatalf("err=%v out=%q, want the read error after the clean event", err, out.String())
-			}
-		})
-		t.Run(name+"/read error and failed write", func(t *testing.T) {
-			err := scan(t.Context(), &sseErrReader{payload: []byte(first), err: boom}, sseErrWriter{}, GenericSSEScanOptions{})
-			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream write") {
-				t.Fatalf("err=%v, want both failures", err)
+			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream read") || out.String() != "" {
+				t.Fatalf("err=%v out=%q, want the read error without delivery", err, out.String())
 			}
 		})
 		t.Run(name+"/canceled read error", func(t *testing.T) {
