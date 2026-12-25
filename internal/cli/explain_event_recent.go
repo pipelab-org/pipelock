@@ -234,10 +234,8 @@ func explainEventSecretName(report explainEventReport) string {
 	if report.PatternName != "" {
 		return report.PatternName
 	}
-	if rest, ok := strings.CutPrefix(report.Reason, explainEventBodySecretPrefix); ok {
-		names, _ := scanner.CutRefusalNotes(rest)
-		// The notes may already have been redacted.
-		return strings.TrimSuffix(names, "; "+explainEventRedacted)
+	if report.secretNames != "" {
+		return report.secretNames
 	}
 	if report.Scanner == scanner.ScannerBodyDLP && explainEventBodyNonSecretReason(report.Reason) {
 		return ""
@@ -260,7 +258,8 @@ func explainEventBodyNonSecretReason(reason string) bool {
 		scanner.RefusalScanFailedNote,
 		"request body contains prompt injection: ",
 		"address poisoning detected: ",
-		"high-entropy ",
+		"high entropy request body content",
+		"opaque ",
 	} {
 		if strings.HasPrefix(reason, prefix) {
 			return true

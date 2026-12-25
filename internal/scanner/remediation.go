@@ -1002,6 +1002,11 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 	if strings.HasSuffix(reason, UnscannedEncodingSuffix) {
 		return unscannedEncodingGuidance(), true
 	}
+	// A warning-only match found before the stop keeps its own scanner label, so
+	// this routes on the reason and not on the label.
+	if base, _ := CutRefusalNotes(reason); base == RequestMemoryReason {
+		return requestMemoryGuidance(), true
+	}
 	if label == AuditContract && reason == "MCP contract evaluation failed" {
 		return RemediationGuidance{
 			OperatorKnob: "The live-lock contract could not be evaluated. Restore the active contract loader or correct the invalid contract state and retry; changing a rule's allow/block action does not repair an evaluation failure.",
@@ -1088,9 +1093,6 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				OperatorKnob: "Reduce the request body size, or raise `request_body_scanning.max_body_bytes` only to the largest verified body this route needs. Bodies over this ceiling block regardless of `request_body_scanning.action`.",
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
-		}
-		if base, _ := CutRefusalNotes(reason); base == RequestMemoryReason {
-			return requestMemoryGuidance(), true
 		}
 		return GuidanceFor(label)
 	case ScannerSubdomainEntropy:

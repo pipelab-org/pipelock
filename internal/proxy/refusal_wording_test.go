@@ -528,8 +528,19 @@ func TestRefusalWordingHelpers(t *testing.T) {
 	if !scanner.IsUnreadBodyReason(memText) {
 		t.Errorf("memory stop with warning note lost unread classification: %q", memText)
 	}
-	if guidance, ok := scanner.GuidanceForResult(scanner.ScannerParser, memText); !ok || !strings.Contains(guidance.OperatorKnob, "memory") {
-		t.Errorf("memory-stop guidance lost after note: %+v ok=%v", guidance, ok)
+	// The warning keeps the refusal on a finding label, not the parser one.
+	if layer := bodyFailureLayer(memResult, nil); layer != "" {
+		t.Errorf("memory stop with a warning has failure layer %q", layer)
+	}
+	for _, label := range []string{scannerLabelBodyDLP, scanner.ScannerDLP, scannerLabelBodyPromptInjection, scanner.ScannerParser} {
+		w := httptest.NewRecorder()
+		setBodyResultHint(w, label, memText)
+		if hint := w.Header().Get("X-Pipelock-Hint"); !strings.Contains(hint, "ceiling") || strings.Contains(hint, "secret") {
+			t.Errorf("%s: memory-stop hint = %q", label, hint)
+		}
+		if guidance, ok := scanner.GuidanceForResult(label, memText); !ok || !strings.Contains(guidance.OperatorKnob, "memory") {
+			t.Errorf("%s: memory-stop guidance lost after note: %+v ok=%v", label, guidance, ok)
+		}
 	}
 	// An inspection-limit match with empty ScanError must not be appended as a
 	// secret, while a real secret beside that limit still appears.

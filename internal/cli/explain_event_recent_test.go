@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contententropy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -187,6 +188,9 @@ func TestExplainEvent_UnreadWarningSummary(t *testing.T) {
 	for _, reason := range []string{
 		"RAR upload not fully read: no reader; warning only: Example Note; " + scanner.IncompleteFileGovernedSuffix,
 		"compressed content (zstd) cannot be inspected; warning only: Inventory DLP match: Format Marker; " + scanner.IncompleteFileGovernedSuffix,
+		scanner.RequestMemoryReason + "; warning only: Example Note",
+		contententropy.Reason(&contententropy.Finding{Entropy: 5, Threshold: 4.5, Length: 100}) + "; warning only: Example Note",
+		contententropy.Reason(&contententropy.Finding{Encoding: "hex", Entropy: 4, Threshold: 3.5, Length: 100}) + "; warning only: Example Note",
 	} {
 		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"wss://a.vendor.example/notes","request_id":"r","reason":%q}`, reason)
 		log := writeAuditLines(t, line)
@@ -197,9 +201,44 @@ func TestExplainEvent_UnreadWarningSummary(t *testing.T) {
 		if strings.Contains(got[0].Summary, "contains a secret") {
 			t.Errorf("reason %q: unread warning summarized as secret: %q", reason, got[0].Summary)
 		}
-		if !strings.Contains(got[0].Summary, scanner.IncompleteFileGovernedSuffix) {
-			t.Errorf("reason %q: summary dropped unread reason: %q", reason, got[0].Summary)
+		if !strings.Contains(got[0].Summary, reason) {
+			t.Errorf("reason %q: summary dropped the cause: %q", reason, got[0].Summary)
 		}
+	}
+}
+
+// A secret found before the body could not be fully read keeps both facts in
+// the reason, and the summary names only the secret.
+func TestExplainEvent_SecretThenUnreadNamesOnlySecret(t *testing.T) {
+	const secret = "request body contains secret: AWS Access ID; "
+	const phrase = "request body contains prompt injection: Example Phrase"
+	for _, reason := range []string{
+		secret + "RAR upload not fully read: no reader; " + scanner.IncompleteFileGovernedSuffix,
+		secret + "RAR upload not fully read: no reader; " + phrase + "; " + scanner.IncompleteFileGovernedSuffix,
+		secret + scanner.RequestMemoryReason,
+		secret + scanner.RequestMemoryReason + "; " + phrase,
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, reason)
+		log := writeAuditLines(t, line)
+		out, err := runExplainCmd(t, "event", "r", "--log", log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "Why:     "+reason+"\n") {
+			t.Errorf("reason %q not shown in full:\n%s", reason, out)
+		}
+		got := recentJSON(t, "--log", log).Events
+		if len(got) != 1 || !strings.HasSuffix(got[0].Summary, "looks like it contains a secret: AWS Access ID") {
+			t.Errorf("reason %q: summary = %+v", reason, got)
+		}
+	}
+	// Text after a memory stop is still untrusted.
+	sanitizer, err := newExplainEventSanitizer(config.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := sanitizer.reason(secret+scanner.RequestMemoryReason+"; secret: hunter2"), secret+explainEventRedacted; got != want {
+		t.Errorf("untrusted tail = %q, want %q", got, want)
 	}
 }
 
@@ -1057,7 +1096,7 @@ func TestExplainEvent_BodySecretNameWithSemicolon(t *testing.T) {
 			t.Errorf("reason(%q) = %q", reason, got)
 		}
 	}
-	report := explainEventReport{Scanner: scanner.ScannerBodyDLP, Reason: "request body contains secret: Acme; Production; warning only: Stripe Key"}
+	report := buildExplainEventReport(map[string]any{"scanner": scanner.ScannerBodyDLP, "reason": "request body contains secret: Acme; Production; warning only: Stripe Key"}, "r", explainEventIDRequest, sanitizer)
 	if got := explainEventSecretName(report); got != "Acme; Production" {
 		t.Errorf("secret name = %q", got)
 	}
