@@ -151,6 +151,7 @@ type MCPProxyOpts struct {
 	onLocalV3ReplyFailure func(error)
 	nativeAdmission       receipt.EmitOpts
 	nativeSSE             bool
+	nativeSSEPending      func() bool
 	nativeStdio           bool
 	// requestID is the proxy-minted ID of the HTTP request this copy serves. It
 	// is set only by the listener, which answers with it, so a refusal's audit
