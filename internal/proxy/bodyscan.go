@@ -1688,10 +1688,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 	}
 	applyUnreadUpload()
 
-	// Address poisoning detection alongside DLP.
-	// Note: body address findings are currently emitted/counted as body_dlp
-	// by callers (forward.go, intercept.go). Dedicated address_protection
-	// log/metric path deferred to v2.
+	// Keep address findings alongside DLP for transport-specific logging.
 	if checker := req.Scanner.AddressChecker(); checker != nil {
 		addrResult := checker.CheckText(joined, req.AgentID)
 		if len(addrResult.Findings) > 0 {
@@ -1749,7 +1746,7 @@ func knownUnsupportedCoding(header string) string {
 	return ""
 }
 
-// The coding is empty when the header held anything but one known token.
+// The coding is a canonical name or empty when no single known name applies.
 func unscannedRequestBodyReason(coding string) string {
 	if coding == "" {
 		return "request body uses Content-Encoding that is unsupported or stacked; " + scanner.UnscannedEncodingSuffix

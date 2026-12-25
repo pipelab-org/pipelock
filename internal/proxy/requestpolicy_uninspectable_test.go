@@ -7,7 +7,9 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 	"testing"
+	"testing/iotest"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
@@ -94,10 +96,11 @@ func TestPrepareRequestPolicyBodyReadErrorFailsClosed(t *testing.T) {
 
 	cfg := reqPolicyConfig(graphqlBlockRule())
 	cfg.RequestPolicy.OnParseError = config.ActionAllow
-	p := newTestProxyWithConfig(t, cfg)
+	p, logs, _ := policyAuditRig(t, cfg)
 	req := httptestRequest(t, http.MethodPost, "")
 	req.Header.Set("Content-Type", "application/json")
-	req.Body = io.NopCloser(errBody{})
+	marker := "private" + "-input-marker"
+	req.Body = io.NopCloser(iotest.ErrReader(errors.New(marker)))
 	in := requestPolicyInput{
 		Host:        rpTestHost,
 		Method:      http.MethodPost,
@@ -111,5 +114,11 @@ func TestPrepareRequestPolicyBodyReadErrorFailsClosed(t *testing.T) {
 	}
 	if got.Reason == "" {
 		t.Fatal("unreadable body block had no reason")
+	}
+	if strings.Contains(logs.String(), marker) {
+		t.Error("request policy audit log repeated the body read error's private detail")
+	}
+	if !strings.Contains(logs.String(), "error reading request body: read failed") {
+		t.Error("request policy audit log lacks the safe read failure diagnostic")
 	}
 }
