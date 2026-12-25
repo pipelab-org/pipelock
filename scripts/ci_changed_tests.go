@@ -101,15 +101,15 @@ type declRecord struct {
 }
 
 type dirSnapshot struct {
-	tests         map[string]test       // key: file/pkg/name
-	decls         map[string]declRecord // key: isTest|pkg|kind|declKey
-	initSrcs      map[string][]string   // key: isTest|pkg -> formatted init bodies and blank imports
-	implImports   []string              // sorted file-scoped formatted import specs in built non-test .go files
-	implBlankVars []string              // sorted file-scoped formatted blank var initializers in built non-test .go files
-	testMain      map[string]string     // key: pkg -> formatted TestMain body
-	implDecls     []declRecord          // all top-level decls in built non-test .go files
-	testDecls     []declRecord          // all non-Test* decls in built *_test.go files
-	allTests      []test                // all built Test* funcs in this dir
+	tests        map[string]test       // key: file/pkg/name
+	decls        map[string]declRecord // key: isTest|pkg|kind|declKey
+	initSrcs     map[string][]string   // key: isTest|pkg -> formatted init bodies and blank imports
+	implImports  []string              // sorted file-scoped formatted import specs in built non-test .go files
+	implVarInits []string              // declaration-ordered file-scoped non-test var specs with initializers
+	testMain     map[string]string     // key: pkg -> formatted TestMain body
+	implDecls    []declRecord          // all top-level decls in built non-test .go files
+	testDecls    []declRecord          // all non-Test* decls in built *_test.go files
+	allTests     []test                // all built Test* funcs in this dir
 }
 
 func git(args ...string) ([]byte, error) {
@@ -444,16 +444,15 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						if d.Tok == token.CONST {
 							kind = "const"
 						}
+						if !isTestFile && d.Tok == token.VAR && len(s.Values) > 0 {
+							// Record non-test package-level var initializers in file and declaration
+							// order (never sorted) separately from initSrcs so compile-time blank
+							// assertions never flood intra-package init_impact while adding or
+							// reordering runtime initializers (blank or named) triggers dirHasImplChange.
+							snap.implVarInits = append(snap.implVarInits, file+"|"+pkgName+"|"+formatted)
+						}
 						for _, name := range s.Names {
 							if name.Name == "_" {
-								// Track non-test blank var initializers separately from initSrcs so
-								// compile-time assertions like `var _ I = (*T)(nil)` never flood
-								// intra-package init_impact, while every runtime blank initializer
-								// (including typed forms like `var _ int = (*ptr)(nil)`) still
-								// triggers dirHasImplChange for near-ceiling consumer checks.
-								if !isTestFile && d.Tok == token.VAR && len(s.Values) > 0 {
-									snap.implBlankVars = append(snap.implBlankVars, file+"|"+pkgName+"|"+formatted)
-								}
 								continue
 							}
 							rec := declRecord{
@@ -478,7 +477,6 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		}
 	}
 	sort.Strings(snap.implImports)
-	sort.Strings(snap.implBlankVars)
 	return snap, nil
 }
 
@@ -543,7 +541,7 @@ func dirHasImplChange(baseSnap, headSnap *dirSnapshot) bool {
 	if !slicesEqual(baseSnap.implImports, headSnap.implImports) {
 		return true
 	}
-	if !slicesEqual(baseSnap.implBlankVars, headSnap.implBlankVars) {
+	if !slicesEqual(baseSnap.implVarInits, headSnap.implVarInits) {
 		return true
 	}
 	for key, srcs := range headSnap.initSrcs {

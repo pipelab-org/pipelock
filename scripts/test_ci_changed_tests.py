@@ -2270,6 +2270,37 @@ class ImpactedTestsTest(unittest.TestCase):
                 [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
             )
 
+            # Swapping declaration order of package-level blank and named initializers
+            # changes Go init execution order and must trigger near_ceiling_consumer.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var state int\n"
+                "func set(v int) int { state = v; return v }\n"
+                "var _ = set(1)\n"
+                "var other = set(2)\n"
+                "func (*T) F() int { return state }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "ordered initializers base")
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var state int\n"
+                "func set(v int) int { state = v; return v }\n"
+                "var other = set(2)\n"
+                "var _ = set(1)\n"
+                "func (*T) F() int { return state }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "swap blank and named initializer order")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"] if item["reason"] == "near_ceiling_consumer"],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
     def test_named_import_retargeting_triggers_near_ceiling_without_init_flood(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
