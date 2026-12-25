@@ -9,6 +9,7 @@ import (
 	"io"
 	"strings"
 	"unicode/utf8"
+	"unsafe"
 
 	"golang.org/x/net/html"
 
@@ -27,6 +28,7 @@ import (
 type lineDecodes struct {
 	passages map[string]*decodedPassage
 	views    int // large views expanded so far
+	read     int // bytes of the passages decoded so far
 	bytes    int
 	off      bool
 }
@@ -38,7 +40,9 @@ const (
 	// decodedPassageMin keeps the bookkeeping small beside the decoding.
 	decodedPassageMin  = 256
 	decodedPassageCost = 512 // its place in the map, for a few runs
-	lineDecodesSize    = 6 << 20
+	// lineDecodesSize holds what a conversation of 800 KB with escapes all over
+	// takes. Once it is used up, every later view is decoded in full.
+	lineDecodesSize = 12 << 20
 	// passageLineReach is how far a cut looks for the end of the last field.
 	passageLineReach = 16
 )
@@ -53,6 +57,8 @@ const (
 	passagePercent
 	passageQuoted
 	passageDecoders
+
+	passageMarkup = passageDecoders // its text is kept apart from the decoded ones
 )
 
 // decodedPassage is what the decoders make of one passage. Offsets start at the
@@ -62,6 +68,8 @@ type decodedPassage struct {
 	decoded [passageDecoders]string
 	// unsettled marks decoders that stopped at their pass limit.
 	unsettled [passageDecoders]bool
+	// spans is what each decoder replaced, found when it is first asked for.
+	spans *[passageDecoders + 1][]injectionDecodeSpan
 
 	glue  []uniformByteGlueRun
 	codes bool // holds a list of character codes
@@ -73,7 +81,8 @@ type decodedPassage struct {
 	markup string
 	closed bool
 
-	plain   bool // is UTF-8 without U+FFFD and has no equals sign
+	sound   bool // is UTF-8 without U+FFFD
+	plain   bool // is sound and has no equals sign
 	quoted  bool // holds a quoted-printable escape
 	carrier bool // has no other equals sign
 	valid   bool // is UTF-8
@@ -131,10 +140,23 @@ func decodersStopAt(text string, at int) bool {
 // of returns the passages of a view about to be decoded, or nil when they are
 // not worth remembering.
 func (d *lineDecodes) of(text string) *decodedLines {
-	if d.off || len(text) < responseChunkMinText {
+	if !d.splits(text) {
 		return nil
 	}
 	if d.views++; d.views <= lineDecodesAfter {
+		return nil
+	}
+	return d.split(text)
+}
+
+// splits reports whether split would read the text.
+func (d *lineDecodes) splits(text string) bool {
+	return d != nil && !d.off && len(text) >= responseChunkMinText
+}
+
+// split returns the passages of a view, or nil when they no longer fit.
+func (d *lineDecodes) split(text string) *decodedLines {
+	if !d.splits(text) {
 		return nil
 	}
 	lines := make(decodedLines, 0, len(text)/decodedPassageMin+1)
@@ -152,6 +174,7 @@ func (d *lineDecodes) of(text string) *decodedLines {
 				return nil
 			}
 			d.bytes += passage.size()
+			d.read += end
 			if d.passages == nil {
 				d.passages = make(map[string]*decodedPassage)
 			}
@@ -183,7 +206,8 @@ func newDecodedPassage(text string) *decodedPassage {
 	p.markup, p.closed = closedMarkupText(text)
 
 	p.quoted, p.carrier, p.valid = hasQuotedPrintable(text), hasQuotedPrintableCarrier(text), utf8.ValidString(text)
-	p.plain = !strings.ContainsRune(text, utf8.RuneError) && !strings.Contains(text, "=") // finds invalid bytes too
+	p.sound = !strings.ContainsRune(text, utf8.RuneError) // finds invalid bytes too
+	p.plain = p.sound && !strings.Contains(text, "=")
 	p.decoded[passageQuoted], _ = decodeQuotedPrintable(text, false)
 	p.quotedValid = utf8.ValidString(p.decoded[passageQuoted])
 	p.quotedPrintable, p.quotedTotal = countPrintableRunes([]byte(p.decoded[passageQuoted]))
@@ -311,15 +335,23 @@ func (l *decodedLines) characterCodes(text, encoding string) string {
 	return strings.Join(lists, "\n")
 }
 
-// markupText is injectionHTMLText of the view. Where a passage leaves something
-// open, the tokenizer reads on until it is closed. What follows is ordinary text
-// again, which a tokenizer reads alike wherever it starts.
+// markupText is injectionHTMLText of the view.
 func (l *decodedLines) markupText(text string) string {
 	if l == nil {
 		return injectionHTMLText(text)
 	}
 	var out strings.Builder
 	out.Grow(len(text))
+	l.visitMarkup(text, &out, func(*decodedPassage, int) {})
+	return out.String()
+}
+
+// visitMarkup writes the text of the view without its markup to out, part by
+// part. After each part, visit gets where it ends in the view, and the passage if
+// the part is one. Where a passage leaves something open, the tokenizer reads on
+// until it is closed. What follows is ordinary text again, which a tokenizer reads
+// alike wherever it starts.
+func (l *decodedLines) visitMarkup(text string, out *strings.Builder, visit func(p *decodedPassage, end int)) {
 	at, end := 0, 0 // at is always in ordinary text
 	for _, p := range *l {
 		start := end
@@ -327,18 +359,20 @@ func (l *decodedLines) markupText(text string) string {
 		if at >= end {
 			continue
 		}
-		markup, closed := p.markup, p.closed
+		whole, markup, closed := p, p.markup, p.closed
 		if at > start {
+			whole = nil
 			markup, closed = closedMarkupText(text[at:end])
 		}
-		if !closed {
-			at += readOpenMarkup(&out, text[at:], end-at)
-			continue
+		if closed {
+			out.WriteString(markup)
+			at = end
+		} else {
+			whole = nil
+			at += readOpenMarkup(out, text[at:], end-at)
 		}
-		out.WriteString(markup)
-		at = end
+		visit(whole, at)
 	}
-	return out.String()
 }
 
 // readOpenMarkup writes the text of markup up to the first tag or comment that
@@ -499,5 +533,122 @@ func (l *decodedLines) visitShortCarriers(text string, visit func(run encodedRun
 			}
 		}
 		at += len(p.text)
+	}
+}
+
+// injectionNestFirstWork is the share of a passage that finding what a decoder
+// replaced in it counts for. Later rounds of the decoder count in full.
+const injectionNestFirstWork = 2
+
+// spans returns what a decoder replaced in a view to make child of it, as
+// decodeStepSpansWithBudget finds it from the whole text. What it replaced in a
+// passage is found once, and counts against budget then. It reports false where the
+// passages do not tell, and whether that is because the budget is spent.
+func (d *lineDecodes) spans(l *decodedLines, kind injectionDecodeStepKind, text, child string, budget *nestingWorkBudget) (out []injectionDecodeSpan, ok, exhausted bool) {
+	decoder, known := kind.passageDecoder()
+	if d.off || l == nil || !known {
+		return nil, false, false
+	}
+	type decodedPart struct {
+		passage         *decodedPassage // or nil for text the decoder read on through
+		sourceEnd, view int
+	}
+	parts := make([]decodedPart, 0, len(*l))
+	size := 0
+	if decoder == passageMarkup {
+		var markup strings.Builder
+		markup.Grow(len(child))
+		l.visitMarkup(text, &markup, func(p *decodedPassage, end int) {
+			parts = append(parts, decodedPart{p, end, size})
+			size = markup.Len()
+		})
+		if markup.String() != child {
+			return nil, false, false
+		}
+	} else {
+		end := 0
+		for _, p := range *l {
+			end += len(p.text)
+			parts = append(parts, decodedPart{p, end, size})
+			size += len(p.decoded[decoder])
+		}
+		if size != len(child) {
+			return nil, false, false
+		}
+	}
+	find := func(source, view string) ([]injectionDecodeSpan, bool) {
+		if !budget.charge(max(len(source), len(view)) / injectionNestFirstWork) {
+			exhausted = true
+			return nil, false
+		}
+		spans, found, spent := decodeStepSpansWithBudget(kind, source, view, budget)
+		exhausted = spent
+		return spans, found
+	}
+	ok = true
+	source := 0
+	for i, part := range parts {
+		viewEnd := size
+		if i+1 < len(parts) {
+			viewEnd = parts[i+1].view
+		}
+		before, after := text[source:part.sourceEnd], child[part.view:viewEnd]
+		var spans []injectionDecodeSpan
+		found := true
+		switch p := part.passage; {
+		case before == after:
+		case p == nil:
+			spans, found = find(before, after)
+		case p.spans != nil && p.spans[decoder] != nil:
+			spans = p.spans[decoder]
+		default:
+			if spans, found = find(p.text, after); found {
+				if p.spans == nil {
+					p.spans = new([passageDecoders + 1][]injectionDecodeSpan)
+					d.bytes += int(unsafe.Sizeof(*p.spans))
+				}
+				p.spans[decoder] = spans
+				d.bytes += cap(spans) * int(unsafe.Sizeof(injectionDecodeSpan{}))
+			}
+		}
+		if !found {
+			ok = false
+			break
+		}
+		for _, span := range spans {
+			span.sourceStart, span.sourceEnd = span.sourceStart+source, span.sourceEnd+source
+			span.viewStart, span.viewEnd = span.viewStart+part.view, span.viewEnd+part.view
+			out = appendInjectionDecodeSpan(out, span)
+		}
+		source = part.sourceEnd
+	}
+	if d.bytes > lineDecodesSize {
+		d.off, d.passages = true, nil
+	}
+	if !ok || len(out) == 0 {
+		return nil, false, exhausted
+	}
+	return out, true, false
+}
+
+// passageDecoder names the decoder that makes the views of a kind.
+func (k injectionDecodeStepKind) passageDecoder() (passageDecoder, bool) {
+	switch k {
+	case injectionStepJSONUnicode:
+		return passageJSON, true
+	case injectionStepUTF7:
+		return passageUTF7, true
+	case injectionStepHTMLEntity:
+		return passageEntities, true
+	case injectionStepURLForm:
+		return passageForm, true
+	case injectionStepPercent:
+		return passagePercent, true
+	case injectionStepQuotedPrintable:
+		return passageQuoted, true
+	case injectionStepHTMLText:
+		return passageMarkup, true
+	default:
+		return 0, false
 	}
 }

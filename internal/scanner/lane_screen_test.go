@@ -6,6 +6,7 @@ package scanner
 import (
 	"encoding/hex"
 	"math/rand/v2"
+	"regexp"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/testrand"
@@ -16,16 +17,31 @@ import (
 func TestLaneScreenOnlyQuietsUnadmittedText(t *testing.T) {
 	rounds := 60000
 	if raceEnabled {
-		rounds = 4000
+		rounds = 3000
 	}
-	s := inertTestScanner(t, false)
-	plan := s.reassemblyPlan
-	for _, set := range []textDLPPatternSet{textDLPAllPatterns, textDLPCardPatterns} {
-		screen := plan.assembled.laneScreenFor(set)
-		if screen == nil {
-			t.Fatal("the shipped patterns do not fit the screen")
+	eachSegmentTestScanner(t, false, func(t *testing.T, s *Scanner) {
+		plan := s.reassemblyPlan
+		for _, set := range []textDLPPatternSet{textDLPAllPatterns, textDLPCardPatterns} {
+			screen := plan.assembled.laneScreenFor(set)
+			if screen == nil {
+				t.Fatal("the patterns do not fit the screen")
+			}
+			compareLaneScreen(t, plan, set, screen, rounds)
 		}
-		compareLaneScreen(t, plan, set, screen, rounds)
+	})
+}
+
+// TestLaneScreenDeclinesOtherBytes: runs hold ASCII, so the screen steps aside for a
+// rule that needs a run with other characters in it.
+func TestLaneScreenDeclinesOtherBytes(t *testing.T) {
+	for expr, want := range map[string]bool{`[a-z\t ]{12}`: true, `(?i)[a-z]{12}`: true, `[a-z\x{0429}]{12}`: false, `[a-z\x0b]{12}`: false} {
+		plan, err := newReassemblyPlan([]*compiledPattern{{name: "Literal", re: regexp.MustCompile(`qkmark=\d{4}`)}, {name: "Probe", re: regexp.MustCompile(expr)}})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := newLaneScreen(plan.assembled) != nil; got != want {
+			t.Errorf("%s has a screen: %v, want %v", expr, got, want)
+		}
 	}
 }
 

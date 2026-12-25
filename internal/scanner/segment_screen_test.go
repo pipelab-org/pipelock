@@ -225,17 +225,49 @@ func segmentTestRounds(rounds int) (uint64, int) {
 	return parseInertSeedAndRounds(rounds, rounds/10, 11)
 }
 
+type segmentTestRule struct {
+	name, regex string
+	values      []string
+}
+
+// segmentTestRules are written as rules for health and payment records often are: a
+// short label with any separators, a number that must not follow a digit, and marks
+// of four characters. In a lane the separators can be tabs and
+// line ends too.
+func segmentTestRules() []segmentTestRule {
+	return []segmentTestRule{
+		{"Labelled Code", `(?i)\bks[\s:#=]{1,4}[A-TV-Z]\d{2}(?:\.[0-9A-Z]{1,4})?\b`, []string{"ks: K47.10", "KS\t#q82", "ks\r\n=\tB19.7", "ks    m30"}},
+		{"Group Number", `(?:^|[^0-9])(?:\(\d{3}\)[\s\-\.]?|\d{3}[\s\-\.])\d{3}[\s\-\.]\d{4}\b`, []string{"x(482)" + "731-" + "6284", "\t482\t" + "731\n" + "6284", "\u0429" + "482-" + "731." + "6284"}},
+		{"Record Mark", `(?m)^SKZ\|`, []string{"SKZ|", "\nSKZ|"}},
+		{"Field Mark", `\bQKX!`, []string{"QKX!", "\xffQKX!"}},
+		{"Spaced Number", `\b[1-8]\d{2}[\s\-](?:0[1-9]|[1-9]\d)[\s\-]\d{4}\b`, []string{"731 " + "09\t" + "4821"}},
+	}
+}
+
+// eachSegmentTestScanner runs a comparison with the default rules, and with those of
+// segmentTestRules added.
+func eachSegmentTestScanner(t *testing.T, secret bool, compare func(t *testing.T, s *Scanner)) {
+	t.Helper()
+	for name, rules := range map[string][]segmentTestRule{"default rules": nil, "with more rules": segmentTestRules()} {
+		t.Run(fmt.Sprintf("%s, known=%v", name, secret), func(t *testing.T) {
+			s := inertTestScanner(t, secret, rules...)
+			if c := s.inertSegmentsFor("text"); c.segmentScreen() == nil {
+				t.Fatal("no segment plan")
+			} else if want := map[bool]int{true: segmentRun, false: segmentRun - 1}[rules == nil]; c.segmentPlan.run != want {
+				t.Fatalf("every match has a run of %d, want %d", c.segmentPlan.run, want)
+			}
+			compare(t, s)
+		})
+	}
+}
+
 // TestSegmentScreenMatchesScan holds the fast proof of a segment to the general
 // one and to the scan.
 func TestSegmentScreenMatchesScan(t *testing.T) {
 	seed, rounds := segmentTestRounds(12000)
 	for _, secret := range []bool{false, true} {
-		t.Run(fmt.Sprintf("known=%v", secret), func(t *testing.T) {
-			s := inertTestScanner(t, secret)
+		eachSegmentTestScanner(t, secret, func(t *testing.T, s *Scanner) {
 			screen := s.inertSegmentsFor("text").segmentScreen()
-			if screen == nil {
-				t.Fatal("the default patterns have no plan")
-			}
 			rng := testrand.New(seed, 77)
 			ordinary, ordinaryProved, planted, plantedRefused, compared := 0, 0, 0, 0, 0
 			for range rounds {
@@ -290,6 +322,37 @@ func TestSegmentScreenRefusesFoundCases(t *testing.T) {
 	}
 }
 
+// TestSegmentScreenReadsShortMatches puts matches of a few characters at every place
+// in a short view. One rune can stand for several characters, so a match can take
+// fewer bytes than it has characters.
+func TestSegmentScreenReadsShortMatches(t *testing.T) {
+	for _, rule := range []segmentTestRule{
+		{"five characters", `kcal\d`, []string{"\u33897", "kcal7"}},
+		{"four characters", `\bqkx!`, []string{"QKX!", "\uff31KX!"}},
+		{"a literal in one", `vii[ij]\d`, []string{"\u21778", "\u21678"}},
+	} {
+		s := inertTestScanner(t, false, rule)
+		c := s.inertSegmentsFor("text")
+		if c.segmentScreen() == nil {
+			t.Fatalf("%s: no segment plan", rule.name)
+		}
+		for _, value := range rule.values {
+			for place := range 13 * 6 {
+				// Bytes of ones are no text at any bit offset.
+				view := []byte(strings.Repeat("\xff", place/6) + value + strings.Repeat("\xff", place%6))
+				for _, segment := range []string{base64.StdEncoding.EncodeToString(view), hex.EncodeToString(view), rawBase32Standard.EncodeToString(view)} {
+					if s.ScanTextForDLPQuiet(t.Context(), segment).Clean {
+						t.Fatalf("%s: %q, which spells %q, holds no value", rule.name, segment, view)
+					}
+					if c.segmentScreen().proves(segment) {
+						t.Errorf("%s: the screen proves %q, which spells %q", rule.name, segment, view)
+					}
+				}
+			}
+		}
+	}
+}
+
 // segmentTestShortForms maps ASCII letters to a two-byte rune that ForDLP folds
 // to them.
 var segmentTestShortForms = sync.OnceValue(func() map[rune]rune {
@@ -308,15 +371,21 @@ func segmentTestFramed(rng *rand.Rand, s *Scanner) string {
 	edge := func() string {
 		out := string(randomBytes(rng, 6))
 		for range rng.IntN(3) {
-			out += []string{"\x7f", "\x01", "\n", " ", "+", "_", "-", "0", "A", "\u017f", "\u212a", "\u00ad", "\u0301", "\u00e9", "\u200b", "\uff21", "\xff", "\xc2", "\U0001d400", "\U0001f600"}[rng.IntN(20)]
+			out += []string{"\x7f", "\x01", "\x0b", "\x0e", "\t", "\r", "\n", " ", "+", "_", "-", "0", "A", "\u017f", "\u212a", "\u00ad", "\u0301", "\u00e9", "\u200b", "\uff21", "\xff", "\xc2", "\U0001d400", "\U0001f600"}[rng.IntN(24)]
 		}
 		return out
 	}
 	cues := s.reassemblyPlan.assembled.cues
-	value := []string{
+	values := []string{
 		"AKIA" + "QZ7RNP4XWM2KTJ8L", "ghp_" + strings.Repeat("aB3dE6gH9", 4), "219-" + "09-" + "9999", "4532" + "0151" + "1283" + "0366",
 		"?token=" + "Kd82jfPq", inertTestSecret, cues[rng.IntN(len(cues))], cues[rng.IntN(len(cues))] + "aB3dE6gH9aB3dE6gH9aB3dE6gH9",
-	}[rng.IntN(8)]
+	}
+	for _, rule := range segmentTestRules() {
+		if slices.ContainsFunc(s.dlpPatterns, func(p *compiledPattern) bool { return p.name == rule.name }) {
+			values = append(values, rule.values...)
+		}
+	}
+	value := values[rng.IntN(len(values))]
 	for range 2 {
 		switch rng.IntN(7) {
 		case 0:
@@ -346,31 +415,32 @@ func segmentTestFramed(rng *rand.Rand, s *Scanner) string {
 // terminal reassembly it stands for, at every phase of every codec.
 func TestSegmentLanesMatchReassembly(t *testing.T) {
 	seed, rounds := segmentTestRounds(40000)
-	s := inertTestScanner(t, false)
-	c := s.inertSegmentsFor("text")
-	screen := c.segmentScreen()
-	rng := testrand.New(seed, 79)
-	proved, found := 0, 0
-	for range rounds {
-		text := "0a2BcQ7"[:rng.IntN(8)] + assembledTestEncode(rng, segmentTestFramed(rng, s))
-		if rng.IntN(4) == 0 { // behind an outer hex layer
-			text = "0a2"[:rng.IntN(4)] + hex.EncodeToString([]byte(text))
-		}
-		clean := c.cleanTerminal(t.Context(), text)
-		if !clean {
-			found++
-		}
-		if screen.proves(text) {
-			proved++
+	eachSegmentTestScanner(t, false, func(t *testing.T, s *Scanner) {
+		c := s.inertSegmentsFor("text")
+		screen := c.segmentScreen()
+		rng := testrand.New(seed, 79)
+		proved, found := 0, 0
+		for range rounds {
+			text := "0a2BcQ7"[:rng.IntN(8)] + assembledTestEncode(rng, segmentTestFramed(rng, s))
+			if rng.IntN(4) == 0 { // behind an outer hex layer
+				text = "0a2"[:rng.IntN(4)] + hex.EncodeToString([]byte(text))
+			}
+			clean := c.cleanTerminal(t.Context(), text)
 			if !clean {
-				t.Fatalf("the screen proved %q, in which terminal reassembly finds something", text)
+				found++
+			}
+			if screen.proves(text) {
+				proved++
+				if !clean {
+					t.Fatalf("the screen proved %q, in which terminal reassembly finds something", text)
+				}
 			}
 		}
-	}
-	t.Logf("proved=%d found=%d of %d", proved, found, rounds)
-	if proved < rounds/20 || found < rounds/20 {
-		t.Fatal("vacuous corpus")
-	}
+		t.Logf("proved=%d found=%d of %d", proved, found, rounds)
+		if proved < rounds/20 || found < rounds/20 {
+			t.Fatal("vacuous corpus")
+		}
+	})
 }
 
 // TestSegmentScreenReadsAcrossForeignSymbols interleaves an encoded value with
@@ -439,8 +509,8 @@ func TestSegmentScreenReadsAcrossForeignSymbols(t *testing.T) {
 // the decoder and detectors.
 func TestSegmentViewsMatchDecoder(t *testing.T) {
 	seed, rounds := segmentTestRounds(20000)
-	for _, secret := range []bool{false, true} {
-		s := inertTestScanner(t, secret)
+	compare := func(t *testing.T, s *Scanner) {
+		secret := len(s.envSecrets) != 0
 		c := s.inertSegmentsFor("text")
 		screen := c.segmentScreen()
 		rng := testrand.New(seed, 80)
@@ -457,7 +527,7 @@ func TestSegmentViewsMatchDecoder(t *testing.T) {
 			default: // up to the length the two-word check takes
 				view = segmentTestFramed(rng, s)
 				at := rng.IntN(len(view))
-				view = view[at:min(len(view), at+1+rng.IntN(segmentPairBytes+2))]
+				view = view[at:min(len(view), at+1+rng.IntN(screen.p.pairBytes+2))]
 			}
 			screen.walked = 0
 			inert := screen.textViewInert(view, 1)
@@ -472,10 +542,13 @@ func TestSegmentViewsMatchDecoder(t *testing.T) {
 				}
 			}
 		}
-		t.Logf("known=%v proved=%d refused by the decoder=%d of %d", secret, proved, refused, rounds)
+		t.Logf("proved=%d refused by the decoder=%d of %d", proved, refused, rounds)
 		if proved < rounds/4 || refused < rounds/10 {
 			t.Fatal("vacuous corpus")
 		}
+	}
+	for _, secret := range []bool{false, true} {
+		eachSegmentTestScanner(t, secret, compare)
 	}
 }
 
@@ -812,7 +885,8 @@ func TestSegmentScreenIsSafeAcrossGoroutines(t *testing.T) {
 }
 
 // TestSegmentRuneBounds checks, over all of Unicode, how many printable
-// characters one rune can add to a view, and that no rune is a run by itself.
+// characters one rune can add to a view, and that no rune is a run by itself. Those
+// that are one character short of it have to be listed.
 func TestSegmentRuneBounds(t *testing.T) {
 	for r := rune(utf8.RuneSelf); r <= utf8.MaxRune; r++ {
 		if !utf8.ValidRune(r) {
@@ -833,6 +907,9 @@ func TestSegmentRuneBounds(t *testing.T) {
 			if run++; run >= segmentRun {
 				t.Fatalf("%U normalizes to a run of %d characters", r, run)
 			}
+			if run == segmentRun-1 && !slices.Contains(segmentRuneTexts, strings.ToLower(out)) {
+				t.Fatalf("%U normalizes to %q, which segmentRuneTexts lacks", r, out)
+			}
 		}
 		if printable > room {
 			t.Fatalf("%U normalizes to %d printable characters, more than %d", r, printable, room)
@@ -843,7 +920,11 @@ func TestSegmentRuneBounds(t *testing.T) {
 // TestSegmentSpellsInRun checks the argument that lets the screen look for short
 // literals in long runs only.
 func TestSegmentSpellsInRun(t *testing.T) {
-	short := map[string]bool{"abc_": true}
+	short := map[string]bool{"abc_": true, "ab c": true}
+	if !segmentSpellsInRun(`(?im)^abc_`, short, 4) || segmentSpellsInRun(`(?im)^abc_`, short, 5) ||
+		!segmentSpellsInRun(`(?im)^abc_`, map[string]bool{"abc": true}, 4) || segmentSpellsInRun(`(?i)abc(?:_|\x00)`, map[string]bool{"abc": true}, 4) {
+		t.Error("the length of the run is not taken into account")
+	}
 	for expr, want := range map[string]bool{
 		`(?i)abc_[a-z0-9]{20}`:                   true,
 		`(?i)(?:^|[^a-z])abc_[a-z0-9]{2,}`:       true,
@@ -851,13 +932,19 @@ func TestSegmentSpellsInRun(t *testing.T) {
 		`(?i)abc_[^\s]{20}`:                      false, // may continue outside ASCII
 		`(?i)[xy]{2}abc_\s+[a-z]{20}`:            true,
 		`(?i)xabc_\s*=`:                          true,
-		`(?i)abc_\s*=[a-z]{20}`:                  false,
+		`(?i)abc_\s*=[a-z]{20}`:                  true, // whitespace is part of a run
+		`(?i)abc_[\s:#=]{1,4}[0-9]`:              true,
+		`(?i)abc_\x0b*=[a-z]{20}`:                false,
+		`(?i)ab[ _]c\x0b[0-9]{9}`:                false, // a set of separators is no fixed text
+		`(?i)ab[ _]c[0-9]`:                       true,
 		`(?i)token\s*=\s*[^\s]{8}`:               true, // spells no short literal
 		`(?i)(?:abc_|token)=[a-z]`:               true,
-		`(?i)(?:abc_|token)\s`:                   false,
+		`(?i)(?:abc_|token)\s`:                   true,
+		`(?i)(?:abc_|token)\s?`:                  false,
 		`(?i)(?:x.)+abc_`:                        false,
-		`(?i)(?:abc_ )+`:                         false,
-		`(?i)(?:[a-c_]+\n)+[0-9]{12}`:            false,
+		`(?i)(?:abc_ )+`:                         true,
+		`(?i)(?:[a-c_]+\n)+[0-9]{12}`:            true,
+		`(?i)(?:[a-c_]+\x0b)+[0-9]{12}`:          false,
 		`(?i)[0-9]+\n[0-9]{12}`:                  true,
 		"(?i)ab[ck]_\u212a?[0-9]{4}":             true,
 		`(?i)\babc_[0-9]\b(?:-[0-9]{4})*$`:       true,
@@ -865,7 +952,7 @@ func TestSegmentSpellsInRun(t *testing.T) {
 		`(?i)[^x]?abc_?[0-9]`:                    true, // five with it, or none
 		`(?i)(?-i:[A-Z][A-Z0-9]*_ABC_KEY)\b\s*=`: true,
 	} {
-		if got := segmentSpellsInRun(expr, short); got != want {
+		if got := segmentSpellsInRun(expr, short, segmentRun); got != want {
 			t.Errorf("%s: got %v, want %v", expr, got, want)
 		}
 	}
@@ -876,8 +963,10 @@ func TestSegmentSpellsInRun(t *testing.T) {
 func TestSegmentPlanDeclines(t *testing.T) {
 	for name, expr := range map[string]string{
 		"two characters":       `q[89]`,
-		"literal before noise": `qx9_[^\s]{20}`,
-		"short match":          `qx9[0-9]`,
+		"literal before noise": `qx9[^\s]{20}`,
+		"short match":          `qx9`,
+		"what one rune spells": `vii[i-k]`,
+		"literal by itself":    `qx9_\x{0429}\d{9}`,
 	} {
 		cfg := withCustomPattern(config.DLPPattern{Name: "Custom", Regex: expr, Severity: config.SeverityHigh})(t)
 		s, err := New(cfg)
