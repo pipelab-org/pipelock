@@ -207,6 +207,26 @@ func TestWithAddrsRunsOnce(t *testing.T) {
 	}
 }
 
+func TestWithAddrsReportsError(t *testing.T) {
+	calls := 0
+	recorded := &fatalRecorder{TB: t}
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		WithAddrs(recorded, 1, func([]string) error {
+			calls++
+			return errors.New("callback failed")
+		})
+	}()
+	<-done
+	if !recorded.failed {
+		t.Fatal("WithAddrs dropped the callback's error")
+	}
+	if calls != 1 {
+		t.Fatalf("fn called %d times, want 1", calls)
+	}
+}
+
 func dial(t *testing.T, addr string) (net.Conn, error) {
 	t.Helper()
 	ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
