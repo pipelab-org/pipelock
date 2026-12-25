@@ -170,7 +170,11 @@ func (r *SimulateResult) NoteOptionalOff(cfg *config.Config) {
 
 // NoteMissingWording does the same for a result rebuilt from recorded
 // scenarios. A run includes the wording scenarios unless the rules were off.
+// Totals without a scenario list don't show which checks ran.
 func (r *SimulateResult) NoteMissingWording() {
+	if len(r.Scenarios) == 0 {
+		return
+	}
 	for _, s := range r.Scenarios {
 		if s.Category == catInjection || s.Category == catPoison {
 			return

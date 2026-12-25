@@ -407,6 +407,11 @@ func TestNoteMissingWording(t *testing.T) {
 			t.Errorf("only %s ran: note = %q, want %q", category, result.OptionalOff, want)
 		}
 	}
+	totalsOnly := SimulateResult{Total: 24, Passed: 24}
+	totalsOnly.NoteMissingWording()
+	if totalsOnly.OptionalOff != "" {
+		t.Errorf("totals without scenarios: note = %q, want none", totalsOnly.OptionalOff)
+	}
 }
 
 // wordingOff is a config with wording detection turned off.
