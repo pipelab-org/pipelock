@@ -67,12 +67,12 @@ Pipelock emits mediator-signed [action receipts](https://pipelab.org/learn/actio
 
 | If you want | Is it Pipelock? |
 |---|---|
-| An MCP proxy that reads the traffic | **Yes.** `pipelock mcp proxy` wraps an MCP server and checks its tool descriptions, the arguments sent to it, and what it returns. |
-| A proxy for Claude Code or Codex | **Yes,** for traffic you send through it. Set the proxy variables and wrap your MCP servers: [Claude Code](docs/guides/claude-code.md), [Codex](docs/guides/codex.md). |
-| An MCP gateway | **Partly.** Pipelock checks MCP traffic. It doesn't combine many servers behind one address or handle user sign-on, so run it alongside a gateway that does. |
-| An LLM firewall | **No, that's a different job.** LLM firewalls judge prompts and model answers. Pipelock checks the network requests and tool calls an agent makes, and what comes back. |
+| An MCP proxy that reads the traffic | **Yes.** `pipelock mcp proxy` can scan tool descriptions, tool arguments, and server responses. Your settings determine what it checks and when it blocks. |
+| A proxy for Claude Code or Codex | **Yes,** for traffic you route through it. Set the proxy variables for network requests and wrap your MCP servers for tool calls. See the [Claude Code](docs/guides/claude-code.md) and [Codex](docs/guides/codex.md) setup guides. |
+| An MCP gateway | **Partly.** Each MCP proxy connects to one server or upstream. Pipelock doesn't combine servers or manage user sign-on. |
+| An LLM firewall | **No.** Pipelock scans network and tool traffic it can read, including request and response content when configured. It doesn't review model answers as a separate step. |
 
-**What it can't see:** traffic that doesn't go through it. Tools that ignore proxy settings need [containment](#containment). On HTTPS it sees only the site name until you turn on [TLS interception](docs/guides/tls-interception.md).
+Pipelock can't inspect traffic that goes around it. Use [containment](#containment) to restrict direct network access. HTTPS tunnels expose connection details. Their contents stay encrypted unless Pipelock [intercepts TLS](docs/guides/tls-interception.md).
 
 ---
 

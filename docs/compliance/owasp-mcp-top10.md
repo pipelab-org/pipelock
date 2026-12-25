@@ -222,7 +222,7 @@ For multi-layer MCP security, combine network-layer enforcement (Pipelock) with:
 - **Pre-deployment scanning** (Snyk Agent Scan, Aguara) for static tool/skill analysis
 - **Server-side protection** (mcp-context-protector) for server-level injection prevention
 - **Identity management** (Oasis, Keycard, Alter) for agent identity and access control
-- **Container isolation** (ToolHive, NemoClaw) for process-level containment
+- **Container isolation** (ToolHive for MCP servers it runs, NemoClaw) for process-level containment
 
 ---
 
