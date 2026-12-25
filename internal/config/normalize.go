@@ -72,7 +72,7 @@ func normalizeConductor(c *Conductor) {
 // explicitly set to false" (user intent). We unmarshal into a raw map to detect
 // which fields are actually present with a non-nil value, then default the rest.
 // It also records ambiguous legacy MCP settings without changing their defaults.
-func applySecurityDefaults(rawYAML []byte, cfg *Config) {
+func applySecurityDefaults(rawYAML []byte, cfg *Config, policyBundle bool) {
 	var sections struct {
 		// Match Config.Agents' string keys even when YAML infers a scalar
 		// type for an unquoted profile name.
@@ -117,7 +117,7 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 	warnAmbiguousMCPDisable("mcp_tool_scanning", cfg.MCPToolScanning.Enabled, cfg.MCPToolScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_policy", cfg.MCPToolPolicy.Enabled, cfg.MCPToolPolicy.Action, len(cfg.MCPToolPolicy.Rules) != 0)
 
-	applyMCPOmittedEnabled(raw, sections.Agents, cfg)
+	applyMCPOmittedEnabled(raw, sections.Agents, cfg, policyBundle)
 
 	dlp, _ := raw["dlp"].(map[string]interface{})
 	setBoolDefault(dlp, "scan_env", &cfg.DLP.ScanEnv)
@@ -237,7 +237,7 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 // action is how an operator turns a section off, so writing only `action: warn`
 // used to disable the scanner it was meant to tune. Only an explicit
 // `enabled: false` turns a section off.
-func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config) {
+func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config, policyBundle bool) {
 	omitted := func(section map[string]interface{}, key string) bool {
 		return section != nil && section[key] == nil
 	}
@@ -263,12 +263,19 @@ func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[st
 		}
 		if len(policy.Rules) > 0 {
 			policy.Enabled = true
+			if policy.Action == "" {
+				policy.Action = ActionWarn
+			}
 		} else if policy.Action != "" {
 			policy.BuiltInRules = true
 		}
 	}
-	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
-	applyPolicy(policy, &cfg.MCPToolPolicy)
+	// Conductor bundles add rules to the follower's local tool policy.
+	// The merge validates those rules against local actions and profiles.
+	if !policyBundle {
+		policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
+		applyPolicy(policy, &cfg.MCPToolPolicy)
+	}
 
 	for name, profile := range cfg.Agents {
 		policy, _ := agents[name]["mcp_tool_policy"].(map[string]interface{})

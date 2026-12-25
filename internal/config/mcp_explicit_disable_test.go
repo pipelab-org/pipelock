@@ -574,3 +574,37 @@ func TestMCPProfileOmittedEnabledWithScalarNames(t *testing.T) {
 		}
 	}
 }
+
+func TestMCPProfileOmittedEnabledValidatesActiveRules(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		policy  string
+		wantErr string
+	}{
+		{"valid", "rules: [{name: example, tool_pattern: '^example$'}]", ""},
+		{"tool pattern", "rules: [{name: example, tool_pattern: '('}]", "invalid tool_pattern"},
+		{"argument pattern", "rules: [{name: example, tool_pattern: '^example$', arg_pattern: '('}]", "invalid arg_pattern"},
+		{"argument key", "rules: [{name: example, tool_pattern: '^example$', arg_pattern: '.', arg_key: '('}]", "invalid arg_key"},
+		{"incomplete action", "on_incomplete_check: invalid, rules: [{name: example, tool_pattern: '^example$'}]", "invalid mcp_tool_policy on_incomplete_check"},
+		{"explicitly disabled", "enabled: false, rules: [{name: example, tool_pattern: '('}]", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			yaml := "agents: {worker: {mcp_tool_policy: {" + tc.policy + "}}}"
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			cfg, err := LoadForAuditLookup(path)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+				if tc.name == "valid" && cfg.Agents["worker"].MCPToolPolicy.Action != ActionWarn {
+					t.Fatal("newly enabled profile policy did not get the default warn action")
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "agents.worker") || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %v, want agent policy error mentioning %q", err, tc.wantErr)
+			}
+		})
+	}
+}

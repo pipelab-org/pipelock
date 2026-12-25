@@ -1073,19 +1073,25 @@ func TestPreserveConductorBundleLocalRuntimeStateAcceptsDormantValidToolPolicyAc
 		"          tool_inventory_baseline: true",
 		"",
 	}, "\n")
-	newCfg, err := LoadBytes([]byte(rawBundleYAML))
-	if err != nil {
-		t.Fatalf("LoadBytes() error = %v", err)
-	}
-
-	if err := PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, rawBundleYAML); err != nil {
-		t.Fatalf("PreserveConductorBundleLocalRuntimeState() error = %v", err)
-	}
-	if newCfg.MCPToolPolicy.Enabled {
-		t.Fatal("bundle action validation should not enable local dormant tool policy")
-	}
-	if got := toolPolicyRuleNames(newCfg.MCPToolPolicy.Rules); !reflect.DeepEqual(got, []string{"local-tool", "dormant-redirect", "dormant-defer", "dormant-baseline-defer"}) {
-		t.Fatalf("tool policy rule names = %v", got)
+	for _, tc := range []struct{ name, body string }{
+		{"explicit disable", rawBundleYAML},
+		{"omitted enabled", strings.Replace(rawBundleYAML, "  enabled: false\n", "", 1)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newCfg, err := LoadPolicyBundleBytes([]byte(tc.body))
+			if err != nil {
+				t.Fatalf("LoadPolicyBundleBytes() error = %v", err)
+			}
+			if err := PreserveConductorBundleLocalRuntimeState(newCfg, oldCfg, tc.body); err != nil {
+				t.Fatalf("PreserveConductorBundleLocalRuntimeState() error = %v", err)
+			}
+			if newCfg.MCPToolPolicy.Enabled {
+				t.Fatal("bundle action validation should not enable local dormant tool policy")
+			}
+			if got := toolPolicyRuleNames(newCfg.MCPToolPolicy.Rules); !reflect.DeepEqual(got, []string{"local-tool", "dormant-redirect", "dormant-defer", "dormant-baseline-defer"}) {
+				t.Fatalf("tool policy rule names = %v", got)
+			}
+		})
 	}
 }
 

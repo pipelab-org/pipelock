@@ -187,7 +187,7 @@ func loadBytes(data []byte, sourceName, configDir string, opts loadOptions) (*Co
 
 	// Detect omitted security booleans via raw YAML introspection and
 	// default them to true (fail-closed). Must run before ApplyDefaults().
-	applySecurityDefaults(data, cfg)
+	applySecurityDefaults(data, cfg, opts.policyBundle)
 	sourceLabel := sourceName
 	if sourceName == "-" {
 		sourceLabel = "stdin (no config file)"

@@ -7,6 +7,8 @@
 package enterprise
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -92,7 +94,11 @@ func TestMergeAgentProfileRetainsBuiltInToolPolicyIntent(t *testing.T) {
 		"agent turns it off": {"agents: {worker: {mcp_tool_policy: {enabled: false, action: block}}}", false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			base, err := config.LoadPolicyBundleBytes([]byte(tc.yaml))
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			base, err := config.LoadForAuditLookup(path)
 			if err != nil {
 				t.Fatal(err)
 			}
