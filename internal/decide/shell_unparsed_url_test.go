@@ -115,6 +115,8 @@ func TestDecide_ShellUnparsedURLStillChecked(t *testing.T) {
 		{"metadata name after a pipe", `curl 'https://api.vendor.example|metadata.google.internal/'`, scanner.ScannerParser},
 		{"oracle metadata address after a pipe", `curl 'https://api.vendor.example|192.0.0.192/'`, scanner.ScannerParser},
 		{"blocked host after a pipe", `curl 'https://api.vendor.example|x.blocked.example/'`, scanner.ScannerParser},
+		{"letter host after a pipe", `curl 'https://api.vendor.example|blocked'`, scanner.ScannerParser},
+		{"localhost after a pipe", `curl 'https://api.vendor.example|localhost'`, scanner.ScannerParser},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			d := decideShellCommand(t, config.ModeBalanced, tc.command, "blocked.example", "*.blocked.example")

@@ -49,9 +49,9 @@ var (
 	userinfoRe = regexp.MustCompile(`^(?:[A-Za-z0-9._~:-]|` + plainExpansion + `)*$`)
 
 	// pipeFlagRe matches the flags glued on after a sed expression's last
-	// "|", such as the g in s|http://old.example|https://new.example|g.
-	// Any other remainder is a host the list did not read.
-	pipeFlagRe = regexp.MustCompile(`^[A-Za-z]*$`)
+	// "|", such as g, i, or p in s|http://old.example|https://new.example|g.
+	// A longer letter-only word is a host, so it is not a flag.
+	pipeFlagRe = regexp.MustCompile(`^[gpiI]{0,3}$`)
 )
 
 // readableDestinations returns the destinations named by raw, a scheme URL that
