@@ -8,6 +8,7 @@ import (
 	"os/user"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -554,7 +555,8 @@ func TestEnsureFlightRecorderSigningKeyUsesExistingTarget(t *testing.T) {
 	if err := ensureFlightRecorderSigningKey(ctx, dest); err != nil {
 		t.Fatalf("ensure existing: %v", err)
 	}
-	if len(ctx.artifacts) != 1 || ctx.artifacts[0].path != dest+".pub" {
+	changed := slices.DeleteFunc(slices.Clone(ctx.artifacts), func(a migratedConfigArtifact) bool { return a.unchanged })
+	if len(changed) != 1 || changed[0].path != dest+".pub" {
 		t.Fatalf("existing key should only add public sidecar artifact: %+v", ctx.artifacts)
 	}
 	after, err := os.ReadFile(filepath.Clean(dest))
@@ -577,8 +579,14 @@ func TestEnsureFlightRecorderSigningKeyUsesExistingTarget(t *testing.T) {
 	if err := ensureFlightRecorderSigningKey(ctx, dest); err != nil {
 		t.Fatalf("ensure existing with sidecar: %v", err)
 	}
-	if len(ctx.artifacts) != 0 {
-		t.Fatalf("idempotent existing key should not add artifacts: %+v", ctx.artifacts)
+	if slices.ContainsFunc(ctx.artifacts, func(a migratedConfigArtifact) bool { return !a.unchanged }) {
+		t.Fatalf("idempotent existing key recorded as changed: %+v", ctx.artifacts)
+	}
+	// All three still need the proxy account as their owner.
+	for _, path := range []string{filepath.Dir(dest), dest, dest + ".pub"} {
+		if !slices.ContainsFunc(ctx.artifacts, func(a migratedConfigArtifact) bool { return a.path == path }) {
+			t.Errorf("%s was not recorded: %+v", path, ctx.artifacts)
+		}
 	}
 }
 
@@ -949,8 +957,14 @@ func TestMigratePipelockConfigForContain_SkipsIdenticalArtifactWrite(t *testing.
 	if err != nil {
 		t.Fatalf("migrate: %v", err)
 	}
-	if len(artifacts) != 0 {
-		t.Fatalf("expected no artifacts for identical migrated file, got %#v", artifacts)
+	if slices.ContainsFunc(artifacts, func(a migratedConfigArtifact) bool { return !a.unchanged }) {
+		t.Fatalf("identical migrated file recorded as changed: %#v", artifacts)
+	}
+	if err := cleanupMigratedConfigArtifacts(env, artifacts); err != nil {
+		t.Fatal(err)
+	}
+	if data, err := os.ReadFile(filepath.Clean(dst)); err != nil || string(data) != "same\n" {
+		t.Fatalf("undo touched a file it did not change: %q, %v", data, err)
 	}
 	if _, err := os.Stat(dst + ".bak"); !os.IsNotExist(err) {
 		t.Fatalf("expected no backup for identical migrated file, stat err=%v", err)

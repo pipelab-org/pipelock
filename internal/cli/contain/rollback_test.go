@@ -1006,7 +1006,7 @@ func TestRollbackReportsAUnitItCannotIdentify(t *testing.T) {
 }
 
 func TestRollbackKeepsOperatorUnitVariants(t *testing.T) {
-	for _, name := range []string{"description mentions Pipelock", "linked unit", "dangling link", "masked unit", "empty unit", "drop-in only"} {
+	for _, name := range []string{"description mentions Pipelock", "linked unit", "dangling link", "masked unit", "empty unit"} {
 		t.Run(name, func(t *testing.T) {
 			env, runner, _ := newFakeEnv(t)
 			path := env.networkNamespaceUnitPath
@@ -1023,12 +1023,6 @@ func TestRollbackKeepsOperatorUnitVariants(t *testing.T) {
 				link = "/dev/null"
 			case "empty unit":
 				mustWriteFile(t, path, "")
-			case "drop-in only":
-				path += ".d/site.conf"
-				if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
-					t.Fatal(err)
-				}
-				mustWriteFile(t, path, "[Service]\nEnvironment=SITE=local\n")
 			}
 			if link != "" {
 				if err := os.Symlink(link, path); err != nil {
@@ -1062,4 +1056,17 @@ func writeManagedNamespaceUnits(t *testing.T, env *installEnv) map[string]string
 		mustWriteFile(t, path, body)
 	}
 	return units
+}
+
+// v3.6.0 put the doorway socket at another path. Its unit is still ours.
+func TestRollbackRemovesTheFirstReleasesDoorwaySocket(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	path := env.proxyForwarderSocketPath
+	mustWriteFile(t, path, strings.Replace(renderContainedProxySocketUnit(env.agentUserName), containedDoorwaySocketPath, "/run/pipelock-agent-proxy.sock", 1))
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) || !runnerSaw(runner, "systemctl disable --now "+filepath.Base(path)) {
+		t.Fatalf("the old doorway socket was taken for the operator's: %v", err)
+	}
 }

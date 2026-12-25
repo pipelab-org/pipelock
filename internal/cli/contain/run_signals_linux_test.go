@@ -288,6 +288,31 @@ func TestInterruptBeforeTheServiceExistsEndsTheClient(t *testing.T) {
 	}
 }
 
+// Nothing to stop, and the client hangs. The second interrupt ends the wait.
+func TestSecondInterruptEndsTheWaitForAStuckClient(t *testing.T) {
+	inactive, killed := make(chan struct{}), make(chan struct{})
+	f := &fakeService{inactiveObservation: inactive}
+	useFakeService(t, f, func(<-chan struct{}) error {
+		f.mu.Lock()
+		f.running = false
+		f.mu.Unlock()
+		interruptSelf(t)
+		<-inactive
+		interruptSelf(t)
+		<-killed
+		return errors.New("client killed")
+	})
+	started := time.Now()
+	err := runUntilStopped(t.Context(), t, sync.OnceFunc(func() { close(killed) }))
+	var interrupted *containedInterruptError
+	if !errors.As(err, &interrupted) {
+		t.Fatalf("err = %v, want an interrupted run", err)
+	}
+	if elapsed := time.Since(started); elapsed >= containedInterruptGrace {
+		t.Fatalf("the second interrupt still waited %s", elapsed)
+	}
+}
+
 func TestSuccessfulRunLeavesStoppedServiceAlone(t *testing.T) {
 	f := &fakeService{}
 	useFakeService(t, f, func(<-chan struct{}) error { return nil })

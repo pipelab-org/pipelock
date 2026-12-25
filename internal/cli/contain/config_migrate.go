@@ -69,6 +69,9 @@ func agentListenerFromConfigBytes(data []byte) (string, error) {
 type migratedConfigArtifact struct {
 	path string
 	dir  bool
+	// unchanged files were already in place, perhaps from an install that was
+	// killed before it set their owner. Undo leaves them alone.
+	unchanged bool
 }
 
 type configMigrationContext struct {
@@ -827,6 +830,10 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 		if err := ctx.env.chmod(dest, modePinSecret); err != nil {
 			return fmt.Errorf("chmod %s: %w", dest, err)
 		}
+		if err := ensureMigratedDir(ctx, filepath.Dir(dest), migrationDirMode(ctx.env, filepath.Dir(dest))); err != nil {
+			return err
+		}
+		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: true})
 		if _, err := signing.LoadPrivateKeyFile(dest); err != nil {
 			return fmt.Errorf("validate existing signing key %s: %w", dest, err)
 		}
@@ -855,8 +862,8 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 	}
 	if wrote, err := backupAndWriteIfChanged(ctx.env, dest, []byte(signing.EncodePrivateKey(priv)), modePinSecret); err != nil {
 		return err
-	} else if wrote {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest})
+	} else {
+		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: !wrote})
 	}
 	return writeFlightRecorderPublicKeyForContain(ctx, dest)
 }
@@ -873,8 +880,8 @@ func writeFlightRecorderPublicKeyForContain(ctx *configMigrationContext, keyPath
 	pubPath := keyPath + ".pub"
 	if wrote, err := backupAndWriteIfChanged(ctx.env, pubPath, []byte(pubHex+"\n"), modeConfigSecret); err != nil {
 		return fmt.Errorf("write public signing key %s: %w", pubPath, err)
-	} else if wrote {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: pubPath})
+	} else {
+		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: pubPath, unchanged: !wrote})
 	}
 	return nil
 }
@@ -1148,8 +1155,8 @@ func copyConfigFile(ctx *configMigrationContext, src, dest string, mode os.FileM
 	}
 	if wrote, err := backupAndWriteIfChanged(ctx.env, dest, data, mode); err != nil {
 		return err
-	} else if wrote {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest})
+	} else {
+		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: !wrote})
 	}
 	return nil
 }
@@ -1212,17 +1219,39 @@ func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
 		}
 		if wrote, err := backupAndWriteIfChanged(ctx.env, target, data, modeConfigSecret); err != nil {
 			return err
-		} else if wrote {
-			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: target})
+		} else {
+			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: target, unchanged: !wrote})
 		}
 		return nil
 	})
+}
+
+// migratedFilesRestored reports whether every file this attempt replaced has its
+// earlier content back, or is gone if it had none. Putting an older archived
+// backup back can still have failed.
+func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) bool {
+	for _, artifact := range artifacts {
+		clean := filepath.Clean(artifact.path)
+		if artifact.dir || artifact.unchanged || env.restoredBackups[clean] {
+			continue
+		}
+		// A backup still waiting means the earlier file is missing, not absent.
+		for _, path := range []string{clean, clean + ".bak"} {
+			if _, err := env.lstat(path); !errors.Is(err, os.ErrNotExist) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func cleanupMigratedConfigArtifacts(env *installEnv, artifacts []migratedConfigArtifact) error {
 	var errs []error
 	for i := len(artifacts) - 1; i >= 0; i-- {
 		artifact := artifacts[i]
+		if artifact.unchanged {
+			continue
+		}
 		var err error
 		if artifact.dir {
 			err = env.removeFile(artifact.path)
@@ -1282,6 +1311,9 @@ func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMod
 		}
 		if !info.IsDir() {
 			return fmt.Errorf("%s exists and is not a directory", path)
+		}
+		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
+			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: path, dir: true, unchanged: true})
 		}
 		return ctx.env.chmod(path, mode)
 	} else if !errors.Is(err, os.ErrNotExist) {

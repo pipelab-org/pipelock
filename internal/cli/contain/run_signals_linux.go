@@ -125,6 +125,7 @@ func runContainedAgentUntilStopped(ctx context.Context, killClient context.Cance
 			}
 		}
 		return errors.Join(clientErr, stopErr, cancelErr)
+	case <-signals: // A second interrupt ends the wait.
 	case <-time.After(containedInterruptGrace):
 	}
 	// The signal came before systemd had the service, or the client is stuck.

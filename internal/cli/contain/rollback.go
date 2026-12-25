@@ -202,9 +202,9 @@ func actionMaybeDeleteViewerUser(opts rollbackOpts) step {
 	}}
 }
 
-// operatorsRestoredUnit keeps units for which we have no backup or evidence
-// matching the generated unit at this path. A missing local file can resolve
-// to a vendor unit or an operator drop-in, so its name alone is insufficient.
+// operatorsRestoredUnit keeps unit files that have no backup and don't match
+// what Pipelock generates for this path. A unit whose file is gone can still be
+// running or enabled for this boot, so that one is stopped by name.
 func operatorsRestoredUnit(env *installEnv, path, description, signature string) (bool, error) {
 	clean := filepath.Clean(path)
 	backup, backupErr := env.lstat(clean + ".bak")
@@ -216,7 +216,7 @@ func operatorsRestoredUnit(env *installEnv, path, description, signature string)
 	}
 	info, err := env.lstat(clean)
 	if errors.Is(err, os.ErrNotExist) {
-		return backupErr != nil, nil
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("inspect %s: %w", clean, err)
@@ -241,9 +241,11 @@ func operatorsRestoredUnit(env *installEnv, path, description, signature string)
 }
 
 func namespaceRollbackUnits(env *installEnv) []struct{ path, description, signature string } {
+	// Each signature has to match every release's unit. The doorway socket was
+	// /run/pipelock-agent-proxy.sock before it moved into a directory.
 	return []struct{ path, description, signature string }{
 		{env.namespaceForwarderServicePath, "Pipelock proxy listener inside the contained-agent network namespace", " contain netns-forward --listen "},
-		{env.proxyForwarderSocketPath, "Pipelock host doorway socket for the contained-agent namespace", "\nListenStream=" + containedDoorwaySocketPath + "\n"},
+		{env.proxyForwarderSocketPath, "Pipelock host doorway socket for the contained-agent namespace", "\nListenStream=/run/pipelock-agent-proxy"},
 		{env.proxyForwarderServicePath, "Forward contained-agent proxy connections to the host Pipelock listener", " contain netns-forward --systemd-listener --target-tcp "},
 		{env.networkNamespaceUnitPath, "Pipelock contained-agent network namespace", " > /run/pipelock-contain/agent-netns.id'\n"},
 		{env.ownedLoopbackAnchorUnitPath, "Pipelock contained loopback cgroup anchor", "\nSlice=pipelock_contained.slice\n"},
@@ -305,8 +307,7 @@ func actionRemoveNetworkNamespace() step {
 				}
 				if err := disable(ctx, env, "disable", "--now", unit); err != nil {
 					errs = append(errs, fmt.Errorf("disable %s: %w", unit, err))
-					// Keep the local unit and backup for a retry. A later
-					// rollback does not claim an absent local unit by name.
+					// Keep the unit and its backup for a retry.
 					continue
 				}
 				if err := restoreBackup(env, path); err != nil {

@@ -1692,8 +1692,8 @@ func stepStagePipelockConfig(opts installOpts) step {
 				return cleanup(fmt.Errorf("stage config candidate: %w", err))
 			}
 			env.serviceReadOnlyPaths = paths
-			// Migration records only files whose content it changed.
-			env.serviceFilesChanged = slices.ContainsFunc(migrated, func(a migratedConfigArtifact) bool { return !a.dir })
+			// Only a file whose content changed needs a restart.
+			env.serviceFilesChanged = slices.ContainsFunc(migrated, func(a migratedConfigArtifact) bool { return !a.dir && !a.unchanged })
 			staged = true
 			// Report the mutation even when nothing was migrated. Staging
 			// writes a file, and a step that reports no mutation is left off
@@ -1708,16 +1708,18 @@ func stepStagePipelockConfig(opts installOpts) step {
 					stagedErr = err
 				}
 			}
-			if err := cleanupMigratedConfigArtifacts(env, migrated); err != nil {
+			cleanupErr := cleanupMigratedConfigArtifacts(env, migrated)
+			if !migratedFilesRestored(env, migrated) {
 				// Config or binary undo may already have queued a restart.
 				// Their restored versions still need the previous companion files.
 				env.serviceRestartPending = false
-				return errors.Join(stagedErr, err)
+				return errors.Join(stagedErr, cleanupErr)
 			}
+			var restartErr error
 			if env.serviceFilesChanged {
-				return errors.Join(stagedErr, restartRestoredServiceIfNeeded(ctx, env))
+				restartErr = restartRestoredServiceIfNeeded(ctx, env)
 			}
-			return stagedErr
+			return errors.Join(stagedErr, cleanupErr, restartErr)
 		},
 	}
 }

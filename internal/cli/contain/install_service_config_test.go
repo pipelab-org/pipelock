@@ -545,6 +545,60 @@ func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
 	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || env.serviceRestartPending {
 		t.Fatalf("undo = %v, restart pending = %t; want restore error without restarting", err, env.serviceRestartPending)
 	}
+
+	// The CA itself is back, only an older backup is not. The proxy still has
+	// to load it.
+	env.rename = rename
+	if err := replaced.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(env.configDir, "tls", "ca.pem.bak"), "OLDER CA\n")
+	mustWriteFile(t, ca, "NEWEST CA\n")
+	replaced = stage(true, false)
+	env.rename = func(from, to string) error {
+		if strings.Contains(from, ".archived-") {
+			return os.ErrPermission
+		}
+		return rename(from, to)
+	}
+	env.serviceRestartPending = false
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || !env.serviceRestartPending {
+		t.Fatalf("undo = %v, restart pending = %t; want archive error and a restart", err, env.serviceRestartPending)
+	}
+}
+
+// An install killed after copying the CA leaves it owned by root. The next one
+// finds the same bytes and must still hand them to the proxy account.
+func TestRerunFixesOwnershipOfUnchangedMigratedFiles(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca.pem"), "CA\n")
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
+	src := filepath.Join(home, "pipelock.yaml")
+	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
+	owned := map[string]bool{}
+	env.lchown = func(path string, _, _ int) error { owned[path] = true; return nil }
+	for _, run := range []string{"first", "rerun"} {
+		clear(owned)
+		if _, err := stepStagePipelockConfig(installOpts{configSource: src}).apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"tls", "tls/ca.pem", "tls/ca-key.pem"} {
+			if !owned[filepath.Join(env.configDir, name)] {
+				t.Errorf("%s: %s was not given to the proxy account", run, name)
+			}
+		}
+		if env.serviceFilesChanged != (run == "first") {
+			t.Errorf("%s: files changed = %v", run, env.serviceFilesChanged)
+		}
+	}
 }
 
 func TestFailedCAKeyMigrationRestoresCertificate(t *testing.T) {
