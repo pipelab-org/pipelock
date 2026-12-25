@@ -90,9 +90,9 @@ func blockedBodyEvents(t *testing.T, surface, body string, opts blockedBodyTestO
 		var scPtr atomic.Pointer[scanner.Scanner]
 		cfgPtr.Store(cfg)
 		scPtr.Store(sc)
-		// Nothing listens here, so a body that got through would be a 502.
-		upstream := &url.URL{Scheme: "http", Host: "127.0.0.1:1"}
-		NewReverseProxy(upstream, &cfgPtr, &scPtr, logger, m, nil, nil, nil).ServeHTTP(w, r)
+		rp := NewReverseProxy(&url.URL{Scheme: "http", Host: "api.vendor.example"}, &cfgPtr, &scPtr, logger, m, nil, nil, nil)
+		rp.proxy.Transport = rt
+		rp.ServeHTTP(w, r)
 	case "websocket":
 		var wire bytes.Buffer
 		if err := wsutil.WriteClientMessage(&wire, ws.OpText, []byte(body)); err != nil {

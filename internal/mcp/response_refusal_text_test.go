@@ -64,7 +64,7 @@ func TestMalformedResourceAndCardRefusalsOmitTheText(t *testing.T) {
 	if len(found) != 1 || found[0].Allowed || strings.Contains(found[0].Reason, marker) {
 		t.Errorf("resource request: %+v, want one refusal without the key", found)
 	}
-	card := VerifyAgentCardSignatures([]byte(`{"signatures":[{}],"name":1} `+marker), "https://api.vendor.example", nil)
+	card := VerifyAgentCardSignatures([]byte(`{"signatures":[{}],"name":1} "`+marker+`"`), "https://api.vendor.example", nil)
 	if card.Outcome != SigOutcomeFailed || strings.Contains(card.Reason, marker) {
 		t.Errorf("signed card: %+v, want a failure without the text", card)
 	}

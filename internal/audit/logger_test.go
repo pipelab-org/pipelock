@@ -907,8 +907,9 @@ func TestLogBlockedDetail_BodyBytes(t *testing.T) {
 		if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
 			t.Fatal(err)
 		}
-		if entry["body_bytes"] != want {
-			t.Errorf("size %d: body_bytes = %v, want %v", size, entry["body_bytes"], want)
+		got, present := entry["body_bytes"]
+		if present != (want != nil) || got != want {
+			t.Errorf("size %d: body_bytes = %v, present %v, want %v", size, got, present, want)
 		}
 	}
 }
