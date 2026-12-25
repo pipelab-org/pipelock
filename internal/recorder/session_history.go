@@ -287,6 +287,7 @@ type SessionHistoryWalk func(sessionID string, consume func(Entry) error) error
 // already have no writer: one that is still growing reads as changed evidence.
 //
 // Shard names of the named sessions are held in memory for the whole batch.
+// consume may walk several sessions at once.
 func WithSessionHistories(dir string, sessionIDs []string, options verification.Options, consume func(SessionHistoryWalk) error) error {
 	if consume == nil {
 		return errors.New("session history consumer is required")

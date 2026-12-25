@@ -7,6 +7,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"runtime"
+	"sync"
+	"sync/atomic"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -27,54 +30,117 @@ func VerifyPredecessorAEL(dir, base string, options verification.Options, notice
 	if err != nil {
 		return err
 	}
+	options = serializedProgress(options)
 	// Writers must be gone before the batch is listed: a run that stops while
 	// its history is read would otherwise look like changed evidence.
-	var sessions []string
-	for _, candidate := range candidates {
+	eligible := make([]bool, len(candidates))
+	err = verifyEach(len(candidates), func(i int) error {
 		if err := options.Check(); err != nil {
 			return err
 		}
-		if !candidate.available(dir) {
-			continue
+		if !candidates[i].available(dir) {
+			return nil
 		}
-		tail, tailErr := sessionReceiptTail(candidate.files)
-		if !errors.Is(tailErr, recorder.ErrTornTail) &&
-			(tailErr != nil || tail == nil || VerifyInternalConsistencyOnly(*tail) != nil) {
-			// The existing linker skips these candidates. A legacy receipt
-			// failure alone must not become a native startup refusal.
-			continue
-		}
-		sessions = append(sessions, candidate.session)
-	}
-	if len(sessions) == 0 {
-		return nil
-	}
-	incomplete, example := 0, ""
-	err = recorder.WithSessionHistories(dir, sessions, options, func(walk recorder.SessionHistoryWalk) error {
-		for _, session := range sessions {
-			if err := options.Check(); err != nil {
-				return err
-			}
-			absent, err := verifySessionAEL(dir, session, walk, options)
-			if err != nil {
-				return fmt.Errorf("verify predecessor session %q native AEL: %w", session, err)
-			}
-			if absent != "" {
-				if incomplete == 0 {
-					example = session + " " + absent
-				}
-				incomplete++
-			}
-		}
+		tail, tailErr := sessionReceiptTail(candidates[i].files)
+		// The existing linker skips candidates without a sound tail. A legacy
+		// receipt failure alone must not become a native startup refusal.
+		eligible[i] = errors.Is(tailErr, recorder.ErrTornTail) ||
+			(tailErr == nil && tail != nil && VerifyInternalConsistencyOnly(*tail) == nil)
 		return nil
 	})
 	if err != nil {
 		return err
 	}
+	var sessions []string
+	for i, candidate := range candidates {
+		if eligible[i] {
+			sessions = append(sessions, candidate.session)
+		}
+	}
+	if len(sessions) == 0 {
+		return nil
+	}
+	absent := make([]string, len(sessions))
+	err = recorder.WithSessionHistories(dir, sessions, options, func(walk recorder.SessionHistoryWalk) error {
+		return verifyEach(len(sessions), func(i int) error {
+			if err := options.Check(); err != nil {
+				return err
+			}
+			var err error
+			if absent[i], err = verifySessionAEL(dir, sessions[i], walk, options); err != nil {
+				return fmt.Errorf("verify predecessor session %q native AEL: %w", sessions[i], err)
+			}
+			return nil
+		})
+	})
+	if err != nil {
+		return err
+	}
+	incomplete, example := 0, ""
+	for i, missing := range absent {
+		if missing == "" {
+			continue
+		}
+		if incomplete == 0 {
+			example = sessions[i] + " " + missing
+		}
+		incomplete++
+	}
 	if incomplete != 0 && notice != nil {
 		_, _ = fmt.Fprintf(notice, "pipelock: WARNING %d earlier receipt log(s) are incomplete (%s); starting anyway, the logs are left on disk. To list missing receipts: pipelock verify-receipt --chain %q. To list missing native closes: pipelock evidence doctor %q\n", incomplete, example, dir, dir)
 	}
 	return nil
+}
+
+// maxPredecessorWorkers bounds how many stopped runs one start verifies at a
+// time. Each worker holds one run's verification state.
+const maxPredecessorWorkers = 8
+
+// verifyEach calls verify for every index below n, several at a time, and
+// returns what calling it in order would have returned: the error of the lowest
+// failing index. Indexes are handed out in order and none after a failure, so
+// every index below a failing one has been tried.
+func verifyEach(n int, verify func(i int) error) error {
+	errs := make([]error, n)
+	var next atomic.Int64
+	var failed atomic.Bool
+	var workers sync.WaitGroup
+	for range min(n, maxPredecessorWorkers, runtime.GOMAXPROCS(0)) {
+		workers.Go(func() {
+			for !failed.Load() {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				if errs[i] = verify(i); errs[i] != nil {
+					failed.Store(true)
+				}
+			}
+		})
+	}
+	workers.Wait()
+	for _, err := range errs {
+		if err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// serializedProgress lets concurrent verifiers share a callback that expects
+// one caller at a time.
+func serializedProgress(options verification.Options) verification.Options {
+	report := options.Progress
+	if report == nil {
+		return options
+	}
+	var mu sync.Mutex
+	options.Progress = func(p verification.Progress) error {
+		mu.Lock()
+		defer mu.Unlock()
+		return report(p)
+	}
+	return options
 }
 
 // verifySessionAEL describes what is absent from an otherwise authentic session,
