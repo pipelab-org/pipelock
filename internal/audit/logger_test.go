@@ -890,6 +890,29 @@ func TestLogBlocked_Filtering(t *testing.T) {
 	}
 }
 
+func TestLogBlockedDetail_BodyBytes(t *testing.T) {
+	for size, want := range map[int]any{0: nil, 512: float64(512)} {
+		path := filepath.Join(t.TempDir(), "test.log")
+		logger, err := New("json", "file", path, true, true)
+		if err != nil {
+			t.Fatal(err)
+		}
+		logger.LogBlockedDetail(LogContext{method: testMethodGet, url: "https://api.vendor.example", clientIP: "127.0.0.1", requestID: testReqID}, "context", "not finished", BlockDetail{BodyBytes: size})
+		logger.Close()
+		data, err := os.ReadFile(filepath.Clean(path))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var entry map[string]any
+		if err := json.Unmarshal(bytes.TrimSpace(data), &entry); err != nil {
+			t.Fatal(err)
+		}
+		if entry["body_bytes"] != want {
+			t.Errorf("size %d: body_bytes = %v, want %v", size, entry["body_bytes"], want)
+		}
+	}
+}
+
 func TestLogAllowed_JSONFormat(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "test.log")

@@ -8,6 +8,8 @@ import (
 	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/gobwas/ws"
@@ -203,6 +206,9 @@ func TestBlockedBodyDiagnosticsOmitPrivateInput(t *testing.T) {
 	}{
 		{"multipart header", "--sample\r\n" + marker + " no colon\r\n\r\ntext\r\n--sample--\r\n", "multipart parse error", multipart},
 		{"multipart encoding", "--sample\r\nContent-Transfer-Encoding: " + marker + "\r\n\r\ntext\r\n--sample--\r\n", "unsupported multipart part content-transfer-encoding", multipart},
+		{"multipart cut off", marker, "body ended before the next part", multipart},
+		{"multipart header line", "--sample\r\nX-Example: a\r\n" + marker + "\r\n\r\ntext\r\n--sample--\r\n", "multipart", multipart},
+		{"json cut off", `{"note":"` + marker, "decoding JSON body for DLP: unexpected EOF", http.Header{"Content-Type": {"application/json"}}},
 		{"quoted printable", "--sample\r\nContent-Transfer-Encoding: quoted-printable\r\n\r\n=" + marker + "\r\n--sample--\r\n", "quoted-printable", multipart},
 		{"base64", "--sample\r\nContent-Transfer-Encoding: base64\r\n\r\n!" + marker + "\r\n--sample--\r\n", "at input byte 0", multipart},
 		{"stacked content encoding", "text", scanner.UnscannedEncodingSuffix, http.Header{"Content-Encoding": {"br, " + marker}}},
@@ -220,6 +226,36 @@ func TestBlockedBodyDiagnosticsOmitPrivateInput(t *testing.T) {
 					t.Errorf("audit reason lacks %q", tc.reason)
 				}
 			})
+		}
+	}
+}
+
+// A failed read can carry text from the other side. The refusal names only its kind.
+func TestReadFailureReasonOmitsTheError(t *testing.T) {
+	marker := "private" + "-input-marker"
+	for want, err := range map[string]error{
+		"error reading request body: unexpected EOF":            io.ErrUnexpectedEOF,
+		"error reading request body: context canceled":          context.Canceled,
+		"error reading request body: context deadline exceeded": context.DeadlineExceeded,
+		"error reading request body: read failed":               errors.New("peer sent"),
+	} {
+		body := io.MultiReader(strings.NewReader("text"), iotest.ErrReader(fmt.Errorf("%s: %w", marker, err)))
+		replay, result := scanRequestBody(t.Context(), BodyScanRequest{Body: body, MaxBytes: 1 << 10})
+		if replay != nil || result.Clean || result.Reason != want {
+			t.Errorf("replay %d bytes, clean %v, reason %q, want %q", len(replay), result.Clean, result.Reason, want)
+		}
+		if result.BodyBytes != 0 {
+			t.Errorf("body_bytes = %d for a body that was not read to its end", result.BodyBytes)
+		}
+	}
+}
+
+func TestProtocolScanEncodingRefusalOmitsTheHeader(t *testing.T) {
+	marker := "private" + "-input-marker"
+	for _, coding := range []string{marker, "gzip, " + marker} {
+		_, _, _, err := readForwardBodyForProtocolScan(strings.NewReader("text"), coding, 1<<10, nil)
+		if err == nil || !strings.Contains(err.Error(), scanner.UnscannedEncodingSuffix) || strings.Contains(err.Error(), marker) {
+			t.Errorf("error = %v, want a refusal without the header text", err)
 		}
 	}
 }

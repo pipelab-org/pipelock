@@ -125,3 +125,24 @@ func TestPrepareRequestPolicyBodyReadErrorFailsClosed(t *testing.T) {
 		t.Error("request policy audit log lacks the read failure remediation hint")
 	}
 }
+
+// A rule that needs the body refuses the request when the body cannot be read.
+func TestPrepareRequestPolicyBodyReadFailureFailsClosed(t *testing.T) {
+	t.Parallel()
+
+	cfg := reqPolicyConfig(graphqlBlockRule())
+	cfg.RequestPolicy.OnOpaqueOperation = config.ActionBlock
+	p := newTestProxyWithConfig(t, cfg)
+	r := &http.Request{Method: http.MethodPost, Body: errBody{}}
+	got := p.prepareRequestPolicyBody(r, &requestPolicyInput{
+		Config:      cfg,
+		Host:        rpTestHost,
+		Method:      http.MethodPost,
+		Path:        "/graphql",
+		ContentType: "application/json",
+		Headers:     http.Header{"Content-Type": []string{"application/json"}},
+	})
+	if !got.Block {
+		t.Fatalf("an unreadable body was let through: %+v", got)
+	}
+}
