@@ -44,6 +44,29 @@ func readRunChainFixture(t *testing.T, name string) string {
 	return strings.TrimSpace(string(data))
 }
 
+func TestChainDirManagedEpochs(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	for _, target := range []string{dir, filepath.Join(dir, "epochs", "000001")} {
+		if err := os.CopyFS(target, os.DirFS(filepath.Join(runChainFixtures, "valid"))); err != nil {
+			t.Fatal(err)
+		}
+	}
+	key := readRunChainFixture(t, "signer-key.hex")
+	args := []string{"chain", "--dir", dir, "--key", key}
+	stdout, stderr, code := runRoot(t, append(args, "--json", "--allow-prefix")...)
+	var report chainSetReport
+	if err := json.Unmarshal([]byte(stdout), &report); err != nil || code != 0 || !report.Valid ||
+		len(report.Chains) != 4 || len(report.Continuity.Linked) != 2 || len(report.Continuity.Unlinked) != 2 ||
+		!strings.Contains(report.Chains[2].Path, "000001") {
+		t.Fatalf("expected one report for both locations, exit %d, error %v: %s %s", code, err, stdout, stderr)
+	}
+	stdout, stderr, code = runRoot(t, args...)
+	if code != 3 || strings.Count(stdout, "RESTART CONTINUITY OK") != 2 {
+		t.Fatalf("expected both reports with unproven ends, exit %d: %s %s", code, stdout, stderr)
+	}
+}
+
 func TestChainDir_RunChainFixturesMatchGoReference(t *testing.T) {
 	t.Parallel()
 	key := readRunChainFixture(t, "signer-key.hex")

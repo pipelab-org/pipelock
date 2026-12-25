@@ -152,6 +152,19 @@ func TestStandaloneChainDefaultGroupDirectoryJSON(t *testing.T) {
 	if err := json.Unmarshal(report.Legacy, &legacy); err != nil || !legacy.Valid {
 		t.Fatalf("legacy JSON report=%+v err=%v", legacy, err)
 	}
+
+	addLegacyChainRun(t, filepath.Join(dir, recorder.EpochsDirName, "000001"), key)
+	output, diagnostics, code := runRoot(t, "chain", dir, "--dir", "--json", "--allow-prefix", "--key", hex.EncodeToString(pub))
+	var combined struct {
+		Valid  bool                         `json:"valid"`
+		Groups []receipt.ReceiptGroupResult `json:"groups"`
+		Legacy chainSetReport               `json:"legacy"`
+	}
+	if err := json.Unmarshal([]byte(output), &combined); err != nil || code != 0 || !combined.Valid ||
+		len(combined.Groups) != 1 || combined.Groups[0].Verdict != receipt.GroupValid ||
+		!combined.Legacy.Valid || len(combined.Legacy.Chains) != 2 {
+		t.Fatalf("expected a group and two legacy chains, exit %d, error %v: %s %s", code, err, output, diagnostics)
+	}
 }
 
 func TestStandaloneChainIncompleteGroupJSONIsNotValid(t *testing.T) {

@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -202,6 +203,15 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 		report.Chains = append(report.Chains, chainSetEntry{Session: s, chainReport: chain})
 	}
 	report.Valid = valid
+	report.finish()
+	emitChainSetReport(stdout, stderr, report, opts.jsonOutput)
+	if !report.Valid {
+		return true, cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New(chainSetFailureReason(report)))
+	}
+	return true, report.Require(opts.allowPrefix)
+}
+
+func (report *chainSetReport) finish() {
 	allClosed := len(report.Chains) > 0
 	for _, c := range report.Chains {
 		allClosed = allClosed && c.EndProof.Proven
@@ -210,8 +220,8 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 	if allClosed {
 		proof = []string{"selected_chain_ends"}
 	}
-	report.Report = endproof.New(valid, "chain_set", proof...)
-	if valid && allClosed {
+	report.Report = endproof.New(report.Valid, "chain_set", proof...)
+	if report.Valid && allClosed {
 		for _, c := range report.Chains {
 			if c.Unpinned {
 				report.Status = "CHAIN UNPINNED"
@@ -219,11 +229,65 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 			}
 		}
 	}
-	emitChainSetReport(stdout, stderr, report, opts.jsonOutput)
-	if !report.Valid {
-		return true, cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New(chainSetFailureReason(report)))
+}
+
+// Each directory has independent run links. Preserve each chain's path
+// and combine the reports only after its directory snapshot has settled.
+func runEpochChains(stdout, stderr io.Writer, locations []recorder.EvidenceLocation, trust chainTrust, opts chainOptions) error {
+	report := chainSetReport{
+		Path: locations[0].Root, Base: opts.sessionID, Valid: true,
+		Continuity: chainSetContinuity{Healthy: true, Linked: []chainSetLink{}, Unlinked: []string{}, Findings: []chainSetFinding{}},
 	}
-	return true, report.Require(opts.allowPrefix)
+	var result error
+	for _, loc := range locations {
+		local := opts
+		var buf bytes.Buffer
+		if opts.jsonOutput {
+			local.legacyJSONSpool = &buf
+		}
+		err := runChainLocation(stdout, stderr, "", loc, trust, local)
+		if err != nil && (result == nil || cliutil.ExitCodeOf(result) == endproof.ExitPrefix) {
+			result = fmt.Errorf("epoch location %s: %w", loc.Dir, err)
+		}
+		if err != nil && cliutil.ExitCodeOf(err) != endproof.ExitPrefix {
+			report.Valid = false
+		}
+		if buf.Len() != 0 {
+			if err := report.addLocation(buf.Bytes()); err != nil {
+				return fmt.Errorf("decode epoch report: %w", err)
+			}
+		}
+	}
+	if opts.jsonOutput && (len(report.Chains) != 0 || !report.Valid) {
+		report.finish()
+		if err := json.NewEncoder(opts.legacyJSONSpool).Encode(report); err != nil {
+			return err
+		}
+	}
+	return result
+}
+
+func (report *chainSetReport) addLocation(data []byte) error {
+	var part chainSetReport
+	if err := json.Unmarshal(data, &part); err != nil {
+		return err
+	}
+	report.Valid = report.Valid && part.Valid
+	if part.Chains == nil {
+		var single chainReport
+		if err := json.Unmarshal(data, &single); err != nil {
+			return err
+		}
+		report.Chains = append(report.Chains, chainSetEntry{Session: report.Base, chainReport: single})
+		return nil
+	}
+	report.Chains = append(report.Chains, part.Chains...)
+	c := &report.Continuity
+	c.Healthy = c.Healthy && part.Continuity.Healthy
+	c.Linked = append(c.Linked, part.Continuity.Linked...)
+	c.Unlinked = append(c.Unlinked, part.Continuity.Unlinked...)
+	c.Findings = append(c.Findings, part.Continuity.Findings...)
+	return nil
 }
 
 // runNamedChainInBase reports the one run --session names, in the

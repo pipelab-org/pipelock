@@ -139,7 +139,13 @@ Results with accepted gaps may also exit 0. Invalid evidence exits 1.`,
 				dir, paths = args[0], nil
 				resolved, err := receiptv3.ResolveDirectory(dir, opts.locationID)
 				if err != nil {
-					return evidenceLocationError(fmt.Errorf("resolve evidence location: %w", err))
+					// Profile selection needs a single directory. Only a verified
+					// legacy epoch layout can take the multi-location path.
+					locations, locErr := recorder.ResolveVerifyLocations(dir, opts.locationID)
+					if locErr != nil || len(locations) < 2 {
+						return evidenceLocationError(fmt.Errorf("resolve evidence location: %w", err))
+					}
+					resolved = ""
 				}
 				dir = resolved
 			} else if opts.locationID != "" {
@@ -423,120 +429,9 @@ func runChainInner(stdout, stderr io.Writer, target string, opts chainOptions) e
 			if opts.sessionExplicit || opts.expectHeadHash != "" || opts.expectFinalSeq != nil {
 				return cliutil.ExitCodeError(cliutil.ExitConfig, errors.New("multiple epoch locations present; pass --location to select one epoch for --session or endpoint pins"))
 			}
-			var firstErr error
-			for _, loc := range locations {
-				handled, setErr := runChainSetIfRuns(stdout, stderr, loc, trust, opts)
-				if setErr != nil {
-					if firstErr == nil {
-						firstErr = setErr
-					}
-					continue
-				}
-				if !handled {
-					locLabel := fmt.Sprintf("%s (session %s)", loc.Dir, opts.sessionID)
-					receipts, evidence, extractErr := readChainSessionInput(loc, opts.sessionID)
-					if extractErr != nil {
-						if firstErr == nil {
-							firstErr = evidenceContentError(fmt.Errorf("extract receipts: %w", extractErr))
-						}
-						continue
-					}
-					var verifyErr error
-					if len(evidence) > 0 {
-						verifyErr = verifyEvidenceChain(stdout, stderr, locLabel, evidence, receipts, trust, opts)
-					} else {
-						verifyErr = verifyActionChain(stdout, stderr, locLabel, receipts, trust, opts)
-					}
-					if verifyErr != nil && firstErr == nil {
-						firstErr = verifyErr
-					}
-				}
-			}
-			return firstErr
+			return runEpochChains(stdout, stderr, locations, trust, opts)
 		}
-		groupLocation := locations[0]
-		base := opts.sessionID
-		if b, ok := actionreceipt.RunSessionBase(base); ok {
-			base = b
-		}
-		var groupForBase bool
-		groupSummary, groupErr := actionreceipt.VerifyReceiptGroups(groupLocation.Dir, trust.keys, func(result actionreceipt.ReceiptGroupResult) error {
-			if result.BaseSession == base {
-				groupForBase = true
-			}
-			if opts.jsonOutput {
-				return writeGroupJSONSpool(opts, result)
-			}
-			_, err := fmt.Fprintf(stdout, "%s %s: %d shards; open=%s close=%s\n", result.Verdict, result.GroupID, result.ShardCount, result.OpenManifestSHA, result.CloseManifestSHA)
-			return err
-		})
-		if groupErr != nil {
-			verdict := actionreceipt.GroupInvalid
-			if recorder.IsEvidenceUnavailable(groupErr) {
-				verdict = actionreceipt.GroupIncomplete
-			}
-			if opts.jsonOutput {
-				if err := writeGroupJSONSpool(opts, actionreceipt.ReceiptGroupResult{Verdict: verdict, Error: groupErr.Error()}); err != nil {
-					return err
-				}
-			} else {
-				_, _ = fmt.Fprintf(stdout, "%s inventory: %v\n", verdict, groupErr)
-			}
-			return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("receipt group inventory failed: %w", groupErr))
-		}
-		if groupSummary.Incomplete > 0 || groupSummary.Invalid > 0 {
-			return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("receipt group verification failed: %d incomplete and %d invalid group result(s)", groupSummary.Incomplete, groupSummary.Invalid))
-		}
-		opts.excludeGroups = groupSummary.Groups > 0
-		opts.groupForBase = groupForBase
-		if opts.legacyJSONSpool != nil {
-			stdout = opts.legacyJSONSpool
-		}
-	}
-
-	var label string
-	if opts.asDir {
-		// Pass the operator's path unchanged: evidence location resolution
-		// checks it for symlinks as the operating system walks it.
-		location, locationErr := recorder.ResolveEvidenceLocation(target, opts.locationID)
-		if locationErr != nil {
-			return evidenceLocationError(fmt.Errorf("resolve evidence location: %w", locationErr))
-		}
-		clean := location.Dir
-		if opts.excludeGroups {
-			legacy, legacyErr := actionreceipt.ResolveBaseSessionsExcludingReceiptGroups(clean, opts.sessionID)
-			if legacyErr != nil {
-				return evidenceLocationError(fmt.Errorf("listing legacy receipt chains: %w", legacyErr))
-			}
-			if len(legacy) == 0 && opts.groupForBase {
-				return nil
-			}
-		}
-		if handled, setErr := runChainSetIfRuns(stdout, stderr, location, trust, opts); handled || setErr != nil {
-			return setErr
-		}
-		label = fmt.Sprintf("%s (session %s)", clean, opts.sessionID)
-		receipts, evidence, extractErr := readChainSessionInput(location, opts.sessionID)
-		if extractErr != nil {
-			err := fmt.Errorf("extract receipts: %w", extractErr)
-			// Report the failure the way every other chain outcome is
-			// reported, so --json never leaves a consumer with empty output.
-			// Unavailable evidence reached no verdict; anything else, such as an
-			// ambiguous sequence start, is a broken chain.
-			switch {
-			case opts.jsonOutput:
-				writeJSON(stdout, chainReport{Path: label, Error: err.Error()})
-			case recorder.IsEvidenceUnavailable(extractErr):
-				_, _ = fmt.Fprintf(stderr, "VERIFICATION INCOMPLETE: %s\n  error:      %s\n", label, err)
-			default:
-				emitChainReport(stdout, stderr, chainReport{Path: label, Error: err.Error()}, false)
-			}
-			return evidenceContentError(err)
-		}
-		if len(evidence) > 0 {
-			return verifyEvidenceChain(stdout, stderr, label, evidence, receipts, trust, opts)
-		}
-		return verifyActionChain(stdout, stderr, label, receipts, trust, opts)
+		return runChainLocation(stdout, stderr, target, locations[0], trust, opts)
 	}
 	if opts.locationID != "" {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("--location requires --dir"))
@@ -556,7 +451,7 @@ func runChainInner(stdout, stderr io.Writer, target string, opts chainOptions) e
 	if evalErr != nil {
 		return cliutil.ExitCodeError(cliutil.ExitConfig, fmt.Errorf("resolve %q: %w", target, evalErr))
 	}
-	label = target
+	label := target
 	actions, evidence, readErr := readChainFileInput(filepath.Base(clean), resolved, trust)
 	if readErr != nil {
 		emitChainReport(stdout, stderr, chainReport{Path: label, Error: readErr.Error()}, opts.jsonOutput)
@@ -566,6 +461,90 @@ func runChainInner(stdout, stderr io.Writer, target string, opts chainOptions) e
 		return verifyEvidenceChain(stdout, stderr, label, evidence, actions, trust, opts)
 	}
 	return verifyActionChain(stdout, stderr, label, actions, trust, opts)
+}
+
+func runChainLocation(stdout, stderr io.Writer, target string, location recorder.EvidenceLocation, trust chainTrust, opts chainOptions) error {
+	base := opts.sessionID
+	if b, ok := actionreceipt.RunSessionBase(base); ok {
+		base = b
+	}
+	var groupForBase bool
+	groupSummary, groupErr := actionreceipt.VerifyReceiptGroups(location.Dir, trust.keys, func(result actionreceipt.ReceiptGroupResult) error {
+		if result.BaseSession == base {
+			groupForBase = true
+		}
+		if opts.jsonOutput {
+			return writeGroupJSONSpool(opts, result)
+		}
+		_, err := fmt.Fprintf(stdout, "%s %s: %d shards; open=%s close=%s\n", result.Verdict, result.GroupID, result.ShardCount, result.OpenManifestSHA, result.CloseManifestSHA)
+		return err
+	})
+	if groupErr != nil {
+		verdict := actionreceipt.GroupInvalid
+		if recorder.IsEvidenceUnavailable(groupErr) {
+			verdict = actionreceipt.GroupIncomplete
+		}
+		if opts.jsonOutput {
+			if err := writeGroupJSONSpool(opts, actionreceipt.ReceiptGroupResult{Verdict: verdict, Error: groupErr.Error()}); err != nil {
+				return err
+			}
+		} else {
+			_, _ = fmt.Fprintf(stdout, "%s inventory: %v\n", verdict, groupErr)
+		}
+		return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("receipt group inventory failed: %w", groupErr))
+	}
+	if groupSummary.Incomplete > 0 || groupSummary.Invalid > 0 {
+		return cliutil.ExitCodeError(cliutil.ExitGeneral, fmt.Errorf("receipt group verification failed: %d incomplete and %d invalid group result(s)", groupSummary.Incomplete, groupSummary.Invalid))
+	}
+	opts.excludeGroups = groupSummary.Groups > 0
+	opts.groupForBase = groupForBase
+	if opts.legacyJSONSpool != nil {
+		stdout = opts.legacyJSONSpool
+	}
+	// Recheck the original operator path after group verification. For a
+	// managed set the caller already selected each location from one listing.
+	if target != "" {
+		resolved, err := recorder.ResolveEvidenceLocation(target, opts.locationID)
+		if err != nil {
+			return evidenceLocationError(fmt.Errorf("resolve evidence location: %w", err))
+		}
+		location = resolved
+	}
+	clean := location.Dir
+	if opts.excludeGroups {
+		legacy, legacyErr := actionreceipt.ResolveBaseSessionsExcludingReceiptGroups(clean, opts.sessionID)
+		if legacyErr != nil {
+			return evidenceLocationError(fmt.Errorf("listing legacy receipt chains: %w", legacyErr))
+		}
+		if len(legacy) == 0 && opts.groupForBase {
+			return nil
+		}
+	}
+	if handled, setErr := runChainSetIfRuns(stdout, stderr, location, trust, opts); handled || setErr != nil {
+		return setErr
+	}
+	label := fmt.Sprintf("%s (session %s)", clean, opts.sessionID)
+	receipts, evidence, extractErr := readChainSessionInput(location, opts.sessionID)
+	if extractErr != nil {
+		err := fmt.Errorf("extract receipts: %w", extractErr)
+		// Report the failure the way every other chain outcome is
+		// reported, so --json never leaves a consumer with empty output.
+		// Unavailable evidence reached no verdict; anything else, such as an
+		// ambiguous sequence start, is a broken chain.
+		switch {
+		case opts.jsonOutput:
+			writeJSON(stdout, chainReport{Path: label, Error: err.Error()})
+		case recorder.IsEvidenceUnavailable(extractErr):
+			_, _ = fmt.Fprintf(stderr, "VERIFICATION INCOMPLETE: %s\n  error:      %s\n", label, err)
+		default:
+			emitChainReport(stdout, stderr, chainReport{Path: label, Error: err.Error()}, false)
+		}
+		return evidenceContentError(err)
+	}
+	if len(evidence) > 0 {
+		return verifyEvidenceChain(stdout, stderr, label, evidence, receipts, trust, opts)
+	}
+	return verifyActionChain(stdout, stderr, label, receipts, trust, opts)
 }
 
 // resolveChainTrust resolves every --key and loads every
