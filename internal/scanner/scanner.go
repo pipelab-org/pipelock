@@ -2373,6 +2373,13 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text st
 	if scheme != "http" && scheme != "https" {
 		return Result{Allowed: true}
 	}
+	// A host that isn't valid UTF-8 can't be a hostname: the URL standard fails
+	// to parse it (WHATWG URL 3.5). Decoding a random ID can leave such bytes
+	// after "//". No other host is ruled out here, so anything that could be a
+	// name is still checked. Test before ToLower, which replaces the bytes.
+	if !utf8.ValidString(nestedParsed.Hostname()) {
+		return Result{Allowed: true}
+	}
 	nestedHost := strings.ToLower(nestedParsed.Hostname())
 	if nestedHost == "" {
 		return Result{Allowed: true}

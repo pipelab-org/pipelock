@@ -599,6 +599,50 @@ func TestScan_NestedURLSchemeRelativeFollowsTheParser(t *testing.T) {
 	}
 }
 
+// Decoding a random ID can yield "//" and stray bytes. Those bytes name no host,
+// so the request that carried the ID must not be refused for them.
+func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
+	t.Parallel()
+	b64 := func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
+	for _, tc := range []struct {
+		name, value string
+		wantAllowed bool
+	}{
+		// IDs from load-test runs that were refused.
+		{"load test ID", "s1-r27c1c50e3ef65a2038644274e76138d1-w000000", true},
+		{"load test ID, next request", "s1-r27c1c50e3ef65a2038644274e76138d1-w000001", true},
+		{"earlier load test ID", "s1-r29a21ff03fc1c266b06305842f74c16e-w000000", true},
+		{"UUID", "2f2fe8aa-76d0-42ba-b43c-c42859d5edad", true},
+		{"stray bytes as host", b64("//\xe2X"), true},
+		{"stray bytes as host with a scheme", b64("https://\xe2X/a"), true},
+
+		// A host that is text gets every check, whatever surrounds it.
+		{"internal name", b64("//localhost/a"), false},
+		{"unresolvable name", b64("//tmp/a"), false},
+		{"non-ASCII name", b64("//b\u00fccher.vendor.example/a"), false},
+		{"private literal", b64("//10.0.0.12/a"), false},
+		{"metadata literal", b64("//169.254.169.254/latest/"), false},
+		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), false},
+		{"stray bytes in the query", b64("//localhost/a?\xff"), false},
+		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			value := tc.value
+			if !strings.Contains(value, "&") {
+				value = url.QueryEscape(value)
+			}
+			result := scanNestedWith(t, nestedURLSSRFConfig(), nestedURLOuterHost+"?u="+value, &countingResolver{hosts: map[string][]string{
+				"mirror.vendor.example": {"93.184.216.34"},
+				"localhost":             {"127.0.0.1"},
+			}})
+			if result.Allowed != tc.wantAllowed {
+				t.Fatalf("allowed = %v, want %v (scanner %s, reason %q)", result.Allowed, tc.wantAllowed, result.Scanner, result.Reason)
+			}
+		})
+	}
+}
+
 // Round 2 finding 4: the query key is attacker-chosen and must not steer operator
 // guidance. A parameter named "metadata" must not turn a private-IP block into the
 // immutable cloud-metadata explanation that says there is no allow knob.

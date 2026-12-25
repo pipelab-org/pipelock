@@ -461,6 +461,8 @@ through the same allowlist, blocklist, and SSRF checks as the outer host.
 The check is one level deep: a nested URL that itself contains a nested URL
 is not expanded. Relative paths, bare words, `mailto:` values, and `data:`
 values are ignored, because none of them names an `http` or `https` destination.
+A decoded host that isn't valid UTF-8 is ignored too: it can't be a hostname, and random
+IDs often decode to such bytes.
 There is no cap on how many query components are examined; parsing and literal-IP
 checks need no I/O and are bounded by the URL length limit. Every nested DNS lookup a
 request needs shares one resolution budget equal to the single-lookup SSRF ceiling, and
