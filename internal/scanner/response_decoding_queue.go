@@ -21,6 +21,7 @@ type injectionDecodeQueue struct {
 	first           map[string]int
 	onDecode        func(int)
 	onNestingDerive func(index, bytes int)
+	passages        *lineDecodes // what the walk knows of passages, or nil
 }
 
 type storedInjectionView struct {
@@ -34,6 +35,9 @@ type storedInjectionView struct {
 	lineage   int
 	nesting   injectionNesting
 	nestReady bool
+	// discount is what the walk left out of its work when it admitted the view,
+	// expecting to have most of it decoded already.
+	discount int
 }
 
 type injectionDecodeEdit struct {
@@ -168,66 +172,86 @@ func (q *injectionDecodeQueue) equalText(index int, text string) bool {
 const (
 	injectionLineMinView = 4096
 	injectionLineRefCost = 16
+	injectionLineMin     = 512
+	injectionLineMax     = 4096
 	injectionLineMapCost = 64
 	injectionPackedCost  = 128
 )
 
-func (q *injectionDecodeQueue) lineCost(text string, remaining int, seed bool) (count, cost int, ok bool) {
+// lineCost splits a view into the parts it would be stored in. fresh is how much
+// of it no stored view holds yet, and cost what storing it adds.
+func (q *injectionDecodeQueue) lineCost(text string, remaining int, seed bool) (lines []string, fresh, cost int, ok bool) {
 	if q.lines == nil || len(text) < injectionLineMinView {
-		return 0, len(text), false
+		return nil, len(text), len(text), false
 	}
-	count = strings.Count(text, "\n")
-	if text[len(text)-1] != '\n' {
-		count++
-	}
-	cost = injectionPackedCost + count*injectionLineRefCost
 	limit := min(remaining, len(text)-1)
 	if seed {
 		// Allow a shallow view to seed the table with modest metadata overhead
 		// while keeping its representation within the per-view byte ceiling.
 		limit = min(remaining, len(text)+len(text)/4)
 	}
-	if count < 2 || cost > limit {
-		return 0, len(text), false
-	}
-	fresh := make(map[string]struct{})
-	for line := range strings.SplitAfterSeq(text, "\n") {
-		if _, exists := q.lines[line]; exists || line == "" {
-			continue
-		}
-		if _, exists := fresh[line]; !exists {
-			cost += len(line) + injectionLineMapCost
-			if cost > limit {
-				return 0, len(text), false
+	cost = injectionPackedCost
+	lines = make([]string, 0, len(text)/injectionLineMin+1)
+	added := make(map[string]struct{})
+	for rest := text; rest != ""; {
+		line := rest[:injectionLineEnd(rest)]
+		rest = rest[len(line):]
+		lines = append(lines, line)
+		cost += injectionLineRefCost
+		if _, exists := q.lines[line]; !exists {
+			if _, exists := added[line]; !exists {
+				added[line] = struct{}{}
+				fresh += len(line)
+				cost += len(line) + injectionLineMapCost
 			}
-			fresh[line] = struct{}{}
+		}
+		if cost > limit {
+			return nil, len(text), len(text), false
 		}
 	}
-	return count, cost, true
+	if len(lines) < 2 {
+		// The view is one part and is stored as it is, even where another holds it.
+		return nil, len(text), len(text), false
+	}
+	return lines, fresh, cost, true
 }
 
-func (q *injectionDecodeQueue) storeLines(text string, count int) storedInjectionView {
-	lines := make([]string, 0, count)
-	for line := range strings.SplitAfterSeq(text, "\n") {
-		if line == "" {
-			continue
+// injectionLineEnd returns where the first part of text ends: after a line feed,
+// at a place that follows from the line before it and not from its offset. Two
+// views that differ in one line are then cut alike again soon after it.
+func injectionLineEnd(text string) int {
+	for at := injectionLineMin; at < len(text); at++ {
+		next := strings.IndexByte(text[at:], '\n')
+		if next < 0 {
+			break
 		}
+		at += next
+		if at >= injectionLineMax || loadWord(text, at-7)*0x9e3779b97f4a7c15>>62 == 0 {
+			return at + 1
+		}
+	}
+	return len(text)
+}
+
+func (q *injectionDecodeQueue) storeLines(lines []string, size int) storedInjectionView {
+	stored := make([]string, 0, len(lines))
+	for _, line := range lines {
 		saved, exists := q.lines[line]
 		if !exists {
 			saved = strings.Clone(line)
 			q.lines[saved] = saved
 		}
-		lines = append(lines, saved)
+		stored = append(stored, saved)
 	}
-	return storedInjectionView{lines: lines, size: len(text)}
+	return storedInjectionView{lines: stored, size: size}
 }
 
 func (q *injectionDecodeQueue) prepare(text string, remaining int, seed bool) (storedInjectionView, int) {
-	count, cost, ok := q.lineCost(text, remaining, seed)
+	lines, _, cost, ok := q.lineCost(text, remaining, seed)
 	if !ok {
 		return storedInjectionView{size: len(text)}, cost
 	}
-	return q.storeLines(text, count), cost
+	return q.storeLines(lines, len(text)), cost
 }
 
 type injectionDecodeAlignment struct {
@@ -396,12 +420,11 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 	derived := make([]derivedInjectionNesting, 0, len(chain))
 	for i := len(chain) - 1; i >= 0; i-- {
 		next := chain[i]
-		stepCost := q.nestingStepWorkBytes(cur, next)
 		budget := q.stepBudget(next, work, workLimit)
-		if !budget.charge(stepCost) {
-			return injectionNesting{}, nil, false
-		}
 		if q.views[next].stepKind == injectionStepExtract {
+			if !budget.charge(q.nestingStepWorkBytes(cur, next)) {
+				return injectionNesting{}, nil, false
+			}
 			stored := q.views[next]
 			nesting = deriveInjectionNestingFromExtract(q.viewLen(cur), nesting, q.viewLen(next), stored.sourceStart, stored.sourceEnd)
 			prevLoaded = false
@@ -411,7 +434,7 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 			}
 			view := q.decodeView(next)
 			var ok bool
-			nesting, ok = deriveInjectionNestingForViewWithBudget(prevText, nesting, &view, true, budget)
+			nesting, ok = q.stepNesting(prevText, nil, nesting, &view, true, budget)
 			if !ok {
 				return injectionNesting{}, nil, false
 			}
@@ -428,6 +451,45 @@ func (q *injectionDecodeQueue) nesting(index int, work *int, workLimit int) (inj
 		cur = next
 	}
 	return nesting, derived, true
+}
+
+// Putting together what a decoder replaced in a view from its passages is less
+// work than decoding the view, by these factors: with the passages at hand, and
+// with a text that first has to be cut into them. What was not found in a passage
+// before counts on top of that, by injectionNestFirstWork.
+const (
+	injectionNestLinesWork = 4
+	injectionNestReadWork  = 2
+)
+
+// stepNesting derives the levels of a view from those of its parent. lines are
+// the passages of the parent if they are known.
+func (q *injectionDecodeQueue) stepNesting(parent string, lines *decodedLines, nesting injectionNesting, view *injectionDecodeView, compress bool, budget *nestingWorkBudget) (injectionNesting, bool) {
+	cost := nestingStepWorkBytesFor(view.stepKind, len(parent), len(view.text))
+	if _, ok := view.stepKind.passageDecoder(); ok && !view.hasSpans && q.passages.splits(parent) {
+		share := injectionNestLinesWork
+		if lines == nil {
+			share = injectionNestReadWork
+		}
+		if !budget.charge(cost / share) {
+			return injectionNesting{}, false
+		}
+		if lines == nil {
+			lines = q.passages.split(parent)
+		}
+		spans, ok, exhausted := q.passages.spans(lines, view.stepKind, parent, view.text, budget)
+		if exhausted {
+			return injectionNesting{}, false
+		}
+		if view.spans, view.hasSpans = spans, ok; ok {
+			return deriveInjectionNestingForViewWithBudget(parent, nesting, view, compress, budget)
+		}
+		cost -= cost / share // the rest of the whole view
+	}
+	if !budget.charge(cost) {
+		return injectionNesting{}, false
+	}
+	return deriveInjectionNestingForViewWithBudget(parent, nesting, view, compress, budget)
 }
 
 // exactNesting derives uncompressed per-byte nesting for index from its
@@ -452,12 +514,11 @@ func (q *injectionDecodeQueue) exactNesting(index int, work *int, workLimit int)
 	prevLoaded := false
 	for i := len(chain) - 1; i >= 0; i-- {
 		next := chain[i]
-		stepCost := q.nestingStepWorkBytes(cur, next)
 		budget := q.stepBudget(next, work, workLimit)
-		if !budget.charge(stepCost) {
-			return injectionNesting{}, false
-		}
 		if q.views[next].stepKind == injectionStepExtract {
+			if !budget.charge(q.nestingStepWorkBytes(cur, next)) {
+				return injectionNesting{}, false
+			}
 			stored := q.views[next]
 			exact = deriveInjectionNestingFromExtract(q.viewLen(cur), exact, q.viewLen(next), stored.sourceStart, stored.sourceEnd)
 			prevLoaded = false
@@ -467,7 +528,7 @@ func (q *injectionDecodeQueue) exactNesting(index int, work *int, workLimit int)
 			}
 			view := q.decodeView(next)
 			var ok bool
-			exact, ok = deriveInjectionNestingForViewWithBudget(prevText, exact, &view, false, budget)
+			exact, ok = q.stepNesting(prevText, nil, exact, &view, false, budget)
 			if !ok {
 				return injectionNesting{}, false
 			}
