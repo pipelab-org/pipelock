@@ -1221,7 +1221,8 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 				OperatorKnob: "Raise `request_body_scanning.max_body_bytes` only to the largest verified request body this route needs; request-policy body predicates consume that same bounded-read ceiling.",
 				AgentReason:  protectiveCeilingAgentReason,
 			}, true
-		case strings.Contains(lowerReason, "could not be inspected"):
+		case strings.Contains(lowerReason, "could not be inspected"),
+			strings.HasPrefix(lowerReason, "error reading request body:"):
 			return RemediationGuidance{
 				OperatorKnob: "The request body could not be read and therefore cannot be forwarded intact. Correct the client/body stream and retry; `request_policy.on_parse_error` does not control read failures and no exemption can restore consumed bytes.",
 				AgentReason:  auditRuntimeAgentReason,

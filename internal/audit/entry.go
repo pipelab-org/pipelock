@@ -87,6 +87,15 @@ func (e *logEntry) int64Field(key string, value int64) *logEntry {
 	return e
 }
 
+// bodyBytes adds the size of a refused request body. An unknown size is left
+// out, so it never reads as an empty body.
+func (e *logEntry) bodyBytes(size int) *logEntry {
+	if size <= 0 {
+		return e
+	}
+	return e.intField("body_bytes", size)
+}
+
 func (e *logEntry) scoreField(value float64) *logEntry {
 	const key = "score"
 	e.event = e.event.Float64(key, value)

@@ -1825,7 +1825,7 @@ func newInterceptHandler(
 						}
 						interceptRecordFinding(ic, sig, scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlocked(actx, scannerLabel, reason)
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -1857,7 +1857,7 @@ func newInterceptHandler(
 							A2A: isA2A, Body: bodyBytes, Inspected: inspected,
 						}), scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlocked(actx, scannerLabel, reason+" (escalated)")
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason+" (escalated)", audit.BlockDetail{BodyBytes: result.BodyBytes})
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,

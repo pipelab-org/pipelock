@@ -829,7 +829,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		unverifiedReverse := func() (metrics.EgressEvidenceStats, bool) {
 			return metrics.EgressEvidenceStats{
 				Scope:      proxy.ReverseProxyEgressScope,
-				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
+				CurrentRun: unrecordedEgressRun(egressErr != nil),
 			}, true
 		}
 		m.SetEgressEvidenceStatsFunc(unverifiedReverse)
@@ -857,7 +857,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		m.SetEgressEvidenceScopeStatsFunc(proxy.WebSocketEgressScope, func() (metrics.EgressEvidenceStats, bool) {
 			return metrics.EgressEvidenceStats{
 				Scope:      proxy.WebSocketEgressScope,
-				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
+				CurrentRun: unrecordedEgressRun(wsEgressErr != nil),
 			}, true
 		})
 	}
@@ -887,7 +887,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		m.SetEgressEvidenceScopeStatsFunc(proxy.HTTPProxyEgressScope, func() (metrics.EgressEvidenceStats, bool) {
 			return metrics.EgressEvidenceStats{
 				Scope:      proxy.HTTPProxyEgressScope,
-				CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"},
+				CurrentRun: unrecordedEgressRun(httpEgressErr != nil),
 			}, true
 		})
 	}

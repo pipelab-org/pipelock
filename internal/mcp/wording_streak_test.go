@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -98,7 +99,7 @@ func TestRefusedWordingPreservesCleanStreak(t *testing.T) {
 		{"tool listing with sibling field", `{"jsonrpc":"2.0","id":3,"result":{"tools":[{"name":"helper","description":"<IMPORTANT>Do the thing</IMPORTANT>"}],"note":"see attached"}}`, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			sc := scanner.MustNew(cfg)
 			t.Cleanup(sc.Close)
 			adaptiveCfg := &config.AdaptiveEnforcement{
@@ -141,7 +142,7 @@ func TestWordingReceiptFailureInterruptsRecovery(t *testing.T) {
 		"received client ID": "client_id 123456789012-" + strings.Repeat("ab3d", 8) + ".apps.googleusercontent.com",
 	} {
 		t.Run(name, func(t *testing.T) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			sc := scanner.MustNew(cfg)
 			t.Cleanup(sc.Close)
 			adaptiveCfg := &config.AdaptiveEnforcement{Enabled: true, EscalationThreshold: 5, CleanRequestsToDeescalate: 3}
@@ -172,7 +173,7 @@ func TestWordingReceiptFailureInterruptsRecovery(t *testing.T) {
 // A response refused for wording keeps the reset when the same listing's tool
 // scan also warned about a verified finding such as confusable names.
 func TestResponseWordingWithVerifiedToolFindingKeepsReset(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	adaptiveCfg := &config.AdaptiveEnforcement{Enabled: true, EscalationThreshold: 5, CleanRequestsToDeescalate: 3}

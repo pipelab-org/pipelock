@@ -624,7 +624,7 @@ func (s *Scanner) scanCoreDLPWithPositions(text, cleaned string, decodes *decodi
 			}
 		}
 	}
-	if len(matches) == 0 && !decodes.stopRequested() {
+	if len(matches) == 0 && !decodes.stopRequested() && (decodes == nil || !decodes.readableOnly) {
 		matches = append(matches, s.decodeCoreDLPPositionedSegmentsSkip(cleaned, decodes, positions, decodes != nil && decodes.receiptDecodes != nil)...)
 	}
 

@@ -115,7 +115,7 @@ func VerifyAgentCardSignatures(rawCard []byte, cardOrigin string, cfg *config.A2
 
 	tree, err := jcs.Parse(rawCard)
 	if err != nil {
-		return CardSignatureResult{Outcome: SigOutcomeFailed, Reason: "a2a: ambiguous card structure: " + err.Error()}
+		return CardSignatureResult{Outcome: SigOutcomeFailed, Reason: "a2a: ambiguous card structure: cannot parse signed card"}
 	}
 	top, ok := tree.(map[string]any)
 	if !ok {
@@ -134,7 +134,7 @@ func VerifyAgentCardSignatures(rawCard []byte, cardOrigin string, cfg *config.A2
 	delete(top, a2aSignaturesField)
 	preimage, err := jcs.Marshal(top)
 	if err != nil {
-		return CardSignatureResult{Outcome: SigOutcomeFailed, Reason: "a2a: ambiguous card structure: " + err.Error()}
+		return CardSignatureResult{Outcome: SigOutcomeFailed, Reason: "a2a: ambiguous card structure: cannot canonicalize signed card"}
 	}
 
 	keys := prepareTrustedCardKeys(cfg)

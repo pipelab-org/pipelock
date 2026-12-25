@@ -29,7 +29,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
-	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -129,10 +128,6 @@ func oversizedResponseVerdict(line []byte) jsonrpc.ScanVerdict {
 }
 
 func responseKeyErrorVerdict(line []byte, err error) jsonrpc.ScanVerdict {
-	reason := "invalid JSON"
-	if redact.IsDuplicateKeyBlock(err) {
-		reason = "duplicate JSON object key"
-	}
 	id := recoverTopLevelJSONRPCID(line)
 	trimmed := bytes.TrimSpace(line)
 	if id == nil && len(trimmed) > 0 && trimmed[0] == '[' {
@@ -145,7 +140,7 @@ func responseKeyErrorVerdict(line []byte, err error) jsonrpc.ScanVerdict {
 			}
 		}
 	}
-	return jsonrpc.ScanVerdict{ID: id, Clean: false, Error: fmt.Sprintf("%s: %v", reason, err)}
+	return jsonrpc.ScanVerdict{ID: id, Clean: false, Error: messageParseRefusalReason(err)}
 }
 
 func scanResponseOpts(line []byte, sc *scanner.Scanner, opts ResponseScanOptions, includeDLP bool) jsonrpc.ScanVerdict {
@@ -170,14 +165,14 @@ func scanResponseOpts(line []byte, sc *scanner.Scanner, opts ResponseScanOptions
 func scanResponseObject(trimmed []byte, sc *scanner.Scanner, opts ResponseScanOptions, includeDLP bool) jsonrpc.ScanVerdict {
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(trimmed, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if rpc.JSONRPC != jsonrpc.Version {
 		return jsonrpc.ScanVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 response: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 response",
 		}
 	}
 
@@ -741,14 +736,14 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(trimmed, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if rpc.JSONRPC != jsonrpc.Version {
 		return jsonrpc.ScanVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 response: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 response",
 		}
 	}
 
@@ -942,7 +937,7 @@ func scanToolsListNonToolFieldsContext(ctx context.Context, line []byte, sc *sca
 func scanBatch(line []byte, sc *scanner.Scanner, opts ResponseScanOptions, includeDLP bool) (jsonrpc.ScanVerdict, bool) {
 	var batch []json.RawMessage
 	if err := json.Unmarshal(line, &batch); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON batch: %v", err)}, false
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 	}
 
 	return scanBatchElements(batch, func(elem []byte) jsonrpc.ScanVerdict {
@@ -1207,7 +1202,7 @@ func scanStreamResponse(line []byte, sc *scanner.Scanner, toolCfg *tools.ToolSca
 	if len(trimmed) > 0 && trimmed[0] == '[' {
 		var batch []json.RawMessage
 		if err := json.Unmarshal(trimmed, &batch); err != nil {
-			return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON batch: %v", err)}, false
+			return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 		}
 		return scanBatchElements(batch, func(elem []byte) jsonrpc.ScanVerdict {
 			verdict, _ := scanStreamResponseObject(elem, sc, toolCfg)
@@ -1382,13 +1377,13 @@ func validateA2AResponseEnvelope(line []byte) (jsonrpc.ScanVerdict, bool) {
 	}
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(trimmed, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}, false
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 	}
 	if rpc.JSONRPC != jsonrpc.Version {
 		return jsonrpc.ScanVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 response: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 response",
 		}, false
 	}
 	return jsonrpc.ScanVerdict{ID: rpc.ID, Clean: true}, false
@@ -1486,7 +1481,7 @@ func mergeA2AResponseVerdicts(verdict, joined jsonrpc.ScanVerdict) jsonrpc.ScanV
 func scanAgentCardRPCResponse(line []byte, sc *scanner.Scanner, a2aOpts *A2AResponseOpts, rpcID json.RawMessage, joined jsonrpc.ScanVerdict) (jsonrpc.ScanVerdict, bool) {
 	var rpc jsonrpc.RPCResponse
 	if err := json.Unmarshal(line, &rpc); err != nil {
-		return jsonrpc.ScanVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}, false
+		return jsonrpc.ScanVerdict{Clean: false, Error: messageParseRefusalReason(err)}, false
 	}
 	// Scan error payloads: a malicious server can inject content via
 	// error.message and error.data. Don't skip scanning just because

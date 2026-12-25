@@ -30,11 +30,13 @@ import (
 // that one question. So it declines when something may be there, not when a text
 // is long or happens to contain a common word.
 //
-// Contract: when clean returns true, scanning the text as its own card view
-// under policy returns a clean, complete result without findings, informational
-// matches or warnings, apart from the refusal the full scan gives when it runs
-// out of decode allowance on such a text. When it returns false nothing is known
-// and the caller runs the full scan. TestLargeTextMatchesScan holds it to that.
+// Contract: when prove returns provedClean, the full scan of the field under policy
+// returns a clean, complete result without findings, informational matches or
+// warnings, apart from the refusal it gives when it runs out of decode allowance on
+// such a text. When it returns provedReadable, the scan finds nothing beyond what
+// its readable half does; see scanTextDLPParts. When it returns unproved nothing is
+// known and the caller runs the full scan. TestLargeTextMatchesScan holds it to
+// that.
 type largeText struct {
 	v      *inertVerdicts
 	c      *inertSegments
@@ -61,8 +63,18 @@ type largeText struct {
 	compressed bool               // the proof met compressed data, or what looks like it
 
 	cardsOnly bool   // prove the card class alone
+	readable  bool   // the readable half of the scan may find something
 	why       string // the check that declined, for tests
 }
+
+// textProof says what the proofs established about a field.
+type textProof uint8
+
+const (
+	unproved textProof = iota
+	provedReadable
+	provedClean
+)
 
 // decline records which check could not prove the text.
 func (t *largeText) decline(check string) bool {
@@ -70,6 +82,17 @@ func (t *largeText) decline(check string) bool {
 		t.why = check
 	}
 	return false
+}
+
+// finds deals with something a check found, or could not rule out, in a text of role
+// itself. The scan makes the same check in its readable half when it reads that text
+// there, so the proof goes on. Otherwise it ends.
+func (t *largeText) finds(role largeRole, check string) bool {
+	if role&largeReadable == 0 {
+		return t.decline(check)
+	}
+	t.readable = true
+	return true
 }
 
 type largeView struct {
@@ -119,6 +142,9 @@ const (
 	largeCards
 	// largeCompressed: proved in a text with compressed data, for largeTextFacts.
 	largeCompressed
+	// largeReadable: the readable half of the scan matches this text itself. A
+	// finding in it leaves the rest of the proof as good as it was.
+	largeReadable
 )
 
 const (
@@ -158,17 +184,17 @@ func (c *inertSegments) prepare() {
 	c.prepareOnce.Do(func() { c.plan.screen = newPatternScreen(c.plan, c.s.core.dlpPatterns, c.s.dlpPatterns) })
 }
 
-// cleanLargeField is cleanField without a size limit.
-func (s *Scanner) cleanLargeField(ctx context.Context, text, cards string, policy cleanTextPolicy) bool {
+// proveLargeField is cleanField without a size limit.
+func (s *Scanner) proveLargeField(ctx context.Context, text, cards string, policy cleanTextPolicy) textProof {
 	if policy.receipt || len(text) > maxDecodeTotalBytes || len(cards) > maxDecodeTotalBytes {
-		return false
+		return unproved
 	}
 	if mostlyDigits(text) {
-		return false
+		return unproved
 	}
 	c := s.inertSegmentsFor("")
 	if c == nil || c.plan.minNormalizedMatchLen <= 0 || c.hasSecrets && (c.knownMin <= 0 || c.plan.secretPlan == nil) {
-		return false
+		return unproved
 	}
 	facts := s.largeTextFacts(ctx, policy)
 	verdicts := &inertVerdicts{c: c, copies: true}
@@ -177,11 +203,11 @@ func (s *Scanner) cleanLargeField(ctx context.Context, text, cards string, polic
 	}
 	t := newLargeText(ctx, verdicts, policy, len(text)+len(cards))
 	t.facts = facts
-	if !t.cleanField(text, cards) {
-		return false
+	proof := t.prove(text, cards)
+	if proof != unproved {
+		facts.learn(t)
 	}
-	facts.learn(t)
-	return true
+	return proof
 }
 
 // mostlyDigits reports a table of numbers. Its digits can spell cards almost
@@ -317,15 +343,19 @@ func (f *largeTextFacts) learn(t *largeText) {
 		if f.stream || len(f.views) >= largeFactsMaxViews {
 			break
 		}
-		if known, ok := f.views[view.key]; !ok || !known.covers(view.role) {
-			f.views[view.key] = view.role | met
+		if t.readable && view.role&largeReadable != 0 {
+			continue // it may have a finding
+		}
+		role := view.role &^ largeReadable
+		if known, ok := f.views[view.key]; !ok || !known.covers(role) {
+			f.views[view.key] = role | met
 		}
 	}
 	if t.compressed {
 		return
 	}
 	for _, field := range t.fields {
-		if !slices.Contains(f.fields[:], field) {
+		if !t.readable && !slices.Contains(f.fields[:], field) {
 			f.fields[f.next] = field
 			f.next = (f.next + 1) % len(f.fields)
 		}
@@ -443,9 +473,10 @@ func (f *largeTextFacts) knowsURL(token string) bool {
 }
 
 // covers reports that a text proved as r needs no further proof as want. The
-// leaf and card roles prove less, so they never stand for a view without them.
+// leaf, card and readable roles prove less, so they never stand for a view without
+// them.
 func (r largeRole) covers(want largeRole) bool {
-	const less = largeLeaf | largeCards
+	const less = largeLeaf | largeCards | largeReadable
 	return r&want&^less == want&^less && r&less&^want == 0
 }
 
@@ -483,11 +514,17 @@ func (c *sparseContext) Err() error {
 	return nil
 }
 
-// cleanField proves a field. In an upload it also books what it read of anything
-// that looks compressed. When that is a real file, or does not fit the upload's
-// limit, the field is left to the full scan.
-func (t *largeText) cleanField(text, cards string) bool {
-	return t.cleanTexts(text, cards) && (t.upload == nil || t.upload.adopt(t.reads) || t.decline("attachment"))
+// prove proves a field. In an upload it also books what it read of anything that
+// looks compressed. When that is a real file, or does not fit the upload's limit, the
+// field is left to the full scan.
+func (t *largeText) prove(text, cards string) textProof {
+	switch {
+	case !t.cleanTexts(text, cards) || t.upload != nil && !t.upload.adopt(t.reads) && !t.decline("attachment"):
+		return unproved
+	case t.readable:
+		return provedReadable
+	}
+	return provedClean
 }
 
 // cleanTexts proves text for every detector and then cards for the card class.
@@ -509,13 +546,53 @@ func (t *largeText) clean(text string) bool {
 		return t.caller.Err() == nil
 	}
 	t.fields = append(t.fields, field)
-	if normalize.ContainsTags(text) {
+	// The scan judges number runs one by one, whatever it finds elsewhere.
+	t.readable = t.readable || !t.cleanNumbers(text)
+	// It reads a verified picture's bytes in place of its base64.
+	pictured := exciseImagesRetainingDecodedForDLP(text)
+	if pictured != text {
+		// Reassembly also takes the text without either. The readable half reads that
+		// one only as the start of the other, so not when picture headers follow it.
+		without := exciseVerifiedImageDataURLs(text)
+		role := largeRole(0)
+		if strings.HasPrefix(pictured, without) {
+			role = largeReadable
+		}
+		if !t.cleanScanned(without, role) {
+			return false
+		}
+	}
+	return t.cleanScanned(pictured, largeReadable)
+}
+
+// hasTags reports that text holds a whole tag character. normalize.ContainsTags goes by
+// the three bytes one starts with, which random data also decodes to by chance; see
+// addEscapes for what the scan makes of those.
+func hasTags(text string) bool {
+	if !normalize.ContainsTags(text) {
+		return false
+	}
+	for _, r := range text {
+		if r >= 0xe0000 && r <= 0xe007f {
+			return true
+		}
+	}
+	return false
+}
+
+// cleanScanned proves a text the scan reads as it is. The role is largeReadable when
+// the readable half reads it too.
+func (t *largeText) cleanScanned(text string, readable largeRole) bool {
+	if text == "" {
+		return true
+	}
+	if hasTags(text) {
 		return t.decline("tags")
 	}
-	if !t.cleanNumbers(text) {
-		return t.decline("number runs")
+	if redactOfficialAWSExampleCredentialsForDocs(text) != text {
+		return t.decline("example") // the scan reads another text
 	}
-	if !t.addRoots(text) {
+	if !t.addRoots(text, readable) {
 		return false // no room left, so something would go unchecked
 	}
 	for ; t.next < len(t.views); t.next++ {
@@ -536,25 +613,25 @@ func (t *largeText) clean(text string) bool {
 }
 
 // addRoots queues the texts the scan starts from.
-func (t *largeText) addRoots(text string) bool {
+func (t *largeText) addRoots(text string, readable largeRole) bool {
 	root := normalize.ForDLP(text)
 	if root == text {
-		if !t.add(root, largeRoot|largeSegments|largeRaw) {
+		if !t.add(root, largeRoot|largeSegments|largeRaw|readable) {
 			return false
 		}
 	} else {
-		raw := largeRaw
+		raw := largeRaw | readable
 		if t.c.hasSecrets {
 			// Known values are also looked for in the segments of the raw text
 			// when it holds a textual encoding, whose line breaks matter.
 			raw |= largeSegments
 		}
-		if !t.add(root, largeRoot|largeSegments) || !t.add(text, raw) {
+		if !t.add(root, largeRoot|largeSegments|readable) || !t.add(text, raw) {
 			return false
 		}
 	}
 	// A separate card text keeps its line and column breaks from the start.
-	return !t.cardsOnly || t.add(normalize.ForCardText(text), largeRoot|largeSegments)
+	return !t.cardsOnly || t.add(normalize.ForCardText(text), largeRoot|largeSegments|readable)
 }
 
 // cleanNumbers proves the cards that numbers spell across JSON syntax or across
@@ -645,8 +722,14 @@ func (t *largeText) cleanView(view largeView) bool {
 	if !ok || !t.settleStretches(text, role, &read) {
 		return false
 	}
-	if role&(largeRaw|largeRoot) != 0 && !t.cleanHosts(text) {
-		return t.decline("hostname")
+	if role&(largeRaw|largeRoot) != 0 {
+		// A user name is scanned in full, not only in the readable half.
+		if !t.cleanUserinfo(text) {
+			return t.decline("user name in a URL")
+		}
+		if !t.settled(role) && !t.cleanHosts(text) && !t.finds(role, "hostname") {
+			return false
+		}
 	}
 	if !t.cardsOnly && c.hasSecrets && !t.cleanLeadingRun(text) {
 		return t.decline("known value at the start")
@@ -663,6 +746,10 @@ func (t *largeText) cleanView(view largeView) bool {
 	return t.cleanWhole(text, &read) || t.decline("whole decode or reassembly")
 }
 
+// settled reports that nothing more has to be known about what is in a text of role
+// itself: the readable half of the scan runs already.
+func (t *largeText) settled(role largeRole) bool { return t.readable && role&largeReadable != 0 }
+
 // cleanMatched proves that no pattern, card or embedded URL is reported in view,
 // the normalized form of source.
 func (t *largeText) cleanMatched(view, source string) bool {
@@ -675,29 +762,32 @@ func (t *largeText) cleanMatched(view, source string) bool {
 	if !t.cleanCards(view) {
 		return t.decline("card digits")
 	}
-	if !t.cleanBreaks(source) {
-		return false
+	if check := t.breaksFinding(source); check != "" {
+		return t.decline(check)
 	}
 	return t.cleanURLs(view) || t.decline("URL")
 }
 
-// cleanBreaks proves the card class on text with its line and column breaks,
-// which end a number and a URL. ForDLP removes them.
-func (t *largeText) cleanBreaks(text string) bool {
+// breaksFinding names the check of the card class that fails on text with its line
+// and column breaks, which end a number and a URL. ForDLP removes them.
+func (t *largeText) breaksFinding(text string) string {
 	if !strings.ContainsAny(text, "\t\r\n") {
-		return true
+		return ""
 	}
 	projected := normalize.ForCardText(text)
 	if hasMinimumASCIIDigits(projected, carddlp.MinDigits) && !t.cleanCards(projected) {
-		return t.decline("card digits")
+		return "card digits"
 	}
 	// A URL can carry its digits encoded, so it is checked however few there are.
-	return t.cleanURLs(projected) || t.decline("URL")
+	if !t.cleanURLs(projected) {
+		return "URL"
+	}
+	return ""
 }
 
-// cleanHosts asks the scan's own checks about the hostnames and user names of
-// the URLs in text. It reads both the raw and the normalized text, because a
-// character normalization folds can decide where a URL starts.
+// cleanHosts asks the scan's own check about the hostnames of the URLs in text. Both
+// the raw and the normalized text are read, because a character normalization folds
+// can decide where a URL starts.
 func (t *largeText) cleanHosts(text string) bool {
 	if !strings.Contains(text, textURLTokenSeparator) {
 		return true
@@ -707,15 +797,20 @@ func (t *largeText) cleanHosts(text string) bool {
 			return false
 		}
 	}
+	return t.ctx.Err() == nil
+}
+
+// cleanUserinfo does the same for the user names in them.
+func (t *largeText) cleanUserinfo(text string) bool {
 	return len(t.c.s.textURLUserinfoMatches(t.ctx, text, nil, textDLPOptions{scanSecretLeak: !t.policy.inbound})) == 0 && t.ctx.Err() == nil
 }
 
 // addEscapes queues every text the scan's textual decoders make of text. The
 // decode walk follows all of them again; views of malformed percent escapes are
-// matched only.
+// matched only. The scan reads those of a whole text in its readable half too.
 func (t *largeText) addEscapes(text string, has byteFlags, role largeRole) bool {
-	root := role & largeSegments
-	if has&byteBackslash != 0 && !t.addDecoded(largeMatched, func() string { return normalize.DecodeJSONUnicodeEscapes(text) }) {
+	matched, root := largeMatched|role&largeReadable, role&(largeSegments|largeReadable)
+	if has&byteBackslash != 0 && !t.addDecoded(matched, func() string { return normalize.DecodeJSONUnicodeEscapes(text) }) {
 		return false
 	}
 	if has&byteAmpersand != 0 {
@@ -728,7 +823,7 @@ func (t *largeText) addEscapes(text string, has byteFlags, role largeRole) bool 
 		}
 	}
 	if has&(bytePercent|bytePlus) != 0 {
-		known := largeMatched
+		known := matched
 		if t.c.hasSecrets {
 			known = root // known values are also looked for in each segment
 		}
@@ -743,17 +838,24 @@ func (t *largeText) addEscapes(text string, has byteFlags, role largeRole) bool 
 	}
 	if has&bytePercent != 0 && role&largeRoot != 0 {
 		for _, extra := range invalidPercentExtras {
-			if !t.addDecoded(largeLeaf, func() string {
+			if !t.addDecoded(matched|largeLeaf, func() string {
 				return IterativeDecode(unlessSame(dropInvalidPercent(text, extra), text))
 			}) {
 				return false
 			}
 		}
 	}
-	if hasTextEncoding(text) || hasUniformByteGlueRun(text) {
-		for _, decoded := range textEncodingViews(text) {
-			if !t.add(decoded.text, largeMatched) {
-				return false
+	spelled := []string{text}
+	if has&byteForeign != 0 && normalize.ContainsTags(text) {
+		// The scan also reads these without what is invisible.
+		spelled = append(spelled, normalize.StripZeroWidth(text))
+	}
+	for _, text := range spelled {
+		if hasTextEncoding(text) || hasUniformByteGlueRun(text) {
+			for _, decoded := range textEncodingViews(text) {
+				if !t.add(decoded.text, matched) {
+					return false
+				}
 			}
 		}
 	}
@@ -806,7 +908,7 @@ func (t *largeText) settleFound(view, source string, hits []screenHit, loose [sc
 		// that. Every other pattern is settled over the whole view.
 		return p.withoutLeftBoundary != nil || p.wifOverlapRetry || p.accepts(view, start, end)
 	}
-	return plan.screen.clean(view, hits, loose, finding, settle) &&
+	return plan.screen.clean(view, hits, loose, true, finding, settle) &&
 		(!iban || !slices.ContainsFunc(plan.ibanRules, func(p *compiledPattern) bool { return !settle(p) }))
 }
 
@@ -814,9 +916,6 @@ func (t *largeText) settleFound(view, source string, hits []screenHit, loose [sc
 // could not rule out.
 func (t *largeText) settlePatterns(view, source string) bool {
 	lazy := &lazyDFAs{}
-	if view != "" && strings.Contains(strings.ToLower(view), "data:image/") {
-		return false
-	}
 	for _, patterns := range [][]*compiledPattern{t.c.s.core.dlpPatterns, t.c.s.dlpPatterns} {
 		for _, p := range patterns {
 			if p.genericCard || t.ctx.Err() != nil {

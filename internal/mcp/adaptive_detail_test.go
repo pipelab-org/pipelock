@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 )
@@ -147,7 +148,7 @@ func TestAdaptiveResponseAndInventoryWarnings(t *testing.T) {
 				sc := newAdaptiveTestScanner()
 				defer sc.Close()
 				rec := &mockRecorder{}
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.AdaptiveEnforcement.Enabled = true
 				cfg.ApplyDefaults()
 				upgrade := config.ActionBlock

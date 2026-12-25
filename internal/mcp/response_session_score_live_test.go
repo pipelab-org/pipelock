@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
@@ -53,7 +54,7 @@ func strictLiveFixture(t *testing.T) (*config.Config, *scanner.Scanner, *proxy.S
 		t.Fatal(err)
 	}
 	cfg.Internal = nil
-	sc := scanner.MustNew(cfg)
+	sc := scanner.MustNew(configtest.EnableBuiltInLanguageRules(cfg))
 	t.Cleanup(sc.Close)
 	sm := proxy.NewSessionManager(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, metrics.New())
 	t.Cleanup(func() { sm.Close() })
