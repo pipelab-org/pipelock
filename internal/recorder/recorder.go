@@ -364,8 +364,7 @@ func New(cfg Config, redactFn RedactFunc, privKey ed25519.PrivateKey) (*Recorder
 	lockTransferred := false
 	defer func() {
 		if !lockTransferred && ceremonyLock != nil {
-			_ = unlockEvidenceFile(ceremonyLock)
-			_ = ceremonyLock.Close()
+			_ = releaseEvidenceWriterLock(ceremonyLock)
 		}
 	}()
 
@@ -2191,7 +2190,11 @@ func EvidenceDirectoryHealthForDir(dir string, retentionDays int) (EvidenceDirec
 	if err != nil {
 		return health, fmt.Errorf("reading evidence directory: %w", err)
 	}
-	if err := refuseReceiptDirectoryEntries(dir, dirEntries, EvidenceReadMode{}); err != nil {
+	var settled func(string) bool
+	if evidencePathFormatHeld(dir) {
+		settled = func(string) bool { return true }
+	}
+	if err := refuseReceiptDirectoryEntriesExcept(dir, dirEntries, EvidenceReadMode{}, settled); err != nil {
 		return health, err
 	}
 	cutoff := time.Time{}

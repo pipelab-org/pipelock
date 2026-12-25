@@ -1,0 +1,195 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package recorder
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+
+	"github.com/luckyPipewrench/pipelock/internal/evidencename"
+	"github.com/luckyPipewrench/pipelock/internal/verification"
+)
+
+const hiddenProfileShard = "evidence-hidden-0.jsonl"
+
+// hideProfileContent puts receipt-profile content under a legacy shard name.
+func hideProfileContent(t *testing.T, dir string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(dir, hiddenProfileShard), []byte(evidencename.ReceiptProfilePrefix+"v3+json\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func heldRecorder(t *testing.T, dir string) *Recorder {
+	t.Helper()
+	if !supportsEvidenceCeremonyLock() {
+		t.Skip("no evidence ceremony lock on this platform")
+	}
+	rec, err := New(Config{Enabled: true, Dir: dir}, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = rec.Close() })
+	return rec
+}
+
+func readBatch(dir string, sessions ...string) error {
+	return WithSessionHistories(dir, sessions, verification.Options{}, func(walk SessionHistoryWalk) error {
+		for _, session := range sessions {
+			if err := walk(session, func(Entry) error { return nil }); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// The first writer in a process checks every file. Only a repeat under that
+// continuously held lock may rely on the answer.
+func TestHeldFormatCheckStartsComplete(t *testing.T) {
+	dir := t.TempDir()
+	hideProfileContent(t, dir)
+	if rec, err := New(Config{Enabled: true, Dir: dir}, nil, nil); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		_ = rec.Close()
+		t.Fatalf("first writer = %v, want refusal", err)
+	}
+	if evidencePathFormatHeld(dir) {
+		t.Fatal("a refused directory counts as checked")
+	}
+	if err := WithEvidenceWriterCeremonyLock(dir, func() error { return nil }); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("writer after a refusal = %v, want refusal", err)
+	}
+}
+
+func TestHeldFormatCheckEndsWithTheLock(t *testing.T) {
+	dir := t.TempDir()
+	first := heldRecorder(t, dir)
+	second := heldRecorder(t, dir)
+	hideProfileContent(t, dir)
+	// While a checked lock is held, a repeat does not reopen settled files.
+	if err := errors.Join(WithEvidenceWriterCeremonyLock(dir, func() error { return nil }), first.Close()); err != nil {
+		t.Fatal(err)
+	}
+	if !evidencePathFormatHeld(dir) {
+		t.Fatal("closing one of two writers dropped the check")
+	}
+	if err := second.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if evidencePathFormatHeld(dir) {
+		t.Fatal("the check outlived the last lock")
+	}
+	if rec, err := New(Config{Enabled: true, Dir: dir}, nil, nil); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		_ = rec.Close()
+		t.Fatalf("next start = %v, want refusal", err)
+	}
+}
+
+// A replaced directory is a different one, whatever its path.
+func TestHeldFormatCheckFollowsTheDirectory(t *testing.T) {
+	parent := t.TempDir()
+	dir := filepath.Join(parent, "evidence")
+	heldRecorder(t, dir)
+	if err := errors.Join(os.Rename(dir, filepath.Join(parent, "moved")), os.Mkdir(dir, 0o750)); err != nil {
+		t.Fatal(err)
+	}
+	hideProfileContent(t, dir)
+	if err := WithEvidenceWriterCeremonyLock(dir, func() error { return nil }); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("writer in a replaced directory = %v, want refusal", err)
+	}
+	if evidencePathFormatHeld(filepath.Join(parent, "missing")) {
+		t.Fatal("a missing directory counts as checked")
+	}
+}
+
+// What a held lock does not vouch for: profile names, and the content of the
+// sessions a start is about to rely on.
+func TestHeldFormatCheckStillRefuses(t *testing.T) {
+	profile := "11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl"
+	for name, tc := range map[string]struct {
+		prepare func(t *testing.T, dir string)
+		refused error
+	}{
+		"other session's content is settled": {prepare: hideProfileContent},
+		"profile name": {prepare: func(t *testing.T, dir string) {
+			if err := os.WriteFile(filepath.Join(dir, profile), nil, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}, refused: ErrLegacyEvidenceFormat},
+		"content of a session being read": {prepare: func(t *testing.T, dir string) {
+			hideProfileContent(t, dir)
+			if err := os.Rename(filepath.Join(dir, hiddenProfileShard), filepath.Join(dir, "evidence-stopped-7.jsonl")); err != nil {
+				t.Fatal(err)
+			}
+		}, refused: ErrLegacyEvidenceFormat},
+		"symlink beside the logs": {prepare: func(t *testing.T, dir string) {
+			if err := os.Symlink(os.DevNull, filepath.Join(dir, "link")); err != nil {
+				t.Skip(err)
+			}
+		}, refused: ErrEvidenceRefused},
+		"symlink among the native runs": {prepare: func(t *testing.T, dir string) {
+			if err := errors.Join(os.Mkdir(filepath.Join(dir, nativeRunsDirectory), 0o750),
+				os.Symlink(os.DevNull, filepath.Join(dir, nativeRunsDirectory, "link"))); err != nil {
+				t.Skip(err)
+			}
+		}, refused: ErrEvidenceRefused},
+	} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeHistoryShard(t, dir, "stopped", 0, 2)
+			heldRecorder(t, dir)
+			tc.prepare(t, dir)
+			err := readBatch(dir, "stopped")
+			if !errors.Is(err, tc.refused) || (tc.refused == nil && err != nil) {
+				t.Fatalf("batch read = %v, want %v", err, tc.refused)
+			}
+			_, healthErr := EvidenceDirectoryHealthForDir(dir, 0)
+			if name == "profile name" && !errors.Is(healthErr, ErrLegacyEvidenceFormat) {
+				t.Fatalf("health = %v, want refusal", healthErr)
+			}
+		})
+	}
+}
+
+// Without a held check, nothing is settled: every reader stays complete.
+func TestUnheldReadersStayComplete(t *testing.T) {
+	dir := t.TempDir()
+	writeHistoryShard(t, dir, "stopped", 0, 2)
+	hideProfileContent(t, dir)
+	if err := readBatch(dir, "stopped"); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("batch read = %v, want refusal", err)
+	}
+	if _, err := EvidenceDirectoryHealthForDir(dir, 0); !errors.Is(err, ErrLegacyEvidenceFormat) {
+		t.Fatalf("health = %v, want refusal", err)
+	}
+}
+
+// A second evidence folder is ambiguous for a start and for offline readers.
+// Inside a finished native run, only the offline readers look.
+func TestNestedEvidenceUnderHeldLock(t *testing.T) {
+	for where, startRefuses := range map[string]bool{
+		"nested":            true,
+		nativeRunsDirectory: true,
+		filepath.Join(nativeRunsDirectory, "a-run"): false,
+	} {
+		t.Run(where, func(t *testing.T) {
+			dir := t.TempDir()
+			writeHistoryShard(t, dir, "stopped", 0, 2)
+			heldRecorder(t, dir)
+			nested := filepath.Join(dir, where)
+			if err := os.MkdirAll(nested, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			writeHistoryShard(t, nested, "other", 0, 1)
+			if err := readBatch(dir, "stopped"); (err != nil) != startRefuses {
+				t.Fatalf("start = %v, want refusal %v", err, startRefuses)
+			}
+			if _, err := ResolveEvidenceLocation(dir, ""); err == nil {
+				t.Fatal("offline readers accepted a second evidence folder")
+			}
+		})
+	}
+}
