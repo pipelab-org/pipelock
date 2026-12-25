@@ -32,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
@@ -66,7 +67,7 @@ func testInterceptSetup(t *testing.T) (*certgen.CertCache, *x509.CertPool, *conf
 	pool := x509.NewCertPool()
 	pool.AddCert(ca)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF checks
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.TLSInterception.Enabled = true
@@ -146,7 +147,7 @@ func TestInterceptEmitReceiptOrBlockRequiresReceipt(t *testing.T) {
 }
 
 func TestInterceptEmitReceiptOrBlockRequiresReceiptBlocksV2Failure(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FlightRecorder.RequireReceipts = true
 	cfg.ApplyDefaults()
 	cfg.Internal = nil

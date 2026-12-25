@@ -14,13 +14,14 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contententropy"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func testA2AScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // no SSRF DNS in tests
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	return scanner.MustNew(cfg)
@@ -50,7 +51,7 @@ func TestA2AEntropyOnlyAdaptiveClassification(t *testing.T) {
 }
 
 func enabledA2ACfg() *config.A2AScanning {
-	cfg := config.Defaults().A2AScanning
+	cfg := configtest.Defaults().A2AScanning
 	cfg.Enabled = true
 	return &cfg
 }

@@ -36,6 +36,8 @@ func writeMCPCaptureProbeConfig(t *testing.T) string {
 
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
 	content := `mode: balanced
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: true
   action: block

@@ -25,6 +25,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -63,7 +64,7 @@ func TestBodyEntropyOnlyAdaptiveClassification(t *testing.T) {
 // testScannerConfig returns a config suitable for body scan tests.
 // SSRF is disabled (Internal=nil) to avoid DNS lookups in unit tests.
 func testScannerConfig() *config.Config {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil
