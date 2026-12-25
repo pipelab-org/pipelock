@@ -69,7 +69,7 @@ func newReverseParityHarness(t *testing.T, cfg *config.Config, upstreamHandler h
 // are toggled per test.
 func reverseParityBaseConfig(t *testing.T) *config.Config {
 	t.Helper()
-	cfg := configtest.Defaults()
+	cfg := config.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil
@@ -127,7 +127,7 @@ func TestReverseCEEFragmentReassemblesAcrossRequests(t *testing.T) {
 // --- Control 3: taint observed on a response affects a later request ----------
 
 func TestReverseWordingResponseBlockDoesNotLatchTaint(t *testing.T) {
-	cfg := reverseParityBaseConfig(t)
+	cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 	cfg.ResponseScanning.Action = config.ActionBlock
 	cfg.CrossRequestDetection.Enabled = false // isolate the taint control
 	if !cfg.Taint.Enabled {
@@ -263,7 +263,7 @@ func TestReverseSSEWordingWarningDoesNotLatchTaint(t *testing.T) {
 	}
 	for i, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg := reverseParityBaseConfig(t)
+			cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 			cfg.CrossRequestDetection.Enabled = false // isolate the taint control
 			if !cfg.Taint.Enabled {
 				t.Fatal("precondition: taint must be enabled by default")
