@@ -78,7 +78,7 @@ const (
 
 // Counts tallies findings by what the signed record says left the proxy.
 // They count findings, not secrets or requests: one request can be checked in
-// several places, and each check that finds something records its own entry.
+// several places, and one check can record more than one.
 type Counts struct {
 	Findings int `json:"findings"`
 	// Blocked: policy blocked the finding and nothing was sent.

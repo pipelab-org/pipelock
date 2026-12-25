@@ -46,7 +46,8 @@ func egressCmd() *cobra.Command {
 for each destination, how many findings were blocked, redacted or sent.
 
 The command works offline and changes nothing. Counts are findings, not secrets
-or requests: one request can be checked in several places.
+or requests: one request can be checked in several places, and one check can
+record more than one finding.
 
 Read the status line first. "No findings recorded" is only reported when every
 recorded run closed normally with all of its checks on. Otherwise the status is
@@ -55,8 +56,9 @@ doesn't mean nothing was sent. The report covers recorded runs only: not the
 time between them, agent hooks, responses, encrypted traffic Pipelock can't
 inspect, or traffic that doesn't go through Pipelock.
 
-The output names destination hosts, so treat it as private. It never contains
-the secrets themselves. --details adds rule names and run IDs.
+The output names destination hosts, so treat it as private. It doesn't include
+what a finding matched, but a hostname can contain a secret Pipelock didn't
+recognize. --details adds rule names and run IDs.
 
 The command fails if there is no evidence, if any of it fails verification, or
 if any of it is signed by a key you didn't trust. It doesn't fail for other

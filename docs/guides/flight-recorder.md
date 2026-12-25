@@ -665,7 +665,7 @@ Use your own recorder directory and public key if they are somewhere else. It wo
 | Unchanged | Some or all of the original bytes were sent. |
 | Unknown | The record can't say what was sent. |
 
-Counts are findings, not secrets or requests. One request can be checked in several places, and each check that finds something adds one.
+Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
 
 Read the status before the counts:
 
@@ -694,7 +694,7 @@ What the report can't tell you:
 - A check can only report secrets it recognizes.
 - It reads the legacy receipt format. It refuses the directory when v3 evidence is in a directory it can check. If a subdirectory can't be checked, the command names it in a warning and the status is `unverified`, unless the report is already `invalid`. Symlinks aren't followed, so a subdirectory that contains one counts as unchecked. If the evidence directory, its `egress-evidence` folder or the `recorder` folder inside that can't be read, the command fails without a report.
 
-The report names destination hosts, so treat it as private. It never contains the secrets. If a hostname itself looked sensitive, the record left it out and the report shows it as withheld. Add `--details` for rule names and run IDs, or `--json` for scripts.
+The report names destination hosts, so treat it as private. It doesn't include what a finding matched. If Pipelock recognized a secret in a hostname, the record left the hostname out and the report shows it as withheld. A hostname with a secret Pipelock didn't recognize is shown as it is. Add `--details` for rule names and run IDs, or `--json` for scripts.
 
 ## Find a tool call in the evidence viewer
 
