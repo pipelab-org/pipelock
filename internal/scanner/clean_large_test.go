@@ -152,20 +152,11 @@ func (s *Scanner) cleanAnyField(ctx context.Context, text, cards string) bool {
 	return s.proveAnyField(ctx, text, cards, cleanTextPolicy{}) == provedClean
 }
 
-// sameButForLimit reports that the readable half of the scan returned what the full
-// scan did, apart from the refusal of a decode allowance used up in the other half.
+// sameButForLimit compares the whole results, allowing a clean proof when the
+// full scan refused solely because it used up its decode allowance.
 func sameButForLimit(readable, full TextDLPResult) bool {
-	if reflect.DeepEqual(readable, full) {
-		return true
-	}
-	full.Matches = slices.DeleteFunc(slices.Clone(full.Matches), func(match TextDLPMatch) bool {
-		return match.PatternName == UninspectableEncodedContentPattern && match.InspectionDetail() == ""
-	})
-	full.Clean = len(full.Matches) == 0 && !full.Incomplete
-	if len(full.Matches) == 0 {
-		full.Matches = nil
-	}
-	return reflect.DeepEqual(readable, full)
+	return reflect.DeepEqual(readable, full) ||
+		onlyRanOut(full) && reflect.DeepEqual(readable, TextDLPResult{Clean: true})
 }
 
 // onlyRanOut reports that the full scan refused text only because it used up
@@ -667,6 +658,169 @@ func TestLargeTextFactsStayWithTheirBody(t *testing.T) {
 	}
 	if s.cleanLargeField(body, joined, joined) {
 		t.Fatal("facts about the halves proved the whole card clean")
+	}
+}
+
+func TestLargeTextReadableProofDoesNotTeachCleanFacts(t *testing.T) {
+	s := inertTestScanner(t, false)
+	full := inertTestScanner(t, false)
+	full.inertSegmentsOnce.Do(func() {})
+	policy := cleanTextPolicy{}
+	opts := textDLPOptions{scanSecretLeak: true}
+	text := ordinaryText(testrand.New(19, 5), "prose", largeTextMinBytes) + " id: AK" + "IA" + awsTestKeyBody()
+	body := s.WithBodyFieldMemo(t.Context())
+	s.inertSegmentsFor("").offered.Store(largeTextPayoff)
+	if proof := s.proveLargeField(body, text, text, policy); proof != provedReadable {
+		t.Fatalf("proof = %d, want provedReadable", proof)
+	}
+	facts := s.largeTextFacts(body, policy)
+	if facts.knowsField(largeField{text: text}) {
+		t.Fatal("readable proof cached the field as clean")
+	}
+	if _, ok := facts.views[largeKeyOf(text)]; ok {
+		t.Fatal("readable proof cached the view as clean")
+	}
+	want := full.scanTextDLPViewsFull(t.Context(), text, text, opts, &assembledAllowance{})
+	if !HasEnforcingMatch(want.Matches) {
+		t.Fatal("full scan must report the synthetic credential")
+	}
+	for _, ctx := range []context.Context{body, s.WithBodyFieldMemo(t.Context())} {
+		got := s.scanTextDLPViewsWithAllowance(ctx, text, text, opts, &assembledAllowance{})
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("scan after readable proof = %+v, want %+v", got, want)
+		}
+	}
+}
+
+func TestLargeTextReadableRoleDoesNotCoverFullView(t *testing.T) {
+	role := largeRoot | largeRaw | largeSegments
+	if (role | largeReadable).covers(role) {
+		t.Fatal("readable role covered the full view")
+	}
+	if !role.covers(role | largeReadable) {
+		t.Fatal("full role did not cover the readable view")
+	}
+}
+
+func TestLargeTextReadableInspectionLimitReturnsToFullScan(t *testing.T) {
+	s := decodeLimitScanner(t)
+	text := entityChain(maxHTMLEntityDecodePasses+1, false)
+	for _, inbound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inbound=%v", inbound), func(t *testing.T) {
+			opts := textDLPOptions{scanSecretLeak: !inbound}
+			if _, complete := s.scanTextDLPParts(t.Context(), text, text, opts, &assembledAllowance{}, true); complete {
+				t.Fatal("readable pass reported a final result after an inspection limit")
+			}
+			full := s.scanTextDLPViewsFull(t.Context(), text, text, opts, &assembledAllowance{})
+			if inbound && (!full.Clean || !hasPartial(full)) {
+				t.Fatalf("full inbound scan = %+v, want a partial inspection warning", full)
+			}
+			if !inbound && (full.Clean || !HasInspectionLimit(full.Matches)) {
+				t.Fatalf("full outbound scan = %+v, want an inspection refusal", full)
+			}
+		})
+	}
+}
+
+func TestLargeTextReadableURLTerminalLimitReturnsToFullScan(t *testing.T) {
+	s := inertTestScanner(t, false)
+	card := "4532" + "0151" + "1283" + "0366"
+	text := "https://api.vendor.example/?value=" + reassemblyBang(hex.EncodeToString([]byte(card)))
+	for _, inbound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inbound=%v", inbound), func(t *testing.T) {
+			opts := textDLPOptions{scanSecretLeak: !inbound}
+			newAllowance := func() *assembledAllowance {
+				return &assembledAllowance{used: maxDecodeTotalBytes - 1}
+			}
+			full := s.scanTextDLPViewsFull(t.Context(), text, text, opts, newAllowance())
+			if inbound && !hasPartial(full) || !inbound && !HasInspectionLimit(full.Matches) {
+				t.Fatalf("fixture did not reach the full scan's terminal limit: %v", matchNamesOf(full.Findings()))
+			}
+			if got, complete := s.scanTextDLPParts(t.Context(), text, text, opts, newAllowance(), true); complete {
+				t.Fatalf("readable pass returned a final result after the URL terminal limit: %v", matchNamesOf(got.Findings()))
+			}
+		})
+	}
+}
+
+func TestLargeTextTagProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		want         bool
+	}{
+		{name: "first rune", suffix: "\U000e0000", want: true},
+		{name: "last rune", suffix: "\U000e007f", want: true},
+		{name: "incomplete rune", suffix: "\xf3\xa0\x80"},
+		{name: "outside tag block", suffix: "\U000e0080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasTags("quarterly operations notes " + tc.suffix); got != tc.want {
+				t.Fatalf("hasTags = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLargeTextReadsOrdinaryQuotedPrintableWithStrayTagBytes(t *testing.T) {
+	s := inertTestScanner(t, false)
+	proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 128)
+	const carrier = "quarterly operations=2\u200b0notes \xf3\xa0\x80"
+	var census textCensus
+	census.read(carrier)
+	if !proof.addEscapes(carrier, census.flags, largeReadable) {
+		t.Fatal("proof declined the carrier")
+	}
+	found := false
+	for _, decoded := range decodeEncodings(carrier) {
+		if decoded.encoding == encodingQuotedPrintable && strings.Contains(decoded.text, "quarterly operations notes") {
+			found = true
+			if _, ok := proof.queued[largeKeyOf(decoded.text)]; !ok {
+				t.Fatal("proof omitted a quoted-printable view of the ordinary text")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("fixture did not produce a quoted-printable view in the scanner")
+	}
+}
+
+func TestLargeTextSeedSpanAcrossStretches(t *testing.T) {
+	cfg := defaultCleanProofConfig()
+	checksum := false
+	cfg.SeedPhraseDetection.VerifyChecksum = &checksum
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	denseStretches(true)
+	t.Cleanup(func() { denseStretches(false) })
+	s.inertSegmentsFor("").offered.Store(largeTextPayoff)
+	const prefix = "quarterly notes. "
+	const gap = " monthly reconciliation, "
+	one := strings.Repeat("abandon, ", 12)
+	two := strings.Repeat("absurd, ", 12)
+	text := prefix + one + gap + two + prefix
+	proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(text))
+	read, ok := proof.readStretches(text, largeRoot|largeRaw|largeSegments)
+	if !ok || len(proof.cuts.cuts) < 8 || len(read.seeds) == 0 {
+		t.Fatalf("fixture must find seed spans across dense cuts, cuts=%v spans=%v", proof.cuts.cuts, read.seeds)
+	}
+	for _, phrase := range []string{one, two} {
+		start := strings.Index(text, phrase)
+		end := start + len(strings.TrimSuffix(phrase, ", "))
+		if !slices.ContainsFunc(read.seeds, func(span textByteSpan) bool { return span.start <= start && span.end >= end }) {
+			t.Fatalf("no seed span covers [%d, %d) across cuts %v", start, end, proof.cuts.cuts)
+		}
+	}
+	if got := s.proveLargeField(t.Context(), text, text, cleanTextPolicy{}); got != unproved {
+		t.Fatalf("proof = %d, want unproved with seed detection enabled", got)
+	}
+	opts := textDLPOptions{scanSecretLeak: true}
+	full := s.scanTextDLPViewsFull(t.Context(), text, text, opts, &assembledAllowance{})
+	if !slices.Contains(matchNamesOf(full.Matches), "BIP-39 Seed Phrase") {
+		t.Fatal("full scan must report a synthetic seed phrase")
+	}
+	got := s.scanTextDLPViewsWithAllowance(t.Context(), text, text, opts, &assembledAllowance{})
+	if !reflect.DeepEqual(got, full) {
+		t.Fatalf("optimized scan = %+v, want %+v", got, full)
 	}
 }
 

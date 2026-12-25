@@ -189,7 +189,8 @@ func textDecodingMemo(shared *sharedDecodes, inbound bool, allowance *assembledA
 }
 
 // limitTo makes m serve the readable half of a text scan alone; see scanTextDLPParts.
-// Nothing is then put back together from what the scan reads.
+// Its ordinary views skip terminal reassembly. URL and numeric card scans keep
+// their own reassembly passes.
 func (m *decodingMemo) limitTo(readableOnly bool) {
 	m.readableOnly, m.reassemblyDeferred = readableOnly, !readableOnly
 }

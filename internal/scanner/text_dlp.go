@@ -892,7 +892,11 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 		case provedClean:
 			return TextDLPResult{Clean: true}
 		case provedReadable:
-			if result, whole := s.scanTextDLPParts(ctx, text, cardView, opts, allowance, true); whole {
+			// Deferred URL card work can spend allowance before the readable
+			// pass discovers a limit. Keep the full fallback's allowance fresh.
+			var readableAllowance assembledAllowance
+			if result, whole := s.scanTextDLPParts(ctx, text, cardView, opts, &readableAllowance, true); whole {
+				*allowance = readableAllowance
 				return result
 			}
 		}
@@ -1202,6 +1206,13 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 		}
 	}
 	original = finishAssembled(original, terminalMemos...)
+	// Numeric runs and deferred URL card views can report limits after the
+	// first check of terminalMemos. Only the full scan can return those results.
+	if readableOnly && (HasInspectionLimit(original.Matches) || slices.ContainsFunc(original.InformationalMatches, func(match TextDLPMatch) bool {
+		return match.PatternName == PartialEncodedContentPattern
+	})) {
+		return TextDLPResult{}, false
+	}
 	if shared != nil && !readableOnly && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
 		httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() && !originalDecodes.reassemblyIncomplete {
