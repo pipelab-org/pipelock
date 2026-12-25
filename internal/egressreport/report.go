@@ -60,6 +60,8 @@ const (
 	ReasonRecordsReused      = "records_repeated_in_another_run"
 	ReasonBadClosingReport   = "closing_report_invalid"
 	ReasonEvidenceUnreadable = "evidence_unreadable"
+	// ReasonUncheckedDirectory counts subdirectories, not runs.
+	ReasonUncheckedDirectory = "subdirectory_unchecked"
 )
 
 const (
@@ -203,8 +205,8 @@ func Build(o Options) (*Report, error) {
 	if err := b.readDir(root); err != nil {
 		return nil, err
 	}
-	// MCP keeps its signed runs here when a v3 receipt stream holds root.
-	// A missing directory means this recorder never used that layout.
+	// MCP keeps its runs here while v3 receipts are on. Root is refused if it
+	// still holds a v3 stream, but its runs must not read as deleted if not.
 	recorderDir := filepath.Join(root, egresswriter.ReportDirName, egresswriter.RecorderDirName)
 	if err := b.readDir(recorderDir); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return nil, err
@@ -682,6 +684,18 @@ func (b *builder) summarize(hooks *ev.Registry, details bool) *Report {
 	}
 	out.Status = out.Runs.status()
 	return out
+}
+
+// NoteUnchecked records subdirectories that might hold evidence this report
+// can't read. The report can't call itself complete while there are any.
+func (r *Report) NoteUnchecked(count int) {
+	if count == 0 {
+		return
+	}
+	r.Runs.Reasons[ReasonUncheckedDirectory] += count
+	if r.Status == StatusCheckedNoFindings || r.Status == StatusFindings {
+		r.Status = StatusUnverified
+	}
 }
 
 // status is only as good as the weakest run.

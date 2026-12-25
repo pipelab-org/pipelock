@@ -102,12 +102,14 @@ func runEgress(w, warnings io.Writer, opts egressOptions) error {
 		keys = append(keys, key)
 	}
 	report, err := egressreport.Build(egressreport.Options{Dir: dir, Keys: keys, Details: opts.details})
-	if refusal := refuseEgressV3(warnings, dir, err); refusal != nil {
-		return refusal
-	}
+	unchecked, err := refuseEgressV3(dir, err)
 	if err != nil {
 		return fmt.Errorf("egress report: %w", err)
 	}
+	for _, path := range unchecked {
+		_, _ = fmt.Fprintf(warnings, "WARNING: couldn't check %q for v3 evidence\n", path)
+	}
+	report.NoteUnchecked(len(unchecked))
 	if opts.json {
 		encoder := json.NewEncoder(w)
 		encoder.SetIndent("", "  ")
@@ -121,67 +123,59 @@ func runEgress(w, warnings io.Writer, opts egressOptions) error {
 	return egressVerdict(report)
 }
 
-// refuseEgressV3 refuses v3 evidence anywhere under dir. Build has already
-// screened every name in dir and its closing-report directory, however many
-// there are, so only the directories below them need a walk. The walk is
-// capped, so it starts below the directories that gain an entry per session.
-// That keeps a busy legacy recorder readable. A subdirectory it can't finish
-// is named, not skipped silently.
-func refuseEgressV3(warnings io.Writer, dir string, buildErr error) error {
-	refuse := func(path string) error {
-		return receiptinput.RefuseTree(path, "evidence egress", "the egress report")
+const (
+	egressCommand = "evidence egress"
+	egressReader  = "the egress report"
+)
+
+// refuseEgressV3 refuses v3 evidence anywhere under dir, and returns the
+// subdirectories it couldn't check. Build has already refused v3 in the
+// directories it lists, however large they are. ael gains one directory per
+// session, so it is listed in full here too. Everything below those is walked
+// one subdirectory at a time, because each walk is capped and a busy recorder
+// must stay readable.
+func refuseEgressV3(dir string, buildErr error) (unchecked []string, err error) {
+	if errors.Is(buildErr, recorder.ErrLegacyEvidenceFormat) {
+		return nil, receiptinput.UnsupportedDirectory(egressCommand, egressReader)
 	}
 	if buildErr != nil {
-		if errors.Is(buildErr, recorder.ErrLegacyEvidenceFormat) {
-			if refusal := refuse(dir); errors.Is(refusal, receiptinput.ErrUnsupported) {
-				return refusal
-			}
-			// The reader already found v3. A capped walk must not turn that
-			// into the reader's raw error or into a successful report.
-			return receiptinput.UnsupportedDirectory("evidence egress", "the egress report")
-		}
-		return nil
+		return nil, buildErr
 	}
 	reports, ael := filepath.Join(dir, egresswriter.ReportDirName), filepath.Join(dir, aelDirName)
-	// Files placed directly in ael. Its session directories are walked below.
-	// The tree walk gives up past its entry cap without looking at names, so
-	// the full listing is checked on its own.
-	if err := refuse(ael); errors.Is(err, receiptinput.ErrUnsupported) {
-		return err
-	}
-	for _, parent := range []string{dir, reports, ael} {
+	listed := []string{dir, reports, filepath.Join(reports, egresswriter.RecorderDirName), ael}
+	for _, parent := range listed {
 		entries, err := os.ReadDir(parent)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
 		}
 		if err != nil {
-			return fmt.Errorf("check for v3 evidence: %w", err)
+			return nil, fmt.Errorf("check for v3 evidence: %w", err)
 		}
 		if parent == ael {
 			claimed, claimErr := receiptinput.ClaimsDirectory(parent, entries)
-			switch {
-			case claimed:
-				return receiptinput.UnsupportedDirectory("evidence egress", "the egress report")
-			case claimErr != nil && !errors.Is(claimErr, os.ErrNotExist):
-				_, _ = fmt.Fprintf(warnings, "WARNING: couldn't check %q for v3 evidence, which this report leaves out: %v\n", parent, claimErr)
+			if claimed {
+				return nil, receiptinput.UnsupportedDirectory(egressCommand, egressReader)
+			}
+			if claimErr != nil && !errors.Is(claimErr, os.ErrNotExist) {
+				unchecked = append(unchecked, parent)
 			}
 		}
 		for _, entry := range entries {
 			path := filepath.Join(parent, entry.Name())
-			if !entry.IsDir() || path == reports || path == ael {
+			if !entry.IsDir() || slices.Contains(listed, path) {
 				continue
 			}
-			switch err := refuse(path); {
-			case errors.Is(err, receiptinput.ErrUnsupported):
-				return err
-			case errors.Is(err, os.ErrNotExist):
-				// Removed while this command was reading. Nothing remains there.
-			case err != nil:
-				_, _ = fmt.Fprintf(warnings, "WARNING: couldn't check %q for v3 evidence, which this report leaves out: %v\n", path, err)
+			walkErr := receiptinput.RefuseTree(path, egressCommand, egressReader)
+			switch {
+			case errors.Is(walkErr, receiptinput.ErrUnsupported):
+				return nil, walkErr
+			case walkErr != nil && !errors.Is(walkErr, os.ErrNotExist):
+				// A directory removed since the listing holds nothing to check.
+				unchecked = append(unchecked, path)
 			}
 		}
 	}
-	return nil
+	return unchecked, nil
 }
 
 // egressVerdict fails when evidence is absent or doesn't verify against the
@@ -233,6 +227,7 @@ var egressReasonText = map[string]string{
 	egressreport.ReasonVerifyFailed:       "signatures, order or contents didn't verify",
 	egressreport.ReasonRecordsMismatch:    "records don't match the closing report",
 	egressreport.ReasonRecordsReused:      "the same records appear under two runs",
+	egressreport.ReasonUncheckedDirectory: "a subdirectory couldn't be checked for v3 evidence",
 	egressreport.ReasonBadClosingReport:   "the closing report is malformed or duplicated",
 }
 

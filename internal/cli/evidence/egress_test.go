@@ -15,10 +15,13 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/contract/egress"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressreport"
+	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/testreceipt"
 )
@@ -191,20 +194,57 @@ func TestEgressCommandRefusesV3FileInBusySessionIndex(t *testing.T) {
 	}
 }
 
-// A subdirectory too big to check doesn't fail the report, but it is named.
-func TestEgressCommandNamesUncheckedSubdirectory(t *testing.T) {
+// Evidence that couldn't be checked is unavailable, never clean, in both
+// output formats.
+func TestEgressCommandUncheckedSubdirectoryIsUnverified(t *testing.T) {
 	dir := t.TempDir()
-	writeEgressLocks(t, dir, 1)
+	signer := writeClosedEgressRun(t, dir)
+	if out, err := runEgressCommand(t, "--receipt-dir", dir, "--trusted-signer", signer); err != nil || !strings.Contains(out, "NO FINDINGS RECORDED") {
+		t.Fatalf("baseline: err=%v\n%s", err, out)
+	}
 	archive := filepath.Join(dir, "archive")
 	if err := os.Mkdir(archive, 0o750); err != nil {
 		t.Fatal(err)
 	}
 	writeEgressLocks(t, archive, 16*recorder.MaxEvidenceReadDirectoryEntries+1)
 	var out, warnings bytes.Buffer
-	err := runEgress(&out, &warnings, egressOptions{receiptDir: dir, trustedSigners: []string{egressTestSigner(t)}})
-	if err != nil || !strings.Contains(warnings.String(), archive) || !strings.Contains(out.String(), "UNVERIFIED") {
-		t.Fatalf("err=%v warnings=%q", err, warnings.String())
+	err := runEgress(&out, &warnings, egressOptions{receiptDir: dir, trustedSigners: []string{signer}, json: true})
+	var report egressreport.Report
+	if err != nil || !strings.Contains(warnings.String(), archive) || json.Unmarshal(out.Bytes(), &report) != nil ||
+		report.Status != egressreport.StatusUnverified || report.Runs.Reasons[egressreport.ReasonUncheckedDirectory] != 1 {
+		t.Fatalf("err=%v warnings=%q\n%s", err, warnings.String(), out.String())
 	}
+}
+
+// writeClosedEgressRun writes the closing report of a run with no findings and
+// returns a signer flag.
+func writeClosedEgressRun(t *testing.T, dir string) string {
+	t.Helper()
+	reg, err := proxy.HTTPProxyEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	hash, err := egress.RegistryHash(reg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeEgressLocks(t, dir, 1)
+	start := time.Unix(1, 0).UTC()
+	raw, err := json.Marshal(egresswriter.RunReport{
+		RunSession: egresswriter.SessionHTTPProxy + ".run." + strings.Repeat("0", 32), RegistryHash: hash, PolicyHash: strings.Repeat("a", 64),
+		Report: egresswriter.Report{Start: start, End: start.Add(time.Second), Status: egresswriter.StatusCheckedNoFindings},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	reports := filepath.Join(dir, egresswriter.ReportDirName)
+	if err := os.MkdirAll(reports, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(reports, "run-"+egresswriter.ReportFileSuffix), raw, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return egressTestSigner(t)
 }
 
 func TestEgressCommandArguments(t *testing.T) {
@@ -272,7 +312,7 @@ func TestEgressReasonsAreExplained(t *testing.T) {
 		egressreport.ReasonNoClosingReport, egressreport.ReasonNoReason, egressreport.ReasonUntrustedSigner,
 		egressreport.ReasonUnknownChecks, egressreport.ReasonRecordsChanged, egressreport.ReasonRecordsTooLarge,
 		egressreport.ReasonVerifyFailed, egressreport.ReasonRecordsMissing, egressreport.ReasonRecordsMismatch,
-		egressreport.ReasonRecordsReused, egressreport.ReasonBadClosingReport, egressreport.ReasonEvidenceUnreadable,
+		egressreport.ReasonRecordsReused, egressreport.ReasonBadClosingReport, egressreport.ReasonUncheckedDirectory, egressreport.ReasonEvidenceUnreadable,
 	} {
 		if strings.HasPrefix(egressReason(code), "other reason") {
 			t.Errorf("%s has no explanation", code)
