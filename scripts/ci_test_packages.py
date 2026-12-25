@@ -1075,13 +1075,26 @@ def changed_tests(base: str, head: str, tags: str = "") -> list[dict[str, str]]:
     return json.loads(result.stdout)
 
 
-def changed_tests_with_impacted(base: str, head: str, tags: str = "") -> dict:
-    """Return direct changed tests plus bounded intra-package impacted tests."""
+def changed_tests_with_impacted(
+    base: str,
+    head: str,
+    tags: str = "",
+    *,
+    durations_file: Path | None = DURATIONS_FILE,
+    near_ceiling_seconds: float = 180.0,
+) -> dict:
+    """Return direct changed tests plus bounded impacted and near-ceiling consumer tests."""
+    command = [
+        "go", "run", str(ROOT / "scripts/ci_changed_tests.go"),
+        "--base", base, "--head", head, "--tags", tags, "--include-impacted",
+    ]
+    if durations_file is not None:
+        command.extend([
+            "--durations-file", str(durations_file),
+            "--near-ceiling-seconds", f"{near_ceiling_seconds:g}",
+        ])
     result = subprocess.run(
-        [
-            "go", "run", str(ROOT / "scripts/ci_changed_tests.go"),
-            "--base", base, "--head", head, "--tags", tags, "--include-impacted",
-        ],
+        command,
         check=True, capture_output=True, text=True, cwd=ROOT,
     )
     payload = json.loads(result.stdout)
@@ -1399,6 +1412,46 @@ def write_changed_race_summary(
         stream.write("\n".join(lines) + "\n")
 
 
+def _check_race_test_ceilings(
+    lines,
+    *,
+    max_test_seconds: float = 0.0,
+    warn_test_seconds: float = 0.0,
+) -> int:
+    """Check go test -json lines against per-test early-warning and hard ceilings."""
+    if max_test_seconds <= 0 and warn_test_seconds <= 0:
+        return 0
+    if __package__:
+        from .summarize_go_test_json import (
+            OVER_CEILING_STATUS,
+            parse_events,
+            report_tests_nearing_ceiling,
+            report_tests_over_ceiling,
+            tests_nearing_ceiling,
+            tests_over_ceiling,
+        )
+    else:
+        from summarize_go_test_json import (
+            OVER_CEILING_STATUS,
+            parse_events,
+            report_tests_nearing_ceiling,
+            report_tests_over_ceiling,
+            tests_nearing_ceiling,
+            tests_over_ceiling,
+        )
+    results = parse_events(lines)
+    if warn_test_seconds > 0:
+        nearing = tests_nearing_ceiling(results, warn_test_seconds, max_test_seconds)
+        if nearing:
+            report_tests_nearing_ceiling(nearing, warn_test_seconds, max_test_seconds)
+    if max_test_seconds > 0:
+        over = tests_over_ceiling(results, max_test_seconds)
+        if over:
+            report_tests_over_ceiling(over, max_test_seconds)
+            return OVER_CEILING_STATUS
+    return 0
+
+
 def run_impacted_race_tests(
     impacted_selected: dict[str, list[str]],
     truncated: list[dict],
@@ -1409,8 +1462,10 @@ def run_impacted_race_tests(
     summary_path: Path | None = None,
     direct_selected: dict[str, list[str]] | None = None,
     direct_status: str = "none",
+    max_test_seconds: float = 0.0,
+    warn_test_seconds: float = 0.0,
 ) -> int:
-    """Run bounded intra-package impacted tests under -race without altering budget weights."""
+    """Run bounded impacted tests under -race without altering budget weights."""
     if truncated:
         parts = [
             f"{item.get('package', '')} ({item.get('selected', 0)}/{item.get('total_candidates', 0)}, {item.get('reason', '')})"
@@ -1502,6 +1557,14 @@ def run_impacted_race_tests(
             )
             print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
             break
+        ceiling_status = _check_race_test_ceilings(
+            output.splitlines(),
+            max_test_seconds=max_test_seconds,
+            warn_test_seconds=warn_test_seconds,
+        )
+        if ceiling_status != 0:
+            failed.append(package)
+            break
         ran.append((package, len(names), elapsed))
 
     write_changed_race_summary(
@@ -1524,6 +1587,8 @@ def measure_changed_tests(
     impacted: list[dict[str, str]] | None = None,
     truncated: list[dict] | None = None,
     summary_path: Path | None = None,
+    max_test_seconds: float = 0.0,
+    warn_test_seconds: float = 0.0,
 ) -> int:
     if __package__:
         from .ci_test_durations import selection_path, tree_for_package
@@ -1562,6 +1627,8 @@ def measure_changed_tests(
                     clock=clock,
                     summary_path=summary_path,
                     direct_selected={},
+                    max_test_seconds=max_test_seconds,
+                    warn_test_seconds=warn_test_seconds,
                 )
             print(f"No added or changed runnable tests (tags={tags or 'none'}); race measurement is a no-op")
             return 0
@@ -1813,8 +1880,18 @@ def measure_changed_tests(
             budget_status = check_budget(
                 tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
             )
+        head_ceiling_status = _check_race_test_ceilings(
+            json_out.read_text(encoding="utf-8").splitlines(),
+            max_test_seconds=max_test_seconds,
+            warn_test_seconds=warn_test_seconds,
+        )
+        direct_issues: list[str] = []
         if budget_status != 0:
-            direct_status = "over budget"
+            direct_issues.append("over budget")
+        if head_ceiling_status != 0:
+            direct_issues.append("over test ceiling")
+        if direct_issues:
+            direct_status = "; ".join(direct_issues)
         elif skipped:
             direct_status = "partial (deadline)"
         else:
@@ -1829,8 +1906,10 @@ def measure_changed_tests(
                 summary_path=summary_path,
                 direct_selected=selected,
                 direct_status=direct_status,
+                max_test_seconds=max_test_seconds,
+                warn_test_seconds=warn_test_seconds,
             )
-            return max(budget_status, impacted_status)
+            return max(budget_status, head_ceiling_status, impacted_status)
         if impacted is not None or summary_path is not None:
             write_changed_race_summary(
                 summary_path,
@@ -1842,7 +1921,7 @@ def measure_changed_tests(
                 impacted_incomplete=[],
                 truncated=[],
             )
-        return budget_status
+        return max(budget_status, head_ceiling_status)
 
 
 def main() -> int:
@@ -1892,25 +1971,54 @@ def main() -> int:
                         help="override weights with partial changed-test race JSON streams")
     parser.add_argument("--changed-tests-base", help="base revision for AST test selection")
     parser.add_argument("--changed-tests-head", default="HEAD", help="head revision for AST test selection")
-    parser.add_argument("--include-impacted", action="store_true", help="also select and race-check bounded intra-package impacted tests")
+    parser.add_argument("--include-impacted", action="store_true", help="also select and race-check bounded impacted and near-ceiling consumer tests")
     parser.add_argument("--measure-changed-tests", action="store_true", help="race-test the changed selection and check budget")
+    parser.add_argument(
+        "--max-test-seconds",
+        type=float,
+        default=0.0,
+        help="fail --measure-changed-tests when any executed top-level test exceeds this many seconds (0 disables)",
+    )
+    parser.add_argument(
+        "--warn-test-seconds",
+        type=float,
+        default=0.0,
+        help="warn during --measure-changed-tests when any executed top-level test exceeds this many seconds (0 disables)",
+    )
     parser.add_argument("--json-out", type=Path, default=Path("changed-tests.json"), help="changed-test race JSON output")
     args = parser.parse_args()
+
+    if args.max_test_seconds < 0 or not math.isfinite(args.max_test_seconds):
+        parser.error("--max-test-seconds must be a finite number of seconds, 0 or more")
+    if args.warn_test_seconds < 0 or not math.isfinite(args.warn_test_seconds):
+        parser.error("--warn-test-seconds must be a finite number of seconds, 0 or more")
 
     try:
         if args.changed_tests_base:
             if args.include_impacted:
-                payload = changed_tests_with_impacted(args.changed_tests_base, args.changed_tests_head, args.tags)
+                near_ceiling = args.warn_test_seconds if args.warn_test_seconds > 0 else 180.0
+                payload = changed_tests_with_impacted(
+                    args.changed_tests_base,
+                    args.changed_tests_head,
+                    args.tags,
+                    near_ceiling_seconds=near_ceiling,
+                )
                 if args.measure_changed_tests:
                     return measure_changed_tests(
                         payload["direct"], args.tags, args.json_out, args.changed_tests_base,
                         impacted=payload["impacted"], truncated=payload["truncated"],
+                        max_test_seconds=args.max_test_seconds,
+                        warn_test_seconds=args.warn_test_seconds,
                     )
                 print(json.dumps(payload, indent=2))
                 return 0
             tests = changed_tests(args.changed_tests_base, args.changed_tests_head, args.tags)
             if args.measure_changed_tests:
-                return measure_changed_tests(tests, args.tags, args.json_out, args.changed_tests_base)
+                return measure_changed_tests(
+                    tests, args.tags, args.json_out, args.changed_tests_base,
+                    max_test_seconds=args.max_test_seconds,
+                    warn_test_seconds=args.warn_test_seconds,
+                )
             print(json.dumps(tests, indent=2))
             return 0
         if args.measure_changed_tests:

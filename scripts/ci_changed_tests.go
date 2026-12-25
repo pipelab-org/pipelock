@@ -21,21 +21,24 @@ import (
 	"go/parser"
 	"go/token"
 	"io"
+	"math"
 	"os"
 	"os/exec"
 	"path"
 	"sort"
+	"strconv"
 	"strings"
 	"unicode"
 	"unicode/utf8"
 )
 
 const (
-	reasonTestMain  = "testmain_impact"
-	reasonInit      = "init_impact"
-	reasonHelper    = "helper_impact"
-	reasonImpl      = "impl_impact"
-	reasonCompanion = "companion_impact"
+	reasonTestMain    = "testmain_impact"
+	reasonInit        = "init_impact"
+	reasonHelper      = "helper_impact"
+	reasonImpl        = "impl_impact"
+	reasonCompanion   = "companion_impact"
+	reasonNearCeiling = "near_ceiling_consumer"
 )
 
 type test struct {
@@ -77,9 +80,13 @@ type impactedResult struct {
 }
 
 type impactLimits struct {
-	maxPerPackage int
-	maxPackages   int
-	maxTotal      int
+	maxPerPackage            int
+	maxPackages              int
+	maxTotal                 int
+	durationsFile            string
+	nearCeilingSeconds       float64
+	maxNearCeilingPerPackage int
+	maxNearCeilingTotal      int
 }
 
 type declRecord struct {
@@ -465,9 +472,287 @@ func reasonPriority(reason string) int {
 		return 3
 	case reasonCompanion:
 		return 4
-	default:
+	case reasonNearCeiling:
 		return 5
+	default:
+		return 6
 	}
+}
+
+type heavyTreeSpec struct {
+	root  string
+	scope string
+}
+
+// Mirror HEAVY_TREES and TREE_SCOPE in scripts/ci_test_packages.py.
+var heavyTrees = map[string]heavyTreeSpec{
+	"proxy":   {root: "internal/proxy", scope: "tree"},
+	"scanner": {root: "internal/scanner", scope: "tree"},
+	"mcp":     {root: "internal/mcp", scope: "root"},
+	"mcpsub":  {root: "internal/mcp", scope: "descendants"},
+	"runtime": {root: "internal/cli/runtime", scope: "tree"},
+}
+
+func fileInHeavyTree(file string, spec heavyTreeSpec) bool {
+	dir := path.Dir(file)
+	switch spec.scope {
+	case "root":
+		return dir == spec.root
+	case "descendants":
+		return strings.HasPrefix(dir, spec.root+"/")
+	default:
+		return dir == spec.root || strings.HasPrefix(dir, spec.root+"/")
+	}
+}
+
+func dirHasImplChange(baseSnap, headSnap *dirSnapshot) bool {
+	for key, srcs := range headSnap.initSrcs {
+		if !strings.HasPrefix(key, "impl|") {
+			continue
+		}
+		if !slicesEqual(baseSnap.initSrcs[key], srcs) {
+			return true
+		}
+	}
+	for key := range baseSnap.initSrcs {
+		if !strings.HasPrefix(key, "impl|") {
+			continue
+		}
+		if _, ok := headSnap.initSrcs[key]; !ok {
+			return true
+		}
+	}
+	for key, headRec := range headSnap.decls {
+		if !strings.HasPrefix(key, "impl|") {
+			continue
+		}
+		if baseRec, ok := baseSnap.decls[key]; !ok || baseRec.source != headRec.source {
+			return true
+		}
+	}
+	for key := range baseSnap.decls {
+		if !strings.HasPrefix(key, "impl|") {
+			continue
+		}
+		if _, ok := headSnap.decls[key]; !ok {
+			return true
+		}
+	}
+	return false
+}
+
+func modulePathAtRef(ref string) (string, error) {
+	raw, err := git("show", ref+":go.mod")
+	if err != nil {
+		return "", err
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		if idx := strings.Index(line, "//"); idx >= 0 {
+			line = line[:idx]
+		}
+		fields := strings.Fields(line)
+		if len(fields) >= 2 && fields[0] == "module" {
+			return strings.Trim(fields[1], `"`), nil
+		}
+	}
+	return "", fmt.Errorf("go.mod at %s has no module directive", ref)
+}
+
+func loadNearCeilingWeights(durationsFile string, threshold float64) (map[string]map[string]float64, error) {
+	raw, err := os.ReadFile(durationsFile)
+	if err != nil {
+		return nil, fmt.Errorf("read durations file %s: %w", durationsFile, err)
+	}
+	var payload struct {
+		Trees map[string]map[string]float64 `json:"trees"`
+	}
+	if err := json.Unmarshal(raw, &payload); err != nil {
+		return nil, fmt.Errorf("parse durations file %s: %w", durationsFile, err)
+	}
+	near := make(map[string]map[string]float64)
+	for tree, tests := range payload.Trees {
+		for name, seconds := range tests {
+			if math.IsNaN(seconds) || math.IsInf(seconds, 0) || seconds < 0 {
+				return nil, fmt.Errorf("durations file %s: invalid weight for %s.%s: %v", durationsFile, tree, name, seconds)
+			}
+			if seconds >= threshold {
+				if near[tree] == nil {
+					near[tree] = make(map[string]float64)
+				}
+				near[tree][name] = seconds
+			}
+		}
+	}
+	return near, nil
+}
+
+type nearCeilingCandidate struct {
+	test    impactedTest
+	seconds float64
+}
+
+func selectNearCeilingConsumers(
+	head string,
+	headTree []string,
+	isNested func(string) bool,
+	changedImplDirs map[string]bool,
+	result *impactedResult,
+	limits impactLimits,
+) error {
+	if limits.durationsFile == "" || len(changedImplDirs) == 0 {
+		return nil
+	}
+	nearByTree, err := loadNearCeilingWeights(limits.durationsFile, limits.nearCeilingSeconds)
+	if err != nil {
+		return err
+	}
+	if len(nearByTree) == 0 {
+		return nil
+	}
+	modPath, err := modulePathAtRef(head)
+	if err != nil {
+		return err
+	}
+	changedImports := make(map[string]bool, len(changedImplDirs))
+	for dir := range changedImplDirs {
+		if dir == "." {
+			changedImports[modPath] = true
+		} else {
+			changedImports[modPath+"/"+dir] = true
+		}
+	}
+
+	alreadySelected := make(map[string]bool, len(result.Direct)+len(result.Impacted))
+	for _, t := range result.Direct {
+		alreadySelected[t.Package+"|"+t.Name] = true
+	}
+	for _, t := range result.Impacted {
+		alreadySelected[t.Package+"|"+t.Name] = true
+	}
+
+	candidatesByKey := make(map[string]nearCeilingCandidate)
+	treeNames := sortedMapKeys(nearByTree)
+	for _, tree := range treeNames {
+		spec, ok := heavyTrees[tree]
+		if !ok {
+			continue
+		}
+		targets := nearByTree[tree]
+		for _, file := range headTree {
+			if !testSource(file) || isNested(file) || !fileInHeavyTree(file, spec) {
+				continue
+			}
+			source, err := git("show", head+":"+file)
+			if err != nil {
+				return err
+			}
+			ok, err := builds(file, source)
+			if err != nil {
+				return fmt.Errorf("build constraints %s:%s: %w", head, file, err)
+			}
+			if !ok {
+				continue
+			}
+			fset := token.NewFileSet()
+			parsed, err := parser.ParseFile(fset, file, source, 0)
+			if err != nil {
+				return fmt.Errorf("parse %s:%s: %w", head, file, err)
+			}
+			dir := path.Dir(file)
+			selfImport := modPath
+			if dir != "." {
+				selfImport = modPath + "/" + dir
+			}
+			importsChanged := false
+			for _, imp := range parsed.Imports {
+				impPath, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					continue
+				}
+				if impPath != selfImport && changedImports[impPath] {
+					importsChanged = true
+					break
+				}
+			}
+			if !importsChanged {
+				continue
+			}
+			pkgPath := "./" + dir
+			for _, decl := range parsed.Decls {
+				fn, ok := decl.(*ast.FuncDecl)
+				if !ok || !isTest(fn) || !isValidTestName(fn.Name.Name) {
+					continue
+				}
+				sec, ok := targets[fn.Name.Name]
+				if !ok {
+					continue
+				}
+				key := pkgPath + "|" + fn.Name.Name
+				if alreadySelected[key] {
+					continue
+				}
+				cand := nearCeilingCandidate{
+					test: impactedTest{
+						File:     file,
+						Package:  pkgPath,
+						Name:     fn.Name.Name,
+						New:      false,
+						Reason:   reasonNearCeiling,
+						priority: reasonPriority(reasonNearCeiling),
+					},
+					seconds: sec,
+				}
+				if prev, exists := candidatesByKey[key]; !exists || cand.seconds > prev.seconds || (cand.seconds == prev.seconds && cand.test.File < prev.test.File) {
+					candidatesByKey[key] = cand
+				}
+			}
+		}
+	}
+
+	if len(candidatesByKey) == 0 {
+		return nil
+	}
+	all := make([]nearCeilingCandidate, 0, len(candidatesByKey))
+	for _, cand := range candidatesByKey {
+		all = append(all, cand)
+	}
+	sort.Slice(all, func(i, j int) bool {
+		if all[i].seconds != all[j].seconds {
+			return all[i].seconds > all[j].seconds
+		}
+		if all[i].test.Package != all[j].test.Package {
+			return all[i].test.Package < all[j].test.Package
+		}
+		if all[i].test.File != all[j].test.File {
+			return all[i].test.File < all[j].test.File
+		}
+		return all[i].test.Name < all[j].test.Name
+	})
+
+	pkgTotal := make(map[string]int)
+	pkgSelected := make(map[string]int)
+	totalSelected := 0
+	for _, cand := range all {
+		pkg := cand.test.Package
+		pkgTotal[pkg]++
+		if totalSelected >= limits.maxNearCeilingTotal || pkgSelected[pkg] >= limits.maxNearCeilingPerPackage {
+			continue
+		}
+		result.Impacted = append(result.Impacted, cand.test)
+		pkgSelected[pkg]++
+		totalSelected++
+	}
+	for _, pkg := range sortedMapKeys(pkgTotal) {
+		if pkgSelected[pkg] < pkgTotal[pkg] {
+			result.Truncated = append(result.Truncated, truncation{
+				Package:         pkg,
+				Reason:          "near_ceiling_cap",
+				TotalCandidates: pkgTotal[pkg],
+				Selected:        pkgSelected[pkg],
+			})
+		}
+	}
+	return nil
 }
 
 var platformSuffixes = []string{
@@ -607,6 +892,7 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 
 	// Candidates grouped by package path ("./...").
 	candidatesByPkg := make(map[string][]impactedTest)
+	changedImplDirs := make(map[string]bool)
 
 	for _, d := range sortedDirs {
 		baseSnap, err := snapshotDir(base, baseFilesByDir[d])
@@ -616,6 +902,9 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		headSnap, err := snapshotDir(head, headFilesByDir[d])
 		if err != nil {
 			return nil, err
+		}
+		if includeImpacted && dirHasImplChange(baseSnap, headSnap) {
+			changedImplDirs[d] = true
 		}
 
 		declared := make(map[string]bool, len(baseSnap.tests))
@@ -974,6 +1263,10 @@ func selectWithImpacted(base, head string, includeImpacted bool, limits impactLi
 		})
 	}
 
+	if err := selectNearCeilingConsumers(head, headTree, isNestedEither, changedImplDirs, result, limits); err != nil {
+		return nil, err
+	}
+
 	return result, nil
 }
 
@@ -986,6 +1279,10 @@ func main() {
 	maxPerPackage := flag.Int("max-impacted-per-package", 20, "maximum impacted tests per package")
 	maxPackages := flag.Int("max-impacted-packages", 10, "maximum impacted packages")
 	maxTotal := flag.Int("max-impacted-total", 80, "maximum total impacted tests")
+	durationsFile := flag.String("durations-file", "", "checked-in ci_test_durations.json for near-ceiling downstream consumer selection")
+	nearCeilingSeconds := flag.Float64("near-ceiling-seconds", 180.0, "minimum recorded seconds for near-ceiling downstream consumer selection")
+	maxNearCeilingPerPackage := flag.Int("max-near-ceiling-per-package", 1, "maximum near-ceiling downstream tests per consumer package")
+	maxNearCeilingTotal := flag.Int("max-near-ceiling-total", 2, "maximum near-ceiling downstream tests total")
 	flag.Parse()
 	if !*noRace {
 		buildCtx.BuildTags = []string{"race"}
@@ -1003,10 +1300,24 @@ func main() {
 		fmt.Fprintln(os.Stderr, "--max-impacted-* limits must be >= 1")
 		os.Exit(2)
 	}
+	if *includeImpacted && *durationsFile != "" {
+		if math.IsNaN(*nearCeilingSeconds) || math.IsInf(*nearCeilingSeconds, 0) || *nearCeilingSeconds <= 0 {
+			fmt.Fprintln(os.Stderr, "--near-ceiling-seconds must be a positive finite number")
+			os.Exit(2)
+		}
+		if *maxNearCeilingPerPackage < 1 || *maxNearCeilingTotal < 1 {
+			fmt.Fprintln(os.Stderr, "--max-near-ceiling-* limits must be >= 1")
+			os.Exit(2)
+		}
+	}
 	limits := impactLimits{
-		maxPerPackage: *maxPerPackage,
-		maxPackages:   *maxPackages,
-		maxTotal:      *maxTotal,
+		maxPerPackage:            *maxPerPackage,
+		maxPackages:              *maxPackages,
+		maxTotal:                 *maxTotal,
+		durationsFile:            *durationsFile,
+		nearCeilingSeconds:       *nearCeilingSeconds,
+		maxNearCeilingPerPackage: *maxNearCeilingPerPackage,
+		maxNearCeilingTotal:      *maxNearCeilingTotal,
 	}
 	res, err := selectWithImpacted(*base, *head, *includeImpacted, limits)
 	if err == nil {

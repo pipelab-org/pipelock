@@ -547,6 +547,53 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
                 with mock.patch.object(sys, "stderr", io.StringIO()):
                     self._run_main(["--max-test-seconds", bad], self._ceiling_stream(1.0))
 
+    def test_warn_test_seconds_emits_warning_without_failing(self):
+        status, out = self._run_main(
+            ["--max-test-seconds", "300", "--warn-test-seconds", "180"],
+            self._ceiling_stream(208.04),
+        )
+        self.assertEqual(status, 0)
+        self.assertIn(
+            "::warning title=Test nearing its time ceiling::example.com/pkg TestSlow took 3m28.0s, "
+            "over the 3m00.0s early warning (5m00.0s hard ceiling)",
+            out,
+        )
+        self.assertNotIn("::error title=Test over its time ceiling::", out)
+        self.assertNotIn("TestFast took", out)
+
+    def test_warn_test_seconds_ignores_subtests_and_does_not_duplicate_over_ceiling(self):
+        # Subtests over warn_limit do not warn; a test over max_limit emits only
+        # the ceiling error, while a second test between warn and max still warns.
+        stream = "\n".join(
+            json.dumps(event)
+            for event in (
+                {"Action": "run", "Package": "example.com/pkg", "Test": "TestOver"},
+                {"Action": "pass", "Package": "example.com/pkg", "Test": "TestOver", "Elapsed": 327.3},
+                {"Action": "run", "Package": "example.com/pkg", "Test": "TestNear"},
+                {"Action": "pass", "Package": "example.com/pkg", "Test": "TestNear", "Elapsed": 210.0},
+                {"Action": "run", "Package": "example.com/pkg", "Test": "TestFast"},
+                {"Action": "pass", "Package": "example.com/pkg", "Test": "TestFast/sub", "Elapsed": 250.0},
+                {"Action": "pass", "Package": "example.com/pkg", "Test": "TestFast", "Elapsed": 180.0},
+                {"Action": "pass", "Package": "example.com/pkg", "Elapsed": 540.0},
+            )
+        ) + "\n"
+        status, out = self._run_main(
+            ["--max-test-seconds", "300", "--warn-test-seconds", "180"],
+            stream,
+        )
+        self.assertEqual(status, summarize_go_test_json.OVER_CEILING_STATUS)
+        self.assertIn("::error title=Test over its time ceiling::example.com/pkg TestOver", out)
+        self.assertNotIn("::warning title=Test nearing its time ceiling::example.com/pkg TestOver", out)
+        self.assertIn("::warning title=Test nearing its time ceiling::example.com/pkg TestNear", out)
+        self.assertNotIn("TestFast/sub took", out)
+        self.assertNotIn("TestFast took", out)
+
+    def test_warn_test_seconds_rejects_negative_and_non_finite_values(self):
+        for bad in ("-1", "nan", "inf"):
+            with self.subTest(value=bad), self.assertRaises(SystemExit):
+                with mock.patch.object(sys, "stderr", io.StringIO()):
+                    self._run_main(["--warn-test-seconds", bad], self._ceiling_stream(1.0))
+
     def test_main_allows_failed_packages_when_requested(self):
         lines = json.dumps(
             {"Action": "fail", "Package": "example.com/pkg", "Elapsed": 1}
