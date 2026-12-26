@@ -47,11 +47,8 @@ func (w *mcpListenerDenialWriter) explainInputRefusal(log io.Writer) {
 	// Only the catalog's fixed reason belongs here. Dynamic patterns,
 	// arguments, policy text and session keys stay out of this line.
 	spec, _ := denialSpec(d.audit.kind)
-	reason := firstNonEmpty(spec.reason, string(spec.kind))
-	if (spec.kind == "adaptive" || spec.kind == "adaptive_clean") && !actions.upgraded() {
-		reason = unknownInputAction
-	}
-	if actions.askFallback {
+	reason := actions.reason(spec)
+	if actions.askFallback && d == w.inputRefusal {
 		reason += " (ask is unsupported for input scanning)"
 	}
 	_, _ = fmt.Fprintf(log, "pipelock: MCP input refused request_id=%s original=%s adaptive=%s baseline=%s terminal=%s inputs=%s reason=%q\n",
@@ -59,6 +56,31 @@ func (w *mcpListenerDenialWriter) explainInputRefusal(log io.Writer) {
 }
 
 const unknownInputAction = "unknown"
+
+func (a mcpInputActions) reason(spec mcpDenialSpec) string {
+	switch spec.kind {
+	case "adaptive", "adaptive_clean":
+		if !a.upgraded() {
+			return unknownInputAction
+		}
+	case "policy", "input_dlp", "input_injection", "address":
+		// The audit label can name a content or tool rule that contributed
+		// only a warning in audit mode. Keep the label without crediting
+		// that rule with a block it didn't impose.
+		if a.upgraded() {
+			upgrade, _ := denialSpec("adaptive")
+			return upgrade.reason
+		}
+		action := a.content
+		if spec.kind == "policy" {
+			action = a.policy
+		}
+		if action == config.ActionWarn {
+			return unknownInputAction
+		}
+	}
+	return firstNonEmpty(spec.reason, string(spec.kind))
+}
 
 // inputs lists the actions that went into the strictest-action comparison,
 // including ties. No finding text, rule name or tool identifier is needed.

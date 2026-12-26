@@ -110,13 +110,17 @@ does not contact the proxy and does not mutate the log. The text and JSON report
 
 ### Why the MCP HTTP listener refused a request
 
-With blocked audit logging enabled, look for `MCP input refused` on the listener's standard error. Match its `request_id` to the blocked audit event. A client can reuse a JSON-RPC ID, so that ID can't identify the request.
+With blocked audit logging enabled, look for `MCP input refused` on the listener's standard error for recorded POST input refusals. Match its `request_id` to the blocked audit event. A client can reuse a JSON-RPC ID, so that ID can't identify the request.
 
 For example, `original=warn adaptive=warn->block baseline=none terminal=adaptive_enforcement inputs=policy:warn` means tool policy supplied a warning and adaptive enforcement raised it to a block. An existing block can show `original=block adaptive=unchanged` at the same session level.
 
-`inputs` lists the actions from content checks, tool policy, session binding and tool sequences that went into `original`. A `clean` original means none contributed an action. `not_checked` means the adaptive comparison didn't run. `baseline` shows any separate behavioral baseline action. Read `terminal` and `reason` for the actual refusal, since another check can still stop the request.
+`inputs` lists the actions from content checks, tool policy, session binding and tool sequences that went into `original`. A `clean` original means none contributed an action. `not_checked` means the adaptive comparison didn't run. `baseline` shows any separate behavioral baseline action.
+
+`terminal` matches the blocked audit event. In audit mode that event can still name a content check or tool policy when the rule contributed only a warning. Read `adaptive` and `reason` to see whether that warning became a block.
 
 An early refusal can leave the original action `unknown`. If the ID is `unknown`, don't associate the line with another event. The listener doesn't save this comparison in the audit event or signed receipt. `explain event` can't reconstruct it from a later session score.
+
+A receipt error alone doesn't tell you whether the request reached the upstream service. The listener can encounter an error while preparing a reply after the service has already received the request.
 
 ### Requests with several events
 

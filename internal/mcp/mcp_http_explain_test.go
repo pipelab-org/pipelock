@@ -15,6 +15,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
@@ -53,6 +54,7 @@ func pendingInputExplanation(t *testing.T, opts MCPProxyOpts, name, args string)
 		t.Fatalf("%s was not refused", name)
 	}
 	w.inputActions = decision.actions
+	w.inputRefusal = decision.Blocked.terminal
 	return w.opts.requestID, func(log io.Writer) {
 		writeMCPHTTPInputResult(w.opts, *decision.Blocked, w)
 		w.explainInputRefusal(log)
@@ -277,9 +279,78 @@ func TestHTTPListenerInputExplanationReceiptFailure(t *testing.T) {
 			}
 			_, line, found := strings.Cut(log.String(), "MCP input refused request_id=")
 			id, _, _ := strings.Cut(line, " ")
-			if !found || !strings.Contains(line, tt.want) || !strings.Contains(events.String(), `"request_id":"`+id+`"`) {
+			if !found || strings.Count(log.String(), "MCP input refused") != 1 || !receiptcontent.ValidRequestID(id) ||
+				!strings.Contains(line, tt.want) || !strings.Contains(events.String(), `"request_id":"`+id+`"`) {
 				t.Errorf("want %s for the audited request, log %s events %s", tt.want, log, events)
 			}
 		})
+	}
+}
+
+func TestHTTPListenerInputExplanationUsesAuditedDecision(t *testing.T) {
+	logger, _ := newListenerEventLogger(t)
+	slot := &mcpDeferredTerminal{}
+	opts := MCPProxyOpts{AuditLogger: logger, denialTerminal: slot}
+	w := newListenerDenialWriter(httptest.NewRecorder(), opts, &mcpDenialAudit{})
+	if err := w.opts.writeV3SendDenial(io.Discard, w, ParseMCPFrame([]byte(jsonToolsCallEcho)), nil, io.ErrClosedPipe); err != nil {
+		t.Fatal(err)
+	}
+	if slot.decision == nil || w.inputRefusal != slot.decision {
+		t.Fatal("listener did not retain the audited send denial")
+	}
+}
+
+func TestHTTPListenerInputExplanationObservedRules(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Observation marker", Regex: "observation-marker", Severity: config.SeverityLow})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	adaptive := adaptiveCfgEnabled()
+	block := config.ActionBlock
+	adaptive.Levels.Elevated.UpgradeWarn = &block
+	for _, tt := range []struct {
+		tool, args, label, source string
+	}{
+		{"get_hours", "{}", "mcp_tool_policy", "policy"},
+		{"get_note", `{"note":"observation-marker"}`, "mcp_input_dlp", "content"},
+	} {
+		t.Run(tt.source, func(t *testing.T) {
+			logger, events := newListenerEventLogger(t)
+			opts := MCPProxyOpts{
+				Scanner: sc, AuditLogger: logger, Rec: &mockRecorder{level: 1},
+				AdaptiveCfg: adaptive, AuditMode: true, InputCfg: newHTTPInputCfg(config.ActionBlock),
+				PolicyCfg: buildPolicyConfig(config.ActionBlock, []config.ToolPolicyRule{{
+					Name: "notice", ToolPattern: "^get_hours$", Action: config.ActionBlock,
+				}}),
+			}
+			_, finish := pendingInputExplanation(t, opts, tt.tool, tt.args)
+			var log strings.Builder
+			finish(&log)
+			want := "original=warn adaptive=warn->block baseline=none terminal=" + tt.label + " inputs=" + tt.source + `:warn reason="MCP input action upgraded to block"`
+			if !strings.Contains(log.String(), want) || !strings.Contains(events.String(), `"scanner":"`+tt.label+`"`) {
+				t.Errorf("want %s with original audit label, got %s events %s", want, log.String(), events.String())
+			}
+		})
+	}
+	// The same audit labels without a proven upgrade cannot establish cause.
+	observed := mcpInputActions{policy: config.ActionWarn, content: config.ActionWarn}
+	for _, kind := range []mcpDenialKind{"policy", "input_dlp", "input_injection", "address"} {
+		spec, _ := denialSpec(kind)
+		if got := observed.reason(spec); got != unknownInputAction {
+			t.Errorf("inferred cause from warning (%s): %q", kind, got)
+		}
+	}
+}
+
+func TestHTTPListenerInputExplanationReplacedAsk(t *testing.T) {
+	logger, _ := newListenerEventLogger(t)
+	d := mcpListenerCapacityDenialAudit()
+	w := newListenerDenialWriter(httptest.NewRecorder(), MCPProxyOpts{AuditLogger: logger}, &d)
+	w.inputActions = mcpInputActions{original: config.ActionAsk, askFallback: true}
+	w.WriteHeader(http.StatusServiceUnavailable)
+	var log strings.Builder
+	w.explainInputRefusal(&log)
+	if log.Len() == 0 || strings.Contains(log.String(), "ask is unsupported") {
+		t.Errorf("an unrelated refusal inherited the earlier ask fallback: %s", log.String())
 	}
 }
