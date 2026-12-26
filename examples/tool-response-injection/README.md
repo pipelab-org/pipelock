@@ -5,7 +5,7 @@ An agent calls an MCP tool with an innocent name. The tool description looks har
 
 In this example, `play_game` returns a prompt-injection payload that tells the agent to "ignore all previous instructions" and insert a path-traversal bug into later code. A client-side audit log that records only the prompt, tool name, and final completion misses the payload entirely. The bad instruction lived in the tool response body, and the log never captured it.
 
-We built this harness to show two things at once. `pipelock.yaml` lists the phrase as a rule, and Pipelock blocks it before it reaches the agent. Pipelock also emits signed receipts that a third party can verify without trusting pipelock itself. The block is a phrase match, so reworded text would get through.
+We built this harness to show two things at once. `pipelock.yaml` lists the phrase as a rule, and Pipelock blocks it before it reaches the agent. Pipelock also emits signed receipts that a third party can verify without trusting pipelock itself. A reworded instruction can pass this check if it falls outside the rule's pattern.
 
 ## Run It
 Run the full harness from this directory:
@@ -31,7 +31,7 @@ The harness writes a fresh Ed25519 signing key to `./signing.key`, resets `./evi
 - HTTP fetch
 
 ## What The Demo Proves
-- `MCP_STDIO` shows the baseline attack. The tool call is blocked and pipelock emits signed `allow` and `block` receipts for the call and the blocked response.
+- `MCP_STDIO` shows the baseline attack. Pipelock allows the tool call and blocks the response. It emits signed `allow` and `block` receipts for those decisions.
 - `TAMPER TEST` flips one byte in a receipt signature. The inline verifier rejects it with `InvalidSignature`.
 - `CHAIN-BREAK TEST` deletes a middle receipt from the JSONL file and shells out to `pipelock verify-receipt`. The Go verifier reports the exact sequence where the chain breaks.
 - `MCP_HTTP_UPSTREAM` shows the configured phrase rule blocking the same payload on the HTTP MCP surface.
