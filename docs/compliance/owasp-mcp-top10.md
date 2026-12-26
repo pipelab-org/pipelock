@@ -58,14 +58,15 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Session binding:** `mcp_session_binding` pins the tool inventory (names + schemas) at session start. If tools are added mid-session (scope expansion), the change is detected and flagged.
+- **Session binding:** `mcp_session_binding` checks tool names against the session's recorded list. It warns by default. In enforcement mode, `unknown_tool_action: block` refuses unlisted names once the session has a recorded list. Before a list is recorded, or when a request has no retained client state, `no_baseline_action` governs named calls. See [MCP Session Binding](../configuration.md#mcp-session-binding).
+- **Tool change detection:** `mcp_tool_scanning` with `detect_drift: true` hashes each full tool definition (name, description, input schema, and other fields outside Pipelock's own provenance `_meta` entry) to detect changes after initial registration while scanning `tools/list` responses. With `new_tool_admission: withhold`, names first seen after the initial inventory closes stay out of the drift baseline. The [initial inventory can span pages](../configuration.md#new-tool-admission).
 - **Tool policy rules:** `mcp_tool_policy` enforces pre-execution allow/deny rules on tool calls. Rules constrain which tools an agent can invoke and with what arguments, regardless of what the MCP server offers.
 - **Adaptive enforcement:** enforced findings raise a per-session risk score, and an escalated session can upgrade later warnings to blocks. Warnings on their own don't escalate a session.
 - **Per-agent budgets:** rate limiting and data budgets constrain how much each agent identity can do per time window.
 
-**Configuration:** `mcp_session_binding`, `mcp_tool_policy`, `adaptive_enforcement`
+**Configuration:** `mcp_session_binding`, `mcp_tool_scanning`, `mcp_tool_policy`, `adaptive_enforcement`
 
-**Gap:** Pipelock detects scope expansion at runtime but doesn't manage server-side permission grants. Reducing over-provisioned OAuth scopes or capability declarations is a governance task outside the proxy layer.
+**Gap:** These checks cover tool names and definitions visible to the proxy. Review server-side permission grants, including OAuth scopes, separately.
 
 ---
 
