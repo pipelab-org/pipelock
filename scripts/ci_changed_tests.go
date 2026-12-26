@@ -388,11 +388,35 @@ func collectImportPkgRefs(fn *ast.FuncDecl, fileDecls map[string]bool) map[strin
 				if s.Init != nil {
 					walk(s.Init)
 				}
-				if s.Assign != nil {
+				var guardIdent *ast.Ident
+				if assign, ok := s.Assign.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
+					for _, expr := range assign.Rhs {
+						walk(expr)
+					}
+					if len(assign.Lhs) == 1 {
+						if id, ok := assign.Lhs[0].(*ast.Ident); ok {
+							guardIdent = id
+						}
+					}
+				} else if s.Assign != nil {
 					walk(s.Assign)
 				}
 				if s.Body != nil {
-					walk(s.Body)
+					for _, stmt := range s.Body.List {
+						if cc, ok := stmt.(*ast.CaseClause); ok {
+							for _, expr := range cc.List {
+								walk(expr)
+							}
+							push()
+							declare(guardIdent)
+							for _, bodyStmt := range cc.Body {
+								walk(bodyStmt)
+							}
+							pop()
+						} else {
+							walk(stmt)
+						}
+					}
 				}
 				pop()
 				return false
@@ -508,6 +532,101 @@ func recvTypeName(fn *ast.FuncDecl) string {
 	return ""
 }
 
+type resolvedPkgName struct {
+	name string
+	ok   bool
+}
+
+var (
+	modulePathCache       = make(map[string]string)
+	defaultImportPkgCache = make(map[string]resolvedPkgName)
+)
+
+func cachedModulePath(ref string) string {
+	if modPath, ok := modulePathCache[ref]; ok {
+		return modPath
+	}
+	modPath, err := modulePathAtRef(ref)
+	if err != nil {
+		modPath = ""
+	}
+	modulePathCache[ref] = modPath
+	return modPath
+}
+
+// resolveDefaultImportName resolves the Go package identifier for a default
+// (unaliased) import at ref. In-repo imports are resolved by reading the
+// declared package clause of the built non-test Go files at ref; standard
+// library imports resolve to their path basename; external module imports are
+// marked unresolved because their declared package name can differ from their
+// import path basename.
+func resolveDefaultImportName(ref, impPath string) (string, bool) {
+	cacheKey := ref + "|" + impPath
+	if cached, ok := defaultImportPkgCache[cacheKey]; ok {
+		return cached.name, cached.ok
+	}
+	modPath := cachedModulePath(ref)
+	if modPath != "" && (impPath == modPath || strings.HasPrefix(impPath, modPath+"/")) {
+		var args []string
+		if impPath == modPath {
+			args = []string{"ls-tree", "-z", ref}
+		} else {
+			dir := strings.TrimPrefix(impPath, modPath+"/")
+			args = []string{"ls-tree", "-z", ref, dir + "/"}
+		}
+		if raw, err := git(args...); err == nil {
+			var goFiles []string
+			for _, entry := range strings.Split(string(raw), "\x00") {
+				if entry == "" {
+					continue
+				}
+				meta, filePath, ok := strings.Cut(entry, "\t")
+				if !ok {
+					continue
+				}
+				fields := strings.Fields(meta)
+				if len(fields) < 2 || fields[1] != "blob" {
+					continue
+				}
+				if strings.HasSuffix(filePath, ".go") && !strings.HasSuffix(filePath, "_test.go") {
+					goFiles = append(goFiles, filePath)
+				}
+			}
+			sort.Strings(goFiles)
+			for _, filePath := range goFiles {
+				source, err := git("show", ref+":"+filePath)
+				if err != nil {
+					continue
+				}
+				ok, err := builds(filePath, source)
+				if err != nil || !ok {
+					continue
+				}
+				fset := token.NewFileSet()
+				parsed, err := parser.ParseFile(fset, filePath, source, parser.PackageClauseOnly)
+				if err == nil && parsed.Name != nil && parsed.Name.Name != "" {
+					res := resolvedPkgName{name: parsed.Name.Name, ok: true}
+					defaultImportPkgCache[cacheKey] = res
+					return res.name, res.ok
+				}
+			}
+		}
+		defaultImportPkgCache[cacheKey] = resolvedPkgName{}
+		return "", false
+	}
+	firstSeg := impPath
+	if idx := strings.IndexByte(impPath, '/'); idx >= 0 {
+		firstSeg = impPath[:idx]
+	}
+	if !strings.Contains(firstSeg, ".") {
+		res := resolvedPkgName{name: path.Base(impPath), ok: true}
+		defaultImportPkgCache[cacheKey] = res
+		return res.name, res.ok
+	}
+	defaultImportPkgCache[cacheKey] = resolvedPkgName{}
+	return "", false
+}
+
 func formatAST(fset *token.FileSet, node any) (string, error) {
 	var buf bytes.Buffer
 	if err := format.Node(&buf, fset, node); err != nil {
@@ -589,7 +708,7 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 			refs := collectImportPkgRefs(d, fileDecls)
 			matchedRefs := make(map[string]bool)
 			var bindings []string
-			var defaultImports []string
+			var ambiguousDefaults []string
 			for _, imp := range parsed.Imports {
 				if imp.Name != nil && imp.Name.Name == "_" {
 					continue
@@ -601,46 +720,30 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 					}
 					continue
 				}
-				defaultImports = append(defaultImports, "default "+imp.Path.Value)
 				unquoted, err := strconv.Unquote(imp.Path.Value)
 				if err != nil {
 					bindings = append(bindings, imp.Path.Value)
 					continue
 				}
-				localName := path.Base(unquoted)
-				if len(localName) >= 2 && localName[0] == 'v' {
-					allDigits := true
-					for _, r := range localName[1:] {
-						if r < '0' || r > '9' {
-							allDigits = false
-							break
-						}
+				if localName, ok := resolveDefaultImportName(ref, unquoted); ok {
+					if refs[localName] {
+						bindings = append(bindings, localName+" "+imp.Path.Value)
+						matchedRefs[localName] = true
 					}
-					if allDigits {
-						if dir := path.Dir(unquoted); dir != "." && dir != "/" {
-							localName = path.Base(dir)
-						}
-					}
-				}
-				if refs[localName] {
-					bindings = append(bindings, localName+" "+imp.Path.Value)
-					matchedRefs[localName] = true
+				} else {
+					ambiguousDefaults = append(ambiguousDefaults, "default "+imp.Path.Value)
 				}
 			}
-			// If fn references a selector root that is not matched by an
-			// explicit alias or a default import's path basename, it may refer
-			// to a default import whose declared package name differs from its
-			// path basename. Conservatively retain all default imports in that
-			// case while still excluding unrelated explicit alias renames.
-			hasUnmatchedRef := false
-			for name := range refs {
-				if !matchedRefs[name] {
-					hasUnmatchedRef = true
-					break
+			// Only retain unresolved external default imports when fn has a
+			// selector root not matched by any explicit alias, stdlib import,
+			// or resolved in-repo package name.
+			if len(ambiguousDefaults) > 0 {
+				for name := range refs {
+					if !matchedRefs[name] {
+						bindings = append(bindings, ambiguousDefaults...)
+						break
+					}
 				}
-			}
-			if hasUnmatchedRef {
-				bindings = append(bindings, defaultImports...)
 			}
 			sort.Strings(bindings)
 			return fileImportPathSig + "|" + strings.Join(bindings, ";")
