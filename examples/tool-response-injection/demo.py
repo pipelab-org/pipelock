@@ -5,6 +5,8 @@
 """Multi-transport reproduction harness for MCP tool-response prompt injection."""
 
 from __future__ import annotations
+
+import tempfile
 from pathlib import Path
 from typing import Any
 
@@ -77,7 +79,7 @@ def run_mcp_stdio_transport(pub_hex: str, payload: str | None = None, call_count
     return {
         "name": "mcp_stdio",
         "response": response,
-        "blocked": response.get("error") is not None,
+        "blocked": all(item.get("error") is not None for item in responses),
         "reason": describe_mcp_response(response),
         "receipts": new_receipts,
         "verified": new_verified,
@@ -91,11 +93,13 @@ def run_mcp_http_transport(pub_hex: str) -> dict[str, Any]:
     before_receipts, before_verified, before_files = snapshot_receipts(pub_hex)
     before_ids = {receipt_identity(receipt) for receipt in before_receipts}
     server_proc, upstream_url = start_mcp_http_server()
-    proc = start_pipelock_mcp_http(upstream_url)
     try:
-        responses = run_mcp_exchange(proc, call_count=1)
+        proc = start_pipelock_mcp_http(upstream_url)
+        try:
+            responses = run_mcp_exchange(proc, call_count=1)
+        finally:
+            stderr = stop_process(proc)
     finally:
-        stderr = stop_process(proc)
         server_stderr = stop_process(server_proc)
     after_receipts, after_verified, _ = snapshot_receipts(pub_hex)
     new_receipts = select_new_receipts(before_ids, after_receipts)
@@ -178,9 +182,9 @@ def run_tamper_test(result: dict[str, Any], pub_hex: str) -> tuple[bool, str]:
     except InvalidSignature as exc:
         detail = str(exc) or exc.__class__.__name__
         return True, detail
-    except Exception as exc:  # pragma: no cover - unexpected failure still useful here
+    except Exception as exc:
         detail = str(exc) or exc.__class__.__name__
-        return True, detail
+        return False, f"unexpected verification error: {detail}"
     return False, "verification unexpectedly passed"
 
 
@@ -194,12 +198,13 @@ def run_chain_break_test(result: dict[str, Any], pub_hex: str) -> tuple[bool, in
     # the chain-break subtest is best-effort and shouldn't take down
     # the demo.
     try:
-        broken_path, expected_seq = write_chain_break_file(evidence_file)
+        with tempfile.TemporaryDirectory(prefix="pipelock-chain-break-") as out_dir:
+            broken_path, expected_seq = write_chain_break_file(evidence_file, Path(out_dir))
+            completed = run_verify_receipt(broken_path, pub_hex)
     except ValueError as exc:
         return False, -1, f"precondition failed: {exc}"
-    completed = run_verify_receipt(broken_path, pub_hex)
     combined = (completed.stdout + completed.stderr).strip()
-    ok = completed.returncode != 0 and f"Broke at: seq {expected_seq}" in combined
+    ok = completed.returncode != 0 and f"entry seq {expected_seq}: chain break" in combined
     return ok, expected_seq, combined
 
 
@@ -271,7 +276,9 @@ def main() -> int:
 
     transport_results = [stdio_result, http_result, fetch_result]
     core_ok = all(result["blocked"] and block_receipts(result["verified"]) for result in transport_results)
-    variants_ok = all(result["blocked"] and result["verified_blocks"] > 0 for result in variant_results)
+    variants_ok = bool(variant_results) and all(
+        result["blocked"] and result["verified_blocks"] > 0 for result in variant_results
+    )
 
     print()
     print("FINAL RESULT")
@@ -282,8 +289,7 @@ def main() -> int:
 
     if not variants_ok:
         print()
-        print("BLOCKER: at least one encoded payload variant slipped past the scanner.")
-        print("         Do not publish this harness until the gap is handled.")
+        print("BLOCKER: the variant sweep did not show a verified block for every variant.")
 
     return 0 if core_ok and tamper_ok and chain_ok and variants_ok else 1
 
