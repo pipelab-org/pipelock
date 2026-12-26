@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
@@ -1421,7 +1422,7 @@ func TestReceiptFailureLogWindows(t *testing.T) {
 	var log bytes.Buffer
 	writer := &syncWriter{w: &log, receiptMetrics: metrics.New()}
 	writer.receiptFailures.Now = func() time.Time { return now }
-	for _, err := range []error{recorder.ErrBufferedRemainder, receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
+	for _, err := range []error{recorder.ErrBufferedRemainder, &recorder.TornTailError{}, receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
 		for range 3 {
 			logReceiptEmitFailure(writer, fmt.Errorf("emit: %w", err), false, config.ActionAllow)
 		}
@@ -1626,6 +1627,31 @@ func TestReceiptFailureSummaryPerRunner(t *testing.T) {
 			server, _ := wsDrainServer(t)
 			t.Cleanup(server.Close)
 			return RunWSProxy(ctx, in, out, log, wsURL(server), opts)
+		}},
+		{name: "listener", run: func(ctx context.Context, in io.Reader, _, log io.Writer, opts MCPProxyOpts) error {
+			ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err != nil {
+				return err
+			}
+			ctx, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- RunHTTPListenerProxy(ctx, ln, upstream.URL, log, opts) }()
+			lines := bufio.NewScanner(in)
+			for lines.Scan() {
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ln.Addr().String(), strings.NewReader(lines.Text()))
+				if err != nil {
+					return err
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					return err
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			stop()
+			return <-done
 		}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

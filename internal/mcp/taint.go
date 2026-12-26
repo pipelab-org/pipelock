@@ -650,6 +650,9 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 		cause = "v2_emitter_unhealthy"
 	case errors.Is(err, recorder.ErrBufferedRemainder) && receiptLogMetrics(logW) != nil:
 		cause = "recorder_buffered_remainder"
+	case errors.Is(err, recorder.ErrTornTail) && receiptLogMetrics(logW) != nil:
+		// A failed write that left a partial line refuses this way instead.
+		cause = "recorder_torn_tail"
 	}
 	logReceiptDiagnostic(logW, err, cause)
 	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {
