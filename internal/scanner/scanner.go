@@ -7831,6 +7831,9 @@ func domainCeilingReason(ceiling, hostname string) string {
 	if base == hostname {
 		return fmt.Sprintf("%s exceeded for %s", ceiling, hostname)
 	}
+	if net.ParseIP(base) != nil { // the same address written another way
+		return fmt.Sprintf("%s exceeded for %s (request to %s)", ceiling, base, hostname)
+	}
 	return fmt.Sprintf("%s exceeded for %s (shared by %s and all its subdomains; request to %s)", ceiling, base, base, hostname)
 }
 

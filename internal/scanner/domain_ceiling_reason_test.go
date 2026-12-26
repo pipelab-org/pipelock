@@ -18,6 +18,7 @@ func TestDomainCeilingReason(t *testing.T) {
 		{"base domain", "example.com", "rate limit exceeded for example.com"},
 		{"subdomain", "cable.example.com", "rate limit exceeded for example.com (shared by example.com and all its subdomains; request to cable.example.com)"},
 		{"public suffix", "a.b.example.co.uk", "rate limit exceeded for example.co.uk (shared by example.co.uk and all its subdomains; request to a.b.example.co.uk)"},
+		{"address in another form", "::ffff:127.0.0.1", "rate limit exceeded for 127.0.0.1 (request to ::ffff:127.0.0.1)"},
 		{"ipv4", "192.0.2.10", "rate limit exceeded for 192.0.2.10"},
 		{"single label", "localhost", "rate limit exceeded for localhost"},
 	}
