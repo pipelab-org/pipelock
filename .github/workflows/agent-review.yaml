@@ -29,7 +29,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@39014230aaf96ac1de45215a9210c77795c894af # main
+    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@096f0a417fe24fcab4e6093ddbe808c4c126e72b # main
     with:
       progress_only: true
   review:
@@ -49,20 +49,29 @@ jobs:
       github.event.comment.author_association == 'MEMBER' &&
       github.event.issue.pull_request &&
       contains(fromJSON('["/review","/review deep","/review codex","/review codex deep"]'), github.event.comment.body)) ||
+      (github.event_name == 'issue_comment' &&
+      github.event.action == 'created' &&
+      github.run_attempt == '1' &&
+      github.actor == github.event.comment.user.login &&
+      github.triggering_actor == github.actor &&
+      github.event.comment.user.type == 'User' &&
+      github.event.issue.pull_request &&
+      startsWith(github.event.comment.body, '/ask')) ||
       (github.event_name == 'pull_request_review_comment' &&
       github.event.action == 'created' &&
       github.run_attempt == '1' &&
       github.actor == github.event.comment.user.login &&
       github.triggering_actor == github.actor &&
       github.event.comment.user.type == 'User' &&
-      github.event.comment.in_reply_to_id)
+      (startsWith(github.event.comment.body, '/ask') ||
+      startsWith(github.event.comment.body, '/resolve')))
       )
     permissions:
       actions: read
       contents: read
       issues: write
       pull-requests: write
-    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@39014230aaf96ac1de45215a9210c77795c894af # main
+    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@096f0a417fe24fcab4e6093ddbe808c4c126e72b # main
     secrets:
       ANTHROPIC_API_KEY: ${{ secrets.ANTHROPIC_API_KEY }}
       ANTHROPIC_API_KEY_2: ${{ secrets.ANTHROPIC_API_KEY_2 }}
@@ -91,7 +100,7 @@ jobs:
       contents: read
       issues: write
       pull-requests: write
-    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@39014230aaf96ac1de45215a9210c77795c894af # main
+    uses: pipelab-org/agent-review/.github/workflows/agent-review-reusable.yaml@096f0a417fe24fcab4e6093ddbe808c4c126e72b # main
     with:
       progress_only: true
       progress_cancelled: true
