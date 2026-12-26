@@ -37,7 +37,9 @@ var payloadMaturity = map[PayloadKind]payloadMaturityDeclaration{
 		packagePath: "github.com/luckyPipewrench/pipelock/internal/contract/proxydecision", function: "(*Emitter).Emit",
 	}},
 	PayloadProxyDecisionWithSpans: {maturity: PayloadMaturityFixtureOnly},
-	PayloadSecretEgressDecisionV1: {maturity: PayloadMaturityFixtureOnly},
+	PayloadSecretEgressDecisionV1: {maturity: PayloadMaturityLive, producer: &payloadProducerReference{
+		packagePath: "github.com/luckyPipewrench/pipelock/internal/contract/egresswriter", function: "(*Writer).appendDecision",
+	}},
 	PayloadContractRatified: {maturity: PayloadMaturityLive, producer: &payloadProducerReference{
 		packagePath: "github.com/luckyPipewrench/pipelock/internal/cli/learn", function: "runRatifyLegacy",
 	}},
