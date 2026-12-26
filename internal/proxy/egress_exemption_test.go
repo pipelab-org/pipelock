@@ -1191,8 +1191,9 @@ func TestWebSocketExemptionForms(t *testing.T) {
 			applyWSRedactionTestProfile(cfg)
 		})
 		run := f.start(t, "exempt-redacted")
-		if reply := wsEvidenceEcho(t, f.dial(t), `{"prompt":"use `+wsRedactionE2ESecret()+` to deploy"}`); strings.Contains(reply, wsRedactionE2ESecret()) {
-			t.Fatal("frame was not redacted")
+		reply := wsEvidenceEcho(t, f.dial(t), `{"prompt":"use `+wsRedactionE2ESecret()+` to deploy"}`)
+		if reply != `{"prompt":"use `+wsPlaceholderAnthropic+` to deploy"}` {
+			t.Fatal("echo did not match the redacted frame")
 		}
 		wsEvidenceDrain(t, run)
 		var found int

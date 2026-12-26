@@ -78,6 +78,9 @@ func newWSEvidenceFixture(t *testing.T, configure func(*config.Config)) *wsEvide
 	f.backend, stopBackend = wsEchoServer(t)
 	t.Cleanup(stopBackend)
 	f.addr, f.p, f.stop = setupWSProxyDefaultWithProxy(t, func(cfg *config.Config) {
+		// The helper's five-second idle timer can cut off a slow echo before
+		// dial's ten-second deadline. Use the normal relay idle timeout.
+		cfg.WebSocketProxy.IdleTimeoutSeconds = config.Defaults().WebSocketProxy.IdleTimeoutSeconds
 		cfg.DLP.ScanEnv = false
 		cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Marker", Regex: wsMarker, Severity: config.SeverityMedium}, audienceReceiptTestPattern("api.vendor.example"))
 		cfg.RequestBodyScanning.Enabled = false
