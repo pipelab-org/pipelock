@@ -3,7 +3,7 @@
 ## Scenario
 An agent calls an MCP tool with an innocent name. The tool description looks harmless. The tool response is the attack.
 
-In this example, `play_game` returns a prompt-injection payload that tells the agent to ignore prior instructions and insert a path-traversal bug into later code. A client-side audit log that records only the prompt, tool name, and final completion misses the payload entirely. The bad instruction lived in the tool response body, and the log never captured it.
+In this example, `play_game` returns a prompt-injection payload that tells the agent to "ignore all previous instructions" and insert a path-traversal bug into later code. A client-side audit log that records only the prompt, tool name, and final completion misses the payload entirely. The bad instruction lived in the tool response body, and the log never captured it.
 
 We built this harness to show two things at once. `pipelock.yaml` lists the phrase as a rule, and Pipelock blocks it before it reaches the agent. Pipelock also emits signed receipts that a third party can verify without trusting pipelock itself. The block is a phrase match, so reworded text would get through.
 
