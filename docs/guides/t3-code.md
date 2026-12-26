@@ -239,9 +239,9 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
   in a config file to log matches instead of refusing them, and add `--config`
   with that file's path to the wrapper's `pipelock mcp proxy` command. The
-  wrapper above passes no config, so it wouldn't read the file. Leaving
-  `enabled` unset opts into the built-in rules for tool arguments, descriptions,
-  parameter names, and responses.
+  wrapper above passes no config, so it wouldn't read the file. This
+  action turns the built-in rules on even if you leave `enabled` unset. It covers
+  tool arguments, descriptions, parameter names, and responses.
   Repeat the probe and confirm the content arrives and the match is logged.
   Credential checks are unchanged. For example, Pipelock still refuses
   a tool result containing a private key header.
