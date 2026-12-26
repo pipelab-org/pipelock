@@ -30,7 +30,7 @@ See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-c
 - **Response scanning:** when phrase rules are enabled, Pipelock checks fetched web content for known wording before delivery. Actions: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
 - **MCP response scanning:** `pipelock mcp proxy` can apply the phrase rules to JSON-RPC tool results. The scanner can match phrases split across content blocks.
 - **MCP input scanning:** when enabled, wording checks can flag known phrases in tool arguments before delivery to the MCP server. Matches can block or warn.
-- **Pattern matching:** detects "ignore previous instructions," system/role overrides, jailbreak templates (DAN, developer mode), and multi-language variants.
+- **Optional phrase rules:** rules that are on match known wording such as "ignore previous instructions," plus some role-override, jailbreak (DAN, developer mode), and non-English phrases.
 
 **Configuration:**
 ```yaml

@@ -226,7 +226,7 @@ Mapping from individual Pipelock controls to both frameworks.
 | DLP scanning | 74 built-in credential patterns, custom regex, severity classification | Art. 15(5) | GOVERN 1.2, MEASURE 2.6 |
 | Env leak detection | Raw + base64 + hex, Shannon entropy > 3.0 | Art. 15(5) | MEASURE 2.6 |
 | Entropy analysis | Shannon entropy on URL path segments and query parameters | Art. 15(5) | MAP 2.1 |
-| Content scanning | Response scanning with zero-width stripping, NFKC, case-insensitive | Art. 15(5) | MAP 2.1, MEASURE 2.6 |
+| Content scanning | Optional phrase rules on responses, with zero-width stripping, NFKC, and case-insensitive matching when on | Art. 15(5) | MAP 2.1, MEASURE 2.6 |
 | MCP bidirectional scanning | Request and result secret checks; optional phrase rules | Art. 9(5), 15(5) | GOVERN 6.1, MANAGE 3.1 |
 | Operator override and stop controls | Kill switch API, authenticated session task grants, opt-in MCP `defer` (inline terminal `ask` retired) | Art. 14(4)(d-e) | GOVERN 2.1, MANAGE 2.2, 2.3 |
 | Structured audit logging | Zerolog JSON, event classification, agent attribution, log sanitization | Art. 12, 13, 26(6) | GOVERN 4.2, MEASURE 3.1, MANAGE 4.1 |
@@ -296,7 +296,7 @@ Six of twelve GAI-specific risks in [NIST AI 600-1](https://nvlpubs.nist.gov/nis
 | Information Security | SSRF protection, rate limiting, capability separation |
 | Information Integrity | Content scanning, MCP response scanning |
 | Human-AI Configuration | Kill switch, operator task grants, opt-in MCP defer, fail-closed defaults |
-| Confabulation (tangential) | Response scanning catches manipulated content; doesn't detect hallucinations |
+| Confabulation (tangential) | Optional phrase rules match known wording in responses; Pipelock doesn't check factual accuracy or detect hallucinations |
 | CBRN Information (partial) | Domain blocklist restricts access to dangerous content sources |
 
 ### NIST CAISI - AI Agent Security
