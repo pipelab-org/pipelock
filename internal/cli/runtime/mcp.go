@@ -340,8 +340,9 @@ func mcpResponseLogFields(opts mcp.MCPProxyOpts) (action, trust, server string) 
 func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 	action, trust, server := mcpResponseLogFields(opts)
 	// The startup line reports the wording setting for text, with allow shown as
-	// off. A bundle's tool rules can be on by themselves. What they find follows
-	// the tool scanning action, so the line says on, not block.
+	// off. A bundle's tool rules, or the check an acknowledgment asks for, can be
+	// on by themselves. What they find follows other settings, so the line says
+	// on, not block.
 	wording := opts.Scanner.PromptInjectionMode()
 	if wording == config.ActionAllow {
 		wording = "off"
@@ -349,10 +350,10 @@ func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 		if toolCfg == nil && opts.ToolCfgFn != nil {
 			toolCfg = opts.ToolCfgFn()
 		}
-		if opts.Scanner.OperatorLanguageMode() != config.ActionAllow && toolCfg != nil && slices.ContainsFunc(toolCfg.ExtraPoison, func(p *tools.ExtraPoisonPattern) bool {
-			return p != nil && p.Re != nil && p.Name != ""
-		}) {
-			wording = "on (bundle tool rules only)"
+		bundleRule := func(p *tools.ExtraPoisonPattern) bool { return p != nil && p.Re != nil && p.Name != "" }
+		if toolCfg != nil && (opts.Scanner.OperatorLanguageMode() != config.ActionAllow && slices.ContainsFunc(toolCfg.ExtraPoison, bundleRule) ||
+			toolCfg.CredentialAcks != nil && len(toolCfg.CredentialAcks.Entries) > 0) {
+			wording = "on (tool definitions only)"
 		}
 	}
 	return fmt.Sprintf("response=%s (dlp/trust), wording=%s, trust=%s, server=%s", action, wording, trust, server)

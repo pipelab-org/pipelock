@@ -3230,7 +3230,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					target = normName
 				case "", "description":
 					target = normDesc
-					readDescription = readDescription || desc != ""
+					readDescription = readDescription || !scanner.IsBlankInjectionView(desc)
 				default:
 					continue
 				}

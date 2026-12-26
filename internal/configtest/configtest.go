@@ -17,9 +17,9 @@ func Defaults() *config.Config {
 	return EnableBuiltInLanguageRules(config.Defaults())
 }
 
-// EnableBuiltInLanguageRules turns the built-in language rules on in cfg, as
-// loading a config with prompt_injection_detection.enabled: true does, and
-// returns cfg. Calling it twice is the same as calling it once.
+// EnableBuiltInLanguageRules turns the built-in language rules on in cfg and
+// returns cfg. It adds the whole list. Loading a config also applies
+// include_defaults and lets a rule with the same name replace a built-in one. Calling it twice is the same as calling it once.
 func EnableBuiltInLanguageRules(cfg *config.Config) *config.Config {
 	enabled := true
 	if cfg.PromptInjectionDetection == nil {

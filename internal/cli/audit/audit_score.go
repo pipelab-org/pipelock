@@ -282,7 +282,7 @@ func scoreMCPToolScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCat
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "MCP Tool Scanning",
-				Message:  fmt.Sprintf("Tool scanning action is %q. Set it to block to refuse tool definitions with findings", cfg.MCPToolScanning.Action),
+				Message:  fmt.Sprintf("Tool scanning action is %q, not \"block\", so this category doesn't get its last 3 points", cfg.MCPToolScanning.Action),
 			})
 		}
 	} else {

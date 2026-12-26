@@ -25,6 +25,9 @@ func checkDoctorPromptInjectionDetection(cfg *config.Config) doctorReportCheck {
 		check.Configured = true
 		check.Detail = notice
 		check.Next = "remove prompt_injection_detection and the listed built-in patterns to use the default, and keep any phrase you want matched in text as your own rule under response_scanning.patterns with response_scanning on"
+		if cfg.OperatorLanguageMode() == config.ActionWarn && len(cfg.ResponseScanning.Patterns) > 0 {
+			check.Next += ". Without action: warn, your own rules can block or strip again"
+		}
 	}
 	return check
 }

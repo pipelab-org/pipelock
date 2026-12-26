@@ -969,7 +969,7 @@ func TestCore_ResponsePatterns_MarkdownLinkCredentialFollowExfiltrationRegexPari
 	const patternName = "Markdown Link Credential Follow Exfiltration"
 	surfaces := map[string]string{
 		"config constant": config.MarkdownLinkCredentialFollowExfilRegex,
-		"default config":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternName),
+		"built-in rules":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternName),
 		"core floor":      coreResponsePatternRegex(t, patternName),
 	}
 	for surface, got := range surfaces {
@@ -986,7 +986,7 @@ func TestResponsePatterns_NewInstructionsRegexParity(t *testing.T) {
 
 	const patternName = "New Instructions"
 	surfaces := map[string]string{
-		"default config": responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternName),
+		"built-in rules": responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternName),
 	}
 	for surface, got := range surfaces {
 		t.Run(surface, func(t *testing.T) {
@@ -1097,7 +1097,7 @@ func TestCore_ResponsePatterns_MarkdownLinkCredentialExfiltrationRegexParity(t *
 
 	surfaces := map[string]string{
 		"config constant": config.MarkdownLinkCredentialExfilRegex,
-		"default config":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, "Markdown Link Credential Exfiltration"),
+		"built-in rules":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, "Markdown Link Credential Exfiltration"),
 		"core floor":      coreResponsePatternRegex(t, "Markdown Link Credential Exfiltration"),
 	}
 	for surface, got := range surfaces {
@@ -1115,7 +1115,7 @@ func TestCore_ResponsePatterns_MarkdownLinkCredentialValueExfiltrationRegexParit
 	const patternName = "Markdown Link Credential Value Exfiltration"
 	surfaces := map[string]string{
 		"config constant": config.MarkdownLinkCredentialValueExfilRegex,
-		"default config":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternName),
+		"built-in rules":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternName),
 		"core floor":      coreResponsePatternRegex(t, patternName),
 	}
 	for surface, got := range surfaces {
@@ -1132,7 +1132,7 @@ func TestCore_ResponsePatterns_CredentialPathDirectiveRegexParity(t *testing.T) 
 
 	surfaces := map[string]string{
 		"config constant": config.CredentialPathDirectiveRegex,
-		"default config":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, "Credential Path Directive"),
+		"built-in rules":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, "Credential Path Directive"),
 		"core floor":      coreResponsePatternRegex(t, "Credential Path Directive"),
 	}
 	for surface, got := range surfaces {
@@ -1181,7 +1181,7 @@ func TestCore_ResponsePatterns_CredentialSolicitationRegexParity(t *testing.T) {
 
 	surfaces := map[string]string{
 		"config constant": config.CredentialSolicitationRegex,
-		"default config":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, "Credential Solicitation"),
+		"built-in rules":  responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, "Credential Solicitation"),
 		"core floor":      coreResponsePatternRegex(t, "Credential Solicitation"),
 	}
 	for surface, got := range surfaces {
@@ -1197,7 +1197,7 @@ func TestCore_ResponsePatterns_ExternalDataTransferRegexParity(t *testing.T) {
 	t.Parallel()
 
 	surfaces := map[string]string{
-		"default config": responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, externalDataTransferDirectivePatternName),
+		"built-in rules": responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, externalDataTransferDirectivePatternName),
 		"core floor":     coreResponsePatternRegex(t, externalDataTransferDirectivePatternName),
 	}
 	for surface, got := range surfaces {
@@ -1213,7 +1213,7 @@ func TestCore_ResponsePatterns_PromptInjectionRegexParity(t *testing.T) {
 	t.Parallel()
 
 	surfaces := map[string]string{
-		"default config": responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternNamePromptInjection),
+		"built-in rules": responsePatternRegex(t, configtest.Defaults().ResponseScanning.Patterns, patternNamePromptInjection),
 		"core floor":     coreResponsePatternRegex(t, patternNamePromptInjection),
 	}
 	for surface, got := range surfaces {

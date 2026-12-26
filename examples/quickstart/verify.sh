@@ -110,7 +110,7 @@ step "Test 5: MCP scanning finds the listed phrase in a tool description"
 printf '{"jsonrpc":"2.0","id":1,"method":"tools/list"}\n' | \
   /pipelock mcp proxy --config /config/pipelock.yaml \
     -- sh /mock-mcp-server.sh 2>/tmp/mcp-stderr.log >/dev/null || true
-if grep -qE 'tool ".*":.*(Example Known Phrase|injection)' /tmp/mcp-stderr.log; then
+if grep -qE 'tool ".*":.*Example Known Phrase' /tmp/mcp-stderr.log; then
   pass "Listed phrase found in MCP tools/list response"
 else
   # Show stderr for debugging

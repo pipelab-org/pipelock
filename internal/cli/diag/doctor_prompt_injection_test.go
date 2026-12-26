@@ -4,6 +4,7 @@
 package diag
 
 import (
+	"slices"
 	"strings"
 	"testing"
 
@@ -55,5 +56,36 @@ func TestDoctorCoreObserveExceptionInertWithoutBuiltInRules(t *testing.T) {
 	}
 	if inert(configtest.Defaults()) {
 		t.Error("reported inert with the built-in rules on")
+	}
+}
+
+// An observe entry matches by name, so a rule of the operator's own can use it.
+func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
+	core := config.CoreResponsePatternNames()[0]
+	for name, tc := range map[string]struct {
+		rule  string
+		off   bool
+		inert bool
+	}{
+		"no rule":               {"", false, true},
+		"rule of another name":  {"Team Codename", false, true},
+		"rule sharing the name": {core, false, false},
+		"wording off":           {core, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.ResponseScanning.CoreObserveExceptions = []config.CoreObserveException{{Host: "api.vendor.example", Pattern: core}}
+			if tc.rule != "" {
+				cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: tc.rule, Regex: "purple elephant"}}
+			}
+			if tc.off {
+				off := false
+				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+			}
+			got := slices.ContainsFunc(analyzeDoctorInertExemptions(cfg), func(f ConfigSemanticFinding) bool { return f.Scope == ConfigScopeCoreObserveExceptions })
+			if got != tc.inert {
+				t.Errorf("reported inert = %v, want %v", got, tc.inert)
+			}
+		})
 	}
 }

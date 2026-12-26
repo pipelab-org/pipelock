@@ -1069,7 +1069,7 @@ type ResponseScanPattern struct {
 	Regex         string `yaml:"regex"`
 	Bundle        string `yaml:"-"` // set by rules loader, not from YAML
 	BundleVersion string `yaml:"-"` // set by rules loader, not from YAML
-	Compiled      bool   `yaml:"-"` // true for patterns created in Defaults()
+	Compiled      bool   `yaml:"-"` // true for the built-in patterns
 }
 
 // ForwardProxy configures HTTP CONNECT and absolute-URI forward proxy support.

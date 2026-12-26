@@ -6,6 +6,7 @@ package diag
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -389,8 +390,11 @@ func checkDoctorSuppressEntries(cfg *config.Config) []doctorReportCheck {
 func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 	var findings []ConfigSemanticFinding
 
-	// These entries name built-in core rules only.
-	if len(cfg.ResponseScanning.CoreObserveExceptions) > 0 && cfg.BuiltInLanguageMode() == config.ActionAllow {
+	// These entries match a core rule's name, which an operator's own rule can
+	// share.
+	coreName := func(p config.ResponseScanPattern) bool { return config.IsCoreResponsePatternName(p.Name) }
+	if len(cfg.ResponseScanning.CoreObserveExceptions) > 0 && cfg.BuiltInLanguageMode() == config.ActionAllow &&
+		(!cfg.ResponseScanning.Enabled || cfg.OperatorLanguageMode() == config.ActionAllow || !slices.ContainsFunc(cfg.ResponseScanning.Patterns, coreName)) {
 		findings = append(findings, newConfigSemanticFinding(
 			ConfigSemanticKindInert,
 			ConfigScopeCoreObserveExceptions,
