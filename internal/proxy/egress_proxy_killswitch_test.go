@@ -36,7 +36,7 @@ type connectHandshakeObserver struct {
 	http.ResponseWriter
 	afterWrite  func()
 	afterClose  func()
-	beforeWrite func()
+	beforeWrite func(net.Conn)
 }
 
 func (w connectHandshakeObserver) Hijack() (net.Conn, *bufio.ReadWriter, error) {
@@ -51,12 +51,12 @@ type observedConnectConn struct {
 	net.Conn
 	afterWrite  func()
 	afterClose  func()
-	beforeWrite func()
+	beforeWrite func(net.Conn)
 }
 
 func (c *observedConnectConn) Write(data []byte) (int, error) {
 	if c.beforeWrite != nil {
-		c.beforeWrite()
+		c.beforeWrite(c.Conn)
 	}
 	n, err := c.Conn.Write(data)
 	c.afterWrite()
@@ -67,6 +67,14 @@ func (c *observedConnectConn) Close() error {
 	err := c.Conn.Close()
 	c.afterClose()
 	return err
+}
+
+func requireTunnelDecision(t *testing.T, activity *ListenerActivity, want DecisionCounts, verdict string) {
+	t.Helper()
+	got := activity.Snapshot()
+	if got.Tunnels != want || got.LastDecision == nil || got.LastDecision.Transport != TransportConnect || got.LastDecision.Verdict != verdict {
+		t.Fatalf("CONNECT counts=%+v last=%+v, want %+v and %s", got.Tunnels, got.LastDecision, want, verdict)
+	}
 }
 
 func TestEgressProxyKillSwitchBeforeRelay(t *testing.T) {
@@ -118,9 +126,12 @@ func TestEgressProxyKillSwitchBeforeRelay(t *testing.T) {
 				}
 			})
 			afterClose := sync.OnceFunc(func() { close(closed) })
+			var activity ListenerActivity
+			activity.Start()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
-				p.Handler().ServeHTTP(connectHandshakeObserver{ResponseWriter: w, afterWrite: afterWrite, afterClose: afterClose}, r)
+				observed := connectHandshakeObserver{ResponseWriter: w, afterWrite: afterWrite, afterClose: afterClose}
+				p.Handler().ServeHTTP(observed, r.WithContext(activity.WithContext(r.Context())))
 			}))
 			t.Cleanup(server.Close)
 			conn := dialProxy(t, strings.TrimPrefix(server.URL, "http://"))
@@ -143,6 +154,7 @@ func TestEgressProxyKillSwitchBeforeRelay(t *testing.T) {
 				t.Fatalf("killed tunnel was counted as allowed: %s", stats.Body)
 			}
 			requireEgressConnectOutcome(t, rph.findReceipts(t), killSwitchActiveReason)
+			requireTunnelDecision(t, &activity, DecisionCounts{Blocked: 1}, config.ActionBlock)
 		})
 	}
 }
@@ -160,6 +172,8 @@ func TestEgressProxyInterceptOutcome(t *testing.T) {
 			done := make(chan struct{})
 			var ks *killswitch.Controller
 			var receipts func() []receipt.Receipt
+			var activity ListenerActivity
+			activity.Start()
 			addr, roots, closeProxy := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
 				cfg.EgressProxy.URL = parent.URL
 				cfg.DNS.HostOverrides = map[string][]string{host: {"192.0.2.1"}}
@@ -168,7 +182,7 @@ func TestEgressProxyInterceptOutcome(t *testing.T) {
 			}, nil, func(next http.Handler) http.Handler {
 				return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 					defer close(done)
-					next.ServeHTTP(w, r)
+					next.ServeHTTP(w, r.WithContext(activity.WithContext(r.Context())))
 				})
 			}, func(p *Proxy) {
 				p.ks = ks
@@ -202,6 +216,8 @@ func TestEgressProxyInterceptOutcome(t *testing.T) {
 				t.Fatal("CONNECT handler did not finish")
 			}
 			requireEgressConnectOutcome(t, receipts(), reason)
+			// Closing a tunnel after admission cannot change the decision to open it.
+			requireTunnelDecision(t, &activity, DecisionCounts{Allowed: 1}, config.ActionAllow)
 		})
 	}
 }
@@ -231,12 +247,16 @@ func readEgressTestConnect(t *testing.T, conn net.Conn, target string) {
 func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 	// Legacy receipts and v3 receipt effects take different early returns
 	// after a failed CONNECT 200 write; both must keep the kill-switch reason.
-	for _, effects := range []bool{false, true} {
-		name := "legacy"
-		if effects {
-			name = "effects"
-		}
-		t.Run(name, func(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		effects bool
+		kill    bool
+	}{
+		{"legacy", false, true},
+		{"effects", true, true},
+		{"write failure without kill switch", true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
 			parent := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.WriteHeader(http.StatusOK)
 			}))
@@ -258,7 +278,7 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 			t.Cleanup(sc.Close)
 			opts := []Option{WithKillSwitch(ks)}
 			v3Dir := t.TempDir()
-			if effects {
+			if tc.effects {
 				opts = append(opts, WithV3ReceiptWriter(newKillSwitchV3Writer(t, v3Dir)))
 			}
 			p, err := New(cfg, logger, sc, metrics.New(), opts...)
@@ -270,7 +290,7 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 			p.receiptEmitterPtr.Store(rph.emitter)
 
 			closed, done := make(chan struct{}), make(chan struct{})
-			beforeWrite := sync.OnceFunc(func() {
+			kill := sync.OnceFunc(func() {
 				ks.SetAPI(true)
 				select {
 				case <-closed:
@@ -278,10 +298,20 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 					t.Error("watcher did not close CONNECT before the handshake write")
 				}
 			})
+			beforeWrite := func(conn net.Conn) {
+				if tc.kill {
+					kill()
+				} else {
+					_ = conn.Close()
+				}
+			}
 			afterClose := sync.OnceFunc(func() { close(closed) })
+			var activity ListenerActivity
+			activity.Start()
 			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 				defer close(done)
-				p.Handler().ServeHTTP(connectHandshakeObserver{ResponseWriter: w, afterWrite: func() {}, afterClose: afterClose, beforeWrite: beforeWrite}, r)
+				observed := connectHandshakeObserver{ResponseWriter: w, afterWrite: func() {}, afterClose: afterClose, beforeWrite: beforeWrite}
+				p.Handler().ServeHTTP(observed, r.WithContext(activity.WithContext(r.Context())))
 			}))
 			t.Cleanup(server.Close)
 			conn := dialProxy(t, strings.TrimPrefix(server.URL, "http://"))
@@ -292,7 +322,12 @@ func TestEgressProxyKillSwitchFailedHandshakeStatus(t *testing.T) {
 			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("CONNECT handler did not finish")
 			}
-			if effects {
+			if tc.kill {
+				requireTunnelDecision(t, &activity, DecisionCounts{Blocked: 1}, config.ActionBlock)
+			} else if got := activity.Snapshot(); got.Tunnels != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+				t.Fatalf("write failure without a decision: %+v last=%+v", got.Tunnels, got.LastDecision)
+			}
+			if tc.effects {
 				// v3 mode writes no legacy outcome; the signed stream must not
 				// claim the CONNECT 200 reached the client.
 				var delivery string

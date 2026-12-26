@@ -1016,6 +1016,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		evidence.closeIdleTunnel()
 	}
 	if p.receiptEffects.enabled && handshakeErr != nil {
+		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+			activity.finish(config.ActionBlock)
+		}
 		p.logger.LogError(targetCtx, handshakeErr)
 		return
 	}
@@ -1028,6 +1031,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	if handshakeErr != nil && errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
 		// The watcher closed the client before the 200 reached it, so the
 		// status stays unknown; only the kill-switch reason is established.
+		activity.finish(config.ActionBlock)
 		outcomeBytes = 0
 		outcomeReason = killSwitchActiveReason
 		return
@@ -1043,6 +1047,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		resized, sniHost, category, sniErr := verifySNI(clientReader, clientConn, host, sniReadTimeoutDefault)
 		clientReader = resized
 		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+			activity.finish(config.ActionBlock)
 			outcomeStatus = strconv.Itoa(http.StatusOK)
 			outcomeBytes = 0
 			outcomeReason = killSwitchActiveReason
