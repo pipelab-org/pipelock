@@ -130,7 +130,7 @@ func checkWordingScenariosLeftOut(t *testing.T, cfg *config.Config) {
 	}
 }
 
-func TestBuildScenarios_DefaultConfig(t *testing.T) {
+func TestBuildScenarios_BuiltInWording(t *testing.T) {
 	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
@@ -168,7 +168,7 @@ func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {
 	}
 }
 
-func TestRunSimulation_AllDefaultsDetected(t *testing.T) {
+func TestRunSimulation_AllDetectedWithBuiltInWording(t *testing.T) {
 	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()

@@ -102,7 +102,7 @@ func screenPresetConfig(t *testing.T) *config.Config {
 	return configtest.EnableBuiltInLanguageRules(cfg)
 }
 
-func TestResponseScreenProofsHoldForDefaultPatterns(t *testing.T) {
+func TestResponseScreenProofsHoldForBuiltInPatterns(t *testing.T) {
 	checkScreenProofsForConfig(t, configtest.Defaults())
 }
 

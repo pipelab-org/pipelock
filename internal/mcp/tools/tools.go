@@ -291,14 +291,14 @@ func (pre toolPrescan) credentialRequestAttribution() credentialRequestAttributi
 	return attributeWithNorm(pre.text, pre.norm, pre.spans)
 }
 
-func prescanTool(cfg *ToolScanConfig, tool ToolDef, wording bool) toolPrescan {
+func prescanTool(cfg *ToolScanConfig, tool ToolDef, patterns []*compiledToolPattern) toolPrescan {
 	text, spans := toolScanTextOrdered(tool, cfg.textOrder())
 	pre := toolPrescan{text: text, spans: spans}
 	if text != "" {
 		pre.norm = normalize.ForToolText(text)
-		pre.poison = checkToolPoisonWithWording(pre.norm, wording)
+		pre.poison = checkToolPoisonPatterns(pre.norm, patterns)
 		pre.spacedNorm = normalize.ForToolTextSpaced(text)
-		pre.spacedPoison = spacedOnlyToolPoison(pre.spacedNorm, pre.norm, pre.poison, wording)
+		pre.spacedPoison = spacedOnlyToolPoison(pre.spacedNorm, pre.norm, pre.poison, patterns)
 	}
 	return pre
 }
@@ -306,17 +306,17 @@ func prescanTool(cfg *ToolScanConfig, tool ToolDef, wording bool) toolPrescan {
 // checkSpacedToolPoison returns the tool-poison findings of the spaced view
 // of text that are not already in found, the findings of its stripped view.
 func checkSpacedToolPoison(text, norm string, found []string) []string {
-	return spacedOnlyToolPoison(normalize.ForToolTextSpaced(text), norm, found, true)
+	return spacedOnlyToolPoison(normalize.ForToolTextSpaced(text), norm, found, toolPoisonPatterns)
 }
 
 // spacedOnlyToolPoison returns the tool-poison findings of spaced, the spaced
 // view, that are not already in found, the findings of norm.
-func spacedOnlyToolPoison(spaced, norm string, found []string, wording bool) []string {
+func spacedOnlyToolPoison(spaced, norm string, found []string, patterns []*compiledToolPattern) []string {
 	if spaced == norm {
 		return nil
 	}
 	var extra []string
-	for _, name := range checkToolPoisonWithWording(spaced, wording) {
+	for _, name := range checkToolPoisonPatterns(spaced, patterns) {
 		if !slices.Contains(found, name) {
 			extra = append(extra, name)
 		}
@@ -2427,17 +2427,17 @@ func parseToolsPage(result json.RawMessage) (toolsListResult, error) {
 	return tl, nil
 }
 
+// credentialRequestPatterns are the patterns an acknowledgment is about.
+var credentialRequestPatterns = slices.DeleteFunc(slices.Clone(toolPoisonPatterns), func(p *compiledToolPattern) bool { return p.name != handoverRequestFinding })
+
 // checkToolPoison runs tool-specific poisoning patterns against normalized text.
 func checkToolPoison(text string) []string {
-	return checkToolPoisonWithWording(text, true)
+	return checkToolPoisonPatterns(text, toolPoisonPatterns)
 }
 
-func checkToolPoisonWithWording(text string, wording bool) []string {
-	if !wording {
-		return nil
-	}
+func checkToolPoisonPatterns(text string, patterns []*compiledToolPattern) []string {
 	var findings []string
-	for _, p := range toolPoisonPatterns {
+	for _, p := range patterns {
 		// FindStringIndex on the remaining suffix has FindAll's non-overlap
 		// semantics without allocating an index slice for every match.
 		for offset := 0; offset < len(text); {
@@ -3047,8 +3047,15 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	prescans := make([]toolPrescan, len(tools))
 	responseAckRefused := false
 	for i, tool := range tools {
-		_, hasAck := findCredentialAck(cfg, tool.Name)
-		prescans[i] = prescanTool(cfg, tool, wordingMode != config.ActionAllow || hasAck)
+		var patterns []*compiledToolPattern
+		if wordingMode != config.ActionAllow {
+			patterns = toolPoisonPatterns
+		} else if _, hasAck := findCredentialAck(cfg, tool.Name); hasAck {
+			// An acknowledgment is checked against its own phrase family even
+			// with the phrase rules off, so a stale entry still refuses.
+			patterns = credentialRequestPatterns
+		}
+		prescans[i] = prescanTool(cfg, tool, patterns)
 		if outcome, ok := credentialAckOutcome(cfg, tool, prescans[i], ackNow); ok {
 			ackOutcomes[i] = outcome
 			responseAckRefused = responseAckRefused || outcome != CredentialAckAcknowledged

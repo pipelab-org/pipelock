@@ -485,8 +485,8 @@ mcp_tool_scanning:
 	}
 }
 
-func TestTestCmd_AllVectorsRunDefaultConfig(t *testing.T) {
-	// Run every vector directly with default config and verify expected outcomes.
+func TestTestCmd_AllVectorsRunWithBuiltInWording(t *testing.T) {
+	// Run every vector directly with the built-in wording rules on and verify expected outcomes.
 	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}

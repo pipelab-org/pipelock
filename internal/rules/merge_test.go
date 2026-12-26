@@ -737,11 +737,11 @@ func TestMergeIntoConfig_NonexistentDir(t *testing.T) {
 	}
 }
 
-// TestCompiledStandardNames_SyncWithDefaults asserts that the compiled
-// standard name maps exactly match the non-core patterns in config.Defaults().
+// TestCompiledStandardNames_SyncWithBuiltIns asserts that the compiled
+// standard name maps exactly match the non-core built-in patterns.
 // If a default pattern is renamed or added, this test fails until the maps
 // are updated, preventing silent drift that would cause duplicate scanning.
-func TestCompiledStandardNames_SyncWithDefaults(t *testing.T) {
+func TestCompiledStandardNames_SyncWithBuiltIns(t *testing.T) {
 	t.Parallel()
 	cfg := configtest.Defaults()
 

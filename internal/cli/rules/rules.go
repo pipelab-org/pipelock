@@ -363,8 +363,8 @@ type statusReport struct {
 	Healthy  bool       `json:"healthy"`
 	Degraded bool       `json:"degraded"`
 	Core     tierStatus `json:"core"`
-	// BuiltInWordingActive covers the core and standard response rules and
-	// the wording rules in official bundles. The counts are what is installed.
+	// BuiltInWordingActive says whether the config asks for the built-in
+	// wording rules. Core counts what the binary holds, whether it runs or not.
 	BuiltInWordingActive   bool           `json:"built_in_wording_active"`
 	StandardDLP            *tierDetail    `json:"standard_dlp"`
 	StandardResponse       *tierDetail    `json:"standard_response"`
