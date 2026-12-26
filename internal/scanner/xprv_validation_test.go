@@ -121,6 +121,21 @@ func TestValidateXprv(t *testing.T) {
 		t.Fatalf("failed to flip an ASCII letter in valid xprv body: %q", validXprv)
 	}
 
+	// The default pattern's (?i) flag lets 'O' reach the validator. Raising the
+	// digit before a 'z' (57) by one and writing 'O' for the 'z' is the same
+	// number if 'O' counts as -1, so only the alphabet check can reject it.
+	nonBase58Alias := ""
+	for i := 4; i+1 < len(validXprv); i++ {
+		if validXprv[i] != 'z' && validXprv[i+1] == 'z' {
+			next := base58Alphabet[base58Digit[validXprv[i]]+1]
+			nonBase58Alias = validXprv[:i] + string(next) + "O" + validXprv[i+2:]
+			break
+		}
+	}
+	if nonBase58Alias == "" {
+		t.Fatalf("fixture has no digit followed by 'z' to alias: %q", validXprv)
+	}
+
 	tests := []struct {
 		name  string
 		input string
@@ -149,8 +164,8 @@ func TestValidateXprv(t *testing.T) {
 		{"dummy repeated A", "xprv" + strings.Repeat("A", 107), false},
 		{"dummy XPRV repeated A", "XPRV" + strings.Repeat("A", 107), false},
 		{"unsupported prefix byte before prv", "aprv" + validXprv[4:], false},
-		{"non-base58 body character", validXprv[:10] + "0" + validXprv[11:], false},
-		{"82-byte base58 overflow", "xprv" + strings.Repeat("z", 107), false},
+		{"non-base58 body character aliasing a valid key", nonBase58Alias, false},
+		{"largest base58 body decodes to unsupported version", "xprv" + strings.Repeat("z", 107), false},
 		{"too short", validXprv[:110], false},
 		{"too long", validXprv + "A", false},
 		{"empty", "", false},
