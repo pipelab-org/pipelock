@@ -25,6 +25,10 @@ import (
 // subprocess would run on built-in defaults: MCP scanning turns itself on, but
 // the operator's settings are ignored and no receipts are recorded.
 func discoverConfigForWrap(cmd *cobra.Command, configFile string) string {
+	return discoverConfigForWrapWith(cmd, configFile, cliutil.DiscoverConfigPath)
+}
+
+func discoverConfigForWrapWith(cmd *cobra.Command, configFile string, discover func() string) string {
 	if configFile != "" {
 		clean, err := filepath.Abs(filepath.Clean(configFile))
 		if err != nil {
@@ -32,7 +36,7 @@ func discoverConfigForWrap(cmd *cobra.Command, configFile string) string {
 		}
 		return clean
 	}
-	if discovered := cliutil.DiscoverConfigPath(); discovered != "" {
+	if discovered := discover(); discovered != "" {
 		_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "Using config %s for the wrapped MCP proxy.\n", discovered)
 		return discovered
 	}

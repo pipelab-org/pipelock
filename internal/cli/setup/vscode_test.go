@@ -13,7 +13,6 @@ import (
 
 	"github.com/spf13/cobra"
 
-	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
@@ -2194,14 +2193,10 @@ func TestDiscoverConfigForWrapNoConfigWarning(t *testing.T) {
 	t.Setenv("HOME", empty)
 	t.Setenv("USERPROFILE", empty)
 	t.Setenv("AppData", empty)
-	if found := cliutil.DiscoverConfigPath(); found != "" {
-		t.Skipf("this machine has a system-wide config at %s", found)
-	}
-
 	var stderr bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetErr(&stderr)
-	if got := discoverConfigForWrap(cmd, ""); got != "" {
+	if got := discoverConfigForWrapWith(cmd, "", func() string { return "" }); got != "" {
 		t.Fatalf("discoverConfigForWrap() = %q, want no config", got)
 	}
 	for _, want := range []string{
