@@ -557,9 +557,9 @@ func cachedModulePath(ref string) string {
 // resolveDefaultImportName resolves the Go package identifier for a default
 // (unaliased) import at ref. In-repo imports are resolved by reading the
 // declared package clause of the built non-test Go files at ref; standard
-// library imports resolve to their path basename; external module imports are
-// marked unresolved because their declared package name can differ from their
-// import path basename.
+// library imports are resolved from GOROOT via go/build; external module
+// imports are marked unresolved because their declared package name can differ
+// from their import path basename.
 func resolveDefaultImportName(ref, impPath string) (string, bool) {
 	cacheKey := ref + "|" + impPath
 	if cached, ok := defaultImportPkgCache[cacheKey]; ok {
@@ -614,14 +614,23 @@ func resolveDefaultImportName(ref, impPath string) (string, bool) {
 		defaultImportPkgCache[cacheKey] = resolvedPkgName{}
 		return "", false
 	}
+	if impPath == "C" {
+		res := resolvedPkgName{name: "C", ok: true}
+		defaultImportPkgCache[cacheKey] = res
+		return res.name, res.ok
+	}
 	firstSeg := impPath
 	if idx := strings.IndexByte(impPath, '/'); idx >= 0 {
 		firstSeg = impPath[:idx]
 	}
 	if !strings.Contains(firstSeg, ".") {
-		res := resolvedPkgName{name: path.Base(impPath), ok: true}
-		defaultImportPkgCache[cacheKey] = res
-		return res.name, res.ok
+		ctx := buildCtx
+		ctx.GOPATH = ""
+		if pkg, err := ctx.Import(impPath, "", 0); err == nil && pkg.Name != "" {
+			res := resolvedPkgName{name: pkg.Name, ok: true}
+			defaultImportPkgCache[cacheKey] = res
+			return res.name, res.ok
+		}
 	}
 	defaultImportPkgCache[cacheKey] = resolvedPkgName{}
 	return "", false

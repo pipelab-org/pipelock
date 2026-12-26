@@ -1803,6 +1803,47 @@ class ImpactedTestsTest(unittest.TestCase):
                 selected = json.loads(self._select(root).stdout)
                 self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
 
+        # Standard library packages whose declared name differs from their path
+        # basename (such as math/rand/v2 declaring package rand, not v2) must
+        # not falsely match a `v2` selector root and suppress external swap
+        # detection.
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = v2.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = v2.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(stdlib_v2_collision=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"math/rand/v2"\n'
+                    '\t"outside.test/pkg/a"\n'
+                    '\tother "outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + rand.IntN(2) }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"math/rand/v2"\n'
+                    '\tother "outside.test/pkg/a"\n'
+                    '\t"outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + rand.IntN(2) }}\n"
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nvar ready int\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap external v2 packages alongside math/rand/v2")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
     def test_testmain_and_init_changes_select_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
