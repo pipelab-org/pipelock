@@ -104,8 +104,8 @@ on a sink to receive the info events as well.
 | `session_anomaly` | Session-level anomaly | `session`, `anomaly_type`, `detail`, `client_ip`, `request_id`, `score` |
 | `mcp_unknown_tool` | Unregistered MCP tool call attempted | `tool`, `action` |
 | `ws_blocked` | WebSocket frame blocked | `target`, `direction`, `scanner`, `reason`, `client_ip`, `request_id`, and `body_bytes` when the request body scanner refuses a nonempty client message that it read in full. A message over its size limit has no `body_bytes` |
-| `response_scan` | A wording rule matched the response | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
-| `ws_scan` | A wording rule matched the WebSocket frame | `target`, `direction`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
+| `response_scan` | A response finding: a wording match, a secret in an MCP result or event stream, or a response Pipelock couldn't scan. `patterns` says which | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
+| `ws_scan` | A WebSocket frame finding: a wording match, a secret, a suspicious crypto address, or high entropy. `patterns` says which | `target`, `direction`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
 | `adaptive_escalation`* | Session threat score escalated (not to block level) | `session`, `from`, `to`, `client_ip`, `request_id`, `score` |
 | `dlp_warn` | Warn-mode DLP match, or a finding deliberately not enforced | `mode` (`warn` or `informational`), `pattern`, `severity`, `transport`, `reason` (informational only: `suppressed`, `disabled`, or `low_confidence`), `client_ip`, `request_id` |
 | `response_scan_suppressed` | Response-scan finding withheld from enforcement | `mode`, `pattern`, `surface`, `reason` (`suppressed` or `core_observed`), `observe_host`, `observe_owner`, `observe_expires`, `observe_reason` (`core_observed` only), `client_ip`, `request_id` |

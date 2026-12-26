@@ -418,8 +418,9 @@ prompt_injection_detection:
 This setting opts into the built-in rules even if you leave `enabled` unset.
 It logs matches across wording checks, including tool arguments and descriptions.
 A secret in an untrusted server's result still blocks. If only a rule you wrote
-is matching, narrow that rule or [scope a suppression to the server](../mcp/per-server-false-positives.md)
-to keep the built-in list off.
+is matching, narrow that rule to keep the built-in list off. For a match in a
+server's response, you can also [scope a suppression to the server](../mcp/per-server-false-positives.md).
+Suppressions don't change checks on tool arguments or descriptions.
 
 Review stderr output, then tighten thresholds.
 

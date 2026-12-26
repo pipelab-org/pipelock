@@ -10,6 +10,11 @@ Installed by `pipelock hermes install`. Registers five hooks:
 | `on_session_start` | Observer — surfaces session start to the pipelock audit channel |
 | `on_session_end` | Observer — surfaces session end + completion flags |
 
+Pipelock's built-in wording rules are off by default. To turn them on, set
+`prompt_injection_detection.enabled: true` in the config the hook loads. Rules
+you write under `response_scanning.patterns` run without that setting, while
+`response_scanning.enabled` is `true`.
+
 ## Wire protocol
 
 Each hook subprocess-execs `pipelock hermes hook` with the same JSON-over-

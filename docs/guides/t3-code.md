@@ -228,18 +228,21 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   with `dlp_match`, before the upstream tool executes.
 - A tool definition matching a tool-scanning rule produces the expected warning.
 - A call matching a tool-policy rule produces the configured policy decision.
-- Under the no-config defaults, built-in wording rules are off, so a phrase in
-  a tool response is not refused. A secret in the response's text still is.
+- Under the no-config defaults, releases after 3.9 leave the built-in wording
+  rules off, so a phrase in a tool response is not refused. Earlier releases run
+  them and refuse it. Both refuse a secret in the response's text.
   `response_scanning.action: warn` doesn't change an untrusted server's DLP
   refusal. A server without a [trust class](../configuration.md#response-scanning)
   is `untrusted`.
 - If you opted into the built-in rules, set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
-  to log matches instead of refusing them. The setting also enables the built-in
+  in a config file to log matches instead of refusing them, and add `--config`
+  with that file's path to the wrapper's `pipelock mcp proxy` command. The
+  wrapper above passes no config, so it wouldn't read the file. The setting also enables the built-in
   rules if you leave `enabled` unset. It covers tool arguments, descriptions, and
   parameter names. If only your own response rule is matching, narrow that rule
   or [scope a suppression to the server](../mcp/per-server-false-positives.md)
-  to keep the built-in list off.
+  to keep the built-in list off. Suppressions cover responses only.
   Repeat the probe and confirm the content arrives and the match is logged.
   Credential checks are unchanged. For example, Pipelock still refuses
   a tool result containing a private key header.
