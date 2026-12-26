@@ -344,6 +344,11 @@ refusal or exhausted retries, the follower moves the batch to the
 dead-letter directory and records a drop in the metric. Later batches
 don't include it in their count.
 
+A queued record that fails its corruption check also moves to the
+dead-letter directory, but adds no `drop` to the metric and nothing to the
+batch count. Check `pipelock_conductor_audit_queue_dead` and the
+dead-letter directory for it.
+
 When a storage sync fails or a reload retires a damaged run, the recorder
 tells the producer which session lost its open span. The next batch that
 follows that notice includes the buffered actions the producer saw in
