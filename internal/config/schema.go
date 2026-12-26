@@ -97,6 +97,7 @@ const (
 	ValidatorMod97 = "mod97"
 	ValidatorABA   = "aba"
 	ValidatorWIF   = "wif"
+	ValidatorXprv  = "xprv"
 	ValidatorDEA   = "dea"
 	ValidatorNPI   = "npi"
 )
