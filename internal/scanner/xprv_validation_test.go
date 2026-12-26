@@ -148,6 +148,9 @@ func TestValidateXprv(t *testing.T) {
 		{"public xpub version", publicXpub, false},
 		{"dummy repeated A", "xprv" + strings.Repeat("A", 107), false},
 		{"dummy XPRV repeated A", "XPRV" + strings.Repeat("A", 107), false},
+		{"unsupported prefix byte before prv", "aprv" + validXprv[4:], false},
+		{"non-base58 body character", validXprv[:10] + "0" + validXprv[11:], false},
+		{"82-byte base58 overflow", "xprv" + strings.Repeat("z", 107), false},
 		{"too short", validXprv[:110], false},
 		{"too long", validXprv + "A", false},
 		{"empty", "", false},
@@ -267,6 +270,78 @@ func TestExtendedPrivateKeyDetectionAndOverlapParity(t *testing.T) {
 	}
 	if ContextualPatternMatches(strings.Repeat("xprv", 32768), re, DLPValidators[config.ValidatorXprv], false, false, nil) {
 		t.Fatal("unexpected Extended Private Key match on 128 KiB repeated xprv run")
+	}
+}
+
+func TestVisitValidatedXprvSpans(t *testing.T) {
+	t.Parallel()
+
+	validXprv := syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x41)
+	validZprv := syntheticBIP32ExtendedKey(0x04B2430C, 0x00, 0x52)
+	upperXprv := "XPRV" + validXprv[4:]
+	decoy := "xprv" + strings.Repeat("A", 107)
+
+	text := "short xprv1234 " + decoy + " pre" + "xprv" + strings.Repeat("9", 10) + validXprv + "Tail," + upperXprv + "\n" + validZprv
+	var got []string
+	VisitValidatedXprvSpans(text, func(start, end int) {
+		got = append(got, text[start:end])
+	})
+	want := []string{validXprv, upperXprv, validZprv}
+	if !slices.Equal(got, want) {
+		t.Fatalf("VisitValidatedXprvSpans spans = %v, want %v", got, want)
+	}
+
+	var decoyHits int
+	VisitValidatedXprvSpans(decoy+" "+strings.Repeat("xprv", 40), func(int, int) {
+		decoyHits++
+	})
+	if decoyHits != 0 {
+		t.Fatalf("VisitValidatedXprvSpans reported %d hits on checksum-invalid decoys, want 0", decoyHits)
+	}
+}
+
+func TestXprvDeltaCleanProofAndCanonicalPatternContract(t *testing.T) {
+	t.Parallel()
+
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	s := MustNew(cfg)
+	defer s.Close()
+
+	var xprvPattern *compiledPattern
+	var xprvDelta *dlpDeltaPattern
+	for i, p := range s.dlpDelta.configured.patterns {
+		if p.name == "Extended Private Key" {
+			xprvPattern = p
+			xprvDelta = &s.dlpDelta.configured.info[i]
+			break
+		}
+	}
+	if xprvPattern == nil || xprvDelta == nil || !xprvPattern.xprvOverlapRetry {
+		t.Fatalf("expected canonical Extended Private Key pattern with xprvOverlapRetry and delta metadata")
+	}
+
+	validXprv := syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x73)
+	decoyText := "prefix xprv" + strings.Repeat("A", 107) + " suffix"
+	if !provePatternCleanOnRanges(xprvPattern, xprvDelta, decoyText, []regexpWindowRange{{start: 0, end: len(decoyText)}}, false) {
+		t.Fatal("provePatternCleanOnRanges refused clean proof for checksum-invalid xprv decoy")
+	}
+	gluedText := "prefix " + "xprv" + strings.Repeat("9", 12) + validXprv + "XYZ suffix"
+	if provePatternCleanOnRanges(xprvPattern, xprvDelta, gluedText, []regexpWindowRange{{start: 0, end: len(gluedText)}}, false) {
+		t.Fatal("provePatternCleanOnRanges falsely proved clean on glued overlapping valid xprv")
+	}
+
+	re := regexp.MustCompile("(?i)" + config.ExtendedPrivateKeyRegex)
+	// Nil validator stays shape-only and must not enable canonical xprv overlap retry.
+	if isCanonicalXprvPattern(re, nil) || isCanonicalXprvPattern(nil, validateXprv) {
+		t.Fatal("isCanonicalXprvPattern must return false when regex or validator is nil")
+	}
+	if !ContextualPatternMatches("xprv"+strings.Repeat("A", 107), re, nil, false, false, nil) {
+		t.Fatal("ContextualPatternMatches with nil validator should still match raw regex shape")
+	}
+	// Non-xprv validator paired with the xprv regex must not enable xprv overlap retry.
+	if isCanonicalXprvPattern(re, validateWIF) {
+		t.Fatal("isCanonicalXprvPattern must return false for non-xprv validator")
 	}
 }
 
