@@ -728,7 +728,7 @@ func newInterceptHandler(
 			var admissionErr error
 			ic.receiptShard, admissionErr = ic.Proxy.reserveReceiptAdmission()
 			if admissionErr != nil {
-				refuseReceiptAdmission(w, admissionErr)
+				refuseReceiptAdmission(w, admissionErr, ic.activity)
 				return
 			}
 			defer ic.receiptShard.ReleaseNativeAdmission()
@@ -1208,7 +1208,7 @@ func newInterceptHandler(
 							replayRelieved = true
 						}
 						if err := ic.recordIssuerQueryAllows(actx, r, targetURL, kinds); err != nil {
-							if refuseReceiptCapacity(w, err) {
+							if refuseReceiptCapacity(w, err, ic.activity) {
 								return
 							}
 							blockedErr := newIssuerAllowReceiptBlockedRequest(err)
@@ -1233,7 +1233,7 @@ func newInterceptHandler(
 		issuerProof.derived = issuerProof.derived || ic.resourceDerived(r.URL)
 		if ic.Proxy != nil {
 			if err := ic.Proxy.recordCredentialAudienceAllows(ic.Config, actx, urlResult.CredentialAudienceAllows, TransportConnect, r.Method, targetURL, ic.RequestID, ic.Agent, withReceiptCredentialContext(ic.receiptShard, r.Context())); err != nil {
-				if refuseReceiptCapacity(w, err) {
+				if refuseReceiptCapacity(w, err, ic.activity) {
 					return
 				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -1641,12 +1641,12 @@ func newInterceptHandler(
 			if clientCanceledIncompleteBody(r.Context(), result) {
 				evidence.body(result, true)
 				logRequestCanceled(ic.Logger, actx, result.Reason)
-				writeClientCanceled(w)
+				ic.activity.cancelBeforeDecision(w)
 				return
 			}
 			inspected := inspectedBodyBytes(bodyBytes, result)
 			if result.CredentialAudienceReceiptErr != nil {
-				if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr) {
+				if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr, ic.activity) {
 					return
 				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(result.CredentialAudienceReceiptErr)
@@ -1985,7 +1985,7 @@ func newInterceptHandler(
 				evidence.issuer(allowances)
 				issuerAllowErr := ic.recordIssuerCookieAllows(actx, r, targetURL, allowances)
 				if issuerAllowErr != nil {
-					if refuseReceiptCapacity(w, issuerAllowErr) {
+					if refuseReceiptCapacity(w, issuerAllowErr, ic.activity) {
 						return
 					}
 					blockedErr := newIssuerAllowReceiptBlockedRequest(issuerAllowErr)
@@ -2029,7 +2029,7 @@ func newInterceptHandler(
 				return
 			}
 			if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
-				if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {
+				if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr, ic.activity) {
 					return
 				}
 				blockedErr := newCredentialAudienceReceiptBlockedRequest(headerResult.CredentialAudienceReceiptErr)
@@ -2697,11 +2697,8 @@ func newInterceptHandler(
 				return
 			}
 			logRequestFailure(r.Context(), ic.Logger, actx, err)
-			// A required receipt closes this intent with a verdict of its own.
-			// Neither an outage nor a canceled request is a policy decision.
-			ic.activity.finish("")
 			if requestClientCanceled(r.Context()) {
-				writeClientCanceled(w)
+				ic.activity.cancelBeforeDecision(w)
 				if requiredIntentEmitted {
 					emitOutcome(allowReceipt, config.ActionAllow, http.StatusServiceUnavailable, -1, httpstream.Cancelled)
 				} else if !ic.Proxy.v3ReceiptsEnabled() {
@@ -2709,6 +2706,9 @@ func newInterceptHandler(
 				}
 				return
 			}
+			// A required receipt closes this intent with a verdict of its own.
+			// The upstream outage is not a policy decision.
+			ic.activity.finish("")
 			writeHTTPError(w, egressDialErrorMessage(err, "upstream error"), http.StatusBadGateway)
 			emitBlockedPostRoundTripOutcome(http.StatusBadGateway, "upstream_error")
 			return
@@ -3147,7 +3147,7 @@ func newInterceptHandler(
 		if readErr != nil {
 			logRequestFailure(r.Context(), ic.Logger, actx, readErr)
 			if requestClientCanceled(r.Context()) {
-				writeClientCanceled(w)
+				ic.activity.cancelBeforeDecision(w)
 				if requiredIntentEmitted {
 					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
 				} else if !ic.Proxy.v3ReceiptsEnabled() {
@@ -3182,7 +3182,7 @@ func newInterceptHandler(
 			}
 			if inspection == nil && requestClientCanceled(r.Context()) {
 				logRequestFailure(r.Context(), ic.Logger, actx, r.Context().Err())
-				writeClientCanceled(w)
+				ic.activity.cancelBeforeDecision(w)
 				if requiredIntentEmitted {
 					emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
 				} else if !ic.Proxy.v3ReceiptsEnabled() {
@@ -3283,7 +3283,7 @@ func newInterceptHandler(
 					}
 					if scanFailure.Err != nil && requestClientCanceled(r.Context()) {
 						logRequestFailure(r.Context(), ic.Logger, actx, scanFailure.Err)
-						writeClientCanceled(w)
+						ic.activity.cancelBeforeDecision(w)
 						if requiredIntentEmitted {
 							emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, -1, httpstream.Cancelled)
 						} else if !ic.Proxy.v3ReceiptsEnabled() {

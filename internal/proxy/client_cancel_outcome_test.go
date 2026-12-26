@@ -48,6 +48,15 @@ func (b *cancelReadBody) Read(_ []byte) (int, error) {
 
 func (*cancelReadBody) Close() error { return nil }
 
+// An intent can be recorded before the client's cancellation. The buffered
+// response still left the handler before it reached a local disposition.
+func checkCanceledActivity(t *testing.T, activity *ListenerActivity) {
+	t.Helper()
+	if got := activity.Snapshot(); got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+		t.Errorf("cancellation before decision: counts=%+v last=%+v", got.Requests, got.LastDecision)
+	}
+}
+
 func TestInterceptCanceledUpstreamOutcome(t *testing.T) {
 	for _, phase := range []string{"roundtrip", "read", "extended", "structured"} {
 		for _, clientCancel := range []bool{true, false} {
@@ -93,7 +102,9 @@ func TestInterceptCanceledUpstreamOutcome(t *testing.T) {
 				})
 				h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, Proxy: p}, rt)
 				w := httptest.NewRecorder()
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://api.vendor.example/test", nil)
+				var activity ListenerActivity
+				activity.Start()
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, "http://api.vendor.example/test", nil)
 				done := make(chan struct{})
 				go func() { defer close(done); h.ServeHTTP(w, req) }()
 				select {
@@ -112,6 +123,7 @@ func TestInterceptCanceledUpstreamOutcome(t *testing.T) {
 					t.Fatal("handler did not finish")
 				}
 				if clientCancel {
+					checkCanceledActivity(t, &activity)
 					if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), clientCanceledStatusText) {
 						t.Fatalf("response = %d %q", w.Code, w.Body.String())
 					}
@@ -202,7 +214,9 @@ func TestBufferedResponseClientCancelOutcome(t *testing.T) {
 				if surface == "fetch" {
 					target = "/fetch?url=" + target
 				}
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				var activity ListenerActivity
+				activity.Start()
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, target, nil)
 				w := httptest.NewRecorder()
 				done := make(chan struct{})
 				go func() {
@@ -229,6 +243,7 @@ func TestBufferedResponseClientCancelOutcome(t *testing.T) {
 					t.Fatal("handler did not finish")
 				}
 				if clientCancel {
+					checkCanceledActivity(t, &activity)
 					if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), clientCanceledStatusText) {
 						t.Fatalf("response = %d %q", w.Code, w.Body.String())
 					}
@@ -469,7 +484,9 @@ func TestInterceptCanceledBestEffortReceipt(t *testing.T) {
 				})
 				h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: m, Proxy: p}, rt)
 				w := httptest.NewRecorder()
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, "http://api.vendor.example/test", nil)
+				var activity ListenerActivity
+				activity.Start()
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, "http://api.vendor.example/test", nil)
 				done := make(chan struct{})
 				go func() { defer close(done); h.ServeHTTP(w, req) }()
 				select {
@@ -488,6 +505,7 @@ func TestInterceptCanceledBestEffortReceipt(t *testing.T) {
 					t.Fatal("handler did not finish")
 				}
 				if clientCancel {
+					checkCanceledActivity(t, &activity)
 					if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), clientCanceledStatusText) {
 						t.Fatalf("response = %d %q", w.Code, w.Body.String())
 					}
@@ -565,7 +583,9 @@ func TestBufferedCanceledBestEffortReceipt(t *testing.T) {
 				if surface == "fetch" {
 					target = "/fetch?url=" + target
 				}
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				var activity ListenerActivity
+				activity.Start()
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, target, nil)
 				w := httptest.NewRecorder()
 				done := make(chan struct{})
 				go func() {
@@ -592,6 +612,7 @@ func TestBufferedCanceledBestEffortReceipt(t *testing.T) {
 					t.Fatal("handler did not finish")
 				}
 				if clientCancel {
+					checkCanceledActivity(t, &activity)
 					if w.Code != http.StatusServiceUnavailable || !strings.Contains(w.Body.String(), clientCanceledStatusText) {
 						t.Fatalf("response = %d %q", w.Code, w.Body.String())
 					}
@@ -990,7 +1011,9 @@ func TestV3CanceledNoLegacyReceipt(t *testing.T) {
 				if surface == "fetch" {
 					target = "/fetch?url=" + target
 				}
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				var activity ListenerActivity
+				activity.Start()
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, target, nil)
 				w := httptest.NewRecorder()
 				done := make(chan struct{})
 				go func() {
@@ -1016,6 +1039,7 @@ func TestV3CanceledNoLegacyReceipt(t *testing.T) {
 				case <-time.After(testwait.Deadline(5 * time.Second)):
 					t.Fatal("handler did not finish")
 				}
+				checkCanceledActivity(t, &activity)
 				if err := writer.Close(t.Context(), nil); err != nil {
 					t.Fatal(err)
 				}

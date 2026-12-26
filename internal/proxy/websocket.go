@@ -355,7 +355,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	start := time.Now()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -513,7 +513,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	p.metrics.RecordURLDecisions(TransportWS, result.Decisions)
 	evidence.allows(SiteWSURLTarget, result.CredentialAudienceAllows)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportWS, "WS", targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -725,7 +725,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if wsHeaderReceiptErr != nil {
-		if refuseReceiptCapacity(w, wsHeaderReceiptErr) {
+		if refuseReceiptCapacity(w, wsHeaderReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(wsHeaderReceiptErr)

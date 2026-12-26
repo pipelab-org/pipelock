@@ -131,11 +131,18 @@ func (d *handlerDecision) observeRefusal(verdict string) {
 	}
 }
 
-// finishResponse settles an entry on the handler's exit. Budget, quarantine,
-// capacity and request policy refusals answer without a receipt, so read the
-// reason this proxy gave the client. Upstream copies of that header are
-// stripped before delivery. Malformed input and observe-only annotations are
-// not refusals by policy.
+// cancelBeforeDecision settles the request before the cancellation response.
+// A receipt writer can refuse a write on a canceled context or close an
+// earlier send intent as allowed. Neither settles the response inspection.
+func (d *handlerDecision) cancelBeforeDecision(w http.ResponseWriter) {
+	d.finish("")
+	writeClientCanceled(w)
+}
+
+// finishResponse settles an entry on the handler's exit. Some refusals,
+// including request budget and quarantine, carry only the reason this proxy
+// gave the client. Upstream copies of that header are stripped before
+// delivery. Malformed input and observe-only annotations are not refusals.
 func (d *handlerDecision) finishResponse(h http.Header) {
 	if d == nil {
 		return

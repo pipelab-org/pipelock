@@ -5852,7 +5852,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	actionID := receipt.NewActionID()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -6035,7 +6035,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	}
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -6384,7 +6384,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if headerReceiptErr != nil {
-		if refuseReceiptCapacity(w, headerReceiptErr) {
+		if refuseReceiptCapacity(w, headerReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(headerReceiptErr)
@@ -7033,7 +7033,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		deliveredFrom = fetchReceipt.opts
 	}
 	if err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = nativeCapacityStopReason
 			return

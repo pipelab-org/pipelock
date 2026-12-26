@@ -882,7 +882,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, nil)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -1142,7 +1142,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		urlCheck.Finish(egressobserve.URL(urlResult))
 		rp.metrics.RecordURLDecisions(TransportReverse, urlResult.Decisions)
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), urlResult.CredentialAudienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
-			if refuseReceiptCapacity(w, err) {
+			if refuseReceiptCapacity(w, err, nil) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -1209,7 +1209,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
 		pathDLP.Matches = filteredMatches
 		if err := rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), audienceAllows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context())); err != nil {
-			if refuseReceiptCapacity(w, err) {
+			if refuseReceiptCapacity(w, err, nil) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -1361,7 +1361,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return
 		}
 		if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
-			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {
+			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr, nil) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(headerResult.CredentialAudienceReceiptErr)
@@ -2549,7 +2549,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		return true, "", nil, false, nil
 	}
 	if result.CredentialAudienceReceiptErr != nil {
-		if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr) {
+		if refuseReceiptCapacity(w, result.CredentialAudienceReceiptErr, nil) {
 			return true, config.ActionBlock, nil, true, nil
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(result.CredentialAudienceReceiptErr)

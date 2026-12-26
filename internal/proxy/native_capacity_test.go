@@ -98,9 +98,11 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 					return upstream.Client().Transport.RoundTrip(out)
 				}))
 			}
+			var activity ListenerActivity
+			activity.Start()
 			request := func() *httptest.ResponseRecorder {
 				w := httptest.NewRecorder()
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, target, nil)
 				req.Header = headers.Clone()
 				handler.ServeHTTP(w, req)
 				return w
@@ -128,6 +130,7 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 			if refused.Code != http.StatusServiceUnavailable || !strings.Contains(refused.Body.String(), ael.ErrCapacity.Error()) {
 				t.Fatalf("second request = %d %s", refused.Code, refused.Body.String())
 			}
+			checkCapacityActivity(t, &activity, tc.transport)
 			select {
 			case <-entered:
 				t.Fatal("refused request reached upstream")
@@ -383,7 +386,9 @@ func TestNativeCapacityRefusesAuthorizationAtProxyBoundaries(t *testing.T) {
 				target.Scheme = "wss"
 				requestURL = "/ws?url=" + url.QueryEscape(target.String())
 			}
-			req := httptest.NewRequestWithContext(t.Context(), method, requestURL, body)
+			var activity ListenerActivity
+			activity.Start()
+			req := httptest.NewRequestWithContext(activity.WithContext(t.Context()), method, requestURL, body)
 			if tc.carrier == headerCarrier {
 				req.Header.Set(headerNameAuthorization, "Bearer "+audienceReceiptTestCredential)
 			}
@@ -398,8 +403,31 @@ func TestNativeCapacityRefusesAuthorizationAtProxyBoundaries(t *testing.T) {
 			if hits.Load() != 0 {
 				t.Fatalf("refused work reached upstream %d times", hits.Load())
 			}
+			checkCapacityActivity(t, &activity, tc.transport)
 			verifyNativeCapacityClose(t, e, dir)
 		})
+	}
+}
+
+func checkCapacityActivity(t *testing.T, activity *ListenerActivity, transport string) {
+	t.Helper()
+	got := activity.Snapshot()
+	counts := got.Requests
+	switch transport {
+	case TransportReverse:
+		// Reverse proxy traffic belongs to a separate listener.
+		if got.LastDecision != nil || counts != (DecisionCounts{}) {
+			t.Fatalf("reverse proxy changed main listener activity: %+v", got)
+		}
+		return
+	case TransportConnect:
+		counts = got.Tunnels
+	case TransportWS:
+		counts = got.WebSockets
+	}
+	last := got.LastDecision
+	if counts.Blocked != 1 || counts.Unknown != 0 || last == nil || last.Transport != transport || last.Verdict != config.ActionBlock {
+		t.Fatalf("receipt capacity refusal: counts=%+v last=%+v", counts, last)
 	}
 }
 

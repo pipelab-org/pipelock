@@ -143,7 +143,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	actionID := receipt.NewActionID()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -365,7 +365,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := p.recordCredentialAudienceAllows(cfg, targetCtx, result.CredentialAudienceAllows, TransportConnect, http.MethodConnect, syntheticURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -431,7 +431,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if connectHeaderReceiptErr != nil {
-		if refuseReceiptCapacity(w, connectHeaderReceiptErr) {
+		if refuseReceiptCapacity(w, connectHeaderReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(connectHeaderReceiptErr)
@@ -1274,7 +1274,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	actionID := receipt.NewActionID()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -1445,7 +1445,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		shard := selectedReceiptShard
 		shard.Transport = TransportForward
 		if err := p.recordIssuerQueryAllow(cfg, actx, targetURL, requestID, agent, r.Method, issuerQueryReplay, withReceiptCredentialContext(shard, r.Context())); err != nil {
-			if refuseReceiptCapacity(w, err) {
+			if refuseReceiptCapacity(w, err, activity) {
 				return
 			}
 			blockedErr := newIssuerAllowReceiptBlockedRequest(err)
@@ -1458,7 +1458,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportForward, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -1965,12 +1965,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		if clientCanceledIncompleteBody(r.Context(), bodyResult) {
 			evidence.body(bodyResult, true)
 			logRequestCanceled(p.logger, actx, bodyResult.Reason)
-			writeClientCanceled(w)
+			activity.cancelBeforeDecision(w)
 			return
 		}
 		inspected := inspectedBodyBytes(buf, bodyResult)
 		if bodyResult.CredentialAudienceReceiptErr != nil {
-			if refuseReceiptCapacity(w, bodyResult.CredentialAudienceReceiptErr) {
+			if refuseReceiptCapacity(w, bodyResult.CredentialAudienceReceiptErr, activity) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(bodyResult.CredentialAudienceReceiptErr)
@@ -2259,7 +2259,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if forwardHeaderReceiptErr != nil {
-		if refuseReceiptCapacity(w, forwardHeaderReceiptErr) {
+		if refuseReceiptCapacity(w, forwardHeaderReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(forwardHeaderReceiptErr)
@@ -2869,7 +2869,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// stays a block below so the caller never sees an empty success.
 			if receipt.IsContentScanCanceled(err) && requestClientCanceled(r.Context()) {
 				logRequestCanceled(p.logger, actx, "")
-				writeClientCanceled(w)
+				activity.cancelBeforeDecision(w)
 				return
 			}
 			blockedErr := newReceiptEmissionBlockedRequest(err)
@@ -3041,7 +3041,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		refusalBoundary = boundaryDownstreamDelivery
 	}
 	if err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = nativeCapacityStopReason
 			return
@@ -3127,7 +3127,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if !p.v3ReceiptsEnabled() {
 				emitForwardAllowReceipt()
 			}
-			writeClientCanceled(w)
+			activity.cancelBeforeDecision(w)
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = httpstream.Cancelled
 			return
@@ -3364,7 +3364,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
-				writeClientCanceled(w)
+				activity.cancelBeforeDecision(w)
 				outcomeStatus = strconv.Itoa(resp.StatusCode)
 				outcomeReason = httpstream.Cancelled
 				return
@@ -3388,7 +3388,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
-				writeClientCanceled(w)
+				activity.cancelBeforeDecision(w)
 				outcomeStatus = strconv.Itoa(resp.StatusCode)
 				outcomeBytes = -1
 				outcomeReason = httpstream.Cancelled
@@ -3427,7 +3427,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						if !p.v3ReceiptsEnabled() {
 							emitForwardAllowReceipt()
 						}
-						writeClientCanceled(w)
+						activity.cancelBeforeDecision(w)
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = -1
 						outcomeReason = httpstream.Cancelled
@@ -3532,7 +3532,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							if !p.v3ReceiptsEnabled() {
 								emitForwardAllowReceipt()
 							}
-							writeClientCanceled(w)
+							activity.cancelBeforeDecision(w)
 							outcomeStatus = strconv.Itoa(resp.StatusCode)
 							outcomeBytes = -1
 							outcomeReason = httpstream.Cancelled

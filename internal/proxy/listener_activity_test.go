@@ -310,10 +310,7 @@ func TestListenerActivityUpstreamReasonHeader(t *testing.T) {
 	var a ListenerActivity
 	a.Start()
 	w := httptest.NewRecorder()
-	func() {
-		defer func() { _ = recover() }() // the relay aborts a cut response
-		p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(a.WithContext(t.Context()), http.MethodGet, up.URL+"/item", nil))
-	}()
+	p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(a.WithContext(t.Context()), http.MethodGet, up.URL+"/item", nil))
 	if got := a.Snapshot(); w.Header().Get(blockreason.HeaderReason) != "" || got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
 		t.Fatalf("cut upstream response headers=%v counts=%+v last=%+v", w.Header(), got.Requests, got.LastDecision)
 	}
