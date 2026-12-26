@@ -17,19 +17,17 @@ are divided by top-level test name across sub-shards (`proxy-0`, `proxy-1`,
 ...). Every sub-shard of a tree runs the same packages with a different
 selector:
 
-* sub-shard i < n-1 runs `-run` of the names packed into bucket i, longest
-  measured test first onto the least-loaded bucket using
-  scripts/ci_test_durations.json (a stable name hash when a tree has no
-  measurements);
-* the last sub-shard runs `-skip` of the union of every earlier bucket.
+A tree can have disjoint prefix bands and a final band for all other names.
+Without configured bands, one band covers the tree. Within each band, the
+planner packs measured tests longest first onto the least-loaded shard or
+uses a stable name hash when measurements are unavailable.
 
-That makes the split complete and disjoint by construction rather than by the
-accuracy of the name inventory. A test the inventory never saw (a new file, an
-unusual declaration) matches no `-run` bucket and is not skipped by the last
-sub-shard, so it still runs exactly once. The inventory only affects balance,
-which is why it is a cheap source scan rather than a compile of every test
-binary. `--check-partition` compares the selectors against `go test -list`
-under the real build tags for release verification.
+Earlier shards in a band use exact-name `-run` lists. The band's last shard
+runs its prefix and skips names assigned earlier in that band. The final
+band skips the other prefixes as well. Each selector prints one flag per
+line. A name missing from the inventory runs on its band's last shard, so
+the inventory affects balance alone. Release verification compares race
+selectors against `go test -list` under the real build tags.
 
 A name the inventory lists that does not exist under the current build tags is
 harmless: no test matches it. Benchmarks are not listed because these shards
@@ -67,6 +65,14 @@ HEAVY_TREES = {
     "runtime": "internal/cli/runtime",
 }
 TREE_SCOPE: dict[str, str] = {"mcp": "root", "mcpsub": "descendants"}
+# Literal prefixes with an optional final ASCII range that divide a large split
+# tree into prefix bands before time packing. The final band is always their
+# complement, so every top-level test (including names missed by the source
+# scan) still runs in exactly one sub-shard while each band's catch-all -skip=
+# only excludes earlier buckets from its own band.
+TREE_PREFIX_BANDS: dict[str, tuple[str, ...]] = {
+    "proxy": ("Test[A-E]", "Test[F-L]"),
+}
 
 # Number of test-name sub-shards per heavy tree. A tree absent here runs as a
 # single shard named after the tree.
@@ -705,7 +711,7 @@ def partition_names(
 def shard_selector(
     shard: str, names: list[str] | None = None, weights: dict[str, float] | None = None
 ) -> str:
-    """Return the go test selector flag for a shard, or "" when it runs all tests.
+    """Return newline-separated go test flags for a shard, or "" when it runs all tests.
 
     With names omitted, the real inventory and the checked-in durations are
     used. Passing names without weights keeps the unweighted hash split.
@@ -717,6 +723,150 @@ def shard_selector(
         return ""
     tree, index, count = located
     return tree_selector(tree, index, count, names, weights, "TEST_SPLITS")
+
+
+def _unanchor_exact_names_regex(pattern: str) -> str:
+    if pattern.startswith("^(?:") and pattern.endswith(")$"):
+        return pattern[4:-2]
+    raise ValueError(f"unexpected exact_names_regex shape: {pattern[:32]!r}")
+
+
+def _validate_prefix_bands(tree: str, prefixes: tuple[str, ...]) -> None:
+    # Prove disjointness even for names the source inventory missed. Keep
+    # the grammar small enough to expand each band to literal prefixes.
+    seen: list[str] = []
+    for prefix in prefixes:
+        match = re.fullmatch(r"([A-Za-z0-9_]+)(?:\[([A-Za-z0-9])-([A-Za-z0-9])\])?", prefix)
+        if not match:
+            raise ValueError(f"invalid prefix band {prefix!r} for {tree!r}")
+        stem, first, last = match.groups()
+        literals = [stem]
+        if first:
+            if first > last or not re.fullmatch(r"[A-Z]{2}|[a-z]{2}|[0-9]{2}", first + last):
+                raise ValueError(f"invalid prefix band {prefix!r} for {tree!r}")
+            literals = [stem + chr(code) for code in range(ord(first), ord(last) + 1)]
+        for literal in literals:
+            if any(literal.startswith(old) or old.startswith(literal) for old in seen):
+                raise ValueError(f"prefix bands for {tree!r} overlap on {literal!r}")
+        seen.extend(literals)
+
+
+def _band_groups(tree: str, names: list[str], prefixes: tuple[str, ...]) -> list[list[str]]:
+    """Group unique names into len(prefixes) + 1 disjoint prefix bands."""
+    _validate_prefix_bands(tree, prefixes)
+    compiled = [re.compile(f"^(?:{prefix})") for prefix in prefixes]
+    groups: list[list[str]] = [[] for _ in range(len(prefixes) + 1)]
+    for name in sorted(set(names)):
+        band = next((i for i, rx in enumerate(compiled) if rx.match(name)), len(prefixes))
+        groups[band].append(name)
+    return groups
+
+
+def _allocate_band_counts(
+    groups: list[list[str]], count: int, weights: dict[str, float] | None
+) -> list[int]:
+    """Distribute count shards across non-empty bands proportionally to load."""
+    band_count = len(groups)
+    shard_counts = [1] * band_count
+    if weights:
+        all_names = [name for group in groups for name in group]
+        known = sorted(weights[name] for name in all_names if name in weights)
+        default = max(known[len(known) // 2] if known else 1.0, MIN_UNMEASURED_SECONDS)
+        band_loads = [sum(weights.get(name, default) for name in group) for group in groups]
+    else:
+        band_loads = [float(len(group)) for group in groups]
+    for _ in range(count - band_count):
+        eligible = [b for b in range(band_count) if shard_counts[b] < len(groups[b])]
+        if not eligible:
+            # More shards than names overall; assign deterministically so the
+            # downstream empty-bucket guard fails closed cleanly.
+            eligible = list(range(band_count))
+        target = max(
+            eligible,
+            key=lambda b: (
+                band_loads[b] / shard_counts[b],
+                len(groups[b]) / shard_counts[b],
+                b,
+            ),
+        )
+        shard_counts[target] += 1
+    return shard_counts
+
+
+def tree_shard_buckets(
+    tree: str,
+    count: int,
+    names: list[str],
+    weights: dict[str, float] | None = None,
+) -> tuple[list[list[str]], tuple[str, ...], list[int]]:
+    """Partition tree's names into count buckets, respecting TREE_PREFIX_BANDS.
+
+    Unlike tree_shard_plan, this does not reject empty buckets so synthetic
+    budget fixtures with sparse inventories can still be priced.
+    """
+    prefixes = TREE_PREFIX_BANDS.get(tree, ())
+    groups = _band_groups(tree, names, prefixes) if prefixes else [sorted(set(names))]
+    use_bands = bool(prefixes) and count >= len(groups) and all(groups)
+    if not use_bands:
+        prefixes = ()
+        groups = [sorted(set(names))]
+        shard_counts = [count]
+    else:
+        shard_counts = _allocate_band_counts(groups, count, weights)
+
+    buckets: list[list[str]] = []
+    for group, band_shards in zip(groups, shard_counts):
+        buckets.extend(partition_names(group, band_shards, weights))
+    return buckets, prefixes, shard_counts
+
+
+def tree_shard_plan(
+    tree: str,
+    count: int,
+    names: list[str],
+    weights: dict[str, float] | None = None,
+) -> list[tuple[list[str], tuple[str, ...], bool]]:
+    """Return per-shard (bucket_names, selector_args, is_catchall) for a split tree.
+
+    When TREE_PREFIX_BANDS defines bands for tree and every band has at least
+    one test (with count >= len(bands)), each band gets its own sub-shards so
+    its catch-all -skip= only excludes earlier buckets from that band instead
+    of the entire tree. Otherwise falls back to a single unbanded split.
+    """
+    all_buckets, prefixes, shard_counts = tree_shard_buckets(tree, count, names, weights)
+    plan: list[tuple[list[str], tuple[str, ...], bool]] = []
+    position = 0
+    band_count = len(shard_counts)
+    for band_idx, band_shards in enumerate(shard_counts):
+        band_buckets = all_buckets[position : position + band_shards]
+        for local_idx, bucket in enumerate(band_buckets):
+            if not bucket:
+                raise ValueError(f"sub-shard {tree}-{position} would select no tests")
+            is_last_in_band = local_idx == band_shards - 1
+            is_final_band = band_idx == band_count - 1
+            if not is_last_in_band:
+                args: tuple[str, ...] = ("-run=" + exact_names_regex(bucket),)
+            elif not is_final_band:
+                prefix = prefixes[band_idx]
+                if band_shards == 1:
+                    args = (f"-run=^{prefix}",)
+                else:
+                    earlier = [name for prev in band_buckets[:-1] for name in prev]
+                    args = (f"-run=^{prefix}", "-skip=" + exact_names_regex(earlier))
+            else:
+                earlier = [name for prev in band_buckets[:-1] for name in prev]
+                skip_branches = [f"{prefix}[\\s\\S]*" for prefix in prefixes]
+                if earlier:
+                    skip_branches.append(_unanchor_exact_names_regex(exact_names_regex(earlier)))
+                args = ("-skip=^(?:" + "|".join(skip_branches) + ")$",)
+            plan.append((bucket, args, is_last_in_band))
+            position += 1
+    return plan
+
+
+def selector_args(selector: str) -> list[str]:
+    """Split a shard selector string (one go test flag per line) into arguments."""
+    return [line for line in selector.splitlines() if line]
 
 
 def tree_selector(
@@ -732,29 +882,23 @@ def tree_selector(
         names = tree_test_names(ROOT / HEAVY_TREES[tree], TREE_SCOPE.get(tree, "tree"))
         if weights is None:
             weights = load_durations().get(tree)
-    buckets = partition_names(names, count, weights)
-    for position, bucket in enumerate(buckets):
-        if not bucket:
-            raise ValueError(f"sub-shard {tree}-{position} would select no tests")
-    if index < count - 1:
-        selector = "-run=" + exact_names_regex(buckets[index])
-    else:
-        earlier = [name for bucket in buckets[:-1] for name in bucket]
-        selector = "-skip=" + exact_names_regex(earlier)
-    if len(selector.encode("utf-8")) > MAX_SELECTOR_BYTES:
-        if index < count - 1:
-            remedy = f"raise {splits_name}[{tree!r}]"
-        else:
-            # The final sub-shard skips every earlier bucket, so more splits
-            # make its selector longer, not shorter.
-            remedy = (
-                f"the final sub-shard skips every earlier bucket; lower {splits_name}[{tree!r}] "
-                "or split the tree's packages into separate heavy trees"
+    _, args, is_catchall = tree_shard_plan(tree, count, names, weights)[index]
+    for arg in args:
+        arg_bytes = len(arg.encode("utf-8"))
+        if arg_bytes > MAX_SELECTOR_BYTES:
+            if not is_catchall or arg.startswith("-run="):
+                remedy = f"raise {splits_name}[{tree!r}]"
+            else:
+                # A band catch-all skips every earlier bucket in its band, so
+                # raising splits inside the band makes its selector longer.
+                remedy = (
+                    f"the band's final sub-shard skips every earlier bucket in that band; lower {splits_name}[{tree!r}], "
+                    "add TREE_PREFIX_BANDS, or split the tree's packages into separate heavy trees"
+                )
+            raise ValueError(
+                f"selector for {tree}-{index} is {arg_bytes} bytes, over {MAX_SELECTOR_BYTES}; {remedy}"
             )
-        raise ValueError(
-            f"selector for {tree}-{index} is {len(selector)} bytes, over {MAX_SELECTOR_BYTES}; {remedy}"
-        )
-    return selector
+    return "\n".join(args)
 
 
 def unit_shard_names() -> tuple[str, ...]:
@@ -797,7 +941,7 @@ def unit_shard_packages(packages: list[str], shard: str) -> list[str]:
 
 
 def unit_shard_selector(shard: str, names: list[str] | None = None) -> str:
-    """The no-race shard's -run/-skip flag, or "" when it runs every test."""
+    """The no-race shard's newline-separated -run/-skip flags, or "" when it runs every test."""
     located = unit_shard_tree(shard)
     if located is None or located[2] == 1:
         return ""
@@ -840,7 +984,7 @@ def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree
                 selector = selector_for(shard, names, weights) if lane == "race" else selector_for(shard, names)
                 if not selector:
                     continue
-                size = len(selector.encode("utf-8"))
+                size = max(len(arg.encode("utf-8")) for arg in selector_args(selector))
                 percent = size * 100 / MAX_SELECTOR_BYTES
                 if verbose:
                     print(f"{lane} {shard}: {size} bytes ({percent:.1f}%)")
@@ -853,22 +997,30 @@ def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree
         print(
             "::warning title=CI selector nearing MAX_ARG_STRLEN::"
             + "; ".join(warnings)
-            + ". Raise TEST_SPLITS/UNIT_SPLITS for non-final shards or split the tree's packages when a final -skip= shard nears the limit."
+            + ". Raise TEST_SPLITS/UNIT_SPLITS for large exact -run lists. For large -skip lists, split the band or the package tree."
         )
     return 0
 
 
 def selector_selects(selector: str, name: str) -> bool:
-    """Evaluate a selector against a top-level name the way go test does."""
+    """Evaluate a selector (one or more -run/-skip flags) against a top-level name."""
     if not selector:
         return True
-    flag, _, pattern = selector.partition("=")
-    matched = re.search(pattern, name) is not None
-    if flag == "-run":
-        return matched
-    if flag == "-skip":
-        return not matched
-    raise ValueError(f"unknown selector flag {flag!r}")
+    for arg in selector_args(selector):
+        flag, _, pattern = arg.partition("=")
+        # Go's $ is strict. Python's $ also matches before a final newline.
+        if name.endswith("\n") and pattern.endswith("$"):
+            pattern = pattern[:-1] + r"\Z"
+        matched = re.search(pattern, name) is not None
+        if flag == "-run":
+            if not matched:
+                return False
+        elif flag == "-skip":
+            if matched:
+                return False
+        else:
+            raise ValueError(f"unknown selector flag {flag!r}")
+    return True
 
 
 def go_test_list(packages: list[str], tags: str) -> list[str]:
@@ -953,10 +1105,23 @@ def predicted_loads(
         default = max(known[len(known) // 2] if known else 1.0, MIN_UNMEASURED_SECONDS)
         # Cost the buckets CI really selects from the checked-in weights. An
         # in-memory repack would claim a balance no runner actually uses yet.
-        buckets = partition_names(names, count, baseline.get(tree) or None)
-        # Names missed by the cheap source inventory run in the final -skip
-        # bucket. AST-selected multiline declarations must still be charged.
-        buckets[-1].extend(sorted(set((overrides or {}).get("trees", {}).get(tree, {})) - set(names)))
+        raw_buckets, prefixes, shard_counts = tree_shard_buckets(tree, count, names, baseline.get(tree) or None)
+        buckets = [list(bucket) for bucket in raw_buckets]
+        # Names missed by the cheap source inventory run in whichever band's
+        # catch-all selects them. AST-selected multiline declarations must still
+        # be charged to that exact shard.
+        compiled_prefixes = [re.compile(f"^(?:{prefix})") for prefix in prefixes]
+        band_catchalls: list[int] = []
+        offset = 0
+        for band_shards in shard_counts:
+            offset += band_shards
+            band_catchalls.append(offset - 1)
+        for extra in sorted(set((overrides or {}).get("trees", {}).get(tree, {})) - set(names)):
+            band_idx = next(
+                (idx for idx, rx in enumerate(compiled_prefixes) if rx.search(extra) is not None),
+                len(band_catchalls) - 1,
+            )
+            buckets[band_catchalls[band_idx]].append(extra)
         for index, bucket in enumerate(buckets):
             loads[f"{tree}-{index}"] = sum(weights.get(name, default) for name in bucket)
     package_baseline = plan["packages"]
@@ -2039,7 +2204,7 @@ def main() -> int:
     parser.add_argument(
         "--selector",
         action="store_true",
-        help="print the go test -run/-skip flag for the shard instead of its packages",
+        help="print go test -run/-skip flags for the shard, one per line",
     )
     parser.add_argument(
         "--check-partition",

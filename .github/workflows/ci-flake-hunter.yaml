@@ -67,13 +67,19 @@ jobs:
             exit 1
           fi
           test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           package_parallelism=2
           if [[ "$TEST_SHARD" == proxy-* ]]; then
             package_parallelism=1
           fi
           # shellcheck disable=SC2086 # packages is a space-separated list
           timeout --kill-after=10s 5400 go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=85m -count="$HUNT_COUNT" \
-            ${test_selector:+"$test_selector"} -json $packages \
+            ${selector_args[@]+"${selector_args[@]}"} -json $packages \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-hunt.json
           test_status=$?
           if [ "$test_status" -ne 0 ]; then

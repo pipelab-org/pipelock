@@ -113,7 +113,9 @@ if [[ -n "$run_pattern" ]]; then
   cmd+=(-run "$run_pattern")
 fi
 if [[ -n "$test_selector" ]]; then
-  cmd+=("$test_selector")
+  while IFS= read -r flag; do
+    [[ -n "$flag" ]] && cmd+=("$flag")
+  done <<< "$test_selector"
 fi
 if [[ -n "$coverprofile" ]]; then
   cmd+=("-coverprofile=$coverprofile")
