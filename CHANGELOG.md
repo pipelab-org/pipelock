@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Preview builds.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. They are test builds, labelled as Previews in the release title, file name, `pipelock version` and `pipelock update`. A Preview install updates to the next Preview or Stable release. Stable installs never download a Preview through `pipelock update`.
 
+### Breaking Changes / Upgrade Notes
+
+- **MCP scanning sections apply when `enabled` is left out.** `mcp_input_scanning` and `mcp_tool_scanning` with an `action` but no `enabled` line are now on, and so is `mcp_tool_policy` with `rules`. An `mcp_tool_policy` with only an `action` turns on the built-in rules in the MCP proxy, with that action for rules that don't name their own. Before, leaving out `enabled` in these sections turned them off without a message. After upgrading, calls these sections match are warned about or blocked as configured, and a mistake in one stops the config from loading. An enabled `mcp_tool_policy` in an agent profile is now checked at load the way the top-level one is, so one with an invalid pattern or no rules is refused. Write `enabled: false` to keep a section off. The canonical policy hash changes for local configurations that use these omitted-`enabled` sections; signed Conductor bundle hashes are unchanged for existing bundles. See [configuration](docs/configuration.md).
+
 ### Changed
 
 - **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory. The check runs when init writes or replaces a config, so `--dry-run` and an existing config that init leaves in place don't report it.
