@@ -19,6 +19,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -489,6 +490,48 @@ func TestConnectAddressReceiptsNameBothDecisions(t *testing.T) {
 	}
 	if !address || !allowedName || !blockedName {
 		t.Fatalf("receipts: address=%v allowed name=%v blocked name=%v, want all", address, allowedName, blockedName)
+	}
+}
+
+func TestConnectAddressMappedFormSharesAddressBudget(t *testing.T) {
+	const name = addressHostTLS
+	var hits atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
+	upstreamRoots := x509.NewCertPool()
+	upstreamRoots.AddCert(upstream.Certificate())
+	var p *Proxy
+	addr, ca, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
+		cfg.DNS.HostOverrides = map[string][]string{name: {addressLoopback}}
+		cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1 << 20
+	}, upstreamRoots, nil, func(created *Proxy) { p = created })
+	defer cleanup()
+	p.scannerPtr.Load().RecordRequest("::ffff:"+addressLoopback, 1<<20)
+
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet,
+		"https://"+net.JoinHostPort(addressLoopback, port)+"/mapped-budget", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Host = name + ":" + port
+	resp, err := pinnedClient(addr, ca).Do(req)
+	if err != nil {
+		if !strings.Contains(strings.ToLower(err.Error()), "forbidden") || hits.Load() != 0 {
+			t.Fatalf("mapped-address request error=%v hits=%d, want a budget refusal before upstream", err, hits.Load())
+		}
+		return
+	}
+	defer func() { _ = resp.Body.Close() }()
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatalf("read response: %v", err)
+	}
+	if resp.StatusCode != http.StatusForbidden || hits.Load() != 0 {
+		t.Fatalf("mapped-address request: status=%d hits=%d body=%q, want a budget refusal before upstream", resp.StatusCode, hits.Load(), body)
 	}
 }
 
