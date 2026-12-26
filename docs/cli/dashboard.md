@@ -440,9 +440,16 @@ request has raw access.
 
 ## Coverage certificates
 
-A coverage certificate is a signed statement about one agent over a time window.
-It summarizes mediated-egress receipt integrity and completeness for that agent
-only; it does not claim all agent activity or no bypass outside Pipelock.
+A coverage certificate summarizes receipt integrity and completeness over a
+time window for a recorded actor label. Several callers can share a label.
+The certificate cannot authenticate a caller or describe traffic outside
+Pipelock.
+
+Generation checks the labels in the whole session, including records that
+open and close it. Even a session with one request label can fail the mixed
+actor check if the proxy recorded its session under `pipelock`. Keep those
+records intact. Use [receipt verification](../guides/receipt-verification.md)
+to inspect the original evidence.
 
 Generate requires the Pro `agents` feature:
 

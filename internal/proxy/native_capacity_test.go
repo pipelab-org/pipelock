@@ -98,9 +98,11 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 					return upstream.Client().Transport.RoundTrip(out)
 				}))
 			}
+			var activity ListenerActivity
+			activity.Start()
 			request := func() *httptest.ResponseRecorder {
 				w := httptest.NewRecorder()
-				req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+				req := httptest.NewRequestWithContext(activity.WithContext(ctx), http.MethodGet, target, nil)
 				req.Header = headers.Clone()
 				handler.ServeHTTP(w, req)
 				return w
@@ -128,6 +130,11 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 			if refused.Code != http.StatusServiceUnavailable || !strings.Contains(refused.Body.String(), ael.ErrCapacity.Error()) {
 				t.Fatalf("second request = %d %s", refused.Code, refused.Body.String())
 			}
+			// The admitted request may already have observed cancellation.
+			// Only the second request's refusal is ordered before this point.
+			if tc.transport != TransportReverse && activity.Snapshot().Requests.Blocked == 0 {
+				t.Fatal("missing receipt capacity refusal")
+			}
 			select {
 			case <-entered:
 				t.Fatal("refused request reached upstream")
@@ -146,6 +153,13 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 			case <-drain.Done():
 				t.Fatal("admitted handler did not return after capacity stop")
 			}
+			// Fetch and forward explicitly refuse the stopped request. The
+			// intercepted request returns without a response verdict.
+			want := DecisionCounts{Blocked: 2}
+			if tc.transport == transportInterceptReceipt {
+				want = DecisionCounts{Blocked: 1, Unknown: 1}
+			}
+			checkCapacityActivity(t, &activity, tc.transport, want)
 			drainTime := time.Since(stoppedAt)
 			if drainTime > drainLimit {
 				t.Fatalf("capacity drained in %s, limit %s", drainTime, drainLimit)
@@ -383,7 +397,9 @@ func TestNativeCapacityRefusesAuthorizationAtProxyBoundaries(t *testing.T) {
 				target.Scheme = "wss"
 				requestURL = "/ws?url=" + url.QueryEscape(target.String())
 			}
-			req := httptest.NewRequestWithContext(t.Context(), method, requestURL, body)
+			var activity ListenerActivity
+			activity.Start()
+			req := httptest.NewRequestWithContext(activity.WithContext(t.Context()), method, requestURL, body)
 			if tc.carrier == headerCarrier {
 				req.Header.Set(headerNameAuthorization, "Bearer "+audienceReceiptTestCredential)
 			}
@@ -398,8 +414,31 @@ func TestNativeCapacityRefusesAuthorizationAtProxyBoundaries(t *testing.T) {
 			if hits.Load() != 0 {
 				t.Fatalf("refused work reached upstream %d times", hits.Load())
 			}
+			checkCapacityActivity(t, &activity, tc.transport, DecisionCounts{Blocked: 1})
 			verifyNativeCapacityClose(t, e, dir)
 		})
+	}
+}
+
+func checkCapacityActivity(t *testing.T, activity *ListenerActivity, transport string, want DecisionCounts) {
+	t.Helper()
+	got := activity.Snapshot()
+	counts := got.Requests
+	switch transport {
+	case TransportReverse:
+		// Reverse proxy traffic belongs to a separate listener.
+		if got.LastDecision != nil || counts != (DecisionCounts{}) {
+			t.Fatalf("reverse proxy changed main listener activity: %+v", got)
+		}
+		return
+	case TransportConnect:
+		counts = got.Tunnels
+	case TransportWS:
+		counts = got.WebSockets
+	}
+	last := got.LastDecision
+	if counts != want || last == nil || last.Transport != transport || last.Verdict != config.ActionBlock {
+		t.Fatalf("receipt capacity refusal: counts=%+v last=%+v", counts, last)
 	}
 }
 
@@ -1082,7 +1121,11 @@ func TestNativeCapacityClosesHTTPSSE(t *testing.T) {
 					return upstream.Client().Transport.RoundTrip(out)
 				}))
 			}
-			server := httptest.NewServer(handler)
+			var activity ListenerActivity
+			activity.Start()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handler.ServeHTTP(w, r.WithContext(activity.WithContext(r.Context())))
+			}))
 			defer server.Close()
 			defer cancel()
 			client := server.Client()
@@ -1123,6 +1166,14 @@ func TestNativeCapacityClosesHTTPSSE(t *testing.T) {
 				t.Fatalf("unexpected event after capacity: %q", rest)
 			}
 			waitCapacityDrain(t, ctx, e)
+			// The stream was released before the recorder filled up.
+			want := DecisionCounts{Allowed: 1}
+			if transport == TransportReverse {
+				want = DecisionCounts{} // a separate listener
+			}
+			if got := activity.Snapshot().Requests; got != want {
+				t.Fatalf("closed stream activity = %+v, want %+v", got, want)
+			}
 			records := verifyNativeCapacityClose(t, e, dir)
 			rows, err := recorder.QuerySession(dir, e.Session(), &recorder.QueryFilter{Type: "action_receipt"})
 			if err != nil {

@@ -20,10 +20,7 @@ func wirePromptInjectionAudit(sc *scanner.Scanner, logger *audit.Logger) {
 	}
 	sc.SetInjectionWarnHook(func(ctx context.Context, names []string) {
 		wc := scanner.DLPWarnContextFromCtx(ctx)
-		lctx, err := dlpWarnLogContext(wc)
-		if err != nil {
-			lctx = dlpWarnFallbackLogContext(wc)
-		}
+		lctx, _ := scanWarningContext(ctx, wc)
 		logger.LogResponseScan(lctx.WithScanRoute(wc.Transport, wc.ServerName, wc.Agent), config.ActionWarn, len(names), names, nil)
 	})
 }

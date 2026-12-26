@@ -198,6 +198,16 @@ func checkBuildConfigCompatibility(cfg *config.Config) error {
 func checkConfigAdvisories(cfg *config.Config) []string {
 	var advisories []string
 
+	// Ordinary check validates the file. Only the installer requires a
+	// compatible build, but both should explain an unavailable route.
+	if config.ValidateAgentsFunc == nil && cfg.Containment.AgentListener != "" {
+		advisories = append(advisories, "this build cannot open containment.agent_listener. Use a build with profile support and check the service account's license.")
+	} else if checkBuildConfigCompatibility(cfg) != nil {
+		advisories = append(advisories, "this build cannot apply named agent profiles or open their listeners. Use a build with profile support and check the service account's license.")
+	} else if config.ValidateAgentsFunc == nil && len(cfg.Agents["_default"].Listeners) != 0 {
+		advisories = append(advisories, "this build cannot open listeners declared by agent profiles, including _default. Use a build with profile support.")
+	}
+
 	// Inert suppress entries (mirrors checkDoctorSuppressEntries).
 	for _, check := range checkDoctorConfigSemantics(cfg) {
 		if check.Status == doctorStatusWarn && check.Detail != "" {

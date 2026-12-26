@@ -14,6 +14,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 
 	"github.com/luckyPipewrench/pipelock/internal/emit"
@@ -61,7 +62,8 @@ type Logger struct {
 	fileCreated        bool          // true when this logger created filePath
 	emitter            *emit.Emitter // optional external event emitter
 	identifierRedactor *lazyIdentifierRedactor
-	correlation        CorrelationID // per-request tag for emitted events; see WithCorrelation
+	correlation        CorrelationID       // per-request tag for emitted events; see WithCorrelation
+	attribution        edition.Attribution // local diagnostics for a connection or launch
 }
 
 // New creates a new audit logger. The caller should call Close when done.
@@ -289,7 +291,7 @@ func (l *Logger) LogAllowed(ctx LogContext, statusCode, sizeBytes int, duration 
 		intField("status_code", statusCode).
 		intField("size_bytes", sizeBytes).
 		durMS(duration).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("request allowed")
 
 	if l.emitter != nil {
@@ -420,7 +422,7 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 		optStr("header", detail.Header).
 		optStr("issuer_id_evidence", detail.IssuerIDEvidence).
 		optStr("match_view", detail.MatchView).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		optStr("subject_discriminator", l.subjectDiscriminator(ctx.dowSubjectKey)).
 		optStr("subject_trust", ctx.dowSubjectTrust).
 		optStr("display_label", displayLabel).
@@ -464,7 +466,7 @@ func (l *Logger) LogRequestCanceled(ctx LogContext, reason string) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("reason", reason)
 	e.msg("request canceled")
 	if l.emitter != nil {
@@ -482,7 +484,7 @@ func (l *Logger) LogError(ctx LogContext, err error) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		errField(err)
 	e.msg("request error")
 
@@ -513,7 +515,7 @@ func (l *Logger) LogAnomaly(ctx LogContext, scanner, reason string, score float6
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		optStr("subject_discriminator", l.subjectDiscriminator(ctx.dowSubjectKey)).
 		optStr("subject_trust", ctx.dowSubjectTrust).
 		optStr("scanner", scanner).
@@ -559,7 +561,7 @@ func (l *Logger) LogAgentIdentityCollision(ctx LogContext, reservedAgent string)
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("scanner", scanner).
 		optStr("mitre_technique", technique).
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerpkg.AuditAgentIdentity, "reserved control actor")).
@@ -626,7 +628,7 @@ func (l *Logger) logResponseScanExempt(ctx LogContext, hostname, effect string) 
 	if ctx.agent != "" {
 		event = event.Str("agent", sanitizeString(ctx.agent)).Str("agent_auth", ctx.agentAuthOrUnknown())
 	}
-	event.Msg(msg)
+	localAttribution(event, l.attributionFor(ctx)).Msg(msg)
 
 	if l.emitter != nil {
 		fields := map[string]any{
@@ -698,7 +700,7 @@ func (l *Logger) LogResponseScanExemptOverCapUnscanned(ctx LogContext, hostname,
 	if ctx.agent != "" {
 		event = event.Str("agent", sanitizeString(ctx.agent)).Str("agent_auth", ctx.agentAuthOrUnknown())
 	}
-	event.Msg("response scan exempt over-cap response streamed unscanned")
+	localAttribution(event, l.attributionFor(ctx)).Msg("response scan exempt over-cap response streamed unscanned")
 
 	if l.emitter != nil {
 		fields := map[string]any{
@@ -759,8 +761,8 @@ type MediaExposureInfo struct {
 // LogMediaExposure emits a dedicated media_exposure audit event with the
 // structured fields taint/authority and SIEM consumers need to correlate
 // media reaching an agent with downstream sensitive actions. Severity is
-// SeverityWarn (set in internal/emit via EventSeverity map). Both the
-// zerolog stream and the emitter sink receive the same field set.
+// SeverityWarn (set in internal/emit via EventSeverity map). Both sinks
+// receive the media fields. Routing diagnostics stay in the local log.
 //
 // Unlike LogAnomaly this is not a suspicion marker - it is an exposure
 // provenance signal. Every media response that reaches the agent (allowed
@@ -774,7 +776,7 @@ func (l *Logger) LogMediaExposure(ctx LogContext, info MediaExposureInfo) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("transport", info.Transport).
 		str("content_type", MediaContentType(info.ContentType)).
 		optStr("format", info.Format).
@@ -881,7 +883,7 @@ func (l *Logger) logResponseScan(ctx LogContext, action string, matchCount int, 
 		optStr("match_view", detail.matchView).
 		str("mitre_technique", technique).
 		optStr("remediation_hint", hint).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	if len(detail.bundleRules) > 0 {
 		e.bundleRulesField(detail.bundleRules)
 	}
@@ -913,7 +915,7 @@ func (l *Logger) LogResponseScanSuppressed(ctx LogContext, patternName, surface,
 		str("surface", surface).
 		str("reason", reason).
 		str("mitre_technique", technique).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("response scan finding suppressed by policy")
 
 	if l.emitter != nil {
@@ -963,7 +965,7 @@ func (l *Logger) LogCoreResponseObserved(ctx LogContext, patternName, surface st
 		optStr("observe_expires", auth.Expires).
 		optStr("observe_reason", auth.Reason).
 		str("mitre_technique", technique).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("core response finding observed under a declared operator exception")
 
 	if l.emitter != nil {
@@ -997,7 +999,7 @@ func (l *Logger) LogTaintDecision(ctx LogContext, d TaintDecision) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		str("session_taint_level", d.TaintLevel).
 		str("action_class", d.ActionClass).
 		str("action_sensitivity", d.Sensitivity).
@@ -1155,7 +1157,7 @@ func copyRemediationHint(dst, src map[string]any) {
 func (l *Logger) LogMCPUnknownTool(toolName, action string) {
 	technique := TechniqueForScanner("mcp_unknown_tool")
 
-	e := newLogEntry(l.zl.Warn(), EventMCPUnknownTool).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventMCPUnknownTool).
 		str("tool", toolName).
 		str("action", action).
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerpkg.AuditMCPSessionBinding, "unknown tool")).
@@ -1173,7 +1175,7 @@ func (l *Logger) LogMCPUnknownTool(toolName, action string) {
 func (l *Logger) LogSNIMismatch(connectHost, sniHost, clientIP, requestID, agent, category string) {
 	technique := TechniqueForScanner("sni_mismatch")
 
-	e := newLogEntry(l.zl.Warn(), EventSNIMismatch).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventSNIMismatch).
 		str("connect_host", connectHost).
 		str("sni_host", sniHost).
 		str("client_ip", clientIP).
@@ -1262,7 +1264,7 @@ func (l *Logger) logRequestDLP(ctx LogContext, info requestDLPLog) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("match_count", info.matchCount).
 		strs("patterns", info.patternNames).
 		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(info.guidanceLabel, info.patternNames)).
@@ -1298,7 +1300,7 @@ func (l *Logger) LogBodyScan(ctx LogContext, eventType EventType, action string,
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("match_count", matchCount).
 		strs("findings", findingNames).
 		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(string(eventType), findingNames)).
@@ -1367,7 +1369,7 @@ func (l *Logger) logHeaderDLP(ctx LogContext, hit headerDLPHit) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		strs("patterns", hit.patterns).
 		optStr("remediation_hint", hit.hint).
 		str("mitre_technique", technique)
@@ -1541,14 +1543,34 @@ func (l *Logger) LogShieldRewrite(category string, hits int, transport, targetUR
 // log entry. The sub-logger shares the parent's file handle and config but
 // does NOT own the file - only the root logger should be Close()'d.
 func (l *Logger) With(key, value string) *Logger {
+	child := l.subLogger()
+	child.zl = l.zl.With().Str(key, value).Logger()
+	return child
+}
+
+// WithAttribution scopes diagnostics for events without a request context,
+// such as WebSocket frames or messages on a single MCP launch.
+func (l *Logger) WithAttribution(a edition.Attribution) *Logger {
+	if l == nil || a == l.attribution {
+		return l
+	}
+	child := l.subLogger()
+	child.attribution = a
+	return child
+}
+
+// Copy immutable fields only. Copying *l would race Close on fileHandle.
+// A child shares sinks and never owns the parent's file.
+func (l *Logger) subLogger() *Logger {
 	return &Logger{
-		zl:                 l.zl.With().Str(key, value).Logger(),
+		zl:                 l.zl,
 		includeAllowed:     l.includeAllowed,
 		includeBlocked:     l.includeBlocked,
 		explainFile:        l.explainFile,
 		emitter:            l.emitter,
 		identifierRedactor: l.identifierRedactor,
 		correlation:        l.correlation,
+		attribution:        l.attribution,
 	}
 }
 

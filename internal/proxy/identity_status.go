@@ -6,12 +6,16 @@ package proxy
 import (
 	"net/http"
 
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/proxyhealth"
 )
 
 func (p *Proxy) requestIdentityStatus(r *http.Request) *proxyhealth.Identity {
-	result := &proxyhealth.Identity{RuntimeSource: "loaded-runtime", ActorAuth: envelope.ActorAuthUnknown}
+	result := &proxyhealth.Identity{
+		RuntimeSource: "loaded-runtime", ActorAuth: envelope.ActorAuthUnknown,
+		SelectionMethod: edition.Unreported, PolicyBinding: edition.Unreported, CallerAuthentication: edition.Unreported,
+	}
 	// Match production request resolution and pair its effective policy with the
 	// same edition under the reload lock. No local config file is loaded here.
 	p.reloadMu.RLock()
@@ -30,6 +34,7 @@ func (p *Proxy) requestIdentityStatus(r *http.Request) *proxyhealth.Identity {
 	}
 	cfg := resolved.Config
 	result.Available = true
+	result.SelectionMethod, result.PolicyBinding, result.CallerAuthentication = id.AttributionFor(resolved).Fields()
 	result.ActorAuth = envelope.NormalizeActorAuth(string(id.Auth))
 	result.TrustedForIdentity = result.ActorAuth.TrustedForIdentity()
 	result.DefaultIdentityConfigured = cfg.DefaultAgentIdentity != ""

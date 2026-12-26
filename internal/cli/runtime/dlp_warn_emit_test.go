@@ -371,6 +371,16 @@ func TestNativeHeaderWarningsBoundSignedEvidence(t *testing.T) {
 	if got := strings.Count(auditLog.String(), `"event":"dlp_warn"`); got != 17 {
 		t.Fatalf("audit warnings = %d, want 17", got)
 	}
+	for line := range strings.Lines(auditLog.String()) {
+		if !strings.Contains(line, `"event":"dlp_warn"`) {
+			continue
+		}
+		for _, field := range []string{`"selection_method":"fallback"`, `"policy_binding":"reverse"`, `"caller_authentication":"unverified"`} {
+			if strings.Count(line, field) != 1 {
+				t.Fatalf("expected one %s on each local warning", field)
+			}
+		}
+	}
 	emitDLPWarn(logger, nil, e, req.Context(), pattern, config.SeverityHigh)
 	if !strings.Contains(auditLog.String(), "emit DLP warn receipt") {
 		t.Fatal("warning after seal did not report the receipt failure")

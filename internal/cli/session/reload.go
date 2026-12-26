@@ -17,6 +17,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/luckyPipewrench/pipelock/internal/jsonscan"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/termsafe"
 )
@@ -27,19 +28,27 @@ import (
 func ReloadCmd() *cobra.Command {
 	flags := &rootFlags{}
 	var status, jsonOutput bool
+	var expectedInstance string
 	cmd := &cobra.Command{
 		Use: "reload", Short: "Reload the running daemon and report its actual activation verdict",
 		Long: "Reload the daemon's configured file through its authenticated admin API. Requires an API token. --config only resolves connection credentials; it cannot choose the daemon's reload source. Use --status to inspect live identity and pending restart fields without reloading.",
 		Args: cobra.NoArgs, SilenceUsage: true,
 	}
 	bindPersistentFlags(cmd, flags)
-	cmd.Flags().BoolVar(&status, "status", false, "query live daemon reload status without reloading")
+	cmd.Flags().BoolVar(&status, "status", false, "query live daemon configuration, proxy listeners and reload status without reloading")
+	cmd.Flags().StringVar(&expectedInstance, "expect-instance", "", "with --status, require the instance ID saved from an earlier observation")
 	cmd.Flags().BoolVar(&jsonOutput, flagJSON, false, usageJSON)
 	cmd.RunE = func(cmd *cobra.Command, _ []string) error {
+		if cmd.Flags().Changed("expect-instance") && (!status || strings.TrimSpace(expectedInstance) == "") {
+			return errors.New("--expect-instance requires --status and a saved instance ID")
+		}
 		return runClientCmd(flags, cmd.Context(), cmd.OutOrStdout(), func(ctx context.Context, client *Client, out io.Writer) error {
 			result, err := client.ConfigReload(ctx, status)
 			if err != nil {
 				return err
+			}
+			if expectedInstance != "" && expectedInstance != result.InstanceID {
+				return errors.New("the responding daemon reports a different instance ID. Check the target and whether the service restarted")
 			}
 			if jsonOutput {
 				if err := writeJSON(out, result); err != nil {
@@ -55,6 +64,11 @@ func ReloadCmd() *cobra.Command {
 				}
 				if result.Reason != "" {
 					if _, err := fmt.Fprintln(out, termsafe.Escape(result.Reason)); err != nil {
+						return err
+					}
+				}
+				if status {
+					if err := printRuntimeStatus(out, result.Runtime); err != nil {
 						return err
 					}
 				}
@@ -93,21 +107,12 @@ func (c *Client) ConfigReload(ctx context.Context, status bool) (proxy.ReloadOut
 	if err := requestClient.do(ctx, method, c.base+path, nil, &raw); err != nil {
 		return result, err
 	}
-	var fields map[string]json.RawMessage
-	if err := json.Unmarshal(raw, &fields); err != nil {
+	wire := reflect.TypeFor[proxy.ReloadOutcome]()
+	if err := jsonscan.RejectStructAliases(raw, wire); err != nil {
 		return result, fmt.Errorf("malformed daemon reload outcome: %w", err)
 	}
-	// The wire type is the required-field source; don't maintain a second
-	// independently curated list of required status keys.
-	wire := reflect.TypeFor[proxy.ReloadOutcome]()
-	for field := range wire.NumField() {
-		name, option, _ := strings.Cut(wire.Field(field).Tag.Get("json"), ",")
-		if option == "omitempty" {
-			continue
-		}
-		if value, ok := fields[name]; !ok || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
-			return result, fmt.Errorf("malformed daemon reload outcome: missing %s", name)
-		}
+	if err := requireStatusFields(raw, wire); err != nil {
+		return result, fmt.Errorf("malformed daemon reload outcome: %w", err)
 	}
 	if err := json.Unmarshal(raw, &result); err != nil {
 		return result, fmt.Errorf("malformed daemon reload outcome: %w", err)
@@ -115,7 +120,54 @@ func (c *Client) ConfigReload(ctx context.Context, status bool) (proxy.ReloadOut
 	if err := validateReloadOutcome(result); err != nil {
 		return result, err
 	}
+	if result.Runtime != nil {
+		if err := validateRuntimeStatus(result.Runtime); err != nil {
+			return result, err
+		}
+	}
 	return result, nil
+}
+
+// Use the wire types as the required-field source. A missing or null field
+// must never turn into a reported false setting or zero observation. Older
+// daemons can omit a whole optional section. New fields remain additive.
+func requireStatusFields(raw json.RawMessage, wire reflect.Type) error {
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		return err
+	}
+	for field := range wire.NumField() {
+		f := wire.Field(field)
+		name, option, _ := strings.Cut(f.Tag.Get("json"), ",")
+		value := fields[name]
+		if len(value) == 0 || bytes.Equal(bytes.TrimSpace(value), []byte("null")) {
+			if option == "omitempty" {
+				continue
+			}
+			return fmt.Errorf("missing %s", name)
+		}
+		switch {
+		case f.Type.Kind() == reflect.Struct && !reflect.PointerTo(f.Type).Implements(reflect.TypeFor[json.Unmarshaler]()):
+			if err := requireStatusFields(value, f.Type); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		case f.Type.Kind() == reflect.Pointer && f.Type.Elem().Kind() == reflect.Struct:
+			if err := requireStatusFields(value, f.Type.Elem()); err != nil {
+				return fmt.Errorf("%s: %w", name, err)
+			}
+		case f.Type.Kind() == reflect.Slice && f.Type.Elem().Kind() == reflect.Struct:
+			var entries []json.RawMessage
+			if err := json.Unmarshal(value, &entries); err != nil {
+				return err
+			}
+			for _, entry := range entries {
+				if err := requireStatusFields(entry, f.Type.Elem()); err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+			}
+		}
+	}
+	return nil
 }
 
 func validateReloadOutcome(out proxy.ReloadOutcome) error {

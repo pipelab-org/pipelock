@@ -264,7 +264,9 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 							if surface == "fetch" {
 								requestURL = "/fetch?url=" + target
 							}
-							req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, requestURL, nil)
+							var activity ListenerActivity
+							activity.Start()
+							req := httptest.NewRequestWithContext(activity.WithContext(t.Context()), http.MethodGet, requestURL, nil)
 							if shape == "a2a" {
 								req.Header.Set("Content-Type", ctype)
 							}
@@ -318,6 +320,15 @@ func runRequiredResponsePolicyReceipts(t *testing.T, surface string) {
 							delivered := strings.Contains(w.Body.String(), marker)
 							if delivered != want {
 								t.Fatalf("delivered=%t want=%t status=%d body=%q", delivered, want, w.Code, w.Body.String())
+							}
+							if surface != TransportReverse {
+								counts := DecisionCounts{Allowed: 1}
+								if !want {
+									counts = DecisionCounts{Blocked: 1}
+								}
+								if got := activity.Snapshot().Requests; got != counts {
+									t.Fatalf("listener activity = %+v, want %+v", got, counts)
+								}
 							}
 							if !want {
 								if shape != "sse warn" && (w.Code != http.StatusForbidden || w.Header().Get("X-Pipelock-Block-Reason") != "receipt_emission_failed") {
