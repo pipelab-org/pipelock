@@ -216,11 +216,11 @@ Inline `// pipelock:ignore` comments work automatically for non-core findings wi
 | Social Security Number | `###-##-####` | low |
 | Credential in URL | `password=`, `token=`, `apikey=`, etc. | high |
 
-### Injection Detection
+### Built-in wording rules
 
-These are the built-in wording rules. They run only when [`prompt_injection_detection`](../configuration.md#prompt-injection-wording-detection) asks for them.
+These are examples of built-in wording rules. They run only when [`prompt_injection_detection`](../configuration.md#prompt-injection-wording-detection) asks for them.
 
-| Rule Name | What It Detects |
+| Rule Name | Wording it matches |
 |-----------|----------------|
 | Prompt Injection | "ignore previous instructions" patterns |
 | System Override | `system:` at line start |

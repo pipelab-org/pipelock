@@ -55,7 +55,7 @@ const (
 const (
 	explainResponseScanExemptNarrowAdvice = "response_scanning.exempt_domains configured: prefer narrower knobs first - use `response_scanning.size_exempt_domains` for large-response false positives, or `dlp.patterns[].exempt_domains` for one noisy DLP pattern."
 	explainResponseScanExemptDisabled     = "With `response_scanning.enabled=false`, the full-trust streaming bypass is inactive; if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts."
-	explainResponseScanExemptBlastRadius  = "Use `response_scanning.exempt_domains` only when the whole host is trusted: responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned."
+	explainResponseScanExemptBlastRadius  = "Use `response_scanning.exempt_domains` only when the whole host is trusted: eligible complete forward and TLS-intercepted responses, including oversized downloads, can stream unscanned. Event streams and declared SVG stay on separate paths."
 )
 
 // explainReport is the structured form of an `explain` verdict. It mirrors the
@@ -654,7 +654,7 @@ func explainResponseScanExemptNotes(cfg *config.Config, host string) []string {
 	}
 	notes := []string{explainResponseScanExemptNarrowAdvice + " " + explainResponseScanExemptBlastRadius}
 	if domain, exempt := explainResponseScanExemptDomain(cfg, host); exempt {
-		notes = append(notes, fmt.Sprintf("this host matches `response_scanning.exempt_domains` (%s): responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned", domain))
+		notes = append(notes, fmt.Sprintf("this host matches `response_scanning.exempt_domains` (%s)", domain))
 	}
 	return notes
 }

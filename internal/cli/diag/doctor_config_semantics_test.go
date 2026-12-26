@@ -196,7 +196,7 @@ func TestDoctorConfigSemantics(t *testing.T) {
 				cfg.ResponseScanning.ExemptDomains = []string{testExemptHost}
 			},
 			wantWarn:         1,
-			wantDetailSubstr: "responses are fully unscanned for injection",
+			wantDetailSubstr: "can stream unscanned",
 			wantNextSubstr:   "response_scanning.size_exempt_domains",
 		},
 		{
@@ -982,8 +982,8 @@ response_scanning:
 	if sizeIdx >= broadIdx || patternIdx >= broadIdx {
 		t.Fatalf("doctor must recommend narrow knobs before broad exempt_domains warning:\n%s", out)
 	}
-	if !strings.Contains(out, "responses are fully unscanned for injection") ||
-		!strings.Contains(out, "oversized over-cap responses") {
+	if !strings.Contains(out, "can stream unscanned") ||
+		!strings.Contains(out, "Event streams and declared SVG stay on separate paths") {
 		t.Fatalf("doctor output missing full-unscanned over-cap warning:\n%s", out)
 	}
 }

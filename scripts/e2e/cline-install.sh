@@ -140,9 +140,8 @@ skip() {
 # invocation actually did rather than by probing the host: a separate probe
 # races the invocation, and reproducing discovery's regular-file and
 # permission predicate in shell would be a second copy of a security check
-# that is free to drift from the real one. The command reports exactly one of
-# the two outcomes on stderr, so the outcome itself says whether the branch
-# ran.
+# that is free to drift from the real one. Check each stderr outcome
+# against the config flag in the wrapper the invocation actually wrote.
 assert_no_discovery_warning() {
   local stderr_file="$1"
   local desc="install stderr warns when no pipelock config is discoverable"
@@ -153,10 +152,16 @@ assert_no_discovery_warning() {
   warned=$(grep -Fxc 'warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config explicitly or place a config at one of the standard locations to use your own settings.' "$stderr_file" || true)
   discovered=$(grep -Ec '^Using config .+ for the wrapped MCP proxy\.$' "$stderr_file" || true)
   if [ "$outcomes" -eq 1 ] && [ "$warned" -eq 1 ]; then
-    assert "$desc" true
+    assert "$desc" jq -e 'all(.mcpServers[]; .args | index("--config") == null)' "$CONFIG"
   elif [ "$outcomes" -eq 1 ] && [ "$discovered" -eq 1 ]; then
     config=$(sed -n 's/^Using config \(.*\) for the wrapped MCP proxy\.$/\1/p' "$stderr_file")
-    skip "$desc" "$config was discoverable on this host"
+    if jq -e --arg expected "$config" \
+      'all(.mcpServers[]; .args | index("--config") as $i | $i != null and .[$i+1] == $expected)' \
+      "$CONFIG" >/dev/null; then
+      skip "$desc" "$config was discoverable on this host"
+    else
+      assert "$desc (reported config missing from wrapped argv)" false
+    fi
   else
     echo "    unreadable discovery outcome: outcomes=$outcomes warned=$warned discovered=$discovered" >&2
     assert "$desc" false
