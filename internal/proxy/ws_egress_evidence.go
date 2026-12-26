@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -144,6 +145,8 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 			}
 			return redact && d.PlannedByteForm == egressevidence.ByteFormTransformed &&
 				(d.SiteID == SiteWSContentOriginal || d.SiteID == SiteWSContentNormalized || d.SiteID == SiteWSContentPostTransform)
+		case egressevidence.FindingExempt:
+			return egressExemptionConfigured(cfg, d)
 		case egressevidence.FindingAuthorize:
 			if d.DestinationRedaction != nil || d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
 				return false
@@ -188,6 +191,8 @@ type wsEgressTracker struct {
 	failed        bool
 	headerMatches []scanner.TextDLPMatch
 	textSite      egressevidence.SiteID
+	exempted      []wsExemption
+	unverifiedURL bool
 }
 
 func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity, *envelope.Emitter, *contractruntime.Loader, *http.Request, context.CancelFunc, string) {
@@ -363,6 +368,9 @@ func (t *wsEgressTracker) finish(written bool) {
 	if t == nil {
 		return
 	}
+	if written && t.unverifiedURL {
+		t.recordIncompleteInspection()
+	}
 	if t.run != nil {
 		t.finishForwarded(t.ctx, written)
 	}
@@ -470,6 +478,7 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 		t.recordIncompleteInspection()
 		return
 	}
+	t.exemptions(SiteWSURLTarget, urlExemptions(result))
 	if !result.Allowed && (result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP) {
 		cls := egressevidence.PatternConfigured
 		if result.Scanner == scanner.ScannerCoreDLP {
@@ -480,6 +489,50 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	for _, m := range result.WarnMatches {
 		t.finding(SiteWSURLTarget, egressevidence.PatternConfigured, m.PatternName, false)
 	}
+}
+
+// sentURL limits a handshake URL's evidence to the URL that is sent. If that
+// can't be worked out, the run is marked incomplete once the handshake is sent.
+func (t *wsEgressTracker) sentURL(sc *scanner.Scanner, rawURL string, result scanner.Result, blocked bool) scanner.Result {
+	if t == nil {
+		return result
+	}
+	sent, complete := sentURLFindings(t.ctx, sc, rawURL, withoutFragment(rawURL), result, blocked)
+	t.unverifiedURL = !complete
+	return sent
+}
+
+// wsExemption is an exemption already recorded. site is set for the handshake
+// URL and headers, which carry separate values, and empty for a message.
+type wsExemption struct {
+	site egressevidence.SiteID
+	egressExemption
+}
+
+// exemptions records each exemption once per message: a frame is scanned as a
+// body and again as text, and both passes drop the same value.
+func (t *wsEgressTracker) exemptions(site egressevidence.SiteID, exemptions []egressExemption) {
+	if t == nil {
+		return
+	}
+	for _, x := range exemptions {
+		seen := wsExemption{egressExemption: x}
+		if site == SiteWSURLTarget || site == SiteWSHeader {
+			seen.site = site
+		}
+		if slices.Contains(t.exempted, seen) {
+			continue
+		}
+		t.exempted = append(t.exempted, seen)
+		t.record(site, x.class, x.rule, egressevidence.FindingExempt, x.form, x.auth)
+	}
+}
+
+func (t *wsEgressTracker) textSiteID() egressevidence.SiteID {
+	if t == nil {
+		return ""
+	}
+	return t.textSite
 }
 
 func (t *wsEgressTracker) session(site egressevidence.SiteID, res ceeResult) {
