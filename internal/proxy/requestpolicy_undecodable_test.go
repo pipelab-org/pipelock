@@ -15,13 +15,14 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func undecodablePolicyConfig(action string, enforce bool, rule config.RequestPolicyRule) *config.Config {
-	cfg := reqPolicyConfig(rule)
+	cfg := configtest.EnableBuiltInLanguageRules(reqPolicyConfig(rule))
 	cfg.RequestBodyScanning.Enabled = false
 	cfg.RequestPolicy.OnParseError = config.ActionWarn
 	cfg.RequestPolicy.OnOpaqueOperation = config.ActionWarn

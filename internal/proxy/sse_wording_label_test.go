@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -17,7 +18,7 @@ import (
 // The reverse proxy labels an SSE stop in audit by its recorded cause: only a
 // wording finding is described as prompt-injection wording.
 func TestSSEStreamFindingIsWordingFollowsTheCause(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc, err := scanner.New(cfg)
 	if err != nil {
 		t.Fatal(err)

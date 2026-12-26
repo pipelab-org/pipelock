@@ -84,6 +84,8 @@ type WSBlockedEvent struct {
 	// AgentAuth is how the agent label was established. An empty value is
 	// recorded as the fail-closed unknown grade.
 	AgentAuth string
+	// BodyBytes is the size of a refused client message. Zero omits the field.
+	BodyBytes int
 }
 
 // LogWSBlocked logs a blocked WebSocket frame or connection.
@@ -101,7 +103,8 @@ func (l *Logger) LogWSBlocked(ev WSBlockedEvent) {
 		str("request_id", requestID).
 		agentField(ev.Agent, ev.AgentAuth).
 		optStr("remediation_hint", scannerpkg.OperatorHintForResult(scannerName, reason)).
-		optStr("mitre_technique", technique)
+		optStr("mitre_technique", technique).
+		bodyBytes(ev.BodyBytes)
 
 	// includeBlocked gates local audit log only - external emission always fires.
 	if l.includeBlocked {

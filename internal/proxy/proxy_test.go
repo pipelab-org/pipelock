@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/certgen"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/contract/runtime/contractruntimetest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
@@ -4216,7 +4217,7 @@ func TestFetchEndpoint_ResponseScan_RawHTML_DeterminerBeforeModifier(t *testing.
 			}))
 			defer backend.Close()
 
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.FetchProxy.TimeoutSeconds = 5
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}

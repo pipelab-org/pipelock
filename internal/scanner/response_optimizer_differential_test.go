@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // Expressions chosen independently of the optimizer's own fixtures. Each one
@@ -321,6 +322,7 @@ func TestResponseOptimizerScanDifferential(t *testing.T) {
 	pairs := map[string]pair{}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
+		configtest.EnableBuiltInLanguageRules(cfg)
 		sc, ordinary, reference := MustNew(cfg), MustNew(cfg), MustNew(cfg)
 		ordinary.responseVerdicts.screen.off = true // the matcher's own path
 		t.Cleanup(sc.Close)

@@ -280,7 +280,7 @@ func (p *Proxy) prepareRequestPolicyBody(r *http.Request, in *requestPolicyInput
 	limit := p.requestPolicyBodyLimit(in.Config)
 	raw, err := io.ReadAll(io.LimitReader(r.Body, int64(limit)+1))
 	if err != nil {
-		return p.requestPolicyReadBlocked(*in, fmt.Sprintf("request body could not be inspected: %v", err))
+		return p.requestPolicyReadBlocked(*in, requestBodyReadFailureReason(err))
 	}
 	if len(raw) > limit {
 		return p.requestPolicyReadBlocked(*in, fmt.Sprintf("request body exceeds max_body_bytes (%d)", limit))

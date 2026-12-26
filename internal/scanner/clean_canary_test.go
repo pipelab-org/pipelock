@@ -149,9 +149,9 @@ func TestCanaryProofsMatchScan(t *testing.T) {
 				wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
 				// The second proof has what the first one learned.
 				half := text[:len(text)/2]
-				screened.cleanAnyField(ctx, half, half, cleanTextPolicy{})
-				got := screened.cleanAnyField(ctx, text, text, cleanTextPolicy{})
-				large := screened.cleanLargeField(ctx, text, text, cleanTextPolicy{})
+				screened.cleanAnyField(ctx, half, half)
+				got := screened.cleanAnyField(ctx, text, text)
+				large := screened.cleanLargeField(ctx, text, text)
 				if (got || large) && !wantClean {
 					t.Fatalf("proved clean (any=%v large=%v), but the scan found %+v\n%q", got, large, want, text)
 				}
@@ -216,7 +216,7 @@ func TestCanaryScreensOfDecodes(t *testing.T) {
 				if segment.proves(encoded) || segment.provesDecodes(encoded, len(encoded)) {
 					t.Errorf("%s in %s: the segment screen proved a token clean", name, codec)
 				}
-				if long := filler + encoded + " " + filler; s.cleanAnyField(t.Context(), long, long, cleanTextPolicy{}) {
+				if long := filler + encoded + " " + filler; s.cleanAnyField(t.Context(), long, long) {
 					t.Errorf("%s in %s: proved clean", name, codec)
 				}
 			}
@@ -257,7 +257,7 @@ func TestCanaryStretches(t *testing.T) {
 		if s.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{}).Clean {
 			t.Errorf("%s: the scan missed the token", name)
 		}
-		if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+		if s.cleanLargeField(t.Context(), text, text) {
 			t.Errorf("%s: proved clean", name)
 		}
 	}
@@ -298,11 +298,11 @@ func TestCanaryProofsRun(t *testing.T) {
 		"other scripts":     {"\u4f60\u597d" + canaryTestPlain, false},
 	} {
 		s := newTestScannerFor(t, canaryTestConfig(tc.value))
-		if runs := s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}); runs != tc.runs {
+		if runs := s.cleanLargeField(t.Context(), text, text); runs != tc.runs {
 			t.Errorf("%s: proved=%v, want %v", name, runs, tc.runs)
 		}
 		planted := text + tc.value + " " + text
-		if s.cleanLargeField(t.Context(), planted, planted, cleanTextPolicy{}) || s.ScanTextForDLP(t.Context(), planted).Clean {
+		if s.cleanLargeField(t.Context(), planted, planted) || s.ScanTextForDLP(t.Context(), planted).Clean {
 			t.Errorf("%s: missed the token", name)
 		}
 		// Receipts are proved by other code, which does not know the tokens.

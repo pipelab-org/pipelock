@@ -10,7 +10,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func injectionUnicodeCodecCases() map[string]string {
@@ -33,7 +33,7 @@ func injectionUnicodeCodecCases() map[string]string {
 }
 
 func TestInjectionDecodeUnicodeCodecsScanner(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 
@@ -74,7 +74,7 @@ func TestInjectionDecodeUTF7ByteOrder(t *testing.T) {
 		binary.LittleEndian.PutUint16(raw[i*2:], uint16(phrase[i]))
 	}
 	text := "+" + strings.TrimRight(base64.StdEncoding.EncodeToString(raw), "=") + "-"
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := MustNew(cfg)
 	// UTF-7 is big-endian: these code units are non-ASCII, not the phrase.

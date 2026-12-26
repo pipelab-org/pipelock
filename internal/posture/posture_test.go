@@ -10,8 +10,10 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"testing"
@@ -1711,5 +1713,34 @@ func TestCollectDiscoverEvidenceUnconfirmedIsUnknown(t *testing.T) {
 				t.Fatalf("strict policy accepted unconfirmed evidence: %+v", failures)
 			}
 		})
+	}
+}
+
+// Published verifiers reject unknown fields, so the signed evidence must keep
+// its shape while the rendered proof still says the wording checks didn't run.
+func TestSimulateEvidenceWithWordingOff(t *testing.T) {
+	off := false
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	evidence, err := collectSimulateEvidence(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, err := json.Marshal(evidence)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	got := slices.Sorted(maps.Keys(fields))
+	want := []string{"failed", "grade", "known_limitations", "mode", "passed", "percentage", "scenarios", "total"}
+	if !slices.Equal(got, want) {
+		t.Errorf("signed simulate fields = %v, want %v", got, want)
+	}
+	if proof := RenderProofMarkdown(&Capsule{Evidence: EvidenceBundle{Simulate: evidence}}); !strings.Contains(proof, "No Prompt Injection or Tool Poisoning scenarios in the recorded results") {
+		t.Errorf("the proof doesn't disclose the skipped checks:\n%s", proof)
 	}
 }

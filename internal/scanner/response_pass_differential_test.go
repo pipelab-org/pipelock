@@ -12,6 +12,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // The reference side of these comparisons is matchPatternsAgainst with no
@@ -112,7 +113,7 @@ func TestResponsePassCustomPatternScanParity(t *testing.T) {
 	prefixes := []string{"", "(?i)", "(?m)", "(?s)", "(?im)"}
 	dirty, total := 0, 0
 	for round := range 6 {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.Internal = nil
 		var trees []*syntax.Regexp
 		for range 8 {

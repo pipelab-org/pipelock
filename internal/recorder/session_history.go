@@ -287,6 +287,7 @@ type SessionHistoryWalk func(sessionID string, consume func(Entry) error) error
 // already have no writer: one that is still growing reads as changed evidence.
 //
 // Shard names of the named sessions are held in memory for the whole batch.
+// consume may walk several sessions at once.
 func WithSessionHistories(dir string, sessionIDs []string, options verification.Options, consume func(SessionHistoryWalk) error) error {
 	if consume == nil {
 		return errors.New("session history consumer is required")
@@ -298,7 +299,7 @@ func WithSessionHistories(dir string, sessionIDs []string, options verification.
 		}
 		wanted[id] = true
 	}
-	location, err := ResolveEvidenceLocation(dir, "")
+	location, err := resolveEvidenceLocationReusing(dir, "", true)
 	if err != nil {
 		return fmt.Errorf("resolve evidence location: %w", err)
 	}
@@ -349,7 +350,7 @@ type listedSessionHistory struct {
 func listSessionHistories(location EvidenceLocation, wanted map[string]bool) (sessionHistories, error) {
 	list := sessionHistories{sessions: make(map[string]*listedSessionHistory, len(wanted))}
 	var err error
-	list.directory, err = eachHistoryShard(location, func(de os.DirEntry, sessionID string, seq uint64) error {
+	list.directory, err = eachHistoryShard(location, true, func(de os.DirEntry, sessionID string, seq uint64) error {
 		if !wanted[sessionID] {
 			return nil
 		}
@@ -913,7 +914,7 @@ func scanHistoryWindowBound(location EvidenceLocation, sessionID string, after *
 	retained := make(map[string]bool)
 	more := false
 	foundPrefix := false
-	directory, err := eachHistoryShard(location, func(de os.DirEntry, parsed string, seq uint64) error {
+	directory, err := eachHistoryShard(location, false, func(de os.DirEntry, parsed string, seq uint64) error {
 		if sessionID != "" && parsed != sessionID {
 			return nil
 		}
@@ -992,9 +993,10 @@ func compareHistoryKeys(a, b historyKey) int {
 
 // eachHistoryShard makes one pass over the evidence location and delivers every
 // recorder shard, in directory order, with its parsed session and sequence
-// start. It refuses a directory the receipt-profile verifier claims, and
+// start. It refuses a directory the receipt-profile verifier claims, without
+// probing the content of files settled vouches for, and
 // returns the identity of the directory it read.
-func eachHistoryShard(location EvidenceLocation, visit func(de os.DirEntry, sessionID string, seq uint64) error) (os.FileInfo, error) {
+func eachHistoryShard(location EvidenceLocation, reuseHeldCheck bool, visit func(de os.DirEntry, sessionID string, seq uint64) error) (os.FileInfo, error) {
 	directory, err := openEvidenceLocationDirectory(location)
 	if err != nil {
 		return nil, err
@@ -1004,9 +1006,13 @@ func eachHistoryShard(location EvidenceLocation, visit func(de os.DirEntry, sess
 	if err != nil {
 		return nil, err
 	}
+	var settled func(name string) bool
+	if reuseHeldCheck {
+		settled = heldShardCheck(info)
+	}
 	for {
 		batch, readErr := directory.ReadDir(sessionHistoryDirBatch)
-		if err := refuseReceiptDirectoryEntries(location.Dir, batch, location.ReadMode); err != nil {
+		if err := refuseReceiptDirectoryEntriesExcept(location.Dir, batch, location.ReadMode, settled); err != nil {
 			return info, err
 		}
 		for _, de := range batch {
