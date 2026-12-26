@@ -420,7 +420,7 @@ func scoreMCPSessionBinding(cfg *config.Config, findings *[]ScoreFinding) ScoreC
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevInfo,
 			Category: "MCP Session Binding",
-			Message:  "MCP session binding is disabled — tool inventory changes mid-session won't be detected",
+			Message:  "MCP session binding is disabled — calls to tools missing from the session's recorded list won't be flagged",
 		})
 	}
 	return ScoreCategory{Name: "MCP Session Binding", Score: min(score, maxMCPSessionBindingScore), MaxScore: maxMCPSessionBindingScore}
