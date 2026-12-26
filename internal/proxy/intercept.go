@@ -1223,7 +1223,7 @@ func newInterceptHandler(
 			}
 		}
 		if evidence != nil {
-			evidence.urlResult(httpTarget, urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
+			evidence.sentURLResult(httpTarget, ic.Scanner, targetURL, withoutAgentHint(r.URL), urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
 		}
 		recordURLDecisions()
 		// Provenance is judged now, before the response exists, so evidence that
@@ -1584,6 +1584,7 @@ func newInterceptHandler(
 					redaction = currentRedactionRuntimeForConfig(ic.Config, nil)
 				}
 			}
+			var droppedBody []droppedBodyDLPMatch
 			bodyReq := BodyScanRequest{
 				AuditMode:        !ic.Config.EnforceEnabled(),
 				Body:             r.Body,
@@ -1605,6 +1606,7 @@ func newInterceptHandler(
 				PatternActions:   ic.Config.RequestBodyScanning.PatternActions,
 				AudienceSurface:  "body",
 				OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+					droppedBody = append(droppedBody, droppedBodyDLPMatch{match: match, reason: reason})
 					if ic.Logger != nil {
 						ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)
 					}
@@ -1633,6 +1635,7 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
+			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)
 			evidence.check(bodyCheckStatus)
@@ -2016,6 +2019,7 @@ func newInterceptHandler(
 				}
 				return nil
 			})
+			evidence.exemptions(httpHeaders, headerObservation.headerExemptions())
 			headerCheckStatus := headerObservation.header(headerResult)
 			headerCheck.Finish(headerCheckStatus)
 			evidence.check(headerCheckStatus)

@@ -10,6 +10,7 @@ import (
 	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net"
@@ -6558,6 +6559,18 @@ func TestScan_DLPExemptDomains(t *testing.T) {
 					t.Errorf("expected allowed, got blocked: %s (scanner: %s)", result.Reason, result.Scanner)
 				} else {
 					t.Errorf("expected blocked, got allowed")
+				}
+			}
+			if tt.shouldAllow {
+				if len(result.Exemptions) != 1 || result.Exemptions[0].PatternName != "Telegram Bot Token" || result.Exemptions[0].Kind != "exempt_domains" || result.Exemptions[0].BuiltIn {
+					t.Fatalf("exempt match metadata = %+v", result.Exemptions)
+				}
+				encoded, err := json.Marshal(result)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if strings.Contains(string(encoded), "exemptions") || strings.Contains(string(encoded), "Telegram Bot Token") {
+					t.Fatalf("internal exemption metadata leaked to JSON: %s", encoded)
 				}
 			}
 		})

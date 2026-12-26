@@ -5,11 +5,14 @@ package proxy
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"net"
 	"net/http"
 	"net/http/httptrace"
 	"net/url"
 	"reflect"
+	"slices"
 	"sort"
 	"strings"
 	"sync"
@@ -49,8 +52,17 @@ var (
 )
 
 const (
-	issuerCookieRef   = "issuer.cookie"
+	issuerCookieRef = "issuer.cookie"
+	// sigV4ExemptionRef names the built-in allowance for an AWS signature sent
+	// to an AWS endpoint. sigV4RouteRef names an operator's
+	// sigv4_credential_routes entry, which lets a body carry one elsewhere.
 	sigV4ExemptionRef = "exemption.sigv4"
+	sigV4RouteRef     = "exemption.sigv4_route"
+	awsAccessIDRule   = "AWS Access ID"
+
+	// Reasons a scan hands to a dropped-match callback.
+	dropSuppressed = "suppressed"
+	dropDisabled   = "disabled"
 
 	// HTTPProxyEgressScope labels operator reports emitted by the fetch,
 	// forward, CONNECT, and TLS-intercept wiring.
@@ -187,13 +199,7 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 			content := d.Location == ev.LocationBody && d.SiteID != httpA2ABody.site(d.Transport).ID
 			return d.Authorization.Kind == ev.AuthorizationNone && (d.PlannedByteForm == ev.ByteFormOriginal || (redact && content && d.PlannedByteForm == ev.ByteFormTransformed))
 		case ev.FindingExempt:
-			return d.Location == ev.LocationURL &&
-				d.PlannedByteForm == ev.ByteFormOriginal &&
-				d.PatternClass == ev.PatternCoreFloor &&
-				d.RuleID == egressRuleID(sigV4ExemptionRef) &&
-				d.Authorization.Kind == ev.AuthorizationExemption &&
-				d.Authorization.Origin == ev.PolicyOriginBuiltin &&
-				d.Authorization.Ref == sigV4ExemptionRef
+			return egressExemptionConfigured(cfg, d)
 		case ev.FindingAuthorize:
 			wantForm := ev.ByteFormOriginal
 			if proxyOnlyHeader {
@@ -214,6 +220,114 @@ func AuthorizeHTTPProxyEgressDecision(reg *ev.Registry, cfg *config.Config, sc *
 		}
 		return false
 	}
+}
+
+func httpExemptionRef(kind, pattern string) string {
+	prefix := "exemption." + kind + "."
+	slug := strings.TrimPrefix(egressRuleID(pattern), "dlp.")
+	limit := 128 - len(prefix)
+	if len(slug) > limit {
+		digest := sha256.Sum256([]byte(strings.ToLower(pattern)))
+		suffix := "-" + hex.EncodeToString(digest[:4])
+		slug = slug[:limit-len(suffix)] + suffix
+	}
+	return prefix + slug
+}
+
+// egressExemptionConfigured reports whether cfg really has the exemption an
+// HTTP, reverse-proxy or WebSocket decision names. It reads configuration only:
+// signing must not scan, resolve names or spend a rate limit.
+func egressExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
+	if cfg == nil || d.FindingDisposition != ev.FindingExempt || d.Authorization.Kind != ev.AuthorizationExemption || !egressExemptionSite(d) {
+		return false
+	}
+	// A proxy-only header is read by the proxy and never sent upstream.
+	if isProxyOnlyHTTPHeaderSite(d.Transport, d.SiteID) != (d.PlannedByteForm == ev.ByteFormNone) {
+		return false
+	}
+	if d.PlannedByteForm == ev.ByteFormTransformed && (!reverseRedactionAllowed(cfg) || d.Location != ev.LocationBody && d.SiteID != SiteWSContentOriginal) {
+		return false
+	}
+	if d.PatternClass == ev.PatternCoreFloor {
+		return sigV4ExemptionConfigured(cfg, d)
+	}
+	operator := d.Authorization.Origin == ev.PolicyOriginOperator
+	names := func(kind, pattern string) bool {
+		return !config.IsCoreDLPPatternName(pattern) && egressRuleID(pattern) == d.RuleID && httpExemptionRef(kind, pattern) == d.Authorization.Ref
+	}
+	if d.Location == ev.LocationURL {
+		patterns := slices.Clone(cfg.DLP.Patterns)
+		for _, profile := range cfg.Agents {
+			if profile.DLP != nil {
+				patterns = append(patterns, profile.DLP.Patterns...)
+			}
+		}
+		for _, p := range patterns {
+			if names("exempt_domains", p.Name) && operator != p.Compiled && (d.DestinationRedaction != nil || destination.MatchesDomainList(d.DestinationRef, p.ExemptDomains)) {
+				return true
+			}
+		}
+		return false
+	}
+	if !operator || !cfg.RequestBodyScanning.Enabled && d.Transport != ev.TransportWebSocket {
+		return false
+	}
+	// The rule named here need not be in the pattern list: findings such as a
+	// seed phrase have names of their own, and these settings accept them.
+	for _, pattern := range cfg.RequestBodyScanning.DisablePatterns {
+		if names("disabled", pattern) {
+			return true
+		}
+	}
+	// The scan matched entry.Path as a glob against the whole URL. A decision
+	// holds only the host, so the path can't be checked again here.
+	for _, entry := range cfg.Suppress {
+		if names("suppress", entry.Rule) {
+			return true
+		}
+	}
+	return false
+}
+
+func egressExemptionSite(d ev.Decision) bool {
+	switch d.Transport {
+	case ev.TransportReverse:
+		return d.SiteID == SiteReverseURLTarget || d.SiteID == SiteReverseHeader || d.SiteID == SiteReverseBodyOriginal
+	case ev.TransportWebSocket:
+		switch d.SiteID {
+		case SiteWSURLTarget, SiteWSHeader, SiteWSContentOriginal, SiteWSText, SiteWSMessages, SiteWSControl:
+			return true
+		}
+		return false
+	}
+	for _, site := range []httpEgressSite{httpTarget, httpRedirectURL, httpHeaders, httpRedirectHeaders, httpBodyOriginal} {
+		if d.SiteID == site.site(d.Transport).ID {
+			return true
+		}
+	}
+	return false
+}
+
+// sigV4ExemptionConfigured can't check the host when the decision withholds it
+// as sensitive. The scan already matched the real host, and refusing here would
+// stop traffic the policy allows.
+func sigV4ExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
+	switch {
+	case d.PlannedByteForm == ev.ByteFormTransformed:
+		return false
+	case d.Authorization.Ref == sigV4ExemptionRef:
+		return d.Authorization.Origin == ev.PolicyOriginBuiltin && d.RuleID == egressRuleID(sigV4ExemptionRef) &&
+			(d.Location == ev.LocationURL || d.Location == ev.LocationHeader) && (d.DestinationRedaction != nil || scanner.IsAWSEndpointHost(d.DestinationRef))
+	case d.Authorization.Ref != sigV4RouteRef || d.Authorization.Origin != ev.PolicyOriginOperator ||
+		d.RuleID != egressRuleID(awsAccessIDRule) || d.Location != ev.LocationBody || !cfg.RequestBodyScanning.Enabled:
+		return false
+	}
+	return slices.ContainsFunc(cfg.RequestBodyScanning.SigV4CredentialRoutes, func(r config.RequestBodySigV4CredentialRoute) bool {
+		// The request scanner checks expiry when it matches the route. Checking
+		// again here can cross UTC midnight after a long scan and refuse a
+		// decision the scanner already accepted.
+		return d.DestinationRedaction != nil || r.Host == d.DestinationRef
+	})
 }
 
 // httpAudiencePermitViews lists the pattern sets whose audience permits the
@@ -435,6 +549,181 @@ func (p *Proxy) newHTTPEgressFrom(ctx context.Context, cfg *config.Config, sc *s
 		}
 		return t
 	}
+}
+
+// exemptions records findings a scan let through under a named exemption. The
+// value still leaves, so each record says which exemption let it.
+func (t *httpEgressTracker) exemptions(site httpEgressSite, exemptions []egressExemption) {
+	if t == nil {
+		return
+	}
+	for _, x := range exemptions {
+		t.record(site, x.class, x.rule, ev.FindingExempt, x.form, x.auth)
+	}
+}
+
+type egressExemption struct {
+	class ev.PatternClass
+	rule  string
+	form  ev.ByteForm
+	auth  ev.Authorization
+}
+
+func sigV4Exemption() egressExemption {
+	return egressExemption{class: ev.PatternCoreFloor, rule: sigV4ExemptionRef, form: ev.ByteFormOriginal, auth: ev.Authorization{
+		Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginBuiltin, Ref: sigV4ExemptionRef,
+	}}
+}
+
+func operatorExemption(kind, pattern string) egressExemption {
+	return egressExemption{class: ev.PatternConfigured, rule: pattern, form: ev.ByteFormOriginal, auth: ev.Authorization{
+		Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginOperator, Ref: httpExemptionRef(kind, pattern),
+	}}
+}
+
+// droppedExemptions names the exemption behind each dropped match, once per
+// exemption: a request can carry any number of values under the same one. If
+// redaction rewrote some and left others, the record says the original left.
+func droppedExemptions(dropped []droppedBodyDLPMatch) []egressExemption {
+	var out []egressExemption
+	for _, drop := range dropped {
+		var x egressExemption
+		switch drop.reason {
+		case dropSuppressed:
+			x = operatorExemption("suppress", drop.match.PatternName)
+		case dropDisabled:
+			x = operatorExemption("disabled", drop.match.PatternName)
+		default:
+			continue
+		}
+		if drop.transformed {
+			x.form = ev.ByteFormTransformed
+		}
+		i := slices.IndexFunc(out, func(y egressExemption) bool { return y.auth == x.auth && y.rule == x.rule })
+		switch {
+		case i < 0:
+			out = append(out, x)
+		case x.form == ev.ByteFormOriginal:
+			out[i].form = x.form
+		}
+	}
+	return out
+}
+
+func (o httpEgressObservation) headerExemptions() []egressExemption {
+	out := droppedExemptions(o.drops)
+	if o.sigV4 {
+		out = append(out, sigV4Exemption())
+	}
+	return out
+}
+
+func (r BodyScanResult) exemptions(dropped []droppedBodyDLPMatch) []egressExemption {
+	dropped = slices.Clone(dropped)
+	for i := range dropped {
+		dropped[i].transformed = r.dlpDropWasTransformed(dropped[i])
+	}
+	out := droppedExemptions(dropped)
+	if r.observed.sigV4 {
+		x := sigV4Exemption()
+		x.rule, x.auth.Origin, x.auth.Ref = awsAccessIDRule, ev.PolicyOriginOperator, sigV4RouteRef
+		out = append(out, x)
+	}
+	return out
+}
+
+// withoutFragment returns rawURL as a client built from it sends it: a fragment
+// stays local. Don't use it for a URL taken from a request line, where "#" is
+// part of the path or query and is sent.
+func withoutFragment(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil || u.Fragment == "" {
+		return rawURL
+	}
+	u.Fragment, u.RawFragment = "", ""
+	return u.String()
+}
+
+// withoutAgentHint returns u as the forward and intercepting proxies send it.
+func withoutAgentHint(u *url.URL) string {
+	sent := *u
+	stripAgentHint(&sent)
+	return sent.String()
+}
+
+// sentURLFindings limits the matches that policy let through in rawURL to those
+// in sentURL, the form that is sent. It is for evidence records only. A match is
+// dropped only if the same scan finds it in the full URL and not in the sent
+// one. If either scan is unfinished, the original result stands and complete is
+// false. A blocked URL isn't sent, so it isn't scanned again.
+func sentURLFindings(ctx context.Context, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) (sent scanner.Result, complete bool) {
+	if blocked || sentURL == rawURL {
+		return result, true
+	}
+	full, fullOK := sc.URLDLPEvidence(ctx, rawURL)
+	found, foundOK := sc.URLDLPEvidence(ctx, sentURL)
+	if !fullOK || !foundOK {
+		return result, len(result.Exemptions)+len(result.CredentialAudienceAllows)+len(result.WarnMatches) == 0
+	}
+	sent = result
+	sent.Exemptions = onlySent(result.Exemptions, full.Exemptions, found.Exemptions, func(a, b scanner.DLPExemption) bool { return a == b })
+	sent.CredentialAudienceAllows = onlySent(result.CredentialAudienceAllows, full.CredentialAudienceAllows, found.CredentialAudienceAllows, func(a, b scanner.CredentialAudienceAllow) bool { return a == b })
+	sent.WarnMatches = onlySent(result.WarnMatches, full.WarnMatches, found.WarnMatches, func(a, b scanner.WarnMatch) bool { return a.PatternName == b.PatternName })
+	if hasActionsResultsGrant(result.CredentialAudienceAllows) && !hasActionsResultsGrant(sent.CredentialAudienceAllows) {
+		// The structural exemption rests on this grant. Without it, the record
+		// would name the wrong one.
+		return result, false
+	}
+	return sent, true
+}
+
+// onlySent drops the original matches the full scan reproduces and adds those
+// the sent scan finds.
+func onlySent[T any](original, full, sent []T, same func(a, b T) bool) []T {
+	has := func(list []T, x T) bool {
+		return slices.ContainsFunc(list, func(y T) bool { return same(x, y) })
+	}
+	kept := slices.DeleteFunc(slices.Clone(original), func(x T) bool { return has(full, x) })
+	for _, x := range sent {
+		if !has(kept, x) {
+			kept = append(kept, x)
+		}
+	}
+	return kept
+}
+
+// sentURLResult records a URL scan for the URL that is sent. If that can't be
+// worked out, the matches are still recorded and the run is marked incomplete
+// once the request is forwarded.
+func (t *httpEgressTracker) sentURLResult(site httpEgressSite, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) {
+	if t == nil {
+		return
+	}
+	sent, complete := sentURLFindings(t.ctx, sc, rawURL, sentURL, result, blocked)
+	if !complete {
+		t.unverified = true
+	}
+	t.urlResult(site, sent, blocked)
+}
+
+func urlExemptions(result scanner.Result) []egressExemption {
+	var out []egressExemption
+	for _, exempt := range result.Exemptions {
+		if config.IsCoreDLPPatternName(exempt.PatternName) {
+			continue
+		}
+		origin := ev.PolicyOriginOperator
+		if exempt.BuiltIn {
+			origin = ev.PolicyOriginBuiltin
+		}
+		out = append(out, egressExemption{class: ev.PatternConfigured, rule: exempt.PatternName, form: ev.ByteFormOriginal, auth: ev.Authorization{
+			Kind: ev.AuthorizationExemption, Origin: origin, Ref: httpExemptionRef(exempt.Kind, exempt.PatternName),
+		}})
+	}
+	if result.Allowed && result.IsStructuralExemption() && !hasActionsResultsGrant(result.CredentialAudienceAllows) {
+		out = append(out, sigV4Exemption())
+	}
+	return out
 }
 
 func (t *httpEgressTracker) close() {
@@ -756,13 +1045,7 @@ func (t *httpEgressTracker) urlResult(site httpEgressSite, result scanner.Result
 		t.incomplete()
 	}
 	t.audience(site, result.CredentialAudienceAllows)
-	if result.Allowed && result.IsStructuralExemption() && !hasActionsResultsGrant(result.CredentialAudienceAllows) {
-		t.record(site, ev.PatternCoreFloor, sigV4ExemptionRef, ev.FindingExempt, ev.ByteFormOriginal, ev.Authorization{
-			Kind:   ev.AuthorizationExemption,
-			Origin: ev.PolicyOriginBuiltin,
-			Ref:    sigV4ExemptionRef,
-		})
-	}
+	t.exemptions(site, urlExemptions(result))
 	if !result.Allowed && !scanner.IsURLInspectionLimitResult(result) && (result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP) {
 		class := ev.PatternConfigured
 		if result.Scanner == scanner.ScannerCoreDLP {
