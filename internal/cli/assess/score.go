@@ -533,7 +533,7 @@ func auditRemediation(category string) string {
 	case "Response Scanning":
 		return "Enable response scanning with `response_scanning: {enabled: true, action: block}`."
 	case audit.CategoryPhraseCheck:
-		return "Optional. Under `prompt_injection_detection`, `enabled: true` runs the built-in phrase check, and `action` decides whether matches are stopped (`block`) or only logged (`warn`)."
+		return "Optional. Under `prompt_injection_detection`, `enabled: true` runs the built-in phrase check. `action: warn` there only logs matches; otherwise each check follows its own action, such as `response_scanning.action`."
 	case "MCP Tool Scanning":
 		return "Enable MCP tool scanning with `mcp_tool_scanning: {enabled: true, action: block}`."
 	case "MCP Tool Policy":

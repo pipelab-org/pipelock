@@ -101,7 +101,7 @@ func TestPromptInjectionRefusedWhenReloadTurnsWordingOff(t *testing.T) {
 	}
 	// Dropping only enabled: false can leave an action that turns the built-in
 	// rules on, so the advice is to drop the section.
-	if got := resp.Errors[0].Message; !strings.Contains(got, "To use only your own, remove prompt_injection_detection and add them") {
+	if got := resp.Errors[0].Message; !strings.Contains(got, "To use your own, remove prompt_injection_detection and add them") {
 		t.Errorf("refusal message = %q", got)
 	}
 }

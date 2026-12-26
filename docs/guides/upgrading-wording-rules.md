@@ -5,7 +5,7 @@ SPDX-License-Identifier: Apache-2.0
 
 # Upgrading wording rules
 
-In the next feature release, Pipelock's built-in prompt-injection wording rules no longer run unless your config asks for them. This page helps you tell whether that affects you, and shows how to keep a phrase you want.
+Starting with the first feature release after 3.9, Pipelock's built-in prompt-injection wording rules no longer run unless your config asks for them. This page helps you tell whether that affects you, and shows how to keep a phrase you want.
 
 A phrase match shows that words appeared. It doesn't show that the text is an attack, and an attacker can reword it. The rules also refused documents that quote an attack. In our tests on 6,742 public attack samples the built-in rules caught 28%, and 98% of those catches came from one phrase, "ignore previous instructions". They were also most of the time spent scanning a web page.
 
@@ -23,7 +23,7 @@ Unless you opt in, these stop:
 - Browser Shield's hidden-trap words.
 - Wording rules in official `pipelock-*` rule bundles.
 
-These keep running: secret detection on the outgoing traffic Pipelock can read and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. As before, Pipelock can't read an HTTPS request body sent through a `CONNECT` tunnel unless `tls_interception` is on. With no wording rule on, the content of an ordinary web page isn't checked at all: Pipelock doesn't look for secrets in pages it fetches, before or after this change.
+These keep running: secret detection on the outgoing traffic Pipelock can read and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. As before, Pipelock can't read an HTTPS request body sent through a `CONNECT` tunnel unless `tls_interception` is on. With no wording rule on, Pipelock looks for neither phrases nor secrets in the content of an ordinary web page. It didn't look for secrets there before this change either.
 
 Rules you write under `response_scanning.patterns` keep their actions. So do rules from bundles by other publishers. `prompt_injection_detection.enabled: false` turns your rules off as well, including hidden-trap word stripping. In request bodies, messages a client sends over WebSocket and MCP tool input, it used to turn off the limit on nested encoding too. There the limit now applies whatever this section says, because text encoded that deeply can hide a secret.
 
@@ -98,7 +98,7 @@ That rule runs with `response_scanning` even when `prompt_injection_detection` i
 
 ## Scan API, receipts, and the policy hash
 
-`kind: prompt_injection` returns HTTP 400 with `kind_disabled` when no wording rule is on. The message starts with "No prompt-injection wording rules are on". The one exception is text that completes a split secret, which is still denied. `kind: tool_call` still runs. Its `assessment.status` is `off`.
+`kind: prompt_injection` returns HTTP 400 with `kind_disabled` when no wording rule is on. The message starts with "No prompt-injection wording rules are on". The refusal can carry `findings`, and cross-request detection can still answer HTTP 200 with `deny`. `kind: tool_call` still runs. Its `assessment.status` is `off`, or `incomplete` when the arguments are nested too deeply to read.
 
 Signed action receipts keep the same reason text by default. The reason ends with `prompt_injection_detection: wording disabled` only when the config sets `enabled: false`, and with `wording warn-only` when it sets `action: warn`. A receipt with no such note doesn't show that a wording rule read the text. The policy hash on the receipt identifies the config that was running.
 
@@ -108,4 +108,4 @@ Clean-request recovery no longer needs a wording check. It needs an inspection t
 
 ## The release after this one
 
-The feature release after the next one removes the built-in rules. A config that still asks for them will then refuse to start, and the message names the setting. Copy any phrase you want to keep into `response_scanning.patterns` under a name of your own before that release.
+The first feature release after 3.9 turns the built-in rules off by default, and the one after that removes them. A config that still asks for them will then refuse to start, and the message names the setting. Copy any phrase you want to keep into `response_scanning.patterns` under a name of your own before that release.

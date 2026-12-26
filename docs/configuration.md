@@ -1401,7 +1401,7 @@ The built-in rules are off unless this section asks for them. That covers respon
 
 `enabled: false` wins over `action`. It also turns off Browser Shield hidden-trap word stripping. Your rules under `response_scanning.patterns` keep their actions in every other row, and so do rules from bundles by other publishers. `action: warn` logs wording matches, including matches of your own rules, and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action, except that an unnamed or untrusted MCP server still blocks: MCP trust can tighten `response_scanning.action` and can't relax it. The action accepts only `block` and `warn`.
 
-Ask for the built-in rules until the next feature release removes them:
+Ask for the built-in rules until a later feature release removes them:
 
 ```yaml
 prompt_injection_detection:
@@ -1438,7 +1438,7 @@ Startup logs, `pipelock doctor`, and `pipelock explain` repeat the wording notic
 
 Warn-only observations carry the available destination, agent label, transport, and MCP server name. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
 
-The feature release after the next one removes the built-in rules. A config that still asks for them will then refuse to start, and the message names this setting.
+The first feature release after 3.9 turns the built-in rules off by default, and the one after that removes them. A config that still asks for them will then refuse to start, and the message names this setting.
 
 Pipelock 3.9 accepts `enabled` and `action`. Configurations with the preview `prompt_injection_detection.checkers` or `prompt_injection_detection.surfaces` keys fail validation. Remove both preview keys.
 
@@ -1490,10 +1490,10 @@ response_scanning:
 
 | Field | Default | Description |
 |-------|---------|-------------|
-| `enabled` | `true` | Enable the configurable response-scanning layer. With `false`, your listed wording rules don't run. The built-in core wording patterns still run on fetch, forward, CONNECT, reverse, WebSocket and agent hooks only when the config asks for the built-in rules, and their findings block unless `prompt_injection_detection.action` is `warn` or a `core_observe_exceptions` entry covers that host and pattern. |
+| `enabled` | `true` | Enable the configurable response-scanning layer. With `false`, your listed wording rules don't run. The built-in core wording patterns still run on fetch, forward, CONNECT, reverse, WebSocket and agent hooks only when the config asks for the built-in rules. See "Observing one core pattern on one host" below for what a match does. |
 | `action` | `"warn"` | `block`, `strip`, or `warn` (legacy `ask` is accepted with a deprecation warning and deterministically fails closed as `block`) |
 | `ask_timeout_seconds` | `30` | Deprecated no-op retained for backward-compatible config loading; interactive traffic approval is retired |
-| `include_defaults` | `true` | When the config asks for the built-in wording rules, merge them (user patterns override by name). When it doesn't, this field adds none of them. `false` keeps only the patterns in this file. |
+| `include_defaults` | `true` | When the config asks for the built-in wording rules, merge them (user patterns override by name). When it doesn't, this field adds none of them. `false` leaves them out. Rules from other publishers' bundles are added either way. |
 | `exempt_domains` | `[]` | Hosts to skip wording rules for (DLP still applies on outbound). Supports `*.example.com` wildcards (also matches the apex `example.com`). |
 | `size_exempt_domains` | `[]` | Trusted hosts whose oversized forward-proxy, TLS-intercepted, or reverse-proxy responses use the larger bounded whole-buffer scan ceiling instead of failing the normal scan cap. Browser Shield also uses that bounded ceiling for whole-body rewriting. |
 | `size_exempt_scan_max_bytes` | `67108864` | Maximum buffered bytes for an over-cap response admitted by structured JSON inspection or a `size_exempt_domains` entry. Exceeding this ceiling blocks fail-closed with no upstream bytes delivered. |
@@ -1525,7 +1525,7 @@ mcp_tool_scanning:
 
 **Exempt domains:** Trusted response APIs can return instruction-like text as part of normal operation, which can trigger false positives. Use `exempt_domains` to skip wording rules for trusted providers. DLP scanning on the outbound request still runs, and only the response wording check is skipped; this list never loosens a request-side control. To let a destination's fully redacted critical credentials follow the configured action instead of the request-side hard block, use `request_body_scanning.trusted_hosts`. Applies to fetch proxy, forward proxy, CONNECT (TLS intercept), WebSocket, and reverse proxy. Forward, TLS-intercepted, and reverse proxy traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. On forward proxy and CONNECT (TLS intercept), when `response_scanning.enabled` is true and the response is not declared SVG, an exempt host's complete response streams byte-intact with no scan and no size cap, so it is also the way to carry a trusted artifact larger than `size_exempt_scan_max_bytes`; every body that streams past the scan ceiling this way is logged as a `response_scan_exempt` warning, counted in `pipelock_response_scan_exempt_overcap_unscanned_total`, and, on TLS intercept, recorded in the outcome receipt with `reason=exempt_over_cap_unscanned`. Reverse proxy still buffers exempt responses and enforces its fixed ceiling. Does not affect MCP response scanning; MCP uses `response_scanning.mcp_servers`, and a reasoning-model MCP server can warn only when the enclosing response action is also `warn`.
 
-**Observing one core pattern on one host:** the core wording patterns run only when the config asks for the built-in wording rules. While they run they can't be removed or suppressed, and `patterns[].exempt_domains` doesn't reach them. While `response_scanning.enabled` is `true` a core match follows `response_scanning.action`, so under `warn` the finding is logged and the response is forwarded; with `enabled: false` those core wording patterns still run when the built-in rules are on, and a core match blocks whatever this `action` says, unless `prompt_injection_detection.action` is `warn`. `exempt_domains` skips wording rules for the whole host. `core_observe_exceptions` is the narrow alternative while the built-in rules are on: it names one host, one core pattern, why, who authorized it, and when it ends. The core credential floor stays on either way.
+**Observing one core pattern on one host:** the core wording patterns run only when the config asks for the built-in wording rules. While they run they can't be removed or suppressed, and `patterns[].exempt_domains` doesn't reach them. What a core match does depends on where it is. On an event stream it follows `response_scanning.sse_streaming.action`, or the strictest of the actions that apply if the stream is A2A. Elsewhere it follows `response_scanning.action` while `response_scanning.enabled` is `true`, and blocks when that is `false`. `prompt_injection_detection.action: warn` overrides all of these, so matches are only logged. `exempt_domains` skips wording rules for the whole host. `core_observe_exceptions` is the narrow alternative while the built-in rules are on: it names one host, one core pattern, why, who authorized it, and when it ends. The core credential floor stays on either way.
 
 Use a separate `suppress` entry for a configured pattern on its exact path, while the core exception observes only the named built-in pattern on the named host:
 

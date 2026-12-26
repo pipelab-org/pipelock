@@ -125,43 +125,35 @@ func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 	case action == config.ActionAsk || (action == config.ActionBlock && blockApplies):
 		return "checked; problems are stopped"
 	case action == config.ActionStrip:
-		return "checked; problems are removed, or stopped if they can't be"
+		return "checked; problems are removed"
 	default:
 		return "checked; most problems are recorded but not stopped"
 	}
 }
 
-// initReceivedPhrase describes what reads received web data. With no wording
-// rule on, only the secret check on event streams reads its content. The
-// built-in core rules run even with response scanning off, and a warn-only
-// phrase policy caps whatever action response scanning sets. Init doesn't load
-// rule bundles, so it can't say that none of them reads content.
+// initReceivedPhrase names what reads received web data. It states settings,
+// not outcomes: the action can differ for event streams and for single hosts.
 func initReceivedPhrase(cfg *config.Config) string {
 	rs := cfg.ResponseScanning
-	bundles := ""
-	if cfg.OperatorLanguageMode() != config.ActionAllow {
-		bundles = ", unless an installed rule bundle adds a phrase rule"
-	}
-	coreOnly := !rs.Enabled && cfg.BuiltInLanguageMode() != config.ActionAllow
-	warnOnly := cfg.PromptInjectionMode() == config.ActionWarn
+	var phrase string
 	switch {
-	case coreOnly && warnOnly:
-		return "only the core phrase rules check it; matches are recorded but not stopped"
-	case coreOnly && len(rs.CoreObserveExceptions) > 0:
-		return "only the core phrase rules check it; matches are stopped, except those listed in core_observe_exceptions"
-	case coreOnly:
-		return "only the core phrase rules check it; matches are stopped"
-	case rs.Enabled && warnOnly:
-		return initScanPhrase(true, config.ActionWarn, true)
-	case cfg.PromptInjectionMode() != config.ActionAllow:
-		return initScanPhrase(rs.Enabled, rs.Action, true)
-	case rs.Enabled && rs.SSEStreaming.Enabled:
-		return "only event streams are checked, for secrets; other content is not" + bundles
-	case rs.Enabled:
-		return "content is not checked" + bundles
+	case cfg.PromptInjectionMode() == config.ActionAllow:
+		phrase = "not checked for prompt-injection phrases"
+		if rs.Enabled && cfg.OperatorLanguageMode() != config.ActionAllow {
+			phrase += ", unless an installed rule bundle adds some"
+		}
+	case !rs.Enabled:
+		phrase = "checked only for the core prompt-injection phrases"
 	default:
-		return "not checked"
+		phrase = "checked for prompt-injection phrases; response_scanning.action is " + rs.Action
 	}
+	if cfg.PromptInjectionMode() == config.ActionWarn {
+		phrase += "; phrase matches are never stopped"
+	}
+	if rs.SSEStreaming.Enabled {
+		phrase += ". Event streams are checked for secrets"
+	}
+	return phrase
 }
 
 func printInitNextSteps(w io.Writer, result *initResult, cfg *config.Config) {
