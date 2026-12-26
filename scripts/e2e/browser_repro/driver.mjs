@@ -30,12 +30,22 @@ const origin = tlsScenario ? `https://${settings.hosts.page}:${settings.port}` :
 const proxy = settings.proxy || process.env.HTTP_PROXY;
 if (!proxy) throw Error('A mediated proxy route is required');
 const pause = ms => new Promise(resolve => setTimeout(resolve, ms));
+function raceTimeout(promise, ms) {
+  let timer;
+  const timeout = new Promise(resolve => { timer = setTimeout(resolve, ms); });
+  return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
+}
 function check(condition, message) { if (!condition) throw Error(message); }
 function ring(text, chunk, max=65536) { return (text+chunk).slice(-max); }
 function routeOf(url) {
   if (tlsScenario) return tlsRouteLabel(url, settings.hosts, settings.paths);
   try { const u=new URL(url); return u.hostname==='browser.fixture.example' ? u.pathname : 'other-origin'; }
   catch { return 'unknown'; }
+}
+function targetRoute(url) {
+  if (!url) return 'empty';
+  if (url.startsWith('about:') || url.startsWith('chrome:')) return url.split('?')[0].split('#')[0];
+  return routeOf(url);
 }
 async function until(fn, timeout=15000) {
   const deadline=performance.now()+timeout;
@@ -138,22 +148,73 @@ class Browser {
       this.errors.push(p.exceptionDetails?.text||'browser exception');this.errors=this.errors.slice(-16);
     }
   }
-  call(method,params={},sessionId=this.session) {
+  call(method,params={},sessionId=this.session,timeoutMs=12000) {
     if(this.exited)return Promise.reject(Error('Chromium is not running'));
     const id=this.next++;
     return new Promise((resolve,reject)=>{
-      const timer=setTimeout(()=>{this.pending.delete(id);reject(Error(`CDP ${method} timed out`))},12000);
+      const timer=setTimeout(()=>{this.pending.delete(id);reject(Error(`CDP ${method} timed out`))},timeoutMs);
       this.pending.set(id,{resolve,reject,timer});
       this.child.stdio[3].write(JSON.stringify({id,method,params,...(sessionId?{sessionId}:{})})+'\0');
     });
   }
+  async activateTarget(){
+    if(this.targetId)await this.call('Target.activateTarget',{targetId:this.targetId},null);
+    await this.call('Page.bringToFront');
+  }
+  async ensureVisible(timeout=5000){
+    await this.activateTarget();
+    try{
+      await until(async()=>{
+        if(await this.evaluate('document.visibilityState')==='visible')return true;
+        await this.activateTarget();
+        return false;
+      },timeout);
+    }catch(error){
+      if(error.message===`condition remained incomplete after ${timeout}ms`)
+        throw Error(`tab did not become visible after ${timeout}ms`);
+      throw error;
+    }
+  }
   async init(){
     const target=await this.call('Target.createTarget',{url:'about:blank'},null);
+    this.targetId=target.targetId;
     this.session=(await this.call('Target.attachToTarget',{targetId:target.targetId,flatten:true},null)).sessionId;
     await this.call('Page.enable');await this.call('Network.enable');await this.call('Runtime.enable');
+    if(settings.headed)await this.ensureVisible();
+    else await this.activateTarget();
   }
-  async evaluate(expression){const r=await this.call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});
+  async evaluate(expression,timeoutMs=12000){const r=await this.call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},this.session,timeoutMs);
     if(r.exceptionDetails)throw Error(r.exceptionDetails.text);return r.result.value;}
+  async captureFailureSnapshot(phase,extra={}){
+    const snapshot={phase,...extra,routes:{},pending_requests:this.requestsAtFailure??this.unfinishedRequests(),probe_errors:[]};
+    for(const [route,items] of this.routes)
+      snapshot.routes[route]=items.map(({phase:itemPhase,status,block_reason,error:failed,duration_ms})=>({phase:itemPhase,status,block_reason,error:failed,duration_ms}));
+    if(this.exited||!this.session)return snapshot;
+    const recordError=(label,error)=>{snapshot.probe_errors.push(`${label}: ${String(error?.message||error).slice(0,256)}`);};
+    try{
+      snapshot.dom=await this.evaluate(`(()=>{const f=window.fixture;return {
+        ready:document.readyState,visibility:document.visibilityState,hidden:document.hidden,has_focus:document.hasFocus(),
+        fixture:f?{state:f.state??null,frames_count:Array.isArray(f.frames)?f.frames.length:null,
+          frames_ms:Array.isArray(f.frames)?f.frames.slice(-16):[],started:f.started??null,ready:f.ready??null,
+          error:f.error==null?null:String(f.error).slice(0,256)}:null,
+        paint_entries:performance.getEntriesByType('paint').slice(0,16).map(({name,startTime})=>({name,startTime})),
+        dimensions:{innerWidth,innerHeight,outerWidth,outerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio}
+      }})()`,1500);
+    }catch(error){recordError('dom',error);}
+    try{
+      const result=await this.call('Target.getTargets',{},null,1500);
+      snapshot.targets=(result?.targetInfos||[]).slice(0,16).map(info=>({
+        type:info.type,attached:!!info.attached,is_driver_target:info.targetId===this.targetId,route:targetRoute(info.url),
+      }));
+    }catch(error){recordError('targets',error);}
+    if(this.targetId){
+      try{
+        const win=await this.call('Browser.getWindowForTarget',{targetId:this.targetId},null,1500);
+        snapshot.window={window_id:win?.windowId??null,bounds:win?.bounds??null};
+      }catch(error){recordError('window',error);}
+    }
+    return snapshot;
+  }
   async navigate(route,phase=route){this.phase=phase;await this.evaluate('window.fixture=undefined');const started=performance.now();const result=await this.call('Page.navigate',{url:origin+route});
     check(!result.errorText,result.errorText);
     if(result.loaderId)await until(()=>this.mainFrame?.loaderId===result.loaderId);return started;}
@@ -177,9 +238,9 @@ class Browser {
     try{if(wasRunning){await this.call('Browser.close',{},null);acknowledged=true;}}
     catch(error){closeError=error.message;}
     // A loaded machine needs seconds to flush a profile; a hung browser still fails.
-    await Promise.race([this.closed,pause(10000)]);
-    if(!this.exited){forced=true;this.child.kill('SIGTERM');await Promise.race([this.closed,pause(1000)]);}
-    if(!this.exited){forced=true;this.child.kill('SIGKILL');await Promise.race([this.closed,pause(2000)]);}
+    await raceTimeout(this.closed,10000);
+    if(!this.exited){forced=true;this.child.kill('SIGTERM');await raceTimeout(this.closed,1000);}
+    if(!this.exited){forced=true;this.child.kill('SIGKILL');await raceTimeout(this.closed,2000);}
     const drained=this.streamsEnded.stdout&&this.streamsEnded.stderr;
     const graceful=wasRunning&&!forced&&this.closeObserved&&drained&&this.evidence.exit_code===0&&
       !this.evidence.signal&&(!closeError||closeError==='Chromium exited');
@@ -347,6 +408,10 @@ async function runOperator() {
     check(browser.mainFrame.loaderId===page,'the page was reloaded while the operator had it');
     report.operator_field=await browser.evaluate("document.getElementById('note').value");
     report.cases.push({name:'operator_page_held',status:'pass'});
+  }catch(error){
+    browser.requestsAtFailure=browser.unfinishedRequests();
+    report.failure_snapshot=await browser.captureFailureSnapshot('operator');
+    throw error;
   }finally{await browser.close();}
 }
 async function run() {
@@ -375,14 +440,21 @@ async function run() {
     report.cases.push({name,status:'pass',http_status:result.status,block_reason:result.block_reason,elapsed_ms:result.elapsed_ms});
   }
   let browser=new Browser(settings.profile);
+  let currentPhase='init';
+  let currentPhaseStart=performance.now();
+  let currentReadyElapsed=null;
   try{
     await browser.init();await browser.call('Network.clearBrowserCache');
     for(const name of ['cold','warm','reload','delayed']){
+      currentPhase=name;currentReadyElapsed=null;currentPhaseStart=performance.now();
+      await browser.ensureVisible();
       const start=name==='reload'?performance.now():await browser.navigate('/app?scenario='+(name==='delayed'?'delayed':'normal')+'&phase='+name,name);
+      currentPhaseStart=start;
       if(name==='reload'){browser.phase=name;const oldLoader=browser.mainFrame?.loaderId;await browser.evaluate('window.fixture=undefined');await browser.call('Page.reload',{ignoreCache:false});await until(()=>browser.mainFrame?.loaderId!==oldLoader);}
       await until(async()=>await browser.evaluate('document.readyState')==='complete');
       await browser.ready();
       const readyElapsed=performance.now()-start;
+      currentReadyElapsed=readyElapsed;
       const state=await until(async()=>{const value=await browser.state();return value?.frames.length>=5?value:false;},3000);
       check(await browser.evaluate("document.getElementById('data').textContent")==='generated data complete','rendered data mismatch');
       const inputStart=performance.now();await browser.click('#count');await until(async()=>(await browser.state())?.count===1);
@@ -407,6 +479,7 @@ async function run() {
         dimensions:await browser.evaluate('({innerWidth,innerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio})'),
         frame_intervals_ms:state.frames.slice(-60),paint_entries:await browser.evaluate("performance.getEntriesByType('paint').map(({name,startTime})=>({name,startTime}))")});
     }
+    currentPhase='scenarios';currentReadyElapsed=null;currentPhaseStart=performance.now();
     // Keep later independent diagnostics observable, without erasing a failure.
     report.cases.push(...await collectScenarios(['error','incomplete','pending'],async scenario=>{
       await browser.navigate('/app?scenario='+scenario);
@@ -422,6 +495,7 @@ async function run() {
           http_status:response.status,block_reason:response.block_reason};
       }
     }));
+    currentPhase='downloads';currentReadyElapsed=null;currentPhaseStart=performance.now();
     const downloads=path.join(settings.output,'downloads');fs.mkdirSync(downloads,{mode:0o700});
     await browser.call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:downloads},null);
     await browser.navigate('/app?scenario=normal&phase=download','download');await browser.ready();
@@ -431,17 +505,25 @@ async function run() {
     const expected=Array.from({length:5000},(_,row)=>`${row},generated row\n`).join('');
     check(fs.readFileSync(saved,'utf8')===expected,'the downloaded file differs from what the site sent');
     report.cases.push({name:'file_download',status:'pass',bytes:expected.length});
+    currentPhase='synthetic_login';currentReadyElapsed=null;currentPhaseStart=performance.now();
     await browser.navigate('/account');await browser.loginRequired();
     await browser.type('#user','fixture');await browser.type('#code','fixture-only');await browser.click('#login');await browser.ready();
     check(await browser.evaluate('location.pathname')==='/account','login redirect failed');
     report.cases.push({name:'synthetic_login',status:'pass',app_state:'ready'});
     await browser.evaluate("localStorage.setItem('restart-only-sentinel','synthetic-preserved')");
+    currentPhase='profile_restart';currentReadyElapsed=null;currentPhaseStart=performance.now();
     await browser.close();browser=new Browser(settings.profile);await browser.init();await browser.navigate('/account');await browser.ready();
     check(await browser.evaluate("localStorage.getItem('restart-only-sentinel')")==='synthetic-preserved','persistent storage lost');
     report.cases.push({name:'profile_restart',status:'pass',app_state:'ready'});
+    currentPhase='cleared_cookie_redirect';currentReadyElapsed=null;currentPhaseStart=performance.now();
     await browser.call('Network.clearBrowserCookies');await browser.navigate('/account');
     const login=await browser.loginRequired();
     report.cases.push({name:'cleared_cookie_redirect',status:'pass',app_state:'login_required',browser_path:login.path});
+  }catch(error){
+    browser.requestsAtFailure=browser.unfinishedRequests();
+    report.failure_snapshot=await browser.captureFailureSnapshot(currentPhase,{
+      phase_elapsed_ms:performance.now()-currentPhaseStart,ready_elapsed_ms:currentReadyElapsed});
+    throw error;
   }finally{await browser.close();}
 }
 try{await run();check(!report.cases.some(item=>item.status==='fail'),'one or more independent application scenarios failed');check(report.processes.every(item=>item.browser_errors.length===0&&item.graceful_shutdown),'browser runtime, protocol, shutdown or output-drain failure');report.status='complete';report.assertions='pass';}catch(error){report.status='fail';report.assertions='fail';report.failure=error.message;
