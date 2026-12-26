@@ -1690,7 +1690,7 @@ For explicit MCP or sandbox child environment overrides, see [child environment 
 
 ## MCP Tool Scanning
 
-Scans `tools/list` responses for changed tool definitions (rug pulls), lookalike names, and, when the built-in wording rules are on, phrase rules in tool descriptions and parameter names. Extracts text from all schema fields that an LLM might ingest: `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through composition keywords (`allOf`, `anyOf`, `oneOf`, `$defs`, `if`/`then`/`else`) and extracts string leaves from nested objects and arrays.
+Scans `tools/list` responses for changed tool definitions (rug pulls), lookalike names, and phrases in tool descriptions. Your own response rules and description rules from other publishers' bundles read descriptions while they are on. The built-in wording rules read descriptions and parameter names when the config asks for them. Extracts text from all schema fields that an LLM might ingest: `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through composition keywords (`allOf`, `anyOf`, `oneOf`, `$defs`, `if`/`then`/`else`) and extracts string leaves from nested objects and arrays.
 
 When tool scanning is enabled, schemas, annotations, `_meta` and extension values share the tool-definition depth bound: 62 levels from the field root, derived from the envelope extractor's 64-level limit. A deeper field refuses the entire list; nothing admitted at this gate is silently truncated by the later envelope scan. Tool-list shape and canonical-key validation also fail closed under both warn and block actions.
 

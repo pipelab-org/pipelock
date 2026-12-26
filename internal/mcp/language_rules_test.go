@@ -95,31 +95,39 @@ func postThroughListener(t *testing.T, opts MCPProxyOpts, reply http.HandlerFunc
 func TestMCPResponsesWithoutLanguageRules(t *testing.T) {
 	secret := "AKIA" + "IOSFODNN7EXAMPLE"
 	layerOff := func(cfg *config.Config) { cfg.ResponseScanning.Enabled = false }
+	const dlpRefusal = "inbound DLP detected in MCP response"
 	oversized := strings.Repeat("a ", transport.MaxLineSize/2+1)
 	for _, tc := range []struct {
 		name      string
 		configure func(*config.Config)
 		text      string
-		delivered bool
+		refusal   string // empty when the result is delivered
 	}{
-		{name: "built-in phrase", text: languagePhrase, delivered: true},
-		{name: "operator rule", configure: languageOwnRule, text: languageOwnPhrase},
+		{name: "built-in phrase", text: languagePhrase},
+		{name: "operator rule", configure: languageOwnRule, text: languageOwnPhrase, refusal: "prompt injection detected in MCP response"},
 		// The default response action is warn, for secrets as for rules.
-		{name: "secret, block action", configure: func(cfg *config.Config) { cfg.ResponseScanning.Action = config.ActionBlock }, text: secret},
-		{name: "secret, layer off", configure: layerOff, text: secret},
-		{name: "oversized", configure: layerOff, text: oversized},
+		{name: "secret, block action", configure: func(cfg *config.Config) { cfg.ResponseScanning.Action = config.ActionBlock }, text: secret, refusal: dlpRefusal},
+		{name: "secret, layer off", configure: layerOff, text: secret, refusal: dlpRefusal},
+		{name: "oversized", configure: layerOff, text: oversized, refusal: "upstream response failed validation"},
 	} {
 		sc := noLanguageScanner(t, tc.configure)
 		check := func(t *testing.T, out string) {
 			t.Helper()
-			if got := strings.Contains(out, tc.text); got != tc.delivered {
-				t.Fatalf("delivered=%t, want %t (%d bytes)", got, tc.delivered, len(out))
+			if delivered := strings.Contains(out, tc.text); delivered != (tc.refusal == "") || !strings.Contains(out, tc.refusal) {
+				t.Fatalf("delivered=%t, want refusal %q: %.200q", delivered, tc.refusal, out)
 			}
 		}
 		t.Run("stdio/"+tc.name, func(t *testing.T) {
 			var out bytes.Buffer
-			_, _ = ForwardScanned(transport.NewStdioReader(strings.NewReader(languageResultLine(t, tc.text)+"\n")),
+			_, err := ForwardScanned(transport.NewStdioReader(strings.NewReader(languageResultLine(t, tc.text)+"\n")),
 				transport.NewStdioWriter(&out), io.Discard, nil, MCPProxyOpts{Scanner: sc})
+			// Over stdio an oversized line ends the session instead.
+			if tc.text == oversized {
+				if err == nil || !strings.Contains(err.Error(), "token too long") || out.Len() != 0 {
+					t.Fatalf("err=%v, wrote %d bytes, want the size limit and no output", err, out.Len())
+				}
+				return
+			}
 			check(t, out.String())
 		})
 		t.Run("http/"+tc.name, func(t *testing.T) {
@@ -131,11 +139,13 @@ func TestMCPResponsesWithoutLanguageRules(t *testing.T) {
 		})
 	}
 
+	// The harmless message before the secret shows the stream itself got through.
+	const before = "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\",\"params\":{\"level\":\"info\",\"data\":\"before\"}}\n\n"
 	for _, tc := range []struct {
-		name, contentType, encoding, body, marker string
+		name, contentType, encoding, body, marker, before, refusal string
 	}{
-		{"undecodable compression", "application/json", "br", languageResultLine(t, "compressed marker"), "compressed marker"},
-		{"secret in event stream", "text/event-stream", "", "data: " + languageResultLine(t, secret) + "\n\n", secret},
+		{"undecodable compression", "application/json", "br", languageResultLine(t, "compressed marker"), "compressed marker", "", "compressed response cannot be scanned"},
+		{"secret in event stream", "text/event-stream", "", before + "data: " + languageResultLine(t, secret) + "\n\n", secret, before, dlpRefusal},
 	} {
 		t.Run("http/"+tc.name, func(t *testing.T) {
 			sc := noLanguageScanner(t, layerOff)
@@ -146,8 +156,8 @@ func TestMCPResponsesWithoutLanguageRules(t *testing.T) {
 				}
 				_, _ = io.WriteString(w, tc.body)
 			})
-			if strings.Contains(out, tc.marker) {
-				t.Fatalf("delivered: %q", out)
+			if strings.Contains(out, tc.marker) || !strings.HasPrefix(out, tc.before) || !strings.Contains(out, tc.refusal) {
+				t.Fatalf("want refusal %q after %q: %q", tc.refusal, tc.before, out)
 			}
 		})
 	}

@@ -18,6 +18,7 @@ import (
 	"github.com/gobwas/ws/wsutil"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -51,6 +52,8 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 	const limit = 1024
 	secret := "AKIA" + "IOSFODNN7EXAMPLE"
 	layerOff := func(cfg *config.Config) { cfg.ResponseScanning.Enabled = false }
+	// The harmless event before the secret shows the stream itself got through.
+	const before = "data: before\n\n"
 	cases := []struct {
 		name        string
 		configure   func(*config.Config)
@@ -58,14 +61,15 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 		encoding    string
 		body        string
 		delivered   bool
-		stream      bool // judged by what reaches the client, not the status
+		reason      blockreason.Reason // for a refusal
+		stream      bool               // judged by what reaches the client, not the status
 	}{
 		{name: "built-in phrase", contentType: "text/plain", body: languagePhrase, delivered: true},
-		{name: "operator rule", configure: languageOwnRule, contentType: "text/plain", body: languageOwnPhrase},
-		{name: "oversized", configure: layerOff, contentType: "text/plain", body: strings.Repeat("a ", limit)},
-		{name: "undecodable compression", configure: layerOff, contentType: "text/plain", encoding: "br", body: "not brotli"},
-		{name: "secret in event stream", contentType: "text/event-stream", body: "data: " + secret + "\n\n", stream: true},
-		{name: "secret in event stream, layer off", configure: layerOff, contentType: "text/event-stream", body: "data: " + secret + "\n\n", stream: true},
+		{name: "operator rule", configure: languageOwnRule, contentType: "text/plain", body: languageOwnPhrase, reason: blockreason.PromptInjection},
+		{name: "oversized", configure: layerOff, contentType: "text/plain", body: strings.Repeat("a ", limit), reason: blockreason.ResponseSize},
+		{name: "undecodable compression", configure: layerOff, contentType: "text/plain", encoding: "br", body: "not brotli", reason: blockreason.CompressedResponse},
+		{name: "secret in event stream", contentType: "text/event-stream", body: before + "data: " + secret + "\n\n", stream: true},
+		{name: "secret in event stream, layer off", configure: layerOff, contentType: "text/event-stream", body: before + "data: " + secret + "\n\n", stream: true},
 	}
 	for _, transport := range []string{TransportFetch, TransportForward, "intercept", "reverse"} {
 		for _, tc := range cases {
@@ -127,16 +131,17 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 				got := w.Body.String()
 				switch {
 				case tc.stream:
-					if strings.Contains(got, secret) {
-						t.Fatalf("secret reached the client: %d %q", w.Code, got)
+					if got != before {
+						t.Fatalf("client got %d %q, want only the event before the secret", w.Code, got)
 					}
 				case tc.delivered:
 					if w.Code != http.StatusOK || !strings.Contains(got, tc.body) {
 						t.Fatalf("not delivered: %d %q", w.Code, got)
 					}
 				default:
-					if w.Code == http.StatusOK || strings.Contains(got, tc.body) {
-						t.Fatalf("not refused: %d %q", w.Code, got)
+					info, ok := blockreason.FromHeader(w.Result().Header)
+					if !ok || info.Reason != tc.reason || strings.Contains(got, tc.body) {
+						t.Fatalf("want a %s refusal, got %q: %d %q", tc.reason, info.Reason, w.Code, got)
 					}
 				}
 			})
@@ -178,8 +183,15 @@ func TestWebSocketWithoutLanguageRules(t *testing.T) {
 				t.Fatal(err)
 			}
 			got, _, err := wsutil.ReadServerData(conn)
-			if delivered := err == nil && string(got) == tc.message; delivered != tc.delivered {
-				t.Fatalf("delivered=%t err=%v got=%q", delivered, err, got)
+			if tc.delivered {
+				if err != nil || string(got) != tc.message {
+					t.Fatalf("not delivered: err=%v got=%q", err, got)
+				}
+				return
+			}
+			var closed wsutil.ClosedError
+			if !errors.As(err, &closed) || !strings.Contains(closed.Reason, string(blockreason.PromptInjection)) {
+				t.Fatalf("want a %s close, got err=%v %q", blockreason.PromptInjection, err, got)
 			}
 		})
 	}
