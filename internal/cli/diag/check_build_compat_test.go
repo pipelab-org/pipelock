@@ -99,6 +99,31 @@ func TestCheckDefaultProfileListenerAdvisory(t *testing.T) {
 	}
 }
 
+func TestCheckProfileListenerConflicts(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.ScanAPI.Listen = "127.0.0.1:9501"
+	cfg.ReverseProxy.Listen = "127.0.0.1:9502"
+	cfg.Agents = map[string]config.AgentProfile{
+		"first": {Listeners: []string{"[::ffff:127.0.0.1]:9501"}},
+	}
+	cfg.LicenseDisabledAgents = map[string][]string{
+		"other": {":9501", "127.0.0.1:9502"},
+	}
+	got := strings.Join(checkConfigAdvisories(cfg), "\n")
+	if strings.Count(got, "conflicts with scan_api.listen") != 1 || strings.Contains(got, "reverse_proxy.listen") {
+		t.Fatalf("wrong service list with reverse proxy disabled: %s", got)
+	}
+	cfg.ReverseProxy.Enabled = true
+	got = strings.Join(checkConfigAdvisories(cfg), "\n")
+	if !strings.Contains(got, "conflicts with reverse_proxy.listen") {
+		t.Fatalf("missed a disabled profile's declaration: %s", got)
+	}
+	cfg.LicenseDisabledAgents = nil
+	if got := strings.Join(checkConfigAdvisories(cfg), "\n"); !strings.Contains(got, "conflicts with scan_api.listen") || strings.Contains(got, "reverse_proxy.listen") {
+		t.Fatalf("wrong service list for active declarations: %s", got)
+	}
+}
+
 func TestCheckBuildConfigCompatibilityAllowsDefaultProfileAndEnterprise(t *testing.T) {
 	t.Run("default profile in core build", func(t *testing.T) {
 		cfg := config.Defaults()

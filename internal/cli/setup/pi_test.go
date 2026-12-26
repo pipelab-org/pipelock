@@ -495,6 +495,9 @@ func TestPiListenerDeclarations(t *testing.T) {
 		{"selected wildcard", "0.0.0.0:18889", "metrics_listen: '127.0.0.1:18889'", "metrics_listen"},
 		{"IPv6", "[::1]:18889", "metrics_listen: '[0:0:0:0:0:0:0:1]:18889'", "metrics_listen"},
 		{"control", target, "kill_switch: {api_listen: '127.0.0.1:18889'}", "kill_switch.api_listen"},
+		{"scan", target, "scan_api: {listen: '[::ffff:127.0.0.1]:18889'}", "scan_api.listen"},
+		{"reverse", target, "reverse_proxy: {enabled: true, listen: ':18889'}", "reverse_proxy.listen"},
+		{"disabled reverse", target, "reverse_proxy: {enabled: false, listen: '127.0.0.1:18889'}", ""},
 		{"same host spelling", "proxy.vendor.example:18889", "metrics_listen: 'PROXY.vendor.example:18889'", "metrics_listen"},
 		{"other IP", target, "metrics_listen: '127.0.0.2:18889'", ""},
 		{"other family", target, "metrics_listen: '[::1]:18889'", ""},
@@ -558,7 +561,7 @@ func TestPiConflictingProfileLeavesSettingsAndRecoveryAlone(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, _, err := runPiCommand(t, args...); err == nil || !strings.Contains(err.Error(), "conflicts") {
+			if _, _, err := runPiCommand(t, args...); err == nil || !strings.Contains(err.Error(), "move the conflicting listener") {
 				t.Fatalf("recovery: %v", err)
 			}
 			for file, want := range map[string][]byte{settings: prev, state: before} {

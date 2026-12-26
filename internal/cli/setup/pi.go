@@ -8,16 +8,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"maps"
 	"net"
-	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strconv"
-	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/spf13/cobra"
 )
@@ -301,64 +299,10 @@ func validatePiProfile(configPath, profile, proxyURL string) error {
 	if !slices.Contains(agent.Listeners, listener) {
 		return fmt.Errorf("the Pipelock profile %q has no listener matching %q", profile, listener)
 	}
-	if conflict := listenerConflict(cfg, profile, listener); conflict != "" {
-		return fmt.Errorf("listener %q for profile %q conflicts with %s. Choose a different address for one of them", listener, profile, conflict)
+	if conflict := cliutil.ProfileListenerConflict(cfg, profile, listener); conflict != "" {
+		return fmt.Errorf("listener %q for profile %q conflicts with %s. Keep the Pi address and move the conflicting listener or remove the duplicate entry", listener, profile, conflict)
 	}
 	return nil
-}
-
-// listenerConflict checks an exact declaration against the other agent listeners
-// and the shared proxy, metrics and kill switch API addresses in the file.
-// It does not resolve hostnames, check entitlement or contact the service.
-func listenerConflict(cfg *config.Config, profile, listener string) string {
-	host, port := listenerEndpoint(listener)
-	overlaps := func(candidate string) bool {
-		h, p := listenerEndpoint(candidate)
-		return p != 0 && p == port && (host == "" || h == "" || host == h)
-	}
-	if overlaps(cfg.FetchProxy.Listen) {
-		return "fetch_proxy.listen"
-	}
-	if overlaps(cfg.MetricsListen) {
-		return "metrics_listen"
-	}
-	if overlaps(cfg.KillSwitch.APIListen) {
-		return "kill_switch.api_listen"
-	}
-	skipped := false
-	for _, name := range slices.Sorted(maps.Keys(cfg.Agents)) {
-		for _, addr := range cfg.Agents[name].Listeners {
-			if !skipped && name == profile && addr == listener {
-				skipped = true
-				continue
-			}
-			if overlaps(addr) {
-				return fmt.Sprintf("another listener in profile %q", name)
-			}
-		}
-	}
-	return ""
-}
-
-// Wildcard addresses share the empty host. Port zero never matches the
-// explicit, nonzero port required by the installer.
-func listenerEndpoint(addr string) (string, uint16) {
-	host, rawPort, err := net.SplitHostPort(addr)
-	if err != nil {
-		return "", 0
-	}
-	port, err := strconv.ParseUint(rawPort, 10, 16)
-	if err != nil {
-		return "", 0
-	}
-	if ip, err := netip.ParseAddr(host); err == nil {
-		ip = ip.Unmap()
-		if ip.IsUnspecified() {
-			return "", uint16(port)
-		}
-		return ip.String(), uint16(port)
-	}
-	return strings.ToLower(host), uint16(port)
 }
 
 func piListenerAddress(proxyURL string) (string, error) {
