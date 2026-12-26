@@ -1114,3 +1114,39 @@ func TestExplainEvent_BodySecretNameWithSemicolon(t *testing.T) {
 		t.Errorf("unknown pattern with unread clause = %q, want %q", got, explainEventRedacted)
 	}
 }
+
+// A refusal recorded as an infrastructure error stopped on an inspection
+// limit or an unfinished scan. The summary must not send the reader looking for
+// a secret, whatever the logged reason says. A record with a finding carries no
+// class and still names a secret.
+func TestExplainEvent_UnfinishedInspectionIsNotCalledASecret(t *testing.T) {
+	const reason = "request body contains secret: " + scanner.UninspectableJSONNumberPattern
+	for _, tt := range []struct{ event, scanner string }{
+		{string(audit.EventWSBlocked), scanner.ScannerBodyDLP},
+		{string(audit.EventBlocked), scanner.ScannerDLP},
+	} {
+		for _, unfinished := range []bool{true, false} {
+			class := ""
+			if unfinished {
+				class = fmt.Sprintf(`,"block_class":%q`, audit.BlockClassInfrastructureError)
+			}
+			line := fmt.Sprintf(`{"event":%q,"scanner":%q,"target":"wss://a.vendor.example","request_id":"r","reason":%q%s}`, tt.event, tt.scanner, reason, class)
+			log := writeAuditLines(t, line)
+			got := recentJSON(t, "--log", log).Events
+			if len(got) != 1 {
+				t.Fatalf("events = %+v, want 1", got)
+			}
+			out, err := runExplainCmd(t, "event", "r", "--log", log)
+			if err != nil {
+				t.Fatal(err)
+			}
+			claimsSecret := strings.Contains(got[0].Summary, "looks like it contains a secret")
+			if claimsSecret == unfinished || strings.Contains(out, "Remove the secret") == unfinished {
+				t.Errorf("%s unfinished=%t: summary %q\n%s", tt.event, unfinished, got[0].Summary, out)
+			}
+			if unfinished && got[0].Summary != explainEventUnfinishedSummary {
+				t.Errorf("%s: summary = %q", tt.event, got[0].Summary)
+			}
+		}
+	}
+}
