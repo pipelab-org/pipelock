@@ -161,21 +161,31 @@ func TestRequestBodyInspectionLimitReason(t *testing.T) {
 	}
 }
 
+// The limit protects outgoing text whatever the wording setting. An omitted
+// section and enabled: false both leave the wording rules off.
 func TestDecodeInspectionLimitWebSocketDirection(t *testing.T) {
-	cfg := testScannerConfig()
-	cfg.DLP.ScanEnv = false
-	cfg.RequestBodyScanning.Action = config.ActionWarn
-	r, _ := newWebSocketFrameSuppressionRelay(t, cfg, "wss://api.vendor.example/socket")
-	if !r.scanClientText(t.Context(), audit.NewNop(), []byte(deepEntityChain())) {
-		t.Fatal("outbound WebSocket frame past the entity pass limit was not refused")
-	}
-	if r.scanClientText(t.Context(), audit.NewNop(), []byte("Tom &amp;amp; Jerry")) {
-		t.Fatal("outbound WebSocket control refused")
-	}
-	// Server-to-client text keeps its delivery contract.
-	received, blocked := r.enforceUpstreamTextPayload(t.Context(), audit.NewNop(), []byte(deepEntityChain()), false)
-	if blocked || string(received) != deepEntityChain() {
-		t.Fatalf("inbound WebSocket refused at a decode bound: blocked=%v", blocked)
+	off := false
+	for mode, wording := range map[string]*config.PromptInjectionDetection{
+		config.ActionWarn: {Action: config.ActionWarn}, "omitted": nil, "off": {Enabled: &off},
+	} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := testScannerConfig()
+			cfg.PromptInjectionDetection = wording
+			cfg.DLP.ScanEnv = false
+			cfg.RequestBodyScanning.Action = config.ActionWarn
+			r, _ := newWebSocketFrameSuppressionRelay(t, cfg, "wss://api.vendor.example/socket")
+			if !r.scanClientText(t.Context(), audit.NewNop(), []byte(deepEntityChain())) {
+				t.Fatal("outbound WebSocket frame past the entity pass limit was not refused")
+			}
+			if r.scanClientText(t.Context(), audit.NewNop(), []byte("Tom &amp;amp; Jerry")) {
+				t.Fatal("outbound WebSocket control refused")
+			}
+			// Server-to-client text keeps its delivery contract.
+			received, blocked := r.enforceUpstreamTextPayload(t.Context(), audit.NewNop(), []byte(deepEntityChain()), false)
+			if blocked || string(received) != deepEntityChain() {
+				t.Fatalf("inbound WebSocket refused at a decode bound: blocked=%v", blocked)
+			}
+		})
 	}
 }
 

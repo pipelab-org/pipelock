@@ -80,6 +80,7 @@ func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
 		"rule of another name":  {"Team Codename", false, false, true},
 		"rule sharing the name": {core, false, false, false},
 		"rule of another core":  {other, false, false, true},
+		"padded core name":      {core + " ", false, false, true},
 		"wording off":           {core, true, false, true},
 		"response scanning off": {core, false, true, true},
 	} {

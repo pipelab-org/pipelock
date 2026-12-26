@@ -397,7 +397,8 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 		var inert []string
 		for _, entry := range cfg.ResponseScanning.CoreObserveExceptions {
 			if !ownRules || !slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
-				return strings.EqualFold(strings.TrimSpace(p.Name), strings.TrimSpace(entry.Pattern))
+				// The scanner observes a match only under an exact core name.
+				return config.IsCoreResponsePatternName(p.Name) && strings.EqualFold(p.Name, strings.TrimSpace(entry.Pattern))
 			}) {
 				inert = append(inert, entry.Pattern)
 			}

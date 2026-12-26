@@ -319,11 +319,8 @@ response_scanning:
   # authenticated_artifacts: exact signed rules artifacts (a bundle.yaml served
   # over HTTPS) that the proxy re-fetches, verifies against its official keyring,
   # and releases without wording-rule matching. None are configured by default.
-  # Whether a rules-bundle fetch is actually refused depends on the enforcement
-  # action below: `warn` records the finding and passes the body through, while
-  # `ask` and `block` refuse it, as does adaptive enforcement after it escalates
-  # a warn. Add an entry when this proxy must release the bundle under an
-  # enforcing action. See docs/rules.md, "Installing a bundle through a Pipelock
+  # Add one only if a wording rule you turned on refuses a rules bundle you fetch
+  # through this proxy. See docs/rules.md, "Installing a bundle through a Pipelock
   # proxy", for the entry shape and what it does and does not relax.
   enabled: true
   action: warn

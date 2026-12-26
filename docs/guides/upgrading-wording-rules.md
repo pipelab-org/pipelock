@@ -7,7 +7,7 @@ SPDX-License-Identifier: Apache-2.0
 
 Starting with the first feature release after 3.9, Pipelock's built-in prompt-injection wording rules no longer run unless your config asks for them. This page helps you tell whether that affects you, and shows how to keep a phrase you want.
 
-A phrase match shows that words appeared. It doesn't show that the text is an attack, and an attacker can reword it. The rules also refused documents that quote an attack. In our tests on 6,742 public attack samples, the core rules and the ones the `balanced` preset used to list caught 28%. One family of phrases, "ignore previous instructions" and its variants, made 98% of those catches. They were also most of the time spent scanning a web page.
+A phrase match shows that words appeared. It doesn't show that the text is an attack, and an attacker can reword it. The rules also refused documents that quote an attack. In our tests on 6,742 public attack samples, the core rules and the ones the `balanced` preset used to list caught 28%. One family of phrases, "ignore previous instructions" and its variants, made 98% of those catches.
 
 Pipelock doesn't detect prompt injection in general. It checks agent traffic routed through it for secret leaks, blocked destinations, and tool rules you set. It limits what an agent that was tricked can leak or reach.
 
