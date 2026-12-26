@@ -282,6 +282,21 @@ func TestModePresetsDoNotDowngradeDefaultPolicy(t *testing.T) {
 	}
 }
 
+// listedWordingRules counts the entries a file has under
+// response_scanning.patterns, before loading drops any.
+func listedWordingRules(t *testing.T, data []byte) int {
+	t.Helper()
+	var file struct {
+		ResponseScanning struct {
+			Patterns []yaml.Node `yaml:"patterns"`
+		} `yaml:"response_scanning"`
+	}
+	if err := yaml.Unmarshal(data, &file); err != nil {
+		t.Fatal(err)
+	}
+	return len(file.ResponseScanning.Patterns)
+}
+
 // Presets list no wording rules. Opting a preset in brings the built-in rules
 // back.
 func TestPresetsLeaveWordingRulesOptIn(t *testing.T) {
@@ -296,8 +311,9 @@ func TestPresetsLeaveWordingRulesOptIn(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if len(cfg.ResponseScanning.Patterns) != 0 || cfg.BuiltInLanguageRulesRequested() {
-				t.Fatalf("preset asks for wording rules: %d patterns", len(cfg.ResponseScanning.Patterns))
+			// Loading leaves shipped copies out, so count what the file lists.
+			if n := listedWordingRules(t, data); n != 0 || len(cfg.ResponseScanning.Patterns) != 0 || cfg.BuiltInLanguageRulesRequested() {
+				t.Fatalf("preset has wording rules: %d listed, %d active", n, len(cfg.ResponseScanning.Patterns))
 			}
 			optedIn, err := config.LoadBytes(append(data, "\nprompt_injection_detection:\n  enabled: true\n"...))
 			if err != nil {
@@ -438,8 +454,12 @@ func TestQuickstartExampleRetainsBuiltInPatterns(t *testing.T) {
 		}
 	}
 	// Its one phrase is a rule of its own, so it needs no built-in rules.
-	if cfg.BuiltInLanguageRulesRequested() || len(cfg.ResponseScanning.Patterns) != 1 {
-		t.Errorf("quickstart example must list only its own phrase, got %d rules", len(cfg.ResponseScanning.Patterns))
+	data, err := os.ReadFile(filepath.Join("..", "..", "..", "examples", "quickstart", "pipelock.yaml"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := listedWordingRules(t, data); cfg.BuiltInLanguageRulesRequested() || n != 1 || len(cfg.ResponseScanning.Patterns) != 1 {
+		t.Errorf("quickstart example must list only its own phrase, got %d listed and %d active", n, len(cfg.ResponseScanning.Patterns))
 	}
 }
 

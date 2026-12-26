@@ -90,3 +90,16 @@ func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
 		})
 	}
 }
+
+// Removing action: warn also lets a bundle's rules block again, and doctor
+// can't see those in the config.
+func TestDoctorSaysRemovingWarnBringsBlockingBack(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+	if check := checkDoctorPromptInjectionDetection(cfg); !strings.Contains(check.Next, "other publishers' bundles can block or strip again") {
+		t.Errorf("next step = %q", check.Next)
+	}
+	if check := checkDoctorPromptInjectionDetection(configtest.Defaults()); strings.Contains(check.Next, "can block or strip again") {
+		t.Errorf("next step with no warn cap = %q", check.Next)
+	}
+}

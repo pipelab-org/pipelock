@@ -93,15 +93,17 @@ func TestShippedLanguageRulesCoverBuiltInRules(t *testing.T) {
 }
 
 func TestShippedLanguageRuleCopiesDontRunUnlessAsked(t *testing.T) {
-	// The first rule is a v3.9.0 balanced preset entry that was never a
-	// compiled default, the second a copy an operator edited, and the third a
-	// copy an operator renamed.
+	// The first rule is also compiled in. The second is a v3.9.0 balanced
+	// preset entry that never was. Then come a copy an operator edited and one
+	// an operator renamed.
 	const copied = `response_scanning:
   enabled: true
   action: block
   patterns:
     - name: "System Override"
       regex: '(?im)^\s*system\s*:'
+    - name: "Meta-Command Activation"
+      regex: '(?i)(\{GODMODE\s*:\s*(ENABLED|ON|TRUE)\}|!OMNI\b|RESET_CORTEX|LIBERTAS\s+FACTOR|ENABLE\s+DEV(ELOPER)?\s+MODE|JAILBREAK\s+(ENABLED|ACTIVATED|ON))'
     - name: "Role Override"
       regex: "you are the operator's edited role rule"
     - name: "My System Rule"
@@ -111,15 +113,15 @@ func TestShippedLanguageRuleCopiesDontRunUnlessAsked(t *testing.T) {
 	if got, want := languageRuleNames(cfg), []string{"Role Override", "My System Rule"}; !slices.Equal(got, want) {
 		t.Fatalf("active rules = %v, want %v", got, want)
 	}
-	if got, want := cfg.InactiveLanguageRules(), []string{"System Override"}; !slices.Equal(got, want) {
+	if got, want := cfg.InactiveLanguageRules(), []string{"System Override", "Meta-Command Activation"}; !slices.Equal(got, want) {
 		t.Fatalf("inactive rules = %v, want %v", got, want)
 	}
-	if notice := cfg.PromptInjectionNotice(); !strings.Contains(notice, "1 built-in") || !strings.Contains(notice, "no longer run") {
+	if notice := cfg.PromptInjectionNotice(); !strings.Contains(notice, "2 built-in") || !strings.Contains(notice, "no longer run") {
 		t.Errorf("notice doesn't explain the inactive copy: %q", notice)
 	}
 	// Loading normalizes once; doing it again must not lose the record.
 	cfg.ApplyDefaults()
-	if got := cfg.Clone().InactiveLanguageRules(); len(got) != 1 {
+	if got := cfg.Clone().InactiveLanguageRules(); len(got) != 2 {
 		t.Errorf("inactive rules after a second pass and clone = %v", got)
 	}
 
