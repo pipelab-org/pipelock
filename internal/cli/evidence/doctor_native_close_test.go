@@ -966,7 +966,12 @@ func stripNativeClose(t *testing.T, dir string) {
 	if err != nil || len(matches) != 1 {
 		t.Fatalf("native stream: %v %v", matches, err)
 	}
-	raw, err := os.ReadFile(matches[0])
+	stripNativeStreamClose(t, matches[0])
+}
+
+func stripNativeStreamClose(t *testing.T, path string) {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Clean(path))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -974,7 +979,7 @@ func stripNativeClose(t *testing.T, dir string) {
 	if len(lines) < 2 {
 		t.Fatalf("native lines = %d", len(lines))
 	}
-	if err := os.WriteFile(matches[0], bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
+	if err := os.WriteFile(path, bytes.Join(lines[:len(lines)-1], nil), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -1164,4 +1169,42 @@ func TestEvidenceDoctorRefusesMismatchedRunID(t *testing.T) {
 		return
 	}
 	t.Fatal("no session control receipt")
+}
+
+func TestEvidenceDoctorBusyCorpus(t *testing.T) {
+	t.Parallel()
+	dir := t.TempDir()
+	key := doctorKey(t)
+	// A closed run adds three directories under ael and also contributes
+	// locks, links and native files to the format probe's entry count.
+	const runs = 86
+	for range runs {
+		doctorRunWithKey(t, dir, key)
+	}
+	check := func() (string, error) {
+		t.Helper()
+		var out bytes.Buffer
+		cmd := Cmd()
+		cmd.SetOut(&out)
+		cmd.SetErr(&out)
+		cmd.SetArgs([]string{"doctor", dir})
+		err := cmd.Execute()
+		return out.String(), err
+	}
+	if out, err := check(); err != nil || !strings.Contains(out, fmt.Sprintf("%d JSONL file(s) read", runs)) {
+		t.Fatalf("busy corpus: %v %s", err, out)
+	}
+	removeRunLocks(t, dir)
+	streams, err := filepath.Glob(filepath.Join(dir, "ael", "*", "recorders", "pipelock.jsonl"))
+	if err != nil || len(streams) != runs {
+		t.Fatalf("native streams: %d, %v", len(streams), err)
+	}
+	stripNativeStreamClose(t, streams[runs-1])
+	writeDoctorEntries(t, dir, "evidence-proxy-0.jsonl", doctorEntryPlan{
+		{session: "proxy", seq: 0, prev: recorder.GenesisHash},
+		{session: "proxy", seq: 2},
+	})
+	if out, err := check(); err == nil || !strings.Contains(out, "native_close_missing") || !strings.Contains(out, "chain_gap") || !strings.Contains(out, "evidence doctor: damaged") {
+		t.Fatalf("busy damaged corpus: %v %s", err, out)
+	}
 }

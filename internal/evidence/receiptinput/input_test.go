@@ -76,6 +76,7 @@ func TestReceiptInputRefuseTreeAndLocation(t *testing.T) {
 	}
 	testreceipt.V3(t, sub, false)
 	testreceipt.RequiresV3Refusal(t, receiptinput.RefuseTree(root, command, reader), command, reader)
+	testreceipt.RequiresV3Refusal(t, receiptinput.RefuseDoctorTree(root, 1), "evidence doctor", "the evidence doctor")
 	if err := os.WriteFile(filepath.Join(sub, "evidence-proxy-0.jsonl"), []byte{}, 0o600); err != nil {
 		t.Fatal(err)
 	}
@@ -123,6 +124,44 @@ func TestReceiptInputRefuseLocationMultiLocationRenamedV3(t *testing.T) {
 		}
 		testreceipt.RequiresV3Refusal(t, receiptinput.RefuseLocation(root, command, reader), command, reader)
 	})
+}
+
+func TestDoctorTreeBudget(t *testing.T) {
+	// One run permits four descendant directories and ten entries in all.
+	for _, tc := range []struct {
+		name        string
+		dirs, files int
+	}{
+		{"directories", 4, 0},
+		{"entries", 0, 10},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			create := func(i int) {
+				path := filepath.Join(dir, fmt.Sprintf("item-%d", i))
+				var err error
+				if tc.dirs > 0 {
+					err = os.Mkdir(path, 0o750)
+				} else {
+					err = os.WriteFile(path, nil, 0o600)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			limit := tc.dirs + tc.files
+			for i := range limit {
+				create(i)
+			}
+			if err := receiptinput.RefuseDoctorTree(dir, 1); err != nil {
+				t.Fatalf("at limit: %v", err)
+			}
+			create(limit)
+			if err := receiptinput.RefuseDoctorTree(dir, 1); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || !strings.Contains(err.Error(), tc.name) {
+				t.Fatalf("past limit: %v", err)
+			}
+		})
+	}
 }
 
 func TestReceiptInputRefuseTreeBudget(t *testing.T) {
