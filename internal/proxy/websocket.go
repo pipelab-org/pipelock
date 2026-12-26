@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -2399,7 +2400,8 @@ type wsLookback struct {
 // exemptMatches returns the matches an operator setting lets through.
 func (r *wsRelay) exemptMatches(matches []scanner.TextDLPMatch) []droppedBodyDLPMatch {
 	var dropped []droppedBodyDLPMatch
-	filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress, bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
+	// The filter reuses its input's storage, and the caller still needs it.
+	filterBodyDLPMatches(slices.Clone(matches), r.targetURL, r.cfg.Suppress, bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
 		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 	})
 	return dropped
@@ -2451,18 +2453,28 @@ func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, ba
 	}
 	// The message can also complete a second copy of a value already in the
 	// tail. Drop the start of the tail until no whole copy is left, then join.
-	if len(back.tailCards) != len(back.tail) {
-		return sent
-	}
 	from := max(0, len(back.tail)-wsSeamWindow)
-	tail, cards := back.tail[from:], back.tailCards[from:]
+	tail, cards, messageCards := back.tail[from:], "", ""
+	if len(back.tailCards) == len(back.tail) {
+		cards, messageCards = back.tailCards[from:], back.messageCards
+	} else {
+		// Typed card views mark every message boundary, so no card spans one.
+		// Only the text can.
+		back.typedCards = true
+	}
+	cardsFrom := func(i int) string {
+		if cards == "" {
+			return ""
+		}
+		return cards[i:]
+	}
 	cut := sort.Search(len(tail), func(i int) bool {
-		return len(r.scanExempt(ctx, tail[i:], cards[i:], back.typedCards)) == 0
+		return len(r.scanExempt(ctx, tail[i:], cardsFrom(i), back.typedCards)) == 0
 	})
 	if cut == len(tail) {
 		return sent
 	}
-	return append(sent, r.scanExempt(ctx, tail[cut:]+back.message, cards[cut:]+back.messageCards, back.typedCards)...)
+	return append(sent, r.scanExempt(ctx, tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)...)
 }
 
 // handleClientTextResult reports whether the frame must not be forwarded and

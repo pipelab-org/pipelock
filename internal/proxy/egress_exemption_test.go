@@ -367,6 +367,7 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 		{"stripped_beside_sent_parts", http.Header{"Connection": {"Authorization"}, "Authorization": {"BENIGN_EGRESS_MARKER"}, "X-Api-Key": {"BENIGN_", "EGRESS_MARKER"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
 		{"reverse_later_upgrade_value", http.Header{"Connection": {"upgrade"}, "Upgrade": {"websocket", httpMarker}}, nil},
 		{"reverse_first_upgrade_value", http.Header{"Connection": {"upgrade"}, "Upgrade": {httpMarker, "websocket"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
+		{"stripped_value_between_sent_parts", http.Header{"Connection": {"Authorization"}, "Authorization": {"C"}, "X-Api-Key": {"BENIGN_", "EGRESS_MARKER"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
 		{"parts_only_in_stripped_headers", http.Header{"Connection": {"Authorization"}, "Authorization": {"BENIGN_", "EGRESS_MARKER"}, "X-Api-Key": {"plain"}}, nil},
 		{"signature_stripped", http.Header{"Connection": {"authorization"}, "Authorization": {signed}}, nil},
 	} {
@@ -454,6 +455,104 @@ func TestSentRequestHeadersMatchTheUpstream(t *testing.T) {
 				if !slices.Equal(received, want[http.CanonicalHeaderKey(name)]) {
 					t.Errorf("%s: upstream got %q, predicted %q", name, received, want[http.CanonicalHeaderKey(name)])
 				}
+			}
+		})
+	}
+}
+
+// The ?agent= hint is read by the proxy and removed, so only a value elsewhere
+// in the URL is sent.
+func TestAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"hint_only", "agent=" + httpMarker + "&q=plain", 0},
+		{"other_parameter", "agent=me&q=" + httpMarker, 1},
+		{"both", "agent=" + httpMarker + "&q=" + httpMarker, 1},
+		{"no_hint", "q=" + httpMarker, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got string
+			srv := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.URL.RawQuery }))
+			defer srv.Close()
+			p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+				cfg.DLP.Patterns[len(cfg.DLP.Patterns)-1].ExemptDomains = []string{"127.0.0.1"}
+			})
+			run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+			w := httptest.NewRecorder()
+			p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/?"+tc.query, nil))
+			if w.Code != http.StatusOK || strings.Contains(got, "agent=") || strings.Contains(got, httpMarker) != (tc.want == 1) {
+				t.Fatalf("status=%d upstream query=%q", w.Code, got)
+			}
+			httpDecisions(t, run, dir, tc.want)
+		})
+	}
+}
+
+// The TLS-intercepting path removes the ?agent= hint too.
+func TestInterceptAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
+	for _, tc := range []struct {
+		name, query string
+		want        int
+	}{
+		{"hint_only", "agent=" + httpMarker + "&q=plain", 0},
+		{"other_parameter", "agent=me&q=" + httpMarker, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium, ExemptDomains: []string{interceptTaintHost}})
+			})
+			ic.Scanner = scanner.MustNew(ic.Config)
+			t.Cleanup(ic.Scanner.Close)
+			run, dir := attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, false)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, strings.TrimSuffix(target, "/")+"/?"+tc.query, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+			}
+			httpDecisions(t, run, dir, tc.want)
+		})
+	}
+}
+
+func TestExemptMatchesKeepsTheCallersFindings(t *testing.T) {
+	cfg := config.Defaults()
+	disableBenignMarker(cfg)
+	r := &wsRelay{cfg: cfg, targetURL: "wss://" + httpTestHost + "/"}
+	matches := []scanner.TextDLPMatch{{PatternName: exemptMarkerRule}, {PatternName: "Kept"}}
+	if got := r.exemptMatches(matches); len(got) != 1 {
+		t.Fatalf("exempt matches = %+v, want one", got)
+	}
+	if matches[0].PatternName != exemptMarkerRule || matches[1].PatternName != "Kept" {
+		t.Fatalf("the caller's findings changed: %+v", matches)
+	}
+}
+
+// A number split across JSON messages is joined from its typed parts.
+func TestTypedNumberSeamRepeatIsRecorded(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "7319955173199551", Severity: config.SeverityMedium})
+	disableBenignMarker(cfg)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	r := &wsRelay{cfg: cfg, scanner: sc, targetURL: "wss://" + httpTestHost + "/"}
+	const first, second = "73199551", "73199551"
+	for _, tc := range []struct {
+		name, tail, message string
+		want                bool
+	}{
+		{"second_copy_completed", first + second + " " + first, second, true},
+		{"only_an_earlier_copy", first + second + " ", "42", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			back := wsLookback{tail: tc.tail, tailCards: "\x1f" + tc.tail, message: tc.message, messageCards: "\x1f" + tc.message, typedCards: true}
+			all := r.scanExempt(t.Context(), back.tail+back.message, back.tailCards+back.messageCards, true)
+			if len(all) == 0 {
+				t.Fatal("the joined numbers did not match")
+			}
+			if got := r.sentNow(t.Context(), all, back); (len(got) > 0) != tc.want {
+				t.Fatalf("sent now = %+v, want recorded=%t", got, tc.want)
 			}
 		})
 	}

@@ -3908,9 +3908,10 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	recordUniqueHeaderDLPDrops(dropped, onDropped)
 	if observed != nil {
 		observed.drops = dropped
-		if len(dropped) > 0 && !sentOnly && unsentScanned {
-			// The enforcing scan covered bytes that are stripped before sending.
-			// Scan what is sent, for the record only.
+		if unsentScanned && !sentOnly && (len(disabled) > 0 || len(suppress) > 0) {
+			// The enforcing scan covered bytes that are stripped before sending,
+			// which can add a match or split one. Scan what is sent, for the
+			// record only.
 			sentCtx, _ := scanner.BufferDLPWarnings(ctx)
 			var evidence httpEgressObservation
 			scanRequestHeadersWithAudience(context.WithValue(evidence.withContext(sentCtx), headerDLPSentOnlyKey{}, true), headers, cfg, sc, target, suppress, nil, nil)

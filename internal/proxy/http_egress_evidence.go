@@ -632,6 +632,30 @@ func (r BodyScanResult) exemptions(dropped []droppedBodyDLPMatch) []egressExempt
 	return out
 }
 
+// withoutAgentHintExemptions drops URL exemptions for values found only in the
+// ?agent= hint. The forward and intercepting proxies remove it before sending.
+func withoutAgentHintExemptions(ctx context.Context, sc *scanner.Scanner, rawURL string, result scanner.Result) scanner.Result {
+	if len(result.Exemptions) == 0 {
+		return result
+	}
+	u, err := url.Parse(rawURL)
+	if err != nil || !u.Query().Has(agentQueryParam) {
+		return result
+	}
+	query := u.Query()
+	hint := strings.Join(query[agentQueryParam], "\n")
+	query.Del(agentQueryParam)
+	u.RawQuery = query.Encode()
+	found := func(text, rule string) bool {
+		return slices.ContainsFunc(sc.ScanTextForDLPQuiet(ctx, text).Findings(), func(m scanner.TextDLPMatch) bool { return m.PatternName == rule })
+	}
+	sent := u.String()
+	result.Exemptions = slices.DeleteFunc(slices.Clone(result.Exemptions), func(x scanner.DLPExemption) bool {
+		return found(hint, x.PatternName) && !found(sent, x.PatternName)
+	})
+	return result
+}
+
 func urlExemptions(result scanner.Result) []egressExemption {
 	var out []egressExemption
 	for _, exempt := range result.Exemptions {
