@@ -1670,7 +1670,7 @@ func TestReceiptFailureSummaryPerRunner(t *testing.T) {
 				PolicyHash: mcpTestPolicyHash, V2ReceiptEmitter: v2, Metrics: metrics.New(),
 				InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock},
 			}
-			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
 			defer cancel()
 			var out, log bytes.Buffer
 			if err := tc.run(ctx, strings.NewReader(input.String()), &out, &log, opts); err != nil {
