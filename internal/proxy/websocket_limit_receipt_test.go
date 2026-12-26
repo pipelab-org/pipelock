@@ -4,6 +4,10 @@
 package proxy
 
 import (
+	"bytes"
+	"compress/gzip"
+	"encoding/base64"
+	"strings"
 	"testing"
 	"time"
 
@@ -57,5 +61,34 @@ func TestWebSocketInspectionLimitKeepsReceiptPattern(t *testing.T) {
 				t.Errorf("receipt verdict=%q pattern=%q, want block %q", got.Verdict, got.Pattern, want)
 			}
 		})
+	}
+}
+
+// The logged reason selects the operator hint, so it keeps the compression
+// cause whether or not request body scanning handles the message.
+func TestWebSocketInspectionLimitKeepsCompressionCause(t *testing.T) {
+	var packed bytes.Buffer
+	zw := gzip.NewWriter(&packed)
+	if _, err := zw.Write(bytes.Repeat([]byte(" "), 9<<20)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	body := `["` + base64.StdEncoding.EncodeToString(packed.Bytes()) + `"]`
+
+	for _, enabled := range []bool{true, false} {
+		got := refuseTuned(t, "websocket", body, nil, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = enabled
+		})
+		for _, want := range []string{
+			scanner.RequestBodyInspectionLimitPrefix + scanner.UninspectableEncodedContentPattern +
+				"; compressed content exceeds the inspection limit",
+			"Reduce the total expanded size",
+		} {
+			if !strings.Contains(got, want) {
+				t.Errorf("body scanning %t: missing %q in %s", enabled, want, got)
+			}
+		}
 	}
 }

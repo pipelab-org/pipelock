@@ -2635,7 +2635,8 @@ func isFragmentLabel(label string) bool {
 func wsTextBlockDetail(result BodyScanResult, pattern string) (string, string) {
 	class := bodyBlockDetail(result).Class
 	if class == audit.BlockClassInfrastructureError {
-		return scanner.RequestBodyInspectionLimitPrefix + strings.Join(dlpMatchNames(result.DLPMatches), ", "), class
+		detail := scanner.RequestBodyInspectionLimitPrefix + strings.Join(dlpMatchNames(result.DLPMatches), ", ")
+		return scanner.WithCompressionInspectionDetail(detail, result.DLPMatches), class
 	}
 	return result.withAudienceExplanation(pattern), class
 }
