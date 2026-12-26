@@ -45,7 +45,7 @@ response_scanning:
       regex: '(?i)(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules|context)'
 ```
 
-**Gap:** The optional rules match known phrases, including some normalized variants. Unmatched wording produces no phrase finding. Configured tool policy, destination controls, and session taint can limit what a tricked agent does.
+**Gap:** Pipelock doesn't detect prompt injection in general. The optional rules match known phrases, including some normalized variants, and other wording gets past them. Configured tool policy, destination controls, and session taint can limit what a tricked agent does.
 
 ---
 

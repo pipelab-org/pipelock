@@ -135,7 +135,7 @@ trigger fields.
 
 **Configuration:** `prompt_injection_detection`, `response_scanning`, `request_body_scanning`
 
-**Gap:** The optional wording checks flag known phrases. Other controls can still act on content that matches no phrase.
+**Gap:** Pipelock doesn't detect prompt injection in general. The optional wording checks flag known phrases, and reworded text gets past them. Other controls can still act on content that matches no phrase.
 
 ---
 
