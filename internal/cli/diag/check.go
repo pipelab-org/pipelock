@@ -97,6 +97,16 @@ Examples:
 				cmd.Printf("  DLP patterns:   %d rules\n", len(cfg.DLP.Patterns))
 				cmd.Printf("  Entropy thresh: %.1f bits\n", cfg.FetchProxy.Monitoring.EntropyThreshold)
 				cmd.Printf("  Max URL length: %d bytes\n", cfg.FetchProxy.Monitoring.MaxURLLength)
+				if cfg.MCPDoor.Enabled {
+					switch cfg.MCPDoor.Mode {
+					case config.MCPDoorJWT:
+						cmd.Println("  MCP door: local JWT verification with operator-pinned public JWKS")
+					case config.MCPDoorIntrospection:
+						cmd.Println("  MCP door: online introspection with a client secret")
+					}
+					cmd.Println("  Verifier material: file readability only. The listener validates contents at startup.")
+					cmd.Println("  OAuth discovery, issuer reachability and end-to-end calls: not tested")
+				}
 			} else {
 				cfg = config.Defaults()
 				cmd.Println("Using default config (no --config specified)")
@@ -215,6 +225,10 @@ func checkConfigAdvisories(cfg *config.Config) []string {
 		}
 	}
 
+	if cfg.MCPDoor.Enabled {
+		advisories = append(advisories, mcpDoorFileAdvisories(cfg.MCPDoor)...)
+	}
+
 	// Flight recorder enabled but inert (no dir configured).
 	if cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir == "" {
 		advisories = append(advisories, "flight_recorder is enabled but dir is unset; no receipts will be written")
@@ -317,4 +331,24 @@ func conductorSigningKeyAdvisories(cfg *config.Config) []string {
 			cfg.Conductor.RecorderKeyID, kf.KeyID))
 	}
 	return out
+}
+
+func mcpDoorFileAdvisories(door config.MCPDoor) []string {
+	switch door.Mode {
+	case config.MCPDoorJWT:
+		if door.JWKSFile != "" && !pathReadableFile(door.JWKSFile) {
+			return []string{fmt.Sprintf(
+				"mcp_door.jwks_file %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
+				door.JWKSFile,
+			)}
+		}
+	case config.MCPDoorIntrospection:
+		if door.ClientSecretFile != "" && !pathReadableFile(door.ClientSecretFile) {
+			return []string{fmt.Sprintf(
+				"mcp_door.client_secret_file %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
+				door.ClientSecretFile,
+			)}
+		}
+	}
+	return nil
 }
