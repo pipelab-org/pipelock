@@ -154,6 +154,9 @@ func TestReleaseAssuranceVerifyEscapesBackslashesAndSupplementaryRunes(t *testin
 	if !strings.Contains(lines, `Agent: agent\\\U0001f680`) {
 		t.Fatalf("verify lines = %q, want escaped backslash and supplementary rune", lines)
 	}
+	if !strings.Contains(lines, "recorded label") || !strings.Contains(lines, "caller authentication") {
+		t.Fatalf("missing identity caveat: %q", lines)
+	}
 }
 
 func TestReleaseAssuranceRejectsMissingCertificateWindow(t *testing.T) {

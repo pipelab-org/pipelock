@@ -5,6 +5,7 @@ package evidence
 
 import (
 	"crypto/ed25519"
+	"encoding/hex"
 	"strings"
 	"testing"
 
@@ -18,33 +19,23 @@ import (
 // single-agent session as two agents.
 const proxyLifecycleActor = "pipelock"
 
-// emitLifecycleThenActions reproduces the PRODUCTION shape the previous fixture
-// could not: the session is opened under the proxy's own identity while the
-// mediated actions carry the resolved request agent.
-//
-// The old fixture gave one emitter a single Actor for both, so the session-open
-// record and the action records always agreed and the collision below could not
-// occur. That is why a guard counting lifecycle records as distinct agents
-// survived review: the test that would have caught it agreed with the code by
-// construction.
+// One production run opens and closes as the proxy. Each request can carry
+// a different resolved actor while the emitter and run nonce stay the same.
 func emitLifecycleThenActions(t *testing.T, dir string, key ed25519.PrivateKey, actionActors ...string) {
 	t.Helper()
 	rec := newTestRecorder(t, dir, key)
 
-	opener := receipt.NewEmitter(receipt.EmitterConfig{
+	em := receipt.NewEmitter(receipt.EmitterConfig{
 		Recorder: rec, PrivKey: key, ConfigHash: testPolicyHash,
 		Principal: testPrincipal, Actor: proxyLifecycleActor,
 	})
-	if err := opener.EmitSessionOpen(); err != nil {
+	if err := em.EmitSessionOpen(); err != nil {
 		t.Fatalf("EmitSessionOpen: %v", err)
 	}
 
 	for _, actor := range actionActors {
-		em := receipt.NewEmitter(receipt.EmitterConfig{
-			Recorder: rec, PrivKey: key, ConfigHash: testPolicyHash,
-			Principal: testPrincipal, Actor: actor,
-		})
 		if err := em.Emit(receipt.EmitOpts{
+			Agent:     actor,
 			ActionID:  receipt.NewActionID(),
 			Target:    testTarget,
 			Verdict:   config.ActionAllow,
@@ -53,9 +44,19 @@ func emitLifecycleThenActions(t *testing.T, dir string, key ed25519.PrivateKey, 
 			t.Fatalf("Emit for actor %q: %v", actor, err)
 		}
 	}
+	if err := em.EmitSessionClose("graceful_shutdown"); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	pin := hex.EncodeToString(key.Public().(ed25519.PublicKey))
+	if result := receipt.VerifyChain(readSessionReceipts(t, dir), pin); !result.Valid || !result.IntegrityVerified {
+		t.Fatalf("fixture must verify against its trusted signer: %s", result.Error)
+	}
 }
 
-// readSessionReceipts loads the receipts the emitters above wrote. The recorder
+// readSessionReceipts loads the receipts the emitter above wrote. The recorder
 // hard-codes the evidence session ID to "proxy", so a temp dir holds exactly
 // one session.
 func readSessionReceipts(t *testing.T, dir string) []receipt.Receipt {
@@ -72,9 +73,10 @@ func readSessionReceipts(t *testing.T, dir string) []receipt.Receipt {
 
 // renderForTest drives the real render path so the assertions below cover the
 // template an operator actually sees, not a hand-built struct.
-func renderForTest(t *testing.T, dir string) string {
+func renderForTest(t *testing.T, dir string, pub ed25519.PublicKey) string {
 	t.Helper()
-	html, err := renderSessionHTML(resolveTestEvidenceLocation(t, dir), "proxy", nil, "Pipelock Evidence Report")
+	trusted := map[string]evidenceview.TrustedKey{hex.EncodeToString(pub): {Source: "test"}}
+	html, err := renderSessionHTML(resolveTestEvidenceLocation(t, dir), "proxy", trusted, "Pipelock Evidence Report")
 	if err != nil {
 		t.Fatalf("renderSessionHTML: %v", err)
 	}
@@ -107,10 +109,13 @@ func TestRecordedActorLabels_ExcludesLifecycleRecord(t *testing.T) {
 func TestOrdinarySessionRendersAndClaimsNoIdentity(t *testing.T) {
 	t.Parallel()
 	dir := t.TempDir()
-	_, key := genKey(t)
+	pub, key := genKey(t)
 	emitLifecycleThenActions(t, dir, key, "agent-alpha", "agent-alpha")
 
-	html := renderForTest(t, dir)
+	html := renderForTest(t, dir, pub)
+	if !strings.Contains(html, "4/4 signatures verify against trusted key") {
+		t.Fatal("expected a complete trusted session")
+	}
 
 	if strings.Contains(html, "<b>Agent</b> agent-alpha") {
 		t.Fatal("a v1 label is still presented as an established identity")
@@ -145,8 +150,8 @@ func TestTwoNamedLabelsStillRefusedAndDoNotLeak(t *testing.T) {
 	if strings.Contains(err.Error(), testTarget) {
 		t.Fatalf("refusal echoed a target URL: %v", err)
 	}
-	if !strings.Contains(err.Error(), "bind_default_agent_identity") {
-		t.Fatalf("refusal should name the binding that makes the label trustworthy: %v", err)
+	if !strings.Contains(err.Error(), "configured default") || !strings.Contains(err.Error(), "does not authenticate") {
+		t.Fatalf("refusal must explain the limits of a configured default: %v", err)
 	}
 }
 
