@@ -11,6 +11,9 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/spf13/cobra"
+
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	sharedmcpwrap "github.com/luckyPipewrench/pipelock/internal/mcpwrap"
 )
 
@@ -2179,5 +2182,35 @@ func TestRollbackSidecarWritesReportsRecoveryFailures(t *testing.T) {
 				t.Fatal("rollback failure was not reported")
 			}
 		})
+	}
+}
+
+// With no config anywhere, an installer must not tell the operator that MCP
+// scanning is off: the wrapped proxy turns it on. It must say what is missing.
+func TestDiscoverConfigForWrapNoConfigWarning(t *testing.T) {
+	empty := t.TempDir()
+	t.Setenv("PIPELOCK_CONFIG", "")
+	t.Setenv("XDG_CONFIG_HOME", empty)
+	t.Setenv("HOME", empty)
+	t.Setenv("USERPROFILE", empty)
+	t.Setenv("AppData", empty)
+	if found := cliutil.DiscoverConfigPath(); found != "" {
+		t.Skipf("this machine has a system-wide config at %s", found)
+	}
+
+	var stderr bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetErr(&stderr)
+	if got := discoverConfigForWrap(cmd, ""); got != "" {
+		t.Fatalf("discoverConfigForWrap() = %q, want no config", got)
+	}
+	for _, want := range []string{
+		"no pipelock config found",
+		"MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded.",
+		"Pass --config",
+	} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("warning %q does not contain %q", stderr.String(), want)
+		}
 	}
 }
