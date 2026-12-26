@@ -1479,6 +1479,17 @@ func (s *Scanner) RecordRequest(hostname string, dataBytes int) {
 	}
 }
 
+// CheckDataBudget reports whether hostname still has data budget left. Scan
+// already checks the URL's own host; this is for a tunnel that is charged to a
+// second destination as well. It spends nothing.
+func (s *Scanner) CheckDataBudget(hostname string) Result {
+	result := s.checkDataBudget(hostname)
+	if !result.Allowed {
+		result.Hint = HintForBlock(&result)
+	}
+	return result
+}
+
 // HintForScanner returns the terse, agent-facing block reason for a scanner
 // label (the AgentReason from the central remediation table). It deliberately
 // carries NO config knob or containment-mechanism name: this value reaches the
@@ -7820,6 +7831,9 @@ func domainCeilingReason(ceiling, hostname string) string {
 	if base == hostname {
 		return fmt.Sprintf("%s exceeded for %s", ceiling, hostname)
 	}
+	if net.ParseIP(base) != nil { // the same address written another way
+		return fmt.Sprintf("%s exceeded for %s (request to %s)", ceiling, base, hostname)
+	}
 	return fmt.Sprintf("%s exceeded for %s (shared by %s and all its subdomains; request to %s)", ceiling, base, base, hostname)
 }
 
@@ -8116,10 +8130,10 @@ func publicSuffixLookupBlock() Result {
 // stripping subdomains to prevent bypass via subdomain rotation.
 // Uses the Mozilla Public Suffix List via golang.org/x/net/publicsuffix,
 // which correctly handles ccTLDs (co.uk, com.au, gov.uk, etc.).
-// IP addresses and single-label hosts are returned as-is.
+// IP addresses are returned in canonical form, and single-label hosts as-is.
 func baseDomain(hostname string) string {
-	if net.ParseIP(hostname) != nil {
-		return hostname
+	if ip := net.ParseIP(hostname); ip != nil {
+		return ip.String()
 	}
 	etld1, err := publicsuffix.EffectiveTLDPlusOne(hostname)
 	if err != nil {
