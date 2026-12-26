@@ -32,3 +32,21 @@ func TestDoctorPromptInjectionDetection(t *testing.T) {
 		})
 	}
 }
+
+func TestDoctorCoreObserveExceptionInertWithoutBuiltInRules(t *testing.T) {
+	inert := func(cfg *config.Config) bool {
+		cfg.ResponseScanning.CoreObserveExceptions = []config.CoreObserveException{{}}
+		for _, f := range analyzeDoctorInertExemptions(cfg) {
+			if f.Scope == ConfigScopeCoreObserveExceptions && f.Kind == ConfigSemanticKindInert {
+				return true
+			}
+		}
+		return false
+	}
+	if !inert(wordingOff()) {
+		t.Error("not reported inert with the built-in rules off")
+	}
+	if inert(config.Defaults()) {
+		t.Error("reported inert with the built-in rules on")
+	}
+}

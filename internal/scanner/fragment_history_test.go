@@ -116,7 +116,7 @@ func TestFragmentHistoryBelongsToItsOwner(t *testing.T) {
 	}
 	talk := ordinaryText(rng, "json", 30000)
 	body := s.WithBodyFieldMemo(WithCleanScanScope(t.Context(), "agent"))
-	if !s.cleanLargeField(body, talk, talk, cleanTextPolicy{}) || s.cleanStretches.size() == 0 {
+	if !s.cleanLargeField(body, talk, talk) || s.cleanStretches.size() == 0 {
 		t.Error("a requester's body is no longer kept")
 	}
 	// An ended context neither learns nor recalls.

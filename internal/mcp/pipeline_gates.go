@@ -38,6 +38,7 @@ const (
 	blockingGateAirlockMissing = "airlock_unavailable"
 	blockingGateDoW            = "dow"
 	blockingGateFrozenTool     = "frozen_tool"
+	blockingGateToolDefinition = "tool_definition_refused"
 	blockingGateChain          = "chain"
 	blockingGateParseError     = "parse_error"
 	blockingGateTaintBlock     = "taint_block"
@@ -79,6 +80,20 @@ func frameParseErrFailsClosed(err error) bool {
 	// parse-error blocks even when content scanning is disabled.
 	var block *redact.BlockError
 	return errors.Is(err, ErrInvalidMethodType) || errors.As(err, &block)
+}
+
+// messageParseRefusalReason names a parse failure without the parser's details, which
+// quote the message. A refusal goes to the log, the receipt and the agent, so neither a
+// request nor a server may put its own text there.
+func messageParseRefusalReason(err error) string {
+	switch {
+	case redact.IsDuplicateKeyBlock(err):
+		return "duplicate JSON object key"
+	case errors.Is(err, ErrInvalidMethodType):
+		return ErrInvalidMethodType.Error()
+	default:
+		return "invalid JSON"
+	}
 }
 
 // MCPInputEvaluation aggregates the outputs of the configured inbound
@@ -185,6 +200,8 @@ type MCPInputEvaluation struct {
 	// "session_binding:unknown_tool" (tools/call or A2A method not in
 	// the session baseline). Empty when binding did not fire.
 	BindingReason string
+
+	DefinitionRefusal tools.DefinitionRefusal
 
 	// FrozenToolName is the tool name that tripped the stdio frozen
 	// tool gate. Empty when the gate did not run or did not block.
@@ -444,6 +461,18 @@ type sessionBindingCheck struct {
 	EnforcementIdentity string
 }
 
+func applyToolDefinitionGate(opts MCPProxyOpts, frame MCPFrame, eval *MCPInputEvaluation) bool {
+	if !frame.IsToolsCall() {
+		return false
+	}
+	eval.DefinitionRefusal = opts.toolCfg().RefusalForCall(frame.ToolCallName)
+	if eval.DefinitionRefusal == "" {
+		return false
+	}
+	eval.BlockingGate = blockingGateToolDefinition
+	return true
+}
+
 func evaluateSessionBinding(check sessionBindingCheck) (action, reason string) {
 	method := check.Method
 	if method == "" {
@@ -603,7 +632,7 @@ func EvaluateMCPInputGates(
 		eval.ContentVerdict.ID = frame.ID
 		eval.ContentVerdict.Method = frame.Method
 		eval.ContentVerdict.Clean = false
-		eval.ContentVerdict.Error = frame.ParseErr.Error()
+		eval.ContentVerdict.Error = messageParseRefusalReason(frame.ParseErr)
 	}
 
 	method := eval.ContentVerdict.Method
@@ -663,7 +692,7 @@ func EvaluateMCPInputGates(
 
 	// DoW. Applies to tools/call by tool name and to A2A methods by the
 	// namespaced method identity.
-	if applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
+	if applyToolDefinitionGate(opts, frame, &eval) || applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
 		return eval
 	}
 
@@ -889,7 +918,7 @@ func evaluateMCPInputGatesStdio(
 		eval.ContentVerdict.ID = frame.ID
 		eval.ContentVerdict.Method = frame.Method
 		eval.ContentVerdict.Clean = false
-		eval.ContentVerdict.Error = frame.ParseErr.Error()
+		eval.ContentVerdict.Error = messageParseRefusalReason(frame.ParseErr)
 	}
 
 	method := eval.ContentVerdict.Method
@@ -958,7 +987,7 @@ func evaluateMCPInputGatesStdio(
 
 	// DoW. Applies to tools/call by tool name and to A2A methods by the
 	// namespaced method identity.
-	if applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
+	if applyToolDefinitionGate(opts, frame, &eval) || applyDoWGate(opts, &eval, enforcementIdentity, frame, msg) {
 		return eval
 	}
 

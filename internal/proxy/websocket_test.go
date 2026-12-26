@@ -35,6 +35,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
@@ -290,7 +291,7 @@ func setupWSProxyWithHandlerDone(t *testing.T, cfgMod func(*config.Config), obs 
 func setupWSProxyWithLogger(t *testing.T, logger *audit.Logger, cfgMod func(*config.Config), obs capture.CaptureObserver, handlerDone func()) (string, *Proxy, func()) {
 	t.Helper()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	cfg.APIAllowlist = nil

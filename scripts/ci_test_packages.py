@@ -1075,13 +1075,26 @@ def changed_tests(base: str, head: str, tags: str = "") -> list[dict[str, str]]:
     return json.loads(result.stdout)
 
 
-def changed_tests_with_impacted(base: str, head: str, tags: str = "") -> dict:
-    """Return direct changed tests plus bounded intra-package impacted tests."""
+def changed_tests_with_impacted(
+    base: str,
+    head: str,
+    tags: str = "",
+    *,
+    durations_file: Path | None = DURATIONS_FILE,
+    near_ceiling_seconds: float = 180.0,
+) -> dict:
+    """Return direct changed tests plus bounded impacted and near-ceiling consumer tests."""
+    command = [
+        "go", "run", str(ROOT / "scripts/ci_changed_tests.go"),
+        "--base", base, "--head", head, "--tags", tags, "--include-impacted",
+    ]
+    if durations_file is not None:
+        command.extend([
+            "--durations-file", str(durations_file),
+            "--near-ceiling-seconds", f"{near_ceiling_seconds:g}",
+        ])
     result = subprocess.run(
-        [
-            "go", "run", str(ROOT / "scripts/ci_changed_tests.go"),
-            "--base", base, "--head", head, "--tags", tags, "--include-impacted",
-        ],
+        command,
         check=True, capture_output=True, text=True, cwd=ROOT,
     )
     payload = json.loads(result.stdout)
@@ -1185,6 +1198,10 @@ def measurement_base(base: str):
 class MeasurementDeadline(ValueError):
     """A package's measurement was still running when the shared deadline hit."""
 
+    def __init__(self, message: str, *, elapsed: float | None = None) -> None:
+        super().__init__(message)
+        self.elapsed = elapsed
+
 
 def measurement_recorded_failure(path: Path) -> bool:
     """Whether a deadline-killed run already recorded a test or package failure.
@@ -1194,7 +1211,7 @@ def measurement_recorded_failure(path: Path) -> bool:
     weight and let that failure pass the gate.
     """
     try:
-        text = path.read_text(encoding="utf-8")
+        text = path.read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
     for line in text.splitlines():
@@ -1213,13 +1230,18 @@ def measurement_recorded_failure(path: Path) -> bool:
 
 def run_measurement(command: list[str], stream, root: Path, remaining: float) -> int:
     """Bound compilation as well as tests, and reap descendants on timeout."""
+    started = time.monotonic()
     with subprocess.Popen(command, stdout=stream, cwd=root, start_new_session=True) as process:
         try:
             return process.wait(timeout=remaining)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
+            elapsed = max(0.0, time.monotonic() - started)
             process.wait()
-            raise MeasurementDeadline("changed-test measurement timeout") from None
+            raise MeasurementDeadline(
+                "changed-test measurement timeout",
+                elapsed=elapsed,
+            ) from None
         except BaseException:
             os.killpg(process.pid, signal.SIGKILL)
             process.wait()
@@ -1228,7 +1250,7 @@ def run_measurement(command: list[str], stream, root: Path, remaining: float) ->
 
 def measured_selection(
     selected: dict[str, list[str]], whole: list[str], tags: str, path: Path,
-    root: Path, remaining_seconds,
+    root: Path, remaining_seconds, *, clock=time.monotonic,
 ) -> dict:
     if __package__:
         from .ci_test_durations import load_durations, partial_overrides, selection_path, tree_for_package
@@ -1252,7 +1274,14 @@ def measured_selection(
                 command.append("-run=" + exact_names_regex(names))
             command.append(package)
             print(f"Measuring {root}: " + shlex.join(command), flush=True)
-            if run_measurement(command, stream, root, remaining):
+            proc_started = clock()
+            try:
+                exit_code = run_measurement(command, stream, root, remaining)
+            except MeasurementDeadline as exc:
+                if exc.elapsed is None:
+                    exc.elapsed = max(0.0, clock() - proc_started)
+                raise
+            if exit_code:
                 raise ValueError(f"changed-test race run failed: {package}; inspect {path}")
     selection_path(path).write_text(
         json.dumps({"selected": selected, "whole": whole, "skipped": []}, indent=2, sort_keys=True) + "\n",
@@ -1399,6 +1428,86 @@ def write_changed_race_summary(
         stream.write("\n".join(lines) + "\n")
 
 
+def _check_race_test_ceilings(
+    lines,
+    *,
+    max_test_seconds: float = 0.0,
+    warn_test_seconds: float = 0.0,
+    interrupted_elapsed: float | None = None,
+) -> int:
+    """Check go test -json lines against per-test early-warning and hard ceilings."""
+    if max_test_seconds <= 0 and warn_test_seconds <= 0:
+        return 0
+    if __package__:
+        from .summarize_go_test_json import (
+            OVER_CEILING_STATUS,
+            _escape_gh_command as _escape_summary_gh_command,
+            format_duration,
+            parse_events,
+            report_tests_nearing_ceiling,
+            report_tests_over_ceiling,
+            tests_nearing_ceiling,
+            tests_over_ceiling,
+        )
+    else:
+        from summarize_go_test_json import (
+            OVER_CEILING_STATUS,
+            _escape_gh_command as _escape_summary_gh_command,
+            format_duration,
+            parse_events,
+            report_tests_nearing_ceiling,
+            report_tests_over_ceiling,
+            tests_nearing_ceiling,
+            tests_over_ceiling,
+        )
+    results = parse_events(lines)
+    if warn_test_seconds > 0:
+        nearing = tests_nearing_ceiling(results, warn_test_seconds, max_test_seconds)
+        if nearing:
+            report_tests_nearing_ceiling(nearing, warn_test_seconds, max_test_seconds)
+    status = 0
+    if max_test_seconds > 0:
+        over = tests_over_ceiling(results, max_test_seconds)
+        if over:
+            report_tests_over_ceiling(over, max_test_seconds)
+            status = OVER_CEILING_STATUS
+    if interrupted_elapsed is not None:
+        unfinished = sorted(
+            (package, test)
+            for package, result in results.items()
+            for test, test_result in result.tests.items()
+            if "/" not in test and test_result.action == "run"
+        )
+        if unfinished:
+            if max_test_seconds > 0 and interrupted_elapsed > max_test_seconds:
+                for package, test in unfinished:
+                    print(
+                        f"::error title=Unfinished test killed past time ceiling::"
+                        f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
+                        f"was still unfinished when the package hit the measurement deadline after "
+                        f"{format_duration(interrupted_elapsed)}, so compliance with the "
+                        f"{format_duration(max_test_seconds)} ceiling could not be verified. Split it into "
+                        "smaller top-level tests, make it faster, or rerun if hosted runners were slow."
+                    )
+                    status = OVER_CEILING_STATUS
+            elif warn_test_seconds > 0 and interrupted_elapsed > warn_test_seconds:
+                ceiling_note = (
+                    f" ({format_duration(max_test_seconds)} hard ceiling)"
+                    if max_test_seconds > 0
+                    else ""
+                )
+                for package, test in unfinished:
+                    print(
+                        f"::warning title=Unfinished test killed past early warning::"
+                        f"{_escape_summary_gh_command(package)} {_escape_summary_gh_command(test)} "
+                        f"was still unfinished when the package hit the measurement deadline after "
+                        f"{format_duration(interrupted_elapsed)}, past the "
+                        f"{format_duration(warn_test_seconds)} early warning{ceiling_note}; "
+                        "its final test duration was not recorded."
+                    )
+    return status
+
+
 def run_impacted_race_tests(
     impacted_selected: dict[str, list[str]],
     truncated: list[dict],
@@ -1409,8 +1518,10 @@ def run_impacted_race_tests(
     summary_path: Path | None = None,
     direct_selected: dict[str, list[str]] | None = None,
     direct_status: str = "none",
+    max_test_seconds: float = 0.0,
+    warn_test_seconds: float = 0.0,
 ) -> int:
-    """Run bounded intra-package impacted tests under -race without altering budget weights."""
+    """Run bounded impacted tests under -race without altering budget weights."""
     if truncated:
         parts = [
             f"{item.get('package', '')} ({item.get('selected', 0)}/{item.get('total_candidates', 0)}, {item.get('reason', '')})"
@@ -1444,30 +1555,42 @@ def run_impacted_race_tests(
         command.append("-run=" + exact_names_regex(names))
         command.append(package)
         print(f"Race-checking impacted tests: {shlex.join(command)}", flush=True)
-        pkg_started = clock()
-        with tempfile.TemporaryFile(mode="w+", encoding="utf-8") as log_stream:
+        deadline_hit = False
+        exit_code = 0
+        interrupted_elapsed: float | None = None
+        with tempfile.TemporaryFile(mode="w+", encoding="utf-8", errors="replace") as log_stream:
+            pkg_started = clock()
             try:
                 exit_code = run_measurement(command, log_stream, ROOT, remaining)
-            except MeasurementDeadline:
-                log_stream.seek(0)
-                output = log_stream.read()
-                if output:
-                    sys.stdout.write(output)
-                    sys.stdout.flush()
-                incomplete.extend(ordered_packages[index:])
-                msg = (
-                    f"measurement deadline hit while race-checking {package}; remaining impacted packages: "
-                    f"{', '.join(incomplete)}. Split the pull request, narrow touched packages, "
-                    "or rerun if hosted runners were slow."
-                )
-                print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
-                break
+            except MeasurementDeadline as exc:
+                deadline_hit = True
+                interrupted_elapsed = exc.elapsed if exc.elapsed is not None else max(0.0, clock() - pkg_started)
+            elapsed = clock() - pkg_started
             log_stream.seek(0)
             output = log_stream.read()
-            if output:
-                sys.stdout.write(output)
-                sys.stdout.flush()
-        elapsed = clock() - pkg_started
+        if output:
+            sys.stdout.write(output)
+            sys.stdout.flush()
+        out_lines = output.splitlines() if output else []
+        ceiling_status = (
+            _check_race_test_ceilings(
+                out_lines,
+                max_test_seconds=max_test_seconds,
+                warn_test_seconds=warn_test_seconds,
+                interrupted_elapsed=interrupted_elapsed,
+            )
+            if out_lines
+            else 0
+        )
+        if deadline_hit:
+            incomplete.extend(ordered_packages[index:])
+            msg = (
+                f"measurement deadline hit while race-checking {package}; remaining impacted packages: "
+                f"{', '.join(incomplete)}. Split the pull request, narrow touched packages, "
+                "or rerun if hosted runners were slow."
+            )
+            print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
+            break
         if exit_code != 0:
             failed.append(package)
             msg = f"{package} failed under -race (exit {exit_code})"
@@ -1477,7 +1600,7 @@ def run_impacted_race_tests(
         # event so a TestMain that exits 0 without calling m.Run() cannot pass.
         completed: set[str] = set()
         pkg_terminal = False
-        for raw_line in output.splitlines():
+        for raw_line in out_lines:
             raw_line = raw_line.strip()
             if not raw_line:
                 continue
@@ -1502,6 +1625,9 @@ def run_impacted_race_tests(
             )
             print("::error title=Impacted race pass incomplete::" + _escape_gh_command(msg), file=sys.stderr)
             break
+        if ceiling_status != 0:
+            failed.append(package)
+            break
         ran.append((package, len(names), elapsed))
 
     write_changed_race_summary(
@@ -1524,6 +1650,8 @@ def measure_changed_tests(
     impacted: list[dict[str, str]] | None = None,
     truncated: list[dict] | None = None,
     summary_path: Path | None = None,
+    max_test_seconds: float = 0.0,
+    warn_test_seconds: float = 0.0,
 ) -> int:
     if __package__:
         from .ci_test_durations import selection_path, tree_for_package
@@ -1562,6 +1690,8 @@ def measure_changed_tests(
                     clock=clock,
                     summary_path=summary_path,
                     direct_selected={},
+                    max_test_seconds=max_test_seconds,
+                    warn_test_seconds=warn_test_seconds,
                 )
             print(f"No added or changed runnable tests (tags={tags or 'none'}); race measurement is a no-op")
             return 0
@@ -1632,6 +1762,7 @@ def measure_changed_tests(
         base_overrides: dict = {"trees": {}, "packages": {}}
         head_results: dict[str, dict] = {}
         head_stream_of: dict[str, Path] = {}
+        head_ceiling_status = 0
         base_streams: list[Path] = []
         measured: list[str] = []
         skipped: list[str] = []
@@ -1639,6 +1770,21 @@ def measure_changed_tests(
         base_skipped: list[str] = []
         base_seconds = head_seconds = 0.0
         streams = iter(range(len(selected) * 2))
+
+        def check_head_stream(stream: Path, *, interrupted_elapsed: float | None = None) -> None:
+            nonlocal head_ceiling_status
+            if not stream.exists():
+                return
+            stream_lines = stream.read_text(encoding="utf-8", errors="replace").splitlines()
+            if not stream_lines:
+                return
+            status = _check_race_test_ceilings(
+                stream_lines,
+                max_test_seconds=max_test_seconds,
+                warn_test_seconds=warn_test_seconds,
+                interrupted_elapsed=interrupted_elapsed,
+            )
+            head_ceiling_status = max(head_ceiling_status, status)
 
         def measure(package: str, base_side: bool, budget_remaining=None) -> dict:
             nonlocal base_seconds, head_seconds
@@ -1650,13 +1796,20 @@ def measure_changed_tests(
                 result = measured_selection(
                     {package: names}, [package] if package in whole else [], tags, stream,
                     base_root if base_side else ROOT, budget_remaining or remaining_seconds,
+                    clock=clock,
                 )
-            except MeasurementDeadline:
+            except MeasurementDeadline as exc:
+                if not base_side:
+                    check_head_stream(stream, interrupted_elapsed=exc.elapsed)
                 # A fail event already flushed has no exit code after the kill.
                 # That is a failed measurement on either side, not an unmeasured
                 # package that keeps its recorded weight.
                 if measurement_recorded_failure(stream):
                     raise ValueError(f"changed-test race run failed: {package}; inspect {stream}") from None
+                raise
+            except ValueError:
+                if not base_side:
+                    check_head_stream(stream)
                 raise
             if base_side:
                 base_seconds += clock() - pair_started
@@ -1666,6 +1819,7 @@ def measure_changed_tests(
                 head_seconds += clock() - pair_started
                 head_stream_of[package] = stream
                 measured.append(package)
+                check_head_stream(stream)
             return result
 
         def keep_skipped_records(sides: tuple[dict, ...], unmeasured: dict[str, list[str]]) -> None:
@@ -1813,8 +1967,13 @@ def measure_changed_tests(
             budget_status = check_budget(
                 tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
             )
+        direct_issues: list[str] = []
         if budget_status != 0:
-            direct_status = "over budget"
+            direct_issues.append("over budget")
+        if head_ceiling_status != 0:
+            direct_issues.append("over test ceiling")
+        if direct_issues:
+            direct_status = "; ".join(direct_issues)
         elif skipped:
             direct_status = "partial (deadline)"
         else:
@@ -1829,8 +1988,10 @@ def measure_changed_tests(
                 summary_path=summary_path,
                 direct_selected=selected,
                 direct_status=direct_status,
+                max_test_seconds=max_test_seconds,
+                warn_test_seconds=warn_test_seconds,
             )
-            return max(budget_status, impacted_status)
+            return max(budget_status, head_ceiling_status, impacted_status)
         if impacted is not None or summary_path is not None:
             write_changed_race_summary(
                 summary_path,
@@ -1842,7 +2003,7 @@ def measure_changed_tests(
                 impacted_incomplete=[],
                 truncated=[],
             )
-        return budget_status
+        return max(budget_status, head_ceiling_status)
 
 
 def main() -> int:
@@ -1892,25 +2053,54 @@ def main() -> int:
                         help="override weights with partial changed-test race JSON streams")
     parser.add_argument("--changed-tests-base", help="base revision for AST test selection")
     parser.add_argument("--changed-tests-head", default="HEAD", help="head revision for AST test selection")
-    parser.add_argument("--include-impacted", action="store_true", help="also select and race-check bounded intra-package impacted tests")
+    parser.add_argument("--include-impacted", action="store_true", help="also select and race-check bounded impacted and near-ceiling consumer tests")
     parser.add_argument("--measure-changed-tests", action="store_true", help="race-test the changed selection and check budget")
+    parser.add_argument(
+        "--max-test-seconds",
+        type=float,
+        default=0.0,
+        help="fail --measure-changed-tests when any executed top-level test exceeds this many seconds (0 disables)",
+    )
+    parser.add_argument(
+        "--warn-test-seconds",
+        type=float,
+        default=0.0,
+        help="warn during --measure-changed-tests when any executed top-level test exceeds this many seconds (0 disables)",
+    )
     parser.add_argument("--json-out", type=Path, default=Path("changed-tests.json"), help="changed-test race JSON output")
     args = parser.parse_args()
+
+    if args.max_test_seconds < 0 or not math.isfinite(args.max_test_seconds):
+        parser.error("--max-test-seconds must be a finite number of seconds, 0 or more")
+    if args.warn_test_seconds < 0 or not math.isfinite(args.warn_test_seconds):
+        parser.error("--warn-test-seconds must be a finite number of seconds, 0 or more")
 
     try:
         if args.changed_tests_base:
             if args.include_impacted:
-                payload = changed_tests_with_impacted(args.changed_tests_base, args.changed_tests_head, args.tags)
+                near_ceiling = args.warn_test_seconds if args.warn_test_seconds > 0 else 180.0
+                payload = changed_tests_with_impacted(
+                    args.changed_tests_base,
+                    args.changed_tests_head,
+                    args.tags,
+                    near_ceiling_seconds=near_ceiling,
+                )
                 if args.measure_changed_tests:
                     return measure_changed_tests(
                         payload["direct"], args.tags, args.json_out, args.changed_tests_base,
                         impacted=payload["impacted"], truncated=payload["truncated"],
+                        max_test_seconds=args.max_test_seconds,
+                        warn_test_seconds=args.warn_test_seconds,
                     )
                 print(json.dumps(payload, indent=2))
                 return 0
             tests = changed_tests(args.changed_tests_base, args.changed_tests_head, args.tags)
             if args.measure_changed_tests:
-                return measure_changed_tests(tests, args.tags, args.json_out, args.changed_tests_base)
+                return measure_changed_tests(
+                    tests, args.tags, args.json_out, args.changed_tests_base,
+                    max_test_seconds=args.max_test_seconds,
+                    warn_test_seconds=args.warn_test_seconds,
+                )
             print(json.dumps(tests, indent=2))
             return 0
         if args.measure_changed_tests:

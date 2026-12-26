@@ -19,6 +19,8 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -141,6 +143,24 @@ func largeTextRounds(t *testing.T, rounds int) (int, uint64) {
 	return rounds, seed
 }
 
+// Most tests ask for a clean proof alone.
+func (t *largeText) cleanField(text, cards string) bool { return t.prove(text, cards) == provedClean }
+
+func (s *Scanner) cleanLargeField(ctx context.Context, text, cards string) bool {
+	return s.proveLargeField(ctx, text, cards, cleanTextPolicy{}) == provedClean
+}
+
+func (s *Scanner) cleanAnyField(ctx context.Context, text, cards string) bool {
+	return s.proveAnyField(ctx, text, cards, cleanTextPolicy{}) == provedClean
+}
+
+// sameButForLimit compares the whole results, allowing a clean proof when the
+// full scan refused solely because it used up its decode allowance.
+func sameButForLimit(readable, full TextDLPResult) bool {
+	return reflect.DeepEqual(readable, full) ||
+		onlyRanOut(full) && reflect.DeepEqual(readable, TextDLPResult{Clean: true})
+}
+
 // onlyRanOut reports that the full scan refused text only because it used up
 // its decode allowance, which the proof does not spend.
 func onlyRanOut(result TextDLPResult) bool {
@@ -167,7 +187,7 @@ func TestLargeTextMatchesScan(t *testing.T) {
 			rng := testrand.New(seed, 77)
 			ordinary, provedOrdinary := map[string]int{}, map[string]int{}
 			proved, dirty, missed, reasons := 0, 0, 0, map[string]int{}
-			booked := 0
+			booked, readable := 0, 0
 			defer denseStretches(false)
 			for round := range rounds {
 				denseStretches(round%2 == 1)
@@ -191,18 +211,27 @@ func TestLargeTextMatchesScan(t *testing.T) {
 					fullCtx, unread = WithHTTPUploadCompression(fullCtx, limit)
 				}
 				verdicts, policy := &inertVerdicts{c: screened.inertSegmentsFor("")}, cleanTextPolicy{inbound: inbound}
-				clean := newLargeText(ctx, verdicts, policy, len(text)).cleanField(text, text)
+				proof := newLargeText(ctx, verdicts, policy, len(text)).prove(text, text)
+				clean := proof == provedClean
 				want := plain.scanTextDLPViewsFull(fullCtx, text, text, opts, &assembledAllowance{})
 				if reason := unread(); clean && reason != "" {
 					t.Fatalf("proved a text clean that has an unreadable attachment: %s\n%q", reason, text)
 				}
+				if proof == provedReadable {
+					if got, whole := screened.scanTextDLPParts(ctx, text, text, opts, &assembledAllowance{}, true); whole {
+						readable++
+						if !sameButForLimit(got, want) {
+							t.Fatalf("the readable half of the scan of a %s text found %+v, the scan %+v\n%q", shape, got, want, text)
+						}
+					}
+				}
 				if got, full := httpUploadCompressionFrom(ctx), httpUploadCompressionFrom(fullCtx); got != nil {
-					if got.unread.kind != "" || !clean && len(got.reads) != 0 {
+					if got.unread.kind != "" || proof == unproved && len(got.reads) != 0 {
 						t.Fatalf("the proof left something in the upload's record: %+v\n%q", got.unread, text)
 					}
 					// The proof also reads words the scan can tell are parts of longer
 					// ones, a few bytes each. It must not book less than the scan.
-					if spent := full.remaining - got.remaining; clean && !onlyRanOut(want) && (spent < 0 || spent > zlibConfirmBytes) {
+					if spent := full.remaining - got.remaining; proof != unproved && !onlyRanOut(want) && (spent < 0 || spent > zlibConfirmBytes) {
 						t.Fatalf("the proof books %d reads and leaves %d bytes, the scan %d and %d\n%q", len(got.reads), got.remaining, len(full.reads), full.remaining, text)
 					}
 					if clean && len(got.reads) != 0 {
@@ -231,9 +260,9 @@ func TestLargeTextMatchesScan(t *testing.T) {
 					}
 				}
 			}
-			t.Logf("proved=%d dirty=%d missed=%d %v ordinary=%v proved=%v booked=%d", proved, dirty, missed, reasons, ordinary, provedOrdinary, booked)
-			if proved < rounds/5 || dirty < rounds/10 {
-				t.Fatalf("vacuous corpus: proved=%d dirty=%d", proved, dirty)
+			t.Logf("proved=%d readable=%d dirty=%d missed=%d %v ordinary=%v proved=%v booked=%d", proved, readable, dirty, missed, reasons, ordinary, provedOrdinary, booked)
+			if proved < rounds/5 || dirty < rounds/10 || readable < rounds/20 {
+				t.Fatalf("vacuous corpus: proved=%d readable=%d dirty=%d", proved, readable, dirty)
 			}
 		})
 	}
@@ -247,7 +276,7 @@ func TestLargeTextReadsRawSegments(t *testing.T) {
 	carrier := base32.StdEncoding.EncodeToString([]byte(inertTestSecret))
 	filler := strings.Repeat("each page holds up to fifty records. ", 30)
 	text := filler + "s\n" + carrier[:len(carrier)-2] + "=\n" + filler
-	if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+	if s.cleanLargeField(t.Context(), text, text) {
 		t.Fatal("proved a text with an encoded known value clean")
 	}
 	if result := s.ScanTextForDLP(t.Context(), text); result.Clean {
@@ -304,7 +333,7 @@ func TestLargeTextReadsJoinedWhole(t *testing.T) {
 			continue
 		}
 		found++
-		if s.cleanLargeField(t.Context(), text.String(), text.String(), cleanTextPolicy{}) {
+		if s.cleanLargeField(t.Context(), text.String(), text.String()) {
 			t.Error("proved a text with a doubly encoded value clean")
 		}
 	}
@@ -326,7 +355,7 @@ func TestLargeTextSplitHexKeepsCardDelimiters(t *testing.T) {
 			if result.Clean && len(result.InformationalMatches) == 0 {
 				t.Fatalf("the scan missed the card between %q%q", beside, delimiter)
 			}
-			if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+			if s.cleanLargeField(t.Context(), text, text) {
 				t.Fatalf("proved a split card between %q%q clean", beside, delimiter)
 			}
 		}
@@ -367,7 +396,7 @@ func TestLargeTextMatchesScanAcrossConfigs(t *testing.T) {
 						text = text[:at] + configSampleText(rng, tc.planted) + text[at:]
 					}
 				}
-				clean := screened.cleanLargeField(t.Context(), text, text, cleanTextPolicy{})
+				clean := screened.cleanLargeField(t.Context(), text, text)
 				want := plain.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
 				wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
 				if clean && !wantClean {
@@ -435,7 +464,7 @@ func TestLargeTextReadsSegmentEdges(t *testing.T) {
 	filler := strings.Repeat("each page holds up to fifty records. ", 30)
 	for _, carrier := range []string{"ZGQ2TGMR" + "QGE2TCMJ" + "SHAZTAMZWGY=2n", "e/f746f6b" + "656e3d4b" + "64383f", "http://#51#5256" + "98765432\tr", "\u0435http://.a"} {
 		text := filler + carrier + " " + filler
-		if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+		if s.cleanLargeField(t.Context(), text, text) {
 			t.Fatalf("proved %q clean", carrier)
 		}
 		if s.ScanTextForDLP(t.Context(), text).Clean {
@@ -462,7 +491,7 @@ func TestLargeTextReadsSpacedCards(t *testing.T) {
 			}
 			for _, around := range [][2]string{{"", ""}, {"visa: ", " exp 12/27"}, {"1234567 ", " 98765432109876543210"}, {"0", ".5"}} {
 				text := filler + around[0] + written.String() + around[1] + " " + filler
-				clean := s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{})
+				clean := s.cleanLargeField(t.Context(), text, text)
 				result := s.scanTextDLPViewsFull(t.Context(), text, text, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
 				switch {
 				case !result.Clean || len(result.InformationalMatches) != 0:
@@ -496,7 +525,7 @@ func TestLargeTextReadsEncodedCardsInURLs(t *testing.T) {
 					continue
 				}
 				found++
-				if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+				if s.cleanLargeField(t.Context(), text, text) {
 					t.Errorf("proved a card encoded as %q%q%q clean", place, encoded, end)
 				}
 			}
@@ -574,10 +603,10 @@ func compareTypedFields(t *testing.T, plain, screened *Scanner) {
 		ctx := screened.WithBodyFieldMemo(t.Context())
 		for _, field := range texts {
 			if len(field) >= largeTextMinBytes {
-				screened.cleanLargeField(ctx, field, field, cleanTextPolicy{})
+				screened.cleanLargeField(ctx, field, field)
 			}
 		}
-		clean := screened.cleanLargeField(ctx, text, cards, cleanTextPolicy{})
+		clean := screened.cleanLargeField(ctx, text, cards)
 		want := plain.scanTextDLPViewsFull(t.Context(), text, cards, opts, &assembledAllowance{})
 		wantClean := reflect.DeepEqual(want, TextDLPResult{Clean: true}) || onlyRanOut(want)
 		switch {
@@ -605,7 +634,7 @@ func TestLargeTextFactsStayWithTheirBody(t *testing.T) {
 	rng := testrand.New(5, 5)
 	text := ordinaryText(rng, "log", 6000)
 	body := s.WithBodyFieldMemo(t.Context())
-	if !s.cleanLargeField(body, text, text, cleanTextPolicy{}) {
+	if !s.cleanLargeField(body, text, text) {
 		t.Fatal("ordinary text was not proved")
 	}
 	if facts := s.largeTextFacts(body, cleanTextPolicy{}); len(facts.views) == 0 {
@@ -621,7 +650,7 @@ func TestLargeTextFactsStayWithTheirBody(t *testing.T) {
 	half := len(value) / 2
 	first, second := text+" "+value[:half], value[half:]+" "+text
 	for _, part := range []string{first, second} {
-		if !s.cleanLargeField(body, part, part, cleanTextPolicy{}) {
+		if !s.cleanLargeField(body, part, part) {
 			t.Fatalf("half a card was not proved clean")
 		}
 	}
@@ -629,8 +658,171 @@ func TestLargeTextFactsStayWithTheirBody(t *testing.T) {
 	if s.ScanTextForDLP(t.Context(), joined).Clean {
 		t.Fatal("the scan missed the card")
 	}
-	if s.cleanLargeField(body, joined, joined, cleanTextPolicy{}) {
+	if s.cleanLargeField(body, joined, joined) {
 		t.Fatal("facts about the halves proved the whole card clean")
+	}
+}
+
+func TestLargeTextReadableProofDoesNotTeachCleanFacts(t *testing.T) {
+	s := inertTestScanner(t, false)
+	full := inertTestScanner(t, false)
+	full.inertSegmentsOnce.Do(func() {})
+	policy := cleanTextPolicy{}
+	opts := textDLPOptions{scanSecretLeak: true}
+	text := ordinaryText(testrand.New(19, 5), "prose", largeTextMinBytes) + " id: AK" + "IA" + awsTestKeyBody()
+	body := s.WithBodyFieldMemo(t.Context())
+	s.inertSegmentsFor("").offered.Store(largeTextPayoff)
+	if proof := s.proveLargeField(body, text, text, policy); proof != provedReadable {
+		t.Fatalf("proof = %d, want provedReadable", proof)
+	}
+	facts := s.largeTextFacts(body, policy)
+	if facts.knowsField(largeField{text: text}) {
+		t.Fatal("readable proof cached the field as clean")
+	}
+	if _, ok := facts.views[largeKeyOf(text)]; ok {
+		t.Fatal("readable proof cached the view as clean")
+	}
+	want := full.scanTextDLPViewsFull(t.Context(), text, text, opts, &assembledAllowance{})
+	if !HasEnforcingMatch(want.Matches) {
+		t.Fatal("full scan must report the synthetic credential")
+	}
+	for _, ctx := range []context.Context{body, s.WithBodyFieldMemo(t.Context())} {
+		got := s.scanTextDLPViewsWithAllowance(ctx, text, text, opts, &assembledAllowance{})
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("scan after readable proof = %+v, want %+v", got, want)
+		}
+	}
+}
+
+func TestLargeTextReadableRoleDoesNotCoverFullView(t *testing.T) {
+	role := largeRoot | largeRaw | largeSegments
+	if (role | largeReadable).covers(role) {
+		t.Fatal("readable role covered the full view")
+	}
+	if !role.covers(role | largeReadable) {
+		t.Fatal("full role did not cover the readable view")
+	}
+}
+
+func TestLargeTextReadableInspectionLimitReturnsToFullScan(t *testing.T) {
+	s := decodeLimitScanner(t)
+	text := entityChain(maxHTMLEntityDecodePasses+1, false)
+	for _, inbound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inbound=%v", inbound), func(t *testing.T) {
+			opts := textDLPOptions{scanSecretLeak: !inbound}
+			if _, complete := s.scanTextDLPParts(t.Context(), text, text, opts, &assembledAllowance{}, true); complete {
+				t.Fatal("readable pass reported a final result after an inspection limit")
+			}
+			full := s.scanTextDLPViewsFull(t.Context(), text, text, opts, &assembledAllowance{})
+			if inbound && (!full.Clean || !hasPartial(full)) {
+				t.Fatalf("full inbound scan = %+v, want a partial inspection warning", full)
+			}
+			if !inbound && (full.Clean || !HasInspectionLimit(full.Matches)) {
+				t.Fatalf("full outbound scan = %+v, want an inspection refusal", full)
+			}
+		})
+	}
+}
+
+func TestLargeTextReadableURLTerminalLimitReturnsToFullScan(t *testing.T) {
+	s := inertTestScanner(t, false)
+	card := "4532" + "0151" + "1283" + "0366"
+	text := "https://api.vendor.example/?value=" + reassemblyBang(hex.EncodeToString([]byte(card)))
+	for _, inbound := range []bool{false, true} {
+		t.Run(fmt.Sprintf("inbound=%v", inbound), func(t *testing.T) {
+			opts := textDLPOptions{scanSecretLeak: !inbound}
+			newAllowance := func() *assembledAllowance {
+				return &assembledAllowance{used: maxDecodeTotalBytes - 1}
+			}
+			full := s.scanTextDLPViewsFull(t.Context(), text, text, opts, newAllowance())
+			if inbound && !hasPartial(full) || !inbound && !HasInspectionLimit(full.Matches) {
+				t.Fatalf("fixture did not reach the full scan's terminal limit: %v", matchNamesOf(full.Findings()))
+			}
+			if got, complete := s.scanTextDLPParts(t.Context(), text, text, opts, newAllowance(), true); complete {
+				t.Fatalf("readable pass returned a final result after the URL terminal limit: %v", matchNamesOf(got.Findings()))
+			}
+		})
+	}
+}
+
+func TestLargeTextTagProbe(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		want         bool
+	}{
+		{name: "first rune", suffix: "\U000e0000", want: true},
+		{name: "last rune", suffix: "\U000e007f", want: true},
+		{name: "incomplete rune", suffix: "\xf3\xa0\x80"},
+		{name: "outside tag block", suffix: "\U000e0080"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := hasTags("quarterly operations notes " + tc.suffix); got != tc.want {
+				t.Fatalf("hasTags = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestLargeTextReadsOrdinaryQuotedPrintableWithStrayTagBytes(t *testing.T) {
+	s := inertTestScanner(t, false)
+	proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 128)
+	const carrier = "quarterly operations=2\u200b0notes \xf3\xa0\x80"
+	var census textCensus
+	census.read(carrier)
+	if !proof.addEscapes(carrier, census.flags, largeReadable) {
+		t.Fatal("proof declined the carrier")
+	}
+	found := false
+	for _, decoded := range decodeEncodings(carrier) {
+		if decoded.encoding == encodingQuotedPrintable && strings.Contains(decoded.text, "quarterly operations notes") {
+			found = true
+			if _, ok := proof.queued[largeKeyOf(decoded.text)]; !ok {
+				t.Fatal("proof omitted a quoted-printable view of the ordinary text")
+			}
+		}
+	}
+	if !found {
+		t.Fatal("fixture did not produce a quoted-printable view in the scanner")
+	}
+}
+
+func TestLargeTextSeedSpanAcrossStretches(t *testing.T) {
+	cfg := defaultCleanProofConfig()
+	checksum := false
+	cfg.SeedPhraseDetection.VerifyChecksum = &checksum
+	s := MustNew(cfg)
+	t.Cleanup(s.Close)
+	denseStretches(true)
+	t.Cleanup(func() { denseStretches(false) })
+	s.inertSegmentsFor("").offered.Store(largeTextPayoff)
+	const prefix = "quarterly notes. "
+	const gap = " monthly reconciliation, "
+	one := strings.Repeat("abandon, ", 12)
+	two := strings.Repeat("absurd, ", 12)
+	text := prefix + one + gap + two + prefix
+	proof := newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(text))
+	read, ok := proof.readStretches(text, largeRoot|largeRaw|largeSegments)
+	if !ok || len(proof.cuts.cuts) < 8 || len(read.seeds) == 0 {
+		t.Fatalf("fixture must find seed spans across dense cuts, cuts=%v spans=%v", proof.cuts.cuts, read.seeds)
+	}
+	for _, phrase := range []string{one, two} {
+		start := strings.Index(text, phrase)
+		end := start + len(strings.TrimSuffix(phrase, ", "))
+		if !slices.ContainsFunc(read.seeds, func(span textByteSpan) bool { return span.start <= start && span.end >= end }) {
+			t.Fatalf("no seed span covers [%d, %d) across cuts %v", start, end, proof.cuts.cuts)
+		}
+	}
+	if got := s.proveLargeField(t.Context(), text, text, cleanTextPolicy{}); got != unproved {
+		t.Fatalf("proof = %d, want unproved with seed detection enabled", got)
+	}
+	opts := textDLPOptions{scanSecretLeak: true}
+	full := s.scanTextDLPViewsFull(t.Context(), text, text, opts, &assembledAllowance{})
+	if !slices.Contains(matchNamesOf(full.Matches), "BIP-39 Seed Phrase") {
+		t.Fatal("full scan must report a synthetic seed phrase")
+	}
+	got := s.scanTextDLPViewsWithAllowance(t.Context(), text, text, opts, &assembledAllowance{})
+	if !reflect.DeepEqual(got, full) {
+		t.Fatalf("optimized scan = %+v, want %+v", got, full)
 	}
 }
 
@@ -705,7 +897,7 @@ func TestLargeTextLetsGoOfDerivedTexts(t *testing.T) {
 		{"words", "\u200b" + plain + "a&amp;b reference0451value https://api.vendor.example/a?b=1&amp;c=2", 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			s.cleanLargeField(t.Context(), tc.text, tc.text, cleanTextPolicy{}) // builds the automata
+			s.cleanLargeField(t.Context(), tc.text, tc.text) // builds the automata
 			before := live()
 			var proofs map[cleanTextPolicy]*largeTextFacts
 			facts := s.factsIn(&proofs, cleanTextPolicy{}, false)
@@ -834,7 +1026,7 @@ func TestLargeFieldLeavesNumberTables(t *testing.T) {
 	if !newLargeText(t.Context(), &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, 2*len(numbers)).cleanField(numbers, numbers) {
 		t.Fatal("the numbers hold something to find")
 	}
-	if s.cleanLargeField(t.Context(), numbers, numbers, cleanTextPolicy{}) {
+	if s.cleanLargeField(t.Context(), numbers, numbers) {
 		t.Fatal("a table of numbers was proved")
 	}
 	for text, want := range map[string]bool{"": false, "12": true, "ab1234": false, "a12345": true, "2026-01-02 order 17 shipped": false} {
@@ -849,7 +1041,7 @@ func TestLargeFieldLeavesNumberTables(t *testing.T) {
 func TestLargeTextReadsChanceArchives(t *testing.T) {
 	s := inertTestScanner(t, false)
 	filler := strings.Repeat("each page holds up to fifty records. ", 30)
-	if text := filler + "528 slate become long" + " " + filler + "528slatebecomelong"; !s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+	if text := filler + "528 slate become long" + " " + filler + "528slatebecomelong"; !s.cleanLargeField(t.Context(), text, text) {
 		t.Fatal("ordinary words were not proved")
 	}
 	var file bytes.Buffer
@@ -858,7 +1050,7 @@ func TestLargeTextReadsChanceArchives(t *testing.T) {
 	_ = archive.Close()
 	for name, size := range map[string]int{"whole": file.Len(), "cut short": file.Len() - 12} {
 		text := filler + base64.StdEncoding.EncodeToString(file.Bytes()[:size]) + " " + filler
-		if s.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+		if s.cleanLargeField(t.Context(), text, text) {
 			t.Fatalf("an archive (%s) with a card was proved clean", name)
 		}
 	}
@@ -892,7 +1084,7 @@ func TestLargeTextReadsArchivesInsideDamagedStreams(t *testing.T) {
 					continue
 				}
 				found++
-				if s.cleanLargeField(ctx, text, text, cleanTextPolicy{}) {
+				if s.cleanLargeField(ctx, text, text) {
 					t.Errorf("beside %q, cut %d: proved clean, but the scan found %v", beside, cut, result.Matches)
 				}
 			}
@@ -920,7 +1112,7 @@ func TestLargeTextProvesKeyValueLogs(t *testing.T) {
 	}
 	at := strings.LastIndexByte(text[:len(text)/2], '\n') + 1
 	planted := text[:at] + "note=4532" + "0151" + "1283" + "0366 " + text[at:]
-	if s.cleanLargeField(t.Context(), planted, planted, cleanTextPolicy{}) {
+	if s.cleanLargeField(t.Context(), planted, planted) {
 		t.Fatal("proved a log with a card clean")
 	}
 }
@@ -955,7 +1147,7 @@ func TestLargeTextProofWaitsForEnoughText(t *testing.T) {
 		t.Fatal("the proof never started")
 	}
 	long := strings.Repeat(filler, 1+largeTextPayoff/len(filler))
-	if s = inertTestScanner(t, false); !s.cleanAnyField(t.Context(), long, long, cleanTextPolicy{}) {
+	if s = inertTestScanner(t, false); !s.cleanAnyField(t.Context(), long, long) {
 		t.Fatal("one long text was not enough")
 	}
 }
@@ -1023,4 +1215,95 @@ func TestLargeTextCanceledRepeat(t *testing.T) {
 			t.Errorf("%s: a canceled scan was complete: %+v", name, result)
 		}
 	}
+}
+
+type countingDeadlineContext struct {
+	context.Context
+	live  int
+	calls int
+}
+
+func (c *countingDeadlineContext) Err() error {
+	c.calls++
+	if c.calls <= c.live {
+		return nil
+	}
+	return context.DeadlineExceeded
+}
+
+type proofDeadlineContext struct {
+	context.Context
+	errCalls  atomic.Int32
+	doneCalls atomic.Int32
+	done      chan struct{}
+	once      sync.Once
+}
+
+func (c *proofDeadlineContext) Done() <-chan struct{} {
+	c.doneCalls.Add(1)
+	return c.done
+}
+
+func (c *proofDeadlineContext) Err() error {
+	if c.errCalls.Add(1) == 1 {
+		return nil
+	}
+	c.once.Do(func() { close(c.done) })
+	return context.DeadlineExceeded
+}
+
+func TestScanTextDLPViewsLargeCardViewCancellationReturnsIncomplete(t *testing.T) {
+	s := inertTestScanner(t, false)
+	warm := strings.Repeat("each page holds up to fifty records. ", 1+largeTextPayoff/30)
+	if !s.ScanTextForDLP(t.Context(), warm).Clean {
+		t.Fatal("warm-up text was not clean")
+	}
+	// Short text (< largeTextMinBytes) paired with a large cardView (>= largeTextMinBytes).
+	cardView := strings.Repeat("0 ,\x1f, ", largeTextMinBytes)
+	ctx := &proofDeadlineContext{Context: t.Context(), done: make(chan struct{})}
+	res := s.scanTextDLPViewsWithAllowance(ctx, "short", cardView, textDLPOptions{scanSecretLeak: true}, &assembledAllowance{})
+	if !res.Incomplete {
+		t.Fatalf("cancellation during large cardView proof must return Incomplete, got %+v (Err calls=%d)", res, ctx.errCalls.Load())
+	}
+	if ctx.errCalls.Load() < 2 {
+		t.Fatalf("proof did not observe a mid-scan cancellation: Err calls=%d", ctx.errCalls.Load())
+	}
+	if got := ctx.doneCalls.Load(); got > 8 {
+		t.Fatalf("canceled large cardView fell through to full scan: Done checks=%d", got)
+	}
+}
+
+func TestCleanSeedPiecesHonorsCancellationWithoutShortPieceChatter(t *testing.T) {
+	s := inertTestScanner(t, false)
+	shortPieces := strings.Repeat("0 ", 5000)
+
+	t.Run("skips per-short-piece context polling", func(t *testing.T) {
+		ctx := &countingDeadlineContext{Context: t.Context(), live: 1 << 20}
+		proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(shortPieces))
+		if !proof.cleanSeedPieces(shortPieces, false) {
+			t.Fatal("short inert pieces should be proved clean")
+		}
+		if ctx.calls > 4 {
+			t.Fatalf("cleanSeedPieces polled ctx.Err %d times on short pieces, want <= 4", ctx.calls)
+		}
+	})
+
+	t.Run("fails closed when canceled before return", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(t.Context())
+		cancel()
+		proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(shortPieces))
+		if proof.cleanSeedPieces(shortPieces, false) {
+			t.Fatal("canceled cleanSeedPieces returned true")
+		}
+	})
+
+	t.Run("stops on cancellation across long segments", func(t *testing.T) {
+		longPiece := strings.Repeat("abcdefghij", 8)
+		longText := strings.Repeat(longPiece+" ", 200)
+		ctx := &countingDeadlineContext{Context: t.Context(), live: 1}
+		proof := newLargeText(ctx, &inertVerdicts{c: s.inertSegmentsFor("")}, cleanTextPolicy{}, len(longText))
+		if proof.cleanSeedPieces(longText, false) {
+			t.Fatal("cleanSeedPieces with mid-walk cancellation returned true")
+		}
+	})
 }

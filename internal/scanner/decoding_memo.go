@@ -86,6 +86,7 @@ type decodingMemo struct {
 	assembledProjectionFirst     [5]assembledProjectionEntry
 	assembledProjectionEntries   int
 	reassemblyDeferred           bool
+	readableOnly                 bool // see limitTo
 	reassemblyNestedDeferred     bool
 	reassemblyNestedPending      []int
 	reassemblyInbound            bool
@@ -185,6 +186,13 @@ func textDecodingMemo(shared *sharedDecodes, inbound bool, allowance *assembledA
 	*memo = decodingMemo{shared: shared, reassemblyDeferred: true, reassemblyInbound: inbound, assembledAllowance: allowance, reassemblyKindInsensitive: kindInsensitive}
 	memo.assembledStorage()
 	return memo
+}
+
+// limitTo makes m serve the readable half of a text scan alone; see scanTextDLPParts.
+// Its ordinary views skip terminal reassembly. URL and numeric card scans keep
+// their own reassembly passes.
+func (m *decodingMemo) limitTo(readableOnly bool) {
+	m.readableOnly, m.reassemblyDeferred = readableOnly, !readableOnly
 }
 
 func (m *decodingMemo) releaseTextDecodingMemo() {
@@ -1976,7 +1984,7 @@ func (m *decodingMemo) decodeRunAfterBase(text string, includeURL bool, minPrefi
 		if source.sourceText() == "" {
 			source = m.compressionSource
 		}
-		mode = decodeBudgetMode{ctx: m.scanCtx, compressionSource: source, inbound: m.inbound, reportWorkLimits: m.inbound && !m.urlAccounting && (m.reassemblyPlan == nil || m.reassemblyInbound)}
+		mode = decodeBudgetMode{ctx: m.scanCtx, compressionSource: source, inbound: m.inbound, reportWorkLimits: m.inbound && !m.urlAccounting && (m.reassemblyPlan == nil && !m.readableOnly || m.reassemblyInbound)}
 		if minPrefix > 0 && !m.inbound {
 			mode.knownCredit = max(0, min(credit, maxDecodeCandidates))
 		}

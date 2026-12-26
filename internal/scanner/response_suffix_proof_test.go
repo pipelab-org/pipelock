@@ -17,6 +17,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func suffixProofView(content string) *responseFoldView {
@@ -25,7 +26,7 @@ func suffixProofView(content string) *responseFoldView {
 }
 
 func TestResponseSuffixProofParity(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	groups := [][]*compiledPattern{s.responsePatterns, s.responseOptSpacePatterns, s.responseVowelFoldPatterns, s.core.responsePatterns, s.core.responseOptSpacePatterns, s.core.responseVowelFoldPatterns}
 	rnd := rand.New(rand.NewSource(725)) // #nosec G404 -- reproducible corpus.
@@ -293,7 +294,7 @@ func BenchmarkResponsePrefixProofRows(b *testing.B) {
 }
 
 func TestResponsePrefixProofLinkParity(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	for _, group := range []struct {
 		name     string

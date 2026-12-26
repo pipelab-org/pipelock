@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/jcs"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
@@ -83,7 +84,7 @@ func explainA2ATestKey() (ed25519.PublicKey, ed25519.PrivateKey, error) {
 
 func explainA2ASignatureConfig(t *testing.T, pub ed25519.PublicKey) *config.Config {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.A2AScanning = config.A2AScanning{
 		Enabled:                 true,
 		Action:                  config.ActionBlock,

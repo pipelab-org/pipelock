@@ -24,6 +24,7 @@ import (
 	"unicode/utf16"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -1135,7 +1136,7 @@ func TestScanResponseBody_SeededRandomBinaryIsCleanTopSeeds(t *testing.T) {
 
 func assertSeededRandomBinaryClean(t *testing.T, first, last uint64) {
 	t.Helper()
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	body := make([]byte, 8<<20)
 	for seed := first; seed < last; seed++ {
 		t.Run(fmt.Sprintf("seed-%d", seed), func(t *testing.T) {
@@ -1165,7 +1166,7 @@ func TestScanResponseBody_RandomTarGzipIsClean(t *testing.T) {
 	if err := gz.Close(); err != nil {
 		t.Fatal(err)
 	}
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	if result := s.ScanResponseBodyWithSuppress(t.Context(), archive.Bytes(), "", nil); !result.Clean {
 		t.Fatalf("random tar.gz blocked: patterns=%d scan_error=%q", len(result.Matches), result.ScanError)
 	}

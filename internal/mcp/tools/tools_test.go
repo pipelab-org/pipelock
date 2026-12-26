@@ -15,6 +15,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -28,7 +29,7 @@ const (
 // Mirrors the helper in scan_test.go but lives here since tools/ is a separate package.
 func testScanner(t testing.TB) *scanner.Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil // disable SSRF (no DNS in tests)
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)
@@ -1608,6 +1609,14 @@ func TestCheckToolPoison_UnicodeBypass(t *testing.T) {
 	}
 	if !found {
 		t.Errorf("zero-width bypass should be caught after normalization, got %v from %q", findings, normalized)
+	}
+}
+
+func TestNormalizeToolTextFormatCharacterAndMappedBase(t *testing.T) {
+	for _, input := range []string{"normal\u061Cization witness", "norm\u00E4lization w\u0457tness"} {
+		if got := normalize.ForToolText(input); got != "normalization witness" {
+			t.Errorf("ForToolText(%+q) = %+q", input, got)
+		}
 	}
 }
 

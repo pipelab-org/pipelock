@@ -5,6 +5,8 @@ package policy
 
 import (
 	"encoding/json"
+	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -44,15 +46,21 @@ var shippedCredentialWriteRuleShapes = func() map[string]config.ToolPolicyRule {
 	return out
 }()
 
-// matchSingleCredentialArgument applies the shipped public-key boundary to one
-// submitted string and each of its local identities independently. Aliases of
-// that string must not manufacture a second argument. Each candidate still uses
-// the full normalization and pairwise checks, so shell text remains blocked.
+// matchSingleCredentialArgument applies the shipped public-key and dotenv-template
+// boundaries to one submitted string and each of its local identities
+// independently. Aliases of that string must not manufacture a second argument.
+// Each candidate still uses the full normalization and pairwise checks, so shell
+// text remains blocked.
+//
+// The dotenv-template exemption applies only to single-path structured file-read
+// tools, and only when local path identity found the submitted path to be an
+// ordinary file (see resolvesToPlainFile). A path that was not resolved could be
+// a link to a protected file, so it stays blocked.
 //
 // Recognize only the two shipped argument patterns (the hostile preset adds
 // Kubernetes and Docker locations). A custom pattern, scoped rule, or patch rule
 // retains the ordinary matcher, even if it uses the same rule name.
-func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []string, raw json.RawMessage, memo candidateViews, pathValues bool) (matched, incomplete, handled bool) {
+func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []string, raw json.RawMessage, memo candidateViews, pathValues, fileRead bool) (matched, incomplete, handled bool) {
 	if rule.Name != "Credential File Access" || rule.ArgPattern == nil || rule.ArgKey != nil || rule.ArgSource != "" {
 		return false, false, false
 	}
@@ -93,8 +101,13 @@ func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []strin
 			return true, incomplete, true
 		}
 	}
+	maskTemplate := pathValues && fileRead && maskDotenvTemplateBase(args[0]) != args[0] &&
+		pc.localPaths.resolvesToPlainFile(args[0])
 	argViews, _ := pc.localPaths.expandNoted(args, pathValues)
 	for _, candidate := range argViews {
+		if maskTemplate {
+			candidate = maskDotenvTemplateBase(candidate)
+		}
 		m, inc := pc.credentialCandidateMatches(rule, candidate, memo, !pathValues)
 		incomplete = incomplete || inc
 		if m {
@@ -102,6 +115,34 @@ func (pc *Config) matchSingleCredentialArgument(rule *CompiledRule, args []strin
 		}
 	}
 	return false, incomplete, true
+}
+
+var (
+	fileReadToolName = regexp.MustCompile(`(?i)^(?:` + builtinToolNameAliasPrefix + `)?(?:` + fileReadToolPattern + `)$`)
+
+	dotenvTemplateBasenames = []string{
+		".env.example",
+		".env.sample",
+		".env.template",
+		".env.dist",
+	}
+)
+
+// maskDotenvTemplateBase replaces only the 'e' of an exact trailing dotenv
+// template basename so directory prefixes (such as /tmp/.env/.env.example) and
+// any other path components still match Credential File Access.
+func maskDotenvTemplateBase(candidate string) string {
+	for _, tpl := range dotenvTemplateBasenames {
+		if !strings.HasSuffix(candidate, tpl) {
+			continue
+		}
+		start := len(candidate) - len(tpl)
+		if start > 0 && candidate[start-1] != '/' && (candidate[start-1] != '\\' || filepath.Separator != '\\') {
+			continue
+		}
+		return candidate[:start+1] + "x" + candidate[start+2:]
+	}
+	return candidate
 }
 
 // candidateViews holds the views of single candidate strings for one request.
