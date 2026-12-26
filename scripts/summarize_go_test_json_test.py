@@ -539,6 +539,8 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
                     self.assertEqual(status, expected)
                     self.assertIn(level, out)
                     self.assertIn(f"TestSlow took {duration}", out)
+                    if not interrupted:
+                        self.assertIn(f"{duration:>8}  pass  example.com/pkg TestSlow", out)
 
     def test_parallel_test_state(self):
         lines = []

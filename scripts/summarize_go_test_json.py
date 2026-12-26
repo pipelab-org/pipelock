@@ -119,6 +119,10 @@ def parse_events(
     return results
 
 
+def retained_elapsed(test_result: TestResult) -> float:
+    return max(test_result.elapsed, test_result.max_elapsed)
+
+
 def format_duration(seconds: float) -> str:
     if seconds >= 60:
         minutes, remainder = divmod(seconds, 60)
@@ -158,9 +162,9 @@ def print_summary(
         (package, test, test_result)
         for package, result in packages
         for test, test_result in result.tests.items()
-        if test_result.action in {"pass", "fail", "skip"}
+        if test_result.has_completed or test_result.action in {"pass", "fail", "skip"}
     ]
-    tests.sort(key=lambda item: item[2].elapsed, reverse=True)
+    tests.sort(key=lambda item: retained_elapsed(item[2]), reverse=True)
     if tests:
         print(f"slowest {min(top_tests, len(tests))} tests:", file=out)
         print(
@@ -170,7 +174,7 @@ def print_summary(
         )
         for package, test, test_result in tests[:top_tests]:
             print(
-                f"  {format_duration(test_result.elapsed):>8}  "
+                f"  {format_duration(retained_elapsed(test_result)):>8}  "
                 f"{test_result.action:<4}  {escape_terminal_text(package)} "
                 f"{escape_terminal_text(test)}",
                 file=out,
@@ -327,9 +331,11 @@ def tests_over_ceiling(
     over = []
     for package, result in results.items():
         for test, test_result in result.tests.items():
-            if "/" in test or not test_result.has_completed:
+            if "/" in test or not (
+                test_result.has_completed or test_result.action in {"pass", "fail", "skip"}
+            ):
                 continue
-            worst = max(test_result.elapsed, test_result.max_elapsed)
+            worst = retained_elapsed(test_result)
             if worst > limit:
                 over.append((package, test, worst))
     over.sort(key=lambda item: item[2], reverse=True)

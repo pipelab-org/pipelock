@@ -1526,6 +1526,45 @@ class ImpactedTestsTest(unittest.TestCase):
                     expected.append(("TestSlowConsumer", "near_ceiling_consumer"))
                 self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
 
+    def test_repointing_same_file_import_selects_init_and_testmain(self):
+        for suffix, body, reason in (
+            (".go", "func init() { local.Setup() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { local.Setup(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                base_src = 'package lib\nimport local "example.test/fixture/internal/a"\n'
+                head_src = 'package lib\nimport local "example.test/fixture/internal/b"\n'
+                if suffix == "_test.go":
+                    base_src += 'import "testing"\n'
+                    head_src += 'import "testing"\n'
+                base_src += body + "\n"
+                head_src += body + "\n"
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/lib.go": "package a\nfunc Setup() {}\n",
+                    "internal/b/lib.go": "package b\nfunc Setup() {}\n",
+                    "internal/lib/lib.go": "package lib\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    "internal/mcp/consumer_test.go": (
+                        'package mcp\nimport "testing"\nimport _ "example.test/fixture/internal/lib"\n'
+                        'func TestSlowConsumer(t *testing.T) {}\n'
+                    ),
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "repoint import")
+                durations = root / "durations.json"
+                durations.write_text(json.dumps({"trees": {"mcp": {"TestSlowConsumer": 220}}}))
+                selected = json.loads(self._select(root, "--durations-file", str(durations)).stdout)
+                expected = [("TestLocal", reason)]
+                if suffix == ".go":
+                    expected.append(("TestSlowConsumer", "near_ceiling_consumer"))
+                self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
+
     def test_testmain_and_init_changes_select_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
