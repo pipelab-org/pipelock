@@ -803,8 +803,8 @@ jobs:
           # Packages whose tests run the go tool in a subprocess depend on
           # source Go's result cache cannot see, so they always run fresh;
           # every other package may report main's cached result.
-          fresh_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
-          cached_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
+          fresh_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
+          cached_packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
           test_selector="$(python3 scripts/ci_test_packages.py --unit-shard "$TEST_SHARD" --selector)" || exit $?
           selector_args=()
           if [ -n "$test_selector" ]; then
@@ -822,7 +822,7 @@ jobs:
           cached_profile="$RUNNER_TEMP/coverage-cached.out"
           if [ -n "$fresh_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test "${tags[@]}" -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${selector_args[@]+"${selector_args[@]}"} $fresh_packages -json \
+            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${selector_args[@]+"${selector_args[@]}"} $fresh_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL fresh" --json-out /tmp/go-test-fresh.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
@@ -831,7 +831,7 @@ jobs:
           fi
           if [ -n "$cached_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test "${tags[@]}" -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${selector_args[@]+"${selector_args[@]}"} $cached_packages -json \
+            go test ${tags[@]+"${tags[@]}"} -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${selector_args[@]+"${selector_args[@]}"} $cached_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-cached.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status

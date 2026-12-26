@@ -1329,7 +1329,13 @@ class TestTestNameSplit(unittest.TestCase):
         with patch.object(ci_test_packages, "TREE_PREFIX_BANDS", {"proxy": ("Test[A-G]", "Test[F-L]")}):
             with self.assertRaisesRegex(ValueError, "overlap"):
                 shard_selector("proxy-0", names)
-        for bad in ("", "Test/A", "^TestA", "TestA$", "TestA|TestB"):
+        # Neither the inventory nor the requested bucket witnesses the overlap.
+        for bands in (("Test[A-C]", "Test[C-F]"), ("Test[A-E]", "TestDelta")):
+            with self.subTest(bands=bands), patch.object(ci_test_packages, "TREE_PREFIX_BANDS", {"proxy": bands}):
+                with self.assertRaisesRegex(ValueError, "overlap"):
+                    shard_selector("proxy-0", names)
+        self.assertFalse(selector_selects("-run=^(?:TestA)$", "TestA\n"))
+        for bad in ("", "Test/A", "^TestA", "TestA$", "TestA|TestB", "Test[", "Test[Z-A]", "Test(?=A)", "TestA\n"):
             with self.subTest(bad=bad), patch.object(ci_test_packages, "TREE_PREFIX_BANDS", {"proxy": (bad,)}):
                 with self.assertRaises(ValueError):
                     shard_selector("proxy-0", names)

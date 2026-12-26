@@ -17,19 +17,17 @@ are divided by top-level test name across sub-shards (`proxy-0`, `proxy-1`,
 ...). Every sub-shard of a tree runs the same packages with a different
 selector:
 
-* sub-shard i < n-1 runs `-run` of the names packed into bucket i, longest
-  measured test first onto the least-loaded bucket using
-  scripts/ci_test_durations.json (a stable name hash when a tree has no
-  measurements);
-* the last sub-shard runs `-skip` of the union of every earlier bucket.
+A tree can have disjoint prefix bands and a final band for all other names.
+Without configured bands, one band covers the tree. Within each band, the
+planner packs measured tests longest first onto the least-loaded shard or
+uses a stable name hash when measurements are unavailable.
 
-That makes the split complete and disjoint by construction rather than by the
-accuracy of the name inventory. A test the inventory never saw (a new file, an
-unusual declaration) matches no `-run` bucket and is not skipped by the last
-sub-shard, so it still runs exactly once. The inventory only affects balance,
-which is why it is a cheap source scan rather than a compile of every test
-binary. `--check-partition` compares the selectors against `go test -list`
-under the real build tags for release verification.
+Earlier shards in a band use exact-name `-run` lists. The band's last shard
+runs its prefix and skips names assigned earlier in that band. The final
+band skips the other prefixes as well. Each selector prints one flag per
+line. A name missing from the inventory runs on its band's last shard, so
+the inventory affects balance alone. Release verification compares race
+selectors against `go test -list` under the real build tags.
 
 A name the inventory lists that does not exist under the current build tags is
 harmless: no test matches it. Benchmarks are not listed because these shards
@@ -67,7 +65,7 @@ HEAVY_TREES = {
     "runtime": "internal/cli/runtime",
 }
 TREE_SCOPE: dict[str, str] = {"mcp": "root", "mcpsub": "descendants"}
-# Disjoint leading regexes (unanchored, without '/') that divide a large split
+# Literal prefixes with an optional final ASCII range that divide a large split
 # tree into prefix bands before time packing. The final band is always their
 # complement, so every top-level test (including names missed by the source
 # scan) still runs in exactly one sub-shard while each band's catch-all -skip=
@@ -713,7 +711,7 @@ def partition_names(
 def shard_selector(
     shard: str, names: list[str] | None = None, weights: dict[str, float] | None = None
 ) -> str:
-    """Return the go test selector flag for a shard, or "" when it runs all tests.
+    """Return newline-separated go test flags for a shard, or "" when it runs all tests.
 
     With names omitted, the real inventory and the checked-in durations are
     used. Passing names without weights keeps the unweighted hash split.
@@ -734,32 +732,23 @@ def _unanchor_exact_names_regex(pattern: str) -> str:
 
 
 def _validate_prefix_bands(tree: str, prefixes: tuple[str, ...]) -> None:
+    # Prove disjointness even for names the source inventory missed. Keep
+    # the grammar small enough to expand each band to literal prefixes.
+    seen: list[str] = []
     for prefix in prefixes:
-        if not prefix or "/" in prefix or "^" in prefix or "$" in prefix:
+        match = re.fullmatch(r"([A-Za-z0-9_]+)(?:\[([A-Za-z0-9])-([A-Za-z0-9])\])?", prefix)
+        if not match:
             raise ValueError(f"invalid prefix band {prefix!r} for {tree!r}")
-        # Reject top-level alternation so each prefix stays one anchored branch.
-        depth = 0
-        in_class = False
-        escaped = False
-        for ch in prefix:
-            if escaped:
-                escaped = False
-                continue
-            if ch == "\\":
-                escaped = True
-                continue
-            if in_class:
-                if ch == "]":
-                    in_class = False
-                continue
-            if ch == "[":
-                in_class = True
-            elif ch == "(":
-                depth += 1
-            elif ch == ")":
-                depth -= 1
-            elif ch == "|" and depth == 0:
-                raise ValueError(f"prefix band {prefix!r} for {tree!r} has top-level '|'")
+        stem, first, last = match.groups()
+        literals = [stem]
+        if first:
+            if first > last or not re.fullmatch(r"[A-Z]{2}|[a-z]{2}|[0-9]{2}", first + last):
+                raise ValueError(f"invalid prefix band {prefix!r} for {tree!r}")
+            literals = [stem + chr(code) for code in range(ord(first), ord(last) + 1)]
+        for literal in literals:
+            if any(literal.startswith(old) or old.startswith(literal) for old in seen):
+                raise ValueError(f"prefix bands for {tree!r} overlap on {literal!r}")
+        seen.extend(literals)
 
 
 def _band_groups(tree: str, names: list[str], prefixes: tuple[str, ...]) -> list[list[str]]:
@@ -768,13 +757,8 @@ def _band_groups(tree: str, names: list[str], prefixes: tuple[str, ...]) -> list
     compiled = [re.compile(f"^(?:{prefix})") for prefix in prefixes]
     groups: list[list[str]] = [[] for _ in range(len(prefixes) + 1)]
     for name in sorted(set(names)):
-        matched = [idx for idx, rx in enumerate(compiled) if rx.search(name) is not None]
-        if len(matched) > 1:
-            raise ValueError(
-                f"prefix bands for {tree!r} overlap on {name!r}: "
-                + ", ".join(prefixes[idx] for idx in matched)
-            )
-        groups[matched[0] if matched else len(prefixes)].append(name)
+        band = next((i for i, rx in enumerate(compiled) if rx.match(name)), len(prefixes))
+        groups[band].append(name)
     return groups
 
 
@@ -908,7 +892,7 @@ def tree_selector(
                 # A band catch-all skips every earlier bucket in its band, so
                 # raising splits inside the band makes its selector longer.
                 remedy = (
-                    f"the final sub-shard skips every earlier bucket; lower {splits_name}[{tree!r}], "
+                    f"the band's final sub-shard skips every earlier bucket in that band; lower {splits_name}[{tree!r}], "
                     "add TREE_PREFIX_BANDS, or split the tree's packages into separate heavy trees"
                 )
             raise ValueError(
@@ -957,7 +941,7 @@ def unit_shard_packages(packages: list[str], shard: str) -> list[str]:
 
 
 def unit_shard_selector(shard: str, names: list[str] | None = None) -> str:
-    """The no-race shard's -run/-skip flag, or "" when it runs every test."""
+    """The no-race shard's newline-separated -run/-skip flags, or "" when it runs every test."""
     located = unit_shard_tree(shard)
     if located is None or located[2] == 1:
         return ""
@@ -1013,7 +997,7 @@ def check_selectors(warn_ratio=SELECTOR_WARN_RATIO, verbose=False, names_by_tree
         print(
             "::warning title=CI selector nearing MAX_ARG_STRLEN::"
             + "; ".join(warnings)
-            + ". Raise TEST_SPLITS/UNIT_SPLITS for non-final shards or split the tree's packages when a final -skip= shard nears the limit."
+            + ". Raise TEST_SPLITS/UNIT_SPLITS for large exact -run lists. For large -skip lists, split the band or the package tree."
         )
     return 0
 
@@ -1024,6 +1008,9 @@ def selector_selects(selector: str, name: str) -> bool:
         return True
     for arg in selector_args(selector):
         flag, _, pattern = arg.partition("=")
+        # Go's $ is strict. Python's $ also matches before a final newline.
+        if name.endswith("\n") and pattern.endswith("$"):
+            pattern = pattern[:-1] + r"\Z"
         matched = re.search(pattern, name) is not None
         if flag == "-run":
             if not matched:
@@ -2217,7 +2204,7 @@ def main() -> int:
     parser.add_argument(
         "--selector",
         action="store_true",
-        help="print the go test -run/-skip flag for the shard instead of its packages",
+        help="print go test -run/-skip flags for the shard, one per line",
     )
     parser.add_argument(
         "--check-partition",

@@ -62,9 +62,9 @@ started=$SECONDS
 
 planner_tags=()
 [ "$variant" = enterprise ] && planner_tags=(--tags enterprise)
-packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard")" || finish $?
+packages="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --shard "$shard")" || finish $?
 # proxy-N and scanner-N run disjoint halves of one package tree's tests.
-test_selector="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --shard "$shard" --selector)" || finish $?
+test_selector="$(python3 scripts/ci_test_packages.py ${planner_tags[@]+"${planner_tags[@]}"} --shard "$shard" --selector)" || finish $?
 selector_args=()
 if [ -n "$test_selector" ]; then
   while IFS= read -r flag; do
@@ -89,7 +89,7 @@ fi
 # deadline: only go test's timeout panic names the test that hung. The package
 # timeout is a hang detector, not a performance gate.
 bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-  go test "${tags[@]}" -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${selector_args[@]+"${selector_args[@]}"} -json \
+  go test ${tags[@]+"${tags[@]}"} -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${selector_args[@]+"${selector_args[@]}"} -json \
   | python3 scripts/stream_go_test_json.py --label "$label" --json-out "$json_out"
 test_status=$?
 python3 scripts/summarize_go_test_json.py --label "$label" --max-test-seconds "$ceiling" --warn-test-seconds "$early_ceiling" < "$json_out"
@@ -97,7 +97,7 @@ summary_status=$?
 if [ "$test_status" -ne 0 ]; then
   # Diagnostic only: rerun the failed tests and label each flaky or
   # deterministic. The shard keeps its failing status either way.
-  timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py "${flake_tags[@]}" --label "$label" < "$json_out" \
+  timeout --kill-after=10s 900 python3 scripts/ci_flake_report.py ${flake_tags[@]+"${flake_tags[@]}"} --label "$label" < "$json_out" \
     || echo "::warning title=Failure classification incomplete::the rerun of failed tests did not finish"
 fi
 elapsed=$((SECONDS - started))
