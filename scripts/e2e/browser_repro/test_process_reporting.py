@@ -3,6 +3,7 @@
 
 """Fault-injected supervisor reports; these do not establish runtime cleanup."""
 import errno
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import shlex
@@ -11,6 +12,7 @@ import signal
 import subprocess
 import tempfile
 import threading
+import time
 from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
@@ -78,6 +80,497 @@ JS
                 {"route": "/bundle.js", "phase": "/operator", "received_bytes": 123},
                 {"route": "/no-body.js", "phase": "/operator", "received_bytes": 0},
             ])
+
+    def _write_fake_chromium(self, root, node, script_body):
+        chromium = root / "fake-chromium"
+        chromium.write_text("#!/bin/sh\nexec " + shlex.quote(node) + " - <<'JS'\n" + script_body + "\nJS\n")
+        chromium.chmod(0o750)
+        return chromium
+
+    def test_close_clears_shutdown_timer_and_exits_promptly(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chromium = self._write_fake_chromium(root, node, """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Page.navigate') {
+      send({id, error: {message: 'prompt shutdown probe'}});
+    } else if (method === 'Browser.close') {
+      send({id, result: {}});
+      process.exit(0);
+    } else {
+      send({id, result: {targetId: 'target', sessionId: 'session', result: {}}});
+    }
+  }
+});
+""")
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"mode": "proxy-only", "scenario": "operator",
+                                            "port": 0, "proxy": "http://127.0.0.1:1",
+                                            "chromium": str(chromium), "profile": str(root / "profile"),
+                                            "output": str(root)}))
+            driver = Path(__file__).with_name("driver.mjs")
+            started = time.monotonic()
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            elapsed = time.monotonic() - started
+            self.assertEqual(result.returncode, 1, result.stderr)
+            self.assertLess(elapsed, 4.0, f"driver held shutdown timer open for {elapsed:.2f}s")
+            record = json.loads((root / "browser.json").read_bytes())
+            self.assertTrue(record["processes"][0]["graceful_shutdown"])
+
+    def test_headed_init_activates_target_and_waits_for_visibility(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            trace = root / "cdp-trace.json"
+            chromium = self._write_fake_chromium(root, node, f"""
+const fs = require('node:fs');
+const tracePath = {json.dumps(str(trace))};
+const seen = [];
+let visChecks = 0;
+let activated = false;
+let broughtToFront = false;
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {{fd: 3, encoding: 'utf8'}});
+let buffer = '';
+commands.on('data', chunk => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {{
+    const {{id, method, params}} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    seen.push(method);
+    if (method === 'Target.createTarget') {{
+      send({{id, result: {{targetId: 't-main'}}}});
+    }} else if (method === 'Target.attachToTarget') {{
+      send({{id, result: {{sessionId: 's-main'}}}});
+    }} else if (method === 'Target.activateTarget') {{
+      if (params?.targetId === 't-main') activated = true;
+      send({{id, result: {{}}}});
+    }} else if (method === 'Page.bringToFront') {{
+      broughtToFront = true;
+      send({{id, result: {{}}}});
+    }} else if (method === 'Runtime.evaluate' && params?.expression === 'document.visibilityState') {{
+      visChecks += 1;
+      const value = (activated && broughtToFront && visChecks >= 3 && !fs.existsSync(tracePath)) ? 'visible' : 'hidden';
+      send({{id, result: {{result: {{value}}}}}});
+    }} else if (method === 'Page.navigate') {{
+      fs.writeFileSync(tracePath, JSON.stringify({{seen, visChecks, activated, broughtToFront}}));
+      send({{id, error: {{message: 'stop after visibility sync'}}}});
+    }} else if (method === 'Browser.close') {{
+      send({{id, result: {{}}}});
+      process.exit(0);
+    }} else {{
+      send({{id, result: {{result: {{value: null}}}}}});
+    }}
+  }}
+}});
+""")
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"mode": "proxy-only", "scenario": "operator", "headed": True,
+                                            "port": 0, "proxy": "http://127.0.0.1:1",
+                                            "chromium": str(chromium), "profile": str(root / "profile"),
+                                            "output": str(root)}))
+            driver = Path(__file__).with_name("driver.mjs")
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            observed = json.loads(trace.read_text(encoding="utf-8"))
+            self.assertTrue(observed["activated"])
+            self.assertTrue(observed["broughtToFront"])
+            self.assertGreaterEqual(observed["visChecks"], 3)
+            self.assertLess(observed["seen"].index("Target.activateTarget"), observed["seen"].index("Page.navigate"))
+            self.assertLess(observed["seen"].index("Page.bringToFront"), observed["seen"].index("Page.navigate"))
+
+            # Leave the trace in place so the next target stays hidden throughout.
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(report["failure"], "tab did not become visible after 5000ms")
+            self.assertEqual(report["assertions"], "fail")
+            self.assertEqual(json.loads(trace.read_text(encoding="utf-8")), observed)
+
+    def _start_stub_proxy(self, canary):
+        class StubProxy(BaseHTTPRequestHandler):
+            def log_message(self, *_args):
+                pass
+
+            def do_GET(self):
+                host = self.headers.get("Host", "")
+                if "forbidden.fixture.example" in host or host.startswith("127.0.0.1"):
+                    body = b"domain not in allowlist"
+                    self.send_response(403)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif f"marker={canary}" in self.path:
+                    body = b"Canary Token (browser-repro)"
+                    self.send_response(403)
+                    self.send_header("x-pipelock-block-reason", "dlp_match")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                elif self.path.endswith("/response-marker"):
+                    body = b"blocked"
+                    self.send_response(403)
+                    self.send_header("x-pipelock-block-reason", "prompt_injection")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+                else:
+                    body = b"ok"
+                    self.send_response(200)
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), StubProxy)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        return server, thread
+
+    def test_cold_frame_timeout_preserves_failure_snapshot_and_pending_requests(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        canary = "SYNTHETIC_CANARY_TOKEN"
+        server, thread = self._start_stub_proxy(canary)
+        try:
+            proxy_url = f"http://127.0.0.1:{server.server_address[1]}"
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                chromium = self._write_fake_chromium(root, node, """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method, params} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {
+      send({id, result: {targetId: 't-cold'}});
+    } else if (method === 'Target.attachToTarget') {
+      send({id, result: {sessionId: 's-cold'}});
+    } else if (method === 'Page.navigate') {
+      send({method: 'Page.frameNavigated', params: {frame: {id: 'f1', loaderId: 'loader-1'}}});
+      send({method: 'Network.requestWillBeSent', params: {
+        requestId: 'req-inflight', timestamp: 1,
+        request: {url: 'http://browser.fixture.example/delayed.js?tag=do-not-leak'}
+      }});
+      send({id, result: {loaderId: 'loader-1'}});
+    } else if (method === 'Runtime.evaluate') {
+      const expr = params?.expression || '';
+      if (expr === 'document.visibilityState') {
+        send({id, result: {result: {value: 'visible'}}});
+      } else if (expr === 'document.readyState') {
+        send({id, result: {result: {value: 'complete'}}});
+      } else if (expr.includes('window.fixture ? JSON.parse')) {
+        send({id, result: {result: {value: {state: 'ready', frames: [16.7, 16.7], started: 1, ready: 50}}}});
+      } else if (expr.includes('has_focus')) {
+        send({id, result: {result: {value: {
+          ready: 'complete', visibility: 'hidden', hidden: true, has_focus: false,
+          fixture: {state: 'ready', frames_count: 2, frames_ms: [16.7, 16.7], started: 1, ready: 50, error: 'sensitive', extra: 'x'.repeat(100000)},
+          paint_entries: [{name: 'first-paint', startTime: 42}],
+          dimensions: {innerWidth: 1280, innerHeight: 900, outerWidth: 1280, outerHeight: 900,
+                       screenWidth: 1280, screenHeight: 900, devicePixelRatio: 1}
+        }}}});
+      } else {
+        send({id, result: {result: {value: null}}});
+      }
+    } else if (method === 'Target.getTargets') {
+      send({id, result: {targetInfos: [
+        {targetId: 't-initial', type: 'page', attached: false, url: 'about:blank?ignore=1'},
+        {targetId: 't-cold', type: 'page', attached: true, url: 'http://browser.fixture.example/app?tag=sensitive'}
+      ]}});
+    } else if (method === 'Browser.getWindowForTarget') {
+      send({id, result: {windowId: 7, bounds: {left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}});
+    } else if (method === 'Browser.close') {
+      send({method: 'Network.loadingFailed', params: {requestId: 'req-inflight', timestamp: 2, errorText: 'net::ERR_ABORTED'}});
+      send({id, result: {}});
+      process.exit(0);
+    } else {
+      send({id, result: {}});
+    }
+  }
+});
+""")
+                settings = root / "settings.json"
+                settings.write_text(json.dumps({"mode": "proxy-only", "headed": True, "canary": canary,
+                                                "port": server.server_address[1], "proxy": proxy_url,
+                                                "chromium": str(chromium), "profile": str(root / "profile"),
+                                                "output": str(root)}))
+                driver = Path(__file__).with_name("driver.mjs")
+                result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                        text=True, timeout=15)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                record = json.loads((root / "browser.json").read_bytes())
+                self.assertEqual(record["failure"], "condition remained incomplete after 3000ms")
+                self.assertEqual(record["assertions"], "fail")
+                snap = record["failure_snapshot"]
+                self.assertEqual(snap["phase"], "cold")
+                self.assertEqual(snap["dom"]["visibility"], "hidden")
+                self.assertEqual(snap["dom"]["fixture"]["frames_count"], 2)
+                self.assertEqual(snap["window"]["bounds"]["windowState"], "normal")
+                self.assertEqual(snap["targets"], [
+                    {"type": "page", "attached": False, "is_driver_target": False, "route": "about:blank"},
+                    {"type": "page", "attached": True, "is_driver_target": True, "route": "/app"},
+                ])
+                self.assertEqual(snap["pending_requests"], [
+                    {"route": "/delayed.js", "phase": "cold", "received_bytes": 0},
+                ])
+                self.assertEqual(snap["probe_errors"], [])
+                self.assertLess(len(json.dumps(snap)), 8192)
+                self.assertNotIn("sensitive", json.dumps(snap))
+                self.assertNotIn("do-not-leak", json.dumps(snap))
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_application_scenario_failure_captures_snapshot_and_block_reasons(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        canary = "SYNTHETIC_CANARY_TOKEN"
+        server, thread = self._start_stub_proxy(canary)
+        try:
+            proxy_url = f"http://127.0.0.1:{server.server_address[1]}"
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                downloads = root / "downloads"
+                png_b64 = (
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+                )
+                chromium = self._write_fake_chromium(root, node, f"""
+const fs = require('node:fs');
+const path = require('node:path');
+const downloadsDir = {json.dumps(str(downloads))};
+const pngHeader = Buffer.from({json.dumps(png_b64)}, 'base64');
+const pngData = Buffer.concat([pngHeader, Buffer.alloc(1200)]).toString('base64');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {{fd: 3, encoding: 'utf8'}});
+let buffer = '';
+let loaderSeq = 0;
+let currentUrl = 'about:blank';
+let loggedIn = false;
+let storage = {{}};
+let reqSeq = 0;
+const emitCompleted = (url, status, blockReason) => {{
+  const id = 'r-' + (++reqSeq);
+  send({{method: 'Network.requestWillBeSent', params: {{requestId: id, timestamp: reqSeq, request: {{url}}}}}});
+  const headers = blockReason ? {{'x-pipelock-block-reason': blockReason}} : {{}};
+  send({{method: 'Network.responseReceived', params: {{requestId: id, timestamp: reqSeq + 0.01,
+    response: {{status, headers, fromDiskCache: currentUrl.includes('phase=warm')}}}}}});
+  send({{method: 'Network.loadingFinished', params: {{requestId: id, timestamp: reqSeq + 0.02, encodedDataLength: 10}}}});
+}};
+commands.on('data', chunk => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {{
+    const {{id, method, params}} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {{
+      send({{id, result: {{targetId: 't-main'}}}});
+    }} else if (method === 'Target.attachToTarget') {{
+      send({{id, result: {{sessionId: 's-main'}}}});
+    }} else if (method === 'Page.navigate') {{
+      currentUrl = params.url;
+      const loaderId = 'loader-' + (++loaderSeq);
+      send({{method: 'Page.frameNavigated', params: {{frame: {{id: 'f1', loaderId}}}}}});
+      if (currentUrl.includes('/app?scenario=normal') || currentUrl.includes('/app?scenario=delayed')) {{
+        emitCompleted('http://browser.fixture.example/bundle.js', 200, null);
+      }} else if (currentUrl.includes('/app?scenario=error')) {{
+        emitCompleted('http://browser.fixture.example/api/data', 403, 'parse_error');
+        emitCompleted('http://browser.fixture.example/api/data', 403, 'unlisted_raw_header_leak');
+        emitCompleted('http://browser.fixture.example/api/data', 500, null);
+        send({{method: 'Network.requestWillBeSent', params: {{
+          requestId: 'scenario-inflight', timestamp: 99,
+          request: {{url: 'http://browser.fixture.example/delayed.js'}}
+        }}}});
+      }} else if (currentUrl.includes('/app?scenario=incomplete')) {{
+        send({{method: 'Network.loadingFinished', params: {{requestId: 'scenario-inflight', timestamp: 100, encodedDataLength: 1}}}});
+        emitCompleted('http://browser.fixture.example/api/data', 403, 'parse_error');
+      }}
+      send({{id, result: {{loaderId}}}});
+    }} else if (method === 'Page.reload') {{
+      const loaderId = 'loader-' + (++loaderSeq);
+      send({{method: 'Page.frameNavigated', params: {{frame: {{id: 'f1', loaderId}}}}}});
+      emitCompleted('http://browser.fixture.example/bundle.js', 200, null);
+      send({{id, result: {{}}}});
+    }} else if (method === 'Page.captureScreenshot') {{
+      send({{id, result: {{data: pngData}}}});
+    }} else if (method === 'Network.clearBrowserCookies') {{
+      loggedIn = false;
+      send({{id, result: {{}}}});
+    }} else if (method === 'Runtime.evaluate') {{
+      const expr = params?.expression || '';
+      if (expr === 'document.visibilityState') {{
+        send({{id, result: {{result: {{value: 'visible'}}}}}});
+      }} else if (expr === 'document.readyState') {{
+        send({{id, result: {{result: {{value: 'complete'}}}}}});
+      }} else if (expr.includes('document.getElementById(\\'data\\').textContent')) {{
+        send({{id, result: {{result: {{value: 'generated data complete'}}}}}});
+      }} else if (expr.includes('document.getElementById(\\'input\\').value')) {{
+        send({{id, result: {{result: {{value: 'synthetic input'}}}}}});
+      }} else if (expr.includes('getBoundingClientRect')) {{
+        if (expr.includes('#download')) {{
+          const expected = Array.from({{length: 5000}}, (_, row) => `${{row}},generated row\\n`).join('');
+          fs.writeFileSync(path.join(downloadsDir, 'report.csv'), expected);
+        }} else if (expr.includes('#login')) {{
+          loggedIn = true;
+        }}
+        send({{id, result: {{result: {{value: {{x: 10, y: 10}}}}}}}});
+      }} else if (expr.includes('fixture-login')) {{
+        const origin = new URL(currentUrl).origin;
+        send({{id, result: {{result: {{value: {{
+          ready: 'complete', origin, path: '/account', form: 'fixture-login',
+          method: 'post', action: '/session', action_origin: origin,
+          user: true, code: true, submit: true, appReady: loggedIn
+        }}}}}}}});
+      }} else if (expr === 'location.pathname') {{
+        send({{id, result: {{result: {{value: '/account'}}}}}});
+      }} else if (expr.includes('localStorage.setItem')) {{
+        storage['restart-only-sentinel'] = 'synthetic-preserved';
+        send({{id, result: {{result: {{value: null}}}}}});
+      }} else if (expr.includes('localStorage.getItem')) {{
+        send({{id, result: {{result: {{value: storage['restart-only-sentinel'] || 'synthetic-preserved'}}}}}});
+      }} else if (expr.includes('window.fixture ? JSON.parse')) {{
+        let val = {{state: 'ready', frames: [16, 16, 16, 16, 16], started: 1, ready: 50, count: 1, keys: 1, keyUps: 1}};
+        if (currentUrl.includes('scenario=error')) val = {{state: 'error', error: 'HTTP 500'}};
+        else if (currentUrl.includes('scenario=incomplete')) val = {{state: 'error', error: 'HTTP 403'}};
+        else if (currentUrl.includes('scenario=pending')) val = {{state: 'loading'}};
+        send({{id, result: {{result: {{value: val}}}}}});
+      }} else if (expr.includes('has_focus')) {{
+        send({{id, result: {{result: {{value: {{
+          ready: 'complete', visibility: 'visible', hidden: false, has_focus: true,
+          fixture: {{state: 'error', frames_count: 0, frames_ms: [], started: 1, ready: null, error: true}},
+          paint_entries: [{{name: 'first-paint', startTime: 25}}],
+          dimensions: {{innerWidth: 1280, innerHeight: 900, outerWidth: 1280, outerHeight: 900,
+                       screenWidth: 1280, screenHeight: 900, devicePixelRatio: 1}}
+        }}}}}}}});
+      }} else if (expr.includes('performance.getEntriesByType')) {{
+        send({{id, result: {{result: {{value: [{{name: 'first-paint', startTime: 25}}]}}}}}});
+      }} else if (expr.includes('devicePixelRatio')) {{
+        send({{id, result: {{result: {{value: {{innerWidth: 1280, innerHeight: 900, screenWidth: 1280, screenHeight: 900, devicePixelRatio: 1}}}}}}}});
+      }} else {{
+        send({{id, result: {{result: {{value: null}}}}}});
+      }}
+    }} else if (method === 'Target.getTargets') {{
+      send({{id, result: {{targetInfos: [
+        {{targetId: 't-main', type: 'page', attached: true, url: currentUrl}}
+      ]}}}});
+    }} else if (method === 'Browser.getWindowForTarget') {{
+      send({{id, result: {{windowId: 1, bounds: {{left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}}}}});
+    }} else if (method === 'Browser.close') {{
+      send({{id, result: {{}}}});
+      process.exit(0);
+    }} else {{
+      send({{id, result: {{}}}});
+    }}
+  }}
+}});
+""")
+                settings = root / "settings.json"
+                settings.write_text(json.dumps({"mode": "proxy-only", "headed": True, "canary": canary,
+                                                "port": server.server_address[1], "proxy": proxy_url,
+                                                "chromium": str(chromium), "profile": str(root / "profile"),
+                                                "output": str(root)}))
+                driver = Path(__file__).with_name("driver.mjs")
+                result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                        text=True, timeout=20)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                record = json.loads((root / "browser.json").read_bytes())
+                self.assertEqual(record["assertions"], "fail")
+                self.assertEqual(record["failure"], "one or more independent application scenarios failed")
+                snap = record["failure_snapshot"]
+                self.assertEqual(snap["phase"], "scenario:error")
+                self.assertEqual(snap["pending_requests"], [
+                    {"route": "/delayed.js", "phase": "/app", "received_bytes": 0},
+                ])
+                reasons = [item["block_reason"] for item in snap["routes"]["/api/data"]]
+                self.assertEqual(reasons, ["parse_error", "unknown", None])
+                self.assertNotIn("unlisted_raw_header_leak", json.dumps(snap))
+                # Recording the scenario snapshot must not pin requestsAtFailure for final close.
+                self.assertEqual(record["processes"][0]["unfinished_requests"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
+    def test_failure_snapshot_probe_errors_do_not_mask_primary_failure(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chromium = self._write_fake_chromium(root, node, """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method, params} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {
+      send({id, result: {targetId: 't-err'}});
+    } else if (method === 'Target.attachToTarget') {
+      send({id, result: {sessionId: 's-err'}});
+    } else if (method === 'Page.navigate') {
+      send({id, error: {message: 'primary navigation error'}});
+    } else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('has_focus')) {
+      send({id, error: {message: 'dom probe failed ?tag=sensitive'}});
+    } else if (method === 'Target.getTargets') {
+      send({id, error: {message: 'targets probe failed'}});
+    } else if (method === 'Browser.getWindowForTarget') {
+      send({id, error: {message: 'window probe failed'}});
+    } else if (method === 'Browser.close') {
+      send({id, result: {}});
+      process.exit(0);
+    } else {
+      send({id, result: {result: {value: null}}});
+    }
+  }
+});
+""")
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"mode": "proxy-only", "scenario": "operator",
+                                            "port": 0, "proxy": "http://127.0.0.1:1",
+                                            "chromium": str(chromium), "profile": str(root / "profile"),
+                                            "output": str(root)}))
+            driver = Path(__file__).with_name("driver.mjs")
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            record = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(record["failure"], "primary navigation error")
+            self.assertEqual(record["failure_snapshot"]["phase"], "operator")
+            snap = record["failure_snapshot"]
+            self.assertEqual(len(snap["probe_errors"]), 3)
+            with self.subTest("probe message"):
+                self.assertNotIn("sensitive", json.dumps(snap))
+            with self.subTest("operator timing"):
+                self.assertGreaterEqual(snap["phase_elapsed_ms"], 0)
 
 
 class ProcessTimeoutReportingTests(unittest.TestCase):
