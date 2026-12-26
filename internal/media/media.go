@@ -47,11 +47,11 @@ type StripResult struct {
 
 	// TrailingBytesDropped counts bytes after the end of the image (JPEG EOI,
 	// PNG IEND, GIF trailer, WebP file size) that we truncated. They aren't
-	// image data and decoders
-	// ignore them, but forwarding them is risky: pipelock and the agent's
-	// decoder can read the extra bytes differently, and anything hidden there
-	// rides through unscanned (image bodies skip text scanning). Mobile JPEGs
-	// routinely tack on this padding. Counted in BytesRemoved.
+	// image data and decoders ignore them, but forwarding them is risky:
+	// pipelock and the agent's decoder can read the extra bytes differently, and
+	// anything hidden there rides through unscanned (image bodies skip text
+	// scanning). Mobile JPEGs routinely tack on this padding. Counted in
+	// BytesRemoved.
 	TrailingBytesDropped int
 
 	// Format is the canonical format string ("jpeg", "png", "webp", "gif", or
