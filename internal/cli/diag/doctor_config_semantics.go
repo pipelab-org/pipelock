@@ -78,7 +78,7 @@ const (
 	// positive (suppress does not reach URL DLP).
 	nextSuppressURLDLP                  = "to exempt a URL-query match, set dlp.patterns[].exempt_domains for this pattern; suppress: only reaches body/header DLP, generic SSE DLP, response scanning, and the audit/git scanners"
 	nextResponseScanExemptNarrowFirst   = "prefer narrower knobs first: use response_scanning.size_exempt_domains for large-response false positives, or dlp.patterns[].exempt_domains for one noisy DLP pattern"
-	responseScanExemptDisabledDoctor    = "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but immutable core response findings may still be treated as trusted/warn-only for matching hosts"
+	responseScanExemptDisabledDoctor    = "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts"
 	responseScanExemptBlastRadiusDoctor = "response_scanning.exempt_domains is a full-trust host valve: responses are fully unscanned for injection, including oversized over-cap responses that stream unscanned"
 )
 

@@ -76,7 +76,7 @@ The original headers are retained in the `_pipelock` metadata so `rollback` rest
 |---|---|---|---|
 | Any tool call args (`terminal`, `write_file`, `web_extract`, …) | ✅ | — | DLP, wording rules that are on, tool-policy rules |
 | Any tool result | ✅ | — | DLP, wording rules that are on; eligible AWS spans masked, other blocking findings block |
-| Hermes → MCP server | ✅ | ✅ | DLP and wording rules that are on for `tools/call` arguments |
+| Hermes → MCP server | ✅ | ✅ | DLP and any enabled wording rules on `tools/call` arguments |
 | MCP server → Hermes | ✅ | ✅ | DLP and wording rules that are on. The MCP wrapper (**mcp-only**) also checks for changed and lookalike tools by default. Chain detection in the wrapper requires `tool_chain_detection.enabled: true` |
 | Gateway dispatch | ✅ | — | `pre_gateway_dispatch` skip/rewrite/allow |
 

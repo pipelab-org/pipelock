@@ -25,7 +25,10 @@ plus the `event:`, `id:`, and `retry:` metadata fields:
   CJK phrases) is off unless the config asks for it
 - Cross-event DLP, and wording rules that are on, split across sequential
   `data:` events
-- Response-address protection and CEE taint propagation when enabled
+
+When `taint.enabled` is true, which is the default, stream findings also count
+toward the session's taint record. Crypto-address protection isn't applied to
+these streams; it checks what the agent sends.
 
 Unknown fields and lines without a `:` delimiter are ignored by the
 parser rather than terminating the stream, matching the WHATWG SSE
