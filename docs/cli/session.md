@@ -67,7 +67,9 @@ pipelock session reset "agent|10.0.0.1"
 # 6. Release session-wide airlock only when the global tier is the blocker.
 pipelock session release "agent|10.0.0.1" --to none
 
-# Or, if the session cannot be trusted, terminate it.
+# Or, to also request cancellation of registered streams while resetting adaptive/airlock state
+# (keeps task/exposure; lifts quarantine — leave an untrusted session quarantined or move it to
+# drain via /api/v1/sessions/{key}/airlock instead of terminating it):
 pipelock session terminate "agent|10.0.0.1"
 ```
 

@@ -61,9 +61,17 @@ func TestRecoveryCommandHelp_TruthfulSemantics(t *testing.T) {
 		t.Errorf("terminate help missing task/exposure preservation note: %s", termLong)
 	}
 
-	releaseLong := releaseCmd(&rootFlags{}).Long
+	release := releaseCmd(&rootFlags{})
+	releaseLong := release.Long
 	if !strings.Contains(releaseLong, "airlock tiers only") {
 		t.Errorf("release help missing airlock-tiers-only note: %s", releaseLong)
+	}
+	toFlag := release.Flags().Lookup("to")
+	if toFlag == nil {
+		t.Fatal("release command missing --to flag")
+	}
+	if strings.Contains(toFlag.Usage, "fully release") {
+		t.Errorf("release --to flag help still claims fully release: %s", toFlag.Usage)
 	}
 }
 

@@ -2917,7 +2917,7 @@ When `kill_switch.api_token` is configured, the session admin API is available a
 | `/api/v1/sessions/{key}` | GET | Full detail snapshot: tier entry time, in-flight, recent events |
 | `/api/v1/sessions/{key}/explain` | GET | Trigger/evidence/next de-escalation estimate for a session |
 | `/api/v1/sessions/{key}/reset` | POST | Reset enforcement state for a client identity |
-| `/api/v1/sessions/{key}/terminate` | POST | Destructive full tear-down (cancel in-flight, clear CEE) |
+| `/api/v1/sessions/{key}/terminate` | POST | Reset adaptive and airlock state, request cancellation of registered streams, and clear enabled CEE state; keeps task and exposure state (identity sessions only) |
 | `/api/v1/sessions/{key}/airlock` | POST | Transition the session's airlock tier (admin override) |
 | `/api/v1/sessions/{key}/task` | POST | Rotate an identity session's task or install an exact permission for the current task |
 | `/api/v1/sessions/{key}/trust` | POST | Grant a task-scoped trust override |

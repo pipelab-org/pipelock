@@ -18,7 +18,7 @@ import (
 const (
 	releaseUse   = "release <key>"
 	releaseShort = "Release an airlocked session to a lower tier"
-	releaseToUse = `target tier: none (fully release) or soft (observe-only)`
+	releaseToUse = `target airlock tier: none or soft (observe-only); adaptive state is unchanged`
 )
 
 func releaseCmd(flags *rootFlags) *cobra.Command {
