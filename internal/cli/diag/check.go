@@ -222,7 +222,7 @@ func checkConfigAdvisories(cfg *config.Config) []string {
 	}
 
 	for _, other := range cliutil.ProfileConflictSummary(cfg) {
-		advisories = append(advisories, "a declared profile listener conflicts with "+other+". Choose distinct addresses before starting both listeners.")
+		advisories = append(advisories, "a declared profile listener conflicts with "+other+". Choose distinct addresses in the configuration.")
 	}
 
 	// Inert suppress entries (mirrors checkDoctorSuppressEntries).

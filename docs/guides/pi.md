@@ -30,7 +30,7 @@ Start or restart Pipelock with that configuration. Listener changes require a re
 
 Preview the settings change first. Use the exact host and port from the named profile. Install refuses an address claimed by another profile listener, including a duplicate in the same profile, an equivalent IP spelling or a wildcard on the same port.
 
-It also checks the shared proxy, metrics, kill switch API, scan API and enabled reverse proxy addresses. For [published services](../configuration.md#published-services-containment), it checks the host TCP address (`host_listen`) of unexpired grants. A Unix socket or a port inside the namespace does not reserve a host TCP address.
+It also checks the shared proxy, metrics, kill switch API, scan API and enabled reverse proxy addresses. For unexpired grants, install refuses the host destination of a [loopback service](../configuration.md#declared-loopback-services-containment) even if the service has yet to start. For [published services](../configuration.md#published-services-containment), it checks only the optional host TCP address (`host_listen`). A Unix socket or a port inside the namespace does not reserve a host TCP address.
 
 This offline check compares numeric ports. It cannot resolve hostnames or service names or see addresses supplied through `pipelock run` flags.
 

@@ -103,6 +103,10 @@ func TestCheckProfileListenerConflicts(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.ScanAPI.Listen = "127.0.0.1:9501"
 	cfg.ReverseProxy.Listen = "127.0.0.1:9502"
+	cfg.Containment.LoopbackServices = []config.ContainmentLoopbackService{
+		{Host: "::1", Port: 9501},
+		{Host: "127.0.0.1", Port: 9502},
+	}
 	cfg.Containment.PublishedServices = []config.ContainmentPublishedService{
 		{HostListen: "127.0.0.1:9501"},
 		{HostListen: "127.0.0.1:9502"},
@@ -117,6 +121,9 @@ func TestCheckProfileListenerConflicts(t *testing.T) {
 	if strings.Count(got, "conflicts with containment.published_services[].host_listen") != 1 {
 		t.Fatalf("wrong published service count: %s", got)
 	}
+	if strings.Count(got, "conflicts with containment.loopback_services") != 1 {
+		t.Fatalf("wrong loopback service count: %s", got)
+	}
 	if strings.Count(got, "conflicts with scan_api.listen") != 1 || strings.Contains(got, "reverse_proxy.listen") {
 		t.Fatalf("wrong service list with reverse proxy disabled: %s", got)
 	}
@@ -126,7 +133,11 @@ func TestCheckProfileListenerConflicts(t *testing.T) {
 		t.Fatalf("missed a disabled profile's declaration: %s", got)
 	}
 	cfg.LicenseDisabledAgents = nil
-	if got := strings.Join(checkConfigAdvisories(cfg), "\n"); !strings.Contains(got, "conflicts with scan_api.listen") || strings.Contains(got, "reverse_proxy.listen") {
+	got = strings.Join(checkConfigAdvisories(cfg), "\n")
+	if strings.Contains(got, "conflicts with containment.loopback_services") {
+		t.Fatalf("confused IPv4 with IPv6: %s", got)
+	}
+	if !strings.Contains(got, "conflicts with scan_api.listen") || strings.Contains(got, "reverse_proxy.listen") {
 		t.Fatalf("wrong service list for active declarations: %s", got)
 	}
 }

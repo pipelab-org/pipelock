@@ -97,8 +97,16 @@ func serviceConflicts(cfg *config.Config, overlaps func(string) bool) []string {
 	if cfg.ReverseProxy.Enabled && overlaps(cfg.ReverseProxy.Listen) {
 		fields = append(fields, "reverse_proxy.listen")
 	}
-	// Only the optional TCP socket binds a host port. The service itself
-	// listens inside the namespace. The config loader drops expired grants.
+	// A loopback grant names a service expected at this host address.
+	// The grant alone does not prove the service is running.
+	for _, svc := range cfg.Containment.LoopbackServices {
+		if overlaps(net.JoinHostPort(svc.Host, strconv.Itoa(svc.Port))) {
+			fields = append(fields, config.ContainmentGrantField(config.ContainmentGrantLoopbackService))
+			break
+		}
+	}
+	// A published service runs inside the namespace. Only the optional
+	// host TCP socket competes with a profile listener.
 	for _, svc := range cfg.Containment.PublishedServices {
 		if overlaps(svc.HostListen) {
 			fields = append(fields, "containment.published_services[].host_listen")

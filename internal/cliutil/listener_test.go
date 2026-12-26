@@ -10,6 +10,48 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
+func TestProfileListenerConflict(t *testing.T) {
+	const selected = "127.0.0.1:9100"
+	cfg := config.Defaults()
+	cfg.Agents = map[string]config.AgentProfile{
+		"reader": {Listeners: []string{selected, "[::1]:9100"}},
+		"editor": {Listeners: []string{"127.0.0.1:9101"}},
+	}
+	check := func(want string) {
+		t.Helper()
+		if got := ProfileListenerConflict(cfg, "reader", selected); got != want {
+			t.Fatalf("conflict = %q, want %q", got, want)
+		}
+	}
+	check("")
+	cfg.Agents["reader"] = config.AgentProfile{Listeners: []string{selected, selected}}
+	check(`another listener in profile "reader"`)
+	cfg.Agents["editor"] = config.AgentProfile{Listeners: []string{"[::ffff:127.0.0.1]:09100"}}
+	check(`another listener in profile "editor"`)
+	cfg.Agents["reader"] = config.AgentProfile{Listeners: []string{selected}}
+	cfg.Agents["editor"] = config.AgentProfile{Listeners: []string{":9100"}}
+	check(`another listener in profile "editor"`)
+
+	// Name every competing service once, in a deterministic order, even
+	// when the listener also overlaps another profile.
+	cfg.FetchProxy.Listen = selected
+	cfg.MetricsListen = ":9100"
+	cfg.KillSwitch.APIListen = "127.0.0.1:+9100"
+	cfg.ScanAPI.Listen = "0.0.0.0:9100"
+	cfg.ReverseProxy.Enabled = true
+	cfg.ReverseProxy.Listen = "[::]:9100"
+	cfg.Containment.LoopbackServices = []config.ContainmentLoopbackService{
+		{Host: "::1", Port: 9100},
+		{Host: "127.0.0.1", Port: 9100},
+	}
+	cfg.Containment.PublishedServices = []config.ContainmentPublishedService{
+		{HostListen: "[::1]:9100"},
+		{HostListen: selected},
+	}
+	check("fetch_proxy.listen, metrics_listen, kill_switch.api_listen, scan_api.listen, reverse_proxy.listen, " +
+		"containment.loopback_services, containment.published_services[].host_listen")
+}
+
 func TestProfileConflictSummary(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.ScanAPI.Listen = "127.0.0.1:9000"

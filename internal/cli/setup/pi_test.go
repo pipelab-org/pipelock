@@ -486,6 +486,8 @@ func TestPiListenerDeclarations(t *testing.T) {
 	const publication = "containment:\n  published_services:\n    - name: viewer\n" +
 		"      operator_user: operator\n      owner: team\n      reason: preview\n      "
 	const publishedTCP = publication + "agent_port: 5900\n      host_listen: '127.0.0.1:18889'\n      expires_at: "
+	const localService = "containment:\n  loopback_services:\n    - host: 127.0.0.1\n" +
+		"      port: 18889\n      owner: team\n      reason: catalog\n      expires_at: "
 	const future = "'2099-01-01T00:00:00Z'"
 	const target = "127.0.0.1:18889"
 	for _, tc := range []struct {
@@ -496,6 +498,10 @@ func TestPiListenerDeclarations(t *testing.T) {
 		{"expired publication", target, publishedTCP + "'2000-01-01T00:00:00Z'", ""},
 		{"invalid publication", target, publishedTCP + "invalid", "expires_at"},
 		{"namespace only", target, publication + "agent_port: 18889\n      expires_at: " + future, ""},
+		{"loopback destination", target, localService + future, "containment.loopback_services"},
+		{"expired loopback destination", target, localService + "'2000-01-01T00:00:00Z'", ""},
+		{"invalid loopback grant", target, localService + "invalid", "expires_at"},
+		{"separate loopback family", "[::1]:18889", localService + future, ""},
 		{"mapped", target, "fetch_proxy: {listen: '[::ffff:127.0.0.1]:18889'}", "fetch_proxy.listen"},
 		{"equivalent decimal port", target, "fetch_proxy: {listen: '127.0.0.1:018889'}", "fetch_proxy.listen"},
 		{"signed decimal port", target, "metrics_listen: '127.0.0.1:+18889'", "metrics_listen"},
