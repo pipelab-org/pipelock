@@ -68,11 +68,12 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `reverse` | Mediation envelope | `mediation_envelope` | Envelope injection failure |
 | `reverse` | Budget | `request_scan_inflight_budget` | Scan admission capacity exhausted; 503 |
 | `reverse` | Allow | (empty) | Successful reverse-proxy request |
-| `mcp_stdio` | Input scan | `mcp_input_scanning` | DLP, injection, or tools/call redaction block |
-| `mcp_stdio` | Tool scan | `mcp_response_scan` | Poisoned `tools/list` response or schema drift (rug-pull) |
+| `mcp_stdio` | Input scan | `mcp_input_scanning` | Input scan finding, such as DLP or injection |
+| `mcp_stdio` | Input redaction | `mcp_input_redaction` | Request-side redaction refused a `tools/call` |
+| `mcp_stdio` | Tool scan | `mcp_tool_scan` | Poisoned `tools/list` response or schema drift (rug-pull) |
 | `mcp_stdio` | Tool policy | `mcp_tool_policy` | Pre-execution allow/deny/redirect decision |
-| `mcp_stdio` | Chain detection | `chain_detection` | Multi-call subsequence match |
-| `mcp_stdio` | Session binding | `session_binding` | Unknown tool appeared mid-session |
+| `mcp_stdio` | Chain detection | `mcp_chain_detection` | Multi-call subsequence match |
+| `mcp_stdio` | Session binding | `mcp_session_binding` | Session binding refused a tool call or an A2A call |
 | `mcp_stdio` | Response scan | `mcp_response_scan` | Prompt injection in tool result |
 | `mcp_stdio` | Cross-request | `cross_request` | CEE block; `pattern` is the matched DLP pattern name or a block-kind token (`entropy_budget`, `inspection_depth`, `session_capacity`, `fragment_owner_mismatch`) |
 | `mcp_http_upstream` | All of the above | same as stdio | Stdio client bridged to an upstream HTTP / SSE MCP server |
@@ -81,7 +82,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `mcp_http_listener` | A2A body block | `mcp_a2a_scanning` | A2A method body blocked by the A2A field scan or general content/DLP scan |
 | `mcp_ws` | All of the above | same as stdio | WebSocket MCP proxy variant |
 
-MCP response transports (`mcp_stdio`, `mcp_http`, `mcp_http_listener`, `mcp_ws`) emit `mcp_response_scan` for prompt-injection findings and `media_policy` when a tool result carries blocked base64 media in `content[].data`, `content[].blob`, or `content[].raw`.
+MCP response transports (`mcp_stdio`, `mcp_http_upstream`, `mcp_http_listener`, `mcp_ws`) emit `mcp_response_scan` for prompt-injection findings and `media_policy` when a tool result carries blocked base64 media in `content[].data`, `content[].blob`, or `content[].raw`.
 
 On the MCP HTTP listener, agent-to-agent (A2A) decision points — the A2A-Extensions header block and A2A method body blocks — now emit a policy-hash-bearing block receipt in the `mcp_a2a_scanning` layer, closing a parity gap where a blocked A2A action left no evidence while the forward proxy already recorded its A2A blocks. By default a synthetic action ID is minted only when an A2A request is actually blocked, so clean/allowed A2A and ordinary `tools/call` traffic emit nothing extra. Under `flight_recorder.require_receipts: true`, a clean A2A method allow additionally mints an action ID and emits an `allow` receipt (with the A2A method name, e.g. `SendMessage`, as `target`), so the provable-allow guarantee covers A2A allows the same way it already covers clean `tools/call` allows. If that required receipt cannot be emitted, the request is blocked fail-closed instead of forwarded.
 
