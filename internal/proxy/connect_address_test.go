@@ -1172,3 +1172,214 @@ func TestConnectNameForAddress(t *testing.T) {
 		})
 	}
 }
+
+// addressSession is the fixture client's adaptive session.
+func addressSession(p *Proxy) *SessionState {
+	return p.sessionMgrPtr.Load().GetOrCreate(addressLoopback)
+}
+
+// quarantineScope raises one destination to a tier that cuts its connections.
+func quarantineScope(s *SessionState, scope string) {
+	_, _, _ = s.escalateAirlockForScope(scope, config.AirlockTierHard, airlockTriggerOnHigh)
+}
+
+func addressAdaptive(cfg *config.Config) {
+	cfg.SessionProfiling.Enabled = true
+	cfg.AdaptiveEnforcement.Enabled = true
+	cfg.Airlock.Enabled = true
+}
+
+// A quarantine of the address still holds once the tunnel is served under the name.
+func TestConnectAddressQuarantineAppliesToNamedTunnel(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	for _, tt := range []struct {
+		name, scope, want string
+	}{
+		{"address", addressLoopback, tunnelClosed},
+		{"name", addressHostA, tunnelClosed},
+		{"unrelated host", addressHostB, tunnelRelayed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				addressHosts(cfg)
+				addressAdaptive(cfg)
+			})
+			defer cleanup()
+			got := connectHelloAfter(t, addr, echo.Addr().String(), addressHostA, func() {
+				quarantineScope(addressSession(p), adaptiveScopeForHost(tt.scope))
+			})
+			if got != tt.want {
+				t.Fatalf("tunnel = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// Quarantining the address cuts a relay that is already running under the name.
+func TestConnectAddressQuarantineCutsOpenRelay(t *testing.T) {
+	echo, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", addressLoopback+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = echo.Close() }()
+	go func() {
+		conn, acceptErr := echo.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.Copy(conn, conn) // stays open until the relay is cut
+	}()
+	addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		addressHosts(cfg)
+		addressAdaptive(cfg)
+		cfg.ForwardProxy.IdleTimeoutSeconds = 60 // only the quarantine may end the relay in time
+		cfg.ForwardProxy.MaxTunnelSeconds = 60
+	})
+	defer cleanup()
+	conn := dialProxy(t, addr)
+	defer func() { _ = conn.Close() }()
+	target := echo.Addr().String()
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	hello := buildClientHello(addressHostA)
+	if _, err := conn.Write(hello); err != nil {
+		t.Fatal(err)
+	}
+	_ = conn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	if _, err := io.ReadFull(br, make([]byte, len(hello))); err != nil {
+		t.Fatalf("relay did not start: %v", err)
+	}
+	quarantineScope(addressSession(p), adaptiveScopeForHost(addressLoopback))
+	_, err = br.ReadByte()
+	var timeout net.Error
+	if err == nil || (errors.As(err, &timeout) && timeout.Timeout()) {
+		t.Fatalf("read after the quarantine = %v, want the relay cut", err)
+	}
+}
+
+// Decrypted requests are held to the address's quarantine and escalation too.
+func TestConnectAddressAdaptiveStateAppliesToDecryptedRequests(t *testing.T) {
+	const name = addressHostTLS
+	var hits atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer upstream.Close()
+	_, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
+	upstreamRoots := x509.NewCertPool()
+	upstreamRoots.AddCert(upstream.Certificate())
+	escalated := func(s *SessionState, scope string) {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.getOrCreateScopeLocked(scope).escalationLevel = 1
+	}
+	for _, tt := range []struct {
+		name  string
+		set   func(*SessionState, string)
+		scope string
+		want  bool // the second request reaches the upstream
+	}{
+		{"address quarantined", quarantineScope, addressLoopback, false},
+		{"address escalated", escalated, addressLoopback, false},
+		{"name escalated", escalated, name, false},
+		{"unrelated host quarantined", quarantineScope, addressHostB, true},
+		{"unrelated host escalated", escalated, addressHostB, true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			hits.Store(0)
+			var p *Proxy
+			addr, ca, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
+				cfg.DNS.HostOverrides = map[string][]string{name: {addressLoopback}}
+				addressAdaptive(cfg)
+				blockAll := true
+				cfg.AdaptiveEnforcement.Levels.Elevated.BlockAll = &blockAll
+			}, upstreamRoots, nil, func(created *Proxy) { p = created })
+			defer cleanup()
+			client := pinnedClient(addr, ca)
+			client.Transport.(*http.Transport).DisableKeepAlives = false // one tunnel for both requests
+			post := func() (int, error) {
+				req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, "https://"+net.JoinHostPort(addressLoopback, port)+"/", strings.NewReader("hello"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				req.Host = name + ":" + port
+				resp, err := client.Do(req)
+				if err != nil {
+					return 0, err
+				}
+				defer func() { _ = resp.Body.Close() }()
+				_, _ = io.Copy(io.Discard, resp.Body)
+				return resp.StatusCode, nil
+			}
+			if status, err := post(); err != nil || status != http.StatusOK {
+				t.Fatalf("first POST: status %d, err %v", status, err)
+			}
+			tt.set(addressSession(p), adaptiveScopeForHost(tt.scope))
+			status, err := post()
+			if reached := hits.Load() == 2; reached != tt.want || (tt.want && (err != nil || status != http.StatusOK)) || (!tt.want && err == nil && status != http.StatusForbidden) {
+				t.Fatalf("second POST: status %d, err %v, upstream hits %d; want it to reach the upstream: %t", status, err, hits.Load(), tt.want)
+			}
+		})
+	}
+}
+
+// Audit mode lets a request through on a spent address budget. The exemption the
+// URL scan applied still has to reach the signed evidence.
+func TestConnectAddressBudgetKeepsScanEvidenceInAuditMode(t *testing.T) {
+	for _, spent := range []bool{false, true} {
+		t.Run(fmt.Sprintf("spent=%t", spent), func(t *testing.T) {
+			p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.Enforce = ptrBool(false)
+				cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1 << 20
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium, ExemptDomains: []string{interceptTaintHost}})
+			})
+			ic.Scanner = scanner.MustNew(ic.Config)
+			t.Cleanup(ic.Scanner.Close)
+			ic.RequestedAddress = "192.0.2.7"
+			if spent {
+				ic.Scanner.RecordRequest(ic.RequestedAddress, 1<<20)
+			}
+			if got := !ic.Scanner.CheckDataBudget(ic.RequestedAddress).Allowed; got != spent {
+				t.Fatalf("address budget spent = %t, want %t", got, spent)
+			}
+			run, dir := attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, false)
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, strings.TrimSuffix(target, "/")+"/?q="+httpMarker, nil))
+			if w.Code != http.StatusOK {
+				t.Fatalf("status = %d, body = %s", w.Code, w.Body)
+			}
+			httpDecisions(t, run, dir, 1)
+		})
+	}
+}
+
+// Each decrypted request checks the address's quarantine itself, whether or not
+// the tunnel has been cut yet.
+func TestConnectAddressQuarantineCheckedPerDecryptedRequest(t *testing.T) {
+	for _, tt := range []struct {
+		scope string
+		want  int
+	}{
+		{"192.0.2.7", http.StatusForbidden},
+		{"192.0.2.8", http.StatusOK},
+	} {
+		t.Run(tt.scope, func(t *testing.T) {
+			_, handler, sess, target, ic := newTaintInterceptFixture(t, addressAdaptive)
+			ic.RequestedAddress = "192.0.2.7"
+			quarantineScope(sess, adaptiveScopeForHost(tt.scope))
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader("hello")))
+			if w.Code != tt.want {
+				t.Fatalf("status = %d, want %d; body = %s", w.Code, tt.want, w.Body)
+			}
+		})
+	}
+}

@@ -832,17 +832,20 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// select a fresh airlock lane.
 	shouldIntercept := cfg.TLSInterception.Enabled && !isPassthrough(host, cfg.TLSInterception.PassthroughDomains)
 	connectAirlockSessions := retainAirlockSessions(nil, connectRec, sr.recorder, postCEERec, p.airlockSessionForIdentity(cfg, agent, clientIP, id.Auth))
+	airlockScopes := tunnelAdaptiveScopes(host, named.requestedAddress())
 	if !shouldIntercept {
 		for _, connectSess := range connectAirlockSessions {
-			tier := airlockTierForScope(connectSess, adaptiveScopeForHost(host))
-			if tier == config.AirlockTierHard || tier == config.AirlockTierDrain {
-				p.logger.LogAirlockDeny(connectSess.key, tier, TransportConnect, http.MethodConnect, clientIP, requestID)
-				p.metrics.RecordAirlockDenial(tier, TransportConnect, http.MethodConnect)
-				p.metrics.RecordTunnelBlocked(agentLabel)
-				writeBlockedError(w,
-					blockInfoFor(blockreason.AirlockActive, "").WithRequestID(requestID),
-					"airlock: CONNECT blocked during quarantine; "+airlockBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, connectSess, cfg, adaptiveScopeForHost(host), tier), http.StatusForbidden)
-				return
+			for _, scope := range airlockScopes {
+				tier := airlockTierForScope(connectSess, scope)
+				if tier == config.AirlockTierHard || tier == config.AirlockTierDrain {
+					p.logger.LogAirlockDeny(connectSess.key, tier, TransportConnect, http.MethodConnect, clientIP, requestID)
+					p.metrics.RecordAirlockDenial(tier, TransportConnect, http.MethodConnect)
+					p.metrics.RecordTunnelBlocked(agentLabel)
+					writeBlockedError(w,
+						blockInfoFor(blockreason.AirlockActive, "").WithRequestID(requestID),
+						"airlock: CONNECT blocked during quarantine; "+airlockBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, connectSess, cfg, scope, tier), http.StatusForbidden)
+					return
+				}
 			}
 		}
 	}
@@ -1199,8 +1202,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		// Register airlock cancel for intercepted tunnels so escalation to
 		// hard/drain terminates the inner-request http.Server via context.
 		for _, connectAirlockSess := range connectAirlockSessions {
-			unregister := connectAirlockSess.registerAirlockCancel(adaptiveScopeForHost(host), interceptCancel)
-			defer unregister()
+			for _, scope := range airlockScopes {
+				defer connectAirlockSess.registerAirlockCancel(scope, interceptCancel)()
+			}
 		}
 		// Obtain a live session recorder for the tunnel. This provides live
 		// escalation level lookups instead of a stale snapshot from sr.Level.
@@ -1271,13 +1275,15 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	})
 	defer stopCapacityClose()
 	var airlockCancelled atomic.Bool
+	cancelForAirlock := func() {
+		airlockCancelled.Store(true)
+		safeClose(clientConn, "airlock.clientConn", p.logger)
+		safeClose(targetConn, "airlock.targetConn", p.logger)
+	}
 	for _, connectAirlockSess := range connectAirlockSessions {
-		unregister := connectAirlockSess.registerAirlockCancel(adaptiveScopeForHost(host), func() {
-			airlockCancelled.Store(true)
-			safeClose(clientConn, "airlock.clientConn", p.logger)
-			safeClose(targetConn, "airlock.targetConn", p.logger)
-		})
-		defer unregister()
+		for _, scope := range airlockScopes {
+			defer connectAirlockSess.registerAirlockCancel(scope, cancelForAirlock)()
+		}
 	}
 
 	// Attach cancellation before flushing pipelined bytes. Registration closes

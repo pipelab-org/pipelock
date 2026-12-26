@@ -59,12 +59,28 @@ func interceptAdaptiveScope(ic *InterceptContext) string {
 	return adaptiveScopeForHost(ic.TargetHost)
 }
 
+// interceptEnforcementScope is the tunnel destination with the highest
+// escalation level. Findings are still recorded under interceptAdaptiveScope.
+func interceptEnforcementScope(ic *InterceptContext) string {
+	scope := interceptAdaptiveScope(ic)
+	if ic == nil || ic.RequestedAddress == "" {
+		return scope
+	}
+	if sess, ok := ic.Recorder.(*SessionState); ok && sess != nil {
+		address := adaptiveScopeForHost(ic.RequestedAddress)
+		if sess.EffectiveEscalationLevel(address) > sess.EffectiveEscalationLevel(scope) {
+			return address
+		}
+	}
+	return scope
+}
+
 func interceptEscalationLevel(ic *InterceptContext) int {
 	if ic == nil || ic.Recorder == nil {
 		return 0
 	}
 	if sess, ok := ic.Recorder.(*SessionState); ok && sess != nil {
-		return sess.EffectiveEscalationLevel(interceptAdaptiveScope(ic))
+		return sess.EffectiveEscalationLevel(interceptEnforcementScope(ic))
 	}
 	return ic.Recorder.EscalationLevel()
 }
@@ -978,17 +994,19 @@ func newInterceptHandler(
 		// as the outer CONNECT. A scoped quarantine can coexist with a
 		// normal session-wide tier.
 		if interceptSess, ok := ic.Recorder.(*SessionState); ok && interceptSess != nil {
-			tier := airlockTierForScope(interceptSess, adaptiveScopeForHost(ic.TargetHost))
-			if tier != config.AirlockTierNone {
-				allowed, reason := ClassifyRequestAction(tier, r, TransportConnect, true)
-				if !allowed {
-					ic.Logger.LogAirlockDeny(interceptSess.key, tier, TransportConnect, r.Method, ic.ClientIP, ic.RequestID)
-					ic.Metrics.RecordAirlockDenial(tier, TransportConnect, r.Method)
-					ic.Metrics.RecordTLSRequestBlocked("airlock")
-					writeBlockedError(w,
-						blockInfoFor(blockreason.AirlockActive, "").WithRequestID(ic.RequestID),
-						"airlock: "+reason+"; "+airlockBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, interceptSess, ic.Config, interceptAdaptiveScope(ic), tier), http.StatusForbidden)
-					return
+			for _, scope := range tunnelAdaptiveScopes(ic.TargetHost, ic.RequestedAddress) {
+				tier := airlockTierForScope(interceptSess, scope)
+				if tier != config.AirlockTierNone {
+					allowed, reason := ClassifyRequestAction(tier, r, TransportConnect, true)
+					if !allowed {
+						ic.Logger.LogAirlockDeny(interceptSess.key, tier, TransportConnect, r.Method, ic.ClientIP, ic.RequestID)
+						ic.Metrics.RecordAirlockDenial(tier, TransportConnect, r.Method)
+						ic.Metrics.RecordTLSRequestBlocked("airlock")
+						writeBlockedError(w,
+							blockInfoFor(blockreason.AirlockActive, "").WithRequestID(ic.RequestID),
+							"airlock: "+reason+"; "+airlockBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, interceptSess, ic.Config, scope, tier), http.StatusForbidden)
+						return
+					}
 				}
 			}
 		}
@@ -1230,8 +1248,10 @@ func newInterceptHandler(
 		// An open tunnel is held to the address's budget too, not only a new one.
 		if urlResult.Allowed && ic.RequestedAddress != "" {
 			if spent := ic.Scanner.CheckDataBudget(ic.RequestedAddress); !spent.Allowed {
-				spent.Decisions = urlResult.Decisions
-				urlResult = spent
+				// Only the verdict changes. What the scan recorded about the URL
+				// still has to reach evidence if audit mode lets it through.
+				urlResult.Allowed, urlResult.Reason, urlResult.Scanner = false, spent.Reason, spent.Scanner
+				urlResult.Hint, urlResult.Score, urlResult.Class = spent.Hint, spent.Score, spent.Class
 			}
 		}
 		if evidence != nil {
@@ -1371,7 +1391,7 @@ func newInterceptHandler(
 				effectiveAction = decide.UpgradeAction(baseAction, level, &ic.Config.AdaptiveEnforcement)
 			}
 			if effectiveAction == config.ActionBlock {
-				setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), urlResult.Scanner)
+				setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), urlResult.Scanner)
 				sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 				var m *metrics.Metrics
 				if ic.Proxy != nil {
@@ -1802,7 +1822,7 @@ func newInterceptHandler(
 					action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				}
 				if action != originalBodyAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), scannerLabel)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), scannerLabel)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var m *metrics.Metrics
 					if ic.Proxy != nil {
@@ -2089,7 +2109,7 @@ func newInterceptHandler(
 				action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				escalatedBlock := action == config.ActionBlock && originalAction != config.ActionBlock
 				if action != originalAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), scanner.ScannerDLP)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), scanner.ScannerDLP)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var metricSet *metrics.Metrics
 					if ic.Proxy != nil {
@@ -2349,7 +2369,7 @@ func newInterceptHandler(
 			}))
 			writeBlockedError(w,
 				blockInfoFor(blockreason.EscalationLevel, adaptiveSessionDeny).WithRequestID(ic.RequestID),
-				adaptiveBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), adaptiveSessionDeny),
+				adaptiveBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), adaptiveSessionDeny),
 				http.StatusForbidden)
 			return
 		}
@@ -3694,7 +3714,7 @@ func newInterceptHandler(
 					action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				}
 				if action != originalAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), responseScanLayer)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), responseScanLayer)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var m *metrics.Metrics
 					if ic.Proxy != nil {

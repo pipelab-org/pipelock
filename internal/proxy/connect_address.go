@@ -92,6 +92,17 @@ func (n *namedConnect) requestedAddress() string {
 	return host
 }
 
+// tunnelAdaptiveScopes lists the destinations whose quarantine and escalation
+// apply to a tunnel: its host and, when the client asked for an address and
+// named the host only in its ClientHello, that address too.
+func tunnelAdaptiveScopes(host, requestedAddress string) []string {
+	scopes := []string{adaptiveScopeForHost(host)}
+	if requestedAddress != "" {
+		scopes = append(scopes, adaptiveScopeForHost(requestedAddress))
+	}
+	return scopes
+}
+
 // admit marks the point after which the tunnel is served under the name.
 func (n *namedConnect) admit() {
 	if n != nil {
