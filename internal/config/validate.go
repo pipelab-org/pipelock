@@ -1861,9 +1861,11 @@ func (c *Config) validateFetchProxy() error {
 		return err
 	}
 
-	// Validate global rate limits are non-negative
-	if c.FetchProxy.Monitoring.MaxReqPerMinute < 0 {
-		return fmt.Errorf("fetch_proxy.monitoring.max_requests_per_minute must be >= 0")
+	if c.FetchProxy.Monitoring.MaxReqPerMinute < NoRequestLimit {
+		return errRequestLimit
+	}
+	if err := c.validateStrictRequestLimit(); err != nil {
+		return err
 	}
 	if c.FetchProxy.Monitoring.MaxDataPerMinute < 0 {
 		return fmt.Errorf("fetch_proxy.monitoring.max_data_per_minute must be >= 0")

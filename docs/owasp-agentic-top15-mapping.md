@@ -163,7 +163,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 **Pipelock coverage:**
 
-- **Per-domain rate limiting:** sliding window rate limiter prevents bulk requests.
+- **Per-domain rate limiting:** a sliding window limits how many requests a minute reach one site. Uninspected HTTPS counts once per connection.
 - **Response size limits:** `max_response_mb` caps fetched content size.
 - **Request timeouts:** configurable per-request timeout prevents hanging connections.
 

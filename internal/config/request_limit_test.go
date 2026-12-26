@@ -1,0 +1,186 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package config_test
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+)
+
+func requestLimitYAML(value string) string {
+	return "fetch_proxy:\n  monitoring:\n    max_url_length: 8000\n" + value
+}
+
+func loadRequestLimit(t *testing.T, body string) (*config.Config, error) {
+	t.Helper()
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return config.Load(path)
+}
+
+func TestRequestLimitLoad(t *testing.T) {
+	for _, tc := range []struct {
+		name, line string
+		want       config.RequestLimit
+		refused    bool
+	}{
+		{name: "omitted", want: 60},
+		{name: "null", line: "    max_requests_per_minute: null\n", want: 60},
+		{name: "blank", line: "    max_requests_per_minute:\n", want: 60},
+		{name: "zero", line: "    max_requests_per_minute: 0\n", want: 60},
+		{name: "number", line: "    max_requests_per_minute: 120\n", want: 120},
+		{name: "unlimited", line: "    max_requests_per_minute: unlimited\n", want: config.NoRequestLimit},
+		{name: "quoted unlimited", line: "    max_requests_per_minute: \"unlimited\"\n", want: config.NoRequestLimit},
+		{name: "minus one", line: "    max_requests_per_minute: -1\n", refused: true},
+		{name: "negative", line: "    max_requests_per_minute: -5\n", refused: true},
+		{name: "other word", line: "    max_requests_per_minute: none\n", refused: true},
+		{name: "list", line: "    max_requests_per_minute: [60]\n", refused: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg, err := loadRequestLimit(t, requestLimitYAML(tc.line))
+			if tc.refused {
+				if err == nil || !strings.Contains(err.Error(), "max_requests_per_minute must be a whole number") {
+					t.Fatalf("error = %v, want the setting to be refused by name", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := cfg.FetchProxy.Monitoring.MaxReqPerMinute; got != tc.want {
+				t.Fatalf("limit = %d, want %d", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestRequestLimitStrictNeedsANumber(t *testing.T) {
+	const strict = "mode: strict\napi_allowlist: [\"api.vendor.example\"]\n"
+	if _, err := loadRequestLimit(t, strict+requestLimitYAML("    max_requests_per_minute: unlimited\n")); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
+		t.Fatalf("strict with unlimited: %v", err)
+	}
+	cfg, err := loadRequestLimit(t, strict+requestLimitYAML(""))
+	if err != nil || cfg.FetchProxy.Monitoring.MaxReqPerMinute != config.DefaultRequestLimit {
+		t.Fatalf("strict without the setting: limit=%v err=%v", cfg, err)
+	}
+	// A mode chosen after the file is read, as --mode does.
+	cfg, err = loadRequestLimit(t, "api_allowlist: [\"api.vendor.example\"]\n"+requestLimitYAML("    max_requests_per_minute: unlimited\n"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg.Mode = config.ModeStrict
+	cfg.ApplyDefaults()
+	if _, err := cfg.ValidateWithWarnings(); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
+		t.Fatalf("mode switched to strict: %v", err)
+	}
+}
+
+func TestRequestLimitSurvivesYAMLCopy(t *testing.T) {
+	for _, want := range []config.RequestLimit{config.NoRequestLimit, 60, 120} {
+		cfg := config.Defaults()
+		cfg.FetchProxy.Monitoring.MaxReqPerMinute = want
+		data, err := yaml.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var copied config.Config
+		if err := yaml.Unmarshal(data, &copied); err != nil {
+			t.Fatal(err)
+		}
+		if got := copied.FetchProxy.Monitoring.MaxReqPerMinute; got != want {
+			t.Fatalf("copied limit = %v, want %v", got, want)
+		}
+	}
+}
+
+func TestRequestLimitPolicyHash(t *testing.T) {
+	hash := func(line string) string {
+		cfg, err := loadRequestLimit(t, requestLimitYAML(line))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return cfg.CanonicalPolicyHash()
+	}
+	base := hash("")
+	if hash("    max_requests_per_minute: 0\n") != base || hash("    max_requests_per_minute: 60\n") != base {
+		t.Fatal("spellings of the default limit must share one policy hash")
+	}
+	if hash("    max_requests_per_minute: unlimited\n") == base {
+		t.Fatal("unlimited must change the policy hash")
+	}
+}
+
+func TestRateLimitReloadWarnings(t *testing.T) {
+	const requests, data = "fetch_proxy.monitoring.max_requests_per_minute", "fetch_proxy.monitoring.max_data_per_minute"
+	profile := func(r, d int) config.AgentProfile {
+		return config.AgentProfile{RateLimit: &config.AgentRateLimit{MaxRequestsPerMinute: r, MaxDataPerMinute: d}}
+	}
+	for _, tc := range []struct {
+		name      string
+		old, next func(*config.Config)
+		want      []string
+	}{
+		{name: "unchanged"},
+		{name: "lowered", next: func(c *config.Config) { c.FetchProxy.Monitoring.MaxReqPerMinute = 30 }},
+		{name: "raised", next: func(c *config.Config) { c.FetchProxy.Monitoring.MaxReqPerMinute = 61 }, want: []string{requests}},
+		{name: "removed", next: func(c *config.Config) { c.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit }, want: []string{requests}},
+		{name: "restored", old: func(c *config.Config) { c.FetchProxy.Monitoring.MaxReqPerMinute = config.NoRequestLimit }},
+		{name: "data removed", old: func(c *config.Config) { c.FetchProxy.Monitoring.MaxDataPerMinute = 512 }, want: []string{data}},
+		{name: "data raised", old: func(c *config.Config) { c.FetchProxy.Monitoring.MaxDataPerMinute = 512 }, next: func(c *config.Config) { c.FetchProxy.Monitoring.MaxDataPerMinute = 513 }, want: []string{data}},
+		{
+			name: "profile removed", want: []string{"agents.worker.rate_limit.max_requests_per_minute"},
+			old: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": profile(10, 0)} },
+		},
+		{
+			name: "profile sets only data", want: []string{"agents.worker.rate_limit.max_requests_per_minute"},
+			next: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": profile(0, 512)} },
+		},
+		{
+			name: "fallback profile raised", want: []string{"agents._default.rate_limit.max_requests_per_minute"},
+			old:  func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"_default": profile(10, 0)} },
+			next: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"_default": profile(20, 0)} },
+		},
+		{
+			name: "inheriting profile is not repeated", want: []string{requests},
+			old: func(c *config.Config) { c.Agents = map[string]config.AgentProfile{"worker": {}} },
+			next: func(c *config.Config) {
+				c.Agents = map[string]config.AgentProfile{"worker": {}}
+				c.FetchProxy.Monitoring.MaxReqPerMinute = 90
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			saved := config.MergeAgentProfileFunc
+			t.Cleanup(func() { config.MergeAgentProfileFunc = saved })
+			config.MergeAgentProfileFunc = func(base *config.Config, _ *config.AgentProfile) (*config.Config, error) { return base, nil }
+			old, next := config.Defaults(), config.Defaults()
+			if tc.old != nil {
+				tc.old(old)
+			}
+			if tc.next != nil {
+				tc.next(next)
+			}
+			var got []string
+			for _, w := range config.ValidateReload(old, next) {
+				if strings.Contains(w.Field, "per_minute") {
+					if w.Disposition != config.ReloadWarningDispositionAdvisory {
+						t.Errorf("%s: disposition %v, want advisory", w.Field, w.Disposition)
+					}
+					got = append(got, w.Field)
+				}
+			}
+			if strings.Join(got, ",") != strings.Join(tc.want, ",") {
+				t.Fatalf("warnings = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}

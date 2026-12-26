@@ -344,7 +344,10 @@ func (re *ReplayEngine) replayURL(summary CaptureSummary, scannerInput string) R
 		url = summary.Request.URL
 	}
 
-	result := re.sc.Scan(context.Background(), url)
+	// Replay runs captured traffic back to back, so the per-minute request limit
+	// would judge the replay's speed instead of the original request. The
+	// preflight scan runs every other check and never spends a slot.
+	result := re.sc.ScanPreflight(context.Background(), url)
 	return re.urlResultToReplay(summary.EffectiveAction, result)
 }
 

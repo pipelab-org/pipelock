@@ -1257,3 +1257,24 @@ func TestReplayToolPolicyVerifiedCallerScope(t *testing.T) {
 		})
 	}
 }
+
+// Replay runs a day of captured traffic in moments. The per-minute limit must
+// not turn that speed into blocks the original traffic never had.
+func TestReplayURL_IgnoresReplaySpeed(t *testing.T) {
+	limit := func(c *config.Config) {
+		c.FetchProxy.Monitoring.MaxReqPerMinute = 2
+		c.FetchProxy.Monitoring.Blocklist = []string{"blocked.example"}
+	}
+	cfg := config.Defaults()
+	limit(cfg)
+	re := NewReplayEngine(cfg, newTestScanner(t, limit))
+	for i := range 10 {
+		got := re.ReplayRecord(CaptureSummary{Surface: SurfaceURL, EffectiveAction: config.ActionAllow, Request: CaptureRequest{URL: "https://docs.vendor.example/page"}}, "")
+		if got.Changed || got.CandidateAction != config.ActionAllow {
+			t.Fatalf("request %d: %+v, want an unchanged allow", i+1, got)
+		}
+	}
+	if got := re.ReplayRecord(CaptureSummary{Surface: SurfaceURL, EffectiveAction: config.ActionAllow, Request: CaptureRequest{URL: "https://blocked.example/"}}, ""); got.CandidateAction != config.ActionBlock {
+		t.Fatalf("other checks must still run: %+v", got)
+	}
+}

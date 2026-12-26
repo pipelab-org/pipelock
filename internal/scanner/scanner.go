@@ -744,8 +744,8 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	}
 
 	// Initialize rate limiter if enabled
-	if cfg.FetchProxy.Monitoring.MaxReqPerMinute > 0 {
-		s.rateLimiter = NewRateLimiter(cfg.FetchProxy.Monitoring.MaxReqPerMinute)
+	if cfg.FetchProxy.Monitoring.MaxReqPerMinute.Limited() {
+		s.rateLimiter = NewRateLimiter(int(cfg.FetchProxy.Monitoring.MaxReqPerMinute))
 	}
 
 	// Compile DLP patterns - must succeed since config.Validate checks these.

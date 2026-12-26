@@ -5398,7 +5398,7 @@ func TestConnectTLSInterceptRateLimit(t *testing.T) {
 					backendPool.AddCert(upstreamCA)
 					proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 						cfg.Enforce = &enforce
-						cfg.FetchProxy.Monitoring.MaxReqPerMinute = limit
+						cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.RequestLimit(limit)
 					}, backendPool)
 					defer cleanup()
 					_, port, err := net.SplitHostPort(backend.Listener.Addr().String())
@@ -5478,7 +5478,7 @@ func TestConnectTLSInterceptWebSocketUpgradeUsesInnerRequestAccounting(t *testin
 			proxyAddr, roots, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 				enforce := true
 				cfg.Enforce = &enforce
-				cfg.FetchProxy.Monitoring.MaxReqPerMinute = limit
+				cfg.FetchProxy.Monitoring.MaxReqPerMinute = config.RequestLimit(limit)
 			}, backendPool)
 			defer cleanup()
 

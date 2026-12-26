@@ -1236,13 +1236,13 @@ type FetchProxy struct {
 
 // Monitoring configures IPC channel anomaly detection.
 type Monitoring struct {
-	MaxURLLength               int      `yaml:"max_url_length"`
-	EntropyThreshold           float64  `yaml:"entropy_threshold"`
-	SubdomainEntropyThreshold  float64  `yaml:"subdomain_entropy_threshold"` // separate threshold for subdomain labels (default 4.0, lower than query params)
-	MaxReqPerMinute            int      `yaml:"max_requests_per_minute"`
-	MaxDataPerMinute           int      `yaml:"max_data_per_minute"` // bytes per domain per minute (0 = disabled)
-	Blocklist                  []string `yaml:"blocklist"`
-	SubdomainEntropyExclusions []string `yaml:"subdomain_entropy_exclusions"` // domains excluded from subdomain entropy checks (exact or *.example.com wildcard)
+	MaxURLLength               int          `yaml:"max_url_length"`
+	EntropyThreshold           float64      `yaml:"entropy_threshold"`
+	SubdomainEntropyThreshold  float64      `yaml:"subdomain_entropy_threshold"` // separate threshold for subdomain labels (default 4.0, lower than query params)
+	MaxReqPerMinute            RequestLimit `yaml:"max_requests_per_minute"`     // requests per site per minute; `unlimited` turns it off
+	MaxDataPerMinute           int          `yaml:"max_data_per_minute"`         // bytes per domain per minute (0 = disabled)
+	Blocklist                  []string     `yaml:"blocklist"`
+	SubdomainEntropyExclusions []string     `yaml:"subdomain_entropy_exclusions"` // domains excluded from subdomain entropy checks (exact or *.example.com wildcard)
 	// QueryEntropyExclusions lists hosts whose URL query parameter keys and
 	// values should bypass the entropy block, while subdomain and path
 	// entropy gates and DLP body scanning remain enforced. Intended for
