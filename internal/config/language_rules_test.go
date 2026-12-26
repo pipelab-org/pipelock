@@ -126,8 +126,11 @@ func TestShippedLanguageRuleCopiesDontRunUnlessAsked(t *testing.T) {
 	}
 
 	asked := loadLanguageConfig(t, copied+"prompt_injection_detection:\n  enabled: true\n")
-	if names := languageRuleNames(asked); !slices.Contains(names, "System Override") || !slices.Contains(names, "New Instructions") {
-		t.Errorf("opted-in config lost rules: %v", names)
+	names := languageRuleNames(asked)
+	for _, want := range []string{"System Override", "Meta-Command Activation", "Role Override", "My System Rule", "New Instructions"} {
+		if !slices.Contains(names, want) {
+			t.Errorf("opted-in config lost %q: %v", want, names)
+		}
 	}
 	if len(asked.InactiveLanguageRules()) != 0 {
 		t.Errorf("opted-in config reports inactive rules: %v", asked.InactiveLanguageRules())

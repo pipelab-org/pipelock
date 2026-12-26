@@ -32,6 +32,9 @@ func TestMergeAgentProfileKeepsLanguageChoice(t *testing.T) {
 	if got, want := merged.InactiveLanguageRules(), base.InactiveLanguageRules(); !slices.Equal(got, want) {
 		t.Fatalf("inactive = %v, base %v", got, want)
 	}
+	if merged.BuiltInLanguageMode() != config.ActionAllow {
+		t.Fatalf("the merge turned the built-in rules on: %s", merged.BuiltInLanguageMode())
+	}
 	if merged.PromptInjectionMode() != base.PromptInjectionMode() || merged.OperatorLanguageMode() != base.OperatorLanguageMode() {
 		t.Fatalf("agent mode %s/%s, base %s/%s", merged.PromptInjectionMode(), merged.OperatorLanguageMode(), base.PromptInjectionMode(), base.OperatorLanguageMode())
 	}

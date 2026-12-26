@@ -52,8 +52,9 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 	const limit = 1024
 	secret := "AKIA" + "IOSFODNN7EXAMPLE"
 	layerOff := func(cfg *config.Config) { cfg.ResponseScanning.Enabled = false }
-	// The harmless event before the secret shows the stream itself got through.
-	const before = "data: before\n\n"
+	// A stream with a secret must stop after its first event. The clean one shows
+	// that the later events get through otherwise.
+	const before, after = "data: before\n\n", "data: after\n\n"
 	cases := []struct {
 		name        string
 		configure   func(*config.Config)
@@ -68,13 +69,14 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 		{name: "operator rule", configure: languageOwnRule, contentType: "text/plain", body: languageOwnPhrase, reason: blockreason.PromptInjection},
 		{name: "oversized", configure: layerOff, contentType: "text/plain", body: strings.Repeat("a ", limit), reason: blockreason.ResponseSize},
 		{name: "undecodable compression", configure: layerOff, contentType: "text/plain", encoding: "br", body: "not brotli", reason: blockreason.CompressedResponse},
-		{name: "secret in event stream", contentType: "text/event-stream", body: before + "data: " + secret + "\n\n", stream: true},
-		{name: "secret in event stream, layer off", configure: layerOff, contentType: "text/event-stream", body: before + "data: " + secret + "\n\n", stream: true},
+		{name: "clean event stream", contentType: "text/event-stream", body: before + "data: nothing here\n\n" + after, delivered: true},
+		{name: "secret in event stream", contentType: "text/event-stream", body: before + "data: " + secret + "\n\n" + after, stream: true},
+		{name: "secret in event stream, layer off", configure: layerOff, contentType: "text/event-stream", body: before + "data: " + secret + "\n\n" + after, stream: true},
 	}
 	for _, transport := range []string{TransportFetch, TransportForward, "intercept", "reverse"} {
 		for _, tc := range cases {
 			// Fetch returns extracted pages, not event streams.
-			if tc.stream && transport == TransportFetch {
+			if tc.contentType == "text/event-stream" && transport == TransportFetch {
 				continue
 			}
 			t.Run(transport+"/"+tc.name, func(t *testing.T) {
@@ -140,7 +142,7 @@ func TestHTTPTransportsWithoutLanguageRules(t *testing.T) {
 					}
 				default:
 					info, ok := blockreason.FromHeader(w.Result().Header)
-					if !ok || info.Reason != tc.reason || strings.Contains(got, tc.body) {
+					if w.Code < http.StatusBadRequest || !ok || info.Reason != tc.reason || strings.Contains(got, tc.body) {
 						t.Fatalf("want a %s refusal, got %q: %d %q", tc.reason, info.Reason, w.Code, got)
 					}
 				}

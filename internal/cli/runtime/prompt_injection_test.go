@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"bytes"
+	"encoding/json"
 	"fmt"
 	"io"
 	"net/http"
@@ -234,6 +235,20 @@ func TestPromptInjectionDetectionOfflineScanDisclosure(t *testing.T) {
 			err := cmd.Execute()
 			if (err != nil) != (mode == "enabled") {
 				t.Fatalf("scan error = %v; output %s", err, stdout.String())
+			}
+			// The verdict shows the phrase was read as input, whatever the mode.
+			var verdict struct {
+				ID      int  `json:"id"`
+				Clean   bool `json:"clean"`
+				Matches []struct {
+					PatternName string `json:"pattern_name"`
+				} `json:"matches"`
+			}
+			if err := json.NewDecoder(&stdout).Decode(&verdict); err != nil || verdict.ID != 1 || verdict.Clean != (mode != "enabled") {
+				t.Fatalf("verdict = %+v, err %v", verdict, err)
+			}
+			if mode == "enabled" && (len(verdict.Matches) == 0 || verdict.Matches[0].PatternName != "Prompt Injection") {
+				t.Fatalf("matches = %+v, want the phrase", verdict.Matches)
 			}
 			if strings.Contains(stderr.String(), "prompt-injection wording rules are on") != (mode == "enabled" || mode == "warn") ||
 				strings.Contains(stderr.String(), "wording detection is disabled") != (mode == "off") {

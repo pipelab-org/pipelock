@@ -7,6 +7,7 @@ import (
 	"crypto/ed25519"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -141,12 +142,16 @@ func TestMergeIntoConfigLoadFailureDropsUnrequestedWording(t *testing.T) {
 		if result := MergeIntoConfig(cfg, testPipelockVersion); len(result.Errors) == 0 {
 			t.Fatal("the broken bundle loaded")
 		}
-		want := 2
+		want := []string{"vendor", "own"}
 		if asked {
-			want = 3
+			want = []string{"official", "vendor", "own"}
 		}
-		if got := len(cfg.ResponseScanning.Patterns); got != want {
-			t.Errorf("asked=%v: %d patterns kept, want %d", asked, got, want)
+		var got []string
+		for _, p := range cfg.ResponseScanning.Patterns {
+			got = append(got, p.Name)
+		}
+		if !slices.Equal(got, want) {
+			t.Errorf("asked=%v: kept %v, want %v", asked, got, want)
 		}
 	}
 }
