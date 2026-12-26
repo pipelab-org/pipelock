@@ -30,6 +30,7 @@ func TestMain(m *testing.M) {
 	// Each init command needs its own auditor directory. Sharing one directory
 	// makes independent test configs look like attempts to replace a durable
 	// auditor target, which is precisely what production must reject.
+	initUserConfigDir = func() (string, error) { return filepath.Join(dir, "init-user-config"), nil }
 	evidenceAuditorUserConfigDir = func() (string, error) { return os.MkdirTemp(dir, "user-config-") }
 	evidenceAuditorExecutable = func() (string, error) { return "/usr/bin/pipelock", nil }
 	evidenceAuditorSystemctl = func(_ context.Context, _ systemctlOp) error { return nil }
