@@ -1844,6 +1844,58 @@ class ImpactedTestsTest(unittest.TestCase):
                 selected = json.loads(self._select(root).stdout)
                 self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
 
+        # A dotless non-stdlib module present in the current checkout must never
+        # be treated as a stdlib package when comparing earlier Git revisions.
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = v2.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = v2.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(dotless_non_goroot_checkout=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"localdep"\n'
+                    '\t"outside.test/pkg/a"\n'
+                    '\tother "outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + odd.Value() }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"localdep"\n'
+                    '\tother "outside.test/pkg/a"\n'
+                    '\t"outside.test/pkg/b"\n'
+                    f")\n{init_decl}\nfunc Helper() int {{ return other.Value() + odd.Value() }}\n"
+                )
+                files = {
+                    "go.mod": (
+                        "module example.test/fixture\n\ngo 1.26\n\n"
+                        "require localdep v0.0.0\n\nreplace localdep => ./thirdparty/localdep\n"
+                    ),
+                    "thirdparty/localdep/go.mod": "module localdep\n\ngo 1.26\n",
+                    "thirdparty/localdep/dep.go": "package odd\nfunc Value() int { return 1 }\n",
+                    "internal/lib/lib.go": "package lib\nvar ready int\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                rev_base = git("rev-parse", "HEAD").strip()
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap external v2 packages alongside dotless localdep")
+                rev_head = git("rev-parse", "HEAD").strip()
+                # Advance the working checkout so localdep now declares package v2.
+                (root / "thirdparty/localdep/dep.go").write_text("package v2\nfunc Value() int { return 9 }\n")
+                git("add", ".")
+                git("commit", "-m", "change localdep package name to v2 in later checkout")
+                selected = json.loads(
+                    self._select(root, "--base", rev_base, "--head", rev_head).stdout
+                )
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
+
     def test_testmain_and_init_changes_select_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)

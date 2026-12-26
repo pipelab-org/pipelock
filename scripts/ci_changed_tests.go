@@ -626,7 +626,11 @@ func resolveDefaultImportName(ref, impPath string) (string, bool) {
 	if !strings.Contains(firstSeg, ".") {
 		ctx := buildCtx
 		ctx.GOPATH = ""
-		if pkg, err := ctx.Import(impPath, "", 0); err == nil && pkg.Name != "" {
+		srcDir := ""
+		if ctx.GOROOT != "" {
+			srcDir = path.Join(ctx.GOROOT, "src")
+		}
+		if pkg, err := ctx.Import(impPath, srcDir, 0); err == nil && pkg.Goroot && pkg.Name != "" {
 			res := resolvedPkgName{name: pkg.Name, ok: true}
 			defaultImportPkgCache[cacheKey] = res
 			return res.name, res.ok
