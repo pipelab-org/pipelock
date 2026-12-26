@@ -52,12 +52,10 @@ func SSETaintFindingKinds(err error) []session.HostileFindingKind {
 			kinds = append(kinds, kind)
 		}
 	}
-	if errors.Is(err, ErrSSEEventTooLarge) {
-		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingSSEEventTooLarge})
-	}
-	if errors.Is(err, ErrSSEInvalidUTF8) {
-		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingSSEInvalidUTF8})
-	}
+	// Event framing failures are enforced before the affected event is emitted:
+	// block terminates the stream and warn drops the event before continuing.
+	// Keep their sentinels in the returned error for audit/receipt evidence, but
+	// don't treat an undelivered event as hostile exposure.
 	return session.MergeFindingKinds(kinds)
 }
 
