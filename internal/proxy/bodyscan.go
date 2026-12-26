@@ -1490,8 +1490,8 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			for _, text := range texts {
 				injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
 				// A failed scan can hold findings too; they name the refusal.
-				if !injectionResult.Clean {
-					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
+				if !injectionResult.Clean || injectionResult.Failed() {
+					injOutcome.perFieldMatches = mergeJoinedInjectionMatches(injOutcome.perFieldMatches, injectionResult.Matches, injectionResult.WarnedMatches)
 				}
 				if injectionResult.Failed() {
 					injOutcome.perFieldErr = injectionResult.ScanError
@@ -1518,6 +1518,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 				}
 				res := req.Scanner.ScanResponseOutbound(sortedCtx, joinEdges(sortedTexts))
 				if res.Failed() {
+					injOutcome.sortedMatches = mergeJoinedInjectionMatches(injOutcome.sortedMatches, res.Matches, res.WarnedMatches)
 					injOutcome.sortedErr = res.ScanError
 					return
 				}
@@ -1536,6 +1537,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
 						fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
 						if fieldResult.Failed() {
+							injOutcome.fieldMatches = mergeJoinedInjectionMatches(injOutcome.fieldMatches, fieldResult.Matches, fieldResult.WarnedMatches)
 							injOutcome.fieldErr = fieldResult.ScanError
 							return
 						}
@@ -1546,6 +1548,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			if ctx.Err() == nil {
 				res := req.Scanner.ScanResponseOutbound(inOrderCtx, joinedInOrder)
 				if res.Failed() {
+					injOutcome.inOrderMatches = mergeJoinedInjectionMatches(injOutcome.inOrderMatches, res.Matches, res.WarnedMatches)
 					injOutcome.inOrderErr = res.ScanError
 				} else if !res.Clean {
 					injOutcome.inOrderMatches = res.Matches
@@ -1668,8 +1671,8 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
 			injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
-			if !injectionResult.Clean {
-				result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
+			if !injectionResult.Clean || injectionResult.Failed() {
+				result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, injectionResult.Matches, injectionResult.WarnedMatches)
 			}
 			if injectionResult.Failed() {
 				return stopIncompleteBodyScan(result, injectionResult.ScanError)
@@ -1683,13 +1686,15 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		joinedInOrder := joinEdges(texts)
 		joinedInOrderResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedInOrder)
 		if joinedInOrderResult.Failed() {
-			return stopIncompleteBodyScan(result, joinedInOrderResult.ScanError)
+			inOrderInjection = mergeJoinedInjectionMatches(inOrderInjection, joinedInOrderResult.Matches, joinedInOrderResult.WarnedMatches)
+			return stopJoinedScan(joinedInOrderResult.ScanError)
 		}
 		if !joinedInOrderResult.Clean {
 			inOrderInjection = joinedInOrderResult.Matches
 		}
 		joinedResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinEdges(sortedTexts))
 		if joinedResult.Failed() {
+			sortedInjection = mergeJoinedInjectionMatches(sortedInjection, joinedResult.Matches, joinedResult.WarnedMatches)
 			return stopJoinedScan(joinedResult.ScanError)
 		}
 		if !joinedResult.Clean {
@@ -1699,6 +1704,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
 				fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, jf)
 				if fieldResult.Failed() {
+					fieldInjection = mergeJoinedInjectionMatches(fieldInjection, fieldResult.Matches, fieldResult.WarnedMatches)
 					return stopJoinedScan(fieldResult.ScanError)
 				}
 				fieldInjection = mergeJoinedInjectionMatches(fieldInjection, fieldResult.Matches)

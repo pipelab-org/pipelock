@@ -384,10 +384,13 @@ func ScanRequest(ctx context.Context, line []byte, sc *scanner.Scanner, action, 
 	return scanRequestForAgent(ctx, line, sc, action, onParseError, "")
 }
 
-func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scanner.TextDLPResult) InputVerdict {
+func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scanner.TextDLPResult, injection scanner.ResponseScanResult) InputVerdict {
 	found, _ := mcpEgressMatches(dlp.Findings())
+	inject := make([]scanner.ResponseMatch, 0, len(injection.Matches)+len(injection.WarnedMatches))
+	inject = append(inject, injection.Matches...)
+	inject = append(inject, injection.WarnedMatches...)
 	return InputVerdict{
-		ID: id, Method: method, Action: config.ActionBlock,
+		ID: id, Method: method, Action: config.ActionBlock, Inject: inject,
 		Error: "response scan incomplete: " + reason, partialDLP: found,
 	}
 }
@@ -531,10 +534,10 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 		}
 
 		if err := dlpResult.Err(); err != nil {
-			return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
+			return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult, injResult)
 		}
 		if injResult.Failed() {
-			return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult)
+			return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult, injResult)
 		}
 
 		// Address poisoning detection. Empty agentID means global allowlist only.
@@ -695,10 +698,10 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 	}
 
 	if err := dlpResult.Err(); err != nil {
-		return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
+		return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult, injResult)
 	}
 	if injResult.Failed() {
-		return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult)
+		return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult, injResult)
 	}
 
 	var dlpMatches []scanner.TextDLPMatch
@@ -823,10 +826,10 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	}
 
 	if err := dlpResult.Err(); err != nil {
-		return incompleteInputVerdict(recoveredID, "", err.Error(), dlpResult)
+		return incompleteInputVerdict(recoveredID, "", err.Error(), dlpResult, injResult)
 	}
 	if injResult.Failed() {
-		return incompleteInputVerdict(recoveredID, "", injResult.ScanError, dlpResult)
+		return incompleteInputVerdict(recoveredID, "", injResult.ScanError, dlpResult, injResult)
 	}
 
 	var dlpMatches []scanner.TextDLPMatch
