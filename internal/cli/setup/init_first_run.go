@@ -108,6 +108,9 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 // config, so it is offered only right after init wrote it.
 func initInspectCommand(result *initResult) string {
 	command := "pipelock init --inspect-https --force"
+	if result.Setup.signingKeyUnrecorded {
+		command += " --" + reuseSigningKeyFlag
+	}
 	if result.Setup.Preset != "" && result.Setup.Preset != config.ModeBalanced {
 		command += " --preset " + initCommandQuote(result.Setup.Preset, runtime.GOOS)
 	}
