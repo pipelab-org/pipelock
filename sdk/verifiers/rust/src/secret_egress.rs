@@ -1,7 +1,7 @@
 // Copyright 2026 Pipelock contributors
 // SPDX-License-Identifier: Apache-2.0
 
-//! Secret-egress decision v1 assertions. Successful validation
+//! Fixture-only secret-egress decision v1 assertions. Successful validation
 //! establishes shape, not policy eligibility, registry membership, producer
 //! coverage, persistence, or permission to release bytes. Receipt signatures
 //! authenticate these assertions separately; they do not prove their truth.
