@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/url"
 	"regexp"
+	"slices"
 	"sort"
 	"strings"
 	"time"
@@ -53,23 +54,6 @@ var blockEventTypes = map[string]bool{
 // as traffic nor lists them as security evidence.
 var timingEventTypes = map[string]bool{
 	"intercept_http": true,
-}
-
-// withoutTimingEvents returns events with timing records removed. It copies
-// only when a timing record is present, so the caller's slice is never changed.
-func withoutTimingEvents(events []Event) []Event {
-	for i := range events {
-		if timingEventTypes[events[i].Event] {
-			kept := make([]Event, 0, len(events)-1)
-			for j := range events {
-				if !timingEventTypes[events[j].Event] {
-					kept = append(kept, events[j])
-				}
-			}
-			return kept
-		}
-	}
-	return events
 }
 
 // Event types classified as allowed/informational traffic.
@@ -133,6 +117,15 @@ var ipPattern = regexp.MustCompile(`\b(?:\d{1,3}\.){3}\d{1,3}\b|` +
 
 // Aggregate processes parsed events into a Report.
 func Aggregate(events []Event, opts Options) *Report {
+	refs := make([]*Event, len(events))
+	for i := range events {
+		refs[i] = &events[i]
+	}
+	return aggregate(refs, opts)
+}
+
+// aggregate owns the pointer slice and treats the events as read-only.
+func aggregate(events []*Event, opts Options) *Report {
 	maxEvidence := opts.MaxEvidence
 	if maxEvidence <= 0 {
 		maxEvidence = defaultMaxEvidence
@@ -145,7 +138,7 @@ func Aggregate(events []Event, opts Options) *Report {
 
 	// Timing records describe requests that verdict events already count.
 	// Drop them once here so no summary, breakdown or evidence view sees them.
-	events = withoutTimingEvents(events)
+	events = slices.DeleteFunc(events, func(ev *Event) bool { return timingEventTypes[ev.Event] })
 
 	r := &Report{
 		Title:     title,
@@ -180,8 +173,7 @@ func Aggregate(events []Event, opts Options) *Report {
 	domainStats := make(map[string]*DomainStats)
 	catData := make(map[string]*categoryAccumulator)
 
-	for i := range events {
-		ev := &events[i]
+	for _, ev := range events {
 		r.Summary.TotalEvents++
 
 		// Track unique domains and per-domain stats.
@@ -224,14 +216,14 @@ func Aggregate(events []Event, opts Options) *Report {
 	// Build timeline.
 	r.Timeline = buildTimeline(events, r.TimeRange)
 
-	// Build evidence appendix.
-	r.Evidence = buildEvidence(events, maxEvidence, opts.Redact)
-
 	// v1.3.0+ breakdowns.
 	r.DLPBreakdown = buildDLPBreakdown(events)
 	r.TransportBreakdown = buildTransportBreakdown(events)
 	r.AgentBreakdown = buildAgentBreakdown(events, opts.Redact)
 	r.MITRETechniques = buildMITRETechniques(events)
+
+	// Run last so evidence selection can reuse the pointer slice.
+	r.Evidence = buildEvidence(events, maxEvidence, opts.Redact)
 
 	return r
 }
@@ -245,12 +237,11 @@ type categoryAccumulator struct {
 }
 
 // extractMetadata scans events for startup and config_reload to populate report metadata.
-func extractMetadata(events []Event, r *Report) {
+func extractMetadata(events []*Event, r *Report) {
 	seen := make(map[string]bool)
 	var hashes []string
 
-	for i := range events {
-		ev := &events[i]
+	for _, ev := range events {
 		switch ev.Event {
 		case eventStartup:
 			if ev.Version != "" {
@@ -596,7 +587,7 @@ func computeRisk(s Summary) RiskRating {
 }
 
 // buildTimeline creates time-bucketed histogram data.
-func buildTimeline(events []Event, tr TimeRange) []TimeBucket {
+func buildTimeline(events []*Event, tr TimeRange) []TimeBucket {
 	if len(events) == 0 {
 		return []TimeBucket{}
 	}
@@ -618,8 +609,7 @@ func buildTimeline(events []Event, tr TimeRange) []TimeBucket {
 
 	// Fill buckets. Skip administrative events (startup, shutdown, config_reload)
 	// that are not actual network traffic.
-	for i := range events {
-		ev := &events[i]
+	for _, ev := range events {
 		if ev.Event == eventStartup || ev.Event == eventShutdown || ev.Event == eventConfigReload {
 			continue
 		}
@@ -709,19 +699,31 @@ func isWarnEvent(ev *Event) bool {
 	return false
 }
 
-// buildEvidence collects events for the evidence appendix.
-func buildEvidence(events []Event, maxCount int, redact bool) []Event {
-	var evidence []Event
+// buildEvidence consumes the event order after all chronological views are built.
+func buildEvidence(events []*Event, maxCount int, redact bool) []Event {
+	candidates := slices.DeleteFunc(events, func(ev *Event) bool {
+		return allowedEventTypes[ev.Event] || ev.Event == eventStartup ||
+			ev.Event == eventShutdown || ev.Event == eventConfigReload
+	})
+	if len(candidates) == 0 {
+		return nil
+	}
 
-	for i := range events {
-		ev := &events[i]
-		// Include only security-relevant events (not pure allowed/info traffic).
-		if allowedEventTypes[ev.Event] || ev.Event == eventStartup ||
-			ev.Event == eventShutdown || ev.Event == eventConfigReload {
-			continue
+	// Aggregate callers may supply unsorted events. Preserve input order on ties.
+	sort.SliceStable(candidates, func(i, j int) bool {
+		si := severityOrder(eventSeverity(candidates[i]))
+		sj := severityOrder(eventSeverity(candidates[j]))
+		if si != sj {
+			return si > sj
 		}
+		return candidates[i].Time.Before(candidates[j].Time)
+	})
 
-		evCopy := *ev
+	evidence := make([]Event, min(maxCount, len(candidates)))
+	for i := range evidence {
+		evCopy := *candidates[i]
+		evCopy.Patterns = slices.Clone(evCopy.Patterns)
+		evCopy.BundleRules = slices.Clone(evCopy.BundleRules)
 		if redact {
 			evCopy.ClientIP = redactIP(evCopy.ClientIP)
 			if evCopy.URL != "" {
@@ -737,23 +739,8 @@ func buildEvidence(events []Event, maxCount int, redact bool) []Event {
 				evCopy.SNIHost = redactIP(evCopy.SNIHost)
 			}
 		}
-		evidence = append(evidence, evCopy)
+		evidence[i] = evCopy
 	}
-
-	// Sort by severity (critical first), then by time.
-	sort.SliceStable(evidence, func(i, j int) bool {
-		si := severityOrder(eventSeverity(&evidence[i]))
-		sj := severityOrder(eventSeverity(&evidence[j]))
-		if si != sj {
-			return si > sj
-		}
-		return evidence[i].Time.Before(evidence[j].Time)
-	})
-
-	if len(evidence) > maxCount {
-		evidence = evidence[:maxCount]
-	}
-
 	return evidence
 }
 
@@ -766,7 +753,7 @@ const (
 )
 
 // buildDLPBreakdown computes DLP hits by detection surface.
-func buildDLPBreakdown(events []Event) []DLPBreakdownEntry {
+func buildDLPBreakdown(events []*Event) []DLPBreakdownEntry {
 	type acc struct{ blocks, warns int }
 	surfaces := map[string]*acc{
 		surfaceURL:     {},
@@ -775,8 +762,7 @@ func buildDLPBreakdown(events []Event) []DLPBreakdownEntry {
 		surfaceMCPArgs: {},
 	}
 
-	for i := range events {
-		ev := &events[i]
+	for _, ev := range events {
 		var surface string
 		switch ev.Event {
 		case "blocked":
@@ -825,12 +811,11 @@ func buildDLPBreakdown(events []Event) []DLPBreakdownEntry {
 }
 
 // buildTransportBreakdown computes events by transport surface.
-func buildTransportBreakdown(events []Event) []TransportBreakdownEntry {
+func buildTransportBreakdown(events []*Event) []TransportBreakdownEntry {
 	type acc struct{ blocks, warns, allowed int }
 	transports := make(map[string]*acc)
 
-	for i := range events {
-		ev := &events[i]
+	for _, ev := range events {
 
 		// Determine transport from event type or transport field.
 		transport := "HTTP Fetch" // default
@@ -889,12 +874,11 @@ func buildTransportBreakdown(events []Event) []TransportBreakdownEntry {
 }
 
 // buildAgentBreakdown computes events per source IP.
-func buildAgentBreakdown(events []Event, redact bool) []AgentBreakdownEntry {
+func buildAgentBreakdown(events []*Event, redact bool) []AgentBreakdownEntry {
 	type acc struct{ blocks, warns, allowed int }
 	agents := make(map[string]*acc)
 
-	for i := range events {
-		ev := &events[i]
+	for _, ev := range events {
 		agent := ev.ClientIP
 		if redact && agent != "" {
 			agent = redactIP(agent)
@@ -951,7 +935,7 @@ func buildAgentBreakdown(events []Event, redact bool) []AgentBreakdownEntry {
 }
 
 // buildMITRETechniques aggregates MITRE ATT&CK technique counts.
-func buildMITRETechniques(events []Event) []MITRETechniqueEntry {
+func buildMITRETechniques(events []*Event) []MITRETechniqueEntry {
 	counts := make(map[string]int)
 	for i := range events {
 		if events[i].MITRETechnique != "" {

@@ -3042,7 +3042,7 @@ emit:
 | `otlp.headers` | `{}` | Custom HTTP headers (authentication, tenant routing) |
 | `otlp.timeout_seconds` | `10` | Per-request HTTP timeout |
 | `otlp.queue_size` | `256` | Async buffer size (overflow = drop) |
-| `otlp.gzip` | `false` | Compress request bodies with gzip |
+| `otlp.gzip` | `false` | Compress each request body separately. After the first compressed export, the sink keeps one gzip compressor in memory until it closes. |
 
 MCP proxy input DLP and injection blocks emit `blocked` events. Response scan
 blocks emit `blocked`; response strip and warn decisions emit `response_scan`.
