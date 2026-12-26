@@ -64,6 +64,76 @@ permissions:
   contents: read
 
 jobs:
+  changes:
+    name: Select non-Go verifier jobs
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      typescript: ${{ steps.filter.outputs.typescript }}
+      rust: ${{ steps.filter.outputs.rust }}
+      drift: ${{ steps.filter.outputs.drift }}
+    steps:
+      - name: Checkout pipelock
+        if: github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Classify changed paths
+        id: filter
+        run: |
+          set -euo pipefail
+          typescript=false
+          rust=false
+          drift=false
+          if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
+            typescript=true
+            rust=true
+            drift=true
+          else
+            read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
+            if [ "${#parents[@]}" -lt 3 ] || ! git cat-file -e "${parents[1]}^{commit}" 2>/dev/null; then
+              # Fail closed on unexpected non-merge PR checkouts.
+              typescript=true
+              rust=true
+              drift=true
+            else
+              base="${parents[1]}"
+              while IFS= read -r -d '' path; do
+                case "$path" in
+                  .github/workflows/verifiers.yaml)
+                    typescript=true
+                    rust=true
+                    drift=true
+                    ;;
+                  sdk/verifiers/ts/*)
+                    typescript=true
+                    drift=true
+                    ;;
+                  sdk/verifiers/rust/*)
+                    rust=true
+                    drift=true
+                    ;;
+                  sdk/verifiers/python/*)
+                    ;;
+                  sdk/verifiers/*|sdk/audit-packet/*|sdk/receipt-v3/*|sdk/conformance/*|internal/contract/testdata/*)
+                    typescript=true
+                    rust=true
+                    ;;
+                  release/verifier-installers.json|scripts/release-verifier-install-gate.sh|scripts/release-verifier-install-gate-lib.sh)
+                    drift=true
+                    ;;
+                esac
+              done < <(git diff --name-only --no-renames -z "$base" HEAD)
+            fi
+          fi
+          {
+            echo "typescript=$typescript"
+            echo "rust=$rust"
+            echo "drift=$drift"
+          } >> "$GITHUB_OUTPUT"
+
   wasm-parity:
     name: WASM verifier parity
     runs-on: ubuntu-latest
@@ -89,6 +159,8 @@ jobs:
 
   typescript:
     name: ${{ matrix.name }}
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -140,6 +212,8 @@ jobs:
 
   typescript-macos:
     name: TypeScript directory paths (macOS)
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript == 'true'
     runs-on: macos-latest
     timeout-minutes: 10
     defaults:
@@ -169,6 +243,8 @@ jobs:
 
   rust:
     name: Rust verifier
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -284,6 +360,17 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal
           rustup default 1.95.0
 
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -368,6 +455,17 @@ jobs:
           rustup toolchain install 1.95.0 --profile minimal
           rustup default 1.95.0
 
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
@@ -388,6 +486,8 @@ jobs:
           npm ci --offline --ignore-scripts --no-audit --no-fund --prefix "$RUNNER_TEMP/receipt-v3-npm"
 
       - name: Install Rust verifier
+        env:
+          CARGO_TARGET_DIR: ${{ github.workspace }}/sdk/verifiers/rust/target
         run: cargo install --locked --path sdk/verifiers/rust --root "$RUNNER_TEMP/receipt-v3-cargo"
 
       - name: Build and install Python verifier wheel
@@ -457,6 +557,17 @@ jobs:
         run: |
           rustup toolchain install 1.95.0 --profile minimal
           rustup default 1.95.0
+
+      - name: Cache cargo
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+            sdk/verifiers/rust/target
+          key: ${{ runner.os }}-cargo-${{ hashFiles('sdk/verifiers/rust/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
@@ -556,6 +667,8 @@ jobs:
   # value is checked to be a commit id.
   verifier-source-drift:
     name: Verifier source drift
+    needs: changes
+    if: github.event_name != 'pull_request' || needs.changes.outputs.drift == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
