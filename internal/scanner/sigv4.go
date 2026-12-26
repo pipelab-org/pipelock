@@ -329,10 +329,6 @@ func extractSigV4FieldsLiteralKeyed(rawQuery string) (map[string]string, bool) {
 	return out, true
 }
 
-// isAWSEndpointHost reports whether hostname terminates in one of the
-// known AWS-issued DNS suffixes. The match is case-insensitive and
-// requires a true suffix (not a substring), so attacker-controlled hosts
-// like example.com.evil.tld cannot impersonate an AWS endpoint.
 // sigV4EncryptedScheme reports whether the destination scheme protects the
 // forwarded Authorization header in transit. An empty, unknown, or cleartext
 // scheme is not evidence of protection and fails closed.
@@ -345,6 +341,13 @@ func sigV4EncryptedScheme(scheme string) bool {
 	}
 }
 
+// IsAWSEndpointHost reports whether hostname is one the SigV4 allowances accept.
+func IsAWSEndpointHost(hostname string) bool { return isAWSEndpointHost(hostname) }
+
+// isAWSEndpointHost reports whether hostname terminates in one of the
+// known AWS-issued DNS suffixes. The match is case-insensitive and
+// requires a true suffix (not a substring), so attacker-controlled hosts
+// like example.com.evil.tld cannot impersonate an AWS endpoint.
 func isAWSEndpointHost(hostname string) bool {
 	if hostname == "" {
 		return false

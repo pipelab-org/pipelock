@@ -447,7 +447,9 @@ func TestCleanScanMemo_ResultFieldsAreAccountedFor(t *testing.T) {
 		}
 		return names
 	}
-	if got, want := fields(TextDLPResult{}), []string{"Clean", "Matches", "InformationalMatches", "Incomplete"}; !slices.Equal(got, want) {
+	// SigV4Allowed is set only by the operator-route body scan, which doesn't use
+	// this memo, so a remembered field never carries it.
+	if got, want := fields(TextDLPResult{}), []string{"Clean", "Matches", "InformationalMatches", "SigV4Allowed", "Incomplete"}; !slices.Equal(got, want) {
 		t.Fatalf("TextDLPResult fields = %v, want %v: update ScanRequestFieldForDLP", got, want)
 	}
 	want := []string{

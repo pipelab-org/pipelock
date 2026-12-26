@@ -680,6 +680,20 @@ Use your own recorder directory and public key if they are somewhere else. It wo
 
 Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
 
+A finding you exempted is counted too. Read the columns to see whether the value was sent, changed or stopped: redaction can still rewrite it, and another check can still refuse the request. `--details` names the setting that exempted it:
+
+| Name in the report | Setting |
+|---|---|
+| `exemption.suppress.<rule>` | `suppress` |
+| `exemption.disabled.<rule>` | `request_body_scanning.disable_patterns` |
+| `exemption.exempt_domains.<rule>` | `exempt_domains` on a DLP pattern |
+| `exemption.sigv4_route` | `request_body_scanning.sigv4_credential_routes` |
+| `exemption.sigv4` | None. This is the built-in allowance for signed requests to AWS. |
+
+`<rule>` is the rule's name in lowercase, with spaces and most punctuation replaced by `_`, so `A/B` and `A B` both show as `a_b`. Long names are cut short.
+
+Several values under the same exemption in one request body or header set count once, as unchanged if any of them was sent as is. A value in a header Pipelock strips before sending isn't counted. A rule you delete from the config finds nothing, so it leaves no record.
+
 Read the status before the counts:
 
 | Status | JSON value | Meaning | Exit |
