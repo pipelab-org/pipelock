@@ -78,11 +78,13 @@ func TestPromptInjectionDetectionKeepsToolStructureAndDrift(t *testing.T) {
 }
 
 func TestPromptInjectionDetectionKeepsAcknowledgmentBinding(t *testing.T) {
-	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
+	for _, mode := range []string{"default", config.ActionBlock, config.ActionWarn, config.ActionAllow} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := config.Defaults()
 			enabled := mode != config.ActionAllow
-			cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
+			if mode != "default" {
+				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
+			}
 			if mode == config.ActionWarn {
 				cfg.PromptInjectionDetection.Action = mode
 			}
@@ -90,10 +92,17 @@ func TestPromptInjectionDetectionKeepsAcknowledgmentBinding(t *testing.T) {
 			t.Cleanup(sc.Close)
 			raw := ackTestTool(`{}`)
 			ack := ackForTool(t, raw)
-			ack.FamilyRevision++
+			// A current entry still lets its reviewed tool through.
 			toolCfg := ackScanConfig(ack)
 			toolCfg.Action = config.ActionBlock
 			result := ScanTools(toolsListLine(raw), sc, toolCfg)
+			if !result.Clean || result.CredentialAckRefused() {
+				t.Fatalf("a current entry refused its tool: %+v", result)
+			}
+			ack.FamilyRevision++
+			toolCfg = ackScanConfig(ack)
+			toolCfg.Action = config.ActionBlock
+			result = ScanTools(toolsListLine(raw), sc, toolCfg)
 			if result.Clean || len(result.Matches) == 0 || result.Matches[0].CredentialAck != CredentialAckRevisionChanged {
 				t.Fatalf("stale binding stopped enforcing: %+v", result)
 			}

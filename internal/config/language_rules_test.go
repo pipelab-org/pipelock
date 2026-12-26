@@ -4,7 +4,10 @@
 package config
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
+	"maps"
 	"slices"
 	"strings"
 	"testing"
@@ -89,6 +92,17 @@ func TestShippedLanguageRulesCoverBuiltInRules(t *testing.T) {
 		if !IsShippedLanguageRule(p) {
 			t.Errorf("%q isn't in shipped_language_rules.txt; add its digest %s", p.Name, languageRuleDigest(p.Name, p.Regex))
 		}
+	}
+}
+
+// The list is history: what releases through v3.9.0 shipped. Losing an entry
+// would turn a rule copied from an old preset back on.
+func TestShippedLanguageRuleListIsComplete(t *testing.T) {
+	const wantCount, wantSum = 84, "c59579b88d88875ff644edcc0de4439812a958bc6263a87ab24b1d284523ee1b"
+	digests := slices.Sorted(maps.Keys(shippedLanguageRules()))
+	sum := sha256.Sum256([]byte(strings.Join(digests, "\n") + "\n"))
+	if got := hex.EncodeToString(sum[:]); len(digests) != wantCount || got != wantSum {
+		t.Errorf("shipped_language_rules.txt has %d entries with sum %s, want %d with %s; entries are never removed", len(digests), got, wantCount, wantSum)
 	}
 }
 
