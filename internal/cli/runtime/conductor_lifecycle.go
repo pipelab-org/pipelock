@@ -220,9 +220,12 @@ func (s *Server) expireLicensedRuntime() {
 	}
 	if s.proxy != nil {
 		s.proxy.SetLicenseRevoked(s.proxy.CurrentConfig(), true)
-		s.shutdownAgentServers()
+		s.shutdownAgentServers("license_expired")
 	}
 	s.teardownConductor("expired")
+	if s.proxy != nil {
+		s.notifyListenerChange()
+	}
 	if s.opts.Stderr != nil {
 		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: license expired, licensed runtime surfaces stopped\n")
 	}

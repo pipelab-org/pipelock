@@ -32,6 +32,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/egresswriter"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/extract"
@@ -82,6 +83,7 @@ type wsRelay struct {
 	agent                  string
 	metricAgent            string
 	actorAuth              envelope.ActorAuth  // provenance of agent identity; gates CEE session-key namespacing
+	attribution            edition.Attribution // local audit snapshot for this relay
 	correlation            audit.CorrelationID // vetted emit.correlation_header tag from the upgrade request
 	clientIP               string
 	requestID              string
@@ -347,6 +349,8 @@ func (p *Proxy) recordWSRelayCompletion(stats wsRelayStats, revoked bool) {
 
 // handleWebSocket handles /ws WebSocket proxy requests.
 func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportWS)
+	defer activity.finish("")
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
@@ -378,10 +382,11 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	w = p.withAdaptiveRefusal(w, refusalOpts)
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	var v3AdmissionID string
 	var upstreamAdmitted bool
 	emitWebSocketReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if upstreamAdmitted {
 				opts.ActionID = ""
@@ -454,7 +459,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	log := p.logger.With("agent", agent).WithCorrelation(correlation)
+	attribution := AttributionFromContext(r.Context())
+	log := p.logger.With("agent", agent).WithCorrelation(correlation).WithAttribution(attribution)
 
 	// Extract and validate target URL. Uses the same extraction logic as /fetch
 	// to handle unencoded '&' in target URLs without silent truncation.
@@ -1400,6 +1406,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	p.metrics.IncrActiveWS()
+	activity.finish(config.ActionAllow)
 	log.LogWSOpen(targetURL, clientIP, requestID, agent)
 
 	scanTextFrames := cfg.WebSocketProxy.ScanTextFrames == nil || *cfg.WebSocketProxy.ScanTextFrames
@@ -1425,6 +1432,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 		agent:            agent,
 		metricAgent:      id.Profile,
 		actorAuth:        id.Auth,
+		attribution:      attribution,
 		correlation:      correlation,
 		clientIP:         clientIP,
 		requestID:        requestID,
@@ -2041,7 +2049,7 @@ func (r *wsRelay) run(ctx context.Context) wsRelayStats {
 // kept on the relay itself rather than read back off a request that may already
 // be done.
 func (r *wsRelay) auditProvenanceCtx() context.Context {
-	return withCorrelation(context.WithValue(context.Background(), ctxKeyAgentAuth, string(r.actorAuth)), r.correlation)
+	return withCorrelation(withAgentProvenance(context.Background(), r.actorAuth, r.attribution), r.correlation)
 }
 
 func (r *wsRelay) applyFrameRequestPolicy(log *audit.Logger, msg []byte) bool {
@@ -3255,7 +3263,7 @@ func (r *wsRelay) blockIdentityReload(direction string) bool {
 		return false
 	}
 	r.terminalOnce.Do(func() {
-		r.proxy.logger.LogWSBlocked(audit.WSBlockedEvent{Target: r.targetURL, Scanner: "identity_reload", Reason: stateIdentityReloadReason, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent, AgentAuth: string(r.actorAuth)})
+		r.proxy.logger.WithAttribution(r.attribution).LogWSBlocked(audit.WSBlockedEvent{Target: r.targetURL, Scanner: "identity_reload", Reason: stateIdentityReloadReason, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent, AgentAuth: string(r.actorAuth)})
 		_ = r.emitReceipt(wsFrameEffectBoundary(direction), receipt.EmitOpts{ActionID: receipt.NewActionID(), Verdict: config.ActionBlock, Layer: "identity_reload", Pattern: stateIdentityReloadReason, Transport: TransportWS, Method: "WS", Target: r.targetURL, RequestID: r.requestID, Agent: r.agent})
 		r.writeClientClose(ws.StatusPolicyViolation,
 			blockInfoFor(blockreason.AuthorityMismatch, "identity_reload").WithRequestID(r.requestID).CloseFramePayload())
@@ -3299,7 +3307,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 	// tail cannot see across the JSON envelope between the halves.
 	fieldTail := extract.NewFieldTailsWithLimit("", r.crossMessageFieldLimit())
 	fieldTail.UseBudget(tailBudget)
-	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation)
+	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation).WithAttribution(r.attribution)
 	redactionEnabled := r.redaction != nil && r.redaction.required
 
 	baseCtx, nextStreamEvent, releaseStream := scanner.WithStreamSharedDecodes(ctx)
@@ -3998,7 +4006,7 @@ func (r *wsRelay) enforceUpstreamTextPayload(ctx context.Context, log *audit.Log
 
 func (r *wsRelay) denySessionCapacity(direction string) {
 	r.terminalOnce.Do(func() {
-		r.proxy.logger.WithCorrelation(r.correlation).LogWSBlocked(audit.WSBlockedEvent{
+		r.proxy.logger.WithCorrelation(r.correlation).WithAttribution(r.attribution).LogWSBlocked(audit.WSBlockedEvent{
 			Target: r.targetURL, Direction: direction, Scanner: sessionCapacityLayer,
 			Reason: session.ErrCapacity.Error(), ClientIP: r.clientIP, RequestID: r.requestID,
 			Agent: r.agent, AgentAuth: string(r.actorAuth),
@@ -4077,7 +4085,7 @@ func (r *wsRelay) upstreamToClient(ctx context.Context, cancel context.CancelFun
 	}()
 	defer r.recoverRelayPanic(cancel, &blocked)
 	frag := &plwsutil.FragmentState{MaxBytes: r.maxMsg}
-	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation)
+	log := r.proxy.logger.With("agent", r.agent).WithCorrelation(r.correlation).WithAttribution(r.attribution)
 	crossMessage := newUpstreamCrossMessage(r.crossMessageFieldLimit())
 
 	baseCtx := ctx

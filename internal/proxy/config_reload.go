@@ -7,24 +7,60 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"time"
 )
 
 // ReloadOutcome describes a completed daemon transaction, not offline validity.
 // Source hashes identify input bytes; the canonical hash identifies only the
 // policy-semantic view. Neither asserts that every candidate setting is live.
 type ReloadOutcome struct {
-	InstanceID            string   `json:"instance_id"`
-	Generation            uint64   `json:"activation_generation"`
-	Trigger               string   `json:"trigger"`
-	CandidateSourceHash   string   `json:"candidate_source_hash,omitempty"`
-	AcceptedSourceHash    string   `json:"last_accepted_source_hash,omitempty"`
-	CanonicalPolicyHash   string   `json:"canonical_policy_hash"`
-	Verdict               string   `json:"verdict"`
-	Reason                string   `json:"reason,omitempty"`
-	PendingRestart        bool     `json:"pending_restart"`
-	RestartRequiredFields []string `json:"restart_required_fields"`
-	ReloadAvailable       bool     `json:"reload_available"`
-	WatcherState          string   `json:"watcher_state"`
+	InstanceID            string         `json:"instance_id"`
+	Generation            uint64         `json:"activation_generation"`
+	Trigger               string         `json:"trigger"`
+	CandidateSourceHash   string         `json:"candidate_source_hash,omitempty"`
+	AcceptedSourceHash    string         `json:"last_accepted_source_hash,omitempty"`
+	CanonicalPolicyHash   string         `json:"canonical_policy_hash"`
+	Verdict               string         `json:"verdict"`
+	Reason                string         `json:"reason,omitempty"`
+	PendingRestart        bool           `json:"pending_restart"`
+	RestartRequiredFields []string       `json:"restart_required_fields"`
+	ReloadAvailable       bool           `json:"reload_available"`
+	WatcherState          string         `json:"watcher_state"`
+	Runtime               *RuntimeStatus `json:"runtime,omitempty"`
+}
+
+// RuntimeStatus is a point-in-time observation on the authenticated status
+// endpoint only. The enclosing instance and generation identify the runtime.
+// A reload transaction or an older daemon may have no such observation.
+type RuntimeStatus struct {
+	ObservedAt             time.Time            `json:"observed_at"`
+	Mode                   string               `json:"mode"`
+	Enforce                bool                 `json:"enforce"`
+	ForwardProxyEnabled    bool                 `json:"forward_proxy_enabled"`
+	WebSocketProxyEnabled  bool                 `json:"websocket_proxy_enabled"`
+	TLSInterceptionEnabled bool                 `json:"tls_interception_enabled"`
+	KillSwitchActive       bool                 `json:"kill_switch_active"`
+	Listeners              []ListenerStatus     `json:"listeners"`
+	UnavailableProfiles    []UnavailableProfile `json:"unavailable_profiles,omitempty"`
+}
+
+// ListenerStatus separates a configured proxy address from the address last
+// bound in this run. A closed listener retains its address for diagnosis.
+type ListenerStatus struct {
+	Mode         string          `json:"mode,omitempty"`
+	Enforce      *bool           `json:"enforce,omitempty"`
+	Profile      string          `json:"profile,omitempty"`
+	Listen       string          `json:"listen"`
+	BoundAddress string          `json:"bound_address,omitempty"`
+	State        string          `json:"state"`
+	Reason       string          `json:"reason,omitempty"`
+	Activity     *ActivityStatus `json:"activity,omitempty"`
+}
+
+// UnavailableProfile includes profiles selected by source range alone.
+type UnavailableProfile struct {
+	Profile string `json:"profile"`
+	Reason  string `json:"reason"`
 }
 
 // Reload verdicts are shared by the daemon and its operator client.

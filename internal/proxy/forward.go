@@ -115,6 +115,8 @@ func normalizeConnectTarget(target string) (normalized, host, port, scanURL stri
 // hostname through the full scanner pipeline, establishes a TCP connection
 // via the SSRF-safe dialer, and relays data bidirectionally.
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportConnect)
+	defer activity.finish("")
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 
@@ -136,7 +138,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	w = p.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return refusalConnectHost(r.Host) }, transport: TransportConnect})
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	// Pre-generate a single ActionID for correlation between envelope and receipt.
 	actionID := receipt.NewActionID()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
@@ -150,6 +152,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
 	emitConnectReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			id := p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen)
 			blockreason.SetRecordedReceipt(w.Header(), id)
@@ -1017,6 +1020,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, handshakeErr == nil)
+	if handshakeErr == nil {
+		activity.finish(config.ActionAllow)
+	}
 	if shouldIntercept {
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
 	}
@@ -1054,7 +1060,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		p.metrics.RecordSNI(category, agentLabel)
 		if sniErr != nil {
-			p.logger.WithCorrelation(correlation).LogSNIMismatch(host, sniHost, clientIP, requestID, agent, category)
+			p.logger.WithCorrelation(correlation).WithAttribution(AttributionFromContext(r.Context())).
+				LogSNIMismatch(host, sniHost, clientIP, requestID, agent, category)
 			p.metrics.RecordTunnelBlocked(agentLabel)
 			outcomeStatus = strconv.Itoa(http.StatusOK)
 			outcomeBytes = 0
@@ -1130,6 +1137,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			Agent:              agent,
 			Profile:            id.Profile,
 			ActorAuth:          id.Auth,
+			attribution:        AttributionFromContext(r.Context()),
 			Correlation:        correlation,
 			IssuerRuntime:      issuerRuntime,
 			UpstreamRT:         p.tlsTransport,
@@ -1251,6 +1259,8 @@ func connectPostCEEAdaptiveState(snapshot ceeEntropySnapshot, fallback session.R
 // (e.g., GET http://example.com/path). Scans the URL, forwards the
 // request, and streams the raw response back to the client.
 func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportForward)
+	defer activity.finish("")
 	taintIngress := captureHTTPTaintIngress(r)
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.
@@ -1291,10 +1301,11 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	w = p.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return r.URL.Hostname() }, transport: TransportForward})
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	refusalBoundary := boundaryUpstreamSend
 	var upstreamAdmitted bool
 	emitForwardReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if upstreamAdmitted {
 				opts.ActionID = ""
@@ -3231,7 +3242,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	fwdRespSizeExempt := isResponseSizeExempt(fwdRespHost, cfg.ResponseScanning.SizeExemptDomains)
 
 	delivery := &forwardResponseDelivery{
-		p: p, w: w, r: r, resp: resp, cfg: cfg, sc: sc, actx: actx, start: start,
+		activity: activity,
+		p:        p, w: w, r: r, resp: resp, cfg: cfg, sc: sc, actx: actx, start: start,
 		id: id, budget: resolved.Budget,
 		actionID: actionID, requestID: requestID, agent: agent, agentLabel: agentLabel,
 		clientIP: clientIP, targetURL: targetURL, receiptShard: selectedReceiptShard, isA2A: isA2A,
@@ -3496,6 +3508,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							EffectiveAction:   config.ActionAllow,
 							Outcome:           captureOutcome(config.ActionAllow, true),
 						})
+						activity.finish(config.ActionAllow)
 						p.metrics.RecordAllowed(duration, agentLabel)
 						p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
@@ -4021,6 +4034,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				// The request was allowed and sent, whatever the client received.
 				duration := time.Since(start)
+				activity.finish(config.ActionAllow)
 				p.metrics.RecordAllowed(duration, agentLabel)
 				p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
 				if !p.v3ReceiptsEnabled() {
@@ -4042,6 +4056,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		duration := time.Since(start)
+		activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)

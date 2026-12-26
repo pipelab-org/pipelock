@@ -5,6 +5,7 @@ package edition
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -14,6 +15,44 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
+
+func TestUnsignedAttribution(t *testing.T) {
+	named := &ResolvedAgent{Name: "assigned"}
+	fallback := &ResolvedAgent{Name: ProfileDefault}
+	id := AgentIdentity{Name: "assigned", Profile: "assigned", Auth: envelope.ActorAuthMatched, SelectionMethod: SelectionHeader}
+	launch := LaunchAttribution("assigned", named)
+	for _, tt := range []struct {
+		name                   string
+		a                      Attribution
+		method, policy, caller string
+	}{
+		{"matched label", id.AttributionFor(fallback), "header", "fallback", "unverified"},
+		{"reverse label", id.ReverseAttribution(), "header", "reverse", "unverified"},
+		{"named launch", launch, "launch", "named_profile", "unreported"},
+		{"implicit launch", LaunchAttribution("", fallback), "fallback", "fallback", "unreported"},
+		{"explicit default", LaunchAttribution(ProfileDefault, fallback), "launch", "fallback", "unreported"},
+		{"verified child request", launch.WithChildProxyCredential(), "launch", "named_profile", "child_proxy_credential"},
+		{"launch unchanged", launch, "launch", "named_profile", "unreported"},
+		{"old resolver", AgentIdentity{Auth: envelope.ActorAuthBound}.AttributionFor(named), "unreported", "unreported", "unreported"},
+		{"unknown method", AgentIdentity{SelectionMethod: "unknown-label"}.ReverseAttribution(), "unreported", "unreported", "unreported"},
+		{"missing policy", id.AttributionFor(nil), "unreported", "unreported", "unreported"},
+		{"missing launch", LaunchAttribution("", nil).WithChildProxyCredential(), "unreported", "unreported", "unreported"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			method, policy, caller := tt.a.Fields()
+			if method != tt.method || policy != tt.policy || caller != tt.caller {
+				t.Fatalf("attribution = %q / %q / %q", method, policy, caller)
+			}
+		})
+	}
+	data, err := json.Marshal(id)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(data) != `{"Name":"assigned","Profile":"assigned","Auth":"matched"}` {
+		t.Fatalf("diagnostic changed the identity wire format: %s", data)
+	}
+}
 
 func testConfig() *config.Config {
 	cfg := config.Defaults()
@@ -539,6 +578,7 @@ func TestResolveAgentIdentity_ActorAuth(t *testing.T) {
 		name     string
 		setup    func(r *http.Request) *http.Request
 		wantAuth envelope.ActorAuth
+		method   string
 	}{
 		{
 			name: "context override is bound",
@@ -546,6 +586,7 @@ func TestResolveAgentIdentity_ActorAuth(t *testing.T) {
 				return r.WithContext(WithAgentOverride(r.Context(), "claude-code"))
 			},
 			wantAuth: envelope.ActorAuthBound,
+			method:   "listener",
 		},
 		{
 			name: "known profile from header is matched",
@@ -554,6 +595,7 @@ func TestResolveAgentIdentity_ActorAuth(t *testing.T) {
 				return r
 			},
 			wantAuth: envelope.ActorAuthMatched,
+			method:   "header",
 		},
 		{
 			name: "unknown name from header is self-declared",
@@ -562,6 +604,7 @@ func TestResolveAgentIdentity_ActorAuth(t *testing.T) {
 				return r
 			},
 			wantAuth: envelope.ActorAuthSelfDeclared,
+			method:   "header",
 		},
 		{
 			name: "no header is self-declared",
@@ -569,6 +612,7 @@ func TestResolveAgentIdentity_ActorAuth(t *testing.T) {
 				return r
 			},
 			wantAuth: envelope.ActorAuthSelfDeclared,
+			method:   "fallback",
 		},
 	}
 
@@ -580,6 +624,9 @@ func TestResolveAgentIdentity_ActorAuth(t *testing.T) {
 			id := ResolveAgentIdentity(r, knownProfiles, "", false)
 			if id.Auth != tt.wantAuth {
 				t.Errorf("Auth = %q, want %q", id.Auth, tt.wantAuth)
+			}
+			if id.SelectionMethod != tt.method {
+				t.Errorf("SelectionMethod = %q, want %q", id.SelectionMethod, tt.method)
 			}
 		})
 	}
@@ -656,6 +703,13 @@ func TestResolveAgentIdentity_DefaultIdentity(t *testing.T) {
 			defaultIdentity: testAgentDeployment,
 			wantName:        testAgentDeploymentSafe,
 			wantProfile:     ProfileDefault,
+		},
+		{
+			name:            "named default identity selects its profile before query",
+			defaultIdentity: testAgentA,
+			query:           "caller-label",
+			wantName:        testAgentA,
+			wantProfile:     testAgentA,
 		},
 		{
 			name:            "header overrides default identity",

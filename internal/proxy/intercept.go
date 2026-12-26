@@ -29,6 +29,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractruntime "github.com/luckyPipewrench/pipelock/internal/contract/runtime"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
@@ -102,11 +103,12 @@ type InterceptContext struct {
 	Logger          *audit.Logger
 	Metrics         *metrics.Metrics
 
-	ClientIP  string
-	RequestID string
-	Agent     string
-	Profile   string
-	ActorAuth envelope.ActorAuth
+	ClientIP    string
+	RequestID   string
+	Agent       string
+	Profile     string
+	ActorAuth   envelope.ActorAuth
+	attribution edition.Attribution
 	// Correlation is the vetted emit.correlation_header tag from the CONNECT
 	// request. Tunnel-level events carry it; each inner request uses its own
 	// header value when present and falls back to this one otherwise.
@@ -124,6 +126,7 @@ type InterceptContext struct {
 	// receiptShard is selected once for each decrypted inner HTTP request.
 	receiptShard     receipt.EmitOpts
 	receiptHeader    http.Header
+	activity         *handlerDecision
 	upstreamAdmitted bool
 	tunnelAdmission  receipt.EmitOpts
 	EnvelopeEmitter  *envelope.Emitter
@@ -226,6 +229,7 @@ func interceptEmitResponseReceipt(ic *InterceptContext, opts receipt.EmitOpts) e
 }
 
 func interceptEmitBoundaryReceipt(ic *InterceptContext, opts receipt.EmitOpts, boundary string) error {
+	ic.activity.observeRefusal(opts.Verdict)
 	opts = withInterceptTaint(ic, opts)
 	if ic.Proxy == nil {
 		if ic.Config != nil && ic.Config.FlightRecorder.RequireReceipts {
@@ -714,6 +718,8 @@ func newInterceptHandler(
 		defer exposureHolds.finish()
 		requestContext := *ic
 		ic := &requestContext
+		ic.activity = beginDecision(r.Context(), transportInterceptReceipt)
+		defer ic.activity.finish("")
 		ic.taintConfigCache = taintCache
 		ic.taintIngress = taintIngress
 		ic.receiptHeader = w.Header()
@@ -2516,6 +2522,9 @@ func newInterceptHandler(
 		// Outcomes run on the inner HTTP writer, before any stream abort.
 		// Release buffered bytes before synchronous required receipt storage.
 		emitOutcome := func(opts receipt.EmitOpts, verdict string, status int, transferred int64, reason string) {
+			// Streaming responses can leave through this path without reaching
+			// the buffered response counters. Only use the explicit verdict.
+			ic.activity.finish(verdict)
 			var flushErr error
 			if ic.legacyReceiptsRequired() {
 				flushErr = flushResponseBeforeOutcome(w, r, ic.Config)
@@ -3081,6 +3090,7 @@ func newInterceptHandler(
 					Outcome:           captureOutcome(config.ActionAllow, true),
 				})
 			}
+			ic.activity.finish(config.ActionAllow)
 			ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 			emitOutcome(allowReceipt, config.ActionAllow, resp.StatusCode, written, exemptCloseReason)
 			return
@@ -3255,6 +3265,7 @@ func newInterceptHandler(
 							Outcome:           captureOutcome(config.ActionAllow, true),
 						})
 					}
+					ic.activity.finish(config.ActionAllow)
 					ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 					emitOutcome(passthroughOutcome, config.ActionAllow, resp.StatusCode, written, streamCloseReason(copyErr, written, 0, "unscannable_passthrough"))
 					return
@@ -3772,6 +3783,7 @@ func newInterceptHandler(
 		// Count intercepted request in stats so /stats reflects CONNECT traffic.
 		// Use agentAnonymous (bounded cardinality) since intercept handler
 		// doesn't resolve agent profiles - avoids Prometheus label explosion.
+		ic.activity.finish(config.ActionAllow)
 		ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 		if !requiredIntentEmitted && interceptEmitReceiptOrBlock(ic, w, actx, allowReceipt) {
 			return
@@ -3891,7 +3903,7 @@ func (l *singleConnListener) Addr() net.Addr {
 // actorAuthContext returns a context carrying this interception's agent-label
 // provenance grade, so audit contexts built here report it instead of unknown.
 func (ic *InterceptContext) actorAuthContext() context.Context {
-	return withCorrelation(withActorAuth(context.Background(), ic.ActorAuth), ic.Correlation)
+	return withCorrelation(withAgentProvenance(context.Background(), ic.ActorAuth, ic.attribution), ic.Correlation)
 }
 
 // baseContext returns the http.Server BaseContext hook for the tunnel's inner
@@ -3912,13 +3924,12 @@ func (ic *InterceptContext) baseContext() func(net.Listener) context.Context {
 func (ic *InterceptContext) tunnelBaseContext(tunnel context.Context) func(net.Listener) context.Context {
 	base := ic.baseContext()
 	return func(ln net.Listener) context.Context {
-		return context.WithValue(base(ln), ctxKeyInterceptTunnel, tunnel)
+		ctx := context.WithValue(base(ln), ctxKeyInterceptTunnel, tunnel)
+		if a, ok := tunnel.Value(listenerActivityKey{}).(*ListenerActivity); ok {
+			return a.WithContext(ctx)
+		}
+		return ctx
 	}
-}
-
-// withActorAuth attaches an agent-label provenance grade to a context.
-func withActorAuth(parent context.Context, auth envelope.ActorAuth) context.Context {
-	return context.WithValue(parent, ctxKeyAgentAuth, string(auth))
 }
 
 // interceptTimingWriter records the status and body bytes an intercepted

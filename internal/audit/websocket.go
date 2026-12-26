@@ -15,7 +15,7 @@ func (l *Logger) LogWSOpen(target, clientIP, requestID, agent string) {
 	if !l.includeAllowed {
 		return
 	}
-	e := newLogEntry(l.zl.Info(), EventWSOpen).
+	e := newLogEntry(localAttribution(l.zl.Info(), l.attribution), EventWSOpen).
 		str("target", dropURLContentSegments(target, false)).
 		str("client_ip", clientIP).
 		str("request_id", requestID).
@@ -49,7 +49,7 @@ func (l *Logger) LogWSClose(ev WSCloseEvent) {
 	if !l.includeAllowed {
 		return
 	}
-	e := newLogEntry(l.zl.Info(), EventWSClose).
+	e := newLogEntry(localAttribution(l.zl.Info(), l.attribution), EventWSClose).
 		str("target", dropURLContentSegments(ev.Target, false)).
 		str("client_ip", ev.ClientIP).
 		str("request_id", ev.RequestID).
@@ -94,7 +94,7 @@ func (l *Logger) LogWSBlocked(ev WSBlockedEvent) {
 	reason, clientIP, requestID := ev.Reason, ev.ClientIP, ev.RequestID
 	technique := TechniqueForScanner(scannerName)
 
-	e := newLogEntry(l.zl.Warn(), EventWSBlocked).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventWSBlocked).
 		str("target", dropURLContentSegments(target, false)).
 		str("direction", direction).
 		str("scanner", scannerName).
@@ -148,7 +148,7 @@ func (l *Logger) LogWSScan(ev WSScanEvent) {
 	ctx := LogContext{target: ev.Target}
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, scanner)
 
-	e := newLogEntry(l.zl.Warn(), EventWSScan).
+	e := newLogEntry(localAttribution(l.zl.Warn(), l.attribution), EventWSScan).
 		optStr("url", loggedURL).
 		optStr("target", loggedTarget).
 		optStr("resource", loggedResource).

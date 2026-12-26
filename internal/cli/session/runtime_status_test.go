@@ -1,0 +1,121 @@
+// Copyright 2026 Pipelock contributors
+// SPDX-License-Identifier: Apache-2.0
+
+package session
+
+import (
+	"bytes"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+)
+
+func TestReloadStatusListenerReport(t *testing.T) {
+	const current = `{"observed_at":"2026-12-01T00:00:00Z","mode":"balanced","enforce":true,"forward_proxy_enabled":false,"websocket_proxy_enabled":false,"tls_interception_enabled":false,"kill_switch_active":false,
+	"listeners":[{"listen":"127.0.0.1:8000","bound_address":"127.0.0.1:8000","state":"accepting"},{"profile":"reader","listen":"127.0.0.1:8001","state":"omitted","reason":"license_unavailable"}],
+	"unavailable_profiles":[{"profile":"source","reason":"build_unsupported"}],"future_field":true}`
+	const window = `"activity":{"since":"2026-11-30T23:00:00Z","through":"2026-12-01T00:00:00Z","requests":{"allowed":0,"blocked":1,"unknown":0,"pending":0},"tunnels":{"allowed":0,"blocked":0,"unknown":0,"pending":0},"websockets":{"allowed":0,"blocked":0,"unknown":0,"pending":0},"last_decision":{"at":"2026-11-30T23:59:00Z","transport":"fetch","verdict":"block"}}`
+	active := strings.Replace(current, `"state":"accepting"`, `"state":"accepting",`+window, 1)
+	named := strings.Replace(current, `"state":"omitted","reason":"license_unavailable"`, `"state":"accepting","bound_address":"[::1]:8001","mode":"strict","enforce":false`, 1)
+	noDecision := strings.Replace(active, `,"last_decision":{"at":"2026-11-30T23:59:00Z","transport":"fetch","verdict":"block"}`, "", 1)
+	idle := strings.Replace(noDecision, `"blocked":1,"unknown":0,"pending":0`, `"blocked":0,"unknown":1,"pending":2`, 1)
+	tunnel := strings.NewReplacer(`"tunnels":{"allowed":0`, `"tunnels":{"allowed":1`, `"fetch"`, `"connect"`, `"block"`, `"allow"`).Replace(active)
+	ws := strings.NewReplacer(`"websockets":{"allowed":0,"blocked":0`, `"websockets":{"allowed":0,"blocked":1`, `"fetch"`, `"websocket"`).Replace(active)
+	for _, tc := range []struct {
+		name, payload string
+		want          []string
+		fail          bool
+	}{
+		{"current", current, []string{"mode=balanced", "enforce=true", "forwarding=false", "127.0.0.1:8000", "accepting", "reader", "omitted", "license_unavailable", "source", "build_unsupported"}, false},
+		{"effective profile", named, []string{"profile reader", "bound_address=[::1]:8001", "mode=strict  enforce=false"}, false},
+		{"decision", active, []string{"HTTP requests", "blocked=1", "last decision", "fetch", "block"}, false},
+		{"open tunnel", tunnel, []string{"CONNECT  allowed=1", "connect  allow"}, false},
+		{"websocket", ws, []string{"WebSocket opens  allowed=0  blocked=1", "websocket  block"}, false},
+		{"no decision yet", idle, []string{"allowed=0  blocked=0  pending=2  unknown=1"}, false},
+		{"missing decision", noDecision, nil, true},
+		{"unknown transport", strings.Replace(active, `"fetch"`, `"unknown"`, 1), nil, true},
+		{"transport has no decisions", strings.Replace(active, `"fetch"`, `"connect"`, 1), nil, true},
+		{"incomplete counts", strings.Replace(active, `"blocked":1,`, "", 1), nil, true},
+		{"contradictory counts", strings.Replace(active, `"blocked":1`, `"blocked":0`, 1), nil, true},
+		{"before start", strings.Replace(active, "23:59:00", "22:59:00", 1), nil, true},
+		{"after sample", strings.Replace(active, "11-30T23:59:00", "12-01T00:00:01", 1), nil, true},
+		{"window past observation", strings.Replace(active, `"through":"2026-12-01T00:00:00Z"`, `"through":"2026-12-01T00:00:01Z"`, 1), nil, true},
+		{"blank address", strings.Replace(current, `"listen":"127.0.0.1:8000"`, `"listen":""`, 1), nil, true},
+		{"omitted but bound", strings.Replace(current, `"state":"omitted"`, `"state":"omitted","bound_address":"127.0.0.1:8001"`, 1), nil, true},
+		{"mode without enforce", strings.Replace(named, `,"enforce":false`, "", 1), nil, true},
+		{"unavailable without cause", strings.Replace(current, "build_unsupported", "", 1), nil, true},
+		{"unknown state", strings.Replace(current, "accepting", "future_state", 1), nil, true},
+		{"unknown mode", strings.Replace(current, "balanced", "unknown", 1), nil, true},
+		{"profile mode", strings.Replace(current, `"state":"accepting"`, `"state":"accepting","profile":"writer","mode":"strict","enforce":false`, 1), nil, true},
+		{"older daemon", "", []string{"runtime observations unavailable"}, false},
+		{"missing flag", strings.Replace(current, `"enforce":true,`, "", 1), nil, true},
+		{"null flag", strings.Replace(current, `"enforce":true`, `"enforce":null`, 1), nil, true},
+		{"missing address", strings.Replace(current, `"bound_address":"127.0.0.1:8000",`, "", 1), nil, true},
+		{"missing time", strings.Replace(current, `"observed_at":"2026-12-01T00:00:00Z",`, "", 1), nil, true},
+		{"conflict", strings.Replace(current, `"enforce":true`, `"enforce":true,"Enforce":false`, 1), nil, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, err := json.Marshal(validReloadTestOutcome())
+			if err != nil {
+				t.Fatal(err)
+			}
+			body := string(base)
+			if tc.payload != "" {
+				body = strings.TrimSuffix(body, "}") + `,"runtime":` + tc.payload + "}"
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodGet || r.URL.Path != "/api/v1/config/status" || r.Header.Get("Authorization") != "Bearer "+testToken {
+					t.Error("expected authenticated status request")
+				}
+				_, _ = fmt.Fprint(w, body)
+			}))
+			t.Cleanup(srv.Close)
+			cmd := ReloadCmd()
+			var buf bytes.Buffer
+			cmd.SetOut(&buf)
+			cmd.SetErr(&buf)
+			cmd.SetArgs([]string{"--status", "--api-url", srv.URL, "--api-token", testToken})
+			err = cmd.Execute()
+			if (err != nil) != tc.fail {
+				t.Fatalf("error=%v output=%s", err, buf.String())
+			}
+			for _, part := range tc.want {
+				if !strings.Contains(buf.String(), part) {
+					t.Errorf("expected %q in %s", part, buf.String())
+				}
+			}
+		})
+	}
+}
+
+func TestReloadStatusExpectedInstance(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/config/status" || strings.Contains(r.RequestURI, "process") {
+			t.Error("expected ordinary read-only status")
+		}
+		_ = json.NewEncoder(w).Encode(validReloadTestOutcome())
+	}))
+	t.Cleanup(srv.Close)
+	for _, tc := range []struct {
+		args []string
+		ok   bool
+	}{
+		{[]string{"--status", "--expect-instance", "process", "--json"}, true},
+		{[]string{"--status", "--expect-instance", "previous", "--json"}, false},
+		{[]string{"--status", "--expect-instance="}, false},
+		{[]string{"--expect-instance", "process"}, false},
+	} {
+		cmd := ReloadCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetErr(&buf)
+		cmd.SetArgs(append([]string{"--api-url", srv.URL, "--api-token", testToken}, tc.args...))
+		err := cmd.Execute()
+		if (err == nil) != tc.ok || strings.Contains(buf.String(), "canonical_policy_hash") != tc.ok {
+			t.Errorf("args %v: %v, %s", tc.args, err, buf.String())
+		}
+	}
+}

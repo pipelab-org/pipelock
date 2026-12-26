@@ -973,7 +973,10 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	// otherwise attaches the grade much further down, so the one event that
 	// reports a suspicious identity was reporting unknown provenance even for a
 	// bound agent.
-	r = r.WithContext(withCorrelation(context.WithValue(r.Context(), ctxKeyAgentAuth, agentAuth), correlation))
+	// The resolver supplies attribution here. The reverse route applies its
+	// own configuration even if that resolver recognized a named profile.
+	provenance := withAgentProvenance(r.Context(), resolvedIdentity.Auth, resolvedIdentity.ReverseAttribution())
+	r = r.WithContext(withCorrelation(provenance, correlation))
 	targetURL := reverseTargetURL(rp.upstream, r)
 	if unsupportedInspectionRange(r) {
 		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), "browser_cache", unsupportedRangeMessage)
@@ -1019,10 +1022,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 	ctx = context.WithValue(ctx, ctxKeyClientIP, clientIP)
 	ctx = context.WithValue(ctx, ctxKeyRequestID, requestID)
 	ctx = context.WithValue(ctx, ctxKeyAgent, agent)
-	// Re-stated here because ctx is rebuilt from a fresh DLP-warn context above,
-	// which drops the value attached to the request earlier.
-	ctx = context.WithValue(ctx, ctxKeyAgentAuth, agentAuth)
-	ctx = withCorrelation(ctx, correlation)
+	// WithDLPWarnContext derives from r.Context(), preserving provenance
+	// and correlation for the response path.
 	ctx = context.WithValue(ctx, ctxKeyReverseEnvelopeCfg, cfg)
 	ctx = context.WithValue(ctx, ctxKeyReverseScanner, sc)
 	responseReceiptState := &reverseResponseReceiptState{client: w, header: w.Header()}

@@ -580,19 +580,48 @@ type httpAuditEvent struct {
 // request context where one exists; pass context.Background() only where none
 // genuinely does, which yields the fail-closed unknown grade explicitly.
 func newHTTPAuditContext(reqCtx context.Context, logger *audit.Logger, ev httpAuditEvent) audit.LogContext {
-	grade := agentAuthFromContext(reqCtx)
 	ctx, err := audit.NewHTTPLogContext(ev.Method, ev.TargetURL, ev.ClientIP, ev.RequestID, ev.Agent)
 	if err != nil {
 		// Build the fallback once and grade it before logging. Logging an
 		// ungraded fallback and returning a graded one would make the error
 		// event itself the only record claiming unknown provenance.
-		fallback := audit.NewMethodLogContext(ev.Method).WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+		fallback := withRequestAuditFields(reqCtx, audit.NewMethodLogContext(ev.Method))
 		if logger != nil {
 			logger.LogError(fallback, err)
 		}
 		return fallback
 	}
-	return ctx.WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+	return withRequestAuditFields(reqCtx, ctx)
+}
+
+type attributionKey struct{}
+
+// withResolvedAgent records the resolver result once, before any transport
+// can lose the distinction between a label and the policy it runs under.
+func withResolvedAgent(ctx context.Context, id edition.AgentIdentity, resolved *edition.ResolvedAgent) context.Context {
+	a := id.AttributionFor(resolved)
+	if verified, _ := ctx.Value(verifiedChildCredentialKey{}).(bool); verified {
+		a = a.WithChildProxyCredential()
+	}
+	return withAgentProvenance(ctx, id.Auth, a)
+}
+
+func withAgentProvenance(ctx context.Context, auth envelope.ActorAuth, a edition.Attribution) context.Context {
+	ctx = context.WithValue(ctx, ctxKeyAgentAuth, string(auth))
+	return context.WithValue(ctx, attributionKey{}, a)
+}
+
+// AttributionFromContext returns the unsigned routing snapshot for local
+// audit hooks. A context without a resolved request carries no attribution.
+func AttributionFromContext(ctx context.Context) edition.Attribution {
+	a, _ := ctx.Value(attributionKey{}).(edition.Attribution)
+	return a
+}
+
+func withRequestAuditFields(reqCtx context.Context, ctx audit.LogContext) audit.LogContext {
+	return ctx.WithActorAuth(agentAuthFromContext(reqCtx)).
+		WithAttribution(AttributionFromContext(reqCtx)).
+		WithCorrelation(correlationFromContext(reqCtx))
 }
 
 // agentAuthFromContext returns the provenance grade recorded alongside the
@@ -611,16 +640,15 @@ func agentAuthFromContext(ctx context.Context) string {
 // grade has to ride the context or every CONNECT event silently reports
 // unknown provenance.
 func newConnectAuditContext(reqCtx context.Context, logger *audit.Logger, target, clientIP, requestID, agent string) audit.LogContext {
-	grade := agentAuthFromContext(reqCtx)
 	ctx, err := audit.NewConnectLogContext(target, clientIP, requestID, agent)
 	if err != nil {
-		fallback := audit.NewMethodLogContext(http.MethodConnect).WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+		fallback := withRequestAuditFields(reqCtx, audit.NewMethodLogContext(http.MethodConnect))
 		if logger != nil {
 			logger.LogError(fallback, err)
 		}
 		return fallback
 	}
-	return ctx.WithActorAuth(grade).WithCorrelation(correlationFromContext(reqCtx))
+	return withRequestAuditFields(reqCtx, ctx)
 }
 
 const defaultVersion = "0.0.0-dev.unknown"
@@ -1123,7 +1151,8 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 			clientIP, _ := req.Context().Value(ctxKeyClientIP).(string)
 			requestID, _ := req.Context().Value(ctxKeyRequestID).(string)
 			agentName, _ := req.Context().Value(ctxKeyAgent).(string)
-			logger.WithCorrelation(correlationFromContext(req.Context())).LogRedirect(originalURL, redirectURL, clientIP, requestID, agentName, len(via))
+			logger.WithCorrelation(correlationFromContext(req.Context())).WithAttribution(AttributionFromContext(req.Context())).
+				LogRedirect(originalURL, redirectURL, clientIP, requestID, agentName, len(via))
 			// Scan redirect URL with the per-agent scanner when available.
 			// Handlers attach the resolved agent config/scanner to the
 			// request context so redirect enforcement matches the agent
@@ -5529,6 +5558,7 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 		// Kill switch: deny all requests when active (except exempt endpoints/IPs).
 		if p.ks != nil {
 			if d := p.forwardKillSwitchDecision(r); d.Active {
+				recordFrontDoorBlock(r)
 				clientIP, requestID := requestMeta(r)
 				p.logger.LogKillSwitchDeny(schemeHTTP, r.URL.Path, d.Source, d.Message, clientIP, requestID)
 				p.metrics.RecordKillSwitchDenial(schemeHTTP, r.URL.Path)
@@ -5564,6 +5594,7 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 
 		if r.Method == http.MethodConnect {
 			if !p.cfgPtr.Load().ForwardProxy.Enabled {
+				recordFrontDoorBlock(r)
 				http.Error(w, "CONNECT not supported", http.StatusMethodNotAllowed)
 				return
 			}
@@ -5576,6 +5607,7 @@ func (p *Proxy) buildHandler(mux http.Handler) http.Handler {
 				return
 			}
 			if !p.cfgPtr.Load().ForwardProxy.Enabled {
+				recordFrontDoorBlock(r)
 				http.Error(w, "forward proxy not enabled", http.StatusMethodNotAllowed)
 				return
 			}
@@ -5805,6 +5837,8 @@ func serveUntilShutdown(ctx context.Context, serve func() error, shutdown func()
 
 // handleFetch processes URL fetch requests.
 func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportFetch)
+	defer activity.finish("")
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.
 	exposureHolds := &responseExposureHolds{}
@@ -5846,10 +5880,11 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// Carry the provenance grade on the request from the moment identity is
 	// resolved. Every audit context below derives from r.Context(), so setting
 	// it only at fetch time would report "unknown" for each event on the way.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	refusalBoundary := boundaryUpstreamSend
 	var fetchAttempted bool
 	emitFetchReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if fetchAttempted {
 				opts.ActionID = ""
@@ -7577,6 +7612,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	_ = resolved.Budget.RecordBytes(int64(len(body)))
 
 	duration := time.Since(start)
+	activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	// fetchAllowReceipt was built (and, under require_receipts, already
 	// emitted before egress) above. Emit it here only in the best-effort

@@ -44,15 +44,16 @@ import (
 // read them after delivery returns, including when delivery panics, so
 // delivery writes through the pointers rather than returning values.
 type forwardResponseDelivery struct {
-	p     *Proxy
-	w     http.ResponseWriter
-	r     *http.Request
-	resp  *http.Response
-	cfg   *config.Config
-	sc    *scanner.Scanner
-	actx  audit.LogContext
-	start time.Time
-	id    edition.AgentIdentity
+	activity *handlerDecision
+	p        *Proxy
+	w        http.ResponseWriter
+	r        *http.Request
+	resp     *http.Response
+	cfg      *config.Config
+	sc       *scanner.Scanner
+	actx     audit.LogContext
+	start    time.Time
+	id       edition.AgentIdentity
 	// budget is the agent's byte budget; delivery records streamed bytes.
 	budget edition.BudgetChecker
 
@@ -263,6 +264,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		}
 	} else {
 		duration := time.Since(start)
+		d.activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		p.logger.LogForwardHTTP(actx, resp.StatusCode, 0, duration)
@@ -322,6 +324,7 @@ func (d *forwardResponseDelivery) deliverExempt() {
 	sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 	_ = resolvedBudget.RecordBytes(written)
 	duration := time.Since(start)
+	d.activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	// Record the allow verdict on the capture surface so exempt downloads
 	// stay visible to policy replay. No scan ran, so findings are empty.
@@ -391,6 +394,7 @@ func (d *forwardResponseDelivery) deliverStream() {
 	}
 
 	duration := time.Since(start)
+	d.activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	emitForwardAllowReceipt()
 	p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
