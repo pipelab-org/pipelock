@@ -166,7 +166,7 @@ commands.on('data', chunk => {{
       send({{id, result: {{}}}});
     }} else if (method === 'Runtime.evaluate' && params?.expression === 'document.visibilityState') {{
       visChecks += 1;
-      const value = (activated && broughtToFront && visChecks >= 3) ? 'visible' : 'hidden';
+      const value = (activated && broughtToFront && visChecks >= 3 && !fs.existsSync(tracePath)) ? 'visible' : 'hidden';
       send({{id, result: {{result: {{value}}}}}});
     }} else if (method === 'Page.navigate') {{
       fs.writeFileSync(tracePath, JSON.stringify({{seen, visChecks, activated, broughtToFront}}));
@@ -195,6 +195,15 @@ commands.on('data', chunk => {{
             self.assertGreaterEqual(observed["visChecks"], 3)
             self.assertLess(observed["seen"].index("Target.activateTarget"), observed["seen"].index("Page.navigate"))
             self.assertLess(observed["seen"].index("Page.bringToFront"), observed["seen"].index("Page.navigate"))
+
+            # Leave the trace in place so the next target stays hidden throughout.
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=15)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            report = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(report["failure"], "tab did not become visible after 5000ms")
+            self.assertEqual(report["assertions"], "fail")
+            self.assertEqual(json.loads(trace.read_text(encoding="utf-8")), observed)
 
     def _start_stub_proxy(self, canary):
         class StubProxy(BaseHTTPRequestHandler):
@@ -278,7 +287,7 @@ commands.on('data', chunk => {
       } else if (expr.includes('has_focus')) {
         send({id, result: {result: {value: {
           ready: 'complete', visibility: 'hidden', hidden: true, has_focus: false,
-          fixture: {state: 'ready', frames_count: 2, frames_ms: [16.7, 16.7], started: 1, ready: 50, error: null},
+          fixture: {state: 'ready', frames_count: 2, frames_ms: [16.7, 16.7], started: 1, ready: 50, error: 'sensitive', extra: 'x'.repeat(100000)},
           paint_entries: [{name: 'first-paint', startTime: 42}],
           dimensions: {innerWidth: 1280, innerHeight: 900, outerWidth: 1280, outerHeight: 900,
                        screenWidth: 1280, screenHeight: 900, devicePixelRatio: 1}
@@ -328,6 +337,7 @@ commands.on('data', chunk => {
                     {"route": "/delayed.js", "phase": "cold", "received_bytes": 0},
                 ])
                 self.assertEqual(snap["probe_errors"], [])
+                self.assertLess(len(json.dumps(snap)), 8192)
                 self.assertNotIn("sensitive", json.dumps(snap))
                 self.assertNotIn("do-not-leak", json.dumps(snap))
         finally:
@@ -359,7 +369,7 @@ commands.on('data', chunk => {
     } else if (method === 'Page.navigate') {
       send({id, error: {message: 'primary navigation error'}});
     } else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('has_focus')) {
-      send({id, error: {message: 'dom probe failed'}});
+      send({id, error: {message: 'dom probe failed ?token=sensitive'}});
     } else if (method === 'Target.getTargets') {
       send({id, error: {message: 'targets probe failed'}});
     } else if (method === 'Browser.getWindowForTarget') {
@@ -385,7 +395,12 @@ commands.on('data', chunk => {
             record = json.loads((root / "browser.json").read_bytes())
             self.assertEqual(record["failure"], "primary navigation error")
             self.assertEqual(record["failure_snapshot"]["phase"], "operator")
-            self.assertEqual(len(record["failure_snapshot"]["probe_errors"]), 3)
+            snap = record["failure_snapshot"]
+            self.assertEqual(len(snap["probe_errors"]), 3)
+            with self.subTest("probe message"):
+                self.assertNotIn("sensitive", json.dumps(snap))
+            with self.subTest("operator timing"):
+                self.assertGreaterEqual(snap["phase_elapsed_ms"], 0)
 
 
 class ProcessTimeoutReportingTests(unittest.TestCase):

@@ -42,10 +42,29 @@ function routeOf(url) {
   try { const u=new URL(url); return u.hostname==='browser.fixture.example' ? u.pathname : 'other-origin'; }
   catch { return 'unknown'; }
 }
+// A failure probe must never copy arbitrary page, header or protocol text.
+const fixtureRoutes=new Set(['/','/app','/account','/login','/session','/bundle.js','/delayed.js','/api/data',
+  '/health','/response-marker','/report.csv','/operator','/operator-event','/favicon.ico','other-origin','unknown']);
+const snapshotRoute=route=>fixtureRoutes.has(route)?route:'other';
 function targetRoute(url) {
   if (!url) return 'empty';
-  if (url.startsWith('about:') || url.startsWith('chrome:')) return url.split('?')[0].split('#')[0];
-  return routeOf(url);
+  if (url.split(/[?#]/,1)[0]==='about:blank') return 'about:blank';
+  return snapshotRoute(routeOf(url));
+}
+const numeric=value=>Number.isFinite(value)?value:null;
+const measurements=(source,keys)=>Object.fromEntries(keys.map(key=>[key,numeric(source?.[key])]));
+const label=(value,allowed)=>allowed.includes(value)?value:'unknown';
+function snapshotDOM(dom){
+  const f=dom.fixture;
+  return {
+    ready:label(dom.ready,['loading','interactive','complete']),visibility:label(dom.visibility,['visible','hidden']),
+    hidden:dom.hidden===true,has_focus:dom.has_focus===true,
+    fixture:f?{state:label(f.state,['loading','ready','waiting','error']),...measurements(f,['frames_count','started','ready']),
+      frames_ms:f.frames_ms.slice(-16).filter(Number.isFinite),error:f.error==null?null:'reported'}:null,
+    paint_entries:dom.paint_entries.slice(0,16).map(item=>({
+      name:label(item.name,['first-paint','first-contentful-paint']),startTime:numeric(item.startTime)})),
+    dimensions:measurements(dom.dimensions,['innerWidth','innerHeight','outerWidth','outerHeight','screenWidth','screenHeight','devicePixelRatio'])
+  };
 }
 async function until(fn, timeout=15000) {
   const deadline=performance.now()+timeout;
@@ -185,32 +204,49 @@ class Browser {
   }
   async evaluate(expression,timeoutMs=12000){const r=await this.call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},this.session,timeoutMs);
     if(r.exceptionDetails)throw Error(r.exceptionDetails.text);return r.result.value;}
-  async captureFailureSnapshot(phase,extra={}){
-    const snapshot={phase,...extra,routes:{},pending_requests:this.requestsAtFailure??this.unfinishedRequests(),probe_errors:[]};
-    for(const [route,items] of this.routes)
-      snapshot.routes[route]=items.map(({phase:itemPhase,status,block_reason,error:failed,duration_ms})=>({phase:itemPhase,status,block_reason,error:failed,duration_ms}));
-    if(this.exited||!this.session)return snapshot;
-    const recordError=(label,error)=>{snapshot.probe_errors.push(`${label}: ${String(error?.message||error).slice(0,256)}`);};
+  async recordFailure(phase,start,readyElapsed=null){
+    const timing={phase_elapsed_ms:performance.now()-start,ready_elapsed_ms:readyElapsed};
     try{
-      snapshot.dom=await this.evaluate(`(()=>{const f=window.fixture;return {
+      this.requestsAtFailure=this.unfinishedRequests();
+      report.failure_snapshot=await this.captureFailureSnapshot(phase,timing);
+    }catch{
+      report.failure_snapshot={phase,...timing,probe_errors:['snapshot failed']};
+    }
+  }
+  async captureFailureSnapshot(phase,extra){
+    const pending=this.requestsAtFailure??this.unfinishedRequests();
+    const snapshot={phase,...extra,routes:{},pending_requests:pending.map(({route,phase,received_bytes})=>
+      ({route:snapshotRoute(route),phase:phase?.split('?')[0],received_bytes:numeric(received_bytes)})),probe_errors:[]};
+    for(const [route,items] of this.routes){
+      const key=snapshotRoute(route);
+      (snapshot.routes[key]??=[]).push(...items.map(({phase,status,block_reason,error,duration_ms})=>({
+        phase:phase?.split('?')[0],status:numeric(status),duration_ms:numeric(duration_ms),
+        block_reason:block_reason==null?null:label(block_reason,['dlp_match','prompt_injection']),error:error?'failed':null})));
+    }
+    if(this.exited||!this.session)return snapshot;
+    const recordError=(label,error)=>snapshot.probe_errors.push(label+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
+    try{
+      snapshot.dom=snapshotDOM(await this.evaluate(`(()=>{const f=window.fixture;return {
         ready:document.readyState,visibility:document.visibilityState,hidden:document.hidden,has_focus:document.hasFocus(),
         fixture:f?{state:f.state??null,frames_count:Array.isArray(f.frames)?f.frames.length:null,
           frames_ms:Array.isArray(f.frames)?f.frames.slice(-16):[],started:f.started??null,ready:f.ready??null,
-          error:f.error==null?null:String(f.error).slice(0,256)}:null,
+          error:f.error==null?null:true}:null,
         paint_entries:performance.getEntriesByType('paint').slice(0,16).map(({name,startTime})=>({name,startTime})),
         dimensions:{innerWidth,innerHeight,outerWidth,outerHeight,screenWidth:screen.width,screenHeight:screen.height,devicePixelRatio}
-      }})()`,1500);
+      }})()`,1500));
     }catch(error){recordError('dom',error);}
     try{
       const result=await this.call('Target.getTargets',{},null,1500);
       snapshot.targets=(result?.targetInfos||[]).slice(0,16).map(info=>({
-        type:info.type,attached:!!info.attached,is_driver_target:info.targetId===this.targetId,route:targetRoute(info.url),
+        type:label(info.type,['page','iframe','worker','service_worker','browser','tab']),attached:!!info.attached,is_driver_target:info.targetId===this.targetId,route:targetRoute(info.url),
       }));
     }catch(error){recordError('targets',error);}
     if(this.targetId){
       try{
         const win=await this.call('Browser.getWindowForTarget',{targetId:this.targetId},null,1500);
-        snapshot.window={window_id:win?.windowId??null,bounds:win?.bounds??null};
+        snapshot.window={window_id:numeric(win.windowId),bounds:{
+          ...measurements(win.bounds,['left','top','width','height']),
+          windowState:label(win.bounds.windowState,['normal','minimized','maximized','fullscreen'])}};
       }catch(error){recordError('window',error);}
     }
     return snapshot;
@@ -395,10 +431,12 @@ async function runTLS() {
 // it. The agent starts a field, the operator adds a word this process is never
 // told, and the agent reads the field back from the same page.
 async function runOperator() {
+  const start=performance.now();let readyElapsed=null;
   const browser=new Browser(settings.profile);
   try{
     await browser.init();await browser.navigate('/operator');
     await until(()=>browser.evaluate("window.fixture?.state==='waiting'"));
+    readyElapsed=performance.now()-start;
     const page=browser.mainFrame.loaderId;
     await browser.type('#note',settings.agent_text);await browser.evaluate("ready=true;send('ready')");
     const deadline=performance.now()+settings.hold_ms;
@@ -409,8 +447,7 @@ async function runOperator() {
     report.operator_field=await browser.evaluate("document.getElementById('note').value");
     report.cases.push({name:'operator_page_held',status:'pass'});
   }catch(error){
-    browser.requestsAtFailure=browser.unfinishedRequests();
-    report.failure_snapshot=await browser.captureFailureSnapshot('operator');
+    await browser.recordFailure('operator',start,readyElapsed);
     throw error;
   }finally{await browser.close();}
 }
@@ -520,9 +557,7 @@ async function run() {
     const login=await browser.loginRequired();
     report.cases.push({name:'cleared_cookie_redirect',status:'pass',app_state:'login_required',browser_path:login.path});
   }catch(error){
-    browser.requestsAtFailure=browser.unfinishedRequests();
-    report.failure_snapshot=await browser.captureFailureSnapshot(currentPhase,{
-      phase_elapsed_ms:performance.now()-currentPhaseStart,ready_elapsed_ms:currentReadyElapsed});
+    await browser.recordFailure(currentPhase,currentPhaseStart,currentReadyElapsed);
     throw error;
   }finally{await browser.close();}
 }
