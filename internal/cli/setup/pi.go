@@ -197,10 +197,14 @@ func recoverPreparedPiInstall(statePath string, state piState, settings map[stri
 	if !piSettingsMatchPrior(settings, state) {
 		return false, errors.New("the Pi settings changed during an interrupted install; refusing to overwrite the current setting")
 	}
+	return false, clearPreparedPiState(statePath)
+}
+
+func clearPreparedPiState(statePath string) error {
 	if err := os.Remove(statePath); err != nil {
-		return false, fmt.Errorf("removing stale prepared Pi integration state: %w", err)
+		return fmt.Errorf("removing stale prepared Pi integration state: %w", err)
 	}
-	return false, nil
+	return nil
 }
 
 func runPiRemove(cmd *cobra.Command, dryRun bool) error {
@@ -216,12 +220,24 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	if !found {
 		return fmt.Errorf("no Pi integration state found at %s; refusing to guess the previous proxy setting", statePath)
 	}
-	if state.Phase != piStatePhaseActive {
+	if state.Phase != piStatePhaseActive && state.Phase != piStatePhasePrepared {
 		return fmt.Errorf("the Pi integration state at %s is %q; refusing an interrupted operation", statePath, state.Phase)
 	}
 	settings, _, err := readPiSettings(settingsPath)
 	if err != nil {
 		return err
+	}
+	// A prepared install can stop on either side of the settings rename.
+	// If the prior value is still in place, leave the file untouched.
+	// A saved target takes the same restoration path as an active install.
+	if state.Phase == piStatePhasePrepared && piSettingsMatchPrior(settings, state) {
+		if dryRun {
+			return writePiReport(cmd, "Would clear the interrupted Pi install record at %s without changing Pi settings.\n", statePath)
+		}
+		if err := clearPreparedPiState(statePath); err != nil {
+			return err
+		}
+		return writePiReport(cmd, "Cleared the interrupted Pi install record at %s without changing Pi settings.\n", statePath)
 	}
 	if !piHTTPProxyMatches(settings, state.Proxy) {
 		return errors.New("the Pi httpProxy changed after installation; refusing to overwrite the current setting")
@@ -305,7 +321,7 @@ func validatePiProfile(configPath, profile, proxyURL string) error {
 		return fmt.Errorf("checking containment service addresses: %w", err)
 	}
 	if conflict := cliutil.ProfileListenerConflict(cfg, profile, listener); conflict != "" {
-		return fmt.Errorf("listener %q for profile %q conflicts with %s. Keep the Pi address and move the conflicting listener or remove the duplicate entry", listener, profile, conflict)
+		return fmt.Errorf("listener %q for profile %q conflicts with %s. Keep the Pi address and move the conflicting listener or service, or remove the duplicate entry. To undo an interrupted install, run pipelock pi remove --dry-run first", listener, profile, conflict)
 	}
 	return nil
 }
@@ -370,12 +386,26 @@ func readPiState(path string) (piState, bool, error) {
 	if err != nil {
 		return piState{}, false, fmt.Errorf("reading Pi integration state %s: %w", path, err)
 	}
-	var state piState
-	if err := json.Unmarshal(data, &state); err != nil {
+	// Version 1 always writes both flags. A missing flag cannot tell us
+	// whether removal may delete the settings file or its proxy setting.
+	var record struct {
+		piState
+		SettingsExisted *bool `json:"settings_existed"`
+		HadHTTPProxy    *bool `json:"had_http_proxy"`
+	}
+	if err := json.Unmarshal(data, &record); err != nil {
 		return piState{}, false, fmt.Errorf("parsing Pi integration state %s: %w", path, err)
 	}
+	state := record.piState
 	if state.Version != piStateVersion || state.Proxy == "" || (state.Phase != piStatePhasePrepared && state.Phase != piStatePhaseActive && state.Phase != piStatePhaseRemoving) {
 		return piState{}, false, fmt.Errorf("the Pi integration state %s is invalid; refusing to guess recovery", path)
+	}
+	if record.SettingsExisted == nil || record.HadHTTPProxy == nil {
+		return piState{}, false, fmt.Errorf("the Pi integration state %s is incomplete; refusing to guess recovery", path)
+	}
+	state.SettingsExisted, state.HadHTTPProxy = *record.SettingsExisted, *record.HadHTTPProxy
+	if state.HadHTTPProxy && !state.SettingsExisted {
+		return piState{}, false, fmt.Errorf("the Pi integration state %s has inconsistent proxy history; refusing to guess recovery", path)
 	}
 	if state.HadHTTPProxy && (len(state.PriorHTTPProxy) == 0 || !json.Valid(state.PriorHTTPProxy)) {
 		return piState{}, false, fmt.Errorf("the Pi integration state %s has an invalid prior httpProxy; refusing to guess recovery", path)
@@ -402,8 +432,8 @@ func piHTTPProxyMatches(settings map[string]json.RawMessage, proxyURL string) bo
 	if !found {
 		return false
 	}
-	var configured string
-	return json.Unmarshal(value, &configured) == nil && configured == proxyURL
+	var configured *string
+	return json.Unmarshal(value, &configured) == nil && configured != nil && *configured == proxyURL
 }
 
 func piSettingsMatchPrior(settings map[string]json.RawMessage, state piState) bool {
@@ -413,6 +443,11 @@ func piSettingsMatchPrior(settings map[string]json.RawMessage, state piState) bo
 	}
 	if !found {
 		return true
+	}
+	// The state writer can escape characters that Pi saved literally.
+	var proxy *string
+	if json.Unmarshal(state.PriorHTTPProxy, &proxy) == nil && proxy != nil {
+		return piHTTPProxyMatches(settings, *proxy)
 	}
 	var current, prior bytes.Buffer
 	return json.Compact(&current, value) == nil && json.Compact(&prior, state.PriorHTTPProxy) == nil && bytes.Equal(current.Bytes(), prior.Bytes())

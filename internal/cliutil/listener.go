@@ -138,6 +138,11 @@ func parseListener(addr string) listenerAddress {
 	}
 	if ip, err := netip.ParseAddr(host); err == nil {
 		ip = ip.Unmap()
+		// A zone cannot distinguish loopback binds. Keep it for scoped
+		// addresses such as link-local IPv6 on different interfaces.
+		if ip.IsLoopback() {
+			ip = ip.WithZone("")
+		}
 		if ip.IsUnspecified() {
 			host = ""
 		} else {

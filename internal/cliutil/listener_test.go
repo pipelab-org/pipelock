@@ -86,6 +86,10 @@ func TestProfileConflictSummaryAcrossProfiles(t *testing.T) {
 		{local, "[::]:9000", true},
 		{":9000", local, true},
 		{local, "[::1]:9000", false},
+		{"[::1]:9000", "[::1%lo]:9000", true},
+		{"[::1%lo]:9000", "[::1]:9000", true},
+		{"[fe80::1%one]:9000", "[fe80::1%two]:9000", false},
+		{"[fe80::1%one]:9000", "[fe80::1%one]:9000", true},
 		{local, "127.0.0.1:+9001", false},
 	} {
 		cfg := config.Defaults()

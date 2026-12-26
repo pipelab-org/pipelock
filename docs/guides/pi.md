@@ -34,7 +34,7 @@ It also checks the shared proxy, metrics, kill switch API, scan API and enabled 
 
 This offline check compares numeric ports. It cannot resolve hostnames or service names or see addresses supplied through `pipelock run` flags.
 
-If Pi already uses this address, move the conflicting listener or remove the duplicate entry. To switch Pi to a different address after a completed install, run `pipelock pi remove` before installing the new setting.
+If Pi already uses this address, move the conflicting listener or service to a different address, or remove the duplicate entry. To switch Pi to a different address after a completed install, run `pipelock pi remove` before installing the new setting.
 
 ```bash
 pipelock pi install --config "$PWD/pipelock.yaml" --profile pi \
@@ -65,4 +65,6 @@ pipelock pi remove --dry-run
 pipelock pi remove
 ```
 
-Re-running install recovers a prepared install only when Pi's proxy still matches the recorded target or prior value. The command refuses to overwrite a changed proxy value or an interrupted removal. Inspect the settings and state file before resolving another interrupted condition by hand.
+If installation stopped partway through, you can retry it with the same proxy and a valid configuration. To undo it instead, use the two removal commands above. Removal works even if the listener now conflicts with another declaration or the configuration file is gone.
+
+If Pi still has the previous proxy setting, removal clears only the interrupted install record. If Pi has the new setting, removal restores the previous one. Install and remove both stop if the recovery record is incomplete, the proxy has a different value or a removal was interrupted.

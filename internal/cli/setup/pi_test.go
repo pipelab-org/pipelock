@@ -428,7 +428,7 @@ func TestPiRemoveRefusesDriftAndInterruptedState(t *testing.T) {
 			t.Fatalf("remove error = %v, want drift refusal", err)
 		}
 	})
-	t.Run("prepared", func(t *testing.T) {
+	t.Run("removing", func(t *testing.T) {
 		t.Setenv(piConfigDirEnv, t.TempDir())
 		settingsPath, err := piSettingsPath()
 		if err != nil {
@@ -440,14 +440,95 @@ func TestPiRemoveRefusesDriftAndInterruptedState(t *testing.T) {
 		if err := os.WriteFile(settingsPath, []byte(`{"httpProxy":"`+piTestProxyURL+`"}`), 0o600); err != nil {
 			t.Fatalf("seed settings: %v", err)
 		}
-		if err := writePiState(piStatePath(settingsPath), piState{Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: piTestProxyURL}); err != nil {
-			t.Fatalf("write prepared state: %v", err)
+		if err := writePiState(piStatePath(settingsPath), piState{Version: piStateVersion, Phase: piStatePhaseRemoving, Proxy: piTestProxyURL}); err != nil {
+			t.Fatalf("write removing state: %v", err)
 		}
 		_, _, err = runPiCommand(t, "remove")
 		if err == nil || !strings.Contains(err.Error(), "interrupted operation") {
 			t.Fatalf("remove error = %v, want interrupted-state refusal", err)
 		}
 	})
+}
+
+func TestPiRemovePreparedInstall(t *testing.T) {
+	// The state writer escapes '&' in JSON. The old settings need not.
+	const prior = "http://prior.vendor.example:8080/?a=1&b=2"
+	for _, tc := range []struct {
+		name, proxy, report string
+	}{
+		{"target saved", piTestProxyURL, "Restored"},
+		{"prior still present", prior, "Cleared"},
+		{"operator change", "http://edited.vendor.example:8080", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(piConfigDirEnv, dir)
+			settings := filepath.Join(dir, piSettingsFilename)
+			state := piStatePath(settings)
+			before := []byte(`{"theme":"paper","httpProxy":"` + tc.proxy + `"}`)
+			if err := os.WriteFile(settings, before, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePiState(state, piState{
+				Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: piTestProxyURL,
+				SettingsExisted: true, HadHTTPProxy: true, PriorHTTPProxy: json.RawMessage(`"` + prior + `"`),
+			}); err != nil {
+				t.Fatal(err)
+			}
+			record, err := os.ReadFile(filepath.Clean(state))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, args := range [][]string{{"remove", "--dry-run"}, {"remove"}} {
+				out, _, err := runPiCommand(t, args...)
+				if tc.report == "" {
+					if err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+						t.Fatalf("%v should refuse changed settings: %v", args, err)
+					}
+				} else if err != nil || (len(args) == 2 && !strings.Contains(out, "Would")) ||
+					(len(args) == 1 && !strings.Contains(out, tc.report)) {
+					t.Fatalf("%v: got %q, %v", args, out, err)
+				}
+				if len(args) == 2 || tc.report == "" {
+					for path, want := range map[string][]byte{settings: before, state: record} {
+						if got, err := os.ReadFile(filepath.Clean(path)); err != nil || !bytes.Equal(got, want) {
+							t.Fatalf("%v changed %s: %v", args, path, err)
+						}
+					}
+					continue
+				}
+				if _, err := os.Stat(state); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("expected no state after rollback: %v", err)
+				}
+				got := readPiSettingsForTest(t, settings)
+				if stringValue(t, got[piHTTPProxyKey]) != prior || stringValue(t, got["theme"]) != "paper" {
+					t.Fatalf("incorrect rollback: %s", got)
+				}
+				if tc.proxy == prior {
+					if raw, err := os.ReadFile(filepath.Clean(settings)); err != nil || !bytes.Equal(raw, before) {
+						t.Fatalf("rewrote unchanged Pi settings: %v", err)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPiPriorProxyValues(t *testing.T) {
+	// Absence, an explicit null and an empty string are distinct settings.
+	values := []json.RawMessage{nil, json.RawMessage("null"), json.RawMessage(`""`)}
+	for i, prior := range values {
+		state := piState{HadHTTPProxy: prior != nil, PriorHTTPProxy: prior}
+		for j, current := range values {
+			settings := make(map[string]json.RawMessage)
+			if current != nil {
+				settings[piHTTPProxyKey] = current
+			}
+			if piSettingsMatchPrior(settings, state) != (i == j) {
+				t.Errorf("comparison of saved %q and current %q", prior, current)
+			}
+		}
+	}
 }
 
 func TestPiProfileValidation(t *testing.T) {
@@ -510,6 +591,7 @@ func TestPiListenerDeclarations(t *testing.T) {
 		{"IPv6 wildcard", target, "fetch_proxy: {listen: '[::]:18889'}", "fetch_proxy.listen"},
 		{"selected wildcard", "0.0.0.0:18889", "metrics_listen: '127.0.0.1:18889'", "metrics_listen"},
 		{"IPv6", "[::1]:18889", "metrics_listen: '[0:0:0:0:0:0:0:1]:18889'", "metrics_listen"},
+		{"IPv6 loopback zone", "[::1]:18889", "metrics_listen: '[::1%lo]:18889'", "metrics_listen"},
 		{"control", target, "kill_switch: {api_listen: '127.0.0.1:18889'}", "kill_switch.api_listen"},
 		{"scan", target, "scan_api: {listen: '[::ffff:127.0.0.1]:18889'}", "scan_api.listen"},
 		{"reverse", target, "reverse_proxy: {enabled: true, listen: ':18889'}", "reverse_proxy.listen"},
@@ -584,6 +666,13 @@ func TestPiConflictingProfileLeavesSettingsAndRecoveryAlone(t *testing.T) {
 				if got, err := os.ReadFile(filepath.Clean(file)); err != nil || !bytes.Equal(got, want) {
 					t.Fatalf("%s changed during refused recovery: %v", file, err)
 				}
+			}
+			if _, _, err := runPiCommand(t, "remove"); err != nil {
+				t.Fatalf("rollback with a conflicting declaration: %v", err)
+			}
+			got := readPiSettingsForTest(t, settings)
+			if len(got) != 1 || stringValue(t, got["theme"]) != "dark" {
+				t.Fatalf("rollback lost the original settings: %s", got)
 			}
 		})
 	}
@@ -675,8 +764,11 @@ func TestPiSettingsAndStateFailurePaths(t *testing.T) {
 		}{
 			{name: "malformed JSON", path: filepath.Join(dir, "bad.json"), body: "{", want: "parsing Pi integration state"},
 			{name: "invalid shape", path: filepath.Join(dir, "invalid.json"), body: `{"version":0,"phase":"other","proxy":""}`, want: "invalid"},
-			{name: "missing prior value", path: filepath.Join(dir, "missing-prior.json"), body: `{"version":1,"phase":"active","proxy":"http://127.0.0.1:18889","had_http_proxy":true}`, want: "invalid prior"},
-			{name: "unexpected prior value", path: filepath.Join(dir, "unexpected-prior.json"), body: `{"version":1,"phase":"active","proxy":"http://127.0.0.1:18889","prior_http_proxy":"http://previous.example:8080"}`, want: "unexpected prior"},
+			{name: "missing settings flag", path: filepath.Join(dir, "missing-settings.json"), body: `{"version":1,"phase":"prepared","proxy":"http://127.0.0.1:18889","had_http_proxy":false}`, want: "incomplete"},
+			{name: "null prior flag", path: filepath.Join(dir, "null-prior.json"), body: `{"version":1,"phase":"prepared","proxy":"http://127.0.0.1:18889","settings_existed":true,"had_http_proxy":null}`, want: "incomplete"},
+			{name: "inconsistent flags", path: filepath.Join(dir, "contradiction.json"), body: `{"version":1,"phase":"prepared","proxy":"http://127.0.0.1:18889","settings_existed":false,"had_http_proxy":true,"prior_http_proxy":null}`, want: "inconsistent"},
+			{name: "missing prior value", path: filepath.Join(dir, "missing-prior.json"), body: `{"version":1,"phase":"active","proxy":"http://127.0.0.1:18889","settings_existed":true,"had_http_proxy":true}`, want: "invalid prior"},
+			{name: "unexpected prior value", path: filepath.Join(dir, "unexpected-prior.json"), body: `{"version":1,"phase":"active","proxy":"http://127.0.0.1:18889","settings_existed":true,"had_http_proxy":false,"prior_http_proxy":"http://previous.example:8080"}`, want: "unexpected prior"},
 			{name: "directory", path: dir, want: "reading Pi integration state"},
 		}
 		for _, test := range tests {
@@ -759,7 +851,7 @@ func TestPiCommandFailurePaths(t *testing.T) {
 			wantError string
 		}{
 			{name: "state", settings: "{}", state: "{", wantError: "parsing Pi integration state"},
-			{name: "settings", settings: "{", state: `{"version":1,"phase":"active","proxy":"http://127.0.0.1:18889","settings_existed":true}`, wantError: "parsing Pi settings"},
+			{name: "settings", settings: "{", state: `{"version":1,"phase":"active","proxy":"http://127.0.0.1:18889","settings_existed":true,"had_http_proxy":false}`, wantError: "parsing Pi settings"},
 		} {
 			t.Run(test.name, func(t *testing.T) {
 				dir := t.TempDir()
@@ -813,6 +905,9 @@ func TestPiSettingsPathDefaultAndProxyMatchFailures(t *testing.T) {
 	}
 	if piHTTPProxyMatches(map[string]json.RawMessage{piHTTPProxyKey: json.RawMessage(`1`)}, piTestProxyURL) {
 		t.Fatal("piHTTPProxyMatches accepted non-string value")
+	}
+	if piHTTPProxyMatches(map[string]json.RawMessage{piHTTPProxyKey: json.RawMessage(`null`)}, "") {
+		t.Fatal("piHTTPProxyMatches treated null as an empty string")
 	}
 }
 
