@@ -2187,17 +2187,11 @@ func TestRollbackSidecarWritesReportsRecoveryFailures(t *testing.T) {
 // With no config anywhere, an installer must not tell the operator that MCP
 // scanning is off: the wrapped proxy turns it on. It must say what is missing.
 func TestDiscoverConfigForWrapNoConfigWarning(t *testing.T) {
-	empty := t.TempDir()
-	t.Setenv("PIPELOCK_CONFIG", "")
-	t.Setenv("XDG_CONFIG_HOME", empty)
-	t.Setenv("HOME", empty)
-	t.Setenv("USERPROFILE", empty)
-	t.Setenv("AppData", empty)
 	var stderr bytes.Buffer
 	cmd := &cobra.Command{}
 	cmd.SetErr(&stderr)
 	if got := discoverConfigForWrapWith(cmd, "", func() string { return "" }); got != "" {
-		t.Fatalf("discoverConfigForWrap() = %q, want no config", got)
+		t.Fatalf("discoverConfigForWrapWith() = %q, want no config", got)
 	}
 	for _, want := range []string{
 		"no pipelock config found",

@@ -28,6 +28,8 @@ func discoverConfigForWrap(cmd *cobra.Command, configFile string) string {
 	return discoverConfigForWrapWith(cmd, configFile, cliutil.DiscoverConfigPath)
 }
 
+// discoverConfigForWrapWith takes the config lookup so tests don't depend on
+// what is installed on the machine running them.
 func discoverConfigForWrapWith(cmd *cobra.Command, configFile string, discover func() string) string {
 	if configFile != "" {
 		clean, err := filepath.Abs(filepath.Clean(configFile))
