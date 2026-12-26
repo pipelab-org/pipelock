@@ -715,7 +715,9 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte("hello world")); writeErr != nil {
 			t.Fatalf("write frame %d: %v", i, writeErr)
 		}
-		_ = conn.SetReadDeadline(time.Now().Add(3 * time.Second))
+		if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
+			t.Fatalf("set echo %d deadline: %v", i, err)
+		}
 		if _, _, readErr := wsutil.ReadServerData(conn); readErr != nil {
 			t.Fatalf("read echo %d: %v", i, readErr)
 		}
