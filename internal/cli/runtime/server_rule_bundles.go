@@ -151,21 +151,10 @@ func (d bundleCoverageDrop) Reason() string {
 	return "live patterns this config does not run: " + strings.Join(parts, ", ")
 }
 
-// wordingDropNote names the phrase setting as a cause a reload can have besides
-// removing the bundle: the bundle can stay installed while its phrase rules stop.
-func wordingDropNote(oldCfg, newCfg *config.Config, d bundleCoverageDrop) string {
-	turnedOff := func(old, updated string) bool { return old != config.ActionAllow && updated == config.ActionAllow }
-	if d.Response+d.ToolPoison == 0 ||
-		(!turnedOff(oldCfg.BuiltInLanguageMode(), newCfg.BuiltInLanguageMode()) && !turnedOff(oldCfg.OperatorLanguageMode(), newCfg.OperatorLanguageMode())) {
-		return ""
-	}
-	return "; prompt_injection_detection turns phrase rules off in this config, which stops a bundle's phrase rules while it stays installed"
-}
-
 // filterInertWordingWarning drops the phrase-setting downgrade when no phrase
 // rule was running: with nothing to weaken, strict mode must not refuse it.
 func filterInertWordingWarning(oldCfg, newCfg *config.Config, oldToolPoison []*tools.ExtraPoisonPattern, warnings []config.ReloadWarning) []config.ReloadWarning {
-	if oldCfg.BuiltInLanguageMode() != config.ActionAllow || len(oldCfg.ResponseScanning.Patterns) > 0 || len(oldToolPoison) > 0 ||
+	if oldCfg.BuiltInLanguageMode() != config.ActionAllow || (oldCfg.ResponseScanning.Enabled && len(oldCfg.ResponseScanning.Patterns) > 0) || len(oldToolPoison) > 0 ||
 		newCfg.OperatorLanguageMode() == oldCfg.OperatorLanguageMode() {
 		return warnings
 	}

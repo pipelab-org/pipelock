@@ -2348,9 +2348,6 @@ func TestServer_Reload_RefusedPhraseChangeIsNotReportedAsAccepted(t *testing.T) 
 	if err == nil || !strings.Contains(err.Error(), "security downgrade from strict mode") {
 		t.Fatalf("error = %v, want the strict downgrade refusal", err)
 	}
-	if buf.contains("accepting degraded") {
-		t.Errorf("a refused reload said it was accepted:\n%s", buf.String())
-	}
 	if !buf.contains("fewer live pattern(s) with this config") {
 		t.Errorf("stderr doesn't report the bundle's rules:\n%s", buf.String())
 	}
@@ -2363,37 +2360,73 @@ func TestServer_Reload_RefusedPhraseChangeIsNotReportedAsAccepted(t *testing.T) 
 // an explicit off or warn.
 func TestServer_Reload_StrictTakesPhraseSettingWithNoRuleRunning(t *testing.T) {
 	t.Setenv("XDG_DATA_HOME", t.TempDir())
-	off, on := false, true
-	for name, set := range map[string]struct {
-		section *config.PromptInjectionDetection
-		own     bool
-		refused bool
+	const (
+		base   = "version: 1\nmode: strict\napi_allowlist: [api.vendor.example]\n"
+		own    = "  patterns:\n    - {name: Own, regex: purple elephant}\n"
+		listed = base + "response_scanning:\n  enabled: true\n" + own
+		// Response scanning is off, so the listed rule can't run.
+		dormant = base + "response_scanning:\n  enabled: false\n" + own
+		off     = "prompt_injection_detection: {enabled: false}\n"
+		warn    = "prompt_injection_detection: {action: warn}\n"
+	)
+	for name, tc := range map[string]struct {
+		start, section string
+		patterns       int
+		refused        bool
 	}{
-		"off":                  {&config.PromptInjectionDetection{Enabled: &off}, false, false},
-		"warn":                 {&config.PromptInjectionDetection{Action: config.ActionWarn}, false, false},
-		"on":                   {&config.PromptInjectionDetection{Enabled: &on}, false, false},
-		"off with an own rule": {&config.PromptInjectionDetection{Enabled: &off}, true, true},
-		"warn with own rule":   {&config.PromptInjectionDetection{Action: config.ActionWarn}, true, true},
+		"off":                   {base, off, 0, false},
+		"warn":                  {base, warn, 0, false},
+		"on":                    {base, "prompt_injection_detection: {enabled: true}\n", 0, false},
+		"off with own rule":     {listed, off, 1, true},
+		"warn with own rule":    {listed, warn, 1, true},
+		"off with dormant rule": {dormant, off, 1, false},
 	} {
 		t.Run(name, func(t *testing.T) {
-			build := func(section *config.PromptInjectionDetection) *config.Config {
-				cfg := config.Defaults()
-				cfg.Mode = config.ModeStrict
-				cfg.PromptInjectionDetection = section
-				if set.own {
-					cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own", Regex: "purple elephant"}}
-				}
-				return cfg
+			s, buf := newTestServer(t, func(o *ServerOpts) { o.ConfigFile = writeServerTestConfig(t, tc.start) })
+			if live := s.proxy.CurrentConfig(); len(live.ResponseScanning.Patterns) != tc.patterns {
+				t.Fatalf("setup: %d patterns, want %d", len(live.ResponseScanning.Patterns), tc.patterns)
 			}
-			s, _ := newTestServer(t, func(o *ServerOpts) { o.Mode = config.ModeStrict; o.ModeChanged = true })
-			if err := s.Reload(build(nil)); err != nil {
-				t.Fatalf("setup reload: %v", err)
+			buf.reset()
+			candidate, err := config.Load(writeServerTestConfig(t, tc.start+tc.section))
+			if err != nil {
+				t.Fatal(err)
 			}
-			err := s.Reload(build(set.section))
-			if (err != nil) != set.refused {
-				t.Fatalf("reload error = %v, want refused = %v", err, set.refused)
+			if err := s.Reload(candidate); (err != nil) != tc.refused {
+				t.Fatalf("reload error = %v, want refused = %v\n%s", err, tc.refused, buf.String())
 			}
 		})
+	}
+}
+
+// An unrelated broken bundle makes the reload keep the old policy, so the
+// report about the bundle that lost its phrase rules must say refused.
+func TestServer_Reload_BundleErrorReportsPhraseDropAsRejected(t *testing.T) {
+	xdgDataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgDataHome)
+	installServerTestStandardBundle(t, xdgDataHome, true)
+	webhookURL, events := newServerTestWebhook(t)
+	cfgPath := writeServerTestConfigWithWebhook(t, webhookURL, config.ModeBalanced, true)
+	s, _ := newTestServer(t, func(o *ServerOpts) { o.ConfigFile = cfgPath })
+	installServerTestBrokenBundle(t, xdgDataHome)
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.PromptInjectionDetection = nil
+	reloaded.ApplyDefaults()
+	if err := s.Reload(reloaded); err == nil || !strings.Contains(err.Error(), "bundle resolution error would drop live detection rules") {
+		t.Fatalf("error = %v, want the bundle resolution refusal", err)
+	}
+	for {
+		event := waitForRuleBundleWebhookEvent(t, events)
+		if event.Fields["failure_class"] != "coverage_drop" {
+			continue // the broken bundle's own event
+		}
+		if event.Fields["outcome"] != ruleBundleOutcomeRejected {
+			t.Errorf("audit outcome = %v, want %s", event.Fields["outcome"], ruleBundleOutcomeRejected)
+		}
+		return
 	}
 }
 
@@ -2439,14 +2472,14 @@ func TestServer_Reload_PhraseRulesOffIsNotReportedAsBundleRemoval(t *testing.T) 
 	for _, want := range []string{
 		"rule bundle " + rules.StandardBundleName + " runs ",
 		"live patterns this config does not run: response=",
-		"prompt_injection_detection turns phrase rules off",
+		"prompt_injection_detection - this config turns the built-in prompt-injection wording rules off",
 	} {
 		if !buf.contains(want) {
 			t.Errorf("stderr doesn't contain %q:\n%s", want, buf.String())
 		}
 	}
-	if buf.contains("removed") {
-		t.Errorf("stderr says something was removed:\n%s", buf.String())
+	if buf.contains("bundle removal") || buf.contains("cleanly removed") {
+		t.Errorf("stderr says the bundle was removed:\n%s", buf.String())
 	}
 }
 
@@ -2493,7 +2526,7 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 	if !buf.contains("live patterns this config does not run") || !buf.contains(rules.StandardBundleName) {
 		t.Fatalf("stderr missing clean removal warning:\n%s", buf.String())
 	}
-	if buf.contains("prompt_injection_detection turns phrase rules off") {
+	if buf.contains("turns the built-in prompt-injection wording rules off") {
 		t.Fatalf("a removed bundle was blamed on the phrase setting:\n%s", buf.String())
 	}
 }
