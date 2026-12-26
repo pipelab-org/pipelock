@@ -92,8 +92,8 @@ path.
 
 Pipelock rebuilds each JPEG, PNG, WebP or GIF from the parts a decoder needs to
 draw it, and drops everything else. A field doesn't have to be on a list of
-known metadata to be removed. Pixel data is copied without decoding, so the
-decoded pixels are the same.
+known metadata to be removed. Pipelock copies the compressed image data without
+decoding or re-encoding it.
 
 A truncated file is refused. So is a file that decoders could read in more than
 one way, and one whose bytes aren't the declared format.
@@ -116,6 +116,9 @@ be drawn safely.
   EXIF. That tag is removed, so such a photo appears unrotated.
 - **Color:** ICC profiles are removed. A photo in a wide color space can look
   slightly different in a color-managed viewer.
+- **GIF text:** In viewers that support the GIF Plain Text Extension, text
+  from that extension disappears when Pipelock removes it.
+  Text drawn into the pixels stays visible.
 
 ### What stays in the file
 
