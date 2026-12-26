@@ -191,7 +191,12 @@ func audienceAPIEndpointAllowed(candidate credentialAudienceCandidate, host, tar
 		case "maps.googleapis.com":
 			return surface == credentialAudienceURLQuerySurface && under("/maps/api")
 		case "generativelanguage.googleapis.com":
-			return under("/v1") || under("/v1beta")
+			if under("/v1") || under("/v1beta") {
+				return true
+			}
+			// https://ai.google.dev/gemini-api/docs/files (media upload).
+			return candidate.requestMethod == http.MethodPost && defaultHTTPS &&
+				surface == credentialAudienceGoogleKeySurface && path == "/upload/v1beta/files"
 		case "language.googleapis.com":
 			return under("/v1")
 		case "translation.googleapis.com":
