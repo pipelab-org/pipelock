@@ -45,6 +45,21 @@ function routeOf(url) {
 // A failure probe must never copy arbitrary page, header or protocol text.
 const fixtureRoutes=new Set(['/','/app','/account','/login','/session','/bundle.js','/delayed.js','/api/data',
   '/health','/response-marker','/report.csv','/operator','/operator-event','/favicon.ico','other-origin','unknown']);
+const blockReasons=new Set([
+  'scheme_blocked','domain_blocklist','connect_port_not_allowed',
+  'ssrf_private_ip','ssrf_metadata','ssrf_dns_rebind',
+  'path_entropy','query_entropy','body_entropy','subdomain_entropy','url_length',
+  'rate_limit','data_budget','response_size','response_incomplete',
+  'dlp_match','request_body_inspection_limit','prompt_injection','redaction_failure','media_policy',
+  'tool_policy_deny','tool_chain_blocked','tool_poisoning','session_binding',
+  'airlock_active','kill_switch_active','envelope_verify_failed','outbound_envelope_failed',
+  'receipt_emission_failed','redirect_scan_denied','authority_mismatch','escalation_level',
+  'session_anomaly','cross_request_deny','compressed_response',
+  'browser_shield_oversize','browser_shield_uninspectable',
+  'parse_error','timeout','pattern_unavailable','not_enabled','bad_request','block_reason_overflow',
+  'contract_default_deny','contract_enforce_default','contract_non_default_port',
+  'contract_invalid_path','contract_observed_only','request_policy_deny',
+]);
 const snapshotRoute=route=>fixtureRoutes.has(route)?route:'other';
 function targetRoute(url) {
   if (!url) return 'empty';
@@ -204,24 +219,26 @@ class Browser {
   }
   async evaluate(expression,timeoutMs=12000){const r=await this.call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},this.session,timeoutMs);
     if(r.exceptionDetails)throw Error(r.exceptionDetails.text);return r.result.value;}
-  async recordFailure(phase,start,readyElapsed=null){
+  async recordFailure(phase,start,readyElapsed=null,{preservePending=true}={}){
     const timing={phase_elapsed_ms:performance.now()-start,ready_elapsed_ms:readyElapsed};
+    const pending=this.unfinishedRequests();
+    if(preservePending)this.requestsAtFailure=pending;
+    if(report.failure_snapshot)return;
     try{
-      this.requestsAtFailure=this.unfinishedRequests();
-      report.failure_snapshot=await this.captureFailureSnapshot(phase,timing);
+      report.failure_snapshot=await this.captureFailureSnapshot(phase,timing,pending);
     }catch{
       report.failure_snapshot={phase,...timing,probe_errors:['snapshot failed']};
     }
   }
-  async captureFailureSnapshot(phase,extra){
-    const pending=this.requestsAtFailure??this.unfinishedRequests();
+  async captureFailureSnapshot(phase,extra,pendingOverride=null){
+    const pending=pendingOverride??this.requestsAtFailure??this.unfinishedRequests();
     const snapshot={phase,...extra,routes:{},pending_requests:pending.map(({route,phase,received_bytes})=>
       ({route:snapshotRoute(route),phase:phase?.split('?')[0],received_bytes:numeric(received_bytes)})),probe_errors:[]};
     for(const [route,items] of this.routes){
       const key=snapshotRoute(route);
       (snapshot.routes[key]??=[]).push(...items.map(({phase,status,block_reason,error,duration_ms})=>({
         phase:phase?.split('?')[0],status:numeric(status),duration_ms:numeric(duration_ms),
-        block_reason:block_reason==null?null:label(block_reason,['dlp_match','prompt_injection']),error:error?'failed':null})));
+        block_reason:block_reason==null?null:(blockReasons.has(block_reason)?block_reason:'unknown'),error:error?'failed':null})));
     }
     if(this.exited||!this.session)return snapshot;
     const recordError=(label,error)=>snapshot.probe_errors.push(label+(error?.message?.endsWith(' timed out')?' timed out':' failed'));
@@ -519,17 +536,23 @@ async function run() {
     currentPhase='scenarios';currentReadyElapsed=null;currentPhaseStart=performance.now();
     // Keep later independent diagnostics observable, without erasing a failure.
     report.cases.push(...await collectScenarios(['error','incomplete','pending'],async scenario=>{
-      await browser.navigate('/app?scenario='+scenario);
-      await until(async()=>!!(await browser.state()));
-      if(scenario==='pending'){
-        await pause(800);const state=await browser.state();check(state.state==='loading','pending fixture falsely completed');
-        return {status:'expected_pending',app_state:state.state,observation_ms:800};
-      }else{
-        const state=await until(async()=>{const value=await browser.state();return value?.state==='error'?value:false;});
-        const response=await until(()=>browser.response('/api/data'));
-        checkAPIError(scenario,state,response);
-        return {status:'expected_error',app_state:state.state,error:state.error,
-          http_status:response.status,block_reason:response.block_reason};
+      const scenarioStart=performance.now();
+      try{
+        await browser.navigate('/app?scenario='+scenario);
+        await until(async()=>!!(await browser.state()));
+        if(scenario==='pending'){
+          await pause(800);const state=await browser.state();check(state.state==='loading','pending fixture falsely completed');
+          return {status:'expected_pending',app_state:state.state,observation_ms:800};
+        }else{
+          const state=await until(async()=>{const value=await browser.state();return value?.state==='error'?value:false;});
+          const response=await until(()=>browser.response('/api/data'));
+          checkAPIError(scenario,state,response);
+          return {status:'expected_error',app_state:state.state,error:state.error,
+            http_status:response.status,block_reason:response.block_reason};
+        }
+      }catch(error){
+        await browser.recordFailure(`scenario:${scenario}`,scenarioStart,null,{preservePending:false});
+        throw error;
       }
     }));
     currentPhase='downloads';currentReadyElapsed=null;currentPhaseStart=performance.now();

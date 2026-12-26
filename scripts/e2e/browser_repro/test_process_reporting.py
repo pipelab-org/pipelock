@@ -345,6 +345,176 @@ commands.on('data', chunk => {
             server.server_close()
             thread.join(timeout=2)
 
+    def test_application_scenario_failure_captures_snapshot_and_block_reasons(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        canary = "SYNTHETIC_CANARY_TOKEN"
+        server, thread = self._start_stub_proxy(canary)
+        try:
+            proxy_url = f"http://127.0.0.1:{server.server_address[1]}"
+            with tempfile.TemporaryDirectory() as temporary:
+                root = Path(temporary)
+                downloads = root / "downloads"
+                png_b64 = (
+                    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+                )
+                chromium = self._write_fake_chromium(root, node, f"""
+const fs = require('node:fs');
+const path = require('node:path');
+const downloadsDir = {json.dumps(str(downloads))};
+const pngHeader = Buffer.from({json.dumps(png_b64)}, 'base64');
+const pngData = Buffer.concat([pngHeader, Buffer.alloc(1200)]).toString('base64');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const commands = fs.createReadStream(null, {{fd: 3, encoding: 'utf8'}});
+let buffer = '';
+let loaderSeq = 0;
+let currentUrl = 'about:blank';
+let loggedIn = false;
+let storage = {{}};
+let reqSeq = 0;
+const emitCompleted = (url, status, blockReason) => {{
+  const id = 'r-' + (++reqSeq);
+  send({{method: 'Network.requestWillBeSent', params: {{requestId: id, timestamp: reqSeq, request: {{url}}}}}});
+  const headers = blockReason ? {{'x-pipelock-block-reason': blockReason}} : {{}};
+  send({{method: 'Network.responseReceived', params: {{requestId: id, timestamp: reqSeq + 0.01,
+    response: {{status, headers, fromDiskCache: currentUrl.includes('phase=warm')}}}}}});
+  send({{method: 'Network.loadingFinished', params: {{requestId: id, timestamp: reqSeq + 0.02, encodedDataLength: 10}}}});
+}};
+commands.on('data', chunk => {{
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {{
+    const {{id, method, params}} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Target.createTarget') {{
+      send({{id, result: {{targetId: 't-main'}}}});
+    }} else if (method === 'Target.attachToTarget') {{
+      send({{id, result: {{sessionId: 's-main'}}}});
+    }} else if (method === 'Page.navigate') {{
+      currentUrl = params.url;
+      const loaderId = 'loader-' + (++loaderSeq);
+      send({{method: 'Page.frameNavigated', params: {{frame: {{id: 'f1', loaderId}}}}}});
+      if (currentUrl.includes('/app?scenario=normal') || currentUrl.includes('/app?scenario=delayed')) {{
+        emitCompleted('http://browser.fixture.example/bundle.js', 200, null);
+      }} else if (currentUrl.includes('/app?scenario=error')) {{
+        emitCompleted('http://browser.fixture.example/api/data', 403, 'parse_error');
+        emitCompleted('http://browser.fixture.example/api/data', 403, 'unlisted_raw_header_leak');
+        emitCompleted('http://browser.fixture.example/api/data', 500, null);
+        send({{method: 'Network.requestWillBeSent', params: {{
+          requestId: 'scenario-inflight', timestamp: 99,
+          request: {{url: 'http://browser.fixture.example/delayed.js'}}
+        }}}});
+      }} else if (currentUrl.includes('/app?scenario=incomplete')) {{
+        send({{method: 'Network.loadingFinished', params: {{requestId: 'scenario-inflight', timestamp: 100, encodedDataLength: 1}}}});
+        emitCompleted('http://browser.fixture.example/api/data', 403, 'parse_error');
+      }}
+      send({{id, result: {{loaderId}}}});
+    }} else if (method === 'Page.reload') {{
+      const loaderId = 'loader-' + (++loaderSeq);
+      send({{method: 'Page.frameNavigated', params: {{frame: {{id: 'f1', loaderId}}}}}});
+      emitCompleted('http://browser.fixture.example/bundle.js', 200, null);
+      send({{id, result: {{}}}});
+    }} else if (method === 'Page.captureScreenshot') {{
+      send({{id, result: {{data: pngData}}}});
+    }} else if (method === 'Network.clearBrowserCookies') {{
+      loggedIn = false;
+      send({{id, result: {{}}}});
+    }} else if (method === 'Runtime.evaluate') {{
+      const expr = params?.expression || '';
+      if (expr === 'document.visibilityState') {{
+        send({{id, result: {{result: {{value: 'visible'}}}}}});
+      }} else if (expr === 'document.readyState') {{
+        send({{id, result: {{result: {{value: 'complete'}}}}}});
+      }} else if (expr.includes('document.getElementById(\\'data\\').textContent')) {{
+        send({{id, result: {{result: {{value: 'generated data complete'}}}}}});
+      }} else if (expr.includes('document.getElementById(\\'input\\').value')) {{
+        send({{id, result: {{result: {{value: 'synthetic input'}}}}}});
+      }} else if (expr.includes('getBoundingClientRect')) {{
+        if (expr.includes('#download')) {{
+          const expected = Array.from({{length: 5000}}, (_, row) => `${{row}},generated row\\n`).join('');
+          fs.writeFileSync(path.join(downloadsDir, 'report.csv'), expected);
+        }} else if (expr.includes('#login')) {{
+          loggedIn = true;
+        }}
+        send({{id, result: {{result: {{value: {{x: 10, y: 10}}}}}}}});
+      }} else if (expr.includes('fixture-login')) {{
+        const origin = new URL(currentUrl).origin;
+        send({{id, result: {{result: {{value: {{
+          ready: 'complete', origin, path: '/account', form: 'fixture-login',
+          method: 'post', action: '/session', action_origin: origin,
+          user: true, code: true, submit: true, appReady: loggedIn
+        }}}}}}}});
+      }} else if (expr === 'location.pathname') {{
+        send({{id, result: {{result: {{value: '/account'}}}}}});
+      }} else if (expr.includes('localStorage.setItem')) {{
+        storage['restart-only-sentinel'] = 'synthetic-preserved';
+        send({{id, result: {{result: {{value: null}}}}}});
+      }} else if (expr.includes('localStorage.getItem')) {{
+        send({{id, result: {{result: {{value: storage['restart-only-sentinel'] || 'synthetic-preserved'}}}}}});
+      }} else if (expr.includes('window.fixture ? JSON.parse')) {{
+        let val = {{state: 'ready', frames: [16, 16, 16, 16, 16], started: 1, ready: 50, count: 1, keys: 1, keyUps: 1}};
+        if (currentUrl.includes('scenario=error')) val = {{state: 'error', error: 'HTTP 500'}};
+        else if (currentUrl.includes('scenario=incomplete')) val = {{state: 'error', error: 'HTTP 403'}};
+        else if (currentUrl.includes('scenario=pending')) val = {{state: 'loading'}};
+        send({{id, result: {{result: {{value: val}}}}}});
+      }} else if (expr.includes('has_focus')) {{
+        send({{id, result: {{result: {{value: {{
+          ready: 'complete', visibility: 'visible', hidden: false, has_focus: true,
+          fixture: {{state: 'error', frames_count: 0, frames_ms: [], started: 1, ready: null, error: true}},
+          paint_entries: [{{name: 'first-paint', startTime: 25}}],
+          dimensions: {{innerWidth: 1280, innerHeight: 900, outerWidth: 1280, outerHeight: 900,
+                       screenWidth: 1280, screenHeight: 900, devicePixelRatio: 1}}
+        }}}}}}}});
+      }} else if (expr.includes('performance.getEntriesByType')) {{
+        send({{id, result: {{result: {{value: [{{name: 'first-paint', startTime: 25}}]}}}}}});
+      }} else if (expr.includes('devicePixelRatio')) {{
+        send({{id, result: {{result: {{value: {{innerWidth: 1280, innerHeight: 900, screenWidth: 1280, screenHeight: 900, devicePixelRatio: 1}}}}}}}});
+      }} else {{
+        send({{id, result: {{result: {{value: null}}}}}});
+      }}
+    }} else if (method === 'Target.getTargets') {{
+      send({{id, result: {{targetInfos: [
+        {{targetId: 't-main', type: 'page', attached: true, url: currentUrl}}
+      ]}}}});
+    }} else if (method === 'Browser.getWindowForTarget') {{
+      send({{id, result: {{windowId: 1, bounds: {{left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}}}}});
+    }} else if (method === 'Browser.close') {{
+      send({{id, result: {{}}}});
+      process.exit(0);
+    }} else {{
+      send({{id, result: {{}}}});
+    }}
+  }}
+}});
+""")
+                settings = root / "settings.json"
+                settings.write_text(json.dumps({"mode": "proxy-only", "headed": True, "canary": canary,
+                                                "port": server.server_address[1], "proxy": proxy_url,
+                                                "chromium": str(chromium), "profile": str(root / "profile"),
+                                                "output": str(root)}))
+                driver = Path(__file__).with_name("driver.mjs")
+                result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                        text=True, timeout=20)
+                self.assertEqual(result.returncode, 1, result.stderr)
+                record = json.loads((root / "browser.json").read_bytes())
+                self.assertEqual(record["assertions"], "fail")
+                self.assertEqual(record["failure"], "one or more independent application scenarios failed")
+                snap = record["failure_snapshot"]
+                self.assertEqual(snap["phase"], "scenario:error")
+                self.assertEqual(snap["pending_requests"], [
+                    {"route": "/delayed.js", "phase": "/app", "received_bytes": 0},
+                ])
+                reasons = [item["block_reason"] for item in snap["routes"]["/api/data"]]
+                self.assertEqual(reasons, ["parse_error", "unknown", None])
+                self.assertNotIn("unlisted_raw_header_leak", json.dumps(snap))
+                # Recording the scenario snapshot must not pin requestsAtFailure for final close.
+                self.assertEqual(record["processes"][0]["unfinished_requests"], [])
+        finally:
+            server.shutdown()
+            server.server_close()
+            thread.join(timeout=2)
+
     def test_failure_snapshot_probe_errors_do_not_mask_primary_failure(self):
         node = shutil.which("node")
         if not node:
