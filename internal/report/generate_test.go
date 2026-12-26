@@ -64,6 +64,28 @@ func TestAggregateEvidenceOwnership(t *testing.T) {
 	}
 }
 
+func TestAggregateEvidenceTieAtLimit(t *testing.T) {
+	const limit = 7
+	// More denials tie for first place than fit in the appendix.
+	events := make([]Event, 64)
+	for i := range events {
+		events[i] = Event{Time: time.Unix(1, 0), Event: testDLPEvent, RequestID: strconv.Itoa(i)}
+		if i%3 == 0 {
+			events[i].Event = eventKillSwitchDeny
+		}
+	}
+
+	got := Aggregate(events, Options{MaxEvidence: limit}).Evidence
+	if len(got) != limit {
+		t.Fatalf("got %d evidence entries, want %d", len(got), limit)
+	}
+	for i, ev := range got {
+		if want := strconv.Itoa(3 * i); ev.RequestID != want {
+			t.Fatalf("evidence %d has request ID %q, want %q", i, ev.RequestID, want)
+		}
+	}
+}
+
 func TestGenerateOrdering(t *testing.T) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
