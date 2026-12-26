@@ -157,6 +157,9 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
         for ungated in ("wasm-parity", "conformance", "receipt-v3", "aarp-conformance", "containment-conformance"):
             self.assertNotIn("if:", job_block(self.verifiers, ungated), ungated)
             self.assertNotIn("needs:", job_block(self.verifiers, ungated), ungated)
+        ts_job = job_block(self.verifiers, "typescript")
+        self.assertIn("name: TypeScript verifier\n", ts_job)
+        self.assertNotIn("${{ matrix.name }}", ts_job)
         for job_name, output in (
             ("typescript", "typescript"),
             ("typescript-macos", "typescript"),
@@ -166,7 +169,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             job = job_block(self.verifiers, job_name)
             self.assertIn("needs: changes\n", job, job_name)
             self.assertIn(
-                f"if: github.event_name != 'pull_request' || needs.changes.outputs.{output} != 'false'\n",
+                f"if: ${{{{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.{output} != 'false') }}}}\n",
                 job,
                 job_name,
             )

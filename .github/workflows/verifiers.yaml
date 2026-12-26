@@ -165,22 +165,16 @@ jobs:
         run: make test-wasm-verifier
 
   typescript:
-    name: ${{ matrix.name }}
+    name: TypeScript verifier
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false'
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
       fail-fast: false
       matrix:
-        include:
-          # Retain the published engine floor until a verifier release raises it.
-          - node: '20'
-            name: TypeScript verifier (Node 20 compatibility)
-          - node: '22'
-            name: TypeScript verifier
-          - node: '24'
-            name: TypeScript verifier (Node 24)
+        # Retain the published engine floor until a verifier release raises it.
+        node: ['20', '22', '24']
     defaults:
       run:
         working-directory: sdk/verifiers/ts
@@ -220,7 +214,7 @@ jobs:
   typescript-macos:
     name: TypeScript directory paths (macOS)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false'
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false') }}
     runs-on: macos-latest
     timeout-minutes: 10
     defaults:
@@ -251,7 +245,7 @@ jobs:
   rust:
     name: Rust verifier
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false'
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -675,7 +669,7 @@ jobs:
   verifier-source-drift:
     name: Verifier source drift
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.drift != 'false'
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.drift != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
