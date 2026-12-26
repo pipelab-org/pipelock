@@ -455,7 +455,12 @@ func shouldHardBlockBodyPromptInjection(result BodyScanResult, _ string, cfg *co
 	if cfg == nil {
 		return true
 	}
-	if !cfg.EnforceEnabled() || cfg.PromptInjectionMode() != config.ActionBlock {
+	if !cfg.EnforceEnabled() {
+		return false
+	}
+	// An unfinished scan keeps warn-only wording as evidence. The scan failure
+	// refuses the body, so that wording must not be named as the cause.
+	if result.ScanError != "" && cfg.PromptInjectionMode() != config.ActionBlock {
 		return false
 	}
 	// result.Action carries only DLP, entropy, address and unread-file
