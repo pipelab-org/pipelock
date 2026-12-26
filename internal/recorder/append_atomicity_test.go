@@ -166,7 +166,7 @@ func TestWriteEntryDataRejectsBufferedRemainder(t *testing.T) {
 	r := &Recorder{writer: writer}
 
 	err := r.writeEntryData([]byte(`{"next":"record"}`), Entry{}, false)
-	if err == nil || !strings.Contains(err.Error(), "buffer is not empty") {
+	if !errors.Is(err, ErrBufferedRemainder) {
 		t.Fatalf("writeEntryData error = %v, want non-empty-buffer refusal", err)
 	}
 	if len(underlying.writes) != 0 {
