@@ -956,6 +956,8 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	}
 
 	if evidence.refused() {
+		// This local refusal uses a plain 503 without a policy reason header.
+		activity.finish(config.ActionBlock)
 		writeHTTPError(w, "WebSocket evidence unavailable", http.StatusServiceUnavailable)
 		return
 	}

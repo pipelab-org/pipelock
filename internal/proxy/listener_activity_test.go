@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bufio"
+	"context"
 	"fmt"
 	"io"
 	"net/http"
@@ -15,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
@@ -311,7 +313,134 @@ func TestListenerActivityUpstreamReasonHeader(t *testing.T) {
 	a.Start()
 	w := httptest.NewRecorder()
 	p.Handler().ServeHTTP(w, httptest.NewRequestWithContext(a.WithContext(t.Context()), http.MethodGet, up.URL+"/item", nil))
-	if got := a.Snapshot(); w.Header().Get(blockreason.HeaderReason) != "" || got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+	if got := a.Snapshot(); w.Header().Get(blockreason.HeaderReason) != "" || got.Requests != (DecisionCounts{Allowed: 1}) || got.LastDecision == nil || got.LastDecision.Verdict != config.ActionAllow {
 		t.Fatalf("cut upstream response headers=%v counts=%+v last=%+v", w.Header(), got.Requests, got.LastDecision)
+	}
+}
+
+// Once a response has been released, a stream that ends early was still
+// allowed. Every transport reports it the same way, with and without a
+// required outcome receipt.
+func TestListenerActivityCutStream(t *testing.T) {
+	const event = "data: catalogue entry\n\n"
+	for _, tc := range []struct {
+		name, contentType, body string
+		exempt, recorderFull    bool
+	}{
+		{"event stream", "text/event-stream", event, false, false},
+		{"exempt download", "text/plain", "partial catalogue", true, false},
+		{"recorder full", "text/plain", "partial catalogue", true, true},
+	} {
+		for _, transport := range []string{TransportForward, transportInterceptReceipt} {
+			for _, required := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/%s/required=%t", tc.name, transport, required), func(t *testing.T) {
+					configure := func(cfg *config.Config) {
+						cfg.FlightRecorder.RequireReceipts = required
+						if tc.exempt {
+							cfg.ResponseScanning.ExemptDomains = []string{"127.0.0.1", interceptTaintHost}
+						}
+					}
+					var cancel context.CancelCauseFunc
+					end := readerFunc(func([]byte) (int, error) {
+						if tc.recorderFull {
+							cancel(ael.ErrCapacity)
+						}
+						return 0, io.ErrUnexpectedEOF
+					})
+					cut := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+						return &http.Response{
+							StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {tc.contentType}},
+							Body:          io.NopCloser(io.MultiReader(strings.NewReader(tc.body), end)),
+							ContentLength: -1, Request: r,
+						}, nil
+					})
+					var a ListenerActivity
+					a.Start()
+					ctx := a.WithContext(t.Context())
+					var p *Proxy
+					var h http.Handler
+					target := "http://127.0.0.1/item"
+					if transport == TransportForward {
+						_, forward, cleanup := setupForwardProxyWithInstance(t, configure)
+						t.Cleanup(cleanup)
+						p = forward
+						p.client.Transport = cut
+						h = p.Handler()
+					} else {
+						proxy, _, _, innerTarget, ic := newTaintInterceptFixture(t, configure)
+						p, target = proxy, innerTarget
+						h = newInterceptHandler(ic, cut)
+						ctx = ic.tunnelBaseContext(ctx)(nil)
+					}
+					if required {
+						receipts := newReceiptProxyHelper(t)
+						t.Cleanup(func() { _ = receipts.rec.Close() })
+						p.receiptEmitterPtr.Store(receipts.emitter)
+					}
+					// Interception starts from a fresh base, so cancel the inner one.
+					ctx, cancel = context.WithCancelCause(ctx)
+					defer cancel(nil)
+					w := httptest.NewRecorder()
+					func() {
+						// A cut stream aborts the client connection on purpose.
+						defer func() {
+							if v := recover(); v != nil && fmt.Sprint(v) != http.ErrAbortHandler.Error() {
+								panic(v)
+							}
+						}()
+						h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
+					}()
+					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "catalogue") {
+						t.Fatalf("response not released before the cut: status=%d body=%q", w.Code, w.Body.String())
+					}
+					got := a.Snapshot()
+					if got.Requests != (DecisionCounts{Allowed: 1}) || got.LastDecision == nil || got.LastDecision.Transport != transport {
+						t.Fatalf("released stream: counts=%+v last=%+v", got.Requests, got.LastDecision)
+					}
+				})
+			}
+		}
+	}
+}
+
+// A warned stream reached the client, so it counts the same as it does on an
+// intercepted connection.
+func TestListenerActivityWarnedStream(t *testing.T) {
+	configure := func(cfg *config.Config) {
+		cfg.ResponseScanning.Action = config.ActionWarn
+		cfg.ResponseScanning.SSEStreaming.Action = config.ActionWarn
+		cfg.A2AScanning.Enabled = true
+		cfg.A2AScanning.Action = config.ActionWarn
+	}
+	warned := roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+		body := "event: message\ndata: {\"result\":{\"parts\":[{\"text\":\"" + testInjectionPayload + "\"}]}}\n\n"
+		return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {"text/event-stream"}}, Body: io.NopCloser(strings.NewReader(body)), Request: r, ContentLength: -1}, nil
+	})
+	for _, transport := range []string{TransportForward, transportInterceptReceipt} {
+		t.Run(transport, func(t *testing.T) {
+			var a ListenerActivity
+			a.Start()
+			ctx := a.WithContext(t.Context())
+			var h http.Handler
+			target := "http://127.0.0.1/message:send"
+			if transport == TransportForward {
+				_, p, cleanup := setupForwardProxyWithInstance(t, configure)
+				t.Cleanup(cleanup)
+				p.client.Transport = warned
+				h = p.Handler()
+			} else {
+				_, _, _, inner, ic := newTaintInterceptFixture(t, configure)
+				target = inner + "/message:send"
+				h = newInterceptHandler(ic, warned)
+				ctx = ic.tunnelBaseContext(ctx)(nil)
+			}
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, target, nil)
+			req.Header.Set("Content-Type", "application/a2a+json")
+			w := httptest.NewRecorder()
+			h.ServeHTTP(w, req)
+			if got := a.Snapshot(); w.Code != http.StatusOK || got.Requests != (DecisionCounts{Allowed: 1}) || got.LastDecision == nil {
+				t.Fatalf("warned stream: status=%d counts=%+v last=%+v", w.Code, got.Requests, got.LastDecision)
+			}
+		})
 	}
 }

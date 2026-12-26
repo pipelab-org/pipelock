@@ -2540,6 +2540,8 @@ func newInterceptHandler(
 			_ = httpstream.Abort(r.Context(), flushErr)
 		}
 		finishDownloadError := func(opts receipt.EmitOpts, status int, transferred int64, err error) {
+			// The response was allowed and released before its delivery failed.
+			ic.activity.finish(config.ActionAllow)
 			if isNativeCapacityStop(context.Cause(r.Context())) {
 				if ic.legacyReceiptsRequired() {
 					emitOutcome(opts, config.ActionAllow, status, transferred, nativeCapacityStopReason)
@@ -2939,6 +2941,7 @@ func newInterceptHandler(
 				return
 			}
 			if isNativeCapacityStop(streamErr) {
+				ic.activity.finish(config.ActionAllow)
 				if ic.Config.FlightRecorder.RequireReceipts {
 					emitOutcome(sseAllowReceipt, config.ActionAllow, resp.StatusCode, -1, nativeCapacityStopReason)
 				} else {

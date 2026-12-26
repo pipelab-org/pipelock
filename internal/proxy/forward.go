@@ -2891,6 +2891,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	outcomeReceipt := forwardAllowReceipt
 	outcomeReceipt.Verdict = config.ActionAllow
 	finishDownloadError := func(err error) string {
+		// The response was allowed and released before its delivery failed.
+		activity.finish(config.ActionAllow)
 		if isNativeCapacityStop(context.Cause(r.Context())) {
 			if !p.legacyReceiptsRequired(cfg) {
 				emitForwardReceipt(nativeStreamCloseReceipt(forwardAllowReceipt))

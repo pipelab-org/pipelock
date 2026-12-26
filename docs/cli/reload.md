@@ -92,7 +92,9 @@ the listener counts a block even though the client receives a 503.
 `pending` means the handler has yet to record a decision. `unknown` counts
 handlers that returned without one. Examples include malformed requests,
 failed upstream connections and a client canceling while the proxy buffers
-a response for inspection.
+a response for inspection. Once the proxy starts releasing a response, it
+counts as allowed even if the client, the upstream or a full recorder ends
+it early. A stream the proxy stops because of a finding counts as blocked.
 `last_decision` contains only the time, transport and verdict. Counts cover
 this socket across reloads. Once it closes, only activity on existing
 connections can extend the window. A new run starts a new window. A quiet

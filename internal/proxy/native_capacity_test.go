@@ -1110,7 +1110,11 @@ func TestNativeCapacityClosesHTTPSSE(t *testing.T) {
 					return upstream.Client().Transport.RoundTrip(out)
 				}))
 			}
-			server := httptest.NewServer(handler)
+			var activity ListenerActivity
+			activity.Start()
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				handler.ServeHTTP(w, r.WithContext(activity.WithContext(r.Context())))
+			}))
 			defer server.Close()
 			defer cancel()
 			client := server.Client()
@@ -1151,6 +1155,14 @@ func TestNativeCapacityClosesHTTPSSE(t *testing.T) {
 				t.Fatalf("unexpected event after capacity: %q", rest)
 			}
 			waitCapacityDrain(t, ctx, e)
+			// The stream was released before the recorder filled up.
+			want := DecisionCounts{Allowed: 1}
+			if transport == TransportReverse {
+				want = DecisionCounts{} // a separate listener
+			}
+			if got := activity.Snapshot().Requests; got != want {
+				t.Fatalf("closed stream activity = %+v, want %+v", got, want)
+			}
 			records := verifyNativeCapacityClose(t, e, dir)
 			rows, err := recorder.QuerySession(dir, e.Session(), &recorder.QueryFilter{Type: "action_receipt"})
 			if err != nil {

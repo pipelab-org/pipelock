@@ -193,6 +193,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		*responseFindingKinds = session.MergeFindingKinds(*responseFindingKinds, sseTaintFindingKinds(err))
 		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, mcp.ErrReceiptRequired) {
+			d.activity.finish(config.ActionBlock)
 			p.recordRequiredReceiptBlock(err, TransportForward)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = receiptEmissionFailedLayer
@@ -200,6 +201,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			return
 		}
 		if isNativeCapacityStop(err) {
+			d.activity.finish(config.ActionAllow)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = nativeCapacityStopReason
 			if !p.legacyReceiptsRequired(cfg) {
@@ -211,6 +213,8 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		// Findings and incomplete scans keep their evidence below, even
 		// when the client also went away.
 		if !IsSSEStreamFinding(err) && !IsSSEStreamScanError(err) {
+			// The stream was allowed and released, however it ended.
+			d.activity.finish(config.ActionAllow)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseStreamReason(recordStreamError(r.Context(), p.logger, actx, err))
 			emitForwardAllowReceipt()
@@ -248,6 +252,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = "sse_stream_cancelled"
 		} else if IsSSEStreamFinding(err) && sseAction == config.ActionWarn {
+			d.activity.finish(config.ActionAllow)
 			p.logger.LogAnomaly(actx, sseLayer, err.Error(), 0)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseLayer
