@@ -24,6 +24,10 @@ func TestReloadStatusListenerReport(t *testing.T) {
 	active := strings.Replace(current, `"state":"accepting"`, `"state":"accepting",`+window, 1)
 	named := strings.Replace(current, `"state":"omitted","reason":"license_unavailable"`, `"state":"accepting","bound_address":"[::1]:8001","mode":"strict","enforce":false`, 1)
 	fallback := strings.Replace(current, `"listeners":`, `"default_profile":{"mode":"audit","enforce":false},"listeners":`, 1)
+	// Both ports of one profile and the fallback come from the same loaded policy.
+	const dedicated = `{"profile":"_default","listen":"127.0.0.1:8002","bound_address":"127.0.0.1:8002","state":"accepting","mode":"audit","enforce":false},{"profile":"reader",`
+	fallbackPort := strings.Replace(fallback, `{"profile":"reader",`, dedicated, 1)
+	twoPorts := strings.Replace(named, `{"profile":"reader",`, `{"profile":"reader","listen":"127.0.0.1:8003","bound_address":"127.0.0.1:8003","state":"accepting","mode":"strict","enforce":false},{"profile":"reader",`, 1)
 	noDecision := strings.Replace(active, `,"last_decision":{"at":"2026-11-30T23:59:00Z","transport":"fetch","verdict":"block"}`, "", 1)
 	idle := strings.Replace(noDecision, `"blocked":1,"unknown":0,"pending":0`, `"blocked":0,"unknown":1,"pending":2`, 1)
 	tunnel := strings.NewReplacer(`"tunnels":{"allowed":0`, `"tunnels":{"allowed":1`, `"fetch"`, `"connect"`, `"block"`, `"allow"`).Replace(active)
@@ -40,6 +44,12 @@ func TestReloadStatusListenerReport(t *testing.T) {
 		{"null fallback enforce", strings.Replace(fallback, `"enforce":false`, `"enforce":null`, 1), nil, true},
 		{"unknown fallback mode", strings.Replace(fallback, `"audit"`, `"unknown"`, 1), nil, true},
 		{"unavailable fallback", strings.Replace(fallback, `"source"`, `"_default"`, 1), nil, true},
+		{"fallback with its own port", fallbackPort, []string{"fallback _default  mode=audit  enforce=false", "profile _default  127.0.0.1:8002  accepting  mode=audit  enforce=false"}, false},
+		{"older daemon with a fallback port", strings.Replace(current, `{"profile":"reader",`, dedicated, 1), []string{"profile _default  127.0.0.1:8002  accepting  mode=audit  enforce=false"}, false},
+		{"fallback mode conflicts with its port", strings.Replace(fallbackPort, `"mode":"audit"`, `"mode":"strict"`, 1), nil, true},
+		{"fallback enforce conflicts with its port", strings.Replace(fallbackPort, `"enforce":false`, `"enforce":true`, 1), nil, true},
+		{"one profile on two ports", twoPorts, []string{"127.0.0.1:8003  accepting  mode=strict  enforce=false"}, false},
+		{"one profile with two policies", strings.Replace(twoPorts, `"mode":"strict"`, `"mode":"audit"`, 1), nil, true},
 		{"shared socket has no single policy", strings.Replace(current, `"state":"accepting"`, `"state":"accepting","mode":"strict","enforce":true`, 1), nil, true},
 		{"decision", active, []string{"HTTP requests", "blocked=1", "last decision", "fetch", "block"}, false},
 		{"open tunnel", tunnel, []string{"CONNECT  allowed=1", "connect  allow"}, false},

@@ -32,6 +32,11 @@ func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 	if r.DefaultProfile != nil && !reportedMode(r.DefaultProfile.Mode) {
 		return invalid
 	}
+	// Every row for a profile, and the fallback, must report the same policy.
+	policies := make(map[string]proxy.DefaultProfileStatus)
+	if r.DefaultProfile != nil {
+		policies[edition.ProfileDefault] = *r.DefaultProfile
+	}
 	shared := 0
 	for _, l := range r.Listeners {
 		if l.Profile == "" {
@@ -39,6 +44,13 @@ func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 		}
 		if (l.Mode != "") != (l.Enforce != nil) || l.Mode != "" && (l.Profile == "" || !reportedMode(l.Mode)) {
 			return invalid
+		}
+		if l.Enforce != nil {
+			policy := proxy.DefaultProfileStatus{Mode: l.Mode, Enforce: *l.Enforce}
+			if known, ok := policies[l.Profile]; ok && known != policy {
+				return invalid
+			}
+			policies[l.Profile] = policy
 		}
 		if l.Listen == "" || l.State == "" {
 			return invalid
