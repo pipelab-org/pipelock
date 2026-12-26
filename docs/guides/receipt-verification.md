@@ -280,6 +280,13 @@ Levels (AEL) files. The group must verify as `GROUP_VALID`. An incomplete group
 cannot establish the selected session's end. Keep the original evidence
 and use [group verification](#receipt-groups-with-multiple-chains) to inspect it.
 
+A missing newline can be in any member. For a group check, find the
+opening manifest (`receipt-group-<id>-open.json`) that lists the selected
+session. Use that group ID and pass the trusted `--recorder-key` file
+to `verify-receipt` as `--key`. If the directory spans multiple epochs,
+use the epoch's relative path for `--location`. Keep the verifier
+output private. It can name files and sessions.
+
 Each count in `recorded` splits into five groups.
 
 | Group | What the comparison established |

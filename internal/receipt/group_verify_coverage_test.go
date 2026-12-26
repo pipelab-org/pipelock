@@ -106,6 +106,25 @@ func TestVerifyClosedGroupMemberBindsReadCopy(t *testing.T) {
 			}
 		})
 	}
+
+	// Only the classification may travel from another member. On a
+	// group failure the verifier must not request a second member walk.
+	sibling := filepath.Join(dir, "evidence-"+open.Shards[0].SessionID+"-0.jsonl")
+	info, err := os.Stat(sibling)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Truncate(sibling, info.Size()-1); err != nil {
+		t.Fatal(err)
+	}
+	err = VerifyClosedGroupMember(dir, entries[0], keys, func(func(recorder.Entry) error) error {
+		t.Fatal("walked selected member after group failure")
+		return nil
+	})
+	var detail *recorder.TornTailError
+	if !errors.Is(err, recorder.ErrTornTail) || errors.As(err, &detail) || strings.Contains(err.Error(), open.Shards[0].SessionID) {
+		t.Fatal("expected the torn tail reason without the sibling's path or offset")
+	}
 }
 
 func TestReceiptGroupVerificationClassifiesNativeAELTail(t *testing.T) {

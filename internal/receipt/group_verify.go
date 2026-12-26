@@ -89,6 +89,11 @@ func VerifyClosedGroupMember(dir string, first recorder.Entry, trusted []string,
 	}
 	result := VerifyReceiptGroup(dir, gate.GroupID, trusted)
 	if result.Verdict != GroupValid {
+		// A torn line can be in any member. Keep only the reason, never
+		// a path or byte offset from a different recording.
+		if errors.Is(result.cause, recorder.ErrTornTail) {
+			return recorder.ErrTornTail
+		}
 		return errors.New("receipt group did not verify as complete")
 	}
 

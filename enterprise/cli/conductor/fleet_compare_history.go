@@ -31,7 +31,7 @@ import (
 // must not look like an unstable or incomplete copy.
 var (
 	errComparisonRecorder = errors.New("signature, chain or receipt verification failed (check --recorder-key)")
-	errComparisonGroup    = errors.New("cannot verify the complete receipt group with the selected session (check --recorder-key and keep the entire group directory)")
+	errComparisonGroup    = fmt.Errorf("%w: cannot verify the complete receipt group (inspect the original files with pipelock verify-receipt --chain DIR --group ID --key FILE, using the same --recorder-key file)", recorder.ErrEvidenceRefused)
 )
 
 // Do not echo names or errors from untrusted evidence into an operator log.

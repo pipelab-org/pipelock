@@ -977,6 +977,47 @@ func TestFleetCompareClosedGroupMember(t *testing.T) {
 			}
 		})
 	}
+	// Group verification can stop before the comparison reads the
+	// selected member. Keep the same diagnosis for either member.
+	for _, tc := range []struct {
+		name   string
+		member int
+		torn   bool
+	}{
+		{"torn selected member", 1, true},
+		{"torn sibling", 0, true},
+		{"malformed selected member", 1, false},
+		{"malformed sibling", 0, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := file(tc.member)
+			saved := comparisonFile(t, path)
+			t.Cleanup(func() { writeComparisonFile(t, path, saved) })
+			if tc.torn {
+				writeComparisonFile(t, path, saved[:len(saved)-1])
+			} else {
+				writeComparisonFile(t, path, append(bytes.Clone(saved), "invalid line\n"...))
+			}
+			_, err := f.run(t, t.Context())
+			if !errors.Is(err, recorder.ErrEvidenceRefused) || errors.Is(err, recorder.ErrTornTail) != tc.torn {
+				t.Fatalf("member refusal: %v", err)
+			}
+			if !tc.torn && (!errors.Is(err, errComparisonGroup) || !strings.Contains(err.Error(), "verify-receipt")) {
+				t.Fatalf("missing group check: %v", err)
+			}
+			if strings.Contains(err.Error(), open.Shards[tc.member].SessionID) {
+				t.Fatal("diagnostic exposed the damaged member")
+			}
+		})
+	}
+	t.Run("wrong group key", func(t *testing.T) {
+		wrong := f
+		wrong.options.recorderKey = o.reportKey
+		if _, err := wrong.run(t, t.Context()); !errors.Is(err, errComparisonGroup) ||
+			errors.Is(err, recorder.ErrTornTail) || !strings.Contains(err.Error(), "--recorder-key") {
+			t.Fatalf("wrong group key: %v", err)
+		}
+	})
 	t.Run("malformed sibling after a valid close", func(t *testing.T) {
 		if err := os.Truncate(file(0), recorder.MaxEvidenceReadFileBytes); err != nil {
 			t.Fatal(err)
