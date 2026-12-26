@@ -517,6 +517,15 @@ func TestInterceptAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
 	}
 }
 
+// A blocked URL isn't sent, so its result is kept without another scan.
+func TestAgentHintCheckSkipsBlockedURL(t *testing.T) {
+	want := scanner.Result{Exemptions: []scanner.DLPExemption{{PatternName: exemptMarkerRule}}}
+	got := withoutAgentHintExemptions(t.Context(), nil, "http://"+httpTestHost+"/?agent="+httpMarker, want, true)
+	if len(got.Exemptions) != 1 {
+		t.Fatalf("exemptions = %+v, want the original", got.Exemptions)
+	}
+}
+
 func TestExemptMatchesKeepsTheCallersFindings(t *testing.T) {
 	cfg := config.Defaults()
 	disableBenignMarker(cfg)

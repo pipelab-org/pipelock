@@ -5,6 +5,7 @@ package scanner
 
 import (
 	"context"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -35,6 +36,7 @@ func TestURLDLPExemptions(t *testing.T) {
 		{"blocked_beside_exempt", t.Context(), "https://api.vendor.example/?a=BENIGN-MARKER&b=BLOCKED-MARKER", 0, false},
 		{"core_floor", t.Context(), "https://api.vendor.example/?a=BENIGN-MARKER&k=" + "AKIA" + "IOSFODNN7EXAMPLE", 0, false},
 		{"cancelled", cancelled, "https://api.vendor.example/?q=BENIGN-MARKER", 0, false},
+		{"too_long", t.Context(), "https://api.vendor.example/?a=BENIGN-MARKER&b=" + strings.Repeat("a", cfg.FetchProxy.Monitoring.MaxURLLength), 0, false},
 		{"unparseable", t.Context(), "https://api.vendor.example/%zz", 0, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

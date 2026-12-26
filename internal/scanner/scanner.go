@@ -5174,9 +5174,12 @@ func deduplicateWarnMatches(matches []WarnMatch) []WarnMatch {
 // URLDLPExemptions reports the configured DLP matches in rawURL that an
 // exemption allows, using the same content views as Scan. It is for evidence
 // only: it makes no DNS lookup, uses no rate limit or data budget, and emits no
-// warnings. ok is false if the inspection didn't finish or the content would be
-// blocked, because the list can then be missing entries.
+// warnings. ok is false if the URL is too long, the inspection didn't finish or
+// the content would be blocked, because the list can then be missing entries.
 func (s *Scanner) URLDLPExemptions(ctx context.Context, rawURL string) (exemptions []DLPExemption, ok bool) {
+	if s.maxURLLength > 0 && len(rawURL) > s.maxURLLength {
+		return nil, false
+	}
 	parsed, err := url.Parse(rawURL)
 	if err != nil {
 		return nil, false

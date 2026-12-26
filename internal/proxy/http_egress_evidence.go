@@ -635,8 +635,12 @@ func (r BodyScanResult) exemptions(dropped []droppedBodyDLPMatch) []egressExempt
 // withoutAgentHintExemptions reports URL exemptions for the URL that is sent.
 // The forward and intercepting proxies remove the ?agent= hint after scanning.
 // An exemption is dropped only if the same scan finds it with the hint and not
-// without it. If either scan is incomplete, the original result stands.
-func withoutAgentHintExemptions(ctx context.Context, sc *scanner.Scanner, rawURL string, result scanner.Result) scanner.Result {
+// without it. If either scan is incomplete, the original result stands. A
+// blocked URL isn't sent, so it isn't scanned again.
+func withoutAgentHintExemptions(ctx context.Context, sc *scanner.Scanner, rawURL string, result scanner.Result, blocked bool) scanner.Result {
+	if blocked {
+		return result
+	}
 	u, err := url.Parse(rawURL)
 	if err != nil || !u.Query().Has(agentQueryParam) {
 		return result
