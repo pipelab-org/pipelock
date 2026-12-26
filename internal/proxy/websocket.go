@@ -2490,8 +2490,9 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	}
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
-		if warnMatches := r.filterClientFrameDLPMatches(crossWarns); len(warnMatches) > 0 {
-			r.egress.matches(SiteWSMessages, warnMatches, false)
+		crossWarns = r.filterClientFrameDLPMatches(crossWarns)
+		if len(crossWarns) > 0 {
+			r.egress.matches(SiteWSMessages, crossWarns, false)
 		}
 	}
 	crossDLP, audienceAllows := r.scanner.FilterTextDLPMatchesForDestination(crossDLP, r.targetURL, "websocket_frame")
@@ -2519,7 +2520,7 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	}
 
 	crossDLP = r.filterClientFrameDLPMatches(crossDLP)
-	denied := r.handleClientTextFindings(log, crossDLP, crossAddr)
+	denied := r.handleClientTextFindings(log, crossDLP, crossAddr, crossWarns...)
 	r.egress.matches(SiteWSMessages, crossDLP, denied)
 	if denied {
 		return true, true
@@ -2646,15 +2647,16 @@ func wsTextBlockDetail(result BodyScanResult, pattern string) (string, string) {
 	return result.withAudienceExplanation(pattern), class
 }
 
-func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scanner.TextDLPMatch, addrFindings []addressprotect.Finding) (blocked bool) {
+func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scanner.TextDLPMatch, addrFindings []addressprotect.Finding, auditWarnings ...scanner.TextDLPMatch) (blocked bool) {
 	if len(dlpMatches) > 0 {
 		names := make([]string, len(dlpMatches))
 		for i, m := range dlpMatches {
 			names[i] = m.PatternName
 		}
 		wsBundleRules := dlpBundleRules(dlpMatches)
+		// Cross-message warnings contribute evidence only. Keep enforcement and receipt patterns unchanged.
 		diagnostic := BodyScanResult{
-			DLPMatches:                   dlpMatches,
+			DLPMatches:                   scanner.TextDLPResult{Matches: dlpMatches, InformationalMatches: auditWarnings}.Findings(),
 			AddressFindings:              addrFindings,
 			CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame"),
 		}

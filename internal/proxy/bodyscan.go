@@ -716,7 +716,8 @@ func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 // stored in the match list as a detected credential.
 func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
 	detail := audit.BlockDetail{BodyBytes: result.BodyBytes}
-	if result.ScanError == "" && !scanner.HasInspectionLimit(result.DLPMatches) {
+	if result.ScanError == "" && !result.UnscannedEncoding && result.FileInspectionIncomplete == "" &&
+		!scanner.HasInspectionLimit(result.DLPMatches) {
 		return detail
 	}
 	if slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {

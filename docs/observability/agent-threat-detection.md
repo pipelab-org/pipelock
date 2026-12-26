@@ -91,7 +91,7 @@ An HTTP URL scan refused as `scanner=context` carries no MITRE technique either.
 
 A filter for `scanner=context` alone misses some interrupted scans. If an intercepted request header scan finds a credential before it stops and blocks on that finding, the record carries `scanner=header_dlp` and MITRE technique `T1048`.
 
-A body refused as `scanner=parser`, such as one that is too large, uses an unsupported content coding, is malformed or is nested too deeply, still carries a MITRE technique and threat detection attributes. Rate-limit, budget, DNS, and allowlist blocks keep their existing attributes. The native HTTP record includes `block_class` when the refusal carries a class.
+For `scanner=parser`, an unsupported content coding or an incomplete file inspection without a finding carries `block_class=infrastructure_error` and omits the MITRE technique and threat detection attributes. Other parser refusals, such as malformed or oversized bodies, keep their existing attributes. Rate-limit, budget, DNS, and allowlist blocks keep their existing attributes. The native HTTP record includes `block_class` when the refusal carries a class.
 
 `ask` is retained in the convention mapping for historical records and opt-in deferred approval channels (such as MCP `defer` with an external resolver) where a separate resolution event carries its own ActionID. Retired inline traffic `ask` settings terminate deterministically as `block`, so operators should not expect a subsequent human approval resolution event. The convention is intentionally silent on resolution chains.
 

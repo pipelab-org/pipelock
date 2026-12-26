@@ -685,3 +685,54 @@ func TestWebSocketTextLimitKeepsAddressFinding(t *testing.T) {
 		t.Errorf("expected the address finding to retain threat attribution alongside the limit, got %s", got)
 	}
 }
+
+func TestBodyBlockDetailUnread(t *testing.T) {
+	for _, result := range []BodyScanResult{
+		{UnscannedEncoding: true},
+		{FileInspectionIncomplete: "unread upload", FileInspectionBlock: true},
+	} {
+		if got := bodyFailureLayer(result, []byte("body")); got != scanner.ScannerParser {
+			t.Errorf("unread layer = %q", got)
+		}
+		if got := bodyBlockDetail(result).Class; got != audit.BlockClassInfrastructureError {
+			t.Errorf("unread body class = %q", got)
+		}
+		result.DLPMatches = []scanner.TextDLPMatch{{PatternName: refusalNote, Warn: true}}
+		if got := bodyBlockDetail(result).Class; got != "" {
+			t.Errorf("lost warning alongside unread body, class = %q", got)
+		}
+	}
+}
+
+func TestWebSocketCrossMessageLimitWarning(t *testing.T) {
+	for _, tc := range []struct {
+		name            string
+		suppress, limit bool
+	}{
+		{"mixed", false, true},
+		{"suppressed", true, true},
+		{"warning only", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := refusalConfig()
+			cfg.RequestBodyScanning.Enabled = false
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: wsSuppressedPattern, Regex: "1e10001", Severity: config.SeverityLow, Action: config.ActionWarn})
+			if tc.suppress {
+				cfg.Suppress = []config.SuppressEntry{{Rule: wsSuppressedPattern, Path: wsAllowedTarget}}
+			}
+			relay, _ := newWebSocketFrameSuppressionRelay(t, cfg, wsAllowedTarget)
+			log, buf := newCancelAuditLogger(t)
+			tail, msg := []byte("[1e10"), []byte("001]")
+			if !tc.limit {
+				tail, msg = []byte(`["1e10`), []byte(`001"]`)
+			}
+			if got := relay.scanClientCrossMessageText(t.Context(), log, tail, msg); got != tc.limit {
+				t.Fatalf("blocked = %v, want %v", got, tc.limit)
+			}
+			if tc.limit && (strings.Contains(buf.String(), "T1048") == tc.suppress ||
+				strings.Contains(buf.String(), audit.BlockClassInfrastructureError) != tc.suppress) {
+				t.Errorf("unexpected cross-message classification: %s", buf.String())
+			}
+		})
+	}
+}
