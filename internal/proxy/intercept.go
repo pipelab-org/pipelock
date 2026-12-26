@@ -2712,10 +2712,11 @@ func newInterceptHandler(
 				}
 				return
 			}
-			// A required receipt closes this intent with a verdict of its own.
-			// The upstream outage is not a policy decision.
-			ic.activity.finish("")
 			writeHTTPError(w, egressDialErrorMessage(err, "upstream error"), http.StatusBadGateway)
+			// Give the adaptive writer first chance to record a refusal.
+			// Otherwise the outage is inconclusive, even when a required
+			// receipt closes the upstream intent with a blocked outcome.
+			ic.activity.finish("")
 			emitBlockedPostRoundTripOutcome(http.StatusBadGateway, "upstream_error")
 			return
 		}

@@ -132,12 +132,11 @@ func (d *handlerDecision) observeRefusal(verdict string) {
 	}
 }
 
-// cancelBeforeDecision settles the request before the cancellation response.
-// A receipt writer can refuse a write on a canceled context or close an
-// earlier send intent as allowed. Neither settles the response inspection.
+// An adaptive refusal can replace the cancellation response. Otherwise
+// leave the decision unknown before closing any earlier send intent.
 func (d *handlerDecision) cancelBeforeDecision(w http.ResponseWriter) {
-	d.finish("")
 	writeClientCanceled(w)
+	d.finish("")
 }
 
 // refuseDelivery settles an entry when the response is withheld for want of a

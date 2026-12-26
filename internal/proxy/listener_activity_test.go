@@ -297,25 +297,65 @@ func TestListenerActivityMalformedInput(t *testing.T) {
 	}
 }
 
-// Required receipts close a sent request with a blocked outcome when the
-// upstream fails. That outage must not turn into a reported local refusal.
+// A failed upstream can close an intent with a blocked outcome. It is a
+// listener refusal only if this proxy replaces the error with its own block.
 func TestListenerActivityUpstreamFailure(t *testing.T) {
-	for _, required := range []bool{false, true} {
-		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
-			p, _, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
-				cfg.FlightRecorder.RequireReceipts = required
+	for _, tc := range []struct {
+		required bool
+		lockdown bool
+		canceled bool
+	}{
+		{},
+		{required: true},
+		{lockdown: true},
+		{required: true, lockdown: true},
+		{required: true, canceled: true},
+		{required: true, lockdown: true, canceled: true},
+	} {
+		t.Run(fmt.Sprintf("required=%t/lockdown=%t/canceled=%t", tc.required, tc.lockdown, tc.canceled), func(t *testing.T) {
+			p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = tc.required
+				if tc.lockdown {
+					cfg.AdaptiveEnforcement = adaptiveConfigBlockAll().AdaptiveEnforcement
+				}
 			})
-			if required {
+			if tc.required {
 				receipts := newReceiptProxyHelper(t)
 				t.Cleanup(func() { _ = receipts.rec.Close() })
 				p.receiptEmitterPtr.Store(receipts.emitter)
 			}
 			var a ListenerActivity
 			a.Start()
-			down := roundTripperFunc(func(*http.Request) (*http.Response, error) { return nil, io.ErrUnexpectedEOF })
+			ctx, cancel := context.WithCancel(ic.tunnelBaseContext(a.WithContext(t.Context()))(nil))
+			defer cancel()
+			down := roundTripperFunc(func(*http.Request) (*http.Response, error) {
+				if tc.lockdown {
+					escalateRec(rec, 1)
+				}
+				if tc.canceled {
+					cancel()
+					return nil, context.Canceled
+				}
+				return nil, io.ErrUnexpectedEOF
+			})
 			w := httptest.NewRecorder()
-			newInterceptHandler(ic, down).ServeHTTP(w, httptest.NewRequestWithContext(ic.tunnelBaseContext(a.WithContext(t.Context()))(nil), http.MethodGet, target, nil))
-			if got := a.Snapshot(); w.Code != http.StatusBadGateway || got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
+			newInterceptHandler(ic, down).ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
+			got := a.Snapshot()
+			if tc.lockdown {
+				if w.Code != http.StatusForbidden || w.Header().Get(blockreason.HeaderReason) != string(blockreason.EscalationLevel) {
+					t.Fatalf("missing lockdown refusal: status=%d", w.Code)
+				}
+				if got.Requests != (DecisionCounts{Blocked: 1}) || got.LastDecision == nil ||
+					got.LastDecision.Verdict != config.ActionBlock || got.LastDecision.Transport != transportInterceptReceipt {
+					t.Fatalf("lockdown refusal: counts=%+v last=%+v", got.Requests, got.LastDecision)
+				}
+				return
+			}
+			want := http.StatusBadGateway
+			if tc.canceled {
+				want = http.StatusServiceUnavailable
+			}
+			if w.Code != want || got.Requests != (DecisionCounts{Unknown: 1}) || got.LastDecision != nil {
 				t.Fatalf("upstream outage status=%d counts=%+v last=%+v", w.Code, got.Requests, got.LastDecision)
 			}
 		})
