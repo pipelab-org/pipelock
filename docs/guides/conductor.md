@@ -268,26 +268,6 @@ When `conductor.enabled: true`, validation requires:
   `recorder_key_id`) matching the canonical identifier pattern;
 - all file paths absolute.
 
-The follower queues a batch when the recorder writes a signed checkpoint.
-With multiple receipt chains, each session reaches that checkpoint
-independently. Keep all the chains and the signed group manifests together
-for offline verification.
-
-With Conductor audit delivery attached, the recorder can checkpoint before
-`flight_recorder.checkpoint_interval`. It targets 768 KiB of JSONL per
-batch, including the checkpoint. This leaves room for base64 encoding and
-the signed envelope under the standalone sink's 1,152 KiB request limit.
-
-The recorder never splits an entry. Conductor accepts a single entry and
-checkpoint up to the 1 MiB raw payload limit. The standalone sink can
-reject that same batch with HTTP 413 if the encoded request is too large.
-Above the raw limit the span stays in the local recorder. The follower
-counts that failed export in
-`pipelock_conductor_audit_deliveries_total{outcome="drop",reason="payload_too_large"}`.
-The next queued batch reports dropped action receipts only. Check the local
-chain for other records, including decisions. An empty queue alone can't tell
-you which records the receiver has.
-
 `labels` (optional) are the follower's self-declared audience labels. The leader
 targets policy bundles, rollback authorizations, and remote-kill messages at a
 subset of followers by label selector — for example `audience: {labels: {ring:
@@ -317,6 +297,64 @@ validity window is checked at apply time). A few other fields
 `emergency_stream`) are validated but reserved. See the
 [configuration reference](../configuration.md#conductor-follower-v27-enterprise)
 for the full field list.
+
+### Audit batches and recorder sessions
+
+The follower builds batches from the signed checkpoints it observes.
+Each recorder session has its own checkpoint sequence. Keep all the
+chains and the signed group manifests together for offline verification.
+
+With Conductor audit delivery attached, the recorder can checkpoint before
+`flight_recorder.checkpoint_interval`. It targets 768 KiB of JSONL per
+batch, including the checkpoint. This leaves room for base64 encoding and
+the signed envelope under the standalone sink's 1,152 KiB request limit.
+
+The recorder never splits an entry. Each entry and its checkpoint must
+fit Conductor's 1 MiB raw payload limit. The standalone sink can
+reject that same batch with HTTP 413 if the encoded request is too large.
+Above the raw limit the span stays in the local recorder. The follower
+counts that failed export in
+`pipelock_conductor_audit_deliveries_total{outcome="drop",reason="payload_too_large"}`.
+The next queued batch reports dropped action receipts only. Check the local
+chain for other records, including decisions. An empty queue alone can't tell
+you which records the receiver has.
+
+With multiple receipt chains, two sessions can use the same sequence numbers.
+The receiver reads the session from the validated entries in each v2 batch.
+Run Conductor or the standalone sink at 3.8 or later before you set
+`flight_recorder.receipt_chains` above `1`. Earlier receivers treat the
+overlapping sequence numbers as a fork and reject the batch.
+
+The producer tracks up to 1,024 recorder namespaces over its lifetime.
+Each v2 session uses one slot. At the limit, the producer keeps exporting
+known sessions and drops entries from new sessions. Check
+`pipelock_conductor_audit_deliveries_total{outcome="drop",reason="namespace_capacity"}`
+and inspect the local files for records missing from the export.
+
+A batch covers only the entries the follower observed. It can't prove a
+complete group or account for earlier records.
+
+### What the drop count covers
+
+The `drop` outcome of `pipelock_conductor_audit_deliveries_total` counts
+failed exports, including those with no action receipts. The next queued
+batch carries a count of dropped action receipts across the follower.
+That count covers losses before a batch enters the queue. On a terminal
+refusal or exhausted retries, the follower moves the batch to the
+dead-letter directory and records a drop in the metric. Later batches
+don't include it in their count.
+
+When a storage sync fails or a reload retires a damaged run, the recorder
+tells the producer which session lost its open span. The next batch that
+follows that notice includes the buffered actions the producer saw in
+that span. It excludes the unconfirmed write. With multiple chains, a
+healthy chain can carry the count while the failed chain waits for restart.
+
+A queued batch doesn't prove the local files survived a machine failure.
+The recorder can flush buffered entries to a file before the operating
+system syncs them to storage. Pending counts can disappear on restart
+or when the producer stops. Compare the local records with the retained
+batches before attributing a gap to a particular session.
 
 ## PKI and trust model
 
@@ -368,44 +406,12 @@ artifact.
 ## Evidence and verification
 
 The [flight recorder](flight-recorder.md) writes signed evidence locally.
-The follower queues signed batches separately for each recorder session.
-With multiple receipt chains, two sessions can use the same sequence numbers.
-The receiver reads the session from the validated entries in each v2 batch.
-Run Conductor or the standalone sink at 3.8 or later before you set
-`flight_recorder.receipt_chains` above `1`. Earlier receivers treat the
-overlapping sequence numbers as a fork and reject the batch.
-
-The producer tracks up to 1,024 recorder namespaces over its lifetime.
-Each v2 session uses one slot. At the limit, the producer keeps exporting
-known sessions and drops entries from new sessions. Check
-`pipelock_conductor_audit_deliveries_total{outcome="drop",reason="namespace_capacity"}`
-and inspect the local files for records missing from the export.
-
 Keep the original recorder files and independently trusted public keys.
 Use [`pipelock verify-receipt`](receipt-verification.md) to check the local
-recording, including group openings and closes. A batch covers only the
-entries the follower observed. The audit query returns metadata for retained
-batches. It cannot prove a complete group or account for earlier records.
-
-The `drop` outcome of `pipelock_conductor_audit_deliveries_total` counts
-failed exports, including those with no action receipts. The next queued
-batch carries a count of dropped action receipts across the follower.
-That count covers losses before a batch enters the queue. If a receiver
-refuses a queued batch or its retries run out, the metric records the drop
-and the batch moves to the dead-letter directory. Later batches don't
-include it in their count.
-
-When a storage sync fails or a reload retires a damaged run, the recorder
-tells the producer which session lost its open span. The next batch that
-follows that notice includes the buffered actions the producer saw in
-that span. It excludes the unconfirmed write. With multiple chains, a
-healthy chain can carry the count while the failed chain waits for restart.
-
-A queued batch does not prove the local files survived a machine failure.
-The recorder can flush buffered entries to a file before the operating
-system syncs them to storage. Pending counts can disappear on restart
-or when the producer stops. Compare the local records with the retained
-batches before attributing a gap to a particular session.
+recording, including group openings and closes. The receiver database is
+not a recorder directory. The audit query returns metadata for retained
+batches. With a positive `conductor serve --audit-retention`, Conductor
+prunes older batches at startup. The default of zero disables that pruning.
 
 ## Deployment notes
 

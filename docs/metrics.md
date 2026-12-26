@@ -404,9 +404,9 @@ labels.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
-| `pipelock_conductor_audit_queue_pending` | gauge | (none) | Audit batches waiting for delivery, including retries and batches recovered after a restart. |
-| `pipelock_conductor_audit_queue_inflight` | gauge | (none) | Current claimed audit batches awaiting ack, retry, or dead-letter. |
-| `pipelock_conductor_audit_queue_dead` | gauge | (none) | Records held in the dead-letter directory after a terminal failure, exhausted retries, or a corruption check failure. |
+| `pipelock_conductor_audit_queue_pending` | gauge | (none) | Last sampled count of batches waiting for delivery, including retries and batches recovered after a restart. |
+| `pipelock_conductor_audit_queue_inflight` | gauge | (none) | Last sampled count of claimed batches awaiting a local disposition. |
+| `pipelock_conductor_audit_queue_dead` | gauge | (none) | Last sampled count of dead letters, including terminal refusals, exhausted retries and quarantined records that failed a corruption check. |
 | `pipelock_conductor_audit_deliveries_total` | counter | `outcome`, `reason` | Delivery outcomes. `outcome` is `success`, `retry`, or `drop`. A `drop` can occur before enqueue, for example when a batch is too large. It need not increase the dead-letter count. |
 | `pipelock_conductor_server_requests_total` | counter | `route`, `method`, `status` | Total Conductor server HTTP requests by route, method, and HTTP status code. |
 | `pipelock_conductor_server_request_duration_seconds` | histogram | `route`, `method` | Conductor server HTTP request duration by route and method. Default Prometheus buckets. |
