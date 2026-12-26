@@ -293,6 +293,12 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		}
 	}
 
+	// Nothing else was verified, so an optional check that is off can't earn
+	// full credit by itself.
+	if applicable == 0 {
+		applicable = optionalOff
+	}
+
 	// All recorded checks were N/A (e.g., host-mode run with no containment
 	// probes applicable). Reward because the report exists with checks -
 	// distinguishes "we looked and nothing applied" from "we have nothing

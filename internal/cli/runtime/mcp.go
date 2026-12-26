@@ -347,9 +347,6 @@ func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 	if wording == config.ActionAllow {
 		wording = "off"
 		toolCfg := opts.ToolCfg
-		if toolCfg == nil && opts.ToolCfgFn != nil {
-			toolCfg = opts.ToolCfgFn()
-		}
 		bundleRule := func(p *tools.ExtraPoisonPattern) bool { return p != nil && p.Re != nil && p.Name != "" }
 		if toolCfg != nil && (opts.Scanner.OperatorLanguageMode() != config.ActionAllow && slices.ContainsFunc(toolCfg.ExtraPoison, bundleRule) ||
 			toolCfg.CredentialAcks.CoversServer(opts.ServerName)) {

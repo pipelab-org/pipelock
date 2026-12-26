@@ -1289,10 +1289,6 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg}); got != want {
 				t.Errorf("startup fields with a tool rule = %q, want %q", got, want)
 			}
-			// The listener passes a function, so a reload can change the rules.
-			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfgFn: func() *tools.ToolScanConfig { return toolCfg }}); got != want {
-				t.Errorf("startup fields with a live tool rule = %q, want %q", got, want)
-			}
 			// An acknowledgment keeps its one check on whatever the setting. An
 			// empty list has none to keep.
 			unset := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc})

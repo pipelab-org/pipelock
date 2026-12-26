@@ -291,7 +291,10 @@ func (pre toolPrescan) credentialRequestAttribution() credentialRequestAttributi
 	return attributeWithNorm(pre.text, pre.norm, pre.spans)
 }
 
-func prescanTool(cfg *ToolScanConfig, tool ToolDef, patterns []*compiledToolPattern) toolPrescan {
+// prescanTool looks for the built-in phrases this tool is checked for under
+// wordingMode.
+func prescanTool(cfg *ToolScanConfig, tool ToolDef, wordingMode string) toolPrescan {
+	patterns := prescanPatterns(cfg, tool.Name, wordingMode)
 	text, spans := toolScanTextOrdered(tool, cfg.textOrder())
 	pre := toolPrescan{text: text, spans: spans}
 	if text != "" {
@@ -3060,7 +3063,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	prescans := make([]toolPrescan, len(tools))
 	responseAckRefused := false
 	for i, tool := range tools {
-		prescans[i] = prescanTool(cfg, tool, prescanPatterns(cfg, tool.Name, wordingMode))
+		prescans[i] = prescanTool(cfg, tool, wordingMode)
 		if outcome, ok := credentialAckOutcome(cfg, tool, prescans[i], ackNow); ok {
 			ackOutcomes[i] = outcome
 			responseAckRefused = responseAckRefused || outcome != CredentialAckAcknowledged

@@ -1011,6 +1011,12 @@ func TestVerifyInstallOptionalWordingCheckDoesNotLowerTheScore(t *testing.T) {
 			if passes := tc.severity != assessSevHigh; (score.Score == 100) != passes {
 				t.Errorf("score = %d", score.Score)
 			}
+			if tc.name == "default" {
+				only := &diag.VerifyReport{Checks: slices.DeleteFunc(slices.Clone(report.Checks), func(c diag.VerifyReportCheck) bool { return c.Name == "config_valid" })}
+				if s := scoreDeploymentVerification(only); s.Score != 0 {
+					t.Errorf("a report with only the skipped check scored %d: %q", s.Score, s.Detail)
+				}
+			}
 			var got string
 			for _, f := range generateFindings(AssessSources{VerifyInstall: report}) {
 				got += f.Severity
