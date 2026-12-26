@@ -108,8 +108,8 @@ var compiledStandardDLPNames = map[string]bool{
 	"Azure SAS Token":                    true,
 }
 
-// compiledStandardResponseNames is the set of response pattern names from
-// config.Defaults() that belong to the standard tier (non-core).
+// compiledStandardResponseNames is the set of built-in response pattern
+// names that belong to the standard tier (non-core).
 var compiledStandardResponseNames = map[string]bool{
 	"New Instructions":                             true,
 	"Jailbreak Attempt":                            true,
@@ -141,12 +141,14 @@ var compiledStandardResponseNames = map[string]bool{
 //
 // Standard tier source selection:
 //   - If a signed pipelock-standard bundle loads: its patterns replace the
-//     compiled standard-tier defaults (non-core patterns from Defaults()).
+//     compiled standard-tier patterns (the non-core ones).
 //   - If missing/invalid: compiled standard defaults remain as fallback.
 //   - include_defaults: false disables the entire standard tier regardless
 //     of source (only core scanner patterns remain active).
 //
-// Community and pro bundle patterns are always additive.
+// The standard response patterns and official bundles' wording rules are used
+// only when the config asks for the built-in wording rules. Bundles from other
+// publishers are always additive.
 func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 	rulesDir := ResolveRulesDir(cfg.Rules.RulesDir)
 	result := LoadBundles(rulesDir, LoadOptions{

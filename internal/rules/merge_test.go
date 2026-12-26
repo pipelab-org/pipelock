@@ -739,7 +739,7 @@ func TestMergeIntoConfig_NonexistentDir(t *testing.T) {
 
 // TestCompiledStandardNames_SyncWithBuiltIns asserts that the compiled
 // standard name maps exactly match the non-core built-in patterns.
-// If a default pattern is renamed or added, this test fails until the maps
+// If a built-in pattern is renamed or added, this test fails until the maps
 // are updated, preventing silent drift that would cause duplicate scanning.
 func TestCompiledStandardNames_SyncWithBuiltIns(t *testing.T) {
 	t.Parallel()
@@ -794,7 +794,7 @@ func TestCompiledStandardNames_SyncWithBuiltIns(t *testing.T) {
 	}
 	for _, name := range gotResp {
 		if !compiledStandardResponseNames[name] {
-			t.Errorf("response pattern %q is in Defaults but not in compiledStandardResponseNames", name)
+			t.Errorf("response pattern %q is built in but not in compiledStandardResponseNames", name)
 		}
 	}
 	defaultRespSet := make(map[string]bool, len(gotResp))
@@ -803,7 +803,7 @@ func TestCompiledStandardNames_SyncWithBuiltIns(t *testing.T) {
 	}
 	for name := range compiledStandardResponseNames {
 		if !defaultRespSet[name] {
-			t.Errorf("compiledStandardResponseNames has %q but it is not in Defaults (stale entry)", name)
+			t.Errorf("compiledStandardResponseNames has %q but it is not built in (stale entry)", name)
 		}
 	}
 }

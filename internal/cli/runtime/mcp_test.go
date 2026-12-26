@@ -16,6 +16,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -1281,9 +1282,9 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 			// A bundle with only tool rules still reads tool definitions,
 			// unless wording is turned off altogether.
 			if tc.name == "default" {
-				want = strings.Replace(want, "wording=off", "wording=block (tool definitions only)", 1)
+				want = strings.Replace(want, "wording=off", "wording=on (bundle tool rules only)", 1)
 			}
-			toolCfg := &tools.ToolScanConfig{ExtraPoison: []*tools.ExtraPoisonPattern{{}}}
+			toolCfg := &tools.ToolScanConfig{ExtraPoison: []*tools.ExtraPoisonPattern{{Name: "vendor:rule", Re: regexp.MustCompile("a phrase")}}}
 			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg}); got != want {
 				t.Errorf("startup fields with a tool rule = %q, want %q", got, want)
 			}

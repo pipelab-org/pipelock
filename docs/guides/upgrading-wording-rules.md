@@ -18,7 +18,7 @@ Unless you opt in, these stop:
 - Response phrases in web pages, event streams, WebSocket frames, MCP results, and A2A messages.
 - The same phrases in outgoing requests and MCP arguments.
 - The former core wording floor.
-- MCP tool-description phrases and `<IMPORTANT>`-style tags.
+- MCP tool-description phrases and `<IMPORTANT>`-style tags. One check stays: a tool you listed under `mcp_tool_scanning.acknowledged_findings` is still checked for the credential request that entry is about.
 - MCP parameter-name phrases.
 - Browser Shield's hidden-trap words.
 - Wording rules in official `pipelock-*` rule bundles.

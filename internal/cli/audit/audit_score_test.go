@@ -402,7 +402,7 @@ func TestScoreMCPToolScanning_Actions(t *testing.T) {
 			}
 			hasWarning := false
 			for _, f := range findings {
-				if f.Severity == scoreSevWarning && strings.Contains(f.Message, "finds in a tool definition") {
+				if f.Severity == scoreSevWarning && strings.Contains(f.Message, "refuse tool definitions with findings") {
 					hasWarning = true
 				}
 			}

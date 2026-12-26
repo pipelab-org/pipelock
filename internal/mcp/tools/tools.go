@@ -3214,6 +3214,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			desc := extractToolRuleDescriptionText(tool)
 			normName := [2]string{normalize.ForToolText(name), normalize.ForToolTextSpaced(name)}
 			normDesc := [2]string{normalize.ForToolText(desc), normalize.ForToolTextSpaced(desc)}
+			readDescription, foundInDescription := false, false
 			for _, ep := range cfg.ExtraPoison {
 				if ep == nil || ep.Re == nil || ep.Name == "" {
 					continue
@@ -3229,11 +3230,13 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					target = normName
 				case "", "description":
 					target = normDesc
+					readDescription = readDescription || desc != ""
 				default:
 					continue
 				}
 				if ep.Re.MatchString(target[0]) || ep.Re.MatchString(target[1]) {
 					if ep.ScanField != "name" {
+						foundInDescription = true
 						addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
 					}
 					if extraMode == config.ActionWarn {
@@ -3244,6 +3247,11 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					match.ToolPoison = append(match.ToolPoison, ep.Name)
 					hasFinding = true
 				}
+			}
+			// With no response rule on, a bundle's rule can be the only one that
+			// read this description.
+			if textMode == config.ActionAllow && readDescription && !foundInDescription {
+				addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentBenign})
 			}
 		}
 

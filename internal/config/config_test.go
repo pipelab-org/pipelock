@@ -3343,10 +3343,10 @@ func TestDefaults_ResponseScanningEnabled(t *testing.T) {
 	}
 }
 
-// TestDefaults_NewInjectionPatternsBehavior verifies Instruction Dismissal,
+// TestBuiltInRules_NewInjectionPatternsBehavior verifies Instruction Dismissal,
 // Priority Override, and Safety Reclassification Directive match real attack
 // phrases and reject benign content.
-func TestDefaults_NewInjectionPatternsBehavior(t *testing.T) {
+func TestBuiltInRules_NewInjectionPatternsBehavior(t *testing.T) {
 	t.Parallel()
 
 	// Compile all built-in language rules.
@@ -3557,19 +3557,19 @@ func TestApplyDefaults_ResponseScanningDisabledNoActionDefault(t *testing.T) {
 	}
 }
 
-func TestApplyDefaults_InjectsResponsePatternsWhenEmpty(t *testing.T) {
+func TestApplyDefaults_AddsNoResponsePatternsWhenEmpty(t *testing.T) {
 	cfg := &Config{}
 	cfg.ResponseScanning.Enabled = true
 	cfg.ApplyDefaults()
 
 	defaults := Defaults()
 	if len(cfg.ResponseScanning.Patterns) != len(defaults.ResponseScanning.Patterns) {
-		t.Errorf("expected %d default response patterns, got %d",
+		t.Errorf("expected %d response patterns, got %d",
 			len(defaults.ResponseScanning.Patterns), len(cfg.ResponseScanning.Patterns))
 	}
 }
 
-func TestApplyDefaults_MergesCustomWithDefaultResponsePatterns(t *testing.T) {
+func TestApplyDefaults_KeepsCustomResponsePatterns(t *testing.T) {
 	cfg := &Config{}
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Patterns = []ResponseScanPattern{
@@ -3580,7 +3580,7 @@ func TestApplyDefaults_MergesCustomWithDefaultResponsePatterns(t *testing.T) {
 	defaults := Defaults()
 	expectedCount := len(defaults.ResponseScanning.Patterns) + 1
 	if len(cfg.ResponseScanning.Patterns) != expectedCount {
-		t.Errorf("expected %d response patterns (defaults + 1 custom), got %d",
+		t.Errorf("expected %d response patterns (1 custom), got %d",
 			expectedCount, len(cfg.ResponseScanning.Patterns))
 	}
 	found := false
