@@ -34,6 +34,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/provenance"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	session "github.com/luckyPipewrench/pipelock/internal/session"
@@ -56,6 +57,8 @@ func newMCPClientWriter(out io.Writer, opts MCPProxyOpts) *syncWriter {
 // syncWriter wraps an io.Writer with a mutex to make concurrent writes safe.
 // Used in RunProxy where multiple goroutines write to clientOut and logW.
 type syncWriter struct {
+	receiptFailures receipt.FailureLog
+	receiptMetrics  *metrics.Metrics
 	// admit guards retired. mu is held only across the caller write, which may
 	// block. The two locks stay split so retirement can publish the flag
 	// while a write is blocked inside the caller's writer.
@@ -67,6 +70,13 @@ type syncWriter struct {
 	// beforeWriteLockForTest, when set, runs after a write passes the first
 	// retirement check and before it waits for mu. Production leaves it nil.
 	beforeWriteLockForTest func()
+}
+
+func receiptLogMetrics(logW io.Writer) *metrics.Metrics {
+	if w, ok := logW.(*syncWriter); ok {
+		return w.receiptMetrics
+	}
+	return nil
 }
 
 // errMCPWriterRetired is returned for a write attempted after the proxy call
@@ -2483,13 +2493,14 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 	// clientOut (blocked request drainer + response scanner) and logW
 	// (input scanner + response scanner + child stderr).
 	safeClientOut := newMCPClientWriter(clientOut, opts)
-	safeLogW := &syncWriter{w: logW}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
 	// The intake gate is armed after session settlement and the other
 	// shutdown defers, immediately before the writers are retired. Arming it
 	// earlier drops refusals and receipt settlement for requests that were
 	// already blocked while this call is still on the stack.
 	inputGate := &retirableReader{r: clientIn}
 	defer retireMCPWriters(safeClientOut, safeLogW)
+	defer safeLogW.flushReceiptFailures()
 	defer func() { inputGate.retire() }()
 
 	// Restrict child process environment to safe variables only.

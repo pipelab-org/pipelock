@@ -16,8 +16,10 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -638,9 +640,41 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 	if logW == nil {
 		return
 	}
-	_, _ = fmt.Fprintf(logW, "pipelock: receipt emission failed: %v\n", err)
+	// Only repeated writer outages share a log window. Never coalesce an
+	// individual audit gap or use the error text as a map key.
+	var cause string
+	switch {
+	case errors.Is(err, receipt.ErrEmitterUnhealthy):
+		cause = "emitter_unhealthy"
+	case errors.Is(err, proxydecision.ErrEmitterUnhealthy) && receiptLogMetrics(logW) != nil:
+		cause = "v2_emitter_unhealthy"
+	case errors.Is(err, recorder.ErrBufferedRemainder) && receiptLogMetrics(logW) != nil:
+		cause = "recorder_buffered_remainder"
+	case errors.Is(err, recorder.ErrTornTail) && receiptLogMetrics(logW) != nil:
+		// A failed write that left a partial line refuses this way instead.
+		cause = "recorder_torn_tail"
+	}
+	logReceiptDiagnostic(logW, err, cause)
 	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {
 		logBlockReceiptAuditGap(logW, err)
+	}
+}
+
+func logReceiptDiagnostic(logW io.Writer, err error, cause string) {
+	if logW == nil {
+		return
+	}
+	writer, _ := logW.(*syncWriter)
+	var limiter *receipt.FailureLog
+	if writer != nil && cause != "" {
+		limiter = &writer.receiptFailures
+	}
+	switch action, count := limiter.Observe(cause); action {
+	case receipt.LogFailureFull:
+		_, _ = fmt.Fprintf(logW, "pipelock: receipt emission failed: %v\n", err)
+	case receipt.LogFailureSummary:
+		_, _ = fmt.Fprintf(logW, "pipelock: repeated receipt emission failure cause=%s count=%d window=%s\n", cause, count, receipt.FailureSummaryInterval)
+	case receipt.SuppressFailure:
 	}
 }
 
@@ -794,4 +828,27 @@ func decorateMCPToolMessage(msg []byte, emitter *envelope.Emitter, actionID, mcp
 		InboundMsg: msg,
 	})
 	return out, err
+}
+
+func (w *syncWriter) flushReceiptFailures() {
+	var summary strings.Builder
+	for cause, count := range w.receiptFailures.Drain() {
+		_, _ = fmt.Fprintf(&summary, "pipelock: repeated receipt emission failure cause=%s count=%d final=true\n", cause, count)
+	}
+	if summary.Len() > 0 {
+		logAsync(w, "%s", summary.String())
+	}
+}
+
+// An allowed call can lose its required outcome after it was forwarded.
+// Keep that gap separate from the diagnostic and from block failures.
+func logOutcomeReceiptFailure(logW io.Writer, err error, required bool, verdict string) {
+	if verdict == config.ActionBlock {
+		logReceiptEmitFailure(logW, err, required, verdict)
+		return
+	}
+	logReceiptEmitFailure(logW, err, false, verdict)
+	if required && logW != nil {
+		_, _ = fmt.Fprintf(logW, "pipelock: warning event=outcome_receipt_emit_failed audit_gap=true %v\n", err)
+	}
 }
