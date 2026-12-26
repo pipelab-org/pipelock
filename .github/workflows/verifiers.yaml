@@ -167,7 +167,7 @@ jobs:
   typescript:
     name: TypeScript verifier
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.typescript != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -214,7 +214,7 @@ jobs:
   typescript-macos:
     name: TypeScript directory paths (macOS)
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.typescript != 'false') }}
     runs-on: macos-latest
     timeout-minutes: 10
     defaults:
@@ -245,7 +245,7 @@ jobs:
   rust:
     name: Rust verifier
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.rust != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -669,7 +669,7 @@ jobs:
   verifier-source-drift:
     name: Verifier source drift
     needs: changes
-    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.drift != 'false') }}
+    if: ${{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.drift != 'false') }}
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:

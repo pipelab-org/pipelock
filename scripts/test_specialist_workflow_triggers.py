@@ -169,7 +169,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             job = job_block(self.verifiers, job_name)
             self.assertIn("needs: changes\n", job, job_name)
             self.assertIn(
-                f"if: ${{{{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.outputs.{output} != 'false') }}}}\n",
+                f"if: ${{{{ !cancelled() && (github.event_name != 'pull_request' || needs.changes.result != 'success' || needs.changes.outputs.{output} != 'false') }}}}\n",
                 job,
                 job_name,
             )
