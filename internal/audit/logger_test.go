@@ -6366,3 +6366,35 @@ func TestLogHeaderDLPMatches_CompressionHint(t *testing.T) {
 		t.Fatalf("patterns = %v; pattern identity must stay stable", patterns)
 	}
 }
+
+func TestEmitIncompleteInspectionEvidence(t *testing.T) {
+	logger, sink := newLoggerWithEmitter(t)
+	logger.includeBlocked = false
+	for _, action := range []string{actionBlock, testActionWarn} {
+		logger.LogIncompleteBodyInspection(LogContext{requestID: action}, action, 1, []string{"inspection limit"})
+		ev, ok := sink.lastEvent()
+		if !ok || ev.Type != string(EventBodyDLP) || ev.Fields["request_id"] != action || ev.Fields["action"] != action || ev.Fields["match_count"] != 1 {
+			t.Fatalf("missing %s inspection evidence: %+v", action, ev)
+		}
+		if _, found := ev.Fields["mitre_technique"]; found {
+			t.Errorf("inspection limit reported a technique: %v", ev.Fields)
+		}
+		class, present := ev.Fields["block_class"]
+		if action == actionBlock && class != BlockClassInfrastructureError || action == testActionWarn && present {
+			t.Errorf("unexpected %s classification: %v", action, ev.Fields)
+		}
+	}
+
+	logger.LogWSBlocked(WSBlockedEvent{
+		Direction: DirectionClientToServer, Scanner: ScannerDLP, RequestID: "ws-limit",
+		Class: BlockClassInfrastructureError, BodyBytes: 42,
+	})
+	ev, ok := sink.lastEvent()
+	if !ok || ev.Type != string(EventWSBlocked) || ev.Fields["request_id"] != "ws-limit" ||
+		ev.Fields["block_class"] != BlockClassInfrastructureError || ev.Fields["body_bytes"] != 42 {
+		t.Fatalf("missing external WebSocket block evidence: %+v", ev)
+	}
+	if _, found := ev.Fields["mitre_technique"]; found {
+		t.Errorf("unfinished WebSocket scan reported a technique: %v", ev.Fields)
+	}
+}

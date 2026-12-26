@@ -1866,7 +1866,7 @@ func newInterceptHandler(
 						}
 						interceptRecordFinding(ic, sig, scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason, bodyBlockDetail(result))
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -1898,7 +1898,7 @@ func newInterceptHandler(
 							A2A: isA2A, Body: bodyBytes, Inspected: inspected,
 						}), scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason+" (escalated)", audit.BlockDetail{BodyBytes: result.BodyBytes})
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason+" (escalated)", bodyBlockDetail(result))
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -2061,8 +2061,11 @@ func newInterceptHandler(
 			if len(headerObservation.informational) > 0 {
 				evidence.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 			}
-			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
-				return
+			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+				scanErr := headerObservation.incompleteHeaderError(targetURL, ic.Config)
+				if refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanErr) {
+					return
+				}
 			}
 			if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
 				if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {

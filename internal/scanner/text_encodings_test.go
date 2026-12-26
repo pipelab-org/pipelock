@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func prefixedCharacterCodes(text, prefix string, base int) string {
@@ -153,7 +154,7 @@ func textEncodingHarmlessControls() []string {
 }
 
 func TestTextEncodingCoverageControls(t *testing.T) {
-	s := MustNew(testConfig())
+	s := MustNew(configtest.EnableBuiltInLanguageRules(testConfig()))
 	t.Cleanup(s.Close)
 	for _, text := range textEncodingHarmlessControls() {
 		t.Run(text, func(t *testing.T) {

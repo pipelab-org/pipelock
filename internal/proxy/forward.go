@@ -2200,7 +2200,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// A request can trigger both DLP and address findings simultaneously.
 			if len(bodyResult.DLPMatches) > 0 {
 				recordBodyDLPObservation(p.metrics, action, agentLabel, bodyResult.DLPMatches)
-				p.logger.LogBodyDLP(actx, action, len(bodyResult.DLPMatches), patternNames, bundleRules, bodyResult.CredentialAudienceMismatches...)
+				bodyResult.logBodyDLPObservation(p.logger, actx, action, len(bodyResult.DLPMatches), patternNames, bundleRules)
 			}
 			if len(bodyResult.AddressFindings) > 0 {
 				for _, f := range bodyResult.AddressFindings {
@@ -2229,7 +2229,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// failed closed, never forward the partially-consumed request.
 			if promptInjectionHardBlock || dlpHardBlock || isFailClosedBodyResult(bodyResult, buf) {
 				evidence.body(bodyResult, true)
-				p.logger.LogBlockedDetail(actx, scannerLabel, reason, audit.BlockDetail{BodyBytes: bodyResult.BodyBytes})
+				p.logger.LogBlockedDetail(actx, scannerLabel, reason, bodyBlockDetail(bodyResult))
 				emitForwardReceipt(withForwardRedaction(receipt.EmitOpts{
 					ActionID:            actionID,
 					Verdict:             config.ActionBlock,
@@ -3190,7 +3190,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if blockedErr, ok := blockedRequestErrorFrom(err); ok {
-			p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
+			blockedErr.logAudit(p.logger, actx)
 			// A redirect-time taint denial supersedes the admission decision.
 			// Preserve whether the matrix blocked outright or requested HITL;
 			// the receipt verdict already records the terminal block outcome.

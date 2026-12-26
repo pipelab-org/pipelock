@@ -385,6 +385,13 @@ func (m TextDLPMatch) IsNumberOnlyCardRun() bool { return m.numberOnlyCardRun }
 // two or more JSON numbers belong to this class. Other detectors keep their policy.
 func (m TextDLPMatch) IsInformational() bool { return m.informational || m.Warn }
 
+// IsAuditFinding keeps a pattern match visible when policy only warns.
+// Inspection limits and scanner-generated informational notices alone
+// do not establish a content finding.
+func (m TextDLPMatch) IsAuditFinding() bool {
+	return !m.informational && !m.IsInspectionLimit()
+}
+
 // OnlyInformational reports a nonempty set containing no enforcing finding.
 func OnlyInformational(matches []TextDLPMatch) bool {
 	if len(matches) == 0 {

@@ -6,25 +6,25 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 | Threat | Coverage | Status |
 |--------|----------|--------|
-| T1 Memory Poisoning | Strong | Shipped |
-| T2 Tool Misuse | Strong | Shipped |
+| T1 Memory Poisoning | Partial | Shipped |
+| T2 Tool Misuse | Partial | Shipped |
 | T3 Privilege Compromise | Strong | Shipped |
 | T4 Resource Overload | Partial | Shipped |
 | T5 Cascading Hallucination Attacks | | Out of scope |
-| T6 Intent Breaking & Goal Manipulation | Moderate | Shipped |
+| T6 Intent Breaking & Goal Manipulation | Partial | Shipped |
 | T7 Misaligned & Deceptive Behaviors | Strong | Shipped |
 | T8 Repudiation & Untraceability | Strong | Shipped |
 | T9 Identity Spoofing & Impersonation | Partial | Shipped |
 | T10 Overwhelming Human-in-the-Loop | Recognized gap | Roadmap |
 | T11 Unexpected RCE and Code Attacks | Moderate | Shipped |
-| T12 Agent Communication Poisoning | Strong | Shipped |
+| T12 Agent Communication Poisoning | Partial | Shipped |
 | T13 Rogue Agents in Multi-Agent Systems | Strong | Shipped |
 | T14 Human Attacks on Multi-Agent Systems | Partial | Shipped |
 | T15 Human Manipulation | | Out of scope |
 
 ---
 
-## Covered Threats (8 checked on submission)
+## Threats Checked On Submission (8)
 
 ### T1: Memory Poisoning
 
@@ -34,9 +34,9 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 - **Workspace integrity monitoring:** `pipelock integrity init/check/update` tracks SHA256 hashes of all workspace files. Any modification, addition, or deletion is detected and reported.
 - **Ed25519 signing:** manifests and files can be cryptographically signed. Tampered content fails verification.
-- **Response scanning:** fetched content (a common source of memory/context data) is scanned for prompt injection before the agent sees it.
+- **Response scanning:** fetched content (a common source of memory/context data) is checked by any wording rules that are on before the agent sees it.
 
-**Coverage: Strong.** Integrity monitoring catches file-level poisoning. Response scanning catches injection in fetched content.
+**Coverage: Partial.** Integrity monitoring catches file-level changes. Response scanning doesn't detect prompt injection in general. Phrase rules are optional.
 
 **Roadmap:** Signed integrity manifests for multi-agent trust chains.
 
@@ -49,11 +49,11 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 **Pipelock coverage:**
 
 - **Fetch proxy as controlled tool:** in an enforced deployment, the agent's network access is routed through the proxy. Each mediated fetch traverses the ordered URL scanner pipeline.
-- **MCP proxy:** `pipelock mcp proxy` wraps MCP servers and scans tool responses for injection payloads.
-- **Tool description scanning:** `tools/list` responses are scanned for poisoned descriptions containing hidden instructions, file exfiltration directives, or cross-tool manipulation. Rug-pull detection tracks SHA256 hashes per session and alerts on mid-session changes.
+- **MCP proxy:** `pipelock mcp proxy` wraps MCP servers and checks tool responses for secrets and for wording rules that are on.
+- **Tool description scanning:** `tools/list` responses are checked for lookalike tool names and by any wording rules that are on. Rug-pull detection tracks SHA256 hashes per session and alerts on mid-session changes.
 - **Deterministic policy and operator overrides:** suspicious requests are blocked deterministically when the configured action and enforcement mode require blocking (matched MCP tool-policy rules configured with `warn` log the finding and forward the call); verified invocations can receive explicit operator session task grants or use opt-in deferred MCP policy.
 
-**Coverage: Strong.** Controls the HTTP fetch tool, scans MCP responses for injection, scans MCP requests for DLP leaks and injection in tool arguments, and detects poisoned tool descriptions. Does not restrict shell/filesystem operations.
+**Coverage: Partial.** Controls the HTTP fetch tool, scans MCP requests for secret leaks, and enforces tool policy. Phrase rules for tool descriptions are optional and don't detect prompt injection in general. Does not restrict shell/filesystem operations.
 
 ---
 
@@ -113,7 +113,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 **Pipelock coverage:**
 
 - **Egress blocking:** even if an agent executes malicious code, outbound network access is restricted to allowed domains. Callback/exfil to attacker-controlled servers is blocked.
-- **MCP proxy scanning:** tool results are scanned for injection payloads before the agent processes them, reducing the chance of code injection through tool responses.
+- **MCP proxy scanning:** tool results are checked for secrets, and by wording rules that are on, before the agent processes them. That doesn't detect injected instructions in general.
 - **Content extraction:** HTML is converted to clean text via go-readability, removing scripts and executable content from fetched pages.
 
 **Coverage: Moderate.** Pipelock limits the blast radius of RCE by blocking exfiltration, but does not sandbox code execution itself.
@@ -128,15 +128,15 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 **Pipelock coverage:**
 
-- **MCP response scanning:** `pipelock mcp proxy` scans all JSON-RPC tool results for prompt injection patterns. Text is concatenated across content blocks, catching injection split across multiple blocks.
-- **MCP input scanning:** client requests are also scanned for injection patterns and DLP leaks in tool arguments. Catches poisoned payloads being sent *to* tools, not just returned *from* them.
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned descriptions. SHA256 baseline per session detects rug-pull definition changes.
-- **Response scanning:** fetched web content is scanned with the same injection detector.
+- **MCP response scanning:** `pipelock mcp proxy` checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
+- **MCP input scanning:** client requests are scanned for DLP leaks and for wording rules that are on in tool arguments.
+- **MCP tool scanning:** `tools/list` responses are checked by any wording rules that are on. SHA256 baseline per session detects rug-pull definition changes.
+- **Response scanning:** fetched web content is checked against wording rules that are on. It isn't checked for secrets.
 - **Configurable actions:** response scanning supports `block` (reject), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`. Input/tool scanning supports `block` or `warn`.
 
-**Coverage: Strong.** MCP traffic is scanned bidirectionally (requests, responses, and tool definitions). HTTP channels are scanned for injection.
+**Coverage: Partial.** MCP traffic is scanned for secrets, tool policy, and changed tools. Phrase rules are optional. Pipelock doesn't detect prompt injection in general.
 
-**Gap:** Regex-based detection can miss novel injection patterns. Future: classifier-based detection.
+**Gap:** Pipelock doesn't detect prompt injection in general. A known phrase can be reworded.
 
 ---
 
@@ -173,7 +173,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 **Threat:** Attackers alter or redirect agent goals toward unintended actions.
 
-**Coverage: Moderate.** Overlaps with T1/T12 (injection scanning). Response scanning catches explicit "ignore previous instructions" patterns. Does not detect subtle goal manipulation through carefully crafted context.
+**Coverage: Partial.** Overlaps with T1 and T12. An optional built-in rule matches "ignore previous instructions". Pipelock doesn't detect subtle goal manipulation.
 
 ### T9: Identity Spoofing & Impersonation
 
@@ -217,9 +217,9 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 Pipelock provides coverage for **12 of 15** threats in the OWASP Agentic AI framework:
 
-- **Strong (7):** T1, T2, T3, T7, T8, T12, T13
-- **Moderate (2):** T6, T11
-- **Partial (3):** T4, T9, T14
+- **Strong (4):** T3, T7, T8, T13
+- **Moderate (1):** T11
+- **Partial (7):** T1, T2, T4, T6, T9, T12, T14
 - **Not yet addressed (1):** T10
 - **Out of scope (2):** T5, T15
 

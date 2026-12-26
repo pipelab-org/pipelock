@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -401,6 +402,32 @@ func TestAggregate_Categories(t *testing.T) {
 	}
 	if !found {
 		t.Error("DLP / Exfiltration category not found")
+	}
+}
+
+func TestGenerate_ScanCategoriesDoNotInferPromptInjection(t *testing.T) {
+	var logs bytes.Buffer
+	logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	logger.LogResponseScanFinding(audit.LogContext{}, actionBlock, 1, false, []string{"AWS Access ID"}, nil)
+	logger.LogWSScan(audit.WSScanEvent{Action: actionWarn, Scanner: "body_dlp"})
+	logger.Close()
+
+	// Old records may contain an event type without a scanner.
+	logs.WriteString(`{"time":"2026-03-05T10:00:03Z","event":"ws_scan","action":"warn"}` + "\n")
+	r, err := Generate(&logs, ParseOptions{}, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	counts := make(map[string]int)
+	for _, category := range r.Categories {
+		counts[category.Name] = category.Count
+	}
+	want := map[string]int{"Response Scanning": 1, "DLP / Exfiltration": 1, "WebSocket Scanning": 1}
+	if !reflect.DeepEqual(counts, want) {
+		t.Errorf("categories = %v, want %v", counts, want)
 	}
 }
 

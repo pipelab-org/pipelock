@@ -337,7 +337,7 @@ func TestBinarySeedCleanDelta_SlidingAndBoundaryDetectionParity(t *testing.T) {
 }
 
 func TestArenaBinaryLaneViewsAndExactSameParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc, err := newWithoutTextProofs(cfg)
