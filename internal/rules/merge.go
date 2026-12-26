@@ -166,6 +166,10 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 	builtInLanguage := cfg.BuiltInLanguageRulesRequested()
 	if !builtInLanguage {
 		result.dropOfficialLanguageRules()
+		// enabled: false already prints that wording detection is off.
+		if n := result.InactiveLanguageRules; n > 0 && cfg.OperatorLanguageMode() != config.ActionAllow {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%d prompt-injection wording rule(s) from installed pipelock-* bundles don't run, because the config doesn't ask for the built-in wording rules. Other rules in those bundles aren't affected. prompt_injection_detection.enabled: true turns on both.", n))
+		}
 		// A resolved config keeps its patterns when a bundle fails to load
 		// below. That must not keep official wording rules it no longer asks for.
 		cfg.ResponseScanning.Patterns = slices.DeleteFunc(slices.Clone(cfg.ResponseScanning.Patterns), func(p config.ResponseScanPattern) bool { return IsOfficialBundle(p.Bundle) })

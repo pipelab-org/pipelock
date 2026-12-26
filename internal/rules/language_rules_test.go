@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -88,6 +89,19 @@ func TestMergeIntoConfigOfficialLanguageRulesFollowChoice(t *testing.T) {
 				}
 				if result.InactiveLanguageRules != wantInactive {
 					t.Errorf("InactiveLanguageRules = %d, want %d", result.InactiveLanguageRules, wantInactive)
+				}
+				warned := slices.ContainsFunc(result.Warnings, func(w string) bool {
+					return strings.HasPrefix(w, "2 prompt-injection wording rule(s) from installed pipelock-* bundles don't run")
+				})
+				if warned != !asked {
+					t.Errorf("warnings = %q, want the skipped rules named: %v", result.Warnings, !asked)
+				}
+				off := false
+				offCfg := config.Defaults()
+				offCfg.Rules.RulesDir = dir
+				offCfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+				if got := MergeIntoConfig(offCfg, testPipelockVersion).Warnings; len(got) != 0 {
+					t.Errorf("wording turned off on purpose still warns: %q", got)
 				}
 				// A load failure leaves the config's own patterns alone.
 				if broken {

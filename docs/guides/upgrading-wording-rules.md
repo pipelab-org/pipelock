@@ -21,7 +21,7 @@ Unless you opt in, these stop:
 - MCP tool-description phrases and `<IMPORTANT>`-style tags. One check stays: a tool you listed under `mcp_tool_scanning.acknowledged_findings` is still checked for the credential request that entry is about.
 - MCP parameter-name phrases.
 - Browser Shield's hidden-trap words.
-- Wording rules in official `pipelock-*` rule bundles.
+- Wording rules in official `pipelock-*` rule bundles. Pipelock says at startup how many it left out.
 
 These keep running: secret detection on the outgoing traffic Pipelock can read and on MCP results and event streams it receives, private-address and destination blocking, tool policy, changed-tool detection, lookalike tool names, signatures, size and encoding limits, taint from where content came from, shell and path holds, containment, and the kill switch. Changed-tool detection still reads the text a verified change added. As before, Pipelock can't read an HTTPS request body sent through a `CONNECT` tunnel unless `tls_interception` is on. With no wording rule on, Pipelock looks for neither phrases nor secrets in the content of an ordinary web page. It didn't look for secrets there before this change either.
 
