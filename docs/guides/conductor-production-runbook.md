@@ -42,10 +42,11 @@ binding a listener. See [`pipelock license`](../cli/license.md).
 | 10b. Recover follower replay state | `pipelock conductor follower reset-replay-state` | **Shipped** |
 | 11. Mint enrollment tokens | `pipelock conductor enrollment-token mint` | **Shipped** |
 | 12. Fleet status / followers | `pipelock conductor fleet status` / `followers` | **Shipped** |
-| 13. Remove / decommission followers | `pipelock conductor follower remove` | **Shipped** |
-| 14. Back up / restore Conductor state | `pipelock conductor store backup` / `restore` | **Shipped** |
-| 15. Query the audit sink | `pipelock conductor audit query` | **Shipped** |
-| 16. Rotate certs and keys | cert-manager + `signing key generate` | **Shipped** |
+| 13. Check receipt delivery | `pipelock conductor fleet convergence` | **Shipped** |
+| 14. Remove / decommission followers | `pipelock conductor follower remove` | **Shipped** |
+| 15. Back up / restore Conductor state | `pipelock conductor store backup` / `restore` | **Shipped** |
+| 16. Query the audit sink | `pipelock conductor audit query` | **Shipped** |
+| 17. Rotate certs and keys | cert-manager + process restarts and signer enrollment | **Operator procedure** |
 
 Every stage uses a shipped CLI; the full lifecycle runs without hand-rolled Go or
 OpenSSL beyond the documented bring-your-own-PKI choice. For the on-wire request
@@ -71,9 +72,9 @@ below refuse to start.
 
 ## 1. Generate the fleet keys
 
-Conductor has five signing-key roles plus a per-follower recorder key. Generate
-each with `pipelock signing key generate`, which writes a `0600` JSON keypair
-file and prints the canonical sha256 fingerprint you pin downstream.
+Use `pipelock signing key generate` for deployment signing keys. It writes a
+`0600` JSON keypair and prints the fingerprint. Generate each approver's key
+on that approver's machine. The follower recorder uses a separate keystore.
 
 ```bash
 mkdir -p /etc/pipelock/fleet-keys && chmod 700 /etc/pipelock/fleet-keys
@@ -111,14 +112,24 @@ build that carries the conductor-keygen help update.)
 > them yet. You can generate them, but nothing reads them until the trust-root
 > rotation and enrollment-token signing workflows ship.
 
-Each follower also needs an Ed25519 recorder key to sign its evidence:
+On each follower, generate its recorder key once.
 
 ```bash
-# Per-follower recorder key, written into the pipelock keystore.
 pipelock keygen edge-01-recorder
-# Public key path is printed; mount the private key into the follower pod and
-# point flight_recorder.signing_key_path at it.
 ```
+
+Mount the private key only on the follower at `flight_recorder.signing_key_path`.
+Copy the public file printed by `keygen` to the trusted audit key location on
+each receiver after checking its origin. The example uses
+`/etc/pipelock/keys/edge-01-recorder.pub`. Keep an independently trusted copy
+for offline verification.
+
+The follower uses the same private key for its checkpoints, audit batches
+and signed applied state. `recorder_key_id` and `audit_signing_key_id` are
+labels. Both default to `instance_id`, in this example `edge-01`. If you
+set an audit key ID explicitly, use it consistently for enrollment, static
+trust and fleet reports. Choose distinct audit IDs for different signing
+keys. The static resolver rejects repeated IDs even across followers.
 
 ## 2. Build the signed trust roster
 
@@ -142,8 +153,11 @@ pipelock signing roster verify \
   --root-fingerprint sha256:<root-fingerprint-from-step-1>
 ```
 
-`roster build` accepts either the JSON keypair file or a public-key file for each
-`--include`; it reads only the public half. Distribute `trust-roster.json` plus
+`roster build` validates each local JSON keypair, including its purpose and
+the match between the public and private halves. For a key held elsewhere,
+use the verified versioned public file for `--include` and confirm its
+purpose with the owner. Keep private keys with their owners. A raw hex
+export cannot serve as a roster include. Distribute `trust-roster.json` plus
 the **root fingerprint** to every follower (`conductor.trust_roster_path` and
 `conductor.trust_roster_root_fingerprint`). The fingerprint pin is what makes a
 swapped roster fail closed.
@@ -228,9 +242,10 @@ spec:
 
 Issue one client `Certificate` per follower with a distinct SPIFFE URI. The
 `--follower-trust-domain` on `conductor serve` (default `pipelock.local`) must
-match the trust domain in these URIs. cert-manager handles **auto-renewal**
-mid-flight: `renewBefore` rotates the cert before it expires and the workload
-picks up the new Secret without a restart.
+match the trust domain in these URIs. With `renewBefore`, cert-manager can
+renew a certificate before expiry. The running processes still use the
+certificate and trust roots loaded at startup. Plan time for the
+[restart and verification procedure](#17-rotate-certs-and-keys).
 
 > **Off-cluster followers.** A follower running outside Kubernetes (a bare-metal
 > host) reaches the leader via a NodePort Service with
@@ -244,8 +259,18 @@ verifies the chain and the SPIFFE identity; **you** own the CA keys and renewal.
 
 ## 4. Deploy Conductor and the audit sink
 
-Run the control plane. Operator bearer tokens are read **from files** (never
-flags), so they never land in process listings or shell history.
+Keep deployment keypairs with their owners. Each approver can export the public
+half for the control plane. Use absolute paths and repeat for each key.
+
+```bash
+pipelock signing key export-public \
+  --key /etc/pipelock/fleet-keys/kill-approver-1.json \
+  --out /etc/pipelock/fleet-keys/kill-approver-1.hex
+```
+
+Install only the verified public exports on the server. The command below
+reads operator tokens from files. It uses the recorder public file for
+audit trust and each approver's exported public hex for control trust.
 
 ```bash
 pipelock conductor serve \
@@ -263,25 +288,24 @@ pipelock conductor serve \
   --auditor-org org-acme \
   --admin-token-file /etc/pipelock/conductor/tokens/admin/token \
   --admin-org org-acme \
-  --trusted-audit-key "id=edge-01-audit,org=org-acme,inline=$(jq -r .public /etc/pipelock/fleet-keys/edge-01-audit.json)" \
-  --trusted-control-key "id=kill-approver-1,purpose=remote-kill-signing,inline=$(jq -r .public /etc/pipelock/fleet-keys/kill-approver-1.json)" \
-  --trusted-control-key "id=kill-approver-2,purpose=remote-kill-signing,inline=$(jq -r .public /etc/pipelock/fleet-keys/kill-approver-2.json)" \
-  --trusted-control-key "id=rollback-approver-1,purpose=policy-bundle-rollback,inline=$(jq -r .public /etc/pipelock/fleet-keys/rollback-approver-1.json)" \
+  --trusted-audit-key 'id=edge-01,org=org-acme,fleet=prod,instance=edge-01,file=/etc/pipelock/keys/edge-01-recorder.pub' \
+  --trusted-control-key "id=kill-approver-1,purpose=remote-kill-signing,inline=$(cat /etc/pipelock/fleet-keys/kill-approver-1.hex)" \
+  --trusted-control-key "id=kill-approver-2,purpose=remote-kill-signing,inline=$(cat /etc/pipelock/fleet-keys/kill-approver-2.hex)" \
+  --trusted-control-key "id=rollback-approver-1,purpose=policy-bundle-rollback,inline=$(cat /etc/pipelock/fleet-keys/rollback-approver-1.hex)" \
   --remote-kill-max-validity 72h \
   --rollback-max-validity 24h
 ```
 
-> **Trusted-key format (a current rough edge).** `--trusted-audit-key` and
-> `--trusted-control-key` take the public key either `inline=` (a raw 64-hex
-> Ed25519 public key) or `file=` (a public-key file in the versioned
-> `pipelock-ed25519-public-v1` format). `pipelock signing key generate` writes
-> the public half as the `public` hex field inside its JSON keypair, so the
-> simplest shipped path is `inline=$(jq -r .public <keypair>.json)` as shown
-> above. There is no shipped command that emits a versioned `.pub` file for
-> these conductor purposes yet, so prefer `inline=`. (The trust **roster**
-> `--include key=` path is different — it reads the JSON keypair file directly.)
+For both trust flags, `inline=` accepts raw 64-character hex or a versioned
+public key. `file=` requires a `pipelock-ed25519-public-v1` file, as produced
+by `keygen`. The chart mounts trusted keys for `file=`. A raw hex export
+will fail there even if you rename it to `.pub`. For a chart approver key,
+decode the 64 hex characters from `signing key export-public` into 32 bytes.
+Put `pipelock-ed25519-public-v1` on the first line of the public file and
+the standard base64 encoding of those bytes on the second. Verify the
+mounted public key against the original export before rollout.
 
-On Kubernetes, the Helm chart renders this from
+For a Kubernetes example with its own key IDs and paths, see
 [`values-enterprise-conductor.yaml`](../../charts/pipelock/examples/values-enterprise-conductor.yaml):
 
 ```bash
@@ -296,7 +320,7 @@ plane):
 pipelock fleet-sink \
   --listen 0.0.0.0:8894 \
   --storage-dir /var/lib/pipelock/fleet-sink \
-  --trusted-audit-key 'id=edge-01-audit,org=org-acme,file=/etc/pipelock/fleet-sink/audit-keys/edge-01.pub' \
+  --trusted-audit-key 'id=edge-01,org=org-acme,fleet=prod,instance=edge-01,file=/etc/pipelock/keys/edge-01-recorder.pub' \
   --tls-cert /etc/pipelock/fleet-sink/tls/tls.crt \
   --tls-key /etc/pipelock/fleet-sink/tls/tls.key \
   --client-ca /etc/pipelock/fleet-sink/tls/client-ca/ca.crt
@@ -309,30 +333,38 @@ listener (`--probe-listen`), never on the mTLS follower API.
 
 A follower is an ordinary Pipelock proxy with a `conductor:` block. It
 authenticates with its client cert, whose SPIFFE URI SAN is its fleet identity
-(`org`/`fleet`/`instance`/`environment`). Enrollment is **token-gated**: the
-follower registers its audit-batch public key with the Conductor by presenting a
-single-use enrollment token whose scope must match its certificate identity.
-Mint the token first ([step 11](#11-mint-enrollment-tokens)), then deliver it to
-the follower one of two ways:
+(`org`/`fleet`/`instance`/`environment`). The enrollment service records
+the audit public key under the identity in the single-use token. Before
+issuing the token, match all four identity fields to the follower's
+certificate. Check the returned identity against your provisioning record.
+An enrollment response alone does not establish that the certificate and
+signer can deliver evidence together.
+
+Mint the token ([step 11](#11-mint-enrollment-tokens)) and choose one
+enrollment method.
 
 - **Auto-enroll on startup (recommended).** Point `conductor.enrollment_token_path`
   at a file containing the token. On startup the follower reads the token and
   POSTs it with its audit key id and audit public key over mTLS; the Conductor
-  records the follower and trusts its audit key. Enrollment is best-effort and
-  never blocks enforcement: a rejected or failed enroll logs a warning and the
-  follower keeps serving and polling. A marker file under `bundle_cache_dir`
-  makes normal restarts idempotent. If the leader accepts the token but the
-  local marker write fails, the next restart may retry the already-consumed
-  token and log a warning; enforcement still continues.
+  records the follower and trusts its audit key. If auto-enrollment is
+  configured, a failed enrollment **stops follower startup**. After success
+  a marker under `bundle_cache_dir` skips the POST on matching restarts. If
+  the server accepted the token but local persistence failed, check the
+  enrolled identity before retrying. The single-use token may be spent. See
+  [re-enrollment troubleshooting](#troubleshooting-re-enrolling-after-an-aborted-attempt).
 - **One-shot operator command.** Run `pipelock conductor enroll` (see
-  [step 11](#11-mint-enrollment-tokens)) with the token, the follower's audit key,
-  and the follower's mTLS material. Use this when the follower is provisioned out
-  of band.
+  [step 11](#11-mint-enrollment-tokens)) on the follower with its token,
+  recorder key and mTLS material. Omit `enrollment_token_path` for this
+  provisioning method. The command registers the follower at Conductor
+  without writing a local enrollment marker. A follower without a matching
+  marker skips the runtime status POST. Signed applied state can still
+  travel in audit batches when negotiated with the receiver.
 
-Until a follower enrolls it still enforces locally and polls for policy and
-remote-kill, but it does **not** appear in `conductor fleet status` and the audit
-sink cannot verify its evidence — the Conductor has no audit key registered for
-it. Enrollment is what turns both on.
+Without auto-enrollment the follower makes no enrollment request. Fleet
+status lists enrolled followers. Conductor can accept a never-enrolled
+identity's batches with a matching static audit key. A removed identity,
+a signer mismatch on an existing enrollment or an enrollment lookup error
+cannot use this fallback. The standalone sink uses its own trusted keys.
 
 For a direct follower deployment, mount each path exactly as configured:
 
@@ -364,6 +396,8 @@ conductor:
 
 flight_recorder:
   enabled: true
+  # Required for a follower: startup fails without a recorder directory.
+  dir: /var/lib/pipelock/recorder/evidence
   sign_checkpoints: true
   signing_key_path: /etc/pipelock/recorder.key
 ```
@@ -372,101 +406,154 @@ On ordinary server shutdown, the follower closes its recorder and audit
 producer, then gives the pending batches up to five seconds for a final delivery
 attempt before it closes the durable audit queue. A batch the Conductor refuses
 moves to the queue's dead-letter directory and the drain continues with the next
-batch. A retryable failure stops the drain and leaves that batch pending. Either
-outcome logs `final conductor audit delivery incomplete`. Fleet entitlement revocation cancels
-delivery immediately. The drain does not make a batch admissible after an
-outage: the Conductor still refuses an audit envelope outside its 60-second
-freshness window, so a batch queued before a long outage can land in dead
-letters. Inspect the `pending/`, `inflight/`, and `dead/` directories under
-`durable_audit_queue_dir` before deleting any record.
+batch. The drain first finishes any interrupted local work. If that returns
+a batch to `pending/`, the drain can try it again. A new retryable upload
+failure or a storage error stops the drain. A file can remain in `inflight/`.
+When the worker sets a record aside, it can try later batches within the
+remaining time. On shutdown, look for the message
+`final conductor audit delivery incomplete`. A
+terminal refusal or a record set aside also produces that message.
+
+Check `pipelock_conductor_audit_queue_unresolved` before restarting. A value
+of 1 means the worker set aside an unfinished record. Save the observation,
+preserve the original queue and check its storage and key availability.
+The next start checks any remaining files again. A missing record can
+leave no file for that check.
+
+If `pipelock_conductor_audit_queue_errors_total` keeps rising, check
+storage even if the file counts are current. An I/O failure can leave a
+record unreadable. The worker keeps retrying that record in order, so a
+permanent read failure can block later uploads. The unresolved gauge can
+stay at zero. Startup requires readable active records. Preserve the queue
+and its keys and restore storage access before restarting. An I/O error
+alone doesn't establish that a file is damaged.
+
+A retry or refusal that can't be saved holds later uploads the same way.
+Check that the queue volume is writable and has free space.
+
+Fleet entitlement revocation cancels delivery immediately. Conductor still
+refuses an audit envelope outside its 60-second freshness window during
+the drain. A batch queued before a long outage can land in dead letters.
+Preserve `pending/`, `inflight/`, `dead/` and the recorder files.
+A batch can already be on the receiver if its acknowledgment was lost.
+Neither dead-letter counts nor an empty queue establish how many actions
+are missing. See [receipt-delivery health](#13-receipt-delivery-health).
 
 A follower **must produce signed evidence** to participate: config validation
 rejects `conductor.enabled: true` unless the flight recorder is enabled with
-signing checkpoints and a `signing_key_path`. The YAML above is a manual-mount
-example; do not copy its paths into Helm-generated configuration. On Kubernetes,
-use
-[`values-enterprise-follower.yaml`](../../charts/pipelock/examples/values-enterprise-follower.yaml):
+signing checkpoints and a `signing_key_path`. Startup also requires
+`flight_recorder.dir`, which config validation does not check. The YAML above
+is a manual-mount example; do not copy its paths into Helm-generated
+configuration. On Kubernetes, use
+[`values-enterprise-follower.yaml`](../../charts/pipelock/examples/values-enterprise-follower.yaml).
 
 Existing followers can upgrade with no queue-keyring change: when
 `durable_audit_queue_keyring` is unset, the follower keeps using the
 plaintext-compatible durable audit queue and emits a warning that queued records
 are unencrypted at rest.
 
-To enable encryption, create a writable operator-owned source keyring outside
-the queue directory, then import it into a Kubernetes Secret mounted separately
-from the queue PVC. The chart renders `durable_audit_queue_keyring` from
-`auditQueueKeyringSecretRef.mountPath` and `.key` (the example resolves to
-`/etc/pipelock/conductor/audit-queue-key/audit-queue-keyring.json`). The mounted
-copy is runtime-only and read-only. Keep the operator source directory at
-`0700`: it contains the raw symmetric key and has no group consumer.
+**Before stopping or replacing a pod**, check where its recorder writes.
+The example gives the bundle cache and audit queue persistent volumes but
+mounts `recorder-evidence` as `emptyDir`. Pod replacement discards that
+directory. If local history matters, use a dedicated persistent volume per
+writer from the start. For an existing pod, preserve the evidence before
+scale-down. A copy made while the recorder is running may lack the final
+checkpoint and closing records. Keep it as a partial copy.
+
+### Enable queue encryption
+
+Keep the operator's writable source keyring and protected backups on storage
+separate from the queue. Only initialize a new keyring for a queue that has
+never used one. If a keyring is missing, locate the matching backup first.
 
 ```bash
 install -d -m 700 "$PWD/operator-secrets"
-pipelock conductor audit-queue-key init \
-  --keyring "$PWD/operator-secrets/audit-queue-keyring.json"
-kubectl -n pipelock create secret generic follower-audit-queue-keyring \
-  --from-file=audit-queue-keyring.json="$PWD/operator-secrets/audit-queue-keyring.json"
+export KEYRING="$PWD/operator-secrets/audit-queue-keyring.json"
+pipelock conductor audit-queue-key init --keyring "$KEYRING"
 ```
 
-For a live follower, scale down before providing the Secret and setting
-`durable_audit_queue_keyring`, then scale back up. On first start with the
-keyring configured, legacy plaintext queue records auto-encrypt under the active
-key before delivery resumes:
+For an existing follower, stop it and confirm the old writer has exited.
+Create the Secret once. Mount it read-only outside the queue volume and set
+`durable_audit_queue_keyring` to the mounted file before starting the follower.
+The chart uses `auditQueueKeyringSecretRef` for this mount.
 
 ```bash
-kubectl -n pipelock scale deployment pipelock-follower --replicas=0
 kubectl -n pipelock create secret generic follower-audit-queue-keyring \
-  --from-file=audit-queue-keyring.json="$PWD/operator-secrets/audit-queue-keyring.json"
-# Update the follower config or Helm values to set durable_audit_queue_keyring
-# to the mounted Secret path, then apply the rollout.
-kubectl -n pipelock scale deployment pipelock-follower --replicas=1
+  --from-file=audit-queue-keyring.json="$KEYRING"
 ```
 
-Day-2 lifecycle commands require the follower to be stopped and must run in an
-operator maintenance environment that mounts the real queue PVC at
-`/var/lib/pipelock/conductor/audit-queue` while keeping the operator source keyring on a
-different writable volume. Inspection may use the read-only runtime mount;
-rotate, revoke, and recover must never target that Secret mount:
+On startup the queue migrates readable plaintext and old-key records to the
+active key. An unavailable decryption key blocks startup. Corrupt pending or
+in-flight records can move to `dead/`, and corrupt dead letters can remain
+unreadable even when startup succeeds. Queue encryption covers queue records
+only. Protect recorder files, the receiver store and their backups separately.
+
+### Inspect or rotate a queue key
+
+Stop the follower and mount its initialized queue in the maintenance
+environment. Use the actual queue directory. The path below is the chart
+example. Even `inspect` takes the exclusive lock and checks directory
+permissions. The keyring can be read-only for inspection, but the queue
+needs writable maintenance access. Use the operator's writable source
+keyring for changes. Never maintain keys against an empty substitute queue.
 
 ```bash
-kubectl -n pipelock scale deployment pipelock-follower --replicas=0
 export KEYRING="$PWD/operator-secrets/audit-queue-keyring.json"
 export QUEUE_DIR=/var/lib/pipelock/conductor/audit-queue
 pipelock conductor audit-queue-key inspect --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
+```
+
+Read the counts even on exit zero. If `unreadable-record` appears, preserve
+the queue and reconcile the keyring and backups before making changes. A
+normal rotation saves the prior keyring to `KEYRING.bak.previous`, writes
+both decryptors to the source keyring and `KEYRING.bak`, then migrates
+records. Keep the backups as private as the source keyring.
+
+```bash
 pipelock conductor audit-queue-key rotate --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
-pipelock conductor audit-queue-key migrate --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
-pipelock conductor audit-queue-key revoke sha256:0123456789abcdef --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
-pipelock conductor audit-queue-key recover --backup "$KEYRING.bak" --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
+pipelock conductor audit-queue-key inspect --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
+```
+
+If migration stops partway through, confirm the source and backup contain
+both keys, then resume with `audit-queue-key migrate` using the same paths.
+Revoke an old key only after inspection finds no references across pending,
+in-flight and dead records and you have accounted for retained backups.
+Use the inactive ID from inspection with `audit-queue-key revoke KEY_ID`.
+
+**Recovery is a separate decision.** The command requires a readable current
+keyring and a backup that can read the queue. It saves the current keyring
+as `KEYRING.pre-recover` and restores the backup verbatim. This can reinstate
+revoked keys. Review the backup's trust state before restoring and inspect
+again before resuming delivery. Do not run recovery as part of rotation.
+
+```bash
+pipelock conductor audit-queue-key recover \
+  --backup "$KEYRING.bak" --keyring "$KEYRING" --queue-dir "$QUEUE_DIR"
+```
+
+After a successful change, update the mounted Secret from the verified source,
+confirm the new mount and start one writer. Check delivery and the retained
+record counts separately.
+
+```bash
 kubectl -n pipelock create secret generic follower-audit-queue-keyring \
   --from-file=audit-queue-keyring.json="$KEYRING" \
   --dry-run=client -o yaml | kubectl apply -f -
-kubectl -n pipelock scale deployment pipelock-follower --replicas=1
 ```
 
-Rotation saves the pre-rotation keyring as `KEYRING.bak.previous`, then writes
-the rotated keyring—with both old and new decryptors—to the live file and
-`KEYRING.bak` before re-encrypting records. An interruption therefore retains
-both decryptors; rerun `migrate` to converge. Revocation refuses the active key
-and any key still referenced by a pending, inflight, or dead-letter record.
-Recovery first proves `KEYRING.bak` decrypts every queued record, preserves the
-current live keyring as `KEYRING.pre-recover`, then restores the backup
-verbatim. That intentionally reinstates any keys revoked after the backup; use
-the pre-recovery snapshot to reverse an accidental recovery.
-Use the inactive key ID printed by `inspect` in place of the example
-`sha256:0123456789abcdef` value.
-
-Kubernetes Secret mounts are read-only, so retain the operator-owned source
-copy. Never rotate against an empty temporary queue: maintenance commands now
-require the initialized real queue layout and inspect every durable state before
-mutation. Update the Secret only after the command succeeds, then scale the
-Deployment back up. Startup verifies and migrates every PVC record before
-delivery resumes. After `inspect` reports zero records for the old ID, revoke it
-in the source file and repeat the scale-down/update/scale-up flow. Never delete
-the old key from the Secret before PVC migration has completed.
+For a new Helm deployment, review storage, key references and the
+expected follower identity in the example values before installing. The
+example sets `replicaCount: 2`, which would share one identity and one queue
+volume. Override it to run a single writer. Give each additional follower a
+separate release, identity, signing key and storage. Preserve local evidence
+and stop the old writer before starting its replacement. The local queue
+lock can prevent startup if the pods overlap on one host. It cannot protect
+a shared volume across hosts.
 
 ```bash
 helm install pipelock-follower ./charts/pipelock \
-  -f charts/pipelock/examples/values-enterprise-follower.yaml
+  -f charts/pipelock/examples/values-enterprise-follower.yaml \
+  --set replicaCount=1
 ```
 
 Once running, the follower polls Conductor on `poll_interval` for the latest
@@ -735,17 +822,19 @@ follower's `enrollment_token_path` with restrictive permissions from the start
 ( umask 077; pipelock conductor enrollment-token mint ... > /etc/pipelock/conductor/enrollment-token )
 ```
 
-Or enroll an out-of-band follower directly with `pipelock conductor enroll`,
-which POSTs the token plus the follower's audit key id and audit public key over
-mTLS (`--audit-key-file` is the follower's audit-batch-signing key; a JSON
-keypair derives the key id, a raw private key needs `--audit-key-id`):
+Alternatively, run `pipelock conductor enroll` on the new follower, here
+`edge-02`, with its own certificate and key files. It sends the token, audit
+key ID and public key over mTLS. Point `--audit-key-file` at the private key
+the follower loads from `flight_recorder.signing_key_path`. Match
+`--audit-key-id` to `conductor.audit_signing_key_id`, which defaults to
+`instance_id`. A raw private key requires an explicit ID.
 
 ```bash
 pipelock conductor enroll \
   --conductor-url https://conductor.pipelock-control.svc.cluster.local:8895 \
   --enrollment-token-file /etc/pipelock/conductor/enrollment-token \
-  --audit-key-file /etc/pipelock/conductor/edge-02-audit.key \
-  --audit-key-id edge-02-audit \
+  --audit-key-file /etc/pipelock/recorder.key \
+  --audit-key-id edge-02 \
   --tls-cert /etc/pipelock/follower.crt \
   --tls-key /etc/pipelock/follower.key \
   --server-ca /etc/pipelock/conductor-ca.pem
@@ -753,8 +842,34 @@ pipelock conductor enroll \
 
 ### Troubleshooting: re-enrolling after an aborted attempt
 
-If enrollment returns a 409 ("conductor follower instance already enrolled"),
-the follower identity is still registered on the Conductor. To re-enroll:
+A 401 (`conductor enrollment token invalid`) can mean the token is spent,
+expired, revoked or unknown. A 409 can mean an earlier request succeeded.
+If the server enrolled the instance but the follower could not persist its
+marker, the spent token gets 401. A fresh token for the same active
+identity gets 409. Neither response justifies removing an enrollment.
+
+Check the full identity and key ID with [`fleet status --json`](#12-fleet-status-and-followers).
+Compare with independent enrollment records. The ID alone cannot identify
+the key bytes. Check token state with `enrollment-token status` and account
+for unused grants. Preserve the marker, replay state and queue. Restore
+write access to the correct bundle cache if local persistence failed.
+
+Restoring write access does not recreate a missing marker. With the token
+path set and no marker, startup tries to enroll again. Stop if you cannot
+account for the failure or verify the existing enrollment.
+
+If **only the marker is missing**, verify the active enrollment, full
+certificate identity, signer ID and public key against your independent
+records. If your deployment allows the one-shot method in [step 5](#5-enroll-followers)
+and you do not require runtime status, you can keep that enrollment. Use
+the already enrolled follower configuration without `enrollment_token_path`.
+Preserve the replay state. After restart, confirm that Conductor stores
+a newly signed batch from this follower under the expected signer.
+The follower still skips the runtime status POST without the marker.
+
+If you need to change the signer or restore automatic enrollment and
+runtime status, plan an **authorized replacement**. Check pending work
+first. Conductor refuses the removed signer during the gap in trust.
 
 1. Remove the existing enrollment on the server side:
 
@@ -769,19 +884,24 @@ pipelock conductor follower remove \
 ```
 
 2. Mint a new enrollment token (`enrollment-token mint`).
-3. Re-enroll the follower using the new token.
+3. Re-enroll the follower using the new token. With no marker or a new
+   `audit_signing_key_id`, configured auto-enrollment attempts the new token
+   on restart. A matching marker skips the token without an error. For that
+   case, use `pipelock conductor enroll` with the intended key and ID.
+   Confirm the enrollment in `fleet status --json` and check for a fresh
+   accepted batch from this follower.
 
 ## 12. Fleet status and followers
 
-`pipelock conductor fleet status` lists enrolled instances — identity, audit key
-id, active state, and enrollment time — read over mTLS with an org-scoped
-operator token (admin or auditor) against the audience-scoped `/followers`
-endpoint.
+`pipelock conductor fleet status` shows each enrolled instance and its
+runtime status. Use `--json` for the full identity, `audit_key_id` and
+`enrolled_at`. The command reads the scoped follower roster over mTLS with
+an admin or auditor token.
 
 ```bash
 pipelock conductor fleet status \
   --server https://conductor.pipelock-control.svc.cluster.local:8895 \
-  --org-id org-acme --fleet-id prod \
+  --org-id org-acme --fleet-id prod --json \
   --token-file /etc/pipelock/conductor/tokens/auditor/token \
   --client-cert /etc/pipelock/operator.crt \
   --client-key /etc/pipelock/operator.key \
@@ -817,16 +937,30 @@ pipelock conductor fleet convergence \
 The command exits nonzero after writing the JSON report when an expected
 producer has no recent accepted batch. Use that exit status for a receipt
 delivery alert. Enrollment, runtime health, and bundle drift remain separate
-fields in the same report; they do not change the delivery exit status while a
-recent batch is still arriving. `--require-current=false` is for collecting a
+fields. They do not change the delivery exit status while a recent batch is
+still arriving. `--require-current=false` is for collecting a
 diagnostic snapshot while an operator works the alert.
 
-Inventory validation happens before the delivery-health check. The command
-rejects invalid entries, including duplicate producer IDs, missing replica
-counts, and unexplained local-only exceptions, rather than treating them as
-healthy. Delivery health then treats a missing, stale, implausibly future-dated,
-or incomplete accepted-batch record as alerting. A recent timestamp is required,
-but it does not turn an invalid inventory into healthy delivery evidence.
+Conductor timestamps a batch when it accepts it. The command treats that
+batch as current for six times `--stale-after`. The default of five minutes
+gives a 30-minute window. Setting `--stale-after=4m` gives 24 minutes.
+This setting leaves the receiver's admission checks and the server's
+runtime health assessment unchanged.
+
+A current batch can declare drops. Even `fully_converged` says nothing
+about gaps before that batch. Check the latest dropped count, inspect
+[follower delivery metrics](../metrics.md) and preserve
+the local recorder and receiver evidence for the affected interval.
+
+Inventory validation rejects duplicate producer IDs, missing replica counts
+and unexplained local exclusions. A missing, stale, implausibly future-dated
+or incomplete latest batch also raises an alert.
+
+A new accepted batch can clear the alert while older records remain local.
+Compare the same follower, signing key, recorder run and checkpoint ranges
+against retained evidence. A signed dropped-action count of zero does not
+account for missing batches. Keep action receipts and proxy decisions separate.
+If local files or receiver history are gone, record that interval as unknown.
 
 ## 14. Remove a follower
 
@@ -894,11 +1028,10 @@ pipelock conductor store restore \
   --confirm
 ```
 
-The storage backup includes policy bundles, stream heads, follower enrollments,
-emergency controls, and audit DB files under `--storage-dir`. It does not
-include TLS private keys, operator signing keys, license tokens, or Kubernetes
-Secrets; restore those through the deployment's secret/KMS process before
-starting Conductor. See [Conductor backup and restore](conductor-backup-restore.md).
+The backup copies regular files under `--storage-dir`, including policy
+bundles, stream heads, enrollments, emergency controls and the audit
+database. Keep secrets outside this tree and restore them separately with
+your deployment's secret manager. Protect backups as raw evidence.
 
 After restore:
 
@@ -909,6 +1042,13 @@ pipelock conductor store inspect-offline \
 
 Expected result: the restored policy-bundle store reports the expected stream
 heads and no startup-bricking orphan records.
+
+An older backup can restore a removed enrollment and its audit key, or
+omit batches accepted since the snapshot. Keep the restored service
+isolated from followers until you reconcile trust and the restored data
+against independent records. Preserve the previous storage directory.
+Follow the [post-restore checks](conductor-backup-restore.md#post-restore-checks)
+before reconnecting followers.
 
 ## 16. Query the audit sink
 
@@ -957,14 +1097,16 @@ multi-chain receipt group is checked as a group and exits 0 with `GROUP_VALID`. 
 The operator-lifecycle rule for every piece of fleet state: prove you can
 **rotate, revoke, and recover** it, not just create it.
 
-- **TLS certificates (server + follower).** cert-manager rotates automatically
-  via `renewBefore`; the workload picks up the new Secret without a restart. To
-  force a rotation, delete the cert Secret and let cert-manager reissue. The CA
-  stays stable, so no roster change is needed.
-- **The fleet CA.** Rotating the CA is a bigger event: issue the new CA, add it
-  to followers' `server_ca_file` trust bundle (and the Conductor `--client-ca`
-  bundle) **before** cutting over so both old and new chains validate during the
-  overlap, then reissue leaf certs from the new CA and retire the old one.
+- **TLS certificates.** Wait for the replacement certificate and matching
+  key to reach each mount. Restart the consuming Conductor, standalone sink
+  or follower before the old certificate expires. Maintain a single writer
+  per store and queue. On a new connection verify the expected certificate
+  serial, chain and peer identity, then confirm a fresh batch arrived.
+  Replacing a Secret alone leaves running processes on the old certificate.
+- **Fleet CA.** Distribute both roots in the applicable `server_ca_file`
+  and `--client-ca` bundles. Restart consumers and verify both chains before
+  moving peers to the new certificates. After every peer has switched and
+  passed a new handshake, retire the old root, restart and verify again.
 - **Policy-bundle signing key.** Generate a new `policy-bundle-signing` key,
   rebuild the roster (`signing roster build`) including the new key (mark the old
   one `status=revoked` to retire it), re-sign and redistribute the roster, then
@@ -974,11 +1116,20 @@ The operator-lifecycle rule for every piece of fleet state: prove you can
   approver key, update the roster and the Conductor `--trusted-control-key`
   flags, revoke the old one. The threshold means losing one approver key does not
   compromise the authority.
-- **Recorder keys.** A signing-key rotation **does not brick the receipt
-  chain** — the emitter opens a new, linked chain segment anchored to the prior
-  tail with a key-transition marker, and `verify-receipt --chain` is
-  segment-aware. Generate the new recorder key, update the follower config, and
-  the chain stays offline-verifiable across the boundary.
+- **Recorder and audit signing keys.** Preserve the closing records, queued
+  batches and old public keys. Use a new signer ID for the replacement key.
+  A queued batch retains its original signer. After an enrollment switches
+  to the new signer, Conductor refuses batches signed under the old ID.
+  Check outstanding deliveries before a planned rotation. Keep unresolved
+  records for offline comparison.
+  Coordinate the [enrollment change](#11-mint-enrollment-tokens) or static
+  trust update with each receiver. A matching local enrollment marker
+  checks the org, fleet, instance and audit key ID. It omits the public key.
+  Replacing the private key under the old ID can skip enrollment on restart.
+  A second enrollment for an active identity can return 409. Verify a new
+  signed batch under the expected ID after the change. Keep the old public
+  keys for [offline verification across rotations](receipt-verification.md#chains-that-rotated-the-signing-key).
+  A local key transition does not authorize the new signer at the receiver.
 - **Operator tokens.** Tokens are file-mounted. Rotate by writing a new token to
   the Secret and restarting the consuming server; there is no in-flight token
   refresh.

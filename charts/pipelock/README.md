@@ -30,9 +30,15 @@ Enterprise examples:
 
 ```bash
 helm install pipelock-conductor ./charts/pipelock -f charts/pipelock/examples/values-enterprise-conductor.yaml
-helm install pipelock-follower ./charts/pipelock -f charts/pipelock/examples/values-enterprise-follower.yaml
+helm install pipelock-follower ./charts/pipelock -f charts/pipelock/examples/values-enterprise-follower.yaml --set replicaCount=1
 helm install pipelock-fleet-sink ./charts/pipelock -f charts/pipelock/examples/values-enterprise-devfleet.yaml
 ```
+
+The follower example sets two replicas on a single identity and audit queue.
+Keep the single-writer override above on upgrade. Use separate releases with
+distinct identities, keys and volumes for more followers. Preserve the recorder
+files before replacing a pod (`recorder-evidence` uses `emptyDir`) and stop
+the previous writer before starting its replacement.
 
 ## Values
 

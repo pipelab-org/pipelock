@@ -187,13 +187,72 @@ metadata-only summaries and deliberately does **not** export raw stored payload
 bytes. The local SQLite store is the raw-evidence escrow boundary; treat
 `--storage-dir` as sensitive operator-controlled evidence storage.
 
+### Confirming delivery
+
+The follower removes a queued batch after the receiver returns HTTP 202
+with a matching batch ID and envelope digest. Both receivers can report
+`accepted` or `duplicate`. Conductor returns `envelope_hash`, the sequence
+range and the original acceptance time. The standalone sink returns the
+same digest as `canonical_hash`. Conductor 2.6 sent no status, so the
+follower accepts that older response when every other field matches.
+
+Keep the receiver's JSON response intact. A different success code, a body
+over 1 KiB, or a missing, malformed or mismatched acknowledgment leaves
+delivery uncertain. The follower retries the original signed batch under
+the existing attempt and freshness limits. Check
+`pipelock_conductor_audit_deliveries_total{outcome="retry",reason="ack_unconfirmed"}`.
+A batch that ends up in the dead-letter directory may already be present
+at the receiver. Compare its scoped batch ID and digest before drawing a
+conclusion about missing evidence.
+
+If local storage fails after an upload, the running worker retries the
+unfinished file operation. It counts a delivery outcome only after the
+local operation succeeds. A file can remain in `inflight/` during recovery.
+Restore access to the original queue directory and its keys. Leave the
+files in place.
+
+Later batches wait until that operation succeeds. Saving a retry or a
+refusal writes to the queue, so a full or read-only volume can stop all
+uploads while the unresolved gauge stays at zero. Make the volume writable
+or add space.
+
+If the worker gets an I/O error while reading a record, it retries that
+record. Later batches can wait indefinitely if the error persists.
+Check `pipelock_conductor_audit_queue_errors_total` even if the worker is
+running and the directory counts are current. An I/O error reading a
+pending or in-flight record prevents the queue from opening on restart.
+
+If the worker cannot read an unfinished record because it is damaged,
+fails authentication or is missing, it can set that record aside and
+continue with later batches. Check the
+[`pipelock_conductor_audit_queue_unresolved` gauge](../metrics.md).
+Leave any remaining file in place. During shutdown the worker continues
+with later batches until the deadline or another delivery error and reports
+the queue as incomplete. The next start checks the remaining files.
+It moves a damaged record to `dead/`, but refuses to open the
+queue if a record fails authentication or its key is unavailable.
+
+On restart, the follower moves records already marked for terminal refusal
+to `dead/`. It returns other interrupted uploads to `pending/` with their
+saved retry counts. A crash before the follower saves the outcome can
+cause another attempt, even if the receiver already accepted the batch.
+
+After a long outage, the follower still submits batches in queue order.
+If the receiver returns HTTP 400 or 422 for a batch older than the
+default 60-second freshness window, the worker preserves it in the
+dead-letter directory and moves on without a retry delay. The status
+alone cannot establish why the receiver refused a batch. Network errors
+and retryable responses still back off.
+
 ## Trying it locally (`pipelock conductor bootstrap`)
 
 `conductor bootstrap` stands up a complete local dev fleet end to end: it
 generates a CA, server and client certificates (with SPIFFE URI SANs), audit
 keys, a trust roster, a license, and operator tokens; runs one Conductor and one
 follower in-process; enrolls the follower over mTLS; has it sign one audit
-batch; ingests and queries it back; and verifies it offline.
+batch and checks the returned ID and envelope digest against that upload.
+It queries the stored digest for the same follower and batch, then verifies
+the local signature offline.
 
 ```bash
 pipelock conductor bootstrap --dir /var/lib/pipelock/dev-fleet
@@ -255,9 +314,16 @@ conductor:
 
 flight_recorder:
   enabled: true
+  dir: /var/lib/pipelock/recorder/evidence
   sign_checkpoints: true
   signing_key_path: /etc/pipelock/recorder.key
 ```
+
+Startup also needs a writable `flight_recorder.dir`. Give each follower
+its own recorder directory and queue. To retain local evidence across
+restarts and pod replacement, put both on persistent storage. Enroll the
+recorder's public key under the configured `audit_signing_key_id` (here
+`edge-01-audit`). Keep the private key on the follower.
 
 When `conductor.enabled: true`, validation requires:
 

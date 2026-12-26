@@ -10,6 +10,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/x509"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -251,8 +252,12 @@ func TestWriteQuickstartEnrollmentStep(t *testing.T) {
 				"--ttl 1h > " + shellQuote(tokenPath) + ")",
 				"--admin-token-file " + shellQuote(adminToken),
 				"--server-ca " + shellQuote(caCert),
-				// The ordering trap that makes auto-enrolment fail 409 for good.
+				// One-shot enrollment consumes the token without marking startup.
 				"Do NOT run `conductor enroll` first",
+				"spent token can return 401",
+				"fresh token can return 409",
+				"verify the existing enrollment",
+				"runtime status",
 			} {
 				if !strings.Contains(got, want) {
 					t.Fatalf("quickstart missing %q\n%s", want, got)
@@ -416,9 +421,28 @@ func TestProofCaller_QueryBatchRejectsMissing(t *testing.T) {
 	h := newHarness(t)
 	h.enroll(t)
 	// Query before any batch is ingested: the proof batch id is absent.
-	ok, err := h.caller.queryBatch(context.Background(), h.identity, h.material.auditorToken, "audit-does-not-exist")
-	if err == nil && ok {
+	ok, err := h.caller.queryBatch(t.Context(), h.identity, h.material.auditorToken, "audit-does-not-exist", strings.Repeat("0", 64))
+	if err == nil || ok {
 		t.Fatal("queryBatch should not report a missing batch as present")
+	}
+}
+
+func TestProofCaller_IngestRequiresConfirmation(t *testing.T) {
+	h := newHarness(t)
+	b := h.signedBatch(t)
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"status": "accepted", "batch_id": b.Envelope.BatchID,
+			"envelope_hash": strings.Repeat("0", 64),
+			"seq_start":     b.Envelope.SeqStart, "seq_end": b.Envelope.SeqEnd,
+			"accepted_at": time.Now().UTC(),
+		})
+	}))
+	defer server.Close()
+	caller := &proofCaller{client: server.Client(), baseURL: server.URL}
+	if _, _, err := caller.ingestBatch(t.Context(), b); err == nil {
+		t.Fatal("accepted a confirmation for a different envelope")
 	}
 }
 
@@ -428,6 +452,7 @@ func TestProofCaller_QueryBatchRejectsSubstringAndDuplicateJSON(t *testing.T) {
 		body string
 	}{
 		{name: "substring", body: `{"batches":[{"batch_id":"prefix-proof-target-suffix"}],"count":1}`},
+		{name: "identifier without digest", body: `{"batches":[{"batch_id":"proof-target"}],"count":1}`},
 		{name: "duplicate count", body: `{"batches":[],"count":0,"count":1}`},
 		{name: "count mismatch", body: `{"batches":[],"count":1}`},
 	}
@@ -439,11 +464,56 @@ func TestProofCaller_QueryBatchRejectsSubstringAndDuplicateJSON(t *testing.T) {
 			}))
 			defer server.Close()
 			caller := &proofCaller{client: server.Client(), baseURL: server.URL}
-			ok, err := caller.queryBatch(context.Background(), controlplane.FollowerIdentity{}, "token", "proof-target")
+			ok, err := caller.queryBatch(t.Context(), controlplane.FollowerIdentity{}, "token", "proof-target", strings.Repeat("0", 64))
 			if err == nil || ok {
 				t.Fatalf("queryBatch() = (%v, %v), want false and error", ok, err)
 			}
 		})
+	}
+}
+
+func TestProofCaller_AuditRefusalWithholdsResponseBody(t *testing.T) {
+	const detail = "internal diagnostic"
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, detail, http.StatusForbidden)
+	}))
+	defer server.Close()
+	c := &proofCaller{client: server.Client(), baseURL: server.URL}
+	check := func(err error) {
+		t.Helper()
+		if err == nil || !strings.Contains(err.Error(), "403 Forbidden") || strings.Contains(err.Error(), detail) {
+			t.Fatalf("expected a named refusal without the response body, got %v", err)
+		}
+	}
+	h := newHarness(t)
+	_, _, err := c.ingestBatch(t.Context(), h.signedBatch(t))
+	check(err)
+	_, err = c.queryBatch(t.Context(), h.identity, h.material.auditorToken, "proof-target", strings.Repeat("0", 64))
+	check(err)
+}
+
+func TestProofCaller_ConfirmsExactBatchAndDuplicate(t *testing.T) {
+	h := newHarness(t)
+	h.enroll(t)
+	b := h.signedBatch(t)
+	want, err := b.Envelope.CanonicalHash()
+	if err != nil {
+		t.Fatal(err)
+	}
+	for range 2 {
+		status, got, err := h.caller.ingestBatch(t.Context(), b)
+		if err != nil || status != http.StatusAccepted || got != want {
+			t.Fatalf("ingest status %d, digest matches %v: %v", status, got == want, err)
+		}
+	}
+	query := func(hash string) (bool, error) {
+		return h.caller.queryBatch(t.Context(), h.identity, h.material.auditorToken, b.Envelope.BatchID, hash)
+	}
+	if found, err := query(want); err != nil || !found {
+		t.Fatalf("matching retained batch: %v, %v", found, err)
+	}
+	if found, err := query(strings.Repeat("0", 64)); err == nil || found {
+		t.Fatal("accepted a different envelope under the same batch ID")
 	}
 }
 

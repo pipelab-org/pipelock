@@ -422,7 +422,8 @@ func (p *Producer) enqueueSegment(entries []recorder.Entry) error {
 		p.drop(producerDropEnqueueError, droppedActions)
 		return fmt.Errorf("%s: %w", producerDropEnqueueError, err)
 	}
-	if _, err := p.queue.Enqueue(Batch{Envelope: signed, Payload: payload}); err != nil {
+	_, err = p.queue.Enqueue(Batch{Envelope: signed, Payload: payload})
+	if err != nil && !errors.Is(err, errWriteInstalled) {
 		reason := producerDropEnqueueError
 		if errors.Is(err, ErrQueueFull) {
 			reason = producerDropQueueFull
@@ -430,9 +431,15 @@ func (p *Producer) enqueueSegment(entries []recorder.Entry) error {
 		p.drop(reason, droppedActions)
 		return fmt.Errorf("%s: %w", reason, err)
 	}
+	// An installed but unsynced batch is claimable and carries these
+	// drops. Reporting its actions or the same earlier drops again would
+	// overstate loss. Claim must sync the move before issuing a lease.
 	p.releaseDropped(includedDrops)
-	p.recordQueue()
-	return nil
+	if err != nil && p.metrics != nil {
+		p.metrics.RecordConductorAuditDelivery(deliveryOutcomeRetry, "enqueue_sync")
+	}
+	p.queue.recordQueue(p.metrics)
+	return err
 }
 
 func homogeneousRecorderNamespace(entries []recorder.Entry) bool {
@@ -588,16 +595,6 @@ func (p *Producer) releaseDropped(included conductor.DroppedAccounting) {
 			continue
 		}
 		p.dropped[reason.Reason] = current - reason.Count
-	}
-}
-
-func (p *Producer) recordQueue() {
-	if p.metrics == nil {
-		return
-	}
-	stats, err := p.queue.Stats()
-	if err == nil {
-		p.metrics.RecordConductorAuditQueue(stats)
 	}
 }
 

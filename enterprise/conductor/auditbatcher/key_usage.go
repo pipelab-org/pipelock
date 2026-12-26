@@ -48,7 +48,9 @@ func (q *Queue) keyUsageLocked() (map[string]int, error) {
 		for _, name := range names {
 			_, keyID, legacy, err := readRecordWithKeyring(filepath.Join(recordDir, name), q.maxPayloadBytes, q.keyring)
 			if err != nil {
-				if errors.Is(err, ErrCorruptRecord) {
+				// An unreadable record may still depend on any retained
+				// key. Keep it in the inventory and refuse key changes.
+				if errors.Is(err, ErrCorruptRecord) || errors.Is(err, errRecordReadUnavailable) {
 					usage[UnreadableRecordID]++
 					continue
 				}

@@ -78,9 +78,15 @@ probe listener.
 
 ## Install followers
 
+Use one writer per queue. The example specifies two replicas but gives them
+one identity and one queue volume. Run a separate release with its own
+identity, keys and volumes for each follower. Override the replica count on
+each release and keep that setting on upgrade.
+
 ```bash
 helm install pipelock-follower ./charts/pipelock \
-  -f charts/pipelock/examples/values-enterprise-follower.yaml
+  -f charts/pipelock/examples/values-enterprise-follower.yaml \
+  --set replicaCount=1
 ```
 
 The example stays in `mode: proxy` and enables `conductorFollower` with the
@@ -92,10 +98,14 @@ easy to miss:
   `conductor.enabled: true` unless the flight recorder is enabled with
   `sign_checkpoints: true` and a `signing_key_path`. The example mounts the
   recorder key Secret via `extraVolumes`/`extraVolumeMounts` and points
-  `pipelock.flight_recorder.signing_key_path` at it.
-- **The audit queue is single-writer.** Pipelock takes an advisory lock scoped
-  to one host and local filesystem — not a distributed lock. Use ReadWriteOnce
-  storage and one queue per pod when running multiple follower replicas.
+  `pipelock.flight_recorder.signing_key_path` at it. The writable recorder
+  directory uses `emptyDir`. Replace that volume with dedicated persistent
+  storage before installation if you need local history after pod replacement.
+- **Plan for replacement.** Preserve evidence and stop the old writer before
+  its replacement opens the queue. A rolling update can overlap pods. The
+  advisory queue lock only covers a local filesystem on one host. Review the
+  example's disruption budget (`minAvailable: 1`) when planning maintenance
+  on a single replica.
 
 Point agent workloads at the follower Service as their egress proxy
 (`HTTPS_PROXY`), exactly as with a standalone Pipelock; see the
