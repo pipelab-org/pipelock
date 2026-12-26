@@ -114,18 +114,15 @@ func initInspectCommand(result *initResult) string {
 	return command + " --output " + initCommandQuote(result.Setup.ConfigPath, runtime.GOOS)
 }
 
-// initScanPhrase describes a scanner's action. blockApplies is false when the
-// block action does not stop traffic: enforce gates it for request bodies, but
-// response scanning applies its action whatever enforce says. An ask action has
-// no approver and always stops.
+// initScanPhrase describes the request body scanner's action. blockApplies is
+// false when enforcement is off, so the block action does not stop traffic. An
+// ask action has no approver and always stops.
 func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 	switch {
 	case !enabled:
 		return "not checked"
 	case action == config.ActionAsk || (action == config.ActionBlock && blockApplies):
 		return "checked; problems are stopped"
-	case action == config.ActionStrip:
-		return "checked; problems are removed"
 	default:
 		return "checked; most problems are recorded but not stopped"
 	}

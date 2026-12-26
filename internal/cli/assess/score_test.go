@@ -913,7 +913,8 @@ func TestAuditRemediation(t *testing.T) {
 		{"Sandbox", "sandbox"},
 		{"DLP", "dlp"},
 		{"Response Scanning", "response_scanning"},
-		{audit.CategoryPhraseCheck, "`prompt_injection_detection`, `enabled: true` runs the built-in phrase check. `action: warn` there only logs"},
+		// The whole sentence: a match isn't always blocked outside warn mode.
+		{audit.CategoryPhraseCheck, "Optional. Under `prompt_injection_detection`, `enabled: true` runs the built-in phrase check. `action: warn` there only logs matches; otherwise each check follows its own action, such as `response_scanning.action`."},
 		{"MCP Tool Scanning", "mcp_tool_scanning"},
 		{"MCP Tool Policy", "tool policy"},
 		{"MCP Input Scanning", "mcp_input_scanning"},
