@@ -17,7 +17,7 @@ Pipelock supports multiple proxy modes, each with different scanning capabilitie
 
 Response entries are the checks each mode can run. [Exempt hosts](../configuration.md#response-scanning) and your settings can skip some of them.
 
-"Wording rules" in this table means the rules that are on. Built-in phrase rules are off unless you [opt in](upgrading-wording-rules.md), and your own patterns run while `response_scanning.enabled` is `true`. Setting `prompt_injection_detection.enabled: false` turns both off.
+"Wording rules" in this table means active built-in rules, your own patterns, and rules from other bundle publishers. Built-in phrase rules are off unless you [opt in](upgrading-wording-rules.md). Your own response patterns and other publishers' response rules run while `response_scanning.enabled` is `true`. Setting `prompt_injection_detection.enabled: false` turns all wording rules off.
 
 ## Detailed Breakdown
 

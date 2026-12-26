@@ -12,8 +12,9 @@ Installed by `pipelock hermes install`. Registers five hooks:
 
 Pipelock's built-in wording rules are off by default. To turn them on, set
 `prompt_injection_detection.enabled: true` in the config the hook loads. Rules
-you write under `response_scanning.patterns` run without that setting, while
-`response_scanning.enabled` is `true`.
+you write under `response_scanning.patterns` run while
+`response_scanning.enabled` is `true` unless you set
+`prompt_injection_detection.enabled: false`.
 
 ## Wire protocol
 

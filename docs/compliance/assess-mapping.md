@@ -58,10 +58,10 @@ The not-covered entries are intentional: BAA execution and workforce procedures 
 
 For procurement and security questionnaires:
 
-1. Run `pipelock assess init --config pipelock.yaml`, then `assess run` and `assess finalize --attestation --badge` against the deployment under review.
+1. Run `pipelock assess init --config pipelock.yaml` against the deployment under review. Pass the directory it prints to `pipelock assess run <run-dir>`, then to `pipelock assess finalize <run-dir> --attestation --badge`.
 2. Share the produced `assessment.json` (Assess license) or `summary.json` (without one) along with this document.
 3. For per-framework `covered / partial / not_covered` counts, use the `compliance` array in `attestation.json` (Assess license) or `summary.json` (without one). They come from the shipped mappings. The array in `assessment.json` lists each control instead.
-4. The detached attestation (`attestation.json` + `.sig`) supplies cryptographic provenance for the report, signed with the operator's Ed25519 key. Verify with `pipelock assess verify-attestation`.
+4. With the Assess feature, the detached attestation (`attestation.json` + `.sig`) supplies cryptographic provenance for the report, signed with the operator's Ed25519 key. Verify with `pipelock assess verify-attestation <run-dir>`.
 
 ## Discovery and assessment scoring
 
