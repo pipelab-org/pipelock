@@ -71,7 +71,7 @@ func ValidateReload(old, updated *Config) []ReloadWarning {
 	if languageModeWeakened(old.BuiltInLanguageMode(), updated.BuiltInLanguageMode()) || languageModeWeakened(old.OperatorLanguageMode(), updated.OperatorLanguageMode()) {
 		message := updated.PromptInjectionNotice()
 		if !updated.BuiltInLanguageRulesRequested() && updated.OperatorLanguageMode() != ActionAllow {
-			message = "built-in prompt-injection wording rules turned off"
+			message = "this config turns the built-in prompt-injection wording rules off"
 		}
 		warnings = append(warnings, ReloadWarning{Field: "prompt_injection_detection", Message: message})
 	}

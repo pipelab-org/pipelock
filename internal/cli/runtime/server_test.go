@@ -2327,6 +2327,97 @@ func TestServer_Reload_CleanBundleResolutionStillApplies(t *testing.T) {
 	requireBundlePatternSelected(t, live.DLP.Patterns, live.ResponseScanning.Patterns)
 }
 
+// allow_degraded accepts the bundle's lost rules, but strict mode still refuses
+// the setting change, so nothing may say the reload was applied.
+func TestServer_Reload_RefusedPhraseChangeIsNotReportedAsAccepted(t *testing.T) {
+	xdgDataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgDataHome)
+	installServerTestStandardBundle(t, xdgDataHome, true)
+	webhookURL, events := newServerTestWebhook(t)
+	cfgPath := writeServerTestConfigWithWebhook(t, webhookURL, config.ModeStrict, true)
+	s, buf := newTestServer(t, func(o *ServerOpts) { o.ConfigFile = cfgPath })
+	buf.reset()
+
+	reloaded, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reloaded.PromptInjectionDetection = nil
+	reloaded.ApplyDefaults()
+	err = s.Reload(reloaded)
+	if err == nil || !strings.Contains(err.Error(), "security downgrade from strict mode") {
+		t.Fatalf("error = %v, want the strict downgrade refusal", err)
+	}
+	if buf.contains("accepting degraded") {
+		t.Errorf("a refused reload said it was accepted:\n%s", buf.String())
+	}
+	if !buf.contains("fewer live pattern(s) with this config") {
+		t.Errorf("stderr doesn't report the bundle's rules:\n%s", buf.String())
+	}
+	if event := waitForRuleBundleWebhookEvent(t, events); event.Fields["outcome"] != ruleBundleOutcomeRejected {
+		t.Errorf("audit outcome = %v, want %s", event.Fields["outcome"], ruleBundleOutcomeRejected)
+	}
+}
+
+// With no phrase rule running there is nothing to weaken, so strict mode takes
+// an explicit off or warn.
+func TestServer_Reload_StrictTakesPhraseSettingWithNoRuleRunning(t *testing.T) {
+	t.Setenv("XDG_DATA_HOME", t.TempDir())
+	off, on := false, true
+	for name, set := range map[string]struct {
+		section *config.PromptInjectionDetection
+		own     bool
+		refused bool
+	}{
+		"off":                  {&config.PromptInjectionDetection{Enabled: &off}, false, false},
+		"warn":                 {&config.PromptInjectionDetection{Action: config.ActionWarn}, false, false},
+		"on":                   {&config.PromptInjectionDetection{Enabled: &on}, false, false},
+		"off with an own rule": {&config.PromptInjectionDetection{Enabled: &off}, true, true},
+		"warn with own rule":   {&config.PromptInjectionDetection{Action: config.ActionWarn}, true, true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			build := func(section *config.PromptInjectionDetection) *config.Config {
+				cfg := config.Defaults()
+				cfg.Mode = config.ModeStrict
+				cfg.PromptInjectionDetection = section
+				if set.own {
+					cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own", Regex: "purple elephant"}}
+				}
+				return cfg
+			}
+			s, _ := newTestServer(t, func(o *ServerOpts) { o.Mode = config.ModeStrict; o.ModeChanged = true })
+			if err := s.Reload(build(nil)); err != nil {
+				t.Fatalf("setup reload: %v", err)
+			}
+			err := s.Reload(build(set.section))
+			if (err != nil) != set.refused {
+				t.Fatalf("reload error = %v, want refused = %v", err, set.refused)
+			}
+		})
+	}
+}
+
+func TestFilterInertWordingWarningKeepsBundleToolRules(t *testing.T) {
+	old, updated := config.Defaults(), config.Defaults()
+	updated.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+	warnings := []config.ReloadWarning{{Field: "mode"}, {Field: "prompt_injection_detection"}}
+	if got := filterInertWordingWarning(old, updated, nil, warnings); len(got) != 1 || got[0].Field != "mode" {
+		t.Errorf("no rule running: %+v", got)
+	}
+	if got := filterInertWordingWarning(old, updated, []*mcptools.ExtraPoisonPattern{{Name: "vendor"}}, warnings); len(got) != 2 {
+		t.Errorf("a bundle's tool rule was running: %+v", got)
+	}
+	// The core rules run on opt-in even when the config lists no pattern.
+	on := true
+	old.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &on}
+	if got := filterInertWordingWarning(old, updated, nil, warnings); len(got) != 2 {
+		t.Errorf("the built-in rules were running: %+v", got)
+	}
+	if len(warnings) != 2 || warnings[1].Field != "prompt_injection_detection" {
+		t.Errorf("the caller's warnings changed: %+v", warnings)
+	}
+}
+
 // Turning phrase rules off leaves the bundle installed, so the report must not
 // say it was removed.
 func TestServer_Reload_PhraseRulesOffIsNotReportedAsBundleRemoval(t *testing.T) {
@@ -2346,9 +2437,9 @@ func TestServer_Reload_PhraseRulesOffIsNotReportedAsBundleRemoval(t *testing.T) 
 		t.Fatal("strict reload that turns phrase rules off should reject")
 	}
 	for _, want := range []string{
-		"rule bundle " + rules.StandardBundleName + " lost ",
-		"live patterns no longer active: response=",
-		"prompt_injection_detection changed in this reload",
+		"rule bundle " + rules.StandardBundleName + " runs ",
+		"live patterns this config does not run: response=",
+		"prompt_injection_detection turns phrase rules off",
 	} {
 		if !buf.contains(want) {
 			t.Errorf("stderr doesn't contain %q:\n%s", want, buf.String())
@@ -2399,10 +2490,10 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 		t.Fatal("rejected clean bundle removal activated unrelated config edit")
 	}
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
-	if !buf.contains("live patterns no longer active") || !buf.contains(rules.StandardBundleName) {
+	if !buf.contains("live patterns this config does not run") || !buf.contains(rules.StandardBundleName) {
 		t.Fatalf("stderr missing clean removal warning:\n%s", buf.String())
 	}
-	if buf.contains("prompt_injection_detection changed") {
+	if buf.contains("prompt_injection_detection turns phrase rules off") {
 		t.Fatalf("a removed bundle was blamed on the phrase setting:\n%s", buf.String())
 	}
 }
@@ -2486,7 +2577,7 @@ func TestServer_Reload_BalancedCleanBundleRemovalAllowsAndEmitsAudit(t *testing.
 	if got, ok := event.Fields["dropped_patterns"].(float64); !ok || got != 2 {
 		t.Fatalf("dropped_patterns = %v (%T), want 2", event.Fields["dropped_patterns"], event.Fields["dropped_patterns"])
 	}
-	if !buf.contains("lost 2 live pattern") {
+	if !buf.contains("runs 2 fewer live pattern") {
 		t.Fatalf("stderr missing clean removal count:\n%s", buf.String())
 	}
 }
@@ -2712,7 +2803,7 @@ func TestServer_Reload_StrictRejectsCleanToolPoisonDropWithUnrelatedBundleError(
 	if got := s.currentMCPToolExtraPoison(); len(got) != 1 || got[0].Name != oldPoison[0].Name {
 		t.Fatalf("tool-poison patterns after rejection = %+v, want preserved bundle pattern", got)
 	}
-	if !buf.contains("needs-future-engine") || !buf.contains("live patterns no longer active") {
+	if !buf.contains("needs-future-engine") || !buf.contains("live patterns this config does not run") {
 		t.Fatalf("stderr missing unrelated bundle error and clean removal warning:\n%s", buf.String())
 	}
 }

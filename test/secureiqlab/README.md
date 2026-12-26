@@ -118,7 +118,7 @@ The selected configuration enables the following controls on applicable mediated
 | **URL Scanner** | Ordered URL checks described in [AGENTS.md](../../AGENTS.md#scanner-pipeline), including destination policy, DLP, entropy, SSRF and request budgets | Forward proxy, fetch |
 | **DLP** | Built-in credential patterns and checksum validators. This harness enables the default patterns and disables environment-value scanning. | Mediated transports with DLP scanning enabled |
 | **Response Scanning** | Built-in phrase rules, turned on by `prompt_injection_detection.enabled: true` (off by default in Pipelock), and normalization | Fetch responses, MCP tool results |
-| **Request Body** | DLP + phrase rules on outbound request bodies and headers | Forward proxy, fetch |
+| **Request Body** | DLP on outbound request bodies and headers, and phrase rules on bodies | Forward proxy, fetch |
 | **Canary Tokens** | Synthetic secret detection — exact match, zero false positives by definition | All transports |
 | **MCP Tool Scanning** | Phrase rules over tool descriptions with recursive schema walking. Rug-pull drift detection between sessions. | MCP proxy |
 | **MCP Input Scanning** | DLP + phrase rules on tool call arguments | MCP proxy |

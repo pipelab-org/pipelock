@@ -3018,7 +3018,7 @@ func TestEmit_RuleBundleDegradedEventUsesConfiguredFields(t *testing.T) {
 	logger.LogRuleBundleDegraded(RuleBundleDegradedEvent{
 		Bundle:          "community-rules",
 		FailureClass:    "coverage_drop",
-		Reason:          "live patterns no longer active: dlp=2",
+		Reason:          "live patterns this config does not run: dlp=2",
 		Phase:           "reload",
 		Outcome:         "rejected",
 		Severity:        severityCritical,
@@ -3030,7 +3030,7 @@ func TestEmit_RuleBundleDegradedEventUsesConfiguredFields(t *testing.T) {
 	assertEmitterFields(t, ev, EventRuleBundleDegraded, emit.SeverityCritical, map[string]any{
 		"bundle":           "community-rules",
 		"failure_class":    "coverage_drop",
-		"reason":           "live patterns no longer active: dlp=2",
+		"reason":           "live patterns this config does not run: dlp=2",
 		"phase":            "reload",
 		"outcome":          "rejected",
 		"allow_degraded":   true,
