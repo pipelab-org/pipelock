@@ -118,7 +118,7 @@ For example, `original=warn adaptive=warn->block baseline=none terminal=adaptive
 
 `terminal` matches the blocked audit event. In audit mode that event can still name a content check or tool policy when the rule contributed only a warning. Read `adaptive` and `reason` to see whether that warning became a block.
 
-An effective `baseline=block` or `baseline=ask` stops the request at any session level. The input path can't prompt for approval. When the baseline stops the request, `reason="baseline_deviation"` means a completed check found a deviation. A failed check can carry the same audit label. Its explanation reads `reason="behavioral baseline (cause unknown)"`.
+An effective `baseline=block` stops the request at any session level. The input path can't prompt for approval, so a legacy `baseline=ask` is refused when no other action outranks it. When the baseline stops the request, `reason="baseline_deviation"` means a completed check found a deviation. A failed check can carry the same audit label. Its explanation reads `reason="behavioral baseline (cause unknown)"`.
 
 An early refusal can leave the original action `unknown`. If the ID is `unknown`, don't associate the line with another event. The listener doesn't save this comparison in the audit event or signed receipt. `explain event` can't reconstruct it from a later session score.
 
