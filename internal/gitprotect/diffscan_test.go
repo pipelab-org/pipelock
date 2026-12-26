@@ -509,8 +509,11 @@ func TestScanDiff_RedactsOverlappingExtendedPrivateKey(t *testing.T) {
 	if len(result.Findings) != 1 || result.Findings[0].Pattern != "Extended Private Key" {
 		t.Fatalf("expected 1 Extended Private Key finding, got %+v", result.Findings)
 	}
-	if strings.Contains(result.Findings[0].Content, validXprv[12:48]) || strings.Contains(result.Findings[0].Content, validXprv[60:96]) {
-		t.Fatalf("overlapping Extended Private Key leaked in redacted finding content: %q", result.Findings[0].Content)
+	content := result.Findings[0].Content
+	if strings.Contains(content, validXprv[12:48]) ||
+		strings.Contains(content, validXprv[60:96]) ||
+		strings.Contains(content, validXprv[99:]) {
+		t.Fatalf("overlapping Extended Private Key leaked in redacted finding content: %q", content)
 	}
 }
 
