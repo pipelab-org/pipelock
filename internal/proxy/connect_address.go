@@ -74,11 +74,22 @@ func (n *namedConnect) refuse(layer, pattern string) {
 	}
 }
 
-// refusalRecorded notes that the refusing check emitted its own block receipt.
+// refusalRecorded notes that the refusing check left its own block receipt. Call
+// it only once that receipt is written, so a failed write is tried again.
 func (n *namedConnect) refusalRecorded() {
 	if n != nil {
 		n.refusalLogged = true
 	}
+}
+
+// requestedAddress is the host part of the address the client asked for, or ""
+// for a tunnel it asked for by name.
+func (n *namedConnect) requestedAddress() string {
+	if n == nil {
+		return ""
+	}
+	host, _, _ := net.SplitHostPort(n.address)
+	return host
 }
 
 // admit marks the point after which the tunnel is served under the name.
@@ -156,7 +167,13 @@ func (p *Proxy) openConnectTarget(ctx context.Context, target string, intercept 
 }
 
 // confirmNamedAddress requires the checked lookup of target to include address.
+// The address is checked again by itself first: a reload may have withdrawn it
+// while Pipelock waited for the ClientHello, and a trusted name can't vouch for
+// an internal address.
 func (p *Proxy) confirmNamedAddress(ctx context.Context, target, address string) error {
+	if _, err := p.resolveAndValidateDialTarget(ctx, address); err != nil {
+		return err
+	}
 	resolved, err := p.resolveAndValidateDialTarget(ctx, target)
 	if err != nil {
 		return err

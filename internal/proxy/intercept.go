@@ -94,6 +94,9 @@ func interceptSizeExemptScanBudget(ic *InterceptContext) *sizeExemptScanBudget {
 type InterceptContext struct {
 	TargetHost string
 	TargetPort string
+	// RequestedAddress is the address the client asked for when it named
+	// TargetHost only in its ClientHello. Response bytes count against both.
+	RequestedAddress string
 
 	Config          *config.Config
 	Scanner         *scanner.Scanner
@@ -141,6 +144,14 @@ type InterceptContext struct {
 	KillSwitch           *killswitch.Controller
 	strictKillSwitch     bool
 	sizeExemptScanBudget *sizeExemptScanBudget
+}
+
+// recordDomainBytes charges response bytes to the destination's data budget.
+func (ic *InterceptContext) recordDomainBytes(n int) {
+	ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), n)
+	if ic.RequestedAddress != "" {
+		ic.Scanner.RecordRequest(ic.RequestedAddress, n)
+	}
 }
 
 // Validate checks that required fields are set. Returns an error if any
@@ -3048,7 +3059,7 @@ func newInterceptHandler(
 			}
 			written, copyErr := httpstream.Copy(w, resp.Body)
 			// Account before outcome emission, which may abort on a failed flush.
-			ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
+			ic.recordDomainBytes(int(written))
 			recordResponseScanExemptOverCapUnscanned(ic.Metrics, ic.Logger, actx, r.URL.Hostname(), TransportConnect, written, maxResp)
 			if copyErr != nil {
 				finishDownloadError(allowReceipt, resp.StatusCode, written, copyErr)
@@ -3230,7 +3241,7 @@ func newInterceptHandler(
 					}
 					written, copyErr := httpstream.Copy(delivery, memory.passthrough(respBody, resp.Body))
 					// Account before outcome emission on both copy success and failure.
-					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
+					ic.recordDomainBytes(int(written))
 					if copyErr != nil {
 						finishDownloadError(passthroughOutcome, resp.StatusCode, written, copyErr)
 						_ = httpstream.Abort(r.Context(), copyErr)
@@ -3767,7 +3778,7 @@ func newInterceptHandler(
 		}
 
 		// Record response size for per-domain data budget tracking.
-		ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), len(respBody))
+		ic.recordDomainBytes(len(respBody))
 
 		// Count intercepted request in stats so /stats reflects CONNECT traffic.
 		// Use agentAnonymous (bounded cardinality) since intercept handler

@@ -536,11 +536,11 @@ forward_proxy:
 
 Some clients look a host up, check the address, and then ask the proxy for a tunnel to that exact address. Their TLS ClientHello still names the host. Another proxy that resolves names itself, including Pipelock with `egress_proxy` set, does the same thing to its parent.
 
-With `sni_verification` on, Pipelock checks such a tunnel twice. The address goes through every CONNECT check first. Then the named host goes through all of them again, as if the client had asked for it: blocklist, DLP, rate limits, budgets, request policy, contracts, receipts, and TLS interception or passthrough. Pipelock also looks the host up itself and requires the client's address to be in the answer. If any check fails, it closes the tunnel without relaying a byte.
+With `sni_verification` on, Pipelock checks such a tunnel twice. The address goes through every CONNECT check first. Then the named host goes through all of them again, as if the client had asked for it: blocklist, DLP, rate limits, budgets, request policy, contracts, receipts, and TLS interception or passthrough. Pipelock also looks the host up itself and requires the client's address to be in the answer. If a check blocks the tunnel, Pipelock closes it without relaying a byte. As with any CONNECT, `enforce: false` logs most policy findings and lets the tunnel through. A host that doesn't have the requested address is closed either way.
 
 You don't need a setting or a list of hosts for this. A few details to know:
 
-- The address has to pass on its own. An internal address stays blocked even when the name is in `trusted_domains`, and in `strict` mode the address itself has to be in `api_allowlist`.
+- The address has to pass on its own. An internal address stays blocked even when the name is in `trusted_domains`, and in `strict` mode the address itself has to be in `api_allowlist` or have an exact entry in `destination_grants`.
 - Request limits, budgets and receipts count both the address and the host.
 - If a host's DNS answers change often, the client and Pipelock can see different addresses, and Pipelock closes the tunnel with the `address_mismatch` category. Point both at the same resolver.
 - A tunnel to an address with no SNI name works as it did before. `sni_require_tls` refuses it.

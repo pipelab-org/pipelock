@@ -179,17 +179,20 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
 	emitConnectReceipt := func(opts receipt.EmitOpts) string {
-		if opts.Verdict == config.ActionBlock {
-			named.refusalRecorded()
-		}
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			id := p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen)
+			if id != "" {
+				named.refusalRecorded()
+			}
 			blockreason.SetRecordedReceipt(w.Header(), id)
 			return id
 		}
 		opts = withReceiptShard(opts, selectedReceiptShard)
 		opts = withReceiptConfig(opts, cfg)
 		if e := p.receiptEmitterPtr.Load(); e != nil && p.emitReceiptWithEmitter(opts, e) == nil {
+			if opts.Verdict == config.ActionBlock {
+				named.refusalRecorded()
+			}
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 			return opts.ActionID
 		}
@@ -743,10 +746,11 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		Agent:       agent,
 		AuditCtx:    targetCtx,
 		Emit: func(opts receipt.EmitOpts) error {
-			if opts.Verdict == config.ActionBlock {
+			err := p.emitRequestPolicyReceipt(withReceiptConfig(withReceiptShard(opts, selectedReceiptShard), cfg))
+			if err == nil && opts.Verdict == config.ActionBlock {
 				named.refusalRecorded()
 			}
-			return p.emitRequestPolicyReceipt(withReceiptConfig(withReceiptShard(opts, selectedReceiptShard), cfg))
+			return err
 		},
 	}
 	rp := p.applyRequestPolicy(connectRPInput)
@@ -1218,6 +1222,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
+			RequestedAddress:   named.requestedAddress(),
 			Config:             cfg,
 			Scanner:            sc,
 			RateReservation:    connectRateReservation,
@@ -1334,6 +1339,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 
 	// Record data budget for the target domain
 	sc.RecordRequest(strings.ToLower(host), int(totalBytes))
+	if address := named.requestedAddress(); address != "" {
+		sc.RecordRequest(address, int(totalBytes))
+	}
 
 	// Record tunnel bytes for per-agent budget tracking. CONNECT tunnels
 	// are streaming: bytes are tracked after close and enforced on the next

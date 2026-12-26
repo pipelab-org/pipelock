@@ -23,6 +23,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -126,6 +127,11 @@ func TestConnectAddressNamedByClientHello(t *testing.T) {
 		{name: "internal address, trusted name", mod: internalGuard, target: byAddress, sni: addressHostA, want: "HTTP 403"},
 		{name: "address with no name is unchanged", target: byAddress, want: tunnelRelayed},
 		{name: "address with no name when TLS names are required", mod: func(c *config.Config) { v := true; c.ForwardProxy.SNIRequireTLS = &v }, target: byAddress, want: tunnelClosed},
+		{name: "observe-only mode only logs the host policy", mod: func(c *config.Config) {
+			v := false
+			c.Enforce = &v
+			c.FetchProxy.Monitoring.Blocklist = []string{addressHostBanned}
+		}, target: byAddress, sni: addressHostBanned, want: tunnelRelayed},
 		{name: "observe-only mode keeps the address check", mod: func(c *config.Config) { v := false; c.Enforce = &v }, target: byAddress, sni: "elsewhere.example", want: tunnelClosed},
 	}
 	for _, tt := range tests {
@@ -364,6 +370,21 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		}
 	})
 
+	t.Run("bytes count against the name and the address", func(t *testing.T) {
+		var p *Proxy
+		addr, ca, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
+			hosts(cfg)
+			cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1 // the body is two bytes
+		}, upstreamRoots, nil, func(created *Proxy) { p = created })
+		defer cleanup()
+		if status, err := get(t, pinnedClient(addr, name, ca), "/budget", name+":"+port); err != nil || status != http.StatusOK {
+			t.Fatalf("GET: status %d, err %v", status, err)
+		}
+		for _, host := range []string{name, addressLoopback} {
+			testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "the data budget of %s was not charged", host)
+		}
+	})
+
 	t.Run("passthrough by name stays encrypted", func(t *testing.T) {
 		addr, _, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 			hosts(cfg)
@@ -493,6 +514,29 @@ func TestConnectAddressRefusedNameLeavesBlockReceipt(t *testing.T) {
 			})
 		}
 	}
+}
+
+// A block receipt that could not be written is tried once more, not marked done.
+func TestConnectAddressRetriesFailedBlockReceipt(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	m := metrics.New()
+	rph := newReceiptProxyHelperWithMetrics(t, m)
+	addr, p, cleanup := setupForwardProxyWithInstance(t, addressHosts)
+	stop := sync.OnceFunc(cleanup)
+	defer stop()
+	p.receiptEmitterPtr.Store(rph.emitter)
+	got := connectHelloAfter(t, addr, echo.Addr().String(), "api.vendor.example:443", func() {
+		if err := rph.rec.Close(); err != nil { // every later write fails
+			t.Fatal(err)
+		}
+	})
+	if got != tunnelClosed {
+		t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
+	}
+	stop()
+	// The address pass's allow, the refusal, and the refusal's second try.
+	assertMetricsContain(t, m, `pipelock_receipt_emit_failures_total{reason="record"} 3`)
 }
 
 // The v3 log must close every effect it opened, claim the client's CONNECT reply
@@ -680,6 +724,66 @@ func TestConnectAddressReloadBeforeName(t *testing.T) {
 				t.Fatalf("tunnel = %q, want %q", got, tt.want)
 			}
 		})
+	}
+}
+
+// The address has to pass on its own under the policy that serves the tunnel. A
+// trusted name may resolve to an internal address, so it can't vouch for one.
+func TestConnectAddressReloadWithdrawsAddress(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.Internal = []string{"127.0.0.0/8"}
+		cfg.SSRF.IPAllowlist = []string{addressLoopback + "/32"}
+		cfg.TrustedDomains = []string{addressHostA}
+	})
+	defer cleanup()
+	target := echo.Addr().String()
+	if got := connectHello(t, addr, target, addressHostA); got != tunnelRelayed {
+		t.Fatalf("allowlisted address = %q, want %q", got, tunnelRelayed)
+	}
+	got := connectHelloAfter(t, addr, target, addressHostA, func() {
+		next := p.cfgPtr.Load().Clone()
+		next.SSRF.IPAllowlist = nil
+		sc, err := scanner.New(next)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !p.Reload(next, sc) {
+			t.Fatal("reload was refused")
+		}
+	})
+	if got != tunnelClosed {
+		t.Fatalf("address no longer allowed = %q, want %q", got, tunnelClosed)
+	}
+}
+
+// overDataBudget reports whether the scanner now refuses host for its data budget.
+// It opens no tunnel, so asking doesn't spend any of the budget.
+func overDataBudget(t *testing.T, p *Proxy, host string) bool {
+	t.Helper()
+	res := p.scannerPtr.Load().Scan(t.Context(), "https://"+net.JoinHostPort(host, "443")+"/")
+	return !res.Allowed && res.Scanner == scanner.ScannerDataBudget
+}
+
+// Bytes count against the address the client asked for and the host it named.
+func TestConnectAddressChargesBothDataBudgets(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.FetchProxy.Monitoring.MaxDataPerMinute = 64 // less than one relayed ClientHello
+	})
+	defer cleanup()
+	if overDataBudget(t, p, addressLoopback) || overDataBudget(t, p, addressHostA) {
+		t.Fatal("a budget is spent before any tunnel")
+	}
+	if got := connectHello(t, addr, echo.Addr().String(), addressHostA); got != tunnelRelayed {
+		t.Fatalf("tunnel = %q, want %q", got, tunnelRelayed)
+	}
+	for _, host := range []string{addressHostA, addressLoopback} { // charged once the tunnel closes
+		testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "the data budget of %s was not charged", host)
 	}
 }
 

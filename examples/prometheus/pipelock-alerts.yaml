@@ -349,7 +349,13 @@ groups:
       # --- SNI Verification ---
 
       - alert: PipelockSNIMismatch
-        expr: increase(pipelock_sni_total{category=~"mismatch|address_mismatch"}[5m]) > 0
+        # increase() misses a counter's first sample, and each agent's counter starts
+        # at its first mismatch. The second half catches a counter that is new.
+        expr: |
+          increase(pipelock_sni_total{category=~"mismatch|address_mismatch"}[5m]) > 0
+          or
+          (pipelock_sni_total{category=~"mismatch|address_mismatch"}
+            unless pipelock_sni_total{category=~"mismatch|address_mismatch"} offset 5m) > 0
         for: 0m
         labels:
           severity: warning
