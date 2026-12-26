@@ -9,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
 	"strings"
@@ -118,10 +119,14 @@ func rollbackActions(opts rollbackOpts) []step {
 		actionPreserve("preflight (no-op for rollback)"),
 		actionMaybeDeleteUser(opts, true),  // proxy
 		actionMaybeDeleteUser(opts, false), // agent
-		actionMaybeDeleteViewerUser(opts),
 		actionMaybeRemoveDir(opts, "config", func(e *installEnv) string { return e.configDir }),
 		actionMaybeRemoveDir(opts, "data", func(e *installEnv) string { return e.dataDir }),
 		actionMaybeRemoveDir(opts, "control-audit", func(e *installEnv) string { return e.controlAuditDir }),
+		actionRemoveDisplayStateDir(),
+		// Runs before the directory removals: the record that install created
+		// this account lives in the config directory, and without it the
+		// account looks like the operator's own and is kept.
+		actionMaybeDeleteViewerUser(opts),
 		// Revoke MUST execute (in reverse walk: first) before the agent
 		// user is deleted AND before the config dir removal wipes the
 		// inventory file. List position controls reverse-walk priority,
@@ -143,10 +148,8 @@ func rollbackActions(opts rollbackOpts) []step {
 		// not destroy operator trust state it did not create.
 		actionRestorePath("pipelock CA export", func(e *installEnv) string { return e.caExportPath }),
 		actionRestorePath("combined CA bundle", func(e *installEnv) string { return e.caBundlePath }),
-		// Browser-trust removal recomputes the CA fingerprint from the export,
-		// so it must execute BEFORE the restores put the pre-install bytes
-		// back. runUndo walks this slice in reverse, so executing first means
-		// sitting at a HIGHER index: below the restores, not above them.
+		// Browser trust goes before the CA files it was made from. runUndo
+		// walks this slice in reverse, so that means a HIGHER index.
 		actionRemoveBrowserCATrust(),
 		actionRemoveNetworkNamespace(),
 		actionRemoveNFTRules(),
@@ -199,6 +202,80 @@ func actionMaybeDeleteViewerUser(opts rollbackOpts) step {
 	}}
 }
 
+// operatorsRestoredUnit keeps unit files that have no backup and don't match
+// what Pipelock generates for this path. A missing file can still have runtime
+// enablement, but systemd may have loaded an operator unit from another path.
+func operatorsRestoredUnit(ctx context.Context, env *installEnv, path, description, signature string) (bool, error) {
+	clean := filepath.Clean(path)
+	backup, backupErr := env.lstat(clean + ".bak")
+	if backupErr != nil && !errors.Is(backupErr, os.ErrNotExist) {
+		return false, fmt.Errorf("inspect backup for %s: %w", clean, backupErr)
+	}
+	if backupErr == nil && !backup.Mode().IsRegular() {
+		return false, fmt.Errorf("backup for %s is not a regular file; preserving the unit", clean)
+	}
+	info, err := env.lstat(clean)
+	if errors.Is(err, os.ErrNotExist) {
+		unit := filepath.Base(clean)
+		probeCtx, cancel := revocationCommandContext(ctx)
+		defer cancel()
+		out, code, execErr := env.runCmd(probeCtx, "systemctl", "show", "--property=FragmentPath", "--value", unit)
+		if execErr != nil {
+			return false, fmt.Errorf("inspect loaded unit %s: %w", unit, execErr)
+		}
+		if code != 0 {
+			return false, fmt.Errorf("inspect loaded unit %s (exit %d): %s", unit, code, truncateForErr(out))
+		}
+		fragment := strings.TrimSpace(out)
+		if fragment == "" || fragment == clean {
+			return false, nil
+		}
+		if !filepath.IsAbs(fragment) || strings.ContainsAny(fragment, "\r\n") {
+			return false, fmt.Errorf("unexpected fragment path for %s: %q", unit, fragment)
+		}
+		if backupErr == nil {
+			return false, fmt.Errorf("unit %s is loaded from %s; preserving it and the backup at %s.bak", unit, fragment, clean)
+		}
+		return true, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("inspect %s: %w", clean, err)
+	}
+	if !info.Mode().IsRegular() {
+		if backupErr == nil {
+			return false, fmt.Errorf("%s is not a regular unit file; preserving it and its backup", clean)
+		}
+		return true, nil
+	}
+	if backupErr == nil {
+		return false, nil
+	}
+	data, err := env.readFile(clean)
+	if err != nil {
+		return false, fmt.Errorf("read %s to see whether Pipelock wrote it: %w", clean, err)
+	}
+	body := string(data)
+	if !strings.HasPrefix(body, "[Unit]\nDescription="+description+"\n") {
+		return true, nil
+	}
+	if clean == env.proxyForwarderSocketPath {
+		listen, err := singleListenStream(body)
+		// v3.6.0 used the flat path before the socket moved into a directory.
+		return err != nil || (listen != containedDoorwaySocketPath && listen != "/run/pipelock-agent-proxy.sock"), nil
+	}
+	return !strings.Contains(body, signature), nil
+}
+
+func namespaceRollbackUnits(env *installEnv) []struct{ path, description, signature string } {
+	return []struct{ path, description, signature string }{
+		{env.namespaceForwarderServicePath, "Pipelock proxy listener inside the contained-agent network namespace", " contain netns-forward --listen "},
+		{env.proxyForwarderSocketPath, "Pipelock host doorway socket for the contained-agent namespace", ""},
+		{env.proxyForwarderServicePath, "Forward contained-agent proxy connections to the host Pipelock listener", " contain netns-forward --systemd-listener --target-tcp "},
+		{env.networkNamespaceUnitPath, "Pipelock contained-agent network namespace", " > /run/pipelock-contain/agent-netns.id'\n"},
+		{env.ownedLoopbackAnchorUnitPath, "Pipelock contained loopback cgroup anchor", "\nSlice=pipelock_contained.slice\n"},
+	}
+}
+
 func actionRemoveNetworkNamespace() step {
 	return step{
 		name: "remove-agent-network-namespace",
@@ -237,28 +314,28 @@ func actionRemoveNetworkNamespace() step {
 					}
 				}
 			}
-			for _, path := range []string{env.proxyForwarderSocketPath, env.proxyForwarderServicePath, env.networkNamespaceUnitPath} {
+			for _, candidate := range namespaceRollbackUnits(env) {
+				path := candidate.path
 				if path == "" {
 					continue
 				}
+				if operatorUnit, err := operatorsRestoredUnit(ctx, env, path, candidate.description, candidate.signature); err != nil || operatorUnit {
+					errs = append(errs, err)
+					continue
+				}
 				unit := filepath.Base(path)
-				if err := runRevocationSystemctl(ctx, env, "disable", "--now", unit); err != nil {
+				disable := runRevocationSystemctl
+				if path == env.ownedLoopbackAnchorUnitPath {
+					// The old cgroup anchor is no longer part of containment.
+					disable = runSystemctlCleanupUnit
+				}
+				if err := disable(ctx, env, "disable", "--now", unit); err != nil {
 					errs = append(errs, fmt.Errorf("disable %s: %w", unit, err))
+					// Keep the unit and its backup for a retry.
+					continue
 				}
 				if err := restoreBackup(env, path); err != nil {
 					errs = append(errs, fmt.Errorf("restore %s: %w", path, err))
-				}
-			}
-			// Remove the prior release's cgroup anchor too. It is no longer a
-			// containment mechanism and must not survive as a second apparent
-			// source of truth after rollback or upgrade.
-			if path := env.ownedLoopbackAnchorUnitPath; path != "" {
-				unit := filepath.Base(path)
-				if err := runSystemctlCleanupUnit(ctx, env, "disable", "--now", unit); err != nil {
-					errs = append(errs, fmt.Errorf("disable legacy %s: %w", unit, err))
-				}
-				if err := restoreBackup(env, path); err != nil {
-					errs = append(errs, fmt.Errorf("restore legacy %s: %w", path, err))
 				}
 			}
 			if retainLoopbackInventory {
@@ -377,12 +454,14 @@ func actionRestorePath(desc string, pathFn func(*installEnv) string) step {
 // --keep-users is set. --purge-users overrides --keep-users.
 func actionMaybeDeleteUser(opts rollbackOpts, proxyUser bool) step {
 	label := "agent"
+	desc := "delete agent user and then remove the credential guard (skipped when --keep-users is set)"
 	if proxyUser {
 		label = "proxy"
+		desc = "delete proxy user (skipped when --keep-users is set)"
 	}
 	return step{
 		name: "delete-" + label + "-user",
-		desc: "delete " + label + " user (skipped when --keep-users is set)",
+		desc: desc,
 		undo: func(ctx context.Context, env *installEnv) error {
 			if opts.keepUsers && !opts.purgeUsers {
 				return nil
@@ -391,13 +470,68 @@ func actionMaybeDeleteUser(opts rollbackOpts, proxyUser bool) step {
 			if proxyUser {
 				name = env.proxyUserName
 			}
-			if _, err := env.lookupUser(name); err != nil {
-				if errors.As(err, new(user.UnknownUserError)) {
-					return nil
+			_, err := env.lookupUser(name)
+			switch {
+			case err == nil:
+				if err := runOrErr(ctx, env, "userdel", "-r", name); err != nil {
+					return err
 				}
+			case !errors.As(err, new(user.UnknownUserError)):
 				return fmt.Errorf("user lookup %s: %w", name, err)
 			}
-			return runOrErr(ctx, env, "userdel", "-r", name)
+			if proxyUser {
+				return nil
+			}
+			return removeCredentialGuard(ctx, env)
+		},
+	}
+}
+
+// removeCredentialGuard runs only after the agent account is gone. Keep the
+// unit definitions and script when systemd cannot stop or disable the guard.
+func removeCredentialGuard(ctx context.Context, env *installEnv) error {
+	var errs []error
+	for _, args := range [][]string{
+		{"disable", "--now", filepath.Base(env.guardPathUnit)},
+		{"stop", filepath.Base(env.guardServiceUnit)},
+	} {
+		if err := runRevocationSystemctl(ctx, env, args...); err != nil {
+			errs = append(errs, fmt.Errorf("%s credential guard: %w", args[0], err))
+		}
+	}
+	if err := errors.Join(errs...); err != nil {
+		return err
+	}
+	// These names are only ever Pipelock's, so a backup is an older guard.
+	for _, path := range []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath} {
+		errs = append(errs, actionRemovePath("credential guard", func(*installEnv) string { return path }).undo(ctx, env))
+	}
+	errs = append(errs, runOrErr(ctx, env, "systemctl", "daemon-reload"))
+	return errors.Join(errs...)
+}
+
+// actionRemoveDisplayStateDir removes the directory install made for the
+// display cookie. The cookie is already gone; anything else in it is kept.
+func actionRemoveDisplayStateDir() step {
+	return step{
+		name: "remove-display-state-dir",
+		desc: "remove the display cookie directory when it is empty",
+		undo: func(_ context.Context, env *installEnv) error {
+			if env.readDir == nil {
+				return nil
+			}
+			dir := filepath.Dir(displayAuthorityPath(env))
+			entries, err := env.readDir(dir)
+			if errors.Is(err, os.ErrNotExist) || (err == nil && len(entries) != 0) {
+				return nil
+			}
+			if err != nil {
+				return fmt.Errorf("read %s: %w", dir, err)
+			}
+			if err := env.removeFile(dir); err != nil && !errors.Is(err, os.ErrNotExist) {
+				return fmt.Errorf("remove %s: %w", dir, err)
+			}
+			return nil
 		},
 	}
 }
@@ -419,7 +553,7 @@ func actionMaybeRemoveDir(opts rollbackOpts, label string, pathFn func(*installE
 				return nil
 			}
 			if label == "config" && env.preserveContainmentRecords {
-				return fmt.Errorf("left %s in place so a later attempt can find doorway records", path)
+				return fmt.Errorf("left %s in place so a later rollback can find containment records", path)
 			}
 			if err := os.RemoveAll(filepath.Clean(path)); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("rm -rf %s: %w", path, err)
@@ -436,6 +570,9 @@ func actionRemoveSystemUnit() step {
 		name: "remove-system-unit",
 		desc: "remove /etc/systemd/system/pipelock.service",
 		undo: func(ctx context.Context, env *installEnv) error {
+			if env.preserveSystemUnit {
+				return fmt.Errorf("left %s in place so a later rollback can retry stopping pipelock.service", env.systemUnitPath)
+			}
 			if err := env.removeFile(env.systemUnitPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("remove %s: %w", env.systemUnitPath, err)
 			}
@@ -448,24 +585,44 @@ func actionRemoveSystemUnit() step {
 	}
 }
 
-// actionDisablePipelockService disables + stops the system service if
-// present. Missing service is fine.
+// actionDisablePipelockService disables and stops the system service if
+// present, then clears any pending install. Missing service is fine.
 func actionDisablePipelockService() step {
 	return step{
 		name: "disable-pipelock-service",
 		desc: "systemctl disable --now pipelock.service",
 		undo: func(ctx context.Context, env *installEnv) error {
 			if err := runSystemctlCleanupUnit(ctx, env, "disable", "--now", "pipelock"); err != nil {
+				env.preserveSystemUnit = true
 				return fmt.Errorf("disable pipelock service: %w", err)
 			}
-			return nil
+			return clearPendingServiceInstall(env)
 		},
 	}
 }
 
+// deleteNFTTable removes live rules. A missing nft executable is only harmless
+// when rollback has no managed rules file to recover from.
+func deleteNFTTable(ctx context.Context, env *installEnv) error {
+	table := env.nftTableOrDefault()
+	out, code, err := env.runCmd(ctx, nftExecutable(env), "delete", "table", "inet", table)
+	switch {
+	case errors.Is(err, exec.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		_, statErr := env.stat(env.nftRulesPath)
+		if errors.Is(statErr, os.ErrNotExist) {
+			return nil
+		}
+		return fmt.Errorf("cannot check or delete nft table inet %s; restore nft and retry rollback: %w", table, errors.Join(err, statErr))
+	case err != nil:
+		return fmt.Errorf("delete nft table inet %s: %w", table, err)
+	case code != 0 && !strings.Contains(out, "No such file or directory"):
+		return fmt.Errorf("delete nft table inet %s exited %d: %s", table, code, oneLine(out))
+	}
+	return nil
+}
+
 // actionRemoveNFTRules deletes the table, removes the rules file, and removes
-// the Pipelock-owned boot-time unit. It never disables a distro nftables.service:
-// the operator may have had that enabled before our install.
+// the Pipelock-owned boot-time unit. It leaves the distro nftables.service alone.
 func actionRemoveNFTRules() step {
 	return step{
 		name: "remove-nft-rules",
@@ -490,7 +647,10 @@ func actionRemoveNFTRules() step {
 					return fmt.Errorf("disable expiry unit %s: %w", expiryUnit, err)
 				}
 			}
-			_, _, _ = env.runCmd(ctx, nftExecutable(env), "delete", "table", "inet", env.nftTableOrDefault())
+			if err := deleteNFTTable(ctx, env); err != nil {
+				env.preserveContainmentRecords = true
+				return err
+			}
 			if err := env.removeFile(env.nftRulesPath); err != nil && !errors.Is(err, os.ErrNotExist) {
 				return fmt.Errorf("remove %s: %w", env.nftRulesPath, err)
 			}
