@@ -138,3 +138,103 @@ func TestVerifyBaseDirsWithCrossEpochRotationEndorsement(t *testing.T) {
 		t.Fatalf("len(Chains) = %d, want 2", len(report.Chains))
 	}
 }
+
+func TestContinuityBasesDirsAndDuplicateEpochDetection(t *testing.T) {
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	ep1 := filepath.Join(root, recorder.EpochsDirName, "000001")
+	if err := os.MkdirAll(ep1, 0o750); err != nil {
+		t.Fatal(err)
+	}
+
+	emitRun := func(dir, base string) string {
+		t.Helper()
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true}, nil, priv)
+		if err != nil {
+			t.Fatalf("recorder.New(%s): %v", dir, err)
+		}
+		sess, err := recorder.AcquireRunSession(rec, base)
+		if err != nil {
+			_ = rec.Close()
+			t.Fatalf("AcquireRunSession(%s, %s): %v", dir, base, err)
+		}
+		em := NewEmitter(EmitterConfig{
+			Recorder:   rec,
+			PrivKey:    priv,
+			ConfigHash: strings.Repeat("a", 64),
+			Principal:  "local",
+			Actor:      "pipelock",
+			Session:    sess,
+		})
+		if err := em.InitError(); err != nil {
+			_ = rec.Close()
+			t.Fatalf("InitError: %v", err)
+		}
+		if err := em.EmitSessionOpen(); err != nil {
+			_ = rec.Close()
+			t.Fatalf("EmitSessionOpen: %v", err)
+		}
+		if err := em.EmitSessionClose("shutdown"); err != nil {
+			_ = rec.Close()
+			t.Fatalf("EmitSessionClose: %v", err)
+		}
+		if err := rec.Close(); err != nil {
+			t.Fatalf("rec.Close: %v", err)
+		}
+		return sess
+	}
+
+	sessRoot := emitRun(root, "proxy")
+	_ = emitRun(ep1, "proxy")
+	_ = emitRun(ep1, "mcp")
+
+	// ContinuityBasesDirs returns sorted union across root and epochs.
+	bases, err := ContinuityBasesDirs([]string{root, ep1})
+	if err != nil {
+		t.Fatalf("ContinuityBasesDirs: %v", err)
+	}
+	if len(bases) != 2 || bases[0] != "mcp" || bases[1] != "proxy" {
+		t.Fatalf("ContinuityBasesDirs = %v, want [mcp proxy]", bases)
+	}
+
+	// Duplicate chain-link file across epochs produces a FindingInvalidLink finding.
+	linkName := ChainLinkFilePrefix + sessRoot + ChainLinkFileSuffix
+	linkBytes, err := os.ReadFile(filepath.Clean(filepath.Join(root, linkName)))
+	if err != nil {
+		t.Fatalf("read root link: %v", err)
+	}
+	dupLinkPath := filepath.Join(ep1, linkName)
+	if err := os.WriteFile(dupLinkPath, linkBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	dupLinkReport, err := VerifyBaseDirs([]string{root, ep1}, "proxy", BaseVerifyOptions{
+		TrustedKeys: []string{hex.EncodeToString(pub)},
+	})
+	if err != nil {
+		t.Fatalf("VerifyBaseDirs duplicate link: %v", err)
+	}
+	if dupLinkReport.Healthy() {
+		t.Fatalf("expected unhealthy report on duplicate link file across epochs, got %+v", dupLinkReport)
+	}
+	if err := os.Remove(dupLinkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	// Duplicate session shard across epochs returns a listing error.
+	srcShard := filepath.Join(root, "evidence-"+sessRoot+"-0.jsonl")
+	shardBytes, err := os.ReadFile(filepath.Clean(srcShard))
+	if err != nil {
+		t.Fatalf("read root shard: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(ep1, filepath.Base(srcShard)), shardBytes, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := VerifyBaseDirs([]string{root, ep1}, "proxy", BaseVerifyOptions{
+		TrustedKeys: []string{hex.EncodeToString(pub)},
+	}); err == nil || !strings.Contains(err.Error(), "duplicate session") {
+		t.Fatalf("VerifyBaseDirs duplicate session err = %v, want duplicate session error", err)
+	}
+}
