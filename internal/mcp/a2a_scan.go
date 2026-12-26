@@ -1613,9 +1613,9 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			matches = fresh.Findings()
 			if len(matches) > 0 {
 				warnedMatches = append(warnedMatches, matches...)
-				findingErr := fmt.Errorf("%w: informational JSON card run (action=warn)", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP))
+				findingErr := fmt.Errorf("%w: informational JSON card run (action=warn)", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(matches)))
 				if !scanner.OnlyNumberOnlyCardRuns(matches) {
-					findingErr = fmt.Errorf("%w: dlp (action=warn): %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(matches))
+					findingErr = fmt.Errorf("%w: dlp (action=warn): %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(matches)), sseDLPMatchNames(matches))
 				}
 				warnedFinding = errors.Join(warnedFinding, findingErr)
 				sc.EmitTextDLPWarnMatches(ctx, matches)
@@ -1658,7 +1658,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 				return fmt.Errorf("%w: %w", ErrSSEStreamScanError, err)
 			}
 			if !dlpResult.Clean {
-				return fmt.Errorf("%w: dlp in sse metadata: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+				return fmt.Errorf("%w: dlp in sse metadata: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			}
 			if len(dlpResult.Findings()) == 0 && !dlpResult.Incomplete && ctx.Err() == nil {
 				leafCache.markCleanDLP(sc, metadata)
@@ -1677,7 +1677,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 		}
 		if len(dlpResult.Findings()) > 0 && !recordNumberOnly(dlpResult.Findings()) {
 			return fmt.Errorf("%w: dlp in sse metadata: %s",
-				sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+				sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 		}
 
 		// Rolling injection tails inspect both word-separated and adjacent
@@ -1727,7 +1727,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 					return sseDLPFindingError(dlpResult.Findings(), "cross-event dlp")
 				}
 				return fmt.Errorf("%w: cross-event dlp detected: %s",
-					sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+					sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			}
 		}
 		// A2A status and part wrappers put string metadata before each numeric
@@ -1753,7 +1753,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 				if scanner.HasInspectionLimit(result.Matches) {
 					return sseDLPFindingError(result.Findings(), "cross-event dlp")
 				}
-				return fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(result.Findings()))
+				return fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(result.Findings())), sseDLPMatchNames(result.Findings()))
 			}
 		}
 		if numberText == "" {
@@ -1788,7 +1788,7 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 			if recordNumberOnly(dlpResult.Findings()) {
 				continue
 			}
-			findingErr := fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, session.FindingDLP), sseDLPMatchNames(dlpResult.Findings()))
+			findingErr := fmt.Errorf("%w: cross-event dlp detected: %s", sseFindingCause(ErrA2AStreamFinding, dlpFindingKind(dlpResult.Findings())), sseDLPMatchNames(dlpResult.Findings()))
 			if scanner.HasInspectionLimit(dlpResult.Findings()) {
 				return sseDLPFindingError(dlpResult.Findings(), "cross-event dlp")
 			}

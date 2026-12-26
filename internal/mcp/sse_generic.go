@@ -1226,7 +1226,7 @@ func sseDLPFindingError(matches []scanner.TextDLPMatch, phase string) error {
 	if scanner.HasInspectionLimit(matches) {
 		return fmt.Errorf("%w: %s: %s", ErrSSEStreamScanError, phase, scanner.WithCompressionInspectionDetail(sseDLPMatchNames(matches), matches))
 	}
-	return fmt.Errorf("%w: %s: %s", sseFindingCause(ErrSSEStreamFinding, session.FindingDLP), phase, sseDLPMatchNames(matches))
+	return fmt.Errorf("%w: %s: %s", sseFindingCause(ErrSSEStreamFinding, dlpFindingKind(matches)), phase, sseDLPMatchNames(matches))
 }
 
 // keepUnsuppressedDLP removes suppressed DLP matches and recomputes Clean.

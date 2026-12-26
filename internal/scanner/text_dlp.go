@@ -385,6 +385,20 @@ func (m TextDLPMatch) IsNumberOnlyCardRun() bool { return m.numberOnlyCardRun }
 // two or more JSON numbers belong to this class. Other detectors keep their policy.
 func (m TextDLPMatch) IsInformational() bool { return m.informational || m.Warn }
 
+// OnlyNonSecretEvidence reports a nonempty set of matches that the detector
+// itself classed as not a secret: a card number put together from separate
+// numbers, or an identifier its issuer publishes. It is narrower than
+// OnlyInformational. A rule the operator set to warn still found what it looks
+// for, and a partial inspection left content unread.
+func OnlyNonSecretEvidence(matches []TextDLPMatch) bool {
+	for _, m := range matches {
+		if !m.informational || m.PatternName == PartialEncodedContentPattern || m.IsInspectionLimit() {
+			return false
+		}
+	}
+	return len(matches) > 0
+}
+
 // OnlyInformational reports a nonempty set containing no enforcing finding.
 func OnlyInformational(matches []TextDLPMatch) bool {
 	if len(matches) == 0 {

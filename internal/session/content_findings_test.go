@@ -41,6 +41,14 @@ func TestContentFindingsAsWarningsKeepEvidenceWithoutHostile(t *testing.T) {
 		// Instructions next to a URL or secret are a mixed event and still latch.
 		{"url_and_wording", []HostileFindingKind{FindingURL, FindingWording}, false, true},
 		{"dlp_and_wording", []HostileFindingKind{FindingDLP, FindingWording}, false, true},
+		// Evidence that is not a secret does not make wording a mixed event.
+		{"informational", []HostileFindingKind{FindingDLPInformational}, false, false},
+		{"informational_and_wording", []HostileFindingKind{FindingDLPInformational, FindingWording}, false, false},
+		{"informational_wording_and_dlp", []HostileFindingKind{FindingDLPInformational, FindingWording, FindingDLP}, false, true},
+		{"informational_wording_and_url", []HostileFindingKind{FindingDLPInformational, FindingWording, FindingURL}, false, true},
+		{"informational_wording_and_incomplete", []HostileFindingKind{FindingDLPInformational, FindingWording, FindingInspectionIncomplete}, false, true},
+		{"informational_and_drift", []HostileFindingKind{FindingDLPInformational, FindingToolDrift}, false, true},
+		{"wording_with_prompt_hit", []HostileFindingKind{FindingWording}, true, true},
 		{"entropy_with_prompt_hit", []HostileFindingKind{FindingEntropy}, true, false},
 		{"tool_drift", []HostileFindingKind{FindingToolDrift}, false, true},
 		{"dlp_and_provenance", []HostileFindingKind{FindingDLP, FindingToolProvenance}, false, true},
@@ -69,6 +77,11 @@ func TestContentFindingsAsWarningsKeepEvidenceWithoutHostile(t *testing.T) {
 	strict.Observe(ClassifyMCPResponseFindings("mcp_response", true, []HostileFindingKind{FindingDLP}))
 	if strict.Level != TaintExternalHostile || !strict.PromptHit {
 		t.Fatalf("unopted DLP observation level=%s prompt_hit=%t, want hostile", strict.Level, strict.PromptHit)
+	}
+	var strictMixed SessionRisk
+	strictMixed.Observe(ClassifyMCPResponseFindings("mcp_response", true, []HostileFindingKind{FindingDLPInformational, FindingWording}))
+	if strictMixed.Level != TaintExternalHostile || !strictMixed.PromptHit {
+		t.Fatalf("strict informational evidence with wording level=%s prompt_hit=%t, want hostile", strictMixed.Level, strictMixed.PromptHit)
 	}
 	// A later content warning never clears an earlier hostile latch.
 	strict.Observe(ClassifyMCPResponseFindings("mcp_response", true, []HostileFindingKind{FindingDLP}).WithContentFindingsAsWarnings())
