@@ -10,7 +10,10 @@ import tempfile
 import unittest
 from unittest import mock
 
-import summarize_go_test_json
+if __package__:
+    from . import summarize_go_test_json
+else:
+    import summarize_go_test_json
 
 
 class SummarizeGoTestJSONTest(unittest.TestCase):
@@ -518,6 +521,43 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
         ):
             status = summarize_go_test_json.main()
         return status, out.getvalue()
+
+    def test_slowest_completed_attempt_survives_retry(self):
+        competitor = "\n".join(
+            json.dumps(event)
+            for event in (
+                {"Package": "example.com/pkg", "Action": "run", "Test": "TestMid"},
+                {"Package": "example.com/pkg", "Action": "pass", "Test": "TestMid", "Elapsed": 130.0},
+            )
+        ) + "\n"
+        for elapsed, duration, level, expected in (
+            (210, "3m30.0s", "::warning", 0),
+            (320, "5m20.0s", "::error", summarize_go_test_json.OVER_CEILING_STATUS),
+        ):
+            for interrupted in (False, True):
+                with self.subTest(elapsed=elapsed, interrupted=interrupted):
+                    retry = self._ceiling_stream(100)
+                    if interrupted:
+                        retry = retry.splitlines()[0] + "\n"
+                    status, out = self._run_main(
+                        ["--warn-test-seconds", "180", "--max-test-seconds", "300", "--top-tests", "1"],
+                        self._ceiling_stream(elapsed) + competitor + retry,
+                    )
+                    self.assertEqual(status, expected)
+                    self.assertIn(level, out)
+                    self.assertIn(f"TestSlow took {duration}", out)
+                    expected_action = "run" if interrupted else "pass"
+                    self.assertIn(f"{duration:>8}  {expected_action:<4}  example.com/pkg TestSlow", out)
+                    self.assertNotIn("example.com/pkg TestMid", out)
+
+    def test_parallel_test_state(self):
+        lines = []
+        for action, paused in (("run", False), ("pause", True), ("cont", False),
+                               ("pause", True), ("run", False), ("pause", True), ("pass", False)):
+            lines.append(json.dumps(dict(Package="p", Test="TestP", Action=action)))
+            result = summarize_go_test_json.parse_events(lines)["p"].tests["TestP"]
+            self.assertEqual(result.paused, paused)
+            self.assertEqual(result.action, "pass" if action == "pass" else "run")
 
     def test_max_test_seconds_fails_a_slow_top_level_test(self):
         status, out = self._run_main(["--max-test-seconds", "240"], self._ceiling_stream(583.5))
