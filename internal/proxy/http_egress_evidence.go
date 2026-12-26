@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"unicode"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -280,8 +279,10 @@ func egressExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
 			return true
 		}
 	}
+	// The scan matched entry.Path as a glob against the whole URL. A decision
+	// holds only the host, so the path can't be checked again here.
 	for _, entry := range cfg.Suppress {
-		if names("suppress", entry.Rule) && (d.DestinationRedaction != nil || suppressCanCoverHost(entry.Path, d.DestinationRef)) {
+		if names("suppress", entry.Rule) {
 			return true
 		}
 	}
@@ -327,24 +328,6 @@ func sigV4ExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
 		// decision the scanner already accepted.
 		return d.DestinationRedaction != nil || r.Host == d.DestinationRef
 	})
-}
-
-// suppressCanCoverHost rules out a suppress entry that names another host. The
-// scan matched the entry as a glob against the whole URL. A signed decision
-// holds only the host, so anything but a plain host in the entry is accepted.
-func suppressCanCoverHost(pattern, host string) bool {
-	_, rest, ok := strings.Cut(pattern, "://")
-	if !ok {
-		return strings.TrimSpace(pattern) != ""
-	}
-	authority, _, _ := strings.Cut(rest, "/")
-	if strings.IndexFunc(authority, func(r rune) bool {
-		return r > unicode.MaxASCII || !unicode.IsLetter(r) && !unicode.IsDigit(r) && !strings.ContainsRune(".-_:", r)
-	}) >= 0 {
-		return true
-	}
-	u, err := url.Parse("https://" + authority)
-	return err != nil || u.Hostname() == "" || destination.MatchesDomainList(host, []string{u.Hostname()})
 }
 
 // httpAudiencePermitViews lists the pattern sets whose audience permits the

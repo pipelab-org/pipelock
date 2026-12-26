@@ -2220,18 +2220,19 @@ func (r *wsRelay) decideClientControlPayload(ctx context.Context, log *audit.Log
 	}
 	*controlTail = updateWSCrossMessageTail(prevTail, payload)
 
+	back := wsLookback{tail: string(prevTail), tailCards: string(prevTail), message: string(payload), messageCards: string(payload)}
 	scanCtx, unreadReason := r.clientUploadCompressionContext(ctx)
 	scanInputCheck := r.egressMetrics().BeginEgressCheck()
 	scanInputResult := r.scanner.ScanTextForDLP(scanCtx, string(scanInput))
 	scanInputCheck.Finish(egressobserve.Text(scanInputResult))
-	if halt, blocked := r.handleClientTextResult(scanCtx, log, scanInput, scanInputResult, wsClientTextOptions{crossMessage: true}); halt {
+	if halt, blocked := r.handleClientTextResult(scanCtx, log, scanInput, scanInputResult, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
 		return true, blocked
 	}
 	if joined, ok := joinLabeledWSCrossMessageSuffixes(prevTail, payload); ok {
 		joinedCheck := r.egressMetrics().BeginEgressCheck()
 		joinedResult := r.scanner.ScanTextForDLP(scanCtx, string(joined))
 		joinedCheck.Finish(egressobserve.Text(joinedResult))
-		if halt, blocked := r.handleClientTextResult(scanCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
+		if halt, blocked := r.handleClientTextResult(scanCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
 			return true, blocked
 		}
 	}
@@ -2370,20 +2371,61 @@ func (r *wsRelay) scanClientTextWithCardView(ctx context.Context, log *audit.Log
 }
 
 func (r *wsRelay) scanClientNumberText(ctx context.Context, log *audit.Logger, text, cards []byte) bool {
-	halt, _ := r.decideClientNumberText(ctx, log, text, cards)
+	halt, _ := r.decideClientNumberText(ctx, log, text, cards, wsLookback{})
 	return halt
 }
 
-func (r *wsRelay) decideClientNumberText(ctx context.Context, log *audit.Logger, text, cards []byte) (halt, blocked bool) {
+func (r *wsRelay) decideClientNumberText(ctx context.Context, log *audit.Logger, text, cards []byte, back wsLookback) (halt, blocked bool) {
 	resultCheck := r.egressMetrics().BeginEgressCheck()
 	result := r.scanner.ScanTextForDLPWithTypedCardView(ctx, string(text), string(cards))
 	resultCheck.Finish(egressobserve.Text(result))
-	return r.handleClientTextResult(ctx, log, text, result, wsClientTextOptions{crossMessage: true})
+	return r.handleClientTextResult(ctx, log, text, result, wsClientTextOptions{crossMessage: true, lookback: back})
 }
 
 type wsClientTextOptions struct {
 	surface      string
 	crossMessage bool
+	lookback     wsLookback
+}
+
+// wsLookback holds the two parts of a scan that joined the retained end of
+// earlier messages with the current one.
+type wsLookback struct {
+	tail, tailCards, message, messageCards string
+	typedCards                             bool
+}
+
+func (r *wsRelay) exemptDrops(ctx context.Context, text, cards string, typed bool) []droppedBodyDLPMatch {
+	scan := r.scanner.ScanTextForDLPQuietWithCardView
+	if typed {
+		scan = r.scanner.ScanTextForDLPQuietWithTypedCardView
+	}
+	matches, _ := r.scanner.FilterTextDLPMatchesForDestination(scan(ctx, text, cards).Findings(), r.targetURL, "websocket_frame")
+	var dropped []droppedBodyDLPMatch
+	filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress, bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
+		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
+	})
+	return dropped
+}
+
+// sentNow keeps the exempt matches the current message sends: those in the
+// message itself, and those it completes. A match wholly in the retained tail
+// left with an earlier message and was recorded then.
+func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, back wsLookback) []droppedBodyDLPMatch {
+	if r.egress == nil || len(dropped) == 0 || back.tail == "" {
+		return dropped
+	}
+	earlier := make(map[string]struct{})
+	for _, drop := range r.exemptDrops(ctx, back.tail, back.tailCards, back.typedCards) {
+		earlier[bodyDLPDropIdentityKey(drop)] = struct{}{}
+	}
+	sent := r.exemptDrops(ctx, back.message, back.messageCards, back.typedCards)
+	for _, drop := range dropped {
+		if _, ok := earlier[bodyDLPDropIdentityKey(drop)]; !ok {
+			sent = append(sent, drop)
+		}
+	}
+	return sent
 }
 
 // handleClientTextResult reports whether the frame must not be forwarded and
@@ -2412,7 +2454,8 @@ func (r *wsRelay) handleClientTextResult(ctx context.Context, log *audit.Logger,
 		}
 		return true, true
 	}
-	filteredMatches = r.filterClientFrameDLPMatches(r.egress.textSiteID(), filteredMatches)
+	filteredMatches, dropped := r.dropExemptFrameMatches(filteredMatches)
+	r.egress.exemptions(r.egress.textSiteID(), droppedExemptions(r.sentNow(ctx, dropped, opts.lookback)))
 	var addrFindings []addressprotect.Finding
 	if checker := r.scanner.AddressChecker(); checker != nil {
 		addrFindings = checker.CheckText(string(scanInput), r.agent).Findings
@@ -2567,14 +2610,18 @@ func (r *wsRelay) blockCrossMessageRedaction(log *audit.Logger, matches []scanne
 }
 
 func (r *wsRelay) filterClientFrameDLPMatches(site egressevidence.SiteID, matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
-	var dropped []droppedBodyDLPMatch
-	kept := filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress,
+	kept, dropped := r.dropExemptFrameMatches(matches)
+	r.egress.exemptions(site, droppedExemptions(dropped))
+	return kept
+}
+
+func (r *wsRelay) dropExemptFrameMatches(matches []scanner.TextDLPMatch) (kept []scanner.TextDLPMatch, dropped []droppedBodyDLPMatch) {
+	kept = filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress,
 		bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
 			dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 			r.recordClientFrameDroppedDLP(match, reason)
 		})
-	r.egress.exemptions(site, droppedExemptions(dropped))
-	return kept
+	return kept, dropped
 }
 
 func (r *wsRelay) recordClientFrameDroppedDLP(match scanner.TextDLPMatch, reason string) {
@@ -3528,7 +3575,9 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					extCheck := r.egressMetrics().BeginEgressCheck()
 					result := r.scanner.ScanTextForDLP(controlCtx, joined)
 					extCheck.Finish(egressobserve.Text(result))
-					if halt, policy := r.handleClientTextResult(controlCtx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true}); halt {
+					if halt, policy := r.handleClientTextResult(controlCtx, log, []byte(joined), result, wsClientTextOptions{crossMessage: true, lookback: wsLookback{
+						tail: previous, tailCards: previous, message: string(payload), messageCards: string(payload),
+					}}); halt {
 						blocked = policy
 						return
 					}
@@ -3727,7 +3776,11 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 			prevCardTail := crossMsgCardTail
 			numberText, numberCard := extract.JSONNumberStreamViews(scanMessage)
 			if len(crossMsgNumberTail) > 0 && numberText != "" {
-				if halt, policy := r.decideClientNumberText(textCtx, log, append(append([]byte(nil), crossMsgNumberTail...), numberText...), append(append([]byte(nil), crossMsgNumberCardTail...), []byte(jsonnumber.NumberBoundary+numberCard)...)); halt {
+				numbers := wsLookback{
+					tail: string(crossMsgNumberTail), tailCards: string(crossMsgNumberCardTail),
+					message: numberText, messageCards: jsonnumber.NumberBoundary + numberCard, typedCards: true,
+				}
+				if halt, policy := r.decideClientNumberText(textCtx, log, []byte(numbers.tail+numbers.message), []byte(numbers.tailCards+numbers.messageCards), numbers); halt {
 					blocked = policy
 					return
 				}
@@ -3764,11 +3817,12 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 						scanner.SyncAppendedStreamWindow(textCtx, r.scanner, "ws:fixed:card", cardStr, len(cardStr)-len(cardMsg))
 					}
 				}
+				back := wsLookback{tail: string(prevTail), tailCards: string(prevCardTail), message: string(scanMessage), messageCards: string(cardMsg)}
 				resultCheck := r.egressMetrics().BeginEgressCheck()
 				result := r.scanner.ScanTextForDLPWithCardView(textCtx, scanStr, cardStr)
 				resultCheck.Finish(egressobserve.Text(result))
 				if len(scanInput) > 0 {
-					if halt, policy := r.handleClientTextResult(textCtx, log, scanInput, result, wsClientTextOptions{crossMessage: true}); halt {
+					if halt, policy := r.handleClientTextResult(textCtx, log, scanInput, result, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
 						blocked = policy
 						return
 					}
@@ -3777,7 +3831,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					joinedCheck := r.egressMetrics().BeginEgressCheck()
 					joinedResult := r.scanner.ScanTextForDLP(textCtx, string(joined))
 					joinedCheck.Finish(egressobserve.Text(joinedResult))
-					if halt, policy := r.handleClientTextResult(textCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true}); halt {
+					if halt, policy := r.handleClientTextResult(textCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
 						blocked = policy
 						return
 					}

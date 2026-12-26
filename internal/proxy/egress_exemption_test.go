@@ -26,7 +26,6 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/destination"
 	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -97,7 +96,9 @@ func TestEgressExemptionConfigured(t *testing.T) {
 		{"suppressed_rule_outside_pattern_list", configured("suppress", exemptSeedRule), true},
 		{"disabled_rule_outside_pattern_list", seed, true},
 		{"unconfigured_rule", configured("disabled", "Elsewhere"), false},
-		{"suppressed_for_another_host", configured("suppress", "Elsewhere"), false},
+		// The record holds only the host, so signing can't check an entry's path.
+		{"suppressed_rule_with_any_path", configured("suppress", "Elsewhere"), true},
+		{"suppressed_rule_not_listed", configured("suppress", "Missing"), false},
 		{"suppressed_by_wildcard_host", configured("suppress", "Wildcard Host"), true},
 		{"core_rule", configured("disabled", awsAccessIDRule), false},
 		{"reference_for_another_rule", with(seed, func(d *ev.Decision) { d.RuleID = "dlp.other" }), false},
@@ -652,45 +653,6 @@ func TestSigV4RouteExemptionAcrossBodyShapes(t *testing.T) {
 	}
 }
 
-// suppress entries are globs over the whole URL. Signing sees only the host, and
-// must never refuse an entry that matched.
-func TestSigningAcceptsEverySuppressMatch(t *testing.T) {
-	targets := []string{
-		"https://api1.vendor.example/upload", "https://api1.vendor.example/upload?x=1", "https://API1.vendor.example/upload",
-		"https://api1.vendor.example./upload", "https://api1.vendor.example:443/upload", "https://api1.vendor.example:8443/upload",
-		"http://127.0.0.1:8080/upload", "https://[2001:db8::1]/upload", "wss://api1.vendor.example/upload", "https://bücher.example/upload",
-	}
-	patterns := []string{
-		"*", "https://*", "https://*/*", "https://api?.vendor.example/*", "https://api[0-9].vendor.example/*", "https://api[!x].vendor.example/upload",
-		"https://*.vendor.example/*", "https://api*.example/*", "https://api1.vendor.example/", "https://api1.vendor.example:443/*", "http*://api1.vendor.example/*",
-		"*.vendor.example*", "*vendor.example*", "upload", "up*", "https://", "http://127.0.0.1:*/*", "http://127.0.0.?:8080/upload", "https://b?cher.example/*",
-	}
-	patterns = append(patterns, targets...)
-	matched := 0
-	for _, target := range targets {
-		u, err := url.Parse(target)
-		if err != nil {
-			t.Fatal(err)
-		}
-		host := destination.NormalizeHost(u.Hostname())
-		for _, pattern := range patterns {
-			if !config.IsSuppressed(exemptMarkerRule, target, []config.SuppressEntry{{Rule: exemptMarkerRule, Path: pattern}}) {
-				continue
-			}
-			matched++
-			if !suppressCanCoverHost(pattern, host) {
-				t.Errorf("%q matched %q but signing refuses host %q", pattern, target, host)
-			}
-		}
-	}
-	if matched < 40 {
-		t.Fatalf("only %d pattern and target pairs matched", matched)
-	}
-	if suppressCanCoverHost("https://other.vendor.example/*", "api1.vendor.example") || suppressCanCoverHost("", "api1.vendor.example") {
-		t.Fatal("an entry for another host, or an empty one, was accepted")
-	}
-}
-
 // Whatever host and rule spelling the scan accepted, signing must accept too.
 func TestSigningAcceptsWhatTheScanExempted(t *testing.T) {
 	const marker = "BENIGN_EGRESS_MARKER"
@@ -710,6 +672,8 @@ func TestSigningAcceptsWhatTheScanExempted(t *testing.T) {
 		{name: "suppress_port", rule: exemptMarkerRule, target: "https://api.vendor.example/v1", suppress: "https://api.vendor.example:443/v1"},
 		{name: "suppress_domain_glob", rule: exemptMarkerRule, target: "https://api.vendor.example/v1", suppress: "*.vendor.example*"},
 		{name: "suppress_basename_glob", rule: exemptMarkerRule, target: "https://api.vendor.example/a/b.txt", suppress: "*.txt"},
+		{name: "suppress_question_mark", rule: exemptMarkerRule, target: "https://api1.vendor.example/v1", suppress: "https://api?.vendor.example/*"},
+		{name: "suppress_url_in_query", rule: exemptMarkerRule, target: "https://api.vendor.example/x?callback=https://app.vendor.example/done", suppress: "*callback=https://app.vendor.example/*"},
 		{name: "suppress_ipv6", rule: exemptMarkerRule, target: "https://[2001:db8::1]/v1", suppress: "https://[2001:db8::1]/v1"},
 		{name: "suppress_long_rule", rule: longRule, target: "https://api.vendor.example/v1", suppress: "https://api.vendor.example/v1"},
 	} {
@@ -826,6 +790,51 @@ func TestWebSocketExemptionForms(t *testing.T) {
 		tracker.finish(true)
 		f.pair(t, run, SiteWSHeader, ev.FindingExempt, ev.ByteFormOriginal)
 	})
+	// The relay rescans the end of earlier messages. Only the message that sends
+	// a value, or completes it, may be recorded for it.
+	for _, bodyScan := range []bool{false, true} {
+		for _, tc := range []struct {
+			name     string
+			messages []string
+			control  bool
+			want     int
+		}{
+			{"exempt_then_clean", []string{wsMarker, "hello", "again"}, false, 1},
+			{"exempt_twice", []string{wsMarker, "hello", wsMarker}, false, 2},
+			{"split_then_clean", []string{wsMarker[:len(wsMarker)/2], wsMarker[len(wsMarker)/2:], "hello"}, false, 1},
+			{"json_numbers_after", []string{`{"note":"` + wsMarker + `","n":1}`, `{"n":2}`, `{"n":3}`}, false, 1},
+			{"control_then_clean", []string{wsMarker, "hello", "again"}, true, 1},
+		} {
+			t.Run(fmt.Sprintf("%s/body_scan=%t", tc.name, bodyScan), func(t *testing.T) {
+				f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+					disableMarker(cfg)
+					cfg.RequestBodyScanning.Enabled = bodyScan
+				})
+				run := f.start(t, "exempt-lookback")
+				c := f.dial(t)
+				for _, message := range tc.messages {
+					if !tc.control {
+						wsEvidenceEcho(t, c, message)
+						continue
+					}
+					if err := wsutil.WriteClientMessage(c, ws.OpPing, []byte(message)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				wsEvidenceEcho(t, c, "done")
+				wsEvidenceDrain(t, run)
+				records := 0
+				for _, d := range readSignedReverseDecisions(t, f.dir, run.Session()) {
+					if d.Phase == ev.PhaseIntent {
+						records++
+					}
+				}
+				if records != tc.want || run.Interrupted() {
+					t.Fatalf("records = %d, want %d, interrupted = %t", records, tc.want, run.Interrupted())
+				}
+			})
+		}
+	}
 	t.Run("handshake_url_and_header_count_separately", func(t *testing.T) {
 		f := newWSEvidenceFixture(t, nil)
 		run := f.start(t, "exempt-handshake")
