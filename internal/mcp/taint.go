@@ -19,6 +19,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -647,6 +648,8 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 		cause = "emitter_unhealthy"
 	case errors.Is(err, proxydecision.ErrEmitterUnhealthy) && receiptLogMetrics(logW) != nil:
 		cause = "v2_emitter_unhealthy"
+	case errors.Is(err, recorder.ErrBufferedRemainder) && receiptLogMetrics(logW) != nil:
+		cause = "recorder_buffered_remainder"
 	}
 	logReceiptDiagnostic(logW, err, cause)
 	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {

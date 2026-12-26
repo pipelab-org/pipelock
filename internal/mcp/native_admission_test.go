@@ -1419,7 +1419,7 @@ func TestReceiptFailureLogWindows(t *testing.T) {
 	var log bytes.Buffer
 	writer := &syncWriter{w: &log, receiptMetrics: metrics.New()}
 	writer.receiptFailures.Now = func() time.Time { return now }
-	for _, err := range []error{receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
+	for _, err := range []error{recorder.ErrBufferedRemainder, receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
 		for range 3 {
 			logReceiptEmitFailure(writer, fmt.Errorf("emit: %w", err), false, config.ActionAllow)
 		}
