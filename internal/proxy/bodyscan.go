@@ -3615,19 +3615,40 @@ func headerDLPStopsRequest(scanErr string, hardBlock bool, action string, enforc
 // (including CONNECT and /fetch inbound headers) cannot earn method-bound grants.
 type headerDLPMethodKey struct{}
 
-// headerDLPUpgradeForwardedKey marks the reverse proxy, where
-// httputil.ReverseProxy sends the client's Upgrade value on an upgrade request.
-type headerDLPUpgradeForwardedKey struct{}
+// headerDLPReverseKey marks a header scan on the reverse proxy, which strips
+// fewer headers than the forward and intercepting proxies.
+type headerDLPReverseKey struct{}
 
 // headerDLPSentOnlyKey limits a header scan to the bytes sent upstream.
 type headerDLPSentOnlyKey struct{}
 
-// isUpgradeRequest matches the condition httputil.ReverseProxy uses to keep
-// Upgrade: Connection names it and it has a value.
-func isUpgradeRequest(headers http.Header) bool {
-	return headers.Get("Upgrade") != "" && slices.ContainsFunc(connectionNominations(headers), func(name string) bool {
-		return strings.EqualFold(name, "Upgrade")
-	})
+// sentRequestHeaders returns the client's headers that go on to the upstream,
+// using the same helpers that strip them from the outgoing request.
+func sentRequestHeaders(headers http.Header, reverse bool) http.Header {
+	out := make(http.Header, len(headers))
+	for name, values := range headers {
+		canonical := http.CanonicalHeaderKey(name)
+		out[canonical] = append(out[canonical], values...)
+	}
+	upgrade := ""
+	if reverse && slices.ContainsFunc(connectionNominations(out), func(name string) bool { return strings.EqualFold(name, "Upgrade") }) {
+		// httputil.ReverseProxy keeps the first value of an upgrade request.
+		upgrade = out.Get("Upgrade")
+	}
+	removeHopByHopHeaders(out)
+	if reverse {
+		out.Del("Proxy-Connection") // httputil.ReverseProxy drops it too.
+	} else {
+		stripClientIdentityHeaders(out)
+	}
+	applyFullResponsePolicy(out, nil)
+	for _, name := range []string{"Host", "Content-Length", "Accept-Encoding"} {
+		out.Del(name)
+	}
+	if upgrade != "" {
+		out.Set("Upgrade", upgrade)
+	}
+	return out
 }
 
 // rewrittenRequestHeaders identifies bytes not forwarded from the client.
@@ -3687,28 +3708,10 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		}
 		result.CredentialAudienceReceiptErr = audienceErr
 	}()
-	// Sensitive mode also scans headers the proxy strips before sending.
 	rewritten := rewrittenRequestHeaders(headers)
-	upgradeSent, _ := ctx.Value(headerDLPUpgradeForwardedKey{}).(bool)
-	upgradeSent = upgradeSent && isUpgradeRequest(headers)
-	unsent := func(name string) bool {
-		canonical := http.CanonicalHeaderKey(name)
-		_, stripped := rewritten[canonical]
-		// Upgrade is always scanned, so it isn't in the rewritten set, but only
-		// a reverse-proxy upgrade request sends it on.
-		return stripped || canonical == "Upgrade" && !upgradeSent
-	}
+	reverse, _ := ctx.Value(headerDLPReverseKey{}).(bool)
 	sentOnly, _ := ctx.Value(headerDLPSentOnlyKey{}).(bool)
-	// coversUnsent reports whether the selected headers include bytes that aren't
-	// sent. The reverse proxy sends only the first Upgrade value.
-	coversUnsent := func(selected map[string][]string) bool {
-		for name, values := range selected {
-			if unsent(name) || name == "Upgrade" && len(values) > 1 {
-				return true
-			}
-		}
-		return false
-	}
+	sent := sentRequestHeaders(headers, reverse)
 	requestMethod, _ := ctx.Value(headerDLPMethodKey{}).(string)
 	matchedHeaders := map[string]struct{}{}
 	addMatches := func(headerName, value string, matches []scanner.TextDLPMatch) {
@@ -3760,13 +3763,16 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		}
 	}
 
-	if sentOnly {
-		for name, values := range headersToScan {
-			switch {
-			case unsent(name):
+	unsentScanned := false
+	for name, values := range headersToScan {
+		if slices.Equal(values, sent[name]) {
+			continue
+		}
+		unsentScanned = true
+		if sentOnly {
+			headersToScan[name] = sent[name]
+			if len(sent[name]) == 0 {
 				delete(headersToScan, name)
-			case name == "Upgrade" && len(values) > 1:
-				headersToScan[name] = values[:1]
 			}
 		}
 	}
@@ -3839,7 +3845,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			scanVal := headerValueForDLP(name, v, target, len(values))
 			if observed != nil && scanVal != v {
 				observed.found = true
-				observed.sigV4 = observed.sigV4 || !unsent(name)
+				observed.sigV4 = observed.sigV4 || slices.Contains(sent[name], v)
 			}
 			joinedVal := scanVal
 			if scanner.CredentialAudienceHeaderSurface(name, scanVal) != "header" {
@@ -3902,13 +3908,13 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	recordUniqueHeaderDLPDrops(dropped, onDropped)
 	if observed != nil {
 		observed.drops = dropped
-		if len(dropped) > 0 && !sentOnly && coversUnsent(headersToScan) {
+		if len(dropped) > 0 && !sentOnly && unsentScanned {
 			// The enforcing scan covered bytes that are stripped before sending.
 			// Scan what is sent, for the record only.
 			sentCtx, _ := scanner.BufferDLPWarnings(ctx)
-			var sent httpEgressObservation
-			scanRequestHeadersWithAudience(context.WithValue(sent.withContext(sentCtx), headerDLPSentOnlyKey{}, true), headers, cfg, sc, target, suppress, nil, nil)
-			observed.drops = sent.drops
+			var evidence httpEgressObservation
+			scanRequestHeadersWithAudience(context.WithValue(evidence.withContext(sentCtx), headerDLPSentOnlyKey{}, true), headers, cfg, sc, target, suppress, nil, nil)
+			observed.drops = evidence.drops
 		}
 	}
 	allMatches = uniqueBodyDLPMatches(allMatches)

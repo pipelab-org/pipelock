@@ -766,6 +766,28 @@ func TestMCPEgressSigV4HeaderCountsOnce(t *testing.T) {
 	}
 }
 
+// An operator's pinned Authorization replaces the client's, so the client's
+// signed header never leaves and must not be recorded as sent.
+func TestMCPEgressPinnedAuthorizationReplacesSigV4Record(t *testing.T) {
+	date := time.Now().UTC().Format("20060102")
+	credential := "AKIA" + "IOSFODNN7EXAMPLE/" + date + "/us-east-1/s3/aws4_request"
+	value := "AWS4-HMAC-SHA256 Credential=" + credential + ", SignedHeaders=host, Signature=" + strings.Repeat("a", 64)
+	f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, false, 4, "https://bucket.s3.us-east-1.amazonaws.com")
+	tr := f.opts.beginEgress()
+	defer tr.close()
+	ctx := context.WithValue(t.Context(), mcpEgressKey{}, tr)
+	if got := scanMCPListenerHeadersForTarget(ctx, http.Header{listenerAuthorization: {value}}, f.opts.Scanner, nil, f.target.String()); got != nil {
+		t.Fatalf("listener refused the signed header: %+v", got)
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
+	req.Header.Set(listenerAuthorization, "Bearer pinned-by-operator")
+	if !tr.outgoingHeaders(req, f.opts.Scanner) {
+		t.Fatal("pinned header refused")
+	}
+	tr.finish(true, true)
+	f.report(t, true, "checked_no_findings", 0)
+}
+
 func TestMCPEgressEvidenceDestination(t *testing.T) {
 	f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPUpstream, false, 3)
 	for _, host := range []string{mcpMarker + ".example", "example..invalid", "-invalid.example", "invalid_name.example", ""} {

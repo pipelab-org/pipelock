@@ -367,13 +367,14 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 		{"stripped_beside_sent_parts", http.Header{"Connection": {"Authorization"}, "Authorization": {"BENIGN_EGRESS_MARKER"}, "X-Api-Key": {"BENIGN_", "EGRESS_MARKER"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
 		{"reverse_later_upgrade_value", http.Header{"Connection": {"upgrade"}, "Upgrade": {"websocket", httpMarker}}, nil},
 		{"reverse_first_upgrade_value", http.Header{"Connection": {"upgrade"}, "Upgrade": {httpMarker, "websocket"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
+		{"parts_only_in_stripped_headers", http.Header{"Connection": {"Authorization"}, "Authorization": {"BENIGN_", "EGRESS_MARKER"}, "X-Api-Key": {"plain"}}, nil},
 		{"signature_stripped", http.Header{"Connection": {"authorization"}, "Authorization": {signed}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var observed httpEgressObservation
 			ctx := observed.withContext(t.Context())
 			if strings.HasPrefix(tc.name, "reverse_") {
-				ctx = context.WithValue(ctx, headerDLPUpgradeForwardedKey{}, true)
+				ctx = context.WithValue(ctx, headerDLPReverseKey{}, true)
 			}
 			if got := scanRequestHeadersForTarget(ctx, tc.headers, cfg, sc, sigV4HeaderAWSTarget); got != nil && !got.Clean {
 				t.Fatalf("headers were not clean: %+v", got)
@@ -394,6 +395,67 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 		if got == nil || got.Clean {
 			t.Fatalf("secret in a stripped %s header was no longer found", name)
 		}
+	}
+}
+
+// The record is only as good as this prediction, so compare it with what an
+// upstream receives through each proxy.
+func TestSentRequestHeadersMatchTheUpstream(t *testing.T) {
+	client := http.Header{"Connection": {"X-Nominated, Upgrade"}, "X-Nominated": {"a"}, "Upgrade": {"example", "second"}, "X-Repeated": {"one", "two"}, "Authorization": {"Bearer plain"}}
+	for _, name := range append([]string{
+		AgentHeader, "Range", "If-Range", "If-None-Match", "If-Modified-Since", "If-Match", "Te", "Keep-Alive", "Proxy-Authorization",
+		"Proxy-Connection", "Accept-Encoding", "Accept", "Cookie", "Referer", "Origin", "User-Agent", "X-Api-Key", "X-Custom",
+	}, forwardedClientHeaders...) {
+		client.Set(name, "value")
+	}
+	client.Set("Range", "bytes=0-") // The only range form inspection accepts.
+	var got http.Header
+	upstream := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got = r.Header.Clone() }))
+	defer upstream.Close()
+	u, err := url.Parse(upstream.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reverse := range []bool{false, true} {
+		t.Run(fmt.Sprintf("reverse=%t", reverse), func(t *testing.T) {
+			got = nil
+			target := upstream.URL + "/"
+			if reverse {
+				target = "/"
+			}
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+			req.Header = client.Clone()
+			w := httptest.NewRecorder()
+			if reverse {
+				cfg := testScannerConfig()
+				sc := scanner.MustNew(cfg)
+				defer sc.Close()
+				var cfgPtr atomic.Pointer[config.Config]
+				var scPtr atomic.Pointer[scanner.Scanner]
+				cfgPtr.Store(cfg)
+				scPtr.Store(sc)
+				NewReverseProxy(u, &cfgPtr, &scPtr, audit.NewNop(), metrics.New(), nil, nil, nil).ServeHTTP(w, req)
+			} else {
+				p, _, _ := httpEvidenceProxyWith(t, config.ActionBlock, false, nil)
+				p.handleForwardHTTP(w, req)
+			}
+			if got == nil {
+				t.Fatalf("nothing reached the upstream: %d %s", w.Code, w.Body)
+			}
+			want := sentRequestHeaders(client, reverse)
+			for name := range client {
+				received := got[http.CanonicalHeaderKey(name)]
+				if name == "Accept-Encoding" || name == "Connection" {
+					continue // Set by the proxy or transport, not copied.
+				}
+				if name == "X-Forwarded-For" && len(received) > 0 {
+					received = []string{strings.TrimSuffix(received[0], ", 192.0.2.1")} // The reverse proxy appends the client.
+				}
+				if !slices.Equal(received, want[http.CanonicalHeaderKey(name)]) {
+					t.Errorf("%s: upstream got %q, predicted %q", name, received, want[http.CanonicalHeaderKey(name)])
+				}
+			}
+		})
 	}
 }
 

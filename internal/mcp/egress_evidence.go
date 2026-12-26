@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -953,6 +954,9 @@ func (t *mcpEgressTracker) outgoingHeaders(r *http.Request, sc *scanner.Scanner)
 		t.incomplete = true
 		return t.admit(r.Context(), true)
 	}
+	// The listener recorded the client's header. An operator-pinned value can
+	// replace it, so only the outgoing one counts here.
+	t.findings = slices.DeleteFunc(t.findings, func(f mcpFinding) bool { return f.pattern == mcpSigV4ExemptionRef })
 	target := ""
 	httpsTarget := false
 	if r.URL != nil {

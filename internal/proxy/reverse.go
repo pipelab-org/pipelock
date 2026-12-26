@@ -1355,7 +1355,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		var headerObservation httpEgressObservation
 		egressTracker.setActiveSite(SiteReverseHeader)
 		headerCheck := rp.metrics.BeginEgressCheck()
-		headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPUpgradeForwardedKey{}, true), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
+		headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPReverseKey{}, true), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), match.PatternName, match.Severity, "header", reason)
 			}
