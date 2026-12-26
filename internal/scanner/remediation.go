@@ -1168,7 +1168,7 @@ func guidanceForResult(label, reason string) (g RemediationGuidance, ok bool) {
 			strings.Contains(lowerReason, "parse error"),
 			strings.Contains(lowerReason, "parse_error"):
 			return RemediationGuidance{
-				OperatorKnob: "This is a scan-integrity failure, not a pattern false positive: correct the compressed, unreadable, or malformed upstream response and retry. A `suppress:` entry cannot make content scannable; `response_scanning.exempt_domains` would disable scanning for every response from the host and is not a narrow fix.",
+				OperatorKnob: "This is a scan-integrity failure, not a pattern false positive: correct the compressed, unreadable, or malformed upstream response and retry. A `suppress:` entry cannot make content scannable; `response_scanning.exempt_domains` trusts the whole host, lets eligible responses stream unscanned, and is not a narrow fix.",
 				AgentReason:  auditRuntimeAgentReason,
 			}, true
 		case isSSEStreamDLPReason(lowerReason):

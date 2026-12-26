@@ -146,8 +146,9 @@ func isAdaptiveExempt(hostname string, exemptDomains []string) bool {
 }
 
 // isResponseScanExempt checks if a hostname matches the response scanning
-// exempt_domains list. Responses from exempt domains skip injection scanning
-// (DLP on the outbound request still applies).
+// exempt_domains list. Depending on the transport, a match
+// streams the response unscanned or keeps wording matches at warn, A2A aside.
+// DLP on the outbound request still applies.
 func isResponseScanExempt(hostname string, exemptDomains []string) bool {
 	return isDomainExempt(hostname, exemptDomains)
 }
