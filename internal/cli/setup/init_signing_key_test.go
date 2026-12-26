@@ -18,13 +18,19 @@ import (
 // stderr.
 func runInitAt(t *testing.T, configPath string, args ...string) (string, error) {
 	t.Helper()
+	_, stderr, err := runInitAtOutput(t, configPath, args...)
+	return stderr, err
+}
+
+func runInitAtOutput(t *testing.T, configPath string, args ...string) (string, string, error) {
+	t.Helper()
 	cmd := InitCmd()
 	var stdout, stderr bytes.Buffer
 	cmd.SetOut(&stdout)
 	cmd.SetErr(&stderr)
 	cmd.SetArgs(append([]string{"--output", configPath, "--scan-home", t.TempDir(), "--no-auditor"}, args...))
 	err := cmd.Execute()
-	return stderr.String(), err
+	return stdout.String(), stderr.String(), err
 }
 
 func useInitUserConfig(t *testing.T) string {
@@ -171,21 +177,66 @@ func TestInitDefaultLocationReusesUnrecordedKey(t *testing.T) {
 	}
 }
 
+func TestInitDefaultLocationThroughSymlink(t *testing.T) {
+	base := t.TempDir()
+	realConfig := filepath.Join(base, "real-config")
+	if err := os.MkdirAll(realConfig, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	linkConfig := filepath.Join(base, "link-config")
+	if err := os.Symlink(realConfig, linkConfig); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	stub(t, &initUserConfigDir, func() (string, error) { return linkConfig, nil })
+
+	// Reach the same default folder through the real target path instead of the symlink spelling.
+	configPath := filepath.Join(realConfig, defaultConfigSubdir, "pipelock.yaml")
+	keyPath, existing := plantSigningKey(t, configPath)
+	if _, err := runInitAt(t, configPath, "--force"); err != nil {
+		t.Fatalf("init in symlinked default location: %v", err)
+	}
+	if !bytes.Equal(readFileT(t, keyPath), existing) {
+		t.Fatal("init replaced the existing key")
+	}
+}
+
+func TestInitReuseSigningKeyRefusedOnRetainedConfig(t *testing.T) {
+	userConfig := useInitUserConfig(t)
+	project := t.TempDir()
+	configPath := filepath.Join(project, "pipelock.yaml")
+	if err := os.WriteFile(configPath, []byte("mode: balanced\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	plantSigningKey(t, configPath)
+
+	_, err := runInitAt(t, configPath, "--"+reuseSigningKeyFlag)
+	if err == nil || !strings.Contains(err.Error(), "--"+reuseSigningKeyFlag) || !strings.Contains(err.Error(), "--force") {
+		t.Fatalf("error = %v, want refusal naming --%s and --force", err, reuseSigningKeyFlag)
+	}
+	if _, err := os.Stat(filepath.Join(userConfig, defaultConfigSubdir, initSigningKeysDir)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("refused retained-config run should not record key approval: %v", err)
+	}
+}
+
 func TestInitWithoutUserConfigDir(t *testing.T) {
 	stub(t, &initUserConfigDir, func() (string, error) { return "", errors.New("no home") })
 	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
-	stderr, err := runInitAt(t, configPath)
+	stdout, stderr, err := runInitAtOutput(t, configPath)
 	if err != nil {
 		t.Fatalf("init must still work without a user config directory: %v", err)
 	}
 	if !strings.Contains(stderr, "--"+reuseSigningKeyFlag) {
 		t.Fatalf("stderr = %q, want a warning that a rerun needs --%s", stderr, reuseSigningKeyFlag)
 	}
+	wantHint := "pipelock init --inspect-https --force --" + reuseSigningKeyFlag
+	if !strings.Contains(stdout, wantHint) {
+		t.Fatalf("stdout = %q, want suggested inspect command %q", stdout, wantHint)
+	}
 	if _, err := runInitAt(t, configPath, "--force"); err == nil || !strings.Contains(err.Error(), "no home") {
 		t.Fatalf("rerun error = %v, want a refusal naming the cause", err)
 	}
-	if _, err := runInitAt(t, configPath, "--force", "--"+reuseSigningKeyFlag); err != nil {
-		t.Fatalf("rerun with the named flag: %v", err)
+	if _, err := runInitAt(t, configPath, "--inspect-https", "--force", "--"+reuseSigningKeyFlag); err != nil {
+		t.Fatalf("suggested inspect rerun with the named flag: %v", err)
 	}
 }
 

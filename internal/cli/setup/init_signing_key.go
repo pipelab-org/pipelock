@@ -13,6 +13,7 @@ import (
 	"path/filepath"
 
 	"github.com/luckyPipewrench/pipelock/internal/atomicfile"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 )
 
 const (
@@ -85,5 +86,6 @@ func initKeyInUserConfig(keyPath string) bool {
 		return false
 	}
 	_, want := flightRecorderInitPaths(filepath.Join(dir, defaultConfigSubdir, "pipelock.yaml"))
-	return keyPath == want
+	same, err := cliutil.SamePathIdentity(keyPath, want)
+	return err == nil && same
 }
