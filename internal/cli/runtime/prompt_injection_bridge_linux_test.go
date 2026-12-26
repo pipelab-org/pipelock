@@ -47,8 +47,8 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 	}{
 		{"warn", &config.PromptInjectionDetection{Enabled: &enabled, Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
 		{"enabled_block", &config.PromptInjectionDetection{Enabled: &enabled}, http.StatusForbidden, config.ActionBlock},
-		// The bridge inherits the shipped default, which is to refuse the phrase.
-		{"shipped_default", nil, http.StatusForbidden, config.ActionBlock},
+		// The bridge inherits the shipped default, which is to deliver the phrase.
+		{"shipped_default", nil, http.StatusOK, config.ActionAllow},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
