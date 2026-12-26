@@ -748,6 +748,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		if baselineIdentity != "" {
 			baselineDecision := checkMCPToolCallBaselineAttempt(opts, baselineMetricsRecorder(opts, rec), baselineIdentity)
 			result.actions.baseline = baselineDecision.Action
+			result.actions.baselineDeviation = baselineDecision.Deviation
 			switch baselineDecision.Action {
 			case config.ActionBlock, config.ActionAsk:
 				_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", baselineDecision.Detail)
@@ -1005,6 +1006,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		if baselineDecision.Action != "" {
 			baselineAction = baselineDecision.Action
 			result.actions.baseline = baselineAction
+			result.actions.baselineDeviation = baselineDecision.Deviation
 			reasons = append(reasons, baselineDecision.Detail)
 			effectiveAction = mergeAction(effectiveAction, baselineDecision.Action)
 			scoringAction = mergeAction(scoringAction, baselineDecision.Action)

@@ -147,7 +147,7 @@ func TestHTTPListenerInputExplanationLaterBaseline(t *testing.T) {
 				}})
 			}
 			if tt.baseline != "" {
-				opts.Baseline = &identityBaselineChecker{t: t, wantAgentKey: "team", blockedAgentKey: "team", blockedAction: tt.baseline}
+				opts.Baseline = auditBaselineCheck{action: tt.baseline}
 				opts.BaselineRec = &baselineTestRecorder{}
 				opts.AddressProtectionAgent = "team"
 			}
@@ -155,6 +155,7 @@ func TestHTTPListenerInputExplanationLaterBaseline(t *testing.T) {
 			var log strings.Builder
 			finish(&log)
 			if !strings.Contains(log.String(), tt.want) ||
+				(tt.baseline != "" && !strings.Contains(log.String(), `reason="baseline_deviation`)) ||
 				strings.Contains(log.String(), "ask is unsupported") != (tt.policy == config.ActionAsk || tt.baseline == config.ActionAsk) {
 				t.Errorf("want %s, got %s", tt.want, log.String())
 			}
@@ -355,8 +356,7 @@ func TestHTTPListenerInputExplanationReplacedAsk(t *testing.T) {
 	}
 }
 
-// An ask rule is refused here with or without an adaptive upgrade, so the
-// upgrade must not be reported as the reason.
+// Exercise the internal ask fallback. MCP tool policy YAML rejects ask.
 func TestHTTPListenerInputExplanationUpgradedAsk(t *testing.T) {
 	sc := testScannerForHTTP(t)
 	cfg := adaptiveCfgEnabled()
@@ -388,8 +388,8 @@ func TestHTTPListenerInputExplanationUpgradedAsk(t *testing.T) {
 	}
 }
 
-// In audit mode the event keeps the tool policy label while the baseline is
-// what refused the call, with or without an adaptive upgrade.
+// In audit mode the event keeps the tool policy label. This checker refuses
+// without confirming a deviation, with or without an adaptive upgrade.
 func TestHTTPListenerInputExplanationObservedRuleBaseline(t *testing.T) {
 	sc := testScannerForHTTP(t)
 	cfg := adaptiveCfgEnabled()
@@ -417,9 +417,41 @@ func TestHTTPListenerInputExplanationObservedRuleBaseline(t *testing.T) {
 			_, finish := pendingInputExplanation(t, opts, "get_hours", "{}")
 			var log strings.Builder
 			finish(&log)
-			want := "original=warn adaptive=" + tt.adaptive + " baseline=" + tt.baseline + ` terminal=mcp_tool_policy inputs=policy:warn reason="baseline_deviation`
+			want := "original=warn adaptive=" + tt.adaptive + " baseline=" + tt.baseline + ` terminal=mcp_tool_policy inputs=policy:warn reason="behavioral baseline (cause unknown)`
 			if !strings.Contains(log.String(), want) {
 				t.Errorf("want %s, got %s", want, log.String())
+			}
+		})
+	}
+}
+
+func TestHTTPListenerInputExplanationBaselineEvidence(t *testing.T) {
+	for _, tt := range []struct {
+		name, reason string
+		checker      session.BaselineChecker
+	}{
+		{"completed", "baseline_deviation", auditBaselineCheck{action: config.ActionBlock}},
+		{"failed", "behavioral baseline (cause unknown)", failingMetricsBaselineChecker{}},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, events := newListenerEventLogger(t)
+			upstream, capture := newWireContractUpstream(t)
+			baseURL, log := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), AuditLogger: logger,
+				Baseline: tt.checker, AddressProtectionAgent: "team",
+			})
+			_, header, body := postWireContractRequest(t, baseURL, currentWireBody(1, "tools/call", `"name":"echo","arguments":{}`), currentWireHeaders("tools/call", "echo"))
+			drainMCPReceiptProducers(t)
+			id, _ := requestCorrelation(header)
+			if capture.calls.Load() != 0 || !receiptcontent.ValidRequestID(id) {
+				t.Fatalf("expected a correlated refusal, got %s", body)
+			}
+			want := "request_id=" + id + ` original=clean adaptive=not_checked baseline=block terminal=session_anomaly inputs=none reason="` + tt.reason + `"`
+			if strings.Count(log.String(), want) != 1 {
+				t.Errorf("want one %q, got %s", want, log)
+			}
+			if !strings.Contains(events.String(), `"request_id":"`+id+`"`) || !strings.Contains(events.String(), `"reason":"baseline_deviation"`) {
+				t.Errorf("changed the original baseline event: %s", events.String())
 			}
 		})
 	}

@@ -19,6 +19,7 @@ type mcpInputActions struct {
 	content, policy, binding, chain   string
 	original, afterAdaptive, baseline string
 	adaptiveChecked, askFallback      bool
+	baselineDeviation                 bool
 }
 
 const cleanInputAction = "clean"
@@ -59,6 +60,8 @@ const unknownInputAction = "unknown"
 
 func (a mcpInputActions) reason(spec mcpDenialSpec) string {
 	switch spec.kind {
+	case "baseline":
+		return a.baselineReason()
 	case "adaptive", "adaptive_clean":
 		if !a.upgraded() {
 			return unknownInputAction
@@ -73,8 +76,7 @@ func (a mcpInputActions) reason(spec mcpDenialSpec) string {
 		}
 		// A baseline block or ask refuses at any session level.
 		if action == config.ActionWarn && (a.baseline == config.ActionBlock || a.baseline == config.ActionAsk) {
-			baseline, _ := denialSpec("baseline")
-			return baseline.reason
+			return a.baselineReason()
 		}
 		// An ask is already refused here, so upgrading it isn't the cause.
 		if a.upgraded() && a.original != config.ActionAsk {
@@ -86,6 +88,15 @@ func (a mcpInputActions) reason(spec mcpDenialSpec) string {
 		}
 	}
 	return firstNonEmpty(spec.reason, string(spec.kind))
+}
+
+func (a mcpInputActions) baselineReason() string {
+	// A failed check and a confirmed deviation share the audit label.
+	if !a.baselineDeviation {
+		return "behavioral baseline (cause unknown)"
+	}
+	baseline, _ := denialSpec("baseline")
+	return baseline.reason
 }
 
 // inputs lists the actions that went into the strictest-action comparison,
