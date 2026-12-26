@@ -76,6 +76,63 @@ func VerifyReceiptGroup(dir, groupID string, trusted []string) ReceiptGroupResul
 	return verifyReceiptGroupWithIndex(dir, groupID, trusted, nil)
 }
 
+// VerifyClosedGroupMember checks a previously read session against the
+// complete signed group in dir. A shard by itself cannot prove its end.
+// The first entry only locates the group until verification succeeds.
+func VerifyClosedGroupMember(dir string, entries []recorder.Entry, trusted []string) error {
+	if len(entries) == 0 {
+		return errors.New("receipt group member is empty")
+	}
+	gate, ok, err := groupGateFromFirstEntry(entries[0])
+	if err != nil || !ok {
+		return errors.New("invalid receipt group gate")
+	}
+	result := VerifyReceiptGroup(dir, gate.GroupID, trusted)
+	if result.Verdict != GroupValid {
+		return errors.New("receipt group did not verify as complete")
+	}
+
+	// Bind this copy to the same signed manifests, even if the directory
+	// changed between reading the entries and checking the group.
+	name, _ := ReceiptGroupFileName(gate.GroupID, "open")
+	open, hash, err := readTopologicalGroupOpen(dir, name, trusted)
+	if err != nil || hash != result.OpenManifestSHA {
+		return recorder.ErrEvidenceChanged
+	}
+	name, _ = ReceiptGroupFileName(gate.GroupID, "close")
+	raw, err := readBoundedGroupFile(dir, name)
+	sum := sha256.Sum256(raw)
+	if err != nil || hex.EncodeToString(sum[:]) != result.CloseManifestSHA {
+		return recorder.ErrEvidenceChanged
+	}
+	closed, err := UnmarshalReceiptGroupClose(raw, open, hash, trusted)
+	if err != nil {
+		return err
+	}
+	v, err := newGroupShardVerifier(open, hash, gate.ShardIndex)
+	if err != nil {
+		return err
+	}
+	for i, entry := range entries {
+		if entry.SessionID != v.shard.SessionID || entry.Sequence != uint64(i) {
+			return errors.New("receipt group member identity or sequence mismatch")
+		}
+		if err := v.add(entry); err != nil {
+			return err
+		}
+	}
+	head, err := v.head()
+	if err != nil {
+		return err
+	}
+	// VerifyReceiptGroup also verified the separate native AEL files.
+	// The signed final checkpoint binds the entire local recorder chain.
+	if head.CheckpointHash != closed.Shards[gate.ShardIndex].CheckpointHash {
+		return errors.New("receipt group member differs from the signed close")
+	}
+	return nil
+}
+
 type groupAELBatchIndex interface {
 	Check(ReceiptGroupOpen, bool) error
 	Close() error

@@ -118,7 +118,14 @@ passed explicitly. Alternatively, pass --rotation-endorsement for each
 old-key-signed rotation authorization and pin only the genesis root key. The
 endorsement path never uses trust-on-first-use: at least one --key is required.
 
-For v1/v2 chains, exit 0 = integrity verified and the end proven for the declared scope; exit 3 = VALID PREFIX, END UNPROVEN. --allow-prefix returns 0 for that prefix while keeping its label. JSON reports integrity, end_proof, scope, and signer trust separately. Session closes and whole-recorder transcript roots with trailing signed checkpoints in per-run sessions, group closes, or independently supplied --expect-head/--expect-seq establish the corresponding endpoint. Restart links, recovery seals, and closes in a legacy shared session such as "proxy" do not. Fleet-report signatures are verified, but current fleet-report formats do not prove a final chain endpoint, so verification reports VALID PREFIX, END UNPROVEN and exits 3 by default. --allow-prefix returns 0 for a valid fleet-report prefix while retaining that label; fleet reports do not accept --expect-head or --expect-seq. Without a pinned --key, chains and fleet reports exit 1 unless --allow-unpinned is set, even with --allow-prefix.
+For v1/v2 chains, exit 0 = integrity verified and the end proven for the declared scope; exit 3 = VALID PREFIX, END UNPROVEN. --allow-prefix returns 0 for that prefix while keeping its label. JSON reports integrity, end_proof, scope, and signer trust separately. Session closes and whole-recorder transcript roots with trailing signed checkpoints in per-run sessions, group closes, or independently supplied --expect-head/--expect-seq establish the corresponding endpoint. Restart links, recovery seals, and closes in a legacy shared session such as "proxy" do not. Without a pinned --key, chains exit 1 unless --allow-unpinned is set, even with --allow-prefix.
+
+For a fleet report with a signer label, pass exactly one --key for that signer.
+The verifier can check an unpinned report only when the signer ID is the public key in hex.
+That check does not establish trust and exits 1 unless --allow-unpinned is set.
+A verified, pinned fleet report exits 3 by default because neither format proves
+the end of the chain. --allow-prefix returns 0 for a valid prefix and keeps the label
+VALID PREFIX, END UNPROVEN. Fleet reports do not accept --expect-head or --expect-seq.
 
 For v3, INCOMPLETE or UNSUPPORTED evidence exits 3, as does a valid prefix
 with an unproven end by default. --allow-prefix accepts only the prefix.

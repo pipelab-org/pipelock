@@ -246,6 +246,60 @@ func Build(ctx context.Context, source EvidenceSource, opts Options) (Result, er
 	return Result{Envelope: envelope, Statement: statement}, nil
 }
 
+// ParseWindow checks CLI bounds before any signing key or store is opened.
+// Both report versions emit UTC whole seconds. Never change the query by
+// rounding or sign a window different from the one the operator selected.
+func ParseWindow(from, to string) (time.Time, time.Time, error) {
+	start, err := parseBound(from)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse --from: %w", err)
+	}
+	end, err := parseBound(to)
+	if err != nil {
+		return time.Time{}, time.Time{}, fmt.Errorf("parse --to: %w", err)
+	}
+	if err := validateWindow(start, end); err != nil {
+		return time.Time{}, time.Time{}, err
+	}
+	return start, end, nil
+}
+
+var errWindowPrecision = errors.New("fleet report: window bounds must be whole seconds")
+
+func parseBound(raw string) (time.Time, error) {
+	bound, err := time.Parse(time.RFC3339, raw)
+	if err != nil {
+		return time.Time{}, err
+	}
+	// time.Parse truncates digits beyond nanoseconds. Inspect the original
+	// fraction too, preserving forms such as .000Z and numeric zone offsets.
+	if i := strings.IndexAny(raw, ".,"); i >= 0 {
+		fraction := raw[i+1:]
+		if zone := strings.IndexAny(fraction, "Z+-"); zone >= 0 {
+			fraction = fraction[:zone]
+		}
+		if strings.Trim(fraction, "0") != "" {
+			return time.Time{}, errWindowPrecision
+		}
+	}
+	return bound.UTC(), nil
+}
+
+func validateWindow(start, end time.Time) error {
+	if start.IsZero() || end.IsZero() || !end.UTC().After(start.UTC()) {
+		return errors.New("fleet report: invalid report window")
+	}
+	for _, bound := range []time.Time{start, end} {
+		if bound.Nanosecond() != 0 {
+			return errWindowPrecision
+		}
+		if _, err := bound.UTC().MarshalText(); err != nil {
+			return fmt.Errorf("fleet report: invalid UTC window bound: %w", err)
+		}
+	}
+	return nil
+}
+
 func validateOptions(opts Options) error {
 	if opts.ReportVersion != 0 && opts.ReportVersion != fleetreceipt.SchemaVersionV1 && opts.ReportVersion != fleetreceipt.SchemaVersionV2 {
 		return errors.New("fleet report: unsupported report version; use 1 or 2")
@@ -259,8 +313,8 @@ func validateOptions(opts Options) error {
 	if strings.TrimSpace(opts.ConductorID) == "" {
 		return errors.New("fleet report: conductor id is required")
 	}
-	if opts.WindowStart.IsZero() || opts.WindowEnd.IsZero() || !opts.WindowEnd.After(opts.WindowStart) {
-		return errors.New("fleet report: invalid report window")
+	if err := validateWindow(opts.WindowStart, opts.WindowEnd); err != nil {
+		return err
 	}
 	if len(opts.Signer) != ed25519.PrivateKeySize {
 		return fmt.Errorf("fleet report: signer private key length=%d want %d", len(opts.Signer), ed25519.PrivateKeySize)
@@ -283,6 +337,10 @@ func reportID(value string) (string, error) {
 }
 
 func validateEvidence(opts Options, ev controlplane.AuditBatchEvidence) error {
+	received := ev.Summary.ReceivedAt.UTC()
+	if received.Before(opts.WindowStart) || !received.Before(opts.WindowEnd) {
+		return errors.New("fleet report: source batch received outside the requested window")
+	}
 	if ev.Envelope.OrgID != opts.OrgID || ev.Envelope.FleetID != opts.FleetID {
 		return fmt.Errorf("fleet report: audit batch %s belongs to %s/%s, want %s/%s", ev.Envelope.BatchID, ev.Envelope.OrgID, ev.Envelope.FleetID, opts.OrgID, opts.FleetID)
 	}

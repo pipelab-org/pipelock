@@ -53,6 +53,45 @@ func newCoverageGroup(t *testing.T, closed bool) (string, ReceiptGroupOpen) {
 	return dir, open
 }
 
+func TestVerifyClosedGroupMemberBindsReadCopy(t *testing.T) {
+	dir, open := newCoverageGroup(t, true)
+	session := open.Shards[1].SessionID
+	entries, err := recorder.ReadEntries(filepath.Join(dir, "evidence-"+session+"-0.jsonl"))
+	if err != nil || len(entries) < 5 {
+		t.Fatalf("group fixture: %v", err)
+	}
+	keys := []string{open.SignerKey}
+	if err := VerifyClosedGroupMember(dir, entries, keys); err != nil {
+		t.Fatal(err)
+	}
+
+	// Keep the valid directory intact. Verification of the live files
+	// alone must not authenticate a different in-memory recording.
+	withWrongSession := append([]recorder.Entry(nil), entries...)
+	withWrongSession[1].SessionID = open.Shards[0].SessionID
+	withWrongHash := append([]recorder.Entry(nil), entries...)
+	withWrongHash[1].Hash = recorder.GenesisHash
+	for _, tc := range []struct {
+		name    string
+		entries []recorder.Entry
+		keys    []string
+	}{
+		{"no member", nil, keys},
+		{"missing gate", entries[1:], keys},
+		{"wrong member", withWrongSession, keys},
+		{"changed entry", withWrongHash, keys},
+		{"prefix", entries[:len(entries)-1], keys},
+		{"unpinned", entries, nil},
+		{"wrong pin", entries, []string{strings.Repeat("0", 64)}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := VerifyClosedGroupMember(dir, tc.entries, tc.keys); err == nil {
+				t.Fatal("accepted an unverified copy")
+			}
+		})
+	}
+}
+
 func TestReceiptGroupVerificationClassifiesNativeAELTail(t *testing.T) {
 	for _, tc := range []struct {
 		name string
