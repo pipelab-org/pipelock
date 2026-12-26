@@ -577,9 +577,11 @@ func blockingBodyFinding(result BodyScanResult, hostname string, cfg *config.Con
 func bodyReceiptPattern(result BodyScanResult, reason string) string {
 	if result.ScanError != "" && len(result.InjectionMatches) > 0 &&
 		result.RedactionBlockReason == "" &&
-		len(result.DLPMatches) == 0 &&
-		len(result.AddressFindings) == 0 &&
-		(result.EntropyFinding == nil || result.EntropyAction != config.ActionBlock) {
+		(strings.HasPrefix(reason, "request body contains prompt injection: ") ||
+			strings.HasPrefix(reason, "prompt injection: ") ||
+			(len(result.DLPMatches) == 0 &&
+				len(result.AddressFindings) == 0 &&
+				(result.EntropyFinding == nil || result.EntropyAction != config.ActionBlock))) {
 		return "request body scan failed: " + result.ScanError
 	}
 	return reason
