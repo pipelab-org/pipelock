@@ -945,7 +945,6 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 // findings are those of the whole scan. It reports false when the readable half ran
 // into a limit, which only the whole scan may judge.
 func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance, readableOnly bool) (TextDLPResult, bool) {
-	startUsed := allowance.used
 	borrowed := contextDecodes(ctx, true)
 	if borrowed != nil {
 		defer borrowed.endScan()
@@ -1001,7 +1000,6 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 	origScanSecretLeak := opts.scanSecretLeak
 	opts.emitWarns = false
 	var original TextDLPResult
-	var typedCardAllowance *assembledAllowance
 	terminalMemos := []*decodingMemo{originalDecodes}
 	// One text needs one walk: a merged pass applies each class's early stop
 	// and result tail on its own, so it returns the two passes' findings in
@@ -1066,17 +1064,7 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 		}
 		cardDecodes := originalDecodes
 		if text != cardView || s.hasGenericCardPatterns() {
-			memoAllowance := allowance
-			if text != cardView && cardView != "" {
-				// A typed card view that differs from the text (such as sorted JSON
-				// text and source-ordered JoinCardAtoms) repeats most of its bytes at
-				// other offsets, so assembledChargeRegistry can charge them twice.
-				// Its own allowance, seeded from the caller's starting count, keeps
-				// the 8 MiB ceiling on each view and any limit the caller already spent.
-				typedCardAllowance = &assembledAllowance{used: startUsed}
-				memoAllowance = typedCardAllowance
-			}
-			typedDecodes := textDecodingMemo(shared, terminalInbound, memoAllowance, kindInsensitive)
+			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 			typedDecodes.arenaAllowed = arenaHeld
 			typedDecodes.limitTo(readableOnly)
 			defer typedDecodes.releaseTextDecodingMemo()
@@ -1218,9 +1206,6 @@ func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, o
 		}
 	}
 	original = finishAssembled(original, terminalMemos...)
-	if typedCardAllowance != nil && typedCardAllowance.used > allowance.used {
-		allowance.used = typedCardAllowance.used
-	}
 	// Numeric runs and deferred URL card views can report limits after the
 	// first check of terminalMemos. Only the full scan can return those results.
 	if readableOnly && (HasInspectionLimit(original.Matches) || slices.ContainsFunc(original.InformationalMatches, func(match TextDLPMatch) bool {

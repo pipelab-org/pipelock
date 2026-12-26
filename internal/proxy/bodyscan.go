@@ -2415,14 +2415,19 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 			}
 		}
 	}
+	if ctx.Err() != nil {
+		recordUniqueBodyDLPDrops(dropped, onDropped)
+		return uniqueBodyDLPMatches(allMatches)
+	}
 	// These independent views share only the acquired scanner and immutable
 	// input. Scan them together, then apply destination policy and callbacks
-	// in source/sorted/raw order, as on the serial path.
-	var ordered, raw, result scanner.TextDLPResult
+	// in source/sorted/cards/raw order, as on the serial path.
+	var ordered, raw, result, cardsResult scanner.TextDLPResult
 	orderedCtx, replayOrdered := scanner.BufferDLPWarnings(ctx)
 	sortedCtx, replaySorted := scanner.BufferDLPWarnings(ctx)
+	cardsCtx, replayCards := scanner.BufferDLPWarnings(ctx)
 	rawCtx, replayRaw := scanner.BufferDLPWarnings(ctx)
-	var scanOrdered, scanRaw func()
+	var scanOrdered, scanRaw, scanCards func()
 	if views.rawDocument != "" {
 		scanRaw = func() {
 			if ctx.Err() != nil {
@@ -2432,6 +2437,34 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 				raw = sc.ScanRequestBodyTextPartsWithCardViews(rawCtx, []string{views.rawDocument}, []string{""}, "")
 			} else {
 				raw = sc.ScanTextForDLPWithCardView(rawCtx, views.rawDocument, "")
+			}
+		}
+	}
+	indices := make([]int, len(texts))
+	for i := range indices {
+		indices[i] = i
+	}
+	slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(texts[a], texts[b]) })
+	sorted := make([]string, 0, len(texts))
+	for _, i := range indices {
+		sorted = append(sorted, joinTexts[i])
+	}
+	sortedText := strings.Join(sorted, bodyDLPJoinSeparator)
+	cardView := extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
+	// When the alphabetically sorted text and source-ordered typed card view
+	// differ, scan them as separate body views so each keeps its own 8 MiB
+	// decode allowance rather than double-charging one budget across reordered
+	// copies of the same fields.
+	splitCardView := cardView != "" && sortedText != cardView
+	if splitCardView {
+		scanCards = func() {
+			if ctx.Err() != nil {
+				return
+			}
+			if allowEmbeddedSigV4 {
+				cardsResult = sc.ScanRequestBodyTextPartsWithCardAtoms(cardsCtx, nil, atoms, bodyDLPJoinSeparator)
+			} else {
+				cardsResult = sc.ScanTextForDLPWithTypedCardView(cardsCtx, "", cardView)
 			}
 		}
 	}
@@ -2448,34 +2481,33 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 					return
 				}
 				if allowEmbeddedSigV4 {
-					ordered = sc.ScanRequestBodyTextPartsWithCardAtoms(orderedCtx, texts, atoms, bodyDLPJoinSeparator)
+					// The card or sorted view scans atoms in the same parallel batch;
+					// avoid duplicating that card pass on the ordered view's budget.
+					ordered = sc.ScanRequestBodyTextPartsWithCardAtoms(orderedCtx, texts, nil, bodyDLPJoinSeparator)
 				} else {
-					// The sorted view scans extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
+					// The card or sorted view scans extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
 					// in the same parallel batch; avoid duplicating that card pass here.
 					ordered = sc.ScanTextForDLPWithTypedCardView(orderedCtx, strings.Join(texts, bodyDLPJoinSeparator), "")
 				}
 			}
 		}
 	}
-	runBodyDLPViewScans(scanOrdered, scanRaw, func() {
+	runBodyDLPViewScans(scanOrdered, scanRaw, scanCards, func() {
 		if ctx.Err() != nil {
 			return
 		}
-		indices := make([]int, len(texts))
-		for i := range indices {
-			indices[i] = i
-		}
-		slices.SortStableFunc(indices, func(a, b int) int { return strings.Compare(texts[a], texts[b]) })
-		var sorted []string
-		for _, i := range indices {
-			sorted = append(sorted, joinTexts[i])
-		}
 		if allowEmbeddedSigV4 {
-			// The scanner scrubs Text and Card independently, so keep the sorted
-			// non-card text alongside the original card sequence and provenance.
-			result = sc.ScanRequestBodyTextPartsWithCardAtoms(sortedCtx, sorted, atoms, bodyDLPJoinSeparator)
+			if splitCardView {
+				result = sc.ScanRequestBodyTextPartsWithCardAtoms(sortedCtx, sorted, nil, bodyDLPJoinSeparator)
+			} else {
+				// The scanner scrubs Text and Card independently, so keep the sorted
+				// non-card text alongside the original card sequence and provenance.
+				result = sc.ScanRequestBodyTextPartsWithCardAtoms(sortedCtx, sorted, atoms, bodyDLPJoinSeparator)
+			}
+		} else if splitCardView {
+			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, sortedText, "")
 		} else {
-			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, strings.Join(sorted, bodyDLPJoinSeparator), extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator))
+			result = sc.ScanTextForDLPWithTypedCardView(sortedCtx, sortedText, cardView)
 		}
 	})
 	replayOrdered()
@@ -2485,6 +2517,12 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 	replaySorted()
 	if len(result.Findings()) > 0 {
 		if matches := filterMatches(result.Findings()); len(matches) > 0 {
+			allMatches = append(allMatches, matches...)
+		}
+	}
+	replayCards()
+	if len(cardsResult.Findings()) > 0 {
+		if matches := filterMatches(cardsResult.Findings()); len(matches) > 0 {
 			allMatches = append(allMatches, matches...)
 		}
 	}
@@ -2506,10 +2544,10 @@ func scanBodyTextViewsForDLPWithAudience(ctx context.Context, sc *scanner.Scanne
 
 // runBodyDLPViewScans joins optional workers before returning or propagating a
 // panic on the caller. The calling HTTP surface retains its panic handling.
-func runBodyDLPViewScans(ordered, raw, sorted func()) {
+func runBodyDLPViewScans(ordered, raw, cards, sorted func()) {
 	var workers sync.WaitGroup
 	defer workers.Wait()
-	var orderedPanic, rawPanic any
+	var orderedPanic, rawPanic, cardsPanic any
 	if raw != nil {
 		workers.Go(func() {
 			defer func() { rawPanic = recover() }()
@@ -2522,10 +2560,19 @@ func runBodyDLPViewScans(ordered, raw, sorted func()) {
 			ordered()
 		})
 	}
+	if cards != nil {
+		workers.Go(func() {
+			defer func() { cardsPanic = recover() }()
+			cards()
+		})
+	}
 	sorted()
 	workers.Wait()
 	if orderedPanic != nil {
 		panic(orderedPanic)
+	}
+	if cardsPanic != nil {
+		panic(cardsPanic)
 	}
 	if rawPanic != nil {
 		panic(rawPanic)
