@@ -183,7 +183,8 @@ class ChangedRaceDeadlineTests(unittest.TestCase):
                 self.assertIn("individual test duration was not recorded", out.getvalue())
 
     def test_reserve_reclamation(self):
-        for case in ("retry", "exhausted", "paired", "killed", "over", "failure"):
+        for case in ("retry", "exhausted", "paired", "killed", "over", "failure",
+                     "retry_fail", "paired_fail", "discovery_fail"):
             with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
                 self._check_reserve(case, Path(directory))
 
@@ -210,20 +211,33 @@ class ChangedRaceDeadlineTests(unittest.TestCase):
                     emit("fail", Test=name)
                 now += remaining
                 raise ci.MeasurementDeadline("reserved", elapsed=310 if case == "over" else 100)
+            if case == "retry_fail" and name == "TestEdited" and cwd == ci.ROOT:
+                emit("fail", Test=name, Elapsed=5)
+                emit("fail", Elapsed=5)
+                return 1
+            if case == "paired_fail" and name == "TestEdited" and cwd == Path("base"):
+                emit("fail", Test=name, Elapsed=5)
+                emit("fail", Elapsed=5)
+                return 1
             elapsed = 320 if case == "retry" and name == "TestEdited" else 5
             now += remaining if case == "exhausted" else elapsed
             emit("pass", Test=name, Elapsed=elapsed)
             emit("pass", Elapsed=elapsed)
             return 0
 
-        discovery = [ValueError("timeout: package discovery"), [pkg]] if case == "paired" else [[pkg]]
+        if case == "paired":
+            discovery = [ValueError("timeout: package discovery"), [pkg]]
+        elif case == "discovery_fail":
+            discovery = [ValueError("timeout: package discovery"), ValueError("base discovery failed")]
+        else:
+            discovery = [[pkg]]
         with (
             patch.object(ci, "measurement_base", return_value=nullcontext(Path("base"))),
             patch.object(ci, "runnable_changed_tests", side_effect=[{pkg: ["TestEdited"]}, {pkg: ["TestImpact"]}]),
             patch.object(ci, "prediction_plan", return_value={"trees": {}, "packages": {}}),
             patch.object(ci, "list_packages", side_effect=discovery) as listing,
             patch.object(ci, "run_measurement", side_effect=run),
-            patch.object(ci, "base_pair_needed", return_value=case in ("paired", "killed")),
+            patch.object(ci, "base_pair_needed", return_value=case in ("paired", "killed", "paired_fail", "discovery_fail")),
             patch.object(ci, "check_budget", return_value=0) as budget,
             redirect_stdout(io.StringIO()) as out,
         ):
@@ -235,6 +249,14 @@ class ChangedRaceDeadlineTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, "changed-test race run failed"):
                     measure()
                 self.assertEqual(len(calls), 1)
+                return
+            if case in ("retry_fail", "paired_fail", "discovery_fail"):
+                with self.assertRaises(ValueError):
+                    measure()
+                text = summary.read_text()
+                self.assertEqual(text.count("| Direct changed tests |"), 1)
+                self.assertIn("| Direct changed tests | 1 | 1 | failed |", text)
+                self.assertIn("| Intra-package impacted race | 1 | 1 | passed |", text)
                 return
             status = measure()
         self.assertEqual(status, 3 if case in ("retry", "over") else 0)

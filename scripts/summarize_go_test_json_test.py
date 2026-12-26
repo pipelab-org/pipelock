@@ -523,6 +523,13 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
         return status, out.getvalue()
 
     def test_slowest_completed_attempt_survives_retry(self):
+        competitor = "\n".join(
+            json.dumps(event)
+            for event in (
+                {"Package": "example.com/pkg", "Action": "run", "Test": "TestMid"},
+                {"Package": "example.com/pkg", "Action": "pass", "Test": "TestMid", "Elapsed": 130.0},
+            )
+        ) + "\n"
         for elapsed, duration, level, expected in (
             (210, "3m30.0s", "::warning", 0),
             (320, "5m20.0s", "::error", summarize_go_test_json.OVER_CEILING_STATUS),
@@ -531,16 +538,17 @@ class SummarizeGoTestJSONTest(unittest.TestCase):
                 with self.subTest(elapsed=elapsed, interrupted=interrupted):
                     retry = self._ceiling_stream(100)
                     if interrupted:
-                        retry = retry.splitlines()[0]
+                        retry = retry.splitlines()[0] + "\n"
                     status, out = self._run_main(
-                        ["--warn-test-seconds", "180", "--max-test-seconds", "300"],
-                        self._ceiling_stream(elapsed) + retry,
+                        ["--warn-test-seconds", "180", "--max-test-seconds", "300", "--top-tests", "1"],
+                        self._ceiling_stream(elapsed) + competitor + retry,
                     )
                     self.assertEqual(status, expected)
                     self.assertIn(level, out)
                     self.assertIn(f"TestSlow took {duration}", out)
-                    if not interrupted:
-                        self.assertIn(f"{duration:>8}  pass  example.com/pkg TestSlow", out)
+                    expected_action = "run" if interrupted else "pass"
+                    self.assertIn(f"{duration:>8}  {expected_action:<4}  example.com/pkg TestSlow", out)
+                    self.assertNotIn("example.com/pkg TestMid", out)
 
     def test_parallel_test_state(self):
         lines = []

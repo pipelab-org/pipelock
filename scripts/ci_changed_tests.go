@@ -299,19 +299,59 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		if isTestFile {
 			sideTag = "test"
 		}
-		var fileImports []string
+		seenImportPaths := make(map[string]bool, len(parsed.Imports))
+		var fileImportPaths []string
 		for _, imp := range parsed.Imports {
 			if imp.Name != nil && imp.Name.Name == "_" {
 				continue
 			}
-			formattedImp, err := formatAST(fset, imp)
-			if err != nil {
-				return nil, err
+			if !seenImportPaths[imp.Path.Value] {
+				seenImportPaths[imp.Path.Value] = true
+				fileImportPaths = append(fileImportPaths, imp.Path.Value)
 			}
-			fileImports = append(fileImports, formattedImp)
 		}
-		sort.Strings(fileImports)
-		fileImportSig := strings.Join(fileImports, ";")
+		sort.Strings(fileImportPaths)
+		fileImportPathSig := strings.Join(fileImportPaths, ";")
+		funcImportSig := func(d *ast.FuncDecl) string {
+			refs := collectRefs(d)
+			var bindings []string
+			for _, imp := range parsed.Imports {
+				if imp.Name != nil && imp.Name.Name == "_" {
+					continue
+				}
+				if imp.Name != nil {
+					if imp.Name.Name == "." || refs[imp.Name.Name] {
+						bindings = append(bindings, imp.Name.Name+" "+imp.Path.Value)
+					}
+					continue
+				}
+				unquoted, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					bindings = append(bindings, imp.Path.Value)
+					continue
+				}
+				localName := path.Base(unquoted)
+				if len(localName) >= 2 && localName[0] == 'v' {
+					allDigits := true
+					for _, r := range localName[1:] {
+						if r < '0' || r > '9' {
+							allDigits = false
+							break
+						}
+					}
+					if allDigits {
+						if dir := path.Dir(unquoted); dir != "." && dir != "/" {
+							localName = path.Base(dir)
+						}
+					}
+				}
+				if refs[localName] {
+					bindings = append(bindings, localName+" "+imp.Path.Value)
+				}
+			}
+			sort.Strings(bindings)
+			return fileImportPathSig + "|" + strings.Join(bindings, ";")
+		}
 		for _, decl := range parsed.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
@@ -336,11 +376,11 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				}
 				if d.Recv == nil && d.Name.Name == "init" {
 					initKey := sideTag + "|" + pkgName
-					snap.initSrcs[initKey] = append(snap.initSrcs[initKey], file+"|"+fileImportSig+"|"+formatted)
+					snap.initSrcs[initKey] = append(snap.initSrcs[initKey], file+"|"+funcImportSig(d)+"|"+formatted)
 					continue
 				}
 				if isTestFile && d.Recv == nil && d.Name.Name == "TestMain" {
-					snap.testMain[pkgName] = file + "|" + fileImportSig + "|" + formatted
+					snap.testMain[pkgName] = file + "|" + funcImportSig(d) + "|" + formatted
 					continue
 				}
 				recv := recvTypeName(d)

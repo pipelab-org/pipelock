@@ -1878,106 +1878,120 @@ def measure_changed_tests(
                 impacted_selected, truncated or [], tags, remaining_seconds, clock,
                 max_test_seconds, warn_test_seconds,
             )
+        try:
             if impacted_selected and skipped:
                 skipped = measure_edited(skipped, remaining_seconds)
-        impacted_status = int(bool(failed or incomplete))
-        head_only: dict = {"trees": {}, "packages": {}}
-        for result in head_results.values():
-            merge_overrides(head_only, result)
-        skipped_heads = {pkg: selected[pkg] for pkg in skipped}
-        keep_skipped_records((head_only,), skipped_heads)
-        paired = base_pair_needed(tags, head_only, plan)
-        if paired:
-            # Impacted tests have finished. Reclaim their unused time for
-            # discovery and comparisons, preserving new-test priority.
-            if discovered is None and remaining_seconds() > 0:
-                discovered = discover_base(remaining_seconds, True)
-                base_selected = select_base(discovered)
-            for package in new_order + edited_order:
-                if package not in head_results or package not in base_selected:
+            impacted_status = int(bool(failed or incomplete))
+            head_only: dict = {"trees": {}, "packages": {}}
+            for result in head_results.values():
+                merge_overrides(head_only, result)
+            skipped_heads = {pkg: selected[pkg] for pkg in skipped}
+            keep_skipped_records((head_only,), skipped_heads)
+            paired = base_pair_needed(tags, head_only, plan)
+            if paired:
+                # Impacted tests have finished. Reclaim their unused time for
+                # discovery and comparisons, preserving new-test priority.
+                if discovered is None and remaining_seconds() > 0:
+                    discovered = discover_base(remaining_seconds, True)
+                    base_selected = select_base(discovered)
+                for package in new_order + edited_order:
+                    if package not in head_results or package not in base_selected:
+                        continue
+                    if discovered is None or remaining_seconds() < MEASURE_MIN_START_SECONDS:
+                        base_skipped.append(package)
+                        continue
+                    try:
+                        merge_overrides(base_overrides, measure(package, base_side=True))
+                    except MeasurementDeadline:
+                        base_skipped.append(package)
+            else:
+                print("Every shard fits the budget at head; base measurement cannot change the verdict and was not run")
+            for result in head_results.values():
+                merge_overrides(overrides, result)
+            head_streams = [head_stream_of[pkg] for pkg in measured]
+            for target, streams in ((json_out, head_streams), (base_path, base_streams)):
+                target.parent.mkdir(parents=True, exist_ok=True)
+                with target.open("w", encoding="utf-8") as stream:
+                    for part in streams:
+                        stream.write(part.read_text(encoding="utf-8"))
+            for package in skipped:
+                print(f"::warning title=Changed test not re-measured::{package} kept its recorded weight on "
+                      f"both sides; the {deadline_seconds:.0f}s measurement deadline was reached")
+            for package in base_skipped:
+                print(f"::warning title=Changed test base not re-measured::{package} was measured at head; "
+                      f"its base kept its recorded weight because the {deadline_seconds:.0f}s measurement "
+                      "deadline was reached")
+            selection_path(json_out).write_text(json.dumps({
+                "new": {pkg: sorted(names) for pkg, names in new.items()},
+                "selected": selected, "whole": [pkg for pkg in whole if pkg in measured],
+                "skipped": skipped,
+            }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            selection_path(base_path).write_text(json.dumps({
+                "selected": {pkg: base_selected[pkg] for pkg in sorted(base_measured | set(skipped) | set(base_skipped))
+                             if pkg in base_selected},
+                "whole": [pkg for pkg in whole if pkg in base_measured],
+                "skipped": sorted(pkg for pkg in [*skipped, *base_skipped] if pkg in base_selected),
+            }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+            introduced: dict[str, dict | list] = {"trees": {}, "packages": []}
+            base_packages = discovered if discovered is not None else set(plan.get("packages", {}))
+            for package, names in new.items():
+                tree = tree_for_package(package)
+                if tree is not None:
+                    # Full head measurement against an explicit zero base weight.
+                    base_overrides["trees"].setdefault(tree, {}).update(dict.fromkeys(names, 0.0))
+                    introduced["trees"].setdefault(tree, []).extend(names)
+                elif package not in base_packages:
+                    # No base package total exists to subtract. An existing rest
+                    # package is measured whole on both sides, so a new test inside
+                    # it stays on the re-measured path.
+                    base_overrides["packages"][package] = 0.0
+                    introduced["packages"].append(package)
+            for package in base_skipped:
+                # Edited-only packages stay on the ordinary comparison: measured
+                # head against the recorded base. Only a package that added tests
+                # charges a whole-package increase as new work, because that
+                # increase includes tests the record does not know.
+                if package not in whole or package not in new:
                     continue
-                if discovered is None or remaining_seconds() < MEASURE_MIN_START_SECONDS:
-                    base_skipped.append(package)
-                    continue
-                try:
-                    merge_overrides(base_overrides, measure(package, base_side=True))
-                except MeasurementDeadline:
-                    base_skipped.append(package)
-        else:
-            print("Every shard fits the budget at head; base measurement cannot change the verdict and was not run")
-        for result in head_results.values():
-            merge_overrides(overrides, result)
-        head_streams = [head_stream_of[pkg] for pkg in measured]
-        for target, streams in ((json_out, head_streams), (base_path, base_streams)):
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with target.open("w", encoding="utf-8") as stream:
-                for part in streams:
-                    stream.write(part.read_text(encoding="utf-8"))
-        for package in skipped:
-            print(f"::warning title=Changed test not re-measured::{package} kept its recorded weight on "
-                  f"both sides; the {deadline_seconds:.0f}s measurement deadline was reached")
-        for package in base_skipped:
-            print(f"::warning title=Changed test base not re-measured::{package} was measured at head; "
-                  f"its base kept its recorded weight because the {deadline_seconds:.0f}s measurement "
-                  "deadline was reached")
-        selection_path(json_out).write_text(json.dumps({
-            "new": {pkg: sorted(names) for pkg, names in new.items()},
-            "selected": selected, "whole": [pkg for pkg in whole if pkg in measured],
-            "skipped": skipped,
-        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        selection_path(base_path).write_text(json.dumps({
-            "selected": {pkg: base_selected[pkg] for pkg in sorted(base_measured | set(skipped) | set(base_skipped))
-                         if pkg in base_selected},
-            "whole": [pkg for pkg in whole if pkg in base_measured],
-            "skipped": sorted(pkg for pkg in [*skipped, *base_skipped] if pkg in base_selected),
-        }, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-        introduced: dict[str, dict | list] = {"trees": {}, "packages": []}
-        base_packages = discovered if discovered is not None else set(plan.get("packages", {}))
-        for package, names in new.items():
-            tree = tree_for_package(package)
-            if tree is not None:
-                # Full head measurement against an explicit zero base weight.
-                base_overrides["trees"].setdefault(tree, {}).update(dict.fromkeys(names, 0.0))
-                introduced["trees"].setdefault(tree, []).extend(names)
-            elif package not in base_packages:
-                # No base package total exists to subtract. An existing rest
-                # package is measured whole on both sides, so a new test inside
-                # it stays on the re-measured path.
-                base_overrides["packages"][package] = 0.0
+                # Without a paired base, a whole-package increase cannot be
+                # dismissed as timing noise: it includes newly added tests. Charge
+                # any increase over the recorded total through the new-work check.
+                recorded = plan.get("packages", {}).get(package)
+                if recorded is None:
+                    raise ValueError(f"unmeasured base has no recorded package weight: {package}; "
+                                     "split the pull request or record its weight from a full race run")
+                base_overrides["packages"][package] = recorded
                 introduced["packages"].append(package)
-        for package in base_skipped:
-            # Edited-only packages stay on the ordinary comparison: measured
-            # head against the recorded base. Only a package that added tests
-            # charges a whole-package increase as new work, because that
-            # increase includes tests the record does not know.
-            if package not in whole or package not in new:
-                continue
-            # Without a paired base, a whole-package increase cannot be
-            # dismissed as timing noise: it includes newly added tests. Charge
-            # any increase over the recorded total through the new-work check.
-            recorded = plan.get("packages", {}).get(package)
-            if recorded is None:
-                raise ValueError(f"unmeasured base has no recorded package weight: {package}; "
-                                 "split the pull request or record its weight from a full race run")
-            base_overrides["packages"][package] = recorded
-            introduced["packages"].append(package)
-        for tree in introduced["trees"]:
-            introduced["trees"][tree] = sorted(set(introduced["trees"][tree]))
-        introduced["packages"] = sorted(set(introduced["packages"]))
-        # Applied after the zero-base charge so a shared name keeps its recorded base.
-        keep_skipped_records((overrides, base_overrides), skipped_heads)
-        # A missed base keeps only its existing names; newly added names still
-        # have a zero base. Its measured head must not be raised to the record.
-        keep_skipped_records((base_overrides,), {pkg: base_selected[pkg] for pkg in base_skipped})
-        print(f"Paired measurement wall time: {clock() - started:.3f}s "
-              f"(shared deadline {deadline_seconds:.0f}s; base={base_seconds:.3f}s/{len(base_selected)} packages, "
-              f"head={head_seconds:.3f}s/{len(selected)} packages)")
-        if not paired:
-            budget_status = check_budget(tags, SHARD_BUDGET_SECONDS, overrides, None, plan)
-        else:
-            budget_status = check_budget(
-                tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
-            )
+            for tree in introduced["trees"]:
+                introduced["trees"][tree] = sorted(set(introduced["trees"][tree]))
+            introduced["packages"] = sorted(set(introduced["packages"]))
+            # Applied after the zero-base charge so a shared name keeps its recorded base.
+            keep_skipped_records((overrides, base_overrides), skipped_heads)
+            # A missed base keeps only its existing names; newly added names still
+            # have a zero base. Its measured head must not be raised to the record.
+            keep_skipped_records((base_overrides,), {pkg: base_selected[pkg] for pkg in base_skipped})
+            print(f"Paired measurement wall time: {clock() - started:.3f}s "
+                  f"(shared deadline {deadline_seconds:.0f}s; base={base_seconds:.3f}s/{len(base_selected)} packages, "
+                  f"head={head_seconds:.3f}s/{len(selected)} packages)")
+            if not paired:
+                budget_status = check_budget(tags, SHARD_BUDGET_SECONDS, overrides, None, plan)
+            else:
+                budget_status = check_budget(
+                    tags, SHARD_BUDGET_SECONDS, overrides, base_overrides, plan, introduced=introduced,
+                )
+        except (subprocess.CalledProcessError, ValueError, OSError):
+            if impacted is not None or truncated or summary_path is not None:
+                write_changed_race_summary(
+                    summary_path,
+                    tags=tags,
+                    direct_selected=selected,
+                    direct_status="failed",
+                    impacted_ran=ran,
+                    impacted_failed=failed,
+                    impacted_incomplete=incomplete,
+                    truncated=truncated or [],
+                )
+            raise
         direct_issues: list[str] = []
         if budget_status != 0:
             direct_issues.append("over budget")

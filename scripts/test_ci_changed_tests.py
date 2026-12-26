@@ -1565,6 +1565,68 @@ class ImpactedTestsTest(unittest.TestCase):
                     expected.append(("TestSlowConsumer", "near_ceiling_consumer"))
                 self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
 
+    def test_unrelated_helper_alias_rename_does_not_flood_init_or_testmain(self):
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = true }", "impl_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = true; m.Run() }", "helper_impact"),
+        ):
+            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                base_src = 'package lib\nimport "fmt"\n'
+                head_src = 'package lib\nimport out "fmt"\n'
+                if suffix == "_test.go":
+                    base_src += 'import "testing"\n'
+                    head_src += 'import "testing"\n'
+                base_src += f"{init_decl}\nfunc Helper() string {{ return fmt.Sprint(1) }}\n"
+                head_src += f"{init_decl}\nfunc Helper() string {{ return out.Sprint(1) }}\n"
+                many_tests = "\n".join(
+                    f"func TestA{i:02d}(t *testing.T) {{}}" for i in range(25)
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nvar ready bool\n",
+                    "internal/lib/lib_test.go": (
+                        'package lib\nimport "testing"\n'
+                        f"{many_tests}\n"
+                        "func TestZ(t *testing.T) { _ = Helper() }\n"
+                    ),
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "rename helper import alias")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestZ", expected_reason)])
+                self.assertEqual(selected["truncated"], [])
+
+        # Swapping two aliases used by init() must still trigger init_impact even
+        # when the set of imported paths in the file is unchanged.
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            files = {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/a/lib.go": "package a\nfunc Setup() {}\n",
+                "internal/b/lib.go": "package b\nfunc Setup() {}\n",
+                "internal/lib/init.go": (
+                    'package lib\n'
+                    'import (\n\tfirst "example.test/fixture/internal/a"\n\tsecond "example.test/fixture/internal/b"\n)\n'
+                    'func init() { first.Setup() }\nfunc Other() { second.Setup() }\n'
+                ),
+                "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+            }
+            git = self._init_repo(root, files)
+            (root / "internal/lib/init.go").write_text(
+                'package lib\n'
+                'import (\n\tsecond "example.test/fixture/internal/a"\n\tfirst "example.test/fixture/internal/b"\n)\n'
+                'func init() { first.Setup() }\nfunc Other() { second.Setup() }\n'
+            )
+            git("add", ".")
+            git("commit", "-m", "swap aliases")
+            selected = json.loads(self._select(root).stdout)
+            self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", "init_impact")])
+
     def test_testmain_and_init_changes_select_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
