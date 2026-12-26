@@ -135,6 +135,7 @@ type Server struct {
 	// did not drain. Their handlers may have lost receipts, so the run must
 	// not be sealed as complete even if the final shutdown drains cleanly.
 	agentDrainIncomplete atomic.Bool
+	listeners            listenerInventory
 
 	runtimeMode        config.RuntimeMode
 	hasMCPListen       bool

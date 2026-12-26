@@ -107,19 +107,9 @@ func (l *Logger) WithCorrelation(id CorrelationID) *Logger {
 	if l == nil || id.IsZero() {
 		return l
 	}
-	// Build the child field by field, as With does. Copying *l would read
-	// fileHandle, which Close writes, so a request-scoped sub-logger created
-	// during shutdown would race the parent's Close. The child never owns
-	// the file sink.
-	return &Logger{
-		zl:                 l.zl,
-		includeAllowed:     l.includeAllowed,
-		includeBlocked:     l.includeBlocked,
-		explainFile:        l.explainFile,
-		emitter:            l.emitter,
-		identifierRedactor: l.identifierRedactor,
-		correlation:        id,
-	}
+	child := l.subLogger()
+	child.correlation = id
+	return child
 }
 
 // correlationField adds the correlation tag to the emitted fields only. The

@@ -25,7 +25,7 @@ import (
 // keeps the CLI snappy when the server is unreachable.
 const (
 	defaultClientTimeout   = 10 * time.Second
-	maxClientResponseBytes = 1 << 20
+	maxClientResponseBytes = proxy.MaxAdminResponseBytes
 )
 
 // httpClientInterface is the subset of *http.Client the session client

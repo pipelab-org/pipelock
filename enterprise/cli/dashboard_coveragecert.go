@@ -378,9 +378,24 @@ func sessionBelongsToAgent(sessionID string, receipts []receipt.Receipt, agent s
 		}
 	}
 	if hasDeclaredAgent && hasOtherActor {
+		if otherActor == coverageCertControlActor && onlyControlRecordsDiffer(receipts, agent) {
+			return false, fmt.Errorf("session %q contains mixed actors: %q and %q. Only session-control records carry the other label. Certificate generation includes those records and cannot certify this session for %q", sessionID, agent, otherActor, agent)
+		}
 		return false, fmt.Errorf("session %q contains mixed actors: %q and %q", sessionID, agent, otherActor)
 	}
 	return hasDeclaredAgent, nil
+}
+
+// Explain an existing refusal. The input has not yet been verified, so this
+// describes the recorded fields only and never makes a session eligible.
+func onlyControlRecordsDiffer(receipts []receipt.Receipt, agent string) bool {
+	for _, r := range receipts {
+		actor := strings.TrimSpace(r.ActionRecord.Actor)
+		if actor != agent && (actor != coverageCertControlActor || r.ActionRecord.SessionControl == nil) {
+			return false
+		}
+	}
+	return true
 }
 
 type coverageCertVerifyOptions struct {

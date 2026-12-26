@@ -124,7 +124,9 @@ func (s *Server) initReloadIdentity() {
 func (s *Server) ReloadStatus() proxy.ReloadOutcome {
 	s.reloadMu.Lock()
 	defer s.reloadMu.Unlock()
-	return s.reloadSnapshotLocked()
+	out := s.reloadSnapshotLocked()
+	out.Runtime = s.runtimeStatus()
+	return out
 }
 
 func (s *Server) reloadSnapshotLocked() proxy.ReloadOutcome {
@@ -187,6 +189,9 @@ func (s *Server) finishReloadLocked(attempt *reloadAttempt, err error) {
 	out.CandidateSourceHash = attempt.sourceHash
 	live := s.liveConfig()
 	changed := live != attempt.before
+	if changed && s.startupNotifiedAlready() {
+		defer func() { s.warnUnavailableRoutesLocked(s.runtimeStatus()) }()
+	}
 	runtimeChanged := false
 	if changed {
 		// Compare the exported runtime fields, including settings intentionally
@@ -280,6 +285,9 @@ func safeReloadReason(err error) string {
 func (s *Server) reloadSystemdStatusLocked() string {
 	out := s.reloadOutcome
 	status := fmt.Sprintf("config %s instance=%s generation=%d policy=%s pending_restart=%t", out.Verdict, out.InstanceID, out.Generation, out.CanonicalPolicyHash, out.PendingRestart)
+	if runtime := s.runtimeStatus(); runtime != nil {
+		status += fmt.Sprintf(" unavailable_listeners=%d unavailable_profiles=%d", unavailableListeners(runtime), len(runtime.UnavailableProfiles))
+	}
 	if out.Reason != "" {
 		status += ": " + out.Reason
 	}

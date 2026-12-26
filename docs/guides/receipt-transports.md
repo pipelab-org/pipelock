@@ -102,7 +102,8 @@ Every receipt contains these fields:
 | `pattern` | Reason string | What was matched |
 | `request_id` | Proxy-minted `req-` UUIDv7 or caller value | Request correlation; only a process-proven generated ID is excluded from receipt content scanning |
 | `redaction` | Request redaction summary | Present only when request-side redaction replaced one or more values; includes `profile`, `provider`, `parser`, `total_redactions`, and `by_class` |
-| `agent` | Agent identity | Which agent made the request |
+| `actor` | Recorded actor label | V1 does not record how Pipelock selected the policy or whether it authenticated the caller. |
+| `principal` | Emitter configuration | The principal Pipelock recorded for the action. |
 | `chain_prev_hash` | SHA-256 of previous receipt | Hash chain linkage |
 | `chain_seq` | Monotonic counter | Position in chain |
 | `policy_hash` | Config hash | Which config version was active |

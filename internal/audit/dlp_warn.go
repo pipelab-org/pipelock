@@ -49,7 +49,7 @@ func (l *Logger) logQueryEntropyAllowance(ctx LogContext, destination string, ev
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg(message)
 	if l.emitter != nil {
 		l.emitEvent(string(event), e.fields)
@@ -68,7 +68,7 @@ func (l *Logger) LogDLPIssuerJoinedViewAllow(ctx LogContext, destination string)
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg("joined query DLP views skipped for exact issued URL")
 	if l.emitter != nil {
 		l.emitEvent(string(EventDLPIssuerJoinedViewAllow), e.fields)
@@ -88,7 +88,7 @@ func (l *Logger) LogDLPIssuerNumericCardJoinAllow(ctx LogContext, destination st
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg("joined query Credit Card Number match relieved for server-issued numeric IDs")
 	if l.emitter != nil {
 		l.emitEvent(string(EventDLPIssuerNumericCardJoinAllow), e.fields)
@@ -138,7 +138,7 @@ func (l *Logger) logDLPAllowanceWithCookie(ctx LogContext, event EventType, patt
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg(message)
 
 	if l.emitter != nil {
@@ -172,7 +172,7 @@ func (l *Logger) logDLPInformational(ctx LogContext, patternName, severity, surf
 		optStr("client_ip", ctx.ClientIP()).
 		optStr("request_id", ctx.RequestID()).
 		correlationField(ctx.Correlation()).
-		agentField(ctx.Agent(), ctx.AgentAuth())
+		agentContext(l, ctx)
 	e.msg("DLP informational match")
 
 	if l.emitter != nil {

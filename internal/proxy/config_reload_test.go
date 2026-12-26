@@ -4,6 +4,8 @@
 package proxy
 
 import (
+	"bytes"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -126,5 +128,91 @@ func TestConfigControlDuringUncertainActivation(t *testing.T) {
 				t.Fatal("config control cleared uncertainty")
 			}
 		})
+	}
+}
+
+func TestConfigControlResponseLimit(t *testing.T) {
+	encode := func(t *testing.T, out ReloadOutcome) []byte {
+		t.Helper()
+		var buf bytes.Buffer
+		if err := json.NewEncoder(&buf).Encode(out); err != nil {
+			t.Fatal(err)
+		}
+		return buf.Bytes()
+	}
+	transaction := func(reason string) ReloadOutcome {
+		return ReloadOutcome{
+			InstanceID: "daemon", Generation: 3, Trigger: "api", Verdict: ReloadUncertain, Reason: reason,
+			PendingRestart: true, RestartRequiredFields: []string{"metrics_listen"}, WatcherState: "watching",
+		}
+	}
+	observed := func(reason string) *RuntimeStatus {
+		return &RuntimeStatus{
+			Mode: config.ModeBalanced, Listeners: []ListenerStatus{{Listen: "127.0.0.1:8000", State: "bound"}},
+			UnavailableProfiles: []UnavailableProfile{{Profile: "reader", Reason: reason}},
+		}
+	}
+	withRuntime := transaction("needs attention")
+	withRuntime.Runtime = observed("")
+	room := MaxAdminResponseBytes - len(encode(t, withRuntime))
+
+	for _, tc := range []struct {
+		name            string
+		reason, padding string
+		runtime         bool
+		size            int // encoded size of the complete report, when exact
+		keepsRuntime    bool
+	}{
+		{"ordinary", "needs attention", "license_unavailable", true, 0, true},
+		{"exact fit", "needs attention", strings.Repeat("x", room), true, MaxAdminResponseBytes, true},
+		{"newline over", "needs attention", strings.Repeat("x", room+1), true, MaxAdminResponseBytes + 1, false},
+		{"escaping over", "needs attention", strings.Repeat("<", room/6+1), true, 0, false},
+		{"no runtime", "needs attention", "", false, 0, false},
+		{"oversized transaction", strings.Repeat("r", MaxAdminResponseBytes), "license_unavailable", true, 0, false},
+		{"oversized transaction without runtime", strings.Repeat("r", MaxAdminResponseBytes), "", false, 0, false},
+	} {
+		for _, method := range []string{http.MethodGet, http.MethodPost} {
+			t.Run(tc.name+" "+method, func(t *testing.T) {
+				source := transaction(tc.reason)
+				bare := encode(t, source)
+				if tc.runtime {
+					source.Runtime = observed(tc.padding)
+				}
+				complete := encode(t, source)
+				if tc.size != 0 && len(complete) != tc.size {
+					t.Fatalf("fixture is %d bytes, want %d", len(complete), tc.size)
+				}
+				want := bare
+				if tc.keepsRuntime {
+					want = complete
+				}
+				calls := 0
+				operation := func() ReloadOutcome { calls++; return source }
+				h := newTestSessionAPIHandler(t, nil)
+				handle := h.HandleConfigReload
+				if method == http.MethodGet {
+					h.SetConfigControl(operation, nil)
+					handle = h.HandleConfigStatus
+				} else {
+					h.SetConfigControl(nil, operation)
+				}
+				req := httptest.NewRequestWithContext(t.Context(), method, "/api/v1/config/control", nil)
+				req.Header.Set("Authorization", "Bearer "+testSessionAPIToken)
+				w := httptest.NewRecorder()
+				handle(w, req)
+				if w.Code != http.StatusOK || w.Header().Get("Content-Type") != "application/json" || w.Header().Get("Cache-Control") != "no-store" {
+					t.Fatalf("status=%d headers=%v", w.Code, w.Header())
+				}
+				if !bytes.Equal(w.Body.Bytes(), want) {
+					t.Errorf("response is %d bytes, want %d (runtime kept=%t)", w.Body.Len(), len(want), tc.keepsRuntime)
+				}
+				if calls != 1 {
+					t.Errorf("operation ran %d times", calls)
+				}
+				if !bytes.Equal(encode(t, source), complete) {
+					t.Error("publishing changed the source snapshot")
+				}
+			})
+		}
 	}
 }

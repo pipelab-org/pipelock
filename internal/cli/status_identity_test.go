@@ -44,14 +44,52 @@ func TestStatusCmdLiveIdentity(t *testing.T) {
 				if report.Identity == nil || report.Identity.ActorAuth != envelope.ActorAuthSelfDeclared || report.Identity.TrustedForIdentity {
 					t.Fatalf("wrong live result: %+v", report.Identity)
 				}
+				if report.Identity.SelectionMethod != edition.Unreported || report.Identity.PolicyBinding != edition.Unreported || report.Identity.CallerAuthentication != edition.Unreported {
+					t.Fatal("inferred attribution from an older response")
+				}
 			} else {
-				for _, want := range []string{"Identity (loaded runtime; this request)", "grade=self-declared", "trusted=false", "Local configured state"} {
+				for _, want := range []string{"Identity (loaded runtime; this request)", "grade=self-declared", "envelope_trusted=false", "Local configured state", "selection_method=unreported", "policy_binding=unreported", "caller_authentication=unreported"} {
 					if !strings.Contains(out, want) {
 						t.Fatalf("output missing %s", want)
 					}
 				}
 			}
 			if strings.Contains(out, "test-caller") {
+				t.Fatal("caller name echoed")
+			}
+		})
+	}
+}
+
+func TestStatusCmdIdentityDistinguishesPolicyAndCaller(t *testing.T) {
+	for _, tc := range []struct {
+		grade          envelope.ActorAuth
+		method, policy string
+	}{
+		{envelope.ActorAuthBound, edition.SelectionListener, edition.PolicyNamedProfile},
+		{envelope.ActorAuthBound, edition.SelectionSourceIP, edition.PolicyNamedProfile},
+		{envelope.ActorAuthMatched, edition.SelectionHeader, edition.PolicyFallback},
+	} {
+		t.Run(tc.method, func(t *testing.T) {
+			id := proxyhealth.Identity{
+				RuntimeSource: "loaded-runtime", Available: true, ActorAuth: tc.grade,
+				TrustedForIdentity: tc.grade.TrustedForIdentity(), SelectionMethod: tc.method,
+				PolicyBinding: tc.policy, CallerAuthentication: edition.CallerUnverified,
+			}
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				_ = json.NewEncoder(w).Encode(map[string]any{"status": "healthy", "identity": id})
+			}))
+			defer srv.Close()
+			out, err := runStatusCmd(t, "--identity-url", srv.URL, "--identity-agent", "fixture-reader")
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{"grade=" + string(tc.grade), "selection_method=" + tc.method, "policy_binding=" + tc.policy, "caller_authentication=unverified"} {
+				if !strings.Contains(out, want) {
+					t.Errorf("missing %q in %s", want, out)
+				}
+			}
+			if strings.Contains(out, "fixture-reader") {
 				t.Fatal("caller name echoed")
 			}
 		})

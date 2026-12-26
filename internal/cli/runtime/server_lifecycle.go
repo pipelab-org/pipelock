@@ -580,6 +580,8 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		}
 		return err
 	}
+	shared := s.listeners.track(fetchLn, "", cfg.FetchProxy.Listen)
+	fetchLn = shared
 	defer func() { _ = fetchLn.Close() }()
 	boundFetchAddr := fetchLn.Addr().String()
 	fetchLn = s.proxy.RegisterEgressProxyListener(fetchLn)
@@ -656,9 +658,6 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		} else {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "  Capture: %s (until interrupted)\n", s.opts.CaptureOutput)
 		}
-	}
-	for addr, name := range s.proxy.Ports() {
-		_, _ = fmt.Fprintf(s.opts.Stderr, "  Agent:  %s -> http://%s\n", name, addr)
 	}
 	emitApprovalReachabilityNotices(s.opts.Stderr, "  Approvals: ", cfg, s.approvalReachabilityContext(cfg))
 
@@ -1320,16 +1319,13 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			rpLn.Addr().String(), RedactEndpoint(cfg.ReverseProxy.Upstream))
 	}
 
-	// Per-agent listener servers. Each listener injects the agent profile
-	// via context so identity is port-based, not header-based
-	// (spoof-proof). Ports() returns addr->profile mapping from the
-	// edition (empty in OSS mode).
+	// Per-agent listeners select the operator's profile. Multiple callers
+	// can reach the same socket. Ports() is empty in Community builds.
 	agentPorts := s.proxy.Ports()
 	agentListenerCount := len(agentPorts)
 	var agentListenerErrs chan error
 	type boundAgentListener struct {
 		name string
-		addr string
 		ln   net.Listener
 		srv  *http.Server
 	}
@@ -1359,15 +1355,20 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 				}
 				return err
 			}
-			ln = s.proxy.RegisterEgressProxyListener(ln)
+			observed := s.listeners.track(ln, name, addr)
+			ln = s.proxy.RegisterEgressProxyListener(observed)
 			srv := newHTTPServer(AgentHandler(name, handler))
+			srv.BaseContext = func(net.Listener) context.Context { return observed.activity.WithContext(context.Background()) }
 			srv.WriteTimeout = agentWriteTimeout
 			// Register with proxy so its shutdown goroutine gracefully
 			// stops agent servers alongside the main server.
 			s.proxy.RegisterAgentServer(srv)
-			boundAgentListeners = append(boundAgentListeners, boundAgentListener{name: name, addr: addr, ln: ln, srv: srv})
+			boundAgentListeners = append(boundAgentListeners, boundAgentListener{name: name, ln: ln, srv: srv})
 		}
 	}
+	s.reloadMu.Lock()
+	s.warnUnavailableRoutesLocked(s.runtimeStatus())
+	s.reloadMu.Unlock()
 	// Activate WebSocket egress evidence before any WebSocket-capable listener
 	// (agent or main) begins serving, so early handshakes cannot precede the
 	// run's opening timestamp.
@@ -1391,7 +1392,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 			}
 			agentListenerErrs <- srvErr
 		}(agentLn.srv, agentLn.ln)
-		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent %q listening on %s\n", agentLn.name, agentLn.addr)
+		_, _ = fmt.Fprintf(s.opts.Stderr, "pipelock: agent %q bound to %s\n", agentLn.name, agentLn.ln.Addr())
 	}
 
 	// License expiry applies to all paid resolutions, including CIDR profiles
@@ -1445,7 +1446,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 	s.reloadMu.Lock()
 	s.notifyReloadStatusLocked()
 	s.reloadMu.Unlock()
-	if err := s.proxy.StartWithListener(ctx, fetchLn); err != nil {
+	if err := s.proxy.StartWithListener(shared.activity.WithContext(ctx), fetchLn); err != nil {
 		// Shutdown may exhaust its grace period with handlers still active.
 		// Leave that run unsealed, even if a later shutdown retry drains it.
 		proxyDrainIncomplete = errors.Is(err, proxy.ErrShutdownIncomplete)
@@ -1675,7 +1676,8 @@ func (s *Server) startEvidenceMonitors(ctx context.Context, wg *sync.WaitGroup, 
 // license expiry, CRL fail-closed and license-revoking reloads. A drain that
 // does not finish is remembered so Start leaves the run unsealed, the same as
 // an agent drain failure during shutdown itself.
-func (s *Server) shutdownAgentServers() {
+func (s *Server) shutdownAgentServers(reason string) {
+	s.listeners.beginDrain(reason)
 	if err := s.proxy.ShutdownAgentServers(); err != nil {
 		s.agentDrainIncomplete.Store(true)
 		if s.opts.Stderr != nil {

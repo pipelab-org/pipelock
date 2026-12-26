@@ -6,6 +6,7 @@ package coveragecert
 import (
 	"encoding/hex"
 	"math"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -153,6 +154,9 @@ func TestReleaseAssuranceVerifyEscapesBackslashesAndSupplementaryRunes(t *testin
 	lines := strings.Join(result.Lines, "\n")
 	if !strings.Contains(lines, `Agent: agent\\\U0001f680`) {
 		t.Fatalf("verify lines = %q, want escaped backslash and supplementary rune", lines)
+	}
+	if !slices.Contains(result.Lines, "Coverage groups sessions by recorded label. The certificate does not establish caller authentication or how policy was selected.") {
+		t.Fatalf("missing identity caveat: %q", lines)
 	}
 }
 

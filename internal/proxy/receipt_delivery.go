@@ -22,6 +22,8 @@ import (
 type v3DeliveryWriter struct {
 	http.ResponseWriter
 	admissionID string
+	// activity is nil on surfaces without a listener decision.
+	activity *handlerDecision
 
 	proxy    *Proxy
 	cfg      *config.Config
@@ -60,6 +62,7 @@ func (w *v3DeliveryWriter) admit(opts receipt.EmitOpts) (*proxyEffectToken, erro
 }
 
 func (w *v3DeliveryWriter) deny(err error) {
+	w.activity.refuseDelivery(w.request.Context(), err)
 	w.denied = err
 	clear(w.Header())
 	if w.options.Transport == TransportReverse {
