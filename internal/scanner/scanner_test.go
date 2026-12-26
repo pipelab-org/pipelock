@@ -164,10 +164,10 @@ func TestScan_BlocksDLPPatterns(t *testing.T) {
 		// Uncompressed (5-prefix, 51 chars) and compressed (K-prefix, 52 chars).
 		{"https://example.com/api?key=" + "5HueCGU8rMjx" + "EXxiPuD5BDku4MkFqe" + "Zyd4dZ1jvhTVqvbTLvyTJ", "Bitcoin WIF Private Key"},
 		{"https://example.com/api?key=" + "KwdMAjGmer" + "Yanjeui5SHS7Jkmp" + "ZvVipYvB2LJGU1ZxJwYvP98617", "Bitcoin WIF Private Key"},
-		{"https://example.com/api?key=xprv" + strings.Repeat("A", 107), "Extended Private Key"},
-		{"https://example.com/api?key=yprv" + strings.Repeat("B", 107), "Extended Private Key"},
-		{"https://example.com/api?key=zprv" + strings.Repeat("C", 107), "Extended Private Key"},
-		{"https://example.com/api?key=tprv" + strings.Repeat("D", 107), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x0488ADE4, 0x00, 0x11), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x049D7878, 0x00, 0x22), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x04B2430C, 0x00, 0x33), "Extended Private Key"},
+		{"https://example.com/api?key=" + syntheticBIP32ExtendedKey(0x04358394, 0x00, 0x44), "Extended Private Key"},
 		{"https://example.com/api?key=0x" + strings.Repeat("ab", 32), "Ethereum Private Key"},
 	}
 

@@ -6,6 +6,7 @@ package scanner
 import (
 	"crypto/sha256"
 	"encoding/binary"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
@@ -27,6 +28,7 @@ var DLPValidators = map[string]func(string) bool{
 	config.ValidatorMod97: validateMod97,
 	config.ValidatorABA:   validateABA,
 	config.ValidatorWIF:   validateWIF,
+	config.ValidatorXprv:  validateXprv,
 	config.ValidatorDEA:   validateDEA,
 	config.ValidatorNPI:   validateNPI,
 }
@@ -330,6 +332,118 @@ func validateWIF(s string) bool {
 	return len(payload) == 32 || (len(payload) == 33 && payload[32] == 0x01)
 }
 
+// xprvLen is the fixed Base58Check length for BIP-32/49/84 and SLIP-132
+// 78-byte extended private keys (4-byte version + 74-byte body + 4-byte checksum).
+const xprvLen = 111
+
+func isXprvPrefix(s string) bool {
+	if len(s) < 4 {
+		return false
+	}
+	if (s[1] != 'p' && s[1] != 'P') || (s[2] != 'r' && s[2] != 'R') || (s[3] != 'v' && s[3] != 'V') {
+		return false
+	}
+	switch s[0] {
+	case 'x', 'X', 'y', 'Y', 'z', 'Z', 't', 'T':
+		return true
+	default:
+		return false
+	}
+}
+
+// validateCanonicalXprvPrefix decodes a canonical 111-character extended
+// private key (firstByte + "prv" + body107) without heap allocations, checking
+// the 4-byte BIP-32/49/84 or mainnet SLIP-132 version prefix and 0x00 private
+// key marker byte before computing the SHA-256d checksum.
+func validateCanonicalXprvPrefix(firstByte byte, body107 string) bool {
+	if len(body107) != xprvLen-4 {
+		return false
+	}
+	// 58^111 < 2^651 < 2^672, so 21 32-bit limbs (84 bytes) hold any 111-digit Base58 value.
+	const low32Mask uint64 = 0xffffffff
+	var limbs [21]uint32
+	prefix := [4]byte{firstByte, 'p', 'r', 'v'}
+	for i := range 4 {
+		digit := base58Digit[prefix[i]]
+		if digit < 0 {
+			return false
+		}
+		carry := uint64(digit)
+		for j := len(limbs) - 1; j >= 0; j-- {
+			x := uint64(limbs[j])*58 + carry
+			limbs[j] = uint32(x & low32Mask)
+			carry = x >> 32
+		}
+	}
+	for i := range len(body107) {
+		digit := base58Digit[body107[i]]
+		if digit < 0 {
+			return false
+		}
+		carry := uint64(digit)
+		for j := len(limbs) - 1; j >= 0; j-- {
+			x := uint64(limbs[j])*58 + carry
+			limbs[j] = uint32(x & low32Mask)
+			carry = x >> 32
+		}
+	}
+	var buf [84]byte
+	for j, limb := range limbs {
+		binary.BigEndian.PutUint32(buf[4*j:], limb)
+	}
+	// Valid 82-byte Base58Check encodings for the supported version prefixes
+	// have no leading zero bytes, so the payload + checksum occupy buf[2:84].
+	if buf[0] != 0 || buf[1] != 0 {
+		return false
+	}
+	body, checksum := buf[2:80], buf[80:84]
+	version := binary.BigEndian.Uint32(body[0:4])
+	switch version {
+	case 0x0488ADE4, // BIP-32 mainnet xprv
+		0x049D7878, // BIP-49 mainnet yprv
+		0x04B2430C, // BIP-84 mainnet zprv
+		0x04358394, // BIP-32 testnet tprv
+		0x0295B005, // SLIP-132 mainnet Yprv
+		0x02AA7A99: // SLIP-132 mainnet Zprv
+	default:
+		return false
+	}
+	// BIP-32 serialization places 0x00 before the 32-byte private key scalar
+	// (body[45]). Public keys use 0x02 or 0x03. Reject before hashing.
+	if body[45] != 0x00 {
+		return false
+	}
+	h1 := sha256.Sum256(body)
+	h2 := sha256.Sum256(h1[:])
+	return h2[0] == checksum[0] && h2[1] == checksum[1] && h2[2] == checksum[2] && h2[3] == checksum[3]
+}
+
+// validateXprv validates BIP-32/49/84 and mainnet SLIP-132 Base58Check extended
+// private keys (xprv, yprv, zprv, tprv, Yprv, Zprv). The 4-character prefix
+// accepts case variations (restored before Base58Check verification) while the
+// 107-character Base58 body stays case-sensitive. Each valid key decodes to a
+// 78-byte body plus 4-byte SHA-256d checksum, carries a recognized 4-byte
+// private-key version prefix, and sets body[45] == 0x00 before the 32-byte
+// private key scalar. Invalid checksums have a 1-in-2^32 chance of passing.
+func validateXprv(s string) bool {
+	if len(s) != xprvLen || !isXprvPrefix(s) {
+		return false
+	}
+	body107 := s[4:]
+	switch s[0] {
+	case 'x', 'X':
+		return validateCanonicalXprvPrefix('x', body107)
+	case 't', 'T':
+		return validateCanonicalXprvPrefix('t', body107)
+	case 'y', 'Y':
+		return validateCanonicalXprvPrefix('y', body107) || validateCanonicalXprvPrefix('Y', body107)
+	case 'z', 'Z':
+		return validateCanonicalXprvPrefix('z', body107) || validateCanonicalXprvPrefix('Z', body107)
+	default:
+		return false
+	}
+}
+
 // Mainnet WIF widths: https://en.bitcoin.it/wiki/Wallet_import_format
 const (
 	wifUncompressedLen = 51
@@ -431,6 +545,25 @@ func RetriesWIFOverlaps(p config.DLPPattern) bool {
 	return p.Validator == config.ValidatorWIF && p.Regex == config.BitcoinWIFRegex
 }
 
+// RetriesXprvOverlaps binds exact-width overlapping search to the canonical
+// BIP-32/49/84/SLIP-132 extended private key grammar, including an explicit (?i) prefix.
+func RetriesXprvOverlaps(p config.DLPPattern) bool {
+	return p.Validator == config.ValidatorXprv && strings.TrimPrefix(p.Regex, "(?i)") == config.ExtendedPrivateKeyRegex
+}
+
+var xprvValidatorPtr = reflect.ValueOf(validateXprv).Pointer()
+
+func isCanonicalXprvPattern(re *regexp.Regexp, validate func(string) bool) bool {
+	if re == nil || validate == nil {
+		return false
+	}
+	if reflect.ValueOf(validate).Pointer() != xprvValidatorPtr {
+		return false
+	}
+	expr := re.String()
+	return expr == config.ExtendedPrivateKeyRegex || expr == "(?i)"+config.ExtendedPrivateKeyRegex
+}
+
 // ValidatedPatternMatches shares checksum candidate enumeration with local
 // diff and project scanners. Failed WIF hits cannot consume a valid neighbor.
 func ValidatedPatternMatches(text string, re *regexp.Regexp, validate func(string) bool, cardPrefixRetry, wifOverlapRetry bool) bool {
@@ -449,7 +582,14 @@ func ContextualPatternMatches(text string, re *regexp.Regexp, validate func(stri
 				(keywords == nil || keywords.Matches(text, c.Start, c.End))
 		})
 	}
-	p := compiledPattern{re: re, validate: validate, cardPrefixRetry: cardPrefixRetry, wifOverlapRetry: wifOverlapRetry, keywords: keywords}
+	p := compiledPattern{
+		re:               re,
+		validate:         validate,
+		cardPrefixRetry:  cardPrefixRetry,
+		wifOverlapRetry:  wifOverlapRetry,
+		xprvOverlapRetry: isCanonicalXprvPattern(re, validate),
+		keywords:         keywords,
+	}
 	if keywords != nil {
 		normalized := normalize.ForDLP(text)
 		_, _, matched := p.matchSpanWithDecodes(normalized, text, nil)

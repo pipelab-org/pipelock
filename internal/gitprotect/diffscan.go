@@ -290,8 +290,9 @@ type CompiledDLPPattern struct {
 	validate func(string) bool // post-match checksum (Luhn, mod-97, etc.), nil = regex-only
 	// cardPrefixRetry gives the canonical card rule the scanner's accepted-span
 	// policy, so scan-diff and runtime scanning agree on card endpoints.
-	cardPrefixRetry bool
-	wifOverlapRetry bool
+	cardPrefixRetry  bool
+	wifOverlapRetry  bool
+	xprvOverlapRetry bool
 }
 
 var gitProtectClassByPatternName = map[string]redact.Class{
@@ -339,6 +340,7 @@ func CompileDLPPatterns(patterns []config.DLPPattern) []CompiledDLPPattern {
 			cp.validate = scanner.DLPValidators[p.Validator]
 			cp.cardPrefixRetry = scanner.RetriesCardPrefixes(p)
 			cp.wifOverlapRetry = scanner.RetriesWIFOverlaps(p)
+			cp.xprvOverlapRetry = scanner.RetriesXprvOverlaps(p)
 		}
 		compiled = append(compiled, cp)
 	}
@@ -504,6 +506,11 @@ func scanAddedLines(addedLines map[string][]addedLine, patterns []CompiledDLPPat
 								spans = append(spans, redact.Match{Start: c.Start, End: c.End})
 							}
 							return false
+						})
+					}
+					if cp.xprvOverlapRetry {
+						scanner.VisitValidatedXprvSpans(al.content, func(start, end int) {
+							spans = append(spans, redact.Match{Start: start, End: end})
 						})
 					}
 					// Spans are found on the original line, so redaction
