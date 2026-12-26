@@ -290,7 +290,7 @@ Strict limits requests to allowlisted destinations; data can still leave through
 |---|---|---|---|---|
 | Secret exfiltration prevention | Destination limits and content checks; coverage varies | Partial (proxy mode) | Partial (domain-level) | Yes |
 | DLP + entropy analysis | Yes | No | No | Partial |
-| Prompt-injection phrase matching | Optional | Yes | No | No |
+| Prompt injection detection | Not in general; optional phrase rules match known wording | Yes | No | No |
 | MCP scanning (bidirectional + tool drift) | Yes | Yes | No | No |
 | WebSocket proxy (frame scanning) | Yes | No | No | No |
 | MCP HTTP transport (Streamable HTTP) | Yes | No | No | No |
