@@ -1,6 +1,6 @@
 # Using Pipelock with Pi
 
-Pi reads its global `httpProxy` setting from `~/.pi/agent/settings.json` and sets `HTTP_PROXY` and `HTTPS_PROXY`. Pipelock uses a dedicated named listener, so traffic through that listener receives the `pi` agent profile without relying on a header or a shared default identity. See Pi's [proxy setting documentation](https://github.com/earendil-works/pi/blob/v0.85.1/packages/coding-agent/docs/settings.md).
+Pi reads its global `httpProxy` setting from `~/.pi/agent/settings.json` and sets `HTTP_PROXY` and `HTTPS_PROXY`. When Pipelock opens the named listener below, it applies the `pi` profile to requests arriving there. Other clients can use the same port. The profile alone cannot identify Pi as the caller. See Pi's [proxy setting documentation](https://github.com/earendil-works/pi/blob/v0.85.1/packages/coding-agent/docs/settings.md).
 
 Pi's default provider is Google Gemini. Set `GEMINI_API_KEY`, or store the key under `google` in Pi's auth file. `pipelock pi install` only writes `httpProxy`. It does not log Pi into Gemini.
 
@@ -28,7 +28,13 @@ Start or restart Pipelock with that configuration. Listener changes require a re
 
 ## Install
 
-Preview the settings change first. The proxy URL must match the listener in the named profile.
+Preview the settings change first. Use the exact host and port from the named profile. Install refuses an address claimed by another profile listener, including a duplicate in the same profile, an equivalent IP spelling or a wildcard on the same port.
+
+It also checks the shared proxy, metrics, kill switch API, scan API and enabled reverse proxy addresses. For unexpired grants, install refuses the host destination of a [loopback service](../configuration.md#declared-loopback-services-containment) even if the service has yet to start. For [published services](../configuration.md#published-services-containment), it checks only the optional host TCP address (`host_listen`). A Unix socket or a port inside the namespace does not reserve a host TCP address.
+
+This offline check compares numeric ports. It cannot resolve hostnames or service names or see addresses supplied through `pipelock run` flags.
+
+If Pi already uses this address, move the conflicting listener or remove the duplicate entry. To switch Pi to a different address after a completed install, run `pipelock pi remove` before installing the new setting.
 
 ```bash
 pipelock pi install --config "$PWD/pipelock.yaml" --profile pi \
@@ -39,6 +45,16 @@ pipelock pi install --config "$PWD/pipelock.yaml" --profile pi \
 ```
 
 Restart Pi after the install. The command updates only the global `httpProxy` member and retains Pi's other settings. It uses `PI_CODING_AGENT_DIR` when set, so an overridden Pi configuration directory receives the change.
+
+Install and remove write their reports last. If the command says it completed but could not write its report, check the settings before retrying. The output error does not undo the change.
+
+If you launch Pi with [`pipelock exec`](../cli/exec.md), pass the same address to `--proxy-url`. The launcher sets proxy environment variables. If those name the shared listener, a request can reach it even with a different `httpProxy` saved.
+
+```bash
+pipelock exec --config "$PWD/pipelock.yaml" --proxy-url http://127.0.0.1:18991 -- pi
+```
+
+Check the [live listener activity](../cli/reload.md) before and after a request. A busy port can include traffic from other clients. To confirm a particular request, match it to a record in the proxy's audit log.
 
 ## Remove
 

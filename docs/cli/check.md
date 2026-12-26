@@ -2,6 +2,10 @@
 
 Validate a config file with `pipelock check --config pipelock.yaml`. Add `--url` to test a URL against that config's scanner. Add `--require-build-compatibility` to reject configuration that the selected binary can't enforce.
 
+An ordinary file check warns when a profile listener overlaps another profile listener, the shared proxy, metrics, the kill switch API, the scan API or an enabled reverse proxy. For unexpired grants it also checks the host destinations of [loopback services](../configuration.md#declared-loopback-services-containment) and the optional `host_listen` addresses of [published services](../configuration.md#published-services-containment). The comparison includes profiles set aside by the license check. It uses numeric ports without resolving hostnames or service names.
+
+An advisory alone leaves the exit status unchanged. Validation errors and failures to write the report return a nonzero status. If the admin API is configured, use [`pipelock reload --status`](reload.md) to see which proxy listeners actually opened.
+
 ## Validate for the local service
 
 On Linux with systemd, validate a candidate using the configuration environment of the local system `pipelock.service`:
