@@ -550,7 +550,7 @@ func (s *Server) Start(ctx context.Context) (startErr error) {
 		startReceiptHeartbeat(ctx, &lifecycleWG, cfg.FlightRecorder.HeartbeatIntervalDuration(), s.liveReceiptEmitter, s.opts.Stderr, cfg.FlightRecorder.RequireReceipts, setRequiredHeartbeatErr)
 	}
 	if s.recorder != nil {
-		startFlightRecorderRetention(ctx, &lifecycleWG, s.recorder, s.opts.Stderr, defaultFlightRecorderRetentionInterval, s.opts.expiry())
+		startFlightRecorderRetention(ctx, &lifecycleWG, s.recorder, s.opts.Stderr, defaultFlightRecorderRetentionInterval, s.opts.expireForTesting)
 	}
 	s.startEvidenceMonitors(ctx, &lifecycleWG, cfg)
 	s.startDashboardRuntimeSnapshot(ctx, &lifecycleWG, cfg)

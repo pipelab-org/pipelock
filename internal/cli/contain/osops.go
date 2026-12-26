@@ -164,8 +164,20 @@ type installEnv struct {
 	// failed. Rollback must not delete the config directory that holds the
 	// inventory a later attempt needs.
 	preserveContainmentRecords bool
-	evidenceACLInvPath         string // operator evidence-read ACL inventory
-	viewerAccountMarkerPath    string // records whether install created pipelock-viewer
+	// preserveSystemUnit is set when disabling pipelock.service fails during
+	// rollback, so actionRemoveSystemUnit keeps the unit file and its backup
+	// for a later retry.
+	preserveSystemUnit bool
+	// pendingServiceRestarted is set when stepEnableSystemUnit restarts the
+	// proxy from a pending install record without this attempt changing config
+	// or migrated files (for example a retry of an interrupted install or a
+	// binary/unit-only upgrade). Undo leaves config and CA files in place, so
+	// CA trust steps stay aligned with the running proxy.
+	pendingServiceRestarted bool
+	evidenceACLInvPath      string // operator evidence-read ACL inventory
+	previousBrowserCA       []byte // Pipelock CA this attempt replaced in the agent's browser store
+	browserCAReplaced       bool   // true only after replaceManagedBrowserCA added the new CA
+	viewerAccountMarkerPath string // records whether install created pipelock-viewer
 	// evidenceACLPreexisting records that the operator evidence ACL recorded
 	// in the inventory already covered this install's operator and dirs before
 	// the grant step ran, so rolling that step back must leave it in place.
@@ -249,7 +261,10 @@ type installEnv struct {
 	failedWriteRestores  map[string]bool // value says a prior file was backed up
 	serviceBinaryChanged bool
 	serviceConfigChanged bool
-	serviceUnitChanged   bool
+	// serviceFilesChanged covers files the config names, such as the CA. They
+	// are copied to fixed paths, so replacing one leaves the config identical.
+	serviceFilesChanged bool
+	serviceUnitChanged  bool
 	// systemdVersion is the running systemd major version read from
 	// `systemctl --version` before the unit is rendered. Zero means unknown,
 	// which renders the legacy simple unit because that shape loads everywhere.
@@ -527,10 +542,16 @@ func sha256HexOfFile(path string) (string, error) {
 //
 // If path doesn't exist, no .bak is created; the new file is written as-is.
 func backupAndWrite(env *installEnv, path string, contents []byte, mode os.FileMode) error {
+	_, err := backupAndWriteTracked(env, path, contents, mode)
+	return err
+}
+
+// backupAndWriteTracked reports whether the new file replaced a prior live file.
+func backupAndWriteTracked(env *installEnv, path string, contents []byte, mode os.FileMode) (bool, error) {
 	clean := filepath.Clean(path)
 	backedUp, err := backupCurrentToBak(env, clean)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if err := env.writeFile(clean, contents, mode); err != nil {
 		var restoreErr error
@@ -544,11 +565,11 @@ func backupAndWrite(env *installEnv, path string, contents []byte, mode os.FileM
 				env.failedWriteRestores = make(map[string]bool)
 			}
 			env.failedWriteRestores[clean] = backedUp
-			return errors.Join(fmt.Errorf("write %s: %w", clean, err), restoreErr)
+			return false, errors.Join(fmt.Errorf("write %s: %w", clean, err), restoreErr)
 		}
-		return fmt.Errorf("write %s: %w", clean, err)
+		return false, fmt.Errorf("write %s: %w", clean, err)
 	}
-	return nil
+	return backedUp, nil
 }
 
 // retryFailedWriteRestores finishes only cleanup that backupAndWrite tried and

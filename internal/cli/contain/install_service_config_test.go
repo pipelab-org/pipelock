@@ -43,9 +43,8 @@ func TestInstallServiceConfigOptionsAndOrdering(t *testing.T) {
 		t.Fatal("both validation phases did not run")
 	}
 	early, prospective := observed[0], observed[1]
-	// Independent contracts: config/containment.go defines the managed marker,
-	// TestRenderSystemUnit_StateHomeIsWritable owns writable state placement,
-	// and scripts/e2e/browser_repro/managed.py checks the exact managed argv.
+	// Independent contracts: config/containment.go defines the managed marker, and
+	// TestRenderSystemUnit_StateHomeIsWritable owns writable state placement.
 	wantEnvironment := []string{"PIPELOCK_CONTAINMENT_MANAGED=1", "XDG_STATE_HOME=" + filepath.Join(env.dataDir, "state")}
 	wantArgv := []string{env.pipelockTarget, "run", "--config", filepath.Join(env.configDir, "pipelock.yaml"), "--capture-output", filepath.Join(env.dataDir, "captures")}
 	if !slices.Equal(early.PlannedEnvironment, wantEnvironment) {
@@ -149,7 +148,7 @@ func TestInstallProspectiveRejectionRollsBackWithoutRestartingPriorService(t *te
 	}
 	// Explicitly establish a previously running service. The failing attempt
 	// must never reach any service start/stop/restart/enable operation.
-	runner.on(argvFor("systemctl", "is-active", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor("systemctl", "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 	runner.on(argvFor("systemctl", "is-enabled", "pipelock"), "enabled\n", 0, nil)
 	env.checkServiceConfig = func(_ context.Context, opts serviceenv.CheckOptions) error {
 		if !opts.AllowMissing {
@@ -360,6 +359,527 @@ func TestInstallDryRunUnavailableValidationBoundary(t *testing.T) {
 	}
 }
 
+func TestInstallRetriesValidationOnlyWhileUnitFilesAreStale(t *testing.T) {
+	reload := argvFor("systemctl", "daemon-reload")
+	other := errors.New("invalid config")
+	for _, tc := range []struct {
+		name        string
+		results     []error
+		reloadFails bool
+		want        error
+		wantChecks  int
+	}{
+		{name: "current", results: []error{nil}, wantChecks: 1},
+		{name: "changed once by something else", results: []error{serviceenv.ErrStaleDefinitions, nil}, wantChecks: 2},
+		{name: "never settles", results: []error{serviceenv.ErrStaleDefinitions, serviceenv.ErrStaleDefinitions, serviceenv.ErrStaleDefinitions}, want: serviceenv.ErrStaleDefinitions, wantChecks: 3},
+		{name: "real refusal", results: []error{other}, want: other, wantChecks: 1},
+		{name: "reload fails", reloadFails: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newPreflightInstallEnv(t)
+			seedManagedConfig(t, env)
+			if tc.reloadFails {
+				runner.on(reload, "", 1, nil)
+			}
+			checks := 0
+			env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error {
+				if last := runner.calls[len(runner.calls)-1]; argvFor(last.name, last.args...) != reload {
+					t.Fatal("check did not follow a reload")
+				}
+				checks++
+				return tc.results[checks-1]
+			}
+			_, err := stepPreflightPipelockConfig(installOpts{}).apply(t.Context(), env)
+			if (err != nil) != (tc.want != nil || tc.reloadFails) || tc.want != nil && !errors.Is(err, tc.want) || checks != tc.wantChecks {
+				t.Fatalf("err=%v checks=%d, want err=%v checks=%d", err, checks, tc.want, tc.wantChecks)
+			}
+		})
+	}
+}
+
+// The check runs as the proxy account, which can't read root's private copies.
+func TestInstallGivesMigratedFilesToProxyBeforeValidation(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca.pem"), "CA\n")
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
+	src := filepath.Join(home, "pipelock.yaml")
+	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
+	proxyUID, proxyGID, err := uidGidFor(env, env.proxyUserName)
+	if err != nil {
+		t.Fatal(err)
+	}
+	owner := map[string]int{}
+	env.lchown = func(path string, uid, gid int) error {
+		if gid != proxyGID {
+			t.Errorf("%s group = %d, want proxy group %d", path, gid, proxyGID)
+		}
+		owner[path] = uid
+		return nil
+	}
+	opts := installOpts{configSource: src}
+	if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	tlsDir := filepath.Join(env.configDir, "tls")
+	for path, want := range map[string]int{tlsDir: -1, filepath.Join(tlsDir, "ca.pem"): proxyUID, filepath.Join(tlsDir, "ca-key.pem"): proxyUID} {
+		if uid, ok := owner[path]; !ok || uid != want {
+			t.Errorf("%s owner change = %d (called=%v), want %d", path, uid, ok, want)
+		}
+	}
+
+	workingLookup, noProxy := env.lookupUser, errors.New("proxy lookup failed")
+	for _, tc := range []struct {
+		name string
+		fail func()
+		want string
+	}{
+		{"ownership change", func() { env.lchown = func(string, int, int) error { return errors.New("chown failed") } }, "chown failed"},
+		{"proxy account lookup", func() {
+			env.lookupUser = func(name string) (*user.User, error) {
+				if name == env.proxyUserName {
+					return nil, noProxy
+				}
+				return workingLookup(name)
+			}
+		}, "proxy lookup failed"},
+	} {
+		if err := os.RemoveAll(env.configDir); err != nil {
+			t.Fatal(err)
+		}
+		tc.fail()
+		if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.want)
+		}
+		for _, path := range []string{tlsDir, managedPipelockConfigPath(env)} {
+			if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%s: failed staging left %s behind: %v", tc.name, path, err)
+			}
+		}
+	}
+}
+
+func TestInterruptedRuntimeInstallRestartsOnUnchangedRerun(t *testing.T) {
+	for _, input := range []string{"binary", "unit", "config", "CA", "other migrated file"} {
+		for _, sameConfig := range []bool{true, false} {
+			name := input + "/without-config"
+			if sameConfig {
+				name = input + "/with-config"
+			}
+			t.Run(name, func(t *testing.T) {
+				env, runner, _ := newFakeEnv(t)
+				seedManagedConfig(t, env)
+				seedProspectiveServiceBinary(t, env)
+				home := t.TempDir()
+				lookup := env.lookupUser
+				env.lookupUser = func(name string) (*user.User, error) {
+					if name == containInstallOperatorUser {
+						return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+					}
+					return lookup(name)
+				}
+				configBody := "mode: balanced\nforward_proxy:\n  enabled: true\nmetrics_listen: 127.0.0.1:9091\n"
+				configPath := filepath.Join(home, "pipelock.yaml")
+				opts := installOpts{configSource: configPath}
+				var change step
+				switch input {
+				case "binary":
+					mustWriteFile(t, env.pipelockTarget, "old binary")
+					change = stepInstallPipelockBinary()
+				case "unit":
+					mustWriteFile(t, env.systemUnitPath, "old unit")
+					change = stepWriteSystemUnit()
+				case "config":
+					configBody += "tls_interception:\n  enabled: false\n"
+					change = stepPromotePipelockConfig(opts)
+				case "CA":
+					configBody += "tls_interception:\n  enabled: true\n"
+					mustWriteFile(t, filepath.Join(home, ".pipelock", "ca.pem"), "new CA")
+					mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "new key")
+					change = stepStagePipelockConfig(opts)
+				default:
+					configBody += "license_file: token.txt\n"
+					mustWriteFile(t, filepath.Join(home, "token.txt"), "new token")
+					change = stepStagePipelockConfig(opts)
+				}
+				mustWriteFile(t, configPath, configBody)
+				if input == "config" {
+					if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if applied, err := change.apply(t.Context(), env); !applied || err != nil {
+					t.Fatalf("apply %s: %v, %v", input, applied, err)
+				}
+				if input == "CA" || input == "other migrated file" {
+					if _, err := stepPromotePipelockConfig(opts).apply(t.Context(), env); err != nil {
+						t.Fatal(err)
+					}
+				}
+
+				// The attempt is interrupted before it reaches service activation.
+				// A newly invoked installer sees only the same files on disk.
+				env.serviceBinaryChanged, env.serviceConfigChanged = false, false
+				env.serviceFilesChanged, env.serviceUnitChanged = false, false
+				if !sameConfig {
+					opts.configSource = ""
+				}
+				if _, err := stepStagePipelockConfig(opts).apply(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := stepPromotePipelockConfig(opts).apply(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+				if env.serviceBinaryChanged || env.serviceConfigChanged || env.serviceFilesChanged || env.serviceUnitChanged {
+					t.Fatal("the rerun should have found identical startup inputs")
+				}
+				runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+				runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+				if _, err := stepEnableSystemUnit().apply(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+				if !runnerSawSystemctl(runner, "restart", "pipelock") {
+					t.Fatal("the rerun did not restart the proxy")
+				}
+			})
+		}
+	}
+}
+
+func TestPendingProxyInstallSurvivesFailedRestart(t *testing.T) {
+	env, runner, out := newFakeEnv(t)
+	seedProspectiveServiceBinary(t, env)
+	path := pendingServiceInstallPath(env)
+	mustWriteFile(t, path, pendingServiceInstallRecord)
+	runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+	runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+	restart := argvFor(testSystemctl, "restart", "pipelock")
+	const restartFailure = "generated restart failure"
+	runner.on(restart, restartFailure, 1, nil)
+	run := func() error {
+		_, err := runSteps(t.Context(), env, out, []step{stepEnableSystemUnit(), stepWaitPipelockReady()})
+		return err
+	}
+	if err := run(); err == nil || !strings.Contains(err.Error(), restartFailure) {
+		t.Fatalf("failed restart returned %v", err)
+	}
+	if _, err := os.Stat(path); err != nil {
+		t.Fatalf("failed rerun lost its pending record: %v", err)
+	}
+	runner.on(restart, "", 0, nil)
+	if err := run(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("ready proxy left a pending restart: %v", err)
+	}
+	runner.calls = nil
+	if err := run(); err != nil || runnerSawSystemctl(runner, "restart", "pipelock") {
+		t.Fatalf("healthy unchanged rerun: %v, calls %v", err, runner.calls)
+	}
+}
+
+func TestPendingProxyInstallCreateAndRemoveFailures(t *testing.T) {
+	t.Run("create failure leaves target and backup unchanged", func(t *testing.T) {
+		env, _, _ := newFakeEnv(t)
+		target := env.systemUnitPath
+		backup := target + ".bak"
+		const origTarget = "[Service]\nExecStart=/usr/local/bin/pipelock old\n"
+		const origBackup = "[Service]\nExecStart=/usr/local/bin/pipelock older\n"
+		mustWriteFile(t, target, origTarget)
+		mustWriteFile(t, backup, origBackup)
+
+		pendingPath := pendingServiceInstallPath(env)
+		baseWrite := env.writeFile
+		env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+			if path == pendingPath {
+				return os.ErrPermission
+			}
+			return baseWrite(path, data, mode)
+		}
+
+		changed, err := writeServiceInstallInput(env, target, []byte("[Service]\nExecStart=/usr/local/bin/pipelock new\n"), modeUnitFile)
+		if !errors.Is(err, os.ErrPermission) || changed {
+			t.Fatalf("writeServiceInstallInput() = (%v, %v), want (false, ErrPermission)", changed, err)
+		}
+		if got, err := os.ReadFile(filepath.Clean(target)); err != nil || string(got) != origTarget {
+			t.Fatalf("target changed after pending-record write failure: %q, %v", got, err)
+		}
+		if got, err := os.ReadFile(filepath.Clean(backup)); err != nil || string(got) != origBackup {
+			t.Fatalf("backup changed after pending-record write failure: %q, %v", got, err)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("pending record should not exist after write failure: %v", err)
+		}
+	})
+
+	t.Run("remove failure keeps pending record for retry", func(t *testing.T) {
+		env, _, _ := newFakeEnv(t)
+		pendingPath := pendingServiceInstallPath(env)
+		mustWriteFile(t, pendingPath, pendingServiceInstallRecord)
+
+		baseRemove := env.removeFile
+		env.removeFile = func(path string) error {
+			if path == pendingPath {
+				return os.ErrPermission
+			}
+			return baseRemove(path)
+		}
+
+		if err := clearPendingServiceInstall(env); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("clearPendingServiceInstall() = %v, want ErrPermission", err)
+		}
+		pending, err := pendingServiceInstall(env)
+		if err != nil || !pending {
+			t.Fatalf("pending record unavailable for retry after remove failure: pending=%v err=%v", pending, err)
+		}
+
+		env.removeFile = baseRemove
+		if err := clearPendingServiceInstall(env); err != nil {
+			t.Fatalf("retry clearPendingServiceInstall() = %v", err)
+		}
+		if _, err := os.Stat(pendingPath); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("retry left pending record behind: %v", err)
+		}
+	})
+}
+
+func TestPendingProxyInstallRequiresResolvedServiceState(t *testing.T) {
+	for _, tc := range []struct {
+		state string
+		code  int
+		err   error
+	}{
+		{state: "reloading"},
+		{state: "activating"},
+		{state: "unknown"},
+		{state: "inactive", code: 1, err: os.ErrPermission},
+	} {
+		t.Run(tc.state, func(t *testing.T) {
+			env, runner, out := newFakeEnv(t)
+			seedProspectiveServiceBinary(t, env)
+			path := pendingServiceInstallPath(env)
+			mustWriteFile(t, path, pendingServiceInstallRecord)
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), tc.state+"\n", tc.code, tc.err)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+			_, err := runSteps(t.Context(), env, out, []step{stepEnableSystemUnit(), stepWaitPipelockReady()})
+			if tc.state == "reloading" {
+				if err != nil || !runnerSawSystemctl(runner, "restart", "pipelock") {
+					t.Fatalf("pending install did not restart a reloading proxy: %v", err)
+				}
+				return
+			}
+			if err == nil || runnerSawSystemctl(runner, "enable", "--now", "pipelock") {
+				t.Fatalf("install accepted unresolved proxy state %q: %v", tc.state, err)
+			}
+			if _, err := os.Stat(path); err != nil {
+				t.Fatalf("unresolved state cleared pending install: %v", err)
+			}
+		})
+	}
+}
+
+func TestPendingProxyInstallPreservesForeignEntry(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	seedProspectiveServiceBinary(t, env)
+	const operatorData = "operator-owned contents"
+	path := pendingServiceInstallPath(env)
+	mustWriteFile(t, path, operatorData)
+	if _, err := stepEnableSystemUnit().apply(t.Context(), env); err == nil {
+		t.Fatal("service activation accepted an unrecognized record")
+	}
+	if runnerSawSystemctl(runner, "enable", "pipelock") || runnerSawSystemctl(runner, "restart", "pipelock") {
+		t.Fatal("service mutated despite an unrecognized record")
+	}
+	if err := clearPendingServiceInstall(env); err == nil {
+		t.Fatal("record cleanup accepted an unrecognized record")
+	}
+	if got, err := env.readFile(path); err != nil || string(got) != operatorData {
+		t.Fatalf("operator file changed: %q, %v", got, err)
+	}
+}
+
+// The CA is copied to a fixed path, so the config doesn't change with it. The
+// running proxy would keep serving the old one.
+func TestReplacingOnlyTheCAIsARuntimeChange(t *testing.T) {
+	env, runner, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	env.lchown = func(string, int, int) error { return nil }
+	ca := filepath.Join(home, ".pipelock", "ca.pem")
+	mustWriteFile(t, ca, "CA\n")
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
+	src := filepath.Join(home, "pipelock.yaml")
+	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
+	stage := func(wantFiles, wantConfig bool) step {
+		t.Helper()
+		env.serviceFilesChanged, env.serviceConfigChanged = false, false
+		staging := stepStagePipelockConfig(installOpts{configSource: src})
+		if _, err := staging.apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := stepPromotePipelockConfig(installOpts{configSource: src}).apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if env.serviceFilesChanged != wantFiles || env.serviceConfigChanged != wantConfig {
+			t.Fatalf("files changed = %v, config changed = %v; want %v, %v", env.serviceFilesChanged, env.serviceConfigChanged, wantFiles, wantConfig)
+		}
+		return staging
+	}
+	stage(true, true)
+	stage(false, false)
+	mustWriteFile(t, ca, "NEW CA\n")
+	replaced := stage(true, false)
+
+	// A later failure puts the old CA back, and the proxy must load that again.
+	env.installServiceStateKnown, env.installServiceWasActive = true, true
+	if err := replaced.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := os.ReadFile(filepath.Join(env.configDir, "tls", "ca.pem")); err != nil || string(got) != "CA\n" {
+		t.Fatalf("restored CA = %q, %v", got, err)
+	}
+	if !env.serviceRestartPending && !runnerSaw(runner, "systemctl restart pipelock") {
+		t.Fatal("the proxy keeps running with the CA that was rolled back")
+	}
+
+	// The staged candidate is not used by the service. Failure to remove it
+	// must still be reported, but cannot prevent a restart with restored files.
+	replaced = stage(true, false)
+	remove := env.removeFile
+	env.removeFile = func(path string) error {
+		if path == stagedPipelockConfigPath(env) {
+			return os.ErrPermission
+		}
+		return remove(path)
+	}
+	env.deferServiceRestart = true
+	env.serviceRestartPending = false
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || !env.serviceRestartPending {
+		t.Fatalf("undo = %v, restart pending = %t; want removal error and a restart", err, env.serviceRestartPending)
+	}
+
+	env.removeFile = remove
+	replaced = stage(true, false)
+	rename := env.rename
+	env.rename = func(from, to string) error {
+		if to == filepath.Join(env.configDir, "tls", "ca.pem") {
+			return os.ErrPermission
+		}
+		return rename(from, to)
+	}
+	env.serviceRestartPending = true // An earlier config or binary restore requested it.
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || env.serviceRestartPending {
+		t.Fatalf("undo = %v, restart pending = %t; want restore error without restarting", err, env.serviceRestartPending)
+	}
+
+	// The CA itself is back, only an older backup is not. The proxy still has
+	// to load it.
+	env.rename = rename
+	if err := replaced.undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(env.configDir, "tls", "ca.pem.bak"), "OLDER CA\n")
+	mustWriteFile(t, ca, "NEWEST CA\n")
+	replaced = stage(true, false)
+	env.rename = func(from, to string) error {
+		if strings.Contains(from, ".archived-") {
+			return os.ErrPermission
+		}
+		return rename(from, to)
+	}
+	env.serviceRestartPending = false
+	if err := replaced.undo(t.Context(), env); !errors.Is(err, os.ErrPermission) || !env.serviceRestartPending {
+		t.Fatalf("undo = %v, restart pending = %t; want archive error and a restart", err, env.serviceRestartPending)
+	}
+}
+
+// An install killed after copying the CA leaves it owned by root. The next one
+// finds the same bytes and must still hand them to the proxy account.
+func TestRerunFixesOwnershipOfUnchangedMigratedFiles(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return origLookup(name)
+	}
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca.pem"), "CA\n")
+	mustWriteFile(t, filepath.Join(home, ".pipelock", "ca-key.pem"), "KEY\n")
+	src := filepath.Join(home, "pipelock.yaml")
+	mustWriteFile(t, src, "forward_proxy:\n  enabled: true\ntls_interception:\n  enabled: true\n")
+	owned := map[string]bool{}
+	env.lchown = func(path string, _, _ int) error { owned[path] = true; return nil }
+	for _, run := range []string{"first", "rerun"} {
+		clear(owned)
+		if _, err := stepStagePipelockConfig(installOpts{configSource: src}).apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		for _, name := range []string{"tls", "tls/ca.pem", "tls/ca-key.pem"} {
+			if !owned[filepath.Join(env.configDir, name)] {
+				t.Errorf("%s: %s was not given to the proxy account", run, name)
+			}
+		}
+		if env.serviceFilesChanged != (run == "first") {
+			t.Errorf("%s: files changed = %v", run, env.serviceFilesChanged)
+		}
+	}
+}
+
+func TestFailedCAKeyMigrationRestoresCertificate(t *testing.T) {
+	env, _, _ := newPreflightInstallEnv(t)
+	home := t.TempDir()
+	originalLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == containInstallOperatorUser {
+			return &user.User{Uid: "1000", Gid: "1000", Username: name, HomeDir: home}, nil
+		}
+		return originalLookup(name)
+	}
+	oldCA := filepath.Join(env.configDir, "tls", "ca.pem")
+	mustWriteFile(t, oldCA, "old CA\n")
+	ca := filepath.Join(home, "ca.pem")
+	mustWriteFile(t, ca, "new CA\n")
+	key := filepath.Join(home, "missing-key.pem")
+	src := writePreflightConfig(t, "candidate.yaml", "tls_interception:\n  enabled: true\n  ca_cert: "+ca+"\n  ca_key: "+key+"\n")
+	if _, err := stepStagePipelockConfig(installOpts{configSource: src}).apply(t.Context(), env); err == nil || !strings.Contains(err.Error(), "tls_interception.ca_key") {
+		t.Fatalf("expected CA-key migration failure, got %v", err)
+	}
+	if got, err := os.ReadFile(filepath.Clean(oldCA)); err != nil || string(got) != "old CA\n" {
+		t.Fatalf("managed CA after failed migration = %q, %v", got, err)
+	}
+}
+
+func TestInstallDryRunDefersStaleUnitFilesWithoutReloading(t *testing.T) {
+	env, runner, out := newPreflightInstallEnv(t)
+	src := writePreflightConfig(t, "candidate.yaml", "forward_proxy:\n  enabled: true\n")
+	env.checkServiceConfig = func(context.Context, serviceenv.CheckOptions) error { return serviceenv.ErrStaleDefinitions }
+	if err := preflightPipelockConfig(t.Context(), env, installOpts{configSource: src}, true); err != nil {
+		t.Fatalf("dry run refused what the install repairs: %v", err)
+	}
+	if !strings.Contains(out.String(), "[DEFERRED]") || !strings.Contains(out.String(), "configuration not validated") {
+		t.Fatalf("dry run did not say validation was deferred: %q", out.String())
+	}
+	if len(runner.calls) != 0 {
+		t.Fatalf("dry run changed host state: %v", runner.calls)
+	}
+}
+
 func TestInstallUnavailableEnvironmentStillRefusesRealMutation(t *testing.T) {
 	env, runner, _ := newPreflightInstallEnv(t)
 	seedManagedConfig(t, env)
@@ -435,7 +955,7 @@ func TestInstallNativeCredentialRefusalPreservesServiceInputs(t *testing.T) {
 				}
 				preserved[path] = body
 			}
-			runner.on(argvFor("systemctl", "is-active", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor("systemctl", "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
 			runner.on(argvFor("systemctl", "is-enabled", "pipelock"), "enabled\n", 0, nil)
 			env.checkServiceConfig = func(_ context.Context, opts serviceenv.CheckOptions) error {
 				if phase == "early" || !opts.AllowMissing {

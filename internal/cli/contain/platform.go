@@ -113,6 +113,8 @@ func systemCABundleCandidates(family string) []string {
 	case platformFamilyRHEL:
 		return []string{
 			"/etc/pki/tls/certs/ca-bundle.crt",
+			// Fedora 44 ships only the extracted bundle.
+			"/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem",
 			"/etc/ssl/certs/ca-bundle.crt",
 			"/etc/ssl/certs/ca-certificates.crt",
 		}

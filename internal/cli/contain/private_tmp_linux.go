@@ -7,20 +7,20 @@ package contain
 
 import (
 	"context"
+	"crypto/rand"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"strconv"
 	"strings"
-	"sync/atomic"
 	"syscall"
+	"time"
 
 	"golang.org/x/sys/unix"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
-
-var privateTmpUnitSequence atomic.Uint64
 
 var (
 	privateTmpCanaryRoot = isRoot
@@ -100,9 +100,11 @@ func supplementaryGroupIDs(groups []uint32, primary uint32) []string {
 func containedAgentPrivateTmpCommand(opts containedAgentCommandOptions) (*exec.Cmd, string) {
 	command := append([]string{defaultLaunchScript}, opts.args...)
 	launchEnv := containLaunchEnv(opts.agentUserName, opts.homeDir, opts.proxyPort, opts.postureProofPath, opts.display)
-	unit := fmt.Sprintf("pipelock-contain-%d-%d", os.Getpid(), privateTmpUnitSequence.Add(1))
-	if opts.lifecycleUnit != "" {
-		unit = opts.lifecycleUnit
+	unit := opts.lifecycleUnit
+	if unit == "" {
+		// An earlier transient unit can outlive its launcher PID. Give each
+		// launch a fresh name before using it for manager-side cleanup.
+		unit = "pipelock-contain-" + rand.Text() + ".service"
 	}
 	cmd := exec.CommandContext(opts.ctx, systemdRunPath)
 	display := opts.display
@@ -122,10 +124,77 @@ func containedAgentPrivateTmpCommand(opts containedAgentCommandOptions) (*exec.C
 		}, args...)
 	}
 	cmd.Args = append([]string{systemdRunPath}, args...)
-	cmd.Stdin = opts.stdin
-	cmd.Stdout = opts.stdout
-	cmd.Stderr = opts.stderr
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = opts.stdin, opts.stdout, opts.stderr
+	relayRegularFiles(cmd)
 	return cmd, unit
+}
+
+// relayRegularFiles hides regular files from exec, which then copies them
+// through pipes instead of handing them to systemd-run. systemd-run --pipe
+// passes its own descriptors to systemd, and SELinux doesn't let systemd use a
+// file labelled as home or temporary data, so `contain run -- tool > ~/log`
+// failed to launch on Fedora. Terminals, pipes and devices pass unchanged.
+func relayRegularFiles(cmd *exec.Cmd) {
+	inFile, outFile, errFile := regularFile(cmd.Stdin), regularFile(cmd.Stdout), regularFile(cmd.Stderr)
+	if inFile == nil && outFile == nil && errFile == nil {
+		return
+	}
+	// A descendant can hold a pipe open after the client exits. Give buffered
+	// output time to drain without waiting indefinitely for that descendant.
+	cmd.WaitDelay = 2 * time.Second
+	if inFile != nil {
+		cmd.Stdin = struct{ io.Reader }{inFile}
+	}
+	if outFile != nil {
+		cmd.Stdout = struct{ io.Writer }{outFile}
+	}
+	switch {
+	case errFile == nil:
+	case outFile != nil && sharedOutputFile(outFile, errFile):
+		cmd.Stderr = cmd.Stdout
+	default:
+		cmd.Stderr = struct{ io.Writer }{errFile}
+	}
+}
+
+// Share a pipe for dup'd descriptors (`> log 2>&1`). Two independent opens
+// can name the same inode and still have different offsets or append flags.
+func sharedOutputFile(stdout, stderr *os.File) bool {
+	if stdout == stderr {
+		return true
+	}
+	if shared, known := sameDescriptionByFcntl(stdout.Fd(), stderr.Fd()); known {
+		return shared
+	}
+	shared, known := sameDescriptionByKcmp(stdout.Fd(), stderr.Fd())
+	return known && shared
+}
+
+// sameDescriptionByFcntl needs Linux 6.10, newer than many stable releases ship.
+func sameDescriptionByFcntl(a, b uintptr) (shared, known bool) {
+	same, err := unix.FcntlInt(a, unix.F_DUPFD_QUERY, int(b))
+	return same == 1, err == nil
+}
+
+// sameDescriptionByKcmp covers older kernels built with CONFIG_KCMP. KCMP_FILE
+// is 0 in linux/kcmp.h; the call returns 0 for the same open file description.
+func sameDescriptionByKcmp(a, b uintptr) (shared, known bool) {
+	const kcmpFile = 0
+	pid := uintptr(os.Getpid())
+	order, _, errno := unix.Syscall6(unix.SYS_KCMP, pid, pid, kcmpFile, a, b, 0)
+	return order == 0, errno == 0
+}
+
+func regularFile(stream any) *os.File {
+	file, ok := stream.(*os.File)
+	if !ok || file == nil {
+		return nil
+	}
+	info, err := file.Stat()
+	if err != nil || !info.Mode().IsRegular() {
+		return nil
+	}
+	return file
 }
 
 // systemdMainSignal decodes the trusted ExecMainCode and ExecMainStatus values

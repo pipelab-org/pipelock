@@ -8,9 +8,12 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -133,19 +136,17 @@ func TestActionRemoveNetworkNamespaceRestoresOperatorState(t *testing.T) {
 	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
 	dynamicSocket := filepath.Join(unitDir, record.Unit+".socket")
 	dynamicService := filepath.Join(unitDir, record.Unit+".service")
-	for _, path := range []string{dynamicSocket, dynamicService, env.proxyForwarderSocketPath, env.proxyForwarderServicePath, env.networkNamespaceUnitPath} {
-		if err := os.WriteFile(path, []byte("managed\n"), 0o600); err != nil {
+	for _, path := range []string{dynamicSocket, dynamicService} {
+		if err := os.WriteFile(path, []byte("[Unit]\nDescription=Pipelock unit\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	writeManagedNamespaceUnits(t, env)
 	operatorBody := "[Service]\nExecStart=/usr/local/bin/operator-owned-listener\n"
 	for _, path := range []string{dynamicService, env.proxyForwarderServicePath} {
 		if err := os.WriteFile(path+".bak", []byte(operatorBody), 0o600); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := os.WriteFile(env.ownedLoopbackAnchorUnitPath, []byte("managed\n"), 0o600); err != nil {
-		t.Fatal(err)
 	}
 	if err := os.WriteFile(env.ownedLoopbackAnchorUnitPath+".bak", []byte(operatorBody), 0o600); err != nil {
 		t.Fatal(err)
@@ -191,11 +192,12 @@ func TestActionRemoveNetworkNamespaceAggregatesCleanupFailures(t *testing.T) {
 	}
 	unitDir := filepath.Dir(env.proxyForwarderSocketPath)
 	dynamicService := filepath.Join(unitDir, record.Unit+".service")
-	for _, path := range []string{filepath.Join(unitDir, record.Unit+".socket"), dynamicService, env.proxyForwarderSocketPath, env.proxyForwarderServicePath, env.ownedLoopbackAnchorUnitPath} {
-		if err := os.WriteFile(path, []byte("managed\n"), 0o600); err != nil {
+	for _, path := range []string{filepath.Join(unitDir, record.Unit+".socket"), dynamicService} {
+		if err := os.WriteFile(path, []byte("[Unit]\nDescription=Pipelock unit\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
+	writeManagedNamespaceUnits(t, env)
 	env.networkNamespaceUnitPath = ""
 	runner.on(argvFor("systemctl", "disable", "--now", record.Unit+".socket"), "", 1, errors.New("dynamic disable failed"))
 	runner.on(argvFor("systemctl", "disable", "--now", filepath.Base(env.proxyForwarderSocketPath)), "", 1, errors.New("proxy disable failed"))
@@ -203,7 +205,7 @@ func TestActionRemoveNetworkNamespaceAggregatesCleanupFailures(t *testing.T) {
 	runner.on(argvFor("systemctl", "daemon-reload"), "", 1, errors.New("reload failed"))
 	originalRemove := env.removeFile
 	env.removeFile = func(path string) error {
-		if path == dynamicService || path == env.proxyForwarderSocketPath || path == env.ownedLoopbackAnchorUnitPath {
+		if path == env.proxyForwarderServicePath {
 			return errors.New("remove failed")
 		}
 		return originalRemove(path)
@@ -218,7 +220,7 @@ func TestActionRemoveNetworkNamespaceAggregatesCleanupFailures(t *testing.T) {
 			t.Errorf("cleanup error %q does not contain %q", err, want)
 		}
 	}
-	for _, path := range []string{filepath.Join(unitDir, record.Unit+".socket"), env.loopbackForwarderInvPath} {
+	for _, path := range []string{filepath.Join(unitDir, record.Unit+".socket"), env.loopbackForwarderInvPath, env.proxyForwarderSocketPath, env.ownedLoopbackAnchorUnitPath} {
 		if _, statErr := os.Stat(path); statErr != nil {
 			t.Fatalf("loopback record %s removed after failed close: %v", path, statErr)
 		}
@@ -523,6 +525,194 @@ func TestRollbackActions_DropDataWhenKeepDataFalse(t *testing.T) {
 	}
 }
 
+func TestRollbackDropDataDeletesTheViewerAccountItCreated(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	env.controlAuditDir = filepath.Join(t.TempDir(), "control-audit")
+	env.viewerAccountMarkerPath = filepath.Join(env.configDir, "contain", "viewer-user.created")
+	mustWriteFile(t, env.viewerAccountMarkerPath, "994\n")
+	origLookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		if name == viewerUserName {
+			return &user.User{Uid: "994", Gid: "979", Username: name}, nil
+		}
+		return origLookup(name)
+	}
+	actions := rollbackActions(rollbackOpts{keepData: false})
+	for i := len(actions) - 1; i >= 0; i-- {
+		if name := actions[i].name; name == "delete-viewer-user" || strings.HasPrefix(name, "remove-dir-") {
+			if err := actions[i].undo(context.Background(), env); err != nil {
+				t.Fatalf("%s: %v", name, err)
+			}
+		}
+	}
+	deleted := slices.ContainsFunc(runner.calls, func(call fakeCall) bool {
+		return call.name == "userdel" && slices.Contains(call.args, viewerUserName)
+	})
+	if !deleted {
+		t.Fatalf("viewer account created by install was left behind: %v", runner.calls)
+	}
+}
+
+// Install writes and enables these; for several releases nothing removed them.
+func TestRollbackRemovesGuardForwarderAndDisplayState(t *testing.T) {
+	for _, keepUsers := range []bool{false, true} {
+		t.Run(fmt.Sprintf("keep-users=%v", keepUsers), func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			env.readDir = os.ReadDir
+			guard := []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath}
+			for _, path := range append([]string{env.guardPathUnit + ".bak"}, guard...) {
+				mustWriteFile(t, path, "[Unit]\nDescription=Pipelock unit\n")
+			}
+			writeManagedNamespaceUnits(t, env)
+			state := filepath.Dir(displayAuthorityPath(env))
+			if err := os.MkdirAll(state, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			actions := rollbackActions(rollbackOpts{keepUsers: keepUsers, keepData: true})
+			for i := len(actions) - 1; i >= 0; i-- {
+				switch actions[i].name {
+				case "delete-agent-user", "remove-agent-network-namespace", "remove-display-state-dir":
+					if err := actions[i].undo(t.Context(), env); err != nil {
+						t.Fatalf("%s: %v", actions[i].name, err)
+					}
+				}
+			}
+			for _, path := range []string{env.namespaceForwarderServicePath, state} {
+				if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s survived rollback: %v", path, err)
+				}
+			}
+			if !runnerSaw(runner, "systemctl disable --now "+containedNamespaceForwarderUnit) {
+				t.Error("the namespace forwarder was not disabled")
+			}
+			for _, path := range append(guard, env.guardPathUnit+".bak") {
+				if _, err := os.Lstat(path); errors.Is(err, os.ErrNotExist) == keepUsers {
+					t.Errorf("%s: err = %v with keep-users=%v", path, err, keepUsers)
+				}
+			}
+			if runnerSaw(runner, "systemctl disable --now "+filepath.Base(env.guardPathUnit)) == keepUsers {
+				t.Errorf("guard disabled = %v with keep-users=%v", !keepUsers, keepUsers)
+			}
+		})
+	}
+}
+
+func TestRollbackKeepsUnknownFilesInDisplayStateDir(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	env.readDir = os.ReadDir
+	kept := filepath.Join(filepath.Dir(displayAuthorityPath(env)), "operator-notes")
+	mustWriteFile(t, kept, "mine\n")
+	if err := actionRemoveDisplayStateDir().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(kept); err != nil {
+		t.Fatal(err)
+	}
+	env.readDir = func(string) ([]os.DirEntry, error) { return nil, os.ErrPermission }
+	if err := actionRemoveDisplayStateDir().undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("unreadable directory: %v", err)
+	}
+}
+
+func TestRollbackReportsFirewallRulesItCouldNotDelete(t *testing.T) {
+	for _, tc := range []struct {
+		name, out string
+		code      int
+		err       error
+		noRules   bool
+		wantErr   bool
+	}{
+		{name: "deleted"},
+		{name: "already gone", out: "Error: No such file or directory", code: 1},
+		{name: "nft not installed and no rules file", err: exec.ErrNotFound, noRules: true},
+		{name: "nft removed while rules may still be loaded", err: exec.ErrNotFound, wantErr: true},
+		{name: "refused", out: "Error: Operation not permitted", code: 1, wantErr: true},
+		{name: "could not run", err: errors.New("fork failed"), wantErr: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			if !tc.noRules {
+				mustWriteFile(t, env.nftRulesPath, "rules\n")
+			}
+			runner.on(nftExecutable(env)+" delete table inet "+env.nftTableOrDefault(), tc.out, tc.code, tc.err)
+			err := actionRemoveNFTRules().undo(t.Context(), env)
+			if (err != nil) != tc.wantErr {
+				t.Fatalf("err = %v, want error = %v", err, tc.wantErr)
+			}
+			// Kept rules let the next rollback try again.
+			if _, statErr := os.Stat(env.nftRulesPath); (statErr == nil) != tc.wantErr {
+				t.Fatalf("rules file: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestRollbackReportsGuardCleanupFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name, command, want string
+		blockRemoval        bool
+		wantFiles           bool
+	}{
+		{name: "path unit won't disable", command: "disable --now %path", want: "disable credential guard", wantFiles: true},
+		{name: "service won't stop", command: "stop %service", want: "stop credential guard", wantFiles: true},
+		{name: "a file won't go", blockRemoval: true, want: "remove "},
+		{name: "systemd won't reload", command: "daemon-reload", want: "systemctl exited 1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			files := []string{env.guardPathUnit, env.guardServiceUnit, env.guardScriptPath}
+			for _, path := range files {
+				mustWriteFile(t, path, "installed\n")
+			}
+			if tc.command != "" {
+				command := strings.NewReplacer("%path", filepath.Base(env.guardPathUnit), "%service", filepath.Base(env.guardServiceUnit)).Replace(tc.command)
+				runner.on("systemctl "+command, "Failed to connect to bus\n", 1, nil)
+			}
+			if tc.blockRemoval {
+				remove := env.removeFile
+				env.removeFile = func(path string) error {
+					if path == env.guardScriptPath {
+						return os.ErrPermission
+					}
+					return remove(path)
+				}
+			}
+			if err := removeCredentialGuard(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("err = %v, want %q", err, tc.want)
+			}
+			for _, path := range files {
+				_, err := os.Stat(path)
+				if tc.wantFiles && err != nil {
+					t.Errorf("guard can't be retried with %s gone: %v", path, err)
+				}
+			}
+		})
+	}
+}
+
+func TestRollbackKeepsGuardAfterAgentDeletionFails(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	mustWriteFile(t, env.guardPathUnit, "installed\n")
+	runner.on("userdel -r "+env.agentUserName, "account is still in use\n", 8, nil)
+	opts := rollbackOpts{keepData: true}
+	var cleanup []step
+	for _, action := range rollbackActions(opts) {
+		switch action.name {
+		case "delete-agent-user", "remove-credential-guard":
+			cleanup = append(cleanup, action)
+		}
+	}
+	if err := runUndo(t.Context(), env, env.out, cleanup); err == nil || !strings.Contains(err.Error(), "account is still in use") {
+		t.Fatalf("rollback error = %v", err)
+	}
+	if runnerSaw(runner, "systemctl disable --now "+filepath.Base(env.guardPathUnit)) {
+		t.Error("rollback disabled the credential guard while the agent account remained")
+	}
+	if _, err := os.Stat(env.guardPathUnit); err != nil {
+		t.Errorf("rollback removed the guard unit: %v", err)
+	}
+}
+
 func TestRollbackActions_RemovesWrappersFromInventory(t *testing.T) {
 	env, _, _ := newFakeEnv(t)
 	// Plant wrapper inventory with a custom tool plus standard ones.
@@ -748,5 +938,259 @@ func TestRollbackCmd_Wiring(t *testing.T) {
 		if cmd.Flag(f) == nil {
 			t.Errorf("missing flag %s", f)
 		}
+	}
+}
+
+// Each rollback is a new process, so only what is on disk can say whose unit
+// it is.
+func TestRepeatedRollbackKeepsOperatorUnitsAndRemovesOurs(t *testing.T) {
+	const operators = "[Unit]\nDescription=site doorway for Pipelock\n"
+	for _, tc := range []struct {
+		name            string
+		wantKept, older bool
+	}{
+		{name: "operator's file from before install", wantKept: true},
+		{name: "older Pipelock unit from an upgrade", older: true},
+		{name: "no backup"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			units := writeManagedNamespaceUnits(t, env)
+			for path, body := range units {
+				if tc.wantKept {
+					mustWriteFile(t, path+".bak", operators)
+				} else if tc.older {
+					mustWriteFile(t, path+".bak", body+"\n# previous install\n")
+				}
+			}
+			for range 3 {
+				env.restoredBackups, env.archivedBackups = nil, nil
+				runner.calls = nil
+				if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for path := range units {
+				data, err := os.ReadFile(filepath.Clean(path))
+				if tc.wantKept && string(data) != operators {
+					t.Errorf("%s = %q, %v; the operator's unit is gone", filepath.Base(path), data, err)
+				}
+				if !tc.wantKept && !errors.Is(err, os.ErrNotExist) {
+					t.Errorf("%s survived: %q", filepath.Base(path), data)
+				}
+				// The last rollback must not stop a unit it leaves in place.
+				if tc.wantKept && runnerSaw(runner, "systemctl disable --now "+filepath.Base(path)) {
+					t.Errorf("%s was stopped again", filepath.Base(path))
+				}
+			}
+		})
+	}
+}
+
+func TestRollbackReportsAUnitItCannotIdentify(t *testing.T) {
+	env, _, _ := newFakeEnv(t)
+	mustWriteFile(t, env.networkNamespaceUnitPath, "[Unit]\n")
+	read := env.readFile
+	env.readFile = func(path string) ([]byte, error) {
+		if path == env.networkNamespaceUnitPath {
+			return nil, os.ErrPermission
+		}
+		return read(path)
+	}
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+		t.Fatalf("err = %v", err)
+	}
+	if _, err := os.Stat(env.networkNamespaceUnitPath); err != nil {
+		t.Fatalf("an unidentified unit was removed: %v", err)
+	}
+}
+
+func TestRollbackKeepsOperatorUnitVariants(t *testing.T) {
+	for _, name := range []string{"description mentions Pipelock", "linked unit", "dangling link", "masked unit", "empty unit"} {
+		t.Run(name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			path := env.networkNamespaceUnitPath
+			var link string
+			switch name {
+			case "description mentions Pipelock":
+				mustWriteFile(t, path, "[Unit]\nDescription=Site monitoring for Pipelock\n")
+			case "linked unit":
+				link = filepath.Join(t.TempDir(), "operator.service")
+				mustWriteFile(t, link, renderContainedNetworkNamespaceUnit())
+			case "dangling link":
+				link = filepath.Join(t.TempDir(), "future.service")
+			case "masked unit":
+				link = "/dev/null"
+			case "empty unit":
+				mustWriteFile(t, path, "")
+			}
+			if link != "" {
+				if err := os.Symlink(link, path); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := os.Lstat(path); err != nil {
+				t.Errorf("operator path was removed: %v", err)
+			}
+			if runnerSaw(runner, "systemctl disable --now "+filepath.Base(env.networkNamespaceUnitPath)) {
+				t.Error("rollback attempted to stop the operator's unit")
+			}
+		})
+	}
+}
+
+func writeManagedNamespaceUnits(t *testing.T, env *installEnv) map[string]string {
+	t.Helper()
+	units := map[string]string{
+		env.namespaceForwarderServicePath: renderContainedNamespaceForwarderUnit(env.pipelockTarget, env.agentUserName, env.proxyPort),
+		env.proxyForwarderSocketPath:      renderContainedProxySocketUnit(env.agentUserName),
+		env.proxyForwarderServicePath:     renderContainedProxyForwarderUnit(env.pipelockTarget, env.proxyUserName, env.proxyPort),
+		env.networkNamespaceUnitPath:      renderContainedNetworkNamespaceUnit(),
+		// Legacy anchor produced before private namespace containment.
+		env.ownedLoopbackAnchorUnitPath: "[Unit]\nDescription=Pipelock contained loopback cgroup anchor\nBefore=pipelock-containment-nft.service\n\n[Service]\nType=simple\nSlice=pipelock_contained.slice\nExecStart=/usr/bin/sleep infinity\nRestart=always\nRestartSec=1\n\n[Install]\nWantedBy=multi-user.target\n",
+	}
+	for path, body := range units {
+		mustWriteFile(t, path, body)
+	}
+	return units
+}
+
+// v3.6.0 put the doorway socket at another path. Its unit is still ours.
+func TestRollbackRemovesTheFirstReleasesDoorwaySocket(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	path := env.proxyForwarderSocketPath
+	mustWriteFile(t, path, strings.Replace(renderContainedProxySocketUnit(env.agentUserName), containedDoorwaySocketPath, "/run/pipelock-agent-proxy.sock", 1))
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) || !runnerSaw(runner, "systemctl disable --now "+filepath.Base(path)) {
+		t.Fatalf("the old doorway socket was taken for the operator's: %v", err)
+	}
+}
+
+func TestRollbackKeepsOperatorDoorwaySocketWithSimilarPath(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	path := env.proxyForwarderSocketPath
+	body := strings.Replace(renderContainedProxySocketUnit(env.agentUserName), containedDoorwaySocketPath, "/run/pipelock-agent-proxy-local.sock", 1)
+	mustWriteFile(t, path, body)
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(filepath.Clean(path))
+	if err != nil || string(got) != body || runnerSaw(runner, "systemctl disable --now "+filepath.Base(path)) {
+		t.Fatalf("rollback touched the operator's socket: %q, %v", got, err)
+	}
+}
+
+func TestRollbackKeepsOperatorNamespaceUnitLoadedFromAnotherPath(t *testing.T) {
+	env, runner, _ := newFakeEnv(t)
+	unit := filepath.Base(env.networkNamespaceUnitPath)
+	fragment := filepath.Join(t.TempDir(), unit)
+	mustWriteFile(t, fragment, "[Service]\nExecStart=/usr/bin/true\n")
+	runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), fragment+"\n", 0, nil)
+	if err := actionRemoveNetworkNamespace().undo(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	for _, flag := range []string{"disable --now ", "disable --runtime --now "} {
+		if runnerSaw(runner, "systemctl "+flag+unit) {
+			t.Errorf("rollback disabled the operator's loaded unit: %s", flag)
+		}
+	}
+}
+
+func TestRollbackUnitInspectionErrorsPreserveUnitAndContinue(t *testing.T) {
+	tests := []struct {
+		name    string
+		setup   func(t *testing.T, env *installEnv, runner *fakeRunner, unitPath, unit string)
+		wantErr string
+	}{
+		{
+			name: "fragment path systemctl exec error",
+			setup: func(_ *testing.T, _ *installEnv, runner *fakeRunner, _, unit string) {
+				runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), "", -1, errors.New("dbus unavailable"))
+			},
+			wantErr: "inspect loaded unit",
+		},
+		{
+			name: "fragment path systemctl nonzero exit",
+			setup: func(_ *testing.T, _ *installEnv, runner *fakeRunner, _, unit string) {
+				runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), "Failed to get properties\n", 1, nil)
+			},
+			wantErr: "inspect loaded unit",
+		},
+		{
+			name: "invalid relative fragment path",
+			setup: func(_ *testing.T, _ *installEnv, runner *fakeRunner, _, unit string) {
+				runner.on(argvFor("systemctl", "show", "--property=FragmentPath", "--value", unit), "relative/unit.service\n", 0, nil)
+			},
+			wantErr: "unexpected fragment path",
+		},
+		{
+			name: "backup lstat error",
+			setup: func(t *testing.T, env *installEnv, _ *fakeRunner, unitPath, _ string) {
+				mustWriteFile(t, unitPath, renderContainedNetworkNamespaceUnit())
+				mustWriteFile(t, unitPath+".bak", "[Service]\nExecStart=/usr/bin/true\n")
+				baseLstat := env.lstat
+				env.lstat = func(path string) (os.FileInfo, error) {
+					if path == unitPath+".bak" {
+						return nil, os.ErrPermission
+					}
+					return baseLstat(path)
+				}
+			},
+			wantErr: "inspect backup",
+		},
+		{
+			name: "non-regular backup",
+			setup: func(t *testing.T, env *installEnv, _ *fakeRunner, unitPath, _ string) {
+				mustWriteFile(t, unitPath, renderContainedNetworkNamespaceUnit())
+				if err := os.MkdirAll(unitPath+".bak", 0o750); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErr: "not a regular file",
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			env, runner, _ := newFakeEnv(t)
+			unitPath := env.networkNamespaceUnitPath
+			unit := filepath.Base(unitPath)
+			otherPath := env.proxyForwarderSocketPath
+			otherUnit := filepath.Base(otherPath)
+			mustWriteFile(t, otherPath, renderContainedProxySocketUnit(env.agentUserName))
+
+			tc.setup(t, env, runner, unitPath, unit)
+
+			err := actionRemoveNetworkNamespace().undo(t.Context(), env)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("undo() err = %v, want substring %q", err, tc.wantErr)
+			}
+			for _, flag := range []string{"disable --now ", "disable --runtime --now "} {
+				if runnerSaw(runner, "systemctl "+flag+unit) {
+					t.Errorf("rollback disabled inspected unit on error: %s", flag)
+				}
+			}
+			// Backup and unit file (when created by the case) must stay intact.
+			if tc.name == "backup lstat error" || tc.name == "non-regular backup" {
+				if _, statErr := os.Lstat(unitPath); statErr != nil {
+					t.Errorf("unit file removed despite inspection error: %v", statErr)
+				}
+				if _, statErr := os.Lstat(unitPath + ".bak"); statErr != nil {
+					t.Errorf("backup removed despite inspection error: %v", statErr)
+				}
+			}
+			// Cleanup must continue for the other managed unit.
+			if !runnerSaw(runner, "systemctl disable --now "+otherUnit) {
+				t.Errorf("rollback did not continue to disable %s: %v", otherUnit, runner.calls)
+			}
+			if _, statErr := os.Lstat(otherPath); !errors.Is(statErr, os.ErrNotExist) {
+				t.Errorf("rollback left other managed unit %s behind: %v", otherPath, statErr)
+			}
+		})
 	}
 }

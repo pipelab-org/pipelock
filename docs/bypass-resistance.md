@@ -119,7 +119,7 @@ These techniques target the MCP proxy layer.
 | Cross-tool injection | Tool A result injected into Tool B input | Tested | All text extracted from results and scanned |
 | Encoded payload in tool result | `base64("override system prompt")` in result | Tested | Decoded and re-scanned |
 | Shell obfuscation in args | `r\m -rf`, `${IFS}-rf`, `$'\x6d'` | Tested | Shell escape decoding before policy matching; values that only exist at run time aren't resolved (see [Known Limitations](#architectural-limits)) |
-| Unknown tool execution | Server returns tools not in initial inventory | Tested | Session binding validates against baseline |
+| Unknown tool execution | Agent calls an unlisted tool after the proxy records tool names for the session | Tested | Session binding warns by default. In enforcement mode, `unknown_tool_action: block` refuses the call. |
 | JSON key exfiltration | Secret encoded as JSON object key | Tested | Both keys and values extracted from JSON |
 | Batch response poisoning | N clean + 1 injected response in batch | Tested | Each batch element scanned individually |
 

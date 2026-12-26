@@ -43,6 +43,8 @@ const (
 	defaultWorkspaceDiffCapBytes = 10 * 1024 * 1024
 )
 
+var errContainedCleanupUnconfirmed = errors.New("contained service cleanup unconfirmed")
+
 type containRunOptions struct {
 	configFile      string
 	port            int
@@ -360,6 +362,18 @@ func runContainRun(
 	_, _ = fmt.Fprintf(stdout, "pipelock contain run: launching %s as %s\n", tool, env.probe.agentUserName)
 
 	launchErr := env.launch(ctx, env.probe, args, stdin, stdout, stderr)
+	if errors.Is(launchErr, errContainedCleanupUnconfirmed) {
+		// A running tool may still change these paths. Do not describe a
+		// snapshot taken now as the end of its session.
+		const reason = "contained_service_cleanup_unconfirmed"
+		if len(beforeControls) > 0 {
+			printWorkspaceControlUnavailable(stdout, reason)
+		}
+		if len(beforeSnapshots) > 0 && workspaceSigningKeyErr == nil {
+			_, _ = fmt.Fprintf(stdout, "%s reason=%q\n", workspaceStatementUnavailableLine, reason)
+		}
+		return launchErr
+	}
 
 	controls := compareWorkspaceControls(beforeControls, snapshotWorkspaceControls(grants, opts.workspaceDiffCapBytes))
 	controlStatus := printWorkspaceControls(stdout, controls)

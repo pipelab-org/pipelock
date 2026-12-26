@@ -130,14 +130,18 @@ func (r evidenceDoctorReport) Conclusive() bool {
 // links-only mode because the doctor holds no pinned keys: judging key trust
 // here would flag every honest key change. verify-receipt judges key trust.
 func checkDoctorContinuity(dir string) []doctorContinuity {
-	bases, err := receipt.ContinuityBases(dir)
+	return checkDoctorContinuityDirs(dir, []string{dir})
+}
+
+func checkDoctorContinuityDirs(labelDir string, dirs []string) []doctorContinuity {
+	bases, err := receipt.ContinuityBasesDirs(dirs)
 	if err != nil {
-		return []doctorContinuity{{Dir: dir, Err: err.Error()}}
+		return []doctorContinuity{{Dir: labelDir, Err: err.Error()}}
 	}
 	out := make([]doctorContinuity, 0, len(bases))
 	for _, base := range bases {
-		c := doctorContinuity{Dir: dir, Base: base}
-		report, verifyErr := receipt.VerifyBase(dir, base, receipt.BaseVerifyOptions{LinksOnly: true})
+		c := doctorContinuity{Dir: labelDir, Base: base}
+		report, verifyErr := receipt.VerifyBaseDirs(dirs, base, receipt.BaseVerifyOptions{LinksOnly: true})
 		if verifyErr != nil {
 			c.Err = verifyErr.Error()
 		} else {
@@ -208,6 +212,7 @@ type evidenceDoctor struct {
 	receiptRefs      map[string][]doctorChainRef
 	escrowRefs       map[string][]doctorEntryRef
 	continuity       []doctorContinuity
+	skipContinuity   bool
 }
 
 func doctorCmd() *cobra.Command {
@@ -383,20 +388,24 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 	if len(locations) == 0 {
 		locations = []recorder.EvidenceLocation{{Root: cleanDir, Dir: cleanDir}}
 	}
+	epochManaged := len(locations) > 1 && recorder.IsEpochManagedLocations(locations)
 	report := evidenceDoctorReport{Dir: cleanDir}
+	epochDirs := make([]string, 0, len(locations))
 	for _, location := range locations {
+		epochDirs = append(epochDirs, location.Dir)
 		grouped, groupErr := hasReceiptGroupArtifacts(location.Dir)
 		if groupErr != nil {
 			return evidenceDoctorReport{}, groupErr
 		}
 		d := &evidenceDoctor{
-			dir:          location.Dir,
-			location:     location,
-			sidecarFiles: make(map[string]struct{}),
-			receiptRefs:  make(map[string][]doctorChainRef),
-			escrowRefs:   make(map[string][]doctorEntryRef),
-			nativeRuns:   make(map[string]doctorNativeClaim),
-			nativeRead:   nativeRead,
+			dir:            location.Dir,
+			location:       location,
+			sidecarFiles:   make(map[string]struct{}),
+			receiptRefs:    make(map[string][]doctorChainRef),
+			escrowRefs:     make(map[string][]doctorEntryRef),
+			nativeRuns:     make(map[string]doctorNativeClaim),
+			nativeRead:     nativeRead,
+			skipContinuity: epochManaged,
 		}
 		d.scan()
 		report.Continuity = append(report.Continuity, d.continuity...)
@@ -415,13 +424,18 @@ func scanEvidenceDoctorLocations(cleanDir string, locations []recorder.EvidenceL
 			})
 		}
 	}
+	if epochManaged {
+		report.Continuity = append(report.Continuity, checkDoctorContinuityDirs(cleanDir, epochDirs)...)
+	}
 	return report, nil
 }
 
 func (d *evidenceDoctor) scan() {
 	d.scanSnapshot(func() {
 		d.scanFiles()
-		d.continuity = checkDoctorContinuity(d.dir)
+		if !d.skipContinuity {
+			d.continuity = checkDoctorContinuity(d.dir)
+		}
 	})
 }
 

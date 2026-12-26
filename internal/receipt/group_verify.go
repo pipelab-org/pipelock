@@ -292,11 +292,7 @@ func verifyReceiptGroupScoped(dir, groupID string, trusted []string, scope group
 		return result
 	}
 	// Recorder location discovery walks beyond the group inventory's AEL paths.
-	var modes []recorder.EvidenceReadMode
-	if len(scope.excluded) != 0 {
-		modes = append(modes, recorder.MixedReceiptProfiles)
-	}
-	if _, err := recorder.ResolveEvidenceLocation(dir, "", modes...); err != nil {
+	if _, err := resolveGroupLocation(dir, scope.excluded); err != nil {
 		result.setReadError(err)
 		return result
 	}

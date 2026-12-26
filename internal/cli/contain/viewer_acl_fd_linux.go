@@ -86,10 +86,8 @@ func removeViewerTraverseACLNoFollow(ctx context.Context, env *installEnv) error
 	if env.agentHome == "" {
 		return nil
 	}
-	uid, err := viewerACLExpectedUID(env)
-	if err != nil {
-		return err
-	}
+	// Without the home there is no legacy access to remove. Check that before the
+	// account, which rollback may already have deleted or install never created.
 	homeFD, err := unix.Open(env.agentHome, unix.O_RDONLY|unix.O_DIRECTORY|unix.O_NOFOLLOW|unix.O_CLOEXEC, 0)
 	if errors.Is(err, unix.ENOENT) {
 		return nil
@@ -99,6 +97,10 @@ func removeViewerTraverseACLNoFollow(ctx context.Context, env *installEnv) error
 	}
 	current := os.NewFile(uintptr(homeFD), env.agentHome)
 	defer func() { _ = current.Close() }()
+	uid, err := viewerACLExpectedUID(env)
+	if err != nil {
+		return err
+	}
 	var homeStat unix.Stat_t
 	if err := unix.Fstat(homeFD, &homeStat); err != nil {
 		return fmt.Errorf("stat legacy viewer traverse path %s: %w", env.agentHome, err)

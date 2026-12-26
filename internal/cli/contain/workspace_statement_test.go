@@ -646,11 +646,13 @@ func TestRunContainRun_StatementErrorsRemainVisibleAndPreserveLaunchResult(t *te
 	configPath, _ := writeContainConfigWithSigningKey(t, t.TempDir())
 
 	for _, tt := range []struct {
-		name      string
-		launchErr error
+		name       string
+		launchErr  error
+		wantReason string
 	}{
 		{name: "statement hashing failure is reported", launchErr: nil},
 		{name: "launch failure survives statement failure", launchErr: errors.New("agent exited 7")},
+		{name: "unconfirmed service cleanup", launchErr: errContainedCleanupUnconfirmed, wantReason: "contained_service_cleanup_unconfirmed"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			env := allPassEnv(t)
@@ -678,7 +680,12 @@ func TestRunContainRun_StatementErrorsRemainVisibleAndPreserveLaunchResult(t *te
 				postureOutput:         postureDir,
 				workspaceDiffCapBytes: 1 << 20,
 			}, []string{"claude"})
-			if !strings.Contains(stdout.String(), workspaceStatementUnavailableLine) || !strings.Contains(stderr.String(), "workspace change statement failed") {
+			if tt.wantReason != "" {
+				if !strings.Contains(stdout.String(), workspaceStatementUnavailableLine+" reason=\""+tt.wantReason+"\"") ||
+					strings.Contains(stdout.String(), "workspace_control_surface=clean") || strings.Contains(stderr.String(), "workspace change statement failed") {
+					t.Fatalf("unconfirmed cleanup was not visible: stdout=%q stderr=%q", stdout.String(), stderr.String())
+				}
+			} else if !strings.Contains(stdout.String(), workspaceStatementUnavailableLine) || !strings.Contains(stderr.String(), "workspace change statement failed") {
 				t.Fatalf("statement failure was not visible: stdout=%q stderr=%q", stdout.String(), stderr.String())
 			}
 			if !errors.Is(err, tt.launchErr) {

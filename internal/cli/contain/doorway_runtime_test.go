@@ -50,7 +50,7 @@ func TestDoorwayRemovalClearsRuntimeEnablement(t *testing.T) {
 							enabled[unit] = false
 						}
 					}
-					if args[0] == "show" {
+					if args[0] == "show" && args[1] == "--property=ActiveState" {
 						return "inactive\n", 0, nil
 					}
 					return "", 0, nil

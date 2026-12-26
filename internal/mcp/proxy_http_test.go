@@ -4872,7 +4872,10 @@ func TestHTTPListener_GracefulShutdownNewConnection(t *testing.T) {
 	done := make(chan error, 1)
 	sc := testScannerForHTTP(t)
 	go func() {
-		done <- RunHTTPListenerProxy(ctx, ln, upstream.URL, io.Discard, MCPProxyOpts{Scanner: sc})
+		done <- RunHTTPListenerProxy(ctx, ln, upstream.URL, io.Discard, MCPProxyOpts{
+			Scanner:                 sc,
+			ListenerShutdownTimeout: 300 * time.Millisecond,
+		})
 	}()
 	// Hold a TCP connection open without sending its first request. A subsequent
 	// health request proves the server has accepted it before cancellation.

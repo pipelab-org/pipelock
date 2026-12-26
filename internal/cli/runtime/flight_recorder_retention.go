@@ -5,6 +5,7 @@ package runtime
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"sync"
@@ -13,15 +14,32 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
 
-const defaultFlightRecorderRetentionInterval = 24 * time.Hour
+const (
+	defaultFlightRecorderRetentionInterval = 24 * time.Hour
+	shutdownHistoricalExpiryTimeout        = 2 * time.Second
+)
 
 // expireFunc performs one expiry pass. It is a parameter rather than a
 // package-level variable so tests substitute it per call: a mutable package
 // seam is shared state, and these tests run in parallel.
 type expireFunc func(*recorder.Recorder) (int, error)
 
-func defaultExpire(rec *recorder.Recorder) (int, error) {
+func defaultStartupExpire(rec *recorder.Recorder) (int, error) {
 	return rec.ExpireOldFiles()
+}
+
+func defaultShutdownHistoricalExpire(rec *recorder.Recorder) (int, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), shutdownHistoricalExpiryTimeout)
+	defer cancel()
+	// Cancellation can be joined with earlier file errors. Report an
+	// unfinished sweep so those failures remain visible to the operator.
+	return rec.ExpireHistoricalEpochsIfDueContext(ctx, defaultFlightRecorderRetentionInterval)
+}
+
+func defaultExpire(rec *recorder.Recorder) (int, error) {
+	activeRemoved, activeErr := rec.ExpireOldFiles()
+	histRemoved, histErr := rec.ExpireHistoricalEpochsIfDue(defaultFlightRecorderRetentionInterval)
+	return activeRemoved + histRemoved, errors.Join(activeErr, histErr)
 }
 
 func runFlightRecorderExpiryOnce(rec *recorder.Recorder, logW io.Writer, expire expireFunc) {
@@ -67,6 +85,9 @@ func startFlightRecorderRetention(
 			case <-ticker.C:
 				runFlightRecorderExpiryOnce(rec, logW, expire)
 			case <-ctx.Done():
+				if expire == nil {
+					runFlightRecorderExpiryOnce(rec, logW, defaultShutdownHistoricalExpire)
+				}
 				return
 			}
 		}

@@ -5,6 +5,8 @@
 import errno
 import json
 from pathlib import Path
+import shlex
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -14,6 +16,68 @@ import unittest
 from unittest.mock import patch
 
 from run import Process
+
+
+class BrowserFailureReportingTests(unittest.TestCase):
+    def test_shutdown_does_not_erase_requests_pending_at_failure(self):
+        node = shutil.which("node")
+        if not node:
+            self.skipTest("Node is required to exercise the browser driver")
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            chromium = root / "fake-chromium"
+            chromium.write_text("#!/bin/sh\nexec " + shlex.quote(node) + " - <<'JS'\n" + """
+const fs = require('node:fs');
+const send = message => fs.writeSync(4, JSON.stringify(message) + '\\0');
+const event = (method, params) => send({method: 'Network.' + method, params});
+const commands = fs.createReadStream(null, {fd: 3, encoding: 'utf8'});
+let buffer = '';
+commands.on('data', chunk => {
+  buffer += chunk;
+  let end;
+  while ((end = buffer.indexOf('\\0')) >= 0) {
+    const {id, method} = JSON.parse(buffer.slice(0, end));
+    buffer = buffer.slice(end + 1);
+    if (method === 'Page.navigate') {
+      for (const route of ['/bundle.js', '/no-body.js']) {
+        event('requestWillBeSent', {requestId: route, timestamp: 1,
+          request: {url: 'http://browser.fixture.example' + route}});
+      }
+      event('dataReceived', {requestId: '/bundle.js', dataLength: 123});
+      send({id, error: {message: 'generated navigation failure'}});
+    } else if (method === 'Browser.close') {
+      for (const route of ['/bundle.js', '/no-body.js']) {
+        event('loadingFailed', {requestId: route, timestamp: 2, errorText: 'net::ERR_ABORTED'});
+      }
+      send({id, result: {}});
+      process.exit(0);
+    } else {
+      send({id, result: {targetId: 'target', sessionId: 'session', result: {}}});
+    }
+  }
+});
+JS
+""")
+            chromium.chmod(0o750)
+            settings = root / "settings.json"
+            settings.write_text(json.dumps({"mode": "proxy-only", "scenario": "operator",
+                                            "port": 0, "proxy": "http://127.0.0.1:1",
+                                            "chromium": str(chromium), "profile": str(root / "profile"),
+                                            "output": str(root)}))
+            driver = Path(__file__).with_name("driver.mjs")
+            result = subprocess.run([node, str(driver), str(settings)], capture_output=True,
+                                    text=True, timeout=25)
+            self.assertEqual(result.returncode, 1, result.stderr)
+            record = json.loads((root / "browser.json").read_bytes())
+            self.assertEqual(record["failure"], "generated navigation failure")
+            self.assertEqual(record["assertions"], "fail")
+            browser, = record["processes"]
+            self.assertTrue(browser["graceful_shutdown"])
+            self.assertEqual(browser["routes"]["/bundle.js"][0]["error"], "net::ERR_ABORTED")
+            self.assertEqual(browser["unfinished_requests"], [
+                {"route": "/bundle.js", "phase": "/operator", "received_bytes": 123},
+                {"route": "/no-body.js", "phase": "/operator", "received_bytes": 0},
+            ])
 
 
 class ProcessTimeoutReportingTests(unittest.TestCase):

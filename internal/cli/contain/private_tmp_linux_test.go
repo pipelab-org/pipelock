@@ -14,6 +14,11 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 func TestPrivateTmpSystemdRunArgs_ProtectsInteractiveAndPipedLaunches(t *testing.T) {
@@ -442,5 +447,165 @@ func TestIsTerminalReader_RejectsPipesAndNonFiles(t *testing.T) {
 	}
 	if isTerminalReader(strings.NewReader("input")) {
 		t.Fatal("non-file reader must not select a pseudo-terminal launch")
+	}
+}
+
+// SELinux refuses to let systemd use a file labelled as home or temporary data,
+// so the launched client must never receive one directly.
+func TestContainedCommandRelaysRegularFiles(t *testing.T) {
+	dir := t.TempDir()
+	open := func(name, content string) *os.File {
+		t.Helper()
+		path := filepath.Join(dir, name)
+		if err := os.WriteFile(path, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		file, err := os.OpenFile(filepath.Clean(path), os.O_RDWR, 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	// The child reports whether any of its descriptors is a regular file.
+	const script = `for fd in 0 1 2; do [ ! -f /proc/self/fd/$fd ] || exit 9; done; read -r line; echo "out $line"; echo "err $line" >&2; echo done; exit 3`
+	run := func(stdin, stdout, stderr *os.File) {
+		t.Helper()
+		cmd, _ := containedAgentPrivateTmpCommand(containedAgentCommandOptions{ctx: t.Context(), stdin: stdin, stdout: stdout, stderr: stderr})
+		cmd.Path, cmd.Args = "/bin/sh", []string{"sh", "-c", script}
+		var exit *exec.ExitError
+		if err := cmd.Run(); !errors.As(err, &exit) || exit.ExitCode() != 3 {
+			t.Fatalf("tool exit = %v, want its own status 3", err)
+		}
+	}
+	read := func(file *os.File) string {
+		t.Helper()
+		data, err := os.ReadFile(file.Name())
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data)
+	}
+
+	stdin := open("in", "hello\n")
+	stdout, stderr := open("out", ""), open("err", "")
+	run(stdin, stdout, stderr)
+	if got := read(stdout); got != "out hello\ndone\n" {
+		t.Errorf("stdout = %q", got)
+	}
+	if got := read(stderr); got != "err hello\n" {
+		t.Errorf("stderr = %q", got)
+	}
+
+	// `> log 2>&1` arrives as two descriptors for one open file description.
+	combined := open("log", "")
+	fd, err := unix.FcntlInt(combined.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := os.NewFile(uintptr(fd), combined.Name())
+	t.Cleanup(func() { _ = duplicate.Close() })
+	run(open("in2", "hello\n"), combined, duplicate)
+	if got := read(combined); got != "out hello\nerr hello\ndone\n" {
+		t.Errorf("combined output lost its order: %q", got)
+	}
+
+	// Separate opens can share an inode while using different modes and offsets.
+	appending, err := os.OpenFile(combined.Name(), os.O_WRONLY|os.O_APPEND, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = appending.Close() })
+	cmd := &exec.Cmd{Stdout: combined, Stderr: appending}
+	relayRegularFiles(cmd)
+	if _, err := combined.Seek(0, 0); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cmd.Stderr.Write([]byte("appended\n")); err != nil {
+		t.Fatal(err)
+	}
+	if got := read(combined); got != "out hello\nerr hello\ndone\nappended\n" {
+		t.Errorf("stderr lost its append mode: %q", got)
+	}
+
+	// Anything else still reaches systemd-run itself.
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = r.Close(), w.Close() })
+	cmd = &exec.Cmd{Stdin: r, Stdout: w, Stderr: w}
+	relayRegularFiles(cmd)
+	if cmd.Stdin != r || cmd.Stdout != w || cmd.Stderr != w || cmd.WaitDelay != 0 {
+		t.Error("a pipe was not passed through unchanged")
+	}
+}
+
+func TestContainedCommandBoundsRegularFileRelayAfterExit(t *testing.T) {
+	output, err := os.Create(filepath.Join(t.TempDir(), "output"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = output.Close() })
+	barrierRead, barrierWrite, err := os.Pipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _, _ = barrierRead.Close(), barrierWrite.Close() })
+
+	cmd, _ := containedAgentPrivateTmpCommand(containedAgentCommandOptions{ctx: t.Context(), stdout: output})
+	cmd.Path, cmd.Args = "/bin/sh", []string{"sh", "-c", "(read -r release <&3) & exit 0"}
+	cmd.ExtraFiles = []*os.File{barrierRead}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Run() }()
+	timer := time.NewTimer(testwait.Deadline(5 * time.Second))
+	defer timer.Stop()
+	select {
+	case err := <-done:
+		if !errors.Is(err, exec.ErrWaitDelay) {
+			t.Fatalf("run returned %v, want %v", err, exec.ErrWaitDelay)
+		}
+	case <-timer.C:
+		_ = barrierWrite.Close()
+		t.Fatalf("run waited for a descendant that inherited the output pipe: %v", <-done)
+	}
+}
+
+// Stable releases with kernels older than 6.10 only have the second way.
+func TestSameOutputDescriptionIsRecognisedOnOldAndNewKernels(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "log")
+	open := func() *os.File {
+		t.Helper()
+		file, err := os.OpenFile(filepath.Clean(path), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = file.Close() })
+		return file
+	}
+	first, second := open(), open()
+	fd, err := unix.FcntlInt(first.Fd(), unix.F_DUPFD_CLOEXEC, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	duplicate := os.NewFile(uintptr(fd), path)
+	t.Cleanup(func() { _ = duplicate.Close() })
+	known := 0
+	for name, same := range map[string]func(a, b uintptr) (bool, bool){"fcntl": sameDescriptionByFcntl, "kcmp": sameDescriptionByKcmp} {
+		shared, ok := same(first.Fd(), duplicate.Fd())
+		if !ok {
+			t.Logf("%s is unavailable on this kernel", name)
+			continue
+		}
+		known++
+		if !shared {
+			t.Errorf("%s missed a duplicated descriptor", name)
+		}
+		if shared, _ := same(first.Fd(), second.Fd()); shared {
+			t.Errorf("%s joined two separate opens of one file", name)
+		}
+	}
+	if known == 0 {
+		t.Skip("this kernel can't compare descriptors")
 	}
 }

@@ -88,7 +88,7 @@ Reason codes are lowercase snake_case. The v1 set is derived from existing pipel
 | `tool_policy_deny` | An `mcp_tool_policy` rule denied the call. | `critical` | `policy` |
 | `tool_chain_blocked` | A configured tool-chain detection sequence triggered. | `critical` | `none` |
 | `tool_poisoning` | A poisoned tool description or rug-pull drift was detected. | `critical` | `none` |
-| `session_binding` | The current call's tool inventory diverged from the session's pinned baseline, or the MCP listener refused client state: a stateful request without an authenticated principal or session token (`listener_session_token_required`), a verified principal refused at the listener registry limit (`listener_principal_state_capacity`, retry `transient`), or a legacy session token used on the current protocol (`legacy_listener_token_on_current_protocol`). | `critical` | `policy` |
+| `session_binding` | Session binding refused an A2A call or a tool call (unlisted name, missing name, or no recorded tool list), or the MCP listener refused client state: a stateful request without an authenticated principal or session token (`listener_session_token_required`), a verified principal refused at the listener registry limit (`listener_principal_state_capacity`, retry `transient`), or a legacy session token used on the current protocol (`legacy_listener_token_on_current_protocol`). | `critical` | `policy` |
 
 ### Posture / runtime layer
 

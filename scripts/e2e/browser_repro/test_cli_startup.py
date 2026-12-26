@@ -31,6 +31,7 @@ from run import (
 class DirectCLI:
     """Own one CLI process; reuse the harness's bounded pipe observation only."""
 
+    retain_bytes = Process.retain_bytes
     drain = Process.drain
     output_snapshot = Process.output_snapshot
 

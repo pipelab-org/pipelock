@@ -420,10 +420,22 @@ func (c predecessorCandidate) available(dir string) bool {
 // The link file IS the claim: there is no separate marker, and the file that
 // wins the name is the signed statement verification reads.
 func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink, error) {
-	dir, self := req.dir, req.self
+	link, linked, err := publishPredecessorLinkInDir(req, req.dir, true, report...)
+	if linked || err != nil {
+		return link, err
+	}
+	if prevDir, ok := recorder.PreviousEpochDir(req.dir); ok {
+		link, _, err = publishPredecessorLinkInDir(req, prevDir, false, report...)
+		return link, err
+	}
+	return nil, nil
+}
+
+func publishPredecessorLinkInDir(req linkRequest, dir string, allowRecoverySeal bool, report ...func(error)) (*ChainLink, bool, error) {
+	self := req.self
 	candidates, err := priorChainCandidates(dir, req.base, req.self)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 
 	for _, c := range candidates {
@@ -435,16 +447,18 @@ func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink,
 		if !ok {
 			// Only structural torn tails qualify. The seal path independently
 			// verifies every readable signature and both prefix chains.
-			if _, tailErr := sessionReceiptTail(c.files); errors.Is(tailErr, recorder.ErrTornTail) {
-				seal, sealErr := publishRecoverySeal(req, c.session)
-				if sealErr == nil {
-					if req.onRecovery != nil {
-						req.onRecovery(seal)
+			if allowRecoverySeal {
+				if _, tailErr := sessionReceiptTail(c.files); errors.Is(tailErr, recorder.ErrTornTail) {
+					seal, sealErr := publishRecoverySeal(req, c.session)
+					if sealErr == nil {
+						if req.onRecovery != nil {
+							req.onRecovery(seal)
+						}
+						_, _ = fmt.Fprintf(req.notice, "pipelock: receipt chain %s linked across attested discontinuity from %s\n", self, c.session)
+						return nil, true, nil
 					}
-					_, _ = fmt.Fprintf(req.notice, "pipelock: receipt chain %s linked across attested discontinuity from %s\n", self, c.session)
-					return nil, nil
+					_, _ = fmt.Fprintf(req.notice, "pipelock: recovery seal unavailable for %s: %v\n", c.session, sealErr)
 				}
-				_, _ = fmt.Fprintf(req.notice, "pipelock: recovery seal unavailable for %s: %v\n", c.session, sealErr)
 			}
 			continue
 		}
@@ -457,22 +471,22 @@ func publishPredecessorLink(req linkRequest, report ...func(error)) (*ChainLink,
 			LinkedAt:             req.now.UTC().Format(time.RFC3339Nano),
 		}, req.privKey)
 		if signErr != nil {
-			return nil, fmt.Errorf("signing chain link: %w", signErr)
+			return nil, false, fmt.Errorf("signing chain link: %w", signErr)
 		}
 		body, marshalErr := json.Marshal(link)
 		if marshalErr != nil {
-			return nil, fmt.Errorf("encoding chain link: %w", marshalErr)
+			return nil, false, fmt.Errorf("encoding chain link: %w", marshalErr)
 		}
 		pubErr := publishChainLinkFile(dir, name, append(body, '\n'))
 		if errors.Is(pubErr, errLinkNameTaken) {
 			continue // another process continued this chain first
 		}
 		if pubErr != nil {
-			return nil, pubErr
+			return nil, false, pubErr
 		}
-		return &link, nil
+		return &link, true, nil
 	}
-	return nil, nil
+	return nil, false, nil
 }
 
 // claimableTail reads session's tail and reports whether it can be linked.

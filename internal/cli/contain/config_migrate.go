@@ -8,9 +8,11 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"net"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -67,6 +69,11 @@ func agentListenerFromConfigBytes(data []byte) (string, error) {
 type migratedConfigArtifact struct {
 	path string
 	dir  bool
+	// A newly created file has no backup from this attempt.
+	created bool
+	// unchanged files were already in place, perhaps from an install that was
+	// killed before it set their owner. Undo leaves them alone.
+	unchanged bool
 }
 
 type configMigrationContext struct {
@@ -101,25 +108,25 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 	}
 
 	if err := migrateScalarFile(ctx, mapping, []string{"license_file"}, filepath.Join(env.configDir, "license.token"), modeConfigSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateFlightRecorderSigningKey(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"mediation_envelope", "signing_key_path"}, filepath.Join(env.configDir, "keys", "mediation-envelope-signing.key"), modePinSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"mcp_binary_integrity", "manifest_path"}, filepath.Join(env.configDir, "integrity", "manifest.json"), modeConfigSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateScalarFile(ctx, mapping, []string{"learn_lock", "roster_path"}, filepath.Join(env.configDir, "roster.json"), modeConfigSecret); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateSaltSource(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if err := migrateTLSCA(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	// The agent can reach the main proxy listener by design. Keeping /metrics
 	// and /stats there gives a contained process an oracle for scanner hits,
@@ -130,11 +137,11 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 	proxyPort := effectiveProxyPort(mapping, env.proxyPort)
 	metricsExposure, err := containmentMetricsExposureFromMapping(mapping)
 	if err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	if metricsListen == "" {
 		if metricsExposure != nil {
-			return nil, nil, fmt.Errorf("containment.metrics_exposure requires an explicit non-loopback metrics_listen; set metrics_listen or remove the exposure policy")
+			return nil, ctx.artifacts, fmt.Errorf("containment.metrics_exposure requires an explicit non-loopback metrics_listen; set metrics_listen or remove the exposure policy")
 		}
 		// The value we are about to write gets the same check as one the
 		// operator wrote. It is a fixed port, so on a host whose proxy already
@@ -143,33 +150,33 @@ func migratePipelockConfigForContain(env *installEnv, configSource string, data 
 		// come up disabled and the reason points at a line the operator never
 		// typed.
 		if err := config.ValidateContainmentMetricsExposure(containMetricsListen, proxyPort, metricsExposure, time.Now()); err != nil {
-			return nil, nil, fmt.Errorf("cannot migrate %s: the default containment metrics listener %s collides with this host's proxy port %d; "+
+			return nil, ctx.artifacts, fmt.Errorf("cannot migrate %s: the default containment metrics listener %s collides with this host's proxy port %d; "+
 				"set metrics_listen to another loopback port, or move fetch_proxy.listen: %w",
 				"metrics_listen", containMetricsListen, proxyPort, err)
 		}
 		setMappingScalar(mapping, "metrics_listen", containMetricsListen)
 	} else if err := config.ValidateContainmentMetricsExposure(metricsListen, proxyPort, metricsExposure, time.Now()); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	loopbackServices, err := containmentLoopbackServicesFromMapping(mapping)
 	if err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	// An expired declaration is a lapsed grant: staging the config must not
 	// refuse because of it, or an operator cannot re-run install to retire it.
 	// Malformed, duplicate, and proxy-port entries still refuse.
 	if _, _, err := config.ResolveContainmentLoopbackServices(loopbackServices, proxyPort, time.Now()); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 
 	if err := migrateContainWritablePaths(ctx, mapping); err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	migrateRedirectProfiles(ctx, mapping)
 
 	out, err := encodeYAML(root)
 	if err != nil {
-		return nil, nil, err
+		return nil, ctx.artifacts, err
 	}
 	return out, ctx.artifacts, nil
 }
@@ -526,9 +533,13 @@ func documentMapping(root *yaml.Node) *yaml.Node {
 	return root
 }
 
-// applyFreshFilesystemDefault writes containment.filesystem.mode enforce only
-// when the managed config does not exist yet and the candidate never set the
-// key. An explicit off, enforce, null, or blank value is left as written.
+// applyFreshFilesystemDefault writes containment.filesystem.mode enforce when
+// the candidate never set the key and either no managed config exists yet or the
+// one being replaced enforces it. Without the second case, installing a new
+// config, for example to turn on HTTPS inspection, silently dropped confinement
+// the first install had turned on. An installed config that doesn't enforce it is
+// not upgraded, and an unreadable mode counts as enforcing. An explicit off,
+// enforce, null, or blank value is left as written.
 // A stat error other than absence fails closed instead of guessing fresh.
 func applyFreshFilesystemDefault(env *installEnv, data []byte) ([]byte, error) {
 	if env == nil || env.stat == nil {
@@ -537,12 +548,72 @@ func applyFreshFilesystemDefault(env *installEnv, data []byte) ([]byte, error) {
 	dst := managedPipelockConfigPath(env)
 	_, err := env.stat(dst)
 	if err == nil {
-		return data, nil
+		return keepFilesystemEnforcement(env, dst, data)
 	}
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("stat managed config %s: %w", dst, err)
 	}
 	return injectFreshFilesystemMode(data)
+}
+
+var filesystemModePath = []string{"containment", "filesystem", "mode"}
+
+func keepFilesystemEnforcement(env *installEnv, dst string, data []byte) ([]byte, error) {
+	candidate, err := parseSingleYAMLDocument(data)
+	if err != nil {
+		return nil, err
+	}
+	if filesystemModeSet(candidate) {
+		return data, nil
+	}
+	installedData, err := env.readFile(dst)
+	if err != nil {
+		return nil, fmt.Errorf("read managed config %s: %w", dst, err)
+	}
+	var installed struct {
+		Containment struct {
+			Filesystem config.ContainmentFilesystem `yaml:"filesystem"`
+		} `yaml:"containment"`
+	}
+	root, err := parseSingleYAMLDocument(installedData)
+	if errors.Is(err, io.EOF) {
+		return data, nil
+	}
+	if err == nil {
+		err = root.Decode(&installed)
+	}
+	if err == nil {
+		err = installed.Containment.Filesystem.Validate()
+	}
+	reason := fmt.Sprintf("keeping containment.filesystem.mode: %s from the installed config", config.ContainmentFilesystemModeEnforce)
+	if err != nil {
+		// A damaged config is a reason to install a new one, so don't refuse.
+		// It can't say whether confinement was on; assume it was.
+		reason = fmt.Sprintf("setting containment.filesystem.mode: %s because the installed config has no valid filesystem setting", config.ContainmentFilesystemModeEnforce)
+	} else if installed.Containment.Filesystem.EffectiveMode() != config.ContainmentFilesystemModeEnforce {
+		return data, nil
+	}
+	_, _ = fmt.Fprintf(env.out, "  [INFO] %s; set it to %s in --config to turn it off\n", reason, config.ContainmentFilesystemModeOff)
+	return injectFreshFilesystemMode(data)
+}
+
+// filesystemModeSet reports whether the config sets the mode at all, including
+// to null and through a YAML merge key, which only decoding resolves. A section
+// of the wrong type sets nothing; whoever reads it next names the problem.
+func filesystemModeSet(root *yaml.Node) bool {
+	if getMappingPath(documentMapping(root), filesystemModePath) != nil {
+		return true
+	}
+	var set struct {
+		Containment struct {
+			Filesystem map[string]yaml.Node `yaml:"filesystem"`
+		} `yaml:"containment"`
+	}
+	if err := root.Decode(&set); err != nil {
+		return false
+	}
+	_, ok := set.Containment.Filesystem["mode"]
+	return ok
 }
 
 func injectFreshFilesystemMode(data []byte) ([]byte, error) {
@@ -554,9 +625,10 @@ func injectFreshFilesystemMode(data []byte) ([]byte, error) {
 	if mapping == nil {
 		return nil, errors.New("pipelock config must be a YAML mapping")
 	}
-	if getMappingPath(mapping, []string{"containment", "filesystem", "mode"}) != nil {
+	if filesystemModeSet(root) {
 		return data, nil
 	}
+	disambiguateYAMLAnchors(root)
 	containment, err := ensureYAMLMapping(mapping, "containment")
 	if err != nil {
 		return nil, err
@@ -574,6 +646,11 @@ func ensureYAMLMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		return nil, fmt.Errorf("containment config %q must be a mapping to set filesystem.mode", key)
 	}
 	if n := mappingValue(parent, key); n != nil {
+		if n.Kind == yaml.AliasNode {
+			// The override belongs to this section, not to other users of
+			// the same mapping.
+			*n = *copyYAMLValue(n.Alias)
+		}
 		if n.Kind == yaml.ScalarNode && (n.Tag == "!!null" || strings.TrimSpace(n.Value) == "" || n.Value == "~" || n.Value == "null") {
 			n.Kind = yaml.MappingNode
 			n.Tag = "!!map"
@@ -587,8 +664,75 @@ func ensureYAMLMapping(parent *yaml.Node, key string) (*yaml.Node, error) {
 		return n, nil
 	}
 	n := &yaml.Node{Kind: yaml.MappingNode, Tag: "!!map"}
+	// An explicit key shadows a merged key. Preserve the effective mapping
+	// before appending the override, without editing the shared merge source.
+	var fields map[string]yaml.Node
+	if err := parent.Decode(&fields); err != nil {
+		return nil, fmt.Errorf("decode containment config %q: %w", key, err)
+	}
+	if inherited, ok := fields[key]; ok {
+		// Copy nodes, not decoded values: 007 must not come back as 7.
+		var values map[string]yaml.Node
+		if err := inherited.Decode(&values); err != nil {
+			return nil, fmt.Errorf("containment config %q must be a mapping to set filesystem.mode: %w", key, err)
+		}
+		for _, name := range slices.Sorted(maps.Keys(values)) {
+			value := values[name]
+			n.Content = append(n.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: name}, copyYAMLValue(&value))
+		}
+	}
 	parent.Content = append(parent.Content, &yaml.Node{Kind: yaml.ScalarNode, Tag: "!!str", Value: key}, n)
 	return n, nil
+}
+
+// disambiguateYAMLAnchors preserves the parser's alias bindings even when a
+// mapping is copied to a point where the original anchor name was reused.
+func disambiguateYAMLAnchors(root *yaml.Node) {
+	used := make(map[string]bool)
+	var anchored []*yaml.Node
+	var aliases []*yaml.Node
+	var collect func(*yaml.Node)
+	collect = func(node *yaml.Node) {
+		if node.Anchor != "" {
+			used[node.Anchor] = false
+			anchored = append(anchored, node)
+		}
+		if node.Kind == yaml.AliasNode {
+			aliases = append(aliases, node)
+		}
+		for _, child := range node.Content {
+			collect(child)
+		}
+	}
+	collect(root)
+	next := 0
+	for _, node := range anchored {
+		for used[node.Anchor] {
+			next++
+			name := "pipelock-" + strconv.Itoa(next)
+			if _, exists := used[name]; !exists {
+				node.Anchor = name
+			}
+		}
+		used[node.Anchor] = true
+	}
+	for _, node := range aliases {
+		node.Value = node.Alias.Anchor
+	}
+}
+
+// The original tree still declares the anchors. Keep aliases to it and do
+// not redeclare anchors in the copy.
+func copyYAMLValue(node *yaml.Node) *yaml.Node {
+	copied := *node
+	copied.Anchor = ""
+	if len(node.Content) > 0 {
+		copied.Content = make([]*yaml.Node, len(node.Content))
+		for i, child := range node.Content {
+			copied.Content[i] = copyYAMLValue(child)
+		}
+	}
+	return &copied
 }
 
 func operatorHomeDir(env *installEnv) (string, error) {
@@ -685,9 +829,13 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 		if !info.Mode().IsRegular() {
 			return fmt.Errorf("existing target %s is not a regular file", dest)
 		}
+		if err := ensureMigratedDir(ctx, filepath.Dir(dest), migrationDirMode(ctx.env, filepath.Dir(dest))); err != nil {
+			return err
+		}
 		if err := ctx.env.chmod(dest, modePinSecret); err != nil {
 			return fmt.Errorf("chmod %s: %w", dest, err)
 		}
+		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest, unchanged: true})
 		if _, err := signing.LoadPrivateKeyFile(dest); err != nil {
 			return fmt.Errorf("validate existing signing key %s: %w", dest, err)
 		}
@@ -714,10 +862,8 @@ func ensureFlightRecorderSigningKeyWithRecovery(ctx *configMigrationContext, des
 	if err != nil {
 		return fmt.Errorf("generate signing key: %w", err)
 	}
-	if wrote, err := backupAndWriteIfChanged(ctx.env, dest, []byte(signing.EncodePrivateKey(priv)), modePinSecret); err != nil {
+	if err := ctx.writeArtifact(dest, []byte(signing.EncodePrivateKey(priv)), modePinSecret); err != nil {
 		return err
-	} else if wrote {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest})
 	}
 	return writeFlightRecorderPublicKeyForContain(ctx, dest)
 }
@@ -732,10 +878,8 @@ func writeFlightRecorderPublicKeyForContain(ctx *configMigrationContext, keyPath
 		return fmt.Errorf("derive public key for %s: %w", keyPath, err)
 	}
 	pubPath := keyPath + ".pub"
-	if wrote, err := backupAndWriteIfChanged(ctx.env, pubPath, []byte(pubHex+"\n"), modeConfigSecret); err != nil {
+	if err := ctx.writeArtifact(pubPath, []byte(pubHex+"\n"), modeConfigSecret); err != nil {
 		return fmt.Errorf("write public signing key %s: %w", pubPath, err)
-	} else if wrote {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: pubPath})
 	}
 	return nil
 }
@@ -1007,12 +1151,7 @@ func copyConfigFile(ctx *configMigrationContext, src, dest string, mode os.FileM
 	if err := ensureMigratedDir(ctx, filepath.Dir(dest), migrationDirMode(ctx.env, filepath.Dir(dest))); err != nil {
 		return err
 	}
-	if wrote, err := backupAndWriteIfChanged(ctx.env, dest, data, mode); err != nil {
-		return err
-	} else if wrote {
-		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dest})
-	}
-	return nil
+	return ctx.writeArtifact(dest, data, mode)
 }
 
 func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
@@ -1071,27 +1210,49 @@ func copyConfigDir(ctx *configMigrationContext, src, dest string) error {
 		if !os.SameFile(info, after) || !after.Mode().IsRegular() {
 			return fmt.Errorf("source %s changed during migration; retry after quiescing config writes", path)
 		}
-		if wrote, err := backupAndWriteIfChanged(ctx.env, target, data, modeConfigSecret); err != nil {
-			return err
-		} else if wrote {
-			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: target})
-		}
-		return nil
+		return ctx.writeArtifact(target, data, modeConfigSecret)
 	})
+}
+
+// migratedFilesRestored reports whether every file this attempt replaced has its
+// earlier content back, or is gone if it had none. Putting an older archived
+// backup back can still have failed.
+func migratedFilesRestored(env *installEnv, artifacts []migratedConfigArtifact) bool {
+	for _, artifact := range artifacts {
+		clean := filepath.Clean(artifact.path)
+		if artifact.dir || artifact.unchanged {
+			continue
+		}
+		if artifact.created {
+			if _, err := env.lstat(clean); errors.Is(err, os.ErrNotExist) {
+				continue
+			}
+		} else if env.restoredBackups[clean] {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 func cleanupMigratedConfigArtifacts(env *installEnv, artifacts []migratedConfigArtifact) error {
 	var errs []error
 	for i := len(artifacts) - 1; i >= 0; i-- {
 		artifact := artifacts[i]
+		if artifact.unchanged {
+			continue
+		}
 		var err error
-		if artifact.dir {
+		if artifact.dir || artifact.created {
 			err = env.removeFile(artifact.path)
-			if errors.Is(err, os.ErrNotExist) || isDirectoryNotEmpty(err) {
+			if errors.Is(err, os.ErrNotExist) || (artifact.dir && isDirectoryNotEmpty(err)) {
 				err = nil
 			}
 		} else {
-			err = restoreBackup(env, artifact.path)
+			err = restoreBackupIfPresent(env, artifact.path)
+			if err == nil && !env.restoredBackups[filepath.Clean(artifact.path)] {
+				err = fmt.Errorf("backup for migrated file %s is missing", artifact.path)
+			}
 		}
 		if err != nil {
 			errs = append(errs, err)
@@ -1109,34 +1270,52 @@ func isDirectoryNotEmpty(err error) bool {
 }
 
 func backupAndWriteIfChanged(env *installEnv, path string, contents []byte, mode os.FileMode) (bool, error) {
+	artifact, err := writeConfigArtifact(env, path, contents, mode, backupAndWriteTracked)
+	return err == nil && !artifact.unchanged, err
+}
+
+func (ctx *configMigrationContext) writeArtifact(path string, contents []byte, mode os.FileMode) error {
+	artifact, err := writeConfigArtifact(ctx.env, path, contents, mode, writeServiceInstallInput)
+	if err != nil {
+		return err
+	}
+	ctx.artifacts = append(ctx.artifacts, artifact)
+	return nil
+}
+
+func writeConfigArtifact(env *installEnv, path string, contents []byte, mode os.FileMode, write func(*installEnv, string, []byte, os.FileMode) (bool, error)) (migratedConfigArtifact, error) {
 	clean := filepath.Clean(path)
+	artifact := migratedConfigArtifact{path: clean}
 	if info, err := env.lstat(clean); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
-			return false, fmt.Errorf("%s is a symlink; refusing privileged write", clean)
+			return artifact, fmt.Errorf("%s is a symlink; refusing privileged write", clean)
 		}
 		if info.IsDir() {
-			return false, fmt.Errorf("%s is a directory", clean)
+			return artifact, fmt.Errorf("%s is a directory", clean)
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("stat existing %s: %w", clean, err)
+		return artifact, fmt.Errorf("stat existing %s: %w", clean, err)
 	}
 	if existing, err := env.readFile(clean); err == nil {
 		if bytesEqual(existing, contents) {
 			if err := env.chmod(clean, mode); err != nil {
-				return false, fmt.Errorf("chmod %s: %w", clean, err)
+				return artifact, fmt.Errorf("chmod %s: %w", clean, err)
 			}
-			return false, nil
+			artifact.unchanged = true
+			return artifact, nil
 		}
 	} else if !errors.Is(err, os.ErrNotExist) {
-		return false, fmt.Errorf("read existing %s: %w", clean, err)
+		return artifact, fmt.Errorf("read existing %s: %w", clean, err)
 	}
-	if err := backupAndWrite(env, clean, contents, mode); err != nil {
-		return false, err
-	}
-	return true, nil
+	backedUp, err := write(env, clean, contents, mode)
+	artifact.created = !backedUp
+	return artifact, err
 }
 
 func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMode) error {
+	if err := rejectSymlinkParents(ctx.env, path); err != nil {
+		return err
+	}
 	if info, err := ctx.env.lstat(path); err == nil {
 		if info.Mode()&os.ModeSymlink != 0 {
 			return fmt.Errorf("%s is a symlink; refusing to create migrated directory", path)
@@ -1144,12 +1323,15 @@ func ensureMigratedDir(ctx *configMigrationContext, path string, mode os.FileMod
 		if !info.IsDir() {
 			return fmt.Errorf("%s exists and is not a directory", path)
 		}
-		return ctx.env.chmod(path, mode)
+		if pathWithin(ctx.env.configDir, path) || pathWithin(ctx.env.dataDir, path) {
+			ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: path, dir: true, unchanged: true})
+		}
+		if err := ctx.env.chmod(path, mode); err != nil {
+			return fmt.Errorf("chmod %s: %w", path, err)
+		}
+		return nil
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return fmt.Errorf("stat %s: %w", path, err)
-	}
-	if err := rejectSymlinkParents(ctx.env, path); err != nil {
-		return err
 	}
 	for _, dir := range missingDirs(ctx, path) {
 		ctx.artifacts = append(ctx.artifacts, migratedConfigArtifact{path: dir, dir: true})

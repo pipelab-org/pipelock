@@ -71,16 +71,23 @@ func TestV3RawHandshakeFailure(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { _ = target.Close() })
-			upstreamBytes := make(chan int, 1)
+			observed := make(chan error, 1)
 			go func() {
 				conn, err := target.Accept()
 				if err != nil {
+					observed <- err
 					return
 				}
 				defer func() { _ = conn.Close() }()
-				_ = conn.SetReadDeadline(time.Now().Add(5 * time.Second))
-				payload, _ := io.ReadAll(conn)
-				upstreamBytes <- len(payload)
+				if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
+					observed <- err
+					return
+				}
+				payload, err := io.ReadAll(conn)
+				if err == nil && len(payload) != 0 {
+					err = fmt.Errorf("relay sent %d bytes after failed CONNECT handshake", len(payload))
+				}
+				observed <- err
 			}()
 			client, peer := net.Pipe()
 			t.Cleanup(func() { _ = peer.Close() })
@@ -90,9 +97,9 @@ func TestV3RawHandshakeFailure(t *testing.T) {
 			req := httptest.NewRequestWithContext(t.Context(), http.MethodConnect, target.Addr().String(), nil)
 			p.handleConnect(w, req)
 			select {
-			case n := <-upstreamBytes:
-				if n != 0 {
-					t.Fatalf("relay sent %d bytes after failed CONNECT handshake", n)
+			case err := <-observed:
+				if err != nil {
+					t.Fatalf("upstream observer: %v", err)
 				}
 			case <-time.After(testwait.Deadline(5 * time.Second)):
 				t.Fatal("upstream observer did not finish")
@@ -306,10 +313,16 @@ func TestV3WebSocketCredentialEffects(t *testing.T) {
 					}
 					defer func() { _ = conn.Close() }()
 					if tc.carrier == "frame" {
-						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
+							t.Error(err)
+							return
+						}
 						msg, err := wsutil.ReadClientText(conn)
 						if err != nil {
 							if tc.withholdFrame {
+								if errors.Is(err, os.ErrDeadlineExceeded) {
+									t.Errorf("upstream timed out waiting for withheld frame connection to close: %v", err)
+								}
 								upstreamSeen <- ""
 							} else {
 								t.Error(err)
@@ -354,7 +367,7 @@ func TestV3WebSocketCredentialEffects(t *testing.T) {
 						t.Fatalf("pre-dial refusal status=%d upstream hits=%d", observer.Code, hits.Load())
 					}
 				} else {
-					ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+					ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(5*time.Second))
 					defer cancel()
 					done := make(chan struct{})
 					server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -377,7 +390,9 @@ func TestV3WebSocketCredentialEffects(t *testing.T) {
 						}{reader, conn}
 					}
 					if tc.carrier == "frame" {
-						_ = conn.SetDeadline(time.Now().Add(5 * time.Second))
+						if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
+							t.Fatal(err)
+						}
 						if err := wsutil.WriteClientMessage(conn, ws.OpText, []byte(want)); err != nil {
 							t.Fatal(err)
 						}
@@ -385,6 +400,9 @@ func TestV3WebSocketCredentialEffects(t *testing.T) {
 						if tc.withholdFrame {
 							if err == nil {
 								t.Fatal("downstream received a frame after withholding")
+							}
+							if errors.Is(err, os.ErrDeadlineExceeded) {
+								t.Fatalf("downstream timed out waiting for connection to close: %v", err)
 							}
 							want, outcome = "", "not_released"
 						} else if err != nil || string(msg) != "ack" {

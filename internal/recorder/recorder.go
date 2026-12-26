@@ -2070,7 +2070,130 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 
 	cutoff := time.Now().Add(-time.Duration(r.cfg.RetentionDays) * 24 * time.Hour)
 	dir := filepath.Clean(r.cfg.Dir)
+	return expireOldFilesInDir(context.Background(), dir, cutoff)
+}
 
+// ExpireHistoricalEpochs removes aged raw escrow sidecars (never .jsonl chain
+// shards) across the evidence root and all earlier managed epoch directories
+// when this recorder writes inside an epoch directory.
+func (r *Recorder) ExpireHistoricalEpochs() (int, error) {
+	return r.ExpireHistoricalEpochsIfDue(0)
+}
+
+// ExpireHistoricalEpochsIfDue sweeps historical epochs when the marker is
+// absent or at least interval old. A nonpositive interval forces a sweep
+// but still checks the marker. A fresh marker costs only a single Lstat.
+func (r *Recorder) ExpireHistoricalEpochsIfDue(interval time.Duration) (int, error) {
+	return r.ExpireHistoricalEpochsIfDueContext(context.Background(), interval)
+}
+
+// ExpireHistoricalEpochsIfDueContext behaves like ExpireHistoricalEpochsIfDue
+// but stops between historical files if ctx is cancelled or its
+// deadline expires, leaving the completion marker untouched so the next due
+// run can finish remaining directories.
+func (r *Recorder) ExpireHistoricalEpochsIfDueContext(ctx context.Context, interval time.Duration) (int, error) {
+	if r.nop || r.cfg.RetentionDays <= 0 {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	activeDir := filepath.Clean(r.cfg.Dir)
+	root, ok := EpochRootFromDir(activeDir)
+	if !ok {
+		return 0, nil
+	}
+	epochsDir := filepath.Join(root, EpochsDirName)
+	due, err := checkEpochLastExpiryMarker(epochsDir, interval)
+	if err != nil || !due {
+		return 0, err
+	}
+	// A marker records completion. Use the directory lock for work in
+	// progress so a process exit leaves the next startup free to retry.
+	if supportsEvidenceCeremonyLock() {
+		dir, openErr := OpenEvidenceDirectory(epochsDir)
+		if openErr != nil {
+			return 0, fmt.Errorf("opening epochs directory for expiry: %w", openErr)
+		}
+		defer func() { _ = dir.Close() }()
+		locked, lockErr := tryLockEvidenceFileForExpiry(dir)
+		if lockErr != nil {
+			return 0, fmt.Errorf("locking epochs directory for expiry: %w", lockErr)
+		}
+		if !locked {
+			return 0, nil
+		}
+		// A concurrent sweep may have finished since the first check.
+		if due, err := checkEpochLastExpiryMarker(epochsDir, interval); err != nil || !due {
+			return 0, err
+		}
+	}
+	removed, err := ExpireOldFilesAcrossTreeContext(ctx, root, r.cfg.RetentionDays, activeDir)
+	if err != nil {
+		return removed, err
+	}
+	if err := touchEpochLastExpiryMarker(epochsDir); err != nil {
+		return removed, fmt.Errorf("writing historical expiry marker: %w", err)
+	}
+	return removed, nil
+}
+
+// ExpireOldFilesAcrossTree removes aged raw escrow sidecars across root and
+// all managed epoch directories under root/epochs, skipping skipDir if set.
+func ExpireOldFilesAcrossTree(root string, retentionDays int, skipDir string) (int, error) {
+	return ExpireOldFilesAcrossTreeContext(context.Background(), root, retentionDays, skipDir)
+}
+
+// ExpireOldFilesAcrossTreeContext removes aged raw escrow sidecars across root
+// and all managed epoch directories under root/epochs, stopping between
+// files if ctx is done.
+func ExpireOldFilesAcrossTreeContext(ctx context.Context, root string, retentionDays int, skipDir string) (int, error) {
+	if retentionDays <= 0 {
+		return 0, nil
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	cutoff := time.Now().Add(-time.Duration(retentionDays) * 24 * time.Hour)
+	cleanRoot := filepath.Clean(root)
+	cleanSkip := ""
+	if skipDir != "" {
+		cleanSkip = filepath.Clean(skipDir)
+	}
+	dirs := []string{cleanRoot}
+	epochDirs, err := EpochDirs(cleanRoot)
+	if err != nil {
+		return 0, err
+	}
+	dirs = append(dirs, epochDirs...)
+	removed := 0
+	var expiryErrs []error
+	for _, targetDir := range dirs {
+		if err := ctx.Err(); err != nil {
+			return removed, errors.Join(append(expiryErrs, err)...)
+		}
+		if cleanSkip != "" && filepath.Clean(targetDir) == cleanSkip {
+			continue
+		}
+		n, dirErr := expireOldFilesInDir(ctx, targetDir, cutoff)
+		removed += n
+		if dirErr != nil {
+			expiryErrs = append(expiryErrs, dirErr)
+			if ctx.Err() != nil {
+				break
+			}
+		}
+	}
+	return removed, errors.Join(expiryErrs...)
+}
+
+func expireOldFilesInDir(ctx context.Context, dir string, cutoff time.Time) (int, error) {
 	dirEntries, err := os.ReadDir(dir)
 	if err != nil {
 		return 0, fmt.Errorf("reading evidence directory: %w", err)
@@ -2079,6 +2202,9 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 	removed := 0
 	var expiryErrs []error
 	for _, de := range dirEntries {
+		if err := ctx.Err(); err != nil {
+			return removed, errors.Join(append(expiryErrs, err)...)
+		}
 		if de.IsDir() {
 			continue
 		}
@@ -2091,6 +2217,9 @@ func (r *Recorder) ExpireOldFiles() (int, error) {
 		}
 		info, err := de.Info()
 		if err != nil {
+			if !errors.Is(err, fs.ErrNotExist) {
+				expiryErrs = append(expiryErrs, fmt.Errorf("stat %s: %w", name, err))
+			}
 			continue
 		}
 		if info.ModTime().Before(cutoff) {

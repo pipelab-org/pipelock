@@ -307,11 +307,12 @@ class FixtureTests(unittest.TestCase):
             root = Path(temporary)
             env = isolated_environment(root)
             command = [sys.executable, "-c", "import os; os.write(1,b'o'*200000); os.write(2,b'e'*200000)"]
-            process = Process(command, root / "flood", env, root)
-            try:
-                self.assertEqual(process.wait(10), 0)
-            finally:
-                result = process.stop()
+            with patch.object(Process, "retain_bytes", 65536):
+                process = Process(command, root / "flood", env, root)
+                try:
+                    self.assertEqual(process.wait(10), 0)
+                finally:
+                    result = process.stop()
             for name in ("stdout", "stderr"):
                 self.assertEqual(result["streams"][name]["total_bytes"], 200000)
                 self.assertEqual(result["streams"][name]["retained_bytes"], 65536)
@@ -321,6 +322,7 @@ class FixtureTests(unittest.TestCase):
     def test_drain_distinguishes_read_error_from_eof(self):
         process = Process.__new__(Process)
         process.output_lock = threading.Lock()
+        process.retain_bytes = 3
         process.buffers = {"stdout": bytearray()}
         process.counts = {"stdout": 0}
         process.eof = {"stdout": False}
@@ -331,7 +333,8 @@ class FixtureTests(unittest.TestCase):
         process.drain("stdout")
         self.assertFalse(process.eof["stdout"])
         self.assertIn("synthetic read failure", process.read_errors["stdout"])
-        self.assertEqual(process.buffers["stdout"], b"kept")
+        self.assertEqual(process.buffers["stdout"], b"ept")
+        self.assertEqual(process.counts["stdout"], 4)
 
     def test_cleanup_witness_and_explicit_eof_are_required(self):
         for complete, unexpected, eof in ((False, False, True), (True, True, True), (True, False, False), (True, False, True)):
@@ -611,7 +614,7 @@ class TLSFixtureTests(unittest.TestCase):
     def test_failed_handshake_leaves_no_raw_log_or_arrival(self):
         with tls_resource.TLSResourceFixture(self.pki) as fixture:
             with socket.create_connection(("127.0.0.1", fixture.port), timeout=2) as raw:
-                raw.sendall(b"GET / HTTP/1.1\r\nHost: page.fixture.example\r\n\r\n")
+                raw.sendall(b"GET / HTTP/1.1\r\nHost: page.tls-fixture.example\r\n\r\n")
                 raw.settimeout(3)
                 try:
                     raw.recv(16)
@@ -668,7 +671,7 @@ class TLSAcceptanceTests(unittest.TestCase):
     def test_receipts_must_equal_arrivals_and_name_the_exact_origin_identity_and_rule(self):
         arguments = self.good()
         self.assertTrue(any("differ from CDN arrivals" in f for f in self.failures(receipts=arguments["receipts"][:-1])))
-        for field, value in (("target", "https://cdn.fixture.example:1"), ("verdict", "block"),
+        for field, value in (("target", "https://cdn.tls-fixture.example:1"), ("verdict", "block"),
                              ("actor", "someone"), ("method", "POST"), ("layer", "other")):
             changed = [{**arguments["receipts"][0], field: value}] + arguments["receipts"][1:]
             self.assertTrue(any("unexpected target" in f for f in self.failures(receipts=changed)), field)
@@ -703,7 +706,7 @@ class TLSAcceptanceTests(unittest.TestCase):
                          ["a" * 64, "b" * 64])
         stdout = '{"event":"blocked"}\nplain text\n[1]\n{"event":"startup"}\n'
         self.assertEqual([event["event"] for event in tls_resource.proxy_events(stdout)], ["blocked", "startup"])
-        self.assertEqual(tls_resource.event_host({"url": "https://cdn.fixture.example:443/[redacted]"}), "cdn.fixture.example")
+        self.assertEqual(tls_resource.event_host({"url": "https://cdn.tls-fixture.example:443/[redacted]"}), "cdn.tls-fixture.example")
         self.assertEqual(tls_resource.event_host({"target": "www.google.com:443"}), "www.google.com")
         self.assertEqual(tls_resource.event_host({"url": 7}), "")
 

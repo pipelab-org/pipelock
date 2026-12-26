@@ -11,14 +11,15 @@ import net from 'node:net';
 import path from 'node:path';
 import tls from 'node:tls';
 import {performance} from 'node:perf_hooks';
-import {checkAPIError,checkManagedIdentity,checkTLSBrowserResources,checkTLSProbe,checkTLSRendered,collectScenarios,isLoginRequired,
+import {checkAPIError,checkContainedIdentity,checkTLSBrowserResources,checkTLSProbe,checkTLSRendered,collectScenarios,isLoginRequired,
   loginObservation,responseBlockReason,tlsProbePlan,tlsRouteLabel} from './contracts.mjs';
 
 const settings = JSON.parse(fs.readFileSync(process.argv[2], 'utf8'));
 const tlsScenario = settings.scenario === 'tls-resource';
+const contained = settings.mode === 'contained';
 const report = {schema: 1, mode: settings.mode, cases: [], processes: [], unsupported: [
   'agent-browser daemon lifecycle: external dependency is not exercised by this CDP driver',
-  'managed Xvnc/noVNC viewer, viewer input arbitration and reconnect: no viewer is launched',
+  ...(settings.scenario==='operator' ? [] : ['operator viewing and control: no viewer client is launched in this scenario']),
   ...(tlsScenario ? [
     'public-site acceptance: generated HTTPS fixtures only; no real CDN, real certificate chain or production page is visited',
     'computed or script-built URLs: the declared-resource rule does not cover them and this scenario does not claim they pass',
@@ -71,8 +72,11 @@ class Browser {
     this.next=1;this.pending=new Map();this.requests=new Map();this.extra=new Map();this.finished=new Map();this.routes=new Map();this.errors=[];this.buffer='';
     this.evidence={stdout_bytes:0,stderr_bytes:0,profile:path.basename(profile)};
     this.logs={stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};
-    this.child=spawn(settings.chromium,['--headless=new','--remote-debugging-pipe',`--user-data-dir=${profile}`,
-      `--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>',...(settings.browser_args||[]),'--disable-background-networking',
+    // A contained browser gets no proxy flag: the launch environment alone must
+    // route it, as it would for any agent. It opens a window on the managed display.
+    this.child=spawn(settings.chromium,[...(settings.headed?['--window-position=0,0']:['--headless=new']),
+      '--remote-debugging-pipe',`--user-data-dir=${profile}`,
+      ...(contained?[]:[`--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>']),...(settings.browser_args||[]),'--disable-background-networking',
       '--disable-component-update','--no-first-run','--no-default-browser-check','--window-size=1280,900','about:blank'],
       {stdio:['ignore','pipe','pipe','pipe','pipe']});
     this.exited=false;this.closeObserved=false;this.streamsEnded={stdout:false,stderr:false};
@@ -121,11 +125,13 @@ class Browser {
       const entry=this.requests.get(p.requestId)||this.finished.get(p.requestId);
       if(entry){entry.status??=info.status;entry.block_reason??=info.block_reason;}
       else{if(this.extra.size>=256)this.extra.delete(this.extra.keys().next().value);this.extra.set(p.requestId,info);}
+    } else if(message.method==='Network.dataReceived'){
+      const entry=this.requests.get(p.requestId);if(entry)entry.received_bytes=(entry.received_bytes||0)+p.dataLength;
     } else if(message.method==='Network.loadingFinished'||message.method==='Network.loadingFailed'){
       const entry=this.requests.get(p.requestId);if(!entry)return;this.requests.delete(p.requestId);
       const late=tlsScenario?this.extra.get(p.requestId):null;if(late){entry.status??=late.status;entry.block_reason??=late.block_reason;this.extra.delete(p.requestId);}
       if(this.finished.size>=256)this.finished.delete(this.finished.keys().next().value);this.finished.set(p.requestId,entry);
-      Object.assign(entry,{duration_ms:(p.timestamp-entry.start)*1000,encoded_bytes:p.encodedDataLength??null,error:p.errorText??null});delete entry.start;
+      Object.assign(entry,{duration_ms:(p.timestamp-entry.start)*1000,encoded_bytes:p.encodedDataLength??null,error:p.errorText??null});delete entry.start;delete entry.received_bytes;
       const key=this.routes.has(entry.route)||this.routes.size<24?entry.route:'other';
       const items=this.routes.get(key)||[];items.push(entry);this.routes.set(key,items.slice(-24));
     } else if(message.method==='Runtime.exceptionThrown'){
@@ -160,12 +166,18 @@ class Browser {
     await this.call('Input.dispatchMouseEvent',{type:'mousePressed',...box,button:'left',clickCount:1});
     await this.call('Input.dispatchMouseEvent',{type:'mouseReleased',...box,button:'left',clickCount:1});}
   async type(selector,text){await this.click(selector);await this.call('Input.insertText',{text});}
+  unfinishedRequests(){
+    return [...this.requests.values()].slice(-24).map(({start,received_bytes=0,...entry})=>({...entry,received_bytes}));
+  }
   async close(){
     if(this.reported)return;
+    // Chromium can emit loadingFailed for pending requests during Browser.close.
+    const unfinished=this.requestsAtFailure??this.unfinishedRequests();
     const wasRunning=!this.exited;let closeError=null;let forced=false;let acknowledged=false;
     try{if(wasRunning){await this.call('Browser.close',{},null);acknowledged=true;}}
     catch(error){closeError=error.message;}
-    await Promise.race([this.closed,pause(2000)]);
+    // A loaded machine needs seconds to flush a profile; a hung browser still fails.
+    await Promise.race([this.closed,pause(10000)]);
     if(!this.exited){forced=true;this.child.kill('SIGTERM');await Promise.race([this.closed,pause(1000)]);}
     if(!this.exited){forced=true;this.child.kill('SIGKILL');await Promise.race([this.closed,pause(2000)]);}
     const drained=this.streamsEnded.stdout&&this.streamsEnded.stderr;
@@ -177,7 +189,8 @@ class Browser {
       close_observed:this.closeObserved,streams_drained:drained,forced_shutdown:forced,graceful_shutdown:graceful,
       stdout:this.logs.stdout.toString('utf8'),stderr:this.logs.stderr.toString('utf8'),
       retained_bytes:{stdout:this.logs.stdout.length,stderr:this.logs.stderr.length},
-      truncated:{stdout:this.evidence.stdout_bytes>this.logs.stdout.length,stderr:this.evidence.stderr_bytes>this.logs.stderr.length},routes:Object.fromEntries(this.routes),browser_errors:this.errors});
+      truncated:{stdout:this.evidence.stdout_bytes>this.logs.stdout.length,stderr:this.evidence.stderr_bytes>this.logs.stderr.length},routes:Object.fromEntries(this.routes),
+      unfinished_requests:unfinished,browser_errors:this.errors});
     if(!this.closeObserved){
       // Preserve the failed EOF witness; close only our known descriptors so the
       // outer repository supervisor can reap any remaining descendants.
@@ -299,7 +312,8 @@ async function runTLS() {
       // Explain a stall or refusal from what the browser actually saw. The probe
       // matrix below still runs: its results say whether only the browser path failed.
       report.cases.push({name:'tls_cdn_page_rendered',status:'fail',failure:String(error.message||error).slice(0,512)});
-      const snapshot={routes:{},pending:[...browser.requests.values()].map(item=>({route:item.route,status:item.status??null}))};
+      browser.requestsAtFailure=browser.unfinishedRequests();
+      const snapshot={routes:{},pending:browser.requestsAtFailure};
       for(const [route,items] of browser.routes)snapshot.routes[route]=items.map(({status,block_reason,error:failed})=>({status,block_reason,error:failed}));
       try{snapshot.dom=await browser.evaluate("({state:document.getElementById('state')?.textContent,ready:document.readyState,fixture:window.fixture??null})");}catch{}
       tlsReport.failure_snapshot=snapshot;
@@ -316,19 +330,37 @@ async function runTLS() {
     await runTLSProbes(plan.negatives.map(label),tlsReport);
   }
 }
+// Hold one page open while the runner, outside containment, views and controls
+// it. The agent starts a field, the operator adds a word this process is never
+// told, and the agent reads the field back from the same page.
+async function runOperator() {
+  const browser=new Browser(settings.profile);
+  try{
+    await browser.init();await browser.navigate('/operator');
+    await until(()=>browser.evaluate("window.fixture?.state==='waiting'"));
+    const page=browser.mainFrame.loaderId;
+    await browser.type('#note',settings.agent_text);await browser.evaluate("ready=true;send('ready')");
+    const deadline=performance.now()+settings.hold_ms;
+    while(!fs.existsSync(settings.release)){
+      check(performance.now()<deadline,'the operator check did not finish in time');check(!browser.exited,'browser exited');await pause(200);
+    }
+    check(browser.mainFrame.loaderId===page,'the page was reloaded while the operator had it');
+    report.operator_field=await browser.evaluate("document.getElementById('note').value");
+    report.cases.push({name:'operator_page_held',status:'pass'});
+  }finally{await browser.close();}
+}
 async function run() {
   report.namespace={net:fs.readlinkSync('/proc/self/ns/net'),user:fs.readlinkSync('/proc/self/ns/user')};
   report.runtime_identity={uid:process.getuid(),gid:process.getgid(),exec_path:process.execPath,
     version:process.versions.node,release:process.release.name};
-  if(settings.mode==='managed-contain'){
-    checkManagedIdentity(settings,report.runtime_identity,{upper:proxy,lower:process.env.http_proxy});
-  }
+  if(contained)checkContainedIdentity(settings,report.runtime_identity,{upper:proxy,lower:process.env.http_proxy});
   report.direct_control=await directProbe();
-  if(tlsScenario){if(settings.mode!=='proxy-only')throw Error('the TLS scenario is proxy-only');await runTLS();return;}
-  if(settings.mode==='sandbox'||settings.mode==='managed-contain'){
+  if(settings.mode!=='proxy-only'){
     check(report.namespace.net!==settings.parent_net_namespace,'sandbox inherited host network namespace');
     check(report.direct_control.outcome!=='connected','direct own-host endpoint is reachable inside sandbox');
   }
+  if(tlsScenario){await runTLS();return;}
+  if(settings.scenario==='operator'){await runOperator();return;}
   const positive=await request(origin+'/health');check(positive.status===200,'proxy fixture health failed');
   report.transport_health={status:positive.status,elapsed_ms:positive.elapsed_ms};
   for(const [name,target] of [
@@ -390,6 +422,15 @@ async function run() {
           http_status:response.status,block_reason:response.block_reason};
       }
     }));
+    const downloads=path.join(settings.output,'downloads');fs.mkdirSync(downloads,{mode:0o700});
+    await browser.call('Browser.setDownloadBehavior',{behavior:'allow',downloadPath:downloads},null);
+    await browser.navigate('/app?scenario=normal&phase=download','download');await browser.ready();
+    await browser.click('#download');
+    const saved=path.join(downloads,'report.csv');
+    await until(()=>fs.existsSync(saved));
+    const expected=Array.from({length:5000},(_,row)=>`${row},generated row\n`).join('');
+    check(fs.readFileSync(saved,'utf8')===expected,'the downloaded file differs from what the site sent');
+    report.cases.push({name:'file_download',status:'pass',bytes:expected.length});
     await browser.navigate('/account');await browser.loginRequired();
     await browser.type('#user','fixture');await browser.type('#code','fixture-only');await browser.click('#login');await browser.ready();
     check(await browser.evaluate('location.pathname')==='/account','login redirect failed');
@@ -403,5 +444,6 @@ async function run() {
     report.cases.push({name:'cleared_cookie_redirect',status:'pass',app_state:'login_required',browser_path:login.path});
   }finally{await browser.close();}
 }
-try{await run();check(!report.cases.some(item=>item.status==='fail'),'one or more independent application scenarios failed');check(report.processes.every(item=>item.browser_errors.length===0&&item.graceful_shutdown),'browser runtime, protocol, shutdown or output-drain failure');report.status='complete';report.assertions='pass';}catch(error){report.status='fail';report.assertions='fail';report.failure=error.message;process.exitCode=1;}
+try{await run();check(!report.cases.some(item=>item.status==='fail'),'one or more independent application scenarios failed');check(report.processes.every(item=>item.browser_errors.length===0&&item.graceful_shutdown),'browser runtime, protocol, shutdown or output-drain failure');report.status='complete';report.assertions='pass';}catch(error){report.status='fail';report.assertions='fail';report.failure=error.message;
+  report.failure_at=String(error.stack||'').split('\n').slice(1,8).map(line=>line.trim());process.exitCode=1;}
 fs.writeFileSync(path.join(settings.output,'browser.json'),JSON.stringify(report,null,2)+'\n',{mode:0o600});

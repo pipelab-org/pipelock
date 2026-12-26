@@ -13,7 +13,6 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-import managed
 import run
 
 
@@ -275,7 +274,6 @@ class TerminalReportTests(unittest.TestCase):
 
     def test_cancellation_during_private_write_prevents_a_complete_commit(self):
         for mode, claim in (("sandbox", "strict_launch_and_own_endpoint_boundary_observed"),
-                            ("managed-contain", "managed_launch_and_own_endpoint_boundary_observed"),
                             ("proxy-only", "not_tested_proxy_only")):
             with self.subTest(mode=mode), tempfile.TemporaryDirectory() as temporary:
                 root = Path(temporary)
@@ -302,10 +300,7 @@ class TerminalReportTests(unittest.TestCase):
                 self.assertEqual(list(root.iterdir()), [target])
 
     def test_late_failures_remove_aggregate_claim_and_preserve_raw_observations(self):
-        for mode, claim in (
-            ("sandbox", "strict_launch_and_own_endpoint_boundary_observed"),
-            ("managed-contain", "managed_launch_and_own_endpoint_boundary_observed"),
-        ):
+        for mode, claim in (("sandbox", "strict_launch_and_own_endpoint_boundary_observed"),):
             for failure in ("fixture accounting failed", "workspace cleanup failed", "late interruption"):
                 with self.subTest(mode=mode, failure=failure), tempfile.TemporaryDirectory() as temporary:
                     report = {"mode": mode, "status": "fail", "containment": claim,
@@ -325,8 +320,7 @@ class TerminalReportTests(unittest.TestCase):
     def test_success_incomplete_refusal_and_proxy_only_states_are_unambiguous(self):
         cases = [
             ("complete", "strict_launch_and_own_endpoint_boundary_observed", "strict_launch_and_own_endpoint_boundary_observed"),
-            ("complete", "managed_launch_and_own_endpoint_boundary_observed", "managed_launch_and_own_endpoint_boundary_observed"),
-            ("incomplete", "managed_launch_and_own_endpoint_boundary_observed", "not_established"),
+            ("incomplete", "strict_launch_and_own_endpoint_boundary_observed", "not_established"),
             ("refused", "strict_launch_and_own_endpoint_boundary_observed", "not_established"),
             ("fail", "not_established", "not_established"),
             ("fail", "not_tested_proxy_only", "not_tested_proxy_only"),
@@ -340,22 +334,16 @@ class TerminalReportTests(unittest.TestCase):
                 self.assertEqual(json.loads(path.read_text()), {"status": status, "containment": after})
                 self.assertEqual(report["containment"], after)
 
-    def test_both_entrypoints_finalize_their_summary_through_the_shared_writer(self):
-        # Structural wiring witness only; this does not claim a managed host or
-        # Chromium ran. Behavioral assertions above inspect actual saved JSON.
-        self.assertIs(managed.write_final_report, run.write_final_report)
-        for module in (run, managed):
-            tree = ast.parse(Path(module.__file__).read_text())
-            summary_calls = []
-            for node in ast.walk(tree):
-                if not isinstance(node, ast.Call) or not node.args:
-                    continue
-                if any(isinstance(part, ast.Constant) and part.value == "summary.json"
-                       for part in ast.walk(node.args[0])):
-                    summary_calls.append(node)
-            self.assertEqual(len(summary_calls), 1, module.__name__)
-            self.assertIsInstance(summary_calls[0].func, ast.Name)
-            self.assertEqual(summary_calls[0].func.id, "write_final_report")
+    def test_the_runner_finalizes_its_summary_through_the_shared_writer(self):
+        # Structural wiring witness only. Behavioral assertions above inspect
+        # actual saved JSON.
+        tree = ast.parse(Path(run.__file__).read_text())
+        summary_calls = [node for node in ast.walk(tree) if isinstance(node, ast.Call) and node.args
+                         and any(isinstance(part, ast.Constant) and part.value == "summary.json"
+                                 for part in ast.walk(node.args[0]))]
+        self.assertEqual(len(summary_calls), 1)
+        self.assertIsInstance(summary_calls[0].func, ast.Name)
+        self.assertEqual(summary_calls[0].func.id, "write_final_report")
 
 
 if __name__ == "__main__":

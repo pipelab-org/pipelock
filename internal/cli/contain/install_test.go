@@ -613,6 +613,9 @@ func TestRunInstall_EndToEndWithExistingUsers(t *testing.T) {
 	if !strings.Contains(buf.String(), "install complete") {
 		t.Fatalf("missing success output:\n%s", buf.String())
 	}
+	if _, err := os.Stat(pendingServiceInstallPath(env)); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("completed install left a pending restart: %v", err)
+	}
 }
 
 func TestRunInstall_UpgradeRotatesExistingBackups(t *testing.T) {

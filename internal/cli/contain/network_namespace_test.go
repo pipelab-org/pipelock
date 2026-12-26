@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1933,5 +1934,62 @@ func TestLegacyManagedProxyRelay(t *testing.T) {
 				t.Fatalf("legacy ownership=%t, want %t", got, tc.want)
 			}
 		})
+	}
+}
+
+// A process can exit between any two reads. One already open then fails with
+// ESRCH rather than ENOENT, and that must not refuse a launch.
+func TestProcessAuditSkipsProcessesThatExitMidRead(t *testing.T) {
+	procRoot := t.TempDir()
+	root := filepath.Join(procRoot, "101")
+	if err := os.MkdirAll(filepath.Join(root, "ns"), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(root, "status"), "Name:\tagent\nUid:\t987\t987\t987\t987\n")
+	mustWriteFile(t, filepath.Join(root, "stat"), string(procStatFixture("101", "12345")))
+	// In the host namespace, so the audit fails if it judges this process.
+	if err := os.Symlink("net:[100]", filepath.Join(root, "ns", "net")); err != nil {
+		t.Fatal(err)
+	}
+	const reads = 5
+	for failAt := 0; failAt <= reads; failAt++ {
+		for _, cause := range []error{syscall.ESRCH, syscall.EACCES} {
+			count := 0
+			fail := func(path string) error {
+				if !strings.HasPrefix(path, root) {
+					return nil
+				}
+				count++
+				if count == failAt {
+					return &os.PathError{Op: "read", Path: path, Err: cause}
+				}
+				return nil
+			}
+			env := &probeEnv{
+				agentUserName: "pipelock-agent",
+				procRoot:      procRoot,
+				lookupUser:    func(string) (*user.User, error) { return &user.User{Uid: "987"}, nil },
+				readDir:       os.ReadDir,
+				readFile: func(path string) ([]byte, error) {
+					if err := fail(path); err != nil {
+						return nil, err
+					}
+					return os.ReadFile(filepath.Clean(path))
+				},
+				readLink: func(path string) (string, error) {
+					if err := fail(path); err != nil {
+						return "", err
+					}
+					return os.Readlink(path)
+				},
+			}
+			want := statusFail
+			if failAt > 0 && errors.Is(cause, syscall.ESRCH) {
+				want = statusPass
+			}
+			if status, detail := probeAgentProcessNamespaces(t.Context(), env, "net:[200]"); status != want {
+				t.Errorf("read %d fails with %v: status = %q (%s), want %q", failAt, cause, status, detail, want)
+			}
+		}
 	}
 }

@@ -225,7 +225,22 @@ func openStreamWriter(ctx context.Context, opts StreamWriterOptions, storage wri
 	if err := w.prepareStart(ctx, keys); err != nil {
 		return nil, err
 	}
+	createdV3Marker, markErr := recorder.MarkEpochsV3Switched(w.dir)
+	// A restart may have just restored a missing marker for an existing
+	// stream. Only the first opening can roll back to legacy writing.
+	firstOpening := createdV3Marker && w.previous == nil
+	if markErr != nil {
+		if firstOpening {
+			recorder.ClearEpochsV3Switched(w.dir)
+		}
+		return nil, fmt.Errorf("mark epoch directory switched to v3: %w", markErr)
+	}
 	if err := w.publishOpen(ctx); err != nil {
+		// A link followed by a failed directory flush can leave the name
+		// visible. publishOpen marks this uncertain outcome as fatal.
+		if firstOpening && w.fatal == nil {
+			recorder.ClearEpochsV3Switched(w.dir)
+		}
 		return nil, err
 	}
 	w.gate <- struct{}{}

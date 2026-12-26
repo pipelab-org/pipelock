@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"testing"
@@ -259,7 +260,15 @@ func TestDisplayBackendMigrationRestoresActiveXvfbOnFailure(t *testing.T) {
 	}
 }
 
+func skipWithoutViewerACLs(t *testing.T) {
+	t.Helper()
+	if runtime.GOOS != "linux" {
+		t.Skip("viewer ACL cleanup is Linux-only")
+	}
+}
+
 func TestRemoveViewerTraverseACLRevokesExistingChainOnly(t *testing.T) {
+	skipWithoutViewerACLs(t)
 	env, runner, _ := newFakeEnv(t)
 	env.agentHome = filepath.Join(shortDisplayTestDir(t), "agent")
 	// Only the first two levels exist: the rest must be skipped, not errored.
@@ -835,6 +844,23 @@ func TestXvncPackageForOSRelease(t *testing.T) {
 	}
 	if got := xvncPackage(platformFamilyDebian); got != "tigervnc-standalone-server" {
 		t.Fatalf("Debian package = %s", got)
+	}
+}
+
+// Rollback after an install that never created the agent has nothing to clean.
+func TestRemoveViewerTraverseACLWithoutAgentAccount(t *testing.T) {
+	skipWithoutViewerACLs(t)
+	missing := func(string) (*user.User, error) { return nil, user.UnknownUserError("pipelock-agent") }
+	home := filepath.Join(t.TempDir(), "agent")
+	env := &installEnv{agentHome: home, agentUserName: "pipelock-agent", lookupUser: missing}
+	if err := removeViewerTraverseACL(context.Background(), env); err != nil {
+		t.Fatalf("missing home and account: %v", err)
+	}
+	if err := os.Mkdir(home, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := removeViewerTraverseACL(context.Background(), env); err == nil {
+		t.Fatal("accepted a remaining home whose owner cannot be identified")
 	}
 }
 

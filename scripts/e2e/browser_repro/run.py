@@ -329,6 +329,10 @@ class Cancellation:
 
 class Process:
     """Continuously drain both pipes; cap retained bytes, never stop reading."""
+    # The TLS verdict counts every block event in the proxy log, and a current
+    # Chromium's own background traffic alone is more than 64 KiB of it.
+    retain_bytes = 4 * 1024 * 1024
+
     def __init__(self, command, output, env, cwd, cancellation=None, signal_grace_seconds=2):
         if type(signal_grace_seconds) is not int or not 2 <= signal_grace_seconds <= 20:
             raise ValueError("signal grace must be an integer from 2 to 20 seconds")
@@ -365,7 +369,7 @@ class Process:
                 with self.output_lock:
                     self.counts[name] += len(chunk)
                     self.buffers[name].extend(chunk)
-                    del self.buffers[name][:-65536]
+                    del self.buffers[name][:-self.retain_bytes]
             self.eof[name] = True
         except Exception as error:
             self.read_errors[name] = str(error)[:512]
@@ -634,8 +638,9 @@ def collect_tls_evidence(work, output, args, env, cancellation, report, fixture,
         failures.append("proxy stdout evidence was truncated; block and allowance counts are not complete")
     verification = {"signers": signer, "valid": False}
     if len(signer) == 1:
+        public_key = work / "keystore" / "agents" / "recorder" / "id_ed25519.pub"
         process = Process([str(args.pipelock), "verify-receipt", "--chain", str(copied),
-                           "--whole-recorder", "--require-seal", "--key", signer[0], "--json"],
+                           "--whole-recorder", "--require-seal", "--key", str(public_key), "--json"],
                           output / "verify-receipts", env, work, cancellation)
         try:
             verification_exit = process.wait(timeout=30)
@@ -892,6 +897,9 @@ def main():
                 if evidence["counts"].get("/response-marker") != 1:
                     report["status"] = "fail"
                     report["failure"] = "response marker did not reach fixture exactly once before response scanning"
+                if evidence["counts"].get("/report.csv") != 1:
+                    report["status"] = "fail"
+                    report["failure"] = "the downloaded file did not come from the fixture exactly once"
                 auth = evidence["auth_counts"]
                 report["auth_observations"] = auth
                 if (auth.get("session_submissions") != 1 or auth.get("session_acceptances") != 1
