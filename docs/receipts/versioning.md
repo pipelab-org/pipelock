@@ -105,21 +105,21 @@ features. Its existing JCS and Ed25519 PureEdDSA signing recipe is defined by
 Unknown payload kinds, unknown critical features and unknown signed fields are
 rejected. A new payload shape does not silently change an existing kind.
 
-`secret_egress_decision_v1` is a **live** typed payload emitted by the dedicated
-egress writer. It requires
+`secret_egress_decision_v1` is declared a **fixture-only** typed payload. It requires
 `canonicalization` and `secret_egress_decision_v1` in `crit`, an envelope
 `policy_hash`, and the `receipt-signing` key purpose. Its payload contains exactly
 `registry_hash` and the versioned `decision` object. See the
 [secret-egress contract](../specs/secret-egress-evidence-v1.md) for the schema,
 registry commitment and the distinction between signed facts and confirmation.
 Pipelock's reverse-proxy, WebSocket, MCP and HTTP proxy egress-evidence writers
-sign this kind on legacy flight recorders. This declaration does not claim a
-complete classification-site census, durability, or parity across transports.
+sign this kind on legacy flight recorders, but its declared maturity hasn't moved
+to live. Accepting its signed fixtures doesn't establish production coverage or
+durability.
 
 Go, TypeScript, Rust and Python reference validators must agree on new-kind
-acceptance and rejection. An older reader which does not understand the new
-kind must reject it explicitly. Existing v1 and v2 fixtures retain their
-original meaning and remain verifiable.
+acceptance and rejection before live emission. An older reader which does not
+understand the new kind must reject it explicitly. Existing v1 and v2 fixtures
+retain their original meaning and remain verifiable.
 
 A source span in `proxy_decision_with_spans` names the text normalization that
 produced its view in `transform_profile`. `pipelock-transform-v1` is the
@@ -201,9 +201,9 @@ must move together. Redefining an existing kind is not an additive extension.
 
 An incompatible change to the common envelope or signing interpretation requires
 a new envelope version and continued verification of the old versions. A kind
-is live only when a production producer reaches its payload reference. That
-declaration does not establish complete production coverage or durability; those
-remain separate requirements.
+declared `fixture_only` cannot be described as live solely because validators or
+builders exist; the production producer and its behavioral coverage are separate
+requirements.
 
 ### AARP assurance envelope
 

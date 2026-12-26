@@ -428,8 +428,7 @@ func calledProductionFunctions(fn *productionFunction, functions map[string]*pro
 func payloadKindConstantName(kind PayloadKind) string {
 	for name, candidate := range map[string]PayloadKind{
 		"PayloadProxyDecision": PayloadProxyDecision, "PayloadProxyDecisionWithSpans": PayloadProxyDecisionWithSpans,
-		"PayloadSecretEgressDecisionV1": PayloadSecretEgressDecisionV1,
-		"PayloadContractRatified":       PayloadContractRatified, "PayloadContractPromoteIntent": PayloadContractPromoteIntent,
+		"PayloadContractRatified": PayloadContractRatified, "PayloadContractPromoteIntent": PayloadContractPromoteIntent,
 		"PayloadContractPromoteCommitted": PayloadContractPromoteCommitted, "PayloadContractRollbackAuthorized": PayloadContractRollbackAuthorized,
 		"PayloadContractRollbackCommitted": PayloadContractRollbackCommitted, "PayloadContractDemoted": PayloadContractDemoted,
 		"PayloadContractExpired": PayloadContractExpired, "PayloadContractDrift": PayloadContractDrift,

@@ -1594,6 +1594,8 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 	var audienceAllows []scanner.CredentialAudienceAllow
 	matchedHeaders := make([]string, 0, 2)
 	var scanIncomplete bool
+	var headerObservation httpEgressObservation
+	var dropped []droppedBodyDLPMatch
 	defer func() {
 		// Record audience allows only when the whole header scan finished
 		// with nothing to block. An unfinished scan did not clear the rest.
@@ -1623,11 +1625,7 @@ scanHeaders:
 			scanVal := val
 			if key == headerNameAuthorization {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(val, targetURL)
-				if scanVal != val {
-					wsEgressFromContext(ctx).record(SiteWSHeader, egressevidence.PatternCoreFloor, "AWS Access ID", egressevidence.FindingExempt, egressevidence.ByteFormOriginal, egressevidence.Authorization{
-						Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef,
-					})
-				}
+				headerObservation.sigV4 = headerObservation.sigV4 || scanVal != val
 			}
 			resultCheck := p.metrics.BeginEgressCheck()
 			result := sc.ScanTextForDLP(ctx, scanVal)
@@ -1640,16 +1638,7 @@ scanHeaders:
 				matches, allows := sc.FilterHeaderDLPMatches(result.Matches, targetURL, key, scanVal)
 				audienceAllows = append(audienceAllows, allows...)
 				matches = filterBodyDLPMatches(matches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
-					kind := ""
-					switch dropReason {
-					case "suppressed":
-						kind = "suppress"
-					case "disabled":
-						kind = "disabled"
-					}
-					if kind != "" {
-						wsEgressFromContext(ctx).exemption(SiteWSHeader, match.PatternName, kind, egressevidence.PolicyOriginOperator, egressevidence.ByteFormOriginal)
-					}
+					dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: dropReason})
 					if p.logger != nil {
 						p.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", dropReason)
 					}
@@ -1661,7 +1650,9 @@ scanHeaders:
 				}
 			}
 			if len(result.InformationalMatches) > 0 {
-				if infoMatches := filterBodyDLPMatches(result.InformationalMatches, targetURL, cfg.Suppress, disabled, nil); len(infoMatches) > 0 {
+				if infoMatches := filterBodyDLPMatches(result.InformationalMatches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
+					dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: dropReason})
+				}); len(infoMatches) > 0 {
 					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
 				}
 			}
@@ -1675,6 +1666,7 @@ scanHeaders:
 		}
 	}
 	allMatches = uniqueBodyDLPMatches(allMatches)
+	wsEgressFromContext(ctx).exemptions(SiteWSHeader, headerObservation.headerExemptions(dropped))
 	if evidence := wsEgressFromContext(ctx); evidence != nil {
 		evidence.headerMatches = allMatches
 	}
@@ -2108,6 +2100,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 		contentType = contentTypeJSON
 	}
 
+	var dropped []droppedBodyDLPMatch
 	bodyReq := BodyScanRequest{
 		AuditMode:       !r.cfg.EnforceEnabled(),
 		Body:            bytes.NewReader(msg),
@@ -2125,6 +2118,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 		PatternActions:  r.cfg.RequestBodyScanning.PatternActions,
 		AudienceSurface: surface,
 		OnDroppedDLP: func(match scanner.TextDLPMatch, reason string) {
+			dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 			r.recordClientFrameDroppedDLP(match, reason)
 		},
 		OnCredentialAudienceAllows: func(allows []scanner.CredentialAudienceAllow) error {
@@ -2138,6 +2132,7 @@ func (r *wsRelay) scanClientMessageBodyWithSurface(ctx context.Context, msg []by
 	bodyCheck := r.egressMetrics().BeginEgressCheck()
 	buf, result := scanRequestBody(requestFieldContext(ctx, r.agent, r.clientIP, r.actorAuth), bodyReq)
 	bodyCheck.Finish(egressBodyResult(result))
+	r.egress.exemptions(SiteWSContentOriginal, result.exemptions(dropped))
 	return buf, result
 }
 
@@ -2418,7 +2413,7 @@ func (r *wsRelay) handleClientTextResult(ctx context.Context, log *audit.Logger,
 		}
 		return true, true
 	}
-	filteredMatches = r.filterClientFrameDLPMatches(filteredMatches)
+	filteredMatches = r.filterClientFrameDLPMatches(r.egress.textSiteID(), filteredMatches)
 	var addrFindings []addressprotect.Finding
 	if checker := r.scanner.AddressChecker(); checker != nil {
 		addrFindings = checker.CheckText(string(scanInput), r.agent).Findings
@@ -2501,7 +2496,7 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	}
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
-		if warnMatches := r.filterClientFrameDLPMatches(crossWarns); len(warnMatches) > 0 {
+		if warnMatches := r.filterClientFrameDLPMatches(SiteWSMessages, crossWarns); len(warnMatches) > 0 {
 			r.egress.matches(SiteWSMessages, warnMatches, false)
 		}
 	}
@@ -2529,7 +2524,7 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		return true, true
 	}
 
-	crossDLP = r.filterClientFrameDLPMatches(crossDLP)
+	crossDLP = r.filterClientFrameDLPMatches(SiteWSMessages, crossDLP)
 	denied := r.handleClientTextFindings(log, crossDLP, crossAddr)
 	r.egress.matches(SiteWSMessages, crossDLP, denied)
 	if denied {
@@ -2572,9 +2567,15 @@ func (r *wsRelay) blockCrossMessageRedaction(log *audit.Logger, matches []scanne
 	return false
 }
 
-func (r *wsRelay) filterClientFrameDLPMatches(matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
-	return filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress,
-		bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), r.recordClientFrameDroppedDLP)
+func (r *wsRelay) filterClientFrameDLPMatches(site egressevidence.SiteID, matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
+	var dropped []droppedBodyDLPMatch
+	kept := filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress,
+		bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
+			dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
+			r.recordClientFrameDroppedDLP(match, reason)
+		})
+	r.egress.exemptions(site, droppedExemptions(dropped))
+	return kept
 }
 
 func (r *wsRelay) recordClientFrameDroppedDLP(match scanner.TextDLPMatch, reason string) {
@@ -2592,20 +2593,6 @@ func (r *wsRelay) recordClientFrameDroppedDLP(match scanner.TextDLPMatch, reason
 	}
 	r.droppedDLP[key] = struct{}{}
 	r.droppedDLPMu.Unlock()
-	if r.egress != nil {
-		kind := ""
-		switch reason {
-		case "suppressed":
-			kind = "suppress"
-		case "disabled":
-			kind = "disabled"
-		case "sigv4_route":
-			r.egress.sigV4Exemption(SiteWSContentOriginal)
-		}
-		if kind != "" {
-			r.egress.exemption(SiteWSContentOriginal, match.PatternName, kind, egressevidence.PolicyOriginOperator, egressevidence.ByteFormOriginal)
-		}
-	}
 	if r.proxy.logger != nil {
 		actx := newHTTPAuditContext(r.auditProvenanceCtx(), r.proxy.logger, httpAuditEvent{Method: "WS", TargetURL: r.targetURL, ClientIP: r.clientIP, RequestID: r.requestID, Agent: r.agent})
 		r.proxy.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)

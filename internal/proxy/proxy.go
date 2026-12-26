@@ -1265,7 +1265,11 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 						return nil
 					}
 				}
-				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, nil, onAllow)
+				var droppedHeaders []droppedBodyDLPMatch
+				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, func(match scanner.TextDLPMatch, reason string) {
+					droppedHeaders = append(droppedHeaders, droppedBodyDLPMatch{match: match, reason: reason})
+				}, onAllow)
+				evidence.exemptions(httpRedirectHeaders, headerObservation.headerExemptions(droppedHeaders))
 				headerCheckStatus := headerObservation.header(headerResult)
 				headerCheck.Finish(headerCheckStatus)
 				evidence.check(headerCheckStatus)
@@ -5996,15 +6000,6 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	evidence.checkURL(urlCheckStatus)
 	if evidence != nil {
 		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
-	}
-	if evidence != nil && evidence.failed {
-		blockedErr := newReceiptEmissionBlockedRequest(egresswriter.ErrWriterUnavailable)
-		p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
-		p.metrics.RecordBlocked(parsed.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
-		writeBlockedJSON(w,
-			blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID),
-			http.StatusForbidden, FetchResponse{URL: displayURL, Agent: agent, Blocked: true, BlockReason: blockedErr.reason})
-		return
 	}
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {

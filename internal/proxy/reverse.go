@@ -1161,7 +1161,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				blockedErr.reason)
 			return
 		}
-		if err := recordReverseURLExemptions(egressTracker, SiteReverseURLTarget, urlResult); err != nil {
+		if err := egressTracker.recordExemptions(SiteReverseURLTarget, urlExemptions(urlResult)); err != nil {
 			blockedErr := newReceiptEmissionBlockedRequest(err)
 			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
@@ -1365,7 +1365,8 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}, func(allows []scanner.CredentialAudienceAllow) error {
 			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		})
-		if err := recordReverseDroppedExemptions(egressTracker, SiteReverseHeader, droppedHeaders, nil, egressevidence.ByteFormOriginal); err != nil {
+		headerCheck.Finish(headerObservation.header(headerResult))
+		if err := egressTracker.recordExemptions(SiteReverseHeader, headerObservation.headerExemptions(droppedHeaders)); err != nil {
 			blockedErr := newReceiptEmissionBlockedRequest(err)
 			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")
@@ -1373,7 +1374,6 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID), blockedErr.reason)
 			return
 		}
-		headerCheck.Finish(headerObservation.header(headerResult))
 		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, false) {
 			return
 		}
@@ -2561,11 +2561,8 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	applyBodyScanRedaction(&bodyReq, redaction)
 	bodyCheck := rp.metrics.BeginEgressCheck()
 	bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), receiptInput.Agent, reverseClientIP(r), receiptInput.ActorAuth), bodyReq)
-	droppedForm := egressevidence.ByteFormOriginal
-	if result.RedactedDLPOnly {
-		droppedForm = egressevidence.ByteFormTransformed
-	}
-	if err := recordReverseDroppedExemptions(reverseEgressTrackerFromContext(r.Context()), SiteReverseBodyOriginal, droppedBody, &result, droppedForm); err != nil {
+	bodyCheck.Finish(egressBodyResult(result))
+	if err := reverseEgressTrackerFromContext(r.Context()).recordExemptions(SiteReverseBodyOriginal, result.exemptions(droppedBody)); err != nil {
 		blockedErr := newReceiptEmissionBlockedRequest(err)
 		rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), blockedErr.layer, blockedErr.detail)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
@@ -2573,7 +2570,6 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 			blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(receiptInput.RequestID), blockedErr.reason)
 		return true, config.ActionBlock, nil, true, nil
 	}
-	bodyCheck.Finish(egressBodyResult(result))
 	if clientCanceledIncompleteBody(r.Context(), result) {
 		logRequestCanceled(rp.logger, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent}), result.Reason)
 		writeClientCanceled(w)

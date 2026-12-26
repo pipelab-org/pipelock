@@ -1132,7 +1132,8 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		tracker.finish(true)
 		f.pair(t, run, SiteWSHeader, egressevidence.FindingObserve, egressevidence.ByteFormOriginal)
 
-		// Disabled informational header patterns must not produce signed decisions,
+		// A disabled informational header pattern still sends its value, so it is
+		// signed as exempt rather than observed,
 		// and informational header matches must not feed credential-audience allow
 		// receipts when egress evidence is absent.
 		fDisabled := newWSEvidenceFixture(t, func(cfg *config.Config) {
@@ -1159,11 +1160,17 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if rep := runDisabled.Report(); rep.Observed.Decisions != 0 {
-			t.Fatalf("disabled informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
+		requireOneExempt := func(run *egresswriter.Run, site egressevidence.SiteID) {
+			t.Helper()
+			ds := readSignedReverseDecisions(t, fDisabled.dir, run.Session())
+			if len(ds) != 2 {
+				t.Fatalf("disabled informational pattern decisions = %+v, want one pair", ds)
+			}
+			requireExemptDecision(t, ds[0], site, "InfoMarker", httpExemptionRef("disabled", "InfoMarker"), egressevidence.ByteFormOriginal)
 		}
+		requireOneExempt(runDisabled, SiteWSHeader)
 
-		// Disabled informational cross-message pattern must also record 0 decisions.
+		// Disabled informational cross-message pattern is exempt too.
 		runDisabledCross := fDisabled.start(t, "info-cross-disabled")
 		relayDisabled := &wsRelay{
 			proxy:        fDisabled.p,
@@ -1184,9 +1191,7 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if rep := runDisabledCross.Report(); rep.Observed.Decisions != 0 {
-			t.Fatalf("disabled cross-message informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
-		}
+		requireOneExempt(runDisabledCross, SiteWSMessages)
 
 		// Cross-message informational warning must also produce a signed decision.
 		run2 := f.start(t, "info-cross")

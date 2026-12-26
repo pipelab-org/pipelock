@@ -2249,10 +2249,10 @@ func TestHTTPProxyEgressEvidenceReviewRegressions(t *testing.T) {
 		got := ds[0]
 		if got.FindingDisposition != egressevidence.FindingExempt ||
 			got.PatternClass != egressevidence.PatternCoreFloor ||
-			got.RuleID != egressRuleID("AWS Access ID") ||
+			got.RuleID != egressRuleID("exemption.sigv4") ||
 			got.Authorization.Kind != egressevidence.AuthorizationExemption ||
 			got.Authorization.Origin != egressevidence.PolicyOriginBuiltin ||
-			got.Authorization.Ref != sigV4ExemptionRef ||
+			got.Authorization.Ref != "exemption.sigv4" ||
 			got.PlannedByteForm != egressevidence.ByteFormOriginal ||
 			got.Outcome == nil || got.Outcome.Release != egressevidence.ReleaseComplete {
 			t.Fatalf("unexpected SigV4 exemption decision: %+v", got)

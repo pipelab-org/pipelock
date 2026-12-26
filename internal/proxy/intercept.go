@@ -1629,11 +1629,7 @@ func newInterceptHandler(
 			bodyStart := time.Now()
 			bodyCheck := ic.Metrics.BeginEgressCheck()
 			bodyBytes, result := scanRequestBody(requestFieldContext(r.Context(), ic.Agent, ic.ClientIP, ic.ActorAuth), bodyReq)
-			droppedForm := egressevidence.ByteFormOriginal
-			if result.RedactedDLPOnly {
-				droppedForm = egressevidence.ByteFormTransformed
-			}
-			recordDroppedHTTPExemptions(evidence, httpBodyOriginal, droppedBody, &result, droppedForm)
+			evidence.exemptions(httpBodyOriginal, result.exemptions(droppedBody))
 			bodyCheckStatus := egressBodyResult(result)
 			bodyCheck.Finish(bodyCheckStatus)
 			evidence.check(bodyCheckStatus)
@@ -2019,7 +2015,7 @@ func newInterceptHandler(
 				}
 				return nil
 			})
-			recordDroppedHTTPExemptions(evidence, httpHeaders, droppedHeaders, nil, egressevidence.ByteFormOriginal)
+			evidence.exemptions(httpHeaders, headerObservation.headerExemptions(droppedHeaders))
 			headerCheckStatus := headerObservation.header(headerResult)
 			headerCheck.Finish(headerCheckStatus)
 			evidence.check(headerCheckStatus)

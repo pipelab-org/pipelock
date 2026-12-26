@@ -9,6 +9,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"sync/atomic"
 
@@ -145,10 +146,7 @@ func AuthorizeWebSocketEgressDecision(reg *egressevidence.Registry, cfg *config.
 			return redact && d.PlannedByteForm == egressevidence.ByteFormTransformed &&
 				(d.SiteID == SiteWSContentOriginal || d.SiteID == SiteWSContentNormalized || d.SiteID == SiteWSContentPostTransform)
 		case egressevidence.FindingExempt:
-			if d.PatternClass == egressevidence.PatternCoreFloor {
-				return httpSigV4CoreExemption(cfg, d, sc)
-			}
-			return httpConfiguredExemption(cfg, d, sc)
+			return egressExemptionConfigured(cfg, d)
 		case egressevidence.FindingAuthorize:
 			if d.DestinationRedaction != nil || d.Authorization.Kind != egressevidence.AuthorizationPermit || d.PlannedByteForm != egressevidence.ByteFormOriginal {
 				return false
@@ -193,6 +191,7 @@ type wsEgressTracker struct {
 	failed        bool
 	headerMatches []scanner.TextDLPMatch
 	textSite      egressevidence.SiteID
+	exempted      []egressExemption
 }
 
 func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity, *envelope.Emitter, *contractruntime.Loader, *http.Request, context.CancelFunc, string) {
@@ -475,17 +474,7 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 		t.recordIncompleteInspection()
 		return
 	}
-	for _, exemption := range result.Exemptions {
-		origin := egressevidence.PolicyOriginOperator
-		if exemption.BuiltIn {
-			origin = egressevidence.PolicyOriginBuiltin
-		}
-		t.exemption(SiteWSURLTarget, exemption.PatternName, exemption.Kind, origin, egressevidence.ByteFormOriginal)
-	}
-	if result.Allowed && result.IsStructuralExemption() {
-		t.record(SiteWSURLTarget, egressevidence.PatternCoreFloor, "AWS Access ID", egressevidence.FindingExempt, egressevidence.ByteFormOriginal,
-			egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef})
-	}
+	t.exemptions(SiteWSURLTarget, urlExemptions(result))
 	if !result.Allowed && (result.Scanner == scanner.ScannerDLP || result.Scanner == scanner.ScannerCoreDLP) {
 		cls := egressevidence.PatternConfigured
 		if result.Scanner == scanner.ScannerCoreDLP {
@@ -498,18 +487,26 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	}
 }
 
-func (t *wsEgressTracker) exemption(site egressevidence.SiteID, pattern, kind string, origin egressevidence.PolicyOrigin, form egressevidence.ByteForm) {
-	if t == nil || config.IsCoreDLPPatternName(pattern) {
+// exemptions records each exemption once per message: a frame is scanned as a
+// body and again as text, and both passes drop the same value.
+func (t *wsEgressTracker) exemptions(site egressevidence.SiteID, exemptions []egressExemption) {
+	if t == nil {
 		return
 	}
-	t.record(site, egressevidence.PatternConfigured, pattern, egressevidence.FindingExempt, form, egressevidence.Authorization{
-		Kind: egressevidence.AuthorizationExemption, Origin: origin, Ref: httpExemptionRef(kind, pattern),
-	})
+	for _, x := range exemptions {
+		if slices.Contains(t.exempted, x) {
+			continue
+		}
+		t.exempted = append(t.exempted, x)
+		t.record(site, x.class, x.rule, egressevidence.FindingExempt, x.form, x.auth)
+	}
 }
 
-func (t *wsEgressTracker) sigV4Exemption(site egressevidence.SiteID) {
-	t.record(site, egressevidence.PatternCoreFloor, "AWS Access ID", egressevidence.FindingExempt, egressevidence.ByteFormOriginal,
-		egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: sigV4ExemptionRef})
+func (t *wsEgressTracker) textSiteID() egressevidence.SiteID {
+	if t == nil {
+		return ""
+	}
+	return t.textSite
 }
 
 func (t *wsEgressTracker) session(site egressevidence.SiteID, res ceeResult) {

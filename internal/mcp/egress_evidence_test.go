@@ -457,10 +457,10 @@ func TestAuthorizeMCPSigV4HeaderExemption(t *testing.T) {
 		Version: egressevidence.ContractVersion, ActionID: receiptcontent.NewGeneratedID().String(), DecisionID: receiptcontent.NewGeneratedID().String(),
 		SiteID: site.ID, Plane: site.Plane, Transport: site.Transport, Location: site.Location, View: site.View, Boundary: site.Boundary,
 		Phase: egressevidence.PhaseIntent, DestinationKind: destinationKind(mode), DestinationRef: target.Hostname(),
-		PatternClass: egressevidence.PatternCoreFloor, RuleID: mcpRuleID("AWS Access ID"),
+		PatternClass: egressevidence.PatternCoreFloor, RuleID: mcpRuleID("exemption.sigv4"),
 		FindingDisposition: egressevidence.FindingExempt, PlannedByteForm: egressevidence.ByteFormOriginal,
 		PersistencePolicy: egressevidence.PersistenceBestEffort,
-		Authorization:     egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: "exemption.sigv4_route"},
+		Authorization:     egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginBuiltin, Ref: "exemption.sigv4"},
 	}
 	if !authorize(d) {
 		t.Fatal("configured HTTPS SigV4 header route exemption denied")
@@ -714,9 +714,9 @@ func TestMCPEgressEvidenceSigV4HeaderExemption(t *testing.T) {
 	tr.finish(true, true)
 	d := f.report(t, true, "findings", 1)[0]
 	if d.SiteID != egressevidence.SiteID(string(egressevidence.TransportMCPHTTPListener)+headersSite) ||
-		d.PatternClass != egressevidence.PatternCoreFloor || d.RuleID != mcpRuleID("AWS Access ID") ||
+		d.PatternClass != egressevidence.PatternCoreFloor || d.RuleID != mcpRuleID("exemption.sigv4") ||
 		d.FindingDisposition != egressevidence.FindingExempt || d.Authorization.Kind != egressevidence.AuthorizationExemption ||
-		d.Authorization.Origin != egressevidence.PolicyOriginBuiltin || d.Authorization.Ref != "exemption.sigv4_route" ||
+		d.Authorization.Origin != egressevidence.PolicyOriginBuiltin || d.Authorization.Ref != "exemption.sigv4" ||
 		d.PlannedByteForm != egressevidence.ByteFormOriginal || d.Outcome.Release != egressevidence.ReleaseComplete {
 		t.Fatalf("unexpected MCP SigV4 exemption decision: %+v", d)
 	}

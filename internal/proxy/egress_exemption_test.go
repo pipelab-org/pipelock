@@ -1,0 +1,440 @@
+// Copyright 2026 Josh Waldrep
+// SPDX-License-Identifier: Apache-2.0
+
+package proxy
+
+import (
+	"bufio"
+	"context"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/gobwas/ws"
+	"github.com/gobwas/ws/wsutil"
+
+	"github.com/luckyPipewrench/pipelock/internal/audit"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
+)
+
+const (
+	exemptSeedRule   = "BIP-39 Seed Phrase"
+	exemptSeedPhrase = "abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon abandon about"
+	exemptMarkerRule = "BenignMarker"
+)
+
+func disableBenignMarker(cfg *config.Config) {
+	cfg.RequestBodyScanning.DisablePatterns = []string{exemptMarkerRule}
+}
+
+func requireExemptDecision(t *testing.T, d ev.Decision, site ev.SiteID, rule, ref string, form ev.ByteForm) {
+	t.Helper()
+	want := ev.Authorization{Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginOperator, Ref: ref}
+	if d.SiteID != site || d.RuleID != egressRuleID(rule) || d.FindingDisposition != ev.FindingExempt || d.Authorization != want || d.PlannedByteForm != form {
+		t.Fatalf("exempt decision = %+v, want site %s rule %s authorization %+v form %s", d, site, rule, want, form)
+	}
+}
+
+func TestEgressExemptionConfigured(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.DisablePatterns = []string{exemptSeedRule, awsAccessIDRule}
+	cfg.Suppress = []config.SuppressEntry{
+		{Rule: "bip-39 SEED phrase", Path: "https://" + httpTestHost + "/upload"},
+		{Rule: "Elsewhere", Path: "https://other.vendor.example/upload"},
+		{Rule: "Wildcard Host", Path: "https://api*.example/*"},
+	}
+	cfg.RequestBodyScanning.SigV4CredentialRoutes = []config.RequestBodySigV4CredentialRoute{
+		{Host: httpTestHost, Expires: temporaryExpiryDate(24 * time.Hour)},
+		{Host: "expired.vendor.example", Expires: temporaryExpiryDate(-48 * time.Hour)},
+	}
+	configured := func(kind, rule string) ev.Decision {
+		d := httpTestDecision(httpBodyOriginal.site(ev.TransportForward))
+		d.RuleID, d.FindingDisposition, d.PlannedByteForm = egressRuleID(rule), ev.FindingExempt, ev.ByteFormOriginal
+		d.Authorization = ev.Authorization{Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginOperator, Ref: httpExemptionRef(kind, rule)}
+		return d
+	}
+	at := func(d ev.Decision, site ev.Site, form ev.ByteForm) ev.Decision {
+		d.SiteID, d.Transport, d.Location, d.PlannedByteForm = site.ID, site.Transport, site.Location, form
+		return d
+	}
+	with := func(d ev.Decision, change func(*ev.Decision)) ev.Decision {
+		change(&d)
+		return d
+	}
+	seed := configured("disabled", exemptSeedRule)
+	route := with(seed, func(d *ev.Decision) {
+		d.PatternClass, d.RuleID, d.Authorization.Ref = ev.PatternCoreFloor, egressRuleID(awsAccessIDRule), sigV4RouteRef
+	})
+	builtIn := with(at(route, httpHeaders.site(ev.TransportForward), ev.ByteFormOriginal), func(d *ev.Decision) {
+		d.RuleID, d.DestinationRef = egressRuleID(sigV4ExemptionRef), "sts.us-east-1.amazonaws.com"
+		d.Authorization.Ref, d.Authorization.Origin = sigV4ExemptionRef, ev.PolicyOriginBuiltin
+	})
+	for _, tc := range []struct {
+		name string
+		d    ev.Decision
+		want bool
+	}{
+		// A finding with no entry in the pattern list can still be exempted.
+		{"suppressed_rule_outside_pattern_list", configured("suppress", exemptSeedRule), true},
+		{"disabled_rule_outside_pattern_list", seed, true},
+		{"unconfigured_rule", configured("disabled", "Elsewhere"), false},
+		{"suppressed_for_another_host", configured("suppress", "Elsewhere"), false},
+		{"suppressed_by_wildcard_host", configured("suppress", "Wildcard Host"), true},
+		{"core_rule", configured("disabled", awsAccessIDRule), false},
+		{"reference_for_another_rule", with(seed, func(d *ev.Decision) { d.RuleID = "dlp.other" }), false},
+		{"builtin_origin_claimed", with(seed, func(d *ev.Decision) { d.Authorization.Origin = ev.PolicyOriginBuiltin }), false},
+		{"rewritten_without_redaction", with(seed, func(d *ev.Decision) { d.PlannedByteForm = ev.ByteFormTransformed }), false},
+		{"body_never_forwarded", with(seed, func(d *ev.Decision) { d.PlannedByteForm = ev.ByteFormNone }), false},
+		{"normalized_body_site", at(seed, httpBodyNormalized.site(ev.TransportForward), ev.ByteFormOriginal), false},
+		// The proxy reads fetch and CONNECT headers and never forwards them.
+		{"fetch_header_not_forwarded", at(seed, httpHeaders.site(ev.TransportFetch), ev.ByteFormNone), true},
+		{"fetch_header_claimed_forwarded", at(seed, httpHeaders.site(ev.TransportFetch), ev.ByteFormOriginal), false},
+		{"connect_header_not_forwarded", at(seed, httpHeaders.site(ev.TransportConnect), ev.ByteFormNone), true},
+		{"operator_sigv4_route", route, true},
+		{"operator_sigv4_route_claimed_builtin", with(route, func(d *ev.Decision) { d.Authorization.Origin = ev.PolicyOriginBuiltin }), false},
+		{"operator_sigv4_route_expired", with(route, func(d *ev.Decision) { d.DestinationRef = "expired.vendor.example" }), false},
+		{"operator_sigv4_route_on_header", at(route, httpHeaders.site(ev.TransportForward), ev.ByteFormOriginal), false},
+		{"builtin_sigv4", builtIn, true},
+		{"builtin_sigv4_outside_aws", with(builtIn, func(d *ev.Decision) { d.DestinationRef = httpTestHost }), false},
+		{"builtin_sigv4_lookalike_host", with(builtIn, func(d *ev.Decision) { d.DestinationRef = "s3.amazonaws.com.vendor.example" }), false},
+		{"builtin_sigv4_on_body", at(builtIn, httpBodyOriginal.site(ev.TransportForward), ev.ByteFormOriginal), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := egressExemptionConfigured(cfg, tc.d); got != tc.want {
+				t.Fatalf("configured = %t, want %t for %+v", got, tc.want, tc.d)
+			}
+		})
+	}
+	off := *cfg
+	off.RequestBodyScanning.Enabled = false
+	if egressExemptionConfigured(&off, seed) || egressExemptionConfigured(nil, builtIn) {
+		t.Fatal("exemption accepted with body scanning off or no config")
+	}
+}
+
+type exemptOutcome struct {
+	code int
+	hits int32
+	ds   []ev.Decision
+}
+
+func runRequiredExemption(t *testing.T, reject bool, configure func(*config.Config), serve func(*Proxy, string) int) exemptOutcome {
+	t.Helper()
+	p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, true, configure)
+	p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+	run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, reject)
+	var hits atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Content-Type", "text/plain")
+		_, _ = io.WriteString(w, "ok")
+	}))
+	defer srv.Close()
+	out := exemptOutcome{code: serve(p, srv.URL)}
+	out.hits = hits.Load()
+	if !reject {
+		out.ds = httpDecisions(t, run, dir, 1)
+	}
+	return out
+}
+
+func connectWithHeader(t *testing.T, p *Proxy, target, value string) int {
+	t.Helper()
+	server := httptest.NewServer(http.HandlerFunc(p.handleConnect))
+	defer server.Close()
+	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", server.Listener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if err := conn.SetDeadline(time.Now().Add(time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	addr := strings.TrimPrefix(target, "http://")
+	if _, err := fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\nX-Note: %s\r\n\r\n", addr, addr, value); err != nil {
+		t.Fatal(err)
+	}
+	reader := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(reader, &http.Request{Method: http.MethodConnect})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusOK {
+		return resp.StatusCode
+	}
+	if _, err := fmt.Fprintf(conn, "GET / HTTP/1.1\r\nHost: %s\r\nConnection: close\r\n\r\n", addr); err != nil {
+		t.Fatal(err)
+	}
+	inner, err := http.ReadResponse(reader, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = inner.Body.Close()
+	return resp.StatusCode
+}
+
+// Each path must let an exempt value through with a signed record, and refuse
+// it when receipts are required and the record can't be written.
+func TestRequiredReceiptsCoverExemptions(t *testing.T) {
+	markerRef := httpExemptionRef("disabled", exemptMarkerRule)
+	for _, tc := range []struct {
+		name string
+		site httpEgressSite
+		tr   ev.Transport
+		form ev.ByteForm
+		rule string
+		ref  string
+		run  func(*testing.T, bool) exemptOutcome
+	}{
+		{"forward_body_rule_outside_pattern_list", httpBodyOriginal, ev.TransportForward, ev.ByteFormOriginal, exemptSeedRule, httpExemptionRef("suppress", exemptSeedRule), func(t *testing.T, reject bool) exemptOutcome {
+			return runRequiredExemption(t, reject, func(cfg *config.Config) {
+				cfg.Suppress = []config.SuppressEntry{{Rule: exemptSeedRule, Path: "*"}}
+			}, func(p *Proxy, target string) int {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(exemptSeedPhrase))
+				req.Header.Set("Content-Type", "text/plain")
+				w := httptest.NewRecorder()
+				p.handleForwardHTTP(w, req)
+				return w.Code
+			})
+		}},
+		{"forward_header", httpHeaders, ev.TransportForward, ev.ByteFormOriginal, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
+			return runRequiredExemption(t, reject, disableBenignMarker, func(p *Proxy, target string) int {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, target, nil)
+				req.Header.Set("X-Note", httpMarker)
+				w := httptest.NewRecorder()
+				p.handleForwardHTTP(w, req)
+				return w.Code
+			})
+		}},
+		{"fetch_header", httpHeaders, ev.TransportFetch, ev.ByteFormNone, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
+			return runRequiredExemption(t, reject, disableBenignMarker, func(p *Proxy, target string) int {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(target), nil)
+				req.Header.Set("X-Note", httpMarker)
+				w := httptest.NewRecorder()
+				p.handleFetch(w, req)
+				return w.Code
+			})
+		}},
+		{"connect_header", httpHeaders, ev.TransportConnect, ev.ByteFormNone, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
+			return runRequiredExemption(t, reject, disableBenignMarker, func(p *Proxy, target string) int {
+				return connectWithHeader(t, p, target, httpMarker)
+			})
+		}},
+		{"intercept_body", httpBodyOriginal, ev.TransportIntercept, ev.ByteFormOriginal, exemptMarkerRule, markerRef, func(t *testing.T, reject bool) exemptOutcome {
+			p, handler, _, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+				cfg.FlightRecorder.RequireReceipts = true
+				cfg.RequestBodyScanning.Enabled = true
+				cfg.RequestBodyScanning.Action = config.ActionBlock
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+				disableBenignMarker(cfg)
+			})
+			ic.Scanner = scanner.MustNew(ic.Config)
+			t.Cleanup(ic.Scanner.Close)
+			p.receiptEmitterPtr.Store(newReceiptProxyHelper(t).emitter)
+			run, dir := attachHTTPTestRun(t, p, ic.Config, ic.Scanner, 10, reject)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target, strings.NewReader(httpMarker))
+			req.Header.Set("Content-Type", "text/plain")
+			w := httptest.NewRecorder()
+			handler.ServeHTTP(w, req)
+			out := exemptOutcome{code: w.Code}
+			if w.Body.String() == "reference material" {
+				out.hits = 1
+			}
+			if !reject {
+				out.ds = httpDecisions(t, run, dir, 1)
+			}
+			return out
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := tc.run(t, false)
+			if got.code != http.StatusOK || got.hits != 1 {
+				t.Fatalf("recorded exemption was refused: status=%d hits=%d", got.code, got.hits)
+			}
+			requireExemptDecision(t, got.ds[0], tc.site.site(tc.tr).ID, tc.rule, tc.ref, tc.form)
+			if refused := tc.run(t, true); refused.code == http.StatusOK || refused.hits != 0 {
+				t.Fatalf("unrecorded exemption was released: status=%d hits=%d", refused.code, refused.hits)
+			}
+		})
+	}
+}
+
+func TestRedirectHeaderExemptionIsRecorded(t *testing.T) {
+	p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, disableBenignMarker)
+	run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/" {
+			http.Redirect(w, r, "/done", http.StatusFound)
+		}
+	}))
+	defer srv.Close()
+	req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req.Header.Set("X-Note", httpMarker)
+	tracker := p.newHTTPEgress(t.Context(), cfg, sc, req.URL, ev.TransportFetch)
+	resp, err := tracker.do(p.client, req)
+	tracker.close()
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	requireExemptDecision(t, httpDecisions(t, run, dir, 1)[0], httpRedirectHeaders.site(ev.TransportFetch).ID,
+		exemptMarkerRule, httpExemptionRef("disabled", exemptMarkerRule), ev.ByteFormOriginal)
+}
+
+func TestExemptionIsRecordedOncePerRequest(t *testing.T) {
+	rp, run, dir := newTestReverseEgressSetupWith(t, config.ActionBlock, false, disableBenignMarker)
+	variants := []string{"BENIGN_EGRESS_MARKER", "BENIGN-EGRESS-MARKER", "BENIGN-EGRESS_MARKER"}
+	var body strings.Builder
+	for i := range 30 {
+		_, _ = fmt.Fprintf(&body, "%q:%q,", fmt.Sprintf("field%d", i), variants[i%len(variants)])
+	}
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/", strings.NewReader("{"+strings.TrimSuffix(body.String(), ",")+"}"))
+	req.Header.Set("Content-Type", contentTypeJSON)
+	req.Header.Set("X-Note", httpMarker)
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("status %d %s", w.Code, w.Body)
+	}
+	counts := map[ev.SiteID]int{}
+	for _, d := range readSignedReverseDecisions(t, dir, run.Session()) {
+		if d.Phase == ev.PhaseIntent {
+			requireExemptDecision(t, d, d.SiteID, exemptMarkerRule, httpExemptionRef("disabled", exemptMarkerRule), ev.ByteFormOriginal)
+			counts[d.SiteID]++
+		}
+	}
+	if len(counts) != 2 || counts[SiteReverseHeader] != 1 || counts[SiteReverseBodyOriginal] != 1 {
+		t.Fatalf("exempt records by site = %v, want one header and one body", counts)
+	}
+}
+
+func TestSigV4AllowancesAreNamedWithoutDroppedMatches(t *testing.T) {
+	cfg := sigV4CredentialRouteTestConfig()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	var reasons []string
+	dropped := func(_ scanner.TextDLPMatch, reason string) { reasons = append(reasons, reason) }
+
+	req := BodyScanRequest{
+		Body: strings.NewReader(`{"url":"` + sigV4CredentialRouteTestURL() + `"}`), Method: http.MethodPost, ContentType: contentTypeJSON, MaxBytes: 1 << 20, Scanner: sc,
+		Host: httpTestHost, Path: "/v1/graphql", EntropyRoutePath: "/v1/graphql", Scheme: schemeHTTPS, Target: "https://" + httpTestHost + "/v1/graphql", Action: config.ActionBlock, OnDroppedDLP: dropped,
+	}
+	applySigV4CredentialRouteConfig(&req, cfg)
+	_, result := scanRequestBody(t.Context(), req)
+	if !result.Clean {
+		t.Fatalf("routed body was not clean: %+v", result)
+	}
+	xs := result.exemptions(nil)
+	if len(xs) != 1 || xs[0].auth.Ref != sigV4RouteRef || xs[0].auth.Origin != ev.PolicyOriginOperator || xs[0].rule != awsAccessIDRule {
+		t.Fatalf("body exemptions = %+v", xs)
+	}
+
+	headers := http.Header{"Authorization": {buildSigV4Authorization(sigV4HeaderTestKey())}}
+	var observed httpEgressObservation
+	if got := scanRequestHeadersForTargetWithDropped(observed.withContext(t.Context()), headers, cfg, sc, sigV4HeaderAWSTarget, dropped); got != nil && !got.Clean {
+		t.Fatalf("AWS header was not clean: %+v", got)
+	}
+	xs = observed.headerExemptions(nil)
+	if len(xs) != 1 || xs[0].auth.Ref != "exemption.sigv4" || xs[0].auth.Origin != ev.PolicyOriginBuiltin {
+		t.Fatalf("header exemptions = %+v", xs)
+	}
+	// Ordinary AWS traffic must not appear in the dropped-match log or metric.
+	if len(reasons) != 0 {
+		t.Fatalf("SigV4 allowances reported as dropped matches: %v", reasons)
+	}
+}
+
+func TestWebSocketExemptionForms(t *testing.T) {
+	disableMarker := func(cfg *config.Config) { cfg.RequestBodyScanning.DisablePatterns = []string{"Marker"} }
+	t.Run("redacted_value_is_not_recorded_as_sent_unchanged", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.Enforce = ptrBool(false)
+			cfg.RequestBodyScanning.Enabled = true
+			cfg.RequestBodyScanning.Action = config.ActionWarn
+			cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "ExemptKey", Regex: wsRedactionE2ESecret(), Severity: config.SeverityMedium})
+			cfg.RequestBodyScanning.DisablePatterns = []string{"ExemptKey"}
+			applyWSRedactionTestProfile(cfg)
+		})
+		run := f.start(t, "exempt-redacted")
+		if reply := wsEvidenceEcho(t, f.dial(t), `{"prompt":"use `+wsRedactionE2ESecret()+` to deploy"}`); strings.Contains(reply, wsRedactionE2ESecret()) {
+			t.Fatal("frame was not redacted")
+		}
+		wsEvidenceDrain(t, run)
+		var found int
+		for _, d := range readSignedReverseDecisions(t, f.dir, run.Session()) {
+			if d.Phase == ev.PhaseIntent && d.FindingDisposition == ev.FindingExempt {
+				found++
+				requireExemptDecision(t, d, SiteWSContentOriginal, "ExemptKey", httpExemptionRef("disabled", "ExemptKey"), ev.ByteFormTransformed)
+			}
+		}
+		if found != 1 || run.Interrupted() {
+			t.Fatalf("exempt records = %d, interrupted = %t", found, run.Interrupted())
+		}
+	})
+	t.Run("value_split_across_messages", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, disableMarker)
+		run := f.start(t, "exempt-split")
+		c := f.dial(t)
+		half := len(wsMarker) / 2
+		wsEvidenceEcho(t, c, wsMarker[:half])
+		wsEvidenceEcho(t, c, wsMarker[half:])
+		f.pair(t, run, SiteWSMessages, ev.FindingExempt, ev.ByteFormOriginal)
+	})
+	t.Run("control_frame", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, disableMarker)
+		run := f.start(t, "exempt-control")
+		c := f.dial(t)
+		if err := wsutil.WriteClientMessage(c, ws.OpPing, []byte(wsMarker)); err != nil {
+			t.Fatal(err)
+		}
+		wsEvidenceEcho(t, c, "hello")
+		f.pair(t, run, SiteWSControl, ev.FindingExempt, ev.ByteFormOriginal)
+	})
+	t.Run("header", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, disableMarker)
+		run := f.start(t, "exempt-header")
+		target := &url.URL{Scheme: "wss", Host: httpTestHost}
+		tracker := f.p.newWSEgressTracker(t.Context(), f.p.CurrentConfig(), f.p.ScannerPtr().Load(), target)
+		ctx := context.WithValue(t.Context(), wsEgressKey{}, tracker)
+		headers := http.Header{"User-Agent": {wsMarker}, "Cookie": {wsMarker}}
+		if blocked, _, _, _, _, err := f.p.dlpScanWSHeaders(ctx, headers, f.p.ScannerPtr().Load(), f.p.CurrentConfig(), target.String()+"/", audit.LogContext{}); err != nil || blocked {
+			t.Fatalf("blocked=%t err=%v", blocked, err)
+		}
+		tracker.finish(true)
+		f.pair(t, run, SiteWSHeader, ev.FindingExempt, ev.ByteFormOriginal)
+	})
+	t.Run("required_and_unrecorded_frame_is_refused", func(t *testing.T) {
+		f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+			cfg.FlightRecorder.RequireReceipts = true
+			disableMarker(cfg)
+		})
+		f.cfg.Authorize = func(ev.Decision) bool { return false }
+		f.start(t, "exempt-refused")
+		backend, _, delivered, done := websocketBoundaryBackend(t)
+		f.backend = backend
+		c := f.dial(t)
+		if err := wsutil.WriteClientMessage(c, ws.OpText, []byte(wsMarker)); err != nil {
+			t.Fatal(err)
+		}
+		if frame, err := ws.ReadFrame(c); err != nil || frame.Header.OpCode != ws.OpClose {
+			t.Fatalf("expected refusal, got %v, %v", frame.Header, err)
+		}
+		assertWebSocketBoundaryBackendReceivedNothing(t, delivered, done)
+	})
+}

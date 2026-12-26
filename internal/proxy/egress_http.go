@@ -25,6 +25,9 @@ func egressBodyResult(r BodyScanResult) metrics.EgressResult {
 type httpEgressObservation struct {
 	found, incomplete bool
 	informational     []scanner.TextDLPMatch
+	// sigV4 reports an AWS signature left out of the scan: in a header, by the
+	// built-in allowance; in a body, by an operator's credential route.
+	sigV4 bool
 }
 
 type (

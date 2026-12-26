@@ -677,7 +677,18 @@ Use your own recorder directory and public key if they are somewhere else. It wo
 | Unknown | The record can't say what was sent. |
 
 Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
-Values forwarded under an exemption count as sent unchanged, or rewritten when redaction changed them. With `--details`, exemption references include `exemption.suppress.<pattern>`, `exemption.disabled.<pattern>`, `exemption.exempt_domains.<pattern>`, and `exemption.sigv4_route`.
+
+A finding you exempted still counts, because the value still left. `--details` names the setting that let it through:
+
+| Name in the report | Setting |
+|---|---|
+| `exemption.suppress.<rule>` | `suppress` |
+| `exemption.disabled.<rule>` | `request_body_scanning.disable_patterns` |
+| `exemption.exempt_domains.<rule>` | `exempt_domains` on a DLP pattern |
+| `exemption.sigv4_route` | `request_body_scanning.sigv4_credential_routes` |
+| `exemption.sigv4` | None. This is the built-in allowance for signed requests to AWS. |
+
+Several values under the same exemption in one request body or header set count once. A rule you delete from the config finds nothing, so it leaves no record.
 
 Read the status before the counts:
 
