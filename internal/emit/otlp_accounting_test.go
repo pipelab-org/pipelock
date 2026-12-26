@@ -147,7 +147,7 @@ func TestOTLPSink_RecordsBuildFailures(t *testing.T) {
 				t.Helper()
 				sink.useGzip = true
 				oldGzip := otlpGzipCompress
-				otlpGzipCompress = func([]byte) ([]byte, error) {
+				otlpGzipCompress = func(*OTLPSink, []byte) ([]byte, error) {
 					return nil, errOTLPAccountingTest
 				}
 				t.Cleanup(func() { otlpGzipCompress = oldGzip })
