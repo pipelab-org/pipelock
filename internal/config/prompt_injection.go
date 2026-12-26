@@ -94,7 +94,7 @@ func (c *Config) CopyLanguageRuleStateFrom(src *Config) {
 }
 
 const (
-	builtInLanguageRemovalNotice = "Pipelock's built-in prompt-injection wording rules are on because prompt_injection_detection asks for them. They match known phrases and don't stop prompt injection in general. The next feature release removes them. To keep a phrase, add it as your own rule under response_scanning.patterns, with a name of your own and response_scanning.enabled: true."
+	builtInLanguageRemovalNotice = "Pipelock's built-in prompt-injection wording rules are on because prompt_injection_detection asks for them. They match known phrases and don't stop prompt injection in general. The next feature release removes them. To keep matching a phrase in text, add it as your own rule under response_scanning.patterns, with a name of your own and response_scanning.enabled: true."
 	languageIndependentControls  = "DLP and destination controls still apply to traffic leaving the machine through Pipelock; tool policy, drift, contracts, action limits and the kill switch remain active where configured."
 )
 

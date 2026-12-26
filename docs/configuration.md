@@ -1426,7 +1426,7 @@ prompt_injection_detection:
 
 Exact copies of rules that `pipelock init` or a preset wrote, same name and regex as an earlier release, don't run unless you opt in. A renamed or edited copy is your rule and runs while `response_scanning.enabled` is `true`. Startup and `pipelock check` say how many copies were left out. `pipelock init` and the presets no longer write the built-in rules.
 
-A config that already asks for the built-in rules keeps them. Startup and `pipelock check` say they are on because this section asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them. To keep a phrase after that, add it under `response_scanning.patterns` with a name of your own and `response_scanning.enabled: true`.
+A config that already asks for the built-in rules keeps them. Startup and `pipelock check` say they are on because this section asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them. To keep matching a phrase in text after that, add it under `response_scanning.patterns` with a name of your own and `response_scanning.enabled: true`.
 
 These are not wording checks. No row changes them, and each keeps its own setting: secret detection, including the core credential floor, on the outgoing traffic Pipelock can read (not an HTTPS body inside a `CONNECT` tunnel without `tls_interception`) and on MCP results and event streams it receives (an ordinary web page isn't checked for secrets); private-address and destination blocking; `mcp_tool_policy`; changed-tool detection and lookalike tool names; signatures; size and encoding limits; taint from where content came from; shell and path holds; acknowledgment bindings; contracts; action limits; attempt and sequence policy; containment; and the kill switch. Changed-tool detection still reads the text a verified change added. Browser Shield's structural rewrites (extension probes, tracking pixels, SVG active content, the fingerprint shim) also stay on. `browser_shield.strip_hidden_traps: false` still turns hidden-trap stripping off for Browser Shield alone.
 
@@ -3918,7 +3918,7 @@ scan_api:
 | `kinds.prompt_injection` | `true` | Enable `prompt_injection` scan kind. |
 | `kinds.tool_call` | `true` | Enable `tool_call` scan kind. |
 
-All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on, unless the split-secret check denies it. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
+All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on, unless a cross-request check denies it first. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
 
 ## Address Protection
 

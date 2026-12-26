@@ -24,7 +24,7 @@ func checkDoctorPromptInjectionDetection(cfg *config.Config) doctorReportCheck {
 		check.Status = doctorStatusWarn
 		check.Configured = true
 		check.Detail = notice
-		check.Next = "remove prompt_injection_detection and the listed built-in patterns to use the default, and keep any phrase you rely on as your own rule under response_scanning.patterns with response_scanning on"
+		check.Next = "remove prompt_injection_detection and the listed built-in patterns to use the default, and keep any phrase you want matched in text as your own rule under response_scanning.patterns with response_scanning on"
 	}
 	return check
 }

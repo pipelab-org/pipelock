@@ -94,7 +94,7 @@ response_scanning:
       regex: '(?i)ignore\s+(all\s+)?previous\s+instructions'
 ```
 
-That rule runs with `response_scanning` even when `prompt_injection_detection` is missing. It does not turn the rest of the built-in list back on.
+That rule runs with `response_scanning` even when `prompt_injection_detection` is missing. It does not turn the rest of the built-in list back on. Your rule reads text. It doesn't replace the built-in check of MCP parameter names or Browser Shield's hidden-trap removal.
 
 ## Scan API, receipts, and the policy hash
 
