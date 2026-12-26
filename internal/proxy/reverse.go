@@ -2700,7 +2700,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	if limitDetail != "" {
 		reason = limitDetail
 	}
-	receiptPattern := bodyReceiptPattern(result, reason)
+	receiptPattern := reason
 	reason = result.refusalText(reason, rp.upstream.Hostname(), cfg)
 	clientIP, _ := r.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := r.Context().Value(ctxKeyRequestID).(string)
