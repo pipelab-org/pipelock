@@ -307,7 +307,8 @@ func validatePiProfile(configPath, profile, proxyURL string) error {
 	return nil
 }
 
-// listenerConflict checks an exact declaration against the rest of the file.
+// listenerConflict checks an exact declaration against the other agent listeners
+// and the shared proxy, metrics and kill switch API addresses in the file.
 // It does not resolve hostnames, check entitlement or contact the service.
 func listenerConflict(cfg *config.Config, profile, listener string) string {
 	host, port := listenerEndpoint(listener)

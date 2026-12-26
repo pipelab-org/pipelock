@@ -28,7 +28,7 @@ Start or restart Pipelock with that configuration. Listener changes require a re
 
 ## Install
 
-Preview the settings change first. Use the exact host and port from the named profile. Install refuses the change if another declaration claims that address, including a repeated entry in the same profile, an equivalent IP spelling or a wildcard on the same port. It also checks the shared proxy, metrics and kill switch API addresses. The check runs offline and does not resolve hostnames.
+Preview the settings change first. Use the exact host and port from the named profile. Install refuses the change if another agent listener claims that address, including a repeated entry in the same profile, an equivalent IP spelling or a wildcard on the same port. It also checks the shared proxy, metrics and kill switch API addresses. It does not check `scan_api.listen`, `reverse_proxy.listen` or addresses set with `pipelock run` flags. The check runs offline and does not resolve hostnames.
 
 ```bash
 pipelock pi install --config "$PWD/pipelock.yaml" --profile pi \
