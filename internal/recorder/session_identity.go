@@ -239,11 +239,17 @@ func (r *Recorder) RecoverTornRunSession(base string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("recorder: acquire recovery run presence: %w", err)
 	}
+	// All syncs have settled, but callers may still be waiting to finish
+	// their tickets. Account for this run before replacing its observer
+	// queue. A late Wait must never deliver old entries after the new run.
+	r.flushSettledTicketsLocked()
 	if err := r.resumeSessionLocked(next); err != nil {
 		_ = unlockEvidenceFile(presence)
 		_ = presence.Close()
 		return "", err
 	}
+	// A torn tail can retire a run even without a failed sync ticket.
+	r.notifyAbandonedSpan(predecessor)
 	if predecessorFailure != nil && predecessor != "" {
 		if r.abandonedFailures == nil {
 			r.abandonedFailures = make(map[string]error)

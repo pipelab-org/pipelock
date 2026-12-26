@@ -11,9 +11,11 @@ import (
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -59,6 +61,37 @@ func TestHandler_AcceptsSignedBatchAndListsMetadata(t *testing.T) {
 	}
 	if !strings.Contains(list.Body.String(), `"batch_id":"batch-1"`) {
 		t.Fatalf("query response missing batch metadata: %s", list.Body.String())
+	}
+}
+
+func TestHandler_EncodedCheckpointBudget(t *testing.T) {
+	handler, _, priv := testHandler(t)
+	size := base64.StdEncoding.DecodedLen(conductor.AuditEncodedPayloadBudget)
+	payload := bytes.Repeat([]byte(" "), size)
+	copy(payload, `{"message":"ordinary event"}`)
+	env := signedEnvelope(t, "full-span", 1, 1, payload, priv)
+	env.AppliedState = &conductor.FollowerAppliedState{
+		LastApplyErrorMessage: strings.Repeat("<", conductor.MaxApplyErrorMessageRunes),
+		ObservedAt:            sinkTestNow,
+	}
+	for i := range conductor.MaxDropReasons {
+		reason := fmt.Sprintf("r%0*d", conductor.MaxDropReasonBytes-1, i)
+		env.Dropped.Count++
+		env.Dropped.Reasons = append(env.Dropped.Reasons, conductor.DroppedReason{Reason: reason, Count: 1})
+	}
+	env, err := auditbatcher.SignEnvelope(env, "audit-signer", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if resp := postBatch(t, handler, env, payload); resp.Code != http.StatusAccepted {
+		t.Fatalf("encoded checkpoint upload status = %d", resp.Code)
+	}
+
+	// An indivisible 1 MiB payload fits Conductor but exceeds this HTTP limit.
+	large := bytes.Repeat([]byte("x"), conductor.MaxAuditPayloadBytes)
+	env = signedEnvelope(t, "large-span", 2, 2, large, priv)
+	if resp := postBatch(t, handler, env, large); resp.Code != http.StatusRequestEntityTooLarge {
+		t.Fatalf("oversize request status = %d", resp.Code)
 	}
 }
 

@@ -12,6 +12,7 @@ import (
 	"crypto/ed25519"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -45,6 +46,13 @@ const (
 	producerDropShutdownPartial   = "shutdown_without_checkpoint"
 )
 
+// Carry abandoned spans on the next observation. A full channel must not
+// lose the notice or apply it ahead of a checkpoint already in the channel.
+type recorderObservation struct {
+	entry     recorder.Entry
+	abandoned map[string]struct{}
+}
+
 // Producer observes locally written recorder entries and turns checkpoint
 // spans into signed Conductor audit batches. It is intentionally outside
 // emit.Emitter: enqueue failures need durable drop accounting rather than
@@ -60,14 +68,14 @@ type Producer struct {
 	followerPubHex        string
 	auditSigner           ed25519.PrivateKey
 	now                   func() time.Time
-	entries               chan recorder.Entry
+	entries               chan recorderObservation
 	done                  chan struct{}
 	closeOnce             sync.Once
-	sendMu                sync.RWMutex
+	sendMu                sync.Mutex
+	abandoned             map[string]struct{}
 	closed                atomic.Bool
 	dropMu                sync.Mutex
 	dropped               map[string]uint64
-	previousSegmentTail   string
 	previousSegmentTails  map[string]string
 	emitAppliedState      bool
 	emitStateHeartbeat    bool
@@ -164,7 +172,7 @@ func NewProducer(cfg ProducerConfig) (*Producer, error) {
 		followerPubHex:        hex.EncodeToString(cfg.RecorderPublicKey),
 		auditSigner:           append(ed25519.PrivateKey(nil), cfg.AuditSigner...),
 		now:                   cfg.Now,
-		entries:               make(chan recorder.Entry, cfg.BufferSize),
+		entries:               make(chan recorderObservation, cfg.BufferSize),
 		done:                  make(chan struct{}),
 		dropped:               map[string]uint64{},
 		previousSegmentTails:  map[string]string{},
@@ -184,6 +192,20 @@ func NewProducer(cfg ProducerConfig) (*Producer, error) {
 	return p, nil
 }
 
+// CheckpointByteLimit targets spans that fit both default receivers after
+// base64 encoding. A single entry and its checkpoint can exceed the target
+// and still reach Conductor, which accepts a larger HTTP request.
+func (p *Producer) CheckpointByteLimit() int {
+	if p == nil || p.queue == nil {
+		return 0
+	}
+	return min(p.payloadLimit(), base64.StdEncoding.DecodedLen(conductor.AuditEncodedPayloadBudget))
+}
+
+func (p *Producer) payloadLimit() int {
+	return int(min(p.queue.maxPayloadBytes, conductor.MaxAuditPayloadBytes))
+}
+
 // ObserveRecorderEntry accepts a post-flush recorder entry without blocking
 // enforcement. If the producer falls behind, dropped action receipts are
 // accounted in the next successfully enqueued signed batch.
@@ -191,15 +213,36 @@ func (p *Producer) ObserveRecorderEntry(entry recorder.Entry) {
 	if p == nil || p.closed.Load() {
 		return
 	}
-	p.sendMu.RLock()
-	defer p.sendMu.RUnlock()
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
 	if p.closed.Load() {
 		return
 	}
 	select {
-	case p.entries <- entry:
+	case p.entries <- recorderObservation{entry: entry, abandoned: p.abandoned}:
+		p.abandoned = nil
 	default:
 		p.drop(producerDropChannelFull, droppedActionReceiptCount([]recorder.Entry{entry}))
+	}
+}
+
+// ObserveAbandonedSpan retires only the named recorder v2 session's pending
+// entries. The recorder sends this notice after the corresponding entries
+// and never sends an unconfirmed durable write to the observer.
+func (p *Producer) ObserveAbandonedSpan(session string) {
+	if p == nil || p.closed.Load() {
+		return
+	}
+	p.sendMu.Lock()
+	defer p.sendMu.Unlock()
+	if p.closed.Load() {
+		return
+	}
+	if p.abandoned == nil {
+		p.abandoned = make(map[string]struct{})
+	}
+	if !admitRecorderNamespace(p.abandoned, legacySessionKey(session)) {
+		p.drop(producerDropNamespaceCapacity, 0)
 	}
 }
 
@@ -260,7 +303,14 @@ func (p *Producer) run() {
 	pending := make(map[string][]recorder.Entry)
 	blocked := make(map[string]bool)
 	knownNamespaces := make(map[string]struct{})
-	for entry := range p.entries {
+	for observation := range p.entries {
+		for key := range observation.abandoned {
+			if prior := pending[key]; len(prior) > 0 {
+				p.drop(producerDropSequenceGap, droppedActionReceiptCount(prior))
+				delete(pending, key)
+			}
+		}
+		entry := observation.entry
 		key := recorderNamespaceKey(entry)
 		if !admitRecorderNamespace(knownNamespaces, key) {
 			p.drop(producerDropNamespaceCapacity, droppedActionReceiptCount([]recorder.Entry{entry}))
@@ -270,28 +320,10 @@ func (p *Producer) run() {
 			p.drop(producerDropInvalidCheckpoint, droppedActionReceiptCount([]recorder.Entry{entry}))
 			continue
 		}
-		if !conductor.IsSupportedAuditEntryVersion(entry.Version) {
+		if !conductor.IsSupportedAuditEntryVersion(entry.Version) || recorder.ValidateEntrySchema(entry) != nil {
 			p.drop(producerDropInvalidCheckpoint, droppedActionReceiptCount(append(pending[key], entry)))
 			delete(pending, key)
 			blocked[key] = true
-			continue
-		}
-		if err := recorder.ValidateEntrySchema(entry); err != nil {
-			if recorder.ValidateEntryNamespace(entry.Version, entry.ChainKind, entry.WriterInstanceID) != nil {
-				if entry.Version == 1 || entry.Version == 2 {
-					p.drop(producerDropInvalidCheckpoint, droppedActionReceiptCount(append(pending[key], entry)))
-					delete(pending, key)
-					blocked[key] = true
-				} else {
-					p.drop(producerDropInvalidCheckpoint, droppedActionReceiptCount(append(pending[key], entry)))
-					delete(pending, key)
-					blocked[key] = true
-				}
-			} else {
-				p.drop(producerDropInvalidCheckpoint, droppedActionReceiptCount(append(pending[key], entry)))
-				delete(pending, key)
-				blocked[key] = true
-			}
 			continue
 		}
 		chainPending := pending[key]
@@ -307,7 +339,7 @@ func (p *Producer) run() {
 		// enqueueSegment records its own drop accounting and metrics at
 		// each failure site, so the returned error is informational only.
 		_ = p.enqueueSegment(chainPending)
-		if p.previousSegmentTailFor(key) != entry.Hash {
+		if p.previousSegmentTails[key] != entry.Hash {
 			blocked[key] = true
 		}
 		delete(pending, key)
@@ -318,9 +350,6 @@ func (p *Producer) run() {
 }
 
 func admitRecorderNamespace(known map[string]struct{}, key string) bool {
-	if key == "legacy" {
-		return true
-	}
 	if _, ok := known[key]; ok {
 		return true
 	}
@@ -358,18 +387,18 @@ func (p *Producer) enqueueSegment(entries []recorder.Entry) error {
 		return fmt.Errorf("%s: %w", producerDropInvalidCheckpoint, err)
 	}
 	key := recorderNamespaceKey(checkpoint)
-	defer func() { p.setPreviousSegmentTail(key, checkpoint.Hash) }()
+	defer func() { p.previousSegmentTails[key] = checkpoint.Hash }()
 	payload, err := marshalEntriesJSONL(entries)
 	if err != nil {
 		p.drop(producerDropEnqueueError, droppedActions)
 		return fmt.Errorf("%s: %w", producerDropEnqueueError, err)
 	}
-	if len(payload) > conductor.MaxAuditPayloadBytes {
+	if limit := p.payloadLimit(); len(payload) > limit {
 		p.drop(producerDropPayloadTooLarge, droppedActions)
-		return fmt.Errorf("%s: payload=%d max=%d", producerDropPayloadTooLarge, len(payload), conductor.MaxAuditPayloadBytes)
+		return fmt.Errorf("%s: payload=%d max=%d", producerDropPayloadTooLarge, len(payload), limit)
 	}
 	includedDrops := p.droppedAccounting()
-	envelope := p.envelope(entries, checkpoint, cp, payload, includedDrops, p.previousSegmentTailFor(key))
+	envelope := p.envelope(entries, checkpoint, cp, payload, includedDrops, p.previousSegmentTails[key])
 	signed, err := SignEnvelope(envelope, p.auditSignerKeyID, p.auditSigner)
 	if err != nil {
 		p.drop(producerDropEnqueueError, droppedActions)
@@ -452,9 +481,16 @@ func (p *Producer) envelope(entries []recorder.Entry, checkpoint recorder.Entry,
 	return env
 }
 
+func legacySessionKey(session string) string {
+	return "legacy\x00" + session
+}
+
 func recorderNamespaceKey(entry recorder.Entry) string {
 	if entry.Version == 1 || entry.Version == 2 {
-		return "legacy"
+		// Each receipt shard has its own sequence and checkpoint chain.
+		// A v2 envelope omits the session ID, but the entries carry it.
+		// A refused v1 entry still blocks its legacy session.
+		return legacySessionKey(entry.SessionID)
 	}
 	return fmt.Sprintf("v%d\x00%s\x00%s\x00%s", entry.Version, entry.SessionID, entry.ChainKind, entry.WriterInstanceID)
 }
@@ -464,21 +500,6 @@ func namespacedSessionID(entry recorder.Entry) string {
 		return entry.SessionID
 	}
 	return ""
-}
-
-func (p *Producer) previousSegmentTailFor(key string) string {
-	if key == "legacy" {
-		return p.previousSegmentTail
-	}
-	return p.previousSegmentTails[key]
-}
-
-func (p *Producer) setPreviousSegmentTail(key, tail string) {
-	if key == "legacy" {
-		p.previousSegmentTail = tail
-		return
-	}
-	p.previousSegmentTails[key] = tail
 }
 
 func (p *Producer) nextBatchID() string {
@@ -499,14 +520,9 @@ func droppedActionReceiptCount(entries []recorder.Entry) uint64 {
 	return count
 }
 
-// drop records a dropped action-receipt count in one place: the in-memory
-// accounting that feeds the next envelope's DroppedAccounting AND the
-// Prometheus drop metric. Keeping them together prevents the map and the metric
-// from ever disagreeing on the reason label.
+// The metric counts drop events, including a lost decision or checkpoint.
+// Only dropped action receipts contribute to the next signed action count.
 func (p *Producer) drop(reason string, count uint64) {
-	if count == 0 {
-		return
-	}
 	p.addDropped(reason, count)
 	p.recordDropMetric(reason)
 }

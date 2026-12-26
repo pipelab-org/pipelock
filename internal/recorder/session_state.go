@@ -31,6 +31,7 @@ type SessionState struct {
 	checkpointThreshold   uint64
 	sinceCheckpoint       uint64
 	firstSeqInSpan        uint64
+	span                  checkpointSpan
 	durableBatch          *durableBatch
 	durableSyncing        bool
 	durablePending        map[uint64]int
@@ -90,6 +91,7 @@ func (r *Recorder) saveSessionStateLocked(state *SessionState) {
 	state.checkpointThreshold = r.checkpointThreshold
 	state.sinceCheckpoint = r.sinceCheckpoint
 	state.firstSeqInSpan = r.firstSeqInSpan
+	state.span = r.span
 	state.durableBatch = r.durableBatch
 	state.durableSyncing = r.durableSyncing
 	state.durablePending = r.durablePending
@@ -115,6 +117,7 @@ func (r *Recorder) loadSessionStateLocked(state *SessionState) {
 	r.checkpointThreshold = state.checkpointThreshold
 	r.sinceCheckpoint = state.sinceCheckpoint
 	r.firstSeqInSpan = state.firstSeqInSpan
+	r.span = state.span
 	r.durableBatch = state.durableBatch
 	r.durableSyncing = state.durableSyncing
 	r.durablePending = state.durablePending
@@ -140,6 +143,7 @@ func (r *Recorder) clearSessionStateLocked() {
 	r.checkpointThreshold = safeUint64(r.cfg.CheckpointInterval, 1)
 	r.sinceCheckpoint = 0
 	r.firstSeqInSpan = 0
+	r.span = checkpointSpan{}
 	r.durableBatch = nil
 	r.durableSyncing = false
 	r.durablePending = make(map[uint64]int)
@@ -257,8 +261,9 @@ func (r *Recorder) releaseGroupOwner() error {
 	return err
 }
 
-// withGroupSessionLocked swaps the active file state while groupMu excludes
-// acquisition and close. Scan preflight runs before callers take groupMu.
+// withGroupSessionLocked swaps the active file state under groupMu.
+// An admitted append may temporarily yield it in waitForGroupSpanLocked.
+// Scan preflight runs before callers take groupMu.
 func (r *Recorder) withGroupSessionLocked(session string, write func() error) error {
 	r.mu.Lock()
 	state, ok := r.groupSessions[session]
@@ -275,6 +280,33 @@ func (r *Recorder) withGroupSessionLocked(session string, write func() error) er
 		r.mu.Unlock()
 	}()
 	return write()
+}
+
+// waitForGroupSpanLocked lets other shards write while this shard waits
+// for a sync before an early checkpoint. The append keeps its writeMu
+// and groupWrites reservation. Sync completion updates each owner's
+// pending map under mu, including when another shard is loaded.
+func (r *Recorder) waitForGroupSpanLocked() {
+	state := r.activeGroupState
+	if state == nil || r.file == nil || r.durablePending[r.fileGeneration] == 0 {
+		return
+	}
+	gen := r.fileGeneration
+	r.saveSessionStateLocked(state)
+	r.loadSessionStateLocked(r.groupSessions[r.groupOrder[0]])
+	r.groupMu.Unlock()
+	for state.durablePending[gen] > 0 && r.durableFailureForLocked(state) == nil {
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
+		r.durableCond.Wait()
+	}
+	// Resume in the normal lock order. A ticket may have finished
+	// maintenance in the meantime. Reload before checking the span.
+	r.mu.Unlock()
+	r.groupMu.Lock()
+	r.mu.Lock()
+	r.loadSessionStateLocked(state)
 }
 
 // RecordGroupGate writes the first group entry and its covering signed
@@ -367,6 +399,7 @@ func (r *Recorder) FinalizeGroupSessions() error {
 		state := r.groupSessions[session]
 		r.loadSessionStateLocked(state)
 		if err := r.finalizeGroupShardLocked(); err != nil {
+			r.notifyAbandonedSpan(session)
 			finalizeErr = errors.Join(finalizeErr, fmt.Errorf("finalize group shard %q: %w", session, err))
 		}
 		r.saveSessionStateLocked(state)
@@ -426,7 +459,10 @@ func (r *Recorder) closeGroup() (retErr error) {
 				if r.durableFailure != nil {
 					retErr = errors.Join(retErr, fmt.Errorf("group shard %q durability failed: %w: %w", session, ErrDurabilityInherited, r.durableFailure))
 				} else if r.sinceCheckpoint > 0 {
-					retErr = errors.Join(retErr, r.checkpointLocked())
+					if err := r.checkpointLocked(); err != nil {
+						r.notifyAbandonedSpan(session)
+						retErr = errors.Join(retErr, err)
+					}
 				}
 			}
 		}

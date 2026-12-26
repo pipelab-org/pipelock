@@ -41,6 +41,11 @@ const (
 	MaxReasonBytes              = 4 * 1024
 	DefaultAuditMaxSkew         = 60 * time.Second
 	MaxAllowedAuditSkew         = 300 * time.Second
+
+	// AuditEncodedPayloadBudget is the base64 portion of the standalone
+	// sink's default request budget. MaxAuditPayloadBytes caps raw bytes.
+	AuditEncodedPayloadBudget = 1024 * 1024
+
 	// MessageNotBeforeSkew bounds the clock skew tolerated on the not_before
 	// check for conductor control messages (policy bundles, remote-kill,
 	// rollback, stream-switch). These carry a not_before stamped on the
