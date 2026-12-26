@@ -542,6 +542,8 @@ type compiledPattern struct {
 	publicIdentifier bool
 	// wifOverlapRetry is restricted to the canonical, fixed-width WIF grammar.
 	wifOverlapRetry bool
+	// xprvOverlapRetry is restricted to the canonical 111-char Base58Check xprv grammar.
+	xprvOverlapRetry bool
 	// validateAt judges a candidate in the view it was found in, with the view
 	// around it. It is set only in scanners built for tool-command text.
 	validateAt func(view string, start, end int) bool
@@ -836,6 +838,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 			cp.cardPrefixRetry = RetriesCardPrefixes(p)
 			cp.builtInCreditCard = p.BuiltInCreditCard && cp.cardPrefixRetry
 			cp.wifOverlapRetry = RetriesWIFOverlaps(p)
+			cp.xprvOverlapRetry = RetriesXprvOverlaps(p)
 		}
 		if cp.validate == nil {
 			cp.validate = builtinDLPValidatorForRegex(p.Regex)
@@ -877,7 +880,7 @@ func newWithOptionsAndWindowBudget(cfg *config.Config, opts Options, windowBudge
 	var windowLiterals []string
 	for _, group := range [][]*compiledPattern{s.core.dlpPatterns, s.dlpPatterns} {
 		for _, p := range group {
-			if p.regexpWindows != nil && p.withoutLeftBoundary == nil && !p.wifOverlapRetry {
+			if p.regexpWindows != nil && p.withoutLeftBoundary == nil && !p.wifOverlapRetry && !p.xprvOverlapRetry {
 				windowLiterals = append(windowLiterals, p.regexpWindows.anchors...)
 			}
 		}

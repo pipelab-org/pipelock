@@ -75,11 +75,12 @@ type initDiscoverResult struct {
 }
 
 type initSetupResult struct {
-	ConfigPath     string `json:"config_path"`
-	Source         string `json:"config_source"`
-	Preset         string `json:"preset"`
-	Written        bool   `json:"written"`
-	SkippedExsting bool   `json:"skipped_existing,omitempty"`
+	ConfigPath           string `json:"config_path"`
+	Source               string `json:"config_source"`
+	Preset               string `json:"preset"`
+	Written              bool   `json:"written"`
+	SkippedExsting       bool   `json:"skipped_existing,omitempty"`
+	signingKeyUnrecorded bool
 }
 
 type initAuditorResult struct {
@@ -137,6 +138,7 @@ func InitCmd() *cobra.Command {
 		scanHome     string
 		noAuditor    bool
 		inspectHTTPS bool
+		reuseKey     bool
 	)
 
 	cmd := &cobra.Command{
@@ -165,7 +167,13 @@ Examples:
 --inspect-https also lets Pipelock check what is inside HTTPS requests. It
 creates a certificate authority beside the config. pipelock exec offers it to the
 program it starts, and a program that ignores that setting may fail to open HTTPS
-sites. The system trust store is not changed.`,
+sites. The system trust store is not changed.
+
+Init signs its records with a key beside the config. Outside the default
+config folder, it refuses a key it has no record of creating or accepting,
+because a project folder can arrive with one. Pass --reuse-signing-key if
+that key is yours. Later runs reuse it when that record was saved. A valid
+key already in the default config folder is reused without that flag.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runInit(cmd, initOptions{
@@ -179,6 +187,7 @@ sites. The system trust store is not changed.`,
 				scanHome:     scanHome,
 				noAuditor:    noAuditor,
 				inspectHTTPS: inspectHTTPS,
+				reuseKey:     reuseKey,
 			})
 		},
 	}
@@ -193,6 +202,7 @@ sites. The system trust store is not changed.`,
 	cmd.Flags().StringVar(&scanHome, "scan-home", "", "override home directory for discovery (default: $HOME)")
 	cmd.Flags().BoolVar(&noAuditor, "no-auditor", false, "skip installing the evidence corpus auditor timer")
 	cmd.Flags().BoolVar(&inspectHTTPS, "inspect-https", false, "also inspect the contents of HTTPS requests from programs started with pipelock exec")
+	cmd.Flags().BoolVar(&reuseKey, reuseSigningKeyFlag, false, "use a signing key already beside the config that this account's init did not create")
 
 	cmd.AddCommand(SidecarCmd())
 
@@ -210,6 +220,7 @@ type initOptions struct {
 	scanHome     string
 	noAuditor    bool
 	inspectHTTPS bool
+	reuseKey     bool
 }
 
 func runInit(cmd *cobra.Command, opts initOptions) error {
@@ -320,6 +331,10 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf(
 					"--inspect-https applies to a new config, and %s already exists; use --force to replace it or --output to write another", configPath))
 			}
+			if opts.reuseKey {
+				return cliutil.ExitCodeError(initExitError, fmt.Errorf(
+					"--%s applies when writing a config, and %s already exists; use --force to replace it or --output to write another", reuseSigningKeyFlag, configPath))
+			}
 			if !opts.jsonOutput {
 				_, _ = fmt.Fprintf(w, "  Config already exists at: %s\n", configPath)
 				_, _ = fmt.Fprintln(w, "  Use --force to overwrite, or --output to write elsewhere.")
@@ -330,9 +345,11 @@ func runInit(cmd *cobra.Command, opts initOptions) error {
 			result.Setup.Source = "retained"
 			result.Setup.Preset = "" // The requested preset was not applied.
 		} else {
-			if err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir); err != nil {
+			unrecorded, err := ensureFlightRecorderSigningKey(signingKeyPath, recorderDir, opts.reuseKey, cmd.ErrOrStderr())
+			if err != nil {
 				return cliutil.ExitCodeError(initExitError, fmt.Errorf("provisioning flight recorder: %w", err))
 			}
+			result.Setup.signingKeyUnrecorded = unrecorded
 			if opts.inspectHTTPS {
 				certPath, keyPath, err := createInitCA(configPath)
 				if err != nil {
@@ -840,48 +857,49 @@ func flightRecorderInitPaths(configPath string) (dir, keyPath string) {
 		filepath.Join(configDir, "keys", "flight-recorder-signing.key")
 }
 
-// ensureFlightRecorderSigningKey creates the recorder directory and an Ed25519
-// signing key used to sign decision receipts. An existing key is reused, never
-// overwritten: the signing key anchors the receipt chain, so clobbering it would
-// orphan any receipts already on disk under the old key (they fail to resume and
-// emission bricks). Directories use 0o750 and the key file 0o600 (via
-// signing.SavePrivateKey) so the agent side cannot read pipelock's signing key.
-func ensureFlightRecorderSigningKey(keyPath, recorderDir string) error {
+// ensureFlightRecorderSigningKey authorizes an existing key before provisioning
+// files. Reuse preserves the receipt chain. Only readable, invalid key contents
+// are replaced. Record a newly saved key before writing the public sidecar so a
+// retry after a sidecar error recognizes the key init already created.
+func ensureFlightRecorderSigningKey(keyPath, recorderDir string, reuse bool, stderr io.Writer) (bool, error) {
+	var priv ed25519.PrivateKey
+	data, err := signing.ReadPrivateKeyFile(keyPath)
+	if err != nil {
+		// A missing symlink target does not make the key path itself absent.
+		_, statErr := os.Lstat(keyPath)
+		if !errors.Is(err, os.ErrNotExist) || !errors.Is(statErr, os.ErrNotExist) {
+			return false, fmt.Errorf("reading existing signing key %s: %w", keyPath, err)
+		}
+	} else if key, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
+		if checkErr := checkInitSigningKeyOrigin(keyPath, key, reuse); checkErr != nil {
+			return false, checkErr
+		}
+		priv = key
+	}
 	if err := os.MkdirAll(recorderDir, 0o750); err != nil {
-		return fmt.Errorf("creating recorder directory %s: %w", recorderDir, err)
+		return false, fmt.Errorf("creating recorder directory %s: %w", recorderDir, err)
 	}
 	if err := os.MkdirAll(filepath.Dir(keyPath), 0o750); err != nil {
-		return fmt.Errorf("creating signing key directory: %w", err)
+		return false, fmt.Errorf("creating signing key directory: %w", err)
 	}
-	switch _, statErr := os.Stat(keyPath); {
-	case statErr == nil:
-		// A key already exists. Distinguish two failure modes so we never clobber
-		// a still-valid key (which would orphan its receipt chain):
-		//   - cannot READ the file (permission drift, I/O, symlink/read failure):
-		//     abort. The bytes may be a perfectly good key we just can't read.
-		//   - readable but the bytes do not PARSE as a key (zero-byte, truncated,
-		//     wrong material): that file signed no valid chain, so regenerate
-		//     over it rather than leaving init pointing at an unusable key the
-		//     recorder would only fail to load later.
-		data, readErr := os.ReadFile(filepath.Clean(keyPath))
-		if readErr != nil {
-			return fmt.Errorf("reading existing signing key %s: %w", keyPath, readErr)
+	generated := priv == nil
+	if generated {
+		_, priv, err = signing.GenerateKeyPair()
+		if err != nil {
+			return false, fmt.Errorf("generating signing key: %w", err)
 		}
-		if priv, decodeErr := signing.DecodePrivateKey(string(data)); decodeErr == nil {
-			return writeFlightRecorderPublicKey(keyPath, priv) // reuse key, refresh public sidecar
+		if err := signing.SavePrivateKey(priv, keyPath); err != nil {
+			return false, fmt.Errorf("writing signing key %s: %w", keyPath, err)
 		}
-		// fall through: corrupt/unparseable key material -> regenerate.
-	case !errors.Is(statErr, os.ErrNotExist):
-		return fmt.Errorf("checking signing key %s: %w", keyPath, statErr)
 	}
-	_, priv, err := signing.GenerateKeyPair()
-	if err != nil {
-		return fmt.Errorf("generating signing key: %w", err)
+	unrecorded := false
+	if generated || reuse {
+		if err := rememberInitSigningKey(priv); err != nil && !initKeyInUserConfig(keyPath) {
+			unrecorded = true
+			_, _ = fmt.Fprintf(stderr, "pipelock: warning: could not record the signing key (%v); a later init --force here will need --%s\n", err, reuseSigningKeyFlag)
+		}
 	}
-	if err := signing.SavePrivateKey(priv, keyPath); err != nil {
-		return fmt.Errorf("writing signing key %s: %w", keyPath, err)
-	}
-	return writeFlightRecorderPublicKey(keyPath, priv)
+	return unrecorded, writeFlightRecorderPublicKey(keyPath, priv)
 }
 
 func writeFlightRecorderPublicKey(keyPath string, priv ed25519.PrivateKey) error {
