@@ -384,59 +384,35 @@ func ScanRequest(ctx context.Context, line []byte, sc *scanner.Scanner, action, 
 	return scanRequestForAgent(ctx, line, sc, action, onParseError, "")
 }
 
-func mergeMCPInjectionMatches(dst, src []scanner.ResponseMatch) []scanner.ResponseMatch {
-	if len(src) == 0 {
-		return dst
-	}
-	seen := make(map[string]int, len(dst))
-	for _, m := range dst {
-		seen[m.PatternName+"\x00"+m.MatchText]++
-	}
-	inSrc := make(map[string]int, len(src))
-	for _, m := range src {
-		key := m.PatternName + "\x00" + m.MatchText
-		inSrc[key]++
-		if inSrc[key] <= seen[key] {
-			continue
+// scanFieldsForInjection adds a scan of each field to the scan of the joined text.
+// The first wording finding decides the wording verdict. A scan that didn't finish
+// overrides it wherever it occurs, because a finding in one field says nothing
+// about what could not be read in another.
+func scanFieldsForInjection(ctx context.Context, sc *scanner.Scanner, fields []string, joined scanner.ResponseScanResult) scanner.ResponseScanResult {
+	result := joined
+	for _, field := range fields {
+		if result.Failed() {
+			break
 		}
-		seen[key] = inSrc[key]
-		dst = append(dst, m)
+		r := sc.ScanRequestFieldForInjection(ctx, field)
+		switch {
+		case r.Failed():
+			result = r
+		case result.Clean:
+			assessment := mergeInputViewAssessment(result, field, r)
+			result.Assessment = assessment
+			if !r.Clean {
+				result = r
+			}
+		}
 	}
-	return dst
+	return result
 }
 
-// mergeMCPInjectionView folds a per-field or unescaped injection scan into acc.
-// Scanning continues past wording hits until a view fails, so a phrase in one
-// field cannot skip the decode limit in another, and earlier findings stay on
-// the result when a later view fails.
-func mergeMCPInjectionView(acc scanner.ResponseScanResult, view string, next scanner.ResponseScanResult) scanner.ResponseScanResult {
-	matches := mergeMCPInjectionMatches(acc.Matches, next.Matches)
-	warned := mergeMCPInjectionMatches(acc.WarnedMatches, next.WarnedMatches)
-	if next.Failed() {
-		next.Matches = matches
-		next.WarnedMatches = warned
-		return next
-	}
-	assessment := mergeInputViewAssessment(acc, view, next)
-	if !next.Clean {
-		next.Matches = matches
-		next.WarnedMatches = warned
-		next.Assessment = assessment
-		return next
-	}
-	acc.Matches = matches
-	acc.WarnedMatches = warned
-	acc.Assessment = assessment
-	return acc
-}
-
-func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scanner.TextDLPResult, injection scanner.ResponseScanResult) InputVerdict {
+func incompleteInputVerdict(id json.RawMessage, method, reason string, dlp scanner.TextDLPResult) InputVerdict {
 	found, _ := mcpEgressMatches(dlp.Findings())
-	inject := make([]scanner.ResponseMatch, 0, len(injection.Matches)+len(injection.WarnedMatches))
-	inject = append(inject, injection.Matches...)
-	inject = append(inject, injection.WarnedMatches...)
 	return InputVerdict{
-		ID: id, Method: method, Action: config.ActionBlock, Inject: inject,
+		ID: id, Method: method, Action: config.ActionBlock,
 		Error: "response scan incomplete: " + reason, partialDLP: found,
 	}
 }
@@ -567,23 +543,13 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 
 		// Also scan each extracted string individually for encoded injection
 		// (e.g. base64-encoded phrases) that don't decode in the full blob.
-		// Keep scanning past wording hits so one field cannot skip the decode
-		// limit in another.
-		if !injResult.Failed() {
-			for _, s := range strs {
-				r := sc.ScanRequestFieldForInjection(ctx, s)
-				injResult = mergeMCPInjectionView(injResult, s, r)
-				if injResult.Failed() {
-					break
-				}
-			}
-		}
+		injResult = scanFieldsForInjection(ctx, sc, strs, injResult)
 
 		if err := dlpResult.Err(); err != nil {
-			return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult, injResult)
+			return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
 		}
 		if injResult.Failed() {
-			return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult, injResult)
+			return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult)
 		}
 
 		// Address poisoning detection. Empty agentID means global allowlist only.
@@ -730,23 +696,14 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 
 	// Also scan each extracted string individually for injection. Catches
 	// encoded injection (e.g. base64) in a single field that doesn't decode
-	// cleanly when concatenated with other fields, and keeps scanning past
-	// wording hits so one field cannot skip the decode limit in another.
-	if !injResult.Failed() {
-		for _, s := range strs {
-			r := sc.ScanRequestFieldForInjection(ctx, s)
-			injResult = mergeMCPInjectionView(injResult, s, r)
-			if injResult.Failed() {
-				break
-			}
-		}
-	}
+	// cleanly when concatenated with other fields.
+	injResult = scanFieldsForInjection(ctx, sc, strs, injResult)
 
 	if err := dlpResult.Err(); err != nil {
-		return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult, injResult)
+		return incompleteInputVerdict(rpc.ID, rpc.Method, err.Error(), dlpResult)
 	}
 	if injResult.Failed() {
-		return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult, injResult)
+		return incompleteInputVerdict(rpc.ID, rpc.Method, injResult.ScanError, dlpResult)
 	}
 
 	var dlpMatches []scanner.TextDLPMatch
@@ -850,27 +807,23 @@ func scanRawBeforeForward(ctx context.Context, raw []byte, sc *scanner.Scanner, 
 	if !injResult.Failed() {
 		if unescaped := unescapeJSONUnicode(text); unescaped != text {
 			r := sc.ScanRequestFieldForInjection(ctx, unescaped)
-			injResult = mergeMCPInjectionView(injResult, unescaped, r)
+			if injResult.Clean || r.Failed() {
+				assessment := injResult.RecoveryAssessment().Merge(r.RecoveryAssessment())
+				injResult = r
+				injResult.Assessment = assessment
+			}
 		}
 	}
 
 	// Also scan each extracted string individually for encoded injection
 	// (e.g. base64-encoded phrases) that don't decode in the full blob.
-	if !injResult.Failed() {
-		for _, s := range strs {
-			r := sc.ScanRequestFieldForInjection(ctx, s)
-			injResult = mergeMCPInjectionView(injResult, s, r)
-			if injResult.Failed() {
-				break
-			}
-		}
-	}
+	injResult = scanFieldsForInjection(ctx, sc, strs, injResult)
 
 	if err := dlpResult.Err(); err != nil {
-		return incompleteInputVerdict(recoveredID, "", err.Error(), dlpResult, injResult)
+		return incompleteInputVerdict(recoveredID, "", err.Error(), dlpResult)
 	}
 	if injResult.Failed() {
-		return incompleteInputVerdict(recoveredID, "", injResult.ScanError, dlpResult, injResult)
+		return incompleteInputVerdict(recoveredID, "", injResult.ScanError, dlpResult)
 	}
 
 	var dlpMatches []scanner.TextDLPMatch
@@ -955,7 +908,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 				firstError = v.Error
 			}
 		}
-		if !v.Clean {
+		if !v.Clean && v.Error == "" {
 			allDLP = append(allDLP, v.Matches...)
 			allInj = append(allInj, v.Inject...)
 			allURL = append(allURL, v.URLFindings...)

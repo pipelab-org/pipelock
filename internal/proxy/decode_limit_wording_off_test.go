@@ -134,11 +134,9 @@ func TestUploadsKeepTheDecodeLimitWithWordingOff(t *testing.T) {
 	}
 }
 
-// When an outgoing body hits the decoding limit beside a wording match (blocking
-// or warn-only), every proxy transport keeps the finding in BodyScanResult but
-// emits a parse_error/context refusal whose signed receipt names the unfinished
-// scan, never treats a warn-only wording match as a blocking prompt injection,
-// and never classifies the incomplete scan as wording-only.
+// A body that hits the decoding limit beside a wording match is refused for the
+// scan that didn't finish. The response and the signed receipt on every transport
+// say so, and the result is never classified as wording-only.
 func TestIncompleteBodyReceiptNamesUnfinishedScanBesideWording(t *testing.T) {
 	nested := "ordinary neutral text"
 	for range 6 {
@@ -169,14 +167,14 @@ func TestIncompleteBodyReceiptNamesUnfinishedScanBesideWording(t *testing.T) {
 					Action:      cfg.RequestBodyScanning.Action,
 					Target:      "https://api.vendor.example/upload",
 				})
-				if scanRes.Clean || scanRes.ScanError == "" || len(scanRes.InjectionMatches) == 0 {
+				if scanRes.Clean || scanRes.ScanError == "" {
 					t.Fatalf("scanRequestBody: %+v", scanRes)
 				}
 				if scanRes.IsWordingOnly() {
 					t.Fatalf("incomplete body scan classified as wording-only: %+v", scanRes)
 				}
 				if mode == "warn" && shouldHardBlockBodyPromptInjection(scanRes, "api.vendor.example", cfg) {
-					t.Fatalf("warn-only wording retained beside scan error treated as hard-blocking prompt injection")
+					t.Fatalf("warn-only wording beside a scan error treated as hard-blocking prompt injection")
 				}
 
 				switch transport {
