@@ -103,10 +103,10 @@ type declRecord struct {
 type dirSnapshot struct {
 	tests        map[string]test       // key: file/pkg/name
 	decls        map[string]declRecord // key: isTest|pkg|kind|declKey
-	initSrcs     map[string][]string   // key: isTest|pkg -> formatted init bodies and blank imports
+	initSrcs     map[string][]string   // key: isTest|pkg -> file-tagged init bodies and blank imports
 	implImports  []string              // sorted file-scoped formatted import specs in built non-test .go files
 	implVarInits []string              // declaration-ordered file-scoped non-test var specs with initializers
-	testMain     map[string]string     // key: pkg -> formatted TestMain body
+	testMain     map[string]string     // key: pkg -> file-tagged TestMain body
 	implDecls    []declRecord          // all top-level decls in built non-test .go files
 	testDecls    []declRecord          // all non-Test* decls in built *_test.go files
 	allTests     []test                // all built Test* funcs in this dir
@@ -236,6 +236,279 @@ func collectRefs(node ast.Node) map[string]bool {
 	return refs
 }
 
+// collectImportPkgRefs returns identifier roots of SelectorExpr nodes inside fn
+// that are not shadowed by a same-file package-level declaration, function
+// parameter, result, or nested local declaration. In Go, non-dot imported
+// package names can only appear as an unshadowed SelectorExpr.X identifier.
+func collectImportPkgRefs(fn *ast.FuncDecl, fileDecls map[string]bool) map[string]bool {
+	refs := make(map[string]bool)
+	var scopes []map[string]bool
+	if len(fileDecls) > 0 {
+		scopes = append(scopes, fileDecls)
+	}
+	push := func() {
+		scopes = append(scopes, make(map[string]bool))
+	}
+	pop := func() {
+		scopes = scopes[:len(scopes)-1]
+	}
+	declare := func(id *ast.Ident) {
+		if id != nil && id.Name != "_" && len(scopes) > 0 {
+			scopes[len(scopes)-1][id.Name] = true
+		}
+	}
+	isShadowed := func(name string) bool {
+		for i := len(scopes) - 1; i >= 0; i-- {
+			if scopes[i][name] {
+				return true
+			}
+		}
+		return false
+	}
+
+	var walk func(ast.Node)
+	walkFieldTypes := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if field.Type != nil {
+				walk(field.Type)
+			}
+		}
+	}
+	declareFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				declare(name)
+			}
+		}
+	}
+
+	walk = func(root ast.Node) {
+		if root == nil {
+			return
+		}
+		ast.Inspect(root, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch s := n.(type) {
+			case *ast.SelectorExpr:
+				if id, ok := s.X.(*ast.Ident); ok {
+					if id.Name != "_" && !isShadowed(id.Name) {
+						refs[id.Name] = true
+					}
+				} else if s.X != nil {
+					walk(s.X)
+				}
+				return false
+			case *ast.BlockStmt:
+				push()
+				for _, stmt := range s.List {
+					walk(stmt)
+				}
+				pop()
+				return false
+			case *ast.IfStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Cond != nil {
+					walk(s.Cond)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				if s.Else != nil {
+					walk(s.Else)
+				}
+				pop()
+				return false
+			case *ast.ForStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Cond != nil {
+					walk(s.Cond)
+				}
+				if s.Post != nil {
+					walk(s.Post)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.RangeStmt:
+				push()
+				if s.X != nil {
+					walk(s.X)
+				}
+				if s.Tok == token.DEFINE {
+					if id, ok := s.Key.(*ast.Ident); ok {
+						declare(id)
+					}
+					if id, ok := s.Value.(*ast.Ident); ok {
+						declare(id)
+					}
+				} else {
+					if s.Key != nil {
+						walk(s.Key)
+					}
+					if s.Value != nil {
+						walk(s.Value)
+					}
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.SwitchStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Tag != nil {
+					walk(s.Tag)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.TypeSwitchStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				var guardIdent *ast.Ident
+				if assign, ok := s.Assign.(*ast.AssignStmt); ok && assign.Tok == token.DEFINE {
+					for _, expr := range assign.Rhs {
+						walk(expr)
+					}
+					if len(assign.Lhs) == 1 {
+						if id, ok := assign.Lhs[0].(*ast.Ident); ok {
+							guardIdent = id
+						}
+					}
+				} else if s.Assign != nil {
+					walk(s.Assign)
+				}
+				if s.Body != nil {
+					for _, stmt := range s.Body.List {
+						if cc, ok := stmt.(*ast.CaseClause); ok {
+							for _, expr := range cc.List {
+								walk(expr)
+							}
+							push()
+							declare(guardIdent)
+							for _, bodyStmt := range cc.Body {
+								walk(bodyStmt)
+							}
+							pop()
+						} else {
+							walk(stmt)
+						}
+					}
+				}
+				pop()
+				return false
+			case *ast.CaseClause:
+				push()
+				for _, expr := range s.List {
+					walk(expr)
+				}
+				for _, stmt := range s.Body {
+					walk(stmt)
+				}
+				pop()
+				return false
+			case *ast.CommClause:
+				push()
+				if s.Comm != nil {
+					walk(s.Comm)
+				}
+				for _, stmt := range s.Body {
+					walk(stmt)
+				}
+				pop()
+				return false
+			case *ast.FuncLit:
+				walkFieldTypes(s.Type.Params)
+				walkFieldTypes(s.Type.Results)
+				push()
+				declareFields(s.Type.Params)
+				declareFields(s.Type.Results)
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.AssignStmt:
+				if s.Tok == token.DEFINE {
+					for _, expr := range s.Rhs {
+						walk(expr)
+					}
+					for _, lhs := range s.Lhs {
+						if id, ok := lhs.(*ast.Ident); ok {
+							declare(id)
+						}
+					}
+					return false
+				}
+			case *ast.GenDecl:
+				for _, spec := range s.Specs {
+					switch sp := spec.(type) {
+					case *ast.ValueSpec:
+						if sp.Type != nil {
+							walk(sp.Type)
+						}
+						for _, val := range sp.Values {
+							walk(val)
+						}
+						for _, name := range sp.Names {
+							declare(name)
+						}
+					case *ast.TypeSpec:
+						declare(sp.Name)
+						push()
+						walkFieldTypes(sp.TypeParams)
+						declareFields(sp.TypeParams)
+						if sp.Type != nil {
+							walk(sp.Type)
+						}
+						pop()
+					}
+				}
+				return false
+			}
+			return true
+		})
+	}
+
+	if fn.Type != nil {
+		walkFieldTypes(fn.Type.Params)
+		walkFieldTypes(fn.Type.Results)
+	}
+	push()
+	if fn.Type != nil {
+		declareFields(fn.Type.Params)
+		declareFields(fn.Type.Results)
+	}
+	if fn.Body != nil {
+		walk(fn.Body)
+	}
+	pop()
+	return refs
+}
+
 func recvTypeName(fn *ast.FuncDecl) string {
 	if fn.Recv == nil || len(fn.Recv.List) == 0 {
 		return ""
@@ -257,6 +530,114 @@ func recvTypeName(fn *ast.FuncDecl) string {
 		}
 	}
 	return ""
+}
+
+type resolvedPkgName struct {
+	name string
+	ok   bool
+}
+
+var (
+	modulePathCache       = make(map[string]string)
+	defaultImportPkgCache = make(map[string]resolvedPkgName)
+)
+
+func cachedModulePath(ref string) string {
+	if modPath, ok := modulePathCache[ref]; ok {
+		return modPath
+	}
+	modPath, err := modulePathAtRef(ref)
+	if err != nil {
+		modPath = ""
+	}
+	modulePathCache[ref] = modPath
+	return modPath
+}
+
+// resolveDefaultImportName resolves the Go package identifier for a default
+// (unaliased) import at ref. In-repo imports are resolved by reading the
+// declared package clause of the built non-test Go files at ref; standard
+// library imports are resolved from GOROOT via go/build; external module
+// imports are marked unresolved because their declared package name can differ
+// from their import path basename.
+func resolveDefaultImportName(ref, impPath string) (string, bool) {
+	cacheKey := ref + "|" + impPath
+	if cached, ok := defaultImportPkgCache[cacheKey]; ok {
+		return cached.name, cached.ok
+	}
+	modPath := cachedModulePath(ref)
+	if modPath != "" && (impPath == modPath || strings.HasPrefix(impPath, modPath+"/")) {
+		var args []string
+		if impPath == modPath {
+			args = []string{"ls-tree", "-z", ref}
+		} else {
+			dir := strings.TrimPrefix(impPath, modPath+"/")
+			args = []string{"ls-tree", "-z", ref, dir + "/"}
+		}
+		if raw, err := git(args...); err == nil {
+			var goFiles []string
+			for _, entry := range strings.Split(string(raw), "\x00") {
+				if entry == "" {
+					continue
+				}
+				meta, filePath, ok := strings.Cut(entry, "\t")
+				if !ok {
+					continue
+				}
+				fields := strings.Fields(meta)
+				if len(fields) < 2 || fields[1] != "blob" {
+					continue
+				}
+				if strings.HasSuffix(filePath, ".go") && !strings.HasSuffix(filePath, "_test.go") {
+					goFiles = append(goFiles, filePath)
+				}
+			}
+			sort.Strings(goFiles)
+			for _, filePath := range goFiles {
+				source, err := git("show", ref+":"+filePath)
+				if err != nil {
+					continue
+				}
+				ok, err := builds(filePath, source)
+				if err != nil || !ok {
+					continue
+				}
+				fset := token.NewFileSet()
+				parsed, err := parser.ParseFile(fset, filePath, source, parser.PackageClauseOnly)
+				if err == nil && parsed.Name != nil && parsed.Name.Name != "" {
+					res := resolvedPkgName{name: parsed.Name.Name, ok: true}
+					defaultImportPkgCache[cacheKey] = res
+					return res.name, res.ok
+				}
+			}
+		}
+		defaultImportPkgCache[cacheKey] = resolvedPkgName{}
+		return "", false
+	}
+	if impPath == "C" {
+		res := resolvedPkgName{name: "C", ok: true}
+		defaultImportPkgCache[cacheKey] = res
+		return res.name, res.ok
+	}
+	firstSeg := impPath
+	if idx := strings.IndexByte(impPath, '/'); idx >= 0 {
+		firstSeg = impPath[:idx]
+	}
+	if !strings.Contains(firstSeg, ".") {
+		ctx := buildCtx
+		ctx.GOPATH = ""
+		srcDir := ""
+		if ctx.GOROOT != "" {
+			srcDir = path.Join(ctx.GOROOT, "src")
+		}
+		if pkg, err := ctx.Import(impPath, srcDir, 0); err == nil && pkg.Goroot && pkg.Name != "" {
+			res := resolvedPkgName{name: pkg.Name, ok: true}
+			defaultImportPkgCache[cacheKey] = res
+			return res.name, res.ok
+		}
+	}
+	defaultImportPkgCache[cacheKey] = resolvedPkgName{}
+	return "", false
 }
 
 func formatAST(fset *token.FileSet, node any) (string, error) {
@@ -299,6 +680,87 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		if isTestFile {
 			sideTag = "test"
 		}
+		fileDecls := make(map[string]bool)
+		for _, decl := range parsed.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name != "_" && d.Name.Name != "init" {
+					fileDecls[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch sp := spec.(type) {
+					case *ast.ValueSpec:
+						for _, name := range sp.Names {
+							if name.Name != "_" {
+								fileDecls[name.Name] = true
+							}
+						}
+					case *ast.TypeSpec:
+						if sp.Name.Name != "_" {
+							fileDecls[sp.Name.Name] = true
+						}
+					}
+				}
+			}
+		}
+		seenImportPaths := make(map[string]bool, len(parsed.Imports))
+		var fileImportPaths []string
+		for _, imp := range parsed.Imports {
+			if imp.Name != nil && imp.Name.Name == "_" {
+				continue
+			}
+			if !seenImportPaths[imp.Path.Value] {
+				seenImportPaths[imp.Path.Value] = true
+				fileImportPaths = append(fileImportPaths, imp.Path.Value)
+			}
+		}
+		sort.Strings(fileImportPaths)
+		fileImportPathSig := strings.Join(fileImportPaths, ";")
+		funcImportSig := func(d *ast.FuncDecl) string {
+			refs := collectImportPkgRefs(d, fileDecls)
+			matchedRefs := make(map[string]bool)
+			var bindings []string
+			var ambiguousDefaults []string
+			for _, imp := range parsed.Imports {
+				if imp.Name != nil && imp.Name.Name == "_" {
+					continue
+				}
+				if imp.Name != nil {
+					if imp.Name.Name == "." || refs[imp.Name.Name] {
+						bindings = append(bindings, imp.Name.Name+" "+imp.Path.Value)
+						matchedRefs[imp.Name.Name] = true
+					}
+					continue
+				}
+				unquoted, err := strconv.Unquote(imp.Path.Value)
+				if err != nil {
+					bindings = append(bindings, imp.Path.Value)
+					continue
+				}
+				if localName, ok := resolveDefaultImportName(ref, unquoted); ok {
+					if refs[localName] {
+						bindings = append(bindings, localName+" "+imp.Path.Value)
+						matchedRefs[localName] = true
+					}
+				} else {
+					ambiguousDefaults = append(ambiguousDefaults, "default "+imp.Path.Value)
+				}
+			}
+			// Only retain unresolved external default imports when fn has a
+			// selector root not matched by any explicit alias, stdlib import,
+			// or resolved in-repo package name.
+			if len(ambiguousDefaults) > 0 {
+				for name := range refs {
+					if !matchedRefs[name] {
+						bindings = append(bindings, ambiguousDefaults...)
+						break
+					}
+				}
+			}
+			sort.Strings(bindings)
+			return fileImportPathSig + "|" + strings.Join(bindings, ";")
+		}
 		for _, decl := range parsed.Decls {
 			switch d := decl.(type) {
 			case *ast.FuncDecl:
@@ -323,11 +785,11 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				}
 				if d.Recv == nil && d.Name.Name == "init" {
 					initKey := sideTag + "|" + pkgName
-					snap.initSrcs[initKey] = append(snap.initSrcs[initKey], formatted)
+					snap.initSrcs[initKey] = append(snap.initSrcs[initKey], file+"|"+funcImportSig(d)+"|"+formatted)
 					continue
 				}
 				if isTestFile && d.Recv == nil && d.Name.Name == "TestMain" {
-					snap.testMain[pkgName] = formatted
+					snap.testMain[pkgName] = file + "|" + funcImportSig(d) + "|" + formatted
 					continue
 				}
 				recv := recvTypeName(d)
@@ -372,7 +834,7 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						// when no declaration in this package changes.
 						if imp.Name != nil && imp.Name.Name == "_" {
 							key := sideTag + "|" + pkgName
-							snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+							snap.initSrcs[key] = append(snap.initSrcs[key], file+"|"+formatted)
 						}
 					}
 					continue
