@@ -103,7 +103,6 @@ func TestEgressExemptionConfigured(t *testing.T) {
 		{"connect_header_not_forwarded", at(seed, httpHeaders.site(ev.TransportConnect), ev.ByteFormNone), true},
 		{"operator_sigv4_route", route, true},
 		{"operator_sigv4_route_claimed_builtin", with(route, func(d *ev.Decision) { d.Authorization.Origin = ev.PolicyOriginBuiltin }), false},
-		{"operator_sigv4_route_expired", with(route, func(d *ev.Decision) { d.DestinationRef = "expired.vendor.example" }), false},
 		{"operator_sigv4_route_on_header", at(route, httpHeaders.site(ev.TransportForward), ev.ByteFormOriginal), false},
 		{"builtin_sigv4", builtIn, true},
 		{"builtin_sigv4_outside_aws", with(builtIn, func(d *ev.Decision) { d.DestinationRef = httpTestHost }), false},
@@ -120,6 +119,23 @@ func TestEgressExemptionConfigured(t *testing.T) {
 	off.RequestBodyScanning.Enabled = false
 	if egressExemptionConfigured(&off, seed) || egressExemptionConfigured(nil, builtIn) {
 		t.Fatal("exemption accepted with body scanning off or no config")
+	}
+}
+
+func TestSigV4ExemptionConfiguredDoesNotRecheckExpiredRoute(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.SigV4CredentialRoutes = []config.RequestBodySigV4CredentialRoute{{
+		Host: httpTestHost, Expires: temporaryExpiryDate(-48 * time.Hour),
+	}}
+	d := httpTestDecision(httpBodyOriginal.site(ev.TransportForward))
+	d.PatternClass = ev.PatternCoreFloor
+	d.RuleID = egressRuleID(awsAccessIDRule)
+	d.FindingDisposition = ev.FindingExempt
+	d.PlannedByteForm = ev.ByteFormOriginal
+	d.Authorization = ev.Authorization{Kind: ev.AuthorizationExemption, Origin: ev.PolicyOriginOperator, Ref: sigV4RouteRef}
+	if !sigV4ExemptionConfigured(cfg, d) {
+		t.Fatal("signer rejected a route decision accepted by the request scan before expiry")
 	}
 }
 

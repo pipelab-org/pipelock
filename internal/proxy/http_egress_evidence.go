@@ -17,7 +17,6 @@ import (
 	"strings"
 	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -318,9 +317,11 @@ func sigV4ExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
 		d.RuleID != egressRuleID(awsAccessIDRule) || d.Location != ev.LocationBody || !cfg.RequestBodyScanning.Enabled:
 		return false
 	}
-	today := time.Now().UTC().Format("2006-01-02")
 	return slices.ContainsFunc(cfg.RequestBodyScanning.SigV4CredentialRoutes, func(r config.RequestBodySigV4CredentialRoute) bool {
-		return r.Host == d.DestinationRef && r.Expires >= today
+		// The request scanner checks expiry when it matches the route. Checking
+		// again here can cross UTC midnight after a long scan and refuse a
+		// decision the scanner already accepted.
+		return r.Host == d.DestinationRef
 	})
 }
 
