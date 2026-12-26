@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 	"sync"
@@ -2232,7 +2233,7 @@ func (r *wsRelay) decideClientControlPayload(ctx context.Context, log *audit.Log
 		joinedCheck := r.egressMetrics().BeginEgressCheck()
 		joinedResult := r.scanner.ScanTextForDLP(scanCtx, string(joined))
 		joinedCheck.Finish(egressobserve.Text(joinedResult))
-		if halt, blocked := r.handleClientTextResult(scanCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
+		if halt, blocked := r.handleClientTextResult(scanCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true, lookback: labeledWSLookback(prevTail, payload)}); halt {
 			return true, blocked
 		}
 	}
@@ -2395,12 +2396,8 @@ type wsLookback struct {
 	typedCards                             bool
 }
 
-func (r *wsRelay) exemptDrops(ctx context.Context, text, cards string, typed bool) []droppedBodyDLPMatch {
-	scan := r.scanner.ScanTextForDLPQuietWithCardView
-	if typed {
-		scan = r.scanner.ScanTextForDLPQuietWithTypedCardView
-	}
-	matches, _ := r.scanner.FilterTextDLPMatchesForDestination(scan(ctx, text, cards).Findings(), r.targetURL, "websocket_frame")
+// exemptMatches returns the matches an operator setting lets through.
+func (r *wsRelay) exemptMatches(matches []scanner.TextDLPMatch) []droppedBodyDLPMatch {
 	var dropped []droppedBodyDLPMatch
 	filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress, bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
 		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
@@ -2408,24 +2405,64 @@ func (r *wsRelay) exemptDrops(ctx context.Context, text, cards string, typed boo
 	return dropped
 }
 
-// sentNow keeps the exempt matches the current message sends: those in the
-// message itself, and those it completes. A match wholly in the retained tail
-// left with an earlier message and was recorded then.
+func (r *wsRelay) scanExempt(ctx context.Context, text, cards string, typed bool) []droppedBodyDLPMatch {
+	scan := r.scanner.ScanTextForDLPQuietWithCardView
+	if typed {
+		scan = r.scanner.ScanTextForDLPQuietWithTypedCardView
+	}
+	matches, _ := r.scanner.FilterTextDLPMatchesForDestination(scan(ctx, text, cards).Findings(), r.targetURL, "websocket_frame")
+	return r.exemptMatches(matches)
+}
+
+// recordExemptSends records the exempt matches the current message sends. It
+// never affects what is blocked.
+func (r *wsRelay) recordExemptSends(ctx context.Context, site egressevidence.SiteID, matches []scanner.TextDLPMatch, back wsLookback) {
+	if r.egress == nil {
+		return
+	}
+	if dropped := r.exemptMatches(matches); len(dropped) > 0 {
+		r.egress.exemptions(site, droppedExemptions(r.sentNow(ctx, dropped, back)))
+	}
+}
+
+// wsSeamWindow bounds how much retained text is searched for a repeated value.
+const wsSeamWindow = 16 * crossMsgOverlap
+
+// sentNow keeps the exempt matches in the current message and those it
+// completes. A match wholly in the retained tail left with an earlier message
+// and was recorded then.
 func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, back wsLookback) []droppedBodyDLPMatch {
-	if r.egress == nil || len(dropped) == 0 || back.tail == "" {
+	if back.tail == "" {
 		return dropped
 	}
-	earlier := make(map[string]struct{})
-	for _, drop := range r.exemptDrops(ctx, back.tail, back.tailCards, back.typedCards) {
+	inTail := r.scanExempt(ctx, back.tail, back.tailCards, back.typedCards)
+	if len(inTail) == 0 {
+		return dropped
+	}
+	earlier := make(map[string]struct{}, len(inTail))
+	for _, drop := range inTail {
 		earlier[bodyDLPDropIdentityKey(drop)] = struct{}{}
 	}
-	sent := r.exemptDrops(ctx, back.message, back.messageCards, back.typedCards)
+	sent := r.scanExempt(ctx, back.message, back.messageCards, back.typedCards)
 	for _, drop := range dropped {
 		if _, ok := earlier[bodyDLPDropIdentityKey(drop)]; !ok {
 			sent = append(sent, drop)
 		}
 	}
-	return sent
+	// The message can also complete a second copy of a value already in the
+	// tail. Drop the start of the tail until no whole copy is left, then join.
+	if len(back.tailCards) != len(back.tail) {
+		return sent
+	}
+	from := max(0, len(back.tail)-wsSeamWindow)
+	tail, cards := back.tail[from:], back.tailCards[from:]
+	cut := sort.Search(len(tail), func(i int) bool {
+		return len(r.scanExempt(ctx, tail[i:], cards[i:], back.typedCards)) == 0
+	})
+	if cut == len(tail) {
+		return sent
+	}
+	return append(sent, r.scanExempt(ctx, tail[cut:]+back.message, cards[cut:]+back.messageCards, back.typedCards)...)
 }
 
 // handleClientTextResult reports whether the frame must not be forwarded and
@@ -2454,8 +2491,8 @@ func (r *wsRelay) handleClientTextResult(ctx context.Context, log *audit.Logger,
 		}
 		return true, true
 	}
-	filteredMatches, dropped := r.dropExemptFrameMatches(filteredMatches)
-	r.egress.exemptions(r.egress.textSiteID(), droppedExemptions(r.sentNow(ctx, dropped, opts.lookback)))
+	r.recordExemptSends(ctx, r.egress.textSiteID(), filteredMatches, opts.lookback)
+	filteredMatches = r.filterClientFrameDLPMatches(filteredMatches)
 	var addrFindings []addressprotect.Finding
 	if checker := r.scanner.AddressChecker(); checker != nil {
 		addrFindings = checker.CheckText(string(scanInput), r.agent).Findings
@@ -2525,6 +2562,7 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 	// An interrupted scan still carries matches collected before it stopped.
 	// Those decide a policy block; the error only stops forwarding when they do not.
 	unverified := combinedDLP.Err() != nil || prevDLP.Err() != nil || currDLP.Err() != nil
+	var joinedFindings []scanner.TextDLPMatch
 	crossDLP, crossWarns := wsCrossMessageDLPMatches(combinedDLP, prevDLP, currDLP)
 	if joined, ok := joinLabeledWSCrossMessageSuffixes(tail, msg); ok {
 		joinedDLPCheck := r.egressMetrics().BeginEgressCheck()
@@ -2533,12 +2571,13 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		if joinedDLP.Err() != nil {
 			unverified = true
 		}
+		joinedFindings = joinedDLP.Findings()
 		crossDLP = append(crossDLP, joinedDLP.Matches...)
 		crossWarns = append(crossWarns, joinedDLP.InformationalMatches...)
 	}
 	if len(crossWarns) > 0 {
 		r.scanner.EmitTextDLPWarnMatches(ctx, crossWarns)
-		if warnMatches := r.filterClientFrameDLPMatches(SiteWSMessages, crossWarns); len(warnMatches) > 0 {
+		if warnMatches := r.filterClientFrameDLPMatches(crossWarns); len(warnMatches) > 0 {
 			r.egress.matches(SiteWSMessages, warnMatches, false)
 		}
 	}
@@ -2566,7 +2605,11 @@ func (r *wsRelay) decideClientCrossMessageTextViewsSlot(ctx context.Context, log
 		return true, true
 	}
 
-	crossDLP = r.filterClientFrameDLPMatches(SiteWSMessages, crossDLP)
+	combinedFindings, _ := r.scanner.FilterTextDLPMatchesForDestination(combinedDLP.Findings(), r.targetURL, "websocket_frame")
+	r.recordExemptSends(ctx, SiteWSMessages, combinedFindings, wsLookback{tail: tailStr, tailCards: prevCards, message: string(msg), messageCards: combinedCards[len(cardTail):]})
+	joinedFindings, _ = r.scanner.FilterTextDLPMatchesForDestination(joinedFindings, r.targetURL, "websocket_frame")
+	r.recordExemptSends(ctx, SiteWSMessages, joinedFindings, labeledWSLookback(tail, msg))
+	crossDLP = r.filterClientFrameDLPMatches(crossDLP)
 	denied := r.handleClientTextFindings(log, crossDLP, crossAddr)
 	r.egress.matches(SiteWSMessages, crossDLP, denied)
 	if denied {
@@ -2609,19 +2652,9 @@ func (r *wsRelay) blockCrossMessageRedaction(log *audit.Logger, matches []scanne
 	return false
 }
 
-func (r *wsRelay) filterClientFrameDLPMatches(site egressevidence.SiteID, matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
-	kept, dropped := r.dropExemptFrameMatches(matches)
-	r.egress.exemptions(site, droppedExemptions(dropped))
-	return kept
-}
-
-func (r *wsRelay) dropExemptFrameMatches(matches []scanner.TextDLPMatch) (kept []scanner.TextDLPMatch, dropped []droppedBodyDLPMatch) {
-	kept = filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress,
-		bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), func(match scanner.TextDLPMatch, reason string) {
-			dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
-			r.recordClientFrameDroppedDLP(match, reason)
-		})
-	return kept, dropped
+func (r *wsRelay) filterClientFrameDLPMatches(matches []scanner.TextDLPMatch) []scanner.TextDLPMatch {
+	return filterBodyDLPMatches(matches, r.targetURL, r.cfg.Suppress,
+		bodyDLPDisabledSet(r.cfg.RequestBodyScanning.DisablePatterns), r.recordClientFrameDroppedDLP)
 }
 
 func (r *wsRelay) recordClientFrameDroppedDLP(match scanner.TextDLPMatch, reason string) {
@@ -2644,6 +2677,14 @@ func (r *wsRelay) recordClientFrameDroppedDLP(match scanner.TextDLPMatch, reason
 		r.proxy.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "body", reason)
 	}
 	r.proxy.metrics.RecordDLPDroppedMatch(match.PatternName, "body", reason)
+}
+
+// labeledWSLookback splits a labelled join the way joinLabeledWSCrossMessageSuffixes
+// builds it, so a value wholly in the earlier part can be told apart.
+func labeledWSLookback(prev, current []byte) wsLookback {
+	prevSuffix, _ := labeledWSSuffix(prev)
+	currSuffix, _ := labeledWSSuffix(current)
+	return wsLookback{tail: string(prevSuffix), tailCards: string(prevSuffix), message: string(currSuffix), messageCards: string(currSuffix)}
 }
 
 func joinLabeledWSCrossMessageSuffixes(prev, current []byte) ([]byte, bool) {
@@ -3831,7 +3872,7 @@ func (r *wsRelay) clientToUpstream(ctx context.Context, cancel context.CancelFun
 					joinedCheck := r.egressMetrics().BeginEgressCheck()
 					joinedResult := r.scanner.ScanTextForDLP(textCtx, string(joined))
 					joinedCheck.Finish(egressobserve.Text(joinedResult))
-					if halt, policy := r.handleClientTextResult(textCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true, lookback: back}); halt {
+					if halt, policy := r.handleClientTextResult(textCtx, log, joined, joinedResult, wsClientTextOptions{crossMessage: true, lookback: labeledWSLookback(prevTail, scanMessage)}); halt {
 						blocked = policy
 						return
 					}

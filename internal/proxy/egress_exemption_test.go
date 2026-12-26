@@ -364,6 +364,9 @@ func TestStrippedHeaderExemptionIsNotRecordedAsSent(t *testing.T) {
 		{"upgrade_stripped", http.Header{"Connection": {"Upgrade"}, "Upgrade": {httpMarker}}, nil},
 		{"reverse_upgrade_sent", http.Header{"Connection": {"keep-alive, upgrade"}, "Upgrade": {httpMarker}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
 		{"reverse_upgrade_not_requested", http.Header{"Upgrade": {httpMarker}}, nil},
+		{"stripped_beside_sent_parts", http.Header{"Connection": {"Authorization"}, "Authorization": {"BENIGN_EGRESS_MARKER"}, "X-Api-Key": {"BENIGN_", "EGRESS_MARKER"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
+		{"reverse_later_upgrade_value", http.Header{"Connection": {"upgrade"}, "Upgrade": {"websocket", httpMarker}}, nil},
+		{"reverse_first_upgrade_value", http.Header{"Connection": {"upgrade"}, "Upgrade": {httpMarker, "websocket"}}, []string{httpExemptionRef("disabled", exemptMarkerRule)}},
 		{"signature_stripped", http.Header{"Connection": {"authorization"}, "Authorization": {signed}}, nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -792,7 +795,7 @@ func TestWebSocketExemptionForms(t *testing.T) {
 	})
 	// The relay rescans the end of earlier messages. Only the message that sends
 	// a value, or completes it, may be recorded for it.
-	for _, bodyScan := range []bool{false, true} {
+	for _, mode := range []string{"text", "body", "redacting"} {
 		for _, tc := range []struct {
 			name     string
 			messages []string
@@ -802,17 +805,33 @@ func TestWebSocketExemptionForms(t *testing.T) {
 			{"exempt_then_clean", []string{wsMarker, "hello", "again"}, false, 1},
 			{"exempt_twice", []string{wsMarker, "hello", wsMarker}, false, 2},
 			{"split_then_clean", []string{wsMarker[:len(wsMarker)/2], wsMarker[len(wsMarker)/2:], "hello"}, false, 1},
+			{"exempt_then_split_copy", []string{wsMarker, wsMarker[:len(wsMarker)/2], wsMarker[len(wsMarker)/2:], "hello"}, false, 2},
+			{"labelled_parts", []string{"part 1: " + wsMarker, "part 2: goodbye"}, false, 1},
 			{"json_numbers_after", []string{`{"note":"` + wsMarker + `","n":1}`, `{"n":2}`, `{"n":3}`}, false, 1},
 			{"control_then_clean", []string{wsMarker, "hello", "again"}, true, 1},
 		} {
-			t.Run(fmt.Sprintf("%s/body_scan=%t", tc.name, bodyScan), func(t *testing.T) {
+			// Redaction accepts only JSON, so a value can't be split there.
+			if mode == "redacting" && tc.name != "exempt_then_clean" && tc.name != "exempt_twice" {
+				continue
+			}
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
 				f := newWSEvidenceFixture(t, func(cfg *config.Config) {
 					disableMarker(cfg)
-					cfg.RequestBodyScanning.Enabled = bodyScan
+					cfg.RequestBodyScanning.Enabled = mode != "text"
+					if mode == "redacting" {
+						applyWSRedactionTestProfile(cfg)
+					}
 				})
 				run := f.start(t, "exempt-lookback")
 				c := f.dial(t)
+				last := "done"
+				if mode == "redacting" {
+					last = `"done"`
+				}
 				for _, message := range tc.messages {
+					if mode == "redacting" {
+						message = `{"note":"` + message + `"}`
+					}
 					if !tc.control {
 						wsEvidenceEcho(t, c, message)
 						continue
@@ -821,7 +840,7 @@ func TestWebSocketExemptionForms(t *testing.T) {
 						t.Fatal(err)
 					}
 				}
-				wsEvidenceEcho(t, c, "done")
+				wsEvidenceEcho(t, c, last)
 				wsEvidenceDrain(t, run)
 				records := 0
 				for _, d := range readSignedReverseDecisions(t, f.dir, run.Session()) {
