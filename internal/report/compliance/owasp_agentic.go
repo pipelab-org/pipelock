@@ -16,7 +16,7 @@ func OWASPAgenticTop10() Framework {
 				ID:         "ASI01",
 				Name:       "Agent Goal Hijack",
 				Status:     StatusPartial,
-				Features:   []string{featureResponseScanning, featureSimulate, featureCanaryTokens},
+				Features:   []string{featureMCPToolPolicy, featureForwardProxy, featureDLP, featureResponseScanning, featureSimulate, featureCanaryTokens},
 				Evidence:   "Tool, destination and secret controls limit what a hijacked agent can reach or leak; response scanning runs any wording rules that are on.",
 				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
