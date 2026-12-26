@@ -581,6 +581,32 @@ func TestMarkEpochsV3SwitchedRefusesLegacyRestart(t *testing.T) {
 	}
 }
 
+func TestPreviousEpochDir(t *testing.T) {
+	root := t.TempDir()
+	ep1 := filepath.Join(root, EpochsDirName, "000001")
+	ep2 := filepath.Join(root, EpochsDirName, "000002")
+
+	for _, tc := range []struct {
+		name   string
+		dir    string
+		want   string
+		wantOK bool
+	}{
+		{"first epoch maps to root", ep1, root, true},
+		{"second epoch maps to first epoch", ep2, ep1, true},
+		{"flat root has no previous epoch", root, "", false},
+		{"non-numeric subdir is not an epoch", filepath.Join(root, EpochsDirName, "latest"), "", false},
+		{"non-epochs parent is not an epoch", filepath.Join(root, "other", "000001"), "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := PreviousEpochDir(tc.dir)
+			if ok != tc.wantOK || got != tc.want {
+				t.Fatalf("PreviousEpochDir(%q) = (%q, %t), want (%q, %t)", tc.dir, got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}
+
 func TestHistoricalExpiryMarkerWriteError(t *testing.T) {
 	root := t.TempDir()
 	epochs := filepath.Join(root, EpochsDirName)
