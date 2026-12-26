@@ -28,7 +28,7 @@ Start or restart Pipelock with that configuration. Listener changes require a re
 
 ## Install
 
-Preview the settings change first. Use the exact host and port from the named profile. Install refuses the change if another profile listener claims that address, including a repeated entry in the same profile, an equivalent IP spelling or a wildcard on the same port. It also checks the shared proxy, metrics, kill switch API, scan API and enabled reverse proxy addresses. The check runs offline. It does not resolve hostnames or see addresses supplied through `pipelock run` flags.
+Preview the settings change first. Use the exact host and port from the named profile. Install refuses the change if another profile listener claims that address, including a repeated entry in the same profile, an equivalent IP spelling or a wildcard on the same port. It also checks the shared proxy, metrics, kill switch API, scan API and enabled reverse proxy addresses. The offline check compares numeric ports. It does not resolve hostnames or service names, or see addresses supplied through `pipelock run` flags.
 
 If Pi already uses this address, move the conflicting listener or remove the duplicate entry. To switch Pi to a different address after a completed install, run `pipelock pi remove` before installing the new setting.
 

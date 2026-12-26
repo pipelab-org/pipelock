@@ -10,7 +10,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
-func TestProfileServiceConflicts(t *testing.T) {
+func TestProfileConflictSummary(t *testing.T) {
 	cfg := config.Defaults()
 	cfg.ScanAPI.Listen = "127.0.0.1:9000"
 	cfg.ReverseProxy.Enabled = true
@@ -20,15 +20,38 @@ func TestProfileServiceConflicts(t *testing.T) {
 	cfg.LicenseDisabledAgents = map[string][]string{
 		"other": {"bad", ":0", "host:65536", "host:port"},
 	}
-	if got := ProfileServiceConflicts(cfg); len(got) != 0 {
+	if got := ProfileConflictSummary(cfg); len(got) != 0 {
 		t.Fatalf("invented a collision for an unknown port: %v", got)
 	}
 
 	cfg.Agents = map[string]config.AgentProfile{
 		"worker": {Listeners: []string{":9000", "127.0.0.1:9000"}},
 	}
-	want := []string{"reverse_proxy.listen", "scan_api.listen"}
-	if got := ProfileServiceConflicts(cfg); !slices.Equal(got, want) {
+	want := []string{"another profile listener", "reverse_proxy.listen", "scan_api.listen"}
+	if got := ProfileConflictSummary(cfg); !slices.Equal(got, want) {
 		t.Fatalf("service conflicts = %v, want %v", got, want)
+	}
+}
+
+func TestProfileConflictSummaryAcrossProfiles(t *testing.T) {
+	const local = "127.0.0.1:9000"
+	for _, tc := range []struct {
+		first, second string
+		conflict      bool
+	}{
+		{local, "127.0.0.1:+9000", true},
+		{local, "[::ffff:127.0.0.1]:09000", true},
+		{local, "[::]:9000", true},
+		{":9000", local, true},
+		{local, "[::1]:9000", false},
+		{local, "127.0.0.1:+9001", false},
+	} {
+		cfg := config.Defaults()
+		cfg.Agents = map[string]config.AgentProfile{"first": {Listeners: []string{tc.first}}}
+		cfg.LicenseDisabledAgents = map[string][]string{"second": {tc.second}}
+		got := ProfileConflictSummary(cfg)
+		if slices.Contains(got, "another profile listener") != tc.conflict {
+			t.Errorf("%s and %s: got %v, want conflict %v", tc.first, tc.second, got, tc.conflict)
+		}
 	}
 }

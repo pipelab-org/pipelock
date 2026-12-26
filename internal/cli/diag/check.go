@@ -221,8 +221,8 @@ func checkConfigAdvisories(cfg *config.Config) []string {
 		advisories = append(advisories, "this build cannot open listeners declared by agent profiles, including _default. Use a build with profile support.")
 	}
 
-	for _, field := range cliutil.ProfileServiceConflicts(cfg) {
-		advisories = append(advisories, "a declared profile listener conflicts with "+field+". Choose distinct addresses before starting both listeners.")
+	for _, other := range cliutil.ProfileConflictSummary(cfg) {
+		advisories = append(advisories, "a declared profile listener conflicts with "+other+". Choose distinct addresses before starting both listeners.")
 	}
 
 	// Inert suppress entries (mirrors checkDoctorSuppressEntries).

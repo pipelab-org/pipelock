@@ -38,14 +38,25 @@ func ProfileListenerConflict(cfg *config.Config, profile, listener string) strin
 	return ""
 }
 
-// ProfileServiceConflicts reports conflicting service fields once each,
-// including declarations the license gate set aside. No profile names or
-// addresses from the file are needed in the check report.
-func ProfileServiceConflicts(cfg *config.Config) []string {
+// ProfileConflictSummary reports each kind of overlap once, including
+// declarations the license gate set aside. Keep names and addresses out
+// of the check report.
+func ProfileConflictSummary(cfg *config.Config) []string {
 	conflicts := make(map[string]bool)
+	// Index exact and wildcard binds in one pass over the declarations.
+	seen := make(map[listenerAddress]bool)
+	ports := make(map[uint16]bool)
 	collect := func(listeners []string) {
-		for _, addr := range listeners {
-			for _, service := range parseListener(addr).serviceConflicts(cfg) {
+		for _, raw := range listeners {
+			addr := parseListener(raw)
+			if addr.port == 0 {
+				continue
+			}
+			if seen[addr] || seen[listenerAddress{port: addr.port}] || (addr.host == "" && ports[addr.port]) {
+				conflicts["another profile listener"] = true
+			}
+			seen[addr], ports[addr.port] = true, true
+			for _, service := range addr.serviceConflicts(cfg) {
 				conflicts[service] = true
 			}
 		}
@@ -98,7 +109,9 @@ func parseListener(addr string) listenerAddress {
 	if err != nil {
 		return listenerAddress{}
 	}
-	port, err := strconv.ParseUint(rawPort, 10, 16)
+	// net.Listen accepts a leading plus on a decimal port. As with
+	// hostnames, do not look up service names during file inspection.
+	port, err := strconv.ParseUint(strings.TrimPrefix(rawPort, "+"), 10, 16)
 	if err != nil {
 		return listenerAddress{}
 	}

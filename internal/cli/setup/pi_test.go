@@ -490,6 +490,8 @@ func TestPiListenerDeclarations(t *testing.T) {
 		{"shared", target, "fetch_proxy: {listen: '127.0.0.1:18889'}", "fetch_proxy.listen"},
 		{"mapped", target, "fetch_proxy: {listen: '[::ffff:127.0.0.1]:18889'}", "fetch_proxy.listen"},
 		{"equivalent decimal port", target, "fetch_proxy: {listen: '127.0.0.1:018889'}", "fetch_proxy.listen"},
+		{"signed decimal port", target, "metrics_listen: '127.0.0.1:+18889'", "metrics_listen"},
+		{"distinct decimal port", target, "metrics_listen: '127.0.0.1:+18890'", ""},
 		{"wildcard", target, "fetch_proxy: {listen: ':18889'}", "fetch_proxy.listen"},
 		{"IPv6 wildcard", target, "fetch_proxy: {listen: '[::]:18889'}", "fetch_proxy.listen"},
 		{"selected wildcard", "0.0.0.0:18889", "metrics_listen: '127.0.0.1:18889'", "metrics_listen"},
