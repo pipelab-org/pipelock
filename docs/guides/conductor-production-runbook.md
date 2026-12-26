@@ -932,9 +932,9 @@ treat it as sensitive operator-controlled storage.
 ## Verify follower evidence offline
 
 Every follower emits Ed25519-signed, hash-chained evidence and ships it to the
-sink in signed batches. An operator with the raw evidence — the follower's own
-recorder output, or the sink's escrow — verifies it offline against a pinned key,
-with no trust in Conductor, the follower, or the storage layer:
+sink in signed batches. Keep the follower's original recorder files and a copy
+of its public key from a source you trust. `verify-receipt` reads those files
+offline. It can't read the sink's SQLite database:
 
 ```bash
 # Verify a follower's receipt chain against the pinned recorder public key.
