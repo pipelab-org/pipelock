@@ -55,9 +55,16 @@ func (o MCPProxyOpts) resolveNativeRequest(logW io.Writer, admission receipt.Emi
 func (o MCPProxyOpts) resolveNativeAdmission(logW io.Writer, admission receipt.EmitOpts, err error) (receipt.EmitOpts, error) {
 	required := o.requireReceipts()
 	return receipt.ResolveNativeAdmission(admission, err, required, o.receiptEffects.enabled, func(err error) {
-		logReceiptEmitFailure(logW, err, required, config.ActionBlock)
-		if errors.Is(err, ael.ErrUnavailable) {
-			o.Metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)
+		if o.Metrics == nil || !errors.Is(err, ael.ErrUnavailable) {
+			logReceiptEmitFailure(logW, err, required, config.ActionBlock)
+			return
+		}
+		// An append failure can wrap the same error after admission.
+		// Only a reservation refusal belongs to this counter and window.
+		o.Metrics.RecordEmitFailure(receipt.FailReasonAELAdmission)
+		logReceiptDiagnostic(logW, err, "native_ael_admission")
+		if required {
+			logBlockReceiptAuditGap(logW, err)
 		}
 	})
 }

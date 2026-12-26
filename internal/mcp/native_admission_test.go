@@ -8,14 +8,17 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
 	"math"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -25,8 +28,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/capture"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -1357,5 +1362,324 @@ func TestNativeSSEPOSTPendingRegistration(t *testing.T) {
 	tracker.TrackOutcome(id, outcome)
 	if opts.nativeSSEPending() {
 		t.Fatal("a later request reused the answered POST's ID")
+	}
+}
+
+func TestRepeatedReceiptFailureDiagnostics(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
+			emitter, _ := newNativeMCPEmitter(t, nativeMCPRequestRecords+10)
+			if err := emitter.AbortNativeAEL(); err != nil {
+				t.Fatal(err)
+			}
+			var hits atomic.Int32
+			upstream := httptest.NewServer(receiptBoundaryUpstream(&hits, false, nil, nil))
+			t.Cleanup(upstream.Close)
+			m := metrics.New()
+			opts := MCPProxyOpts{Scanner: testScannerForHTTP(t), ReceiptEmitter: emitter, RequireReceipts: required, Metrics: m}
+			var log *bytes.Buffer
+			// Read only after the listener has drained.
+			t.Cleanup(func() {
+				if log == nil {
+					return
+				}
+				if got := strings.Count(log.String(), "pipelock: receipt emission failed: "+ael.ErrUnavailable.Error()); got != 1 {
+					t.Errorf("got %d full admission errors, want 1", got)
+				}
+				if strings.Count(log.String(), "cause=native_ael_admission count=4 final=true") != 1 {
+					t.Errorf("missing final admission summary: %s", log.String())
+				}
+				want := 0
+				if required {
+					want = 5
+				}
+				if got := strings.Count(log.String(), "audit_gap=true"); got != want {
+					t.Errorf("got %d audit gaps, want %d", got, want)
+				}
+			})
+			baseURL, log := startListenerProxyWithOpts(t, upstream.URL, opts)
+			for i := range 5 {
+				status, _ := postToolsCall(t, baseURL)
+				if required {
+					if status != http.StatusServiceUnavailable || hits.Load() != 0 {
+						t.Fatalf("required: status=%d hits=%d", status, hits.Load())
+					}
+				} else if status != http.StatusOK || hits.Load() != int32(i+1) {
+					t.Fatalf("optional: status=%d hits=%d", status, hits.Load())
+				}
+			}
+			stats := httptest.NewRecorder()
+			m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+			if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="ael_admission"} 5`+"\n") {
+				t.Error("expected all five failures in the admission counter")
+			}
+		})
+	}
+}
+
+func TestReceiptFailureLogWindows(t *testing.T) {
+	now := time.Unix(1, 0)
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log, receiptMetrics: metrics.New()}
+	writer.receiptFailures.Now = func() time.Time { return now }
+	for _, err := range []error{recorder.ErrBufferedRemainder, &recorder.TornTailError{}, receipt.ErrEmitterUnhealthy, fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)} {
+		for range 3 {
+			logReceiptEmitFailure(writer, fmt.Errorf("emit: %w", err), false, config.ActionAllow)
+		}
+		if got := strings.Count(log.String(), "emit: "+err.Error()); got != 1 {
+			t.Fatalf("full lines for %v = %d, want 1", err, got)
+		}
+	}
+	now = now.Add(time.Minute)
+	logReceiptEmitFailure(writer, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	if !strings.Contains(log.String(), "cause=emitter_unhealthy count=3 window=1m0s") {
+		t.Errorf("missing summary: %s", log.String())
+	}
+	log.Reset()
+	for range 2 {
+		logReceiptEmitFailure(writer, errors.New("fresh error"), false, config.ActionBlock)
+		logReceiptEmitFailure(&syncWriter{w: &log}, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	}
+	if strings.Count(log.String(), "fresh error") != 2 || strings.Count(log.String(), receipt.ErrEmitterUnhealthy.Error()) != 2 {
+		t.Errorf("fresh errors or independent writers suppressed: %s", log.String())
+	}
+}
+
+func TestV2FailureCountBeforeSummary(t *testing.T) {
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := proxydecision.NewEmitter(proxydecision.EmitterConfig{
+		Recorder: failingMCPV2Recorder{}, Signer: proxydecision.NewKeyedSigner(key),
+	})
+	var hits atomic.Int32
+	upstream := httptest.NewServer(receiptBoundaryUpstream(&hits, false, nil, nil))
+	t.Cleanup(upstream.Close)
+	m := metrics.New()
+	opts := MCPProxyOpts{
+		Scanner: testScannerForHTTP(t), ReceiptEmitter: newMCPDecisionReceiptHarness(t).v1,
+		PolicyHash: mcpTestPolicyHash, V2ReceiptEmitter: v2, Metrics: m,
+		InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock},
+	}
+	baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, opts)
+	for range 3 {
+		if status, _ := postToolsCall(t, baseURL); status != http.StatusOK {
+			t.Fatalf("optional receipts: got HTTP %d", status)
+		}
+	}
+	if v2.HealthError() == nil || hits.Load() != 3 {
+		t.Fatalf("expected unhealthy emitter and three upstream calls, got %v, %d", v2.HealthError(), hits.Load())
+	}
+	stats := httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 3`+"\n") {
+		t.Fatal("missing v2 failure count before the summary window closes")
+	}
+}
+
+func TestV2FailureWithoutMetricsLogsEveryRefusal(t *testing.T) {
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log}
+	err := fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, proxydecision.ErrEmitterUnhealthy)
+	for range 3 {
+		logReceiptEmitFailure(writer, err, false, config.ActionAllow)
+	}
+	if got := strings.Count(log.String(), err.Error()); got != 3 {
+		t.Fatalf("logged %d of 3 failures without a counter", got)
+	}
+}
+
+func TestQuarantinedOutcomeFailureAccounting(t *testing.T) {
+	m := metrics.New()
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log, receiptMetrics: m}
+	v1 := newMCPDecisionReceiptHarness(t).v1
+	v1.MarkUnhealthy(fmt.Errorf("%w: previous group write", errMCPV2ReceiptEmit))
+	for i := range 3 {
+		h := &mcpOutcomeHandle{v1: v1, required: true}
+		r := receipt.EmitOpts{ActionID: fmt.Sprintf("action-%d", i), Verdict: config.ActionAllow, DecisionPhase: receipt.DecisionPhaseOutcome}
+		if err := h.emit(writer, r, false); !errors.Is(err, receipt.ErrEmitterUnhealthy) {
+			t.Fatalf("required outcome failure = %v", err)
+		}
+	}
+	if strings.Count(log.String(), "pipelock: receipt emission failed:") != 1 || strings.Count(log.String(), "audit_gap=true") != 3 {
+		t.Errorf("want one diagnostic and three individual gaps: %s", log.String())
+	}
+	stats := httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	writer.flushReceiptFailures()
+	writer.flushReceiptFailures()
+	if strings.Count(log.String(), "cause=emitter_unhealthy count=2 final=true") != 1 {
+		t.Error("expected one final count of both v1 refusals")
+	}
+	if strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} `) && !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 0`+"\n") {
+		t.Error("quarantined v1 outcomes counted as v2 failures")
+	}
+}
+
+func TestMCPReceiptOutcomeGap(t *testing.T) {
+	v1 := newMCPDecisionReceiptHarness(t).v1
+	v1.MarkUnhealthy(errors.New("writer stopped"))
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log}
+	for _, required := range []bool{true, true, false} {
+		emitMCPOutcomeReceipt(v1, nil, nil, writer, receipt.EmitOpts{ActionID: "call"}, "ok", 0, "", required)
+	}
+	emitMCPBlockedOutcomeReceipt(v1, nil, nil, writer, receipt.EmitOpts{ActionID: "blocked"}, 0, "denied", true)
+	if strings.Count(log.String(), "event=outcome_receipt_emit_failed audit_gap=true") != 2 ||
+		strings.Count(log.String(), "event=block_receipt_emit_failed audit_gap=true") != 1 {
+		t.Errorf("unexpected audit gaps: %s", log.String())
+	}
+}
+
+func TestConcurrentFamilyFailureCountsCurrentV2(t *testing.T) {
+	m := metrics.New()
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log, receiptMetrics: m}
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := proxydecision.NewEmitter(proxydecision.EmitterConfig{
+		Recorder: failingMCPV2Recorder{}, Signer: proxydecision.NewKeyedSigner(key),
+	})
+	v1 := newMCPDecisionReceiptHarness(t).v1
+	v1.MarkUnhealthy(fmt.Errorf("%w: previous group write", errMCPV2ReceiptEmit))
+	opts := MCPProxyOpts{ReceiptEmitter: v1, V2ReceiptEmitter: v2, Metrics: m, PolicyHash: mcpTestPolicyHash}
+	r := receipt.EmitOpts{
+		ActionID: "family-failure", Verdict: config.ActionAllow, Transport: transportMCPStdio,
+		Target: "fetch", MCPMethod: methodToolsCall, ToolName: "fetch", PolicyHash: mcpTestPolicyHash,
+	}
+	_, err = opts.emitReceiptDecision(MCPDecision{Receipt: r})
+	if !errors.Is(err, receipt.ErrEmitterUnhealthy) || v2.HealthError() == nil {
+		t.Fatalf("expected v1 precedence and failed v2 write, got %v and %v", err, v2.HealthError())
+	}
+	stats := httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 1`+"\n") {
+		t.Error("missing v2 count before logging")
+	}
+	logReceiptEmitFailure(writer, err, false, r.Verdict)
+	// Even when a refusal is joined to a current failure for reporting,
+	// logging must not count the attempt again.
+	logReceiptEmitFailure(writer, errors.Join(errMCPV2ReceiptEmit, err), true, config.ActionForward)
+	stats = httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 1`+"\n") {
+		t.Fatal("want exactly one current v2 failure, excluding the quarantined cause")
+	}
+}
+
+func TestLateReceiptFailureAfterDrain(t *testing.T) {
+	var log bytes.Buffer
+	w := &syncWriter{w: &log}
+	for range 2 {
+		logReceiptEmitFailure(w, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	}
+	w.flushReceiptFailures()
+	logReceiptEmitFailure(w, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	if strings.Count(log.String(), receipt.ErrEmitterUnhealthy.Error()) != 2 || !strings.Contains(log.String(), "count=1 final=true") {
+		t.Fatalf("lost late refusal: %s", log.String())
+	}
+	log.Reset()
+	w = &syncWriter{w: &log}
+	for range 3 {
+		_, _ = (MCPProxyOpts{}).resolveNativeAdmission(w, receipt.EmitOpts{}, ael.ErrUnavailable)
+	}
+	if strings.Count(log.String(), ael.ErrUnavailable.Error()) != 3 {
+		t.Fatalf("lost unmetered admission refusals: %s", log.String())
+	}
+}
+
+// Every runner owns its log writer, so each one needs the counter wired in and
+// the suppressed count flushed before it returns.
+func TestReceiptFailureSummaryPerRunner(t *testing.T) {
+	var input strings.Builder
+	for id := 1; id <= 4; id++ {
+		input.WriteString(strings.Replace(jsonToolsCallEcho, `"id":1`, fmt.Sprintf(`"id":%d`, id), 1) + "\n")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}`, request.ID)
+	}))
+	t.Cleanup(upstream.Close)
+
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, io.Reader, io.Writer, io.Writer, MCPProxyOpts) error
+	}{
+		{name: "stdio", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			return RunProxy(ctx, in, out, log, []string{"cat"}, opts)
+		}},
+		{name: "sandbox", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			child := exec.CommandContext(ctx, "cat")
+			return runProxyWithSandbox(ctx, child, child.Start, in, out, log, opts)
+		}},
+		{name: "http", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			return RunHTTPProxy(ctx, in, out, log, upstream.URL, nil, opts)
+		}},
+		{name: "websocket", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			server, _ := wsDrainServer(t)
+			t.Cleanup(server.Close)
+			return RunWSProxy(ctx, in, out, log, wsURL(server), opts)
+		}},
+		{name: "listener", run: func(ctx context.Context, in io.Reader, _, log io.Writer, opts MCPProxyOpts) error {
+			ln, err := (&net.ListenConfig{}).Listen(ctx, "tcp", "127.0.0.1:0")
+			if err != nil {
+				return err
+			}
+			ctx, stop := context.WithCancel(ctx)
+			defer stop()
+			done := make(chan error, 1)
+			go func() { done <- RunHTTPListenerProxy(ctx, ln, upstream.URL, log, opts) }()
+			lines := bufio.NewScanner(in)
+			for lines.Scan() {
+				req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ln.Addr().String(), strings.NewReader(lines.Text()))
+				if err != nil {
+					return err
+				}
+				resp, err := http.DefaultClient.Do(req)
+				if err != nil {
+					return err
+				}
+				_, _ = io.Copy(io.Discard, resp.Body)
+				_ = resp.Body.Close()
+			}
+			stop()
+			return <-done
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == osWindows && (tc.name == "stdio" || tc.name == "sandbox") {
+				t.Skip("subprocess fixture requires cat")
+			}
+			_, key, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v2 := proxydecision.NewEmitter(proxydecision.EmitterConfig{
+				Recorder: failingMCPV2Recorder{}, Signer: proxydecision.NewKeyedSigner(key),
+			})
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), ReceiptEmitter: newMCPDecisionReceiptHarness(t).v1,
+				PolicyHash: mcpTestPolicyHash, V2ReceiptEmitter: v2, Metrics: metrics.New(),
+				InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), testwait.Deadline(30*time.Second))
+			defer cancel()
+			var out, log bytes.Buffer
+			if err := tc.run(ctx, strings.NewReader(input.String()), &out, &log, opts); err != nil {
+				t.Fatalf("run: %v (log: %s)", err, log.String())
+			}
+			final := regexp.MustCompile(`cause=v2_emitter_unhealthy count=\d+ final=true`)
+			if got := len(final.FindAllString(log.String(), -1)); got != 1 {
+				t.Fatalf("final v2 summaries = %d, want 1: %s", got, log.String())
+			}
+		})
 	}
 }

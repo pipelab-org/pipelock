@@ -13,7 +13,7 @@ import (
 
 const (
 	terminateUse   = "terminate <key>"
-	terminateShort = "Force a full tear-down of a session (destructive)"
+	terminateShort = "Reset adaptive state and request cancellation of registered streams"
 )
 
 func terminateCmd(flags *rootFlags) *cobra.Command {
@@ -21,15 +21,17 @@ func terminateCmd(flags *rootFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   terminateUse,
 		Short: terminateShort,
-		Long: `Force a full tear-down of a session: cancel in-flight long-lived
-connections, reset all enforcement state, and clear CEE entropy/fragment
-tracking. This is DESTRUCTIVE
-— the affected agent loses its current adaptive history, any
-in-flight streams are cut, and any task-scoped overrides are dropped.
+		Long: `Reset this identity session's adaptive threat score, escalation level,
+airlock tiers, and block_all flags, and request cancellation of any
+registered long-lived streams. When the key includes a client IP,
+terminate may also clear shared per-IP state and enabled cross-request
+entropy/fragment tracking for that IP.
 
-Use this when release is insufficient: a session is actively being
-exploited, or has accumulated so much bad state that starting fresh
-is safer than releasing.
+Terminate is NOT a full teardown: it keeps the current task, exposure/
+taint state, and task-scoped state, and stream cancellation is
+requested rather than guaranteed for unregistered connections. Inspect
+any remaining hold after terminate; start a new task only at a real
+context change (pending delivery can keep exposure active).
 
 Invocation sessions (ephemeral MCP transport keys starting with
 mcp-stdio-/mcp-http-/mcp-ws-) cannot be terminated via the admin API
@@ -55,7 +57,7 @@ Examples:
 				// Keep stdout machine-readable in --json mode.
 				return writeJSON(out, resp)
 			}
-			_, _ = fmt.Fprintf(out, "WARNING: terminated session %s — in-flight connections were cut.\n", key)
+			_, _ = fmt.Fprintf(out, "WARNING: terminated session %s — cancellation requested for registered in-flight streams; task and exposure state were kept.\n", key)
 			_, _ = fmt.Fprintf(out, "terminated %s: previous_tier=%s level=%s score=%.2f cee_cleared=%t\n",
 				resp.Key, resp.PreviousTier, resp.PreviousLevel, resp.PreviousScore, resp.CEEStateCleared)
 			return nil

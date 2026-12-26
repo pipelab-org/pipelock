@@ -7,6 +7,8 @@
 package enterprise
 
 import (
+	"os"
+	"path/filepath"
 	"reflect"
 	"testing"
 
@@ -77,6 +79,80 @@ func TestMergeAgentProfileMCPExplicitDisable(t *testing.T) {
 			}
 			if base.MCPToolPolicy.Enabled != tc.wantBase {
 				t.Fatal("profile mutated base")
+			}
+		})
+	}
+}
+
+func TestMergeAgentProfileRetainsBuiltInToolPolicyIntent(t *testing.T) {
+	for name, tc := range map[string]struct {
+		yaml    string
+		enabled bool
+	}{
+		"inherited":          {"mcp_tool_policy: {action: block}\nagents: {worker: {mode: audit}}", true},
+		"agent override":     {"agents: {worker: {mcp_tool_policy: {action: block}}}", true},
+		"agent turns it off": {"agents: {worker: {mcp_tool_policy: {enabled: false, action: block}}}", false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			if err := os.WriteFile(path, []byte(tc.yaml), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			base, err := config.LoadForAuditLookup(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			worker := base.Agents["worker"]
+			checkBuiltInToolPolicy(t, base, &worker, tc.enabled)
+		})
+	}
+}
+
+func checkBuiltInToolPolicy(t *testing.T, base *config.Config, profile *config.AgentProfile, enabled bool) {
+	t.Helper()
+	merged, err := MergeAgentProfile(base, profile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resolved, _ := merged.ResolveRuntime(config.RuntimeResolveOpts{
+		Mode: config.RuntimeMCPProxy,
+		DefaultToolPolicyRules: func() []config.ToolPolicyRule {
+			return []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$"}}
+		},
+	})
+	got := resolved.MCPToolPolicy
+	if got.Enabled != enabled || got.Action != config.ActionBlock || (len(got.Rules) == 1) != enabled {
+		t.Fatalf("agent merge lost built-in policy: enabled=%t action=%q rules=%d", got.Enabled, got.Action, len(got.Rules))
+	}
+}
+
+func TestDeepCopyConfigRetainsProfileMCPBuiltInRules(t *testing.T) {
+	cfg := testConfig()
+	cfg.Agents = map[string]config.AgentProfile{
+		"worker": {MCPToolPolicy: &config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: true}},
+	}
+	copied, err := deepCopyConfig(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !copied.Agents["worker"].MCPToolPolicy.BuiltInRules {
+		t.Fatal("deep copy lost the worker's built-in MCP rules intent")
+	}
+}
+
+func TestValidateMergedAgentMCPToolPolicyParity(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		policy config.MCPToolPolicy
+	}{
+		{"incomplete action", config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: true, OnIncompleteCheck: "invalid"}},
+		{"rule without tool pattern", config.MCPToolPolicy{Enabled: true, Action: config.ActionBlock, Rules: []config.ToolPolicyRule{{Name: "example"}}}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testConfig()
+			cfg.MCPToolPolicy = tc.policy
+			if err := ValidateMergedAgent("worker", cfg); err == nil {
+				t.Fatal("merged agent accepted a tool policy the config validator rejects")
 			}
 		})
 	}

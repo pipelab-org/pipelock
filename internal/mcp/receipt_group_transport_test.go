@@ -1121,7 +1121,7 @@ func TestRequiredTransportResultReportsAppendRefusal(t *testing.T) {
 	rec.SetReceiptAppendGuardForTest(func(recorder.Entry) error { return injected })
 	var log bytes.Buffer
 	recordTransportAdmissionResult(&log, opts, admission, "completed", "stream_completed")
-	if !strings.Contains(log.String(), injected.Error()) {
+	if !strings.Contains(log.String(), injected.Error()) || !strings.Contains(log.String(), "event=outcome_receipt_emit_failed audit_gap=true") {
 		t.Fatalf("required transport result log = %q, want %q", log.String(), injected)
 	}
 }
