@@ -333,6 +333,58 @@ func TestCheckpointByteLimitGroupProgress(t *testing.T) {
 	}
 }
 
+// A parked writer must hold up closing even when no durable ticket does.
+// The pending count stands in for an unfinished sync, leaving the writer's
+// own reservation as the only thing that can hold the group open.
+func TestCheckpointByteLimitParkedWriterHoldsClose(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		record func(*Recorder, Entry) error
+		finish func(*Recorder) error
+	}{
+		{"buffered close", (*Recorder).Record, (*Recorder).Close},
+		{"buffered finalize", (*Recorder).Record, (*Recorder).FinalizeGroupSessions},
+		{"durable close", (*Recorder).RecordDurable, (*Recorder).Close},
+		{"durable finalize", (*Recorder).RecordDurable, (*Recorder).FinalizeGroupSessions},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				r, _, _ := newGroupRecorder(t)
+				sessions := groupSessionIDs(t, 2)
+				if err := r.AcquireGroupSessions(sessions); err != nil {
+					t.Fatal(err)
+				}
+				r.SetObserver(&byteLimitObserver{limit: 2400})
+				e := Entry{SessionID: sessions[1], Type: "test", Detail: strings.Repeat("x", 1000)}
+				if err := r.Record(e); err != nil {
+					t.Fatal(err)
+				}
+				state := r.groupSessions[sessions[1]]
+				r.mu.Lock()
+				state.durablePending[state.fileGeneration]++
+				r.mu.Unlock()
+				written, finished := make(chan error, 1), make(chan error, 1)
+				go func() { written <- tc.record(r, e) }()
+				synctest.Wait()
+				go func() { finished <- tc.finish(r) }()
+				synctest.Wait()
+				r.mu.Lock()
+				sealed := r.closed
+				delete(state.durablePending, state.fileGeneration)
+				r.durableCond.Broadcast()
+				r.mu.Unlock()
+				writeErr, finishErr := <-written, <-finished
+				if sealed {
+					t.Fatal("group did not wait for the parked writer")
+				}
+				if err := errors.Join(writeErr, finishErr); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
 func TestCheckpointByteLimitPerSession(t *testing.T) {
 	r, key, _ := newGroupRecorder(t)
 	sessions := groupSessionIDs(t, 2)
