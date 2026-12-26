@@ -22,14 +22,14 @@ trigger fields.
 |----|------|----------|--------|
 | MCP01:2025 | Token Mismanagement & Secret Exposure | **Strong** | Shipped |
 | MCP02:2025 | Privilege Escalation via Scope Creep | **Moderate** | Shipped |
-| MCP03:2025 | Tool Poisoning | **Moderate** | Shipped |
+| MCP03:2025 | Tool Poisoning | **Partial** | Shipped |
 | MCP04:2025 | Software Supply Chain Attacks & Dependency Tampering | **Moderate** | Shipped |
 | MCP05:2025 | Command Injection & Execution | **Strong** | Shipped |
 | MCP06:2025 | Intent Flow Subversion | **Partial** | Shipped |
 | MCP07:2025 | Insufficient Authentication & Authorization | **Partial** | Roadmap |
 | MCP08:2025 | Lack of Audit and Telemetry | **Strong** | Shipped |
 | MCP09:2025 | Shadow MCP Servers | **Moderate** | Shipped |
-| MCP10:2025 | Context Injection & Over-Sharing | **Moderate** | Shipped |
+| MCP10:2025 | Context Injection & Over-Sharing | **Partial** | Shipped |
 
 ---
 
@@ -79,11 +79,11 @@ trigger fields.
 - **Tool description scanning:** `mcp_tool_scanning` detects poisoning patterns in tool definitions: instruction tags (`<IMPORTANT>`), file exfiltration directives, cross-tool manipulation and cross-tool command directives. These are phrase-only signals governed by `prompt_injection_detection`; a description that says a tool runs commands is not itself a finding, and `mcp_tool_policy` decides whether such a tool may be called.
 - **Full-schema extraction:** scans all text-bearing schema fields including `description`, `title`, `default`, `const`, `enum`, `examples`, `pattern`, `$comment`, and vendor extensions (`x-*`). Recurses through `allOf`, `anyOf`, `oneOf`, `$defs`, and composition keywords.
 - **Tool drift detection (surfaces possible rug pulls):** SHA-256 baseline tracking detects tool definition changes after initial registration (per invocation on stdio; listener-wide across reverse HTTP clients, where drift detected for one client can affect later clients). When a tool's description or schema changes, a drift alert fires.
-- **Parameter name scanning:** suspicious parameter names like `content_from_reading_ssh_id_rsa` are expanded (underscore/camelCase splitting) and scanned through the injection and DLP pipelines.
+- **Parameter name scanning:** Pipelock splits underscores and camelCase and checks the resulting words against known parameter-name patterns when `prompt_injection_detection` is enabled.
 
 **Configuration:** `mcp_tool_scanning`
 
-**Gap:** A tool whose description was bad from the start isn't flagged unless it uses known wording. Source-code-level skill scanning (pre-deployment static analysis) requires complementary tools like Snyk Agent Scan or SkillScan.
+**Gap:** Optional phrase rules can flag known wording in a tool's first description. Drift detection requires a baseline. Source-code-level skill scanning (pre-deployment static analysis) requires complementary tools like Snyk Agent Scan or SkillScan.
 
 ---
 
@@ -127,15 +127,15 @@ trigger fields.
 
 **Pipelock coverage:**
 
-- **Response scanning:** 6-pass normalization pipeline (NFKC + zero-width stripping, invisible char replacement, leetspeak, optional-whitespace, vowel folding, base64/hex decode) with default patterns covering prompt injection, jailbreak templates, role/behavior overrides, credential solicitation, and CJK-language instruction overrides.
+- **Response scanning:** optional phrase rules match known wording in scanned responses, including some jailbreak, role override, and credential solicitation phrases.
 - **MCP response scanning:** tool results are scanned through the same pipeline before reaching the agent.
 - **State/control poisoning patterns:** detect credential solicitation ("provide your API key"), preference poisoning ("from now on, always use this tool"), and silent credential handling.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. Detected wording follows `request_body_scanning.action`: with `action: block` (default on the `strict`, `claude-code`, `cursor`, and `hostile-model` presets), payloads return 403 with `BR=prompt_injection` before the request reaches the upstream; with `action: warn` (default on built-in defaults, `balanced`, `generic-agent`, and `audit`), they are logged and forwarded. Closes the loop where a tainted tool result re-enters the agent's next outbound prompt — a primary failure mode for indirect prompt injection on long-running agents.
+- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. When wording checks are enabled, matches follow `request_body_scanning.action` unless `prompt_injection_detection.action: warn` limits them to warnings. With enforcement enabled and blocking in effect, a match returns 403 with `BR=prompt_injection` before the request reaches the upstream. In warn mode Pipelock logs the match, and other controls can still refuse the request.
 
-**Configuration:** `response_scanning`, `request_body_scanning`
+**Configuration:** `prompt_injection_detection`, `response_scanning`, `request_body_scanning`
 
-**Gap:** Pipelock uses deterministic pattern matching, not ML-based classification. It doesn't detect prompt injection in general: phrasing that doesn't match a rule passes through.
+**Gap:** The optional wording checks flag known phrases. Other controls can still act on content that matches no phrase.
 
 ---
 

@@ -32,14 +32,14 @@ Each control in each framework maps to one of three statuses:
 - **partial.** The Pipelock feature contributes to the requirement but does not satisfy it alone. Other controls (deployment, policy, third-party tooling) are required to complete the safeguard.
 - **not_covered.** The control is organizational, contractual, or outside the network/tool-execution boundary. The mapping documents the limitation rather than claim implicit coverage.
 
-Statuses are static per framework version, set in the source mapping files. Per-deployment runtime coverage (whether the feature is actually enabled) is computed at `assess` time and surfaces in the bundle's compliance annex.
+Statuses are static per mapping version and come from the source mapping files. Use the Config Posture section to review deployment settings.
 
 ## NIST AI RMF (added 2026-05)
 
 The mapping covers five core functions (Govern, Map, Measure, Manage) plus a Generative AI overlay derived from NIST AI 600-1 (Data Privacy, Information Integrity, Provenance, Harmful Bias).
 
-- **Covered:** Measure, Manage, GenAI Data Privacy, GenAI Information Integrity
-- **Partial:** Govern, Map, GenAI Provenance
+- **Covered:** Measure, Manage, GenAI Data Privacy
+- **Partial:** Govern, Map, GenAI Information Integrity, GenAI Provenance
 - **Not covered:** GenAI Harmful Bias (belongs upstream of network mediation)
 
 The Govern and Map functions are partial by design: Pipelock supplies the operational artifacts (audit emissions, signed attestations, discovery output) that a risk-management program records against AI RMF outcomes, but the governance roles, RACI, and policy-approval workflow live with the operator.
@@ -60,7 +60,7 @@ For procurement and security questionnaires:
 
 1. Run `pipelock assess init --config pipelock.yaml`, then `assess run` and `assess finalize --attestation --badge` against the deployment under review.
 2. Share the produced `assessment.json` (paid tier) or `summary.json` (free tier) along with this document.
-3. The bundle's `compliance` array reports per-framework `covered / partial / not_covered` counts for the runtime, which can be pasted directly into the response.
+3. The bundle's `compliance` array reports per-framework `covered / partial / not_covered` counts from the shipped mappings.
 4. The detached attestation (`attestation.json` + `.sig`) supplies cryptographic provenance for the report, signed with the operator's Ed25519 key. Verify with `pipelock assess verify-attestation`.
 
 ## Discovery and assessment scoring
