@@ -917,21 +917,22 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			blockreason.SetRecordedReceipt(w.Header(), opts.ActionID)
 		}
 	}
-	// hadFinding keeps an unfinished scan that already matched a secret a
-	// block, whatever ended the request context.
-	refuseRequestScanError := func(err error, hadFinding bool) bool {
+	// Only enforcing matches affect cancellation. Audit also keeps warning
+	// matches observed before the path or header scan stopped.
+	refuseRequestScanError := func(err error, scanResult scanner.TextDLPResult) bool {
 		if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 			return false
 		}
 		targetURL := reverseTargetURL(rp.upstream, r)
 		actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
-		if !hadFinding && requestClientCanceled(r.Context()) {
+		if len(scanResult.Matches) == 0 && requestClientCanceled(r.Context()) {
 			logRequestCanceled(rp.logger, actx, err.Error())
 			writeClientCanceled(w)
 			return true
 		}
 		reason := "request scan failed: " + err.Error()
-		rp.logger.LogBlocked(actx, scanner.ScannerContext, err.Error())
+		detail := bodyBlockDetail(BodyScanResult{ScanError: err.Error(), DLPMatches: scanResult.Findings()})
+		rp.logger.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), detail)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "scan_error")
 		emitReverseReceipt(receipt.EmitOpts{
@@ -1210,7 +1211,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		pathCheck := rp.metrics.BeginEgressCheck()
 		pathDLP := sc.ScanTextForDLP(r.Context(), pathQuery)
 		pathCheck.Finish(egressobserve.Text(pathDLP))
-		if refuseRequestScanError(pathDLP.Err(), len(pathDLP.Matches) > 0) {
+		if refuseRequestScanError(pathDLP.Err(), pathDLP) {
 			return
 		}
 		filteredMatches, audienceAllows := sc.FilterTextDLPMatchesForDestination(pathDLP.Matches, targetURL, "url")
@@ -1372,8 +1373,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 				blockInfoFor(blockreason.ReceiptEmissionFailed, blockedErr.layer).WithRequestID(requestID), blockedErr.reason)
 			return
 		}
-		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, false) {
-			return
+		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+			warnings := headerObservation.headerWarnings(targetURL, cfg)
+			if refuseRequestScanError(scanner.ErrTextDLPIncomplete, scanner.TextDLPResult{InformationalMatches: warnings}) {
+				return
+			}
 		}
 		if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
 			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {
@@ -2706,7 +2710,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	}
 	recordBodyRedactionMetrics(rp.metrics, "reverse", "", result.RedactionReport)
 	if len(patternNames) > 0 {
-		rp.logger.LogBodyDLP(actx, action, len(patternNames), patternNames, nil, result.CredentialAudienceMismatches...)
+		result.logBodyDLPObservation(rp.logger, actx, action, len(patternNames), patternNames, nil)
 	}
 	if result.EntropyFinding != nil {
 		rp.metrics.RecordBodyEntropy(action, "")
@@ -2762,7 +2766,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		// Record the refusal alongside any finding events already logged.
 		if isFailClosedBodyResult(result, bodyBytes) {
 			blockCtx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: receiptInput.Target, ClientIP: reverseClientIP(r), RequestID: receiptInput.RequestID, Agent: receiptInput.Agent})
-			rp.logger.LogBlockedDetail(blockCtx, layer, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})
+			rp.logger.LogBlockedDetail(blockCtx, layer, reason, bodyBlockDetail(result))
 		}
 		rp.metrics.RecordReverseProxyRequest(r.Method, "403")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, layer)

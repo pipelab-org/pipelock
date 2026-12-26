@@ -48,8 +48,8 @@ The Govern and Map functions are partial by design: Pipelock supplies the operat
 
 The mapping covers the Technical Safeguards (164.312) that Pipelock can mediate plus selected Administrative Safeguards (164.308) it touches through evidence emission.
 
-- **Covered:** Access Control (164.312(a)), Audit Controls (164.312(b)), Integrity (164.312(c)), Transmission Security (164.312(e)), ePHI Disclosure Prevention
-- **Partial:** Person or Entity Authentication (164.312(d)), Contingency Plan (164.308(a)(7))
+- **Covered:** Access Control (164.312(a)), Audit Controls (164.312(b)), Integrity (164.312(c))
+- **Partial:** Person or Entity Authentication (164.312(d)), Transmission Security (164.312(e)), ePHI Disclosure Prevention, Contingency Plan (164.308(a)(7))
 - **Not covered:** Business Associate Agreement, Workforce Security (164.308(a)(3))
 
 The not-covered entries are intentional: BAA execution and workforce procedures are organizational instruments, not network controls. A buyer should treat them as honest scope, not unfilled stubs.

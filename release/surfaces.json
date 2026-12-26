@@ -547,14 +547,6 @@
       "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
-      "id": "docs-comparison.md-2",
-      "path": "docs/comparison.md",
-      "pattern": "^Docker\\ MCP\\ Gateway\\ aggregates\\ MCP\\ servers\\ and\\ provides\\ Docker\\-native\\ MCP\\ lifecycle\\ and\\ gatewaying\\.\\ Pipelock\\ provides\\ deep\\ content\\ inspection\\ \\([0-9]+\\ DLP\\ patterns,\\ BIP\\-39\\ seed\\ phrase\\ detection,\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ prompt\\-injection\\ and\\ state/control\\-poisoning\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
-    },
-    {
       "id": "docs-compliance-assess-mapping.md-1",
       "path": "docs/compliance/assess-mapping.md",
       "pattern": "^`pipelock\\ assess\\ run`\\ collects\\ MCP\\ discovery\\ directly;\\ assessment\\ scoring\\ doesn't\\ use\\ the\\ posture\\ capsule's\\ `strict`\\ or\\ `enterprise`\\ policy\\.\\ File\\-only\\ discovery\\ now\\ reports\\ wrappers\\ as\\ `unconfirmed`,\\ because\\ configuration\\ files\\ can't\\ establish\\ what\\ a\\ client\\ launched\\.\\ Previously\\ protected\\ entries\\ receive\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)%",

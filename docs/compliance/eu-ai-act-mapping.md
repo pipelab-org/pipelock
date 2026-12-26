@@ -27,7 +27,7 @@ Fleet control-plane documentation ships in v2.7: see the
 
 ## Coverage Summary
 
-Coverage levels: **Full** = Pipelock feature directly implements the requirement with automated enforcement. **Partial** = feature contributes to the requirement but doesn't fully satisfy it alone. **Moderate** = multiple features partially address the requirement.
+Coverage levels: **Full** = Pipelock feature directly implements the requirement with automated enforcement. **Partial** = feature contributes to the requirement but doesn't fully satisfy it alone. **Moderate** = multiple features partially address the requirement. **Limited** = a feature touches the requirement but leaves most of it open.
 
 | Article | Topic | Coverage |
 |---------|-------|----------|
@@ -68,7 +68,7 @@ Article 12 requires automatic event logging in high-risk AI systems for risk ide
 | Requirement | Pipelock Feature | Coverage |
 |-------------|-----------------|----------|
 | Automatic recording of events (Art. 12(1)) | Structured JSON logging records mediated scanner and policy events with transport-appropriate fields. External emission is best-effort unless the Enterprise durable SIEM path is used | Partial |
-| Identify risk situations (Art. 12(2)(a)) | Categorized threat events: SSRF, DLP match, prompt injection, env leak, entropy anomaly, rate limit, redirect chain | Full |
+| Identify risk situations (Art. 12(2)(a)) | Categorized threat events: SSRF, DLP match, env leak, entropy anomaly, rate limit, redirect chain. A phrase-match event is logged only when a wording rule is on | Partial |
 | Support post-market monitoring (Art. 12(2)(b)) | Prometheus metrics with counters, histograms, and alerting integration; Grafana dashboard (`configs/grafana-dashboard.json`) | Full |
 | Enable deployer monitoring (Art. 12(2)(c)) | Per-agent profiles provide named identity, independent config, and per-agent budgets; mediated events carry resolved agent identity when available | Partial |
 
@@ -117,13 +117,13 @@ Article 14 requires AI systems to be designed for effective human oversight, inc
 
 Article 15 requires resilience against unauthorized alteration, with specific protections against data poisoning, model poisoning, adversarial examples (model evasion), confidentiality attacks, and model flaws (Art. 15(5)). It also requires technical redundancy and fail-safe plans (Art. 15(4)).
 
-Note: Art. 15(5) uses "adversarial examples" and "model evasion," not "prompt injection." Pipelock's injection detection addresses a subset of the adversarial examples category through pattern-based content scanning, but doesn't cover model-level evasion attacks.
+Note: Art. 15(5) uses "adversarial examples" and "model evasion," not "prompt injection." Pipelock doesn't detect prompt injection in general. Optional phrase rules match known words in mediated content. They don't cover model-level evasion.
 
 | Requirement | Pipelock Feature | Coverage |
 |-------------|-----------------|----------|
-| **Adversarial examples / model evasion** (Art. 15(5)) | Content scanning on responses and MCP tool results; zero-width char stripping; NFKC normalization; case-insensitive matching; null byte stripping. Covers text-based injection patterns, not model-level evasion. | Partial |
+| **Adversarial examples / model evasion** (Art. 15(5)) | Destination checks on requests, and secret checks on MCP tool results and event streams. An ordinary web page isn't checked for secrets. Phrase rules are optional. Normalization still applies to rules that are on. This doesn't detect prompt injection or model-level evasion. | Limited |
 | **Confidentiality attacks** (Art. 15(5)) | DLP scanning (74 built-in credential patterns, extensible via config), env leak detection (raw + base64 + hex), Shannon entropy analysis, DNS subdomain exfiltration detection, split-key concatenation scanning | Full |
-| **Data poisoning** (Art. 15(5)) | File integrity monitoring (SHA256 manifests), Ed25519 signing and verification, response scanning on fetched content | Partial |
+| **Data poisoning** (Art. 15(5)) | File integrity monitoring (SHA256 manifests), Ed25519 signing and verification, and optional phrase rules on fetched content | Partial |
 | **Resilient against unauthorized alteration** (Art. 15(5)) | Pipelock blocks mediated exfiltration attempts and SSRF probes by inspecting traffic at the network and tool boundary. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked. Coverage is bounded to traffic that traverses the Pipelock proxy (forward, intercept, reverse, fetch, MCP, WebSocket, A2A surfaces); capability separation reduces risk further when deployment topology or sandboxing forces agent traffic through Pipelock, but the topology that routes traffic through the proxy is deployment-enforced, not binary-enforced. Out-of-band channels not routed through Pipelock fall outside this control. | Partial |
 | **Technical redundancy / fail-safe** (Art. 15(4)) | Fail-closed architecture: scan error, defer timeout, parse failure, DNS error, context cancellation all default to block | Full |
 | **Resilient to errors and faults** (Art. 15(4)) | DNS rebinding protection (resolve-validate-dial); IPv4-mapped IPv6 normalization; CRLF normalization in diff parsing | Full |
@@ -195,7 +195,7 @@ How Pipelock maps to NIST AI Risk Management Framework functions, with EU AI Act
 |-----------------|-------------|-----------------|-----------|
 | MEASURE 1.1 | Metrics selected and documented | Prometheus: `pipelock_requests_total`, `pipelock_scanner_hits_total`, `pipelock_request_duration_seconds` | Art. 12 |
 | MEASURE 2.5 | System demonstrated valid and reliable | CI: eight required contexts (security scan; Go 1.26 and 1.27 aggregates; macOS test; lint; build with Helm as a transitive prerequisite; govulncheck on default and enterprise graphs; CodeQL), plus race-tested OSS and enterprise matrices (see [README](../../README.md#testing)) | Art. 15 |
-| MEASURE 2.6 | Evaluated for misuse and abuse | Scanning layers target misuse: DLP catches exfiltration, SSRF catches internal probing of agent-chosen destinations, injection detection catches hijacking. Configured MCP upstream dialing still blocks cloud metadata endpoints. | Art. 9, 15 |
+| MEASURE 2.6 | Evaluated for misuse and abuse | Scanning layers target misuse: DLP catches exfiltration, SSRF catches internal probing of agent-chosen destinations. Phrase rules are optional and don't detect prompt injection in general. Configured MCP upstream dialing still blocks cloud metadata endpoints. | Art. 9, 15 |
 | MEASURE 2.7 | Security and resilience evaluated | Security audit completed (26 of 32 items fixed); DNS rebinding protection; fail-closed architecture | Art. 15 |
 | MEASURE 3.1 | Risks tracked on ongoing basis | Prometheus real-time tracking; zerolog persistent timeline; both queryable and alertable | Art. 12 |
 | MEASURE 3.3 | Feedback mechanisms for improvement | Structured audit logs and dry-run simulation support policy refinement; the audit preset (`enforce: false`) measures before enforcing | Art. 14 |
@@ -208,7 +208,7 @@ How Pipelock maps to NIST AI Risk Management Framework functions, with EU AI Act
 | MANAGE 1.3 | Risk responses documented | Every block/allow decision logged with timestamp, category, action, URL, reason | Art. 12 |
 | MANAGE 2.2 | Mechanisms to disengage or deactivate | Kill switch API; config hot-reload to tighten controls; fail-closed defaults | Art. 14 |
 | MANAGE 2.3 | Procedures for appeal and human review | Authenticated operator task grants and opt-in deferred MCP resolution allow out-of-band operator review without interactive traffic prompts | Art. 14 |
-| MANAGE 3.1 | Third-party AI risks managed | MCP bidirectional scanning: server responses scanned for injection, client requests scanned for DLP/injection | Art. 9, 15 |
+| MANAGE 3.1 | Third-party AI risks managed | MCP bidirectional scanning: server responses checked for secrets, client requests scanned for DLP, optional phrase rules on both | Art. 9, 15 |
 | MANAGE 4.1 | Post-deployment monitoring with incident response | Audit logs, kill switch, hot-reload for change management, Prometheus alerts, `/health` for K8s liveness | Art. 12 |
 
 ---
@@ -226,8 +226,8 @@ Mapping from individual Pipelock controls to both frameworks.
 | DLP scanning | 74 built-in credential patterns, custom regex, severity classification | Art. 15(5) | GOVERN 1.2, MEASURE 2.6 |
 | Env leak detection | Raw + base64 + hex, Shannon entropy > 3.0 | Art. 15(5) | MEASURE 2.6 |
 | Entropy analysis | Shannon entropy on URL path segments and query parameters | Art. 15(5) | MAP 2.1 |
-| Content scanning | Response scanning with zero-width stripping, NFKC, case-insensitive | Art. 15(5) | MAP 2.1, MEASURE 2.6 |
-| MCP bidirectional scanning | Request DLP/injection + response injection scanning | Art. 9(5), 15(5) | GOVERN 6.1, MANAGE 3.1 |
+| Content scanning | Optional phrase rules on responses, with zero-width stripping, NFKC, and case-insensitive matching when on | Art. 15(5) | MAP 2.1, MEASURE 2.6 |
+| MCP bidirectional scanning | Request and result secret checks; optional phrase rules | Art. 9(5), 15(5) | GOVERN 6.1, MANAGE 3.1 |
 | Operator override and stop controls | Kill switch API, authenticated session task grants, opt-in MCP `defer` (inline terminal `ask` retired) | Art. 14(4)(d-e) | GOVERN 2.1, MANAGE 2.2, 2.3 |
 | Structured audit logging | Zerolog JSON, event classification, agent attribution, log sanitization | Art. 12, 13, 26(6) | GOVERN 4.2, MEASURE 3.1, MANAGE 4.1 |
 | Prometheus metrics | Custom registry, `/metrics`, `/stats`, Grafana dashboard | Art. 12, 26(1) | MEASURE 1.1, 3.1 |
@@ -277,7 +277,7 @@ Penalties: up to EUR 35M or 7% global turnover (prohibited practices), EUR 15M o
 This document complements Pipelock's existing security framework mappings:
 
 - **[OWASP Top 10 for Agentic Applications](../owasp-mapping.md)** - ASI01-ASI10 coverage (2 Strong, 2 Moderate, 6 Partial)
-- **[OWASP Agentic AI Threats & Mitigations](../owasp-agentic-top15-mapping.md)** - T1-T15 coverage (7 Strong, 2 Moderate, 3 Partial)
+- **[OWASP Agentic AI Threats & Mitigations](../owasp-agentic-top15-mapping.md)** - T1-T15 coverage (4 Strong, 1 Moderate, 7 Partial)
 - **[Competitive Comparison](../comparison.md)** - Feature matrix vs AIP, agentsh, srt
 
 ### OWASP → EU AI Act Compliance Chain
@@ -296,7 +296,7 @@ Six of twelve GAI-specific risks in [NIST AI 600-1](https://nvlpubs.nist.gov/nis
 | Information Security | SSRF protection, rate limiting, capability separation |
 | Information Integrity | Content scanning, MCP response scanning |
 | Human-AI Configuration | Kill switch, operator task grants, opt-in MCP defer, fail-closed defaults |
-| Confabulation (tangential) | Response scanning catches manipulated content; doesn't detect hallucinations |
+| Confabulation (tangential) | Optional phrase rules match known wording in responses; Pipelock doesn't check factual accuracy or detect hallucinations |
 | CBRN Information (partial) | Domain blocklist restricts access to dangerous content sources |
 
 ### NIST CAISI - AI Agent Security

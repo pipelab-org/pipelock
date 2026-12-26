@@ -58,6 +58,9 @@ func TestUploadInspectionWebSocketIncompleteObservation(t *testing.T) {
 		Reason:                   reason,
 		FileInspectionIncomplete: reason,
 	})
+	if strings.Contains(log.String(), "mitre_technique") || strings.Contains(log.String(), "block_class") {
+		t.Error("incomplete file warning classified as a threat or a block")
+	}
 	if blocked || bodyDLPHits(t, m, config.ActionWarn) != 1 || !strings.Contains(log.String(), `"event":"body_dlp"`) || strings.Contains(log.String(), "suppress") {
 		t.Fatalf("blocked=%t count=%v log=%s", blocked, bodyDLPHits(t, m, config.ActionWarn), log.String())
 	}
