@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"sync"
 	"time"
@@ -137,6 +138,17 @@ func (d *handlerDecision) observeRefusal(verdict string) {
 func (d *handlerDecision) cancelBeforeDecision(w http.ResponseWriter) {
 	d.finish("")
 	writeClientCanceled(w)
+}
+
+// refuseDelivery settles an entry when the response is withheld for want of a
+// delivery receipt, before the handler can count the sent request as allowed.
+// Admission that stopped only because the client left refused nothing.
+func (d *handlerDecision) refuseDelivery(ctx context.Context, err error) {
+	if errors.Is(err, context.Canceled) && requestClientCanceled(ctx) {
+		d.finish("")
+		return
+	}
+	d.finish(config.ActionBlock)
 }
 
 // finishResponse settles an entry on the handler's exit. Some refusals,

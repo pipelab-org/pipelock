@@ -6,20 +6,24 @@ package proxy
 import (
 	"bufio"
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"os"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/testport"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -457,5 +461,169 @@ func TestListenerActivityWarnedStream(t *testing.T) {
 				t.Fatalf("warned stream: status=%d counts=%+v last=%+v", w.Code, got.Requests, got.LastDecision)
 			}
 		})
+	}
+}
+
+// deliveryIntentFile runs a hook at the append that admits delivery. The
+// opening record, the upstream intent and its outcome come first.
+type deliveryIntentFile struct {
+	*os.File
+	writes int
+	hook   func() error
+}
+
+func (f *deliveryIntentFile) Write(data []byte) (int, error) {
+	f.writes++
+	if f.writes == 4 {
+		if err := f.hook(); err != nil {
+			return 0, err
+		}
+	}
+	return f.File.Write(data)
+}
+
+func atDeliveryIntent(hook func() error) func(string, string) (v3.StreamFile, error) {
+	first := true
+	return func(dir, pattern string) (v3.StreamFile, error) {
+		file, err := os.CreateTemp(dir, pattern)
+		if err != nil || !first {
+			return file, err
+		}
+		first = false
+		return &deliveryIntentFile{File: file, hook: hook}, nil
+	}
+}
+
+// The request was allowed and sent, then this proxy withheld the response.
+// The client got a refusal, so the listener reports one. A response that was
+// admitted stays allowed whatever its status or the state of the connection.
+func TestListenerActivityDeliveryAdmission(t *testing.T) {
+	scanned := func(cfg *config.Config) { cfg.ResponseScanning.Enabled = true }
+	exempt := func(cfg *config.Config) {
+		scanned(cfg)
+		cfg.ResponseScanning.ExemptDomains = []string{testLoopbackIP}
+	}
+	unscanned := func(cfg *config.Config) {
+		off := false
+		cfg.ResponseScanning.Enabled = false
+		cfg.BrowserShield.Enabled = false
+		cfg.MediaPolicy.Enabled = &off
+	}
+	const event = "data: catalogue entry\n\n"
+	all := []string{TransportFetch, TransportForward, transportInterceptReceipt}
+	proxied := all[1:]
+	for _, path := range []struct {
+		name       string
+		transports []string
+		configure  func(*config.Config)
+		exercise   v3TransportExercise
+	}{
+		{"buffered", all, scanned, v3TransportExercise{}},
+		{"empty body", proxied, scanned, v3TransportExercise{upstreamStatus: http.StatusNoContent}},
+		{"event stream", proxied, scanned, v3TransportExercise{contentType: "text/event-stream", responseBody: event}},
+		{"exempt download", proxied, exempt, v3TransportExercise{}},
+		{"unscanned stream", proxied, unscanned, v3TransportExercise{}},
+	} {
+		for _, tc := range []struct {
+			name       string
+			fail       bool
+			cancel     bool
+			flushError bool
+			forbidden  bool
+			want       DecisionCounts
+			verdict    string
+		}{
+			{name: "admitted", want: DecisionCounts{Allowed: 1}, verdict: config.ActionAllow},
+			{name: "admitted upstream 403", forbidden: true, want: DecisionCounts{Allowed: 1}, verdict: config.ActionAllow},
+			{name: "admitted then interrupted", flushError: true, want: DecisionCounts{Allowed: 1}, verdict: config.ActionAllow},
+			{name: "refused", fail: true, want: DecisionCounts{Blocked: 1}, verdict: config.ActionBlock},
+			{name: "refused after client left", fail: true, cancel: true, want: DecisionCounts{Blocked: 1}, verdict: config.ActionBlock},
+			{name: "client left", cancel: true, want: DecisionCounts{Unknown: 1}},
+		} {
+			for _, transport := range path.transports {
+				for _, required := range []bool{false, true} {
+					t.Run(fmt.Sprintf("%s/%s/%s/required=%t", path.name, tc.name, transport, required), func(t *testing.T) {
+						var a ListenerActivity
+						a.Start()
+						ctx, cancel := context.WithCancel(a.WithContext(t.Context()))
+						defer cancel()
+						var reached, attempted atomic.Bool
+						p, _, _, _ := newTestV3HTTPProxy(t, transport, required, atDeliveryIntent(func() error {
+							attempted.Store(true)
+							if tc.cancel {
+								cancel()
+							}
+							if tc.fail {
+								return errors.New("append failed")
+							}
+							return nil
+						}), path.configure, func(cfg *config.Config) { cfg.FlightRecorder.RequireReceipts = required })
+						exercise := path.exercise
+						exercise.ctx, exercise.flushError = ctx, tc.flushError
+						if tc.forbidden {
+							exercise.upstreamStatus = http.StatusForbidden
+						}
+						status, _ := exerciseV3Transport(t, p, transport, exercise, func() { reached.Store(true) })
+						if !reached.Load() || !attempted.Load() {
+							t.Fatalf("upstream reached=%t delivery admission attempted=%t", reached.Load(), attempted.Load())
+						}
+						if (tc.fail || tc.cancel) && status != http.StatusForbidden {
+							t.Fatalf("withheld delivery status=%d", status)
+						}
+						got := a.Snapshot()
+						if got.Requests != tc.want {
+							t.Fatalf("status=%d counts=%+v, want %+v", status, got.Requests, tc.want)
+						}
+						if tc.verdict == "" {
+							if got.LastDecision != nil {
+								t.Fatalf("inconclusive delivery recorded %+v", got.LastDecision)
+							}
+						} else if got.LastDecision == nil || got.LastDecision.Verdict != tc.verdict || got.LastDecision.Transport != transport {
+							t.Fatalf("last decision=%+v, want %s", got.LastDecision, tc.verdict)
+						}
+					})
+				}
+			}
+		}
+	}
+}
+
+// Lockdown can start while the upstream answers. The refusal that replaces an
+// upstream error is this proxy's decision, with or without signed receipts.
+func TestListenerActivityAdaptiveDeliveryRefusal(t *testing.T) {
+	for _, transport := range []string{TransportForward, transportInterceptReceipt} {
+		for _, receipts := range []bool{false, true} {
+			for _, lockdown := range []bool{false, true} {
+				t.Run(fmt.Sprintf("%s/receipts=%t/lockdown=%t", transport, receipts, lockdown), func(t *testing.T) {
+					settings := adaptiveConfigBlockAll()
+					p, _, _, _ := newTestV3HTTPProxy(t, transport, false, nil, func(cfg *config.Config) {
+						cfg.SessionProfiling = settings.SessionProfiling
+						cfg.AdaptiveEnforcement = settings.AdaptiveEnforcement
+					})
+					if !receipts {
+						p.receiptEffects = proxyReceiptEffects{}
+					}
+					var a ListenerActivity
+					a.Start()
+					var headers http.Header
+					exercise := v3TransportExercise{ctx: a.WithContext(t.Context()), upstreamStatus: http.StatusForbidden, headers: &headers}
+					status, _ := exerciseV3Transport(t, p, transport, exercise, func() {
+						if lockdown {
+							escalateRec(p.sessionMgrPtr.Load().GetOrCreate(adaptiveSessionKeyHTTPTest), 1)
+						}
+					})
+					want, verdict, reason := DecisionCounts{Allowed: 1}, config.ActionAllow, ""
+					if lockdown {
+						want, verdict, reason = DecisionCounts{Blocked: 1}, config.ActionBlock, string(blockreason.EscalationLevel)
+					}
+					if status != http.StatusForbidden || headers.Get(blockreason.HeaderReason) != reason {
+						t.Fatalf("status=%d reason=%q, want %q", status, headers.Get(blockreason.HeaderReason), reason)
+					}
+					if got := a.Snapshot(); got.Requests != want || got.LastDecision == nil || got.LastDecision.Verdict != verdict {
+						t.Fatalf("counts=%+v last=%+v, want %+v", got.Requests, got.LastDecision, want)
+					}
+				})
+			}
+		}
 	}
 }

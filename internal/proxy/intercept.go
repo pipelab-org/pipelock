@@ -723,7 +723,7 @@ func newInterceptHandler(
 		ic.taintConfigCache = taintCache
 		ic.taintIngress = taintIngress
 		ic.receiptHeader = w.Header()
-		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", level: func() int { return interceptEscalationLevel(ic) }})
+		w = ic.Proxy.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: ic.Config, agent: ic.Agent, clientIP: ic.ClientIP, auth: ic.ActorAuth, host: func() string { return ic.TargetHost }, transport: "intercept", activity: ic.activity, level: func() int { return interceptEscalationLevel(ic) }})
 		if ic.Proxy != nil {
 			var admissionErr error
 			ic.receiptShard, admissionErr = ic.Proxy.reserveReceiptAdmission()
@@ -2722,6 +2722,7 @@ func newInterceptHandler(
 		w, finishReceiptDelivery := ic.Proxy.startReceiptDelivery(w, r, ic.Config, allowReceipt)
 		defer finishReceiptDelivery()
 		if delivery, ok := w.(*v3DeliveryWriter); ok {
+			delivery.activity = ic.activity
 			delivery.admissionID = ic.Proxy.v3AdmissionReceiptID(upstreamEffect, allowReceipt.ActionID)
 		}
 		defer resp.Body.Close() //nolint:errcheck // response body
@@ -3793,7 +3794,7 @@ func newInterceptHandler(
 		// Count intercepted request in stats so /stats reflects CONNECT traffic.
 		// Use agentAnonymous (bounded cardinality) since intercept handler
 		// doesn't resolve agent profiles - avoids Prometheus label explosion.
-		ic.activity.finish(config.ActionAllow)
+		// Delivery can still be refused, so emitOutcome settles ic.activity.
 		ic.Metrics.RecordAllowed(time.Since(reqStart), agentAnonymous)
 		if !requiredIntentEmitted && interceptEmitReceiptOrBlock(ic, w, actx, allowReceipt) {
 			return

@@ -5878,7 +5878,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	// Count the representation sent by the refusal projection, including
 	// partial writes, rather than the detector body it may discard.
 	delivery := &fetchDeliveryWriter{ResponseWriter: w}
-	w = p.withAdaptiveRefusal(delivery, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return refusalTargetHost(r) }, transport: TransportFetch})
+	w = p.withAdaptiveRefusal(delivery, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return refusalTargetHost(r) }, transport: TransportFetch, activity: activity})
 	// Carry the provenance grade on the request from the moment identity is
 	// resolved. Every audit context below derives from r.Context(), so setting
 	// it only at fetch time would report "unknown" for each event on the way.
@@ -7614,7 +7614,6 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	_ = resolved.Budget.RecordBytes(int64(len(body)))
 
 	duration := time.Since(start)
-	activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	// fetchAllowReceipt was built (and, under require_receipts, already
 	// emitted before egress) above. Emit it here only in the best-effort
@@ -7630,8 +7629,11 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	deliveredFrom.Shield = shieldSummary
 	w, finishReceiptDelivery := p.startReceiptDelivery(w, r, cfg, deliveredFrom)
 	defer finishReceiptDelivery()
-	if delivery, ok := w.(*v3DeliveryWriter); ok && fetchReceipt != nil {
-		delivery.admissionID = fetchReceipt.admissionID
+	if delivery, ok := w.(*v3DeliveryWriter); ok {
+		delivery.activity = activity
+		if fetchReceipt != nil {
+			delivery.admissionID = fetchReceipt.admissionID
+		}
 	}
 	writeErr := encodeJSON(memory.deliver(w, r, cfg), http.StatusOK, FetchResponse{
 		URL:           displayURL,
@@ -7643,6 +7645,8 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		Blocked:       false,
 		ShieldRewrite: shieldRewrite,
 	})
+	// Delivery can still be refused, so the allow is counted after it.
+	activity.finish(config.ActionAllow)
 	outcomeStatus = strconv.Itoa(resp.StatusCode)
 
 	outcomeReason = "complete"
