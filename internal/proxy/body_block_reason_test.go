@@ -154,8 +154,11 @@ func assertEntropyNamedNotWarnSecret(t *testing.T, resp *http.Response) {
 	if !strings.Contains(string(respBody), "high entropy") {
 		t.Fatalf("block reason must name the blocking entropy finding; body=%q", string(respBody))
 	}
-	if strings.Contains(string(respBody), testWarnMarkerPattern) {
+	if strings.Contains(string(respBody), "contains secret") || strings.Contains(string(respBody), "DLP: ") {
 		t.Fatalf("block reason must not blame the warn-level secret; body=%q", string(respBody))
+	}
+	if !strings.Contains(string(respBody), scanner.RefusalWarningNote+testWarnMarkerPattern) {
+		t.Fatalf("block reason must keep the warn-level match as warning only; body=%q", string(respBody))
 	}
 	if got := resp.Header.Get(blockreason.HeaderReason); got != string(blockreason.BodyEntropy) {
 		t.Fatalf("structured block reason = %q, want %s; layer=%q", got, blockreason.BodyEntropy, resp.Header.Get(blockreason.HeaderLayer))

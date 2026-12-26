@@ -2697,7 +2697,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 		reason = limitDetail
 	}
 	receiptPattern := reason
-	reason = result.withAudienceExplanation(reason)
+	reason = result.refusalText(reason, rp.upstream.Hostname(), cfg)
 	clientIP, _ := r.Context().Value(ctxKeyClientIP).(string)
 	requestID, _ := r.Context().Value(ctxKeyRequestID).(string)
 	actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: ""})

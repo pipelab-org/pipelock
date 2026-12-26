@@ -1752,7 +1752,7 @@ func newInterceptHandler(
 					reason = limitDetail
 				}
 				receiptPattern := reason
-				reason = result.withAudienceExplanation(reason)
+				reason = result.refusalText(reason, r.URL.Hostname(), ic.Config)
 
 				// DLP-only exemption: DLP pattern findings on adaptive-exempt
 				// destinations should not feed escalation scoring or get action
