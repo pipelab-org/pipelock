@@ -190,7 +190,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 	w.WriteHeader(resp.StatusCode)
 	flusher, _ := w.(http.Flusher)
 	if err := DispatchSSEScan(r.Context(), resp.Body, httpstream.Writer{Writer: w}, flusher, sc, sseOpts); err != nil {
-		*responseFindingKinds = session.MergeFindingKinds(*responseFindingKinds, sseTaintFindingKinds(err))
+		*responseFindingKinds = finishedSSEFindingKinds(*responseFindingKinds, err)
 		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, mcp.ErrReceiptRequired) {
 			d.activity.finish(config.ActionBlock)

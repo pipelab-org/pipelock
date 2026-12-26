@@ -40,6 +40,18 @@ func sseTaintFindingKinds(err error) []session.HostileFindingKind {
 	return nil
 }
 
+// finishedSSEFindingKinds adds how a stream ended to the kinds it recorded. A
+// scan that could not finish says nothing by itself: the unread event was not
+// delivered. But wording is only excused beside evidence that is not a secret
+// when the whole stream was read, so there the unread rest counts.
+func finishedSSEFindingKinds(recorded []session.HostileFindingKind, err error) []session.HostileFindingKind {
+	kinds := session.MergeFindingKinds(recorded, sseTaintFindingKinds(err))
+	if IsSSEStreamScanError(err) && slices.Contains(kinds, session.FindingWording) && slices.Contains(kinds, session.FindingDLPInformational) {
+		kinds = session.MergeFindingKinds(kinds, []session.HostileFindingKind{session.FindingInspectionIncomplete})
+	}
+	return kinds
+}
+
 // OnFinding itself establishes the old finding signal, even without a marker.
 func observedSSEFindingKinds(err error) []session.HostileFindingKind {
 	kinds := mcp.SSETaintFindingKinds(err)

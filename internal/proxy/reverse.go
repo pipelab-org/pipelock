@@ -3768,7 +3768,7 @@ responseScanning:
 			// findings were already recorded by OnFinding. This runs on every
 			// completion path (clean EOF, finding, scan error, cancel) in the
 			// streaming goroutine, after DispatchSSEScan and every OnFinding.
-			observeSSEFindings(session.MergeFindingKinds(sseResponseFindingKinds, sseTaintFindingKinds(err)))
+			observeSSEFindings(finishedSSEFindingKinds(sseResponseFindingKinds, err))
 			if err == nil {
 				return
 			}
