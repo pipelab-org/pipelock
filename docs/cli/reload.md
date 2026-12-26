@@ -66,6 +66,12 @@ and observation time. Older daemons can omit this section. The reload
 verdict and its exit status still describe the configuration transaction.
 A successful reload can leave an expected port closed.
 
+The command accepts responses up to 1 MiB (1,048,576 bytes). If a complete
+status report is larger, for example because the file declares thousands of
+profiles, the daemon omits the whole `runtime` section and still sends the
+reload result and `instance_id`. Text output then says `runtime observations
+unavailable from this daemon`.
+
 Compare `runtime.listeners` with [the addresses in the file](operator.md#check-the-listeners).
 `listen` records the configured address. `bound_address` records the address
 the OS assigned. A profile listener can have its own mode and enforcement

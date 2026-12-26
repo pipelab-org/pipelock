@@ -147,3 +147,72 @@ func TestReloadStatusExpectedInstance(t *testing.T) {
 		}
 	}
 }
+
+// Drive the operator command against the daemon's own handler, so the size
+// each side uses cannot drift apart unnoticed.
+func TestReloadStatusOversizedRuntime(t *testing.T) {
+	report := func(verdict string, padding int) proxy.ReloadOutcome {
+		out := validReloadTestOutcome()
+		out.Verdict = verdict
+		if verdict != proxy.ReloadAccepted {
+			out.Reason = "field requires attention"
+		}
+		out.Runtime = &proxy.RuntimeStatus{
+			ObservedAt: time.Unix(100, 0).UTC(), Mode: "balanced",
+			Listeners:           []proxy.ListenerStatus{{Listen: "127.0.0.1:8000", BoundAddress: "127.0.0.1:8000", State: "accepting"}},
+			UnavailableProfiles: []proxy.UnavailableProfile{{Profile: "reader", Reason: "x" + strings.Repeat("x", padding)}},
+		}
+		return out
+	}
+	raw, err := json.Marshal(report(proxy.ReloadAccepted, 0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	fits := maxClientResponseBytes - len(raw) - 1 // the encoder ends with a newline
+	const unavailable = "runtime observations unavailable"
+	for _, tc := range []struct {
+		name, verdict string
+		padding       int
+		args          []string
+		direct        bool // a responder that sends the report as is
+		want, wantErr string
+		runtime       bool
+	}{
+		{"exact fit", proxy.ReloadAccepted, fits, []string{"--json", "--expect-instance", "process"}, false, `"verdict": "accepted"`, "", true},
+		{"over", proxy.ReloadAccepted, fits + 1, []string{"--json", "--expect-instance", "process"}, false, `"verdict": "accepted"`, "", false},
+		{"over text", proxy.ReloadAccepted, fits + 1, nil, false, unavailable, "", false},
+		{"over other instance", proxy.ReloadAccepted, fits + 1, []string{"--json", "--expect-instance", "previous"}, false, "", "different instance ID", false},
+		{"over rejected", proxy.ReloadRejected, 2 * fits, []string{"--json"}, false, `"verdict": "rejected"`, "daemon config rejected", false},
+		{"over uncertain", proxy.ReloadUncertain, 2 * fits, nil, false, unavailable, "daemon config uncertain", false},
+		{"over unknown verdict", "new-server-verdict", 2 * fits, []string{"--json"}, false, "", "unknown daemon reload outcome", false},
+		{"unbounded responder fits", proxy.ReloadAccepted, 0, []string{"--json"}, true, `"verdict": "accepted"`, "", true},
+		{"unbounded responder over", proxy.ReloadAccepted, fits + 1, []string{"--json"}, true, "", "response exceeds", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			out := report(tc.verdict, tc.padding)
+			api := proxy.NewSessionAPIHandler(proxy.SessionAPIOptions{APIToken: testToken})
+			api.SetConfigControl(func() proxy.ReloadOutcome { return out }, nil)
+			handler := api.HandleConfigStatus
+			if tc.direct {
+				handler = func(w http.ResponseWriter, _ *http.Request) { _ = json.NewEncoder(w).Encode(out) }
+			}
+			srv := httptest.NewServer(http.HandlerFunc(handler))
+			t.Cleanup(srv.Close)
+			cmd := ReloadCmd()
+			var stdout bytes.Buffer
+			cmd.SetOut(&stdout)
+			cmd.SetErr(&bytes.Buffer{})
+			cmd.SetArgs(append([]string{"--status", "--api-url", srv.URL, "--api-token", testToken}, tc.args...))
+			err := cmd.Execute()
+			if tc.wantErr == "" && err != nil || tc.wantErr != "" && (err == nil || !strings.Contains(err.Error(), tc.wantErr)) {
+				t.Fatalf("error=%v, want %q", err, tc.wantErr)
+			}
+			if tc.want == "" && stdout.Len() != 0 || !strings.Contains(stdout.String(), tc.want) {
+				t.Errorf("%d bytes of output, want %q", stdout.Len(), tc.want)
+			}
+			if strings.Contains(stdout.String(), `"runtime"`) != tc.runtime {
+				t.Errorf("runtime section present=%t", !tc.runtime)
+			}
+		})
+	}
+}

@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"bytes"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -91,6 +92,11 @@ const (
 	ReloadCompensated     = "compensated"
 )
 
+// MaxAdminResponseBytes is the largest response body the operator client
+// accepts from the admin API. The daemon uses it to keep optional status
+// observations from making the reload verdict unreadable.
+const MaxAdminResponseBytes = 1 << 20
+
 // SetConfigControl binds daemon-owned operations before serving any listeners.
 // A proxy without a runtime controller keeps these endpoints unavailable.
 func (h *SessionAPIHandler) SetConfigControl(status, reload func() ReloadOutcome) {
@@ -135,5 +141,19 @@ func (h *SessionAPIHandler) handleConfigControl(w http.ResponseWriter, r *http.R
 	}
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
-	_ = json.NewEncoder(w).Encode(operation())
+	_, _ = w.Write(encodeReloadOutcome(operation()))
+}
+
+// encodeReloadOutcome drops the whole optional runtime section when the
+// complete report is larger than the operator client accepts. The transaction
+// is always sent in full, even if it exceeds that limit by itself.
+func encodeReloadOutcome(out ReloadOutcome) []byte {
+	var body bytes.Buffer
+	_ = json.NewEncoder(&body).Encode(out)
+	if body.Len() > MaxAdminResponseBytes && out.Runtime != nil {
+		out.Runtime = nil
+		body.Reset()
+		_ = json.NewEncoder(&body).Encode(out)
+	}
+	return body.Bytes()
 }
