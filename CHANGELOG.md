@@ -11,6 +11,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Preview builds.** Pipelock can publish opt-in [Preview builds](docs/guides/preview-builds.md) of `main` between releases, signed by their own key. They are test builds, labelled as Previews in the release title, file name, `pipelock version` and `pipelock update`. A Preview install updates to the next Preview or Stable release. Stable installs never download a Preview through `pipelock update`.
 
+### Changed
+
+- **`pipelock init` requires explicit approval for unfamiliar signing keys.** Outside the default config folder, init stops before writing if it finds a valid flight recorder signing key that it has no record of creating or accepting. If the key is yours, rerun with `--reuse-signing-key`. Later reruns can reuse the key automatically if init saved the approval in your user config directory. The check runs when init writes or replaces a config, so `--dry-run` and an existing config that init leaves in place don't report it.
+
 ### Fixed
 
 - **Signed egress evidence now records secrets sent under an exemption.** A finding let through by `suppress`, `request_body_scanning.disable_patterns`, a DLP pattern's `exempt_domains` or a `sigv4_credential_routes` entry was sent without a signed record, so a run could report no findings after the value had left. Each one is now recorded with the exemption that allowed it, on the fetch, forward, `CONNECT`, intercepted, WebSocket and reverse-proxy paths. AWS signatures in an `Authorization` header to AWS hosts are recorded too, including on the MCP HTTP listener. What gets blocked doesn't change, except that `flight_recorder.require_receipts` now also refuses an exempted finding when its record can't be saved.
