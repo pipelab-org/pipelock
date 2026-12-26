@@ -199,7 +199,7 @@ def run_chain_break_test(result: dict[str, Any], pub_hex: str) -> tuple[bool, in
         return False, -1, f"precondition failed: {exc}"
     completed = run_verify_receipt(broken_path, pub_hex)
     combined = (completed.stdout + completed.stderr).strip()
-    ok = completed.returncode != 0 and f"Broke at: seq {expected_seq}" in combined
+    ok = completed.returncode != 0 and f"entry seq {expected_seq}: chain break" in combined
     return ok, expected_seq, combined
 
 
