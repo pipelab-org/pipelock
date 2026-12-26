@@ -7,9 +7,11 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -352,6 +354,12 @@ func TestOTLPSink_Gzip(t *testing.T) {
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("timeout waiting for gzip request")
 	}
+	if err := sink.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if sink.gzipWriter != nil {
+		t.Error("closed sink retained gzip writer")
+	}
 }
 
 func TestOTLPSink_CustomHeaders(t *testing.T) {
@@ -658,7 +666,7 @@ func TestOTLPSink_BackoffOrDone_Cancelled(t *testing.T) {
 
 func TestGzipCompress(t *testing.T) {
 	data := []byte("hello world this is test data for compression")
-	compressed, err := gzipCompress(data)
+	compressed, err := new(OTLPSink).gzipCompress(data)
 	if err != nil {
 		t.Fatalf("gzipCompress: %v", err)
 	}
@@ -736,6 +744,91 @@ func TestIsRetryableStatus(t *testing.T) {
 	for _, tt := range tests {
 		if got := isRetryableStatus(tt.code); got != tt.want {
 			t.Errorf("isRetryableStatus(%d) = %v, want %v", tt.code, got, tt.want)
+		}
+	}
+}
+
+func TestOTLPSink_GzipRetryBodyOwnership(t *testing.T) {
+	withFastOTLPRetry(t)
+	sink := newManualOTLPSink()
+	sink.useGzip = true
+	var bodies []io.ReadCloser
+	sink.client.Transport = roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Header.Get("Content-Encoding") != "gzip" || r.Header.Get("Content-Type") != "application/x-protobuf" {
+			t.Errorf("unexpected headers: %v", r.Header)
+		}
+		// A transport may keep reading the body after RoundTrip returns.
+		bodies = append(bodies, r.Body)
+		status := http.StatusOK
+		if len(bodies) == 2 {
+			status = http.StatusServiceUnavailable
+		}
+		return &http.Response{StatusCode: status, Body: http.NoBody}, nil
+	})
+
+	var writer *gzip.Writer
+	var want [][]byte
+	for _, value := range []string{"first", strings.Repeat("large-record", 32768), "last"} {
+		event := Event{Type: testEventBlocked, Timestamp: time.Now(), Fields: map[string]any{"value": value}}
+		raw, err := marshalExportLogsRequest(sink.resource, sink.eventToLogRecord(event))
+		if err != nil {
+			t.Fatal(err)
+		}
+		want = append(want, raw)
+		sink.safeSend(event)
+		if sink.gzipWriter == nil || (writer != nil && sink.gzipWriter != writer) {
+			t.Fatal("successful sends must reuse the sink's gzip writer")
+		}
+		writer = sink.gzipWriter
+	}
+	if stats := sink.Stats(); stats.Delivered != 3 || stats.Failed != 0 || len(bodies) != 4 {
+		t.Fatalf("got %d requests, stats %+v", len(bodies), stats)
+	}
+	var previous []byte
+	for i, index := range []int{0, 1, 1, 2} {
+		body, err := io.ReadAll(bodies[i])
+		_ = bodies[i].Close()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if i == 2 && !bytes.Equal(body, previous) {
+			t.Error("retry changed compressed bytes")
+		}
+		previous = body
+		reader, err := gzip.NewReader(bytes.NewReader(body))
+		if err != nil {
+			t.Fatal(err)
+		}
+		got, err := io.ReadAll(reader)
+		_ = reader.Close()
+		if err != nil || !bytes.Equal(got, want[index]) {
+			t.Fatalf("request %d did not round-trip: %v", i, err)
+		}
+	}
+}
+
+func BenchmarkOTLPGzip(b *testing.B) {
+	for _, size := range []int{256, 4096, 65536} {
+		data := bytes.Repeat([]byte("sample-event-123"), size/16)
+		for _, cold := range []bool{true, false} {
+			b.Run(fmt.Sprintf("bytes=%d/cold=%t", size, cold), func(b *testing.B) {
+				b.ReportAllocs()
+				b.SetBytes(int64(len(data)))
+				var sink OTLPSink
+				if !cold {
+					if _, err := sink.gzipCompress(data); err != nil {
+						b.Fatal(err)
+					}
+				}
+				for b.Loop() {
+					if cold {
+						sink.gzipWriter = nil
+					}
+					if _, err := sink.gzipCompress(data); err != nil {
+						b.Fatal(err)
+					}
+				}
+			})
 		}
 	}
 }

@@ -560,12 +560,17 @@ func (p *compiledPattern) firstAcceptedPositionedSpan(text string, joined func(i
 		return start, end, found
 	}
 
-	if !p.wifOverlapRetry {
-		return p.firstAcceptedLocations(text, p.regexpWindows.screened(p.screen, p.re, p.re, text, text, view), joined)
+	if p.wifOverlapRetry {
+		return firstWIFCandidate(text, func(start, end int) bool {
+			return p.accepts(text, start, end) && (joined == nil || joined(start, end))
+		})
 	}
-	return firstWIFCandidate(text, func(start, end int) bool {
-		return p.accepts(text, start, end) && (joined == nil || joined(start, end))
-	})
+	if p.xprvOverlapRetry {
+		return firstXprvCandidate(text, func(start, end int) bool {
+			return p.accepts(text, start, end) && (joined == nil || joined(start, end))
+		})
+	}
+	return p.firstAcceptedLocations(text, p.regexpWindows.screened(p.screen, p.re, p.re, text, text, view), joined)
 }
 
 // firstAcceptedLocations applies original-view validation to candidate spans.
@@ -577,6 +582,55 @@ func (p *compiledPattern) firstAcceptedLocations(text string, locations [][]int,
 		}
 	}
 	return 0, 0, false
+}
+
+// firstXprvCandidate visits each canonical BIP-32/49/84/SLIP-132 extended
+// private key start once inside maximal Base58 runs. Every valid key for the
+// supported 4-byte version prefixes has fixed Base58 width xprvLen (111), so
+// exact-width enumeration catches valid keys even when glued to trailing text
+// or preceded by an invalid decoy prefix inside the same run.
+func firstXprvCandidate(text string, accept func(start, end int) bool) (int, int, bool) {
+	run := func(runStart, runEnd int) (int, int, bool) {
+		for start := runStart; runEnd-start >= xprvLen; start++ {
+			if isXprvPrefix(text[start:]) && accept(start, start+xprvLen) {
+				return start, start + xprvLen, true
+			}
+		}
+		return 0, 0, false
+	}
+	runStart := 0
+	for i := range len(text) {
+		if isBase58Byte(text[i]) {
+			continue
+		}
+		if start, end, ok := run(runStart, i); ok {
+			return start, end, true
+		}
+		runStart = i + 1
+	}
+	return run(runStart, len(text))
+}
+
+// VisitValidatedXprvSpans calls fn for every validated 111-character extended
+// private key span inside maximal Base58 runs so offline redactors can mask
+// overlapping valid keys that non-overlapping regex scans would miss.
+func VisitValidatedXprvSpans(text string, fn func(start, end int)) {
+	run := func(runStart, runEnd int) {
+		for start := runStart; runEnd-start >= xprvLen; start++ {
+			if isXprvPrefix(text[start:]) && validateXprv(text[start:start+xprvLen]) {
+				fn(start, start+xprvLen)
+			}
+		}
+	}
+	runStart := 0
+	for i := range len(text) {
+		if isBase58Byte(text[i]) {
+			continue
+		}
+		run(runStart, i)
+		runStart = i + 1
+	}
+	run(runStart, len(text))
 }
 
 // firstWIFCandidate visits each canonical WIF start once in one pass over
