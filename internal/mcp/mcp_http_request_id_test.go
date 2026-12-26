@@ -152,10 +152,14 @@ func TestHTTPListenerRefusalWithBlockedAuditDisabledOmitsLookupHandle(t *testing
 	policyCfg := buildPolicyConfig(config.ActionBlock, []config.ToolPolicyRule{{
 		Name: "deny-echo", ToolPattern: "^echo$", Action: config.ActionBlock,
 	}})
-	baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
+	baseURL, log := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
 		Scanner: testScannerForHTTP(t), PolicyCfg: policyCfg, AuditLogger: logger,
 	})
 	_, headers, _ := postWireContractRequest(t, baseURL, currentWireBody(1, "tools/call", `"name":"echo","arguments":{}`), currentWireHeaders("tools/call", "echo"))
+	drainMCPReceiptProducers(t)
+	if strings.Contains(log.String(), "request_id=") {
+		t.Error("operator explanation was emitted with blocked audit disabled")
+	}
 	if capture.calls.Load() != 0 {
 		t.Fatal("request reached upstream")
 	}
@@ -242,7 +246,7 @@ func TestHTTPListenerUniformRefusalOmitsRequestID(t *testing.T) {
 	cfg := adaptiveCfgEnabled()
 	blockAll := true
 	cfg.Levels.Elevated.BlockAll = &blockAll
-	baseURL, _ := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
+	baseURL, log := startListenerProxyWithOpts(t, upstream.URL, MCPProxyOpts{
 		Scanner: testScannerForHTTP(t), Store: &singleRecorderStore{rec: rec}, AdaptiveCfg: cfg,
 		InputCfg: newHTTPInputCfg(config.ActionBlock), AuditLogger: logger,
 	})
@@ -269,5 +273,9 @@ func TestHTTPListenerUniformRefusalOmitsRequestID(t *testing.T) {
 	// The refusal is still recorded; only the response stays uniform.
 	if !strings.Contains(events.String(), `"event":"blocked"`) {
 		t.Errorf("the uniform refusal left no audit record: %s", events.String())
+	}
+	drainMCPReceiptProducers(t)
+	if !strings.Contains(log.String(), "original=clean adaptive=clean->block baseline=none terminal=adaptive_enforcement") {
+		t.Errorf("missing clean comparison: %s", log)
 	}
 }
