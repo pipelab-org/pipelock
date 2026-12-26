@@ -113,6 +113,7 @@ pipelock conductor fleet report \
   --storage-dir /var/lib/pipelock/conductor \
   --org-id example-org \
   --fleet-id prod \
+  --trusted-audit-key 'id=audit-key-1,org=example-org,fleet=prod,instance=follower-1,file=/etc/pipelock/keys/follower-1.pub' \
   --from 2026-06-13T00:00:00Z \
   --to 2026-06-14T00:00:00Z \
   --signing-key /etc/pipelock/keys/fleet-report.key \
@@ -122,10 +123,40 @@ pipelock conductor fleet report \
 The mint command reads stored audit-batch envelopes and payloads locally. The
 remote `conductor audit query` API stays metadata-only.
 
-Pin the fleet-report public key. Pass the signer's 64-hex Ed25519 public key (or
-a file containing it) to `--key`; the verifier binds it to the report's signer
-key id and checks the Ed25519 signature, so the report's key id can be a human
-label like `fleet-report-key` rather than the public-key hex:
+Both report versions need the trusted audit keys for the selected batches.
+Repeat `--trusted-audit-key` for each signer. Use `file=` for a versioned
+`pipelock-ed25519-public-v1` file, such as the public file saved by
+`pipelock keygen`. Use `inline=` for the raw public hex from
+`pipelock signing key export-public`. Use independently trusted records
+to confirm which key belonged to each follower during the report window.
+A current enrollment alone cannot establish who held an earlier key.
+
+If the command reports `no enrolled audit key`, supply the missing audit keys.
+For `conductor signature verification failed`, check the pin for the
+`key_id` in the error. Its `id=` must match that value, its org, fleet and
+instance scope must cover the follower that sent the batch, and its public
+key must be that signer's key.
+
+Use distinct audit key IDs across followers and rotations. The command
+rejects duplicate IDs even with different instance scopes. If two keys
+share an ID, a window that needs both cannot be signed with those inputs.
+Preserve the original batches and pins. Do not widen a key's scope or
+rename a signer in historical evidence.
+
+Choose whole-second RFC3339 bounds for both report versions. The window
+includes arrivals at `--from` and excludes arrivals at `--to`. To cover a
+full minute, use the start of the next minute as the end. Time zone offsets
+and zero fractions such as `.000Z` are accepted. Nonzero fractions stop
+report creation because the signed bounds have whole-second precision.
+Earlier producers could query fractional bounds and omit the fractions
+when signing. Keep the original query alongside those reports. Verification
+of an archived report cannot recover the omitted fractions.
+
+Pin the report signer's Ed25519 public key with `--key`. Supply its 64 hex
+characters or a public key file. For a signer label such as
+`fleet-report-key`, pass exactly one trusted report key. With multiple
+keys the verifier can only look up a signer by public-key hex. For a report
+from before a rotation, use the trusted key for that period.
 
 ```bash
 pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
@@ -133,20 +164,25 @@ pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-repor
 
 ### Piping a report out of a distroless pod
 
-The Conductor ships as a distroless image with no shell, `cat`, or `tar`, so an
-operator cannot extract a minted file from the pod. Pass `--out -` to write the
-DSSE envelope to stdout (the human-readable summary then goes to stderr) and pipe
-it straight into the offline verifier:
+The distroless Conductor image has no shell, `cat` or `tar`. Pass `--out -`
+to write the DSSE envelope to stdout and the summary to stderr. Save stdout
+to a new file in a private directory. Verify the file after the export
+succeeds. Passing a pipe as `/dev/stdin` can fail during path resolution.
+The shell refuses to overwrite an existing file. A failed export can leave
+an empty or partial file. Use a new filename in both commands for a retry.
 
 ```bash
-kubectl exec deploy/conductor -- pipelock conductor fleet report \
+(
+  umask 077
+  set -C
+  kubectl exec deploy/conductor -- pipelock conductor fleet report \
   --storage-dir /var/lib/pipelock/conductor \
   --org-id example-org --fleet-id prod \
+  --trusted-audit-key 'id=audit-key-1,org=example-org,fleet=prod,instance=follower-1,file=/etc/pipelock/keys/follower-1.pub' \
   --from 2026-06-13T00:00:00Z --to 2026-06-14T00:00:00Z \
   --signing-key /etc/pipelock/keys/fleet-report.key \
   --out - > fleet-receipt.dsse.json
-
-pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
+) && pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
 ```
 
 Output when the signature and arithmetic verify:
@@ -167,7 +203,10 @@ FLEET RECEIPT VALID PREFIX, END UNPROVEN: fleet-receipt.dsse.json
 
 The command exits 3 here. Neither fleet report format binds a final endpoint or proves that no batch is missing from either end of the window, so a verified report is a valid prefix rather than a complete record. Add `--allow-prefix` to return exit 0 while keeping the `VALID PREFIX, END UNPROVEN` label; the flag does not prove report completeness. A report that fails its signature, structure, or arithmetic checks still exits 1. The mediated fraction covers only the observed actions in the included batches. A `Reported dropped actions` line appears when followers reported dropping actions, and that total must equal the sum of the source batches' signed dropped counts.
 
-Without `--key`, the verifier can check structure and self-consistency only. It
+Without `--key`, the verifier can check structure and self-consistency only,
+and only when the report's signer key ID is the public key in hex. A report
+signed with a label such as `fleet-report-key` needs `--key`. Without it, the
+command exits 1 even with `--allow-unpinned`. For a report with a hex key ID, it
 prints `FLEET RECEIPT UNPINNED` and exits non-zero unless `--allow-unpinned` is
 passed. That acknowledgement still leaves the end unproven and exits 3 unless
 `--allow-prefix` is also passed. Fleet reports do not accept `--expect-head`,
@@ -183,6 +222,98 @@ grouping; offline L1 does not replay those payloads or prove an honest restart.
 See [the v2 contract](../specs/fleet-receipt-v2.md) and
 [v2 verification](../specs/fleet-receipt-v2-verification.md) for the v2 wire
 format, and [Fleet Receipt Report v1](../specs/fleet-receipt-v1.md) for v1.
+
+### Comparing one recorder run with a fleet report
+
+After an outage, a follower can resume delivery while earlier records are
+still missing from a report. Enterprise operators can compare a stopped copy
+of one recorder run with an existing signed v2 report. Use the exact session
+ID from the recorder and public keys you trust independently for this fleet,
+follower and time period. Check enrollment and key history separately if a
+name was reused or a key changed.
+
+```bash
+pipelock conductor fleet compare \
+  --report fleet-receipt.dsse.json --report-key fleet-report.pub \
+  --recorder-dir ./offline-recorder --recorder-key follower-1.pub \
+  --org-id example-org --fleet-id prod --instance-id follower-1 \
+  --session proxy.run.0123456789abcdef0123456789abcdef
+```
+
+The command reads local files and prints JSON counts. It never opens the
+follower queue or the receiver database. Keep the original files unchanged.
+Include the entire run from sequence zero. The reader accepts up to 256
+directory entries across the copy, 10,000 entries in the selected session,
+1 MiB per record, 8 MiB across all files in the run and 8 MiB for the
+report. A valid run can exceed that limit even when each file fits.
+The command then gives no verdict. Keep the complete copy. Removing
+files can hide gaps.
+
+The comparison supports recorder entry version 2 and a single trusted
+recorder key. Use the existing verifiers for archived v1 reports and
+receipt v3 streams.
+
+For a session in a receipt group, copy the entire evidence directory,
+including the other members, signed manifests and native Agent Evidence
+Levels (AEL) files.
+The 8 MiB recorder limit then applies to the entire directory containing
+the group. The group must verify as `GROUP_VALID`. An incomplete group
+cannot establish the selected session's end. Keep the original evidence
+and use [group verification](#receipt-groups-with-multiple-chains) to inspect it.
+
+Each count in `recorded` splits into five groups.
+
+| Group | What the comparison established |
+|---|---|
+| `matched` | The report lists the same run, range, entry count, byte length, SHA-256 of the exact JSONL bytes and checkpoint hash. |
+| `local_only` | A local checkpoint range has no overlap in this report. Check the report window and retention before concluding anything about loss. |
+| `conflicting` | An overlapping batch disagrees with the local segment. A shorter range can end at the same checkpoint and still omit records. |
+| `uncheckpointed` | No signed checkpoint range includes these entries. They follow the last checkpoint, or a crash left them before the session resumed. |
+| `opening_outside_batch` | A signed session opening preceded its batch and the rest of that segment matches exactly. |
+
+The recorder writes the group opening and its checkpoint before the
+follower attaches its audit observer. They can appear under `local_only`
+even when every fetch receipt matches. Look for `group_openings` and
+`checkpoints` alongside the action and decision counts. The comparison
+returns nonzero for that difference. It does not count either entry as a
+missing request.
+
+Even with one chain, setting `flight_recorder.checkpoint_interval` to `1`
+puts the session opening in its own checkpoint range. Both entries can
+precede the observer. Look for one `session_actions` entry and one
+checkpoint under `local_only`. The comparison returns `differences` even
+when all fetch actions and decisions match.
+
+For recordings made with `receipt_chains` above `1`, check `local_only`
+and `conflicting` for gaps beyond the opening. On followers that shared
+one batch buffer across v2 sessions, interleaved entries could prevent
+the follower from sending some or all batches.
+`declared_drops` covers actions the follower reports losing before enqueue.
+It can stay at zero when no later batch arrives. A receiver refusal or
+exhausted retries after enqueue won't appear in that count, even if a
+later batch arrives. If you kept follower metrics, also check
+`pipelock_conductor_audit_deliveries_total{outcome="drop"}` for that period.
+
+Where the report includes a range for this run, `local_only_position`
+breaks down unmatched local records before, between and after its ranges.
+Check `fetch_actions` and `fetch_decisions` separately. Session controls
+also count as actions. A `report_only_batches` count means there was no
+corresponding checkpoint range in this copy. `declared_drops` counts dropped
+action receipts reported by the selected batches. These drops can overlap
+local counts or come from another chain on the same follower. Keep them
+separate when reconciling a run.
+
+Exit 0 means `matched_selection`. The local end verified, all selected
+batches matched, and the comparison found no uncheckpointed entries,
+declared drops, unknown or pruned history, or arrivals outside the signed
+window. Differences and partial results return nonzero with counts. Invalid
+inputs return nonzero without a verdict. The signed window describes receipt
+time. Older reports can omit fractional seconds from the original query.
+
+The result relies on the report signer for the batch identities and envelope
+digests. It cannot identify which delivery attempt was accepted, verify what
+a caller received, prove the end of a fleet report or establish continuity
+between runs. Repeat the comparison separately for each run.
 
 ## Verifying a receipt chain
 

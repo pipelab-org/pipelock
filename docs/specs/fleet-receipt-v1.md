@@ -66,7 +66,7 @@ Required fields:
 | `reportId` | Unique report identifier. |
 | `generatedAt` | RFC3339 UTC timestamp. |
 | `orgId` / `fleetId` | Fleet namespace. |
-| `reportWindow` | Inclusive source window selected by the producer. |
+| `reportWindow` | Receiver arrival window. The start is inclusive and the end is exclusive. |
 | `verificationLevel` | `L1` for this verifier profile. |
 | `conductor` | Conductor identity and optional version. |
 | `sourceBatches` | Ordered accepted audit-batch references. |
@@ -109,13 +109,16 @@ or omitted from unavailable audit batches is outside the claim.
 ## Verification
 
 Enterprise report creation reads accepted audit-batch evidence from the local
-Conductor audit store:
+Conductor audit store. Supply a trusted audit key for each signer. Select v1
+explicitly and choose whole-second RFC3339 bounds.
 
 ```bash
 pipelock conductor fleet report \
   --storage-dir /var/lib/pipelock/conductor \
-  --org-id pipelab \
-  --fleet-id dogfood \
+  --report-version 1 \
+  --org-id example-org \
+  --fleet-id prod \
+  --trusted-audit-key 'id=audit-key-1,org=example-org,fleet=prod,instance=follower-1,file=/etc/pipelock/keys/follower-1.pub' \
   --from 2026-06-13T00:00:00Z \
   --to 2026-06-14T00:00:00Z \
   --signing-key /etc/pipelock/keys/fleet-report.key \
@@ -128,5 +131,13 @@ Use the free Apache binary:
 pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
 ```
 
-Without `--key`, verification is structural-only and exits non-zero unless
-`--allow-unpinned` is passed.
+For a valid pinned report the verifier prints `VALID PREFIX, END UNPROVEN`
+and exits 3. A report cannot prove that every batch arrived. `--allow-prefix`
+accepts that limitation and changes the exit status to zero for a valid
+prefix. Signature, structure or arithmetic failures still exit 1.
+
+Without `--key`, the verifier checks structure and self-consistency only.
+This works only when the signer key ID is the public key in hex. A report
+signed with a label such as `fleet-report-key` needs `--key` and otherwise
+exits 1. For a report with a hex key ID, `--allow-unpinned` acknowledges the
+missing signer pin. The separate unproven-end check still applies.

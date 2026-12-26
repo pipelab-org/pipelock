@@ -17,7 +17,6 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/spf13/cobra"
 
@@ -63,12 +62,14 @@ This command reads the local SQLite audit store under --storage-dir. It does not
 use the remote audit query API and does not expose raw audit payloads over the
 network.
 
-Pass --out - to write the DSSE envelope to stdout instead of a file. The
-human-readable summary then goes to stderr, so the report can be piped straight
-into the offline verifier:
+Pass --out - to write the DSSE envelope to stdout and the summary to stderr.
+When exporting from a container, save stdout to a new private file. After
+the export succeeds, verify that file with a pinned report key.
 
-  pipelock conductor fleet report --out - ... | \
-    pipelock verify-receipt /dev/stdin --fleet-report --key fleet-report.pub`,
+  pipelock verify-receipt fleet-receipt.dsse.json --fleet-report --key fleet-report.pub
+
+A verified report exits 3 (valid prefix, end unproven). It covers only the
+included batches.`,
 		Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opts.licenseCRLFile = effectiveLicenseCRLFile(opts.licenseCRLFile)
@@ -88,15 +89,15 @@ into the offline verifier:
 	cmd.Flags().StringVar(&opts.storageDir, "storage-dir", "", "directory for Conductor policy bundles and audit store")
 	cmd.Flags().StringVar(&opts.orgID, "org-id", "", "org id to report (required)")
 	cmd.Flags().StringVar(&opts.fleetID, "fleet-id", "", "fleet id to report (required)")
-	cmd.Flags().StringVar(&opts.from, "from", "", "inclusive received-at window start, RFC3339 (required)")
-	cmd.Flags().StringVar(&opts.to, "to", "", "exclusive received-at window end, RFC3339 (required)")
+	cmd.Flags().StringVar(&opts.from, "from", "", "inclusive received-at window start, RFC3339 whole seconds (required)")
+	cmd.Flags().StringVar(&opts.to, "to", "", "exclusive received-at window end, RFC3339 whole seconds (required)")
 	cmd.Flags().StringVar(&opts.signingKey, "signing-key", "", "fleet-report-signing private key file (required)")
 	cmd.Flags().StringVar(&opts.signingKeyID, "signing-key-id", "", "override fleet report signing key id")
 	cmd.Flags().StringVar(&opts.out, "out", "", "output DSSE envelope path (required); use \"-\" to write the envelope to stdout for piping out of a distroless pod")
 	cmd.Flags().StringVar(&opts.conductorID, "conductor-id", opts.conductorID, "Conductor id to stamp into the report")
 	cmd.Flags().StringVar(&opts.conductorVersion, "conductor-version", "", "Conductor version to stamp into the report")
 	cmd.Flags().StringArrayVar(&opts.trustedAuditKeys, "trusted-audit-key", nil,
-		"optional trusted audit signing key as comma-separated kv pairs: 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE]'; repeatable")
+		"trusted audit signing key (required for each included follower and signer, repeatable) 'id=ID,(inline=HEX_OR_VERSIONED_PUBLIC_KEY|file=/path),org=ORG[,fleet=FLEET][,instance=INSTANCE]'")
 	cmd.Flags().IntVar(&opts.limit, "limit", 0, "fail closed if the window holds more than this many audit batches (0 uses the default cap); never silently truncates the report's evidence set")
 	cmd.Flags().StringVar(&opts.licenseCRLFile, "license-crl-file", "", "signed license revocation list file; falls back to PIPELOCK_LICENSE_CRL_FILE")
 	return cmd
@@ -119,13 +120,9 @@ func runFleetReport(cmd *cobra.Command, opts fleetReportOptions) error {
 			return err
 		}
 	}
-	start, err := time.Parse(time.RFC3339, opts.from)
+	start, end, err := fleetreport.ParseWindow(opts.from, opts.to)
 	if err != nil {
-		return fmt.Errorf("parse --from: %w", err)
-	}
-	end, err := time.Parse(time.RFC3339, opts.to)
-	if err != nil {
-		return fmt.Errorf("parse --to: %w", err)
+		return err
 	}
 	keyID, priv, err := loadFleetReportSigningKey(opts.signingKey)
 	if err != nil {
@@ -167,7 +164,7 @@ func runFleetReport(cmd *cobra.Command, opts fleetReportOptions) error {
 	// "--out -" writes the DSSE envelope to stdout so an operator can pipe the
 	// report out of a distroless pod (which has no shell/cat/tar to extract a
 	// file). The human-readable summary then goes to stderr to keep stdout a
-	// clean DSSE envelope for piping into the offline verifier.
+	// clean DSSE envelope to save for offline verification.
 	if opts.out == stdoutSentinel {
 		if err := writeFleetReportEnvelopeTo(cmd.OutOrStdout(), result.Envelope); err != nil {
 			return err
