@@ -17,6 +17,9 @@ import (
 // the checks that do run still pass.
 func TestInitConfigVerifyInstallReadsInactiveNotFailed(t *testing.T) {
 	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+	t.Setenv("AppData", filepath.Join(home, "AppData"))
 	configPath := filepath.Join(home, "pipelock.yaml")
 
 	initCmd := rootCmd()
