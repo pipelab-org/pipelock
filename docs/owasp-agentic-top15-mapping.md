@@ -24,7 +24,7 @@ This is separate from the [OWASP Top 10 for Agentic Applications](owasp-mapping.
 
 ---
 
-## Covered Threats (8 checked on submission)
+## Threats Checked On Submission (8)
 
 ### T1: Memory Poisoning
 

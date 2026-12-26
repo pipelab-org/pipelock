@@ -27,7 +27,7 @@ Fleet control-plane documentation ships in v2.7: see the
 
 ## Coverage Summary
 
-Coverage levels: **Full** = Pipelock feature directly implements the requirement with automated enforcement. **Partial** = feature contributes to the requirement but doesn't fully satisfy it alone. **Moderate** = multiple features partially address the requirement.
+Coverage levels: **Full** = Pipelock feature directly implements the requirement with automated enforcement. **Partial** = feature contributes to the requirement but doesn't fully satisfy it alone. **Moderate** = multiple features partially address the requirement. **Limited** = a feature touches the requirement but leaves most of it open.
 
 | Article | Topic | Coverage |
 |---------|-------|----------|

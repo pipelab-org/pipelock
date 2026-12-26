@@ -291,7 +291,7 @@ Strict limits requests to allowlisted destinations; data can still leave through
 | Secret exfiltration prevention | Destination limits and content checks; coverage varies | Partial (proxy mode) | Partial (domain-level) | Yes |
 | DLP + entropy analysis | Yes | No | No | Partial |
 | Prompt injection detection | Optional phrase matching | Yes | No | No |
-| MCP scanning (bidirectional + tool poisoning) | Yes | Yes | No | No |
+| MCP scanning (bidirectional + tool drift) | Yes | Yes | No | No |
 | WebSocket proxy (frame scanning) | Yes | No | No | No |
 | MCP HTTP transport (Streamable HTTP) | Yes | No | No | No |
 | Emergency kill switch (7 sources) | Yes | No | No | No |
@@ -436,7 +436,7 @@ The released 3.7.0 binary completed **1,000,000 requests with zero missing recei
 | **Audit Reports** | `pipelock report --input events.jsonl` generates HTML/JSON/bundle reports with risk rating, timeline, and evidence appendix. Ed25519 signing with `--sign`. ([Sample report](examples/sample-report.html)) |
 | **Diagnose** | `pipelock diagnose` runs 7 local checks to verify your config end to end with no network. |
 | **Enforcement Doctor** (v2.5) | `pipelock doctor` reports configured-vs-enforceable status for proxying, TLS interception, request-body scanning, Browser Shield, MCP wrapping, MCP binary integrity, tool provenance, file_sentry, Sentry, and deployment-boundary signals. |
-| **Request Body Scanning** (v2.5) | Request-body prompt-injection wording follows `request_body_scanning.action` (`block` refuses with `X-Pipelock-Block-Reason: prompt_injection`; `warn` logs and forwards), while immutable core DLP findings hard-block every destination except a provider credential sent to its compiled issuing audience on a permitted carrier, or a credential the redactor fully rewrote on a `request_body_scanning.trusted_hosts` host, across forward, reverse, TLS-intercept, and WebSocket transports, with block-reason headers for operator-visible diagnosis. |
+| **Request Body Scanning** (v2.5) | When wording checks are on, matches in request bodies follow `request_body_scanning.action` (`block` refuses with `X-Pipelock-Block-Reason: prompt_injection`; `warn` logs and forwards), while immutable core DLP findings hard-block every destination except a provider credential sent to its compiled issuing audience on a permitted carrier, or a credential the redactor fully rewrote on a `request_body_scanning.trusted_hosts` host, across forward, reverse, TLS-intercept, and WebSocket transports, with block-reason headers for operator-visible diagnosis. |
 | **Request Policy** (v2.6) | Allow-by-default deny/warn rails on outbound API operations: match route plus GraphQL operation predicates, recurse into JSON `$batch` envelopes, fail closed on unparseable or opaque bodies, and run before the contract gate. See the [request policy guide](docs/guides/request-policy.md). |
 | **TLS Interception** | Optional CONNECT tunnel MITM: decrypt, scan bodies/headers/responses, re-encrypt. `pipelock tls init` generates a CA, then `pipelock tls install-ca` prints platform trust-store install steps. |
 | **Block Hints** | Opt-in `explain_blocks: true` adds fix suggestions to blocked responses. |
