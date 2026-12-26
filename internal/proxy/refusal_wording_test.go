@@ -649,9 +649,22 @@ func TestRefusalWordingHelpers(t *testing.T) {
 }
 
 func TestWebSocketInspectionLimitReason(t *testing.T) {
-	got := refuse(t, "websocket", "[1e10001]", nil)
-	if !strings.Contains(got, scanner.RequestBodyInspectionLimitPrefix+scanner.UninspectableJSONNumberPattern) ||
-		strings.Contains(got, bodySecretPrefix) || !strings.Contains(got, audit.BlockClassInfrastructureError) {
-		t.Errorf("expected a limit-only WebSocket refusal, got %s", got)
+	for _, enabled := range []bool{true, false} {
+		got := refuseTuned(t, "websocket", "[1e10001]", nil, func(cfg *config.Config) {
+			cfg.RequestBodyScanning.Enabled = enabled
+		})
+		if !strings.Contains(got, scanner.RequestBodyInspectionLimitPrefix+scanner.UninspectableJSONNumberPattern) ||
+			strings.Contains(got, bodySecretPrefix) || strings.Contains(got, "T1048") || !strings.Contains(got, audit.BlockClassInfrastructureError) {
+			t.Errorf("expected a limit-only WebSocket refusal, got %s", got)
+		}
+	}
+}
+
+func TestWebSocketTextLimitKeepsFinding(t *testing.T) {
+	got := refuseTuned(t, "websocket", `["team-note-4821",1e10001]`, nil, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = false
+	})
+	if !strings.Contains(got, refusalNote) || !strings.Contains(got, "T1048") || strings.Contains(got, audit.BlockClassInfrastructureError) {
+		t.Errorf("expected the WebSocket finding alongside the limit, got %s", got)
 	}
 }

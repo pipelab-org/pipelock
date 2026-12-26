@@ -2630,6 +2630,16 @@ func isFragmentLabel(label string) bool {
 	return true
 }
 
+// wsTextBlockDetail keeps the original receipt pattern separate from the
+// audit reason when text scanning stops without a content finding.
+func wsTextBlockDetail(result BodyScanResult, pattern string) (string, string) {
+	class := bodyBlockDetail(result).Class
+	if class == audit.BlockClassInfrastructureError {
+		return scanner.RequestBodyInspectionLimitPrefix + strings.Join(dlpMatchNames(result.DLPMatches), ", "), class
+	}
+	return result.withAudienceExplanation(pattern), class
+}
+
 func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scanner.TextDLPMatch, addrFindings []addressprotect.Finding) (blocked bool) {
 	if len(dlpMatches) > 0 {
 		names := make([]string, len(dlpMatches))
@@ -2642,11 +2652,11 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 		numberOnly := scanner.OnlyInformational(dlpMatches)
 		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {
 			receiptPattern := fmt.Sprintf("DLP match: %s", strings.Join(names, ", "))
-			reason := diagnostic.withAudienceExplanation(receiptPattern)
+			reason, class := wsTextBlockDetail(diagnostic, receiptPattern)
 			r.recordFinding(session.SignalBlock, log, scanner.ScannerDLP, receiptPattern)
 			log.LogWSBlocked(audit.WSBlockedEvent{
 				Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: audit.ScannerDLP,
-				Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
+				Reason: reason, Class: class, ClientIP: r.clientIP, RequestID: r.requestID,
 				Agent: r.agent, AgentAuth: string(r.actorAuth),
 			})
 			r.proxy.metrics.RecordWSScanHit(audit.ScannerDLP)
@@ -2674,13 +2684,13 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 		}
 		if effectiveAction == config.ActionBlock {
 			receiptPattern := fmt.Sprintf("DLP match: %s (escalated)", strings.Join(names, ", "))
-			reason := diagnostic.withAudienceExplanation(receiptPattern)
+			reason, class := wsTextBlockDetail(diagnostic, receiptPattern)
 			r.recordFinding(decide.UpgradedWarningSignal(baseAction, session.SignalZeroPointEnforcement), log, scanner.ScannerDLP, receiptPattern)
 			sessionKey := sessionKeyFor(r.cfg, r.agent, r.clientIP, r.actorAuth)
 			recordAdaptiveUpgrade(log, r.proxy.metrics, adaptiveUpgrade{SessionKey: sessionKey, Level: session.EscalationLabel(r.escalationLevel()), FromAction: baseAction, ToAction: effectiveAction, Scanner: audit.ScannerDLP, ClientIP: r.clientIP, RequestID: r.requestID})
 			log.LogWSBlocked(audit.WSBlockedEvent{
 				Target: r.targetURL, Direction: audit.DirectionClientToServer, Scanner: audit.ScannerDLP,
-				Reason: reason, ClientIP: r.clientIP, RequestID: r.requestID,
+				Reason: reason, Class: class, ClientIP: r.clientIP, RequestID: r.requestID,
 				Agent: r.agent, AgentAuth: string(r.actorAuth),
 			})
 			r.proxy.metrics.RecordWSScanHit(audit.ScannerDLP)
