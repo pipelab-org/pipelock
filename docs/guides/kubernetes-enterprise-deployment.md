@@ -121,11 +121,11 @@ so the chart rejects `podMonitor.enabled: true` in this mode.
 - Enforcement: run [`pipelock verify-install`](../cli/verify-install.md) and
   [`pipelock doctor`](../cli/doctor.md) from an agent workload to prove
   scanning is wired and the topology is enforceable.
-- Evidence: verify the follower's recorder files **offline** with
-  [`pipelock verify-receipt`](receipt-verification.md) and pinned keys. It
-  can't read the sink's SQLite database, so keep the recorder files. The
-  [Conductor operator runbook](conductor-operator-runbook.md) walks signing a
-  batch and verifying it offline.
+- Keep the follower's recorder files. Verify them **offline** with
+  [`pipelock verify-receipt`](receipt-verification.md) and pinned keys.
+  This command can't read the sink's SQLite database. The
+  [Conductor operator runbook](conductor-operator-runbook.md) shows how to
+  sign a batch and check its signature separately.
 
 ## Binary-enforced vs deployment-provided
 

@@ -931,10 +931,10 @@ treat it as sensitive operator-controlled storage.
 
 ## Verify follower evidence offline
 
-Every follower emits Ed25519-signed, hash-chained evidence and ships it to the
-sink in signed batches. Keep the follower's original recorder files and a copy
-of its public key from a source you trust. `verify-receipt` reads those files
-offline. It can't read the sink's SQLite database:
+Use the follower's intact recorder directory and an independently trusted
+public key. The audit query returns metadata. The receiver database is not
+a recorder directory. For a signed summary of retained batches, see
+[fleet receipt reports](receipt-verification.md).
 
 ```bash
 # Verify a follower's receipt chain against the pinned recorder public key.
