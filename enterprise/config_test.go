@@ -1181,6 +1181,7 @@ func TestValidateMergedAgent_ValidAnomalyAction(t *testing.T) {
 func TestValidateMergedAgent_InvalidMCPToolPolicyAction(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = "invalid"
 	if err := ValidateMergedAgent("test", cfg); err == nil {
 		t.Fatal("expected error for invalid mcp_tool_policy.action")
@@ -1190,9 +1191,25 @@ func TestValidateMergedAgent_InvalidMCPToolPolicyAction(t *testing.T) {
 func TestValidateMergedAgent_ValidMCPToolPolicyAction(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = config.ActionBlock
 	if err := ValidateMergedAgent("test", cfg); err != nil {
 		t.Fatalf("expected valid: %v", err)
+	}
+}
+
+func TestValidateMergedAgent_DeferMCPToolPolicyAction(t *testing.T) {
+	cfg := testConfig()
+	cfg.Defer.Enabled = false
+	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
+	cfg.MCPToolPolicy.Action = config.ActionDefer
+	if err := ValidateMergedAgent("test", cfg); err == nil {
+		t.Fatal("expected error for mcp_tool_policy.action=defer when defer.enabled is false")
+	}
+	cfg.Defer.Enabled = true
+	if err := ValidateMergedAgent("test", cfg); err != nil {
+		t.Fatalf("expected valid when defer.enabled is true: %v", err)
 	}
 }
 
@@ -1555,6 +1572,7 @@ func TestDeepCopyConfig(t *testing.T) {
 func TestValidateMergedAgent_RedirectProfileEmptyExec(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = config.ActionRedirect
 	cfg.MCPToolPolicy.RedirectProfiles = map[string]config.RedirectProfile{
 		"my-handler": {Exec: []string{}},
@@ -1568,6 +1586,7 @@ func TestValidateMergedAgent_RedirectProfileEmptyExec(t *testing.T) {
 func TestValidateMergedAgent_RedirectProfileEmptyFirstArg(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = config.ActionRedirect
 	cfg.MCPToolPolicy.RedirectProfiles = map[string]config.RedirectProfile{
 		"my-handler": {Exec: []string{""}},
@@ -1583,7 +1602,7 @@ func TestValidateMergedAgent_RuleRedirectMissingProfile(t *testing.T) {
 	cfg.MCPToolPolicy.Enabled = true
 	cfg.MCPToolPolicy.Action = config.ActionBlock
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "test-rule", Action: config.ActionRedirect, RedirectProfile: ""},
+		{Name: "test-rule", ToolPattern: "^example$", Action: config.ActionRedirect, RedirectProfile: ""},
 	}
 	err := ValidateMergedAgent("test", cfg)
 	if err == nil {
@@ -1599,7 +1618,7 @@ func TestValidateMergedAgent_RuleRedirectUnknownProfile(t *testing.T) {
 		"known": {Exec: []string{"/bin/true"}},
 	}
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "test-rule", Action: config.ActionRedirect, RedirectProfile: "unknown"},
+		{Name: "test-rule", ToolPattern: "^example$", Action: config.ActionRedirect, RedirectProfile: "unknown"},
 	}
 	err := ValidateMergedAgent("test", cfg)
 	if err == nil {
@@ -1614,7 +1633,7 @@ func TestValidateMergedAgent_RuleInheritsDefaultAction(t *testing.T) {
 	cfg.MCPToolPolicy.Enabled = true
 	cfg.MCPToolPolicy.Action = config.ActionRedirect
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "test-rule", Action: "", RedirectProfile: ""},
+		{Name: "test-rule", ToolPattern: "^example$", Action: "", RedirectProfile: ""},
 	}
 	err := ValidateMergedAgent("test", cfg)
 	if err == nil {
@@ -1630,7 +1649,7 @@ func TestValidateMergedAgent_ValidRedirectConfig(t *testing.T) {
 		"my-handler": {Exec: []string{"/usr/bin/handler", "--flag"}},
 	}
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "test-rule", Action: config.ActionRedirect, RedirectProfile: "my-handler"},
+		{Name: "test-rule", ToolPattern: "^example$", Action: config.ActionRedirect, RedirectProfile: "my-handler"},
 	}
 	err := ValidateMergedAgent("test", cfg)
 	if err != nil {
@@ -1661,6 +1680,7 @@ func TestValidateMergedAgent_MCPToolPolicyDisabledSkipsValidation(t *testing.T) 
 func TestValidateMergedAgent_MCPToolPolicyActionRedirect(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = config.ActionRedirect
 	err := ValidateMergedAgent("test", cfg)
 	if err != nil {
@@ -1671,6 +1691,7 @@ func TestValidateMergedAgent_MCPToolPolicyActionRedirect(t *testing.T) {
 func TestValidateMergedAgent_MCPToolPolicyActionWarn(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = config.ActionWarn
 	err := ValidateMergedAgent("test", cfg)
 	if err != nil {
