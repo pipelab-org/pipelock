@@ -79,7 +79,13 @@ The convention's `action` enum is `allow | block | warn | ask`. Pipelock's inter
 
 Suppression here means the `agent.threat.detection.*` attribute set is not appended; the underlying Pipelock log record still emits with its native fields. When the convention grows the vocabulary, suppression cases will be promoted.
 
-MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes. Some HTTP request bodies, headers, reverse proxy paths, and WebSocket messages are refused because their scan stopped partway, for example at an unpacking limit. These are logged with `scanner=context`. With no finding, the record also has `block_class=infrastructure_error` and carries no MITRE technique or threat detection attributes. With a finding made before the scan stopped, the record keeps its threat detection attributes but has no MITRE technique. Not every unscanned body is covered. A body refused as `scanner=parser`, such as one that is too large, uses an unsupported content coding, is malformed or is nested too deeply, still carries a MITRE technique and threat detection attributes. Rate-limit, budget, DNS, and allowlist blocks keep their existing attributes. The native HTTP record includes `block_class` when the refusal carries a class.
+MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes.
+
+When an HTTP request body, header, reverse proxy path, or WebSocket message scan stops partway, check the native `blocked` or `ws_blocked` record. For `scanner=context`, a refusal with no finding in the result passed to audit carries `block_class=infrastructure_error` and omits threat detection attributes. If the result retains a finding, the record keeps those attributes. Neither case carries a MITRE technique.
+
+A filter for `scanner=context` alone misses some interrupted scans. If an intercepted request header scan finds a credential before it stops and blocks on that finding, the record carries `scanner=header_dlp` and MITRE technique `T1048`.
+
+A body refused as `scanner=parser`, such as one that is too large, uses an unsupported content coding, is malformed or is nested too deeply, still carries a MITRE technique and threat detection attributes. Rate-limit, budget, DNS, and allowlist blocks keep their existing attributes. The native HTTP record includes `block_class` when the refusal carries a class.
 
 `ask` is retained in the convention mapping for historical records and opt-in deferred approval channels (such as MCP `defer` with an external resolver) where a separate resolution event carries its own ActionID. Retired inline traffic `ask` settings terminate deterministically as `block`, so operators should not expect a subsequent human approval resolution event. The convention is intentionally silent on resolution chains.
 
