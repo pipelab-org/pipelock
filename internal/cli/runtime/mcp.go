@@ -658,10 +658,10 @@ func mcpScanCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan MCP responses from stdin for prompt injection and inbound credentials",
+		Short: "Scan MCP responses from stdin for inbound credentials and configured phrases",
 		Long: `Reads newline-delimited MCP JSON-RPC 2.0 responses from stdin and scans
-text content blocks for response prompt-injection patterns and generic inbound
-credential findings.
+text content blocks for generic inbound credentials and, when a wording rule is
+on, for prompt-injection phrases.
 
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
@@ -669,7 +669,9 @@ For bidirectional MCP protection, use pipelock mcp proxy: responses are scanned
 before forwarding, and requests are scanned for DLP leaks and injection in tool
 arguments.
 
-Exit code 0 only if every response was scanned and all were clean, 1 if any
+Exit code 0 only if every response was scanned by the checks that are on and all
+were clean (the wording check is off with prompt_injection_detection.enabled:
+false), 1 if any
 response security finding (prompt injection, generic inbound credential, or
 tool-definition poisoning/drift) is detected, and 2 if any line could not be
 fully inspected and was therefore not verified clean - including a tools/list
@@ -677,8 +679,8 @@ response scanned while mcp_tool_scanning is explicitly disabled by config; a
 verdict never reports clean:true over content it did not inspect. A finding
 outranks an inspection failure. A strict-mode rule-bundle integrity refusal
 also exits with code 1 before stdin is read and produces no response verdict.
-Scanning covers response injection, inbound
-DLP, and (auto-enabled by default, like the proxy) tool-definition scanning
+Scanning covers inbound DLP, phrases when a
+wording rule is on, and (auto-enabled by default, like the proxy) tool-definition scanning
 for tools/list responses. It does not include tool call policy or request-side
 input scanning, because scan only ever sees one side of the conversation: the
 response stream on stdin, never the paired request. Numeric JSON leaves are
@@ -1339,9 +1341,13 @@ Key-free evidence capture:
 			// named agents are configured.
 			dowWiring := buildMCPDoWWiring(cfg, dowAgentName)
 
-			useV3, err := receiptV3Selected(cfg)
-			if err != nil {
-				return err
+			useV3 := false
+			if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" {
+				var err error
+				useV3, err = receiptV3Selected(cfg)
+				if err != nil {
+					return err
+				}
 			}
 			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
 			defer heartbeatCancel()
@@ -1403,17 +1409,22 @@ Key-free evidence capture:
 					recPrivKey = k
 				}
 
-				if useV3 {
-					recCfg.Dir = filepath.Join(recCfg.Dir, receiptOperationalDirectory)
-				}
-
 				// The recorder owns this scanner generation as its receipt
 				// detector for its whole lifetime (see recorder.NewWithScanner).
-				rec, recErr := recorder.NewWithScanner(recCfg, sc, recPrivKey)
-				if recErr != nil {
-					return fmt.Errorf("creating flight recorder: %w", recErr)
+				var rec *recorder.Recorder
+				var recErr error
+				if strings.TrimSpace(recCfg.Dir) != "" {
+					rec, useV3, recErr = openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
+				} else {
+					rec, recErr = recorder.NewWithScanner(recCfg, sc, recPrivKey)
+					if recErr != nil {
+						recErr = fmt.Errorf("creating flight recorder: %w", recErr)
+					}
 				}
-				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultExpire)
+				if recErr != nil {
+					return recErr
+				}
+				runFlightRecorderExpiryOnce(rec, cmd.ErrOrStderr(), defaultStartupExpire)
 				defer func() { _ = rec.Close() }()
 				var runSession string
 				if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
@@ -1430,7 +1441,7 @@ Key-free evidence capture:
 				}
 				retentionCtx, retentionCancel := context.WithCancel(cmd.Context())
 				var retentionWG sync.WaitGroup
-				startFlightRecorderRetention(retentionCtx, &retentionWG, rec, cmd.ErrOrStderr(), defaultFlightRecorderRetentionInterval, defaultExpire)
+				startFlightRecorderRetention(retentionCtx, &retentionWG, rec, cmd.ErrOrStderr(), defaultFlightRecorderRetentionInterval, nil)
 				defer func() {
 					retentionCancel()
 					retentionWG.Wait()
@@ -1469,7 +1480,7 @@ Key-free evidence capture:
 					Session:             runSession,
 				}
 				cmd.PrintErrf("  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
-				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), cfg.FlightRecorder.Dir, cfg.FlightRecorder.RetentionDays)
+				printFlightRecorderEvidenceWarning(cmd.ErrOrStderr(), rec.Dir(), cfg.FlightRecorder.RetentionDays)
 				if useV3 {
 					surface := deferred.SurfaceMCPStdio
 					switch {
@@ -1559,7 +1570,7 @@ Key-free evidence capture:
 				}
 				if len(recPrivKey) != 0 {
 					mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
-					mgr, initErr := newMCPEgressEvidenceManager(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL, useV3)
+					mgr, initErr := newMCPEgressEvidenceManagerWithRecDir(cfg, recPrivKey, sc, mcpMetrics, mode, upstreamURL, useV3, rec.Dir())
 					if initErr != nil {
 						if cfg.FlightRecorder.RequireReceipts {
 							return fmt.Errorf("required MCP egress evidence: %w", initErr)

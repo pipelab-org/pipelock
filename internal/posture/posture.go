@@ -396,6 +396,11 @@ func RenderProofMarkdown(c *Capsule) string {
 		_, _ = fmt.Fprintf(&b, "- Passed: %d / %d\n", s.Passed, s.Total)
 		_, _ = fmt.Fprintf(&b, "- Failed: %d\n", s.Failed)
 		_, _ = fmt.Fprintf(&b, "- Known limitations: %d\n", s.KnownLimits)
+		// Derived here, because the signed evidence keeps its published fields.
+		s.NoteMissingWording()
+		if s.OptionalOff != "" {
+			_, _ = fmt.Fprintf(&b, "- %s\n", s.OptionalOff)
+		}
 	} else {
 		_, _ = fmt.Fprintf(&b, "- No scenarios executed.\n")
 	}

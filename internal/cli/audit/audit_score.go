@@ -225,14 +225,9 @@ const maxResponseScanningScore = 10
 func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCategory {
 	score := 0
 	if cfg.ResponseScanning.Enabled {
-		score += 4
-		if len(cfg.ResponseScanning.Patterns) >= 10 {
-			score += 3
-		} else if len(cfg.ResponseScanning.Patterns) > 0 {
-			score += 1
-		}
+		score += 7 // inspection on; the number of wording rules is not scored
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
-			score += 3 // blocking on injection (legacy ask fails closed as block)
+			score += 3 // findings are enforced (legacy ask fails closed as block)
 		} else {
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
@@ -240,14 +235,21 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
 			})
 		}
+		if cfg.PromptInjectionMode() == config.ActionAllow {
+			*findings = append(*findings, ScoreFinding{
+				Severity: scoreSevInfo,
+				Category: CategoryPhraseCheck,
+				Message:  "No wording rule is on, so ordinary web pages aren't checked for prompt-injection phrases. Other configured checks still run. This doesn't change the score.",
+			})
+		}
 	} else {
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevCritical,
 			Category: "Response Scanning",
-			Message:  "Response scanning is disabled — prompt injection in tool results won't be detected",
+			Message:  "Response scanning is disabled",
 		})
 	}
-	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: fmt.Sprintf("%d patterns, action=%s", len(cfg.ResponseScanning.Patterns), cfg.ResponseScanning.Action)}
+	return ScoreCategory{Name: "Response Scanning", Score: min(score, maxResponseScanningScore), MaxScore: maxResponseScanningScore, Detail: "action=" + cfg.ResponseScanning.Action}
 }
 
 // maxMCPToolScanningScore is the maximum points for tool scanning.
@@ -414,7 +416,7 @@ func scoreMCPSessionBinding(cfg *config.Config, findings *[]ScoreFinding) ScoreC
 		*findings = append(*findings, ScoreFinding{
 			Severity: scoreSevInfo,
 			Category: "MCP Session Binding",
-			Message:  "MCP session binding is disabled — tool inventory changes mid-session won't be detected",
+			Message:  "MCP session binding is disabled — calls to tools missing from the session's recorded list won't be flagged",
 		})
 	}
 	return ScoreCategory{Name: "MCP Session Binding", Score: min(score, maxMCPSessionBindingScore), MaxScore: maxMCPSessionBindingScore}

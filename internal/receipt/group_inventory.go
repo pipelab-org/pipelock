@@ -525,11 +525,29 @@ func indexAELClaimsForSession(dir, session, currentGroupID, predecessorGroupID s
 	return indexAELClaimsForSessionBatch(dir, session, currentGroupID, predecessorGroupID, trusted, addClaim, groupClaimScan{})
 }
 
-func walkLegacySessionHistory(dir, session string, excluded map[string]bool, visit func(recorder.Entry) error) error {
-	if len(excluded) == 0 {
-		return recorder.WalkSessionHistory(dir, session, visit)
+// Group manifests and their shards share a directory. A managed epoch
+// below that directory has its own inventory, checked by the root verifier.
+func resolveGroupLocation(dir string, excluded map[string]bool) (recorder.EvidenceLocation, error) {
+	var (
+		locations []recorder.EvidenceLocation
+		err       error
+	)
+	if len(excluded) != 0 {
+		locations, err = recorder.ResolveVerifyLocations(dir, "", recorder.MixedReceiptProfiles)
+	} else {
+		locations, err = recorder.ResolveVerifyLocations(dir, "")
 	}
-	location, err := recorder.ResolveEvidenceLocation(dir, "", recorder.MixedReceiptProfiles)
+	if err != nil {
+		return recorder.EvidenceLocation{}, err
+	}
+	if len(locations) > 1 && locations[0].ID != "" {
+		return recorder.EvidenceLocation{}, fmt.Errorf("no local receipt group shards in %q", dir)
+	}
+	return locations[0], nil
+}
+
+func walkLegacySessionHistory(dir, session string, excluded map[string]bool, visit func(recorder.Entry) error) error {
+	location, err := resolveGroupLocation(dir, excluded)
 	if err != nil {
 		return fmt.Errorf("resolve evidence location: %w", err)
 	}

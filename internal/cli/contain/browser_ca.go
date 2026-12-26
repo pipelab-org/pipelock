@@ -14,6 +14,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/user"
 	"path/filepath"
 	"strings"
 )
@@ -228,8 +229,10 @@ func inspectBrowserCA(ctx context.Context, run runCommand, family, db, wantFinge
 	}, nil
 }
 
-// browserCAMarkerPath keeps the ownership marker in the ROOT-OWNED managed
-// directory, never inside the agent's own NSS database. The marker decides
+// browserCAMarkerPath keeps the ownership marker in the managed directory,
+// never inside the agent's own NSS database. A later install gives that
+// directory to the proxy account, but the proxy service sees /etc read-only
+// (ProtectSystem=strict), so only root writes here. The marker decides
 // whether uninstall may remove trust material, so a marker the contained agent
 // can create is a marker the agent can use to steer a privileged removal: it
 // could forge one for a database Pipelock never touched, or for operator-owned
@@ -260,6 +263,29 @@ func markerOwnedBy(env *installEnv, db, fingerprint string) (bool, error) {
 		return false, fmt.Errorf("browser CA ownership marker does not describe %s with the current Pipelock CA; refusing to change trust state", db)
 	}
 	return true, nil
+}
+
+// recordedBrowserCA returns the database and certificate the ownership marker
+// names, or "" when there is no marker. Removal and undo act on that database:
+// the one Chromium would pick can change when another appears.
+func recordedBrowserCA(env *installEnv) (db, fingerprint string, err error) {
+	data, err := env.readFile(browserCAMarkerPath(env))
+	if errors.Is(err, os.ErrNotExist) {
+		return "", "", nil
+	}
+	if err != nil {
+		return "", "", fmt.Errorf("read browser CA ownership marker: %w", err)
+	}
+	home := agentHomeDir(env)
+	lines := strings.Split(string(data), "\n")
+	if len(lines) == 4 && lines[2] != "" && bytes.Equal(data, browserCAMarkerBody(lines[1], lines[2])) {
+		for _, known := range []string{nssDBRelLegacy(), nssDBRelXDG()} {
+			if lines[1] == filepath.Join(home, known) {
+				return lines[1], lines[2], nil
+			}
+		}
+	}
+	return "", "", errors.New("browser CA ownership marker does not describe a database of the contained agent; refusing to change trust state")
 }
 
 func writeBrowserCAMarker(env *installEnv, db, fingerprint string) error {
@@ -324,6 +350,13 @@ func establishAgentBrowserCATrust(ctx context.Context, env *installEnv) (bool, e
 		return false, err
 	}
 	db := agentNSSDatabaseDir(agentHomeDir(env), env.stat)
+	recordedDB, _, err := recordedBrowserCA(env)
+	if err != nil {
+		return false, err
+	}
+	if recordedDB != "" && recordedDB != db {
+		return false, fmt.Errorf("browser trust is already managed in %s but Chromium now selects %s; run pipelock contain rollback --keep-users before reinstalling", recordedDB, db)
+	}
 	if err := ensureAgentConfigDir(env, db, uid, gid); err != nil {
 		return false, err
 	}
@@ -336,7 +369,11 @@ func establishAgentBrowserCATrust(ctx context.Context, env *installEnv) (bool, e
 		}
 		if state.present {
 			if !state.exact {
-				return false, fmt.Errorf("NSS nickname %q in %s belongs to a different certificate; refusing to overwrite operator-managed trust", browserCANSSNickname, db)
+				// Undo can only put back the trust install itself sets.
+				if state.trust != browserCATrustArgs {
+					return false, fmt.Errorf("the previous Pipelock CA in %s has trust %q, not the %q install gave it; refusing to overwrite operator-managed trust", db, state.trust, browserCATrustArgs)
+				}
+				return replaceManagedBrowserCA(ctx, env, db, caPath, fingerprint)
 			}
 			if !state.serverTrust {
 				return false, fmt.Errorf("pipelock CA is present in %s with SSL trust %q, not C; refusing to overwrite operator-managed trust", db, state.trust)
@@ -344,33 +381,15 @@ func establishAgentBrowserCATrust(ctx context.Context, env *installEnv) (bool, e
 			_, err = markerOwnedBy(env, db, fingerprint)
 			return false, err
 		}
-		foreign, err := foreignNicknameForCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
-		if err != nil {
+		if err := refuseForeignNicknameForCA(ctx, env, db, fingerprint); err != nil {
 			return false, err
-		}
-		if foreign != "" {
-			return false, fmt.Errorf(
-				"the Pipelock CA is already trusted in %s under nickname %q, which this install did not create; "+
-					"NSS will not add the same certificate a second time, so containment cannot manage its own trust entry. "+
-					"Remove the existing entry and rerun install: certutil -D -d sql:%s -n %q",
-				db, foreign, db, foreign)
 		}
 	} else if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-N", "--empty-password"); err != nil {
 		return true, fmt.Errorf("initialize NSS database %s: %w", db, err)
 	}
 
-	if err := writeBrowserCAMarker(env, db, fingerprint); err != nil {
+	if err := addManagedBrowserCA(ctx, env, db, caPath, fingerprint); err != nil {
 		return true, err
-	}
-	if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-A", "-t", browserCATrustArgs, "-n", browserCANSSNickname, "-i", caPath); err != nil {
-		return true, fmt.Errorf("add Pipelock CA to NSS database %s: %w", db, err)
-	}
-	state, err := inspectBrowserCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
-	if err != nil {
-		return true, err
-	}
-	if !state.present || !state.exact || !state.serverTrust {
-		return true, fmt.Errorf("certutil did not list the Pipelock CA with SSL CA trust C in %s (control: certutil -L -d sql:%s)", db, db)
 	}
 	if createdDB {
 		if err := ownNSSFiles(env, db, uid, gid); err != nil {
@@ -380,26 +399,171 @@ func establishAgentBrowserCATrust(ctx context.Context, env *installEnv) (bool, e
 	return true, nil
 }
 
+func refuseForeignNicknameForCA(ctx context.Context, env *installEnv, db, fingerprint string) error {
+	foreign, err := foreignNicknameForCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
+	if err != nil {
+		return err
+	}
+	if foreign != "" {
+		return fmt.Errorf(
+			"the Pipelock CA is already trusted in %s under nickname %q, which this install did not create; "+
+				"NSS will not add the same certificate a second time, so containment cannot manage its own trust entry. "+
+				"Remove the existing entry and rerun install: certutil -D -d sql:%s -n %q",
+			db, foreign, db, foreign)
+	}
+	return nil
+}
+
+// addManagedBrowserCA records ownership, adds the certificate under the managed
+// nickname, and confirms NSS lists exactly that certificate as a trusted CA.
+func addManagedBrowserCA(ctx context.Context, env *installEnv, db, caPath, fingerprint string) error {
+	if err := writeBrowserCAMarker(env, db, fingerprint); err != nil {
+		return err
+	}
+	if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-A", "-t", browserCATrustArgs, "-n", browserCANSSNickname, "-i", caPath); err != nil {
+		return fmt.Errorf("add Pipelock CA to NSS database %s: %w", db, err)
+	}
+	state, err := inspectBrowserCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
+	if err != nil {
+		return err
+	}
+	if !state.present || !state.exact || !state.serverTrust {
+		return fmt.Errorf("certutil did not list the Pipelock CA with SSL CA trust C in %s (control: certutil -L -d sql:%s)", db, db)
+	}
+	return nil
+}
+
+// replaceManagedBrowserCA swaps the certificate under the managed nickname when
+// the Pipelock CA changed, for example because the operator turned on HTTPS
+// inspection with their own CA. It acts only when the ownership marker names
+// this database and the exact certificate now in it. Anything else under the
+// nickname is not Pipelock's to remove.
+func replaceManagedBrowserCA(ctx context.Context, env *installEnv, db, caPath, fingerprint string) (bool, error) {
+	current, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-L", "-n", browserCANSSNickname, "-a")
+	if err != nil {
+		return false, err
+	}
+	currentFingerprint, err := firstCertFingerprint([]byte(current))
+	if err != nil {
+		return false, fmt.Errorf("parse NSS certificate %q: %w", browserCANSSNickname, err)
+	}
+	if owned, err := markerOwnedBy(env, db, currentFingerprint); err != nil || !owned {
+		return false, errors.Join(fmt.Errorf("NSS nickname %q in %s belongs to a different certificate; refusing to overwrite operator-managed trust", browserCANSSNickname, db), err)
+	}
+	if err := refuseForeignNicknameForCA(ctx, env, db, fingerprint); err != nil {
+		return false, err
+	}
+	env.previousBrowserCA = []byte(current)
+	env.browserCAReplaced = false
+	if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-D", "-n", browserCANSSNickname); err != nil {
+		return true, fmt.Errorf("remove the previous Pipelock CA from %s: %w", db, err)
+	}
+	if err := addManagedBrowserCA(ctx, env, db, caPath, fingerprint); err != nil {
+		return true, err
+	}
+	env.browserCAReplaced = true
+	return true, nil
+}
+
+// undoBrowserCATrust removes what this attempt added and, when it replaced an
+// earlier Pipelock CA, puts that one back so the previous install still works.
+func undoBrowserCATrust(ctx context.Context, env *installEnv) error {
+	previous := env.previousBrowserCA
+	if previous == nil {
+		return removeManagedBrowserCA(ctx, env)
+	}
+	if env.pendingServiceRestarted {
+		if !env.browserCAReplaced {
+			return errors.New("browser CA replacement did not complete after pending proxy restart; rerun install to restore browser CA trust")
+		}
+		// This retry restarted the proxy for a CA or config already written by
+		// an earlier interrupted attempt, so undo leaves the proxy on the new
+		// CA. Keep the updated NSS entry aligned with the running proxy.
+		env.previousBrowserCA = nil
+		env.browserCAReplaced = false
+		return nil
+	}
+	db, recordedFingerprint, err := recordedBrowserCA(env)
+	if err != nil {
+		return err
+	}
+	if db == "" {
+		return errors.New("restore previous Pipelock CA: the browser CA ownership marker is gone")
+	}
+	if err := ensureSafeDirectory(env, db); err != nil {
+		return err
+	}
+	if err := ensureAgentConfigLeaf(env, filepath.Join(db, nssDatabaseFile)); err != nil {
+		return err
+	}
+	fingerprint, err := firstCertFingerprint(previous)
+	if err != nil {
+		return fmt.Errorf("parse previous Pipelock CA: %w", err)
+	}
+	state, err := inspectBrowserCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
+	if err != nil {
+		return err
+	}
+	if state.present && state.trust != browserCATrustArgs {
+		return fmt.Errorf("the CA in %s has trust %q, which install did not set; refusing to replace operator-managed trust", db, state.trust)
+	}
+	path := browserCAMarkerPath(env) + ".previous.pem"
+	if err := env.writeFile(path, previous, 0o600); err != nil {
+		return fmt.Errorf("stage previous Pipelock CA: %w", err)
+	}
+	var restoreErr error
+	if state.present && !state.exact {
+		// Keep the ownership record until the replacement takes over so a
+		// failed undo can still identify its database on retry.
+		restoreErr = removeManagedBrowserCAEntry(ctx, env, db, recordedFingerprint)
+	}
+	if restoreErr == nil {
+		restoreErr = addManagedBrowserCA(ctx, env, db, path, fingerprint)
+	}
+	if err := env.removeFile(path); err != nil && !errors.Is(err, os.ErrNotExist) {
+		restoreErr = errors.Join(restoreErr, err)
+	}
+	if restoreErr != nil {
+		return fmt.Errorf("restore previous Pipelock CA: %w", restoreErr)
+	}
+	env.previousBrowserCA = nil
+	env.browserCAReplaced = false
+	return nil
+}
+
 func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
-	db := agentNSSDatabaseDir(agentHomeDir(env), env.stat)
-	if !nssDatabaseExists(env.stat, db) {
-		return removeBrowserCAMarker(env)
+	// Ask the record, not the exported CA: an install that stopped partway
+	// through a CA change has already exported the next one.
+	db, fingerprint, err := recordedBrowserCA(env)
+	if err != nil || db == "" {
+		return err
 	}
-	caPEM, err := env.readFile(filepath.Clean(env.caExportPath))
-	if err != nil {
-		return fmt.Errorf("read Pipelock CA before removing browser trust: %w", err)
+	if err := ensureSafeDirectory(env, db); err != nil {
+		return err
 	}
-	fingerprint, err := firstCertFingerprint(caPEM)
-	if err != nil {
-		return fmt.Errorf("parse Pipelock CA before removing browser trust: %w", err)
-	}
-	owned, err := markerOwnedBy(env, db, fingerprint)
-	if err != nil || !owned {
+	if err := ensureAgentConfigLeaf(env, filepath.Join(db, nssDatabaseFile)); err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			account, lookupErr := env.lookupUser(env.agentUserName)
+			switch {
+			case lookupErr == nil && filepath.Clean(account.HomeDir) != agentHomeDir(env):
+				return fmt.Errorf("managed NSS database %s is missing and the agent home moved to %s; inspect the moved database before clearing the browser CA ownership record", db, account.HomeDir)
+			case lookupErr != nil && !errors.As(lookupErr, new(user.UnknownUserError)):
+				return fmt.Errorf("check agent home before clearing the browser CA ownership record: %w", lookupErr)
+			}
+			return removeBrowserCAMarker(env)
+		}
 		return err
 	}
 	if err := resolveCertutil(env.lookPath); err != nil {
 		return missingCertutilError(env.platformFamily)
 	}
+	if err := removeManagedBrowserCAEntry(ctx, env, db, fingerprint); err != nil {
+		return err
+	}
+	return removeBrowserCAMarker(env)
+}
+
+func removeManagedBrowserCAEntry(ctx context.Context, env *installEnv, db, fingerprint string) error {
 	state, err := inspectBrowserCA(ctx, env.runCmd, env.platformFamily, db, fingerprint)
 	if err != nil {
 		return err
@@ -407,12 +571,15 @@ func removeManagedBrowserCA(ctx context.Context, env *installEnv) error {
 	if state.present && !state.exact {
 		return fmt.Errorf("NSS nickname %q in %s no longer contains the Pipelock CA; refusing to remove operator-managed trust", browserCANSSNickname, db)
 	}
+	if state.present && state.trust != browserCATrustArgs {
+		return fmt.Errorf("the CA in %s has trust %q, which install did not set; refusing to remove operator-managed trust", db, state.trust)
+	}
 	if state.present {
 		if _, err := runBrowserCertutil(ctx, env.runCmd, env.platformFamily, "-d", "sql:"+db, "-D", "-n", browserCANSSNickname); err != nil {
 			return fmt.Errorf("remove Pipelock CA from %s: %w", db, err)
 		}
 	}
-	return removeBrowserCAMarker(env)
+	return nil
 }
 
 func stepEstablishBrowserCATrust() step {
@@ -420,7 +587,7 @@ func stepEstablishBrowserCATrust() step {
 		name:  "establish-agent-browser-ca-trust",
 		desc:  "establish contained-agent NSS database trust for the Pipelock CA",
 		apply: establishAgentBrowserCATrust,
-		undo:  removeManagedBrowserCA,
+		undo:  undoBrowserCATrust,
 	}
 }
 
@@ -473,6 +640,12 @@ func actionRemoveBrowserCATrust() step {
 	return step{
 		name: "remove-agent-browser-ca-trust",
 		desc: "remove Pipelock-managed CA trust from the contained agent NSS database",
-		undo: removeManagedBrowserCA,
+		undo: func(ctx context.Context, env *installEnv) error {
+			err := removeManagedBrowserCA(ctx, env)
+			if err != nil {
+				env.preserveContainmentRecords = true
+			}
+			return err
+		},
 	}
 }
