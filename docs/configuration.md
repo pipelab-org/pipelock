@@ -1640,7 +1640,7 @@ response_scanning:
 |-------|---------|-------------|
 | `enabled` | `true` | Run per-event plus rolling cross-event DLP + injection scanning on non-A2A SSE responses. When `false`, SSE responses still stream with per-read flushing — they are NOT silently downgraded to the buffered path. |
 | `action` | `block` | `block` terminates the stream on detection. `warn` logs an anomaly and continues forwarding events. |
-| `max_event_bytes` | `65536` | Per-event data-payload ceiling. Measures only the bytes inside the SSE `data:` field(s) — `event:`, `id:`, and `retry:` metadata are not counted. Events exceeding this are treated as findings and fail closed. Set higher only for providers with genuinely large single events. Independently, the SSE reader bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling to prevent unbounded buffering, so values above 10 MB do not take effect. |
+| `max_event_bytes` | `65536` | Per-event data-payload ceiling. Measures only the bytes inside the SSE `data:` field(s) — `event:`, `id:`, and `retry:` metadata are not counted. With `block`, an oversized event ends the stream; with `warn`, Pipelock drops that event and continues. Invalid UTF-8 events are also dropped. Neither rejected event reaches the client or by itself raises hostile session taint. Set higher only for providers with genuinely large single events. Independently, the SSE reader bounds any single event's cumulative `data:` payload at the 10 MB transport ceiling to prevent unbounded buffering, so values above 10 MB do not take effect. |
 
 **Behavior:**
 - Each event's canonical SSE text (`data:` plus `event:`, `id:`, and `retry:` metadata) is fed through the same DLP + injection patterns used for buffered response scanning.
@@ -1772,9 +1772,9 @@ if the server behaves differently from the definition it supplied.
 For an HTTP reverse listener, drift hashes belong to its one configured
 upstream, not to a client token. Every `tools/list` response, including one
 from a standard MCP client that does not send Pipelock's token, is compared to
-that upstream baseline. Session binding stays token-scoped: an upstream drift
-baseline never makes a tool known to a client that did not establish its own
-token-bound inventory.
+that upstream baseline. Session binding uses the names recorded for the
+authenticated principal or the applicable legacy client state. An upstream
+drift hash alone does not make a name known to session binding.
 
 Drift blocks on what a change introduces, not on the fact that it changed. A
 definition that changes after you approved it is treated as suspicious, which
@@ -1843,8 +1843,7 @@ On the HTTP reverse listener, use the signed listener drift reset described
 below (`listener_drift_reset_file`). On stdio, sandboxed, WebSocket, and
 stdio-to-HTTP proxies the baseline is per process; restart the proxy to
 re-baseline. The first valid `tools/list` inventory can span pages.
-Each page is scanned for content and changed definitions. Accepted pages
-reach the client immediately and add their names to session binding.
+Each page is scanned for content and changed definitions. A client can receive a page before the initial inventory closes. See [MCP Session Binding](#mcp-session-binding) for when a page adds names to the session's list.
 
 The first readable inventory page starts a fixed 120-second window.
 A string `nextCursor`, including `""`, signals more pages. An absent,
@@ -1869,13 +1868,15 @@ An operator reset clears the baseline and its deadline.
 `new_tool_admission` controls which names join the drift baseline. With
 tool scanning and drift detection enabled, `action: block` refuses the
 listing and blocks calls to the withheld name, even with session binding
-disabled. With `action: warn`, Pipelock forwards the listing and places no
-call hold. The name stays outside the drift baseline, so each later listing
-reports it again. If session binding is enabled, the forwarded listing still
-adds the name to the session inventory.
+disabled. With `action: warn`, tool scanning lets the listing proceed to
+response scanning and places no call hold. The name stays outside the drift
+baseline, so each later listing reports it again.
 
-To block calls to names that have never appeared in a listing, also enable
-`mcp_session_binding` and set `unknown_tool_action: block`.
+Withholding a name from the drift baseline can still leave it known to session binding. If Pipelock records the name from a delivered `tools/list`, session binding treats it as known even when tool scanning withheld it from drift detection or warned about its definition. To stop calls to a withheld name, use `action: block` (with `detect_drift: true`) or an `mcp_tool_policy` blocking rule.
+
+Separately, to refuse direct calls to names absent from the session's recorded
+tool list once a list is established, enable `mcp_session_binding` and set
+`unknown_tool_action: block`:
 
 ```yaml
 mcp_tool_scanning:
@@ -1885,9 +1886,10 @@ mcp_session_binding:
   unknown_tool_action: block
 ```
 
-After the first valid `tools/list` establishes the session inventory,
-session binding blocks calls to names outside that inventory. See
-[MCP Session Binding](#mcp-session-binding).
+Once a `tools/list` establishes the session's name list, session binding
+refuses calls to names outside that list when `enforce: true`. Before a list
+is recorded, or when a request has no retained client state,
+`no_baseline_action` governs named calls. See [MCP Session Binding](#mcp-session-binding).
 
 The default (`admit`, including the omitted/unset value) preserves the
 behavior every existing deployment already had: a new tool is still
@@ -1948,8 +1950,8 @@ pipelock signing reset mint \
 
 The next listener request consumes a valid delegation, resets only that
 listener's upstream definition hashes, and requires a clean `tools/list` to
-establish the replacement inventory. It does not disable drift detection or
-change any token-bound session-binding baseline. An accepted reset increments
+establish the replacement inventory. Drift detection stays enabled, and each
+client state retains its session-binding names. An accepted reset increments
 the drift epoch, so a `tools/list` response that was already in flight under
 the old epoch is rejected. The audit line records the issuer, target, epoch,
 expiry, nonce, and result; the next delegation uses that epoch plus one.
@@ -2429,7 +2431,9 @@ Resolution sources include `approval`, `operator`, `authority`, `timeout`, `canc
 
 ## MCP Session Binding
 
-Pins tool inventory on the first `tools/list` response. Subsequent tool calls are validated against this baseline. Unknown tools trigger the configured action.
+For MCP `tools/call` requests, session binding checks tool names only. For clients with retained state, Pipelock records names from allowed `tools/list` replies, including replies forwarded with warnings, and adds names from later lists. When response scanning forwards a rewritten `tools/list` under its `strip` action, Pipelock leaves the session's recorded names as they were. An empty upstream list by itself establishes no name list. On current-protocol HTTP, Pipelock excludes names removed by header contract filtering. If filtering removes every definition, it can establish a list with zero names. The HTTP reverse listener records names for buffered legacy JSON responses just before writing the reply. Use [drift detection](#mcp-tool-scanning) to check for changes to tool definitions.
+
+Session binding also covers A2A method calls sent through the MCP proxy or listener. It checks them against an A2A method list kept apart from the tool list, and an MCP `tools/list` response doesn't populate it. Pipelock doesn't currently record an A2A method list from any source, so every A2A method call is handled by `no_baseline_action`. JSON-RPC batch requests are rejected whatever the session binding settings are.
 
 ```yaml pipelock-fragment
 # pipelock-fragment-id: mcp-session-binding
@@ -2443,9 +2447,13 @@ mcp_session_binding:
 | Field | Default | Description |
 |-------|---------|-------------|
 | `enabled` | `false` | Enable session binding |
-| `unknown_tool_action` | `"warn"` | Action on tools not in baseline |
-| `no_baseline_action` | `"warn"` | Action if no baseline exists |
+| `unknown_tool_action` | `"warn"` | Action on a `tools/call` missing `params.name` or naming a tool absent from the session's recorded tool list (`warn` or `block`) |
+| `no_baseline_action` | `"warn"` | Action on a named `tools/call` before the session records a tool list or from a request with no retained client state (such as an anonymous HTTP reverse-listener request without a retained session partition), and on every A2A method call (`warn` or `block`) |
 | `listener_require_state_token` | `false` | When `true`, the HTTP reverse listener refuses stateful requests that present neither an authenticated principal nor a Pipelock-issued session token. Omitted, YAML null, and `false` keep the v3.3 compatibility path. |
+
+In enforcement mode, `no_baseline_action: block` refuses every named `tools/call` from callers with no retained client state (such as anonymous or tokenless HTTP reverse-listener requests without a retained session partition), even after a valid `tools/list`. It also refuses every A2A method call, so leave it at `warn` if A2A calls go through the MCP proxy or listener. On the HTTP reverse listener, use authenticated principals when per-client binding must persist across requests. Legacy clients can also keep state through `Mcp-Session-Id` (the default) or, with `listener_require_state_token: true`, through the session token Pipelock returns on `initialize`.
+
+With `enforce: false`, Pipelock treats `block` from `unknown_tool_action` or `no_baseline_action` as `warn`. [Adaptive enforcement](#adaptive-enforcement) can upgrade warnings after a session escalates.
 
 Tool baseline caps at 10,000 tools per session to prevent memory exhaustion.
 
@@ -4581,7 +4589,7 @@ MCP history requires an active taint recorder. `pipelock run` uses a shared HTTP
 
 For subprocess stdio, content origin is **undeclared**. Responses default to `internal_generated`; that label doesn't establish that the content was generated locally or is trustworthy. `taint.external_mcp_servers` opts named servers in: their responses are classified as external content. A name matches only the operator-supplied `pipelock mcp proxy --server-name` label of a subprocess launch, never the name a server reports about itself. Unlisted stdio servers stay undeclared. The list is read when the stdio proxy starts. HTTP/SSE and WS upstreams, including the listener, declare external content by default, so the list changes nothing for them. `taint.trusted_mcp_servers` affects future source classification for the resolved server and keeps existing hostile history.
 
-A finding based on wording alone is a taint warning. It preserves the response's source classification, even when the same warning appears repeatedly. Under `balanced`, DLP, URL and entropy findings in a response are warnings too. They're recorded as evidence, but they don't make the session hostile, because they describe what the content carried rather than a tampered tool or an incomplete scan. Wording together with any of them in the same response still raises hostile taint, since instructions next to a URL or secret are the shape of a steered send. Wording in one response and a DLP, URL or entropy finding in a different response stay separate warnings. A DLP check that hit an inspection limit counts as incomplete inspection, not as a DLP warning. The profile applies when a finding is recorded: reloading from `balanced` to `strict` doesn't turn earlier warnings into hostile taint, and reloading to `balanced` doesn't clear a session that's already hostile. Tool drift, tool provenance, confusable tool-name collisions, agent-card findings, incomplete inspection, streaming framing errors and findings without a recorded cause still raise hostile taint, including when they accompany a content finding. Under `strict`, DLP, URL and entropy findings raise hostile taint as well. Response delivery follows the configured scanner action. When a wording-only response is delivered, later actions use the session's existing taint and the applicable request-side checks, including MCP tool policy.
+A finding based on wording alone is a taint warning. It preserves the response's source classification, even when the same warning appears repeatedly. Under `balanced`, DLP, URL and entropy findings in a response are warnings too. They're recorded as evidence, but they don't make the session hostile, because they describe what the content carried rather than a tampered tool or an incomplete scan. Wording together with any of them in the same response still raises hostile taint, since instructions next to a URL or secret are the shape of a steered send. Wording in one response and a DLP, URL or entropy finding in a different response stay separate warnings. A DLP check that hit an inspection limit counts as incomplete inspection, not as a DLP warning. The profile applies when a finding is recorded: reloading from `balanced` to `strict` doesn't turn earlier warnings into hostile taint, and reloading to `balanced` doesn't clear a session that's already hostile. Tool drift, tool provenance, confusable tool-name collisions, agent-card findings, incomplete inspection and findings without a recorded cause still raise hostile taint, including when they accompany a content finding. An SSE event rejected for exceeding its size limit or containing invalid UTF-8 is dropped before delivery and does not by itself raise hostile taint. Under `strict`, DLP, URL and entropy findings raise hostile taint as well. Response delivery follows the configured scanner action. When a wording-only response is delivered, later actions use the session's existing taint and the applicable request-side checks, including MCP tool policy.
 
 ```yaml
 taint:

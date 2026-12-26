@@ -227,7 +227,11 @@ func runExpire(cmd *cobra.Command, opts expireOptions, retentionChanged bool) er
 		if err != nil {
 			return fmt.Errorf("expire evidence files: %w", err)
 		}
-		removed = n
+		epochRemoved, epErr := recorder.ExpireOldFilesAcrossTree(dir, retentionDays, dir)
+		if epErr != nil {
+			return fmt.Errorf("expire epoch evidence files: %w", epErr)
+		}
+		removed = n + epochRemoved
 		return nil
 	}
 	if statInfo, statErr := os.Stat(filepath.Clean(dir)); statErr == nil && statInfo.IsDir() {

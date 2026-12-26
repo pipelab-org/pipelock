@@ -10,17 +10,17 @@ reads an existing profile. No third-party bundle is checked in.
 - `pipelock sandbox --strict` uses the existing user/network namespace, Unix
   proxy bridge, Landlock, seccomp and descendant cleanup. It does not require
   root, nftables or systemd. See [sandbox launch posture](guides/sandbox.md).
-- Managed `pipelock contain` is a different deployment: dedicated identities,
-  systemd namespace/doorway units, nftables, proxy/CA environment and managed
-  Xauthority. See [contain CLI](contain-cli.md). This harness does not provision,
-  change or substitute for that host boundary.
+- `pipelock contain` is a different deployment: dedicated identities, systemd
+  namespace/doorway units, nftables, proxy/CA environment and a managed display.
+  See [contain CLI](contain-cli.md). The [contained browser check](#contained-browser-check)
+  installs it for real on a disposable machine. The other modes never touch it.
 - Exact `dns.host_overrides` plus `trusted_domains` is the documented synthetic
   fixture route. The strict proxy allowlist contains only the fixture hostname.
   The raw loopback address and a second forbidden hostname remain blocked.
 - The repository viewer is a Unix-socket RFB relay, with peer identity checks,
-  view/input separation, a viewer cap and a renewable control lease. noVNC
-  assets and the `agent-browser` daemon are not shipped here. CDP tests below
-  cannot establish their behavior or the managed viewer's behavior.
+  view/input separation, a viewer cap and a renewable control lease. The contained
+  browser check exercises it with a small built-in VNC client. noVNC assets and the
+  `agent-browser` daemon are not shipped or tested here.
 - `scripts/ci_process_supervisor.py` owns/reaps runner child processes. Both
   stdout and stderr are continuously drained with bounded retained tails.
   TERM/INT to the runner requests orderly teardown at safe checkpoints;
@@ -40,11 +40,10 @@ kernel prerequisites below does not remove these conflicts. Native Node thread
 compatibility does not establish Chromium compatibility. Do not disable either
 sandbox or relax namespace policy to make this diagnostic pass.
 
-The existing managed `contain run` path uses a dedicated nonroot identity and
-managed network namespace. The separate managed adapter below targets only an
-explicitly prepared synthetic-only VM. Its temporary fixture/configuration must
-not be redirected to an existing production proxy. The default strict run remains
-a failure diagnostic, not a supported browser acceptance command.
+`pipelock contain run` uses a dedicated nonroot identity and a managed network
+namespace, so Chromium runs there with its own sandbox on. The
+[contained browser check](#contained-browser-check) tests that path. The default
+strict run remains a failure diagnostic, not a supported browser acceptance command.
 
 ## Prerequisites and fresh setup
 
@@ -101,7 +100,8 @@ assertions must still complete on the acceptance host.
 
 When strict launch is unavailable, an operator may explicitly run the separate
 proxy diagnostic below. This is **not Pipelock kernel containment**, even when
-Chromium itself starts successfully. It does not satisfy managed containment acceptance.
+Chromium itself starts successfully. The [contained browser check](#contained-browser-check)
+tests containment.
 
 ```bash
 python3 scripts/e2e/browser_repro/run.py --mode proxy-only \
@@ -118,171 +118,59 @@ health. An occupied port fails the run; randomness is not proof of availability
 or ownership. Missing, mismatched, ambiguous or truncated startup evidence also
 fails; an existing daemon's healthy endpoint cannot substitute for it.
 
-## Managed-contained browser adapter
+Keep `TMPDIR` short. Chromium puts a Unix socket under it and exits with `Socket
+path too long` otherwise; the message is in `browser.json`.
 
-The privileged adapter must be launched from a separately verified, root-owned
-harness copy whose files and parent directories cannot be changed by nonroot
-users. Use a trusted Python interpreter and import environment, outside all
-agent-writable scratch. Establish this prerequisite before invoking Python;
-do not run the root adapter directly from an agent/operator-writable checkout.
-The manifest's source hashes detect source drift after Python starts. They do
-not authenticate the entry point, imported helpers or interpreter already
-executing with root privileges. The runner does not install a trusted copy or
-change source ownership for you.
+## Contained browser check
 
-`scripts/e2e/browser_repro/managed.py` reuses the same generated application and
-CDP scenarios through the existing `contain run` launch. It does not wrap
-Chromium in the incompatible standalone strict sandbox, and leaves Chromium's
-own sandbox enabled. The managed topology supplies its existing dedicated
-nonroot user, network namespace, proxy doorway, nftables rules, private temporary
-directories and mandatory launch preflight. This is a distinct containment mode,
-not a claim that the two sandbox implementations are identical.
+`scripts/e2e/browser_repro/contained.py` answers one question on a real machine:
+can an agent use an ordinary browser inside `pipelock contain`, and can its
+operator see and control that browser, without weakening containment? It takes
+about a minute, and needs root because it performs a real installation.
 
-### Prepare artifacts, then authorize a disposable host
-
-Prepare against the exact built candidate and explicitly selected **native**
-Linux executables. The example executable paths depend on the distribution;
-launchers and shell wrappers are rejected rather than copied as runtimes.
+Run it only on a fresh disposable VM or hosted CI runner. It checks common Pipelock paths and account names before it starts, then rolls back its installation when it finishes.
 
 ```bash
-python3 scripts/e2e/browser_repro/managed.py prepare \
-  --pipelock ./pipelock --node /usr/bin/node \
-  --chromium /usr/lib/chromium/chromium \
-  --output /tmp/browser-repro-managed-setup
+make build
+sudo install -m 0755 pipelock /opt/pipelock-under-test
+sudo python3 scripts/e2e/browser_repro/contained.py --disposable-machine \
+  --pipelock /opt/pipelock-under-test --node "$(node -p process.execPath)" \
+  --chromium /opt/google/chrome/chrome --output /var/tmp/contained-browser
 ```
 
-Preparation only writes a synthetic JSON configuration and manifest. It creates
-no users, services, signing keys, grants, firewall rules or persistent access.
-The manifest pins the candidate, runtime files and harness sources and names one
-new workspace under `/srv/pipelock-browser-repro/`. It is not an installation or
-a successful runtime test.
+It needs the [contain installation prerequisites](contain-cli.md), TigerVNC's
+Xvnc, `openssl`, Node 22+ and Chrome or Chromium. The contained account must be
+able to run all three programs, so keep them out of a private home directory. On
+Ubuntu 23.10 and later, a browser outside the packaged path also needs an AppArmor
+profile that allows user namespaces, or it exits with `No usable sandbox!` whether
+or not Pipelock is installed. The Google Chrome package ships one. See the
+[Chromium instructions](https://chromium.googlesource.com/chromium/src/+/main/docs/security/apparmor-userns-restrictions.md).
+Never answer that error with `--no-sandbox`.
 
-A local operator must separately authorize and prepare a **fresh, disposable,
-synthetic-only Linux VM**, using the existing [contain installation
-instructions](contain-cli.md). Never reuse a production installation or
-an account/profile carrying real credentials. The fixed managed service/socket
-names do not support a parallel isolated test instance on a shared host.
-Prerequisites for the adapter are:
+The runner requires each of these observations.
 
-- systemd 254+, `systemctl`, `busctl`, `journalctl`, cgroup v2 and the complete existing contain
-  installation prerequisites, with the normal network/user/proxy checks passing
-- The exact candidate installed at `/usr/local/bin/pipelock`, pinned by the
-  ordinary installer, and running as `pipelock.service`
-- The exact generated JSON policy installed at `/etc/pipelock/pipelock.yaml`;
-  no extra destinations, overrides or detection exceptions. The proxy must have
-  loaded those bytes, witnessed by its retained JSON startup record in the local
-  system journal. The record must identify the current boot, service, MainPID and
-  systemd InvocationID and contain the exact loaded config digest. Missing,
-  truncated, ambiguous or mismatched journal evidence is refused
-- The installed config, tool registry, workspace inventory and integrity pin,
-  including all parent directories, must be root-owned and not group- or
-  world-writable. Ordinary root-owned `0644` policy files are accepted
-- The operator-authorized synthetic signing key at the generated configuration's
-  path. Existing contain setup owns key provisioning; this adapter never creates,
-  reads or transmits private key material
-- Root-owned native Node/Chromium binaries under root-controlled, nonwritable
-  runtime directories, with no setuid/setgid bits or file capabilities; an
-  agent/operator-writable version-manager installation
-  is not suitable for the privileged managed identity probe
-- One explicit `browser-repro-node` registration targeting the manifest's native
-  Node binary, using the existing `contain add-tool --target` mechanism. Duplicate
-  or PATH-fallback entries are refused
-- Exactly one nonlegacy `pipelock-agent` read-write workspace grant: the empty
-  directory named in the manifest. Use the existing `contain grant-workspace`
-  mechanism after reviewing that scope. Extra/ambiguous grants are refused
-- A root-owned, owner-only copy of the prepared manifest under a root-controlled
-  directory, and a new root-private evidence output outside the agent workspace
-- No existing process running as `pipelock-agent`. The adapter is exclusive to
-  this disposable diagnostic VM, not a concurrent agent session
-- A quiescent installation: after installing the generated policy and starting
-  the proxy, the trusted operator must keep the config and service policy
-  unchanged through diagnostic completion. Do not run concurrent edits, reloads,
-  service changes or other policy-management jobs
+| Check | What has to happen |
+|---|---|
+| `installed_first` | Keys and a CA generated in the operator's home, then the documented `contain install` with HTTPS inspection, a display and a viewer. Every `contain verify` probe passes, with none skipped or off |
+| `installed_again` | The same with a new CA, replacing the first one. Every probe still passes, and install restarted the proxy to load the new CA |
+| `browser` | Chromium with its own sandbox and a visible window loads pages, takes input, signs in to a generated form, downloads a file, restarts with its profile, and recovers from failed requests. It gets no proxy flag: the launch environment alone routes it. A direct connection to the fixture fails, and a synthetic secret, another host and a raw address are refused |
+| `browser_https` | The same browser uses the installed Pipelock CA for inspected HTTPS over HTTP/2. Declared resources load. Altered, secret-bearing or undeclared requests are refused |
+| `operator_view_only` | `pipelock contain view` shows the page. The fixture records no click or key from the view-only connection during the observation window |
+| `operator_control` | With `--control`, both reach the page, and a second controller is refused |
+| `agent_reads_operator_input` | The agent starts a form field, the operator adds a random word to it through `contain view --control`, and the agent reads both back from the same page. Only the viewer client is given the word |
+| `operator_reconnect` | Control works again after a disconnect |
+| `viewer_refuses_other_users` | Root, another account and the contained agent can't attach |
+| `containment_after` | Every probe still passes after all of that |
+| `evidence` | The audit log records the canary refusal, browser results match the fixture and proxy evidence, and the sealed receipt chain verifies offline against the public key saved at setup |
+| `removed` | `contain rollback --keep-data=false` succeeds and the checked installation paths and accounts are gone |
 
-The adapter does not automate these host changes. A manifest acknowledgment is
-an operator declaration of fresh-host provenance, not independent proof that a
-machine never held secrets. Exact config, registry, workspace and runtime checks
-reject mismatches before the browser launch. A refused setup must be corrected
-through the authorized installation procedure, never by skipping preflight.
-Startup evidence proves which config bytes that process loaded; fresh file,
-service and process checks bracket each observation and the diagnostic. This is
-not continuous runtime attestation. Observed reload records are refused, but
-their absence does not prove no reload occurred: journal delivery can lag or
-drop records. The trusted operator's quiescent-host prerequisite remains
-necessary. These source-level checks do not replace acceptance on the capable VM.
-The unchanged contain preflight includes an operator HTTPS reachability control
-to `example.com` and a denied TEST-NET-1 direct-egress control; browser traffic
-itself only targets the owned generated fixture.
+The fixture counts the input events and requests that reach it. The browser driver reads the field from the page, and the runner compares it with the text it sent through the viewer. `summary.json` holds the result next to each command's output, screenshots, receipts and the browser reports. `--keep` leaves containment installed for debugging.
 
-### Run and interpret the managed diagnostic
+The [Browser acceptance](../.github/workflows/browser-acceptance.yaml) workflow
+runs this check, and the proxy-only runs above, on a new hosted machine.
 
-Once the operator has approved and verified that setup, run on that VM:
-
-```bash
-sudo python3 scripts/e2e/browser_repro/managed.py run \
-  --pipelock /usr/local/bin/pipelock \
-  --manifest /var/lib/pipelock-browser-repro/manifest.json \
-  --output /var/lib/pipelock-browser-repro/run-001 \
-  --acknowledge-disposable-synthetic-host
-```
-
-The manifest/config/runtime hashes must match. Each invocation creates a new
-synthetic profile and results directory in the sole granted scratch workspace;
-only those newly created files are made accessible to the contained identity.
-Root evidence remains outside that workspace. The runtime checks the actual
-native Node identity, nonzero UID/GID, exact installed proxy route, different
-network namespace and inability to contact the parent's witnessed endpoint
-directly. Fixture counts corroborate all mediated/blocked controls and the
-original login `303`, authenticated data, restart and cookie-clearing recovery.
-
-Managed launch requests the optional `contain run --lifecycle-output` report.
-That report binds a random transient-unit identity, systemd InvocationID, launch
-arguments, binary/config/policy and signed posture capsule. Success additionally
-requires terminal service state and an empty/absent admitted cgroup. A successful
-`systemd-run` client or reaped local child alone cannot establish this. The
-existing process supervisor still owns the local client; its managed-only
-20-second graceful cancellation budget accommodates bounded service cleanup.
-No unknown or unrelated unit is stopped. Missing identity, changed invocation,
-incomplete cleanup or any failed browser scenario leaves the run failed.
-
-The producer marks failed or cancelled commands `incomplete` even when their
-owned service and cgroup have been cleaned up. The adapter records independently
-bound cleanup as `lifecycle_cleanup` so it can preserve diagnostics and remove
-only that invocation's scratch. This does not establish successful execution:
-acceptance still requires a complete, non-cancelled lifecycle without a failure,
-a zero driver exit and the remaining browser/fixture checks.
-
-When service cleanup is verified, the adapter removes its synthetic profile and
-workspace subtree, including after a failed browser command. Before removal,
-it preserves a valid bounded `browser.json` failure report and supported PNGs in
-the evidence directory. Missing or rejected reports and screenshot errors are
-identified in the summary; a nonzero command exit remains a failure even if the
-child report says complete. The adapter saves an incomplete summary before removing
-scratch, then writes the terminal result. If a valid report, screenshot or the
-pre-removal summary cannot be saved, its workspace is retained. If service cleanup
-cannot be established, generated scratch
-is retained for the operator rather than deleted underneath a possibly live
-browser. `cleanup_complete`
-establishes that the owned service/cgroup is stopped and empty; failed transient
-unit records may remain after that cleanup. Root-private logs remain bounded.
-Keep failure evidence and use the exact owned-unit report when investigating;
-do not apply broad service-kill or sandbox-disable workarounds.
-
-If the local process supervisor misses its cleanup deadline, the runner saves
-bounded output snapshots and a failed process record where the evidence directory
-remains writable, retains scratch, and reports cleanup as unproven. It does not
-kill the sole descendant owner or interpret a stale cleanup file as success.
-Recovery from a stalled supervisor requires a separate ownership design and is
-outside this harness's acceptance claim. Failed transient units are likewise
-retained: the manager's name-addressed reset operation cannot atomically verify
-the recorded InvocationID, so the adapter does not issue `reset-failed`.
-
-The managed adapter's filesystem/identity/policy/lifecycle contracts have
-lightweight regression tests in the existing Example verification job. Actual
-systemd/nftables/Chromium sandbox behavior, rendered pixels and interrupted
-service cleanup still require the capable VM run; mocks are not that acceptance.
-No managed viewer, agent-browser daemon, TLS or production-authentication claim
-follows from the synthetic CDP diagnostic.
+It doesn't cover public sites, a real login, a real VNC program, `agent-browser`, or
+distributions other than the one it runs on.
 
 ## What the runner observes
 
@@ -301,12 +189,13 @@ The matrix includes:
   viewport/screen dimensions, bounded requestAnimationFrame samples and PNGs
 - Intended HTTP 503, truncated API and deliberately pending API; the latter
   remains `expected_pending` after its observation window, never application PASS
+- A downloaded file whose contents match what the fixture sent
 - Synthetic login, redirect, persistent cookie and independently seeded storage
   across an actual browser process restart, plus a cleared-cookie redirect back to login
 - Exact-host mediated positive control, forbidden-host and literal-loopback
   refusal, outbound synthetic canary refusal, and a benign response marker
   matched by the shipped System Override rule
-- In standalone strict and managed-contain modes: distinct network namespace
+- In standalone strict and contained modes: distinct network namespace
   and direct failure against the parent's witnessed, owned loopback endpoint.
   This direct-endpoint check probes no outside target
 
@@ -317,10 +206,9 @@ without a parent witness and a namespace observation is not containment proof.
 
 ## Evidence and interpretation
 
-Both runner summaries identify candidate/harness, generated fixture and
-configuration hashes, scope and cleanup witnesses. The standalone runner also
-records checkout SHA, tracked diff hash and dirty status; the managed adapter
-records installation/runtime/service identity and its lifecycle report instead.
+This section describes `run.py`. Its summary identifies candidate/harness, generated
+fixture and configuration hashes, scope and cleanup witnesses, checkout SHA, tracked
+diff hash and dirty status.
 The checkout SHA does not cryptographically prove the supplied binary was built
 from it; retain the separate build log and commit identity.
 
@@ -342,7 +230,7 @@ records remain available. If removal itself is denied, the runner exits with an
 error and warns that `summary.json` may retain stale completion. Acceptance
 requires a successful runner exit as well as its complete, matching summary.
 
-Both runners read child artifacts through bounded, descriptor-relative opens
+The runner reads child artifacts through bounded, descriptor-relative opens
 that refuse symlinks in any path component, nonregular files, multiple hard
 links and unexpected file owners. A valid `browser.json` is at most 2 MiB and is
 preserved byte-for-byte. Screenshot collection reads only `cold.png`, `warm.png`,
@@ -356,7 +244,7 @@ latency includes proxy and origin work; it is not scanner-only CPU time. Run
 scanner profiling/benchmarks separately under an uncontended CPU window.
 `fixture.json` contains bounded route timing tails and arrival counts. Request
 URLs, cookies and submitted values are not logged by the fixture.
-After a driver launch attempt, both runners try to save these counts even when
+After a driver launch attempt, the runner tries to save these counts even when
 local process cleanup fails. The summary keeps driver wait errors and reports
 secondary fixture-save errors separately; failed evidence saving retains scratch.
 Earlier setup failures may not produce `fixture.json`.
@@ -425,41 +313,22 @@ a login form or a successful submission alone is not authentication acceptance.
 The standalone sandbox currently uses a no-op structured audit logger. Its
 configured logging settings do not create structured proxy audit evidence;
 use the launch stderr, observed responses and fixture counts. Retained process
-logs are capped at 64 KiB per stream with total byte counts and truncation
+logs are capped at 4 MiB per stream with total byte counts and truncation
 flags. Browser request histories are bounded per route and retain no bodies.
 
-## Known coverage limits and pre-merge local acceptance
+## Known coverage limits
 
-No cloud proxy-only result is a managed-host, agent-browser, viewer, TLS,
-third-party authentication or production acceptance claim. In particular, this
-harness does not reproduce externally observed daemon DISPLAY/Xauthority
-inheritance, undrained Chromium stderr, noVNC startup/CSS, controller conflicts,
-viewer reconnect or connected/disconnected rendering differences.
+A proxy-only result makes no containment, viewer, `agent-browser`, third-party
+authentication or production claim. The contained browser check adds containment,
+inspected HTTPS and the operator viewer on generated pages. Neither reproduces
+`agent-browser` daemon behavior, undrained Chromium stderr in another program, noVNC
+startup or styling, rendering differences between connected and disconnected
+viewers, or a public site's own bot checks.
 
-The following acceptance specification describes checks beyond the standalone harness. For contained-browser validation, use the managed-contain adapter on a disposable VM prepared for these tests; the standalone strict Chromium path remains unsupported. Contributors validating browser or response changes should perform the applicable checks below and record any unsupported checks.
-
-1. Check out the reviewed exact commit; build it and run the repository-required
-   applicable lint/tests, plus this harness's unit tests and supported contained
-   browser run. Preserve
-   failed/refused stages alongside successful stages
-2. On the separately authorized disposable managed host, run the existing
-   `pipelock contain verify`, `pipelock contain doctor`, and documented
-   `scripts/test-contain-network-namespace.sh` acceptance. These require that
-   host's existing administrative authorization; do not run them on a shared
-   cloud host or interpret this document as approval to install/change policy
-3. Use only generated fixture data and a fresh agent-browser profile/session.
-   Through the already configured contained route, confirm login completion,
-   cookie/storage restart, delayed/error/pending states and actual rendered input
-4. For the installed viewer, compare connected/disconnected frame samples,
-   viewport versus display size, view-only input refusal, one-controller
-   ownership, competing-controller refusal, release/reconnect and repeated
-   start/stop. Record versions and bounded logs. Do not attribute an external
-   noVNC/agent-browser failure to a Pipelock product defect without that boundary
-5. Verify the same configuration's outbound and response negative controls and
-   direct-egress boundary. Do not add script exemptions or disable a detector
-   merely to improve timing
-6. Have an independent reviewer assess the exact candidate and evidence before
-   merge, including the process-cancellation regression on a capable host
+For a change to the browser path, run the check that covers it and record what you
+could not run. Use only generated data and a fresh profile. Don't add an exemption
+or disable a detector to improve a timing. Don't attribute a noVNC or `agent-browser`
+failure to Pipelock unless one of these checks shows it.
 
 A fresh independent review should answer ten questions: Are build identities
 bound? Are all inputs generated? Is route enforcement preserved? Is containment

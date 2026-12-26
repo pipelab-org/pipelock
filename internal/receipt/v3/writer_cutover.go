@@ -83,12 +83,26 @@ func (w *StreamWriter) buildCutoverInventory(ctx context.Context, keys []ed25519
 		inventory.Chains = append(inventory.Chains, chain.InventoryChain)
 	}
 	// Legacy continuity and group verification read chain links separately.
-	for _, entry := range entries {
-		name := entry.Name()
-		if strings.HasPrefix(name, receipt.ChainLinkFilePrefix) && strings.HasSuffix(name, receipt.ChainLinkFileSuffix) &&
-			len(name) > len(receipt.ChainLinkFilePrefix)+len(receipt.ChainLinkFileSuffix) {
-			paths = append(paths, filepath.Join(w.dir, name))
+	collectChainLinks := func(dir string, dirEntries []os.DirEntry) {
+		for _, entry := range dirEntries {
+			name := entry.Name()
+			if strings.HasPrefix(name, receipt.ChainLinkFilePrefix) && strings.HasSuffix(name, receipt.ChainLinkFileSuffix) &&
+				len(name) > len(receipt.ChainLinkFilePrefix)+len(receipt.ChainLinkFileSuffix) {
+				paths = append(paths, filepath.Join(dir, name))
+			}
 		}
+	}
+	collectChainLinks(w.dir, entries)
+	epochDirs, epErr := recorder.EpochDirs(w.dir)
+	if epErr != nil {
+		return Inventory{}, fmt.Errorf("discover evidence epochs for cutover flush: %w", epErr)
+	}
+	for _, epDir := range epochDirs {
+		epEntries, readErr := os.ReadDir(epDir)
+		if readErr != nil {
+			return Inventory{}, fmt.Errorf("read evidence epoch directory for cutover flush: %w", readErr)
+		}
+		collectChainLinks(epDir, epEntries)
 	}
 	// Flush legacy artifacts before a durable inventory can refer to them.
 	for _, path := range paths {

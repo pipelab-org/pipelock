@@ -4,6 +4,7 @@
 package proxy
 
 import (
+	"errors"
 	"slices"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
@@ -43,6 +44,9 @@ func sseTaintFindingKinds(err error) []session.HostileFindingKind {
 func observedSSEFindingKinds(err error) []session.HostileFindingKind {
 	kinds := mcp.SSETaintFindingKinds(err)
 	if len(kinds) == 0 {
+		if errors.Is(err, mcp.ErrSSEEventTooLarge) || errors.Is(err, mcp.ErrSSEInvalidUTF8) {
+			return nil
+		}
 		kinds = append(kinds, session.FindingUnattributed)
 	}
 	return session.MergeFindingKinds(kinds)
