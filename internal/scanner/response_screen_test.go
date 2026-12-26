@@ -559,7 +559,8 @@ func TestResponseScreenScanParity(t *testing.T) {
 		"block": func(*config.Config) {},
 		"strip": func(c *config.Config) { c.ResponseScanning.Action = config.ActionStrip },
 		"warn": func(c *config.Config) {
-			c.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+			configtest.EnableBuiltInLanguageRules(c)
+			c.PromptInjectionDetection.Action = config.ActionWarn
 		},
 		"off": func(c *config.Config) {
 			disabled := false

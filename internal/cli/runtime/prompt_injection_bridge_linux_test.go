@@ -45,7 +45,7 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 		wantStatus int
 		wantAction string
 	}{
-		{"warn", &config.PromptInjectionDetection{Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
+		{"warn", &config.PromptInjectionDetection{Enabled: &enabled, Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
 		{"enabled_block", &config.PromptInjectionDetection{Enabled: &enabled}, http.StatusForbidden, config.ActionBlock},
 		// The bridge inherits the shipped default, which is to refuse the phrase.
 		{"shipped_default", nil, http.StatusForbidden, config.ActionBlock},
