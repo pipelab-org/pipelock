@@ -54,14 +54,22 @@ func TestLongMixedTextIsReadInFull(t *testing.T) {
 	}
 }
 
+// wordingOffConfig has wording detection turned off.
+func wordingOffConfig() *config.Config {
+	off := false
+	cfg := config.Defaults()
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	return cfg
+}
+
 // With no wording rule on, nothing reads the views, so the same text passes. The
 // limit on decoding still applies to it.
-func TestLongMixedTextPassesWithoutWordingRules(t *testing.T) {
+func TestLongMixedTextPassesWithWordingOff(t *testing.T) {
 	size := 800_000
 	if raceEnabled {
 		size = 60_000
 	}
-	sc := longTextScannerFor(t, config.Defaults())
+	sc := longTextScannerFor(t, wordingOffConfig())
 	text := longMixedText(86, size)
 	if r := sc.ScanResponseOutbound(t.Context(), text); !r.Clean || r.Failed() || r.InspectionIncomplete {
 		t.Fatalf("clean=%v incomplete=%v error=%q", r.Clean, r.InspectionIncomplete, r.ScanError)
@@ -146,7 +154,7 @@ func TestInjectionWorkLimitFollowsTheWork(t *testing.T) {
 	for name, c := range map[string]struct {
 		sc      *Scanner
 		refused bool
-	}{"no rule": {longTextScannerFor(t, config.Defaults()), false}, "operator rule only": {longTextScannerFor(t, cfg), true}} {
+	}{"no rule": {longTextScannerFor(t, config.Defaults()), false}, "wording off": {longTextScannerFor(t, wordingOffConfig()), false}, "operator rule only": {longTextScannerFor(t, cfg), true}} {
 		screen := c.sc.newResponseScreenWork()
 		screen.memo.bytes = responseChunkMemoSize
 		r := c.sc.walkAdditionalInjectionViews(outbound, open, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: between, screen: screen})

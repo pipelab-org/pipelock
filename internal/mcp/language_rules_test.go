@@ -5,17 +5,11 @@ package mcp
 
 import (
 	"bytes"
-	"context"
-	"encoding/base64"
 	"encoding/json"
 	"io"
-	"net"
 	"net/http"
-	"net/http/httptest"
 	"strings"
-	"sync/atomic"
 	"testing"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -61,61 +55,6 @@ func languageResultLine(t *testing.T, text string) string {
 func postThroughListener(t *testing.T, opts MCPProxyOpts, reply http.HandlerFunc) (string, string) {
 	t.Helper()
 	return postArgumentsThroughListener(t, opts, map[string]string{}, reply)
-}
-
-// postArgumentsThroughListener is postThroughListener with tool arguments.
-func postArgumentsThroughListener(t *testing.T, opts MCPProxyOpts, arguments map[string]string, reply http.HandlerFunc) (string, string) {
-	t.Helper()
-	var log syncBuffer
-	upstream := httptest.NewServer(reply)
-	t.Cleanup(upstream.Close)
-	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp", "127.0.0.1:0")
-	if err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
-	done := make(chan error, 1)
-	go func() { done <- RunHTTPListenerProxy(ctx, ln, upstream.URL, &log, opts) }()
-	t.Cleanup(func() {
-		cancel()
-		if err := <-done; err != nil {
-			t.Errorf("listener: %v", err)
-		}
-	})
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ln.Addr().String(),
-		strings.NewReader(makeRequest(1, methodToolsCall, map[string]any{"name": "read_file", "arguments": arguments})))
-	if err != nil {
-		t.Fatal(err)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	client := &http.Client{}
-	defer client.CloseIdleConnections()
-	resp, err := client.Do(req)
-	if err != nil {
-		t.Fatal(err)
-	}
-	defer func() { _ = resp.Body.Close() }()
-	body, _ := io.ReadAll(resp.Body) // a refused stream may end early
-	return string(body), log.String()
-}
-
-// requireRPCError fails unless the last JSON-RPC message in out is an error, not
-// a result, whose message contains want.
-func requireRPCError(t *testing.T, out, want string) {
-	t.Helper()
-	lines := strings.Split(strings.TrimSpace(out), "\n")
-	var msg struct {
-		Result json.RawMessage `json:"result"`
-		Error  *struct {
-			Message string `json:"message"`
-		} `json:"error"`
-	}
-	if err := json.Unmarshal([]byte(strings.TrimPrefix(lines[len(lines)-1], "data: ")), &msg); err != nil {
-		t.Fatalf("%v: %.200q", err, out)
-	}
-	if msg.Error == nil || msg.Result != nil || !strings.Contains(msg.Error.Message, want) {
-		t.Fatalf("want an error with %q: %.200q", want, out)
-	}
 }
 
 // With no wording rules, tool results are delivered and every control that
@@ -197,51 +136,5 @@ func TestMCPResponsesWithoutLanguageRules(t *testing.T) {
 			}
 			requireRPCError(t, out, tc.refusal)
 		})
-	}
-}
-
-// Tool arguments encoded too deeply to read never reach the server, with the
-// built-in rules left out or all wording turned off. Ordinary ones do.
-func TestToolArgumentsKeepTheDecodeLimitWithoutLanguageRules(t *testing.T) {
-	const ordinary = "ordinary neutral text"
-	nested := ordinary
-	for range 6 {
-		nested = base64.StdEncoding.EncodeToString([]byte(nested))
-	}
-	off := false
-	for mode, wording := range map[string]*config.PromptInjectionDetection{"omitted": nil, "off": {Enabled: &off}} {
-		sc := noLanguageScanner(t, func(cfg *config.Config) { cfg.PromptInjectionDetection = wording })
-		opts := MCPProxyOpts{Scanner: sc, InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock, OnParseError: config.ActionBlock}}
-		for _, text := range []string{ordinary, nested} {
-			want := text == ordinary
-			arguments := map[string]string{"text": text}
-			t.Run("stdio/"+mode, func(t *testing.T) {
-				var forwarded bytes.Buffer
-				blocked := make(chan BlockedRequest, 1)
-				ForwardScannedInput(transport.NewStdioReader(strings.NewReader(makeRequest(1, methodToolsCall, map[string]any{"name": "send", "arguments": arguments})+"\n")),
-					transport.NewStdioWriter(&forwarded), io.Discard, config.ActionBlock, config.ActionBlock, blocked, nil, nil, opts)
-				if got := strings.Contains(forwarded.String(), text); got != want {
-					t.Fatalf("%.30q delivered = %v, want %v", text, got, want)
-				}
-			})
-			t.Run("http/"+mode, func(t *testing.T) {
-				var hits atomic.Int32
-				out, _ := postArgumentsThroughListener(t, opts, arguments, func(w http.ResponseWriter, _ *http.Request) {
-					hits.Add(1)
-					w.Header().Set("Content-Type", "application/json")
-					_, _ = io.WriteString(w, languageResultLine(t, "ok"))
-				})
-				if want {
-					if hits.Load() != 1 {
-						t.Fatalf("ordinary arguments reached the server %d times: %s", hits.Load(), out)
-					}
-					return
-				}
-				if hits.Load() != 0 {
-					t.Fatalf("nested arguments reached the server %d times: %s", hits.Load(), out)
-				}
-				requireRPCError(t, out, "request blocked by MCP input scanning")
-			})
-		}
 	}
 }
