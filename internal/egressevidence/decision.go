@@ -18,7 +18,7 @@ import (
 
 // ContractVersion versions these candidate typed facts independently of the
 // signed receipt envelope. This model package does not register receipt kinds;
-// the fixture-only signed adapter lives under internal/contract.
+// the signed adapter lives under internal/contract.
 const ContractVersion = 1
 
 const maxDecisionBytes = 16 * 1024
@@ -374,8 +374,8 @@ func (d Decision) ValidateAt(registry *Registry) error {
 
 // ValidateOutcomeOf checks that an observation refers to the same selected
 // decision as its intent. Envelope event IDs are deliberately outside this
-// fixture-only model; a future receipt adapter must allocate a different event
-// ID for each event while preserving these action and decision IDs. Observed
+// model; the receipt adapter must allocate a different event ID for each event
+// while preserving these action and decision IDs. Observed
 // release is never compared to planned release: a mismatch must remain
 // representable as evidence of an enforcement failure.
 func (d Decision) ValidateOutcomeOf(intent Decision) error {
