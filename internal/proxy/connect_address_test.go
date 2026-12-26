@@ -34,6 +34,7 @@ const (
 	addressHostB      = "files.provider.example"
 	addressHostBanned = "banned.example"
 	addressLoopback   = "127.0.0.1"
+	addressHostTLS    = "example.com" // the httptest certificate covers this name
 
 	tunnelRelayed = "relayed"
 	tunnelClosed  = "closed after ClientHello"
@@ -304,18 +305,18 @@ func TestConnectAddressPipelockBehindPipelock(t *testing.T) {
 	}
 }
 
-// pinnedClient behaves like a client that looks a host up, then connects to that
+// pinnedClient behaves like a client that looks addressHostTLS up, then connects to that
 // address while TLS and the Host header keep the name.
-func pinnedClient(proxyAddr, name string, roots *x509.CertPool) *http.Client {
+func pinnedClient(proxyAddr string, roots *x509.CertPool) *http.Client {
 	return &http.Client{Timeout: testwait.Deadline(10 * time.Second), Transport: &http.Transport{
 		Proxy:             http.ProxyURL(&url.URL{Scheme: "http", Host: proxyAddr}),
-		TLSClientConfig:   &tls.Config{ServerName: name, RootCAs: roots, MinVersion: tls.VersionTLS12},
+		TLSClientConfig:   &tls.Config{ServerName: addressHostTLS, RootCAs: roots, MinVersion: tls.VersionTLS12},
 		DisableKeepAlives: true,
 	}}
 }
 
 func TestConnectAddressTLSInterception(t *testing.T) {
-	const name = "example.com" // the httptest certificate covers this name
+	const name = addressHostTLS
 	var hits sync.Map
 	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		hits.Store(r.URL.Path, r.Host)
@@ -346,7 +347,7 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 	t.Run("decrypted under the name", func(t *testing.T) {
 		addr, ca, cleanup := setupForwardProxyWithTLS(t, hosts, upstreamRoots)
 		defer cleanup()
-		client := pinnedClient(addr, name, ca) // trusts only the interception CA
+		client := pinnedClient(addr, ca) // trusts only the interception CA
 		status, err := get(t, client, "/by-name", name+":"+port)
 		if err != nil {
 			t.Fatalf("GET: %v", err)
@@ -377,7 +378,7 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 			cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1 // the body is two bytes
 		}, upstreamRoots, nil, func(created *Proxy) { p = created })
 		defer cleanup()
-		if status, err := get(t, pinnedClient(addr, name, ca), "/budget", name+":"+port); err != nil || status != http.StatusOK {
+		if status, err := get(t, pinnedClient(addr, ca), "/budget", name+":"+port); err != nil || status != http.StatusOK {
 			t.Fatalf("GET: status %d, err %v", status, err)
 		}
 		for _, host := range []string{name, addressLoopback} {
@@ -392,7 +393,7 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		}, upstreamRoots)
 		defer cleanup()
 		// Trusts only the upstream, so an intercepted tunnel would fail.
-		status, err := get(t, pinnedClient(addr, name, upstreamRoots), "/passthrough", name+":"+port)
+		status, err := get(t, pinnedClient(addr, upstreamRoots), "/passthrough", name+":"+port)
 		if err != nil || status != http.StatusOK {
 			t.Fatalf("GET: status %d, err %v", status, err)
 		}
@@ -403,7 +404,7 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 			cfg.DNS.HostOverrides = map[string][]string{name: {"127.0.0.9"}}
 		}, upstreamRoots)
 		defer cleanup()
-		if _, err := get(t, pinnedClient(addr, name, ca), "/wrong", name+":"+port); err == nil {
+		if _, err := get(t, pinnedClient(addr, ca), "/wrong", name+":"+port); err == nil {
 			t.Fatal("tunnel to an address the name does not have should close")
 		}
 		if _, ok := hits.Load("/wrong"); ok {
