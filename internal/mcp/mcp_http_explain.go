@@ -28,7 +28,13 @@ const cleanInputAction = "clean"
 // never join separate events by RPC ID or re-read mutable session state.
 func (w *mcpListenerDenialWriter) explainInputRefusal(log io.Writer) {
 	d := w.terminal
-	if !w.wroteHeader || d == nil || d.scope.direction != "input" || !d.logger.RecordsBlocked() {
+	if d == nil {
+		// A failed signed refusal can withhold the reply after the audit event.
+		d = w.inputRefusal
+	} else if !w.wroteHeader {
+		return
+	}
+	if d == nil || d.scope.direction != "input" || !d.logger.RecordsBlocked() {
 		return
 	}
 	id := d.scope.requestID

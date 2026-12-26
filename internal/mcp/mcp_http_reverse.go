@@ -1076,6 +1076,8 @@ func RunHTTPListenerProxy(
 			logMCPV3Error(safeLogW, err)
 			clearReplySession()
 			effect.opts.WarnContext = effect.ctx
+			// writeV3SendDenial audits this refusal, but can withhold its reply.
+			w.inputRefusal = newMCPDenial(effect.opts, mcpReceiptMcpInputDenialAudit(), "input", nil).decision
 			if deliveryErr := effect.opts.writeV3SendDenial(safeLogW, w, frame, effect.refusedSend, err); deliveryErr != nil {
 				_ = httpstream.Abort(r.Context(), deliveryErr)
 				return
@@ -2185,6 +2187,7 @@ func RunHTTPListenerProxy(
 
 		if blocked := decision.Blocked; blocked != nil {
 			if scanOpts.receiptEffects.enabled && !blocked.v3RefusalSigned && scanOpts.receiptEffects.gate.RequiresReceipts() {
+				w.inputRefusal = blocked.terminal
 				refuseReceipt(errMCPV3ReplyAdmission)
 				return
 			}

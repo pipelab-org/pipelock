@@ -27,6 +27,7 @@ type mcpListenerDenialWriter struct {
 	descriptor     *mcpDenialAudit
 	terminal       *mcpTerminalDecision
 	inputActions   mcpInputActions
+	inputRefusal   *mcpTerminalDecision // audited but replaced or withheld reply; explanation only
 	direction      string
 	wroteHeader    bool
 	localReply     *mcpListenerLocalReply

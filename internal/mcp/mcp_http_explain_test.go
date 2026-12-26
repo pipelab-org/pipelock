@@ -12,6 +12,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/deferred"
 	"github.com/luckyPipewrench/pipelock/internal/emit"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 	"github.com/luckyPipewrench/pipelock/internal/session"
@@ -241,5 +242,44 @@ func TestHTTPListenerInputExplanationScope(t *testing.T) {
 	w.explainInputRefusal(mcpReplyWriteFixture{err: io.ErrClosedPipe})
 	if rec.Code != http.StatusForbidden || strings.Count(events.String(), w.opts.requestID) != 1 {
 		t.Error("operator log failure changed the refusal or its audit record")
+	}
+}
+
+// A failed signed refusal still leaves the original blocked audit event.
+// The operator needs the matching explanation even when the reply is withheld.
+func TestHTTPListenerInputExplanationReceiptFailure(t *testing.T) {
+	for _, tt := range []struct {
+		name, action, want string
+	}{
+		{"policy refusal", config.ActionBlock, "original=block adaptive=not_checked baseline=none terminal=mcp_tool_policy"},
+		{"send admission", config.ActionWarn, "original=warn adaptive=not_checked baseline=none terminal=receipt_emission"},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			opts, _, _ := localMCPReceiptFixture(t, v3MCPMatrixRow{required: true, scenario: "intent write fail"}, deferred.SurfaceMCPHTTPListener)
+			logger, events := newListenerEventLogger(t)
+			opts.AuditLogger = logger
+			opts.PolicyCfg = buildPolicyConfig(tt.action, []config.ToolPolicyRule{{
+				Name: "echo", ToolPattern: "^echo$", Action: tt.action,
+			}})
+			upstream, capture := newWireContractUpstream(t)
+			baseURL, log := startListenerProxyWithOpts(t, upstream.URL, opts)
+			req, err := http.NewRequestWithContext(t.Context(), http.MethodPost, baseURL, strings.NewReader(jsonToolsCallEcho))
+			if err != nil {
+				t.Fatal(err)
+			}
+			req.Header.Set("Content-Type", "application/json")
+			if resp, err := http.DefaultClient.Do(req); err == nil {
+				_ = resp.Body.Close()
+			}
+			drainMCPReceiptProducers(t)
+			if capture.calls.Load() != 0 || strings.Count(events.String(), `"event":"blocked"`) != 1 {
+				t.Fatalf("expected one audited refusal, got %s", events)
+			}
+			_, line, found := strings.Cut(log.String(), "MCP input refused request_id=")
+			id, _, _ := strings.Cut(line, " ")
+			if !found || !strings.Contains(line, tt.want) || !strings.Contains(events.String(), `"request_id":"`+id+`"`) {
+				t.Errorf("want %s for the audited request, log %s events %s", tt.want, log, events)
+			}
+		})
 	}
 }
