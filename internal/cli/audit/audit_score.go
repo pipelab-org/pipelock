@@ -232,7 +232,7 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "Response Scanning",
-				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block' for enforcement", cfg.ResponseScanning.Action),
+				Message:  fmt.Sprintf("Response scanning action is %q — consider 'block', which also stops secrets found in MCP results", cfg.ResponseScanning.Action),
 			})
 		}
 		switch cfg.PromptInjectionMode() {
