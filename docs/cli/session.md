@@ -19,10 +19,10 @@ you have not set that token, the CLI will refuse to connect. See
 | `pipelock session inspect <key> [--json]` | Full detail snapshot: tier, entry time, in-flight, recent events |
 | `pipelock session risk [<key>] [--json]` | Compact adaptive risk view: score, level, block-all state, and auto-recover ETA |
 | `pipelock session explain <key> [--json]` | Why the session is where it is: trigger, evidence, destination scopes, next auto-recovery time |
-| `pipelock session reset <key> [--json]` | Clear adaptive score, destination-scoped airlock, and block_all without cutting connections |
-| `pipelock session release <key> [--to none\|soft]` | Set the session-wide airlock and every destination-scope airlock to a lower tier. Does not clear destination adaptive scores or block_all. |
-| `pipelock session terminate <key>` | Destructive: reset enforcement state, cut in-flight connections, clear CEE state. Taint is kept; the session's task boundary clears it. |
-| `pipelock session recover <key> [--choice ...]` | Interactive workflow: inspect → explain → pick an action. Prefer reset when a destination scope is the blocker. |
+| `pipelock session reset <key> [--json]` | Clear adaptive score, airlock tiers, and `block_all` on an identity session without cutting connections. Keeps task and exposure state; may clear shared IP and enabled fragment/entropy tracking. |
+| `pipelock session release <key> [--to none\|soft]` | Change airlock tiers only (session-wide and destination-scoped). Does not clear adaptive scores, `block_all`, or task/exposure state. |
+| `pipelock session terminate <key>` | Reset adaptive state, request cancellation of registered streams, and clear enabled CEE state on an identity session. Not a full teardown: keeps task and exposure state. |
+| `pipelock session recover <key> [--choice ...]` | Interactive workflow: inspect → explain → pick an action. Prefer `reset` when an identity session's adaptive score is the blocker; invocation sessions reject `reset` and `terminate` with 400. |
 | `pipelock session deferred list [--json]` | Enumerate held (deferred) MCP actions awaiting an operator decision |
 | `pipelock session deferred approve <defer-id>` | Approve a held action (opens it only if its rule permits) |
 | `pipelock session deferred deny <defer-id>` | Deny a held action, resolving it closed (blocked) |
@@ -38,7 +38,7 @@ to configured timers or explicit operator action.
 | `none` | Everyone | Normal steady state |
 | `soft` | Everyone (observe-only) | Session crossed a `high` escalation threshold; logging and metrics record all traffic but no enforcement change |
 | `hard` | Read methods only (GET/HEAD/OPTIONS) and fetch proxy | Session crossed `critical`; writes are blocked and long-lived connections are torn down |
-| `drain` | No one | Operator requested a graceful shutdown or the session hit a drain trigger; in-flight requests complete then the session terminates |
+| `drain` | No new traffic | Quarantine blocks admission. The tier can step down through configured recovery timers. |
 
 Upward transitions happen automatically when adaptive enforcement
 crosses a trigger threshold. Downward transitions happen automatically
@@ -67,7 +67,9 @@ pipelock session reset "agent|10.0.0.1"
 # 6. Release session-wide airlock only when the global tier is the blocker.
 pipelock session release "agent|10.0.0.1" --to none
 
-# Or, if the session cannot be trusted, terminate it.
+# Or, to also request cancellation of registered streams while resetting adaptive/airlock state
+# (keeps task/exposure; lifts quarantine — leave an untrusted session quarantined or move it to
+# drain via /api/v1/sessions/{key}/airlock instead of terminating it):
 pipelock session terminate "agent|10.0.0.1"
 ```
 
@@ -194,12 +196,11 @@ pipelock session release <key> --to none|soft
 
 Sets the session-wide airlock and every destination-scope airlock to a
 lower tier via the admin API's airlock endpoint. The `--to` flag accepts
-`none` (default, fully release), `normal` (alias for `none`), and `soft`
-(observe-only). Release does not clear a destination's accumulated
-adaptive score or its `block_all` flag; if a destination is still denied
-because of its own score, use `session reset`. Upward transitions are not
-allowed through this command — use the airlock endpoint directly for
-upward admin overrides.
+`none` (default), `normal` (alias for `none`), and `soft` (observe-only).
+Release changes airlock tiers only. If an identity session's destination
+is still denied because of its own score, use `session reset` to clear
+adaptive state. Use the airlock endpoint directly for upward admin
+overrides.
 
 ## session reset
 
@@ -207,16 +208,20 @@ upward admin overrides.
 pipelock session reset <key> [--json]
 ```
 
-Clears the session's adaptive threat score, escalation level, every
+Clears an identity session's adaptive threat score, escalation level, every
 destination-scoped airlock, and the `block_all` flag, and returns the
-session-wide airlock to `none`. Also clears the per-IP burst window shared
-by every identity on that client address. In-flight connections are left
-running.
+session-wide airlock to `none`. When the key includes a client IP, reset may
+also clear shared per-IP burst/adaptive state and enabled cross-request
+entropy/fragment tracking for that IP. In-flight connections are left
+running. Reset keeps the current task and exposure/taint state; start a new
+task only at a real context change (pending delivery can keep exposure
+active).
 
-Invocation sessions (ephemeral MCP transport keys like `mcp-stdio-42`) are
-rejected with a `400` error — those contexts are not safely mutable
-through the admin API. A key that matches no session prints "no session
-matched that key; nothing was reset."
+Invocation sessions (ephemeral MCP transport keys like `mcp-stdio-42`,
+`mcp-http-...`, `mcp-ws-...`) are rejected with a `400` error — those contexts
+are not mutable through the admin API (a signed `--adaptive-reset-file`
+control applies only to local subprocess MCP servers). A key that matches no
+session returns a `404` error (CLI exit code `1`).
 
 ## session terminate
 
@@ -224,17 +229,23 @@ matched that key; nothing was reset."
 pipelock session terminate <key>
 ```
 
-Destructive. Resets the session's enforcement state (threat score,
-escalation level, airlock tier, block-all flag), fires all registered
-cancel funcs so in-flight long-lived connections are torn down,
-clears the cross-request entropy tracker and fragment buffer for both
-the named key (`agent|ip`) and the folded client-IP key. The folded key
-is shared by every self-declared or header-matched caller on that IP, so
-their accumulated cross-request evidence is cleared too.
+Resets an identity session's adaptive enforcement state (threat score,
+escalation level, airlock tiers, `block_all` flag), requests cancellation of
+registered long-lived streams, and may clear shared per-IP state and enabled
+cross-request entropy/fragment tracking for both the named key (`agent|ip`)
+and the folded client-IP key. Because the folded key is shared by every
+self-declared or header-matched caller on that IP, their accumulated
+cross-request evidence may be cleared too.
+
+Terminate is **not** a full teardown: it keeps the current task and
+exposure/taint state, and cancellation is requested only for registered
+streams (not guaranteed for unregistered connections). Inspect any remaining
+hold after terminate; start a new task only at a real context change
+(pending delivery can keep exposure active).
 
 Terminate rejects invocation sessions (ephemeral MCP transport keys
-like `mcp-stdio-42`) with a `400` error — those contexts are not
-safely mutable through the admin API.
+like `mcp-stdio-42`, `mcp-http-...`, `mcp-ws-...`) with a `400` error —
+those contexts are not mutable through the admin API.
 
 ## session recover
 
@@ -246,10 +257,10 @@ Interactive recovery helper. Runs `inspect`, then `explain`, then
 prompts for an action. Use `--choice` to skip the prompt in scripts.
 The actions map to:
 
-- `reset` — `session reset` (clears destination-scoped score and airlock)
+- `reset` — `session reset` (identity sessions only, clears adaptive score and airlock tiers)
 - `release-none` — `session release --to none`
 - `release-soft` — `session release --to soft`
-- `terminate` — `session terminate`
+- `terminate` — `session terminate` (identity sessions only, requests cancellation of registered streams and resets adaptive state)
 - `leave` — no-op confirmation that the session is unchanged
 
 ## session deferred

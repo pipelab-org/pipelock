@@ -913,6 +913,7 @@ const shieldRewriteHeader = "X-Pipelock-Shield-Rewrite"
 const (
 	adaptiveEnforcementLayer        = "adaptive_enforcement"
 	adaptiveRecoverHint             = "wait for auto-recovery or run pipelock session reset <key>"
+	invocationAdaptiveRecoverHint   = "wait for auto-recovery (invocation sessions cannot be reset via the admin API; signed --adaptive-reset-file applies only to local subprocess MCP servers)"
 	adaptiveBlockedReason           = "blocked by adaptive enforcement"
 	adaptiveRecoveryResidualExpired = "residual_score_expired"
 	adaptiveRecoveryTimer           = "time_based_recovery"

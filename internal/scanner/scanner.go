@@ -2395,6 +2395,9 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text st
 	if nestedHost == "" {
 		return Result{Allowed: true}
 	}
+	// The other checks trim the name themselves. The blocklist must see it the
+	// same way, or a no-break space around a blocked name hides it.
+	nestedHost = strings.TrimSpace(nestedHost)
 	// Canonicalize alternative IPv4 forms the same way scan does for the outer host.
 	if altIP := destination.ParseIPLiteral(nestedHost); altIP != nil && altIP.To4() != nil && net.ParseIP(nestedHost) == nil {
 		nestedHost = altIP.String()

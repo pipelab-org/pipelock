@@ -18,7 +18,7 @@ import (
 const (
 	releaseUse   = "release <key>"
 	releaseShort = "Release an airlocked session to a lower tier"
-	releaseToUse = `target tier: none (fully release) or soft (observe-only)`
+	releaseToUse = `target airlock tier: none or soft (observe-only); adaptive state is unchanged`
 )
 
 func releaseCmd(flags *rootFlags) *cobra.Command {
@@ -29,9 +29,11 @@ func releaseCmd(flags *rootFlags) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   releaseUse,
 		Short: releaseShort,
-		Long: `Move a quarantined session to a lower airlock tier. The default is
---to none, which fully releases the session. Use --to soft to move
-the session to observe-only mode without fully clearing quarantine.
+		Long: `Move a quarantined session to a lower airlock tier. Release changes
+airlock tiers only (session-wide and destination-scoped); it does not
+clear adaptive threat scores, escalation levels, block_all flags, or
+task/exposure state. The default is --to none. Use --to soft to move
+airlock to observe-only mode.
 
 Under the hood, release wraps the /api/v1/sessions/{key}/airlock
 endpoint with ForceSetTier semantics — downward transitions are
