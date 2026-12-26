@@ -181,6 +181,8 @@ func TestOpaqueFieldResult(t *testing.T) {
 		{"limit, sections warn", limited, warned, refusedWarned},
 		{"limit, sections canceled", limited, canceled, canceled},
 		{"both limited", limited, limited, limited},
+		{"limit with finding, sections clean", refused, clean, refused},
+		{"limit with warning, sections clean", refusedWarned, clean, refusedWarned},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ran := false
@@ -191,7 +193,7 @@ func TestOpaqueFieldResult(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
-			if want := tt.whole.ScanError == injectionDecodeLimitReason; ran != want {
+			if want := reflect.DeepEqual(tt.whole, limited); ran != want {
 				t.Fatalf("sections ran = %v, want %v", ran, want)
 			}
 		})

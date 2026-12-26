@@ -187,13 +187,14 @@ func (s *Scanner) scanOpaqueFieldForInjection(ctx context.Context, text string) 
 	})
 }
 
-// opaqueFieldResult returns whole unless it reached the decode limit. Then the
-// field passes only if its sections hold no finding at all, not even one a
-// policy downgrades to a warning: a scan stops counting its own limit once it
-// has a finding. Otherwise the refusal stays and carries what was found.
+// opaqueFieldResult returns whole unless it reached the decode limit without a
+// finding. Then the field passes only if its sections hold no finding either, not
+// even one a policy downgrades to a warning. Otherwise the refusal stays and
+// carries what was found. A finding can span more than one section, so clean
+// sections don't undo one in whole.
 // Sections run after whole, not beside it: they share its upload allowance.
 func opaqueFieldResult(whole ResponseScanResult, sections func() ResponseScanResult) ResponseScanResult {
-	if whole.ScanError != injectionDecodeLimitReason {
+	if whole.ScanError != injectionDecodeLimitReason || len(whole.Matches)+len(whole.WarnedMatches) > 0 {
 		return whole
 	}
 	result := sections()
