@@ -26,6 +26,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/destination"
 	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -648,6 +649,45 @@ func TestSigV4RouteExemptionAcrossBodyShapes(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// suppress entries are globs over the whole URL. Signing sees only the host, and
+// must never refuse an entry that matched.
+func TestSigningAcceptsEverySuppressMatch(t *testing.T) {
+	targets := []string{
+		"https://api1.vendor.example/upload", "https://api1.vendor.example/upload?x=1", "https://API1.vendor.example/upload",
+		"https://api1.vendor.example./upload", "https://api1.vendor.example:443/upload", "https://api1.vendor.example:8443/upload",
+		"http://127.0.0.1:8080/upload", "https://[2001:db8::1]/upload", "wss://api1.vendor.example/upload", "https://bücher.example/upload",
+	}
+	patterns := []string{
+		"*", "https://*", "https://*/*", "https://api?.vendor.example/*", "https://api[0-9].vendor.example/*", "https://api[!x].vendor.example/upload",
+		"https://*.vendor.example/*", "https://api*.example/*", "https://api1.vendor.example/", "https://api1.vendor.example:443/*", "http*://api1.vendor.example/*",
+		"*.vendor.example*", "*vendor.example*", "upload", "up*", "https://", "http://127.0.0.1:*/*", "http://127.0.0.?:8080/upload", "https://b?cher.example/*",
+	}
+	patterns = append(patterns, targets...)
+	matched := 0
+	for _, target := range targets {
+		u, err := url.Parse(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		host := destination.NormalizeHost(u.Hostname())
+		for _, pattern := range patterns {
+			if !config.IsSuppressed(exemptMarkerRule, target, []config.SuppressEntry{{Rule: exemptMarkerRule, Path: pattern}}) {
+				continue
+			}
+			matched++
+			if !suppressCanCoverHost(pattern, host) {
+				t.Errorf("%q matched %q but signing refuses host %q", pattern, target, host)
+			}
+		}
+	}
+	if matched < 40 {
+		t.Fatalf("only %d pattern and target pairs matched", matched)
+	}
+	if suppressCanCoverHost("https://other.vendor.example/*", "api1.vendor.example") || suppressCanCoverHost("", "api1.vendor.example") {
+		t.Fatal("an entry for another host, or an empty one, was accepted")
 	}
 }
 
