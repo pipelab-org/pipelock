@@ -249,6 +249,12 @@ the same bytes. It accepts up to 1 MiB per record and 8 MiB for the signed
 report. Supply the report and both public keys as regular files without
 symlinks in their paths. Each key file can contain up to 1 MiB.
 
+When you create a report, `--limit` caps the number of batches. The signed
+history can include sessions outside the selected window, so even a
+one-batch report can exceed 8 MiB. Keep the report intact. You can still
+[verify the report](#verifying-a-fleet-receipt-report) separately.
+That check cannot tell you which local records match.
+
 If the 30-second comparison deadline expires, the command gives no verdict.
 Keep the complete copy and try again on faster local storage. Removing
 files can hide gaps.
