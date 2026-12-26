@@ -576,6 +576,10 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		Logger:      p.logger,
 		DeferClean:  true,
 	})
+	// The requested address may have reached a higher threat level while the
+	// client was naming the host. The higher of the two holds the tunnel.
+	var levelScope string
+	levelScope, sr.Level = strongerScope(connectRec, adaptiveScopeForHost(host), sr.Level, named.requestedAddress())
 	// hasFinding excludes IsAdaptiveNeutral (protective enforcement + infrastructure
 	// errors) so resolver wobble doesn't taint downstream "finding" behavior like
 	// clean-decay suppression or CEE signal recording. Fail-closed enforcement
@@ -622,7 +626,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			emitConnectSessionDenyReceipt()
 			p.metrics.RecordTunnelBlocked(agentLabel)
 			writeBlockedError(w, blockInfoForResult(result).WithRequestID(requestID),
-				adaptiveBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, connectRec, cfg, adaptiveScopeForHost(host), result.Scanner), status)
+				adaptiveBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, connectRec, cfg, levelScope, result.Scanner), status)
 			return
 		}
 		p.logger.LogAnomaly(targetCtx, result.Scanner,
@@ -649,7 +653,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		p.metrics.RecordTunnelBlocked(agentLabel)
 		writeBlockedError(w,
 			blockInfoFor(blockreason.EscalationLevel, adaptiveSessionDeny).WithRequestID(requestID),
-			adaptiveBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, connectRec, cfg, adaptiveScopeForHost(host), adaptiveSessionDeny),
+			adaptiveBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, connectRec, cfg, levelScope, adaptiveSessionDeny),
 			http.StatusForbidden)
 		return
 	}
@@ -717,14 +721,16 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// warning-only CEE findings cannot raise its level.
 	if postCEEAdaptive.Enabled {
 		if postCEERec != nil {
-			_, level := adaptiveBlockState(postCEERec, adaptiveScopeForHost(host))
+			scope := adaptiveScopeForHost(host)
+			_, level := adaptiveBlockState(postCEERec, scope)
+			scope, level = strongerScope(postCEERec, scope, level, named.requestedAddress())
 			if decide.UpgradeAction("", level, &postCEEAdaptive) == config.ActionBlock {
 				recordAdaptiveUpgrade(p.logger, p.metrics, adaptiveUpgrade{SessionKey: connectSessionKey, Level: session.EscalationLabel(level), FromAction: "", ToAction: config.ActionBlock, Scanner: adaptiveSessionDeny, ClientIP: clientIP, RequestID: requestID})
 				emitConnectSessionDenyReceipt()
 				p.metrics.RecordTunnelBlocked(agentLabel)
 				writeBlockedError(w,
 					blockInfoFor(blockreason.EscalationLevel, adaptiveSessionDeny).WithRequestID(requestID),
-					adaptiveBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, postCEERec, cfg, adaptiveScopeForHost(host), adaptiveSessionDeny), http.StatusForbidden)
+					adaptiveBlockDetail(adaptiveAudit{p.logger, clientIP, requestID}, postCEERec, cfg, scope, adaptiveSessionDeny), http.StatusForbidden)
 				return
 			}
 		}

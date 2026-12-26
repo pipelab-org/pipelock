@@ -59,30 +59,28 @@ func interceptAdaptiveScope(ic *InterceptContext) string {
 	return adaptiveScopeForHost(ic.TargetHost)
 }
 
-// interceptEnforcementScope is the tunnel destination with the highest
-// escalation level. Findings are still recorded under interceptAdaptiveScope.
-func interceptEnforcementScope(ic *InterceptContext) string {
+// interceptEnforcement returns the tunnel destination with the higher threat
+// level, and that level. Findings are still recorded under interceptAdaptiveScope.
+func interceptEnforcement(ic *InterceptContext) (string, int) {
 	scope := interceptAdaptiveScope(ic)
-	if ic == nil || ic.RequestedAddress == "" {
-		return scope
+	if ic == nil || ic.Recorder == nil {
+		return scope, 0
 	}
-	if sess, ok := ic.Recorder.(*SessionState); ok && sess != nil {
-		address := adaptiveScopeForHost(ic.RequestedAddress)
-		if sess.EffectiveEscalationLevel(address) > sess.EffectiveEscalationLevel(scope) {
-			return address
-		}
+	sess, ok := ic.Recorder.(*SessionState)
+	if !ok || sess == nil {
+		return scope, ic.Recorder.EscalationLevel()
 	}
+	return strongerScope(sess, scope, sess.EffectiveEscalationLevel(scope), ic.RequestedAddress)
+}
+
+func interceptEnforcementScope(ic *InterceptContext) string {
+	scope, _ := interceptEnforcement(ic)
 	return scope
 }
 
 func interceptEscalationLevel(ic *InterceptContext) int {
-	if ic == nil || ic.Recorder == nil {
-		return 0
-	}
-	if sess, ok := ic.Recorder.(*SessionState); ok && sess != nil {
-		return sess.EffectiveEscalationLevel(interceptEnforcementScope(ic))
-	}
-	return ic.Recorder.EscalationLevel()
+	_, level := interceptEnforcement(ic)
+	return level
 }
 
 func interceptContractLoader(ic *InterceptContext) *contractruntime.Loader {

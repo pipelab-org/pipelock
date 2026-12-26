@@ -13,6 +13,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/session"
 )
 
 // Some clients look a host up, check the address, and then ask the proxy for a
@@ -101,6 +102,20 @@ func tunnelAdaptiveScopes(host, requestedAddress string) []string {
 		scopes = append(scopes, adaptiveScopeForHost(requestedAddress))
 	}
 	return scopes
+}
+
+// strongerScope returns whichever of a tunnel's host scope and requested address
+// has the higher threat level, with that level. Each level is read once, so a
+// concurrent change can't yield less than what was read for either.
+func strongerScope(rec session.Recorder, scope string, level int, requestedAddress string) (string, int) {
+	if requestedAddress == "" || rec == nil {
+		return scope, level
+	}
+	address := adaptiveScopeForHost(requestedAddress)
+	if _, addressLevel := adaptiveBlockState(rec, address); addressLevel > level {
+		return address, addressLevel
+	}
+	return scope, level
 }
 
 // admit marks the point after which the tunnel is served under the name.

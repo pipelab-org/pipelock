@@ -25,6 +25,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/egressevidence"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
@@ -1183,6 +1184,13 @@ func quarantineScope(s *SessionState, scope string) {
 	_, _, _ = s.escalateAirlockForScope(scope, config.AirlockTierHard, airlockTriggerOnHigh)
 }
 
+// escalateScope raises one destination to the first threat level.
+func escalateScope(s *SessionState, scope string) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.getOrCreateScopeLocked(scope).escalationLevel = 1
+}
+
 func addressAdaptive(cfg *config.Config) {
 	cfg.SessionProfiling.Enabled = true
 	cfg.AdaptiveEnforcement.Enabled = true
@@ -1208,6 +1216,36 @@ func TestConnectAddressQuarantineAppliesToNamedTunnel(t *testing.T) {
 			defer cleanup()
 			got := connectHelloAfter(t, addr, echo.Addr().String(), addressHostA, func() {
 				quarantineScope(addressSession(p), adaptiveScopeForHost(tt.scope))
+			})
+			if got != tt.want {
+				t.Fatalf("tunnel = %q, want %q", got, tt.want)
+			}
+		})
+	}
+}
+
+// The address can reach a blocking threat level while Pipelock waits for the
+// name. The tunnel must not start under the name alone.
+func TestConnectAddressEscalationAppliesToNamedTunnel(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	for _, tt := range []struct {
+		name, scope, want string
+	}{
+		{"address", addressLoopback, tunnelClosed},
+		{"name", addressHostA, tunnelClosed},
+		{"unrelated host", addressHostB, tunnelRelayed},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+				addressHosts(cfg)
+				addressAdaptive(cfg)
+				blockAll := true
+				cfg.AdaptiveEnforcement.Levels.Elevated.BlockAll = &blockAll
+			})
+			defer cleanup()
+			got := connectHelloAfter(t, addr, echo.Addr().String(), addressHostA, func() {
+				escalateScope(addressSession(p), adaptiveScopeForHost(tt.scope))
 			})
 			if got != tt.want {
 				t.Fatalf("tunnel = %q, want %q", got, tt.want)
@@ -1276,11 +1314,6 @@ func TestConnectAddressAdaptiveStateAppliesToDecryptedRequests(t *testing.T) {
 	_, port, _ := net.SplitHostPort(upstream.Listener.Addr().String())
 	upstreamRoots := x509.NewCertPool()
 	upstreamRoots.AddCert(upstream.Certificate())
-	escalated := func(s *SessionState, scope string) {
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		s.getOrCreateScopeLocked(scope).escalationLevel = 1
-	}
 	for _, tt := range []struct {
 		name  string
 		set   func(*SessionState, string)
@@ -1288,10 +1321,10 @@ func TestConnectAddressAdaptiveStateAppliesToDecryptedRequests(t *testing.T) {
 		want  bool // the second request reaches the upstream
 	}{
 		{"address quarantined", quarantineScope, addressLoopback, false},
-		{"address escalated", escalated, addressLoopback, false},
-		{"name escalated", escalated, name, false},
+		{"address escalated", escalateScope, addressLoopback, false},
+		{"name escalated", escalateScope, name, false},
 		{"unrelated host quarantined", quarantineScope, addressHostB, true},
-		{"unrelated host escalated", escalated, addressHostB, true},
+		{"unrelated host escalated", escalateScope, addressHostB, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			hits.Store(0)
@@ -1356,7 +1389,10 @@ func TestConnectAddressBudgetKeepsScanEvidenceInAuditMode(t *testing.T) {
 			if w.Code != http.StatusOK {
 				t.Fatalf("status = %d, body = %s", w.Code, w.Body)
 			}
-			httpDecisions(t, run, dir, 1)
+			got := httpDecisions(t, run, dir, 1)[0]
+			if got.FindingDisposition != egressevidence.FindingExempt || got.RuleID != egressRuleID(exemptMarkerRule) || got.Authorization.Kind != egressevidence.AuthorizationExemption {
+				t.Fatalf("decision = %+v, want the exemption for %s recorded", got, exemptMarkerRule)
+			}
 		})
 	}
 }
