@@ -69,6 +69,31 @@ function targetRoute(url) {
 const numeric=value=>Number.isFinite(value)?value:null;
 const measurements=(source,keys)=>Object.fromEntries(keys.map(key=>[key,numeric(source?.[key])]));
 const label=(value,allowed)=>allowed.includes(value)?value:'unknown';
+const gpuStatuses=['enabled','enabled_on','enabled_force','enabled_readback','enabled_force_on',
+  'disabled_off','disabled_off_ok','disabled_software','unavailable_off','unavailable_off_ok',
+  'unavailable_software','no_gpu','unknown'];
+const processKinds=['browser','renderer','gpu','utility','zygote','plugin'];
+function snapshotCompositor(info){
+  const fsStatus=info?.gpu?.featureStatus||{};
+  const aux=info?.gpu?.auxAttributes||{};
+  return {
+    gpu_compositing:label(fsStatus.gpu_compositing,gpuStatuses),
+    opengl:label(fsStatus.opengl,gpuStatuses),
+    rasterization:label(fsStatus.rasterization,gpuStatuses),
+    vulkan:label(fsStatus.vulkan,gpuStatuses),
+    software_rendering:typeof aux.softwareRendering==='boolean'?aux.softwareRendering:null,
+  };
+}
+function snapshotProcesses(procs){
+  const list=Array.isArray(procs?.processInfo)?procs.processInfo:[];
+  const by_type={};
+  for(const item of list.slice(0,64)){
+    const raw=typeof item?.type==='string'?item.type.toLowerCase():'';
+    const kind=processKinds.includes(raw)?raw:'other';
+    by_type[kind]=(by_type[kind]||0)+1;
+  }
+  return {total:list.length,by_type};
+}
 function snapshotDOM(dom){
   const f=dom.fixture;
   return {
@@ -118,7 +143,14 @@ class Browser {
     this.logs={stdout:Buffer.alloc(0),stderr:Buffer.alloc(0)};
     // A contained browser gets no proxy flag: the launch environment alone must
     // route it, as it would for any agent. It opens a window on the managed display.
-    this.child=spawn(settings.chromium,[...(settings.headed?['--window-position=0,0']:['--headless=new']),
+    // Headed acceptance runs on a bare virtual X display (Xvnc) with no hardware
+    // GPU or window manager; force software X11 compositing and disable occlusion
+    // and background throttling so Chromium's compositor does not suspend rAF.
+    const launchModeFlags=settings.headed
+      ? ['--window-position=0,0','--disable-gpu','--disable-backgrounding-occluded-windows',
+         '--disable-renderer-backgrounding','--disable-background-timer-throttling']
+      : ['--headless=new'];
+    this.child=spawn(settings.chromium,[...launchModeFlags,
       '--remote-debugging-pipe',`--user-data-dir=${profile}`,
       ...(contained?[]:[`--proxy-server=${proxy}`,'--proxy-bypass-list=<-loopback>']),...(settings.browser_args||[]),'--disable-background-networking',
       '--disable-component-update','--no-first-run','--no-default-browser-check','--window-size=1280,900','about:blank'],
@@ -209,12 +241,28 @@ class Browser {
       throw error;
     }
   }
+  async ensureCompositorFrame(timeout=5000){
+    const ms=Math.max(1,Math.floor(timeout));
+    try{
+      const framed=await this.evaluate(
+        `new Promise(resolve=>{const timer=setTimeout(()=>resolve(false),${ms});`+
+        `requestAnimationFrame(()=>{clearTimeout(timer);resolve(true);});})`,
+        ms+2000
+      );
+      if(framed!==true)throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
+    }catch(error){
+      if(error.message===`compositor did not deliver an animation frame after ${timeout}ms`)throw error;
+      if(error.message?.endsWith(' timed out'))
+        throw Error(`compositor did not deliver an animation frame after ${timeout}ms`);
+      throw error;
+    }
+  }
   async init(){
     const target=await this.call('Target.createTarget',{url:'about:blank'},null);
     this.targetId=target.targetId;
     this.session=(await this.call('Target.attachToTarget',{targetId:target.targetId,flatten:true},null)).sessionId;
     await this.call('Page.enable');await this.call('Network.enable');await this.call('Runtime.enable');
-    if(settings.headed)await this.ensureVisible();
+    if(settings.headed){await this.ensureVisible();await this.ensureCompositorFrame();}
     else await this.activateTarget();
   }
   async evaluate(expression,timeoutMs=12000){const r=await this.call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true},this.session,timeoutMs);
@@ -266,6 +314,12 @@ class Browser {
           windowState:label(win.bounds.windowState,['normal','minimized','maximized','fullscreen'])}};
       }catch(error){recordError('window',error);}
     }
+    try{
+      snapshot.compositor=snapshotCompositor(await this.call('SystemInfo.getInfo',{},null,1500));
+    }catch(error){recordError('compositor',error);}
+    try{
+      snapshot.processes=snapshotProcesses(await this.call('SystemInfo.getProcessInfo',{},null,1500));
+    }catch(error){recordError('processes',error);}
     return snapshot;
   }
   async navigate(route,phase=route){this.phase=phase;await this.evaluate('window.fixture=undefined');const started=performance.now();const result=await this.call('Page.navigate',{url:origin+route});
