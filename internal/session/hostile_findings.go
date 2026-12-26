@@ -39,9 +39,11 @@ const (
 	// FindingScanError is retained for recorded state. Response paths no longer
 	// produce it: a failed scan blocks delivery, so it is not exposure evidence.
 	FindingScanError HostileFindingKind = "scan_error"
-	// FindingSSEEventTooLarge comes from mcp.ErrSSEEventTooLarge.
+	// FindingSSEEventTooLarge is retained for historical recorded state. New
+	// blocked SSE events do not count as hostile exposure.
 	FindingSSEEventTooLarge HostileFindingKind = "sse_event_too_large"
-	// FindingSSEInvalidUTF8 comes from mcp.ErrSSEInvalidUTF8.
+	// FindingSSEInvalidUTF8 is retained for historical recorded state. New
+	// blocked SSE events do not count as hostile exposure.
 	FindingSSEInvalidUTF8 HostileFindingKind = "sse_invalid_utf8"
 	// FindingUnattributed preserves legacy or aggregate hostile evidence.
 	FindingUnattributed HostileFindingKind = "unattributed"

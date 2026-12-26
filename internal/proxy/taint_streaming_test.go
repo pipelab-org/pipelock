@@ -4,6 +4,8 @@
 package proxy
 
 import (
+	"bytes"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -42,6 +45,118 @@ func TestInterceptTaintSSEBeforeClose(t *testing.T) {
 
 func TestForwardTaintSSEBeforeClose(t *testing.T) {
 	testHTTPStreamingTaint(t, false)
+}
+
+func TestSSEFramingFindingsDoNotPoisonSession(t *testing.T) {
+	for _, transport := range []string{"forward", "intercept"} {
+		for _, framing := range []string{"oversize", "invalid_utf8"} {
+			for _, action := range []string{config.ActionBlock, config.ActionWarn} {
+				for _, hostileAfter := range []bool{false, true} {
+					if action == config.ActionBlock && hostileAfter {
+						continue // the blocked framing event correctly terminates the stream
+					}
+					name := fmt.Sprintf("%s/%s/%s/hostile_after=%t", transport, framing, action, hostileAfter)
+					t.Run(name, func(t *testing.T) {
+						const oversizedPayload = "oversized-event-marker-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+						framingEvent := "data: " + oversizedPayload + "\n\n"
+						maxEventBytes := 64
+						if framing == "invalid_utf8" {
+							framingEvent = "data: \xff\n\n"
+							maxEventBytes = 1024
+						}
+						stream := framingEvent
+						if action == config.ActionWarn {
+							stream += "data: safe-after-framing\n\n"
+						}
+						if hostileAfter {
+							stream += "data: " + "AKIA" + "IOSFODNN7EXAMPLE" + "\n\n"
+						}
+
+						p, _, rec, target, ic := newTaintInterceptFixture(t, func(cfg *config.Config) {
+							cfg.Taint.Enabled = true
+							if hostileAfter {
+								cfg.Taint.Policy = config.ModeStrict
+							}
+							cfg.ForwardProxy.Enabled = true
+							cfg.ResponseScanning.Action = config.ActionWarn
+							cfg.ResponseScanning.SSEStreaming.Enabled = true
+							cfg.ResponseScanning.SSEStreaming.Action = action
+							cfg.ResponseScanning.SSEStreaming.MaxEventBytes = maxEventBytes
+							cfg.DNS.HostOverrides = map[string][]string{interceptTaintHost: {"93.184.216.34"}}
+						})
+						WithTaintRecorder(rec)(p)
+						var logBuffer bytes.Buffer
+						logger, err := audit.NewWithStream("json", "stdout", "", true, true, &logBuffer)
+						if err != nil {
+							t.Fatal(err)
+						}
+						t.Cleanup(logger.Close)
+						p.logger = logger
+						ic.Logger = logger
+						var postCalls atomic.Int32
+						rt := forwardBoundaryRoundTripper(func(r *http.Request) (*http.Response, error) {
+							body, contentType := stream, "text/event-stream"
+							if r.Method == http.MethodPost {
+								postCalls.Add(1)
+								body, contentType = "published", "text/plain"
+							}
+							return &http.Response{StatusCode: http.StatusOK, Header: http.Header{"Content-Type": {contentType}}, Body: io.NopCloser(strings.NewReader(body)), Request: r}, nil
+						})
+						handler := newInterceptHandler(ic, rt)
+						if transport == "forward" {
+							target = strings.Replace(target, "https://", "http://", 1)
+							p.client = &http.Client{Transport: rt}
+						}
+						request := func(method string) *httptest.ResponseRecorder {
+							if transport == "forward" {
+								w := httptest.NewRecorder()
+								p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), method, target, nil))
+								return w
+							}
+							return interceptTaintRequest(t, handler, method, target)
+						}
+						w := request(http.MethodGet)
+						if action == config.ActionWarn && !strings.Contains(w.Body.String(), "safe-after-framing") {
+							t.Fatalf("warn mode did not forward the next clean event: %q", w.Body.String())
+						}
+						if strings.Contains(w.Body.String(), oversizedPayload) || strings.Contains(w.Body.String(), "\xff") {
+							t.Fatalf("framing-invalid event reached client: %q", w.Body.String())
+						}
+						auditNeedle := "max_event_bytes"
+						if framing == "invalid_utf8" {
+							auditNeedle = "invalid UTF-8"
+						}
+						if !strings.Contains(logBuffer.String(), auditNeedle) {
+							t.Fatalf("framing refusal missing from audit stream: want %q in %s", auditNeedle, logBuffer.String())
+						}
+
+						risk := rec.RiskSnapshot()
+						if hostileAfter {
+							if risk.Level != session.TaintExternalHostile || !slices.Contains(risk.FindingKinds, session.FindingDLP) {
+								t.Fatalf("real hostile finding after dropped framing event was lost: %+v", risk)
+							}
+							if w := request(http.MethodPost); w.Code != http.StatusForbidden || !strings.Contains(w.Body.String(), "task_approval_unavailable") {
+								t.Fatalf("POST after hostile finding status=%d body=%s", w.Code, w.Body.String())
+							}
+							if got := postCalls.Load(); got != 0 {
+								t.Fatalf("hostile POST reached upstream %d times", got)
+							}
+							return
+						}
+						if risk.Level != session.TaintExternalUntrusted || slices.Contains(risk.FindingKinds, session.FindingSSEEventTooLarge) || slices.Contains(risk.FindingKinds, session.FindingSSEInvalidUTF8) {
+							t.Fatalf("blocked framing event poisoned session: %+v", risk)
+						}
+						if w := request(http.MethodPost); w.Code != http.StatusOK {
+							t.Fatalf("POST after framing event status=%d body=%s", w.Code, w.Body.String())
+						}
+						if got := postCalls.Load(); got != 1 {
+							t.Fatalf("ordinary POST reached upstream %d times, want one", got)
+						}
+					})
+				}
+			}
+		}
+	}
 }
 
 func testHTTPStreamingTaint(t *testing.T, intercept bool) {

@@ -3529,7 +3529,7 @@ func headerDLPStopsRequest(scanErr string, hardBlock bool, action string, enforc
 }
 
 // headerDLPMethodKey carries the outbound HTTP method. Methodless scans
-// (including CONNECT and /fetch inbound headers) cannot earn read-only grants.
+// (including CONNECT and /fetch inbound headers) cannot earn method-bound grants.
 type headerDLPMethodKey struct{}
 
 // rewrittenRequestHeaders identifies bytes not forwarded from the client.
