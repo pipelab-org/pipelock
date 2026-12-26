@@ -30,15 +30,40 @@ func TestTerminateCmd_HappyPath(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Warning line is non-negotiable.
+	// Warning line is non-negotiable and must state that task/exposure state stay.
 	if !strings.Contains(out, "WARNING") {
 		t.Errorf("expected WARNING line in output: %s", out)
 	}
-	wantContains := []string{"terminated", "previous_tier=hard", "cee_cleared=true"}
+	wantContains := []string{"terminated", "previous_tier=hard", "cee_cleared=true", "cancellation requested", "task and exposure state were kept"}
 	for _, w := range wantContains {
 		if !strings.Contains(out, w) {
 			t.Errorf("missing %q in: %s", w, out)
 		}
+	}
+}
+
+func TestRecoveryCommandHelp_TruthfulSemantics(t *testing.T) {
+	resetLong := resetCmd(&rootFlags{}).Long
+	if strings.Contains(resetLong, "use terminate when those must go too") {
+		t.Errorf("reset help falsely claims terminate clears task/taint: %s", resetLong)
+	}
+	if !strings.Contains(resetLong, "keeps the current task and exposure/taint state") {
+		t.Errorf("reset help missing task/exposure preservation note: %s", resetLong)
+	}
+
+	termLong := terminateCmd(&rootFlags{}).Long
+	for _, forbidden := range []string{"Force a full tear-down", "task-scoped overrides are dropped"} {
+		if strings.Contains(termLong, forbidden) {
+			t.Errorf("terminate help contains false claim %q: %s", forbidden, termLong)
+		}
+	}
+	if !strings.Contains(termLong, "keeps the current task, exposure/") {
+		t.Errorf("terminate help missing task/exposure preservation note: %s", termLong)
+	}
+
+	releaseLong := releaseCmd(&rootFlags{}).Long
+	if !strings.Contains(releaseLong, "airlock tiers only") {
+		t.Errorf("release help missing airlock-tiers-only note: %s", releaseLong)
 	}
 }
 

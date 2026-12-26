@@ -24,13 +24,25 @@ func TestAdaptiveBlockDetail(t *testing.T) {
 	}
 }
 
+func TestAdaptiveBlockMessage_DoesNotRecommendUnavailableReset(t *testing.T) {
+	got := AdaptiveBlockMessage("mcp_input")
+	for _, want := range []string{`category="mcp_input"`, "recovery:", "wait for auto-recovery", "inspect the session"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("message %q missing %q", got, want)
+		}
+	}
+	if strings.Contains(strings.ToLower(got), "reset") {
+		t.Errorf("caller message should not recommend an admin reset that may be unavailable: %q", got)
+	}
+}
+
 func TestAirlockRecoveryDetail(t *testing.T) {
-	if got := AirlockRecoveryDetail("hard", nil); !strings.Contains(got, "operator session reset required") {
+	if got := AirlockRecoveryDetail("hard", nil); !strings.Contains(got, "operator airlock release required") || !strings.Contains(got, "identity sessions") {
 		t.Fatal(got)
 	}
 	cfg := &config.Airlock{Timers: config.AirlockTimers{SoftMinutes: 2, HardMinutes: 3, DrainMinutes: 4, DrainTimeoutSeconds: 5}}
 	got := AirlockRecoveryDetail("hard", cfg)
-	for _, want := range []string{`tier="hard"`, "soft_minutes=2", "hard_minutes=3", "drain_minutes=4", "drain_timeout_seconds=5", "zero disables"} {
+	for _, want := range []string{`tier="hard"`, "soft_minutes=2", "hard_minutes=3", "drain_minutes=4", "drain_timeout_seconds=5", "zero disables", "operator airlock release", "identity sessions"} {
 		if !strings.Contains(got, want) {
 			t.Errorf("missing %s: %s", want, got)
 		}

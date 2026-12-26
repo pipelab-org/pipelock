@@ -19,10 +19,10 @@ you have not set that token, the CLI will refuse to connect. See
 | `pipelock session inspect <key> [--json]` | Full detail snapshot: tier, entry time, in-flight, recent events |
 | `pipelock session risk [<key>] [--json]` | Compact adaptive risk view: score, level, block-all state, and auto-recover ETA |
 | `pipelock session explain <key> [--json]` | Why the session is where it is: trigger, evidence, destination scopes, next auto-recovery time |
-| `pipelock session reset <key> [--json]` | Clear adaptive score, destination-scoped airlock, and block_all without cutting connections |
-| `pipelock session release <key> [--to none\|soft]` | Set the session-wide airlock and every destination-scope airlock to a lower tier. Does not clear destination adaptive scores or block_all. |
-| `pipelock session terminate <key>` | Destructive: reset enforcement state, cut in-flight connections, clear CEE state. Taint is kept; the session's task boundary clears it. |
-| `pipelock session recover <key> [--choice ...]` | Interactive workflow: inspect → explain → pick an action. Prefer reset when a destination scope is the blocker. |
+| `pipelock session reset <key> [--json]` | Clear adaptive score, airlock tiers, and `block_all` on an identity session without cutting connections. Keeps task and exposure state; may clear shared IP and enabled fragment/entropy tracking. |
+| `pipelock session release <key> [--to none\|soft]` | Change airlock tiers only (session-wide and destination-scoped). Does not clear adaptive scores, `block_all`, or task/exposure state. |
+| `pipelock session terminate <key>` | Reset adaptive state, request cancellation of registered streams, and clear enabled CEE state on an identity session. Not a full teardown: keeps task and exposure state. |
+| `pipelock session recover <key> [--choice ...]` | Interactive workflow: inspect → explain → pick an action. Prefer `reset` when an identity session's adaptive score is the blocker; invocation sessions reject `reset` and `terminate` with 400. |
 | `pipelock session deferred list [--json]` | Enumerate held (deferred) MCP actions awaiting an operator decision |
 | `pipelock session deferred approve <defer-id>` | Approve a held action (opens it only if its rule permits) |
 | `pipelock session deferred deny <defer-id>` | Deny a held action, resolving it closed (blocked) |
@@ -207,16 +207,20 @@ upward admin overrides.
 pipelock session reset <key> [--json]
 ```
 
-Clears the session's adaptive threat score, escalation level, every
+Clears an identity session's adaptive threat score, escalation level, every
 destination-scoped airlock, and the `block_all` flag, and returns the
-session-wide airlock to `none`. Also clears the per-IP burst window shared
-by every identity on that client address. In-flight connections are left
-running.
+session-wide airlock to `none`. When the key includes a client IP, reset may
+also clear shared per-IP burst/adaptive state and enabled cross-request
+entropy/fragment tracking for that IP. In-flight connections are left
+running. Reset keeps the current task and exposure/taint state; start a new
+task only at a real context change (pending delivery can keep exposure
+active).
 
-Invocation sessions (ephemeral MCP transport keys like `mcp-stdio-42`) are
-rejected with a `400` error — those contexts are not safely mutable
-through the admin API. A key that matches no session prints "no session
-matched that key; nothing was reset."
+Invocation sessions (ephemeral MCP transport keys like `mcp-stdio-42`,
+`mcp-http-...`, `mcp-ws-...`) are rejected with a `400` error — those contexts
+are not mutable through the admin API (a signed `--adaptive-reset-file`
+control applies only to local subprocess MCP servers). A key that matches no
+session prints "no session matched that key; nothing was reset."
 
 ## session terminate
 
@@ -224,17 +228,23 @@ matched that key; nothing was reset."
 pipelock session terminate <key>
 ```
 
-Destructive. Resets the session's enforcement state (threat score,
-escalation level, airlock tier, block-all flag), fires all registered
-cancel funcs so in-flight long-lived connections are torn down,
-clears the cross-request entropy tracker and fragment buffer for both
-the named key (`agent|ip`) and the folded client-IP key. The folded key
-is shared by every self-declared or header-matched caller on that IP, so
-their accumulated cross-request evidence is cleared too.
+Resets an identity session's adaptive enforcement state (threat score,
+escalation level, airlock tiers, `block_all` flag), requests cancellation of
+registered long-lived streams, and may clear shared per-IP state and enabled
+cross-request entropy/fragment tracking for both the named key (`agent|ip`)
+and the folded client-IP key. Because the folded key is shared by every
+self-declared or header-matched caller on that IP, their accumulated
+cross-request evidence may be cleared too.
+
+Terminate is **not** a full teardown: it keeps the current task and
+exposure/taint state, and cancellation is requested only for registered
+streams (not guaranteed for unregistered connections). Inspect any remaining
+hold after terminate; start a new task only at a real context change
+(pending delivery can keep exposure active).
 
 Terminate rejects invocation sessions (ephemeral MCP transport keys
-like `mcp-stdio-42`) with a `400` error — those contexts are not
-safely mutable through the admin API.
+like `mcp-stdio-42`, `mcp-http-...`, `mcp-ws-...`) with a `400` error —
+those contexts are not mutable through the admin API.
 
 ## session recover
 
