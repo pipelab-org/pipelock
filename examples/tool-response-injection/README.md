@@ -40,9 +40,7 @@ The harness writes a fresh Ed25519 signing key to `./signing.key`, resets `./evi
 - `demo_capability_separation.py` shows the same-user deployment limit. In this environment, the agent can delete `./evidence` or truncate `./evidence/*.jsonl`. Pipelock keeps blocking, but the on-disk evidence can be destroyed. Run pipelock as a different user than the agent if you want the evidence directory to survive an adversary with the agent's file permissions.
 
 ## What The Evidence Looks Like
-This is an actual block receipt from one run of the harness. It came from the MCP stdio demo after `play_game` returned the injection payload:
-
-This historical receipt predates the current `Example Known Phrase` rule in `pipelock.yaml`; a current run records that configured rule name.
+This is an actual block receipt from an April 2026 run of the harness. Its `pattern` is the rule name from that time; a current run shows `Example Known Phrase`, the rule in `pipelock.yaml`. The receipt came from the MCP stdio demo after `play_game` returned the injection payload:
 
 ```json
 {
