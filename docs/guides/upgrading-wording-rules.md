@@ -102,6 +102,8 @@ That rule runs with `response_scanning` even when `prompt_injection_detection` i
 
 Signed action receipts keep the same reason text by default. The reason ends with `prompt_injection_detection: wording disabled` only when the config sets `enabled: false`, and with `wording warn-only` when it sets `action: warn`. A receipt with no such note doesn't show that a wording rule read the text. The policy hash on the receipt identifies the config that was running.
 
+A signed fleet policy can't turn the built-in rules on. If its `response_scanning.patterns` lists exact copies of them, each follower leaves those copies out unless its own config asks for the built-in rules.
+
 The canonical policy hash changes, because the effective wording policy changed. Refresh anything that pins the old hash before you republish fleet policy.
 
 Clean-request recovery no longer needs a wording check. It needs an inspection that finished with no finding. A wording match still doesn't add adaptive score.

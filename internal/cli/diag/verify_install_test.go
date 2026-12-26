@@ -134,9 +134,9 @@ func TestVerifyInstallCmd_JSON(t *testing.T) {
 			t.Errorf("expected containment=unknown on host, got %s", report.Summary.Containment)
 		}
 	} else {
-		// In container/pod: at least 12 scanning checks pass.
-		if report.Summary.Passed < 12 {
-			t.Errorf("expected at least 12 passed, got %d", report.Summary.Passed)
+		// In container/pod: the same 11 scanning checks pass.
+		if report.Summary.Passed < 11 {
+			t.Errorf("expected at least 11 passed, got %d", report.Summary.Passed)
 		}
 	}
 

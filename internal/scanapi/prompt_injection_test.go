@@ -87,7 +87,7 @@ func TestPromptInjectionDetectionScanAPI(t *testing.T) {
 // A reload can turn wording off after a request was admitted. The scanner that
 // would run decides, so the answer is still a refusal.
 func TestPromptInjectionRefusedWhenReloadTurnsWordingOff(t *testing.T) {
-	h := newTestHandler(t)
+	h := newWordingTestHandler(t)
 	off := false
 	cfg := config.Defaults()
 	cfg.Internal = nil

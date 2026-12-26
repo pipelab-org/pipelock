@@ -353,3 +353,35 @@ func TestConductorBundleKeepsFollowerLanguageChoice(t *testing.T) {
 		})
 	}
 }
+
+// A signed bundle can list a copy of a shipped rule beside a rule of its own.
+// The copy runs only on a follower that asks for the built-in rules.
+func TestConductorBundleShippedCopiesFollowTheFollower(t *testing.T) {
+	bundled := BuiltInLanguageRules()[0]
+	bundleYAML := fmt.Sprintf("mode: strict\napi_allowlist: [api.vendor.example]\nresponse_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - name: %q\n      regex: %q\n    - name: \"Fleet Phrase\"\n      regex: \"green giraffe\"\n", bundled.Name, bundled.Regex)
+	for _, tt := range []struct {
+		name, follower string
+		copyRuns       bool
+	}{
+		{"default", "", false},
+		{"opt-in", "prompt_injection_detection:\n  enabled: true\n", true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			follower := loadLanguageConfig(t, ownLanguageYAML+tt.follower)
+			updated, err := LoadPolicyBundleBytes([]byte(bundleYAML))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := PreserveConductorBundleLocalRuntimeState(updated, follower, bundleYAML); err != nil {
+				t.Fatal(err)
+			}
+			names := languageRuleNames(updated)
+			if got := slices.Contains(names, bundled.Name); got != tt.copyRuns {
+				t.Errorf("copy of the shipped rule present = %v, want %v: %v", got, tt.copyRuns, names)
+			}
+			if !slices.Contains(names, "Fleet Phrase") || !slices.Contains(names, ownLanguageRule) {
+				t.Errorf("a rule written by the fleet or the follower was dropped: %v", names)
+			}
+		})
+	}
+}
