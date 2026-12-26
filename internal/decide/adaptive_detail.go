@@ -43,8 +43,8 @@ func AdaptiveBlockMessage(category string) string {
 // tier timer; adaptive score decay cannot release that tier by itself.
 func AirlockRecoveryDetail(tier string, cfg *config.Airlock) string {
 	if cfg == nil {
-		return "airlock recovery timers unavailable; operator airlock release required (identity sessions also support session reset)"
+		return "airlock recovery timers unavailable"
 	}
-	return fmt.Sprintf("airlock tier=%q recovery timers: soft_minutes=%d hard_minutes=%d drain_minutes=%d drain_timeout_seconds=%d; zero disables that timer; wait for tier recovery or operator airlock release (identity sessions also support session reset)", tier,
+	return fmt.Sprintf("airlock tier=%q recovery timers: soft_minutes=%d hard_minutes=%d drain_minutes=%d drain_timeout_seconds=%d; zero disables that timer", tier,
 		cfg.Timers.SoftMinutes, cfg.Timers.HardMinutes, cfg.Timers.DrainMinutes, cfg.Timers.DrainTimeoutSeconds)
 }

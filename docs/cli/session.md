@@ -38,7 +38,7 @@ to configured timers or explicit operator action.
 | `none` | Everyone | Normal steady state |
 | `soft` | Everyone (observe-only) | Session crossed a `high` escalation threshold; logging and metrics record all traffic but no enforcement change |
 | `hard` | Read methods only (GET/HEAD/OPTIONS) and fetch proxy | Session crossed `critical`; writes are blocked and long-lived connections are torn down |
-| `drain` | No one | Operator requested a graceful shutdown or the session hit a drain trigger; in-flight requests complete then the session terminates |
+| `drain` | No new traffic | Quarantine blocks admission. The tier can step down through configured recovery timers. |
 
 Upward transitions happen automatically when adaptive enforcement
 crosses a trigger threshold. Downward transitions happen automatically
@@ -194,12 +194,11 @@ pipelock session release <key> --to none|soft
 
 Sets the session-wide airlock and every destination-scope airlock to a
 lower tier via the admin API's airlock endpoint. The `--to` flag accepts
-`none` (default, fully release), `normal` (alias for `none`), and `soft`
-(observe-only). Release does not clear a destination's accumulated
-adaptive score or its `block_all` flag; if a destination is still denied
-because of its own score, use `session reset`. Upward transitions are not
-allowed through this command — use the airlock endpoint directly for
-upward admin overrides.
+`none` (default), `normal` (alias for `none`), and `soft` (observe-only).
+Release changes airlock tiers only. If an identity session's destination
+is still denied because of its own score, use `session reset` to clear
+adaptive state. Use the airlock endpoint directly for upward admin
+overrides.
 
 ## session reset
 
@@ -220,7 +219,7 @@ Invocation sessions (ephemeral MCP transport keys like `mcp-stdio-42`,
 `mcp-http-...`, `mcp-ws-...`) are rejected with a `400` error — those contexts
 are not mutable through the admin API (a signed `--adaptive-reset-file`
 control applies only to local subprocess MCP servers). A key that matches no
-session prints "no session matched that key; nothing was reset."
+session returns a `404` error (CLI exit code `1`).
 
 ## session terminate
 
@@ -256,10 +255,10 @@ Interactive recovery helper. Runs `inspect`, then `explain`, then
 prompts for an action. Use `--choice` to skip the prompt in scripts.
 The actions map to:
 
-- `reset` — `session reset` (clears destination-scoped score and airlock)
+- `reset` — `session reset` (identity sessions only, clears adaptive score and airlock tiers)
 - `release-none` — `session release --to none`
 - `release-soft` — `session release --to soft`
-- `terminate` — `session terminate`
+- `terminate` — `session terminate` (identity sessions only, requests cancellation of registered streams and resets adaptive state)
 - `leave` — no-op confirmation that the session is unchanged
 
 ## session deferred
