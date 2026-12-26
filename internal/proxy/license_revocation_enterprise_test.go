@@ -17,6 +17,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -220,12 +221,16 @@ func TestWSReceiptsAfterRevocation(t *testing.T) {
 			if err := wsutil.WriteClientMessage(conn, tc.op, []byte("plain2")); err != nil {
 				t.Logf("post-revocation write: %v", err)
 			} else {
-				if err := conn.SetReadDeadline(time.Now().Add(3 * time.Second)); err != nil {
+				if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
 					t.Fatal(err)
 				}
-				_, _, readErr := wsutil.ReadServerData(conn)
-				if !errors.Is(readErr, io.EOF) && !errors.Is(readErr, net.ErrClosed) {
-					t.Errorf("revocation must close without a policy frame: %v", readErr)
+				// Closing with the final frame unread can reset TCP. Check the
+				// first byte directly so a reset cannot hide a policy frame.
+				var b [1]byte
+				n, readErr := conn.Read(b[:])
+				closed := errors.Is(readErr, io.EOF) || errors.Is(readErr, net.ErrClosed) || errors.Is(readErr, syscall.ECONNRESET)
+				if n != 0 || !closed {
+					t.Errorf("revocation must close without a policy frame: read %d bytes, err %v", n, readErr)
 				}
 			}
 			testwait.For(t, 3*time.Second, func() bool {
