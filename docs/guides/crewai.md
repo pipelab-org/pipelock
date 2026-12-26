@@ -107,7 +107,7 @@ result = crew.kickoff()
 ```
 
 Each server gets its own Pipelock proxy instance. If one server returns a
-poisoned response, Pipelock blocks it without affecting the other.
+blocked response, Pipelock stops it without affecting the other.
 
 ### Pattern B: `MCPServerAdapter` (crewai-tools)
 

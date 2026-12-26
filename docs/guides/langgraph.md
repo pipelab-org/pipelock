@@ -110,7 +110,7 @@ async def main():
 asyncio.run(main())
 ```
 
-Each server gets its own Pipelock proxy instance. A poisoned response from one
+Each server gets its own Pipelock proxy instance. A blocked response from one
 server doesn't affect the other.
 
 ### Pattern B: Custom `StateGraph`

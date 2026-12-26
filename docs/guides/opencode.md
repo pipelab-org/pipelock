@@ -4,7 +4,7 @@ OpenCode is sst's coding agent — a terminal-first agent with native MCP server
 
 ## Why OpenCode Needs an Agent Firewall
 
-OpenCode runs long sessions across multiple repos, calls many MCP tools, and frequently fetches remote context (docs, READMEs, issues). That makes it a high-value injection target and a high-value secret-exfil target. Pipelock closes both:
+OpenCode runs long sessions across multiple repos, calls many MCP tools, and frequently fetches remote context (docs, READMEs, issues). That makes it a high-value injection target and a high-value secret-exfil target. Pipelock doesn't detect prompt injection in general; it focuses on limiting what a tricked agent can leak or reach:
 
 | Workflow | What OpenCode accesses | What could go wrong |
 |---|---|---|

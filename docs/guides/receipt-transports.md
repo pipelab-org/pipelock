@@ -70,7 +70,7 @@ The full-response policy on `forward`, `intercept`, and `reverse` records refusa
 | `reverse` | Allow | (empty) | Successful reverse-proxy request |
 | `mcp_stdio` | Input scan | `mcp_input_scanning` | Input scan finding, such as DLP or a wording match |
 | `mcp_stdio` | Input redaction | `mcp_input_redaction` | Request-side redaction refused a `tools/call` |
-| `mcp_stdio` | Tool scan | `mcp_tool_scan` | Poisoned `tools/list` response or schema drift (rug-pull) |
+| `mcp_stdio` | Tool scan | `mcp_tool_scan` | Schema drift (rug-pull), lookalike name, or wording match in `tools/list` |
 | `mcp_stdio` | Tool policy | `mcp_tool_policy` | Pre-execution allow/deny/redirect decision |
 | `mcp_stdio` | Chain detection | `mcp_chain_detection` | Multi-call subsequence match |
 | `mcp_stdio` | Session binding | `mcp_session_binding` | Session binding refused a tool call or an A2A call |

@@ -108,8 +108,8 @@ asyncio.run(main())
 > **Note:** Parenthesized context managers (`async with (...)`) require Python
 > 3.10+.
 
-Wrap each server independently. If one returns a poisoned response, Pipelock
-blocks it without affecting the others:
+Wrap each server independently. If one returns a blocked response, Pipelock
+stops it without affecting the others:
 
 ```python
 import asyncio
