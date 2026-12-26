@@ -146,24 +146,19 @@ skip() {
 assert_no_discovery_warning() {
   local stderr_file="$1"
   local desc="install stderr warns when no pipelock config is discoverable"
-  local warned discovered config
-  # Anchored whole-line matches against the two documented outcomes. A
-  # substring match would accept the phrase inside unrelated output, and
-  # matching only a line prefix would accept a truncated or malformed line.
-  warned=$(grep -c '^warning: no pipelock config found at PIPELOCK_CONFIG, .*tool policy still run, but no receipts are recorded\. .*to use your own settings\.$' "$stderr_file" || true)
-  discovered=$(grep -c '^Using config .* for the wrapped MCP proxy\.$' "$stderr_file" || true)
-  # Exactly one outcome is the only readable result. Both means the run
-  # contradicted itself and neither means the command said something we do not
-  # recognise; either way the outcome is unknown, and an unknown outcome fails
-  # rather than skipping, because a skip would record it as deliberately
-  # uncovered when in fact it was not understood.
-  if [ "$warned" -eq 1 ] && [ "$discovered" -eq 0 ]; then
+  local outcomes warned discovered config
+  # Count malformed or stale discovery lines too. They must fail even when
+  # stderr also contains a valid outcome.
+  outcomes=$(grep -Ec '^(warning: no pipelock config found|Using config )' "$stderr_file" || true)
+  warned=$(grep -Fxc 'warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config explicitly or place a config at one of the standard locations to use your own settings.' "$stderr_file" || true)
+  discovered=$(grep -Ec '^Using config .+ for the wrapped MCP proxy\.$' "$stderr_file" || true)
+  if [ "$outcomes" -eq 1 ] && [ "$warned" -eq 1 ]; then
     assert "$desc" true
-  elif [ "$discovered" -eq 1 ] && [ "$warned" -eq 0 ]; then
+  elif [ "$outcomes" -eq 1 ] && [ "$discovered" -eq 1 ]; then
     config=$(sed -n 's/^Using config \(.*\) for the wrapped MCP proxy\.$/\1/p' "$stderr_file")
     skip "$desc" "$config was discoverable on this host"
   else
-    echo "    unreadable discovery outcome: warned=$warned discovered=$discovered" >&2
+    echo "    unreadable discovery outcome: outcomes=$outcomes warned=$warned discovered=$discovered" >&2
     assert "$desc" false
   fi
 }
