@@ -616,6 +616,9 @@ func (r *Recorder) record(e Entry, scan *ReceiptScan, advance func()) error {
 	if r.groupClosing {
 		return errors.New("recorder: receipt group is closing")
 	}
+	// Closing must also drain buffered writers waiting on a prior sync.
+	r.groupWrites.Add(1)
+	defer r.groupWrites.Done()
 	return r.withGroupSessionLocked(e.SessionID, func() error { return r.recordPrepared(e, scan, advance, false) })
 }
 
@@ -1486,6 +1489,7 @@ func (r *Recorder) fitCheckpointSpanLocked(entry *Entry, advance func()) ([]byte
 	// The checkpoint waits for pending syncs, which can release mu. Rebind
 	// only after it flushes confirmed tickets and publishes the new tail.
 	// Never repeat escrow or split a signed record.
+	r.waitForGroupSpanLocked()
 	err = r.checkpointLocked()
 	if err == nil {
 		err = r.runPostRecordMaintenanceLocked(entry.SessionID)

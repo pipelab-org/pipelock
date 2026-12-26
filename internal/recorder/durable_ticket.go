@@ -82,19 +82,21 @@ func (r *Recorder) AppendDurableWithReceiptScanPreAdvance(e Entry, scan *Receipt
 	if r.groupClosing {
 		return nil, errors.New("recorder: receipt group is closing")
 	}
+	// Reserve the writer before an early checkpoint can yield groupMu.
+	// A successful append transfers this reservation to its ticket.
+	r.groupWrites.Add(1)
 	var ticket *DurableTicket
+	defer func() {
+		if ticket == nil {
+			r.groupWrites.Done()
+		}
+	}()
 	err = r.withGroupSessionLocked(e.SessionID, func() error {
 		var appendErr error
 		ticket, appendErr = r.appendDurableLocked(e, scan, advance, state)
 		return appendErr
 	})
-	if err != nil {
-		return nil, err
-	}
-	// Close and finalization drain this count, so a group cannot seal while a
-	// confirmation is outstanding.
-	r.groupWrites.Add(1)
-	return ticket, nil
+	return ticket, err
 }
 
 func (r *Recorder) appendDurableLegacy(e Entry, scan *ReceiptScan, advance func()) (*DurableTicket, error) {

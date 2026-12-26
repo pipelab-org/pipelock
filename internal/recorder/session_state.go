@@ -261,8 +261,9 @@ func (r *Recorder) releaseGroupOwner() error {
 	return err
 }
 
-// withGroupSessionLocked swaps the active file state while groupMu excludes
-// acquisition and close. Scan preflight runs before callers take groupMu.
+// withGroupSessionLocked swaps the active file state under groupMu.
+// An admitted append may temporarily yield it in waitForGroupSpanLocked.
+// Scan preflight runs before callers take groupMu.
 func (r *Recorder) withGroupSessionLocked(session string, write func() error) error {
 	r.mu.Lock()
 	state, ok := r.groupSessions[session]
@@ -279,6 +280,33 @@ func (r *Recorder) withGroupSessionLocked(session string, write func() error) er
 		r.mu.Unlock()
 	}()
 	return write()
+}
+
+// waitForGroupSpanLocked lets other shards write while this shard waits
+// for a sync before an early checkpoint. The append keeps its writeMu
+// and groupWrites reservation. Sync completion updates each owner's
+// pending map under mu, including when another shard is loaded.
+func (r *Recorder) waitForGroupSpanLocked() {
+	state := r.activeGroupState
+	if state == nil || r.file == nil || r.durablePending[r.fileGeneration] == 0 {
+		return
+	}
+	gen := r.fileGeneration
+	r.saveSessionStateLocked(state)
+	r.loadSessionStateLocked(r.groupSessions[r.groupOrder[0]])
+	r.groupMu.Unlock()
+	for state.durablePending[gen] > 0 && r.durableFailureForLocked(state) == nil {
+		if r.durableWaitHook != nil {
+			r.durableWaitHook()
+		}
+		r.durableCond.Wait()
+	}
+	// Resume in the normal lock order. A ticket may have finished
+	// maintenance in the meantime. Reload before checking the span.
+	r.mu.Unlock()
+	r.groupMu.Lock()
+	r.mu.Lock()
+	r.loadSessionStateLocked(state)
 }
 
 // RecordGroupGate writes the first group entry and its covering signed

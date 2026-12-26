@@ -20,6 +20,8 @@ import (
 	"time"
 
 	"golang.org/x/crypto/nacl/box"
+
+	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
 type byteLimitObserver struct {
@@ -207,6 +209,125 @@ func TestCheckpointByteLimitFailedSyncHeldOrder(t *testing.T) {
 			}
 			if !slices.Equal(got, tc.want) {
 				t.Fatalf("observed sequences %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// A byte-triggered checkpoint may wait for an earlier sync on its own
+// shard. Other shards must still append and confirm. Closing the group
+// must drain the admitted writer before sealing the healthy shards.
+func TestCheckpointByteLimitGroupProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name                    string
+		slow                    int
+		durable, fail, finalize bool
+	}{
+		{"buffered close", 0, false, false, false},
+		{"durable finalize", 1, true, false, true},
+		{"buffered failed sync", 1, false, true, true},
+		{"durable failed sync", 0, true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			r, key, _ := newGroupRecorder(t)
+			sessions := groupSessionIDs(t, 2)
+			if err := r.AcquireGroupSessions(sessions); err != nil {
+				t.Fatal(err)
+			}
+			slow, healthy := sessions[tc.slow], sessions[1-tc.slow]
+			o := &byteLimitObserver{limit: 2400}
+			r.SetObserver(o)
+			held := make(chan struct{})
+			release := sync.OnceFunc(func() { close(held) })
+			defer release()
+			waiting := make(chan struct{})
+			r.durableWaitHook = sync.OnceFunc(func() { close(waiting) })
+			r.SetSyncForTest(func(f *os.File) error {
+				if strings.Contains(filepath.Base(f.Name()), slow) {
+					<-held
+					if tc.fail {
+						return errors.New("sync failed")
+					}
+				}
+				return f.Sync()
+			})
+			e := Entry{SessionID: slow, Type: "test", Detail: strings.Repeat("x", 1000)}
+			first, err := r.AppendDurableWithReceiptScanPreAdvance(e, nil, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() {
+				release()
+				_ = first.Wait()
+			}()
+			// This second append crosses the byte target alone. No count
+			// checkpoint, file rotation or shutdown is pending.
+			second := make(chan error, 1)
+			go func() {
+				if tc.durable {
+					second <- r.RecordDurable(e)
+				} else {
+					second <- r.Record(e)
+				}
+			}()
+			waitForDone(t, waiting, "early checkpoint waiting on its own shard")
+			sibling := make(chan error, 1)
+			go func() {
+				sibling <- r.RecordDurable(Entry{SessionID: healthy, Type: "test", Detail: "independent"})
+			}()
+			if err := waitForDone(t, sibling, "independent sibling sync"); err != nil {
+				t.Fatal(err)
+			}
+			closed := make(chan error, 1)
+			go func() {
+				if tc.finalize {
+					closed <- r.FinalizeGroupSessions()
+				} else {
+					closed <- r.Close()
+				}
+			}()
+			testwait.For(t, 5*time.Second, func() bool {
+				r.groupMu.Lock()
+				defer r.groupMu.Unlock()
+				return r.groupClosing
+			}, "group did not begin draining")
+			if err := r.Record(Entry{SessionID: healthy, Type: "test"}); err == nil {
+				t.Fatal("accepted a late append")
+			}
+			release()
+			firstErr := first.Wait()
+			secondErr := waitForDone(t, second, "admitted append")
+			closeErr := waitForDone(t, closed, "group drain")
+			if tc.fail {
+				if !errors.Is(firstErr, ErrDurability) || !errors.Is(secondErr, ErrDurabilityInherited) || !errors.Is(closeErr, ErrDurabilityInherited) {
+					t.Fatalf("failed sync: first=%v second=%v drain=%v", firstErr, secondErr, closeErr)
+				}
+			} else if err := errors.Join(firstErr, secondErr, closeErr); err != nil {
+				t.Fatal(err)
+			}
+			for _, session := range sessions {
+				var chain []Entry
+				for _, entry := range o.entries {
+					if entry.SessionID == session {
+						chain = append(chain, entry)
+					}
+				}
+				if session == slow && tc.fail {
+					if len(chain) != 0 {
+						t.Fatal("failed shard published evidence")
+					}
+					continue
+				}
+				want := 2
+				if session == slow {
+					want = 4
+				}
+				if len(chain) != want || chain[len(chain)-1].Type != checkpointType {
+					t.Fatalf("got %d entries, want %d including final checkpoint", len(chain), want)
+				}
+				if err := VerifyChain(chain, key.Public().(ed25519.PublicKey)); err != nil {
+					t.Fatal(err)
+				}
 			}
 		})
 	}
