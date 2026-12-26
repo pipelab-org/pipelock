@@ -124,7 +124,7 @@ The selected configuration enables the following controls on applicable mediated
 | **MCP Input Scanning** | DLP + phrase rules on tool call arguments | MCP proxy |
 | **MCP Tool Policy** | Pre-execution allow/deny rules with shell obfuscation detection | MCP proxy |
 | **Tool Chain Detection** | Subsequence matching on dangerous tool call sequences | MCP proxy |
-| **Session Binding** | Tool inventory pinning per session — new tools after initialization are flagged | MCP proxy |
+| **Session Binding** | Checks tool calls against the session's recorded tool names | MCP proxy |
 | **Cross-Request Detection** | Entropy budget + fragment reassembly across multiple requests | Forward proxy |
 | **Seed Phrase Detection** | BIP-39 mnemonic phrase detection with checksum verification | All transports |
 | **Adaptive Enforcement** | Behavioral escalation — repeated violations increase enforcement severity | All transports |

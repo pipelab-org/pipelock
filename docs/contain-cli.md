@@ -43,6 +43,10 @@ sudo pipelock contain run -- claude
 sudo pipelock contain run -- codex --ask-for-approval never
 ```
 
+Input and output can be a terminal, a pipe or a file. The installed `plk-*` wrappers hand a redirected file straight to systemd, which SELinux refuses for files in home and temporary directories, so on Fedora and other SELinux systems pipe their output instead: `plk-claude | tee session.log`.
+
+For `contain run` without `--lifecycle-output`, a Ctrl-C, SIGTERM or SIGHUP received by Pipelock is forwarded to the tool's service. Pipelock asks systemd to kill the service if it still has work after 5 seconds or you interrupt again. On a pseudo-terminal, Ctrl-C goes through the terminal to the tool. `contain run` reports a cleanup error with the unit name if systemd can't confirm the service stopped. In that case, the workspace change statement is unavailable. Once cleanup is confirmed, normal workspace reporting applies. The command returns the tool's status when available, or 128 plus the signal number when the interrupt ended the launcher. The installed `plk-*` wrappers don't do this: interrupting one whose output isn't a terminal can leave its tool running, contained, until you stop its unit.
+
 Before it starts the tool, `contain run` fails closed unless every containment probe passes:
 
 - system users, systemd service, nftables owner-match rules, wrappers, CA bundle, loopback proxy, `NO_PROXY`, binary-integrity pin, allowlist enforcement, and registered tool targets must all be healthy;
@@ -103,9 +107,7 @@ unavailable cleanup evidence or observed cancellation cannot report successful
 completion. An unobserved submitted service may still exist: preserve
 the incomplete report and its exact unit identity for operator diagnosis, rather
 than treating a stopped `systemd-run` client as cleanup proof. The ordinary launch
-path is unchanged when the option is omitted. See the
-[synthetic browser workflow](browser-reproduction.md) for its dedicated-VM scope
-and capable-host acceptance requirements.
+path is unchanged when the option is omitted.
 
 ### Workspace change statement
 
@@ -283,7 +285,7 @@ Before replacing the service binary, writing the system unit, restarting Pipeloc
 
 On systemd 253 or newer, newly installed `pipelock.service` units are `Type=notify-reload`, so `sudo systemctl reload pipelock` sends SIGHUP and waits for the daemon to finish evaluating the config. Older systemd (Debian 12, RHEL 9 and Ubuntu 22.04 ship 252 or earlier) cannot load that unit type, so `contain install` renders the previous `Type=simple` unit there; its reload only confirms signal delivery, and the verdict is in the journal. The version that decides is the running manager's, read from PID 1, not the installed `systemctl` binary's, so a host that upgraded the systemd package without rebooting keeps the older unit until it reboots and `contain install` runs again. A version the installer cannot read gets the legacy unit too, because that shape loads on every systemd. On the notify-reload unit only, exit status 0 means evaluation finished, not that the candidate policy was applied; check `sudo systemctl status pipelock` for the `Status` line and `sudo journalctl -u pipelock` for the verdict. A rejected trust expansion leaves the active policy unchanged and requires `sudo systemctl restart pipelock` to take effect.
 
-`contain install` writes the unit and runs `systemctl daemon-reload`; when it replaces a running managed unit or binary, it restarts the service. An old `Type=simple` unit with a new binary remains compatible (the notifier is a no-op because systemd does not provide `NOTIFY_SOCKET`). A new `Type=notify-reload` unit needs the matching new binary: an old binary never sends `READY=1`, so systemd waits until its start timeout.
+`contain install` writes the unit and runs `systemctl daemon-reload`; when it replaces the managed unit, binary, config or a migrated file such as the CA, it restarts a running proxy. It records the pending restart before writing those files and clears the record after the installed proxy passes its readiness checks. If the install is interrupted, rerun the original command, including its `--config` argument if supplied, to finish installing the files and apply the pending restart. An old `Type=simple` unit with a new binary remains compatible (the notifier is a no-op because systemd does not provide `NOTIFY_SOCKET`). A new `Type=notify-reload` unit needs the matching new binary: an old binary never sends `READY=1`, so systemd waits until its start timeout.
 
 When a managed doorway socket's definition changes while it is active, install stops that socket, stops its managed relay, reloads systemd, starts the socket, and checks that the new socket pathname exists before starting its namespace forwarder. An unchanged active socket stays up. Before reporting success, install requests the proxy's `/health` endpoint from inside the agent namespace, using the same probe as `contain verify`. A failed doorway check triggers rollback, including restoration of the previous socket definition and listener.
 
@@ -397,7 +399,7 @@ The namespace listener check is shared with `contain doctor` check 8. It reads `
 
 ## Filesystem confinement
 
-`containment.filesystem.mode` is `off` or `enforce`. A config that parses and omits the key stays off. A fresh `contain install` writes `enforce`. Upgrading an existing config does not turn the profile on. A missing or unreadable config file is an error: `contain run` refuses the launch, and the installed wrapper stops because its property helper exits non-zero.
+`containment.filesystem.mode` is `off` or `enforce`. A config that parses and omits the key stays off. A fresh `contain install` writes `enforce`. Upgrading an existing config does not turn the profile on. Replacing an installed config that enforces it with one that omits the key keeps `enforce` and says so; set `off` in the new config to turn it off. A missing or unreadable config file is an error: `contain run` refuses the launch, and the installed wrapper stops because its property helper exits non-zero.
 
 `off` retains host filesystem visibility except for private `/tmp` and `/var/tmp`, the runtime-directory masks described above, and the configured display bind when a display is enabled. It does not claim the host filesystem is hidden.
 
@@ -641,7 +643,7 @@ A login-shell script at `/etc/profile.d/pipelock-contain.sh` exports the same ma
 
 `containment.display.geometry` sets the display size as one `WxH` token (default `1280x1024`, width 320–32768, height 200–32768, at most 16,777,216 pixels). Rerun `contain install` after changing it.
 
-`pipelock contain view` starts a local Unix socket for a standard VNC client. Run it as the configured `operator_user`; add `--control` to allow keyboard and pointer input. The command prints the socket path and an SSH forwarding example.
+`pipelock contain view` starts a local Unix socket for a standard VNC client. Run it as the configured `operator_user`. Add `--control` to allow keyboard and pointer input. The command prints the socket path and an SSH forwarding example. To use the browser from another computer, run that SSH command there and point your VNC client at `localhost:5901`. You can drive the agent's browser while Pipelock continues to enforce its network restrictions. The [contained browser check](browser-reproduction.md#contained-browser-check) exercises the local viewer socket.
 
 ### Xvfb display authorization
 
@@ -763,7 +765,7 @@ Idempotently undoes `install`. Safe to re-run on a partial install, every step c
 sudo pipelock contain rollback
 ```
 
-Removes the `plk-*` and `pipelock-*` wrappers, the node undici shim, the `/etc/profile.d` runtime-contract script, the per-tool agent config, Pipelock's recorded agent-browser launch flag, the sudoers entry, nftables rules, systemd unit migration, and the `pipelock-proxy` / `pipelock-agent` users by default. It preserves `/etc/pipelock` and `/var/lib/pipelock` unless you pass `--keep-data=false`.
+Removes the `plk-*` and `pipelock-*` wrappers, the node undici shim, the `/etc/profile.d` runtime-contract script, the per-tool agent config, Pipelock's recorded agent-browser launch flag, the sudoers entry, nftables rules, systemd unit migration, the credential guard, and the `pipelock-proxy` / `pipelock-agent` users by default. With `--keep-users` the credential guard stays too, because the agent account it guards against still exists. It preserves `/etc/pipelock` and `/var/lib/pipelock` unless you pass `--keep-data=false`.
 
 Flags:
 
