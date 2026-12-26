@@ -42,7 +42,9 @@ func TestSSETaintFindingKindsPreserveErrorContract(t *testing.T) {
 	}{
 		{"wording", wording, []session.HostileFindingKind{session.FindingWording}},
 		{"mixed joined and repeated", errors.Join(wording, dlp, wording), session.MergeFindingKinds([]session.HostileFindingKind{session.FindingWording, session.FindingDLP})},
-		{"framing", errors.Join(ErrSSEEventTooLarge, ErrSSEInvalidUTF8), session.MergeFindingKinds([]session.HostileFindingKind{session.FindingSSEEventTooLarge, session.FindingSSEInvalidUTF8})},
+		{"framing", errors.Join(ErrSSEEventTooLarge, ErrSSEInvalidUTF8), nil},
+		{"framing with independent content cause", errors.Join(ErrSSEEventTooLarge, sseFindingCause(ErrSSEStreamFinding, session.FindingDLP)), []session.HostileFindingKind{session.FindingDLP}},
+		{"framing with independent incomplete inspection cause", errors.Join(ErrSSEEventTooLarge, sseFindingCause(ErrSSEStreamFinding, session.FindingInspectionIncomplete)), []session.HostileFindingKind{session.FindingInspectionIncomplete}},
 		{"text is not metadata", errors.New("injection: dlp"), nil},
 		{"scan error", ErrSSEStreamScanError, nil},
 		{"nil", nil, nil},
