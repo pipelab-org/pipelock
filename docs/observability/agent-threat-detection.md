@@ -102,7 +102,7 @@ The mapper runs in `OTLPSink.eventToLogRecord`. Every transport that produces a 
 | Transport | Event source | Covered |
 |---|---|---|
 | HTTP fetch (`/fetch?url=`) | `internal/proxy/proxy.go:handleFetch` | yes |
-| Forward CONNECT | `internal/proxy/forward.go:handleConnect` | yes |
+| Forward CONNECT | `internal/proxy/forward.go:serveConnect` | yes |
 | Forward absolute-URI | `internal/proxy/forward.go` | yes |
 | WebSocket (`/ws?url=`) | `internal/proxy/websocket.go` | yes |
 | MCP stdio | `internal/mcp/scan.go` → audit logger | yes |
