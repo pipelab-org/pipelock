@@ -12,11 +12,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"io/fs"
 	"strings"
 
 	"github.com/spf13/cobra"
 
 	conductorcore "github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/license"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -44,16 +47,16 @@ For a grouped session, keep the entire group directory together. The group
 must verify as complete. Its opening and first checkpoint can be local only
 even if all fetch receipts match. The comparison reports that difference.
 
-The report and the selected run are each limited to %d MiB. This covers
-all files in the run together, or the entire directory for a group.
-The reader allows %d directory entries across the copy, %d records in
-the run and %d MiB per record. If a limit prevents comparison, keep the
-complete copy. Removing files can hide gaps.
+Keep the entire stopped copy, including empty files left by rotation.
+The command reads the selected run across files, with up to %d MiB per
+record. The signed report can contain up to %d MiB and each public key file
+up to %d MiB. Supply all three as regular files without symlinks in their
+paths. If the comparison exceeds %s, it returns no verdict.
 
 The command reads local files. It never opens a queue or the Conductor database.
 It returns nonzero on differences, an unproven local end or invalid inputs.`,
-			recorder.MaxEvidenceReadFileBytes>>20, recorder.MaxEvidenceReadDirectoryEntries,
-			recorder.MaxEvidenceReadEntries, recorder.MaxEntryLineBytes>>20),
+			recorder.MaxEntryLineBytes>>20, cliutil.MaxVerifierInputBytes>>20,
+			maxReceiptInventoryBytes>>20, clientHTTPTimeout),
 		Args: cobra.NoArgs, SilenceUsage: true,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if _, err := license.VerifyFleetWithOptions(license.FleetVerifyInputs{CRLFile: effectiveLicenseCRLFile(opts.licenseCRLFile)}); err != nil {
@@ -101,15 +104,11 @@ func runFleetCompare(cmd *cobra.Command, opts fleetCompareOptions) error {
 	if err != nil {
 		return err
 	}
-	key, err := comparisonPublicKey(opts.recorderKey)
-	if err != nil {
-		return errors.New("cannot read trusted recorder public key")
-	}
-	run, err := readComparisonRun(ctx, opts.recorderDir, opts.session, key)
+	key, err := comparisonPublicKey("--recorder-key", opts.recorderKey)
 	if err != nil {
 		return err
 	}
-	result, err := compareRun(run, predicate, opts)
+	result, err := compareRun(ctx, predicate, opts, key)
 	if err != nil {
 		return err
 	}
@@ -125,20 +124,52 @@ func runFleetCompare(cmd *cobra.Command, opts fleetCompareOptions) error {
 	return nil
 }
 
-func comparisonPublicKey(path string) (ed25519.PublicKey, error) {
-	raw, err := recorder.ReadEvidenceFileBounded(path, maxReceiptInventoryBytes)
+// Reports and pins are standalone artifacts. Keep their own byte limits
+// and check the path and file identity before accepting the result.
+func comparisonFileBytes(path string, limit int64) ([]byte, error) {
+	resolved, err := recorder.ResolveEvidenceRoot(path)
 	if err != nil {
 		return nil, err
 	}
-	return signing.ParsePublicKey(string(raw))
+	var data []byte
+	err = recorder.WalkEvidenceFileReader(resolved, func(r io.ReadSeeker) error {
+		var readErr error
+		data, readErr = io.ReadAll(io.LimitReader(r, limit+1))
+		if int64(len(data)) > limit {
+			return recorder.ErrEvidenceReadLimitExceeded
+		}
+		return readErr
+	})
+	if err != nil {
+		return nil, err
+	}
+	return data, nil
+}
+
+func comparisonPublicKey(flag, path string) (ed25519.PublicKey, error) {
+	raw, err := comparisonFileBytes(path, maxReceiptInventoryBytes)
+	if err != nil {
+		// Keep useful error classes without printing an untrusted path.
+		for _, reason := range []error{recorder.ErrEvidenceRefused, recorder.ErrEvidenceChanged, recorder.ErrEvidenceReadLimitExceeded, fs.ErrNotExist, fs.ErrPermission} {
+			if errors.Is(err, reason) {
+				return nil, fmt.Errorf("%s: %w (use a regular public key file without symlinks)", flag, reason)
+			}
+		}
+		return nil, fmt.Errorf("%s: cannot read public key (use a regular file without symlinks)", flag)
+	}
+	key, err := signing.ParsePublicKey(string(raw))
+	if err != nil {
+		return nil, fmt.Errorf("%s: invalid public key", flag)
+	}
+	return key, nil
 }
 
 func readComparisonReport(opts fleetCompareOptions) (fleetreceipt.Predicate, error) {
-	key, err := comparisonPublicKey(opts.reportKey)
+	key, err := comparisonPublicKey("--report-key", opts.reportKey)
 	if err != nil {
-		return fleetreceipt.Predicate{}, errors.New("cannot read trusted report public key")
+		return fleetreceipt.Predicate{}, err
 	}
-	data, err := recorder.ReadEvidenceFileBounded(opts.report, recorder.MaxEvidenceReadFileBytes)
+	data, err := comparisonFileBytes(opts.report, cliutil.MaxVerifierInputBytes)
 	if err != nil {
 		return fleetreceipt.Predicate{}, comparisonReadError("report", err)
 	}

@@ -76,14 +76,14 @@ func VerifyReceiptGroup(dir, groupID string, trusted []string) ReceiptGroupResul
 	return verifyReceiptGroupWithIndex(dir, groupID, trusted, nil)
 }
 
-// VerifyClosedGroupMember checks a previously read session against the
-// complete signed group in dir. A shard by itself cannot prove its end.
-// The first entry only locates the group until verification succeeds.
-func VerifyClosedGroupMember(dir string, entries []recorder.Entry, trusted []string) error {
-	if len(entries) == 0 {
+// VerifyClosedGroupMember checks a session against the complete signed
+// group in dir. The first entry only locates the group. The walk must
+// supply the entire member, including that first entry.
+func VerifyClosedGroupMember(dir string, first recorder.Entry, trusted []string, walk func(func(recorder.Entry) error) error) error {
+	if walk == nil {
 		return errors.New("receipt group member is empty")
 	}
-	gate, ok, err := groupGateFromFirstEntry(entries[0])
+	gate, ok, err := groupGateFromFirstEntry(first)
 	if err != nil || !ok {
 		return errors.New("invalid receipt group gate")
 	}
@@ -113,13 +113,15 @@ func VerifyClosedGroupMember(dir string, entries []recorder.Entry, trusted []str
 	if err != nil {
 		return err
 	}
-	for i, entry := range entries {
-		if entry.SessionID != v.shard.SessionID || entry.Sequence != uint64(i) {
+	var seq uint64
+	if err := walk(func(entry recorder.Entry) error {
+		if entry.SessionID != v.shard.SessionID || entry.Sequence != seq {
 			return errors.New("receipt group member identity or sequence mismatch")
 		}
-		if err := v.add(entry); err != nil {
-			return err
-		}
+		seq++
+		return v.add(entry)
+	}); err != nil {
+		return err
 	}
 	head, err := v.head()
 	if err != nil {

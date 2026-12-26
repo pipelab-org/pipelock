@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"iter"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -23,6 +24,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
+	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/license"
@@ -37,10 +39,10 @@ func TestFleetCompareCommand(t *testing.T) {
 		t.Fatalf("fleet compare not registered: %v", err)
 	}
 	for _, limit := range []string{
-		fmt.Sprintf("%d MiB", recorder.MaxEvidenceReadFileBytes>>20),
-		fmt.Sprint(recorder.MaxEvidenceReadDirectoryEntries),
-		fmt.Sprint(recorder.MaxEvidenceReadEntries),
+		fmt.Sprintf("%d MiB", cliutil.MaxVerifierInputBytes>>20),
 		fmt.Sprintf("%d MiB", recorder.MaxEntryLineBytes>>20),
+		fmt.Sprintf("%d MiB", maxReceiptInventoryBytes>>20),
+		clientHTTPTimeout.String(),
 	} {
 		if !strings.Contains(cmd.Long, limit) {
 			t.Errorf("comparison help missing limit %q", limit)
@@ -222,6 +224,44 @@ func TestFleetCompareExactRun(t *testing.T) {
 func TestFleetCompareReadAndWriteFailures(t *testing.T) {
 	f := newComparisonFixture(t, 1)
 	f.sign(t)
+	for _, role := range []string{"report", "recorder"} {
+		t.Run("linked "+role+" pin", func(t *testing.T) {
+			linked := f
+			pin := &linked.options.reportKey
+			if role == "recorder" {
+				pin = &linked.options.recorderKey
+			}
+			path := filepath.Join(t.TempDir(), "private-alias.pub")
+			if err := os.Symlink(*pin, path); err != nil {
+				t.Skipf("symlinks unavailable: %v", err)
+			}
+			*pin = path
+			_, err := linked.run(t, t.Context())
+			if !errors.Is(err, recorder.ErrEvidenceRefused) || !strings.Contains(err.Error(), "--"+role+"-key") ||
+				!strings.Contains(err.Error(), "symlink") || strings.Contains(err.Error(), filepath.Base(path)) {
+				t.Fatalf("linked pin needs a safe, actionable refusal: %v", err)
+			}
+		})
+	}
+	t.Run("oversized pin", func(t *testing.T) {
+		large := f
+		large.options.reportKey = filepath.Join(t.TempDir(), "large.pub")
+		writeComparisonFile(t, large.options.reportKey, bytes.Repeat([]byte{' '}, maxReceiptInventoryBytes+1))
+		_, err := large.run(t, t.Context())
+		if !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || !strings.Contains(err.Error(), "--report-key") {
+			t.Fatalf("expected pin size refusal: %v", err)
+		}
+	})
+	t.Run("linked report", func(t *testing.T) {
+		linked := f
+		linked.options.report = filepath.Join(t.TempDir(), "alias.json")
+		if err := os.Symlink(f.options.report, linked.options.report); err != nil {
+			t.Skipf("symlinks unavailable: %v", err)
+		}
+		if _, err := linked.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
+			t.Fatalf("linked report: %v", err)
+		}
+	})
 	t.Run("write", func(t *testing.T) {
 		cmd := fleetCompareCmd()
 		cmd.SetContext(t.Context())
@@ -248,8 +288,9 @@ func TestFleetCompareReadAndWriteFailures(t *testing.T) {
 	t.Run("cancel during read", func(t *testing.T) {
 		ctx, cancel := context.WithCancel(t.Context())
 		cancel()
-		var run comparisonRun
-		if err := run.addLines(ctx, f.options.session, f.data); !errors.Is(err, context.Canceled) {
+		loc := recorder.EvidenceLocation{Root: f.options.recorderDir, Dir: f.options.recorderDir}
+		walk := comparisonHistory(ctx, loc, f.options.session)
+		if err := walk(func(recorder.Entry, []byte) error { return errors.New("unexpected entry") }); !errors.Is(err, context.Canceled) {
 			t.Fatalf("canceled: %v", err)
 		}
 	})
@@ -272,10 +313,87 @@ func TestFleetCompareReadAndWriteFailures(t *testing.T) {
 	})
 }
 
+func TestFleetCompareBindsBothReads(t *testing.T) {
+	f := newComparisonFixture(t, 1)
+	key, err := comparisonPublicKey("--recorder-key", f.options.recorderKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := f.options.recorderDir
+	history := comparisonHistory(t.Context(), recorder.EvidenceLocation{Root: dir, Dir: dir}, f.options.session)
+	batches := f.statement.Predicate.SourceBatches
+	for _, tc := range []struct {
+		name     string
+		failPass int
+		want     error
+	}{
+		{"lookahead failed after seal", 1, context.Canceled},
+		{"verification failed after seal", 2, context.Canceled},
+		{"same signatures different bytes", 0, recorder.ErrEvidenceChanged},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var reads int
+			walk := func(visit func(recorder.Entry, []byte) error) error {
+				reads++
+				pass := reads
+				err := history(func(entry recorder.Entry, line []byte) error {
+					if tc.failPass == 0 && pass == 1 && entry.Sequence == 1 {
+						// Equivalent JSON, different payload digest.
+						line = bytes.Replace(line, []byte("{"), []byte("{ "), 1)
+					}
+					return visit(entry, line)
+				})
+				if err == nil && pass == tc.failPass {
+					return context.Canceled
+				}
+				return err
+			}
+			var r comparisonResult
+			if err := r.verifyHistory(walk, dir, key, batches); !errors.Is(err, tc.want) || reads != 2 {
+				t.Fatalf("read %d times, got %v, want %v", reads, err, tc.want)
+			}
+		})
+	}
+	var r comparisonResult
+	if err := r.verifyHistory(history, dir, key, batches); err != nil {
+		t.Fatal(err)
+	}
+	if err := r.verifyHistory(history, dir, key, batches); !errors.Is(err, recorder.ErrEvidenceRefused) {
+		t.Fatalf("accepted the same run twice: %v", err)
+	}
+}
+
+// Drive just the range join with synthetic, unsigned entries.
+type comparisonFixtureRun struct {
+	entries []recorder.Entry
+	lines   [][]byte
+}
+
+func (run comparisonFixtureRun) account(r *comparisonResult, batches []fleetreceipt.SourceBatch) error {
+	walk := comparisonWalk(func(visit func(recorder.Entry, []byte) error) error {
+		for i, e := range run.entries {
+			if err := visit(e, run.lines[i]); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+	next, stop := iter.Pull2(walk.boundaries)
+	defer stop()
+	if _, err, ok := next(); err != nil || !ok {
+		return errors.New("expected a fixture opening")
+	}
+	if err := r.account(walk, batches, next, func(recorder.Entry) error { return nil }); err != nil {
+		return err
+	}
+	r.finish()
+	return nil
+}
+
 func TestFleetComparePositionsAndOverlaps(t *testing.T) {
 	// Exercise the range join independently of the signed fixture. Five
 	// two-entry spans and a tail give both lists more than one boundary.
-	var run comparisonRun
+	var run comparisonFixtureRun
 	for i := 0; i < 5; i++ {
 		seq := uint64(2 * i)
 		detail, err := json.Marshal(recorder.CheckpointDetail{FirstSeq: seq, LastSeq: seq, EntryCount: 1})
@@ -286,13 +404,14 @@ func TestFleetComparePositionsAndOverlaps(t *testing.T) {
 		run.lines = append(run.lines, []byte("record\n"), []byte("checkpoint\n"))
 	}
 	run.entries = append(run.entries, recorder.Entry{Sequence: 10})
+	run.lines = append(run.lines, []byte("tail\n"))
 	data := []byte("record\ncheckpoint\n")
 	digest := sha256.Sum256(data)
 	match := func(i int) fleetreceipt.SourceBatch {
 		return fleetreceipt.SourceBatch{SeqStart: run.entries[2*i].Sequence, SeqEnd: run.entries[2*i+1].Sequence, EventCount: 2, SegmentTailHash: fmt.Sprint(i), PayloadSHA256: hex.EncodeToString(digest[:]), PayloadBytes: uint64(len(data))}
 	}
 	r := comparisonResult{ReportBatches: 2}
-	if err := r.account(run, []fleetreceipt.SourceBatch{match(1), match(3)}); err != nil {
+	if err := run.account(&r, []fleetreceipt.SourceBatch{match(1), match(3)}); err != nil {
 		t.Fatal(err)
 	}
 	pos := r.LocalOnlyPosition
@@ -300,7 +419,7 @@ func TestFleetComparePositionsAndOverlaps(t *testing.T) {
 		t.Fatalf("positions: %+v", r)
 	}
 	r = comparisonResult{ReportBatches: 4}
-	if err := r.account(run, []fleetreceipt.SourceBatch{{SeqStart: 0, SeqEnd: 0}, {SeqStart: 1, SeqEnd: 1}, {SeqStart: 2, SeqEnd: 7}, match(4)}); err != nil {
+	if err := run.account(&r, []fleetreceipt.SourceBatch{{SeqStart: 0, SeqEnd: 0}, {SeqStart: 1, SeqEnd: 1}, {SeqStart: 2, SeqEnd: 7}, match(4)}); err != nil {
 		t.Fatal(err)
 	}
 	if r.ConflictingBatches != 3 || r.Conflicting.Checkpoints != 4 || r.MatchedBatches != 1 || r.ReportOnlyBatches != 0 || r.Uncheckpointed.Entries != 1 || r.LocalOnlyPosition != nil {
@@ -313,7 +432,7 @@ func TestFleetComparePositionsAndOverlaps(t *testing.T) {
 	b := match(1)
 	b.SeqStart, b.EventCount, b.PayloadSHA256, b.PayloadBytes = b.SeqEnd, 1, hex.EncodeToString(digest[:]), uint64(len(data))
 	r = comparisonResult{ReportBatches: 1}
-	if err := r.account(run, []fleetreceipt.SourceBatch{b}); err != nil {
+	if err := run.account(&r, []fleetreceipt.SourceBatch{b}); err != nil {
 		t.Fatal(err)
 	}
 	if r.ConflictingBatches != 1 || r.Conflicting.Entries != 2 || r.OpeningOutsideBatch.Entries != 0 || r.MatchedBatches != 0 {
@@ -331,7 +450,7 @@ func TestFleetComparePositionsAndOverlaps(t *testing.T) {
 			t.Fatal(err)
 		}
 		run.entries[3].RawDetail = raw
-		if err := (&comparisonResult{}).account(run, nil); err == nil {
+		if err := run.account(&comparisonResult{}, nil); err == nil {
 			t.Fatalf("accepted incorrect checkpoint span: %+v", detail)
 		}
 	}
@@ -382,10 +501,9 @@ func TestFleetCompareMatchedBatchesAreNotEnough(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		run := comparisonRun{
+		run := comparisonFixtureRun{
 			entries: []recorder.Entry{{}, {Sequence: 1}, {Sequence: 2, Type: "checkpoint", RawDetail: detail, Hash: "tail"}},
 			lines:   [][]byte{[]byte("left\n"), []byte("record\n"), []byte("checkpoint\n")},
-			sealed:  true,
 		}
 		data := []byte("record\ncheckpoint\n")
 		sum := sha256.Sum256(data)
@@ -394,50 +512,71 @@ func TestFleetCompareMatchedBatchesAreNotEnough(t *testing.T) {
 		b := &p.SourceBatches[0]
 		b.SeqStart, b.SeqEnd, b.EventCount = 1, 2, 2
 		b.PayloadSHA256, b.PayloadBytes, b.SegmentTailHash = hex.EncodeToString(sum[:]), uint64(len(data)), "tail"
-		r, err := compareRun(run, p, f.options)
+		r := comparisonResult{LocalEndProven: true, ReportBatches: 1}
+		err = run.account(&r, p.SourceBatches)
 		if err != nil || r.Status != comparisonPartial || r.MatchedBatches != 1 || r.Uncheckpointed.Entries != 1 || r.LocalOnly.Entries != 0 {
 			t.Fatalf("interior gap: %+v, %v", r, err)
 		}
 	})
 }
 
-// A healthy recorder can rotate before either file exceeds the byte
-// limit. Comparison applies one budget to the entire selected session.
-func TestFleetCompareCumulativeReadLimit(t *testing.T) {
+// Leave each JSON value intact but change the exact payload, including
+// line endings. The complete run spans two files and exceeds 8 MiB.
+func TestFleetCompareLargeRotation(t *testing.T) {
 	f := newComparisonFixture(t, 1)
 	f.sign(t)
-	parts := bytes.SplitAfterN(f.data, []byte{'\n'}, 2)
-	writeComparisonFile(t, f.recorderFile, parts[0])
-	next := filepath.Join(f.options.recorderDir, "evidence-"+f.options.session+"-1.jsonl")
-	writeComparisonFile(t, next, parts[1])
-	if _, err := f.run(t, t.Context()); err != nil {
-		t.Fatalf("complete split recording: %v", err)
+	lines := bytes.Split(bytes.TrimSuffix(f.data, []byte{'\n'}), []byte{'\n'})
+	for i, line := range lines {
+		lines[i] = append(append(bytes.Clone(line), bytes.Repeat([]byte{' '}, recorder.MaxEntryLineBytes-len(line))...), '\r', '\n')
 	}
-	if err := os.Truncate(next, recorder.MaxEvidenceReadFileBytes-int64(len(parts[0]))+1); err != nil {
-		t.Fatal(err)
+	writeComparisonFile(t, f.recorderFile, bytes.Join(lines[:4], nil))
+	next := filepath.Join(f.options.recorderDir, "evidence-"+f.options.session+"-4.jsonl")
+	writeComparisonFile(t, next, bytes.Join(lines[4:], nil))
+	r, err := f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || !isComparisonConflict(r) || !r.LocalEndProven {
+		t.Fatalf("expected a different payload with intact signatures: %+v, %v", r, err)
 	}
-	_, err := f.run(t, t.Context())
-	if !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || !strings.Contains(err.Error(), "fleet compare --help") {
-		t.Fatalf("missing guidance for a run over the aggregate limit: %v", err)
+	payload := bytes.Join(lines[1:], nil)
+	sum := sha256.Sum256(payload)
+	b := &f.statement.Predicate.SourceBatches[0]
+	b.PayloadBytes, b.PayloadSHA256 = uint64(len(payload)), hex.EncodeToString(sum[:])
+	f.sign(t)
+	r, err = f.run(t, t.Context())
+	if err != nil || r.Status != comparisonMatched || !r.LocalEndProven || r.Matched.Entries != 7 {
+		t.Fatalf("large exact recording: %+v, %v", r, err)
 	}
 }
 
-func TestFleetCompareSnapshotLimits(t *testing.T) {
+func TestFleetCompareRetainedRuns(t *testing.T) {
 	f := newComparisonFixture(t, 1)
 	f.sign(t)
-	sub := filepath.Join(f.options.recorderDir, "subdir")
-	if err := os.Mkdir(sub, 0o750); err != nil {
-		t.Fatal(err)
+	for i := range recorder.MaxEvidenceReadDirectoryEntries {
+		writeComparisonFile(t, filepath.Join(f.options.recorderDir, fmt.Sprintf("writer-run-%d.lock", i)), nil)
 	}
-	for i := 0; i < recorder.MaxEvidenceReadDirectoryEntries-1; i++ {
-		writeComparisonFile(t, filepath.Join(sub, fmt.Sprint(i)), nil)
+	r, err := f.run(t, t.Context())
+	if err != nil || r.Status != comparisonMatched || r.MatchedBatches != 1 {
+		t.Fatalf("unrelated runs changed the result: %+v, %v", r, err)
 	}
-	if _, err := f.run(t, t.Context()); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
-		t.Fatalf("tree budget: %v", err)
+}
+
+func TestFleetCompareEmptyRotation(t *testing.T) {
+	f := newComparisonFixture(t, 1)
+	f.sign(t)
+	// Rotation can create a shard before the first record reaches disk.
+	// The five records before it have no checkpoint or signed end.
+	writeComparisonFile(t, f.recorderFile, bytes.Join(bytes.SplitAfterN(f.data, []byte{'\n'}, 6)[:5], nil))
+	tail := filepath.Join(f.options.recorderDir, "evidence-"+f.options.session+"-5.jsonl")
+	writeComparisonFile(t, tail, nil)
+	r, err := f.run(t, t.Context())
+	if !errors.Is(err, errComparisonPartial) || r.Recorded.Entries != 5 || r.Uncheckpointed.Entries != 5 || r.LocalEndProven || r.MatchedBatches != 0 {
+		t.Fatalf("empty trailing shard: %+v, %v", r, err)
 	}
-	run := comparisonRun{entries: make([]recorder.Entry, recorder.MaxEvidenceReadEntries)}
-	if err := run.addLines(t.Context(), f.options.session, f.data); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
-		t.Fatalf("entry budget: %v", err)
+	if info, statErr := os.Stat(tail); statErr != nil || info.Size() != 0 {
+		t.Fatal("comparison changed the empty file")
+	}
+	writeComparisonFile(t, filepath.Join(f.options.recorderDir, "evidence-"+f.options.session+"-6.jsonl"), nil)
+	if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
+		t.Fatalf("accepted a gap in rotation: %v", err)
 	}
 }
 
@@ -661,6 +800,11 @@ func TestFleetCompareClosedGroupMember(t *testing.T) {
 	// Select the second member. The first two entries sign the group
 	// opening. The signed session_open also precedes observer attachment.
 	o.session = open.Shards[1].SessionID
+	// Unrelated retained writer locks must not exhaust a display limit
+	// before the group verifier checks this member and its sibling.
+	for i := range recorder.MaxEvidenceReadDirectoryEntries {
+		writeComparisonFile(t, filepath.Join(o.recorderDir, fmt.Sprintf("writer-run-%d.lock", i)), nil)
+	}
 	file := func(index int) string {
 		return filepath.Join(o.recorderDir, "evidence-"+open.Shards[index].SessionID+"-0.jsonl")
 	}
@@ -717,12 +861,12 @@ func TestFleetCompareClosedGroupMember(t *testing.T) {
 			}
 		})
 	}
-	t.Run("sibling exceeds group budget", func(t *testing.T) {
+	t.Run("malformed sibling after a valid close", func(t *testing.T) {
 		if err := os.Truncate(file(0), recorder.MaxEvidenceReadFileBytes); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := f.run(t, t.Context()); !errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
-			t.Fatalf("expected group size refusal, got %v", err)
+		if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
+			t.Fatal("accepted a malformed sibling")
 		}
 	})
 }
@@ -847,16 +991,21 @@ func TestFleetCompareInvalidInputs(t *testing.T) {
 			writeComparisonFile(t, f.recorderFile, f.data[:len(f.data)-1])
 		}},
 		{"empty shard", func(t *testing.T, f *comparisonFixture) { writeComparisonFile(t, f.recorderFile, nil) }},
-		{"entry limit", func(t *testing.T, f *comparisonFixture) {
+		{"unidentifiable format", func(t *testing.T, f *comparisonFixture) {
 			writeComparisonFile(t, f.recorderFile, append(bytes.Repeat([]byte{' '}, recorder.MaxEntryLineBytes+1), '\n'))
 		}},
-		{"file limit", func(t *testing.T, f *comparisonFixture) {
+		{"entry limit", func(t *testing.T, f *comparisonFixture) {
+			first, _, _ := bytes.Cut(f.data, []byte{'\n'})
+			line := append(bytes.Clone(first), bytes.Repeat([]byte{' '}, recorder.MaxEntryLineBytes+1-len(first))...)
+			writeComparisonFile(t, f.recorderFile, append(line, '\n'))
+		}},
+		{"oversized trailing data", func(t *testing.T, f *comparisonFixture) {
 			if err := os.Truncate(f.recorderFile, recorder.MaxEvidenceReadFileBytes+1); err != nil {
 				t.Fatal(err)
 			}
 		}},
 		{"report limit", func(t *testing.T, f *comparisonFixture) {
-			if err := os.Truncate(f.options.report, recorder.MaxEvidenceReadFileBytes+1); err != nil {
+			if err := os.Truncate(f.options.report, cliutil.MaxVerifierInputBytes+1); err != nil {
 				t.Fatal(err)
 			}
 		}},
@@ -867,6 +1016,9 @@ func TestFleetCompareInvalidInputs(t *testing.T) {
 			tc.change(t, &f)
 			if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
 				t.Fatalf("wanted input refusal, got %v", err)
+			} else if (tc.name == "report limit" || tc.name == "entry limit" || tc.name == "oversized trailing data") &&
+				(!errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) || !strings.Contains(err.Error(), "compare --help")) {
+				t.Fatalf("wanted size guidance, got %v", err)
 			}
 		})
 	}

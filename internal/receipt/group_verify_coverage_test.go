@@ -61,8 +61,24 @@ func TestVerifyClosedGroupMemberBindsReadCopy(t *testing.T) {
 		t.Fatalf("group fixture: %v", err)
 	}
 	keys := []string{open.SignerKey}
-	if err := VerifyClosedGroupMember(dir, entries, keys); err != nil {
+	if err := VerifyClosedGroupMember(dir, entries[0], keys, nil); err == nil {
+		t.Fatal("no member read")
+	}
+	verify := func(copyEntries []recorder.Entry, trusted []string, readErr error) error {
+		return VerifyClosedGroupMember(dir, entries[0], trusted, func(consume func(recorder.Entry) error) error {
+			for _, e := range copyEntries {
+				if err := consume(e); err != nil {
+					return err
+				}
+			}
+			return readErr
+		})
+	}
+	if err := verify(entries, keys, nil); err != nil {
 		t.Fatal(err)
+	}
+	if err := verify(entries, keys, recorder.ErrEvidenceChanged); !errors.Is(err, recorder.ErrEvidenceChanged) {
+		t.Fatalf("accepted a changed member after a valid close: %v", err)
 	}
 
 	// Keep the valid directory intact. Verification of the live files
@@ -85,7 +101,7 @@ func TestVerifyClosedGroupMemberBindsReadCopy(t *testing.T) {
 		{"wrong pin", entries, []string{strings.Repeat("0", 64)}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := VerifyClosedGroupMember(dir, tc.entries, tc.keys); err == nil {
+			if err := verify(tc.entries, tc.keys, nil); err == nil {
 				t.Fatal("accepted an unverified copy")
 			}
 		})

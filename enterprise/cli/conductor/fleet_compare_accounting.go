@@ -7,6 +7,9 @@
 package conductor
 
 import (
+	"bytes"
+	"context"
+	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -69,28 +72,33 @@ type comparisonResult struct {
 	RetainedBackfill             bool                           `json:"retained_backfill"`
 }
 
-func compareRun(run comparisonRun, p fleetreceipt.Predicate, opts fleetCompareOptions) (comparisonResult, error) {
-	result := comparisonResult{LocalEndProven: run.sealed, SignedReceiptWindow: p.ReportWindow}
+func compareRun(ctx context.Context, p fleetreceipt.Predicate, opts fleetCompareOptions, key ed25519.PublicKey) (comparisonResult, error) {
+	result := comparisonResult{SignedReceiptWindow: p.ReportWindow}
 	batches, err := result.selectBatches(p, opts)
 	if err != nil {
 		return comparisonResult{}, err
 	}
-	if len(run.entries) == 0 && len(batches) == 0 {
-		return comparisonResult{}, errors.New("requested run absent from both inputs")
-	}
-	if err := result.account(run, batches); err != nil {
+	if err := result.readHistory(ctx, opts, key, batches); err != nil {
 		return comparisonResult{}, err
 	}
+	if result.Recorded.Entries == 0 && len(batches) == 0 {
+		return comparisonResult{}, errors.New("requested run absent from both inputs")
+	}
+	result.finish()
+	return result, nil
+}
+
+func (result *comparisonResult) finish() {
+	result.ReportOnlyBatches = result.ReportBatches - result.MatchedBatches - result.ConflictingBatches
 	switch {
 	case result.ConflictingBatches != 0 || result.ReportOnlyBatches != 0 || result.LocalOnly.Entries != 0:
 		result.Status = comparisonDifferences
-	case !run.sealed || result.Uncheckpointed.Entries != 0 || result.MatchedBatches == 0 ||
+	case !result.LocalEndProven || result.Uncheckpointed.Entries != 0 || result.MatchedBatches == 0 ||
 		result.DeclaredDrops != 0 || result.OutsideWindowBatches != 0 || result.Retention.HistoryUnknown || result.Retention.PrunedBefore != "":
 		result.Status = comparisonPartial
 	default:
 		result.Status = comparisonMatched
 	}
-	return result, nil
 }
 
 func (result *comparisonResult) selectBatches(p fleetreceipt.Predicate, opts fleetCompareOptions) ([]fleetreceipt.SourceBatch, error) {
@@ -127,88 +135,118 @@ func (result *comparisonResult) selectBatches(p fleetreceipt.Predicate, opts fle
 	return batches, nil
 }
 
-func (result *comparisonResult) account(run comparisonRun, batches []fleetreceipt.SourceBatch) error {
-	// Each local segment and each report batch gets one disposition, even
-	// when a range on one side intersects several ranges on the other.
-	conflicts := make([]bool, len(batches))
-	first, next := 0, 0
-	for i, e := range run.entries {
-		if e.Type != "checkpoint" {
-			continue
-		}
-		var cp recorder.CheckpointDetail
-		if err := json.Unmarshal(e.RawDetail, &cp); err != nil || first == i ||
-			cp.FirstSeq < uint64(first) || cp.FirstSeq > cp.LastSeq ||
-			cp.LastSeq != uint64(i-1) || cp.EntryCount != uint64(i)-cp.FirstSeq {
-			return errors.New("invalid recorder checkpoint span")
-		}
-		// A start after a crash begins its span at the first resumed entry.
-		// No span covers the entries the crash left before it.
-		if gap := run.entries[first:cp.FirstSeq]; len(gap) != 0 {
-			if err := result.record(gap, &result.Uncheckpointed); err != nil {
-				return err
-			}
-			first += len(gap)
-		}
-		for next < len(batches) && batches[next].SeqEnd < uint64(first) {
-			next++
-		}
-		bucket := &result.LocalOnly
-		for j := next; j < len(batches) && batches[j].SeqStart <= uint64(i); j++ {
-			if start, ok := run.match(first, i, batches[j]); ok && j == next {
-				if start != first {
-					if err := result.record(run.entries[first:start], &result.OpeningOutsideBatch); err != nil {
-						return err
-					}
-				}
-				first = start
-				bucket = &result.Matched
-				result.MatchedBatches++
-				break
-			}
-			conflicts[j] = true
-			bucket = &result.Conflicting
-		}
-		buckets := []*comparisonCounts{bucket}
-		if bucket == &result.LocalOnly && len(batches) > 0 {
-			buckets = append(buckets, result.position(next, len(batches)))
-		}
-		if err := result.record(run.entries[first:i+1], buckets...); err != nil {
-			return err
-		}
-		first = i + 1
-	}
-	for _, conflict := range conflicts {
-		if conflict {
-			result.ConflictingBatches++
-		}
-	}
-	result.ReportOnlyBatches = len(batches) - result.MatchedBatches - result.ConflictingBatches
-	return result.record(run.entries[first:], &result.Uncheckpointed)
+// A span starts at the first sequence named by its closing checkpoint.
+// After a restart, the previous checkpoint may be several entries earlier.
+type comparisonSpan struct {
+	checkpoint recorder.Entry
+	first      uint64
 }
 
-func (run comparisonRun) match(start, end int, b fleetreceipt.SourceBatch) (int, bool) {
-	if b.SeqEnd != run.entries[end].Sequence || b.SegmentTailHash != run.entries[end].Hash {
-		return 0, false
+func nextSpan(next func() (recorder.Entry, error, bool), from uint64) (comparisonSpan, error) {
+	e, err, ok := next()
+	if err != nil || !ok {
+		return comparisonSpan{}, err
 	}
-	// A follower may open its signed session before attaching the audit
-	// observer, on every start of a resumed session. Account for that control
-	// separately only on an exact match of the entire remaining payload.
-	// Never trim arbitrary leading records.
-	if b.SeqStart == run.entries[start].Sequence+1 && isSessionOpening(run.entries[start]) {
+	var cp recorder.CheckpointDetail
+	if json.Unmarshal(e.RawDetail, &cp) != nil || e.Sequence <= from ||
+		cp.FirstSeq < from || cp.FirstSeq > cp.LastSeq ||
+		cp.LastSeq != e.Sequence-1 || cp.EntryCount != e.Sequence-cp.FirstSeq {
+		return comparisonSpan{}, errors.New("invalid recorder checkpoint span")
+	}
+	return comparisonSpan{checkpoint: e, first: cp.FirstSeq}, nil
+}
+
+// Only the current span's counts and digest are needed. Do not retain the
+// JSONL or assume a maximum number of entries between checkpoints.
+func (result *comparisonResult) account(walk comparisonWalk, batches []fleetreceipt.SourceBatch, next func() (recorder.Entry, error, bool), verify func(recorder.Entry) error) error {
+	span, err := nextSpan(next, 0)
+	if err != nil {
+		return err
+	}
+	var counts, opening comparisonCounts
+	var size uint64
+	h := sha256.New()
+	batch, lastConflict := 0, -1
+	err = walk(func(e recorder.Entry, line []byte) error {
+		if err := verify(e); err != nil {
+			return err
+		}
+		var record comparisonCounts
+		if err := record.count(e); err != nil {
+			return err
+		}
+		result.Recorded.add(record)
+		end := span.checkpoint.Sequence
+		atEnd := end != 0 && e.Sequence == end
+		if atEnd != (e.Type == "checkpoint") || (atEnd &&
+			(e.Hash != span.checkpoint.Hash || !bytes.Equal(e.RawDetail, span.checkpoint.RawDetail))) {
+			return recorder.ErrEvidenceChanged
+		}
+		if end == 0 || e.Sequence < span.first {
+			result.Uncheckpointed.add(record)
+			return nil
+		}
+		if e.Sequence == span.first {
+			for batch < len(batches) && batches[batch].SeqEnd < span.first {
+				batch++
+			}
+			// A signed opening can precede observer attachment. Exclude
+			// it only if the entire remaining range matches the report.
+			if batch < len(batches) && batches[batch].SeqStart == span.first+1 && isSessionOpening(e) {
+				opening = record
+				return nil
+			}
+		}
+		counts.add(record)
+		_, _ = h.Write(line)
+		size += uint64(len(line))
+		if !atEnd {
+			return nil
+		}
+
+		switch {
+		case batch == len(batches) || batches[batch].SeqStart > end:
+			result.LocalOnly.add(counts)
+			if len(batches) > 0 {
+				result.position(batch, len(batches)).add(counts)
+			}
+		case span.matches(batches[batch], opening.Entries != 0, size, h.Sum(nil)):
+			result.MatchedBatches++
+			result.Matched.add(counts)
+			result.OpeningOutsideBatch.add(opening)
+		default:
+			result.Conflicting.add(counts)
+			result.Conflicting.add(opening)
+			// An overlapping report range can span several checkpoints.
+			// Count that batch once, but classify every local entry.
+			for i := max(batch, lastConflict+1); i < len(batches) && batches[i].SeqStart <= end; i++ {
+				result.ConflictingBatches++
+				lastConflict = i
+			}
+		}
+		h.Reset()
+		counts, opening, size = comparisonCounts{}, comparisonCounts{}, 0
+		var nextErr error
+		span, nextErr = nextSpan(next, end+1)
+		return nextErr
+	})
+	if err != nil {
+		return err
+	}
+	if span.checkpoint.Sequence != 0 {
+		return recorder.ErrEvidenceChanged
+	}
+	return nil
+}
+
+func (s comparisonSpan) matches(b fleetreceipt.SourceBatch, skipOpening bool, size uint64, digest []byte) bool {
+	start := s.first
+	if skipOpening {
 		start++
 	}
-	lines := run.lines[start : end+1]
-	if b.SeqStart != run.entries[start].Sequence || b.EventCount != uint64(len(lines)) {
-		return 0, false
-	}
-	h := sha256.New()
-	var size uint64
-	for _, line := range lines {
-		size += uint64(len(line))
-		_, _ = h.Write(line)
-	}
-	return start, size == b.PayloadBytes && hex.EncodeToString(h.Sum(nil)) == b.PayloadSHA256
+	end := s.checkpoint.Sequence
+	return b.SeqStart == start && b.SeqEnd == end && b.EventCount == end-start+1 &&
+		b.SegmentTailHash == s.checkpoint.Hash && size == b.PayloadBytes && hex.EncodeToString(digest) == b.PayloadSHA256
 }
 
 func isSessionOpening(e recorder.Entry) bool {
@@ -234,24 +272,15 @@ func (result *comparisonResult) position(next, total int) *comparisonCounts {
 	}
 }
 
-func (result *comparisonResult) record(entries []recorder.Entry, buckets ...*comparisonCounts) error {
-	var counts comparisonCounts
-	for _, e := range entries {
-		if err := counts.count(e); err != nil {
-			return errors.New("cannot classify verified recorder entry")
-		}
-	}
-	for _, n := range append(buckets, &result.Recorded) {
-		n.Entries += counts.Entries
-		n.Checkpoints += counts.Checkpoints
-		n.GroupOpenings += counts.GroupOpenings
-		n.Actions += counts.Actions
-		n.SessionActions += counts.SessionActions
-		n.FetchActions += counts.FetchActions
-		n.ProxyDecisions += counts.ProxyDecisions
-		n.FetchDecisions += counts.FetchDecisions
-	}
-	return nil
+func (n *comparisonCounts) add(counts comparisonCounts) {
+	n.Entries += counts.Entries
+	n.Checkpoints += counts.Checkpoints
+	n.GroupOpenings += counts.GroupOpenings
+	n.Actions += counts.Actions
+	n.SessionActions += counts.SessionActions
+	n.FetchActions += counts.FetchActions
+	n.ProxyDecisions += counts.ProxyDecisions
+	n.FetchDecisions += counts.FetchDecisions
 }
 
 func (n *comparisonCounts) count(e recorder.Entry) error {

@@ -242,11 +242,15 @@ pipelock conductor fleet compare \
 
 The command reads local files and prints JSON counts. It never opens the
 follower queue or the receiver database. Keep the original files unchanged.
-Include the entire run from sequence zero. The reader accepts up to 256
-directory entries across the copy, 10,000 entries in the selected session,
-1 MiB per record, 8 MiB across all files in the run and 8 MiB for the
-report. A valid run can exceed that limit even when each file fits.
-The command then gives no verdict. Keep the complete copy. Removing
+Include the entire run from sequence zero, even an empty file left by
+rotation. That file contributes no records and cannot prove a clean stop.
+The command reads the selected run twice and checks that both reads saw
+the same bytes. It accepts up to 1 MiB per record and 8 MiB for the signed
+report. Supply the report and both public keys as regular files without
+symlinks in their paths. Each key file can contain up to 1 MiB.
+
+If the 30-second comparison deadline expires, the command gives no verdict.
+Keep the complete copy and try again on faster local storage. Removing
 files can hide gaps.
 
 The comparison supports recorder entry version 2 and a single trusted
@@ -255,9 +259,7 @@ receipt v3 streams.
 
 For a session in a receipt group, copy the entire evidence directory,
 including the other members, signed manifests and native Agent Evidence
-Levels (AEL) files.
-The 8 MiB recorder limit then applies to the entire directory containing
-the group. The group must verify as `GROUP_VALID`. An incomplete group
+Levels (AEL) files. The group must verify as `GROUP_VALID`. An incomplete group
 cannot establish the selected session's end. Keep the original evidence
 and use [group verification](#receipt-groups-with-multiple-chains) to inspect it.
 

@@ -188,7 +188,11 @@ func runReceiptProbe(t *testing.T, run func([]string, io.Writer) int, name strin
 			fixture.dir, fixture.keyFile, filepath.Dir(fixture.dir), fixture.file)
 	}
 	oracleWriteFile(t, configPath, []byte(config))
-	replace := strings.NewReplacer("$dir", fixture.dir, "$file", fixture.file, "$pub", fixture.key,
+	pubPath := filepath.Join(side, "recorder.pub")
+	if slices.Contains(probe.Args, "$pubfile") {
+		oracleWriteFile(t, pubPath, []byte(fixture.key))
+	}
+	replace := strings.NewReplacer("$dir", fixture.dir, "$file", fixture.file, "$pubfile", pubPath, "$pub", fixture.key,
 		"$keyfile", fixture.keyFile, "$config", configPath, "$tmp", side)
 	args := strings.Fields(name)
 	for _, arg := range probe.Args {

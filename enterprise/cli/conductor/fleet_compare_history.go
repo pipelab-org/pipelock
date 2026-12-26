@@ -7,29 +7,24 @@
 package conductor
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"hash"
 	"io"
-	"io/fs"
-	"path/filepath"
+	"iter"
 
 	clisigning "github.com/luckyPipewrench/pipelock/internal/cli/signing"
 	"github.com/luckyPipewrench/pipelock/internal/evidence/receiptinput"
+	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
-
-// Keep the exact JSONL bytes. Decoding and re-encoding an entry can change
-// the batch digest even when the recorder's canonical chain hash is unchanged.
-type comparisonRun struct {
-	entries []recorder.Entry
-	lines   [][]byte
-	sealed  bool
-}
 
 // Do not echo names or errors from untrusted evidence into an operator log.
 func comparisonReadError(source string, err error) error {
@@ -47,145 +42,161 @@ func comparisonReadError(source string, err error) error {
 	return fmt.Errorf("cannot read a stable, complete %s copy", source)
 }
 
-// The comparison is for a stopped copy. Bound the inventory across the
-// entire tree before asking the normal verifier to resolve managed epochs.
-func comparisonLocations(ctx context.Context, dir string) ([]recorder.EvidenceLocation, error) {
-	root, err := recorder.ResolveEvidenceRoot(dir)
-	if err != nil {
-		return nil, err
-	}
-	if err := checkComparisonInventory(ctx, root, false); err != nil {
-		return nil, err
-	}
-	return recorder.ResolveVerifyLocations(root, "")
-}
+// A checkpoint says where its span began. A crash can leave an arbitrary
+// number of earlier entries outside that span. Look ahead to the checkpoint
+// while streaming the exact lines through the verifier and range join. Both
+// walks are bound to the same stopped inventory by WithSessionHistorySnapshot.
+type comparisonWalk func(visit func(recorder.Entry, []byte) error) error
 
-// A group verification reads other sessions, manifests and activity logs.
-// Bound that entire location before running the group verifier.
-func checkComparisonInventory(ctx context.Context, root string, group bool) error {
-	dirs := []string{root}
-	budget := recorder.MaxEvidenceReadDirectoryEntries
-	remaining := recorder.MaxEvidenceReadFileBytes
-	for len(dirs) > 0 {
+func (result *comparisonResult) readHistory(ctx context.Context, opts fleetCompareOptions, key ed25519.PublicKey, batches []fleetreceipt.SourceBatch) error {
+	root, err := recorder.ResolveEvidenceRoot(opts.recorderDir)
+	if err != nil {
+		return comparisonReadError("recorder", err)
+	}
+	locations, err := recorder.ResolveVerifyLocations(root, "")
+	if err != nil {
+		return comparisonReadError("recorder", err)
+	}
+	for _, loc := range locations {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		d := dirs[0]
-		dirs = dirs[1:]
-		files, err := recorder.ReadLegacyDirectoryBounded(d, budget)
+		err := recorder.WithSessionHistorySnapshot(loc, opts.session, func() error {
+			return result.verifyHistory(comparisonHistory(ctx, loc, opts.session), loc.Dir, key, batches)
+		})
 		if err != nil {
-			return err
-		}
-		budget -= len(files)
-		for _, f := range files {
-			if f.Type()&fs.ModeSymlink != 0 {
-				return recorder.ErrEvidenceRefused
-			}
-			if f.IsDir() {
-				dirs = append(dirs, filepath.Join(d, f.Name()))
-			} else if group {
-				info, err := f.Info()
-				if err != nil || !info.Mode().IsRegular() {
-					return recorder.ErrEvidenceRefused
-				}
-				if info.Size() < 0 || info.Size() > remaining {
-					return recorder.ErrEvidenceReadLimitExceeded
-				}
-				remaining -= info.Size()
-			}
+			return comparisonReadError("recorder", err)
 		}
 	}
 	return ctx.Err()
 }
 
-func readComparisonRun(ctx context.Context, dir, session string, key ed25519.PublicKey) (comparisonRun, error) {
-	locations, err := comparisonLocations(ctx, dir)
-	if err != nil {
-		return comparisonRun{}, comparisonReadError("recorder", err)
-	}
-	var run comparisonRun
-	var sessionDir string
-	remaining := recorder.MaxEvidenceReadFileBytes
-	for _, location := range locations {
-		if err := ctx.Err(); err != nil {
-			return comparisonRun{}, err
-		}
-		// A run must belong to a single location. Do not splice two epochs.
-		alreadyFound := len(run.entries) != 0
-		err := recorder.WalkSessionHistoryFiles(location, session, func(shard recorder.SessionHistoryShard, r io.Reader) error {
-			if alreadyFound || shard.SeqStart != uint64(len(run.entries)) || shard.Info.Size() == 0 {
-				return recorder.ErrEvidenceRefused
-			}
-			if shard.Info.Size() > remaining {
-				return recorder.ErrEvidenceReadLimitExceeded
-			}
-			data, err := io.ReadAll(io.LimitReader(r, remaining+1))
-			if err != nil {
-				return err
-			}
-			if int64(len(data)) != shard.Info.Size() {
-				return recorder.ErrEvidenceChanged
-			}
-			remaining -= int64(len(data))
-			sessionDir = location.Dir
-			return run.addLines(ctx, session, data)
+// Both passes must read the same bytes, including the uncheckpointed tail.
+// Consistency of the directory alone cannot establish content equality.
+func (walk comparisonWalk) hashing(h hash.Hash) comparisonWalk {
+	return func(visit func(recorder.Entry, []byte) error) error {
+		return walk(func(e recorder.Entry, line []byte) error {
+			_, _ = h.Write(line)
+			return visit(e, line)
 		})
-		if err != nil {
-			return comparisonRun{}, comparisonReadError("recorder", err)
-		}
 	}
-	if len(run.entries) == 0 {
-		return run, nil
-	}
-	if err := recorder.VerifyCheckpoints(run.entries, key); err != nil {
-		return comparisonRun{}, errors.New("recorder checkpoint verification failed")
-	}
-	trusted := []string{hex.EncodeToString(key)}
-	if run.entries[0].Type == recorder.GroupGateEntryType {
-		if err := checkComparisonInventory(ctx, sessionDir, true); err != nil {
-			return comparisonRun{}, comparisonReadError("receipt group", err)
-		}
-		if err := receipt.VerifyClosedGroupMember(sessionDir, run.entries, trusted); err != nil {
-			return comparisonRun{}, errors.New("cannot verify the complete receipt group and selected session together")
-		}
-		if err := ctx.Err(); err != nil {
-			return comparisonRun{}, err
-		}
-		run.sealed = true
-		return run, nil
-	}
-	// The whole-recorder verifier checks the chain, typed receipts and any
-	// supplied seal. A valid prefix remains useful for an interrupted run.
-	run.sealed, err = clisigning.VerifyRecorderEnd(run.entries, trusted)
-	if err != nil {
-		return comparisonRun{}, errors.New("recorder chain or receipt verification failed")
-	}
-	return run, nil
 }
 
-func (run *comparisonRun) addLines(ctx context.Context, session string, data []byte) error {
-	for len(data) > 0 {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		end := bytes.IndexByte(data, '\n')
-		if end < 0 {
-			return recorder.ErrEvidenceRefused
-		}
-		if len(bytes.TrimSuffix(data[:end], []byte{'\r'})) > recorder.MaxEntryLineBytes || len(run.entries) >= recorder.MaxEvidenceReadEntries {
-			return recorder.ErrEvidenceReadLimitExceeded
-		}
-		line := data[:end+1]
-		entry, err := recorder.ParseEntryLine(line)
-		if err != nil {
-			return err
-		}
-		if entry.Version != 2 || entry.SessionID != session || entry.Sequence != uint64(len(run.entries)) {
-			return recorder.ErrEvidenceRefused
-		}
-		run.lines = append(run.lines, line)
-		run.entries = append(run.entries, entry)
-		data = data[end+1:]
+func (result *comparisonResult) verifyHistory(walk comparisonWalk, dir string, key ed25519.PublicKey, batches []fleetreceipt.SourceBatch) error {
+	lookahead, actual := sha256.New(), sha256.New()
+	next, stop := iter.Pull2(walk.hashing(lookahead).boundaries)
+	defer stop()
+	first, err, found := next()
+	if err != nil || !found {
+		return err
+	}
+	// Never splice one session across two epochs.
+	if result.Recorded.Entries != 0 || first.Type == "checkpoint" {
+		return recorder.ErrEvidenceRefused
+	}
+	trusted := []string{hex.EncodeToString(key)}
+	verify := func(consume func(recorder.Entry) error) error {
+		return result.account(walk.hashing(actual), batches, next, func(entry recorder.Entry) error {
+			if entry.Type == "checkpoint" {
+				if err := recorder.VerifyCheckpoints([]recorder.Entry{entry}, key); err != nil {
+					return err
+				}
+			}
+			return consume(entry)
+		})
+	}
+	if first.Type == recorder.GroupGateEntryType {
+		err = receipt.VerifyClosedGroupMember(dir, first, trusted, verify)
+		result.LocalEndProven = err == nil
+	} else {
+		result.LocalEndProven, err = clisigning.VerifyRecorderEndStream(trusted, verify)
+	}
+	if err != nil {
+		return err
+	}
+	if result.Recorded.Entries == 0 || !bytes.Equal(lookahead.Sum(nil), actual.Sum(nil)) {
+		return recorder.ErrEvidenceChanged
 	}
 	return nil
+}
+
+// Yield the first entry for verifier selection, then one checkpoint at a
+// time. The accounting walk checks the boundaries against its own entries.
+func (walk comparisonWalk) boundaries(yield func(recorder.Entry, error) bool) {
+	stopped := false
+	err := walk(func(entry recorder.Entry, _ []byte) error {
+		if entry.Sequence == 0 || entry.Type == "checkpoint" {
+			if !yield(entry, nil) {
+				stopped = true
+				return context.Canceled
+			}
+		}
+		return nil
+	})
+	if err != nil && !stopped {
+		yield(recorder.Entry{}, err)
+	}
+}
+
+func comparisonHistory(ctx context.Context, location recorder.EvidenceLocation, session string) comparisonWalk {
+	return func(visit func(recorder.Entry, []byte) error) error {
+		var seq uint64
+		return recorder.WalkSessionHistoryFiles(location, session, func(shard recorder.SessionHistoryShard, r io.Reader) error {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			// Rotation may create a final empty file before the first
+			// write. It contributes no evidence and cannot prove an end.
+			if shard.SeqStart != seq || (seq == 0 && shard.Info.Size() == 0) {
+				return recorder.ErrEvidenceRefused
+			}
+			scan := bufio.NewScanner(r)
+			scan.Buffer(nil, recorder.MaxEntryLineBytes+len("\r\n"))
+			scan.Split(comparisonLine)
+			var size int64
+			for scan.Scan() {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
+				line := scan.Bytes()
+				entry, err := recorder.ParseEntryLine(line)
+				if err != nil {
+					return err
+				}
+				if entry.Version != 2 || entry.SessionID != session || entry.Sequence != seq {
+					return recorder.ErrEvidenceRefused
+				}
+				if err := visit(entry, line); err != nil {
+					return err
+				}
+				seq++
+				size += int64(len(line))
+			}
+			if err := scan.Err(); err != nil {
+				return err
+			}
+			if size != shard.Info.Size() {
+				return recorder.ErrEvidenceChanged
+			}
+			return nil
+		})
+	}
+}
+
+// Keep the line terminator. Two encodings of the same signed entry can
+// have different payload digests, and a torn last record must be refused.
+func comparisonLine(data []byte, atEOF bool) (int, []byte, error) {
+	if end := bytes.IndexByte(data, '\n'); end >= 0 {
+		if len(bytes.TrimSuffix(data[:end], []byte{'\r'})) > recorder.MaxEntryLineBytes {
+			return 0, nil, recorder.ErrEvidenceReadLimitExceeded
+		}
+		return end + 1, data[:end+1], nil
+	}
+	if len(data) > recorder.MaxEntryLineBytes+1 {
+		return 0, nil, recorder.ErrEvidenceReadLimitExceeded
+	}
+	if atEOF && len(data) != 0 {
+		return 0, nil, recorder.ErrEvidenceRefused
+	}
+	return 0, nil, nil
 }
