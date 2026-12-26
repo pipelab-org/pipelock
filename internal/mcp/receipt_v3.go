@@ -558,6 +558,10 @@ func mcpV3HeldSendDenial(frame MCPFrame, evidence receipt.EmitOpts, send *mcpV3E
 func (o MCPProxyOpts) writeV3SendDenial(log io.Writer, writer transport.MessageWriter, frame MCPFrame, send *mcpV3Exchange, admitErr error) error {
 	br := mcpV3SendDenial(frame, send, admitErr)
 	inputMCPDenial(o, mcpReceiptMcpInputDenialAudit(), &br)
+	if listener, ok := writer.(*mcpListenerDenialWriter); ok {
+		// The reply may be withheld. Retain the decision that was audited.
+		listener.inputRefusal = br.terminal
+	}
 	err := deliverMCPInputResult(o, br, o.v3SendDenialWriter(writer, log, br))
 	logMCPV3Error(log, err)
 	return err
