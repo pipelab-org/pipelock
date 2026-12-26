@@ -324,6 +324,7 @@ dlp:
     - name: "Extended Private Key"
       regex: '[xyzt]prv[1-9A-HJ-NP-Za-km-z]{107,108}'
       severity: critical
+      validator: xprv
     - name: "Ethereum Private Key"
       regex: '0x[0-9a-f]{64}\b'
       severity: critical

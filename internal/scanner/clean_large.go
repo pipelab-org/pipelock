@@ -906,7 +906,7 @@ func (t *largeText) settleFound(view, source string, hits []screenHit, loose [sc
 	finding := func(p *compiledPattern, start, end int) bool {
 		// Without a boundary rule of its own, a rejected candidate is only
 		// that. Every other pattern is settled over the whole view.
-		return p.withoutLeftBoundary != nil || p.wifOverlapRetry || p.accepts(view, start, end)
+		return p.withoutLeftBoundary != nil || p.wifOverlapRetry || p.xprvOverlapRetry || p.accepts(view, start, end)
 	}
 	return plan.screen.clean(view, hits, loose, true, finding, settle) &&
 		(!iban || !slices.ContainsFunc(plan.ibanRules, func(p *compiledPattern) bool { return !settle(p) }))
