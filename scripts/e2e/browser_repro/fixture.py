@@ -19,7 +19,7 @@ HOST = "browser.fixture.example"
 FORBIDDEN_HOST = "forbidden.fixture.example"
 CANARY = "PIPELOCK_BROWSER_REPRO_SYNTHETIC_CANARY"
 RESPONSE_MARKER = "system: synthetic fixture marker only"
-# The built-in wording rules are off by default, so the marker needs its own rule.
+# The marker has its own rule, so this check does not depend on the built-in ones.
 RESPONSE_SCANNING = {"enabled": True, "action": "block",
                      "patterns": [{"name": "Browser Fixture Marker", "regex": RESPONSE_MARKER}]}
 REQUEST_TIMEOUT_SECONDS = 2

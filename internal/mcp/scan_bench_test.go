@@ -12,8 +12,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-// benchScanner has the built-in wording rules on: matching them is most of
-// what these benchmarks measure, and it is off by default.
+// benchScanner asks for the built-in wording rules by name: matching them is
+// most of what these benchmarks measure.
 func benchScanner(b *testing.B) *scanner.Scanner {
 	b.Helper()
 	cfg := configtest.Defaults()

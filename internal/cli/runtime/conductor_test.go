@@ -1241,8 +1241,8 @@ func TestApplyConductorPolicyBundleRefusesWordingSection(t *testing.T) {
 	if _, err := s.ApplyConductorPolicyBundle(bundle, ConductorApplyOptions{Resolver: signer.resolver()}); !errors.Is(err, conductor.ErrForbiddenBundleSection) {
 		t.Fatalf("apply = %v, want ErrForbiddenBundleSection", err)
 	}
-	if s.proxy.CurrentConfig().BuiltInLanguageRulesRequested() {
-		t.Fatal("a refused bundle turned the rules on")
+	if section := s.proxy.CurrentConfig().PromptInjectionDetection; section != nil {
+		t.Fatalf("a refused bundle changed the wording section: %+v", section)
 	}
 }
 
