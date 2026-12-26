@@ -1530,19 +1530,61 @@ func TestMCPReceiptOutcomeGap(t *testing.T) {
 	}
 }
 
-func TestJoinedAdmissionFailureCountsCurrentV2(t *testing.T) {
+func TestConcurrentFamilyFailureCountsCurrentV2(t *testing.T) {
 	m := metrics.New()
 	var log bytes.Buffer
 	writer := &syncWriter{w: &log, receiptMetrics: m}
-	current := fmt.Errorf("%w: write failed", errMCPV2ReceiptEmit)
-	refusal := fmt.Errorf("%w: %w", receipt.ErrEmitterUnhealthy, current)
-	// A failed v2 admission also tried to record the refusal on v1.
-	joined := fmt.Errorf("%w: %w", ErrReceiptRequired, errors.Join(current, refusal))
-	logReceiptEmitFailure(writer, joined, true, config.ActionForward)
-	logReceiptEmitFailure(writer, refusal, true, config.ActionBlock)
+	_, key, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	v2 := proxydecision.NewEmitter(proxydecision.EmitterConfig{
+		Recorder: failingMCPV2Recorder{}, Signer: proxydecision.NewKeyedSigner(key),
+	})
+	v1 := newMCPDecisionReceiptHarness(t).v1
+	v1.MarkUnhealthy(fmt.Errorf("%w: previous group write", errMCPV2ReceiptEmit))
+	opts := MCPProxyOpts{ReceiptEmitter: v1, V2ReceiptEmitter: v2, Metrics: m, PolicyHash: mcpTestPolicyHash}
+	r := receipt.EmitOpts{
+		ActionID: "family-failure", Verdict: config.ActionAllow, Transport: transportMCPStdio,
+		Target: "fetch", MCPMethod: methodToolsCall, ToolName: "fetch", PolicyHash: mcpTestPolicyHash,
+	}
+	_, err = opts.emitReceiptDecision(MCPDecision{Receipt: r})
+	if !errors.Is(err, receipt.ErrEmitterUnhealthy) || v2.HealthError() == nil {
+		t.Fatalf("expected v1 precedence and failed v2 write, got %v and %v", err, v2.HealthError())
+	}
 	stats := httptest.NewRecorder()
 	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
 	if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 1`+"\n") {
+		t.Error("missing v2 count before logging")
+	}
+	logReceiptEmitFailure(writer, err, false, r.Verdict)
+	// Even when a refusal is joined to a current failure for reporting,
+	// logging must not count the attempt again.
+	logReceiptEmitFailure(writer, errors.Join(errMCPV2ReceiptEmit, err), true, config.ActionForward)
+	stats = httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 1`+"\n") {
 		t.Fatal("want exactly one current v2 failure, excluding the quarantined cause")
+	}
+}
+
+func TestLateReceiptFailureAfterDrain(t *testing.T) {
+	var log bytes.Buffer
+	w := &syncWriter{w: &log}
+	for range 2 {
+		logReceiptEmitFailure(w, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	}
+	w.flushReceiptFailures()
+	logReceiptEmitFailure(w, receipt.ErrEmitterUnhealthy, false, config.ActionAllow)
+	if strings.Count(log.String(), receipt.ErrEmitterUnhealthy.Error()) != 2 || !strings.Contains(log.String(), "count=1 final=true") {
+		t.Fatalf("lost late refusal: %s", log.String())
+	}
+	log.Reset()
+	w = &syncWriter{w: &log}
+	for range 3 {
+		_, _ = (MCPProxyOpts{}).resolveNativeAdmission(w, receipt.EmitOpts{}, ael.ErrUnavailable)
+	}
+	if strings.Count(log.String(), ael.ErrUnavailable.Error()) != 3 {
+		t.Fatalf("lost unmetered admission refusals: %s", log.String())
 	}
 }

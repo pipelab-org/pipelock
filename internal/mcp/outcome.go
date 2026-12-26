@@ -121,7 +121,7 @@ func (h *mcpOutcomeHandle) emit(logW io.Writer, r receipt.EmitOpts, allowFallbac
 	}
 	// Preserve the existing v2 refusal and required-mode evidence.
 	if h.v2 != nil && (h.required || r.Verdict == config.ActionBlock) {
-		if err := emitMCPV2Decision(h.v2, r, h.required, durable); err != nil {
+		if err := emitMCPV2Decision(h.v2, r, h.required, durable, receiptLogMetrics(logW)); err != nil {
 			h.requiredGroupFailure(err)
 			logOutcomeReceiptFailure(logW, err, h.required, r.Verdict)
 			return err
@@ -180,7 +180,7 @@ func recordTransportAdmissionResult(logW io.Writer, opts MCPProxyOpts, admission
 	if _, err := opts.emitReceiptDecision(MCPDecision{
 		Receipt: result, RequireReceipt: true, RequiredMode: true, retryV1NotAppended: true,
 	}); err != nil {
-		logReceiptEmitFailure(logW, err, true, result.Verdict)
+		logOutcomeReceiptFailure(logW, err, true, result.Verdict)
 	}
 }
 

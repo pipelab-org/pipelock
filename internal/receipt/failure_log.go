@@ -24,7 +24,8 @@ type FailureLog struct {
 	Now func() time.Time // nil means time.Now; tests inject a fake clock
 	// states is keyed by the cause label, a small fixed set, so it stays
 	// bounded.
-	states map[string]*failureState
+	states  map[string]*failureState
+	drained bool
 }
 
 type failureState struct {
@@ -49,6 +50,9 @@ func (l *FailureLog) Observe(cause string) (FailureVerdict, int) {
 	}
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.drained {
+		return LogFailureFull, 0
+	}
 	now := time.Now
 	if l.Now != nil {
 		now = l.Now
@@ -79,14 +83,17 @@ func (l *FailureLog) Reset() {
 	}
 	l.mu.Lock()
 	l.states = nil
+	l.drained = false
 	l.mu.Unlock()
 }
 
 // Drain returns only repeats that have not yet appeared in a summary.
-// Call it when the log writer is leaving service.
+// Atomically stop suppressing late failures when the writer leaves
+// service. No handler can add a repeat to an already drained window.
 func (l *FailureLog) Drain() map[string]int {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	l.drained = true
 	var pending map[string]int
 	for cause, state := range l.states {
 		if state.suppressed > 0 {

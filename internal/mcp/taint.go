@@ -635,49 +635,18 @@ func requiredReceiptFailureMessage(err error) string {
 	return "pipelock: receipt emission failed"
 }
 
-// currentV2Failure stops at a quarantined v1 writer. Its stored cause
-// describes a previous failure. A transport admission can also join a
-// current v2 failure with a separate v1 refusal, so inspect each branch.
-func currentV2Failure(err error) error {
-	if !errors.Is(err, errMCPV2ReceiptEmit) {
-		return nil
-	}
-	if !errors.Is(err, receipt.ErrEmitterUnhealthy) {
-		return err
-	}
-	var multi interface{ Unwrap() []error }
-	if errors.As(err, &multi) {
-		parts := multi.Unwrap()
-		if !slices.Contains(parts, receipt.ErrEmitterUnhealthy) {
-			for _, part := range parts {
-				if failure := currentV2Failure(part); failure != nil {
-					return failure
-				}
-			}
-		}
-	}
-	return nil
-}
-
 func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verdict string) {
 	if logW == nil {
 		return
 	}
 	// Only repeated writer outages share a log window. Never coalesce an
 	// individual audit gap or use the error text as a map key.
-	writer, _ := logW.(*syncWriter)
 	var cause string
-	if v2 := currentV2Failure(err); v2 != nil {
-		// Unlike v1, the v2 emitter has no failure counter. Count before
-		// throttling since the next summary may never be triggered.
-		if writer != nil && writer.receiptMetrics != nil {
-			writer.receiptMetrics.RecordEmitFailure(receipt.FailReasonRecord)
-			if errors.Is(v2, proxydecision.ErrEmitterUnhealthy) {
-				cause = "v2_emitter_unhealthy"
-			}
-		}
-	} else if errors.Is(err, receipt.ErrEmitterUnhealthy) {
+	switch {
+	case errors.Is(err, receipt.ErrEmitterUnhealthy):
 		cause = "emitter_unhealthy"
+	case errors.Is(err, proxydecision.ErrEmitterUnhealthy) && receiptLogMetrics(logW) != nil:
+		cause = "v2_emitter_unhealthy"
 	}
 	logReceiptDiagnostic(logW, err, cause)
 	if requireReceipts && (verdict == config.ActionBlock || errors.Is(err, ErrReceiptRequired)) {

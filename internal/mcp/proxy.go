@@ -72,6 +72,13 @@ type syncWriter struct {
 	beforeWriteLockForTest func()
 }
 
+func receiptLogMetrics(logW io.Writer) *metrics.Metrics {
+	if w, ok := logW.(*syncWriter); ok {
+		return w.receiptMetrics
+	}
+	return nil
+}
+
 // errMCPWriterRetired is returned for a write attempted after the proxy call
 // that owns the writer has returned.
 var errMCPWriterRetired = errors.New("MCP output closed: proxy call returned")
