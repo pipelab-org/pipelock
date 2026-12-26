@@ -100,7 +100,7 @@ version: "2026.03.1"
 tier: community
 required_features:
   - dlp           # built-in DLP scanner
-  - checksum      # post-match checksum validators (luhn, mod97, aba, wif, dea, npi)
+  - checksum      # post-match checksum validators (luhn, mod97, aba, wif, xprv, dea, npi)
   - response      # response scanning
 rules:
   # ...
@@ -254,8 +254,8 @@ rules:
       regex: 'vendor_[a-zA-Z0-9]{32}'
 ```
 
-DLP rules may set `pattern.validator` to `luhn`, `mod97`, `aba`, `wif`, `dea`,
-or `npi` when the identifier carries that checksum. Pipelock applies the
+DLP rules may set `pattern.validator` to `luhn`, `mod97`, `aba`, `wif`, `xprv`,
+`dea`, or `npi` when the identifier carries that checksum. Pipelock applies the
 validator after a regex match, so malformed lookalikes do not become DLP
 findings. Bundle authors should declare `required_features: ["checksum"]` and
 set `min_pipelock` to the oldest Pipelock release whose rule-bundle loader

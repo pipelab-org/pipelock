@@ -19,7 +19,7 @@ import (
 )
 
 func TestGzipCompress_EmptyInput(t *testing.T) {
-	compressed, err := gzipCompress([]byte{})
+	compressed, err := new(OTLPSink).gzipCompress([]byte{})
 	if err != nil {
 		t.Fatalf("gzipCompress(empty): %v", err)
 	}
@@ -46,7 +46,7 @@ func TestGzipCompress_EmptyInput(t *testing.T) {
 func TestGzipCompress_LargeInput(t *testing.T) {
 	// Large repetitive data should compress well.
 	data := bytes.Repeat([]byte("pipelock audit event data "), 1000)
-	compressed, err := gzipCompress(data)
+	compressed, err := new(OTLPSink).gzipCompress(data)
 	if err != nil {
 		t.Fatalf("gzipCompress(large): %v", err)
 	}
