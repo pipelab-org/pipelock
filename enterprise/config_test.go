@@ -832,6 +832,30 @@ func TestEnforceLicenseGate_RecordsDisabledAgents(t *testing.T) {
 	}
 }
 
+func TestEnforceLicenseGate_RequiredListenerNotice(t *testing.T) {
+	cfg := config.Defaults()
+	const listener = "127.0.0.1:8889"
+	cfg.Agents = map[string]config.AgentProfile{
+		"reader":   {Listeners: []string{listener}},
+		"_default": {Listeners: []string{"127.0.0.1:8890"}},
+	}
+	cfg.Containment.AgentListener = listener
+	EnforceLicenseGate(cfg)
+	if got := missingAgentsLicenseNotice(cfg); got != "" {
+		t.Errorf("generic notice on refused route: %q", got)
+	}
+	if err := cfg.Validate(); err == nil || !strings.Contains(err.Error(), config.LicenseDisabledProfileRefusal) || !strings.Contains(err.Error(), "agents.reader") {
+		t.Fatalf("expected specific license refusal for required route, got %v", err)
+	}
+	for _, retained := range []string{"", cfg.Agents["_default"].Listeners[0]} {
+		cfg.Containment.AgentListener = retained
+		got := missingAgentsLicenseNotice(cfg)
+		if !strings.Contains(got, "Multi-agent profiles disabled") || strings.Contains(got, "protection is active") {
+			t.Errorf("expected only a disabled profile warning, got %q", got)
+		}
+	}
+}
+
 func TestEnforceLicenseGate_NoLicenseKey_PreservesDefault(t *testing.T) {
 	cfg := testConfig()
 	cfg.Agents = map[string]config.AgentProfile{

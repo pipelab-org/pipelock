@@ -3508,13 +3508,12 @@ When pipelock runs behind a workload-local proxy configuration, incoming request
 default_agent_identity: "deployment/my-agent"
 ```
 
-If you also set `bind_default_agent_identity: true`, pipelock ignores caller-supplied `X-Pipelock-Agent` headers and `?agent=` query params and binds all traffic on that listener to the configured default identity. This is the recommended mode for the generated `pipelock init sidecar` companion topology.
-
-These precedences apply to default-identity resolution after listener-level and source-CIDR resolution have been evaluated. They do not override an agent profile that matched on listener address or source CIDR.
-
-Resolution precedence with binding disabled: context override > `X-Pipelock-Agent` header > `default_agent_identity` > `?agent=` query param > `anonymous`.
-
-Resolution precedence with binding enabled: context override > `default_agent_identity` > `anonymous`.
+Dedicated listeners and source CIDRs take precedence over this setting.
+For other requests, `bind_default_agent_identity: true` makes the configured
+default take precedence over both the `X-Pipelock-Agent` header and the
+`?agent=` parameter. This is the recommended setting for the generated
+`pipelock init sidecar` companion topology. With binding disabled, a header
+can supply the label ahead of the default. See [agent resolution](#agent-resolution).
 
 With binding disabled, the stateful controls (adaptive enforcement, airlock, cross-request detection, response taint, behavioral baselines and issuer-bound cookie evidence) key a request that carries `X-Pipelock-Agent` as the configured default, so one peer address keeps one bucket, `<default_agent_identity>|<client address>`, whether or not it sends the header. The header still decides the attribution recorded in logs, receipts and policy, and the per-IP domain tracker still treats it as an untrusted self-declared name. A request on a per-agent listener or matched by `source_cidrs` is bound and keeps its own bucket. Releases before 3.7 kept a header-carrying request in the bare client-address bucket instead; the `session_key` reported by `adaptive whoami` for such a request is now the default's key, and resetting the old client-address key does not clear the named one.
 
@@ -3577,20 +3576,29 @@ agents:
 
 ### Agent Resolution
 
+Check [how the listener resolved your request](identity-diagnostics.md)
+from the same environment as the client. A policy assignment can be
+reliable even when several callers share it. A listener, a source address
+and a configured default each leave the individual caller unverified.
+
 Pipelock resolves the agent name for attribution using this priority order:
 
-1. **Listener binding**: matched by the port the request arrived on (injected as a context override; network-bound, so a request cannot change it)
-2. **Source CIDRs**: matched by client IP against `source_cidrs` ranges defined on each agent profile. The client IP is the connection's own peer address; forwarded-address headers such as `X-Forwarded-For` are ignored, so a deployment behind another proxy sees that proxy's address here
-3. **Header** (`X-Pipelock-Agent`): set by the calling agent or orchestrator
-4. **Configured default** (`default_agent_identity`): used when no header is present, including when binding is disabled
-5. **Query parameter** (`?agent=name`): appended to fetch/WebSocket URLs
-6. **Fallback**: `_default` profile if defined, otherwise base config
+1. **Listener binding** fixes the label for every request through that port. Restrict who can connect when callers require separate policies.
+2. **Source CIDRs** match the peer address against the `source_cidrs` ranges on each profile. Behind another proxy, Pipelock sees that proxy's address. It ignores forwarded-address headers such as `X-Forwarded-For`.
+3. **Bound default** uses `default_agent_identity` ahead of caller hints when `bind_default_agent_identity` is enabled.
+4. **Header** (`X-Pipelock-Agent`) supplies a label from the client.
+5. **Configured default** supplies the label if the header was absent.
+6. **Query parameter** (`?agent=name`) supplies a label when the request carries one.
+7. **Fallback** labels the request `anonymous` and uses `_default` if defined, otherwise the base policy.
 
-Listener-based resolution and a `source_cidrs` match are the two methods the agent cannot change from inside a request; both are graded `bound`. Listener resolution injects a context override that takes priority over header and query param. Header and query values remain attribution hints: the claimed name is retained with grade `matched` or `self-declared`, while the request uses the `_default` profile or base policy. A configured default has grade `config-default` and selects its matching profile whether or not `bind_default_agent_identity` is enabled. Binding changes precedence by making the configured default override caller-supplied header and query values. Use listeners when callers share one source address and need different policies.
+Listener and address matches have grade `bound`. A configured default has grade `config-default` and can select its matching profile. A header or query value supplies only a label. Its grade is `matched` or `self-declared`, and the request uses the `_default` profile or base policy. The [identity check](identity-diagnostics.md) reports the selection method and the applied policy separately.
 
 On the reverse-proxy listener, a `source_cidrs` match sets the agent identity used for attribution and the outbound mediation envelope. It does not select per-agent scanner, budget, or policy overrides: reverse-proxy enforcement uses that listener's configured generic policy or `profile: submit` policy.
 
-For MCP proxy mode, the operator-supplied `--agent` flag resolves the profile directly at startup and does not use the HTTP request-resolution chain.
+For MCP proxy mode, `--agent` selects a profile directly at startup.
+If the profile was disabled at load, the launch error distinguishes an
+unsupported build or a license check from an unknown profile name.
+The startup selection alone cannot identify the client making a tool call.
 
 ### Override Fields
 
@@ -3598,8 +3606,8 @@ Each agent profile can override these fields:
 
 | Field | Type | Description |
 |-------|------|-------------|
-| `listeners` | `[]string` | Dedicated listen addresses (e.g., `":8889"`). Pipelock opens extra ports for these. |
-| `source_cidrs` | `[]string` | Client IP ranges that identify this agent (e.g., `["10.42.3.0/24"]`). |
+| `listeners` | `[]string` | Dedicated listen addresses for this profile (e.g., `"127.0.0.1:8889"`). |
+| `source_cidrs` | `[]string` | Peer address ranges mapped to this profile (e.g., `["10.42.3.0/24"]`). |
 | `mode` | `string` | `strict`, `balanced`, or `audit` |
 | `enforce` | `bool` | Override global enforce setting |
 | `api_allowlist` | `[]string` | Replaces the base allowlist entirely |
@@ -3699,7 +3707,22 @@ it cannot corrupt MCP stdio framing.
 
 ### Listener Binding
 
-Each agent can bind to one or more dedicated ports via the `listeners` field. Pipelock opens these ports at startup alongside the main proxy port. Requests arriving on an agent's listener are automatically resolved to that agent without relying on headers or query params.
+Each profile can declare one or more dedicated ports via `listeners`.
+At startup Pipelock opens the active profiles' ports alongside the main
+proxy port. Requests arriving on a dedicated listener select its profile
+without relying on headers or query parameters.
+
+If the main port answers but a declared port is missing, look for
+`agent_route` warnings in the service's startup output. A build without
+profile support reports `build_unsupported`. A named profile disabled by
+the license check reports `license_unavailable`. Check the settings
+available to the service account. An occupied port for an active profile
+causes startup to fail.
+
+Compare the [local listener check](cli/operator.md#check-the-listeners)
+with the [running daemon's report](cli/reload.md). A change on disk
+can require a restart. If a listener closed after the profile became
+unavailable, restoring the profile alone cannot reopen the socket.
 
 Listener binding and a `source_cidrs` match are the two network-bound resolution methods; both grade the identity `bound`. A request cannot change either one, but neither authenticates the host or process behind the peer address, so access to the listener port and the integrity of the source address are the operator's controls. With a listener, the agent process connects to its assigned port and pipelock knows which profile to apply from the port alone.
 
@@ -3719,9 +3742,13 @@ agents:
 
 ### Source CIDR Matching
 
-Each agent can define one or more `source_cidrs` entries. Pipelock matches the client IP of every incoming request against these CIDRs. This works for all traffic types including CONNECT tunnels, where header-based identification is not possible.
+Each profile can define one or more `source_cidrs` entries. Pipelock
+matches the peer address before it considers caller labels, including
+when a client opens a CONNECT tunnel without an identity header.
 
-In Kubernetes, each pod has a unique IP. In Docker Compose, each container has its own. Source CIDR matching maps those IPs to agent profiles with zero agent-side configuration.
+Use the peer address the proxy sees. Containers sharing a network
+namespace, clients behind address translation and callers using the same
+relay can have the same peer address. All can select the same profile.
 
 ```yaml
 agents:
@@ -3733,7 +3760,8 @@ agents:
     mode: balanced
 ```
 
-Resolution priority: listener binding > source CIDR > header > query param > `_default`.
+See [agent resolution](#agent-resolution) for how a dedicated listener
+or a configured default affects selection.
 
 CIDRs must not overlap between different agents (containment and exact matches are both rejected). Overlapping CIDRs within the same agent are allowed.
 
@@ -3762,7 +3790,20 @@ If defined, `_default` applies to any request that does not match a named agent.
 
 ## License Key
 
-Multi-agent profiles (the `agents:` section) require a signed license token. The token is an Ed25519-signed JWT-like string issued by `pipelock license issue`. At startup, pipelock verifies the signature, checks expiration, and confirms the token includes the `agents` feature. If any check fails, agent profiles are disabled with a warning. All single-agent protection remains active.
+Named profiles in `agents:` require a build with profile support and a
+signed license token with the `agents` feature. Pipelock checks the token
+signature, expiration and features at startup. A failed license check
+disables named profiles. The `_default` profile is exempt from that license
+check. If `containment.agent_listener` depends on a disabled profile,
+validation refuses the configuration and names the affected route. Check
+the service account's license and restart with a valid configuration.
+
+Ordinary `pipelock check` can accept a valid file and print an advisory
+that the current build cannot open its named listeners. The managed
+installer checks build compatibility separately. Use
+[`status --live`](cli/operator.md#check-the-listeners) to check which
+local addresses answer and [`reload --status`](cli/reload.md) to inspect
+the running service's listeners.
 
 New deployments may receive a root-signed intermediate certificate alongside the token. When `license_intermediate_file` is configured, Pipelock verifies the token through `token -> intermediate -> embedded root public key` and fails closed if the intermediate is malformed, expired, signed by the wrong root, or revoked by the CRL. Omitting `license_intermediate_file` preserves legacy direct-root token verification.
 
@@ -3841,7 +3882,7 @@ Official release builds embed the signing public key at compile time via ldflags
 
 `license_crl_file` points at a signed license revocation list. It is read and verified at startup and on config reload; a revoked active license is disabled immediately. The CRL file should be mounted from trusted operator-controlled storage, not written by the agent.
 
-`license_intermediate_file` points at the root-signed intermediate license-signing certificate. It is public cert material, not a secret, but it controls the active signing chain and should still come from trusted operator-controlled storage. Relative paths resolve against the config file directory. A configured intermediate certificate is checked at startup: a missing, unreadable, malformed, expired, or wrong-root cert emits a startup warning and disables licensed features such as multi-agent profiles and the full Assess report, rather than silently downgrading to direct-root verification. It never blocks startup or single-agent protection — a licensing-tier misconfiguration must not take the proxy down, and a short-lived intermediate's expiry must not crash-loop it. Changing this field requires a restart for the new license chain to take effect.
+`license_intermediate_file` points at the root-signed intermediate license-signing certificate. This public certificate controls the active signing chain. Load it from trusted operator-controlled storage. Relative paths resolve against the config file directory. At startup a missing, unreadable, malformed, expired or wrong-root certificate emits a warning and disables licensed features such as named profiles and the full Assess report. Pipelock does not switch to direct-root verification. A configuration that requires a disabled listener can still fail validation. Changing this field requires a restart for the new license chain to take effect.
 
 `license_require_intermediate` (default `false`; env `PIPELOCK_LICENSE_REQUIRE_INTERMEDIATE`) turns the intermediate tier from optional into mandatory. When `true`, Pipelock refuses any token that is not validated through a root-certified intermediate: a legacy direct-root token (or one forged with a stolen root key) is rejected with no fall-back, a missing or stale CRL fails closed (the CRL is the revocation floor), and signature/expiry/revocation failures fail closed. The default `false` preserves today's behaviour exactly — existing root-signed licenses keep verifying — so this is an explicit operator decision made AFTER an intermediate and a fresh CRL are distributed. A malformed boolean env value resolves to `true` (fail closed to the strictest interpretation, never silently to `false`) and surfaces a startup **warning** — a typo in the enable-toggle must never re-open the direct-root fallback. A require-on-but-misconfigured consumer (no intermediate, or a bad env value) surfaces that warning and disables paid features while detection/enforcement stays up. A reload that flips require on/off re-verifies and tears down a paid surface that no longer satisfies the required chain.
 

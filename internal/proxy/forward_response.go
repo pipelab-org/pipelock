@@ -44,15 +44,16 @@ import (
 // read them after delivery returns, including when delivery panics, so
 // delivery writes through the pointers rather than returning values.
 type forwardResponseDelivery struct {
-	p     *Proxy
-	w     http.ResponseWriter
-	r     *http.Request
-	resp  *http.Response
-	cfg   *config.Config
-	sc    *scanner.Scanner
-	actx  audit.LogContext
-	start time.Time
-	id    edition.AgentIdentity
+	activity *handlerDecision
+	p        *Proxy
+	w        http.ResponseWriter
+	r        *http.Request
+	resp     *http.Response
+	cfg      *config.Config
+	sc       *scanner.Scanner
+	actx     audit.LogContext
+	start    time.Time
+	id       edition.AgentIdentity
 	// budget is the agent's byte budget; delivery records streamed bytes.
 	budget edition.BudgetChecker
 
@@ -192,6 +193,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		*responseFindingKinds = session.MergeFindingKinds(*responseFindingKinds, sseTaintFindingKinds(err))
 		observeResponseFindings(*responseFindingKinds)
 		if errors.Is(err, mcp.ErrReceiptRequired) {
+			d.activity.finish(config.ActionBlock)
 			p.recordRequiredReceiptBlock(err, TransportForward)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = receiptEmissionFailedLayer
@@ -199,6 +201,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			return
 		}
 		if isNativeCapacityStop(err) {
+			d.activity.finish(config.ActionAllow)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = nativeCapacityStopReason
 			if !p.legacyReceiptsRequired(cfg) {
@@ -210,6 +213,8 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		// Findings and incomplete scans keep their evidence below, even
 		// when the client also went away.
 		if !IsSSEStreamFinding(err) && !IsSSEStreamScanError(err) {
+			// The stream was allowed and released, however it ended.
+			d.activity.finish(config.ActionAllow)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseStreamReason(recordStreamError(r.Context(), p.logger, actx, err))
 			emitForwardAllowReceipt()
@@ -247,6 +252,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = "sse_stream_cancelled"
 		} else if IsSSEStreamFinding(err) && sseAction == config.ActionWarn {
+			d.activity.finish(config.ActionAllow)
 			p.logger.LogAnomaly(actx, sseLayer, err.Error(), 0)
 			*outcomeStatus = strconv.Itoa(resp.StatusCode)
 			*outcomeReason = sseLayer
@@ -263,6 +269,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		}
 	} else {
 		duration := time.Since(start)
+		d.activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		p.logger.LogForwardHTTP(actx, resp.StatusCode, 0, duration)
@@ -322,6 +329,7 @@ func (d *forwardResponseDelivery) deliverExempt() {
 	sc.RecordRequest(strings.ToLower(r.URL.Hostname()), int(written))
 	_ = resolvedBudget.RecordBytes(written)
 	duration := time.Since(start)
+	d.activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	// Record the allow verdict on the capture surface so exempt downloads
 	// stay visible to policy replay. No scan ran, so findings are empty.
@@ -391,6 +399,7 @@ func (d *forwardResponseDelivery) deliverStream() {
 	}
 
 	duration := time.Since(start)
+	d.activity.finish(config.ActionAllow)
 	p.metrics.RecordAllowed(duration, agentLabel)
 	emitForwardAllowReceipt()
 	p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
