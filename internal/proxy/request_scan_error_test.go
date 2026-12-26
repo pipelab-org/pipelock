@@ -190,6 +190,47 @@ func TestReverseCanceledURLScanWithSecretStaysBlocked(t *testing.T) {
 	assertMetricsContain(t, p.metrics, `pipelock_reverse_proxy_scan_blocked_total{direction="request",reason="scan_error"} 1`)
 }
 
+// A warning match seen before the path scan stopped does not enforce, but it
+// stays on the block record rather than being reported as a failed inspection.
+func TestReverseURLScanErrorKeepsWarningMatch(t *testing.T) {
+	cfg := reverseParityBaseConfig(t)
+	cfg.Enforce = new(false)
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.Action = config.ActionWarn
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{
+		Name: "example warning", Regex: "ordinary-example-marker", Severity: config.SeverityHigh, Action: config.ActionWarn,
+	})
+	var calls atomic.Int32
+	rp, _, _ := newReverseParityHarness(t, cfg, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+	logger, logs := newCancelAuditLogger(t)
+	rp.logger = logger
+	const path = "/ordinary-example-marker"
+	base, cancel := proxyStoppedContext(t.Context())
+	defer cancel()
+	probe := &bodyScanCheckpointContext{Context: base, cancel: cancel, after: 1}
+	if result := rp.scPtr.Load().ScanTextForDLP(probe, path); !result.Incomplete || len(result.Matches) != 0 || len(result.InformationalMatches) == 0 {
+		t.Fatalf("fixture must stop unfinished with only a warning: %+v", result)
+	}
+	reqBase, reqCancel := proxyStoppedContext(t.Context())
+	defer reqCancel()
+	ctx := &bodyScanCheckpointContext{Context: reqBase, cancel: reqCancel, after: 1}
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "http://reverse.example"+path, nil))
+	if w.Code != http.StatusServiceUnavailable || calls.Load() != 0 {
+		t.Fatalf("status=%d upstream=%d", w.Code, calls.Load())
+	}
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) == nil && entry["event"] == string(audit.EventBlocked) && entry["scanner"] == scanner.ScannerContext {
+			if entry["block_class"] != nil {
+				t.Errorf("warning match reported as a failed inspection: %v", entry["block_class"])
+			}
+			return
+		}
+	}
+	t.Error("missing context block")
+}
+
 func TestFetchHeaderScanErrorPreservesRefusalEvidence(t *testing.T) {
 	for _, clientGone := range []bool{false, true} {
 		t.Run(fmt.Sprintf("client_gone_%t", clientGone), func(t *testing.T) {
