@@ -28,7 +28,7 @@ func (s MCPToolScanning) MarshalYAML() (any, error) {
 // applyMCPAutoEnable.
 func (s MCPToolPolicy) MarshalYAML() (any, error) {
 	type plain MCPToolPolicy
-	return marshalOmittingUnsetEnabled(plain(s), !s.Enabled && s.Action == "" && len(s.Rules) == 0)
+	return marshalOmittingUnsetEnabled(plain(s), !s.Enabled && (s.Action == "" || s.BuiltInRules) && len(s.Rules) == 0)
 }
 
 func marshalOmittingUnsetEnabled(section any, unset bool) (any, error) {

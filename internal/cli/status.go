@@ -185,7 +185,7 @@ func statusScanners(cfg *config.Config) []statusScanner {
 		{Name: "request_body_scanning", Enabled: cfg.RequestBodyScanning.Enabled, Action: cfg.RequestBodyScanning.Action},
 		{Name: "mcp_input_scanning", Enabled: cfg.MCPInputScanning.Enabled, Action: cfg.MCPInputScanning.Action},
 		{Name: "mcp_tool_scanning", Enabled: cfg.MCPToolScanning.Enabled, Action: cfg.MCPToolScanning.Action},
-		{Name: "mcp_tool_policy", Enabled: cfg.MCPToolPolicy.Enabled, Action: cfg.MCPToolPolicy.Action},
+		{Name: "mcp_tool_policy", Enabled: cfg.MCPToolPolicy.Enabled, Action: cfg.MCPToolPolicy.Action, Detail: toolPolicyDetail(cfg)},
 		{Name: "mcp_session_binding", Enabled: cfg.MCPSessionBinding.Enabled, Action: cfg.MCPSessionBinding.UnknownToolAction},
 		{Name: "mcp_binary_integrity", Enabled: cfg.MCPBinaryIntegrity.Enabled, Action: cfg.MCPBinaryIntegrity.Action},
 		{Name: "mcp_tool_provenance", Enabled: cfg.MCPToolProvenance.Enabled, Action: cfg.MCPToolProvenance.Action},
@@ -198,6 +198,15 @@ func statusScanners(cfg *config.Config) []statusScanner {
 		{Name: "git_protection", Enabled: cfg.GitProtection.Enabled, Action: config.ActionBlock},
 	}
 	return scanners
+}
+
+// toolPolicyDetail explains a policy that is on only in the MCP proxy, where the
+// built-in rules are added.
+func toolPolicyDetail(cfg *config.Config) string {
+	if cfg.MCPToolPolicy.BuiltInRules {
+		return "action only; the MCP proxy and listener add the built-in rules"
+	}
+	return ""
 }
 
 // modeAction reports the action runtime takes on an ordinary finding. Blocking

@@ -12892,7 +12892,7 @@ func TestApplySecurityDefaults_InvalidYAMLFailsClosed(t *testing.T) {
 	// If raw YAML introspection fails (defensive path), all security
 	// booleans must default to true so we never fail open.
 	cfg := &Config{} // all booleans zero (false)
-	applySecurityDefaults([]byte(":\n\t- :\n\t\t["), cfg)
+	applySecurityDefaults([]byte(":\n\t- :\n\t\t["), cfg, false)
 
 	checks := []struct {
 		name string
