@@ -63,7 +63,7 @@ func OWASPAgenticTop10() Framework {
 				Name:     "Insecure Inter-Agent Communication",
 				Status:   StatusPartial,
 				Features: []string{featureResponseScanning, featureMCPInputScanning, featureA2AScanning},
-				Evidence: "Bidirectional MCP scanning covers content flowing between agents through the proxy, and A2A scanning inspects request and response bodies, service-parameter headers, Agent Cards, and SSE streams for DLP, SSRF, and any wording rules that are on.",
+				Evidence: "Bidirectional MCP scanning inspects proxied tool traffic. A2A scanning checks selected fields in request and response bodies, Agent Cards, and SSE events for secrets, unsafe URLs, and enabled wording rules. A2A-Extensions header URIs go through URL scanning.",
 				// A2A scanning shipped; the residual gap is off-proxy traffic.
 				Limitation: "Direct agent-to-agent traffic that never transits the proxy is outside binary enforcement; end-to-end message authentication between agents remains a deployment concern.",
 			},

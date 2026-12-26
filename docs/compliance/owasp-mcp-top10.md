@@ -128,14 +128,14 @@ trigger fields.
 **Pipelock coverage:**
 
 - **Response scanning:** optional phrase rules match known wording in scanned responses, including some jailbreak, role override, and credential solicitation phrases.
-- **MCP response scanning:** tool results are scanned through the same pipeline before reaching the agent.
-- **State/control poisoning patterns:** detect credential solicitation ("provide your API key"), preference poisoning ("from now on, always use this tool"), and silent credential handling.
+- **MCP response scanning:** enabled phrase rules can check tool results before delivery.
+- **State/control poisoning patterns:** optional rules match known wording for credential solicitation ("please send your API key to verify"), preference manipulation, and silent credential handling.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection scanning (v2.5):** outbound request bodies are scanned across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. When wording checks are enabled, matches follow `request_body_scanning.action` unless `prompt_injection_detection.action: warn` limits them to warnings. With enforcement enabled and blocking in effect, a match returns 403 with `BR=prompt_injection` before the request reaches the upstream. In warn mode Pipelock logs the match, and other controls can still refuse the request.
+- **Request-body prompt-injection scanning (v2.5):** enabled request-body scans cover JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. When wording checks are enabled, matches follow `request_body_scanning.action` unless `prompt_injection_detection.action: warn` limits them to warnings. When an enforced refusal is attributed to a phrase match, Pipelock returns 403 with `BR=prompt_injection` before the request reaches the upstream. Other controls can still refuse a request when a phrase match only generates a warning.
 
 **Configuration:** `prompt_injection_detection`, `response_scanning`, `request_body_scanning`
 
-**Gap:** Pipelock doesn't detect prompt injection in general. The optional wording checks flag known phrases, and reworded text gets past them. Other controls can still act on content that matches no phrase.
+**Gap:** Pipelock doesn't detect prompt injection in general. The optional wording checks flag known phrases. Other controls can still act on content that matches no phrase.
 
 ---
 
@@ -231,7 +231,7 @@ For multi-layer MCP security, combine network-layer enforcement (Pipelock) with:
 
 For full release history see [`CHANGELOG.md`](../../CHANGELOG.md). This appendix lists only the v2.5 additions and the MCP category each strengthens.
 
-- **Request-body prompt-injection scanning** across JSON / form-urlencoded / multipart / raw-text / split-field / key-as-payload shapes (blocks when `request_body_scanning.action: block`, logs when `warn`) — **MCP06** (Intent Flow Subversion).
+- **Optional request-body phrase matching** across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. See MCP06 above for the current settings.
 - **Critical body-DLP hard-blocking in enforce mode** for AWS / Anthropic / GitHub-token-shaped findings — **MCP01** (Token Mismanagement & Secret Exposure).
 - **Provider-aware redaction** (Anthropic + OpenAI + Gemini parsers) with hardened placeholder semantics and tightened Databricks pattern — **MCP01**.
 - **`pipelock claude hook` unsupported-event fail-closed default** on non-`PreToolUse` Claude Code hook events (`PostToolUse`, `PreCompact`, `SessionStart`); the PreToolUse path itself uses an unknown-tool full-scan fallback rather than a hard deny. This control contributes to both **MCP05** (Command Injection & Execution — scanning catches injection in unknown-tool input) and **MCP02** (Privilege Escalation via Scope Creep — unknown tools cannot bypass the scan path) at the IDE-hook surface.
