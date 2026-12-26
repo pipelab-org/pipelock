@@ -134,8 +134,8 @@ func formatStatusCounts(counts map[int]int) string {
 }
 
 // newRunNonce returns 128 random bits as digits. Pipelock decodes query values
-// to look for hidden URLs, and an ID with letters can decode to a short name
-// after "//", which it rightly refuses to forward. A workload key built from
+// to look for hidden URLs, and an ID with letters can decode to "//" and a name
+// that doesn't resolve, which it refuses to forward. A workload key built from
 // digits (see workload.key) never decodes to "//" in hex, base32 or base64.
 func newRunNonce() string {
 	nonce := make([]byte, 16)

@@ -599,101 +599,8 @@ func TestScan_NestedURLSchemeRelativeFollowsTheParser(t *testing.T) {
 	}
 }
 
-// Decoding a random ID can yield "//" and stray bytes. When they map to no plain
-// ASCII name, the request that carried the ID must not be refused for them.
-func TestScan_NestedURLHostThatIsNotText(t *testing.T) {
-	t.Parallel()
-	b64 := func(text string) string { return base64.StdEncoding.EncodeToString([]byte(text)) }
-	const allowed, blocked, lookupFailed = "allowed", "blocked", "lookup failed"
-	for _, tc := range []struct{ name, value, want string }{
-		// IDs from load-test runs that were refused.
-		{"load test ID", "s1-r27c1c50e3ef65a2038644274e76138d1-w000000", allowed},
-		{"load test ID, next request", "s1-r27c1c50e3ef65a2038644274e76138d1-w000001", allowed},
-		{"earlier load test ID", "s1-r29a21ff03fc1c266b06305842f74c16e-w000000", allowed},
-		{"UUID", "2f2fe8aa-76d0-42ba-b43c-c42859d5edad", allowed},
-		{"stray bytes as host", b64("//\xe2X"), allowed},
-		{"stray bytes as host, plus sign in the path", b64("//\xe2X/a+b"), allowed},
-		{"stray bytes as host, escape in the query", b64("//\xe2X/?a=%20"), allowed},
-		{"stray bytes as host and port", b64("//\xe2X:80/a"), allowed},
-
-		// A host that is text gets every check, whatever surrounds it.
-		{"internal name", b64("//localhost/a"), blocked},
-		{"unresolvable name", b64("//tmp/a"), lookupFailed},
-		{"non-ASCII name", b64("//b\u00fccher.vendor.example/a"), lookupFailed},
-		{"private literal", b64("//10.0.0.12/a"), blocked},
-		{"metadata literal", b64("//169.254.169.254/latest/"), blocked},
-		{"stray bytes in the path", b64("//10.0.0.12/\xff\xfe"), blocked},
-		{"stray bytes in the query", b64("//localhost/a?\xff"), blocked},
-		{"non-ASCII name, stray bytes in the path", b64("//b\u00fccher/\xff"), lookupFailed},
-		// The exception covers only a bare "//" that decoding produced, not a URL
-		// that is spelled out or decoded with its scheme.
-		{"spelled out with a scheme", "https://%E2X/a", lookupFailed},
-		{"spelled out without a scheme", "//%E2X/a", lookupFailed},
-		{"decoded with a scheme", b64("https://\xe2X/a"), lookupFailed},
-		{"text host, plus sign in the path", b64("//localhost/a+b"), blocked},
-		{"decoded with escapes", b64("//%E2X/a"), lookupFailed},
-
-		// The zone doesn't change the address, and software that assumes
-		// Windows-1252 reads some of these bytes as part of a plain name.
-		{"IPv6 loopback, stray bytes in the zone", b64("//[::1%25\xff]/"), blocked},
-		{"mapped metadata address, stray bytes in the zone", b64("//[::ffff:169.254.169.254%25\xff]/"), blocked},
-		{"superscript digit in the metadata address", hex.EncodeToString([]byte("//\xb969.254.169.254/")), lookupFailed},
-		{"superscript digit in a private address with a port", hex.EncodeToString([]byte("//\xb90.0.0.12:8500/")), lookupFailed},
-		{"ordinal indicator in localhost", b64("//l\xbacalhost/"), blocked},
-		{"soft hyphen in localhost", b64("//local\xadhost/"), blocked},
-		{"name in Windows-1252", b64("//b\xfccher.vendor.example/"), lookupFailed},
-		{"stray byte after a dotted name", b64("//db.vendor.example\xff/"), lookupFailed},
-		{"international name and a soft hyphen", b64("//xn--bcher-kva\xad/"), blocked},
-		{"international name that doesn't map", b64("//xn--bcher-kva\xff/"), lookupFailed},
-		{"soft hyphen inside the xn-- prefix", b64("//x\xadn--bcher-kva/"), blocked},
-		{"soft hyphen between the prefix hyphens", b64("//xn-\xad-bcher-kva/"), blocked},
-		{"soft hyphen inside the prefix, doesn't map", b64("//x\xadn--bcher-kva\xff/"), lookupFailed},
-		{"uppercase international name that doesn't map", b64("//XN--BCHER-KVA\xff/"), lookupFailed},
-		{"name with two hyphens and a soft hyphen", b64("//db--one\xad/"), lookupFailed},
-		{"superscript digit in a decimal address", hex.EncodeToString([]byte("//2\xb930706433/")), blocked},
-		{"same host spelled out in another value", "x&u=" + url.QueryEscape(b64("//\xe2X")) + "&v=//\xe2X/a", lookupFailed},
-		{"stray bytes in another value", "x&u=" + url.QueryEscape("//localhost/a") + "&v=" + url.QueryEscape(b64("//\xe2X")), blocked},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			value := tc.value
-			if !strings.Contains(value, "&") {
-				value = url.QueryEscape(value)
-			}
-			result := scanNestedWith(t, nestedURLSSRFConfig(), nestedURLOuterHost+"?u="+value, &countingResolver{hosts: map[string][]string{
-				"mirror.vendor.example": {"93.184.216.34"},
-				"localhost":             {"127.0.0.1"},
-				"xn--bcher-kva":         {"127.0.0.1"},
-			}})
-			got := blocked
-			if result.Allowed {
-				got = allowed
-			} else if result.Class == ClassInfrastructureError {
-				got = lookupFailed
-			}
-			if got != tc.want {
-				t.Fatalf("got %s, want %s (scanner %s, reason %q)", got, tc.want, result.Scanner, result.Reason)
-			}
-		})
-	}
-}
-
-// Reading stray bytes as Windows-1252 finds a literal address even when DNS
-// checks are off, where nothing else would refuse it.
-func TestScan_NestedURLStrayByteAddressWithoutDNS(t *testing.T) {
-	t.Parallel()
-	cfg := nestedURLConfig()
-	cfg.Internal = nil
-	cfg.SSRF.IPAllowlist = nil
-	value := hex.EncodeToString([]byte("//2\xb930706433/"))
-	result := scanNestedWith(t, cfg, nestedURLOuterHost+"?u="+value, &countingResolver{})
-	if result.Allowed || result.Scanner != ScannerCoreSSRF {
-		t.Fatalf("allowed = %v, scanner %q, want a refusal from %q (reason %q)", result.Allowed, result.Scanner, ScannerCoreSSRF, result.Reason)
-	}
-}
-
-// A no-break space at the end of a name must not hide it from the blocklist,
-// or let it stand in for the same name later in the request.
+// A no-break space around a name must not hide it from the blocklist, or let it
+// stand in for the same name later in the request.
 func TestScan_NestedURLBlocklistIgnoresSurroundingSpace(t *testing.T) {
 	t.Parallel()
 	for _, dns := range []bool{true, false} {
@@ -703,10 +610,11 @@ func TestScan_NestedURLBlocklistIgnoresSurroundingSpace(t *testing.T) {
 		}
 		cfg.FetchProxy.Monitoring.Blocklist = []string{"intranet"}
 		for _, query := range []string{
-			"u=" + hex.EncodeToString([]byte("//intranet\xa0/")),
-			"u=" + hex.EncodeToString([]byte("//\xa0intranet/")),
 			"u=//intranet%C2%A0/",
-			"u=" + hex.EncodeToString([]byte("//intranet\xa0/")) + "&v=//intranet/",
+			"u=//%C2%A0intranet/",
+			"u=https://intranet%C2%A0/",
+			"u=" + hex.EncodeToString([]byte("//intranet\u00a0/")),
+			"u=//intranet%C2%A0/&v=//intranet/",
 		} {
 			result := scanNestedWith(t, cfg, nestedURLOuterHost+"?"+query, &countingResolver{hosts: map[string][]string{
 				"mirror.vendor.example": {"93.184.216.34"},
@@ -715,24 +623,6 @@ func TestScan_NestedURLBlocklistIgnoresSurroundingSpace(t *testing.T) {
 			if result.Allowed || result.Scanner != ScannerBlocklist {
 				t.Errorf("dns %v, %s: allowed = %v, scanner %q (reason %q)", dns, query, result.Allowed, result.Scanner, result.Reason)
 			}
-		}
-	}
-}
-
-// A grant names one port, so mapping a disguised name must keep the port it
-// was sent with. Dropping it would match the grant for 443.
-func TestScan_NestedURLStrayByteNameKeepsItsPort(t *testing.T) {
-	t.Parallel()
-	cfg := nestedURLSSRFConfig()
-	cfg.DestinationGrants = []config.DestinationGrant{{Protocol: "tcp", Host: "localhost", Port: 443}}
-	for value, wantAllowed := range map[string]bool{"//l\xbacalhost/": true, "//l\xbacalhost:8500/": false} {
-		raw := nestedURLOuterHost + "?u=" + hex.EncodeToString([]byte(value))
-		result := scanNestedWith(t, cfg, raw, &countingResolver{hosts: map[string][]string{
-			"mirror.vendor.example": {"93.184.216.34"},
-			"localhost":             {"127.0.0.1"},
-		}})
-		if result.Allowed != wantAllowed || result.Class == ClassInfrastructureError {
-			t.Errorf("%q: allowed = %v, want %v (reason %q)", value, result.Allowed, wantAllowed, result.Reason)
 		}
 	}
 }

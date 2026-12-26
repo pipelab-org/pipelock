@@ -32,7 +32,6 @@ import (
 
 	"golang.org/x/net/idna"
 	"golang.org/x/net/publicsuffix"
-	"golang.org/x/text/encoding/charmap"
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -2245,9 +2244,6 @@ const schemeNotAllowedReason = "scheme not allowed: only http and https"
 type nestedURLCandidate struct {
 	position int
 	text     string
-	// recovered marks a "//" and authority that hex, base32 or base64 decoding
-	// produced. Decoding a random ID can produce them by accident.
-	recovered bool
 }
 
 // nestedURLCandidates enumerates every query component that could hide a nested
@@ -2266,10 +2262,8 @@ func nestedURLCandidates(rawQuery string, maxLen int) (out []nestedURLCandidate,
 
 func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodingMemo) []nestedURLCandidate {
 	var out []nestedURLCandidate
-	var recoveredAuthorities []string // of the component being read
-	add := func(position int, text, encoding string) {
+	add := func(position int, text string) {
 		text = strings.TrimSpace(text)
-		recovered := false
 		if text == "" || (maxLen > 0 && len(text) > maxLen) {
 			return
 		}
@@ -2282,22 +2276,9 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			// internal name (localhost, consul, vault) and every host spelled
 			// with a non-ASCII dot. Deciding what is NOT a destination is an
 			// allow gate, and an invented shape rule for one is a bypass.
-			authority := text[2:]
-			if end := strings.IndexAny(authority, "/?#"); end >= 0 {
-				authority = authority[:end]
-			}
 			text = "https:" + text
-			switch encoding {
-			case encodingHex, encodingBase32, encodingBase64:
-				recovered = true
-				recoveredAuthorities = append(recoveredAuthorities, authority)
-			default:
-				// A later pass can decode the path or query of a recovered
-				// text and leave its authority alone.
-				recovered = slices.Contains(recoveredAuthorities, authority)
-			}
 		}
-		out = append(out, nestedURLCandidate{position: position, text: text, recovered: recovered})
+		out = append(out, nestedURLCandidate{position: position, text: text})
 	}
 	for i, pair := range rawQuerySecurityPairs(rawQuery) {
 		key, value := pair.key, pair.value
@@ -2306,12 +2287,11 @@ func nestedURLCandidatesWithDecodes(rawQuery string, maxLen int, decodes *decodi
 			if component == "" {
 				continue
 			}
-			recoveredAuthorities = recoveredAuthorities[:0]
-			add(position, component, "")
+			add(position, component)
 			// RFC 3986 section 2.1 escapes can appear after another encoding
 			// is recovered. Keep them in the same bounded decoding walk.
 			for _, d := range decodes.decode(component, true) {
-				add(position, d.text, d.encoding)
+				add(position, d.text)
 			}
 		}
 	}
@@ -2359,7 +2339,7 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	// destination and must cost one resolution, not one per occurrence.
 	seen := make(map[string]struct{}, len(candidates))
 	for _, c := range candidates {
-		result := s.checkNestedURLValue(nestedCtx, c, runDNSSSRF, seen)
+		result := s.checkNestedURLValue(nestedCtx, c.position, c.text, runDNSSSRF, seen)
 		if result.Allowed {
 			continue
 		}
@@ -2384,36 +2364,8 @@ func (s *Scanner) checkNestedURLsWithDecodes(ctx context.Context, parsed *url.UR
 	return Result{Allowed: true}
 }
 
-// legacyHostName reads a one-word host that isn't valid UTF-8 as Windows-1252,
-// applies the IDNA lookup mapping, and reports the result if it is an ASCII
-// name: a superscript one becomes a digit and a soft hyphen disappears. It
-// reports false when the mapping fails or needs a new xn-- label, which means a
-// stray byte became a letter such as "â". The URL standard fails to parse a web
-// host that isn't valid UTF-8 (WHATWG URL 3.5).
-func legacyHostName(host string) (string, bool) {
-	text, err := charmap.Windows1252.NewDecoder().String(host)
-	if err != nil {
-		return "", false
-	}
-	// A host that spells xn-- is a name even when it doesn't map. The soft
-	// hyphen is the only byte here that the mapping drops.
-	spelled := strings.Contains(strings.ToLower(strings.ReplaceAll(text, "\u00ad", "")), "xn--")
-	name, err := legacyHostMapping.ToASCII(text)
-	switch {
-	case err == nil && name != "" && (spelled || !strings.HasPrefix(name, "xn--")):
-		return name, true
-	case spelled:
-		return host, true
-	default:
-		return "", false
-	}
-}
-
-var legacyHostMapping = idna.New(idna.MapForLookup(), idna.Transitional(true), idna.StrictDomainName(false), idna.CheckHyphens(false))
-
-func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate, runDNSSSRF bool, seen map[string]struct{}) Result {
-	position := c.position
-	nestedParsed, err := url.Parse(c.text)
+func (s *Scanner) checkNestedURLValue(ctx context.Context, position int, text string, runDNSSSRF bool, seen map[string]struct{}) Result {
+	nestedParsed, err := url.Parse(text)
 	if err != nil {
 		return Result{Allowed: true}
 	}
@@ -2422,26 +2374,12 @@ func (s *Scanner) checkNestedURLValue(ctx context.Context, c nestedURLCandidate,
 		return Result{Allowed: true}
 	}
 	nestedHost := strings.ToLower(nestedParsed.Hostname())
-	// Only a single word can be ignored. A dotted host can hold an address or a
-	// blocked domain, and an IPv6 literal reaches its address whatever its zone
-	// holds. Test the parsed host: ToLower replaces bytes that aren't text.
-	if host := nestedParsed.Hostname(); c.recovered && !utf8.ValidString(host) && !strings.ContainsAny(host, ".:") {
-		name, ok := legacyHostName(host)
-		if !ok {
-			return Result{Allowed: true}
-		}
-		port := nestedParsed.Port()
-		nestedHost, nestedParsed.Host = strings.ToLower(name), name
-		if port != "" {
-			nestedParsed.Host += ":" + port
-		}
-	}
-	// The mapping can end a name with a space, and so can %C2%A0. The checks
-	// below read a trimmed copy, so the blocklist must not see the space.
-	nestedHost = strings.TrimSpace(nestedHost)
 	if nestedHost == "" {
 		return Result{Allowed: true}
 	}
+	// The other checks trim the name themselves. The blocklist must see it the
+	// same way, or a no-break space around a blocked name hides it.
+	nestedHost = strings.TrimSpace(nestedHost)
 	// Canonicalize alternative IPv4 forms the same way scan does for the outer host.
 	if altIP := destination.ParseIPLiteral(nestedHost); altIP != nil && altIP.To4() != nil && net.ParseIP(nestedHost) == nil {
 		nestedHost = altIP.String()
