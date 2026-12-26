@@ -179,10 +179,7 @@ func TestListenerActivityConnectNamedOutage(t *testing.T) {
 			receipts := newReceiptProxyHelper(t)
 			p.receiptEmitterPtr.Store(receipts.emitter)
 			// Interception puts off the dial, so only the name's pass meets the outage.
-			_, port, err := net.SplitHostPort(testport.Addr(t))
-			if err != nil {
-				t.Fatal(err)
-			}
+			port := testport.Port(t)
 			if got := connectHello(t, addr, net.JoinHostPort(tc.host, port), tc.sni); got != tc.tunnel {
 				t.Fatalf("tunnel = %s, want %s", got, tc.tunnel)
 			}
