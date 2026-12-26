@@ -690,9 +690,8 @@ func TestReceiptCoverage_VerifierRoundTrip_ConnectBlock(t *testing.T) {
 // against an O(n) receipt-growth DoS vector where every frame could otherwise
 // trigger an emission.
 func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
-	// This deliberately drives 100 synchronous frame round trips. Running it in
-	// the package's large parallel WebSocket pool turns scheduler contention into
-	// false per-frame deadline failures under the race detector.
+	// Run the 100 synchronous round trips outside the parallel WebSocket pool.
+	// A single frame can include one-time scanner setup under the race detector.
 
 	backendAddr, backendCleanup := wsEchoServer(t)
 	defer backendCleanup()
@@ -700,6 +699,9 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupWSProxyWithReceipts(t, rph, func(cfg *config.Config) {
 		cfg.Enforce = ptrBool(true)
+		// The helper's five-second idle timer can expire before the CI echo
+		// deadline. Use the normal relay timeout and bound each echo below.
+		cfg.WebSocketProxy.IdleTimeoutSeconds = config.Defaults().WebSocketProxy.IdleTimeoutSeconds
 	})
 	defer cleanup()
 
@@ -707,19 +709,25 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	if err != nil {
 		t.Fatalf("dialWSConn: %v", err)
 	}
+	defer func() { _ = conn.Close() }()
 
 	// Send 100 clean frames and drain the echo reply for each, ensuring the
 	// relay goroutines fully process each frame before we close.
 	const burstCount = 100
+	const payload = "hello world"
 	for i := 0; i < burstCount; i++ {
-		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte("hello world")); writeErr != nil {
+		if writeErr := wsutil.WriteClientMessage(conn, ws.OpText, []byte(payload)); writeErr != nil {
 			t.Fatalf("write frame %d: %v", i, writeErr)
 		}
 		if err := conn.SetReadDeadline(time.Now().Add(testwait.Deadline(3 * time.Second))); err != nil {
 			t.Fatalf("set echo %d deadline: %v", i, err)
 		}
-		if _, _, readErr := wsutil.ReadServerData(conn); readErr != nil {
+		reply, op, readErr := wsutil.ReadServerData(conn)
+		if readErr != nil {
 			t.Fatalf("read echo %d: %v", i, readErr)
+		}
+		if op != ws.OpText || string(reply) != payload {
+			t.Fatalf("echo %d: got opcode %v and payload %q, want text %q", i, op, reply, payload)
 		}
 	}
 
