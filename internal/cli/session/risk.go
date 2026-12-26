@@ -13,6 +13,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
+	risksession "github.com/luckyPipewrench/pipelock/internal/session"
 	"github.com/luckyPipewrench/pipelock/internal/termsafe"
 )
 
@@ -63,6 +64,14 @@ func renderSessionRisk(w io.Writer, d proxy.SessionDetail) error {
 		eta = d.AutoRecoverAt.UTC().Format(time.RFC3339)
 	}
 	hint := d.RecoverHint
+	if d.TaintLevel == risksession.TaintExternalHostile.String() {
+		history := risksession.SessionRisk{Level: risksession.TaintExternalHostile, FindingKinds: d.FindingKinds}
+		note := "Adaptive recovery leaves task history in place (" + risksession.DescribeFindingKinds(history.HostileFindingKinds()) + "). See session inspect for details."
+		if hint != "" {
+			note += " " + hint
+		}
+		hint = note
+	}
 	if hint == "" {
 		hint = "-"
 	}

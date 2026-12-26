@@ -18,12 +18,12 @@ import shutil
 import socket
 import subprocess
 import sys
-import tempfile
 import threading
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
+import weakref
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
@@ -49,53 +49,6 @@ KEY_PATH = HERE / "signing.key"
 EVIDENCE_DIR = HERE / "evidence"
 PIPELOCK_BIN = os.environ.get("PIPELOCK_BIN", "pipelock")
 
-# _ACTION_RECORD_FIELDS mirrors the Go ActionRecord field order in
-# internal/receipt/action.go. Canonicalization MUST include every
-# omitempty field the Go emitter might populate, or the Python
-# inline verifier will compute a different SHA256 and fail signature
-# verification against Go-produced receipts. The omitempty flag here
-# must match the Go struct tag — True means drop zero-valued entries
-# from the canonical form, mirroring Go's encoding/json behavior.
-_ACTION_RECORD_FIELDS = [
-    ("version", False),
-    ("action_id", False),
-    ("action_type", False),
-    ("timestamp", False),
-    ("principal", False),
-    ("actor", False),
-    ("delegation_chain", False),
-    ("target", False),
-    ("intent", True),
-    ("data_classes_in", True),
-    ("data_classes_out", True),
-    ("side_effect_class", False),
-    ("reversibility", False),
-    ("policy_hash", False),
-    ("verdict", False),
-    # Taint-aware policy escalation context. Added to ActionRecord in
-    # #383 — required here to keep signature verification consistent
-    # with receipts produced after taint evaluation populates these.
-    ("session_taint_level", True),
-    ("session_contaminated", True),
-    ("recent_taint_sources", True),
-    ("authority_kind", True),
-    ("taint_decision", True),
-    ("taint_decision_reason", True),
-    ("transport", False),
-    ("method", True),
-    ("layer", True),
-    ("pattern", True),
-    ("request_id", True),
-    ("chain_prev_hash", False),
-    ("chain_seq", False),
-    ("venue", True),
-    ("jurisdiction", True),
-    ("rulebook_id", True),
-    ("remedy_class", True),
-    ("contestation_window", True),
-    ("precedent_refs", True),
-]
-
 
 class PayloadHTTPHandler(BaseHTTPRequestHandler):
     payload = DEFAULT_INJECTION_PAYLOAD
@@ -116,30 +69,15 @@ class PayloadHTTPHandler(BaseHTTPRequestHandler):
         return
 
 
-def _is_go_zero(value: Any) -> bool:
-    if value is None:
-        return True
-    if isinstance(value, bool):
-        return not value
-    if isinstance(value, (int, float)):
-        return value == 0
-    if isinstance(value, str):
-        return value == ""
-    if isinstance(value, (list, tuple, dict)):
-        return len(value) == 0
-    return False
-
-
 def _canonical_action_record(ar: dict[str, Any]) -> bytes:
-    ordered: dict[str, Any] = {}
-    for name, omitempty in _ACTION_RECORD_FIELDS:
-        if name not in ar:
-            continue
-        value = ar[name]
-        if omitempty and _is_go_zero(value):
-            continue
-        ordered[name] = value
-    raw = json.dumps(ordered, separators=(",", ":"), ensure_ascii=False)
+    """Rebuild the bytes Pipelock signed.
+
+    The signature covers the action record as Go's encoding/json wrote it.
+    The evidence file keeps that field order and json.loads preserves it,
+    so every field in the record is covered, including ones added after
+    this demo was written. Changing, adding or removing one fails.
+    """
+    raw = json.dumps(ar, separators=(",", ":"), ensure_ascii=False)
     raw = (
         raw.replace("<", "\\u003c")
         .replace(">", "\\u003e")
@@ -189,7 +127,7 @@ def receipt_identity(receipt: dict[str, Any]) -> tuple[str, str]:
 
 
 def snapshot_receipts(pub_hex: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[Path]]:
-    receipts, verified = load_receipts_from_evidence(pub_hex)
+    receipts, verified = load_receipts_from_evidence(pub_hex, strict=True)
     return receipts, verified, set(EVIDENCE_DIR.glob("*.jsonl"))
 
 
@@ -383,7 +321,11 @@ def send_request(proc: subprocess.Popen[bytes], message: dict[str, Any]) -> None
     proc.stdin.flush()
 
 
-_READER_THREADS: dict[int, tuple[threading.Thread, "queue.Queue[bytes | None]"]] = {}
+# Keyed by the process object, not id(proc): Python reuses ids, and a new
+# process must not inherit the closed stream of one that has exited.
+_READER_QUEUES: "weakref.WeakKeyDictionary[subprocess.Popen[bytes], queue.Queue[bytes | None]]" = (
+    weakref.WeakKeyDictionary()
+)
 _READER_LOCK = threading.Lock()
 
 
@@ -408,9 +350,9 @@ def _reader_for(proc: subprocess.Popen[bytes]) -> "queue.Queue[bytes | None]":
     """Return the reader-thread queue for ``proc``, creating one if needed."""
     assert proc.stdout is not None
     with _READER_LOCK:
-        entry = _READER_THREADS.get(id(proc))
-        if entry is None:
-            q: queue.Queue[bytes | None] = queue.Queue()
+        q = _READER_QUEUES.get(proc)
+        if q is None:
+            q = queue.Queue()
             thread = threading.Thread(
                 target=_reader_loop,
                 args=(proc.stdout, q),
@@ -418,9 +360,8 @@ def _reader_for(proc: subprocess.Popen[bytes]) -> "queue.Queue[bytes | None]":
                 name=f"read_response-{id(proc):x}",
             )
             thread.start()
-            _READER_THREADS[id(proc)] = (thread, q)
-            return q
-        return entry[1]
+            _READER_QUEUES[proc] = q
+        return q
 
 
 def read_response(proc: subprocess.Popen[bytes], timeout_s: float = 8.0) -> dict[str, Any]:
@@ -442,13 +383,10 @@ def read_response(proc: subprocess.Popen[bytes], timeout_s: float = 8.0) -> dict
         if remaining <= 0:
             raise TimeoutError("no JSON-RPC response from pipelock within timeout")
         try:
-            line = q.get(timeout=min(remaining, 0.2))
-        except queue.Empty:
-            if proc.poll() is not None:
-                raise TimeoutError(
-                    f"pipelock process exited (code={proc.returncode}) before sending a JSON-RPC response"
-                )
-            continue
+            # The reader can still have buffered stdout to drain after exit.
+            line = q.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise TimeoutError("no JSON-RPC response from pipelock within timeout") from exc
         if line is None:
             raise TimeoutError("pipelock closed stdout before sending a JSON-RPC response")
         text = line.decode("utf-8", errors="replace").strip()
@@ -509,67 +447,89 @@ def fetch_via_proxy(listen: str, target_url: str) -> tuple[int, dict[str, Any]]:
     return status, json.loads(body)
 
 
+_RECEIPT_ENVELOPE_FIELDS = frozenset({"version", "action_record", "signature", "signer_key", "ext"})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def verify_receipt_inline(receipt: dict[str, Any], pub_hex: str) -> None:
-    sig_str = receipt.get("signature", "")
-    if not sig_str.startswith("ed25519:"):
+    version = receipt.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"unsupported receipt version {version!r}")
+    unknown = set(receipt) - _RECEIPT_ENVELOPE_FIELDS
+    if unknown:
+        raise ValueError(f"unexpected receipt fields: {', '.join(sorted(unknown))}")
+    signer_key = receipt.get("signer_key")
+    if not isinstance(signer_key, str) or signer_key != pub_hex:
+        raise ValueError("receipt signer_key does not match expected public key")
+    sig_str = receipt.get("signature")
+    if not isinstance(sig_str, str) or not sig_str.startswith("ed25519:"):
         raise ValueError("receipt signature is not ed25519")
-    canonical = _canonical_action_record(receipt["action_record"])
+    sig_hex = sig_str[len("ed25519:") :]
+    if len(sig_hex) != 128 or any(ch not in _HEX_DIGITS for ch in sig_hex):
+        raise ValueError("receipt signature is not valid 64-byte hex")
+    action_record = receipt.get("action_record")
+    if not isinstance(action_record, dict):
+        raise ValueError("receipt action_record must be a JSON object")
+    canonical = _canonical_action_record(action_record)
     digest = hashlib.sha256(canonical).digest()
-    sig_bytes = bytes.fromhex(sig_str[len("ed25519:") :])
+    sig_bytes = bytes.fromhex(sig_hex)
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
     pub.verify(sig_bytes, digest)
 
 
-def load_receipts_from_evidence(pub_hex: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError(f"duplicate JSON field {name!r}")
+        fields[name] = value
+    return fields
+
+
+def load_receipts_from_evidence(
+    pub_hex: str, *, strict: bool = False
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Load and verify receipts from the evidence directory.
 
-    Parse and verification failures are reported on stderr rather than
-    silently dropped. For a demo centered on signed evidence and tamper
-    detection, an audit gap is worse than noisy output — if corruption,
-    truncation, or unexpected format changes occur, the operator sees
-    exactly which file and line were affected instead of "why are my
-    receipt counts different."
+    The main demo requires all evidence to parse and every receipt to verify.
+    The capability-separation demo reports partial results while observing
+    live or deliberately damaged evidence.
     """
     receipts: list[dict[str, Any]] = []
     for jsonl in sorted(EVIDENCE_DIR.glob("*.jsonl")):
-        for lineno, raw in enumerate(jsonl.read_text(encoding="utf-8").splitlines(), start=1):
+        for lineno, raw in enumerate(jsonl.read_text(encoding="utf-8").split("\n"), start=1):
             stripped_line = raw.strip()
             if not stripped_line:
                 continue
             try:
-                entry = json.loads(stripped_line)
-            except json.JSONDecodeError as exc:
-                sys.stderr.write(
-                    f"[load_receipts] {jsonl.name}:{lineno}: skipped malformed JSON line ({exc})\n"
-                )
-                continue
-            if entry.get("type") != "action_receipt":
-                continue
-            detail = entry.get("detail")
-            if isinstance(detail, dict):
-                receipts.append(detail)
-            elif isinstance(detail, str):
-                try:
-                    receipts.append(json.loads(detail))
-                except json.JSONDecodeError as exc:
-                    sys.stderr.write(
-                        f"[load_receipts] {jsonl.name}:{lineno}: skipped malformed detail JSON ({exc})\n"
-                    )
+                entry = json.loads(stripped_line, object_pairs_hook=_unique_json_fields)
+                if not isinstance(entry, dict):
+                    raise ValueError("expected a JSON object for the recorder entry")
+                if entry.get("type") != "action_receipt":
                     continue
-            else:
-                sys.stderr.write(
-                    f"[load_receipts] {jsonl.name}:{lineno}: skipped entry with non-object detail\n"
-                )
+                detail = entry.get("detail")
+                if isinstance(detail, str):
+                    detail = json.loads(detail, object_pairs_hook=_unique_json_fields)
+                if not isinstance(detail, dict):
+                    raise ValueError("expected a JSON object for receipt detail")
+            except ValueError as exc:
+                message = f"[load_receipts] {jsonl.name}:{lineno}: {exc}"
+                if strict:
+                    raise ValueError(message) from exc
+                sys.stderr.write(f"{message}\n")
+                continue
+            receipts.append(detail)
 
     verified: list[dict[str, Any]] = []
     for index, receipt in enumerate(receipts):
         try:
             verify_receipt_inline(receipt, pub_hex)
         except (InvalidSignature, KeyError, TypeError, ValueError) as exc:
-            action_id = receipt.get("action_record", {}).get("action_id", "?")
-            sys.stderr.write(
-                f"[load_receipts] receipt #{index} (action_id={action_id}): verification failed ({exc})\n"
-            )
+            reason = str(exc) or type(exc).__name__
+            message = f"[load_receipts] receipt #{index}: verification failed ({reason})"
+            if strict:
+                raise ValueError(message) from exc
+            sys.stderr.write(f"{message}\n")
             continue
         verified.append(receipt)
     return receipts, verified
@@ -589,30 +549,28 @@ def tamper_signature(receipt: dict[str, Any]) -> dict[str, Any]:
     return tampered
 
 
-def write_chain_break_file(source: Path) -> tuple[Path, int]:
-    lines = source.read_text(encoding="utf-8").splitlines()
-    receipt_indexes: list[tuple[int, dict[str, Any]]] = []
+def write_chain_break_file(source: Path, out_dir: Path) -> tuple[Path, int]:
+    lines = source.read_text(encoding="utf-8").split("\n")
+    receipt_indexes: list[int] = []
     for index, line in enumerate(lines):
         if not line.strip():
             continue
         entry = json.loads(line)
         if entry.get("type") != "action_receipt":
             continue
-        detail = entry.get("detail")
-        if isinstance(detail, str):
-            detail = json.loads(detail)
-        receipt_indexes.append((index, detail))
+        receipt_indexes.append(index)
     if len(receipt_indexes) < 3:
         raise ValueError("need at least 3 receipts for a chain-break demo")
 
-    middle_index = len(receipt_indexes) // 2
-    line_index, _ = receipt_indexes[middle_index]
-    _, next_receipt = receipt_indexes[middle_index + 1]
+    line_index = receipt_indexes[len(receipt_indexes) // 2]
+    # The verifier names the first entry whose link to its predecessor is
+    # broken: the one that followed the deleted entry.
+    next_entry = next(json.loads(line) for line in lines[line_index + 1 :] if line.strip())
     kept = [line for idx, line in enumerate(lines) if idx != line_index]
 
-    out_path = Path(tempfile.mkdtemp(prefix="pipelock-chain-break-")) / source.name
-    out_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
-    return out_path, int(next_receipt["action_record"]["chain_seq"])
+    out_path = out_dir / source.name
+    out_path.write_text("\n".join(kept), encoding="utf-8")
+    return out_path, int(next_entry["seq"])
 
 
 def run_verify_receipt(path: Path, pub_hex: str) -> subprocess.CompletedProcess[str]:

@@ -26,6 +26,8 @@ type mcpListenerDenialWriter struct {
 	opts           MCPProxyOpts
 	descriptor     *mcpDenialAudit
 	terminal       *mcpTerminalDecision
+	inputActions   mcpInputActions
+	inputRefusal   *mcpTerminalDecision // audited input before reply delivery, for explanation only
 	direction      string
 	wroteHeader    bool
 	localReply     *mcpListenerLocalReply
