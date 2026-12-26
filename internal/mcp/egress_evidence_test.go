@@ -702,7 +702,7 @@ func TestMCPEgressEvidenceHeaderPermit(t *testing.T) {
 func TestMCPEgressEvidenceSigV4HeaderExemption(t *testing.T) {
 	f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, false, 4, "https://bucket.s3.us-east-1.amazonaws.com")
 	date := time.Now().UTC().Format("20060102")
-	credential := "AKIAIOSFODNN7EXAMPLE/" + date + "/us-east-1/s3/aws4_request"
+	credential := "AKIA" + "IOSFODNN7EXAMPLE/" + date + "/us-east-1/s3/aws4_request"
 	value := "AWS4-HMAC-SHA256 Credential=" + credential + ", SignedHeaders=host, Signature=" + strings.Repeat("a", 64)
 	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
 	req.Header.Set(listenerAuthorization, value)

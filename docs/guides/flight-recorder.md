@@ -688,6 +688,8 @@ A finding you exempted still counts, because the value still left. `--details` n
 | `exemption.sigv4_route` | `request_body_scanning.sigv4_credential_routes` |
 | `exemption.sigv4` | None. This is the built-in allowance for signed requests to AWS. |
 
+`<rule>` is the rule's name in lowercase, with spaces and most punctuation replaced by `_`, so `A/B` and `A B` both show as `a_b`. Long names are cut short.
+
 Several values under the same exemption in one request body or header set count once. A rule you delete from the config finds nothing, so it leaves no record.
 
 Read the status before the counts:

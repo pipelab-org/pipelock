@@ -23,6 +23,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	ev "github.com/luckyPipewrench/pipelock/internal/egressevidence"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -357,6 +358,52 @@ func TestSigV4AllowancesAreNamedWithoutDroppedMatches(t *testing.T) {
 	// Ordinary AWS traffic must not appear in the dropped-match log or metric.
 	if len(reasons) != 0 {
 		t.Fatalf("SigV4 allowances reported as dropped matches: %v", reasons)
+	}
+}
+
+// Redacting one value must not make another, sent untouched, look rewritten.
+func TestExemptValueBesideRedactedOneStaysOriginal(t *testing.T) {
+	cfg := testScannerConfig()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptMarkerRule, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+	disableBenignMarker(cfg)
+	applyWSRedactionTestProfile(cfg)
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	p, err := New(cfg, audit.NewNop(), sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	key := wsRedactionE2ESecret()
+	for name, body := range map[string]string{
+		"separate_fields":  `{"note":"` + httpMarker + `","key":"` + key + `"}`,
+		"same_field":       `{"note":"` + key + ` and ` + httpMarker + `"}`,
+		"adjacent":         `{"note":"` + key + ` ` + httpMarker + `"}`,
+		"nested_and_array": `{"a":[{"note":"x ` + httpMarker + ` y"},"` + key + `"]}`,
+		"escaped":          `{"note":"BENIGN\u005fEGRESS_MARKER","key":"` + key + `"}`,
+	} {
+		t.Run(name, func(t *testing.T) {
+			var dropped []droppedBodyDLPMatch
+			req := BodyScanRequest{
+				Body: strings.NewReader(body), Method: http.MethodPost, ContentType: contentTypeJSON, MaxBytes: 1 << 20, Scanner: sc,
+				Host: httpTestHost, Target: "https://" + httpTestHost + "/", Action: config.ActionWarn, DisablePatterns: cfg.RequestBodyScanning.DisablePatterns,
+				OnDroppedDLP: func(m scanner.TextDLPMatch, reason string) {
+					dropped = append(dropped, droppedBodyDLPMatch{match: m, reason: reason})
+				},
+			}
+			applyBodyScanRedaction(&req, p.currentRedactionRuntimeFor(cfg))
+			sent, result := scanRequestBody(t.Context(), req)
+			if strings.Contains(string(sent), key) || !strings.Contains(string(sent), "MARKER") {
+				t.Fatalf("unexpected redaction result, %d bytes", len(sent))
+			}
+			var raw bool
+			for _, x := range result.exemptions(dropped) {
+				raw = raw || x.form == ev.ByteFormOriginal
+			}
+			if !raw {
+				t.Fatalf("value sent unchanged was recorded as %+v", result.exemptions(dropped))
+			}
+		})
 	}
 }
 
