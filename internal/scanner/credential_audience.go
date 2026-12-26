@@ -893,7 +893,7 @@ func (s *Scanner) FilterHeaderDLPMatches(matches []TextDLPMatch, target, headerN
 	return s.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, "")
 }
 
-// FilterHTTPHeaderDLPMatches also checks the upstream method for read-only audiences.
+// FilterHTTPHeaderDLPMatches also checks the upstream method for method-bound audiences.
 func (s *Scanner) FilterHTTPHeaderDLPMatches(matches []TextDLPMatch, target, headerName, value, requestMethod string) ([]TextDLPMatch, []CredentialAudienceAllow) {
 	return s.filterTextDLPMatchesForDestination(matches, target, CredentialAudienceHeaderSurface(headerName, value), value, requestMethod)
 }
@@ -939,7 +939,7 @@ func (s *Scanner) ScrubAuthorizedCredentialFromJoinedHeaders(headerName, value, 
 }
 
 // ScrubAuthorizedHTTPHeaderForJoinedScan uses the outbound request method for
-// read-only audiences.
+// method-bound audiences.
 func (s *Scanner) ScrubAuthorizedHTTPHeaderForJoinedScan(headerName, value, target, requestMethod string) string {
 	surface := CredentialAudienceHeaderSurface(headerName, value)
 	if surface == "header" {
