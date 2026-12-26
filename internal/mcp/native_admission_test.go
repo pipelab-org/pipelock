@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/ed25519"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -16,6 +17,7 @@ import (
 	"net/http/httptest"
 	"os/exec"
 	"path/filepath"
+	"regexp"
 	"runtime"
 	"strings"
 	"sync/atomic"
@@ -1586,5 +1588,72 @@ func TestLateReceiptFailureAfterDrain(t *testing.T) {
 	}
 	if strings.Count(log.String(), ael.ErrUnavailable.Error()) != 3 {
 		t.Fatalf("lost unmetered admission refusals: %s", log.String())
+	}
+}
+
+// Every runner owns its log writer, so each one needs the counter wired in and
+// the suppressed count flushed before it returns.
+func TestReceiptFailureSummaryPerRunner(t *testing.T) {
+	var input strings.Builder
+	for id := 1; id <= 4; id++ {
+		input.WriteString(strings.Replace(jsonToolsCallEcho, `"id":1`, fmt.Sprintf(`"id":%d`, id), 1) + "\n")
+	}
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var request struct {
+			ID json.RawMessage `json:"id"`
+		}
+		_ = json.NewDecoder(r.Body).Decode(&request)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = fmt.Fprintf(w, `{"jsonrpc":"2.0","id":%s,"result":{"content":[]}}`, request.ID)
+	}))
+	t.Cleanup(upstream.Close)
+
+	for _, tc := range []struct {
+		name string
+		run  func(context.Context, io.Reader, io.Writer, io.Writer, MCPProxyOpts) error
+	}{
+		{name: "stdio", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			return RunProxy(ctx, in, out, log, []string{"cat"}, opts)
+		}},
+		{name: "sandbox", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			child := exec.CommandContext(ctx, "cat")
+			return runProxyWithSandbox(ctx, child, child.Start, in, out, log, opts)
+		}},
+		{name: "http", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			return RunHTTPProxy(ctx, in, out, log, upstream.URL, nil, opts)
+		}},
+		{name: "websocket", run: func(ctx context.Context, in io.Reader, out, log io.Writer, opts MCPProxyOpts) error {
+			server, _ := wsDrainServer(t)
+			t.Cleanup(server.Close)
+			return RunWSProxy(ctx, in, out, log, wsURL(server), opts)
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if runtime.GOOS == osWindows && (tc.name == "stdio" || tc.name == "sandbox") {
+				t.Skip("subprocess fixture requires cat")
+			}
+			_, key, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			v2 := proxydecision.NewEmitter(proxydecision.EmitterConfig{
+				Recorder: failingMCPV2Recorder{}, Signer: proxydecision.NewKeyedSigner(key),
+			})
+			opts := MCPProxyOpts{
+				Scanner: testScannerForHTTP(t), ReceiptEmitter: newMCPDecisionReceiptHarness(t).v1,
+				PolicyHash: mcpTestPolicyHash, V2ReceiptEmitter: v2, Metrics: metrics.New(),
+				InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock},
+			}
+			ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+			defer cancel()
+			var out, log bytes.Buffer
+			if err := tc.run(ctx, strings.NewReader(input.String()), &out, &log, opts); err != nil {
+				t.Fatalf("run: %v (log: %s)", err, log.String())
+			}
+			final := regexp.MustCompile(`cause=v2_emitter_unhealthy count=\d+ final=true`)
+			if got := len(final.FindAllString(log.String(), -1)); got != 1 {
+				t.Fatalf("final v2 summaries = %d, want 1: %s", got, log.String())
+			}
+		})
 	}
 }
