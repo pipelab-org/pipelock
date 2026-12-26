@@ -43,8 +43,10 @@ upstream cannot smuggle bytes through comments.
 - Compressed SSE streams. Any `Content-Encoding` other than `identity`
   is blocked with a receipt before any bytes are forwarded. This
   prevents scanner bypass by requesting gzip/br/deflate SSE.
-- Oversized events and events with invalid UTF-8 are withheld. Block mode
-  ends the stream. Warn mode drops the affected event and continues.
+- Events over `max_event_bytes` and events with invalid UTF-8 are withheld.
+  Block mode ends the stream. Warn mode drops the event and continues if the
+  reader parsed it. A read error, including an event over the reader's hard
+  size limit, ends the stream in either mode.
 
 ## Configuration
 

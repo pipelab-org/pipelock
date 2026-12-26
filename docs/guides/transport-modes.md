@@ -9,11 +9,11 @@ Pipelock supports multiple proxy modes, each with different scanning capabilitie
 | Fetch | `/fetch?url=...` | HTTP | Full body | Wording rules | AI agents that need extracted text |
 | CONNECT | `HTTPS_PROXY` | HTTPS tunnel | CONNECT metadata and handshake headers; no encrypted content | None | Standard HTTPS clients (no interception) |
 | CONNECT + TLS interception | `HTTPS_PROXY` | HTTPS tunnel (MITM) | Full body + headers | Wording rules; DLP on event streams and A2A | DLP on HTTPS requests |
-| Absolute-URI | `HTTP_PROXY` | HTTP | Full URL | Wording rules; DLP on event streams and A2A | Plaintext HTTP clients |
+| Absolute-URI | `HTTP_PROXY` | HTTP | URL, request headers and body | Wording rules; DLP on event streams and A2A | Plaintext HTTP clients |
 | WebSocket | `/ws?url=...` | WS/WSS | Bidirectional frames | DLP + wording rules (client→server), wording rules (server→client) | Real-time agent communication |
-| MCP stdio | `pipelock mcp proxy -- CMD` | stdio | Full messages | Full (6 layers) | Local MCP servers |
-| MCP HTTP | `pipelock mcp proxy --upstream URL` | HTTP | Full messages | Full (6 layers) | Remote MCP servers (HTTP) |
-| MCP WebSocket | `pipelock mcp proxy --upstream ws://...` | WS/WSS | Full messages | Full (6 layers) | Remote MCP servers (WS) |
+| MCP stdio | `pipelock mcp proxy -- CMD` | stdio | JSON-RPC messages | Secret checks, tool-definition checks, wording rules | Local MCP servers |
+| MCP HTTP | `pipelock mcp proxy --upstream URL` | HTTP | JSON-RPC messages | Secret checks, tool-definition checks, wording rules | Remote MCP servers (HTTP) |
+| MCP WebSocket | `pipelock mcp proxy --upstream ws://...` | WS/WSS | JSON-RPC messages | Secret checks, tool-definition checks, wording rules | Remote MCP servers (WS) |
 
 Response entries are the checks each mode can run. [Exempt hosts](../configuration.md#response-scanning) and your settings can skip some of them.
 
@@ -87,6 +87,7 @@ Handles plaintext HTTP requests where the client sends the full URL as the reque
 
 **Scanning:**
 - Ordered URL scan on the full URL
+- DLP on request headers and body, subject to the configured scan settings
 - `request_policy` route and operation checks
 - Wording rules that are on (buffer-then-scan-then-send); compressed responses decoded (gzip/deflate) then scanned, undecodable encodings fail closed
 - Response body buffered (up to MaxResponseMB), checked, then forwarded; oversized buffered responses are blocked fail-closed

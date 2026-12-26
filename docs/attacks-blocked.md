@@ -416,7 +416,7 @@ Without `prompt_injection_detection`, the built-in phrase rules are off and this
 
 **Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. In the receipt-enabled demo below, a third party can verify the signature on Pipelock's record of the block.
 
-**Try it:** `examples/tool-response-injection/` runs the full flow end-to-end across MCP stdio, MCP HTTP upstream, and MCP HTTP reverse proxy transports. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
+**Try it:** `examples/tool-response-injection/` uses its own wording rule to block the response over MCP stdio, MCP HTTP upstream, and HTTP fetch. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
 
 ---
 
