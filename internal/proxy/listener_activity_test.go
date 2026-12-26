@@ -8,6 +8,7 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -90,20 +91,42 @@ func TestListenerActivityConnectAndWebSocket(t *testing.T) {
 	}))
 	t.Cleanup(stop)
 	addr := ln.Addr().String()
-	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) }))
-	t.Cleanup(up.Close)
-	target := up.Listener.Addr().String()
-	conn := dialProxy(t, addr)
-	defer func() { _ = conn.Close() }()
-	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
-	resp, err := http.ReadResponse(bufio.NewReader(conn), nil)
+	up := listenEcho(t)
+	t.Cleanup(func() { _ = up.Close() })
+	target := up.Addr().String()
+	host, _, err := net.SplitHostPort(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	_ = resp.Body.Close()
-	_ = conn.Close()
-	if resp.StatusCode != http.StatusOK {
-		t.Fatalf("CONNECT status=%d", resp.StatusCode)
+	for _, name := range []string{"other.vendor.example", host} {
+		conn := dialProxy(t, addr)
+		t.Cleanup(func() { _ = conn.Close() })
+		_ = conn.SetDeadline(time.Now().Add(testwait.Deadline(3 * time.Second)))
+		_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+		resp, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
+		if readErr != nil {
+			t.Fatal(readErr)
+		}
+		_ = resp.Body.Close()
+		if resp.StatusCode != http.StatusOK {
+			t.Fatalf("CONNECT status=%d", resp.StatusCode)
+		}
+		if got := a.Snapshot().Tunnels; got.Pending != 1 || got.Allowed != 0 {
+			t.Errorf("before server name check: %+v", got)
+		}
+		if _, err := conn.Write(buildClientHello(name)); err != nil {
+			t.Fatal(err)
+		}
+		testwait.For(t, 3*time.Second, func() bool { return a.Snapshot().Tunnels.Pending == 0 }, "CONNECT decision")
+		got := a.Snapshot()
+		want, verdict := DecisionCounts{Blocked: 1}, config.ActionBlock
+		if name == host {
+			want.Allowed, verdict = 1, config.ActionAllow
+		}
+		if got.Tunnels != want || got.LastDecision == nil || got.LastDecision.Transport != TransportConnect || got.LastDecision.Verdict != verdict {
+			t.Fatalf("CONNECT for %s: %+v last=%+v", name, got.Tunnels, got.LastDecision)
+		}
+		_ = conn.Close()
 	}
 	echo, closeEcho := wsEchoServer(t)
 	t.Cleanup(closeEcho)
@@ -112,7 +135,7 @@ func TestListenerActivityConnectAndWebSocket(t *testing.T) {
 	testwait.For(t, 3*time.Second, func() bool {
 		got := a.Snapshot()
 		return got.WebSockets.Allowed == 1 && got.Tunnels.Allowed == 1
-	}, "connection admissions without waiting for payloads or close")
+	}, "connection admissions without waiting for close")
 	if got := a.Snapshot(); got.Requests != (DecisionCounts{}) || got.Tunnels.Pending != 0 || got.WebSockets.Pending != 0 {
 		t.Fatalf("handshakes counted as requests: %+v", got)
 	}
@@ -381,15 +404,7 @@ func TestListenerActivityCutStream(t *testing.T) {
 					ctx, cancel = context.WithCancelCause(ctx)
 					defer cancel(nil)
 					w := httptest.NewRecorder()
-					func() {
-						// A cut stream aborts the client connection on purpose.
-						defer func() {
-							if v := recover(); v != nil && fmt.Sprint(v) != http.ErrAbortHandler.Error() {
-								panic(v)
-							}
-						}()
-						h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
-					}()
+					h.ServeHTTP(w, httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil))
 					if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "catalogue") {
 						t.Fatalf("response not released before the cut: status=%d body=%q", w.Code, w.Body.String())
 					}

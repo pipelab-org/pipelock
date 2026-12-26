@@ -6,6 +6,7 @@
 package contain
 
 import (
+	"errors"
 	"maps"
 	"strings"
 	"testing"
@@ -35,9 +36,17 @@ func TestProxyService(t *testing.T) {
 	if err != nil || got.Stopped || got.InstanceID != instance || got.Generation != 12 || got.PID != 42 || got.InvocationID != good["InvocationID"] {
 		t.Fatalf("got %+v, err %v", got, err)
 	}
+	// A running simple unit doesn't publish status. Retrying the same
+	// invocation won't make its main process identifiable.
+	simple := maps.Clone(good)
+	simple["NotifyAccess"] = "none"
+	delete(simple, "StatusText")
+	if info, err := parseProxyService(simple); !errors.Is(err, ErrProxyNotifyAccess) || info != (ProxyService{}) {
+		t.Errorf("non-notifying unit: %+v, %v", info, err)
+	}
 	for key, values := range map[string][]string{
 		"LoadState": {"not-found", "masked"}, "ActiveState": {"deactivating", "failed"}, "SubState": {"dead"}, "MainPID": {"", "0", "-2", "+42"},
-		"InvocationID": {"", strings.Repeat("0", 32), "bad"}, "NotifyAccess": {"all", "none"},
+		"InvocationID": {"", strings.Repeat("0", 32), "bad"}, "NotifyAccess": {"", "all", "none"},
 		"StatusText": {
 			"", "unrelated status", "config accepted instance=" + instance + " generation=1",
 			strings.Replace(status, instance, "ABC", 1), strings.Replace(status, instance, strings.ToLower(instance), 1),

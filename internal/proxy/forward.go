@@ -1020,9 +1020,8 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, handshakeErr == nil)
-	if handshakeErr == nil {
-		activity.finish(config.ActionAllow)
-	}
+	// A 200 only lets the client start the handshake. The tunnel can still
+	// be refused by the server name or session checks below.
 	if shouldIntercept {
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
 	}
@@ -1060,6 +1059,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 		}
 		p.metrics.RecordSNI(category, agentLabel)
 		if sniErr != nil {
+			activity.finish(config.ActionBlock)
 			p.logger.WithCorrelation(correlation).WithAttribution(AttributionFromContext(r.Context())).
 				LogSNIMismatch(host, sniHost, clientIP, requestID, agent, category)
 			p.metrics.RecordTunnelBlocked(agentLabel)
@@ -1123,6 +1123,9 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 			interceptRec = sess
 		}
 		issuerRuntime, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
+		if handshakeErr == nil {
+			activity.finish(config.ActionAllow)
+		}
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
@@ -1187,6 +1190,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	// Attach cancellation before flushing pipelined bytes. Registration closes
 	// the connections immediately if quarantine began after the admission check.
 	if airlockCancelled.Load() {
+		activity.finish(config.ActionBlock)
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = "airlock"
@@ -1194,10 +1198,14 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	}
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) ||
 		((p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive()) {
+		activity.finish(config.ActionBlock)
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = killSwitchActiveReason
 		return
+	}
+	if handshakeErr == nil {
+		activity.finish(config.ActionAllow)
 	}
 	upstreamConn := evidence.observeTunnelRelease(r.Context(), targetConn)
 	if clientReader.Buffered() > 0 {

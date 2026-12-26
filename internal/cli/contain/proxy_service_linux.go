@@ -28,6 +28,10 @@ type ProxyService struct {
 // named instances. No patterns, options, templates or paths.
 var proxyUnitName = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9:_.-]*(@[A-Za-z0-9:_.-]+)?\.service$`)
 
+// ErrProxyNotifyAccess means the running unit cannot supply status that
+// systemd attributes exclusively to its main process.
+var ErrProxyNotifyAccess = errors.New("service matching requires NotifyAccess=main")
+
 // ValidProxyUnit checks a literal service name for use with ReadProxyService.
 func ValidProxyUnit(unit string) bool { return len(unit) <= 255 && proxyUnitName.MatchString(unit) }
 
@@ -61,8 +65,11 @@ func parseProxyService(m map[string]string) (ProxyService, error) {
 	if (m["ActiveState"] == "inactive" || m["ActiveState"] == "failed") && m["MainPID"] == "0" {
 		return ProxyService{Stopped: true}, nil
 	}
-	if m["ActiveState"] != "active" || m["SubState"] != "running" || m["NotifyAccess"] != "main" {
+	if m["ActiveState"] != "active" || m["SubState"] != "running" || m["NotifyAccess"] == "" {
 		return ProxyService{}, unavailable
+	}
+	if m["NotifyAccess"] != "main" {
+		return ProxyService{}, ErrProxyNotifyAccess
 	}
 	pid, err := systemdMainPID(m["MainPID"])
 	if err != nil || strconv.Itoa(pid) != m["MainPID"] {

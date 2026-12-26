@@ -83,6 +83,10 @@ setting. `unavailable_profiles` includes source-only profiles too.
 Activity starts with the first accept attempt. Each listener counts HTTP
 requests, CONNECT admissions and WebSocket opens separately. An intercepted
 tunnel can carry several requests. Encrypted passthrough hides those requests.
+CONNECT stays pending while the proxy checks the TLS server name, even
+after it sends HTTP 200. A refusal at that check or at session admission
+counts as blocked. An allow means the proxy admitted the tunnel to
+interception or relay. It cannot confirm that the client completed TLS.
 The counters exclude health checks, admin traffic and individual WebSocket
 frames. Other services such as MCP and reverse proxy have separate listeners.
 
@@ -99,3 +103,8 @@ it early. A stream the proxy stops because of a finding counts as blocked.
 this socket across reloads. Once it closes, only activity on existing
 connections can extend the window. A new run starts a new window. A quiet
 window cannot establish where a client sent its traffic.
+
+If a clock correction puts the window or its last decision out of order,
+the affected listener reports `activity unavailable` and omits `activity`
+from JSON. The reload verdict, instance check and other listeners remain
+available.

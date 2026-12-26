@@ -21,6 +21,9 @@ func newServiceCheck(unit string) (*serviceCheck, error) {
 		unit: unit,
 		read: func(ctx context.Context) serviceRun {
 			info, err := contain.ReadProxyService(ctx, unit)
+			if errors.Is(err, contain.ErrProxyNotifyAccess) {
+				return serviceRun{State: liveNotifyUnsupported}
+			}
 			if err != nil {
 				return serviceRun{}
 			}

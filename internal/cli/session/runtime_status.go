@@ -52,10 +52,7 @@ func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 			return invalid
 		}
 		if a := l.Activity; a != nil {
-			if a.Since.IsZero() || a.Through.Before(a.Since) || a.Through.After(r.ObservedAt) {
-				return invalid
-			}
-			if !validLastDecision(a) {
+			if a.Since.IsZero() || a.Through.IsZero() || !validLastDecision(a) {
 				return invalid
 			}
 		}
@@ -68,11 +65,14 @@ func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 			return invalid
 		}
 	}
+	// Check structure and counts first. A clock adjustment cannot excuse
+	// a missing field, a fabricated decision or inconsistent counts.
+	r.OmitInconsistentActivity()
 	return nil
 }
 
-// A decision timestamp is meaningful only inside its socket's window and
-// with a corresponding disposition in that transport's counter.
+// A decision needs a timestamp and a corresponding disposition in that
+// transport's counter. Check clock ordering separately.
 func validLastDecision(a *proxy.ActivityStatus) bool {
 	last := a.LastDecision
 	if last == nil {
@@ -83,7 +83,7 @@ func validLastDecision(a *proxy.ActivityStatus) bool {
 		}
 		return true
 	}
-	if last.At.Before(a.Since) || last.At.After(a.Through) {
+	if last.At.IsZero() {
 		return false
 	}
 	var c proxy.DecisionCounts

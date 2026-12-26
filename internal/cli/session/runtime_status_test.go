@@ -11,6 +11,9 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/luckyPipewrench/pipelock/internal/proxy"
 )
 
 func TestReloadStatusListenerReport(t *testing.T) {
@@ -40,9 +43,10 @@ func TestReloadStatusListenerReport(t *testing.T) {
 		{"transport has no decisions", strings.Replace(active, `"fetch"`, `"connect"`, 1), nil, true},
 		{"incomplete counts", strings.Replace(active, `"blocked":1,`, "", 1), nil, true},
 		{"contradictory counts", strings.Replace(active, `"blocked":1`, `"blocked":0`, 1), nil, true},
-		{"before start", strings.Replace(active, "23:59:00", "22:59:00", 1), nil, true},
-		{"after sample", strings.Replace(active, "11-30T23:59:00", "12-01T00:00:01", 1), nil, true},
-		{"window past observation", strings.Replace(active, `"through":"2026-12-01T00:00:00Z"`, `"through":"2026-12-01T00:00:01Z"`, 1), nil, true},
+		{"before start", strings.Replace(active, "23:59:00", "22:59:00", 1), []string{"config accepted", "activity unavailable"}, false},
+		{"after sample", strings.Replace(active, "11-30T23:59:00", "12-01T00:00:01", 1), []string{"config accepted", "activity unavailable"}, false},
+		{"window past observation", strings.Replace(active, `"through":"2026-12-01T00:00:00Z"`, `"through":"2026-12-01T00:00:01Z"`, 1), []string{"config accepted", "activity unavailable"}, false},
+		{"zero time", strings.Replace(active, "2026-11-30T23:59:00Z", "0001-01-01T00:00:00Z", 1), nil, true},
 		{"blank address", strings.Replace(current, `"listen":"127.0.0.1:8000"`, `"listen":""`, 1), nil, true},
 		{"omitted but bound", strings.Replace(current, `"state":"omitted"`, `"state":"omitted","bound_address":"127.0.0.1:8001"`, 1), nil, true},
 		{"mode without enforce", strings.Replace(named, `,"enforce":false`, "", 1), nil, true},
@@ -86,17 +90,34 @@ func TestReloadStatusListenerReport(t *testing.T) {
 				if !strings.Contains(buf.String(), part) {
 					t.Errorf("expected %q in %s", part, buf.String())
 				}
+				if part == "activity unavailable" && strings.Contains(buf.String(), "HTTP requests") {
+					t.Errorf("reported untrustworthy counters: %s", buf.String())
+				}
 			}
 		})
 	}
 }
 
 func TestReloadStatusExpectedInstance(t *testing.T) {
+	// A clock correction can leave the socket's start after the sample.
+	// Preserve the verdict and instance comparison, suppress only that window.
+	sample := time.Unix(100, 0).UTC()
+	result := validReloadTestOutcome()
+	result.Runtime = &proxy.RuntimeStatus{ObservedAt: sample, Mode: "balanced", Listeners: []proxy.ListenerStatus{
+		{
+			Listen: "127.0.0.1:8000", BoundAddress: "127.0.0.1:8000", State: "accepting",
+			Activity: &proxy.ActivityStatus{Since: sample.Add(time.Second), Through: sample},
+		},
+		{
+			Profile: "reader", Listen: "127.0.0.1:8001", BoundAddress: "127.0.0.1:8001", State: "accepting",
+			Activity: &proxy.ActivityStatus{Since: sample.Add(-time.Second), Through: sample},
+		},
+	}}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/api/v1/config/status" || strings.Contains(r.RequestURI, "process") {
 			t.Error("expected ordinary read-only status")
 		}
-		_ = json.NewEncoder(w).Encode(validReloadTestOutcome())
+		_ = json.NewEncoder(w).Encode(result)
 	}))
 	t.Cleanup(srv.Close)
 	for _, tc := range []struct {
@@ -116,6 +137,13 @@ func TestReloadStatusExpectedInstance(t *testing.T) {
 		err := cmd.Execute()
 		if (err == nil) != tc.ok || strings.Contains(buf.String(), "canonical_policy_hash") != tc.ok {
 			t.Errorf("args %v: %v, %s", tc.args, err, buf.String())
+		}
+		if tc.ok {
+			var got proxy.ReloadOutcome
+			if err := json.Unmarshal(buf.Bytes(), &got); err != nil || got.Verdict != result.Verdict || got.Runtime == nil || len(got.Runtime.Listeners) != 2 ||
+				got.Runtime.Listeners[0].Activity != nil || got.Runtime.Listeners[1].Activity == nil {
+				t.Errorf("expected only the consistent window: %v, %s", err, buf.String())
+			}
 		}
 	}
 }

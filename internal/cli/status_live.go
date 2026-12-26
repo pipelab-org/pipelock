@@ -70,22 +70,29 @@ type listenerObservation struct {
 }
 
 const (
-	liveHealthy     = "healthy"
-	liveDenied      = "denied"
-	liveUnreachable = "unreachable"
-	liveUnknown     = "unrecognized"
-	liveStopped     = "kill_switch_active"
-	liveSkipped     = "skipped"
-	liveTimeout     = "incomplete"
+	liveHealthy           = "healthy"
+	liveDenied            = "denied"
+	liveUnreachable       = "unreachable"
+	liveUnknown           = "unrecognized"
+	liveStopped           = "kill_switch_active"
+	liveSkipped           = "skipped"
+	liveTimeout           = "incomplete"
+	liveNotifyUnsupported = "notify_access_unsupported"
 )
 
 func runLiveStatus(cmd *cobra.Command, supplied, resolved string, asJSON bool, check *serviceCheck) error {
-	// As with event lookup, validate the file without resolving the service
-	// account's license. The point here is to probe every declared address,
-	// including those the running edition might have omitted.
-	cfg, label, err := explainLoadLookupConfig(resolved)
-	if err != nil {
-		return cliutil.ExitCodeError(cliutil.ExitConfig, cliutil.DiscoveredConfigError(supplied, resolved, err))
+	// Inspect declarations before license gating. Unlike audit lookup this
+	// reads no events and needs neither detectors nor runtime signing keys.
+	var cfg *config.Config
+	label := resolved
+	if resolved == "" {
+		cfg, label = config.Defaults(), explainConfigLabelDefaults
+	} else {
+		var err error
+		cfg, err = config.LoadForInspection(resolved)
+		if err != nil {
+			return cliutil.ExitCodeError(cliutil.ExitConfig, cliutil.DiscoveredConfigError(supplied, resolved, err))
+		}
 	}
 	ctx, cancel := context.WithTimeout(cmd.Context(), 3*time.Second)
 	defer cancel()
@@ -299,10 +306,12 @@ func (s liveStatus) print(w io.Writer) {
 			_, _ = fmt.Fprintln(w, "  Inspect the service diagnostics and active stop reasons.")
 		}
 	}
-	if s.Service == nil {
+	switch {
+	case s.Service == nil:
 		_, _ = fmt.Fprintln(w, "Expected service unverified.")
-	}
-	if s.Service != nil && !s.healthy() {
+	case s.Service.State == liveNotifyUnsupported:
+		_, _ = fmt.Fprintln(w, "Service matching requires NotifyAccess=main and status from the main process. Use authenticated reload --status for daemon observations.")
+	case !s.healthy():
 		_, _ = fmt.Fprintln(w, "Check the named service's state, current run and socket visibility. Retry after a restart or reload.")
 	}
 	_, _ = fmt.Fprintln(w, "These replies do not establish which clients use the proxy.")

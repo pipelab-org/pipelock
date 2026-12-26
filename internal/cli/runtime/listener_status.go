@@ -184,6 +184,7 @@ func (s *Server) runtimeStatus() *proxy.RuntimeStatus {
 		row.Listen = DisplayListener(row.Listen)
 	}
 	report.ObservedAt = time.Now().UTC()
+	report.OmitInconsistentActivity()
 	slices.SortFunc(report.Listeners, func(a, b proxy.ListenerStatus) int {
 		return cmp.Or(cmp.Compare(a.Profile, b.Profile), cmp.Compare(a.Listen, b.Listen))
 	})

@@ -130,7 +130,11 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 			if refused.Code != http.StatusServiceUnavailable || !strings.Contains(refused.Body.String(), ael.ErrCapacity.Error()) {
 				t.Fatalf("second request = %d %s", refused.Code, refused.Body.String())
 			}
-			checkCapacityActivity(t, &activity, tc.transport)
+			// The admitted request may already have observed cancellation.
+			// Only the second request's refusal is ordered before this point.
+			if tc.transport != TransportReverse && activity.Snapshot().Requests.Blocked == 0 {
+				t.Fatal("missing receipt capacity refusal")
+			}
 			select {
 			case <-entered:
 				t.Fatal("refused request reached upstream")
@@ -149,6 +153,13 @@ func TestNativeCapacityHTTPAdmission(t *testing.T) {
 			case <-drain.Done():
 				t.Fatal("admitted handler did not return after capacity stop")
 			}
+			// Fetch and forward explicitly refuse the stopped request. The
+			// intercepted request returns without a response verdict.
+			want := DecisionCounts{Blocked: 2}
+			if tc.transport == transportInterceptReceipt {
+				want = DecisionCounts{Blocked: 1, Unknown: 1}
+			}
+			checkCapacityActivity(t, &activity, tc.transport, want)
 			drainTime := time.Since(stoppedAt)
 			if drainTime > drainLimit {
 				t.Fatalf("capacity drained in %s, limit %s", drainTime, drainLimit)
@@ -403,13 +414,13 @@ func TestNativeCapacityRefusesAuthorizationAtProxyBoundaries(t *testing.T) {
 			if hits.Load() != 0 {
 				t.Fatalf("refused work reached upstream %d times", hits.Load())
 			}
-			checkCapacityActivity(t, &activity, tc.transport)
+			checkCapacityActivity(t, &activity, tc.transport, DecisionCounts{Blocked: 1})
 			verifyNativeCapacityClose(t, e, dir)
 		})
 	}
 }
 
-func checkCapacityActivity(t *testing.T, activity *ListenerActivity, transport string) {
+func checkCapacityActivity(t *testing.T, activity *ListenerActivity, transport string, want DecisionCounts) {
 	t.Helper()
 	got := activity.Snapshot()
 	counts := got.Requests
@@ -426,7 +437,7 @@ func checkCapacityActivity(t *testing.T, activity *ListenerActivity, transport s
 		counts = got.WebSockets
 	}
 	last := got.LastDecision
-	if counts.Blocked != 1 || counts.Unknown != 0 || last == nil || last.Transport != transport || last.Verdict != config.ActionBlock {
+	if counts != want || last == nil || last.Transport != transport || last.Verdict != config.ActionBlock {
 		t.Fatalf("receipt capacity refusal: counts=%+v last=%+v", counts, last)
 	}
 }

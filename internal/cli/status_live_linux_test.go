@@ -37,6 +37,7 @@ func TestStatusLiveService(t *testing.T) {
 	reloaded := active
 	reloaded.Generation++
 	stopped := serviceRun{State: "stopped"}
+	unsupported := serviceRun{State: "notify_access_unsupported"}
 	other := active
 	other.pid = os.Getppid()
 	for _, tc := range []struct {
@@ -50,6 +51,8 @@ func TestStatusLiveService(t *testing.T) {
 		{"reloaded", active, reloaded, "changed", "unverified"},
 		{"stopped while checking", active, stopped, "changed", "unverified"},
 		{"stopped with healthy replacement", stopped, stopped, "stopped", "unverified"},
+		{"running without notifications", unsupported, unsupported, "notify_access_unsupported", "unverified"},
+		{"notification setting changed", active, unsupported, "changed", "unverified"},
 		{"unavailable", serviceRun{}, serviceRun{}, "unknown", "unverified"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -66,6 +69,13 @@ func TestStatusLiveService(t *testing.T) {
 				holds: localservice.NewVerifier().CheckHolder,
 			}
 			report := collectLiveStatus(t.Context(), cfg, "test", &check)
+			if tc.state == unsupported.State {
+				var out strings.Builder
+				report.print(&out)
+				if !strings.Contains(out.String(), "NotifyAccess=main") || !strings.Contains(out.String(), "reload --status") || strings.Contains(out.String(), "Retry after") {
+					t.Fatalf("incorrect guidance: %s", out.String())
+				}
+			}
 			l := report.Listeners[0]
 			if n != 2 || report.Service == nil || report.Service.State != tc.state || l.Result != liveHealthy || l.ExpectedService != tc.match || report.healthy() != (tc.match == "matched") {
 				t.Fatalf("got %+v, %+v (%d observations)", report.Service, l, n)

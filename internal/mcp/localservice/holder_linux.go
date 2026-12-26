@@ -61,6 +61,9 @@ func (v *Verifier) CheckHolder(ctx context.Context, conn net.Conn, pid int) erro
 		if err != nil || link != want {
 			continue
 		}
+		if v.beforeRecheck != nil {
+			v.beforeRecheck()
+		}
 		last, err := v.findServerRow(local, remote)
 		if err != nil || last.inode != row.inode {
 			return ErrOwnerChanged

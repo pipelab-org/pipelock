@@ -44,6 +44,23 @@ type RuntimeStatus struct {
 	UnavailableProfiles    []UnavailableProfile `json:"unavailable_profiles,omitempty"`
 }
 
+// OmitInconsistentActivity drops only the observations whose wall-clock
+// timestamps cannot describe a window. A clock correction must not hide
+// the independent reload verdict or the other listeners.
+func (r *RuntimeStatus) OmitInconsistentActivity() {
+	for i := range r.Listeners {
+		a := r.Listeners[i].Activity
+		if a == nil {
+			continue
+		}
+		last := a.LastDecision
+		if a.Through.Before(a.Since) || a.Through.After(r.ObservedAt) ||
+			(last != nil && (last.At.Before(a.Since) || last.At.After(a.Through))) {
+			r.Listeners[i].Activity = nil
+		}
+	}
+}
+
 // ListenerStatus separates a configured proxy address from the address last
 // bound in this run. A closed listener retains its address for diagnosis.
 type ListenerStatus struct {

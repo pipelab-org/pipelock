@@ -41,7 +41,9 @@ pipelock status --live --config /etc/pipelock/pipelock.yaml --json
 The command reads the shared address and every declared profile listener
 before the service's license checks. It sends one anonymous `GET /health` per
 distinct numeric loopback address and port, even when the local account
-cannot read the service's license file. It skips hostnames, wildcard binds,
+cannot read the service's license file or signing key. It parses the file
+strictly and applies defaults. Use `pipelock check` for full configuration
+validation. The live check skips hostnames, wildcard binds,
 scoped addresses, remote IPs and port zero. It follows no redirects.
 All probes share a three-second timeout.
 
@@ -68,9 +70,17 @@ If the service stopped, changed or could not be inspected, the match stays
 unverified even if a healthy respondent took its place. A match does not
 establish exclusive socket ownership or identify a client.
 
+The unit needs `NotifyAccess=main` and the proxy's status notifications.
+`pipelock contain install` sets up `Type=notify-reload` when it detects
+systemd 253 or newer. Older systems get a simple unit without notifications.
+For a running unit with incompatible notification access, the service state
+is `notify_access_unsupported` and the command exits 1. Use authenticated
+[reload status](reload.md) to inspect what the daemon is serving. That
+query does not match a connection to a system service.
+
 `--live` exits 0 when every declared listener answers healthy and any
 requested service matches. It exits 1 for a failed or incomplete check and
-2 for invalid configuration. It cannot tell which path another program took.
+2 if it cannot load the configuration. It cannot tell which path another program took.
 For a request from this environment, run the [identity check](../identity-diagnostics.md)
 separately. For actual traffic, see the [daemon's listener activity](reload.md).
 To connect a specific client attempt to a signed decision, follow

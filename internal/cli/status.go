@@ -83,7 +83,8 @@ does not mutate runtime state. By default it does not contact the proxy.
 --live checks the declared shared and per-profile proxy listeners on numeric
 loopback addresses. It sends no credentials and reports only those observations.
 On Linux, --systemd-unit checks if the named system service's main process
-holds each responding connection. Neither check proves an application's route.
+holds each responding connection. Service matching needs NotifyAccess=main
+and status from the proxy. Neither check proves an application's route.
 --identity-url shows how that listener selected policy for this probe.
 The remaining fields describe local configuration and audit history.`,
 		SilenceUsage:  true,

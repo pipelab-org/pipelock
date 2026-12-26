@@ -7,9 +7,37 @@ package localservice
 
 import (
 	"context"
+	"errors"
 	"os"
+	"strconv"
 	"testing"
 )
+
+func TestCheckHolderRechecks(t *testing.T) {
+	dir := strconv.Itoa(fakePID)
+	for _, tc := range []struct {
+		name   string
+		change func(*fakeProc)
+	}{
+		{"socket", func(f *fakeProc) { f.writeTables("tcp", f.rows(fakeUID, fakeInode+1, 1)) }},
+		{"descriptor", func(f *fakeProc) {
+			f.remove(dir + "/fd/3")
+			f.symlink("socket:["+strconv.FormatUint(fakeInode+1, 10)+"]", dir+"/fd/3")
+		}},
+		{"process", func(f *fakeProc) { f.write(dir+"/stat", statText("svc", fakeStart+1)) }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFakeProc(t)
+			if err := f.v.CheckHolder(t.Context(), f.client, fakePID); err != nil {
+				t.Fatalf("stable holder: %v", err)
+			}
+			f.v.beforeRecheck = func() { tc.change(f) }
+			if err := f.v.CheckHolder(t.Context(), f.client, fakePID); !errors.Is(err, ErrOwnerChanged) {
+				t.Fatalf("changed holder: %v", err)
+			}
+		})
+	}
+}
 
 func TestHoldsConnection(t *testing.T) {
 	h := startServer(t, modeServe, loopbackAny)

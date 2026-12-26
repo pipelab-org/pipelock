@@ -12,6 +12,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -57,10 +58,14 @@ func TestStatusLiveDeclaredListeners(t *testing.T) {
 	path := writeConfig(t, fmt.Sprintf(`fetch_proxy:
   listen: %q
 license_file: unavailable-to-operator
+mediation_envelope:
+  enabled: true
+  sign: true
+  signing_key_path: %q
 agents:
   reader:
     listeners: [%q]
-`, shared, absent))
+`, shared, filepath.Join(t.TempDir(), "unavailable-to-operator.key"), absent))
 	out, err := runStatusCmd(t, "--live", "--config", path, "--json")
 	if err == nil || cliutil.ExitCodeOf(err) != cliutil.ExitGeneral || calls.Load() != 1 {
 		t.Fatalf("missing named listener should fail after checking shared, calls=%d, err=%v, out=%s", calls.Load(), err, out)
@@ -148,11 +153,13 @@ func TestStatusLiveIncompleteBody(t *testing.T) {
 }
 
 func TestStatusLiveErrors(t *testing.T) {
-	path := writeConfig(t, "mode: [\n")
-	if out, err := runStatusCmd(t, "-c", path, "--live"); cliutil.ExitCodeOf(err) != cliutil.ExitConfig || out != "" {
-		t.Fatalf("invalid configuration: %v, %s", err, out)
+	for _, body := range []string{"mode: [\n", "fetch_proxy:\n  listen_typo: x\n", "mode: balanced\n---\nmode: strict\n"} {
+		path := writeConfig(t, body)
+		if out, err := runStatusCmd(t, "-c", path, "--live"); cliutil.ExitCodeOf(err) != cliutil.ExitConfig || out != "" {
+			t.Fatalf("invalid configuration: %v, %s", err, out)
+		}
 	}
-	path = writeConfig(t, "fetch_proxy:\n  listen: "+testport.Addr(t)+"\n")
+	path := writeConfig(t, "fetch_proxy:\n  listen: "+testport.Addr(t)+"\n")
 	if out, err := runStatusCmd(t, "-c", path, "--live"); err == nil || !strings.Contains(out, "No conclusive reply") {
 		t.Fatalf("missing service: %v, %s", err, out)
 	}
