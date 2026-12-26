@@ -2019,8 +2019,11 @@ func newInterceptHandler(
 			if len(headerObservation.informational) > 0 {
 				evidence.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 			}
-			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
-				return
+			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+				scanErr := headerObservation.incompleteHeaderError(targetURL, ic.Config)
+				if refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanErr) {
+					return
+				}
 			}
 			if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
 				if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {

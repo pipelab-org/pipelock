@@ -918,20 +918,20 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		}
 	}
 	// Only enforcing matches affect cancellation. Audit also keeps warning
-	// matches observed before the path scan stopped.
-	refuseRequestScanError := func(err error, pathResult scanner.TextDLPResult) bool {
+	// matches observed before the path or header scan stopped.
+	refuseRequestScanError := func(err error, scanResult scanner.TextDLPResult) bool {
 		if !errors.Is(err, scanner.ErrTextDLPIncomplete) {
 			return false
 		}
 		targetURL := reverseTargetURL(rp.upstream, r)
 		actx := newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: targetURL, ClientIP: clientIP, RequestID: requestID, Agent: agent})
-		if len(pathResult.Matches) == 0 && requestClientCanceled(r.Context()) {
+		if len(scanResult.Matches) == 0 && requestClientCanceled(r.Context()) {
 			logRequestCanceled(rp.logger, actx, err.Error())
 			writeClientCanceled(w)
 			return true
 		}
 		reason := "request scan failed: " + err.Error()
-		detail := bodyBlockDetail(BodyScanResult{ScanError: err.Error(), DLPMatches: pathResult.Findings()})
+		detail := bodyBlockDetail(BodyScanResult{ScanError: err.Error(), DLPMatches: scanResult.Findings()})
 		rp.logger.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), detail)
 		rp.metrics.RecordReverseProxyRequest(r.Method, "503")
 		rp.metrics.RecordReverseProxyScanBlocked(scanDirectionRequest, "scan_error")
@@ -1357,8 +1357,11 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		})
 		headerCheck.Finish(headerObservation.header(headerResult))
-		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseRequestScanError(scanner.ErrTextDLPIncomplete, scanner.TextDLPResult{}) {
-			return
+		if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+			warnings := headerObservation.headerWarnings(targetURL, cfg)
+			if refuseRequestScanError(scanner.ErrTextDLPIncomplete, scanner.TextDLPResult{InformationalMatches: warnings}) {
+				return
+			}
 		}
 		if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
 			if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr) {

@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -1592,7 +1593,7 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 	var allMatches []scanner.TextDLPMatch
 	var audienceAllows []scanner.CredentialAudienceAllow
 	matchedHeaders := make([]string, 0, 2)
-	var scanIncomplete bool
+	var scanIncomplete, hasWarning bool
 	defer func() {
 		// Record audience allows only when the whole header scan finished
 		// with nothing to block. An unfinished scan did not clear the rest.
@@ -1646,6 +1647,7 @@ scanHeaders:
 			}
 			if len(result.InformationalMatches) > 0 {
 				if infoMatches := filterBodyDLPMatches(result.InformationalMatches, targetURL, cfg.Suppress, disabled, nil); len(infoMatches) > 0 {
+					hasWarning = hasWarning || slices.ContainsFunc(infoMatches, scanner.TextDLPMatch.IsAuditFinding)
 					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
 				}
 			}
@@ -1668,6 +1670,9 @@ scanHeaders:
 	}
 	if len(allMatches) == 0 {
 		if unfinished {
+			if hasWarning {
+				return false, false, "", "", "", errIncompleteHeaderWithWarning
+			}
 			return false, false, "", "", "", scanner.ErrTextDLPIncomplete
 		}
 		return false, false, "", "", "", nil

@@ -357,3 +357,106 @@ func assertIncompleteRequestLog(t *testing.T, logs string) {
 	}
 	t.Error("missing context block")
 }
+
+func TestInterruptedHeaderWarning(t *testing.T) {
+	for _, kind := range []string{"reverse", "fetch", "forward", "connect", "intercept", "websocket"} {
+		for _, disabled := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/disabled_%t", kind, disabled), func(t *testing.T) {
+				checkInterruptedHeaderWarning(t, kind, disabled)
+			})
+		}
+	}
+}
+
+func checkInterruptedHeaderWarning(t *testing.T, kind string, disabled bool) {
+	t.Helper()
+	cfg := refusalConfig()
+	cfg.Internal = nil
+	if disabled {
+		cfg.RequestBodyScanning.DisablePatterns = []string{refusalNote}
+	}
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	cfg.WebSocketProxy.Enabled = true
+	logger, logs := newCancelAuditLogger(t)
+	var calls atomic.Int32
+	rt := forwardBoundaryRoundTripper(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, fmt.Errorf("unfinished headers reached upstream")
+	})
+	var p *Proxy
+	var rp *ReverseProxyHandler
+	var rph *receiptProxyHelper
+	if kind == "reverse" {
+		rp, p, _ = newReverseParityHarness(t, cfg, func(http.ResponseWriter, *http.Request) { calls.Add(1) })
+		rp.logger = logger
+		rph = newReceiptProxyHelperWithMetrics(t, p.metrics)
+		p.receiptEmitterPtr.Store(rph.emitter)
+		rp.SetReceiptEmitter(&p.receiptEmitterPtr)
+	} else {
+		p = newTestProxyWithConfig(t, cfg)
+		p.client = &http.Client{Transport: rt}
+	}
+	p.logger = logger
+	sc := p.ScannerPtr().Load()
+	if rp != nil {
+		sc = rp.scPtr.Load()
+	}
+	for _, gone := range []bool{false, true} {
+		ctx, stop := scanStopContext(t, gone)
+		sc.SetDLPWarnHook(func(context.Context, string, string) { stop() })
+		target := "http://api.vendor.example/ordinary"
+		switch kind {
+		case "fetch":
+			target = "/fetch?url=http://api.vendor.example/ordinary"
+		case "websocket":
+			target = "/ws?url=ws://api.vendor.example/events"
+		}
+		req := httptest.NewRequestWithContext(ctx, http.MethodGet, target, nil)
+		req.Header.Set("User-Agent", "team-note-4821")
+		w := httptest.NewRecorder()
+		logs.Reset()
+		switch kind {
+		case "reverse":
+			rp.ServeHTTP(w, req)
+		case "fetch":
+			p.handleFetch(w, req)
+		case "forward":
+			p.handleForwardHTTP(w, req)
+		case "connect":
+			req.Method = http.MethodConnect
+			req.Host = "api.vendor.example:443"
+			req.URL.Host, req.URL.Scheme = req.Host, ""
+			p.handleConnect(w, req)
+		case "intercept":
+			h := newInterceptHandler(&InterceptContext{TargetHost: "api.vendor.example", TargetPort: "443", Config: cfg, Scanner: sc, Logger: logger, Metrics: p.metrics, ClientIP: "192.0.2.1", RequestID: "header-warning", Proxy: p}, rt)
+			h.ServeHTTP(w, req)
+		case "websocket":
+			p.handleWebSocket(w, req)
+		}
+		interrupted := ctx.Err() != nil
+		stop()
+		if !interrupted || w.Code != http.StatusServiceUnavailable || calls.Load() != 0 {
+			t.Fatalf("interrupted=%v status=%d upstream=%d", interrupted, w.Code, calls.Load())
+		}
+		if gone {
+			if !requestCanceledByHeaderScan(logs.String()) || w.Header().Get("X-Pipelock-Block-Reason") != "" {
+				t.Error("warning changed client cancellation into a block")
+			}
+			continue
+		}
+		if w.Header().Get("X-Pipelock-Block-Reason") != "parse_error" {
+			t.Error("warning changed the scan error reason")
+		}
+		if rph != nil {
+			assertRequestScanErrorReceipt(t, rph, TransportReverse)
+		}
+		if disabled {
+			assertIncompleteRequestLog(t, logs.String())
+			continue
+		}
+		if !strings.Contains(logs.String(), `"scanner":"context"`) || !strings.Contains(logs.String(), `"event":"blocked"`) || strings.Contains(logs.String(), audit.BlockClassInfrastructureError) || strings.Contains(logs.String(), "mitre_technique") {
+			t.Errorf("lost warning on interrupted scan: %s", logs)
+		}
+	}
+}

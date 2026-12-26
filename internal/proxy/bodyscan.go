@@ -3901,7 +3901,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	}
 	if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
 		e.egress.incomplete()
-		return false, false, "", scanner.ErrTextDLPIncomplete
+		return false, false, "", headerObservation.incompleteHeaderError(e.target, e.cfg)
 	}
 	if headerResult.CredentialAudienceReceiptErr != nil {
 		e.egress.incomplete()
@@ -3939,6 +3939,31 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 	return false, true, reason, nil
 }
 
+// Header observations precede destination policy. Filter a copy to preserve
+// the raw egress evidence and keep warnings out of enforcement decisions.
+func (o *httpEgressObservation) headerWarnings(target string, cfg *config.Config) []scanner.TextDLPMatch {
+	disabled := bodyDLPDisabledSet(cfg.RequestBodyScanning.DisablePatterns)
+	return filterBodyDLPMatches(slices.Clone(o.informational), target, cfg.Suppress, disabled, nil)
+}
+
+// The marker carries only audit attribution. Keep the original error text
+// for responses and signed receipts, and the same errors.Is cancellation path.
+var errIncompleteHeaderWithWarning = fmt.Errorf("%w", scanner.ErrTextDLPIncomplete)
+
+func (o *httpEgressObservation) incompleteHeaderError(target string, cfg *config.Config) error {
+	if slices.ContainsFunc(o.headerWarnings(target, cfg), scanner.TextDLPMatch.IsAuditFinding) {
+		return errIncompleteHeaderWithWarning
+	}
+	return scanner.ErrTextDLPIncomplete
+}
+
+func headerScanErrorDetail(err error) audit.BlockDetail {
+	if errors.Is(err, errIncompleteHeaderWithWarning) {
+		return audit.BlockDetail{}
+	}
+	return audit.BlockDetail{Class: audit.BlockClassInfrastructureError}
+}
+
 // refuseTextDLPScanError writes the existing parse_error/context refusal. It
 // never emits a DLP finding or permits audit mode to release unverified input.
 func refuseTextDLPScanError(w http.ResponseWriter, log *audit.Logger, actx audit.LogContext, requestID string, err error) bool {
@@ -3946,7 +3971,7 @@ func refuseTextDLPScanError(w http.ResponseWriter, log *audit.Logger, actx audit
 		return false
 	}
 	if log != nil {
-		log.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), audit.BlockDetail{Class: audit.BlockClassInfrastructureError})
+		log.LogBlockedDetail(actx, scanner.ScannerContext, err.Error(), headerScanErrorDetail(err))
 	}
 	writeBlockedError(w, blockInfoFor(blockreason.ParseError, scanner.ScannerContext).WithRequestID(requestID), "request scan failed: "+err.Error(), http.StatusServiceUnavailable)
 	return true
