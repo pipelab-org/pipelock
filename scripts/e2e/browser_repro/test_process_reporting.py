@@ -273,7 +273,7 @@ commands.on('data', chunk => {
       send({method: 'Page.frameNavigated', params: {frame: {id: 'f1', loaderId: 'loader-1'}}});
       send({method: 'Network.requestWillBeSent', params: {
         requestId: 'req-inflight', timestamp: 1,
-        request: {url: 'http://browser.fixture.example/delayed.js?secret=do-not-leak'}
+        request: {url: 'http://browser.fixture.example/delayed.js?tag=do-not-leak'}
       }});
       send({id, result: {loaderId: 'loader-1'}});
     } else if (method === 'Runtime.evaluate') {
@@ -298,7 +298,7 @@ commands.on('data', chunk => {
     } else if (method === 'Target.getTargets') {
       send({id, result: {targetInfos: [
         {targetId: 't-initial', type: 'page', attached: false, url: 'about:blank?ignore=1'},
-        {targetId: 't-cold', type: 'page', attached: true, url: 'http://browser.fixture.example/app?token=sensitive'}
+        {targetId: 't-cold', type: 'page', attached: true, url: 'http://browser.fixture.example/app?tag=sensitive'}
       ]}});
     } else if (method === 'Browser.getWindowForTarget') {
       send({id, result: {windowId: 7, bounds: {left: 0, top: 0, width: 1280, height: 900, windowState: 'normal'}}});
@@ -369,7 +369,7 @@ commands.on('data', chunk => {
     } else if (method === 'Page.navigate') {
       send({id, error: {message: 'primary navigation error'}});
     } else if (method === 'Runtime.evaluate' && (params?.expression || '').includes('has_focus')) {
-      send({id, error: {message: 'dom probe failed ?token=sensitive'}});
+      send({id, error: {message: 'dom probe failed ?tag=sensitive'}});
     } else if (method === 'Target.getTargets') {
       send({id, error: {message: 'targets probe failed'}});
     } else if (method === 'Browser.getWindowForTarget') {
