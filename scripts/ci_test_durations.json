@@ -5227,7 +5227,7 @@
    "TestInjectionDecodeDeferredMemoryBounded": 30.6,
    "TestInjectionDecodeDeferredParentDecodedOnce": 0.0,
    "TestInjectionDecodeExtendedDescendantStopPreservesPartialWarning": 0.1,
-   "TestInjectionDecodeFindingPrecedesLimit": 0.3,
+   "TestInjectionDecodeFindingBesideLimit": 0.3,
    "TestInjectionDecodeHTMLPercent": 0.1,
    "TestInjectionDecodeHTMLTextSkipsConcealedElements": 0.1,
    "TestInjectionDecodeIndependentClassesComplete": 0.5,

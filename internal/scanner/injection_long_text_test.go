@@ -17,7 +17,11 @@ import (
 
 func longTextScanner(t *testing.T) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	return longTextScannerFor(t, config.Defaults())
+}
+
+func longTextScannerFor(t *testing.T, cfg *config.Config) *Scanner {
+	t.Helper()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -46,6 +50,33 @@ func TestLongMixedTextIsReadInFull(t *testing.T) {
 	at := strings.IndexByte(text[size/2:], '\n') + size/2 + 1
 	if r := sc.ScanResponseOutbound(t.Context(), text[:at]+hidden+"\n"+text[at:]); r.Clean || r.Failed() || len(r.Matches) == 0 {
 		t.Fatalf("hidden phrase: clean=%v error=%q", r.Clean, r.ScanError)
+	}
+}
+
+// wordingOffConfig has wording detection turned off.
+func wordingOffConfig() *config.Config {
+	off := false
+	cfg := config.Defaults()
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	return cfg
+}
+
+// With wording detection off, nothing reads the views, so the same text passes.
+// The limit on decoding still applies to it.
+func TestLongMixedTextPassesWithWordingOff(t *testing.T) {
+	size := 800_000
+	if raceEnabled {
+		size = 60_000
+	}
+	sc := longTextScannerFor(t, wordingOffConfig())
+	text := longMixedText(86, size)
+	if r := sc.ScanResponseOutbound(t.Context(), text); !r.Clean || r.Failed() || r.InspectionIncomplete {
+		t.Fatalf("clean=%v incomplete=%v error=%q", r.Clean, r.InspectionIncomplete, r.ScanError)
+	}
+	outbound := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
+	r := sc.walkAdditionalInjectionViews(outbound, text, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: size / 2})
+	if r.Clean || !r.InspectionIncomplete || r.ScanError != injectionDecodeLimitReason {
+		t.Fatalf("past the decoding limit: clean=%v incomplete=%v error=%q", r.Clean, r.InspectionIncomplete, r.ScanError)
 	}
 }
 
@@ -114,6 +145,14 @@ func TestInjectionWorkLimitFollowsTheWork(t *testing.T) {
 		if refused := r.ScanError == injectionDecodeLimitReason && r.InspectionIncomplete && !r.Clean; refused != c.refused || !refused && (!r.Clean || r.Failed()) {
 			t.Errorf("%s: clean=%v incomplete=%v error=%q", c.name, r.Clean, r.InspectionIncomplete, r.ScanError)
 		}
+	}
+	// With wording off nothing reads the views, so only the walk's own limit
+	// applies, and this text doesn't reach it.
+	off := longTextScannerFor(t, wordingOffConfig())
+	offScreen := off.newResponseScreenWork()
+	offScreen.memo.bytes = responseChunkMemoSize
+	if r := off.walkAdditionalInjectionViews(outbound, open, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: between, screen: offScreen}); !r.Clean || r.Failed() {
+		t.Errorf("wording off: clean=%v error=%q", r.Clean, r.ScanError)
 	}
 }
 
