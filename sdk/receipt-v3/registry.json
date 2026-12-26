@@ -1665,7 +1665,7 @@
     "internal/proxy/receipt_v3.go/(*Proxy).admitEffect/AdmitBatch/7d591e25e2cda537": "The shared receipt adapter forwards the boundary and decision attribution supplied by the producer to the v3 effect gate.",
     "internal/proxy/receipt_v3.go/(*Proxy).recordEffectRefusal/Refuse/905452abd909d4b8": "The shared receipt adapter forwards the boundary and decision attribution supplied by the producer to the v3 effect gate.",
     "internal/cli/runtime/dlp_warn_emit.go/emitDLPWarn/EmitDLPWarning/93492e0a1b6236dc": "Uses the scanner warning context. Effect attribution belongs to the enclosing mediation decision.",
-    "internal/cli/runtime/mcp.go/mcpProxyCmdWithReceiptWriter/emitDLPWarn/2629976f919e4606": "Uses the scanner warning context. Effect attribution belongs to the enclosing mediation decision.",
+    "internal/cli/runtime/mcp.go/mcpProxyCmdWithReceiptWriter/emitDLPWarn/b6261a4571b74caf": "Uses the scanner warning context. Effect attribution belongs to the enclosing mediation decision.",
     "internal/cli/runtime/mcp_sandbox_bridge.go/startMCPSandboxBridge/emitDLPWarn/6d2a21c2abaeb1f5": "Uses the scanner warning context. Effect attribution belongs to the enclosing mediation decision.",
     "internal/cli/runtime/server.go/NewServer/emitDLPWarn/a64cc4fd6a4c8330": "Uses the scanner warning context. Effect attribution belongs to the enclosing mediation decision.",
     "internal/cli/runtime/server_reload.go/(*Server).executeReloadLocked/emitDLPWarn/a64cc4fd6a4c8330": "Uses the scanner warning context. Effect attribution belongs to the enclosing mediation decision.",
