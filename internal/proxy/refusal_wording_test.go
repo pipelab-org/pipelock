@@ -647,3 +647,11 @@ func TestRefusalWordingHelpers(t *testing.T) {
 		t.Errorf("reverse inspection-limit guidance = %+v ok=%v", reverseGuidance, ok)
 	}
 }
+
+func TestWebSocketInspectionLimitReason(t *testing.T) {
+	got := refuse(t, "websocket", "[1e10001]", nil)
+	if !strings.Contains(got, scanner.RequestBodyInspectionLimitPrefix+scanner.UninspectableJSONNumberPattern) ||
+		strings.Contains(got, bodySecretPrefix) || !strings.Contains(got, audit.BlockClassInfrastructureError) {
+		t.Errorf("expected a limit-only WebSocket refusal, got %s", got)
+	}
+}

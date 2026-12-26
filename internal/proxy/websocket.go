@@ -3066,6 +3066,10 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	}
 
 	receiptPattern := reason
+	// Keep the signed pattern stable. A limit alone is not a secret finding.
+	if detail, _ := bodyInspectionLimitDetail(result, blockCause); detail != "" {
+		reason = detail
+	}
 	// DLP always follows the connection's opening config; promptInjectionHardBlock
 	// records when a live reload turned on prompt-injection blocking.
 	reason = result.refusalTextWithPromptBlock(reason, r.hostname, r.cfg, promptInjectionHardBlock)
