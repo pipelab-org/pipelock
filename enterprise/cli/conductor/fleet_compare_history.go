@@ -42,6 +42,9 @@ func comparisonReadError(source string, err error) error {
 	if errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
 		return fmt.Errorf("%s: %w (keep the complete copy and see pipelock conductor fleet compare --help)", source, recorder.ErrEvidenceReadLimitExceeded)
 	}
+	if errors.Is(err, recorder.ErrTornTail) {
+		return fmt.Errorf("%s: %w: %w (missing final newline, keep the original files unchanged)", source, recorder.ErrEvidenceRefused, recorder.ErrTornTail)
+	}
 	for _, reason := range []error{context.Canceled, context.DeadlineExceeded, recorder.ErrEvidenceChanged, errComparisonRecorder, errComparisonGroup} {
 		if errors.Is(err, reason) {
 			return fmt.Errorf("%s: %w", source, reason)
@@ -51,6 +54,9 @@ func comparisonReadError(source string, err error) error {
 		if errors.Is(err, reason) {
 			return fmt.Errorf("cannot read a stable, complete %s copy: %w (see pipelock conductor fleet compare --help)", source, reason)
 		}
+	}
+	if source == "recorder" {
+		return errors.New("cannot read a stable, complete recorder copy (check --recorder-dir and --session)")
 	}
 	return fmt.Errorf("cannot read a stable, complete %s copy", source)
 }
@@ -222,7 +228,7 @@ func comparisonLine(data []byte, atEOF bool) (int, []byte, error) {
 		return 0, nil, recorder.ErrEvidenceReadLimitExceeded
 	}
 	if atEOF && len(data) != 0 {
-		return 0, nil, recorder.ErrEvidenceRefused
+		return 0, nil, recorder.ErrTornTail
 	}
 	return 0, nil, nil
 }

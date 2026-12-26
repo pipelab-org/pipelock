@@ -282,7 +282,7 @@ func TestFleetCompareReadAndWriteFailures(t *testing.T) {
 		broken := newComparisonFixture(t, 1)
 		broken.sign(t)
 		writeComparisonFile(t, broken.recorderFile, []byte("invalid line\n"))
-		if _, err := broken.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
+		if _, err := broken.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) || errors.Is(err, recorder.ErrTornTail) {
 			t.Fatalf("malformed source: %v", err)
 		}
 	})
@@ -824,6 +824,29 @@ func TestFleetCompareUnmatchedAndInterrupted(t *testing.T) {
 		r, err := f.run(t, t.Context())
 		if !errors.Is(err, errComparisonPartial) || r.ReportBatches != 0 || r.LocalOnly.FetchActions != 2 {
 			t.Fatalf("%+v, %v", r, err)
+		}
+	})
+	t.Run("invalid session selection", func(t *testing.T) {
+		f := newComparisonFixture(t, 1)
+		f.sign(t)
+		f.options.session = "folder/" + f.options.session
+		if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) ||
+			!strings.Contains(err.Error(), "--session") || !strings.Contains(err.Error(), "--recorder-dir") {
+			t.Fatalf("expected selection guidance: %v", err)
+		}
+	})
+	t.Run("interrupted within a record", func(t *testing.T) {
+		f := newComparisonFixture(t, 1)
+		f.sign(t)
+		for _, missing := range []int{1, 20} {
+			incomplete := f.data[:len(f.data)-missing]
+			writeComparisonFile(t, f.recorderFile, incomplete)
+			if _, err := f.run(t, t.Context()); !errors.Is(err, recorder.ErrTornTail) || !errors.Is(err, recorder.ErrEvidenceRefused) {
+				t.Fatalf("missing %d bytes: %v", missing, err)
+			}
+			if !bytes.Equal(comparisonFile(t, f.recorderFile), incomplete) {
+				t.Fatal("comparison changed an incomplete record")
+			}
 		}
 	})
 	t.Run("interrupted before checkpoint", func(t *testing.T) {

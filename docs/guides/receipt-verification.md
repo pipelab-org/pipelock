@@ -242,12 +242,21 @@ pipelock conductor fleet compare \
 
 The command reads local files and prints JSON counts. It never opens the
 follower queue or the receiver database. Keep the original files unchanged.
-Include the entire run from sequence zero, even an empty file left by
-rotation. That file contributes no records and cannot prove a clean stop.
+Point `--recorder-dir` at one stopped recorder root. Set `--session` to the
+exact session ID, without a path. Include the entire run from sequence zero,
+even an empty file left by rotation. That file contributes no records and
+cannot prove a clean stop.
+
+If a crash left complete lines without a final checkpoint, the comparison
+can count those entries as `uncheckpointed`. If a record lacks its final
+newline, the command refuses the comparison and prints no counts. Keep
+the original bytes. Adding a newline or trimming a partial entry would
+change the evidence.
+
 The command reads the selected run twice and checks that both reads saw
 the same bytes. It accepts up to 1 MiB per record and 8 MiB for the signed
-report. Supply the report and both public keys as regular files. No input
-path, including the recorder directory, may contain a symlink. Each key file
+report. Supply the report and both public keys as regular files. Use paths
+without symlinks for those files and the recorder directory. Each key file
 can contain up to 1 MiB.
 
 When you create a report, `--limit` caps the number of batches. The signed
