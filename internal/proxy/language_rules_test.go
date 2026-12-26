@@ -5,12 +5,14 @@ package proxy
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -194,6 +196,104 @@ func TestWebSocketWithoutLanguageRules(t *testing.T) {
 			var closed wsutil.ClosedError
 			if !errors.As(err, &closed) || !strings.Contains(closed.Reason, string(blockreason.PromptInjection)) {
 				t.Fatalf("want a %s close, got err=%v %q", blockreason.PromptInjection, err, got)
+			}
+		})
+	}
+}
+
+// Outgoing text encoded too deeply to read never reaches the destination, with
+// the built-in rules left out or all wording turned off. Each case sends a real
+// request, and an ordinary one shows the path works.
+func TestUploadsKeepTheDecodeLimitWithoutLanguageRules(t *testing.T) {
+	const ordinary = "ordinary neutral text"
+	nested := ordinary
+	for range 6 {
+		nested = base64.StdEncoding.EncodeToString([]byte(nested))
+	}
+	off := false
+	for mode, wording := range map[string]*config.PromptInjectionDetection{"omitted": nil, "off": {Enabled: &off}} {
+		for _, transport := range []string{TransportForward, "intercept", "reverse"} {
+			t.Run(transport+"/"+mode, func(t *testing.T) {
+				cfg := languageDefaultConfig()
+				cfg.PromptInjectionDetection = wording
+				cfg.RequestBodyScanning.Enabled = true
+				// Entropy would refuse the nested text on its own.
+				cfg.RequestBodyScanning.ContentEntropyEnabled = false
+				var hits atomic.Int32
+				upstream := func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.Header().Set("Content-Type", "text/plain")
+					_, _ = io.WriteString(w, "ok")
+				}
+				rp, p, target := newReverseParityHarness(t, cfg, upstream)
+				for _, body := range []string{ordinary, nested} {
+					hits.Store(0)
+					req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, target.String()+"/upload", strings.NewReader(body))
+					req.Header.Set("Content-Type", "text/plain")
+					w := httptest.NewRecorder()
+					switch transport {
+					case TransportForward:
+						p.handleForwardHTTP(w, req)
+					case "reverse":
+						rp.ServeHTTP(w, req)
+					case "intercept":
+						sc := scanner.MustNew(cfg)
+						t.Cleanup(sc.Close)
+						newInterceptHandler(&InterceptContext{TargetHost: target.Hostname(), TargetPort: target.Port(), Config: cfg, Scanner: sc, Logger: audit.NewNop(), Metrics: metrics.New()},
+							roundTripperFunc(func(r *http.Request) (*http.Response, error) {
+								rec := httptest.NewRecorder()
+								upstream(rec, r)
+								resp := rec.Result()
+								resp.Request = r
+								return resp, nil
+							})).ServeHTTP(w, req)
+					}
+					wantStatus, wantHits := http.StatusOK, int32(1)
+					if body == nested {
+						wantStatus, wantHits = http.StatusForbidden, 0
+					}
+					if w.Code != wantStatus || hits.Load() != wantHits {
+						t.Fatalf("%.30q: status %d, %d delivered; want %d and %d: %s", body, w.Code, hits.Load(), wantStatus, wantHits, w.Body.String())
+					}
+				}
+			})
+		}
+		t.Run("websocket/"+mode, func(t *testing.T) {
+			backend, delivered, closeBackend := wsCountingEchoServer(t)
+			defer closeBackend()
+			proxyAddr, cleanup := setupWSProxy(t, func(cfg *config.Config) {
+				cfg.PromptInjectionDetection = wording
+				cfg.ResponseScanning.Patterns = nil
+				cfg.RequestBodyScanning.Enabled = true
+				cfg.RequestBodyScanning.ContentEntropyEnabled = false
+			})
+			defer cleanup()
+			conn := dialWS(t, proxyAddr, backend)
+			defer func() { _ = conn.Close() }()
+			ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+			defer cancel()
+			deadline, _ := ctx.Deadline()
+			if err := conn.SetDeadline(deadline); err != nil {
+				t.Fatal(err)
+			}
+			if err := wsutil.WriteClientText(conn, []byte(ordinary)); err != nil {
+				t.Fatal(err)
+			}
+			if got, _, err := wsutil.ReadServerData(conn); err != nil || string(got) != ordinary {
+				t.Fatalf("ordinary message: %q, %v", got, err)
+			}
+			<-delivered
+			if err := wsutil.WriteClientText(conn, []byte(nested)); err != nil {
+				t.Fatal(err)
+			}
+			var closed wsutil.ClosedError
+			if got, _, err := wsutil.ReadServerData(conn); !errors.As(err, &closed) {
+				t.Fatalf("nested message wasn't refused: %.40q, %v", got, err)
+			}
+			select {
+			case got := <-delivered:
+				t.Fatalf("nested message was delivered: %.40q", got)
+			default:
 			}
 		})
 	}

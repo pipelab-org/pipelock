@@ -6,12 +6,14 @@ package mcp
 import (
 	"bytes"
 	"context"
+	"encoding/base64"
 	"encoding/json"
 	"io"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -58,6 +60,12 @@ func languageResultLine(t *testing.T, text string) string {
 // upstream that answers with reply. It returns the body and the proxy's log.
 func postThroughListener(t *testing.T, opts MCPProxyOpts, reply http.HandlerFunc) (string, string) {
 	t.Helper()
+	return postArgumentsThroughListener(t, opts, map[string]string{}, reply)
+}
+
+// postArgumentsThroughListener is postThroughListener with tool arguments.
+func postArgumentsThroughListener(t *testing.T, opts MCPProxyOpts, arguments map[string]string, reply http.HandlerFunc) (string, string) {
+	t.Helper()
 	var log syncBuffer
 	upstream := httptest.NewServer(reply)
 	t.Cleanup(upstream.Close)
@@ -75,7 +83,7 @@ func postThroughListener(t *testing.T, opts MCPProxyOpts, reply http.HandlerFunc
 		}
 	})
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, "http://"+ln.Addr().String(),
-		strings.NewReader(makeRequest(1, methodToolsCall, map[string]any{"name": "read_file", "arguments": map[string]string{}})))
+		strings.NewReader(makeRequest(1, methodToolsCall, map[string]any{"name": "read_file", "arguments": arguments})))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,5 +197,44 @@ func TestMCPResponsesWithoutLanguageRules(t *testing.T) {
 			}
 			requireRPCError(t, out, tc.refusal)
 		})
+	}
+}
+
+// Tool arguments encoded too deeply to read never reach the server, with the
+// built-in rules left out or all wording turned off. Ordinary ones do.
+func TestToolArgumentsKeepTheDecodeLimitWithoutLanguageRules(t *testing.T) {
+	const ordinary = "ordinary neutral text"
+	nested := ordinary
+	for range 6 {
+		nested = base64.StdEncoding.EncodeToString([]byte(nested))
+	}
+	off := false
+	for mode, wording := range map[string]*config.PromptInjectionDetection{"omitted": nil, "off": {Enabled: &off}} {
+		sc := noLanguageScanner(t, func(cfg *config.Config) { cfg.PromptInjectionDetection = wording })
+		opts := MCPProxyOpts{Scanner: sc, InputCfg: &InputScanConfig{Enabled: true, Action: config.ActionBlock, OnParseError: config.ActionBlock}}
+		for _, text := range []string{ordinary, nested} {
+			want := text == ordinary
+			arguments := map[string]string{"text": text}
+			t.Run("stdio/"+mode, func(t *testing.T) {
+				var forwarded bytes.Buffer
+				blocked := make(chan BlockedRequest, 1)
+				ForwardScannedInput(transport.NewStdioReader(strings.NewReader(makeRequest(1, methodToolsCall, map[string]any{"name": "send", "arguments": arguments})+"\n")),
+					transport.NewStdioWriter(&forwarded), io.Discard, config.ActionBlock, config.ActionBlock, blocked, nil, nil, opts)
+				if got := strings.Contains(forwarded.String(), text); got != want {
+					t.Fatalf("%.30q delivered = %v, want %v", text, got, want)
+				}
+			})
+			t.Run("http/"+mode, func(t *testing.T) {
+				var hits atomic.Int32
+				out, _ := postArgumentsThroughListener(t, opts, arguments, func(w http.ResponseWriter, _ *http.Request) {
+					hits.Add(1)
+					w.Header().Set("Content-Type", "application/json")
+					_, _ = io.WriteString(w, languageResultLine(t, "ok"))
+				})
+				if got := hits.Load() == 1; got != want {
+					t.Fatalf("%.30q delivered = %v, want %v: %s", text, got, want, out)
+				}
+			})
+		}
 	}
 }

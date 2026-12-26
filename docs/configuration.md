@@ -1393,7 +1393,7 @@ Pipelock doesn't detect prompt injection in general. The built-in wording rules 
 
 The built-in rules are off unless this section asks for them. That covers response phrases (web pages, event streams, WebSocket, MCP results, A2A), the same phrases in outgoing requests and MCP arguments, the former core wording floor, MCP tool-description phrases and `<IMPORTANT>`-style tags, MCP parameter-name phrases, Browser Shield's hidden-trap words, and the wording rules in official `pipelock-*` rule bundles. One check stays: a tool you listed under `mcp_tool_scanning.acknowledged_findings` is still checked for the credential request that entry is about.
 
-"Rules you wrote" are the ones under `response_scanning.patterns`. They run only while `response_scanning.enabled` is `true`. An MCP proxy turns response scanning back on when a config disables it, but doesn't bring the rules in that section with it.
+"Rules you wrote" are the ones under `response_scanning.patterns`. They run only while `response_scanning.enabled` is `true`. `pipelock mcp proxy` and `pipelock mcp scan` turn response scanning back on when a config disables it, but don't bring the rules in that section with it.
 
 | Config | Built-in rules | Rules you wrote |
 |---|---|---|
