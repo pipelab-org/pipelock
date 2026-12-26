@@ -582,7 +582,7 @@ func blockingBodyFinding(result BodyScanResult, hostname string, cfg *config.Con
 // may be warn-only). Secret, address, redaction and blocking entropy findings
 // keep their existing receipt pattern.
 func bodyReceiptPattern(result BodyScanResult, reason string) string {
-	if result.ScanError != "" &&
+	if result.ScanError != "" && len(result.InjectionMatches) > 0 &&
 		result.RedactionBlockReason == "" &&
 		len(result.DLPMatches) == 0 &&
 		len(result.AddressFindings) == 0 &&

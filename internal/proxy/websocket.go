@@ -3261,7 +3261,7 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 		reason = "request body contains secret patterns"
 	}
 
-	receiptPattern := reason
+	receiptPattern := bodyReceiptPattern(result, reason)
 	// Keep the signed pattern stable. A limit alone is not a secret finding.
 	if detail, _ := bodyInspectionLimitDetail(result, blockCause); detail != "" {
 		reason = detail
