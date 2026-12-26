@@ -337,17 +337,19 @@ complete group or account for earlier records.
 ### What the drop count covers
 
 The `drop` outcome of `pipelock_conductor_audit_deliveries_total` counts
-failed exports, including those with no action receipts. The next queued
-batch carries a count of dropped action receipts across the follower.
-That count covers losses before a batch enters the queue. On a terminal
-refusal or exhausted retries, the follower moves the batch to the
-dead-letter directory and records a drop in the metric. Later batches
-don't include it in their count.
+events. A full producer channel can drop a single entry. An oversized
+payload can prevent a whole span from entering the queue. Each counts
+as one event, even if the entry or span contains no action receipts.
 
-A queued record that fails its corruption check also moves to the
-dead-letter directory, but adds no `drop` to the metric and nothing to the
-batch count. Check `pipelock_conductor_audit_queue_dead` and the
-dead-letter directory for it.
+A queued batch carries a signed count of action receipts the producer
+recorded as lost before enqueue across all sessions on the follower.
+When a terminal refusal or exhausted retries send a batch to the
+dead-letter directory, the follower records a `drop` event. That loss
+doesn't enter the signed count on later batches.
+
+A queued record that fails its corruption check moves to the dead-letter
+directory without a `drop` event or a change to the signed count. Check
+`pipelock_conductor_audit_queue_dead` and the `dead/` directory.
 
 When a storage sync fails or a reload retires a damaged run, the recorder
 tells the producer which session lost its open span. The next batch that

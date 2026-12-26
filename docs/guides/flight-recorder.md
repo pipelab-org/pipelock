@@ -585,7 +585,7 @@ err := recorder.VerifyChain(entries, pubKey)
 
 The recorder writes a checkpoint after `checkpoint_interval` entries and
 closes any remaining span at shutdown. With Conductor audit delivery enabled,
-it can close a span earlier to fit the [encoded upload](conductor.md#follower-configuration).
+it can close a span earlier to fit the [encoded upload](conductor.md#audit-batches-and-recorder-sessions).
 Each span includes its signed checkpoint. An indivisible entry can exceed
 the 768 KiB target. The local recorder keeps it even if it cannot be exported.
 The checkpoint detail contains the actual span length.
