@@ -140,7 +140,8 @@ func TestPromptInjectionNotice(t *testing.T) {
 		t.Errorf("an operator's own rules must not warn: %q", got)
 	}
 	for section, want := range map[string]string{
-		"  enabled: true\n":  "next feature release removes them",
+		// A rule kept there doesn't run while response_scanning is off.
+		"  enabled: true\n":  "The next feature release removes them. To keep a phrase, add it as your own rule under response_scanning.patterns, with a name of your own and response_scanning.enabled: true.",
 		"  action: warn\n":   "logged without blocking",
 		"  enabled: false\n": "Your own rules under response_scanning.patterns and rules from installed bundles are off too. To run your own rules and those from other publishers' bundles without the built-in ones, remove prompt_injection_detection and keep response_scanning on.",
 	} {

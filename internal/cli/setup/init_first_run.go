@@ -115,13 +115,12 @@ func initInspectCommand(result *initResult) string {
 }
 
 // initScanPhrase describes the request body scanner's action. blockApplies is
-// false when enforcement is off, so the block action does not stop traffic. An
-// ask action has no approver and always stops.
+// false when enforcement is off, so the block action does not stop traffic.
 func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 	switch {
 	case !enabled:
 		return "not checked"
-	case action == config.ActionAsk || (action == config.ActionBlock && blockApplies):
+	case action == config.ActionBlock && blockApplies:
 		return "checked; problems are stopped"
 	default:
 		return "checked; most problems are recorded but not stopped"
