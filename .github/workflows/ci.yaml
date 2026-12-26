@@ -806,6 +806,12 @@ jobs:
           fresh_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh only)" || exit $?
           cached_packages="$(python3 scripts/ci_test_packages.py "${planner_tags[@]}" --unit-shard "$TEST_SHARD" --fresh exclude)" || exit $?
           test_selector="$(python3 scripts/ci_test_packages.py --unit-shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           test_status=0
           : > /tmp/go-test.json
           profiles=()
@@ -816,7 +822,7 @@ jobs:
           cached_profile="$RUNNER_TEMP/coverage-cached.out"
           if [ -n "$fresh_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test "${tags[@]}" -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${test_selector:+"$test_selector"} $fresh_packages -json \
+            go test "${tags[@]}" -p=4 -timeout=8m -count=1 -covermode=set -coverprofile="$fresh_profile" ${selector_args[@]+"${selector_args[@]}"} $fresh_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL fresh" --json-out /tmp/go-test-fresh.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
@@ -825,7 +831,7 @@ jobs:
           fi
           if [ -n "$cached_packages" ]; then
             # shellcheck disable=SC2086 # a space-separated package list
-            go test "${tags[@]}" -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${test_selector:+"$test_selector"} $cached_packages -json \
+            go test "${tags[@]}" -p=4 -timeout=8m -covermode=set -coverprofile="$cached_profile" ${selector_args[@]+"${selector_args[@]}"} $cached_packages -json \
               | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-cached.json
             status=$?
             [ "$status" -eq 0 ] || test_status=$status
@@ -965,12 +971,18 @@ jobs:
           packages="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD")" || exit $?
           # proxy-N and scanner-N run disjoint halves of one package tree's tests.
           test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           package_parallelism=2
           if [[ "$TEST_SHARD" == proxy-* ]]; then
             package_parallelism=1
           fi
           bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${selector_args[@]+"${selector_args[@]}"} -json \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
           test_status=$?
           python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" --warn-test-seconds "$EARLY_CEILING_SECONDS" < /tmp/go-test-oss.json
@@ -1296,12 +1308,18 @@ jobs:
           packages="$(python3 scripts/ci_test_packages.py --tags enterprise --shard "$TEST_SHARD")" || exit $?
           # proxy-N and scanner-N run disjoint halves of one package tree's tests.
           test_selector="$(python3 scripts/ci_test_packages.py --shard "$TEST_SHARD" --selector)" || exit $?
+          selector_args=()
+          if [ -n "$test_selector" ]; then
+            while IFS= read -r flag; do
+              [ -n "$flag" ] && selector_args+=("$flag")
+            done <<< "$test_selector"
+          fi
           package_parallelism=2
           if [[ "$TEST_SHARD" == proxy-* ]]; then
             package_parallelism=1
           fi
           bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seconds 1860 -- \
-            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
+            go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${selector_args[@]+"${selector_args[@]}"} -json \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
           test_status=$?
           python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" --warn-test-seconds "$EARLY_CEILING_SECONDS" < /tmp/go-test-enterprise.json

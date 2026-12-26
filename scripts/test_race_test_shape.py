@@ -130,7 +130,7 @@ def ci_race_shape_errors(ci: str) -> list[str]:
                 if name.endswith("go126")
                 else 'ci_test_packages.py --shard "$TEST_SHARD" --selector'
             ) in job
-            and '${test_selector:+"$test_selector"}' in job
+            and '${selector_args[@]+"${selector_args[@]}"}' in job
         ):
             inline.append(name)
         else:
@@ -244,15 +244,25 @@ class TestRaceTestShape(unittest.TestCase):
         )
 
     def test_oss_proxy_shape_limits_package_fanout(self) -> None:
-        last = TEST_SPLITS["proxy"] - 1
-        cases = [(f"proxy-{index}", "-run=") for index in range(last)] + [(f"proxy-{last}", "-skip=")]
-        for shard, flag in cases:
+        from scripts.ci_test_packages import selector_args, shard_selector
+
+        saw_dual = False
+        for index in range(TEST_SPLITS["proxy"]):
+            shard = f"proxy-{index}"
+            flags = [arg.partition("=")[0] + "=" for arg in selector_args(shard_selector(shard))]
+            if len(flags) == 2:
+                saw_dual = True
             with self.subTest(shard=shard):
                 command = printed_command("--shard", shard)
 
                 self.assertIn("go test -race -p=1 -parallel=2 -count=1 -timeout=20m", command)
                 self.assertIn("github.com/luckyPipewrench/pipelock/internal/proxy", command)
-                self.assertIn(flag, command)
+                for flag in flags:
+                    self.assertIn(flag, command)
+                # Multi-flag selectors must be separate argv tokens, not one
+                # newline-joined flag string.
+                self.assertNotIn("\\n", command)
+        self.assertTrue(saw_dual, "expected at least one banded proxy shard with both -run= and -skip=")
 
     def test_unsplit_shard_has_no_test_selector(self) -> None:
         command = printed_command("--shard", "rest-0")
@@ -318,7 +328,7 @@ class TestRaceTestShape(unittest.TestCase):
         ci = race_workflow()
         first_producer = "test-oss-go126" if "  test-oss-go126:\n" in ci else "test-oss"
         original_job = job_block(ci, first_producer)
-        dropped = original_job.replace('${test_selector:+"$test_selector"}', "")
+        dropped = original_job.replace('${selector_args[@]+"${selector_args[@]}"}', "")
         self.assertNotEqual(dropped, original_job)
         drifted = ci.replace(original_job, dropped, 1)
         self.assertIn(
