@@ -157,8 +157,8 @@ Pipelock. DNS-based SSRF and environment leak scanning are disabled for these
 fixtures; disabled configured controls remain disabled.
 
 Scanning checks (12): config validation, proxy health, DLP blocking, CONNECT
-blocking, WebSocket blocklist blocking, MCP input scanning, injection
-detection, tool policy enforcement, Browser Shield rewrite, file_sentry
+blocking, WebSocket blocklist blocking, MCP input scanning, the injection
+probe, tool policy enforcement, Browser Shield rewrite, file_sentry
 detection, MCP binary integrity smoke, and MCP tool provenance smoke.
 
 Containment checks (3): attempt direct HTTP (1.1.1.1:80), DNS (8.8.8.8:53),

@@ -603,17 +603,17 @@ func explainUnevaluatedContentLayers(cfg *config.Config, host string) []string {
 		return nil
 	}
 	var layers []string
-	// An exempt host narrows what response scanning does; it does not switch it
-	// off. `response_scanning.exempt_domains` skips INJECTION scanning only and
-	// response DLP still applies (internal/config/schema.go on the field, and
-	// internal/mcp/sse_generic.go where the flag gates injection findings
-	// alone). Dropping the whole disclosure here would hide a check that can
-	// still block this request, so the exemption changes the WORDING rather
-	// than removing the entry.
+	// An exempt host changes what response scanning does; it does not switch off
+	// every response check. Eligible complete forward and TLS-intercepted
+	// responses stream unscanned, while event streams keep SSE DLP (see
+	// internal/mcp/sse_generic.go) and declared SVG stays on Browser Shield.
+	// Dropping the whole disclosure here would hide checks that can still block
+	// this request, so the exemption narrows the wording rather than removing
+	// the entry.
 	if cfg.ResponseScanning.Enabled {
 		layer := "response scanning"
 		if _, exempt := explainResponseScanExemptDomain(cfg, host); exempt {
-			layer = "response DLP (injection scanning is exempt for this host, DLP is not)"
+			layer = "separate response-path checks (event-stream DLP and declared SVG; eligible complete forward and TLS-intercepted responses from this host can stream unscanned)"
 		}
 		layers = append(layers, layer)
 	}
