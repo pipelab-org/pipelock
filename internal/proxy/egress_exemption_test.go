@@ -471,17 +471,20 @@ func TestSigV4RouteExemptionAcrossBodyShapes(t *testing.T) {
 		{"empty", contentTypeJSON, "", "", 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			req := BodyScanRequest{
-				Body: strings.NewReader(tc.body), Method: http.MethodPost, ContentType: tc.contentType, ContentEncoding: tc.coding, MaxBytes: 1 << 20, Scanner: sc,
-				Host: httpTestHost, Path: "/v1/graphql", EntropyRoutePath: "/v1/graphql", Scheme: schemeHTTPS, Target: "https://" + httpTestHost + "/v1/graphql", Action: config.ActionBlock,
-			}
-			applySigV4CredentialRouteConfig(&req, cfg)
-			_, result := scanRequestBody(t.Context(), req)
-			if !result.Clean {
-				t.Fatalf("body was not clean: action=%s reason=%s matches=%d", result.Action, result.Reason, len(result.DLPMatches))
-			}
-			if xs := result.exemptions(nil); len(xs) != tc.want {
-				t.Fatalf("exemptions = %+v, want %d", xs, tc.want)
+			// The second pass reuses what the scanner remembers about clean text.
+			for range 2 {
+				req := BodyScanRequest{
+					Body: strings.NewReader(tc.body), Method: http.MethodPost, ContentType: tc.contentType, ContentEncoding: tc.coding, MaxBytes: 1 << 20, Scanner: sc,
+					Host: httpTestHost, Path: "/v1/graphql", EntropyRoutePath: "/v1/graphql", Scheme: schemeHTTPS, Target: "https://" + httpTestHost + "/v1/graphql", Action: config.ActionBlock,
+				}
+				applySigV4CredentialRouteConfig(&req, cfg)
+				_, result := scanRequestBody(scanner.WithCleanScanScope(t.Context(), "agent"), req)
+				if !result.Clean {
+					t.Fatalf("body was not clean: action=%s reason=%s matches=%d", result.Action, result.Reason, len(result.DLPMatches))
+				}
+				if xs := result.exemptions(nil); len(xs) != tc.want {
+					t.Fatalf("exemptions = %+v, want %d", xs, tc.want)
+				}
 			}
 		})
 	}
@@ -528,6 +531,7 @@ func TestSigningAcceptsWhatTheScanExempted(t *testing.T) {
 			var xs []egressExemption
 			site := httpTarget
 			if tc.suppress == "" {
+				sc.Scan(t.Context(), tc.target+"?note="+marker) // a repeat must still report it
 				xs = urlExemptions(sc.Scan(t.Context(), tc.target+"?note="+marker))
 			} else {
 				site = httpBodyOriginal
