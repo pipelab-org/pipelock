@@ -755,7 +755,7 @@ func contentScanAttribution(verdict InputVerdict) (layer, pattern, severity stri
 		m := verdict.Matches[0]
 		return mcpReceiptLayerInput, m.PatternName, firstNonEmpty(m.Severity, config.SeverityHigh)
 	}
-	if len(verdict.Inject) > 0 && verdict.Error == "" {
+	if len(verdict.Inject) > 0 {
 		return mcpReceiptLayerInput, verdict.Inject[0].PatternName, config.SeverityHigh
 	}
 	if len(verdict.URLFindings) > 0 {

@@ -572,21 +572,6 @@ func blockingBodyFinding(result BodyScanResult, hostname string, cfg *config.Con
 	return bodyBlockCauseUnknown
 }
 
-// bodyReceiptPattern names the unfinished scan on the receipt when that is what
-// refused a body in which wording also matched. The wording may only warn.
-func bodyReceiptPattern(result BodyScanResult, reason string) string {
-	if result.ScanError != "" && len(result.InjectionMatches) > 0 &&
-		result.RedactionBlockReason == "" &&
-		(strings.HasPrefix(reason, "request body contains prompt injection: ") ||
-			strings.HasPrefix(reason, "prompt injection: ") ||
-			(len(result.DLPMatches) == 0 &&
-				len(result.AddressFindings) == 0 &&
-				(result.EntropyFinding == nil || result.EntropyAction != config.ActionBlock))) {
-		return "request body scan failed: " + result.ScanError
-	}
-	return reason
-}
-
 // bodyInspectionLimitDetail reports the DLP limit and whether it was the sole scan failure.
 func bodyInspectionLimitDetail(result BodyScanResult, cause bodyBlockCause) (string, bool) {
 	if cause != bodyBlockCauseDLP || result.RedactionBlockReason != "" ||

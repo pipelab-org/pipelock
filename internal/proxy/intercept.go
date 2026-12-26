@@ -1751,7 +1751,7 @@ func newInterceptHandler(
 				if limitDetail != "" {
 					reason = limitDetail
 				}
-				receiptPattern := bodyReceiptPattern(result, reason)
+				receiptPattern := reason
 				reason = result.refusalText(reason, r.URL.Hostname(), ic.Config)
 
 				// DLP-only exemption: DLP pattern findings on adaptive-exempt

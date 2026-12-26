@@ -2057,7 +2057,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if limitDetail != "" {
 				reason = limitDetail
 			}
-			receiptPattern := bodyReceiptPattern(bodyResult, reason)
+			receiptPattern := reason
 			reason = bodyResult.refusalText(reason, r.URL.Hostname(), cfg)
 			promptInjectionHardBlock := shouldHardBlockBodyPromptInjection(bodyResult, r.URL.Hostname(), cfg)
 			bodyAdaptiveExempt := isBodyAdaptiveExempt(scannerLabel, bodyResult, r.URL.Hostname(), cfg)
