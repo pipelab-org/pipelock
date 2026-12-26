@@ -37,7 +37,7 @@ Rule names are case-insensitive. `pipelock:ignore credential in url` works.
 
 Add `suppress` entries to your pipelock config file to silence findings across file paths:
 
-Config suppression applies only to non-core rules. Pipelock rejects core DLP and core response floor names at startup and reload because those minimum protections cannot be removed by config. A core response finding on one host can instead be observed, not blocked, with `response_scanning.core_observe_exceptions`; see [configuration.md](../configuration.md).
+Config suppression applies only to non-core rules. Pipelock rejects core DLP and core response floor names at startup and reload because those minimum protections cannot be removed by config. A core response finding on one host can instead be observed, not blocked, with `response_scanning.core_observe_exceptions`, except in A2A messages and MCP tool definitions; see [configuration.md](../configuration.md).
 
 ```yaml
 suppress:
