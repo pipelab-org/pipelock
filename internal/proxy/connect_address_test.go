@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
 	"context"
 	"crypto/tls"
 	"crypto/x509"
@@ -21,6 +22,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
@@ -894,6 +896,93 @@ func TestConnectAddressChargesEarlyBytesBeforeKillSwitch(t *testing.T) {
 
 func TestConnectNameChargesEarlyBytesBeforeKillSwitch(t *testing.T) {
 	testConnectChargesEarlyBytesBeforeKillSwitch(t, false, []string{addressHostA})
+}
+
+type killOnTunnelOpenWriter struct {
+	ks        *killswitch.Controller
+	activated chan struct{}
+	onOpen    func()
+	once      sync.Once
+}
+
+func (w *killOnTunnelOpenWriter) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("tunnel opened")) {
+		w.once.Do(func() {
+			w.ks.SetAPI(true)
+			if w.onOpen != nil {
+				w.onOpen()
+			}
+			close(w.activated)
+		})
+	}
+	return len(p), nil
+}
+
+func TestConnectAddressKillAfterSnapshotRecordsKillOutcome(t *testing.T) {
+	for _, tt := range []struct{ required, failWriter bool }{
+		{required: false}, {required: true}, {failWriter: true},
+	} {
+		t.Run(fmt.Sprintf("required=%v, fail_writer=%v", tt.required, tt.failWriter), func(t *testing.T) {
+			echo := listenEcho(t)
+			defer func() { _ = echo.Close() }()
+			parent, closeParent := setupForwardProxy(t, addressHosts)
+			defer closeParent()
+			writer := &killOnTunnelOpenWriter{activated: make(chan struct{})}
+			logger, err := audit.NewWithStream("json", "stdout", "", true, true, writer)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer logger.Close()
+			rph := newReceiptProxyHelper(t)
+			if tt.failWriter {
+				writer.onOpen = func() { _ = rph.rec.Close() }
+			}
+			addr, p, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+				addressHosts(cfg)
+				cfg.EgressProxy.URL = "http://" + parent
+				cfg.FlightRecorder.RequireReceipts = tt.required
+			})
+			stop := sync.OnceFunc(cleanup)
+			defer stop()
+			writer.ks = killswitch.New(p.cfgPtr.Load())
+			p.ks = writer.ks
+			p.receiptEmitterPtr.Store(rph.emitter)
+			if got := connectHello(t, addr, echo.Addr().String(), addressHostA); got != tunnelClosed {
+				t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
+			}
+			select {
+			case <-writer.activated:
+			case <-time.After(testwait.Deadline(5 * time.Second)):
+				t.Fatal("kill switch was not activated after tunnel-open logging")
+			}
+			stop()
+			continued, killed, allows := 0, 0, 0
+			for _, r := range rph.findReceipts(t) {
+				if r.ActionRecord.Verdict == config.ActionAllow && (!tt.required || r.ActionRecord.DecisionPhase == "intent") {
+					allows++
+				}
+				if !tt.required || r.ActionRecord.Layer != receiptOutcomeLayer {
+					continue
+				}
+				switch {
+				case strings.Contains(r.ActionRecord.Pattern, outcomeContinuedByName):
+					continued++
+				case strings.Contains(r.ActionRecord.Pattern, killSwitchActiveReason):
+					killed++
+				}
+			}
+			wantAllows := 2
+			if tt.failWriter {
+				wantAllows = 1
+			}
+			if allows != wantAllows {
+				t.Errorf("allow receipts = %d, want %d", allows, wantAllows)
+			}
+			if tt.required && (continued != 1 || killed != 1) {
+				t.Errorf("continued outcomes = %d, kill outcomes = %d, want one of each", continued, killed)
+			}
+		})
+	}
 }
 
 func testConnectChargesEarlyBytesBeforeKillSwitch(t *testing.T, addressPinned bool, budgetHosts []string) {

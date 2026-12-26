@@ -1319,6 +1319,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		var relayed int64
 		relayed, relayErr = bidirectionalCopyWithError(clientRelayConn, upstreamConn, idleTimeout, time.Time{}, p.ks)
 		totalBytes += relayed
+		killed = errors.Is(relayErr, errConnectKillSwitch)
 	}
 	// Both copy directions have finished; nothing sent means nothing released.
 	evidence.close()
