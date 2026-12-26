@@ -693,6 +693,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		if newCfg.Rules.AllowDegraded && len(cleanDrops) > 0 {
 			warnings = filterAllowedRuleBundleCoverageWarnings(oldCfg, newCfg, warnings)
 		}
+		warnings = filterInertWordingWarning(oldCfg, newCfg, s.runningBundleToolRules(oldCfg), warnings)
 		for _, w := range warnings {
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: %s - %s\n", w.Field, w.Message)
 		}
@@ -1260,11 +1261,12 @@ func bundleResolutionRejectReason(
 	// warning for the same drop. Coupling enforcement to warning generation
 	// would be brittle: a suppressed, renamed, or missed warning must not be
 	// able to bypass this coverage-drop check.
+	oldResponse, oldToolPoison := bundlePhraseRulesToKeep(oldCfg, newCfg, oldToolPoison)
 	var reasons []string
 	if dropped := removedBundleDLPPatterns(oldCfg.DLP.Patterns, newCfg.DLP.Patterns); len(dropped) > 0 {
 		reasons = append(reasons, "dlp.patterns: "+strings.Join(dropped, ", "))
 	}
-	if dropped := removedBundleResponsePatterns(oldCfg.ResponseScanning.Patterns, newCfg.ResponseScanning.Patterns); len(dropped) > 0 {
+	if dropped := removedBundleResponsePatterns(oldResponse, newCfg.ResponseScanning.Patterns); len(dropped) > 0 {
 		reasons = append(reasons, "response_scanning.patterns: "+strings.Join(dropped, ", "))
 	}
 	if dropped := removedBundleToolPoisonPatterns(oldToolPoison, rules.ConvertToolPoison(result.ToolPoison)); len(dropped) > 0 {

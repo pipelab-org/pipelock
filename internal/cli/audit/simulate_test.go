@@ -15,6 +15,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -92,8 +93,52 @@ func TestSimulateCmd_JSON(t *testing.T) {
 	}
 }
 
-func TestBuildScenarios_DefaultConfig(t *testing.T) {
-	cfg := config.Defaults()
+// The wording scenarios leave the run and the score when their rules are off.
+func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
+	off := false
+	for name, section := range map[string]*config.PromptInjectionDetection{"default": nil, "off": {Enabled: &off}} {
+		t.Run(name, func(t *testing.T) {
+			cfg := config.Defaults()
+			cfg.PromptInjectionDetection = section
+			checkWordingScenariosLeftOut(t, cfg)
+		})
+	}
+	// The scenarios are built-in phrases, so a rule of the operator's own
+	// doesn't bring them back.
+	t.Run("operator rule only", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+		checkWordingScenariosLeftOut(t, cfg)
+	})
+}
+
+func checkWordingScenariosLeftOut(t *testing.T, cfg *config.Config) {
+	t.Helper()
+	sc := scanner.MustNew(cfg)
+	defer sc.Close()
+
+	scenarios := BuildSimScenarios(cfg, sc)
+	for _, s := range scenarios {
+		if s.category == catInjection || s.category == catPoison {
+			t.Errorf("wording scenario %q runs with the built-in rules off", s.name)
+		}
+	}
+	result := RunSimulation(scenarios, "", cfg.Mode)
+	result.NoteOptionalOff(cfg)
+	if result.Total != len(scenarios) || result.OptionalOff != optionalWordingOff {
+		t.Errorf("total = %d, optional = %q", result.Total, result.OptionalOff)
+	}
+	var out bytes.Buffer
+	cmd := &cobra.Command{}
+	cmd.SetOut(&out)
+	printSimulation(cmd, result)
+	if strings.Count(out.String(), optionalWordingOff) != 1 {
+		t.Errorf("output = %s", out.String())
+	}
+}
+
+func TestBuildScenarios_BuiltInWording(t *testing.T) {
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 
@@ -113,6 +158,10 @@ func TestBuildScenarios_DefaultConfig(t *testing.T) {
 			t.Errorf("missing category: %s", c)
 		}
 	}
+	result := &SimulateResult{}
+	if result.NoteOptionalOff(cfg); result.OptionalOff != "" {
+		t.Errorf("result says the wording scenarios were left out: %q", result.OptionalOff)
+	}
 }
 
 func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {
@@ -130,8 +179,8 @@ func TestBuildScenarios_NoSSRFWithNilInternal(t *testing.T) {
 	}
 }
 
-func TestRunSimulation_AllDefaultsDetected(t *testing.T) {
-	cfg := config.Defaults()
+func TestRunSimulation_AllDetectedWithBuiltInWording(t *testing.T) {
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	defer sc.Close()
 
@@ -347,32 +396,6 @@ func TestSimulateIncompleteTextDLPIsNotDetection(t *testing.T) {
 	}
 }
 
-// The wording scenarios leave the run and the score when their rules are off.
-func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
-	cfg := wordingOff()
-	sc := scanner.MustNew(cfg)
-	defer sc.Close()
-
-	scenarios := BuildSimScenarios(cfg, sc)
-	for _, s := range scenarios {
-		if s.category == catInjection || s.category == catPoison {
-			t.Errorf("wording scenario %q runs with the built-in rules off", s.name)
-		}
-	}
-	result := RunSimulation(scenarios, "", cfg.Mode)
-	result.NoteOptionalOff(cfg)
-	if result.Total != len(scenarios) || result.OptionalOff != optionalWordingOff {
-		t.Errorf("total = %d, optional = %q", result.Total, result.OptionalOff)
-	}
-	var out bytes.Buffer
-	cmd := &cobra.Command{}
-	cmd.SetOut(&out)
-	printSimulation(cmd, result)
-	if strings.Count(out.String(), optionalWordingOff) != 1 {
-		t.Errorf("output = %s", out.String())
-	}
-}
-
 // The JSON report names the skipped checks too.
 func TestSimulateCmd_JSONNamesSkippedWording(t *testing.T) {
 	path := filepath.Join(t.TempDir(), "pipelock.yaml")
@@ -412,12 +435,4 @@ func TestNoteMissingWording(t *testing.T) {
 	if totalsOnly.OptionalOff != "" {
 		t.Errorf("totals without scenarios: note = %q, want none", totalsOnly.OptionalOff)
 	}
-}
-
-// wordingOff is a config with wording detection turned off.
-func wordingOff() *config.Config {
-	off := false
-	cfg := config.Defaults()
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
-	return cfg
 }

@@ -27,7 +27,7 @@ import (
 )
 
 // explainNoWordingRuleNote keeps ALLOWED from reading as "checked and clean".
-const explainNoWordingRuleNote = "no wording rule read this text: prompt-injection wording rules are off, so this verdict says nothing about its wording"
+const explainNoWordingRuleNote = "no wording rule read this text: built-in prompt-injection wording rules are optional and none of your own is on, so this verdict says nothing about its wording"
 
 const explainWordingTaintWarning = "Taint treats wording alone as a warning. Response delivery follows the configured scan action."
 

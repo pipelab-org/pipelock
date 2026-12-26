@@ -73,7 +73,7 @@ type ReverseProxyBlockResponse struct {
 
 // ReverseProxyHandler is a scanning reverse proxy that forwards all requests
 // to a configured upstream URL. Request bodies are scanned for DLP patterns
-// (secret exfiltration) and response bodies are scanned for prompt injection.
+// (secret exfiltration) and response bodies are checked by any wording rules that are on.
 type ReverseProxyHandler struct {
 	upstream            *url.URL
 	proxy               *httputil.ReverseProxy
@@ -2851,7 +2851,7 @@ func (rp *ReverseProxyHandler) scanRequest(w http.ResponseWriter, r *http.Reques
 	return false, action, bodyBytes, true, inspectedBodyForCaller(bodyBytes, result)
 }
 
-// modifyResponse scans the upstream response body for prompt injection.
+// modifyResponse inspects the upstream response body.
 // Called by httputil.ReverseProxy after receiving the upstream response.
 // reverseRequestContext returns the originating request's context for a
 // response-side audit event, or a background context when the response carries

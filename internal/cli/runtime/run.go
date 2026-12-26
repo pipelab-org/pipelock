@@ -127,7 +127,7 @@ Supports two proxy modes on the same port:
 
 Optionally runs an MCP HTTP listener alongside the fetch proxy. The MCP listener
 accepts JSON-RPC POST requests and proxies them to an upstream MCP server with
-bidirectional scanning (DLP, injection, tool poisoning, policy).
+bidirectional scanning (DLP, tool policy, changed tools, wording rules that are on).
 
 The proxy runs until interrupted (SIGINT/SIGTERM). When started with --config,
 file changes (and SIGHUP on Unix) trigger a hot-reload of config and scanner.
