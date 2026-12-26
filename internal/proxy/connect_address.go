@@ -10,6 +10,9 @@ import (
 	"net"
 	"net/http"
 	"strings"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
 
 // Some clients look a host up, check the address, and then ask the proxy for a
@@ -35,6 +38,11 @@ const (
 	// outcomeContinuedByName closes the address's own tunnel record. No client
 	// bytes were relayed under it.
 	outcomeContinuedByName = "continued_by_name"
+
+	// blockLayerConnectName labels the refusal of a named host whose address had
+	// already been allowed, when the refusing check records no receipt itself.
+	blockLayerConnectName   = "connect_name"
+	blockPatternConnectName = "named host refused after its address was allowed"
 )
 
 var errConnectNameAddress = errors.New("CONNECT address is not an address of the host named in the ClientHello")
@@ -50,6 +58,56 @@ type namedConnect struct {
 
 	client   net.Conn // replays the ClientHello, then reads the client
 	upstream net.Conn // open connection to address, or nil when intercepting
+
+	// The address pass may have left an allow receipt. Unless the name pass goes
+	// on to serve the tunnel, exactly one block receipt has to follow it.
+	admitted       bool
+	refusalLogged  bool // a block receipt for the name was already emitted
+	refusalLayer   string
+	refusalPattern string
+}
+
+// refuse names the check that stopped the name pass, for its block receipt.
+func (n *namedConnect) refuse(layer, pattern string) {
+	if n != nil {
+		n.refusalLayer, n.refusalPattern = layer, pattern
+	}
+}
+
+// refusalRecorded notes that the refusing check emitted its own block receipt.
+func (n *namedConnect) refusalRecorded() {
+	if n != nil {
+		n.refusalLogged = true
+	}
+}
+
+// admit marks the point after which the tunnel is served under the name.
+func (n *namedConnect) admit() {
+	if n != nil {
+		n.admitted = true
+	}
+}
+
+// refusalReceipt returns the block receipt the name pass still owes, if any.
+func (n *namedConnect) refusalReceipt(agent string) (receipt.EmitOpts, bool) {
+	if n == nil || n.admitted || n.refusalLogged {
+		return receipt.EmitOpts{}, false
+	}
+	layer, pattern := n.refusalLayer, n.refusalPattern
+	if layer == "" {
+		layer, pattern = blockLayerConnectName, blockPatternConnectName
+	}
+	return receipt.EmitOpts{
+		ActionID:  receipt.NewActionID(),
+		Verdict:   config.ActionBlock,
+		Layer:     layer,
+		Pattern:   pattern,
+		Transport: TransportConnect,
+		Method:    http.MethodConnect,
+		Target:    "https://" + net.JoinHostPort(n.name, n.port) + "/",
+		RequestID: n.requestID,
+		Agent:     agent,
+	}, true
 }
 
 // connectNameForAddress returns the host a ClientHello named when the CONNECT
@@ -72,6 +130,11 @@ func (p *Proxy) openConnectTarget(ctx context.Context, target string, intercept 
 			return nil, err
 		}
 		if intercept {
+			// Interception dials for each inner request.
+			if conn := named.upstream; conn != nil {
+				named.upstream = nil
+				safeClose(conn, "targetConn", p.logger)
+			}
 			return nil, nil
 		}
 		if conn := named.upstream; conn != nil {

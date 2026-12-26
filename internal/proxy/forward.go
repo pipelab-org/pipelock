@@ -179,6 +179,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
 	emitConnectReceipt := func(opts receipt.EmitOpts) string {
+		if opts.Verdict == config.ActionBlock {
+			named.refusalRecorded()
+		}
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			id := p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen)
 			blockreason.SetRecordedReceipt(w.Header(), id)
@@ -192,6 +195,12 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		}
 		return ""
 	}
+
+	defer func() {
+		if opts, owed := named.refusalReceipt(agent); owed {
+			emitConnectReceipt(opts)
+		}
+	}()
 
 	var envelopeErr error
 	if named == nil { // the first pass verified and stripped this request's envelope
@@ -250,6 +259,17 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			blockInfoFor(blockreason.PatternUnavailable, scannerLabelUnavailable).WithRequestID(requestID),
 			scannerPatternUnavailable, http.StatusServiceUnavailable)
 		return
+	}
+
+	// The switch was checked when the request arrived. The name pass starts after a
+	// wait the client controls, so check again before the name is used at all.
+	if named != nil && p.ks != nil {
+		if d := p.forwardKillSwitchDecision(r); d.Active {
+			p.logger.LogKillSwitchDeny(TransportConnect, "", d.Source, d.Message, clientIP, requestID)
+			p.metrics.RecordKillSwitchDenial(TransportConnect, "")
+			named.refuse("kill_switch", killSwitchActiveReason)
+			return
+		}
 	}
 
 	target := r.Host
@@ -723,6 +743,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		Agent:       agent,
 		AuditCtx:    targetCtx,
 		Emit: func(opts receipt.EmitOpts) error {
+			if opts.Verdict == config.ActionBlock {
+				named.refusalRecorded()
+			}
 			return p.emitRequestPolicyReceipt(withReceiptConfig(withReceiptShard(opts, selectedReceiptShard), cfg))
 		},
 	}
@@ -934,6 +957,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = "sni_" + sniCategoryAddressMismatch
+		named.refuse("sni", sniCategoryAddressMismatch)
 		return
 	}
 	if err != nil {
@@ -956,6 +980,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 				RequestID: requestID,
 				Agent:     agent,
 			}, selectedReceiptShard)) {
+				named.refusalRecorded()
 				blockreason.SetRecordedReceipt(w.Header(), refusalID)
 			}
 			writeBlockedError(w, ssrfErr.blockInfo().WithRequestID(requestID), "CONNECT blocked: "+ssrfErr.detail, http.StatusForbidden)
@@ -976,12 +1001,15 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	}()
 
 	deliveryReceipt := deliveryEffectOptions(allowReceipt)
-	deliveryEffect, effectErr := p.admitEffect(r.Context(), cfg, deliveryReceipt, boundaryDownstreamDelivery)
-	if effectErr != nil {
-		writeReceiptEffectRefusal(w, requestID)
-		return
+	var deliveryEffect *proxyEffectToken
+	if named == nil { // the first pass delivered and recorded the only CONNECT reply
+		deliveryEffect, effectErr = p.admitEffect(r.Context(), cfg, deliveryReceipt, boundaryDownstreamDelivery)
+		if effectErr != nil {
+			writeReceiptEffectRefusal(w, requestID)
+			return
+		}
+		defer p.settleEffect(r.Context(), deliveryReceipt, deliveryEffect)
 	}
-	defer p.settleEffect(r.Context(), deliveryReceipt, deliveryEffect)
 	// Hijack the client connection
 	hijacker, ok := w.(http.Hijacker)
 	if !ok {
@@ -1065,7 +1093,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		p.logger.LogError(targetCtx, handshakeErr)
 		return
 	}
-	p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, handshakeErr == nil)
+	if named == nil {
+		p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, handshakeErr == nil)
+	}
 	if shouldIntercept {
 		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
 	}
@@ -1184,6 +1214,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			interceptRec = sess
 		}
 		issuerRuntime, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
+		named.admit()
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
@@ -1253,12 +1284,14 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		return
 	}
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) ||
-		((p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive()) {
+		((named != nil || p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive()) {
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = killSwitchActiveReason
+		named.refuse("kill_switch", killSwitchActiveReason)
 		return
 	}
+	named.admit()
 	upstreamConn := evidence.observeTunnelRelease(r.Context(), targetConn)
 	if clientReader.Buffered() > 0 {
 		buffered := make([]byte, clientReader.Buffered())

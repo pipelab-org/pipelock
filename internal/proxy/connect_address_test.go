@@ -22,6 +22,8 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/killswitch"
+	"github.com/luckyPipewrench/pipelock/internal/receipt/v3"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -414,6 +416,242 @@ func TestConnectAddressReceiptsNameBothDecisions(t *testing.T) {
 	}
 	if !address || !allowedName || !blockedName {
 		t.Fatalf("receipts: address=%v allowed name=%v blocked name=%v, want all", address, allowedName, blockedName)
+	}
+}
+
+// The address pass leaves an allow receipt, so every refusal of the name has to
+// leave a block receipt, whichever check refused it.
+func TestConnectAddressRefusedNameLeavesBlockReceipt(t *testing.T) {
+	echo := listenEcho(t)
+	defer func() { _ = echo.Close() }()
+	_, port, _ := net.SplitHostPort(echo.Addr().String())
+	byAddress := net.JoinHostPort(addressLoopback, port)
+	for _, required := range []bool{false, true} {
+		for _, tt := range []struct {
+			name, sni string
+			prepare   func(*Proxy)
+		}{
+			{name: "address mismatch", sni: "elsewhere.example"},
+			{name: "name does not resolve", sni: "nowhere.invalid"},
+			{name: "agent budget", sni: addressHostB, prepare: func(p *Proxy) {
+				p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{
+					cfg: p.cfgPtr.Load(), sc: p.scannerPtr.Load(),
+					budget: &hostBudget{fixedRemainingBudget: newFixedRemainingBudget(1 << 20), deny: addressHostB},
+				}})
+			}},
+			{name: "malformed name", sni: "api.vendor.example:443"},
+			{name: "request policy", sni: addressHostA, prepare: func(p *Proxy) {
+				cfg := p.cfgPtr.Load()
+				cfg.RequestPolicy = config.RequestPolicy{Enabled: true, OnParseError: config.ActionBlock, Rules: []config.RequestPolicyRule{{
+					Name: "no-tunnels", Action: config.ActionBlock, Reason: "fixture",
+					Route: config.RequestPolicyRoute{Hosts: []string{addressHostA}, Methods: []string{http.MethodConnect}, PathPrefixes: []string{"/"}},
+				}}}
+				if err := p.setupRequestPolicy(cfg); err != nil {
+					panic(err)
+				}
+			}},
+		} {
+			t.Run(fmt.Sprintf("%s, required=%v", tt.name, required), func(t *testing.T) {
+				rph := newReceiptProxyHelper(t)
+				addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+					addressHosts(cfg)
+					cfg.FlightRecorder.RequireReceipts = required
+				})
+				stop := sync.OnceFunc(cleanup)
+				defer stop()
+				p.receiptEmitterPtr.Store(rph.emitter)
+				if tt.prepare != nil {
+					tt.prepare(p)
+				}
+				if got := connectHello(t, addr, byAddress, tt.sni); got != tunnelClosed {
+					t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
+				}
+				stop()
+				blocks := 0
+				for _, r := range rph.findReceipts(t) {
+					rec := r.ActionRecord
+					if rec.Verdict == config.ActionBlock {
+						blocks++
+						// A URL that cannot be parsed is recorded redacted.
+						if !strings.Contains(rec.Target, tt.sni) && rec.Target != "[redacted-url]" {
+							t.Errorf("block receipt target = %q, want the refused name", rec.Target)
+						}
+					}
+				}
+				if blocks != 1 {
+					t.Fatalf("block receipts = %d, want 1", blocks)
+				}
+			})
+		}
+	}
+}
+
+// The v3 log must close every effect it opened, claim the client's CONNECT reply
+// once, and record the refusal of a name.
+func TestConnectAddressV3Receipts(t *testing.T) {
+	for _, required := range []bool{false, true} {
+		for _, tt := range []struct {
+			name, sni string
+			want      string
+			refusals  int
+		}{
+			{name: "served", sni: addressHostA, want: tunnelRelayed},
+			{name: "address mismatch", sni: "elsewhere.example", want: tunnelClosed, refusals: 1},
+			{name: "malformed name", sni: "api.vendor.example:443", want: tunnelClosed, refusals: 1},
+		} {
+			t.Run(fmt.Sprintf("%s, required=%v", tt.name, required), func(t *testing.T) {
+				echo := listenEcho(t)
+				defer func() { _ = echo.Close() }()
+				p, writer, dir, keys := newTestV3HTTPProxy(t, TransportConnect, required, nil, addressHosts)
+				server := httptest.NewUnstartedServer(p.buildHandler(http.NewServeMux()))
+				done := make(chan struct{})
+				inner := server.Config.Handler
+				server.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					defer close(done)
+					inner.ServeHTTP(w, r)
+				})
+				server.Start()
+				defer server.Close()
+				if got := connectHello(t, strings.TrimPrefix(server.URL, "http://"), echo.Addr().String(), tt.sni); got != tt.want {
+					t.Fatalf("tunnel = %q, want %q", got, tt.want)
+				}
+				waitForV3Transport(t, done)
+				if err := writer.Close(t.Context(), nil); err != nil {
+					t.Fatal(err)
+				}
+				result, err := v3.VerifyPaths(t.Context(), []string{dir}, v3.Options{Directory: true, Keys: keys})
+				if err != nil || result.Verdict != "VALID" {
+					t.Fatalf("verification: %+v (%v)", result, err)
+				}
+				open := map[string]string{}
+				deliveries, refusals := 0, 0
+				for _, action := range readV3TransportActions(t, dir) {
+					switch action.Phase {
+					case "intent":
+						open[action.ActionID] = action.EffectBoundary
+						if action.EffectBoundary == boundaryDownstreamDelivery {
+							deliveries++
+						}
+					case "outcome":
+						if _, ok := open[action.ActionID]; !ok {
+							t.Errorf("outcome without an intent: %+v", action)
+						}
+						delete(open, action.ActionID)
+					default:
+						refusals++
+					}
+				}
+				if len(open) != 0 {
+					t.Errorf("effects left open: %v", open)
+				}
+				if deliveries != 1 {
+					t.Errorf("CONNECT replies recorded = %d, want 1", deliveries)
+				}
+				if refusals != tt.refusals {
+					t.Errorf("refusals recorded = %d, want %d", refusals, tt.refusals)
+				}
+			})
+		}
+	}
+}
+
+// The kill switch can be thrown while Pipelock waits for the ClientHello. The
+// name must not be looked up or reach the upstream after that.
+func TestConnectAddressKillSwitchBeforeName(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", addressLoopback+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	received := make(chan int64, 1)
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_ = conn.SetReadDeadline(time.Now().Add(testwait.Deadline(10 * time.Second)))
+		n, _ := io.Copy(io.Discard, conn)
+		received <- n
+	}()
+
+	addr, p, cleanup := setupForwardProxyWithInstance(t, nil)
+	stop := sync.OnceFunc(cleanup)
+	defer stop()
+	resolver := &recordingResolver{}
+	sc, err := scanner.NewWithOptions(p.cfgPtr.Load(), scanner.Options{UpstreamResolver: resolver})
+	if err != nil {
+		t.Fatal(err)
+	}
+	previous := p.scannerPtr.Swap(sc)
+	defer previous.Close()
+	p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{cfg: p.cfgPtr.Load(), sc: sc, budget: newFixedRemainingBudget(1 << 20)}})
+	p.ks = killswitch.New(p.cfgPtr.Load())
+	rph := newReceiptProxyHelper(t)
+	p.receiptEmitterPtr.Store(rph.emitter)
+
+	conn := dialProxy(t, addr)
+	defer func() { _ = conn.Close() }()
+	target := ln.Addr().String()
+	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
+	br := bufio.NewReader(conn)
+	resp, err := http.ReadResponse(br, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("CONNECT status = %d, want 200", resp.StatusCode)
+	}
+	p.ks.SetAPI(true)
+	_, _ = conn.Write(buildClientHello(addressHostA))
+	_ = conn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	if _, err := br.ReadByte(); err == nil {
+		t.Fatal("tunnel relayed data after the kill switch was thrown")
+	}
+	select {
+	case n := <-received:
+		if n != 0 {
+			t.Fatalf("upstream received %d client bytes after the kill switch", n)
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("upstream connection stayed open")
+	}
+	stop()
+	resolver.mu.Lock()
+	defer resolver.mu.Unlock()
+	if slices.Contains(resolver.asked, addressHostA) {
+		t.Fatal("the name was looked up after the kill switch was thrown")
+	}
+	blocks := 0
+	for _, r := range rph.findReceipts(t) {
+		if r.ActionRecord.Verdict == config.ActionBlock && r.ActionRecord.Layer == "kill_switch" {
+			blocks++
+		}
+	}
+	if blocks != 1 {
+		t.Fatalf("kill switch block receipts = %d, want 1", blocks)
+	}
+}
+
+// Interception dials for each inner request, so it must not keep the address
+// pass's connection open beside them.
+func TestConnectAddressInterceptionReleasesUpstream(t *testing.T) {
+	_, p, cleanup := setupForwardProxyWithInstance(t, addressHosts)
+	defer cleanup()
+	upstream, peer := net.Pipe()
+	defer func() { _ = peer.Close() }()
+	named := &namedConnect{address: addressLoopback + ":443", upstream: upstream}
+	conn, err := p.openConnectTarget(t.Context(), addressHostA+":443", true, named)
+	if err != nil || conn != nil {
+		t.Fatalf("open = %v, %v; want no connection and no error", conn, err)
+	}
+	if named.upstream != nil {
+		t.Fatal("the address connection is still held")
+	}
+	_ = peer.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+	if _, err := peer.Read(make([]byte, 1)); !errors.Is(err, io.EOF) {
+		t.Fatalf("peer read = %v, want EOF from a closed connection", err)
 	}
 }
 
