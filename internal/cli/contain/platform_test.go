@@ -148,3 +148,20 @@ func (i containFileInfo) Mode() os.FileMode  { return i.mode }
 func (i containFileInfo) ModTime() time.Time { return time.Time{} }
 func (i containFileInfo) IsDir() bool        { return i.mode.IsDir() }
 func (i containFileInfo) Sys() any           { return nil }
+
+func TestSystemCABundleOnFedoraWithoutLegacyPaths(t *testing.T) {
+	const extracted = "/etc/pki/ca-trust/extracted/pem/tls-ca-bundle.pem"
+	file := filepath.Join(t.TempDir(), "bundle")
+	if err := os.WriteFile(file, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	stat := func(path string) (os.FileInfo, error) {
+		if path == extracted {
+			return os.Stat(file)
+		}
+		return nil, os.ErrNotExist
+	}
+	if got := firstExistingPath(stat, systemCABundleCandidates(platformFamilyRHEL)); got != extracted {
+		t.Fatalf("bundle = %q, want %q", got, extracted)
+	}
+}

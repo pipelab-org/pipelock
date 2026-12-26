@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -422,6 +423,12 @@ func probeManagedDoorwaySockets(ctx context.Context, env *probeEnv, services []c
 	return statusFail, detail
 }
 
+// processGone reports that a process exited while /proc was being read. Opening
+// its files then fails with ENOENT; reading one already open fails with ESRCH.
+func processGone(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
+}
+
 // probeAgentProcessNamespaces catches services installed before the namespace
 // feature, or custom services whose User= is correct but whose network
 // namespace properties were never updated. Every live process under the
@@ -460,7 +467,7 @@ func probeAgentProcessNamespaces(_ context.Context, env *probeEnv, agentNamespac
 		}
 		statusPath := filepath.Join(procRoot, entry.Name(), "status")
 		status, err := env.readFile(statusPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {
@@ -475,7 +482,7 @@ func probeAgentProcessNamespaces(_ context.Context, env *probeEnv, agentNamespac
 		}
 		statPath := filepath.Join(procRoot, entry.Name(), "stat")
 		stat, err := env.readFile(statPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {
@@ -486,7 +493,7 @@ func probeAgentProcessNamespaces(_ context.Context, env *probeEnv, agentNamespac
 			return statusFail, fmt.Sprintf("read process %d start time for namespace audit: %v", pid, err)
 		}
 		namespace, err := env.readLink(filepath.Join(procRoot, entry.Name(), "ns", "net"))
-		if errors.Is(err, os.ErrNotExist) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {
@@ -496,7 +503,7 @@ func probeAgentProcessNamespaces(_ context.Context, env *probeEnv, agentNamespac
 		// UID alone is insufficient because Linux may recycle a PID for a new
 		// process under the same account.
 		status, err = env.readFile(statusPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {
@@ -510,7 +517,7 @@ func probeAgentProcessNamespaces(_ context.Context, env *probeEnv, agentNamespac
 			continue
 		}
 		stat, err = env.readFile(statPath)
-		if errors.Is(err, os.ErrNotExist) {
+		if processGone(err) {
 			continue
 		}
 		if err != nil {

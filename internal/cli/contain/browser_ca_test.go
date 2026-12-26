@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"os/user"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -685,22 +686,71 @@ func TestRemoveManagedBrowserCAFailurePaths(t *testing.T) {
 		}
 	})
 
-	t.Run("CA read and parse", func(t *testing.T) {
-		env, _ := newBrowserCAEnv(t)
+	t.Run("unreadable database preserves the rollback record", func(t *testing.T) {
+		env, nss := newBrowserCAEnv(t)
+		if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		baseStat := env.stat
+		denyStat := func(path string) (os.FileInfo, error) {
+			if path == filepath.Join(nss.db, nssDatabaseFile) {
+				return nil, os.ErrPermission
+			}
+			return baseStat(path)
+		}
+		env.stat, env.lstat = denyStat, denyStat
+		if err := actionRemoveBrowserCATrust().undo(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("rollback error = %v, want the database access error", err)
+		}
+		if !env.preserveContainmentRecords {
+			t.Fatal("rollback would discard the config directory")
+		}
+		if _, err := os.Stat(browserCAMarkerPath(env)); err != nil {
+			t.Fatalf("rollback lost the ownership record: %v", err)
+		}
+	})
+
+	t.Run("a marker that names something else", func(t *testing.T) {
+		env, nss := newBrowserCAEnv(t)
 		if _, err := establishAgentBrowserCATrust(context.Background(), env); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.Remove(env.caExportPath); err != nil {
-			t.Fatal(err)
+		for _, body := range []string{"", "managed\n", "managed\n/elsewhere\nabc\n", "managed\n" + nss.db + "\n\n", "managed\n" + nss.db + "\nabc\nextra\n"} {
+			if err := os.WriteFile(browserCAMarkerPath(env), []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := removeManagedBrowserCA(context.Background(), env); err == nil || !strings.Contains(err.Error(), "refusing to change trust state") {
+				t.Fatalf("marker %q: err = %v", body, err)
+			}
 		}
-		if err := removeManagedBrowserCA(context.Background(), env); err == nil || !strings.Contains(err.Error(), "read Pipelock CA") {
-			t.Fatalf("read error = %v", err)
+		if _, ok := nss.entries[browserCANSSNickname]; !ok {
+			t.Fatal("CA was removed on a marker that does not own it")
 		}
-		if err := os.WriteFile(env.caExportPath, []byte("invalid"), 0o600); err != nil {
-			t.Fatal(err)
-		}
-		if err := removeManagedBrowserCA(context.Background(), env); err == nil || !strings.Contains(err.Error(), "parse Pipelock CA") {
-			t.Fatalf("parse error = %v", err)
+	})
+
+	// A CA change exports the new CA, deletes the old entry, then writes the
+	// new marker. A later rollback has only what that attempt left behind.
+	t.Run("a CA change that stopped partway", func(t *testing.T) {
+		for _, oldEntryDeleted := range []bool{false, true} {
+			env, nss := newBrowserCAEnv(t)
+			if _, err := establishAgentBrowserCATrust(context.Background(), env); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(env.caExportPath, []byte(testPEMCA(t)), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if oldEntryDeleted {
+				delete(nss.entries, browserCANSSNickname)
+			}
+			if err := removeManagedBrowserCA(context.Background(), env); err != nil {
+				t.Fatalf("oldEntryDeleted=%v: %v", oldEntryDeleted, err)
+			}
+			if len(nss.entries) != 0 {
+				t.Fatalf("oldEntryDeleted=%v: trust left behind: %v", oldEntryDeleted, nss.entries)
+			}
+			if _, err := os.Stat(browserCAMarkerPath(env)); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("oldEntryDeleted=%v: marker survived: %v", oldEntryDeleted, err)
+			}
 		}
 	})
 
@@ -744,12 +794,7 @@ func TestBrowserCATrustLifecycleWiring(t *testing.T) {
 		t.Fatal("rollback does not remove managed browser CA trust")
 	}
 	// runUndo walks the slice in REVERSE, so a higher index executes earlier.
-	// Browser-trust removal recomputes the CA fingerprint from the export, so
-	// it has to execute before the restores put the pre-install bytes back,
-	// which means it has to sit at a higher index than both of them. Getting
-	// this backwards leaves the Pipelock CA trusted in the agent's browser
-	// after an uninstall, because the removal refuses on a fingerprint it can
-	// no longer match.
+	// Trust goes before the CA files it was made from.
 	for _, name := range []string{"restore-pipelock CA export", "restore-combined CA bundle"} {
 		restore := stepIndex(rollback, name)
 		if restore < 0 {
@@ -874,6 +919,168 @@ func TestBrowserCAStepRollbackRemovesOnlyManagedTrust(t *testing.T) {
 	}
 }
 
+// Turning on HTTPS inspection replaces the CA that a plain install generated.
+func TestBrowserCAReplacesOnlyTheCertificatePipelockInstalled(t *testing.T) {
+	fingerprintOf := func(t *testing.T, data string) string {
+		t.Helper()
+		fingerprint, err := firstCertFingerprint([]byte(data))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return fingerprint
+	}
+	setup := func(t *testing.T) (*installEnv, *fakeNSS, string, string) {
+		t.Helper()
+		env, nss := newBrowserCAEnv(t)
+		if _, err := stepEstablishBrowserCATrust().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		oldCA, newCA := nss.entries[browserCANSSNickname].pem, testPEMCA(t)
+		if err := os.WriteFile(env.caExportPath, []byte(newCA), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return env, nss, oldCA, newCA
+	}
+	marker := func(t *testing.T, env *installEnv, nss *fakeNSS, ca string) bool {
+		t.Helper()
+		data, err := os.ReadFile(browserCAMarkerPath(env))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(data) == string(browserCAMarkerBody(nss.db, fingerprintOf(t, ca)))
+	}
+
+	t.Run("its own earlier CA", func(t *testing.T) {
+		env, nss, _, newCA := setup(t)
+		changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env)
+		if err != nil || !changed {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if entry := nss.entries[browserCANSSNickname]; fingerprintOf(t, entry.pem) != fingerprintOf(t, newCA) || entry.trust != browserCATrustArgs || len(nss.entries) != 1 {
+			t.Fatalf("store does not hold exactly the new CA: %v", nss.entries)
+		}
+		if !marker(t, env, nss, newCA) {
+			t.Fatal("ownership marker does not name the new CA")
+		}
+	})
+
+	t.Run("a later step fails", func(t *testing.T) {
+		for _, addWorks := range []bool{true, false} {
+			env, nss, oldCA, _ := setup(t)
+			step := stepEstablishBrowserCATrust()
+			nss.ignoreAdd = !addWorks
+			if _, err := step.apply(t.Context(), env); (err == nil) != addWorks {
+				t.Fatalf("addWorks=%v err=%v", addWorks, err)
+			}
+			nss.ignoreAdd = false
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatalf("undo: %v", err)
+			}
+			if fingerprintOf(t, nss.entries[browserCANSSNickname].pem) != fingerprintOf(t, oldCA) || !marker(t, env, nss, oldCA) {
+				t.Fatal("the previous install's browser trust was not restored")
+			}
+			if leftovers, _ := filepath.Glob(browserCAMarkerPath(env) + ".*.pem"); len(leftovers) != 0 {
+				t.Fatalf("undo left %v", leftovers)
+			}
+		}
+	})
+
+	t.Run("undo leaves trust the operator changed meanwhile", func(t *testing.T) {
+		for _, newCAInstalled := range []bool{true, false} {
+			env, nss, oldCA, newCA := setup(t)
+			step := stepEstablishBrowserCATrust()
+			if _, err := step.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			held := oldCA
+			if newCAInstalled {
+				held = newCA
+			}
+			nss.entries[browserCANSSNickname] = fakeNSSEntry{trust: "CT,C,", pem: held}
+			if err := step.undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "refusing to replace operator-managed trust") {
+				t.Fatalf("newCAInstalled=%v: undo = %v", newCAInstalled, err)
+			}
+			if entry := nss.entries[browserCANSSNickname]; entry.trust != "CT,C," || entry.pem != held {
+				t.Fatalf("newCAInstalled=%v: operator trust was changed: %+v", newCAInstalled, entry)
+			}
+		}
+	})
+
+	// Chromium prefers the older location, so one appearing there mid-install
+	// must not redirect undo away from the database that was changed.
+	t.Run("undo returns to the database it changed", func(t *testing.T) {
+		env, nss, oldCA, _ := setup(t)
+		home := agentHomeDir(env)
+		changed, other := filepath.Join(home, nssDBRelXDG()), filepath.Join(home, nssDBRelLegacy())
+		if nss.db == other {
+			if err := os.MkdirAll(filepath.Dir(changed), 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(other, changed); err != nil {
+				t.Fatal(err)
+			}
+			nss.db = changed
+			if err := writeBrowserCAMarker(env, changed, fingerprintOf(t, oldCA)); err != nil {
+				t.Fatal(err)
+			}
+		}
+		step := stepEstablishBrowserCATrust()
+		if _, err := step.apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		mustWriteFile(t, filepath.Join(other, nssDatabaseFile), "")
+		run := env.runCmd
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if slices.Contains(args, "sql:"+other) {
+				t.Errorf("undo touched the other database: %v", args)
+			}
+			return run(ctx, name, args...)
+		}
+		if err := step.undo(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if fingerprintOf(t, nss.entries[browserCANSSNickname].pem) != fingerprintOf(t, oldCA) || !marker(t, env, nss, oldCA) {
+			t.Fatal("the previous CA was not restored where it was replaced")
+		}
+	})
+
+	t.Run("a certificate somebody else put there", func(t *testing.T) {
+		env, nss, _, _ := setup(t)
+		operators := distinctTestCA(t)
+		nss.entries[browserCANSSNickname] = fakeNSSEntry{trust: browserCATrustArgs, pem: operators}
+		changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env)
+		if changed || err == nil || !strings.Contains(err.Error(), "refusing to overwrite operator-managed trust") {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if nss.entries[browserCANSSNickname].pem != operators {
+			t.Fatal("operator certificate was replaced")
+		}
+	})
+
+	t.Run("its own CA with trust the operator changed", func(t *testing.T) {
+		env, nss, oldCA, _ := setup(t)
+		nss.entries[browserCANSSNickname] = fakeNSSEntry{trust: "CT,C,", pem: oldCA}
+		changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env)
+		if changed || err == nil || !strings.Contains(err.Error(), `has trust "CT,C,"`) {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if entry := nss.entries[browserCANSSNickname]; entry.pem != oldCA || entry.trust != "CT,C," {
+			t.Fatalf("operator trust was changed: %+v", entry)
+		}
+	})
+
+	t.Run("the new CA is already there under another name", func(t *testing.T) {
+		env, nss, oldCA, newCA := setup(t)
+		nss.entries["my own name"] = fakeNSSEntry{trust: browserCATrustArgs, pem: newCA}
+		if changed, err := stepEstablishBrowserCATrust().apply(t.Context(), env); changed || err == nil {
+			t.Fatalf("changed=%v err=%v", changed, err)
+		}
+		if nss.entries[browserCANSSNickname].pem != oldCA {
+			t.Fatal("working trust was removed before the refusal")
+		}
+	})
+}
+
 func TestProbeBrowserCATrustRefusalStates(t *testing.T) {
 	env, nss := newBrowserCAEnv(t)
 	probe := &probeEnv{
@@ -919,6 +1126,25 @@ func TestActionRemoveBrowserCATrustRemovesExactManagedCA(t *testing.T) {
 	}
 	if _, ok := nss.entries[browserCANSSNickname]; ok {
 		t.Fatal("exact managed CA survived removal")
+	}
+}
+
+func TestActionRemoveBrowserCATrustPreservesOperatorTrustChanges(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	entry := nss.entries[browserCANSSNickname]
+	entry.trust = "CT,C,"
+	nss.entries[browserCANSSNickname] = entry
+	if err := actionRemoveBrowserCATrust().undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "refusing to remove operator-managed trust") {
+		t.Fatalf("rollback error = %v, want refusal", err)
+	}
+	if nss.entries[browserCANSSNickname] != entry {
+		t.Fatal("rollback removed operator trust")
+	}
+	if _, err := os.Stat(browserCAMarkerPath(env)); err != nil {
+		t.Fatalf("rollback lost the ownership record: %v", err)
 	}
 }
 
@@ -1011,4 +1237,327 @@ func TestBrowserCATrustIgnoresUnrelatedNicknames(t *testing.T) {
 	if _, ok := nss.entries[browserCANSSNickname]; !ok {
 		t.Error("the managed nickname was not created")
 	}
+}
+
+// Whatever breaks while the CA is being replaced or put back, the operator is
+// told, and the record keeps naming a certificate Pipelock installed.
+func TestBrowserCAReplacementFailuresAreReported(t *testing.T) {
+	failOn := func(env *installEnv, nss *fakeNSS, match string, times int) {
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if times > 0 && strings.Contains(" "+strings.Join(args, " ")+" ", match) {
+				times--
+				return "database is locked", 1, nil
+			}
+			return nss.run(ctx, name, args...)
+		}
+	}
+	setup := func(t *testing.T) (*installEnv, *fakeNSS, step) {
+		t.Helper()
+		env, nss := newBrowserCAEnv(t)
+		if _, err := stepEstablishBrowserCATrust().apply(t.Context(), env); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(env.caExportPath, []byte(testPEMCA(t)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return env, nss, stepEstablishBrowserCATrust()
+	}
+	recordNames := func(t *testing.T, env *installEnv, allowed ...string) {
+		t.Helper()
+		_, got, err := recordedBrowserCA(env)
+		if err != nil || !slices.Contains(allowed, got) {
+			t.Fatalf("record names %q (%v), want one of Pipelock's own certificates", got, err)
+		}
+	}
+
+	t.Run("while replacing", func(t *testing.T) {
+		for _, tc := range []struct {
+			match, want string
+			keepsOld    bool
+		}{
+			{match: " -a ", want: "database is locked", keepsOld: true},
+			{match: " -D ", want: "remove the previous Pipelock CA", keepsOld: true},
+			{match: " -A ", want: "add Pipelock CA"},
+		} {
+			env, nss, step := setup(t)
+			old := nss.entries[browserCANSSNickname]
+			_, oldFingerprint, _ := recordedBrowserCA(env)
+			failOn(env, nss, tc.match, 1)
+			if _, err := step.apply(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err = %v, want %q", tc.match, err, tc.want)
+			}
+			if tc.keepsOld && nss.entries[browserCANSSNickname] != old {
+				t.Fatalf("%s: the working certificate is gone", tc.match)
+			}
+			recordNames(t, env, oldFingerprint, testBrowserCAFingerprint(t, env))
+			if tc.match == " -a " {
+				continue // Refused before anything changed, so there is nothing to undo.
+			}
+			// Undo works whether or not the old certificate had gone yet:
+			// certutil accepts one it already holds.
+			env.runCmd = nss.run
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatalf("%s: undo = %v", tc.match, err)
+			}
+			if nss.entries[browserCANSSNickname] != old {
+				t.Fatalf("%s: undo did not leave the working certificate", tc.match)
+			}
+			recordNames(t, env, oldFingerprint)
+		}
+	})
+
+	t.Run("while putting the old one back", func(t *testing.T) {
+		for _, tc := range []struct {
+			name, want string
+			fail       func(*installEnv, *fakeNSS)
+		}{
+			{"inspect", "database is locked", func(env *installEnv, nss *fakeNSS) { failOn(env, nss, " -L ", 1) }},
+			{"remove the new one", "remove Pipelock CA", func(env *installEnv, nss *fakeNSS) { failOn(env, nss, " -D ", 1) }},
+			{"add the old one", "restore previous Pipelock CA", func(env *installEnv, nss *fakeNSS) { failOn(env, nss, " -A ", 1) }},
+			{"stage the old one", "stage previous Pipelock CA", func(env *installEnv, _ *fakeNSS) {
+				write := env.writeFile
+				env.writeFile = func(path string, data []byte, mode os.FileMode) error {
+					if strings.HasSuffix(path, ".previous.pem") {
+						return os.ErrPermission
+					}
+					return write(path, data, mode)
+				}
+			}},
+		} {
+			env, nss, step := setup(t)
+			if _, err := step.apply(t.Context(), env); err != nil {
+				t.Fatal(err)
+			}
+			tc.fail(env, nss)
+			if err := step.undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("%s: err = %v, want %q", tc.name, err, tc.want)
+			}
+			// The attempt still knows the old CA, so undo can be retried.
+			env.runCmd = nss.run
+			if tc.name == "stage the old one" {
+				if _, ok := nss.entries[browserCANSSNickname]; !ok {
+					t.Fatal("staging the previous certificate failed after the working CA was removed")
+				}
+				env.writeFile = os.WriteFile
+			}
+			if err := step.undo(t.Context(), env); err != nil {
+				t.Fatalf("%s: retry = %v", tc.name, err)
+			}
+			if leftovers, _ := filepath.Glob(browserCAMarkerPath(env) + ".*.pem"); len(leftovers) != 0 {
+				t.Fatalf("%s: undo left %v", tc.name, leftovers)
+			}
+		}
+	})
+
+	t.Run("record can't be read", func(t *testing.T) {
+		env, nss, _ := setup(t)
+		read := env.readFile
+		env.readFile = func(path string) ([]byte, error) {
+			if path == browserCAMarkerPath(env) {
+				return nil, os.ErrPermission
+			}
+			return read(path)
+		}
+		if err := removeManagedBrowserCA(t.Context(), env); !errors.Is(err, os.ErrPermission) {
+			t.Fatalf("err = %v", err)
+		}
+		if _, ok := nss.entries[browserCANSSNickname]; !ok {
+			t.Fatal("a certificate was removed without its ownership record")
+		}
+	})
+}
+
+func TestBrowserCARerunKeepsOwnershipWhenPreferredDatabaseChanges(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	legacy := nss.db
+	nss.db = filepath.Join(agentHomeDir(env), nssDBRelXDG())
+	mustWriteFile(t, filepath.Join(nss.db, nssDatabaseFile), "")
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	mustWriteFile(t, filepath.Join(legacy, nssDatabaseFile), "")
+	other := &fakeNSS{db: legacy, entries: make(map[string]fakeNSSEntry)}
+	env.runCmd = other.run
+	if changed, err := establishAgentBrowserCATrust(t.Context(), env); changed || err == nil {
+		t.Errorf("rerun after preference changed returned changed=%v, err=%v", changed, err)
+	}
+	if db, _, err := recordedBrowserCA(env); db != nss.db || err != nil {
+		t.Errorf("ownership database = %q, %v, want %q", db, err, nss.db)
+	}
+	env.runCmd = nss.run
+	if err := removeManagedBrowserCA(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	if len(nss.entries) != 0 || len(other.entries) != 0 {
+		t.Fatal("managed trust was stranded after removal")
+	}
+}
+
+func TestBrowserCARollbackKeepsOwnershipWhenAgentHomeMoves(t *testing.T) {
+	env, nss := newBrowserCAEnv(t)
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	oldHome := agentHomeDir(env)
+	newHome := filepath.Join(filepath.Dir(oldHome), "moved")
+	if err := os.Rename(oldHome, newHome); err != nil {
+		t.Fatal(err)
+	}
+	lookup := env.lookupUser
+	env.lookupUser = func(name string) (*user.User, error) {
+		account, err := lookup(name)
+		if err == nil && name == env.agentUserName {
+			account.HomeDir = newHome
+		}
+		return account, err
+	}
+	env.runCmd = func(context.Context, string, ...string) (string, int, error) {
+		t.Fatal("rollback attempted to edit a database after the home moved")
+		return "", 0, nil
+	}
+	if err := actionRemoveBrowserCATrust().undo(t.Context(), env); err == nil || !strings.Contains(err.Error(), "agent home moved") {
+		t.Errorf("rollback error = %v", err)
+	}
+	if db, _, err := recordedBrowserCA(env); db != nss.db || err != nil || !env.preserveContainmentRecords {
+		t.Fatalf("ownership evidence was lost: db=%q err=%v preserve=%v", db, err, env.preserveContainmentRecords)
+	}
+}
+
+func newPendingRetryCAEnv(t *testing.T) (*installEnv, *fakeNSS, *fakeRunner, string, string) {
+	t.Helper()
+	env, nss := newBrowserCAEnv(t)
+	runner := newFakeRunner()
+	env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+		if name == browserCACertutilName {
+			return nss.run(ctx, name, args...)
+		}
+		return runner.run(ctx, name, args...)
+	}
+	seedProspectiveServiceBinary(t, env)
+	mustWriteFile(t, env.systemCABundlePath, "SYSTEM\n")
+	oldCA := testPEMCA(t)
+	mustWriteFile(t, env.caExportPath, oldCA)
+	mustWriteFile(t, env.caBundlePath, "SYSTEM\n"+oldCA)
+	if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+		t.Fatal(err)
+	}
+	newCA := distinctTestCA(t)
+	for _, cert := range []string{"", filepath.Join(env.configDir, "tls", "ca.pem")} {
+		args := []string{"-n", "-u", env.proxyUserName, "--", env.pipelockTarget, "tls", "show-ca"}
+		if cert != "" {
+			args = append(args, "--cert", cert)
+		}
+		runner.on(argvFor("sudo", args...), newCA, 0, nil)
+	}
+	return env, nss, runner, oldCA, newCA
+}
+
+func TestBrowserCAUndoKeepsNewCAWhenRetryRestartedFromPending(t *testing.T) {
+	failStep := step{
+		name: "fail-later",
+		desc: "fail after CA trust steps",
+		apply: func(context.Context, *installEnv) (bool, error) {
+			return false, errors.New("later install step failed")
+		},
+	}
+	assertCA := func(t *testing.T, env *installEnv, nss *fakeNSS, wantCA string) {
+		t.Helper()
+		wantFP, err := firstCertFingerprint([]byte(wantCA))
+		if err != nil {
+			t.Fatal(err)
+		}
+		exp, err := os.ReadFile(filepath.Clean(env.caExportPath))
+		if err != nil || !strings.Contains(string(exp), strings.TrimSpace(wantCA)) {
+			t.Fatalf("caExportPath does not match expected CA (err=%v)", err)
+		}
+		bundle, err := os.ReadFile(filepath.Clean(env.caBundlePath))
+		if err != nil || !strings.Contains(string(bundle), strings.TrimSpace(wantCA)) {
+			t.Fatalf("caBundlePath does not match expected CA (err=%v)", err)
+		}
+		entry, ok := nss.entries[browserCANSSNickname]
+		if !ok {
+			t.Fatal("browser CA missing from NSS store")
+		}
+		gotFP, err := firstCertFingerprint([]byte(entry.pem))
+		if err != nil || gotFP != wantFP {
+			t.Fatalf("NSS fingerprint = %q (err=%v), want %q", gotFP, err, wantFP)
+		}
+		if _, recFP, err := recordedBrowserCA(env); err != nil || recFP != wantFP {
+			t.Fatalf("recorded browser CA fingerprint = %q (err=%v), want %q", recFP, err, wantFP)
+		}
+	}
+
+	for _, enabled := range []string{"enabled", "disabled"} {
+		t.Run("pending_retry_"+enabled, func(t *testing.T) {
+			env, nss, runner, _, newCA := newPendingRetryCAEnv(t)
+			mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), enabled+"\n", 0, nil)
+
+			steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
+			_, err := runSteps(t.Context(), env, env.out, steps)
+			if err == nil {
+				t.Fatal("expected error from failing later step")
+			}
+			if strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("pending-retry undo falsely reported incomplete rollback: %v", err)
+			}
+			assertCA(t, env, nss, newCA)
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		mark func(*installEnv)
+	}{
+		{name: "config_changed_restores_old_ca", mark: func(env *installEnv) { env.serviceConfigChanged = true }},
+		{name: "files_changed_restores_old_ca", mark: func(env *installEnv) { env.serviceFilesChanged = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, nss, runner, oldCA, _ := newPendingRetryCAEnv(t)
+			mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+			tc.mark(env)
+			runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+			runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+
+			steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust(), failStep}
+			_, err := runSteps(t.Context(), env, env.out, steps)
+			if err == nil {
+				t.Fatal("expected error from failing later step")
+			}
+			if strings.Contains(err.Error(), "rollback incomplete") {
+				t.Fatalf("changed-input undo falsely reported incomplete rollback: %v", err)
+			}
+			assertCA(t, env, nss, oldCA)
+		})
+	}
+
+	t.Run("pending_retry_add_failure_reports_incomplete_undo", func(t *testing.T) {
+		env, nss, runner, _, newCA := newPendingRetryCAEnv(t)
+		mustWriteFile(t, pendingServiceInstallPath(env), pendingServiceInstallRecord)
+		runner.on(argvFor(testSystemctl, "show", "--property=ActiveState", "--value", "pipelock"), "active\n", 0, nil)
+		runner.on(argvFor(testSystemctl, "is-enabled", "pipelock"), "enabled\n", 0, nil)
+
+		inner := env.runCmd
+		failedAdd := false
+		env.runCmd = func(ctx context.Context, name string, args ...string) (string, int, error) {
+			if name == browserCACertutilName && !failedAdd && strings.Contains(strings.Join(args, " "), " -A ") {
+				failedAdd = true
+				return "certutil: add failed", 255, nil
+			}
+			return inner(ctx, name, args...)
+		}
+
+		steps := []step{stepEnableSystemUnit(), stepExportPipelockCA(), stepWriteCombinedCABundle(), stepEstablishBrowserCATrust()}
+		_, err := runSteps(t.Context(), env, env.out, steps)
+		if err == nil || !strings.Contains(err.Error(), "rollback incomplete") {
+			t.Fatalf("expected rollback incomplete error when -A fails on pending retry, got: %v", err)
+		}
+		// A rerun recovers cleanly and aligns all three CA surfaces on the new CA.
+		env.runCmd = inner
+		if _, err := establishAgentBrowserCATrust(t.Context(), env); err != nil {
+			t.Fatalf("rerun establishAgentBrowserCATrust failed: %v", err)
+		}
+		assertCA(t, env, nss, newCA)
+	})
 }
