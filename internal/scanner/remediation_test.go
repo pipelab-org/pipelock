@@ -947,6 +947,29 @@ func TestJSONInspectionRemediationReasonFormats(t *testing.T) {
 	}
 }
 
+func TestURLDLPMatchWithNoteMarkerDoesNotTriggerInspectionLimit(t *testing.T) {
+	for _, tt := range []struct {
+		label, reason string
+	}{
+		{ScannerDLP, "DLP match: " + UninspectableEncodedContentPattern + "; warning only: note (high)"},
+		{ScannerCoreDLP, "core DLP match: " + UninspectableJSONNumberPattern + "; warning only: note (high)"},
+		{ScannerDLP, "DLP match: " + UninspectableEncodedContentPattern + "; request body scan failed: err (high)"},
+	} {
+		t.Run(tt.reason, func(t *testing.T) {
+			got, ok := GuidanceForResult(tt.label, tt.reason)
+			baseline, _ := GuidanceFor(tt.label)
+			if !ok || got != baseline {
+				t.Fatalf("URL DLP reason %q got fixed-limit guidance %+v, want baseline %+v", tt.reason, got, baseline)
+			}
+		})
+	}
+	// WebSocket/reverse "DLP: " still cuts trailing body refusal notes.
+	got, ok := GuidanceForResult(ScannerDLP, "DLP: "+UninspectableEncodedContentPattern+"; warning only: Other")
+	if !ok || !got.Immutable || !strings.Contains(got.OperatorKnob, "Decoder depth and work bounds are fixed") {
+		t.Fatalf("WS DLP refusal with note lost decoder-limit guidance: %+v, %v", got, ok)
+	}
+}
+
 func TestJSONInspectionRemediationRequiresPatternIdentity(t *testing.T) {
 	for _, pattern := range []string{"prefix " + UninspectableJSONNumberPattern, UninspectableJSONNumberPattern + " suffix", "ordinary, " + UninspectableJSONNumberPattern, "request body contains secret: " + UninspectableJSONNumberPattern, " " + UninspectableJSONNumberPattern + " "} {
 		got, ok := GuidanceForResultWithPatterns(ScannerBodyDLP, pattern, []string{pattern})

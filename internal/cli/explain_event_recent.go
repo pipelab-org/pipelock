@@ -234,13 +234,38 @@ func explainEventSecretName(report explainEventReport) string {
 	if report.PatternName != "" {
 		return report.PatternName
 	}
-	if names, ok := strings.CutPrefix(report.Reason, explainEventBodySecretPrefix); ok {
-		return names
+	if report.secretNames != "" {
+		return report.secretNames
+	}
+	if report.Scanner == scanner.ScannerBodyDLP && explainEventBodyNonSecretReason(report.Reason) {
+		return ""
 	}
 	if m := explainEventDLPReasonRe.FindStringSubmatch(report.Reason); m != nil {
 		return m[1]
 	}
 	return "secret or credential"
+}
+
+// explainEventBodyNonSecretReason reports a body_dlp refusal reason whose
+// cause is not an enforcing secret (for example an unread upload, warning-only
+// note, scan failure, prompt injection, address finding, or high entropy).
+func explainEventBodyNonSecretReason(reason string) bool {
+	if scanner.IsUnreadBodyReason(reason) {
+		return true
+	}
+	for _, prefix := range []string{
+		scanner.RefusalWarningNote,
+		scanner.RefusalScanFailedNote,
+		"request body contains prompt injection: ",
+		"address poisoning detected: ",
+		"high entropy request body content",
+		"opaque ",
+	} {
+		if strings.HasPrefix(reason, prefix) {
+			return true
+		}
+	}
+	return false
 }
 
 // explainEventSecretLocation says which part of the request held the secret,
