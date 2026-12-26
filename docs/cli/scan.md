@@ -37,8 +37,8 @@ Not every invisible character is equally suspicious in a file, so findings carry
 | Severity | Examples |
 |---|---|
 | `high` | Bidi embedding/override (U+202A–U+202E), bidi isolates (U+2066–U+2069), word joiner (U+2060), zero-width space (U+200B). |
-| `medium` | Directional marks (U+200E/U+200F), BOM (U+FEFF), invisible math operators, Arabic letter mark. |
-| `low` | Contextually legitimate characters: zero-width non-joiner/joiner (Persian/Arabic, emoji), soft hyphen, combining grapheme joiner. |
+| `medium` | Directional marks (U+200E/U+200F), BOM (U+FEFF), invisible math operators, Arabic letter mark, any other invisible format character. |
+| `low` | Contextually legitimate characters: zero-width non-joiner/joiner (Persian/Arabic, emoji), soft hyphen, combining grapheme joiner, variation selectors. |
 
 ## Exit codes
 

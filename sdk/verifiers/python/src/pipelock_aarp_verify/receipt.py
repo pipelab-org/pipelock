@@ -1861,7 +1861,7 @@ def _require_transform_profile(value: Any, name: str) -> None:
     profile = _require_string(value, name)
     prefix = "pipelock-transform-v"
     version = profile.removeprefix(prefix)
-    if version == profile or not version.isdecimal():
+    if version == profile or not (version.isascii() and version.isdecimal()):
         raise ReceiptError(f"{name} must be pipelock-transform-vN")
 
 

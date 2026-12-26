@@ -113,9 +113,9 @@ var responseRuneForms [responseScreenWideEnd]atomic.Uint32
 //     removes it and brings its neighbors together.
 //   - It starts a segment for the compatibility normalization, and so does the
 //     first character it folds to, which the spaced pipeline normalizes again.
-//   - What the confusable map makes of it starts a segment for the canonical
-//     decomposition, and what mark stripping leaves of that starts one for the
-//     final composition.
+//   - What it folds to starts a segment for the canonical decomposition, and
+//     what mark stripping and then the confusable map leave of that starts one
+//     for the final composition.
 //
 // The remaining stages map characters one by one. A character that does join,
 // or that turns into several, is normalized together with the text it may
@@ -147,10 +147,10 @@ func newResponseRune(r rune) uint32 {
 		return responseRuneJoins
 	}
 	folded := norm.NFKC.String(source)
-	mapped := normalize.ConfusableToASCII(folded)
-	stripped := normalize.StripCombiningMarks(mapped)
-	if stripped == "" || !norm.NFKC.PropertiesString(source).BoundaryBefore() || !norm.NFKC.PropertiesString(folded).BoundaryBefore() ||
-		!norm.NFD.PropertiesString(mapped).BoundaryBefore() || !norm.NFC.PropertiesString(stripped).BoundaryBefore() {
+	stripped := normalize.StripCombiningMarks(folded)
+	mapped := normalize.ConfusableToASCII(stripped)
+	if mapped == "" || !norm.NFKC.PropertiesString(source).BoundaryBefore() || !norm.NFKC.PropertiesString(folded).BoundaryBefore() ||
+		!norm.NFD.PropertiesString(folded).BoundaryBefore() || !norm.NFC.PropertiesString(mapped).BoundaryBefore() {
 		return responseRuneJoins
 	}
 	out := normalize.ForMatching(source)

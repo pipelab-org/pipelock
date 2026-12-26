@@ -512,6 +512,9 @@ jobs:
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          # Advisory early-warning threshold (60% of the ceiling, matching
+          # ci-shard-drift.yaml) so creeping tests warn on every main run.
+          EARLY_CEILING_SECONDS: '180'
           SHARD: ${{ matrix.shard }}
           PARTNER: ${{ matrix.partner }}
           RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
@@ -955,6 +958,7 @@ jobs:
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          EARLY_CEILING_SECONDS: '180'
         run: |
           set -o pipefail
           set +e
@@ -969,7 +973,7 @@ jobs:
             go test -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-oss.json
           test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-oss.json
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" --warn-test-seconds "$EARLY_CEILING_SECONDS" < /tmp/go-test-oss.json
           summary_status=$?
           if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
             echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
@@ -1061,6 +1065,9 @@ jobs:
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          # Advisory early-warning threshold (60% of the ceiling, matching
+          # ci-shard-drift.yaml) so creeping tests warn on every main run.
+          EARLY_CEILING_SECONDS: '180'
           SHARD: ${{ matrix.shard }}
           PARTNER: ${{ matrix.partner }}
           RECEIPT_LOAD_EVIDENCE_DIR: ${{ runner.temp }}/receipt-load-evidence
@@ -1282,6 +1289,7 @@ jobs:
           # top-level tests, so one test this slow overloads its shard; the
           # summarizer fails the shard and names the test to split.
           TEST_CEILING_SECONDS: '300'
+          EARLY_CEILING_SECONDS: '180'
         run: |
           set -o pipefail
           set +e
@@ -1296,7 +1304,7 @@ jobs:
             go test -tags enterprise -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
             | python3 scripts/stream_go_test_json.py --label "$TEST_LABEL" --json-out /tmp/go-test-enterprise.json
           test_status=$?
-          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" < /tmp/go-test-enterprise.json
+          python3 scripts/summarize_go_test_json.py --label "$TEST_LABEL" --max-test-seconds "$TEST_CEILING_SECONDS" --warn-test-seconds "$EARLY_CEILING_SECONDS" < /tmp/go-test-enterprise.json
           summary_status=$?
           if [ "$SECONDS" -gt "$SHARD_BUDGET_SECONDS" ]; then
             echo "::warning title=CI shard over time budget::${TEST_LABEL} took ${SECONDS}s, over the ${SHARD_BUDGET_SECONDS}s budget. Refresh scripts/ci_test_durations.json from the go-test-json artifacts or raise TEST_SPLITS for the tree."
@@ -1523,6 +1531,8 @@ jobs:
           BASE_SHA: ${{ steps.sources.outputs.base }}
           HEAD_SHA: ${{ steps.sources.outputs.head }}
           VARIANT: ${{ matrix.variant }}
+          TEST_CEILING_SECONDS: '300'
+          EARLY_CEILING_SECONDS: '180'
         run: |
           set -euo pipefail
           base="$BASE_SHA"
@@ -1532,7 +1542,10 @@ jobs:
           fi
           python3 scripts/ci_test_packages.py "${tags[@]}" \
             --changed-tests-base "$base" --changed-tests-head "$HEAD_SHA" \
-            --include-impacted --measure-changed-tests --json-out "changed-tests-${VARIANT}.json"
+            --include-impacted --measure-changed-tests \
+            --max-test-seconds "$TEST_CEILING_SECONDS" \
+            --warn-test-seconds "$EARLY_CEILING_SECONDS" \
+            --json-out "changed-tests-${VARIANT}.json"
 
       - name: Upload changed-test race timing
         continue-on-error: true

@@ -16,6 +16,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -509,7 +510,7 @@ func TestHiddenSurface_DataScriptDirective_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -547,7 +548,7 @@ func TestHiddenSurface_NoscriptDirective_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -586,7 +587,7 @@ func TestHiddenSurface_UnclosedHTMLCommentDirective_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -625,7 +626,7 @@ func TestHiddenSurface_SVGSelfClosingScript_DataScript_StillBlocked(t *testing.T
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -665,7 +666,7 @@ func TestHiddenSurface_SVGNestedScript_DataScript_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -706,7 +707,7 @@ func TestHiddenSurface_SVGNestedInForeignObject_DataScript_StillBlocked(t *testi
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -745,7 +746,7 @@ func TestHiddenSurface_MathMtextMglyph_DataScript_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -783,7 +784,7 @@ func TestHiddenSurface_MathMtextMalignmark_DataScript_StillBlocked(t *testing.T)
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -822,7 +823,7 @@ func TestHiddenSurface_MathAnnotationXMLPaddedEncoding_DataScript_StillBlocked(t
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -861,7 +862,7 @@ func TestHiddenSurface_MathAnnotationXMLHTMLEncoding_DataScript_StillBlocked(t *
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1005,7 +1006,7 @@ func TestHiddenSurface_QuotedAttrGt_DataScript_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1101,7 +1102,7 @@ func TestHiddenSurface_TypeDecoyInQuotedAttr_DataScript_StillBlocked(t *testing.
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1149,7 +1150,7 @@ func TestHiddenSurface_ComparisonLt_DataScript_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1192,7 +1193,7 @@ func TestHiddenSurface_ScriptEndWithAttrs_DataScript_StillBlocked(t *testing.T) 
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1299,7 +1300,7 @@ func TestHiddenSurface_ScriptDataDoubleEscaped_DataScript_StillBlocked(t *testin
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1343,7 +1344,7 @@ func TestHiddenSurface_UnterminatedJSONDataScript_StillBlocked(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1395,7 +1396,7 @@ func TestHiddenSurface_CommentInAttrBeforeExecScript_StillBlocked(t *testing.T) 
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1443,7 +1444,7 @@ func TestHiddenSurface_StyleOpenOutsideCloseInsideExec_StillBlocked(t *testing.T
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}

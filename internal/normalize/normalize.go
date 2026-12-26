@@ -118,15 +118,60 @@ func mcpToolNameSegment(value string) bool {
 	return true
 }
 
-// InvisibleRanges defines Unicode ranges stripped from all scanning paths.
-// Consolidates zero-width characters, Tags block (Pliny steganography vector),
-// and variation selectors (emoji steganography vector) into a single source of
-// truth. Ranges cover:
-//   - Soft hyphen, zero-width space through RTL mark, word joiner group, BOM
-//   - Variation selectors 1-16 (U+FE00-FE0F): emoji glyph modifiers
-//   - Tags block (U+E0000-E007F): deprecated language tags, steganography vector
-//   - Variation selectors supplement (U+E0100-E01EF): extended glyph modifiers
+// InvisibleRanges is the set of invisible characters every live scanning path
+// strips. It is derived from two published Unicode properties, not picked by
+// hand: every Default_Ignorable_Code_Point (DerivedCoreProperties.txt) and
+// every format character (General_Category Cf), except
+//   - Prepended_Concatenation_Mark, the format characters that are drawn, such
+//     as the Arabic number sign, and
+//   - U+180E, which Whitespace and StripExoticWhitespace already handle.
+//
+// The set is the same in Unicode 15.0 and 17.0. It is written out so that a Go
+// upgrade cannot change what a receipt's transform profile means;
+// TestInvisibleRangesMatchUnicodeProperties fails if Unicode's set moves. A
+// change here needs a new SpanProfile.
 var InvisibleRanges = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{Lo: 0x00AD, Hi: 0x00AD, Stride: 1}, // soft hyphen
+		{Lo: 0x034F, Hi: 0x034F, Stride: 1}, // combining grapheme joiner
+		{Lo: 0x061C, Hi: 0x061C, Stride: 1}, // Arabic letter mark
+		{Lo: 0x115F, Hi: 0x1160, Stride: 1}, // Hangul Choseong/Jungseong fillers
+		{Lo: 0x17B4, Hi: 0x17B5, Stride: 1}, // Khmer inherent vowels
+		{Lo: 0x180B, Hi: 0x180D, Stride: 1}, // Mongolian free variation selectors 1-3
+		{Lo: 0x180F, Hi: 0x180F, Stride: 1}, // Mongolian free variation selector 4
+		{Lo: 0x200B, Hi: 0x200F, Stride: 1}, // zero-width space through RTL mark
+		{Lo: 0x202A, Hi: 0x202E, Stride: 1}, // bidi embedding controls (LRE/RLE/PDF/LRO/RLO)
+		{Lo: 0x2060, Hi: 0x206F, Stride: 1}, // word joiner, invisible operators, bidi isolates, deprecated format characters
+		{Lo: 0x3164, Hi: 0x3164, Stride: 1}, // Hangul filler
+		{Lo: 0xFE00, Hi: 0xFE0F, Stride: 1}, // variation selectors 1-16
+		{Lo: 0xFEFF, Hi: 0xFEFF, Stride: 1}, // BOM / ZWNBSP
+		{Lo: 0xFFA0, Hi: 0xFFA0, Stride: 1}, // halfwidth Hangul filler
+		{Lo: 0xFFF0, Hi: 0xFFFB, Stride: 1}, // reserved ignorables, interlinear annotation anchors
+	},
+	R32: []unicode.Range32{
+		{Lo: 0x13430, Hi: 0x1343F, Stride: 1}, // Egyptian hieroglyph format controls
+		{Lo: 0x1BCA0, Hi: 0x1BCA3, Stride: 1}, // shorthand format controls
+		{Lo: 0x1D173, Hi: 0x1D17A, Stride: 1}, // musical symbol format controls
+		{Lo: 0xE0000, Hi: 0xE0FFF, Stride: 1}, // tags, variation selectors 17-256, reserved ignorables
+	},
+}
+
+// invisibleMarks are the members of InvisibleRanges that attach to the letter
+// before them. A view that turns invisible characters into spaces leaves these
+// for combining-mark removal, because a space there would split the word.
+// Variation selectors are not listed: spaced views have always split on them.
+var invisibleMarks = &unicode.RangeTable{
+	R16: []unicode.Range16{
+		{Lo: 0x034F, Hi: 0x034F, Stride: 1},
+		{Lo: 0x17B4, Hi: 0x17B5, Stride: 1},
+		{Lo: 0x180B, Hi: 0x180D, Stride: 1},
+		{Lo: 0x180F, Hi: 0x180F, Stride: 1},
+	},
+}
+
+// publishedInvisibleRanges is the set that evidence transform profiles v1 to
+// v5 and pipelock-transform-v1 pin. It must not change.
+var publishedInvisibleRanges = &unicode.RangeTable{
 	R16: []unicode.Range16{
 		{Lo: 0x00AD, Hi: 0x00AD, Stride: 1}, // soft hyphen
 		{Lo: 0x115F, Hi: 0x1160, Stride: 1}, // Hangul Choseong/Jungseong Fillers
@@ -491,10 +536,21 @@ func Leetspeak(s string) string {
 	return leetspeakBytes.apply(s)
 }
 
-// mapInvisible maps non-whitespace control characters and Unicode invisible
-// characters to the given replacement rune. Pass -1 to strip, ' ' to replace
-// with space. Whitespace controls (\t, \n, \r) are always preserved.
-func mapInvisible(s string, replacement rune) string {
+// strip removes non-whitespace control characters and invisible characters.
+// Whitespace controls (\t, \n, \r) are always preserved.
+func (p pipeline) strip(s string) string {
+	return mapInvisible(s, -1, p.invisible, nil)
+}
+
+// space replaces what strip removes with spaces, except invisible marks.
+func (p pipeline) space(s string) string {
+	return mapInvisible(s, ' ', p.invisible, p.marks)
+}
+
+// mapInvisible maps non-whitespace control characters and the characters in
+// invisible to replacement, and drops them when replacement is negative.
+// Characters in keep, which may be nil, stay.
+func mapInvisible(s string, replacement rune, invisible, keep *unicode.RangeTable) string {
 	if isMatchingASCII(s) {
 		return s
 	}
@@ -508,7 +564,7 @@ func mapInvisible(s string, replacement rune) string {
 		if r >= 0x80 && r <= 0x9F {
 			return replacement
 		}
-		if unicode.Is(InvisibleRanges, r) {
+		if unicode.Is(invisible, r) && (keep == nil || !unicode.Is(keep, r)) {
 			return replacement
 		}
 		return r
@@ -522,17 +578,18 @@ func mapInvisible(s string, replacement rune) string {
 //
 //pipelock:provenance-transform invisible_strip
 func StripZeroWidth(s string) string {
-	return mapInvisible(s, -1)
+	return livePipeline.strip(s)
 }
 
 // ReplaceInvisibleWithSpace replaces invisible/control characters with spaces
 // instead of dropping them. Preserves word boundaries at invisible character
 // positions: "ignore\u200ball" becomes "ignore all" (detectable) instead of
 // "ignoreall" (bypass). Used in policy matching where word boundaries matter.
+// Invisible combining marks stay for mark removal; see invisibleMarks.
 //
 //pipelock:provenance-transform invisible_space
 func ReplaceInvisibleWithSpace(s string) string {
-	return mapInvisible(s, ' ')
+	return livePipeline.space(s)
 }
 
 // ConfusableToASCII maps visually identical non-Latin characters to their Latin
@@ -552,7 +609,8 @@ func ConfusableToASCII(s string) string {
 
 // StripCombiningMarks removes Unicode combining marks (category Mn) that survive
 // NFKC normalization. NFD decomposition reverses NFKC composition so combining
-// marks can be stripped. Applied after NFKC + confusable mapping.
+// marks can be stripped. Applied after NFKC and before confusable mapping, which
+// can then map the base letter this exposes.
 func StripCombiningMarks(s string) string {
 	s = norm.NFD.String(s)
 	return strings.Map(func(r rune) rune {
@@ -581,12 +639,16 @@ func StripControlChars(s string) string {
 func IsControlOrInvisible(r rune) bool { return isDLPControl(r) }
 
 func isDLPControl(r rune) bool {
-	return r <= 0x1F || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(InvisibleRanges, r)
+	return livePipeline.dlpControl(r)
+}
+
+func (p pipeline) dlpControl(r rune) bool {
+	return r <= 0x1F || r == 0x7F || (r >= 0x80 && r <= 0x9F) || unicode.Is(p.invisible, r)
 }
 
 // ForDLP applies the standard DLP normalization pipeline: strip all control/
 // invisible characters, remove exotic whitespace used to split secrets, NFKC
-// decomposition, confusable-to-ASCII mapping, combining mark removal. Used
+// decomposition, combining mark removal, confusable-to-ASCII mapping. Used
 // across all DLP scanning paths (URL segments, MCP text, env leak detection).
 //
 // StripExoticWhitespace runs BEFORE NFKC because NFKC compatibility-decomposes
@@ -679,34 +741,64 @@ func forDLPASCIIControls(s string, first int) string {
 // forDLPFull is the complete ForDLP pipeline without fast paths. It is the
 // reference the segmented fast path is derived from and tested against.
 func forDLPFull(s string) string {
-	return dlpNormalizeFull(s, true)
+	return livePipeline.dlp(s)
 }
 
-// stripFolded is false only for replay of published transform profiles.
-func dlpNormalizeFull(s string, stripFolded bool) string {
+// pipeline fixes the choices that differ between live scanning and the
+// normalization that already published profiles pinned. Receipts name a
+// profile, so a published pipeline never changes.
+type pipeline struct {
+	// invisible is the set of invisible characters to remove. marks, if set,
+	// is the part of it that a spaced view leaves for combining-mark removal.
+	invisible, marks *unicode.RangeTable
+	// stripFolded removes invisible characters that compatibility folding
+	// produces, not only those present before it.
+	stripFolded bool
+	// marksFirst removes combining marks before mapping confusables, so a base
+	// letter that removal exposes is mapped too.
+	marksFirst bool
+}
+
+var (
+	livePipeline = pipeline{invisible: InvisibleRanges, marks: invisibleMarks, stripFolded: true, marksFirst: true}
+	// replayPipeline is the order evidence transform profiles v1 to v5 pin.
+	replayPipeline = pipeline{invisible: publishedInvisibleRanges}
+)
+
+func (p pipeline) dlp(s string) string {
 	// These two stages only delete runes. Their union preserves the original
 	// order and strings.Map's malformed UTF-8 repair while walking once.
 	s = strings.Map(func(r rune) rune {
-		if isDLPControl(r) || isExoticWhitespace(r) {
+		if p.dlpControl(r) || isExoticWhitespace(r) {
 			return -1
 		}
 		return r
 	}, s)
-	// The first stage already removed every rune StripControlChars removes, so
+	// The first stage already removed every control and invisible character, so
 	// the second strip can change only output that compatibility folding changed.
 	folded := norm.NFKC.String(s)
-	if stripFolded && folded != s {
-		folded = StripControlChars(folded)
+	if p.stripFolded && folded != s {
+		folded = strings.Map(func(r rune) rune {
+			if p.dlpControl(r) {
+				return -1
+			}
+			return r
+		}, folded)
 	}
-	s = folded
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
-	return s
+	return p.foldLetters(folded)
+}
+
+// foldLetters removes combining marks and maps confusables to ASCII.
+func (p pipeline) foldLetters(s string) string {
+	if p.marksFirst {
+		return ConfusableToASCII(StripCombiningMarks(s))
+	}
+	return StripCombiningMarks(ConfusableToASCII(s))
 }
 
 // ForMatching applies the standard normalization pipeline for response/injection
-// scanning: strip invisible chars (preserve whitespace), NFKC, confusable mapping,
-// combining mark removal, whitespace normalization.
+// scanning: strip invisible chars (preserve whitespace), NFKC, combining mark
+// removal, confusable mapping, whitespace normalization.
 //
 //pipelock:provenance-transform matching_normalize
 func ForMatching(s string) string {
@@ -737,7 +829,7 @@ func decomposedMatchingFull(s string) string { return matchingNormalizeFull(s, f
 
 // matchingNormalizeFull is the complete matching pipeline without fast paths.
 func matchingNormalizeFull(s string, recompose bool) string {
-	return matchingPipelineFull(s, recompose, true)
+	return livePipeline.matching(s, recompose)
 }
 
 // ForMatchingSpaced is ForMatching with each control and invisible character
@@ -753,19 +845,23 @@ func ForMatchingSpaced(s string) string {
 }
 
 // ContainsInvisible reports whether s holds a control or invisible character
-// that ForMatching removes, before or after compatibility folding. Exactly
-// then does ForMatchingSpaced differ from ForMatching.
+// that ForMatchingSpaced turns into a space, before or after compatibility
+// folding. Exactly then does ForMatchingSpaced differ from ForMatching.
 func ContainsInvisible(s string) bool {
 	for _, r := range s {
 		if r <= 0xffff {
 			if scalarProperties[r]&invisibleFlag != 0 {
 				return true
 			}
-		} else if isMatchingStripped(r) || foldsToInvisible(r) {
+		} else if isSpacedInvisible(r) || foldsToInvisible(r) {
 			return true
 		}
 	}
 	return false
+}
+
+func isSpacedInvisible(r rune) bool {
+	return isMatchingStripped(r) && !unicode.Is(invisibleMarks, r)
 }
 
 // foldsToInvisible reports whether the compatibility decomposition of r holds
@@ -780,18 +876,15 @@ func foldsToInvisible(r rune) bool {
 	return bytes.ContainsFunc(decomposition, func(d rune) bool { return unicode.Is(InvisibleRanges, d) })
 }
 
-// stripFolded is false only for replay of published transform profiles.
-func matchingPipelineFull(s string, recompose, stripFolded bool) string {
-	s = StripZeroWidth(s)
-	// Compatibility folding can produce characters in InvisibleRanges. Output
+func (p pipeline) matching(s string, recompose bool) string {
+	s = p.strip(s)
+	// Compatibility folding can produce invisible characters. Output
 	// folding left unchanged has none, because the first strip removed them.
 	folded := norm.NFKC.String(s)
-	if stripFolded && folded != s {
-		folded = StripZeroWidth(folded)
+	if p.stripFolded && folded != s {
+		folded = p.strip(folded)
 	}
-	s = folded
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
+	s = p.foldLetters(folded)
 	if recompose {
 		s = norm.NFC.String(s)
 	}
@@ -937,8 +1030,7 @@ func parseHex4(s string) (rune, bool) {
 func ForPolicy(s string) string {
 	s = ReplaceInvisibleWithSpace(s)
 	s = ReplaceInvisibleWithSpace(norm.NFKC.String(s))
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
+	s = livePipeline.foldLetters(s)
 	s = Whitespace(s)
 	return s
 }
@@ -957,7 +1049,7 @@ func FoldVowels(s string) string {
 }
 
 // ForToolText applies normalization for MCP tool description scanning. Strips ALL
-// control chars and invisibles, then NFKC + confusable + marks + leetspeak +
+// control chars and invisibles, then NFKC + marks + confusable + leetspeak +
 // whitespace. More aggressive than ForMatching because tool descriptions have no
 // legitimate control chars - any present are evasion attempts.
 func ForToolText(s string) string {
@@ -976,7 +1068,7 @@ func ForToolTextSpaced(s string) string {
 
 func replaceToolControlsWithSpace(s string) string {
 	return strings.Map(func(r rune) rune {
-		if isDLPControl(r) {
+		if isDLPControl(r) && !unicode.Is(invisibleMarks, r) {
 			return ' '
 		}
 		return r
@@ -986,8 +1078,7 @@ func replaceToolControlsWithSpace(s string) string {
 func toolTextNormalize(s string, controls func(string) string) string {
 	s = controls(s)
 	s = controls(norm.NFKC.String(s))
-	s = ConfusableToASCII(s)
-	s = StripCombiningMarks(s)
+	s = livePipeline.foldLetters(s)
 	s = Leetspeak(s)
 	s = Whitespace(s)
 	return s
@@ -1002,7 +1093,7 @@ const (
 // operations. A RuneError may denote malformed input, which ToLower repairs.
 var scalarProperties = func() (table [65536]byte) {
 	for r := rune(0); r <= 0xffff; r++ {
-		if isMatchingStripped(r) || foldsToInvisible(r) {
+		if isSpacedInvisible(r) || foldsToInvisible(r) {
 			table[r] |= invisibleFlag
 		}
 		if unicode.ToLower(r) != r || r == utf8.RuneError {

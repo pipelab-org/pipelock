@@ -12,13 +12,14 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 // The workers must produce what one scan after another produces: the same
 // findings, in view order, across batch boundaries.
 func TestStructuredResponseWorkersMatchSerialScan(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)

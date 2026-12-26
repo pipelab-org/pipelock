@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/ael"
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
@@ -493,6 +494,7 @@ func TestNativeWriterOutageHTTPAdmission(t *testing.T) {
 	for _, required := range []bool{false, true} {
 		t.Run(fmt.Sprintf("required=%t", required), func(t *testing.T) {
 			p, emitter, _ := newNativeCapacityProxy(t, nativeRequestRecords+10, func(cfg *config.Config) {
+				configtest.EnableBuiltInLanguageRules(cfg)
 				cfg.FlightRecorder.RequireReceipts = required
 				cfg.ResponseScanning.Enabled = true
 				cfg.ResponseScanning.Action = config.ActionBlock

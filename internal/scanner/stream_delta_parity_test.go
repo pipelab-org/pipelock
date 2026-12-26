@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/jsonnumber"
 	"github.com/luckyPipewrench/pipelock/internal/seedprotect"
 )
@@ -951,7 +952,7 @@ func TestAssembledLayerWithLane_ZeroCueAndZeroAdmitEdgeParity(t *testing.T) {
 }
 
 func TestRollingResponse_NonASCIILiteralDeltaParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := WithoutTextProofs(MustNew(cfg))
@@ -1179,7 +1180,7 @@ func TestDLPDelta_LongestAnchoredRun(t *testing.T) {
 }
 
 func TestRollingResponseMap_ByteCapLRUEvictionAndReset(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = true
 	sc := WithoutTextProofs(MustNew(cfg))

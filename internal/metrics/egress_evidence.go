@@ -23,6 +23,8 @@ type EgressEvidenceRunReport struct {
 	End        time.Time                     `json:"end"`
 	Status     string                        `json:"status"`
 	Observed   EgressEvidenceDecisionSummary `json:"observed"`
+	// Reasons says why Status is unverified, as fixed codes without labels.
+	Reasons []string `json:"reasons,omitempty"`
 }
 
 // EgressEvidenceStats reports the scoped signed egress-evidence run state on /stats.

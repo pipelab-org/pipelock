@@ -13,6 +13,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/session"
 )
@@ -278,7 +279,7 @@ func TestApprovalBaseline_FreshInstallHTTP(t *testing.T) {
 	})
 
 	t.Run("B7_opaque_connect_and_ws_disclosed_without_enforcement_change", func(t *testing.T) {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.ForwardProxy.Enabled = true
 		cfg.TLSInterception.Enabled = false
 		cfg.WebSocketProxy.Enabled = true

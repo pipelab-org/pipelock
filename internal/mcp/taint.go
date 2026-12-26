@@ -682,6 +682,8 @@ func pickAttribution(eval MCPInputEvaluation) (layer, pattern, severity string) 
 		return mcpReceiptLayerDoW, firstNonEmpty(eval.DoWReason, blockingGateDoW), config.SeverityHigh
 	case blockingGateFrozenTool:
 		return mcpReceiptLayerToolInventory, firstNonEmpty(eval.FrozenToolName, blockingGateFrozenTool), config.SeverityHigh
+	case blockingGateToolDefinition:
+		return mcpReceiptLayerToolInventory, string(eval.DefinitionRefusal), config.SeverityHigh
 	case blockingGateChain:
 		return mcpReceiptLayerChain, firstNonEmpty(eval.ChainPatternName, eval.ChainReason), firstNonEmpty(eval.ChainSeverity, config.SeverityHigh)
 	case blockingGateParseError:

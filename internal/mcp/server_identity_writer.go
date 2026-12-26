@@ -14,11 +14,15 @@ type serverIdentityMessageWriter struct {
 }
 
 func (w *serverIdentityMessageWriter) WriteMessage(msg []byte) error {
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *serverIdentityMessageWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	if err := w.opts.checkServerIdentity(); err != nil {
 		dropMCPDenial(w.opts, mcpIdentityMcpResponseDenialAudit(), "response")
 		return &mcpFinalizedDenialError{err: err}
 	}
-	return w.writer.WriteMessage(msg)
+	return writeMCPMessageBefore(w.writer, msg, beforeWrite)
 }
 
 func (w *serverIdentityMessageWriter) writeDeniedMessage(msg []byte) error {

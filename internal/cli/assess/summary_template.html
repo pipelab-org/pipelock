@@ -523,6 +523,7 @@
                 <div class="stat-card">
                     <div class="stat-value" style="color: {{gradeColor (gradeFromScore .DetectionPct)}};">{{.DetectionPct}}%</div>
                     <div class="stat-label">Attack scenarios detected</div>
+                    {{if .DetectionNote}}<div class="stat-label">{{.DetectionNote}}</div>{{end}}
                 </div>
             </div>
         </section>

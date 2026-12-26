@@ -47,7 +47,7 @@ func TestMCPToolNameAlias(t *testing.T) {
 
 // TestForDLP_Parity verifies ForDLP produces identical output to the
 // inline 5-step pipeline (StripControlChars → StripExoticWhitespace →
-// NFKC → ConfusableToASCII → StripCombiningMarks). Each row runs the
+// NFKC → StripCombiningMarks → ConfusableToASCII). Each row runs the
 // helper and then replays the manual pipeline so a future reordering
 // or missing step fails loudly.
 func TestForDLP_Parity(t *testing.T) {
@@ -97,8 +97,8 @@ func TestForDLP_Parity(t *testing.T) {
 			old = StripExoticWhitespace(old)
 			old = norm.NFKC.String(old)
 			old = StripControlChars(old)
-			old = ConfusableToASCII(old)
 			old = StripCombiningMarks(old)
+			old = ConfusableToASCII(old)
 			if got != old {
 				t.Errorf("ForDLP(%q) = %q but manual pipeline = %q — parity broken", tt.input, got, old)
 			}
@@ -148,8 +148,8 @@ func TestMatchingNormalizePrintableASCIIReferenceParity(t *testing.T) {
 			want := StripZeroWidth(input)
 			want = norm.NFKC.String(want)
 			want = StripZeroWidth(want)
-			want = ConfusableToASCII(want)
 			want = StripCombiningMarks(want)
+			want = ConfusableToASCII(want)
 			if recompose {
 				want = norm.NFC.String(want)
 			}

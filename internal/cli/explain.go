@@ -26,6 +26,9 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
+// explainNoWordingRuleNote keeps ALLOWED from reading as "checked and clean".
+const explainNoWordingRuleNote = "no wording rule read this text: prompt-injection wording rules are off, so this verdict says nothing about its wording"
+
 const explainWordingTaintWarning = "Taint treats wording alone as a warning. Response delivery follows the configured scan action."
 
 // explain output view labels. For a raw URL the matching surface is URL
@@ -702,6 +705,9 @@ func buildExplainSurfaceReport(cmd *cobra.Command, cfg *config.Config, cfgLabel,
 	// Explain answers what an agent hook on this host would decide, so it
 	// resolves paths here the same way the hooks do.
 	pc.EnableLocalPathIdentity()
+	if cfg.PromptInjectionMode() == config.ActionAllow {
+		report.Notes = append(report.Notes, explainNoWordingRuleNote)
+	}
 	decision := decide.Decide(cmd.Context(), cfg, sc, pc, action)
 
 	report.Allowed = decision.Outcome == decide.Allow

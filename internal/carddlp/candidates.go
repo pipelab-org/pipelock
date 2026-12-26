@@ -56,7 +56,7 @@ func visit(text string, view candidateView, yield func(Candidate) bool) bool {
 				next++
 			}
 		}
-		if view.openEdges || leftBoundary(text, start) {
+		if ValidIssuerFirstDigit(text[start]) && (view.openEdges || leftBoundary(text, start)) {
 			var digits [MaxDigits]byte
 			var groups [MaxDigits]int
 			n, count, at, dots := 0, 0, start, 0

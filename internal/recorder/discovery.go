@@ -63,16 +63,42 @@ func evidenceReadMode(modes []EvidenceReadMode) EvidenceReadMode {
 }
 
 func refuseReceiptDirectoryEntries(dir string, entries []fs.DirEntry, mode EvidenceReadMode) error {
+	return refuseReceiptDirectoryEntriesExcept(dir, entries, mode, nil)
+}
+
+// refuseReceiptDirectoryEntriesExcept checks every name, and the content of
+// each legacy candidate that settled does not vouch for. A nil settled vouches
+// for nothing.
+func refuseReceiptDirectoryEntriesExcept(dir string, entries []fs.DirEntry, mode EvidenceReadMode, settled func(name string) bool) error {
+	return refuseReceiptDirectoryEntriesOpened(dir, entries, mode, settled, nil)
+}
+
+// refuseReceiptDirectoryEntriesOpened is refuseReceiptDirectoryEntriesExcept
+// using an already-open directory. A nil directory is opened from dir. The
+// caller keeps a directory it passed in.
+func refuseReceiptDirectoryEntriesOpened(dir string, entries []fs.DirEntry, mode EvidenceReadMode, settled func(name string) bool, already *os.File) error {
 	if !mode.allowsMixedReceiptProfiles() {
 		if name := evidencename.ReceiptProfileEntry(entries); name != "" {
 			return legacyEvidenceFormatError(filepath.Join(dir, name))
 		}
+		directory := already
 		for _, entry := range entries {
 			if entry.IsDir() || !entry.Type().IsRegular() || !evidencename.IsLegacyReceiptCandidate(entry.Name()) {
 				continue
 			}
+			if settled != nil && settled(entry.Name()) {
+				continue
+			}
 			path := filepath.Join(dir, entry.Name())
-			claimed, err := fileClaimsReceiptProfile(path)
+			if directory == nil {
+				opened, err := OpenEvidenceDirectory(dir)
+				if err != nil {
+					return &fs.PathError{Op: "probe evidence format", Path: path, Err: err}
+				}
+				defer func() { _ = opened.Close() }()
+				directory = opened
+			}
+			claimed, err := fileClaimsReceiptProfile(directory, entry.Name())
 			if err != nil {
 				return &fs.PathError{Op: "probe evidence format", Path: path, Err: err}
 			}
@@ -172,6 +198,28 @@ func ResolveEvidenceRoot(root string) (string, error) {
 // discoverEvidenceLocations anchors traversal to an opened root. The optional
 // hooks let tests replace the pathname around the final root open.
 func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
+	return discoverEvidenceLocationsReusing(root, false, beforeRootOpen, afterRootOpen, modes...)
+}
+
+// heldShardCheck returns a predicate for shard names when this process holds
+// an admitted writer lock, or nil otherwise. Pass the identity of the listed
+// directory so the check applies only to shards directly in that directory.
+//
+// Ceremony logs and receipt-group files are not shards, so whoever lists them
+// still probes them.
+func heldShardCheck(directory os.FileInfo) func(name string) bool {
+	if !evidenceDirFormatHeld(directory) {
+		return nil
+	}
+	return func(name string) bool {
+		_, _, ok := evidencename.Parse(name)
+		return ok
+	}
+}
+
+// discoverEvidenceLocationsReusing can reuse a held format check for the
+// shards directly in root. It searches every directory below as usual.
+func discoverEvidenceLocationsReusing(root string, reuseHeldCheck bool, beforeRootOpen, afterRootOpen func(), modes ...EvidenceReadMode) ([]EvidenceLocation, error) {
 	cleanRoot, err := ResolveEvidenceRoot(root)
 	if err != nil {
 		return nil, err
@@ -225,7 +273,11 @@ func discoverEvidenceLocations(root string, beforeRootOpen, afterRootOpen func()
 	var visit func(relPath string) error
 	visit = func(relPath string) error {
 		absoluteDir := filepath.Join(cleanRoot, filepath.FromSlash(relPath))
-		subdirectories, hasEvidence, readErr := inspectEvidenceDirectory(rootFS, relPath, absoluteDir, mode)
+		var settled func(name string) bool
+		if reuseHeldCheck && relPath == "." {
+			settled = heldShardCheck(rootedInfo)
+		}
+		subdirectories, hasEvidence, readErr := inspectEvidenceDirectory(rootFS, relPath, absoluteDir, mode, settled)
 		if readErr != nil {
 			return fmt.Errorf("read evidence directory %q: %w", relPath, readErr)
 		}
@@ -396,24 +448,20 @@ func validateEvidenceRootComponents(cleanRoot string) (fs.FileInfo, error) {
 // inspectEvidenceDirectory reports whether dir directly holds evidence files
 // and names the subdirectories to descend into. Every entry is inspected, so a
 // symlink or unreadable entry anywhere in the directory is refused.
-func inspectEvidenceDirectory(rootFS fs.FS, dir, absoluteDir string, mode EvidenceReadMode) (subdirectories []string, hasEvidence bool, err error) {
+func inspectEvidenceDirectory(rootFS fs.FS, dir, absoluteDir string, mode EvidenceReadMode, settled func(name string) bool) (subdirectories []string, hasEvidence bool, err error) {
 	entries, err := fs.ReadDir(rootFS, dir)
 	if err != nil {
 		return nil, false, err
 	}
-	if err := refuseReceiptDirectoryEntries(absoluteDir, entries, mode); err != nil {
+	if err := refuseReceiptDirectoryEntriesExcept(absoluteDir, entries, mode, settled); err != nil {
 		return nil, false, err
 	}
 	for _, entry := range entries {
 		name := entry.Name()
-		info, err := entry.Info()
-		if err != nil {
-			return nil, false, err
-		}
-		if info.Mode()&fs.ModeSymlink != 0 {
+		if entry.Type()&fs.ModeSymlink != 0 {
 			return nil, false, fmt.Errorf("%w: refuse symlink in evidence directory: %q", ErrEvidenceRefused, path.Join(dir, name))
 		}
-		if info.IsDir() {
+		if entry.IsDir() {
 			if !isReservedEvidenceCeremonyDir(name) {
 				subdirectories = append(subdirectories, name)
 			}
@@ -440,7 +488,11 @@ func isEvidenceRawSidecar(name string) bool {
 // location exists. It refuses an ambiguous root rather than silently choosing
 // a location.
 func ResolveEvidenceLocation(root, locationID string, modes ...EvidenceReadMode) (EvidenceLocation, error) {
-	locations, err := DiscoverEvidenceLocations(root, modes...)
+	return resolveEvidenceLocationReusing(root, locationID, false, modes...)
+}
+
+func resolveEvidenceLocationReusing(root, locationID string, reuseHeldCheck bool, modes ...EvidenceReadMode) (EvidenceLocation, error) {
+	locations, err := discoverEvidenceLocationsReusing(root, reuseHeldCheck, nil, nil, modes...)
 	if err != nil {
 		return EvidenceLocation{}, err
 	}

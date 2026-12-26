@@ -32,11 +32,11 @@ func TestNormalizationMemoPreservesDepthAndMixedInputs(t *testing.T) {
 			input = want
 		}
 	}
-	// Unicode canonical decomposition leaves a Cyrillic base letter after
-	// mark removal; the next pass applies the existing confusable mapping.
+	// U+0401 settles in one pass: mark removal exposes a mapped base letter.
+	// The memo still keys each input separately, including that settled form.
 	first := normalize.ForDLP("\u0401")
-	if first == normalize.ForDLP(first) {
-		t.Fatal("depth fixture did not exercise a second changing normalization pass")
+	if first != "E" || normalize.ForDLP(first) != first {
+		t.Fatalf("depth fixture = %q", first)
 	}
 	if len(memo.views) == 0 || len(memo.normalized) == 0 {
 		t.Fatal("mixed memo did not retain both kinds of pure view")

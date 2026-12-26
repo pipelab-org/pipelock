@@ -130,8 +130,9 @@ func TestSlackAuthTestTaintBootstrap(t *testing.T) {
 	}
 }
 
-// A successful identity response can be delivered even when the configured
-// scanner did not fully assess it. Delivery alone cannot confer trust.
+// A successful identity response can be delivered without being inspected, and
+// delivery alone cannot confer trust. Inspection that completes does, with or
+// without wording rules.
 func TestSlackStartupProofRequiresAssessment(t *testing.T) {
 	off := false
 	for _, tc := range []struct {
@@ -141,8 +142,8 @@ func TestSlackStartupProofRequiresAssessment(t *testing.T) {
 		wantProof bool
 	}{
 		{"eligible control", nil, "", true},
-		{"scanning disabled", func(c *config.Config) { c.ResponseScanning.Enabled = false }, "", false},
-		{"wording disabled", func(c *config.Config) { c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off} }, "", false},
+		{"scanning disabled", func(c *config.Config) { c.ResponseScanning.Enabled = false }, "", true},
+		{"wording disabled", func(c *config.Config) { c.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off} }, "", true},
 		{"domain exempt", func(c *config.Config) { c.ResponseScanning.ExemptDomains = []string{"slack.com"} }, "", false},
 		{"audit only", func(c *config.Config) { c.Enforce = &off }, "", false},
 		{"api error", nil, `{"ok":false,"team_id":"T123"}`, false},

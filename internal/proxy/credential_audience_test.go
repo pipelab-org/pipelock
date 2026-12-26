@@ -22,6 +22,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -374,7 +375,7 @@ func TestCredentialAudienceHosts_RuntimeBodyKnobsApplyWhenConfigured(t *testing.
 }
 
 func TestCredentialAudienceReceiptExtensionFallbackKeepsSignedReceipt(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -431,7 +432,7 @@ func fakeSlackBotToken() string {
 // extension carries the audience detail without becoming a signed
 // authorization claim.
 func TestRecordCredentialAudienceAllow_EmitsReceiptWithExtension(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -740,7 +741,7 @@ func TestReverseProxy_EmitCredentialAudienceReceipt_HashAndV2Fallback(t *testing
 	var v2Ptr atomic.Pointer[proxydecision.Emitter]
 	v2Ptr.Store(v2)
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	var cfgPtr atomic.Pointer[config.Config]
 	cfgPtr.Store(cfg)

@@ -261,17 +261,13 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 		return mcpResourceURIParserFinding("missing resources/read params")
 	}
 	if err := redact.NoDuplicateJSONKeys(trimmed); err != nil {
-		return []scanner.Result{{
-			Allowed: false,
-			Reason:  fmt.Sprintf("duplicate resource URI key: %v", err),
-			Scanner: scanner.ScannerParser,
-		}}
+		return mcpResourceURIParserFinding("resources/read params: " + messageParseRefusalReason(err))
 	}
 	var req struct {
 		URI string `json:"uri"`
 	}
 	if err := json.Unmarshal(trimmed, &req); err != nil {
-		return mcpResourceURIParserFinding(fmt.Sprintf("invalid resources/read params: %v", err))
+		return mcpResourceURIParserFinding("invalid resources/read params: expected an object with a string uri")
 	}
 	uri := strings.TrimSpace(req.URI)
 	if uri == "" {
@@ -282,7 +278,7 @@ func scanMCPResourceURI(ctx context.Context, method string, params json.RawMessa
 		return nil
 	}
 	if err != nil {
-		return mcpResourceURIParserFinding(fmt.Sprintf("invalid resource URL host: %v", err))
+		return mcpResourceURIParserFinding("invalid resource URL host")
 	}
 	// Preserve checks on a submitted HTTP(S) URL without consuming a second
 	// rate-limit slot. The resolved view below records the actual request.
@@ -424,16 +420,14 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 	// Every key-validation error fails closed before structural parsing.
 	if err := jsonrpc.ValidateMessageKeys(trimmed); err != nil {
 		verdict := InputVerdict{ID: recoveredID, Clean: false, Action: config.ActionBlock}
-		if redact.IsDuplicateKeyBlock(err) {
-			verdict.Error = fmt.Sprintf("duplicate JSON object key: %v", err)
-		} else {
+		if !redact.IsDuplicateKeyBlock(err) {
 			// Retain raw content diagnostics, but never forward guard failures.
 			verdict = scanRawBeforeForward(ctx, trimmed, sc, action)
 			verdict.ID = recoveredID
 			verdict.Clean = false
 			verdict.Action = config.ActionBlock
-			verdict.Error = fmt.Sprintf("invalid JSON: %v", err)
 		}
+		verdict.Error = messageParseRefusalReason(err)
 		return verdict
 	}
 
@@ -443,7 +437,7 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 			// Still scan raw text for secrets/injection before forwarding.
 			return scanRawBeforeForward(ctx, trimmed, sc, action)
 		}
-		return InputVerdict{ID: recoveredID, Clean: false, Error: fmt.Sprintf("invalid JSON: %v", err)}
+		return InputVerdict{ID: recoveredID, Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if rpc.JSONRPC != jsonrpc.Version {
@@ -454,7 +448,7 @@ func scanSingleInput(ctx context.Context, trimmed []byte, sc *scanner.Scanner, a
 		return InputVerdict{
 			ID:    rpc.ID,
 			Clean: false,
-			Error: fmt.Sprintf("not a JSON-RPC 2.0 message: jsonrpc=%q", rpc.JSONRPC),
+			Error: "not a JSON-RPC 2.0 message",
 		}
 	}
 
@@ -876,7 +870,7 @@ func scanRequestBatch(ctx context.Context, line []byte, sc *scanner.Scanner, act
 		if onParseError == config.ActionForward {
 			return scanRawBeforeForward(ctx, line, sc, action)
 		}
-		return InputVerdict{Clean: false, Error: fmt.Sprintf("invalid JSON batch: %v", err)}
+		return InputVerdict{Clean: false, Error: messageParseRefusalReason(err)}
 	}
 
 	if len(batch) == 0 {

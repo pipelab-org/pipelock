@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // corePayloadForFloor matches the immutable core "Prompt Injection" pattern.
@@ -28,7 +29,7 @@ var sseHoldbackFiller = "data: " + strings.Repeat("steady filler text ", 230) + 
 // The reverse proxy read the raw config flag and returned the upstream body
 // before any scan ran.
 func TestReverseCoreFloorRunsWithResponseScanningDisabled(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = false
 
@@ -58,7 +59,7 @@ func TestReverseCoreFloorRunsWithResponseScanningDisabled(t *testing.T) {
 // in-tree reverse harness happens to leave Action=block, so a guard-only change
 // passes the test above while a real deployment still leaks.
 func TestReverseCoreFloorWithEmptyActionStillBlocks(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = false
 	cfg.ResponseScanning.Action = ""
@@ -77,7 +78,7 @@ func TestReverseCoreFloorWithEmptyActionStillBlocks(t *testing.T) {
 }
 
 func TestReverseCoreFloorBlocksSSEWhenParentDisabled(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = false
 
@@ -172,7 +173,7 @@ func TestReverseCoreFloorStillServesCleanContentWhenDisabled(t *testing.T) {
 // actions empty, and an unrecognised action must not read as warn-and-forward
 // on the streaming path any more than it does on the buffered one.
 func TestReverseCoreFloorBlocksSSEWithEmptyActions(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Enabled = false
 	cfg.ResponseScanning.Action = ""

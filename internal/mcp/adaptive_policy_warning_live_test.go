@@ -250,7 +250,9 @@ func TestMCPAdaptiveRecoveryAcrossDeliveredWarnings(t *testing.T) {
 			if !send(recoveryToolCall(4, "lookup", "observation-marker")) || !strings.Contains(log.String(), "warning") || !strings.Contains(log.String(), "Observation marker") {
 				t.Fatalf("warning was not delivered and logged: %s", log)
 			}
-			if countClean() || !countClean() {
+			// The warned call earns nothing for its request and one clean
+			// observation for its delivered response, so the next is the third.
+			if rec.EscalationLevel() != 1 || !countClean() {
 				t.Fatalf("warning or policy refusal changed the recovery streak: level=%d score=%v", rec.EscalationLevel(), rec.ThreatScore())
 			}
 		})

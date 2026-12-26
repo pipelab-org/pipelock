@@ -77,6 +77,8 @@ type screenState struct {
 // screenHit is a literal found in a text.
 type screenHit struct{ end, needle int }
 
+const screenImageNeedle = 0
+
 // newPatternScreen returns nil when a pattern does not fit, and the caller keeps
 // its slower check. WIF and IBAN rules are left to their own token checks.
 func newPatternScreen(plan *receiptFragmentPlan, core, configured []*compiledPattern) *patternScreen {
@@ -95,8 +97,8 @@ func newPatternScreen(plan *receiptFragmentPlan, core, configured []*compiledPat
 		}
 		return &s.needles[id]
 	}
-	for _, text := range []string{"data:image/", officialAWSExampleKey, officialAWSExampleSecret} {
-		needle(strings.ToLower(text)).refuse = true
+	for _, text := range []string{dataImagePrefix, officialAWSExampleKey, officialAWSExampleSecret} {
+		needle(strings.ToLower(text)).refuse = true // the image is screenImageNeedle
 	}
 	var all looseScreen
 	for _, patterns := range [][]*compiledPattern{core, configured} {
@@ -349,7 +351,8 @@ func (r *leadReader) ReadRune() (rune, int, error) {
 	return c, size, nil
 }
 
-// clean reports that nothing read found in view is a finding of a pattern.
+// clean reports that nothing read found in view is a finding of a pattern. With
+// images the caller knows that the scan leaves an inline image in view as it is.
 // finding judges one place where a leading pattern's expression matches; settle
 // judges a pattern over the whole view and is called at most once for each.
 //
@@ -357,7 +360,7 @@ func (r *leadReader) ReadRune() (rune, int, error) {
 // read to the end of the view, and a text may repeat such places without end. So
 // the tries of one pattern together read about one view. After that the pattern is
 // settled over the whole view, in one pass.
-func (s *patternScreen) clean(view string, hits []screenHit, loose [screenMaxLoose]bool, finding func(p *compiledPattern, start, end int) bool, settle func(p *compiledPattern) bool) bool {
+func (s *patternScreen) clean(view string, hits []screenHit, loose [screenMaxLoose]bool, images bool, finding func(p *compiledPattern, start, end int) bool, settle func(p *compiledPattern) bool) bool {
 	var settled []*compiledPattern
 	once := func(p *compiledPattern) bool {
 		if slices.Contains(settled, p) {
@@ -384,7 +387,7 @@ func (s *patternScreen) clean(view string, hits []screenHit, loose [screenMaxLoo
 	}
 	for _, hit := range hits {
 		n := &s.needles[hit.needle]
-		if n.refuse {
+		if n.refuse && (!images || hit.needle != screenImageNeedle) {
 			return false
 		}
 		start := hit.end - n.length

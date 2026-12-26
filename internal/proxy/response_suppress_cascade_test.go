@@ -27,6 +27,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -48,7 +49,7 @@ func TestFetchResponseSuppressionDoesNotMaskEncodedFinding(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -83,7 +84,7 @@ func TestFetchSuppressedResponseRecordsDroppedDLP(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -152,7 +153,7 @@ func TestFetchSuppressedMetricCountsHiddenAndVisibleFindings(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -180,7 +181,7 @@ func TestFetchSuppressedMetricCountsHiddenAndVisibleFindings(t *testing.T) {
 }
 
 func TestSuppressedMatchesDedupesNormalizationPasses(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Enabled = true
 	cfg.ResponseScanning.Action = config.ActionBlock
 	cfg.Suppress = []config.SuppressEntry{
@@ -211,7 +212,7 @@ func TestFetchResponseSuppressionUsesFinalURLAfterRedirect(t *testing.T) {
 	}))
 	defer redirector.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}

@@ -54,7 +54,7 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 	}
 	// URL reconstruction adds card views, not another all-pattern scan. Keep
 	// terminal admission on that exact partition while sharing pure decodes.
-	if decodes != nil && decodes.cardSource {
+	if decodes != nil && (decodes.cardSource || decodes.readableOnly) {
 		if decodes.urlCardDecodes == nil {
 			urlDecodes := textDecodingMemo(decodes.shared, decodes.reassemblyInbound, decodes.assembledAllowance, decodes.reassemblyKindInsensitive)
 			urlDecodes.arenaAllowed = decodes.arenaAllowed
@@ -62,7 +62,7 @@ func (s *Scanner) textURLCardMatches(ctx context.Context, text string, decodes *
 			// As for the ordinary card-only pass, decoder work uses inbound
 			// accounting; final terminal policy keeps the parent direction.
 			urlDecodes.inbound = true
-			urlDecodes.reassemblyPlan = decodes.reassemblyPlan
+			urlDecodes.reassemblyPlan = s.reassemblyPlan
 			urlDecodes.reassemblyPatternLimit = textDLPCardPatterns
 			urlDecodes.reassemblyPatterns = textDLPCardPatterns
 			urlDecodes.reassemblyPatternSelected = true

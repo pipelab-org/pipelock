@@ -568,7 +568,7 @@ func (m *dlpRegexpMisses) excludes(w *regexpWindowPlan, text string) bool {
 // the parent so a substring cannot pin a larger backing allocation. These
 // cutoffs only control reuse, never the amount of text inspected.
 func (m *decodingMemo) regexpMissesFor(p *compiledPattern, text string) *dlpRegexpMisses {
-	if m == nil || !m.reassemblyDeferred || len(text) < 32<<10 || len(text) > 1<<20 ||
+	if m == nil || !m.reassemblyDeferred && !m.readableOnly || len(text) < 32<<10 || len(text) > 1<<20 ||
 		p.regexpWindows == nil || p.regexpWindows.re != p.re {
 		return nil
 	}

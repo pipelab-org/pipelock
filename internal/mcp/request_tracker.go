@@ -51,8 +51,9 @@ type TrackedRequestOutcome struct {
 	handle         *mcpOutcomeHandle
 	// Method is the JSON-RPC method of the matching request, used by
 	// response-side A2A routing (Agent Card vs field-aware body scan).
-	Method          string
-	ownsNativeLease bool
+	Method            string
+	firstToolListPage bool
+	ownsNativeLease   bool
 	// pinned marks a v3 registration that must stay owned until its response
 	// correlates: capacity eviction refuses a newcomer instead of evicting it.
 	pinned           bool
@@ -232,6 +233,20 @@ func (t *RequestTracker) markAmbiguous(key string) {
 func (t *RequestTracker) Validate(id json.RawMessage) bool {
 	_, ok := t.Consume(id)
 	return ok
+}
+
+// tracksToolList recognizes an attributable malformed inventory reply without
+// consuming the request or assigning its receipt to an ambiguous response.
+func (t *RequestTracker) tracksToolList(id json.RawMessage, expected *requestRegistration) bool {
+	if t == nil || canonicalID(id) == "" {
+		return false
+	}
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	r, ok := t.pending[canonicalID(id)]
+	return ok && r.outcome.Method == methodToolsList &&
+		(expected == nil || r.registration == expected) &&
+		(r.outcome.readyToCorrelate == nil || r.outcome.readyToCorrelate.Load())
 }
 
 // claimRejectedOutcome consumes a paired request when its attributable

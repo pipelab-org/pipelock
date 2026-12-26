@@ -99,6 +99,18 @@ func RefuseLocation(dir, command, reader string) error {
 // directory holds v3 evidence. A reader can supply additional filenames it
 // treats as evidence even when the standard directory probe does not.
 func RefuseTree(dir, command, reader string, extraCandidates ...func(string) bool) error {
+	return refuseTree(dir, command, reader, nil, extraCandidates)
+}
+
+// RefuseTreeLinks is RefuseTree for a reader that has to know whether it saw
+// everything. The walk never follows symlinks, so linked reports whether it
+// passed one, up to the point it stopped.
+func RefuseTreeLinks(dir, command, reader string) (linked bool, err error) {
+	err = refuseTree(dir, command, reader, &linked, nil)
+	return linked, err
+}
+
+func refuseTree(dir, command, reader string, linked *bool, extraCandidates []func(string) bool) error {
 	info, err := os.Stat(dir)
 	if err != nil {
 		return err
@@ -143,6 +155,8 @@ func RefuseTree(dir, command, reader string, extraCandidates ...func(string) boo
 			switch {
 			case entry.IsDir():
 				pending = append(pending, filepath.Join(path, name))
+			case linked != nil && entry.Type()&fs.ModeSymlink != 0:
+				*linked = true
 			case entry.Type().IsRegular() && !evidencename.IsLegacyReceiptCandidate(name) &&
 				slices.ContainsFunc(extraCandidates, func(matches func(string) bool) bool { return matches(name) }):
 				if err := Refuse(filepath.Join(path, name), command, reader); err != nil {

@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func memoTestPattern(name, expression string) *compiledPattern {
@@ -205,7 +206,7 @@ func TestResponseMatchMemoFullResultParity(t *testing.T) {
 		}
 	}
 	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.DLP.ScanEnv = false
 		cfg.ResponseScanning.Action = action
 		cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
@@ -235,7 +236,7 @@ func FuzzResponseMatchMemoParity(f *testing.F) {
 	f.Add("ordinary fixture data")
 	f.Add("system: synthetic fixture marker only")
 	f.Add("Kſ\u200bfixture data")
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	s := MustNew(cfg)
 	f.Cleanup(s.Close)

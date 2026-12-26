@@ -9,10 +9,11 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestTextEncodingOpaqueQuotedPrintableAdmission(t *testing.T) {
-	sc := MustNew(config.Defaults())
+	sc := MustNew(configtest.Defaults())
 	t.Cleanup(sc.Close)
 	for _, tc := range []struct {
 		name    string

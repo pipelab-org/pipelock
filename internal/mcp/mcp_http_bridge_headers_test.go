@@ -28,6 +28,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -36,7 +37,7 @@ const bridgeHeaderSchema = `{"type":"object","properties":{"region":{"type":"str
 
 func bridgeHeaderOpts(t *testing.T) MCPProxyOpts {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	sc := scanner.MustNew(cfg)

@@ -576,19 +576,36 @@ func IsUncorrelatedErrorReply(body []byte) bool {
 	return ok && string(replyID) == "null"
 }
 
+// IsValidatedErrorReplyWithoutResult reports whether a key-validated JSON-RPC
+// message is an error response with an absent or null result. The caller must
+// reject duplicate and case-aliased protocol keys before calling.
+func IsValidatedErrorReplyWithoutResult(body []byte) bool {
+	id, ok := parseJSONRPCErrorReply(body, true)
+	return ok && (httpRPCID(id) != nil || string(id) == "null")
+}
+
 // jsonRPCErrorReplyID returns the raw ID of body when body is exactly a
 // JSON-RPC 2.0 error: no result, method or params, an error object with an
 // integer code and a string message, and no duplicate or case-folded envelope
 // keys a client might read instead.
 func jsonRPCErrorReplyID(body []byte) (json.RawMessage, bool) {
-	var reply map[string]json.RawMessage
-	if json.Unmarshal(body, &reply) != nil || jsonscan.RejectDuplicateKeys(body) != nil ||
+	if jsonscan.RejectDuplicateKeys(body) != nil ||
 		jsonscan.RejectCaseFoldedAliases(body, "jsonrpc", "id", "method", "result", "error", "params") != nil {
 		return nil, false
 	}
+	return parseJSONRPCErrorReply(body, false)
+}
+
+func parseJSONRPCErrorReply(body []byte, allowNullResult bool) (json.RawMessage, bool) {
+	var reply map[string]json.RawMessage
+	if json.Unmarshal(body, &reply) != nil {
+		return nil, false
+	}
+	result := reply["result"]
+	noResult := result == nil || (allowNullResult && string(result) == "null")
 	var version string
 	if json.Unmarshal(reply["jsonrpc"], &version) != nil || version != "2.0" ||
-		reply["method"] != nil || reply["result"] != nil || reply["params"] != nil ||
+		reply["method"] != nil || reply["params"] != nil || !noResult ||
 		!validJSONRPCErrorObject(reply["error"]) {
 		return nil, false
 	}

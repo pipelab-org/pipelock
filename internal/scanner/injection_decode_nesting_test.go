@@ -19,6 +19,7 @@ import (
 	"unsafe"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // mixedEscapeParagraph holds independent escapes in different places: a JSON
@@ -48,6 +49,7 @@ func newNestingTestScanner(t *testing.T, action string) *Scanner {
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: action}
+	configtest.EnableBuiltInLanguageRules(cfg)
 	sc := MustNew(cfg)
 	t.Cleanup(sc.Close)
 	return sc
@@ -346,7 +348,7 @@ func TestInjectionDecodeCommutingClassesStayBounded(t *testing.T) {
 // whole escape lattice compare with outbound scanning without the shared
 // matcher, which uses the established windows, chains and edit windows.
 func TestInjectionDecodeOutboundWindowsMatchReference(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
@@ -573,6 +575,7 @@ func TestInjectionDecodeDeepAllLegacyViewsInspected(t *testing.T) {
 			} else {
 				cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
 			}
+			configtest.EnableBuiltInLanguageRules(cfg)
 			sc := MustNew(cfg)
 			t.Cleanup(sc.Close)
 

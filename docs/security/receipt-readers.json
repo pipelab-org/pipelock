@@ -181,6 +181,12 @@
     "reason": "Verifies coverage certificate signatures and certificate metadata."
   },
   {
+    "package": "internal/egressreport",
+    "role": "refuses-v3",
+    "reason": "Summarizes verified legacy secret-egress runs by destination.",
+    "test": "TestBuildRefusesReceiptV3"
+  },
+  {
     "package": "internal/evidence/cmd/limitsdoc",
     "role": "not-a-reader",
     "reason": "Generates documentation from evidence limit constants."

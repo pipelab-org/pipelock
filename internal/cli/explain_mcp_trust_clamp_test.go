@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -15,7 +16,7 @@ import (
 // operator-facing path: a reasoning-class server under a block section must be
 // reported as blocked, not allowed-with-a-warn note.
 func TestBuildMCPExplainReport_ReasoningTrustDoesNotRelaxBlockSection(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Action = config.ActionBlock
 	cfg.ResponseScanning.MCPServers = []config.MCPResponseServerTrust{
 		{Server: "code-assistant", Trust: config.ResponseTrustReasoning},
@@ -59,7 +60,7 @@ func TestBuildMCPExplainReport_AgreesWithProxyScanPath(t *testing.T) {
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			newCfg := func() *config.Config {
-				c := config.Defaults()
+				c := configtest.Defaults()
 				c.Internal = nil
 				c.ResponseScanning.Action = tc.sectionAction
 				c.ResponseScanning.MCPServers = []config.MCPResponseServerTrust{

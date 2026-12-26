@@ -197,6 +197,10 @@ func scoreDetectionCoverage(sim *audit.SimulateResult) AssessmentSection {
 			Total:         0,
 		}
 	}
+	detail := fmt.Sprintf("%d/%d scenarios detected", sim.Passed, sim.Total-sim.KnownLimits)
+	if sim.OptionalOff != "" {
+		detail += ". " + sim.OptionalOff
+	}
 	return AssessmentSection{
 		SchemaVersion: assessSchemaVersion,
 		ID:            sectionDetectionCoverage,
@@ -204,7 +208,7 @@ func scoreDetectionCoverage(sim *audit.SimulateResult) AssessmentSection {
 		Score:         sim.Percentage,
 		MaxScore:      100,
 		Grade:         gradeFromPercentage(sim.Percentage),
-		Detail:        fmt.Sprintf("%d/%d scenarios detected", sim.Passed, sim.Total-sim.KnownLimits),
+		Detail:        detail,
 		Applicable:    sim.Total - sim.KnownLimits,
 		Total:         sim.Total,
 	}
@@ -528,6 +532,8 @@ func auditRemediation(category string) string {
 		return "Add DLP patterns or enable env leak scanning with `dlp: {scan_env: true}`."
 	case "Response Scanning":
 		return "Enable response scanning with `response_scanning: {enabled: true, action: block}`."
+	case audit.CategoryPhraseCheck:
+		return "Optional. Set `prompt_injection_detection: {enabled: true}` to run the built-in phrase check, or leave it off."
 	case "MCP Tool Scanning":
 		return "Enable MCP tool scanning with `mcp_tool_scanning: {enabled: true, action: block}`."
 	case "MCP Tool Policy":

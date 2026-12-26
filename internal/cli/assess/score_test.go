@@ -913,6 +913,7 @@ func TestAuditRemediation(t *testing.T) {
 		{"Sandbox", "sandbox"},
 		{"DLP", "dlp"},
 		{"Response Scanning", "response_scanning"},
+		{audit.CategoryPhraseCheck, "prompt_injection_detection: {enabled: true}"},
 		{"MCP Tool Scanning", "mcp_tool_scanning"},
 		{"MCP Tool Policy", "tool policy"},
 		{"MCP Input Scanning", "mcp_input_scanning"},

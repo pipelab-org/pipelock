@@ -167,6 +167,8 @@ Wraps a local MCP server process with full bidirectional message scanning.
 
 **What the agent receives:** MCP responses with injection warnings injected, or blocked entirely depending on config action.
 
+**CPU use:** Over stdio a proxy serves one client, so it uses at most four CPUs, also with `--upstream`. Set `GOMAXPROCS` to choose another number. A proxy started with `--listen` can serve many clients and has no such limit.
+
 **Use when:** Running local MCP servers (filesystem, database, custom tools) and you want to scan all tool interactions.
 
 ```json

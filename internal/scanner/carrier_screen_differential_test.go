@@ -15,7 +15,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/fileinspect"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
@@ -45,7 +45,7 @@ func encodedRunSpansReference(content string, minLen int) []encodedRunSpan {
 }
 
 func TestVisitEncodedRunSpansMatchesReference(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(25)) // #nosec G404 -- deterministic property corpus.
 	corpus := screenCorpus(t, s, rnd, 120)

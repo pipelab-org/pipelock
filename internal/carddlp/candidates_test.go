@@ -251,3 +251,73 @@ func TestVisitURLPunctuationAndDigitRunGate(t *testing.T) {
 		t.Fatalf("VisitStrictNormalized missed NBSP-bridged 14-digit card %q", nbspPan)
 	}
 }
+
+func TestValidIssuerFirstDigitMatchesValidCardIssuer(t *testing.T) {
+	var accepted [10]bool
+	var digits [MaxDigits]byte
+	for n := MinDigits; n <= MaxDigits; n++ {
+		for p4 := range 10000 {
+			digits[0] = byte(p4 / 1000)
+			digits[1] = byte((p4 / 100) % 10)
+			digits[2] = byte((p4 / 10) % 10)
+			digits[3] = byte(p4 % 10)
+			digits[4] = 0
+			digits[5] = 0
+			if ValidCardIssuer(digits[:n], n) {
+				accepted[digits[0]] = true
+			}
+		}
+		// Cover Discover 622126-622925 prefix6 range as well.
+		for p6 := 622126; p6 <= 622925; p6++ {
+			digits[0] = 6
+			digits[1] = 2
+			digits[2] = 2
+			digits[3] = byte((p6 / 100) % 10)
+			digits[4] = byte((p6 / 10) % 10)
+			digits[5] = byte(p6 % 10)
+			if ValidCardIssuer(digits[:n], n) {
+				accepted[digits[0]] = true
+			}
+		}
+	}
+	for d := range byte(10) {
+		got := ValidIssuerFirstDigit('0' + d)
+		if got != accepted[d] {
+			t.Errorf("ValidIssuerFirstDigit(%q) = %v, want %v", '0'+d, got, accepted[d])
+		}
+	}
+	for _, nonDigit := range []byte{0, ' ', '/', ':', 'a', '9' + 1} {
+		if ValidIssuerFirstDigit(nonDigit) {
+			t.Errorf("ValidIssuerFirstDigit(%q) = true, want false", nonDigit)
+		}
+	}
+}
+
+func TestValidCardDigitsASCII(t *testing.T) {
+	pan16 := cardtest.Issuer("4019", 16)
+	pan14 := cardtest.Issuer("3019", 14)
+	pan19 := cardtest.Issuer("6011", 19)
+	for _, tc := range []struct {
+		name string
+		raw  string
+		want bool
+	}{
+		{"valid-16", pan16, true},
+		{"valid-14", pan14, true},
+		{"valid-19", pan19, true},
+		{"empty", "", false},
+		{"too-short", pan14[:MinDigits-1], false},
+		{"too-long", pan19 + "0", false},
+		{"leading-zero", "0" + pan16[1:], false},
+		{"leading-one", "1" + pan16[1:], false},
+		{"separator-disallowed", pan16[:4] + " " + pan16[4:], false},
+		{"non-digit-byte", pan16[:15] + "a", false},
+		{"bad-luhn", pan16[:15] + string('0'+(pan16[15]-'0'+1)%10), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ValidCardDigitsASCII([]byte(tc.raw)); got != tc.want {
+				t.Fatalf("ValidCardDigitsASCII(%q) = %v, want %v", tc.raw, got, tc.want)
+			}
+		})
+	}
+}

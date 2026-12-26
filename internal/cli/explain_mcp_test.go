@@ -182,6 +182,9 @@ func TestBuildMCPExplainReport_IncludesResponseInjectionScope(t *testing.T) {
 				t.Fatalf("buildMCPExplainReport: %v", err)
 			}
 			want := []string{jsonrpc.ScanScopeResponseInjection, jsonrpc.ScanScopeResponseDLP}
+			if report.Error != "" {
+				want = nil // nothing finished
+			}
 			if !slices.Equal(report.Scanned, want) {
 				t.Fatalf("scanned = %+v, want %+v", report.Scanned, want)
 			}

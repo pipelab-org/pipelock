@@ -42,6 +42,7 @@ var mcpDenialCatalog = [...]mcpDenialSpec{
 	{"address", scanner.AuditAddressProtection, audit.BlockClassThreat, mcpResourceInput, "address protection blocked"},
 	{"policy", scanner.AuditMCPToolPolicy, audit.BlockClassProtective, mcpResourceInput, "MCP tool policy blocked"},
 	{"binding", scanner.AuditMCPSessionBinding, audit.BlockClassProtective, mcpResourceInput, "MCP session binding blocked"},
+	{blockingGateToolDefinition, scanner.AuditToolScanning, audit.BlockClassProtective, mcpResourceInput, ""},
 	{"chain", scanner.AuditChainDetection, audit.BlockClassThreat, mcpResourceInput, ""},
 	{"baseline", scanner.AuditSessionAnomaly, audit.BlockClassThreat, mcpResourceInput, "baseline_deviation"},
 	{"adaptive", scanner.AuditAdaptiveEnforcement, audit.BlockClassProtective, mcpResourceInput, "MCP input action upgraded to block"},

@@ -345,14 +345,17 @@ func TestSharedDecodedCoreNormalization(t *testing.T) {
 	if len(shared.store.decodedMatches) != 3 {
 		t.Fatal("configured source identity was lost")
 	}
-	// One normalization leaves a Cyrillic base letter; the next turns it into
-	// an ASCII credential byte. A normalized cache key must not skip that pass.
+	// One normalization maps the base letter that mark removal exposes to the
+	// credential byte. The raw source and that output stay different cache keys.
 	raw := plain[:4] + "\u0401" + plain[5:]
 	once := normalize.ForDLP(raw)
 	before := shared.matchDecoded(decodedMatchKey{scanner: sc, text: raw, encoding: encodingHex, core: true}, nil)
 	after := shared.matchDecoded(decodedMatchKey{scanner: sc, text: once, encoding: encodingHex, core: true}, nil)
-	if len(before) != 0 || len(after) == 0 {
-		t.Fatal("normalization depth was lost", before, after)
+	if once == raw || normalize.ForDLP(once) != once {
+		t.Fatalf("precomposed letter did not settle in one pass: %q", once)
+	}
+	if len(before) == 0 || len(after) == 0 {
+		t.Fatal("precomposed letter was not matched as a credential byte", before, after)
 	}
 }
 

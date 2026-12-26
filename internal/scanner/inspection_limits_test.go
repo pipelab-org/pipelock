@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // The decoder bounds below cap scan cost. Each test puts a credential just
@@ -24,7 +25,7 @@ import (
 
 func inspectionLimitScanner(t *testing.T) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.APIAllowlist = nil
 	s, err := New(cfg)

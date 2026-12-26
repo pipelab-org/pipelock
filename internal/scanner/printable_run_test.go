@@ -82,10 +82,10 @@ func TestCleanTextFindsMixedRuns(t *testing.T) {
 			if got := screened.getReceiptFragmentPlan().minNormalizedMatchLen; got != rule.run {
 				t.Fatalf("every match has a run of %d, want %d", got, rule.run)
 			}
-			if text := "Please update the report before noon."; !screened.cleanAnyField(t.Context(), text, text, cleanTextPolicy{}) {
+			if text := "Please update the report before noon."; !screened.cleanAnyField(t.Context(), text, text) {
 				t.Fatal("no shortcut for a short text")
 			}
-			if text := ordinaryText(testrand.New(seed, 90), "prose", 6000); !screened.cleanLargeField(t.Context(), text, text, cleanTextPolicy{}) {
+			if text := ordinaryText(testrand.New(seed, 90), "prose", 6000); !screened.cleanLargeField(t.Context(), text, text) {
 				t.Fatal("no shortcut for a long text")
 			}
 			rng := testrand.New(seed+uint64(i&0xff), 91)

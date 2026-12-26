@@ -15,12 +15,12 @@ func TestStreamScalarParity(t *testing.T) {
 			continue
 		}
 		s := string(r)
-		if LowerText(s) != strings.ToLower(s) || ContainsInvisible(s) != (isMatchingStripped(r) || foldsToInvisible(r)) {
+		if LowerText(s) != strings.ToLower(s) || ContainsInvisible(s) != (isSpacedInvisible(r) || foldsToInvisible(r)) {
 			t.Fatalf("different transform at %U", r)
 		}
 	}
 	for _, s := range []string{"", "朝日 川辺 公園", "Walking on the beach at noon", "Crème brûlée", "本日の天気 ☀️", "cafe\u0301", "\ufffd", string([]byte{0xe3, 0x81})} {
-		if LowerText(s) != strings.ToLower(s) || ContainsInvisible(s) != strings.ContainsFunc(s, func(r rune) bool { return isMatchingStripped(r) || foldsToInvisible(r) }) {
+		if LowerText(s) != strings.ToLower(s) || ContainsInvisible(s) != strings.ContainsFunc(s, func(r rune) bool { return isSpacedInvisible(r) || foldsToInvisible(r) }) {
 			t.Fatal("different transform on a complete field")
 		}
 	}

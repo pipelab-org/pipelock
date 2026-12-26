@@ -15,6 +15,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -65,7 +66,7 @@ func screenCorpus(t *testing.T, s *Scanner, rnd *rand.Rand, count int) []string 
 }
 
 func TestResponseTextKernelsMatchByteLoops(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(21)) // #nosec G404 -- deterministic property corpus.
 	for _, text := range screenCorpus(t, s, rnd, 1200) {
@@ -134,7 +135,7 @@ func TestResponseTextKernelsMatchByteLoops(t *testing.T) {
 }
 
 func TestResponseGramFilterNeverRejectsPresentLiteral(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(22)) // #nosec G404 -- deterministic property corpus.
 	for _, text := range screenCorpus(t, s, rnd, 240) {
@@ -161,7 +162,7 @@ func TestResponseGramFilterNeverRejectsPresentLiteral(t *testing.T) {
 // The length and byte floor, the shared filters and the distance filter change
 // which gates are searched, never a gate's answer.
 func TestResponseGateScreensMatchPlainGates(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(23)) // #nosec G404 -- deterministic property corpus.
 	accepted, screened := 0, 0
@@ -221,7 +222,7 @@ func denseNearGate(g *responseGate, distance string) bool {
 }
 
 func TestResponseChainStageFiltersMatchPositions(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	rnd := rand.New(rand.NewSource(24)) // #nosec G404 -- deterministic property corpus.
 	refuted, kept := 0, 0
@@ -264,7 +265,7 @@ func TestResponseChainStageFiltersMatchPositions(t *testing.T) {
 // The configured pass skips its decode walk only when the core pass walked the
 // same text without producing a view, so its result never changes.
 func TestResponseDecodePassSharesOnlyEmptyWalks(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Patterns = append(cfg.ResponseScanning.Patterns, config.ResponseScanPattern{
 		Name: "Report Marker", Regex: `(?i)quarterly\s+report\s+marker`,
 	})

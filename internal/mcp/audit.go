@@ -117,6 +117,11 @@ func mcpInputDecisionBlockAudit(verdict InputVerdict, contentBlock bool, policyV
 func mcpChainBlockAudit(pattern string) mcpDenialAudit {
 	return mcpDenialAudit{kind: "chain", pattern: pattern}
 }
+
+func mcpToolDefinitionBlockAudit(reason string) mcpDenialAudit {
+	return mcpDenialAudit{kind: blockingGateToolDefinition, pattern: reason}
+}
+
 func mcpBaselineBlockAudit() mcpDenialAudit      { return mcpDenialAudit{kind: "baseline"} }
 func mcpCleanAdaptiveBlockAudit() mcpDenialAudit { return mcpDenialAudit{kind: "adaptive_clean"} }
 

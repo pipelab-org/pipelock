@@ -237,6 +237,7 @@ var configScopeCheckNames = map[string]string{
 	ConfigScopeActionDivergence:           doctorCheckActionDivergence,
 	ConfigScopeResponseExemptDomains:      doctorCheckExemptionSemantics,
 	ConfigScopeResponseMCPServers:         doctorCheckExemptionSemantics,
+	ConfigScopeCoreObserveExceptions:      doctorCheckExemptionSemantics,
 	ConfigScopeAdaptiveExemptDomains:      doctorCheckExemptionSemantics,
 	ConfigScopeCrossRequestEntropyExempt:  doctorCheckExemptionSemantics,
 	ConfigScopeBrowserShieldExemptDomains: doctorCheckExemptionSemantics,
@@ -387,6 +388,17 @@ func checkDoctorSuppressEntries(cfg *config.Config) []doctorReportCheck {
 // downgraded to warn, which the finding text says.
 func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 	var findings []ConfigSemanticFinding
+
+	// These entries name built-in core rules only.
+	if len(cfg.ResponseScanning.CoreObserveExceptions) > 0 && cfg.PromptInjectionMode() == config.ActionAllow {
+		findings = append(findings, newConfigSemanticFinding(
+			ConfigSemanticKindInert,
+			ConfigScopeCoreObserveExceptions,
+			"",
+			"response_scanning.core_observe_exceptions is set but the built-in wording rules are off; these entries are inert",
+			"remove the entries, or keep them only while prompt_injection_detection asks for the built-in rules",
+		))
+	}
 
 	if !cfg.ResponseScanning.Enabled {
 		for _, domain := range cfg.ResponseScanning.ExemptDomains {

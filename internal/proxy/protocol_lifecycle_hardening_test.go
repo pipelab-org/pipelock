@@ -208,13 +208,14 @@ func TestProtocolLifecycleBodyParsingAndRouteRejection(t *testing.T) {
 	})
 
 	t.Run("request body reader failure blocks", func(t *testing.T) {
-		want := errors.New("body transport failed")
-		_, result := scanRequestBody(t.Context(), BodyScanRequest{
-			Body:     lifecycleFaultReader{err: want},
-			MaxBytes: 64,
-		})
-		if result.Clean || result.Action != config.ActionBlock || !strings.Contains(result.Reason, want.Error()) {
-			t.Fatalf("reader failure result = %+v, want block with transport error", result)
+		for cause, want := range map[error]string{
+			errors.New("body transport failed"): "read failed", // not repeated: it may quote the request
+			io.ErrUnexpectedEOF:                 "unexpected EOF",
+		} {
+			_, result := scanRequestBody(t.Context(), BodyScanRequest{Body: lifecycleFaultReader{err: cause}, MaxBytes: 64})
+			if result.Clean || result.Action != config.ActionBlock || result.Reason != "error reading request body: "+want {
+				t.Fatalf("reader failure result = %+v, want block with %q", result, want)
+			}
 		}
 	})
 

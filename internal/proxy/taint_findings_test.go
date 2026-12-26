@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -251,7 +252,7 @@ func TestResponseFindingKindsReverseProducers(t *testing.T) {
 	for _, stream := range []bool{false, true} {
 		for _, action := range []string{config.ActionWarn, config.ActionBlock} {
 			t.Run(action+"/sse="+fmtPromptBool(stream), func(t *testing.T) {
-				cfg := reverseParityBaseConfig(t)
+				cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 				cfg.SessionProfiling.Enabled = true
 				cfg.CrossRequestDetection.Enabled = false
 				cfg.ResponseScanning.Action = action

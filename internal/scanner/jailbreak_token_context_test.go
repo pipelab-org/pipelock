@@ -7,7 +7,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // The DAN persona counts only beside a word. A bare three-letter token turns
@@ -15,7 +15,7 @@ import (
 // broke a bot-challenge flow for a browser workload.
 func TestJailbreakAttemptDANNeedsWordContext(t *testing.T) {
 	t.Parallel()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	s := MustNew(cfg)
 	t.Cleanup(s.Close)

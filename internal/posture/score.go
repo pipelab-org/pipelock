@@ -58,6 +58,10 @@ const (
 // Warning message for no discovered servers.
 const warnNoServersDiscovered = "no_servers_discovered"
 
+// Warning message for simulation evidence without the wording scenarios. The
+// zero-detection gate can only judge categories the evidence records.
+const warnWordingChecksNotRecorded = "wording_checks_not_recorded"
+
 // VerifyResult is the full verification outcome.
 type VerifyResult struct {
 	Verified        bool          `json:"verified"`
@@ -147,6 +151,13 @@ func EvaluatePolicy(policy string, evidence EvidenceBundle, opts VerifyOpts) ([]
 func evaluatePolicyAt(policy string, evidence EvidenceBundle, opts VerifyOpts, now time.Time) ([]HardFailure, []string) {
 	var failures []HardFailure
 	var warnings []string
+
+	// Every policy reports a simulation score, so each one says what it leaves out.
+	simulate := evidence.Simulate
+	simulate.NoteMissingWording()
+	if simulate.OptionalOff != "" {
+		warnings = append(warnings, warnWordingChecksNotRecorded)
+	}
 
 	switch policy {
 	case PolicyNone:

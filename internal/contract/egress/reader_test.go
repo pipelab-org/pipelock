@@ -93,6 +93,23 @@ func (f readFixture) chain(t *testing.T, decisions ...egressevidence.Decision) (
 	return f.scope, records
 }
 
+func TestReadDecisionRecords(t *testing.T) {
+	f := newReadFixture(t)
+	scope, rows := f.chain(t, f.intent, f.outcome)
+	got, summary, err := ReadDecisionRecords(scope, append(rows, rows[0]))
+	if err != nil || summary.Paired != 1 || len(got) != 1 || got[0].Outcome == nil || got[0].DecisionID != f.intent.DecisionID {
+		t.Fatalf("paired: %+v, %+v, %v", got, summary, err)
+	}
+	scope, rows = f.chain(t, f.intent)
+	if got, _, err = ReadDecisionRecords(scope, rows); err != nil || len(got) != 1 || got[0].Outcome != nil {
+		t.Fatalf("intent only: %+v, %v", got, err)
+	}
+	scope.LastHash = strings.Repeat("0", 64)
+	if got, _, err = ReadDecisionRecords(scope, rows); err == nil || got != nil {
+		t.Fatalf("unverified chain returned records: %+v, %v", got, err)
+	}
+}
+
 func TestReadDecisions(t *testing.T) {
 	f := newReadFixture(t)
 	s, rows := f.chain(t, f.intent, f.outcome)

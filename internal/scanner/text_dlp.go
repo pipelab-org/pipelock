@@ -887,11 +887,21 @@ func (s *Scanner) scanTextDLPViews(ctx context.Context, text, cardView string, o
 
 func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
 	live := !scanContextDone(ctx)
-	if !s.textProofsOff && !opts.receiptCards && allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() &&
-		s.cleanAnyField(ctx, text, cardView, cleanTextPolicy{inbound: !opts.scanSecretLeak || inboundDirection(ctx)}) {
-		return TextDLPResult{Clean: true}
+	if !s.textProofsOff && !opts.receiptCards && allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() {
+		switch s.proveAnyField(ctx, text, cardView, cleanTextPolicy{inbound: !opts.scanSecretLeak || inboundDirection(ctx)}) {
+		case provedClean:
+			return TextDLPResult{Clean: true}
+		case provedReadable:
+			// Deferred URL card work can spend allowance before the readable
+			// pass discovers a limit. Keep the full fallback's allowance fresh.
+			var readableAllowance assembledAllowance
+			if result, whole := s.scanTextDLPParts(ctx, text, cardView, opts, &readableAllowance, true); whole {
+				*allowance = readableAllowance
+				return result
+			}
+		}
 	}
-	if live && len(text) >= largeTextMinBytes && scanContextDone(ctx) {
+	if live && (len(text) >= largeTextMinBytes || len(cardView) >= largeTextMinBytes) && scanContextDone(ctx) {
 		// The stop came during the proof. The full scan would take it for one that
 		// was there from the start, which it ignores, and read everything. That is
 		// quick for a short text, and can find something.
@@ -900,28 +910,41 @@ func (s *Scanner) scanTextDLPViewsWithAllowance(ctx context.Context, text, cardV
 	return s.scanTextDLPViewsFull(ctx, text, cardView, opts, allowance)
 }
 
-// cleanAnyField proves a text of any size. The proof for short texts is the cheaper
+// proveAnyField proves a text of any size. The proof for short texts is the cheaper
 // one where it applies. It does not cover the fields of a request body, which are
 // scanned with a record of the attachments in it. The other one starts once the
 // scanner has seen enough text for it.
-func (s *Scanner) cleanAnyField(ctx context.Context, text, cards string, policy cleanTextPolicy) bool {
+func (s *Scanner) proveAnyField(ctx context.Context, text, cards string, policy cleanTextPolicy) textProof {
 	if len(text) < largeTextMinBytes && httpUploadCompressionFrom(ctx) == nil {
 		message := contextDecodes(ctx, true)
 		if message != nil {
 			defer message.endScan()
 		}
 		if s.newInertVerdicts(text, false, message).cleanField(ctx, text, cards, policy) {
-			return true
+			return provedClean
 		}
 	}
 	if c := s.inertSegmentsFor(""); c == nil || !c.paysOff(len(text)) {
-		return false
+		return unproved
 	}
-	return s.cleanLargeField(ctx, text, cards, policy)
+	return s.proveLargeField(ctx, text, cards, policy)
 }
 
 // scanTextDLPViewsFull runs every detector over every view.
 func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance) TextDLPResult {
+	result, _ := s.scanTextDLPParts(ctx, text, cardView, opts, allowance, false)
+	return result
+}
+
+// scanTextDLPParts runs both halves of the scan, or the readable one alone. That
+// half matches the rules on the text itself, on what its escapes and encodings as a
+// whole spell, and on the hostnames and card numbers in its URLs. The other half
+// looks for what is hidden: the decodes of each segment, split hex, values put back
+// together from their pieces, seed phrases, canary tokens and the values of known
+// secrets. A caller leaves that half out when it is proved to find nothing, so the
+// findings are those of the whole scan. It reports false when the readable half ran
+// into a limit, which only the whole scan may judge.
+func (s *Scanner) scanTextDLPParts(ctx context.Context, text, cardView string, opts textDLPOptions, allowance *assembledAllowance, readableOnly bool) (TextDLPResult, bool) {
 	borrowed := contextDecodes(ctx, true)
 	if borrowed != nil {
 		defer borrowed.endScan()
@@ -938,8 +961,8 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 	// A protocol pair can trim its suffix before the hostname check, and
 	// a partially spent allowance can stop even a short walk. Neither is
 	// represented by the field proof.
-	if allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() && inert.cleanField(ctx, text, cardView, cleanTextPolicy{receipt: opts.receiptCards, inbound: terminalInbound}) {
-		return TextDLPResult{Clean: true}
+	if !readableOnly && allowance.used == 0 && opts.protocolSuffix == "" && s.hasGenericCardPatterns() && inert.cleanField(ctx, text, cardView, cleanTextPolicy{receipt: opts.receiptCards, inbound: terminalInbound}) {
+		return TextDLPResult{Clean: true}, true
 	}
 	arenaHeld := shared.tryAcquireArena()
 	if arenaHeld {
@@ -948,6 +971,7 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 	kindInsensitive := s.reassemblyPlan != nil && s.reassemblyPlan.kindInsensitive
 	originalDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 	originalDecodes.arenaAllowed = arenaHeld
+	originalDecodes.limitTo(readableOnly)
 	defer originalDecodes.releaseTextDecodingMemo()
 	if opts.receiptCards {
 		originalDecodes.receiptDecodes = borrowed
@@ -967,7 +991,7 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 			result.Incomplete = true
 			result.Clean = false
 		}
-		return result
+		return result, true
 	}
 	// Partition even literal inputs: an early card match must not stop
 	// segment decoding for unrelated credentials that callers still enforce
@@ -992,6 +1016,7 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 				cardAllowance := &assembledAllowance{used: assemB}
 				cardMemo := textDecodingMemo(shared, terminalInbound, cardAllowance, kindInsensitive)
 				cardMemo.arenaAllowed = arenaHeld
+				cardMemo.limitTo(readableOnly)
 				cardMemo.receiptDecodes = originalDecodes.receiptDecodes
 				cardMemo.scanCtx = ctx
 				cardMemo.scanStop = originalDecodes.scanStop
@@ -1041,6 +1066,7 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 		if text != cardView || s.hasGenericCardPatterns() {
 			typedDecodes := textDecodingMemo(shared, terminalInbound, allowance, kindInsensitive)
 			typedDecodes.arenaAllowed = arenaHeld
+			typedDecodes.limitTo(readableOnly)
 			defer typedDecodes.releaseTextDecodingMemo()
 			typedDecodes.receiptDecodes = originalDecodes.receiptDecodes
 			typedDecodes.scanCtx = ctx
@@ -1057,6 +1083,9 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 		cards := s.scanTextForDLPWithDecodes(ctx, cardView, opts, cardDecodes)
 		original.Matches = append(original.Matches, cards.Matches...)
 		original.InformationalMatches = append(original.InformationalMatches, cards.InformationalMatches...)
+	}
+	if readableOnly && slices.ContainsFunc(terminalMemos, (*decodingMemo).inspectionIncomplete) {
+		return TextDLPResult{}, false
 	}
 	if !opts.receiptCards && (text != cardView || json.Valid([]byte(text))) {
 		for _, match := range s.corroboratedCardMatches(text) {
@@ -1177,7 +1206,14 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 		}
 	}
 	original = finishAssembled(original, terminalMemos...)
-	if shared != nil && !s.hasDLPKeywords() && !opts.receiptCards &&
+	// Numeric runs and deferred URL card views can report limits after the
+	// first check of terminalMemos. Only the full scan can return those results.
+	if readableOnly && (HasInspectionLimit(original.Matches) || slices.ContainsFunc(original.InformationalMatches, func(match TextDLPMatch) bool {
+		return match.PatternName == PartialEncodedContentPattern
+	})) {
+		return TextDLPResult{}, false
+	}
+	if shared != nil && !readableOnly && !s.hasDLPKeywords() && !opts.receiptCards &&
 		opts.protocolSuffix == "" && len(s.canaryTokens) == 0 && !original.Incomplete && ctx.Err() == nil &&
 		httpUploadCompressionFrom(ctx) == nil && !originalDecodes.inspectionIncomplete() && !originalDecodes.reassemblyIncomplete {
 		if text != cardView {
@@ -1212,7 +1248,7 @@ func (s *Scanner) scanTextDLPViewsFull(ctx context.Context, text, cardView strin
 		original.Incomplete = true
 		original.Clean = false
 	}
-	return original
+	return original, true
 }
 
 func (s *Scanner) scanTextForDLPWithDecodes(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
@@ -1248,7 +1284,9 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 				decodes.knownPrefixMinimum = uint8(minimum)
 			}
 		}
-		decodes.reassemblyPlan = s.reassemblyPlan
+		if !decodes.readableOnly {
+			decodes.reassemblyPlan = s.reassemblyPlan
+		}
 		if !decodes.reassemblyPatternSelected {
 			decodes.reassemblyPatterns = opts.patterns
 			decodes.reassemblyPatternSelected = true
@@ -1276,8 +1314,11 @@ func (s *Scanner) scanTextForDLPDetectors(ctx context.Context, text string, opts
 }
 
 func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string, opts textDLPOptions, decodes *decodingMemo) TextDLPResult {
-	if res, ok := s.tryDLPDeltaClean(ctx, text, opts, decodes); ok {
-		return res
+	readableOnly := decodes != nil && decodes.readableOnly
+	if !readableOnly {
+		if res, ok := s.tryDLPDeltaClean(ctx, text, opts, decodes); ok {
+			return res
+		}
 	}
 	// Pattern matching stops at the first enforced credential. That skip must
 	// not drop a later segment whose decode hits a work bound: the outer
@@ -1285,7 +1326,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// allow can remove the credential that stopped the match.
 	var budgetViews []string
 	var positions *matchingView
-	if decodes != nil && !decodes.inbound {
+	if decodes != nil && !decodes.inbound && !readableOnly {
 		defer func() {
 			notePositionedTextSegmentDecodeBudget(budgetViews, decodes, positions)
 		}()
@@ -1407,7 +1448,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// so seed detection must win the race.
 	// Uses ForMatching() normalization (preserves whitespace for word boundaries)
 	// instead of ForDLP() (strips whitespace, destroying word boundaries).
-	if s.seedEnabled && opts.patterns != textDLPCardPatterns {
+	if s.seedEnabled && opts.patterns != textDLPCardPatterns && !readableOnly {
 		seedText := normalize.ForMatching(text)
 		search := newSeedSearch(s.seedMinWords, s.seedVerifyChecksum, decodes.stopRequested)
 		search.add(seedText, "", ViewForMatching)
@@ -1543,7 +1584,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		enforced, informational := finishTextDLPMatches(matches, coreMatches, nil)
 		return TextDLPResult{Matches: enforced, InformationalMatches: informational}
 	}
-	if opts.patterns != textDLPCardPatterns {
+	if opts.patterns != textDLPCardPatterns && !readableOnly {
 		canaryMatches = s.scanCanaryTextWithDecodes(text, decodes)
 		matches = append(matches, canaryMatches...)
 	}
@@ -1652,7 +1693,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// segment. noteTextSegmentDecodeBudget still decodes every segment, so
 	// this stop cannot hide a walk that reached its bound.
 	gate := newTextDLPDecodeGate(opts, matches)
-	if !decodes.stopRequested() {
+	if !readableOnly && !decodes.stopRequested() {
 		for i, view := range segmentDecodeViews {
 			if gate.done() {
 				break
@@ -1678,7 +1719,7 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 	// gate lives INSIDE the scan, not as a post-hoc filter on the result, so it
 	// cannot create a masking bypass: a disabled check never runs rather than
 	// running and being filtered away.
-	if opts.scanSecretLeak && !decodes.stopRequested() {
+	if opts.scanSecretLeak && !readableOnly && !decodes.stopRequested() {
 		decodes.releaseDetectorCache()
 		matches = append(matches, s.checkSecretLeaks(cleaned, text, decodes)...)
 		if decodes != nil {
@@ -1701,7 +1742,9 @@ func (s *Scanner) scanTextForDLPDetectorsInner(ctx context.Context, text string,
 		enforced, informational = finishTextDLPMatches(matches, coreMatches, canaryMatches)
 	}
 	if len(enforced) == 0 && len(informational) == 0 {
-		s.recordDLPDeltaParent(ctx, text, imageSource, beforeRedaction, cleaned, htmlDecoded, opts, decodes)
+		if !readableOnly {
+			s.recordDLPDeltaParent(ctx, text, imageSource, beforeRedaction, cleaned, htmlDecoded, opts, decodes)
+		}
 		return TextDLPResult{Clean: !decodes.terminalCanceled()}
 	}
 

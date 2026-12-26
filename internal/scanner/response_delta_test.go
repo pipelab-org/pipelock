@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 var responseDeltaExpressions = []string{
@@ -136,6 +137,7 @@ func TestResponseDeltaWalkParity(t *testing.T) {
 	}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn} {
 		cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: mode}
+		configtest.EnableBuiltInLanguageRules(cfg)
 		sc, full := MustNew(cfg), MustNew(cfg)
 		// The pure reference: no prefilter, literal index, windows, chains,
 		// delta or negative-proof reuse, so normalized children are matched
@@ -228,7 +230,7 @@ func TestResponseDeltaQueueRoundTrip(t *testing.T) {
 
 func TestResponseDeltaSampleParity(t *testing.T) {
 	body := responsePassFixture(t)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.DLP.ScanEnv = false
 	sc, full := MustNew(cfg), MustNew(cfg)
 	t.Cleanup(sc.Close)

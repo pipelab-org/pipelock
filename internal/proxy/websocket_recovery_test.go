@@ -19,6 +19,7 @@ import (
 	"github.com/gobwas/ws"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
@@ -100,7 +101,7 @@ func TestWSRelayPanicOutcomeReceipt(t *testing.T) {
 	t.Parallel()
 	backend, stop := wsEchoServer(t)
 	defer stop()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 	cfg.WebSocketProxy.Enabled = true

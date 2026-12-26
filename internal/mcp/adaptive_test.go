@@ -17,6 +17,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/decide"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
@@ -115,7 +116,7 @@ func buildBlockChainMatcher() *chains.Matcher {
 // newAdaptiveTestScanner creates an isolated scanner for adaptive tests with
 // SSRF disabled (no DNS lookups in unit tests).
 func newAdaptiveTestScanner() *scanner.Scanner {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	return scanner.MustNew(cfg)
@@ -842,7 +843,7 @@ func TestForwardScanned_Adaptive_BlockAllDeniesCleanResponse(t *testing.T) {
 // injection is blocked (not forwarded) when the session is pre-escalated to a
 // level where UpgradeAction promotes warn → block.
 func TestForwardScanned_Adaptive_WarnUpgradeToBlock(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
 	// Base action: warn (injection found, not blocked without escalation).

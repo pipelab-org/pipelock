@@ -279,6 +279,61 @@ func (l *localPathIdentity) expandNoted(values []string, pathValues bool) ([]str
 	return append(out, extra...), links.notes
 }
 
+// resolvesToPlainFile reports whether value names at least one existing local
+// file, and every candidate path it may name (both raw and lexically cleaned)
+// either does not exist or is a regular file (not a symlink) with no other hard
+// link. Any inspection error other than fs.ErrNotExist (such as EACCES or
+// ELOOP) fails closed. So does a spelling some readers expand into a different
+// path. It is false on a nil receiver.
+func (l *localPathIdentity) resolvesToPlainFile(value string) bool {
+	if l == nil {
+		return false
+	}
+	found := false
+	for _, spelling := range withPathSpellings([]string{value}, true) {
+		paths := l.paths(spelling, func(string) bool { return false })
+		if len(paths) > 0 && readersMayExpand(spelling) {
+			return false
+		}
+		if strings.HasPrefix(spelling, "~/") {
+			// A reader that does not expand ~ opens a directory of that name.
+			for _, base := range l.bases {
+				paths = append(paths, base+string(filepath.Separator)+spelling)
+			}
+		}
+		for _, path := range paths {
+			candidates := []string{path}
+			if cleaned := filepath.Clean(path); cleaned != path {
+				candidates = append(candidates, cleaned)
+			}
+			for _, candidate := range candidates {
+				linfo, err := os.Lstat(candidate)
+				if errors.Is(err, fs.ErrNotExist) {
+					continue
+				}
+				if err != nil || !linfo.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(linfo) {
+					return false
+				}
+				info, err := os.Stat(candidate)
+				if err != nil || !info.Mode().IsRegular() || linkCountKnown && mayHaveOtherLinks(info) {
+					return false
+				}
+				found = true
+			}
+		}
+	}
+	return found
+}
+
+// readersMayExpand reports whether a reader could turn path into the name of a
+// file other than the literal one: a glob, brace, variable or percent escape,
+// or another user's home. A leading ~/ is not included because both of its
+// readings can be checked.
+func readersMayExpand(path string) bool {
+	return strings.ContainsAny(path, "*?[{$%`") ||
+		strings.HasPrefix(path, "~") && !strings.HasPrefix(path, "~/")
+}
+
 // paths returns the absolute spellings value may name, or none when it is not
 // shaped like a filesystem path (command text, URLs, multi-line content). The
 // spellings are not cleaned: `..` after a symlinked directory means something
@@ -299,16 +354,17 @@ func (l *localPathIdentity) paths(value string, baseIsProtected func(string) boo
 		return []string{value}
 	}
 	// A bare word is far more often content than a file name, so it counts only
-	// where it names something that exists, or where its base is itself a
-	// protected location and any name there is protected. A relative value with
-	// a separator counts under every base, so a new file under a linked
-	// directory is still resolved.
+	// where it does not report fs.ErrNotExist, or where its base is itself a
+	// protected location and any name there is protected. Non-ErrNotExist errors
+	// (such as EACCES) remain in the candidate list so callers can fail closed.
+	// A relative value with a separator counts under every base, so a new file
+	// under a linked directory is still resolved.
 	bare := !strings.ContainsAny(value, "/"+string(filepath.Separator))
 	var out []string
 	for _, base := range l.bases {
 		joined := base + string(filepath.Separator) + value
 		if bare {
-			if _, err := os.Lstat(joined); err != nil && !baseIsProtected(base) {
+			if _, err := os.Lstat(joined); errors.Is(err, fs.ErrNotExist) && !baseIsProtected(base) {
 				continue
 			}
 		}

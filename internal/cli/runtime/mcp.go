@@ -658,10 +658,10 @@ func mcpScanCmd() *cobra.Command {
 
 	cmd := &cobra.Command{
 		Use:   "scan",
-		Short: "Scan MCP responses from stdin for prompt injection and inbound credentials",
+		Short: "Scan MCP responses from stdin for inbound credentials and configured phrases",
 		Long: `Reads newline-delimited MCP JSON-RPC 2.0 responses from stdin and scans
-text content blocks for response prompt-injection patterns and generic inbound
-credential findings.
+text content blocks for generic inbound credentials and, when a wording rule is
+on, for prompt-injection phrases.
 
 Inbound DLP scanning intentionally skips agent-owned environment and file-secret
 values: receiving those values in an MCP response is not an exfiltration event.
@@ -669,7 +669,9 @@ For bidirectional MCP protection, use pipelock mcp proxy: responses are scanned
 before forwarding, and requests are scanned for DLP leaks and injection in tool
 arguments.
 
-Exit code 0 only if every response was scanned and all were clean, 1 if any
+Exit code 0 only if every response was scanned by the checks that are on and all
+were clean (the wording check is off with prompt_injection_detection.enabled:
+false), 1 if any
 response security finding (prompt injection, generic inbound credential, or
 tool-definition poisoning/drift) is detected, and 2 if any line could not be
 fully inspected and was therefore not verified clean - including a tools/list
@@ -677,8 +679,8 @@ response scanned while mcp_tool_scanning is explicitly disabled by config; a
 verdict never reports clean:true over content it did not inspect. A finding
 outranks an inspection failure. A strict-mode rule-bundle integrity refusal
 also exits with code 1 before stdin is read and produces no response verdict.
-Scanning covers response injection, inbound
-DLP, and (auto-enabled by default, like the proxy) tool-definition scanning
+Scanning covers inbound DLP, phrases when a
+wording rule is on, and (auto-enabled by default, like the proxy) tool-definition scanning
 for tools/list responses. It does not include tool call policy or request-side
 input scanning, because scan only ever sees one side of the conversation: the
 response stream on stdin, never the paired request. Numeric JSON leaves are
@@ -931,6 +933,9 @@ Key-free evidence capture:
 			if !hasUpstream && !hasSubprocess {
 				return errors.New("specify --upstream URL or -- COMMAND [ARGS...]")
 			}
+			if !hasListen {
+				defer limitStdioProxyCPUs()()
+			}
 			// Headers and child-environment overrides are resolved once here and
 			// reused by the transport, so the server binding covers exactly
 			// what is sent.
@@ -1066,7 +1071,11 @@ Key-free evidence capture:
 				bootSC.Close()
 				return fmt.Errorf("edition init: %w", edErr)
 			}
-			defer ed.Close()
+			defer func() {
+				if ed != nil {
+					ed.Close()
+				}
+			}()
 
 			// Resolve agent: known name -> that profile, unknown -> error, empty -> _default.
 			resolved, found := ed.LookupProfile(agentName)
@@ -1082,6 +1091,13 @@ Key-free evidence capture:
 			dowAgentName := resolvedMCPDoWAgentName(agentName, resolved.Name, found)
 			cfg = resolved.Config
 			bootSC.Close() // done with bootstrap scanner
+			if !childProxy {
+				// Only the child proxy uses the edition's scanners and budgets. Holding
+				// them would keep a second set of scanner tables for the whole run.
+				ed.Close()
+				ed = nil
+				resolved = &edition.ResolvedAgent{Name: resolved.Name, Config: resolved.Config}
+			}
 			// Checked after resolution: only the resolved profile knows whether
 			// this launch is sandboxed (default_agent_identity, --agent, or a
 			// profile override of the global setting).
@@ -1331,6 +1347,7 @@ Key-free evidence capture:
 			}
 			heartbeatCtx, heartbeatCancel := context.WithCancel(cmd.Context())
 			defer heartbeatCancel()
+			startReturningIdleMemory(heartbeatCtx)
 			var heartbeatErrMu sync.Mutex
 			var heartbeatErr error
 			var groupFailureErr error
@@ -1361,6 +1378,7 @@ Key-free evidence capture:
 			}
 			var receiptWriter *v3.StreamWriter
 			var evidence *mcpEgressEvidenceManager
+			evidenceFailed := false
 			var receiptEmitter *receipt.Emitter
 			var v2ReceiptEmitter *proxydecision.Emitter
 			var receiptGroup *mcp.MCPReceiptGroup
@@ -1549,9 +1567,7 @@ Key-free evidence capture:
 							return fmt.Errorf("required MCP egress evidence: %w", initErr)
 						}
 						cmd.PrintErrf("  MCP egress evidence unavailable: %v\n", initErr)
-						mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
-							return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
-						})
+						evidenceFailed = true
 					} else {
 						evidence = mgr
 						evidence.faultW = cmd.ErrOrStderr()
@@ -1564,7 +1580,7 @@ Key-free evidence capture:
 			if evidence == nil {
 				mode := mcpEvidenceMode(upstreamURL, hasListen, isWSUpstream)
 				mcpMetrics.SetEgressEvidenceStatsFunc(func() (metrics.EgressEvidenceStats, bool) {
-					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: &metrics.EgressEvidenceRunReport{Status: "unverified"}}, true
+					return metrics.EgressEvidenceStats{Scope: string(mode), CurrentRun: unrecordedEgressRun(evidenceFailed)}, true
 				})
 			}
 			if evidence != nil {

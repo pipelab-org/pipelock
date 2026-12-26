@@ -209,6 +209,19 @@ func writeMCPForwardedMessage(writer transport.MessageWriter, msg []byte) error 
 	return writer.WriteMessage(msg)
 }
 
+// writeMCPMessageBefore runs beforeWrite after delivery checks and before the
+// first write. Writers with their own admission checks pass it to the next
+// writer after those checks succeed.
+func writeMCPMessageBefore(writer transport.MessageWriter, msg []byte, beforeWrite func()) error {
+	if beforeWrite != nil {
+		if guarded, ok := writer.(interface{ writeMessageBefore([]byte, func()) error }); ok {
+			return guarded.writeMessageBefore(msg, beforeWrite)
+		}
+		beforeWrite()
+	}
+	return writer.WriteMessage(msg)
+}
+
 // deliverMCPInputResult preserves the shared terminal identity across input
 // handoff and wire delivery. Successful synthetic redirects have no denial.
 func deliverMCPInputResult(opts MCPProxyOpts, br BlockedRequest, writer transport.MessageWriter) error {

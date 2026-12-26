@@ -333,6 +333,9 @@ type BlockDetail struct {
 	MatchView string
 	// RemediationHint overrides generic scanner guidance for a specific path.
 	RemediationHint string
+	// BodyBytes is the size of a refused request body as received. Zero omits
+	// the field for an empty body or a body that was not read to its end.
+	BodyBytes int
 }
 
 // Class string constants kept in lockstep with internal/scanner ResultClass.
@@ -426,6 +429,7 @@ func (l *Logger) LogBlockedDetail(ctx LogContext, scanner, reason string, detail
 	if detail.Class != "" {
 		e.optStr("block_class", detail.Class)
 	}
+	e.bodyBytes(detail.BodyBytes)
 	if ctx.mcp {
 		e.str("protocol", "mcp").optStr("transport", ctx.mcpTransport).optStr("direction", ctx.mcpDirection)
 	}

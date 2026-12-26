@@ -151,6 +151,7 @@ func TestEveryDeclaredScopeHasARecordedCheckName(t *testing.T) {
 		ConfigScopeSuppress,
 		ConfigScopeResponseExemptDomains,
 		ConfigScopeResponseMCPServers,
+		ConfigScopeCoreObserveExceptions,
 		ConfigScopeAdaptiveExemptDomains,
 		ConfigScopeCrossRequestEntropyExempt,
 		ConfigScopeBrowserShieldExemptDomains,

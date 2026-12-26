@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -53,7 +54,7 @@ func TestAdaptiveListenerWarningAndIndependentRefusal(t *testing.T) {
 				}
 			}))
 			t.Cleanup(upstream.Close)
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			cfg.Internal = nil
 			cfg.ResponseScanning.Action = action
 			sc := scanner.MustNew(cfg)

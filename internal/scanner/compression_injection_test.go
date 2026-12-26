@@ -10,10 +10,11 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func TestInjectionCompressedViews(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Action = config.ActionBlock
 	s, err := New(cfg)
 	if err != nil {
@@ -42,7 +43,7 @@ func TestInjectionCompressedViews(t *testing.T) {
 }
 
 func TestInjectionCompressedIncomplete(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Action = config.ActionWarn
 	s, err := New(cfg)
 	if err != nil {
@@ -75,7 +76,7 @@ func TestInjectionCompressedRefusalAfterWordingFinding(t *testing.T) {
 }
 
 func TestInjectionWeakZlibPrintableCarrierNotDropped(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Action = config.ActionBlock
 	s, err := New(cfg)
 	if err != nil {
@@ -113,7 +114,7 @@ func TestInjectionFormPlusSplitBase64NoFalseRefusal(t *testing.T) {
 }
 
 func TestInjectionCompressedGzipMultiMemberBoundaryParity(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ResponseScanning.Action = config.ActionBlock
 	s, err := New(cfg)
 	if err != nil {

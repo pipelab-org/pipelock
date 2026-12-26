@@ -59,6 +59,21 @@ func OpenEvidenceFile(path string) (*os.File, os.FileInfo, error) {
 	return openEvidenceLocationFile(EvidenceLocation{Root: dir, Dir: dir}, filepath.Base(clean))
 }
 
+// OpenEvidenceFileIn is OpenEvidenceFile for a pass over many files of one
+// directory opened by OpenEvidenceDirectory, whose path is then resolved once.
+func OpenEvidenceFileIn(directory *os.File, name string) (*os.File, os.FileInfo, error) {
+	return openEvidenceFileIn(directory, name)
+}
+
+func openEvidenceLocationFile(location EvidenceLocation, name string) (*os.File, os.FileInfo, error) {
+	directory, err := openEvidenceLocationDirectory(location)
+	if err != nil {
+		return nil, nil, err
+	}
+	defer func() { _ = directory.Close() }()
+	return openEvidenceFileIn(directory, name)
+}
+
 func openLegacyEvidenceLocationFile(location EvidenceLocation, name string) (*os.File, os.FileInfo, error) {
 	if err := evidencename.RefuseReceiptName(filepath.Join(location.Dir, name)); err != nil {
 		return nil, nil, err

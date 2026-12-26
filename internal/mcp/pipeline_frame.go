@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 )
@@ -116,6 +117,26 @@ func (f MCPFrame) IsRequest() bool {
 // check at callsites.
 func (f MCPFrame) IsToolsCall() bool {
 	return f.Method == methodToolsCall
+}
+
+const methodToolsList = "tools/list"
+
+func (f MCPFrame) isFirstToolListPage() bool {
+	if f.Method != methodToolsList || f.ParseErr != nil {
+		return false
+	}
+	var request struct {
+		Params map[string]json.RawMessage `json:"params"`
+	}
+	if json.Unmarshal(f.Raw, &request) != nil {
+		return false
+	}
+	for key, value := range request.Params {
+		if strings.EqualFold(key, "cursor") && !isNullRawMessage(value) {
+			return false
+		}
+	}
+	return true
 }
 
 // ParseMCPFrame decodes msg into the fields needed by the MCP pipeline.

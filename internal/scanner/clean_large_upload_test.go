@@ -120,7 +120,7 @@ func TestLargeTextBooksChanceHeaders(t *testing.T) {
 	if got.remaining != want.remaining || !reflect.DeepEqual(got.reads, want.reads) {
 		t.Fatalf("booked %d bytes in %d reads, the scan %d in %d", 1<<20-got.remaining, len(got.reads), 1<<20-want.remaining, len(want.reads))
 	}
-	if !s.cleanLargeField(ctx, text, text, cleanTextPolicy{}) {
+	if !s.cleanLargeField(ctx, text, text) {
 		t.Fatal("the proof does not apply, so the case tests nothing")
 	}
 	if got.remaining != want.remaining {

@@ -47,7 +47,7 @@ type AssessmentStatus string
 const (
 	// AssessmentNotAssessed means no wording view was evaluated.
 	AssessmentNotAssessed AssessmentStatus = "not_assessed"
-	// AssessmentOff means the operator disabled wording assessment.
+	// AssessmentOff means no wording rule was on, so nothing read the wording.
 	AssessmentOff AssessmentStatus = "off"
 	// AssessmentBenign means the basic checker completed without wording findings.
 	AssessmentBenign AssessmentStatus = "benign"
@@ -70,10 +70,26 @@ type InjectionAssessment struct {
 	Status  AssessmentStatus `json:"status"`
 }
 
-// IsBenign requires an explicit assessment from the selected checker. Empty,
-// unknown and partial statuses never authorize clean-request recovery.
+// IsBenign requires an explicit assessment from the selected checker. It
+// states wording coverage: text no rule read is never benign.
 func (a InjectionAssessment) IsBenign() bool {
 	return a.Checker != "" && a.Status == AssessmentBenign
+}
+
+// InspectionCompleted reports that inspection finished without a finding,
+// whether or not any wording rule was on. Decisions about traffic, such as
+// clean-request recovery, use it: they must not depend on an optional phrase
+// check. With wording off nothing reads the words, so what the content says, or
+// whether it says anything, is no evidence either way. Failed, incomplete and
+// missing inspection never qualify, and callers still withhold credit for
+// findings of other controls.
+func (a InjectionAssessment) InspectionCompleted() bool {
+	switch a.Status {
+	case AssessmentBenign, AssessmentPartial, AssessmentOff:
+		return a.Checker != ""
+	default:
+		return false
+	}
 }
 
 // Merge combines assessments of required views or items from one checker.
@@ -83,15 +99,22 @@ func (a InjectionAssessment) Merge(b InjectionAssessment) InjectionAssessment {
 	if a.Checker == "" || a.Checker != b.Checker {
 		return InjectionAssessment{Status: AssessmentNotAssessed}
 	}
-	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding, AssessmentOff, AssessmentPartial} {
+	for _, status := range []AssessmentStatus{AssessmentIncomplete, AssessmentFinding} {
 		if a.Status == status || b.Status == status {
 			return InjectionAssessment{Checker: a.Checker, Status: status}
 		}
 	}
-	if a.IsBenign() && b.IsBenign() {
-		return a
+	// A view that was withheld, or whose status is unknown, must not be hidden
+	// by one whose inspection completed.
+	if !a.InspectionCompleted() || !b.InspectionCompleted() {
+		return InjectionAssessment{Checker: a.Checker, Status: AssessmentNotAssessed}
 	}
-	return InjectionAssessment{Checker: a.Checker, Status: AssessmentNotAssessed}
+	for _, status := range []AssessmentStatus{AssessmentOff, AssessmentPartial} {
+		if a.Status == status || b.Status == status {
+			return InjectionAssessment{Checker: a.Checker, Status: status}
+		}
+	}
+	return a
 }
 
 // RecoveryAssessment excludes delivery-only success and retained findings,

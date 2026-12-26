@@ -20,6 +20,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -84,7 +85,7 @@ func mediaUploadConfig(t *testing.T, preset string) *config.Config {
 	}
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
-	return cfg
+	return configtest.EnableBuiltInLanguageRules(cfg)
 }
 
 func scanMediaUpload(t *testing.T, cfg *config.Config, name, contentType string, data []byte) BodyScanResult {

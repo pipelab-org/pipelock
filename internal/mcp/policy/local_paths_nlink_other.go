@@ -7,6 +7,9 @@ package policy
 
 import "os"
 
+// linkCountKnown reports whether file metadata carries a hard link count here.
+const linkCountKnown = false
+
 // mayHaveOtherLinks reports whether the file may be reachable under more than
 // one name. This platform exposes no link count through os.FileInfo, so every
 // file is treated as possibly linked.

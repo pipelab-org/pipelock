@@ -9,7 +9,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
@@ -46,7 +46,7 @@ func TestBytePairFilterRejectsAbsentPair(t *testing.T) {
 
 // The pair filter changes which literals are searched, never a gate's answer.
 func TestResponseGatePairsMatchPlainGates(t *testing.T) {
-	s := MustNew(config.Defaults())
+	s := MustNew(configtest.Defaults())
 	defer s.Close()
 	filters := []*responsePreFilter{
 		s.responsePreFilter, s.responseOptSpacePreFilter, s.responseVowelFoldPreFilter,

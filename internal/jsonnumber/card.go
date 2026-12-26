@@ -161,6 +161,9 @@ func appendCardSubrunsSpans(runs []CardRun, spans [][2]int, pieces []cardPiece) 
 	var candBuf [cardRunMaxDigits + 8]byte
 	var spaceBuf [128]byte
 	for start, first := range pieces {
+		if len(first.digits) == 0 || !carddlp.ValidIssuerFirstDigit(first.digits[0]) {
+			continue
+		}
 		candLen := 0
 		spaceLen := 0
 		var spaceHeap []byte
@@ -204,20 +207,19 @@ func appendCardSubrunsSpans(runs []CardRun, spans [][2]int, pieces []cardPiece) 
 			derived = derived || pieces[end].derived
 			numberOnly = numberOnly && pieces[end].number
 			untrusted = untrusted || pieces[end].untrusted
-			if (end > start || first.number) && candLen >= cardRunMinDigits {
-				if value := string(candBuf[:candLen]); ValidCardNumber(value) {
-					var spaceCandidate string
-					if untrusted {
-						spaceCandidate = value
-					} else if spaceHeap != nil {
-						spaceCandidate = string(spaceHeap)
-					} else {
-						spaceCandidate = string(spaceBuf[:spaceLen])
-					}
-					runs = append(runs, CardRun{DerivedNumber: derived, Reconstructed: end > start, Digits: value, SpaceCandidate: spaceCandidate, NumberOnly: numberOnly && end > start && !untrusted})
-					if spans != nil {
-						spans = append(spans, [2]int{first.rawStart, pieces[end].rawEnd})
-					}
+			if (end > start || first.number) && candLen >= cardRunMinDigits && carddlp.ValidCardDigitsASCII(candBuf[:candLen]) {
+				value := string(candBuf[:candLen])
+				var spaceCandidate string
+				if untrusted {
+					spaceCandidate = value
+				} else if spaceHeap != nil {
+					spaceCandidate = string(spaceHeap)
+				} else {
+					spaceCandidate = string(spaceBuf[:spaceLen])
+				}
+				runs = append(runs, CardRun{DerivedNumber: derived, Reconstructed: end > start, Digits: value, SpaceCandidate: spaceCandidate, NumberOnly: numberOnly && end > start && !untrusted})
+				if spans != nil {
+					spans = append(spans, [2]int{first.rawStart, pieces[end].rawEnd})
 				}
 			}
 		}

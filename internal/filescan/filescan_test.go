@@ -69,7 +69,7 @@ func TestScanText(t *testing.T) {
 			wantCount: 1, wantFirst: "U+FEFF", wantCat: CategoryZeroWidth, wantSev: SeverityMed, wantLine: 1, wantCol: 2,
 		},
 		{
-			name: "arabic letter mark flagged (outside InvisibleRanges)", content: "a" + zw(0x061C) + "b",
+			name: "arabic letter mark flagged", content: "a" + zw(0x061C) + "b",
 			wantCount: 1, wantFirst: "U+061C", wantCat: CategoryBidi, wantSev: SeverityMed, wantLine: 1, wantCol: 2,
 		},
 		{
@@ -77,7 +77,11 @@ func TestScanText(t *testing.T) {
 			wantCount: 1, wantFirst: "U+180E", wantCat: CategoryZeroWidth, wantSev: SeverityMed, wantLine: 1, wantCol: 2,
 		},
 		{
-			name: "halfwidth hangul filler flagged (folds into InvisibleRanges)", content: "a" + zw(0xFFA0) + "b",
+			name: "invisible character without its own class is medium", content: "a" + zw(0x206A) + "b",
+			wantCount: 1, wantFirst: "U+206A", wantCat: CategoryZeroWidth, wantSev: SeverityMed, wantLine: 1, wantCol: 2,
+		},
+		{
+			name: "halfwidth hangul filler flagged", content: "a" + zw(0xFFA0) + "b",
 			wantCount: 1, wantFirst: "U+FFA0", wantCat: CategoryZeroWidth, wantSev: SeverityMed, wantLine: 1, wantCol: 2,
 		},
 		{
@@ -740,7 +744,7 @@ func blockDirAccess(t *testing.T, dir string) {
 // contract and Unicode compatibility data: every scalar pipelock strips, or that
 // NFKC folds into a stripped character, must be flagged in files at rest.
 func TestSuspectsCoverInvisibleRanges(t *testing.T) {
-	folded := 0
+	checked := 0
 	for r := rune(0); r <= utf8.MaxRune; r++ {
 		if !utf8.ValidRune(r) {
 			continue
@@ -748,13 +752,15 @@ func TestSuspectsCoverInvisibleRanges(t *testing.T) {
 		required := unicode.Is(normalize.InvisibleRanges, r)
 		if !required && strings.ContainsFunc(norm.NFKC.String(string(r)), func(f rune) bool { return unicode.Is(normalize.InvisibleRanges, f) }) {
 			required = true
-			folded++
+		}
+		if required {
+			checked++
 		}
 		if _, ok := classifyRune(r); required && !ok {
 			t.Errorf("U+%04X is stripped by scanning but not flagged by file scanning", r)
 		}
 	}
-	if folded == 0 {
-		t.Fatal("no compatibility-folded invisible characters were derived")
+	if checked == 0 {
+		t.Fatal("no invisible characters were derived")
 	}
 }

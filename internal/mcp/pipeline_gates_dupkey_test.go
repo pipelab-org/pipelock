@@ -57,8 +57,8 @@ func TestEvaluateMCPInputGates_A2ADuplicateKeysFailClosedWithScanningDisabled(t 
 			if eval.BlockingGate != blockingGateParseError {
 				t.Fatalf("BlockingGate = %q, want %s", eval.BlockingGate, blockingGateParseError)
 			}
-			if eval.ContentVerdict.Error == "" {
-				t.Fatal("ContentVerdict.Error is empty, want duplicate-key parse error")
+			if _, pattern, _ := pickAttribution(eval); pattern != "duplicate JSON object key" {
+				t.Errorf("receipt pattern = %q, want duplicate JSON object key", pattern)
 			}
 		})
 	}
@@ -92,8 +92,8 @@ func TestEvaluateMCPInputGatesStdio_A2ADuplicateKeysFailClosedWithPolicyOnly(t *
 			if eval.BlockingGate != blockingGateParseError {
 				t.Fatalf("BlockingGate = %q, want %s", eval.BlockingGate, blockingGateParseError)
 			}
-			if eval.ContentVerdict.Error == "" {
-				t.Fatal("ContentVerdict.Error is empty, want duplicate-key parse error")
+			if _, pattern, _ := pickAttribution(eval); pattern != "duplicate JSON object key" {
+				t.Errorf("receipt pattern = %q, want duplicate JSON object key", pattern)
 			}
 		})
 	}
@@ -154,4 +154,37 @@ func TestForwardScannedInput_A2ADuplicateKeysPolicyOnlyNotForwarded(t *testing.T
 			}
 		})
 	}
+}
+
+func TestDuplicateKeyRefusalInInputTransports(t *testing.T) {
+	marker := "private" + "-member-marker"
+	msg := []byte(`{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"` + marker + `":1,"` + marker + `":2}}`)
+	opts := MCPProxyOpts{Scanner: testInputScanner(t)}
+
+	t.Run("http", func(t *testing.T) {
+		var log bytes.Buffer
+		result := scanHTTPInputDecision(msg, &log, "session-1", "session-1", opts)
+		if result.Blocked == nil || result.Blocked.ErrorCode != -32600 {
+			t.Fatalf("Expected invalid-request refusal, got %+v", result.Blocked)
+		}
+		if !strings.Contains(log.String(), "duplicate JSON object key") || strings.Contains(log.String(), marker) ||
+			strings.Contains(result.Blocked.ErrorMessage, marker) {
+			t.Errorf("unexpected refusal log %q or message %q", log.String(), result.Blocked.ErrorMessage)
+		}
+	})
+
+	t.Run("stdio", func(t *testing.T) {
+		var upstream, log bytes.Buffer
+		blocked := make(chan BlockedRequest, 1)
+		ForwardScannedInput(transport.NewStdioReader(strings.NewReader(string(msg)+"\n")),
+			transport.NewStdioWriter(&upstream), &log, config.ActionWarn, config.ActionBlock, blocked, nil, nil, opts)
+		result, ok := <-blocked
+		if !ok || result.ErrorCode != -32600 || upstream.Len() != 0 {
+			t.Fatalf("Expected invalid-request refusal with no upstream write, got %+v, upstream bytes %d", result, upstream.Len())
+		}
+		if !strings.Contains(log.String(), "duplicate JSON object key") || strings.Contains(log.String(), marker) ||
+			strings.Contains(result.ErrorMessage, marker) {
+			t.Errorf("unexpected refusal log %q or message %q", log.String(), result.ErrorMessage)
+		}
+	})
 }

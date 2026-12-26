@@ -8,7 +8,7 @@ import (
 	"strings"
 	"testing"
 
-	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 // TestExternalTransferFileDirective covers the prose form of an instruction to
@@ -21,7 +21,7 @@ import (
 // model and server text, and an arm that fires on ordinary prose about a config
 // file is the kind operators switch off.
 func TestExternalTransferFileDirective(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.ApplyDefaults()
 	cfg.Internal = nil
 	sc, err := New(cfg)

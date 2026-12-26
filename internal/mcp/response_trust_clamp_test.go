@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -48,7 +49,7 @@ func TestResponseScanAction_TrustOverrideNeverRelaxesSectionAction(t *testing.T)
 // scan path the stdio proxy uses, so the clamp is proven on the verdict that
 // real traffic gets, not only on the helper.
 func TestScanResponseOpts_ReasoningTrustBlocksUnderBlockSection(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.ResponseScanning.Action = config.ActionBlock
 	cfg.ResponseScanning.MCPServers = []config.MCPResponseServerTrust{

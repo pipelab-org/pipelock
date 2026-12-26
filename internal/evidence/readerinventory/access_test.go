@@ -99,7 +99,7 @@ func inspectReceiptReads(fn *ast.FuncDecl, imports map[string]string, found func
 				found(call.Pos())
 			}
 		case module + "internal/evidence/receiptinput":
-			if slices.Contains([]string{"Claims", "ClaimsInput", "ClaimsDirectory", "Refuse", "RefuseTree", "RefuseLocation", "RefusePayload"}, sel.Sel.Name) {
+			if slices.Contains([]string{"Claims", "ClaimsInput", "ClaimsDirectory", "Refuse", "RefuseTree", "RefuseTreeLinks", "RefuseLocation", "RefusePayload"}, sel.Sel.Name) {
 				found(call.Pos())
 			}
 		}

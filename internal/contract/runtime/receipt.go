@@ -10,6 +10,7 @@ import (
 	"time"
 
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // ErrInvalidProxyDecisionInput is returned when BuildProxyDecisionReceipt is
@@ -79,7 +80,9 @@ type ProxyDecisionInput struct {
 // SourceSpanEvidence is the pre-receipt source-span input consumed by
 // BuildProxyDecisionWithSpansReceipt. MatchValue must be the normalized or
 // redacted value that the span commits to, never raw secret-bearing content
-// unless the caller intentionally owns signer-key-only value proof.
+// unless the caller intentionally owns signer-key-only value proof. The builder
+// sets Span.TransformProfile to the live profile, because the view a span
+// indexes comes from live scanning.
 type SourceSpanEvidence struct {
 	Span       contractreceipt.SourceSpan
 	MatchValue string
@@ -204,6 +207,7 @@ func buildCommittedSourceSpans(eventID string, spanHMACKey []byte, evidence []So
 			return nil, fmt.Errorf("%w: source_spans[%d].match_value", ErrInvalidProxyDecisionInput, i)
 		}
 		span := item.Span
+		span.TransformProfile = normalize.LiveSpanProfile
 		span.MatchHashAlg = contractreceipt.SourceSpanMatchHashAlgHMACSHA256
 		matchHash, err := contractreceipt.SourceSpanMatchHash(spanHMACKey, eventID, i, span, item.MatchValue)
 		if err != nil {

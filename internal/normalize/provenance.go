@@ -564,11 +564,11 @@ func (op Operation) apply(value string, budget chargeBudget, profile transformPr
 		return value, nil
 	case OperationDLPNormalize:
 		// Published transform profiles pin the strip-before-NFKC order.
-		return dlpNormalizeFull(value, false), nil
+		return replayPipeline.dlp(value), nil
 	case OperationLowercase:
 		return strings.ToLower(value), nil
 	case OperationInvisibleStrip:
-		return StripZeroWidth(value), nil
+		return replayPipeline.strip(value), nil
 	case OperationHexDecode:
 		decoded, err := hex.DecodeString(value)
 		if err != nil {
@@ -620,10 +620,10 @@ func (op Operation) apply(value string, budget chargeBudget, profile transformPr
 	case OperationQueryUnescape:
 		return scannerQueryUnescape(value, budget, profile.version)
 	case OperationInvisibleSpace:
-		return ReplaceInvisibleWithSpace(value), nil
+		return replayPipeline.space(value), nil
 	case OperationMatchingNormalize:
 		// Replay follows the published profile, independently of live scanning.
-		return matchingPipelineFull(value, profile.version >= transformProfileV3, false), nil
+		return replayPipeline.matching(value, profile.version >= transformProfileV3), nil
 	case OperationASCIIUpper:
 		return ASCIIUpper(value), nil
 	case OperationJSONUnicodeEscape:

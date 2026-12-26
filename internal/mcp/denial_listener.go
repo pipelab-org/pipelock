@@ -218,10 +218,17 @@ func (w *mcpListenerDenialWriter) WriteHeader(status int) {
 
 // WriteMessage delivers one local JSON-RPC reply with final HTTP framing.
 func (w *mcpListenerDenialWriter) WriteMessage(msg []byte) error {
+	return w.writeMessageBefore(msg, nil)
+}
+
+func (w *mcpListenerDenialWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	if !w.claimEffectReply() {
 		return io.ErrClosedPipe
 	}
 	w.Header().Set("Content-Type", "application/json")
+	if beforeWrite != nil {
+		beforeWrite()
+	}
 	n, err := w.writeBuffered(msg)
 	if err != nil {
 		return err

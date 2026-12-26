@@ -4,7 +4,12 @@ Status: candidate interface. With the legacy flight recorder and a signing key,
 the reverse-proxy, WebSocket, MCP, fetch, forward-proxy, `CONNECT` and intercepted
 HTTP boundaries emit this contract, and its declared payload maturity stays
 fixture-only. This document doesn't claim a complete classification-site census,
-durability guarantees, transport parity, a queryable map, or release readiness.
+durability guarantees, transport parity, or release readiness.
+
+`pipelock evidence egress` reads these records offline and summarizes them by
+destination. It shows registered agent-hook checks as `out_of_scope` from a
+registry of their own, so declaring them doesn't change the registry hash that
+proxy runs sign.
 
 `internal/egressevidence` is the dependency-light contract layer. It neither scans
 nor forwards traffic and does not change the existing signed-v1 or signed-v2

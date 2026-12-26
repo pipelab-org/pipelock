@@ -25,6 +25,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -260,7 +261,7 @@ func TestStructuredResponseViewsAndFailure(t *testing.T) {
 	if !reflect.DeepEqual(view.views, want) {
 		t.Fatalf("views=%q, want %q", view.views, want)
 	}
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	result := scanStructuredResponse(t.Context(), sc, cfg, body, "http://data.vendor.example", view)
@@ -682,7 +683,7 @@ func TestStructuredResponseDoesNotEarnCleanDecay(t *testing.T) {
 }
 
 func TestStructuredResponseRefreshesRewrittenViews(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	body := []byte(`{"data":"quiet garden"}`)

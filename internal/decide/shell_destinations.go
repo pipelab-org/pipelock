@@ -528,10 +528,15 @@ var scriptRunners = map[string]bool{
 }
 
 func shellDestinationURLs(command string) (urls []string, over bool) {
-	return shellDestinationURLsAt(command, nil, make(map[string]struct{}), 0)
+	var built expansionHosts
+	urls, over = shellDestinationURLsAt(command, nil, make(map[string]struct{}), &built, 0)
+	if over {
+		return nil, true
+	}
+	return append(urls, built.urls...), false
 }
 
-func shellDestinationURLsAt(command string, urls []string, seen map[string]struct{}, depth int) ([]string, bool) {
+func shellDestinationURLsAt(command string, urls []string, seen map[string]struct{}, built *expansionHosts, depth int) ([]string, bool) {
 	var over bool
 	words, ok := splitShellWords(command)
 	if !ok {
@@ -542,7 +547,7 @@ func shellDestinationURLsAt(command string, urls []string, seen map[string]struc
 		// Quote characters and backslashes are removed for a second look,
 		// so 169.254.'169'.254 still reads as the address the shell joins.
 		texts := []string{command, rawQuoteStripper.Replace(command)}
-		urls, over = appendSchemeURLs(urls, seen, texts)
+		urls, over = appendSchemeURLs(urls, seen, built, texts)
 		if over {
 			return nil, true
 		}
@@ -553,9 +558,9 @@ func shellDestinationURLsAt(command string, urls []string, seen map[string]struc
 		}
 		// The substitution reader follows here-documents and comments the
 		// word splitter does not, so a quote inside one does not hide them.
-		return reparseScripts(commandSubstitutions(command), urls, seen, depth)
+		return reparseScripts(commandSubstitutions(command), urls, seen, built, depth)
 	}
-	urls, over = appendSchemeURLs(urls, seen, words)
+	urls, over = appendSchemeURLs(urls, seen, built, words)
 	if over {
 		return nil, true
 	}
@@ -570,18 +575,18 @@ func shellDestinationURLsAt(command string, urls []string, seen map[string]struc
 	// Command substitutions run their body even inside double quotes
 	// ("$(curl ...)") or as an assignment value, where the body is part of
 	// one word. Backticks are never split from their first word at all.
-	return reparseScripts(append(nestedScripts(words), commandSubstitutions(command)...), urls, seen, depth)
+	return reparseScripts(append(nestedScripts(words), commandSubstitutions(command)...), urls, seen, built, depth)
 }
 
 // reparseScripts scans each nested script one level down. Past the depth
 // limit it denies rather than stops looking.
-func reparseScripts(scripts, urls []string, seen map[string]struct{}, depth int) ([]string, bool) {
+func reparseScripts(scripts, urls []string, seen map[string]struct{}, built *expansionHosts, depth int) ([]string, bool) {
 	var over bool
 	for _, script := range scripts {
 		if depth+1 >= maxNestedShellDepth {
 			return nil, true
 		}
-		if urls, over = shellDestinationURLsAt(script, urls, seen, depth+1); over {
+		if urls, over = shellDestinationURLsAt(script, urls, seen, built, depth+1); over {
 			return nil, true
 		}
 	}
@@ -969,8 +974,9 @@ func shortClusterHasC(word string) bool {
 	return strings.ContainsRune(word[1:], 'c')
 }
 
-func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) ([]string, bool) {
+func appendSchemeURLs(urls []string, seen map[string]struct{}, built *expansionHosts, words []string) ([]string, bool) {
 	for _, word := range words {
+		expansions := expansionReader{word: word, into: built}
 		for _, loc := range schemeURLRe.FindAllStringIndex(word, -1) {
 			match := word[loc[0]:loc[1]]
 			var over bool
@@ -1004,6 +1010,15 @@ func appendSchemeURLs(urls []string, seen map[string]struct{}, words []string) (
 				if urls, over = addDestination(urls, seen, "http://"+h); over {
 					return nil, true
 				}
+			}
+			for _, joined := range shellReadings(host) {
+				if !built.add(joined) {
+					break
+				}
+			}
+			expansions.read(loc[0], host)
+			if built.over {
+				return nil, true
 			}
 			if joined := hostJoiningEscapes(host); joined != "" && joined != h && joined != authorityHost(match) {
 				if urls, over = addDestination(urls, seen, "http://"+joined); over {
@@ -1607,7 +1622,7 @@ var (
 func shellURLCapEvidence() Evidence {
 	return Evidence{
 		Scanner:              scanner.DecideStructuralLabel,
-		Pattern:              fmt.Sprintf("shell command names more than %d URLs or nests scripts %d deep", maxShellDestinationURLs, maxNestedShellDepth),
+		Pattern:              fmt.Sprintf("shell command names more than %d URLs, nests scripts %d deep or joins too many hosts to check", maxShellDestinationURLs, maxNestedShellDepth),
 		Severity:             config.SeverityHigh,
 		Detail:               "refusing to scan a subset of shell destinations",
 		Action:               config.ActionBlock,

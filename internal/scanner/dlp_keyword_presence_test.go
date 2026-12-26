@@ -85,12 +85,11 @@ func TestDLPKeywordSourceOccurrenceReuse(t *testing.T) {
 }
 
 func TestDLPKeywordPresenceNormalization(t *testing.T) {
-	// Mark removal leaves a Cyrillic base letter; the next normalization
-	// pass would map it to ASCII. Presence must use the main keyword unit.
+	// Mark removal exposes a mapped base letter in the same keyword unit.
 	label := "\u0401xx"
 	once := config.DLPKeywordContext(label)
-	if once == config.DLPKeywordContext(once) {
-		t.Fatal("fixture did not change on a second pass")
+	if once != "Exx" || config.DLPKeywordContext(once) != once {
+		t.Fatalf("keyword context = %q", once)
 	}
 	gate, err := (config.DLPPattern{Name: keywordPattern, Regex: `[0-9]{16}`, Keywords: []string{"exx"}}).CompileKeywords()
 	if err != nil {
@@ -104,6 +103,6 @@ func TestDLPKeywordPresenceNormalization(t *testing.T) {
 	t.Cleanup(sc.Close)
 	result := sc.ScanTextForDLP(t.Context(), label+" "+keywordNumber)
 	if !keywordFound(result) {
-		t.Fatalf("keyword unit normalized twice: %+v", result.Matches)
+		t.Fatalf("keyword unit missed the mapped base letter: %+v", result.Matches)
 	}
 }

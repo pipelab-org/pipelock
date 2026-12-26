@@ -26,6 +26,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 )
 
 // Category classifies an invisible-character finding by attack relevance.
@@ -127,8 +129,8 @@ type suspectRune struct {
 }
 
 // suspects is the file-scan policy table. Seeded from normalize.InvisibleRanges
-// plus deceptive characters that set omits (U+061C, U+180E, U+034F, U+2800), with
-// a severity assigned per class. Built once at init from rune ranges.
+// plus deceptive characters that set omits (U+180E, U+2800), with a severity
+// assigned per class. Built once at init from rune ranges.
 var suspects = buildSuspects()
 
 func buildSuspects() map[rune]suspectRune {
@@ -159,7 +161,24 @@ func buildSuspects() map[rune]suspectRune {
 	put(0xFFF9, 0xFFFB, "INTERLINEAR ANNOTATION", CategoryZeroWidth, SeverityMed)
 	put(0xFE00, 0xFE0F, "VARIATION SELECTOR", CategoryZeroWidth, SeverityLow) // legit in emoji
 	put(0xE0100, 0xE01EF, "VARIATION SELECTOR SUPPLEMENT", CategoryZeroWidth, SeverityLow)
-	put(0xE0000, 0xE007F, "TAG CHARACTER", CategoryTag, SeverityHigh) // can smuggle hidden ASCII
+	put(0xE0000, 0xE007F, "TAG CHARACTER", CategoryTag, SeverityHigh)                   // can smuggle hidden ASCII
+	put(0x180B, 0x180D, "MONGOLIAN VARIATION SELECTOR", CategoryZeroWidth, SeverityLow) // legit in Mongolian
+	put(0x180F, 0x180F, "MONGOLIAN VARIATION SELECTOR", CategoryZeroWidth, SeverityLow)
+	// Whatever else the scanning paths strip is flagged too, at a severity the
+	// default gate reports without failing on.
+	rest := func(lo, hi rune) {
+		for r := lo; r <= hi; r++ {
+			if _, ok := m[r]; !ok {
+				put(r, r, "INVISIBLE FORMAT CHARACTER", CategoryZeroWidth, SeverityMed)
+			}
+		}
+	}
+	for _, rg := range normalize.InvisibleRanges.R16 {
+		rest(rune(rg.Lo), rune(rg.Hi))
+	}
+	for _, rg := range normalize.InvisibleRanges.R32 {
+		rest(rune(rg.Lo), rune(rg.Hi)) // #nosec G115 -- a Unicode range table holds code points
+	}
 	return m
 }
 

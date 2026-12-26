@@ -315,3 +315,23 @@ func TestStrictReceiptCardJSONEscapesAndUnicode(t *testing.T) {
 		})
 	}
 }
+
+func TestCorroboratedCardViewShortASCIIAndFullwidthDigits(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.CardBareAction = config.ActionWarn
+	sc := MustNew(cfg)
+	t.Cleanup(sc.Close)
+
+	pan := cardtest.Issuer("4019", 16)
+	fullwidth := strings.NewReplacer("0", "０", "1", "１", "2", "２", "3", "３", "4", "４", "5", "５", "6", "６", "7", "７", "8", "８", "9", "９").Replace(pan)
+	if got := sc.scanCorroboratedCardView("0", "card"); len(got) != 0 {
+		t.Fatalf("short ASCII value matched unexpectedly: %+v", got)
+	}
+	if got := sc.scanCorroboratedCardView(pan, "card"); len(got) == 0 {
+		t.Fatal("ASCII card under corroborated key missed")
+	}
+	if got := sc.scanCorroboratedCardView(fullwidth, "card"); len(got) == 0 {
+		t.Fatal("fullwidth card under corroborated key missed")
+	}
+}

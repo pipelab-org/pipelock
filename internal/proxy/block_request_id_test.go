@@ -21,6 +21,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/receiptcontent"
 )
@@ -190,7 +191,7 @@ func TestWebSocketResponseCloseRequestID(t *testing.T) {
 	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
 		for _, id := range []string{"req-42", "", "invalid-id"} {
 			t.Run(action+"/"+id, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.ResponseScanning.Action = action
 				p := newTestProxyWithConfig(t, cfg)
 				client := &receiptFrameConn{input: bytes.NewReader(nil)}
@@ -246,7 +247,7 @@ func TestWebSocketCrossMessageCloseRequestID(t *testing.T) {
 	for _, action := range []string{config.ActionBlock, config.ActionStrip, config.ActionAsk} {
 		for _, id := range []string{"req-42", "", "invalid-id"} {
 			t.Run(action+"/"+id, func(t *testing.T) {
-				cfg := config.Defaults()
+				cfg := configtest.Defaults()
 				cfg.ResponseScanning.Action = action
 				p := newTestProxyWithConfig(t, cfg)
 				client := &receiptFrameConn{input: bytes.NewReader(nil)}
@@ -273,7 +274,7 @@ func TestWebSocketCrossMessageCloseRequestID(t *testing.T) {
 	}
 
 	t.Run("warn", func(t *testing.T) {
-		cfg := config.Defaults()
+		cfg := configtest.Defaults()
 		cfg.ResponseScanning.Action = config.ActionWarn
 		p := newTestProxyWithConfig(t, cfg)
 		client := &receiptFrameConn{input: bytes.NewReader(nil)}

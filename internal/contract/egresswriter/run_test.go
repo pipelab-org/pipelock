@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -79,6 +80,14 @@ func TestRunReport(t *testing.T) {
 			if got.Status != want {
 				t.Fatalf("got %+v want %s", got, want)
 			}
+			wantReasons := map[string][]string{
+				"missing": {string(egressevidence.CoverageReasonMissingInterval)}, "partial": {string(egressevidence.CoverageReasonMissingInterval)},
+				"intent": {ReasonDecisionsIncomplete}, "unknown": {ReasonDecisionsIncomplete},
+				"wrong_scope": {ReasonCoverageUnavailable}, "interrupted": {ReasonInterrupted},
+			}[state]
+			if !slices.Equal(got.Reasons, wantReasons) {
+				t.Fatalf("reasons %v want %v", got.Reasons, wantReasons)
+			}
 			if (state == "finding" || state == "intent" || state == "unknown") && got.Observed.Decisions != 1 {
 				t.Fatal("known finding lost")
 			}
@@ -86,6 +95,22 @@ func TestRunReport(t *testing.T) {
 				t.Fatal("admitted after seal")
 			}
 		})
+	}
+}
+
+// A run sealed while a request is still being recorded has ended. It isn't open.
+func TestReportSealedWhileBusyIsInterrupted(t *testing.T) {
+	r, _ := sampleRun(t, true)
+	if got := r.Report().Reasons; !slices.Equal(got, []string{ReasonRunOpen}) {
+		t.Fatalf("open run: %v", got)
+	}
+	r.mu.Lock()
+	r.active++
+	r.mu.Unlock()
+	defer r.leave()
+	r.Seal()
+	if got := r.Report(); got.Status != StatusUnverified || !slices.Equal(got.Reasons, []string{ReasonInterrupted}) {
+		t.Fatalf("sealed while busy: %+v", got)
 	}
 }
 
@@ -156,6 +181,11 @@ func TestRunInterruptedReadback(t *testing.T) {
 				t.Fatal(err)
 			}
 			report := r.Report()
+			if state == "removed" || state == "interleaved" {
+				if !slices.Equal(report.Reasons, []string{ReasonRecordsUnreadable}) {
+					t.Fatalf("%s reasons: %v", state, report.Reasons)
+				}
+			}
 			if state == "cancelled" && (!report.Observed.PairedAll || report.Observed.Decisions != 1) {
 				t.Fatalf("retry did not complete the pair: %+v", report.Observed)
 			}

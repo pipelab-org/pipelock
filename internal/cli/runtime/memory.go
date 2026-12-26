@@ -5,7 +5,6 @@ package runtime
 
 import (
 	"fmt"
-	"io"
 	"math"
 	"os"
 	"path/filepath"
@@ -17,7 +16,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
 )
 
-func configureResponseMemory(out io.Writer) {
+// configureResponseMemory applies the memory limit and returns the line that
+// reports it, or "" without a limit. The caller prints it once the config is
+// accepted, so a refused start prints only its error.
+func configureResponseMemory() string {
 	limit := debug.SetMemoryLimit(-1)
 	source := "GOMEMLIMIT"
 	var hard int64
@@ -34,10 +36,10 @@ func configureResponseMemory(out io.Writer) {
 		source = "cgroup memory limit less headroom"
 	}
 	if limit == math.MaxInt64 {
-		return
+		return ""
 	}
 	proxy.SetMemoryLimits(limit, safe)
-	_, _ = fmt.Fprintf(out, "Go memory limit: %d bytes (%s)\n", limit, source)
+	return fmt.Sprintf("Go memory limit: %d bytes (%s)\n", limit, source)
 }
 
 // memoryLimitChosen reports whether the operator set GOMEMLIMIT, including to

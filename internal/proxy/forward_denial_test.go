@@ -15,6 +15,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
@@ -282,7 +283,7 @@ func TestForwardDenialUnknownKindRefuses(t *testing.T) {
 
 func driveForwardDenial(t *testing.T, kind forwardDenialKind) (capacityEvidence, string, *metrics.Metrics) {
 	t.Helper()
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	proxy := &Proxy{metrics: metrics.New()}
 	sink := attachCapacityEvidence(t, proxy)
 	requestID := receiptcontent.NewRequestID()

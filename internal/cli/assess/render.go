@@ -268,6 +268,9 @@ func execSummary(a *Assessment) string {
 		parts = append(parts, fmt.Sprintf(
 			"The scanner detected %d of %d simulated attack scenarios (%d%% coverage).",
 			a.Sources.Simulate.Passed, applicable, a.Sources.Simulate.Percentage))
+		if off := a.Sources.Simulate.OptionalOff; off != "" {
+			parts = append(parts, off+".")
+		}
 	}
 
 	if a.Sources.Discover != nil {

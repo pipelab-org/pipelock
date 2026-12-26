@@ -2027,6 +2027,884 @@ class ImpactedTestsTest(unittest.TestCase):
         workflow = (planner.ROOT / ".github/workflows/ci.yaml").read_text(encoding="utf-8")
         self.assertIn("-- '*.go'", workflow)
         self.assertIn("--include-impacted --measure-changed-tests", workflow)
+        self.assertIn('--max-test-seconds "$TEST_CEILING_SECONDS"', workflow)
+        self.assertIn('--warn-test-seconds "$EARLY_CEILING_SECONDS"', workflow)
+        self.assertIn("EARLY_CEILING_SECONDS: '180'", workflow)
+        shard_script = (planner.ROOT / "scripts/ci_race_shard.sh").read_text(encoding="utf-8")
+        self.assertIn('early_ceiling="${EARLY_CEILING_SECONDS:-180}"', shard_script)
+        self.assertIn('--warn-test-seconds "$early_ceiling"', shard_script)
+
+    def test_near_ceiling_heavy_tree_map_matches_planner(self):
+        source = (planner.ROOT / "scripts/ci_changed_tests.go").read_text(encoding="utf-8")
+        for tree, root_dir in planner.HEAVY_TREES.items():
+            scope = planner.TREE_SCOPE.get(tree, "tree")
+            pattern = f'"{tree}":'
+            self.assertIn(pattern, source)
+            self.assertIn(f'root: "{root_dir}", scope: "{scope}"', source)
+
+    def test_near_ceiling_consumer_selected_only_for_semantic_dep_changes_and_capped(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {
+                    "mcp": {
+                        "TestSlowestConsumer": 271.9,
+                        "TestSecondSlowConsumer": 220.0,
+                        "TestBelowThreshold": 179.9,
+                    },
+                    "proxy": {
+                        "TestProxySlowConsumer": 205.0,
+                    },
+                    "runtime": {
+                        "TestRuntimeSlowConsumer": 190.0,
+                    },
+                }
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/scanner/scan.go": "package scanner\nfunc Scan() int { return 1 }\n",
+                "internal/scanner/scan_test.go": "package scanner\nimport \"testing\"\nfunc TestScan(t *testing.T) { _ = Scan() }\n",
+                "internal/unrelated/other.go": "package unrelated\nfunc Other() int { return 1 }\n",
+                "internal/mcp/a2a_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestSlowestConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                    "func TestSecondSlowConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                    "func TestBelowThreshold(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+                "internal/proxy/proxy_test.go": (
+                    "package proxy\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestProxySlowConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+                "internal/cli/runtime/rt_test.go": (
+                    "package runtime\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestRuntimeSlowConsumer(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+            })
+
+            # 1. Comment-only edit in dependency selects no near-ceiling consumer.
+            (root / "internal/scanner/scan.go").write_text("package scanner\n// comment only\nfunc Scan() int { return 1 }\n")
+            git("add", ".")
+            git("commit", "-m", "comment-only")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # 2. Test-only edit in dependency selects no near-ceiling consumer.
+            (root / "internal/scanner/scan_test.go").write_text(
+                "package scanner\nimport \"testing\"\nfunc TestScan(t *testing.T) { if Scan() != 1 { t.Fail() } }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "test-only")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # 3. Unrelated package impl edit selects no near-ceiling consumer.
+            (root / "internal/unrelated/other.go").write_text("package unrelated\nfunc Other() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "unrelated")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # 4. Semantic impl edit in scanner selects slowest near-ceiling consumers
+            # respecting per-package (1) and total (2) caps and reporting near_ceiling_cap.
+            (root / "internal/scanner/scan.go").write_text("package scanner\nfunc Scan() int { return 2 }\n")
+            git("add", ".")
+            git("commit", "-m", "scanner-impl")
+            sel = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            near = [x for x in sel["impacted"] if x["reason"] == "near_ceiling_consumer"]
+            self.assertEqual(
+                [(x["package"], x["name"]) for x in near],
+                [("./internal/mcp", "TestSlowestConsumer"), ("./internal/proxy", "TestProxySlowConsumer")],
+            )
+            near_trunc = [x for x in sel["truncated"] if x["reason"] == "near_ceiling_cap"]
+            self.assertEqual(
+                [(x["package"], x["selected"], x["total_candidates"]) for x in near_trunc],
+                [("./internal/cli/runtime", 0, 1), ("./internal/mcp", 1, 2)],
+            )
+
+            # 5. Malformed or negative weights fail closed.
+            bad_path = root / "bad.json"
+            bad_path.write_text('{"trees": {"mcp": {"TestSlowestConsumer": -5}}}', encoding="utf-8")
+            bad = self._select(root, "--durations-file", str(bad_path), check=False)
+            self.assertNotEqual(bad.returncode, 0)
+
+    def test_near_ceiling_consumer_respects_build_tags_and_dedupes_direct(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {
+                    "mcp": {
+                        "TestEnterpriseSlow": 250.0,
+                        "TestSharedSlow": 240.0,
+                    },
+                }
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/scanner/scan.go": "package scanner\nfunc Scan() int { return 1 }\n",
+                "internal/mcp/ent_test.go": (
+                    "//go:build enterprise\n\npackage mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestEnterpriseSlow(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+                "internal/mcp/oss_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                    "func TestSharedSlow(t *testing.T) { _ = scanner.Scan() }\n"
+                ),
+            })
+            (root / "internal/scanner/scan.go").write_text("package scanner\nfunc Scan() int { return 2 }\n")
+            (root / "internal/mcp/oss_test.go").write_text(
+                "package mcp\nimport (\n\t\"testing\"\n\t\"example.test/fixture/internal/scanner\"\n)\n"
+                "func TestSharedSlow(t *testing.T) { if scanner.Scan() != 2 { t.Fail() } }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "scanner-and-direct")
+
+            # OSS excludes enterprise test and does not duplicate direct TestSharedSlow.
+            oss = json.loads(self._select(root, "--durations-file", str(durations_path)).stdout)
+            self.assertEqual([x["name"] for x in oss["direct"]], ["TestSharedSlow"])
+            self.assertEqual([x for x in oss["impacted"] if x["reason"] == "near_ceiling_consumer"], [])
+
+            # Enterprise selects TestEnterpriseSlow without duplicating TestSharedSlow.
+            ent = json.loads(self._select(root, "--tags", "enterprise", "--durations-file", str(durations_path)).stdout)
+            self.assertEqual(
+                [(x["name"], x["reason"]) for x in ent["impacted"] if x["reason"] == "near_ceiling_consumer"],
+                [("TestEnterpriseSlow", "near_ceiling_consumer")],
+            )
+
+    def test_near_ceiling_consumer_detects_blank_import_and_initializer_changes(self):
+        for changed_source in (
+            "package lib\nimport _ \"example.test/fixture/internal/side\"\nfunc F() int { return 1 }\n",
+            "package lib\nimport \"example.test/fixture/internal/side\"\nvar _ = side.Init()\nfunc F() int { return 1 }\n",
+        ):
+            with self.subTest(changed_source=changed_source), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                durations_path = root / "durations.json"
+                durations_path.write_text(json.dumps({
+                    "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+                }), encoding="utf-8")
+                git = self._init_repo(root, {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\nfunc F() int { return 1 }\n",
+                    "internal/side/side.go": "package side\nfunc Init() int { return 1 }\n",
+                    "internal/mcp/consumer_test.go": (
+                        "package mcp\nimport (\n\t\"testing\"\n"
+                        "\t\"example.test/fixture/internal/lib\"\n)\n"
+                        "func TestSlowConsumer(t *testing.T) { if lib.F() != 1 { t.Fatal(\"bad\") } }\n"
+                    ),
+                })
+                (root / "internal/lib/lib.go").write_text(changed_source, encoding="utf-8")
+                git("add", ".")
+                git("commit", "-m", "package initialization changed")
+                selected = json.loads(
+                    self._select(root, "--durations-file", str(durations_path)).stdout
+                )
+                self.assertEqual(
+                    [(item["package"], item["name"], item["reason"])
+                     for item in selected["impacted"]],
+                    [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+                )
+
+    def test_compile_time_blank_var_assertion_does_not_flood_init_impact_and_runtime_blank_vars_trigger_consumers(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/lib/lib.go": (
+                    "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                    "var fn = func(*int) int { return 9 }\n"
+                    "var ptr = &fn\n"
+                    "func (*T) F() int { return 1 }\n"
+                ),
+                "internal/lib/lib_test.go": (
+                    "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
+                ),
+                "internal/mcp/consumer_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n"
+                    "\t\"example.test/fixture/internal/lib\"\n)\n"
+                    "func TestSlowConsumer(t *testing.T) { var x lib.T; _ = x.F() }\n"
+                ),
+            })
+            # Adding `var _ I = (*T)(nil)` must NEVER flood intra-package init_impact.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var fn = func(*int) int { return 9 }\n"
+                "var ptr = &fn\n"
+                "var _ I = (*T)(nil)\nfunc (*T) F() int { return 1 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "add compile-time interface check")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(selected["direct"], [])
+            self.assertEqual(
+                [x for x in selected["impacted"] if x["package"] == "./internal/lib"],
+                [],
+            )
+
+            # Adding ONLY `var _ int = (*ptr)(nil)` (with ptr already declared in base)
+            # must trigger near_ceiling_consumer without flooding intra-package init_impact.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var fn = func(*int) int { return 9 }\n"
+                "var ptr = &fn\n"
+                "var _ I = (*T)(nil)\nvar _ int = (*ptr)(nil)\nfunc (*T) F() int { return 1 }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "add typed deref runtime blank var only")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [x for x in selected["impacted"] if x["package"] == "./internal/lib"],
+                [],
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"] if item["reason"] == "near_ceiling_consumer"],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+            # Swapping declaration order of package-level blank and named initializers
+            # changes Go init execution order and must trigger near_ceiling_consumer.
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var state int\n"
+                "func set(v int) int { state = v; return v }\n"
+                "var _ = set(1)\n"
+                "var other = set(2)\n"
+                "func (*T) F() int { return state }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "ordered initializers base")
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\ntype I interface{ F() int }\ntype T struct{}\n"
+                "var state int\n"
+                "func set(v int) int { state = v; return v }\n"
+                "var other = set(2)\n"
+                "var _ = set(1)\n"
+                "func (*T) F() int { return state }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "swap blank and named initializer order")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"] if item["reason"] == "near_ceiling_consumer"],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+    def test_named_import_retargeting_triggers_near_ceiling_without_init_flood(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            durations_path = root / "durations.json"
+            durations_path.write_text(json.dumps({
+                "trees": {"mcp": {"TestSlowConsumer": 220.0}},
+            }), encoding="utf-8")
+            git = self._init_repo(root, {
+                "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                "internal/v1/b.go": "package backend\nfunc F() int { return 1 }\n",
+                "internal/v2/b.go": "package backend\nfunc F() int { return 2 }\n",
+                "internal/lib/lib.go": (
+                    "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
+                    "func F() int { return backend.F() }\n"
+                ),
+                "internal/lib/other.go": (
+                    "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
+                    "func G() int { return backend.F() }\n"
+                ),
+                "internal/lib/lib_test.go": (
+                    "package lib\nimport \"testing\"\nfunc TestUnrelated(t *testing.T) {}\n"
+                ),
+                "internal/mcp/consumer_test.go": (
+                    "package mcp\nimport (\n\t\"testing\"\n"
+                    "\t\"example.test/fixture/internal/lib\"\n)\n"
+                    "func TestSlowConsumer(t *testing.T) { _ = lib.F() }\n"
+                ),
+            })
+            # Swapping file-local imports preserves the package-wide multiset but changes F()/G().
+            (root / "internal/lib/lib.go").write_text(
+                "package lib\nimport backend \"example.test/fixture/internal/v2\"\n"
+                "func F() int { return backend.F() }\n"
+            )
+            (root / "internal/lib/other.go").write_text(
+                "package lib\nimport backend \"example.test/fixture/internal/v1\"\n"
+                "func G() int { return backend.F() }\n"
+            )
+            git("add", ".")
+            git("commit", "-m", "swap file-local named imports")
+            selected = json.loads(
+                self._select(root, "--durations-file", str(durations_path)).stdout
+            )
+            self.assertEqual(
+                [(item["package"], item["name"], item["reason"])
+                 for item in selected["impacted"]],
+                [("./internal/mcp", "TestSlowConsumer", "near_ceiling_consumer")],
+            )
+
+    def test_deadline_killed_partial_head_stream_still_enforces_per_test_ceiling(self):
+        pkg = "example.test/internal/mcp"
+        direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestOver", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestStillRunning", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestOver": 100.0, "TestStillRunning": 10.0}},
+            "names": {tree: (["TestOver", "TestStillRunning"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestOver", "TestStillRunning"]}
+
+        def run_partial_then_timeout(command, stream, root, remaining):
+            # TestOver completes over 300s before SIGKILL truncates the stream mid-UTF-8.
+            for event in (
+                {"Action": "run", "Test": "TestOver"},
+                {"Action": "pass", "Test": "TestOver", "Elapsed": 325.0},
+                {"Action": "run", "Test": "TestStillRunning"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            with open(stream.name, "ab") as raw:
+                raw.write(b'{"Action":"output","Output":"\xe2\x82')
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "partial-summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_partial_then_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("over test ceiling", summary_file.read_text(encoding="utf-8"))
+
+        # Impacted-run deadline kill mid-UTF-8 still emits incomplete diagnosis cleanly.
+        def run_impacted_utf8_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestOver"}) + "\n")
+            stream.flush()
+            with open(stream.fileno(), "ab", closefd=False) as raw:
+                raw.write(b'{"Action":"output","Output":"\xe2\x82')
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "impacted-utf8-summary.md"
+            with patch.object(planner, "run_measurement", side_effect=run_impacted_utf8_timeout), \
+                 redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()) as err:
+                status = planner.run_impacted_race_tests(
+                    {pkg: ["TestOver"]}, [], "", lambda: 300.0,
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 1)
+            self.assertIn("Impacted race pass incomplete", err.getvalue())
+            self.assertIn("incomplete", summary_file.read_text(encoding="utf-8"))
+
+    def test_measure_and_impacted_enforce_per_test_ceiling_and_early_warning(self):
+        # Impacted test over 300s fails closed; 210s warns and passes.
+        resolved = {"example.test/internal/mcp": ["TestSlowConsumer"]}
+        for elapsed, expected_status, expected_marker in (
+            (327.3, 1, "::error title=Test over its time ceiling::"),
+            (210.0, 0, "::warning title=Test nearing its time ceiling::"),
+        ):
+            def write_events(command, stream, root, remaining, elapsed=elapsed):
+                pkg = command[-1]
+                for event in (
+                    {"Action": "run", "Test": "TestSlowConsumer"},
+                    {"Action": "pass", "Test": "TestSlowConsumer", "Elapsed": elapsed},
+                    {"Action": "pass", "Elapsed": elapsed},
+                ):
+                    stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+                return 0
+
+            with tempfile.TemporaryDirectory() as directory:
+                summary_file = Path(directory) / "summary.md"
+                with patch.object(planner, "run_measurement", side_effect=write_events), \
+                     redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                    status = planner.run_impacted_race_tests(
+                        resolved, [], "", lambda: 400.0,
+                        summary_path=summary_file,
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+                self.assertEqual(status, expected_status)
+                self.assertIn(expected_marker, out.getvalue())
+
+        # Direct head test over 300s fails closed even when shard budget fits.
+        pkg = "example.test/internal/mcp"
+        direct = [{"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestDirectSlow", "new": False}]
+        plan = {
+            "trees": {"mcp": {"TestDirectSlow": 350.0}},
+            "names": {tree: (["TestDirectSlow"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestDirectSlow"]}
+
+        def run_direct(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestDirectSlow"},
+                {"Action": "pass", "Test": "TestDirectSlow", "Elapsed": 325.0},
+                {"Action": "pass", "Elapsed": 325.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            summary_file = Path(directory) / "direct-summary.md"
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_direct), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    summary_path=summary_file,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("over test ceiling", summary_file.read_text(encoding="utf-8"))
+
+    def test_deadline_killed_started_head_test_enforces_ceiling_without_blocking_fast_timeout(self):
+        pkg = "example.test/internal/mcp"
+        direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestHung", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestPaused", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestHung": 100.0, "TestPaused": 10.0}},
+            "names": {tree: (["TestHung", "TestPaused"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_direct(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestHung", "TestPaused"]}
+
+        # Case 1: started test killed after >300s monotonic subprocess lifetime fails closed
+        # (including when parallel grandchildren or parent cleanup are still active).
+        now = [0.0]
+
+        def run_hung_clock(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestHung"},
+                {"Action": "run", "Test": "TestHung/serial"},
+                {"Action": "run", "Test": "TestHung/serial/grandchild"},
+                {"Action": "pause", "Test": "TestHung/serial/grandchild"},
+                {"Action": "cont", "Test": "TestHung/serial/grandchild"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_hung_clock), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 3)
+            self.assertIn("::error title=Unfinished test killed past time ceiling::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+
+        # Case 2: compilation-only deadline (>300s, no test started) preserves recorded-weight fallback.
+        compile_now = [0.0]
+
+        def run_compile_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "start"}) + "\n")
+            stream.flush()
+            compile_now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_compile_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: compile_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+
+        # Case 3 (R8 F4): pre-launch work + 298s subprocess lifetime + forward JSON Time jump
+        # stays <= 300s and preserves recorded-weight fallback.
+        jump_now = [0.0]
+
+        def run_under_ceiling_with_clock_jump(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestHung", "Time": "2026-01-01T00:00:00.000000000Z"},
+                {"Action": "output", "Test": "TestHung", "Time": "2026-01-01T00:08:24.000000000Z", "Output": "clock jumped\n"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            jump_now[0] += 298.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout", elapsed=298.0)
+
+        def slow_prelaunch_clock():
+            # Simulate pre-launch work consuming 4s before run_measurement starts.
+            if jump_now[0] < 4.0:
+                jump_now[0] += 2.0
+            return jump_now[0]
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_under_ceiling_with_clock_jump), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=slow_prelaunch_clock,
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+
+        # Case 4 (R8 F3): an earlier direct head package completing over 300s emits its ceiling
+        # error immediately even when a later direct head package fails.
+        pkg2 = "example.test/internal/proxy"
+        two_direct = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestHung", "new": False},
+            {"package": "./internal/proxy", "file": "internal/proxy/b_test.go", "name": "TestLaterFail", "new": False},
+        ]
+        two_plan = {
+            "trees": {"mcp": {"TestHung": 100.0}, "proxy": {"TestLaterFail": 10.0}},
+            "names": {
+                tree: (["TestHung"] if tree == "mcp" else (["TestLaterFail"] if tree == "proxy" else []))
+                for tree in planner.TEST_SPLITS
+            },
+            "packages": {},
+            "inventory": [pkg, pkg2],
+        }
+
+        def resolve_two(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            import_paths["./internal/proxy"] = pkg2
+            return {pkg: ["TestHung"], pkg2: ["TestLaterFail"]}
+
+        def run_first_slow_second_fail(command, stream, root, remaining):
+            target = command[-1]
+            if target == pkg:
+                for event in (
+                    {"Action": "run", "Test": "TestHung"},
+                    {"Action": "pass", "Test": "TestHung", "Elapsed": 325.0},
+                    {"Action": "pass", "Elapsed": 325.0},
+                ):
+                    stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+                return 0
+            stream.write(json.dumps({"Package": pkg2, "Action": "fail", "Test": "TestLaterFail", "Elapsed": 1.0}) + "\n")
+            stream.write(json.dumps({"Package": pkg2, "Action": "fail", "Elapsed": 1.0}) + "\n")
+            return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_two), \
+                 patch.object(planner, "prediction_plan", return_value=two_plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg, pkg2]), \
+                 patch.object(planner, "run_measurement", side_effect=run_first_slow_second_fail), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        two_direct, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+
+        # Case 5 (R9 F1): unfinished test killed between 180s warning and 300s ceiling warns and preserves fallback.
+        warn_now = [0.0]
+
+        def run_warn_timeout(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestHung"}) + "\n")
+            stream.flush()
+            warn_now[0] += 240.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout", elapsed=240.0)
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_direct), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_warn_timeout), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                status = planner.measure_changed_tests(
+                    direct, "", Path(directory) / "changed.json", "base-sha",
+                    clock=lambda: warn_now[0],
+                    max_test_seconds=300.0,
+                    warn_test_seconds=180.0,
+                )
+            self.assertEqual(status, 0)
+            self.assertIn("::warning title=Unfinished test killed past early warning::", out.getvalue())
+            self.assertIn("TestHung", out.getvalue())
+            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+
+        # Case 6 (R9 F2): run_measurement captures elapsed at SIGKILL before process.wait() reap latency.
+        clock_ticks = iter([100.0, 398.0, 402.0])
+
+        class _FakeProc:
+            pid = 424242
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def wait(self, timeout=None):
+                if timeout is not None:
+                    raise subprocess.TimeoutExpired(["go", "test"], timeout)
+                # Simulate reap wait consuming extra time after SIGKILL.
+                next(clock_ticks)
+                return -9
+
+        with patch.object(planner.subprocess, "Popen", return_value=_FakeProc()), \
+             patch.object(planner.os, "killpg") as mock_killpg, \
+             patch.object(planner.time, "monotonic", side_effect=lambda: next(clock_ticks)):
+            with self.assertRaises(planner.MeasurementDeadline) as raised:
+                planner.run_measurement(["go", "test"], io.StringIO(), Path("."), 298.0)
+        mock_killpg.assert_called_once_with(424242, planner.signal.SIGKILL)
+        self.assertEqual(raised.exception.elapsed, 298.0)
+
+    def test_direct_head_failure_and_new_test_deadline_still_emit_timing_annotations(self):
+        pkg = "example.test/internal/mcp"
+        direct_edited = [
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestNearCeiling", "new": False},
+            {"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestBroken", "new": False},
+        ]
+        plan = {
+            "trees": {"mcp": {"TestNearCeiling": 100.0, "TestBroken": 10.0}},
+            "names": {tree: (["TestNearCeiling", "TestBroken"] if tree == "mcp" else []) for tree in planner.TEST_SPLITS},
+            "packages": {},
+            "inventory": [pkg],
+        }
+
+        def resolve_edited(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestNearCeiling", "TestBroken"]}
+
+        # Nonzero exit still emits early warning for completed 210s test before raising.
+        def run_nonzero(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+                {"Action": "fail", "Elapsed": 211.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 1
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_nonzero), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+            self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Exit-0 missing package terminal still emits ceiling annotation for completed 325s test.
+        def run_missing_pkg_terminal(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 325.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "pass", "Test": "TestBroken", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_missing_pkg_terminal), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+            self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Deadline after flushed failure still emits early warning before raising.
+        def run_flushed_fail_then_deadline(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            stream.flush()
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_edited), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_flushed_fail_then_deadline), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(ValueError):
+                    planner.measure_changed_tests(
+                        direct_edited, "", Path(directory) / "changed.json", "base-sha",
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+
+        # New-test deadline still emits ceiling annotation for started >300s test before propagating.
+        direct_new = [{"package": "./internal/mcp", "file": "internal/mcp/a_test.go", "name": "TestNewSlow", "new": True}]
+        new_now = [0.0]
+
+        def resolve_new(tests, tags, import_paths):
+            import_paths["./internal/mcp"] = pkg
+            return {pkg: ["TestNewSlow"]}
+
+        def run_new_deadline(command, stream, root, remaining):
+            stream.write(json.dumps({"Package": pkg, "Action": "run", "Test": "TestNewSlow"}) + "\n")
+            stream.flush()
+            new_now[0] += 325.0
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with tempfile.TemporaryDirectory() as directory:
+            with patch.object(planner, "measurement_base", return_value=nullcontext(Path("base"))), \
+                 patch.object(planner, "runnable_changed_tests", side_effect=resolve_new), \
+                 patch.object(planner, "prediction_plan", return_value=plan), \
+                 patch.object(planner, "list_packages", return_value=[pkg]), \
+                 patch.object(planner, "run_measurement", side_effect=run_new_deadline), \
+                 redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+                with self.assertRaises(planner.MeasurementDeadline):
+                    planner.measure_changed_tests(
+                        direct_new, "", Path(directory) / "changed.json", "base-sha",
+                        clock=lambda: new_now[0],
+                        max_test_seconds=300.0,
+                        warn_test_seconds=180.0,
+                    )
+            self.assertIn("::error title=Unfinished test killed past time ceiling::", out.getvalue())
+            self.assertIn("TestNewSlow", out.getvalue())
+
+    def test_impacted_failure_deadline_and_skip_paths_enforce_duration_checks(self):
+        pkg = "example.test/internal/mcp"
+
+        # Failure exit still emits early warning for a completed 210s test.
+        def run_fail_with_slow_pass(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestBroken"},
+                {"Action": "fail", "Test": "TestBroken", "Elapsed": 1.0},
+                {"Action": "fail", "Elapsed": 211.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 1
+
+        with patch.object(planner, "run_measurement", side_effect=run_fail_with_slow_pass), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            status = planner.run_impacted_race_tests(
+                {pkg: ["TestNearCeiling", "TestBroken"]}, [], "", lambda: 400.0,
+                max_test_seconds=300.0,
+                warn_test_seconds=180.0,
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+        self.assertIn("TestNearCeiling", out.getvalue())
+
+        # Deadline exit still emits early warning for a completed 210s test.
+        def run_deadline_with_slow_pass(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestNearCeiling"},
+                {"Action": "pass", "Test": "TestNearCeiling", "Elapsed": 210.0},
+                {"Action": "run", "Test": "TestStillRunning"},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            raise planner.MeasurementDeadline("changed-test measurement timeout")
+
+        with patch.object(planner, "run_measurement", side_effect=run_deadline_with_slow_pass), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()) as err:
+            status = planner.run_impacted_race_tests(
+                {pkg: ["TestNearCeiling", "TestStillRunning"]}, [], "", lambda: 400.0,
+                max_test_seconds=300.0,
+                warn_test_seconds=180.0,
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("::warning title=Test nearing its time ceiling::", out.getvalue())
+        self.assertIn("Impacted race pass incomplete", err.getvalue())
+
+        # Skipped top-level impacted test over 300s still fails the ceiling.
+        def run_slow_skip(command, stream, root, remaining):
+            for event in (
+                {"Action": "run", "Test": "TestSlowSkip"},
+                {"Action": "skip", "Test": "TestSlowSkip", "Elapsed": 325.0},
+                {"Action": "pass", "Elapsed": 325.0},
+            ):
+                stream.write(json.dumps({"Package": pkg, **event}) + "\n")
+            return 0
+
+        with patch.object(planner, "run_measurement", side_effect=run_slow_skip), \
+             redirect_stdout(io.StringIO()) as out, redirect_stderr(io.StringIO()):
+            status = planner.run_impacted_race_tests(
+                {pkg: ["TestSlowSkip"]}, [], "", lambda: 400.0,
+                max_test_seconds=300.0,
+                warn_test_seconds=180.0,
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("::error title=Test over its time ceiling::", out.getvalue())
+        self.assertIn("TestSlowSkip", out.getvalue())
 
 
 if __name__ == "__main__":

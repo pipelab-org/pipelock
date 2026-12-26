@@ -1434,7 +1434,7 @@ A phrase match is suspicion, not proof of tampering. A wording match in content 
 
 These are not wording checks and stay on in every mode: DLP and the core credential floor, destination and SSRF controls, `mcp_tool_policy`, tool-definition drift and confusable-name collisions, acknowledgment bindings, contracts, action limits, attempt and sequence policy, and the kill switch. Browser Shield's structural rewrites (extension probes, tracking pixels, SVG active content, the fingerprint shim) also stay on; only the hidden-trap word stripping follows `prompt_injection_detection`, and `browser_shield.strip_hidden_traps: false` still turns it off for Browser Shield alone.
 
-Adaptive enforcement grants traffic-based score reduction only after a response or MCP message that the wording checker assessed and found clean. With wording detection disabled, or with `response_scanning.enabled: false`, clean traffic no longer lowers the score or counts toward `clean_requests_to_deescalate`, and adaptive recovery uses the timers described in [Adaptive Enforcement](#adaptive-enforcement). Those timers also expire residual scores at normal level. Warn-only keeps clean-request recovery for traffic with no wording match.
+Clean-request recovery doesn't need a wording check. It needs an inspection that finished with no finding. Failed, incomplete, and missing inspection don't qualify, and findings from other controls still withhold credit. With no wording rule on, nothing reads received text for wording, so neither its words nor how it's encoded withholds credit. The timers in [Adaptive Enforcement](#adaptive-enforcement) still step a session down. A `tools/list` response earns no adaptive clean credit unless wording rules read all of it. The tool scanner reports description assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an inspection limit stops the inventory scan, it reports `incomplete`.
 
 Startup logs, `pipelock doctor`, and `pipelock explain` disclose the selected
 coverage reduction. Audit logs record the selected policy and warn-only pattern
@@ -1444,13 +1444,6 @@ scanner snapshot; strict-mode security downgrade checks still apply, so a
 weakening rejected on reload requires an explicit restart with the new config.
 
 Warn-only observations carry the available destination, agent label, transport, and MCP server name. Audit destinations use the same content redaction as other response-scan events. Scans without request context omit unavailable attribution. Encrypted CONNECT tunnel payloads aren't scanned unless TLS interception is enabled.
-
-A `tools/list` response earns no adaptive clean credit: in default mode the
-inventory envelope is not wording-assessed, and in header-contract-only mode
-tool descriptions are not wording-assessed, so the combined assessment is never
-benign. The tool scanner reports description
-assessment as `off`, `not_assessed`, `benign`, `finding`, or `incomplete`. If an
-inspection limit stops the inventory scan, it reports `incomplete`.
 
 With `prompt_injection_detection.enabled: false`, validation of an existing
 credential acknowledgment still checks for the bound request. This validation emits
@@ -1532,7 +1525,7 @@ response_scanning:
 - **warn:** log the match, return content unchanged
 - **ask:** deprecated; interactive traffic approval is retired, so runtime deterministically fails closed as `block` without prompting
 
-**MCP required control:** `response_scanning.enabled: false` is currently ignored in `pipelock mcp proxy` and `pipelock mcp scan` modes because MCP response scanning is required. Pipelock runs with default response scanning and prints a warning naming the overridden field. `pipelock mcp scan` scans stdin responses for prompt injection and generic inbound credential patterns, and, like `pipelock mcp proxy`, auto-enables tool-definition scanning (poisoning and drift detection) for `tools/list` responses unless `mcp_tool_scanning` is explicitly configured. It intentionally skips agent-owned environment and file-secret matching because receiving an agent-owned value is not exfiltration. Numeric leaves of a structured response retain a separate known-value channel for registered canaries and configured secrets disguised as decimal character codes. A character-code run is decoded before comparison, so separators, letter case for canaries, and the integral float and exponent forms JSON permits do not change whether a planted value is found. Generic card matching separately checks adjacent JSON scalar pieces, including separate numbers, against the configured card pattern, issuer rules and checksum. A single number's fraction and exponent remain excluded from that generic card view. Numbers do not enter the prompt-injection or other pattern-DLP scans. A non-card credential shape or instruction delivered as character codes still needs a registered known value to be found by the numeric channel. It does not run tool call policy or request-side input scanning, because it only ever sees one side of the conversation: the response stream on stdin, never the paired request. JSON verdicts include `scanned: ["response_injection", "response_dlp"]`, plus `"tool_scanning"` whenever a `tools/list` response's definitions were inspected by the dedicated tool scanner, to make that scope explicit. A `tools/list` response scanned while `mcp_tool_scanning` is explicitly disabled reports `clean: false` with `unscanned: ["tool_scanning"]` rather than a false `clean: true`: a verdict never certifies content it did not inspect. The same applies to a `tools` array the tool scanner cannot read, such as one holding a non-object element. An intentional disable requires `enabled: false` and a nonempty `action`. The action is inactive while the section is disabled. An omitted section, or legacy `enabled: false` with an omitted, null, or empty action, retains runtime defaults. Ambiguous legacy settings print a warning at startup and in `pipelock doctor` naming the config source, section, and the exact `action: warn` line to set for an intentional disable. Replace an existing `action: ""` or `action: null` line rather than adding a second `action` key, which fails to parse as a duplicate key. The same convention applies to `mcp_input_scanning` and `mcp_tool_policy`; policy sections with rules retain their configured state. For example:
+**MCP required control:** `response_scanning.enabled: false` is currently ignored in `pipelock mcp proxy` and `pipelock mcp scan` modes because MCP response scanning is required. Pipelock runs with default response scanning and prints a warning naming the overridden field. `pipelock mcp scan` checks stdin responses for generic inbound credential patterns and, when a wording rule is on, for its phrases, and, like `pipelock mcp proxy`, auto-enables tool-definition scanning (poisoning and drift detection) for `tools/list` responses unless `mcp_tool_scanning` is explicitly configured. It intentionally skips agent-owned environment and file-secret matching because receiving an agent-owned value is not exfiltration. Numeric leaves of a structured response retain a separate known-value channel for registered canaries and configured secrets disguised as decimal character codes. A character-code run is decoded before comparison, so separators, letter case for canaries, and the integral float and exponent forms JSON permits do not change whether a planted value is found. Generic card matching separately checks adjacent JSON scalar pieces, including separate numbers, against the configured card pattern, issuer rules and checksum. A single number's fraction and exponent remain excluded from that generic card view. Numbers do not enter the prompt-injection or other pattern-DLP scans. A non-card credential shape or instruction delivered as character codes still needs a registered known value to be found by the numeric channel. It does not run tool call policy or request-side input scanning, because it only ever sees one side of the conversation: the response stream on stdin, never the paired request. JSON verdicts list the scopes checked. They include `response_dlp`, and include `response_injection` only when a wording rule is on. They also include `tool_scanning` whenever a `tools/list` response's definitions were inspected by the dedicated tool scanner. A `tools/list` response scanned while `mcp_tool_scanning` is explicitly disabled reports `clean: false` with `unscanned: ["tool_scanning"]` rather than a false `clean: true`: a verdict never certifies content it did not inspect. The same applies to a `tools` array the tool scanner cannot read, such as one holding a non-object element. An intentional disable requires `enabled: false` and a nonempty `action`. The action is inactive while the section is disabled. An omitted section, or legacy `enabled: false` with an omitted, null, or empty action, retains runtime defaults. Ambiguous legacy settings print a warning at startup and in `pipelock doctor` naming the config source, section, and the exact `action: warn` line to set for an intentional disable. Replace an existing `action: ""` or `action: null` line rather than adding a second `action` key, which fails to parse as a duplicate key. The same convention applies to `mcp_input_scanning` and `mcp_tool_policy`; policy sections with rules retain their configured state. For example:
 
 ```yaml
 mcp_tool_scanning:
@@ -1544,7 +1537,7 @@ mcp_tool_scanning:
 
 **Exempt domains:** Trusted response APIs can return instruction-like text as part of normal operation, which can trigger false positives. Use `exempt_domains` to skip injection scanning for trusted providers. DLP scanning on the outbound request still runs, and only the response injection scan is skipped; this list never loosens a request-side control. To let a destination's fully redacted critical credentials follow the configured action instead of the request-side hard block, use `request_body_scanning.trusted_hosts`. Applies to fetch proxy, forward proxy, CONNECT (TLS intercept), WebSocket, and reverse proxy. Forward, TLS-intercepted, and reverse proxy traffic refuses every `206` and `304` with `response_incomplete` before response-scan exemptions, Shield exemptions, media policy, or budget truncation. On forward proxy and CONNECT (TLS intercept), when `response_scanning.enabled` is true and the response is not declared SVG, an exempt host's complete response streams byte-intact with no scan and no size cap, so it is also the way to carry a trusted artifact larger than `size_exempt_scan_max_bytes`; every body that streams past the scan ceiling this way is logged as a `response_scan_exempt` warning, counted in `pipelock_response_scan_exempt_overcap_unscanned_total`, and, on TLS intercept, recorded in the outcome receipt with `reason=exempt_over_cap_unscanned`. Reverse proxy still buffers exempt responses and enforces its fixed ceiling. Does not affect MCP response scanning; MCP uses `response_scanning.mcp_servers`, and a reasoning-model MCP server can warn only when the enclosing response action is also `warn`.
 
-**Observing one core pattern on one host:** the core response patterns are the immutable floor: they cannot be disabled, removed, or suppressed, and `patterns[].exempt_domains` does not reach them. While `response_scanning.enabled` is `true` a core match follows `response_scanning.action`, so under `warn` the finding is logged and the response is forwarded; with `enabled: false` the floor still runs and a core match blocks whatever `action` says. Before this valve the only configuration that let a blocked page through was `exempt_domains`, which stops injection scanning for the whole host. `core_observe_exceptions` is the narrow alternative: it names one host, one core pattern, why, who authorized it, and when it ends.
+**Observing one core pattern on one host:** the core response patterns are the immutable floor: they cannot be disabled, removed, or suppressed, and `patterns[].exempt_domains` does not reach them. The one exception is `prompt_injection_detection.enabled: false`, which turns them off with every other wording rule. While `response_scanning.enabled` is `true` a core match follows `response_scanning.action`, so under `warn` the finding is logged and the response is forwarded; with `enabled: false` the floor still runs and a core match blocks whatever `action` says. Before this valve the only configuration that let a blocked page through was `exempt_domains`, which stops injection scanning for the whole host. `core_observe_exceptions` is the narrow alternative: it names one host, one core pattern, why, who authorized it, and when it ends.
 
 Use a separate `suppress` entry for a configured pattern on its exact path, while the core exception observes only the named built-in pattern on the named host:
 
@@ -1737,6 +1730,38 @@ every `tools/list`. Keep `tools/list` definitions stable: move changing values
 to tool call arguments, tool results, or an out-of-band capability endpoint, and
 leave `_meta` for stable metadata unless drift on that value is intentional.
 
+With tool scanning and drift detection enabled and `action: block`, a
+per-tool refusal also blocks subsequent `tools/call` requests for that exact
+name. This includes a changed definition refused for drift, a new name withheld
+by admission policy, and other findings attributed to a tool in the listing.
+Other names remain eligible after a per-tool refusal, even when it occurs in
+the first listing. This applies with
+session binding disabled and with `enforce: false`, which still honors the
+configured tool-list scanning action. Warn mode or disabling tool scanning or
+drift detection deactivates the call check. Switching from block to warn
+preserves existing holds and suspends their enforcement. A warn-mode listing
+can update the drift baseline. When you switch back to block, an existing hold
+applies again until Pipelock admits a fresh, clean listing containing the
+tool for delivery in block mode, or you reset the baseline.
+
+If Pipelock refuses the whole inventory before it can approve the definitions, it holds new or changed names and keeps unchanged approved tools callable. An unreadable inventory holds every tool call on that baseline, including after a refused first listing. To clear that hold, request `tools/list` without a cursor and have the server return a clean, complete inventory in one response. A page with a continuation cursor and a final page requested with a cursor both leave the hold in effect. For a server that always paginates or never sends another listing, use an authorized listener drift reset or restart the proxy. A valid reply without a `tools` field leaves existing holds in place and creates none. Aliased or duplicate inventory keys are refused as unreadable.
+
+To recover a refused tool, restore a definition that passes scanning and
+request a fresh `tools/list`. Pipelock clears the refusal when it admits a
+clean listing with that definition for delivery. An authorized listener drift
+reset or a proxy restart also clears it. On a reverse listener, refusals follow
+the shared upstream baseline, so all clients see the same refusal. A client
+disconnect during the write leaves that recovery in effect. An unrelated
+reload preserves that baseline. Pipelock tracks up to 10,000 refused names
+outside the baseline.
+If that limit is exhausted, calls for names outside the baseline are refused
+until the name is admitted by a clean listing or the baseline is reset.
+
+The check uses definitions Pipelock has evaluated at call admission. Calls
+already admitted can remain in flight. A call can still proceed while a
+listing is pending, if no listing has been read since the server changed, or
+if the server behaves differently from the definition it supplied.
+
 For an HTTP reverse listener, drift hashes belong to its one configured
 upstream, not to a client token. Every `tools/list` response, including one
 from a standard MCP client that does not send Pipelock's token, is compared to
@@ -1834,7 +1859,16 @@ and private contract discovery cannot extend the deadline. The existing
 per-response size limits and 10,000-tool baseline limit still apply.
 An operator reset clears the baseline and its deadline.
 
-`new_tool_admission` governs baseline admission, not the response verdict. The vocabulary is deliberately different from `action`'s `warn`/`block` so the two controls can never be misread as the same knob. Read the pair together: whether the `tools/list` response carrying a new tool is delivered to the agent is decided by `action` alone. Under `action: block` the response is refused, so the agent never sees the new tool. Under `action: warn` the response is still forwarded and the agent can call the new tool; what `new_tool_admission: withhold` buys there is that the name never becomes approved, so it is reported on every later `tools/list` instead of being trusted after one sighting. Session binding is not a second line of defense for this, because a forwarded response commits its tool names into the binding inventory. Set `action: block` if a new tool must not reach the agent through the `tools/list` response. This does not stop a client that already knows the withheld name from sending `tools/call`; the call is forwarded when session binding is disabled or its unknown-tool action is `warn`. To block calls to names absent from the pinned inventory, also enable `mcp_session_binding` and set `unknown_tool_action: block`:
+`new_tool_admission` controls which names join the drift baseline. With
+tool scanning and drift detection enabled, `action: block` refuses the
+listing and blocks calls to the withheld name, even with session binding
+disabled. With `action: warn`, Pipelock forwards the listing and places no
+call hold. The name stays outside the drift baseline, so each later listing
+reports it again. If session binding is enabled, the forwarded listing still
+adds the name to the session inventory.
+
+To block calls to names that have never appeared in a listing, also enable
+`mcp_session_binding` and set `unknown_tool_action: block`.
 
 ```yaml
 mcp_tool_scanning:
@@ -1844,7 +1878,9 @@ mcp_session_binding:
   unknown_tool_action: block
 ```
 
-Session binding blocks such a direct call after the first valid `tools/list` has established the session inventory. See [MCP Session Binding](#mcp-session-binding).
+After the first valid `tools/list` establishes the session inventory,
+session binding blocks calls to names outside that inventory. See
+[MCP Session Binding](#mcp-session-binding).
 
 The default (`admit`, including the omitted/unset value) preserves the
 behavior every existing deployment already had: a new tool is still
@@ -2560,7 +2596,7 @@ This changes the answer delivered to the caller, without moving scanner checks a
 
 Residual score expiry emits an `adaptive_recovery` audit entry with reason `residual_score_expired`, the previous score in `previous_score`, and the destination in `scope` when scoped. Both level labels remain `normal`. The recent session event records the same reason and previous score; `pipelock_adaptive_residual_expirations_total` counts each cleared aggregate or destination score. Expiry does not count as a level transition.
 
-Per-session threat score that accumulates across concrete scanner hits, decays on clean requests whose wording was assessed (see `decay_per_clean_request`), and expires at normal level after a quiet period (see `level_duration_seconds`). When the score reaches the threshold, the session escalates through levels (elevated → high → critical). At each level, the `levels` configuration upgrades eligible warn and ask actions to block, or denies all traffic. URL, body, WebSocket, A2A/MCP content, and cross-request entropy findings remain visible and act at their configured warn or block action; entropy alone does not raise the score or acquire a stronger action. An enforced mixed finding with DLP, injection, SSRF, policy denial, or structural hostname exfiltration remains eligible for scoring; an eligible warned finding can be upgraded only after independent scored evidence raises the scope. A session already at `block_all` because of concrete findings still denies every request, including one with entropy alone. A repeated denial with the same scanner and reason at the same destination scores once; retries stay denied without adding score. Strip findings still score every time, except a strip of an MCP tool result, tool definition, or upstream error body, which records the same zero-point observation. Warning-only findings add no enforcement points, including when `levels.upgrade_warn` or `block_all` refuses a warning after independent evidence has elevated the session. The refusal still applies, but the warning cannot raise the score further. Past 1,024 remembered denial fingerprints per session, new fingerprints always score.
+Per-session threat score that accumulates across concrete scanner hits, decays on clean requests after an inspection finishes without a finding (see `decay_per_clean_request`), and expires at normal level after a quiet period (see `level_duration_seconds`). When the score reaches the threshold, the session escalates through levels (elevated → high → critical). At each level, the `levels` configuration upgrades eligible warn and ask actions to block, or denies all traffic. URL, body, WebSocket, A2A/MCP content, and cross-request entropy findings remain visible and act at their configured warn or block action; entropy alone does not raise the score or acquire a stronger action. An enforced mixed finding with DLP, injection, SSRF, policy denial, or structural hostname exfiltration remains eligible for scoring; an eligible warned finding can be upgraded only after independent scored evidence raises the scope. A session already at `block_all` because of concrete findings still denies every request, including one with entropy alone. A repeated denial with the same scanner and reason at the same destination scores once; retries stay denied without adding score. Strip findings still score every time, except a strip of an MCP tool result, tool definition, or upstream error body, which records the same zero-point observation. Warning-only findings add no enforcement points, including when `levels.upgrade_warn` or `block_all` refuses a warning after independent evidence has elevated the session. The refusal still applies, but the warning cannot raise the score further. Past 1,024 remembered denial fingerprints per session, new fingerprints always score.
 
 A configured `warn` action records an observation. Repeated input, response, tool-inventory, URL, header, body, or cross-request warnings cannot create an adaptive quarantine or deny a later clean call. Allowed cross-agent taint propagation keeps its taint evidence without adding enforcement points; an enforced denial or unreadable risk state retains its fail-closed signal. Delivered warnings leave the score and clean-request streak untouched and earn no clean credit. A warning that adaptive enforcement upgrades to a refusal still resets the streak at zero points, unless the warning was only prompt-injection wording, which leaves the streak alone. Anomaly findings also remain observations when `session_profiling.anomaly_action` is `warn` or `enforce` is false.
 
@@ -2597,7 +2633,7 @@ adaptive_enforcement:
 |-------|---------|-------------|
 | `enabled` | `false` | Enable adaptive enforcement |
 | `escalation_threshold` | `5.0` | Score before first escalation. Lower values escalate faster. |
-| `decay_per_clean_request` | `0.5` | Score reduction per clean request. Lower values slow trust recovery. A request counts as clean only when Pipelock scanned its response or MCP message for prompt-injection wording and found none. CONNECT tunnels without TLS interception, WebSocket handshakes, `tools/list` responses and other tool inventories while `mcp_tool_scanning` is enabled, empty or unscanned responses, responses truncated at the byte budget or exempt from response scanning, requests with any finding during the same exchange (URL, header DLP, cross-request or response, including warnings), and traffic while wording detection or response scanning is off earn no traffic credit. Time-based recovery still applies. |
+| `decay_per_clean_request` | `0.5` | Score reduction per clean request. Lower values slow trust recovery. A request counts as clean when inspection finishes without a finding; wording detection doesn't need to be on. Failed, incomplete, missing, or unassessed inspections don't count. CONNECT tunnels without TLS interception, WebSocket traffic and reverse-proxy traffic earn no traffic credit. Neither do `tools/list` replies or other tool inventories, unless wording rules read all of them and found nothing. Removing image metadata isn't a finding. Unscanned responses don't count, and with a wording rule on neither do responses with no text to read. Responses truncated at the byte budget or exempt from response scanning don't count either. Requests with any finding during the same exchange (URL, header DLP, cross-request or response, including warnings) also earn no credit. Time-based recovery still applies. |
 | `level_duration_seconds` | `300` | Time at an escalated adaptive level before recovery drops one level. At normal level, a positive residual score expires after this duration since the later of the last signal that added points and the last level change. |
 | `deescalation_check_seconds` | `30` | Background sweep interval for idle-session time-based recovery. |
 | `clean_requests_to_deescalate` | `0` | Consecutive clean requests required to drop one adaptive level. `0` disables this opt-in recovery path. Scored signals and zero-point enforcement findings reset the streak. Delivered warnings, plain MCP tool-policy refusals and refusals caused only by prompt-injection wording, in either direction, neither reset the streak nor earn credit. Lower values recover faster and make it easier to return to a lower level. |
@@ -2661,7 +2697,7 @@ When a session is at a `block_all` level, blocked retries do not refresh the ses
 
 Adaptive state belongs to the proxy's session identity, rather than a client conversation window. MCP stdio keeps state for the wrapped proxy invocation. A shared MCP HTTP proxy keeps separate state for its authenticated principals; multiple conversations using the same identity can share state. Restarting the proxy creates fresh in-memory sessions. Do not use a client-controlled name as an authenticated identity.
 
-Unchanged and unrelated configuration reloads retain existing security state. Disabling adaptive enforcement stops adaptive upgrades immediately; it does not turn off explicit scanner blocks or immutable floors. Re-enabling it can reuse retained session state. Changing a scanner from block to warn stops new warning points but does not erase prior enforced evidence. Sessions already elevated before an upgrade recover through the configured timers, opt-in clean streak, or an operator session reset; scores are not retroactively attributed to old warning findings.
+Unchanged and unrelated configuration reloads retain existing security state. Disabling adaptive enforcement stops adaptive upgrades immediately; it does not turn off explicit scanner blocks or immutable floors. Re-enabling it can reuse retained session state. Changing a scanner from block to warn stops new warning points but does not erase prior enforced evidence. Sessions already elevated before an upgrade recover through the configured timers, opt-in clean streak, or an operator session reset; scores are not retroactively attributed to old warning findings. Clean-request score decay needs an inspection that finished with no finding. It doesn't need a wording check.
 
 ### Block diagnostics
 
@@ -3884,7 +3920,7 @@ scan_api:
 | `kinds.prompt_injection` | `true` | Enable `prompt_injection` scan kind. |
 | `kinds.tool_call` | `true` | Enable `tool_call` scan kind. |
 
-All kinds are enabled by default. Set any to `false` to disable. `tool_call` DLP and prompt-injection scanning run on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
+All kind switches are enabled by default. Set any to `false` to disable that kind. `prompt_injection` returns `kind_disabled` when no wording rule is on, unless the split-secret check denies it. `tool_call` still runs, and its wording assessment is `off` in that case. `tool_call` DLP runs on demand through this API regardless of the inline MCP proxy's `mcp_input_scanning.enabled` setting; that toggle controls live MCP proxy traffic, not explicit Scan API requests. Full API reference: [docs/scan-api.md](scan-api.md).
 
 ## Address Protection
 
@@ -4096,7 +4132,7 @@ pipelock audit score --config pipelock.yaml --json
 
 Both the text scorecard and JSON result go to stdout. Diagnostics go to stderr.
 
-**Categories scored:** DLP (pattern count, env scanning, entropy), response scanning (enabled, action, pattern count), MCP tool scanning, MCP tool policy (rule count, blocking rules, overpermission), MCP input scanning, MCP session binding, kill switch (source count), enforcement mode, domain blocklist, adaptive enforcement, tool chain detection, sandbox, live-lock contracts, redaction, browser shield, mediation envelope, flight recorder, request body scanning, cross-request detection, address protection, seed-phrase detection, git protection, and file sentry.
+**Categories scored:** DLP (pattern count, env scanning, entropy), response scanning (enabled, action), MCP tool scanning, MCP tool policy (rule count, blocking rules, overpermission), MCP input scanning, MCP session binding, kill switch (source count), enforcement mode, domain blocklist, adaptive enforcement, tool chain detection, sandbox, live-lock contracts, redaction, browser shield, mediation envelope, flight recorder, request body scanning, cross-request detection, address protection, seed-phrase detection, git protection, and file sentry.
 
 **Tool policy overpermission audit:** flags wildcard `arg_pattern` values, high-risk tool patterns with non-blocking actions, and policies with no effective blocking rules. Respects section-level default action inheritance.
 

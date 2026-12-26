@@ -24,6 +24,8 @@ const (
 	CategorySeedPhrase        = "Seed-Phrase Detection"
 	CategoryGitProtection     = "Git Protection"
 	CategoryFileSentry        = "File Sentry"
+	// CategoryPhraseCheck labels a finding only; it has no score of its own.
+	CategoryPhraseCheck = "Prompt-Injection Phrase Check"
 )
 
 // Point budgets for new v2 categories. Sum = 70.

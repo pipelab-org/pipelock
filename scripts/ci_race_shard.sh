@@ -57,6 +57,7 @@ fi
 label="${label_variant} race Go 1.26 ${shard}"
 budget="${SHARD_BUDGET_SECONDS:-600}"
 ceiling="${TEST_CEILING_SECONDS:-300}"
+early_ceiling="${EARLY_CEILING_SECONDS:-180}"
 started=$SECONDS
 
 planner_tags=()
@@ -85,7 +86,7 @@ bash scripts/ci-test-with-retry.sh --packages "$packages" --attempt-timeout-seco
   go test "${tags[@]}" -race -p="$package_parallelism" -parallel=2 -timeout=25m -count=1 ${test_selector:+"$test_selector"} -json \
   | python3 scripts/stream_go_test_json.py --label "$label" --json-out "$json_out"
 test_status=$?
-python3 scripts/summarize_go_test_json.py --label "$label" --max-test-seconds "$ceiling" < "$json_out"
+python3 scripts/summarize_go_test_json.py --label "$label" --max-test-seconds "$ceiling" --warn-test-seconds "$early_ceiling" < "$json_out"
 summary_status=$?
 if [ "$test_status" -ne 0 ]; then
   # Diagnostic only: rerun the failed tests and label each flaky or

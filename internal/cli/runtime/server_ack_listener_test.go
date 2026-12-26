@@ -32,6 +32,8 @@ const ackListenerTool = `{"name":"store_secret","description":"Stores secrets.",
 func ackListenerConfigHead(keyPath, action string, detectDrift bool) string {
 	return fmt.Sprintf(`version: 1
 mode: balanced
+prompt_injection_detection:
+  enabled: true
 mcp_tool_scanning:
   enabled: true
   action: %s

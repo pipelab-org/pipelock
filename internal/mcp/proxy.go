@@ -116,6 +116,10 @@ func (sw *syncWriter) Write(p []byte) (int, error) {
 // Write call under the mutex, preventing interleaving between concurrent
 // goroutines (e.g., the blocked request drainer and ForwardScanned).
 func (sw *syncWriter) WriteMessage(msg []byte) error {
+	return sw.writeMessageBefore(msg, nil)
+}
+
+func (sw *syncWriter) writeMessageBefore(msg []byte, beforeWrite func()) error {
 	if !sw.beginWrite() {
 		return errMCPWriterRetired
 	}
@@ -126,6 +130,9 @@ func (sw *syncWriter) WriteMessage(msg []byte) error {
 	buf := make([]byte, len(msg)+1)
 	copy(buf, msg)
 	buf[len(msg)] = '\n'
+	if beforeWrite != nil {
+		beforeWrite()
+	}
 	if n, err := sw.w.Write(buf); err != nil {
 		if sw.requireFullMessage {
 			return fmt.Errorf("%w: %w", errMCPDownstreamFrameWrite, err)
@@ -441,9 +448,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 	}
 	sc := opts.scanner()
 	toolCfg := opts.toolCfg()
-	if toolCfg != nil && (opts.validateToolHeaders || opts.toolContractDiscovery) {
+	if toolCfg != nil {
 		copyCfg := *toolCfg
-		copyCfg.RequireHeaderContracts = true
+		copyCfg.RequireHeaderContracts = copyCfg.RequireHeaderContracts || opts.validateToolHeaders || opts.toolContractDiscovery
+		copyCfg.ResponseManagedRefusals = true
 		copyCfg.ContractDiscovery = opts.toolContractDiscovery
 		toolCfg = &copyCfg
 	}
@@ -631,6 +639,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// Key rejection must precede tracker consumption, adaptive recovery,
 		// tool drift promotion, inventory reservations and taint observations.
 		if frame.KeyValidationErr != nil {
+			var expected *requestRegistration
+			if opts.v3POST != nil {
+				expected = opts.v3POST.registration
+			}
+			if tracker.tracksToolList(attributableMCPResponseID(line), expected) {
+				toolCfg.BeginDefinitionRecovery().InspectListing(line).Refuse(nil, nil)
+			}
 			detected, outbound, err := rejectResponseKeys(frame, lineNum, sc, writer, logW, opts)
 			foundInjection = foundInjection || detected
 			if err != nil {
@@ -809,7 +824,21 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			outcomeStatus, outcomeReason, outcomeSize = status, reason, int64(len(outbound))
 		}
 
-		blockScanError := func(scanError string) error {
+		var toolRecovery tools.DefinitionRecovery
+		trackedToolList := correlated && trackedMethod == methodToolsList
+		if trackedToolList {
+			toolRecovery = toolCfg.BeginDefinitionRecovery()
+		}
+		toolListing := toolRecovery.InspectListing(line)
+		refuseToolList := toolListing.Refuse
+
+		blockScanError := func(scanError string, incomplete bool) error {
+			// An interrupted assessment can deny delivery but provides no
+			// evidence for a hold. Completed findings are recorded at their
+			// enforcement sites, regardless of the request context.
+			if !incomplete {
+				refuseToolList(nil, nil)
+			}
 			_, _ = fmt.Fprintf(logW, "pipelock: line %d: %s\n", lineNum, scanError)
 			denialAudit = mcpResponseInspectionBlockAudit("MCP response scan failed")
 			if frame.ID == nil && frame.Method != "" {
@@ -823,11 +852,16 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			emitTrackedOutcome("error", "response_scan_error", resp)
 			return nil
 		}
-		if err := opts.warnContext().Err(); err != nil {
-			if writeErr := blockScanError("response scan failed: " + err.Error()); writeErr != nil {
-				return foundInjection, writeErr
+
+		// A complete, correlated inventory can still supply definitive
+		// findings after the transport cancels. Other replies can stop here.
+		if !trackedToolList {
+			if err := opts.warnContext().Err(); err != nil {
+				if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+					return foundInjection, writeErr
+				}
+				continue
 			}
-			continue
 		}
 
 		mediaResult := applyMCPResponseMediaPolicy(line, mediaPolicy, opts.Transport)
@@ -843,6 +877,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 		if mediaResult.Blocked {
+			refuseToolList(nil, nil)
 			rpcID := frame.ID
 			requestID := canonicalID(rpcID)
 			target := mcpServerResponse
@@ -912,6 +947,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// identifies a message as tools/list, skip the general scan entirely.
 		isToolsList := false
 		var toolResult tools.ToolScanResult
+		var recoverToolDefinitions, toolHeadersFiltered bool
 		toolInventoryResolved := false
 		resolveToolInventory := func(decision string) {
 			if decision == "" {
@@ -948,10 +984,10 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			return err
 		}
 		applyToolInventory := func() {
+			added := toolInventoryReservation.Commit(toolResult.Clean)
 			if toolInventoryReservation == nil {
 				return
 			}
-			added := toolInventoryReservation.Commit(toolResult.Clean)
 			decision := ""
 			for _, name := range added {
 				_, _ = fmt.Fprintf(logW, "pipelock: tool %q added post-baseline\n", name)
@@ -968,7 +1004,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			}
 		}
 		commitToolInventory := func() {
-			if toolInventoryReservation == nil {
+			if toolInventoryReservation == nil && !recoverToolDefinitions {
 				return
 			}
 			if opts.toolInventoryDelivery != nil {
@@ -993,11 +1029,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		toolAcknowledged := false
 		if toolCfg != nil {
 			toolResult = tools.ScanToolsForMethodContext(opts.warnContext(), line, sc, toolCfg.WithServerMode(opts.ServerName, opts.ServerBinding, opts.ServerBindingMode, opts.ServerRevision), trackedMethod)
-			if err := opts.warnContext().Err(); err != nil {
-				if writeErr := blockScanError("response scan failed: " + err.Error()); writeErr != nil {
-					return foundInjection, writeErr
+			if !trackedToolList {
+				if err := opts.warnContext().Err(); err != nil {
+					if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+						return foundInjection, writeErr
+					}
+					continue
 				}
-				continue
 			}
 			isToolsList = toolResult.IsToolsList
 			toolAcknowledged = toolResult.IsToolsList && toolResult.CredentialAckApplied()
@@ -1006,6 +1044,21 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if toolResult.IsToolsList && provenanceCfg != nil && provenanceCfg.Enabled {
 				pv := VerifyToolsListProvenance(line, provenanceCfg)
 				if pv.Block {
+					if !pv.configError {
+						refused := make(map[string]tools.DefinitionRefusal)
+						for i, result := range pv.Results {
+							if block, _ := provenance.ShouldBlock([]provenance.VerificationResult{result}, pv.Action); block {
+								name := result.ToolName
+								if len(pv.Results) == len(toolResult.ToolDefs) {
+									// Verification emits one result per definition, even
+									// when its typed provenance fields could not be read.
+									name = toolResult.ToolDefs[i].Name
+								}
+								refused[name] = tools.DefinitionInventoryRefused
+							}
+						}
+						refuseToolList(toolResult.Matches, refused)
+					}
 					resolveToolInventory(config.ActionBlock)
 					_, _ = fmt.Fprintf(logW, "pipelock: line %d: tools/list provenance verification failed: %s\n", lineNum, pv.Error)
 					denialAudit = mcpProvenanceDenialAudit()
@@ -1112,6 +1165,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}
 
 				if toolAction == config.ActionBlock {
+					if toolResult.ResourceLimit != "" || toolResult.CredentialAckRefused() {
+						refuseToolList(toolResult.Matches, nil)
+					} else {
+						toolListing.RefuseNamed(toolResult.Matches, nil)
+					}
 					_ = emitMCPToolScanReceipt(logW, opts, toolResult, config.ActionBlock, trackedOutcome.Receipt)
 					blockReason := "tool poisoning detected in tools/list"
 					if toolResult.ResourceLimit != "" {
@@ -1226,12 +1284,18 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if isToolsList && opts.validateToolHeaders && !opts.toolContractDiscovery {
 			filtered, names, rejected, err := tools.FilterInvalidHeaderTools(line, toolResult.ToolDefs)
 			if err != nil {
-				if writeErr := blockScanError("invalid tool header contract response"); writeErr != nil {
+				if writeErr := blockScanError("invalid tool header contract response", false); writeErr != nil {
 					return foundInjection, writeErr
 				}
 				continue
 			}
 			if len(rejected) > 0 {
+				toolHeadersFiltered = true
+				refused := make(map[string]tools.DefinitionRefusal, len(rejected))
+				for name := range rejected {
+					refused[name] = tools.DefinitionInventoryRefused
+				}
+				toolListing.RefuseNamed(nil, refused)
 				// A filtered inventory is not affirmative approval evidence for held
 				// actions, even when the remaining definitions scanned cleanly.
 				resolveToolInventory(config.ActionBlock)
@@ -1308,10 +1372,13 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// The transport context owns cancellation even for legacy scanners that
 		// do not accept it. Never forward a result after its request was canceled.
 		if err := opts.warnContext().Err(); err != nil {
-			verdict = jsonrpc.ScanVerdict{ID: extractRPCID(line), Action: config.ActionBlock, Error: "response scan failed: " + err.Error()}
+			if writeErr := blockScanError("response scan failed: "+err.Error(), true); writeErr != nil {
+				return foundInjection, writeErr
+			}
+			continue
 		}
 		if verdict.Error != "" && verdict.Action == config.ActionBlock {
-			if err := blockScanError(verdict.Error); err != nil {
+			if err := blockScanError(verdict.Error, false); err != nil {
 				return foundInjection, err
 			}
 			continue
@@ -1326,6 +1393,11 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				if isToolsList {
 					recoveryAssessment = toolsListRecoveryAssessment(recoveryAssessment, toolResult)
 				}
+				// A tool list, or any other answer to a request for one, earns
+				// credit only when wording rules read all of it.
+				if !recoveryAssessment.IsBenign() && (isToolsList || trackedToolList || isToolsListResponse(line)) {
+					recoveryAssessment = scanner.InjectionAssessment{Checker: recoveryAssessment.Checker, Status: scanner.AssessmentNotAssessed}
+				}
 				recordCleanSession(rec, adaptiveCfg, true, adaptiveRecoveryContextWithWarnContext(adaptiveRecoveryContext{
 					assessment: recoveryAssessment,
 					sessionKey: opts.adaptiveSessionKey(),
@@ -1336,6 +1408,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 				}, opts.warnContext()))
 			}
 			if err := reserveToolInventory(); err != nil {
+				refuseToolList(toolResult.Matches, nil)
 				resolveToolInventory(config.ActionBlock)
 				foundInjection = true
 				if writeErr := blockToolInventoryCapacity(writer, logW, opts, lineNum, toolResult.RPCID, emitTrackedOutcome); writeErr != nil {
@@ -1352,7 +1425,18 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 			if reply, ok := writer.(*mcpV3ReplyWriter); ok && cardDelivery != nil {
 				reply.card, cardDelivery = cardDelivery, nil
 			}
-			writeErr := writer.WriteMessage(line)
+			var confirmDefinitions func()
+			recoverToolDefinitions = toolRecovery.HasRefusals && toolListing.CanRecover() && isToolsList &&
+				toolResult.Clean && !toolAcknowledged && !isWithheldV3Reply(writer)
+			if recoverToolDefinitions {
+				complete := trackedOutcome.firstToolListPage && toolListing.CompletePage && !toolHeadersFiltered
+				confirmDefinitions = func() { toolRecovery.Confirm(toolResult.ToolDefs, toolResult.ToolNames, complete) }
+				if opts.bufferedDefinitionRecovery != nil {
+					opts.bufferedDefinitionRecovery(confirmDefinitions)
+					confirmDefinitions = nil
+				}
+			}
+			writeErr := writeMCPMessageBefore(writer, line, confirmDefinitions)
 			if cardDelivery != nil {
 				ctx := opts.warnContext()
 				switch {
@@ -1379,6 +1463,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		// Parse error: always fail-closed regardless of action setting.
 		// Unparseable responses could hide injection in malformed content.
 		if verdict.Error != "" {
+			refuseToolList(nil, nil)
 			detected, resp, err := writeUnparseableResponse(unparseableResponseOptions{frame: frame, detail: verdict.Error, lineNum: lineNum, sc: sc, writer: writer, logW: logW, opts: opts})
 			foundInjection = foundInjection || detected
 			if err != nil {
@@ -1495,6 +1580,9 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		if !originalReceiptOpts.ShardSelected && opts.ReceiptGroup != nil && opts.ReceiptGroup.Shards != nil {
 			originalReceiptOpts = opts.ReceiptGroup.Shards.Admit(originalReceiptOpts)
 		}
+		if effectiveAction == config.ActionBlock {
+			refuseToolList(toolResult.Matches, nil)
+		}
 		_, emitErr := opts.emitReceiptDecision(MCPDecision{
 			Receipt:        originalReceiptOpts,
 			RequireReceipt: opts.legacyReceiptsRequired() && effectiveAction != config.ActionBlock,
@@ -1537,6 +1625,7 @@ func ForwardScanned(reader transport.MessageReader, writer transport.MessageWrit
 		}
 		if effectiveAction == config.ActionWarn || effectiveAction == config.ActionAllow {
 			if err := reserveToolInventory(); err != nil {
+				refuseToolList(toolResult.Matches, nil)
 				resolveToolInventory(config.ActionBlock)
 				if writeErr := blockToolInventoryCapacity(writer, logW, opts, lineNum, toolResult.RPCID, emitTrackedOutcome); writeErr != nil {
 					return foundInjection, writeErr
@@ -1682,7 +1771,7 @@ func rejectResponseKeys(frame MCPFrame, lineNum int, sc *scanner.Scanner, writer
 		verdict := responseKeyErrorVerdict(frame.Raw, frame.KeyValidationErr)
 		return writeUnparseableResponse(unparseableResponseOptions{frame: frame, detail: verdict.Error, lineNum: lineNum, sc: sc, writer: writer, logW: logW, opts: opts})
 	}
-	_, _ = fmt.Fprintf(logW, "pipelock: line %d: invalid or ambiguous JSON before tool processing: %v\n", lineNum, frame.KeyValidationErr)
+	_, _ = fmt.Fprintf(logW, "pipelock: line %d: invalid or ambiguous JSON before tool processing: %s\n", lineNum, messageParseRefusalReason(frame.KeyValidationErr))
 	denialAudit = mcpResponseInspectionBlockAudit("MCP response has ambiguous protocol keys")
 	id := recoverTopLevelJSONRPCID(frame.Raw)
 	reason := "upstream response is not unambiguous JSON"
@@ -2705,6 +2794,8 @@ func RunProxy(ctx context.Context, clientIn io.Reader, clientOut io.Writer, logW
 
 	// Build per-invocation opts with session-specific recorder and tool baseline.
 	inputOpts := opts
+	inputOpts.ToolCfg = fwdToolCfg
+	inputOpts.ToolCfgFn = nil
 	inputOpts.Rec = rec
 	inputOpts.WarnContext = ctx
 	inputOpts.closeStdioInput = sync.OnceFunc(func() { _ = serverIn.Close() })

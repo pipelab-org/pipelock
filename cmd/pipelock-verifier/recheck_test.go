@@ -15,39 +15,48 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/normalize"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-func TestTransformProfileV1Fixtures(t *testing.T) {
+func TestTransformProfileFixtures(t *testing.T) {
 	t.Parallel()
-	path := filepath.Clean(filepath.Join("..", "..", "sdk", "conformance", "testdata", "transform-profile", "pipelock-transform-v1.json"))
-	body, err := os.ReadFile(path)
-	if err != nil {
-		t.Fatalf("read fixture: %v", err)
-	}
-	var profile struct {
-		Profile  string `json:"profile"`
-		Fixtures []struct {
-			Name           string `json:"name"`
-			NormalizedView string `json:"normalized_view"`
-			Input          string `json:"input"`
-			Output         string `json:"output"`
-		} `json:"fixtures"`
-	}
-	if err := json.Unmarshal(body, &profile); err != nil {
-		t.Fatalf("unmarshal fixture: %v", err)
-	}
-	if profile.Profile != transformProfileV1 {
-		t.Fatalf("profile=%q want %q", profile.Profile, transformProfileV1)
-	}
-	for _, fixture := range profile.Fixtures {
-		t.Run(fixture.Name, func(t *testing.T) {
-			got, err := reproduceSpanView(fixture.Input, fixture.NormalizedView)
+	for _, name := range []string{normalize.SpanProfileV1, normalize.SpanProfileV2} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			body, err := os.ReadFile(filepath.Clean(filepath.Join("..", "..", "sdk", "conformance", "testdata", "transform-profile", name+".json")))
 			if err != nil {
-				t.Fatalf("reproduceSpanView: %v", err)
+				t.Fatalf("read fixture: %v", err)
 			}
-			if got != fixture.Output {
-				t.Fatalf("output=%q want %q", got, fixture.Output)
+			var document struct {
+				Profile  string `json:"profile"`
+				Fixtures []struct {
+					Name           string `json:"name"`
+					NormalizedView string `json:"normalized_view"`
+					Input          string `json:"input"`
+					Output         string `json:"output"`
+				} `json:"fixtures"`
+			}
+			if err := json.Unmarshal(body, &document); err != nil {
+				t.Fatalf("unmarshal fixture: %v", err)
+			}
+			if document.Profile != name || len(document.Fixtures) == 0 {
+				t.Fatalf("profile=%q with %d fixtures, want %q", document.Profile, len(document.Fixtures), name)
+			}
+			profile, ok := normalize.LookupSpanProfile(name)
+			if !ok {
+				t.Fatalf("profile %q is unknown", name)
+			}
+			for _, fixture := range document.Fixtures {
+				t.Run(fixture.Name, func(t *testing.T) {
+					got, err := reproduceSpanView(profile, fixture.Input, fixture.NormalizedView)
+					if err != nil {
+						t.Fatalf("reproduceSpanView: %v", err)
+					}
+					if got != fixture.Output {
+						t.Fatalf("output=%q want %q", got, fixture.Output)
+					}
+				})
 			}
 		})
 	}
@@ -118,7 +127,7 @@ func TestRecheckEvidenceReceiptSpanRejectsInvalidInputs(t *testing.T) {
 		"unsupported transform profile": {
 			receipt: func() contractreceipt.EvidenceReceipt {
 				span := recheckSourceSpanFixture()
-				span.TransformProfile = "pipelock-transform-v2"
+				span.TransformProfile = "pipelock-transform-v3"
 				return recheckReceiptFixture(t, span)
 			}(),
 			path: sourcePath,
@@ -252,7 +261,7 @@ func TestReproduceSpanViewDecodedInputs(t *testing.T) {
 	for name, tc := range tests {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
-			got, err := reproduceSpanView(tc.source, tc.view)
+			got, err := reproduceSpanView(liveSpanProfile, tc.source, tc.view)
 			if tc.errSub != "" {
 				if err == nil || !strings.Contains(err.Error(), tc.errSub) {
 					t.Fatalf("err = %v, want substring %q", err, tc.errSub)
@@ -276,7 +285,7 @@ func recheckSourceSpanFixture() contractreceipt.SourceSpan {
 		NormalizedView:       contractreceipt.NormalizedViewSanitizedTarget,
 		PipelockBinaryDigest: "sha256:" + strings.Repeat("1", 64),
 		RulesBundleDigest:    "sha256:" + strings.Repeat("2", 64),
-		TransformProfile:     transformProfileV1,
+		TransformProfile:     normalize.SpanProfileV1,
 		PolicyHash:           "sha256:" + strings.Repeat("3", 64),
 		RuleID:               "aws_access_key",
 		MatchHash:            "hmac-sha256:" + strings.Repeat("4", 64),
@@ -407,7 +416,7 @@ func TestRecheckReport_StrengthIsDistinguishable(t *testing.T) {
 
 func TestUnicodeTagsReviewCompositeView(t *testing.T) {
 	source := "prefix \U000e0041\U000e0025\U000e0032\U000e0030\U000e0042 suffix"
-	got, err := reproduceSpanView(source, "dlp_normalized:unicode_tags:url_userinfo_username_escaped")
+	got, err := reproduceSpanView(liveSpanProfile, source, "dlp_normalized:unicode_tags:url_userinfo_username_escaped")
 	if err != nil || got != "prefix A%20B suffix" {
 		t.Fatalf("got=%q err=%v", got, err)
 	}
@@ -415,7 +424,7 @@ func TestUnicodeTagsReviewCompositeView(t *testing.T) {
 
 func TestUnicodeTagsReviewCompositeOrder(t *testing.T) {
 	source := "%F3%A0%81%81%F3%A0%80%A5%F3%A0%80%B2%F3%A0%80%B0%F3%A0%81%82"
-	got, err := reproduceSpanView(source, "dlp_normalized:unicode_tags_decoded:url_decoded:url_userinfo_username_escaped")
+	got, err := reproduceSpanView(liveSpanProfile, source, "dlp_normalized:unicode_tags_decoded:url_decoded:url_userinfo_username_escaped")
 	if err != nil || got != "A%20B" {
 		t.Fatalf("got=%q err=%v", got, err)
 	}
@@ -459,7 +468,7 @@ func TestUnicodeTagsReviewUserinfoReplay(t *testing.T) {
 		if span.ViewLabel != label {
 			continue
 		}
-		view, err := reproduceSpanView(source, label)
+		view, err := reproduceSpanView(liveSpanProfile, source, label)
 		if err != nil || span.ByteEnd > len(view) || span.ByteStart < 0 || view[span.ByteStart:span.ByteEnd] != "AKIA"+"QWERTYUIOPASDFGH" {
 			t.Fatalf("label=%s span=%+v view=%q err=%v", label, span, view, err)
 		}
@@ -493,12 +502,12 @@ func TestUnicodeTagsReviewLeetspeakRecheck(t *testing.T) {
 		{"MWduMHJl", "leetspeak:for_matching:base64_decoded"},
 		{"31676e307265", "leetspeak:for_matching:hex_decoded"},
 	} {
-		got, err := reproduceSpanView(tc.source, tc.view)
+		got, err := reproduceSpanView(liveSpanProfile, tc.source, tc.view)
 		if err != nil || got != "ignore" {
 			t.Fatalf("view=%s got=%q err=%v", tc.view, got, err)
 		}
 	}
-	if _, err := reproduceSpanView("source", "leetspeak:unsupported"); err == nil {
+	if _, err := reproduceSpanView(liveSpanProfile, "source", "leetspeak:unsupported"); err == nil {
 		t.Fatal("unsupported nested view accepted")
 	}
 }
@@ -510,19 +519,19 @@ func TestTextEncodingRecheckViews(t *testing.T) {
 		"binary_character_codes":  "0b1101000, 0b1100101, 0b1101100, 0b1101100, 0b1101111, 0b100000, 0b1110111, 0b1101111, 0b1110010, 0b1101100, 0b1100100",
 		"quoted_printable":        "=68ello world",
 	} {
-		got, err := reproduceSpanView(source, "dlp_normalized:"+encoding)
+		got, err := reproduceSpanView(liveSpanProfile, source, "dlp_normalized:"+encoding)
 		if err != nil || got != "hello world" {
 			t.Fatalf("DLP %s: got %q, %v", encoding, got, err)
 		}
 		for prefix, want := range map[string]string{"": "hello world", "leetspeak:": "hello world", "invisible_spaced:": "hello world", "vowel_fold:": "halla warld"} {
 			view := prefix + "for_matching:" + encoding + "_decoded"
-			got, err := reproduceSpanView(source, view)
+			got, err := reproduceSpanView(liveSpanProfile, source, view)
 			if err != nil || got != want {
 				t.Fatalf("%s: got %q, %v", view, got, err)
 			}
 		}
 	}
-	if _, err := reproduceSpanView("ordinary text", "for_matching:quoted_printable_decoded"); err == nil {
+	if _, err := reproduceSpanView(liveSpanProfile, "ordinary text", "for_matching:quoted_printable_decoded"); err == nil {
 		t.Fatal("admitted an unchanged carrier")
 	}
 	for _, tc := range []struct{ source, view string }{
@@ -531,7 +540,7 @@ func TestTextEncodingRecheckViews(t *testing.T) {
 		{"zz11", "invisible_spaced:for_matching:hex_decoded"},
 	} {
 		t.Run(tc.view, func(t *testing.T) {
-			if _, err := reproduceSpanView(tc.source, tc.view); err == nil {
+			if _, err := reproduceSpanView(liveSpanProfile, tc.source, tc.view); err == nil {
 				t.Fatal("admitted an invalid carrier")
 			}
 		})
@@ -543,7 +552,7 @@ func TestDecodedSpacingRecheck(t *testing.T) {
 		{base64.StdEncoding.EncodeToString([]byte("hello\u200bworld")), "invisible_spaced:for_matching:base64_decoded"},
 		{hex.EncodeToString([]byte("hello\u200bworld")), "invisible_spaced:for_matching:hex_decoded"},
 	} {
-		got, err := reproduceSpanView(tc.source, tc.view)
+		got, err := reproduceSpanView(liveSpanProfile, tc.source, tc.view)
 		if err != nil || got != "hello world" {
 			t.Fatalf("%s: got %q, %v", tc.view, got, err)
 		}
@@ -556,7 +565,7 @@ func TestUnicodeTagsNestedPercentUserinfo(t *testing.T) {
 		tags.WriteRune(0xe0000 + r)
 	}
 	for _, field := range []string{"username", "password"} {
-		view, err := reproduceSpanView(tags.String()+"%2520", "dlp_normalized:unicode_tags_decoded:url_userinfo_"+field)
+		view, err := reproduceSpanView(liveSpanProfile, tags.String()+"%2520", "dlp_normalized:unicode_tags_decoded:url_userinfo_"+field)
 		if err != nil || view != "A%20B%2520" {
 			t.Errorf("selected %s view=%q err=%v", field, view, err)
 		}
@@ -572,7 +581,7 @@ func TestUnicodeTagsNestedPercentUserinfo(t *testing.T) {
 			if field == "password" {
 				source = "https://user:" + component + "@api.vendor.example/"
 			}
-			got, err := reproduceSpanView(source, "dlp_normalized:unicode_tags_decoded:"+stage)
+			got, err := reproduceSpanView(liveSpanProfile, source, "dlp_normalized:unicode_tags_decoded:"+stage)
 			if err != nil || got != "A%20B%2520" {
 				t.Errorf("stage=%s got=%q err=%v", stage, got, err)
 			}
@@ -598,7 +607,7 @@ func TestUnicodeTagsDLPPercentCarrierRecheck(t *testing.T) {
 		tags.WriteRune(0xe0000 + r)
 	}
 	for _, source := range []string{tags.String(), url.PathEscape(tags.String()), url.PathEscape(url.PathEscape(tags.String()))} {
-		got, err := reproduceSpanView(source, "dlp_normalized:unicode_tags")
+		got, err := reproduceSpanView(liveSpanProfile, source, "dlp_normalized:unicode_tags")
 		if err != nil || got != "hello world" {
 			t.Fatalf("got=%q err=%v", got, err)
 		}
@@ -631,7 +640,7 @@ func TestUnicodeTagsDLPProducerRecheck(t *testing.T) {
 		if view != "dlp_normalized:unicode_tags" {
 			t.Fatalf("producer view=%q", view)
 		}
-		got, err := reproduceSpanView(source, view)
+		got, err := reproduceSpanView(liveSpanProfile, source, view)
 		if err != nil || got != marker {
 			t.Fatalf("producer recheck=%q err=%v", got, err)
 		}

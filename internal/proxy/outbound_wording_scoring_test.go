@@ -22,6 +22,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/mcp"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -377,7 +378,7 @@ func TestReverseInformationalMemoryStopAddsNoScore(t *testing.T) {
 func TestReverseWordingRefusalStillRecordsSessionActivity(t *testing.T) {
 	for _, adaptive := range []bool{false, true} {
 		t.Run(fmt.Sprintf("adaptive=%t", adaptive), func(t *testing.T) {
-			cfg := reverseParityBaseConfig(t)
+			cfg := configtest.EnableBuiltInLanguageRules(reverseParityBaseConfig(t))
 			cfg.CrossRequestDetection.Enabled = false
 			cfg.Taint.Enabled = false
 			cfg.SessionProfiling.Enabled = true

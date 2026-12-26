@@ -167,6 +167,50 @@ func TestVerifyPredecessorAELListsFolderOncePerStart(t *testing.T) {
 	}
 }
 
+// A start holds the recorder lock, under which every log's format was already
+// checked. A finished log must then cost it a name in a listing, not another
+// open. The same check without the lock is the yardstick, so the bound does not
+// depend on absolute numbers.
+func TestVerifyPredecessorAELDoesNotReopenFinishedLogs(t *testing.T) {
+	_, key := generateTestKey(t)
+	const finished = 200
+	cost := func(finished int, held bool) float64 {
+		dir := t.TempDir()
+		rec := newTestRecorder(t, dir, key)
+		session, err := recorder.AcquireRunSession(rec, recorder.DefaultSessionBase)
+		if err != nil {
+			t.Fatal(err)
+		}
+		emitter := NewEmitter(EmitterConfig{Recorder: rec, PrivKey: key, Session: session})
+		if err := errors.Join(emitter.EmitSessionOpen(), emitter.EmitSessionClose("fixture complete"), emitter.EmitTranscriptRoot(session), rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		for i := range finished {
+			done := fmt.Sprintf("%s.run.%032x", recorder.DefaultSessionBase, i)
+			for _, name := range []string{fmt.Sprintf("evidence-%s-0.jsonl", done), ChainLinkFileName(done)} {
+				if err := os.WriteFile(filepath.Join(dir, name), []byte("{}\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		if held {
+			holder := newTestRecorder(t, dir, key)
+			defer func() { _ = holder.Close() }()
+		}
+		return testing.AllocsPerRun(3, func() {
+			if err := VerifyPredecessorAEL(dir, recorder.DefaultSessionBase, verification.Options{}, nil); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+	start := cost(finished, true) - cost(0, true)
+	reopened := cost(finished, false) - cost(0, false)
+	t.Logf("%d finished logs: %.0f allocations under the lock, %.0f without", finished, start, reopened)
+	if start > reopened/2 {
+		t.Fatalf("%d finished logs cost %.0f allocations under the lock and %.0f without it; they are opened again", finished, start, reopened)
+	}
+}
+
 // gappedPredecessor stops a run that lost one receipt the way production does:
 // another writer holds the directory's append lock past the bounded wait, after
 // the receipt position was already used.

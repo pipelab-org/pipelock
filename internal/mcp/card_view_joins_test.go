@@ -9,13 +9,14 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 func TestCardViewsKeepA2ANonCardJoins(t *testing.T) {
 	secret := "zQ8xR4kP" + "2mN7wL9vT3jH"
 	t.Setenv("PIPELOCK_JOIN_TEST_SECRET", secret)
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = true
 	s := scanner.MustNew(cfg)
@@ -76,7 +77,7 @@ func TestCardViewsKeepA2ANonCardJoins(t *testing.T) {
 }
 
 func TestExtremeNumberKeepsResponseEnvelopeInspection(t *testing.T) {
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	cfg.ResponseScanning.Action = config.ActionBlock

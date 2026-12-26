@@ -153,7 +153,7 @@ func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateK
 		// In v3 mode the primary v3 stream holds an exclusive lock on
 		// flight_recorder.dir. Isolate the signed egress evidence recorder in a
 		// dedicated subdirectory so the two formats and locks never collide.
-		recDir = filepath.Join(reportDir, "recorder")
+		recDir = filepath.Join(reportDir, egresswriter.RecorderDirName)
 		if err := os.MkdirAll(recDir, 0o750); err != nil {
 			return nil, fmt.Errorf("egress evidence recorder directory: %w", err)
 		}
@@ -212,7 +212,7 @@ func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateK
 	// Replace any previous process's scoped report with an explicit
 	// unverified marker so an ungraceful exit can never leave an older run's
 	// clean verdict standing for this process.
-	initial := egresswriter.Report{Start: gen.run.Start(), Status: "unverified"}
+	initial := egresswriter.Report{Start: gen.run.Start(), Status: egresswriter.StatusUnverified, Reasons: []string{egresswriter.ReasonRunOpen}}
 	if err := mgr.writeReportFile(reportWriteRequest{
 		gen:        gen.activationSeq,
 		reg:        gen.reg,
@@ -269,7 +269,7 @@ func (m *mcpEgressEvidenceManager) buildGeneration(cfg *config.Config, sc *scann
 	run, err = egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
-		Session:      egressEvidenceSession + "-" + string(m.mode),
+		Session:      egresswriter.SessionMCP(m.mode),
 		Principal:    "local",
 		Actor:        "pipelock",
 		PolicyHash:   policyHash,
@@ -739,9 +739,10 @@ func (m *mcpEgressEvidenceManager) publishRetiredBounded(retired *egressGenerati
 		retired.pubTimedOut.Store(true)
 		if retired.activationSeq >= m.lastClosedSeq {
 			unverified := egresswriter.Report{
-				Start:  retired.run.Start(),
-				End:    end,
-				Status: "unverified",
+				Start:   retired.run.Start(),
+				End:     end,
+				Status:  egresswriter.StatusUnverified,
+				Reasons: []string{egresswriter.ReasonPublishFailed},
 			}
 			m.lastClosed = &unverified
 			m.lastClosedSeq = retired.activationSeq
@@ -813,9 +814,10 @@ func (m *mcpEgressEvidenceManager) publishRetired(ctx context.Context, retired *
 		done <- nil
 		return
 	}
-	wroteClean := err == nil && report.Status != "unverified"
+	wroteClean := err == nil && report.Status != egresswriter.StatusUnverified
 	if err != nil {
-		report.Status = "unverified"
+		report.Status = egresswriter.StatusUnverified
+		report.Reasons = append(report.Reasons, egresswriter.ReasonPublishFailed)
 		err = fmt.Errorf("publishing MCP egress report: %w", err)
 	}
 	m.mu.Lock()
@@ -846,7 +848,8 @@ func (m *mcpEgressEvidenceManager) publishRetired(ctx context.Context, retired *
 	needDirSync := false
 	if wroteClean {
 		unverified := report
-		unverified.Status = "unverified"
+		unverified.Status = egresswriter.StatusUnverified
+		unverified.Reasons = []string{egresswriter.ReasonPublishFailed}
 		needDirSync = m.writeReportFile(reportWriteRequest{
 			gen:        retired.activationSeq,
 			reg:        retired.reg,
@@ -875,7 +878,7 @@ func (m *mcpEgressEvidenceManager) syncReportDirAsync(syncDirFn func(string) err
 }
 
 func (m *mcpEgressEvidenceManager) reportPath() string {
-	return filepath.Clean(filepath.Join(m.reportDir, string(m.mode)+"-"+m.processID+"-"+egressEvidenceReportFile))
+	return filepath.Clean(filepath.Join(m.reportDir, egresswriter.ReportFileMCP(m.mode, m.processID)))
 }
 
 func (m *mcpEgressEvidenceManager) writeReportFile(req reportWriteRequest) error {

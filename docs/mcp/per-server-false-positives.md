@@ -158,8 +158,8 @@ with the one for the first forwarded request, not at launch; use
 `pipelock mcp identity inspect` against the running service for that.
 
 `explain mcp-response` reads a single JSON-RPC 2.0 MCP response from **stdin**,
-scans it for response prompt injection and generic inbound credentials with the
-same response scanner the MCP proxy uses, and for an injection-only block prints
+scans it for generic inbound credentials and, when a wording rule is on, for its
+phrases, with the same response scanner the MCP proxy uses, and for an injection-only block prints
 the scanner, the blocking pattern name(s), and the exact `suppress:` entry to add
 (rule + path + reason) plus a caution. It performs no network access. Inbound DLP
 intentionally skips agent-owned environment and file-secret values, and a DLP
@@ -169,7 +169,7 @@ Exit codes:
 
 | Exit | Meaning |
 |---|---|
-| `0` | Clean for MCP response prompt injection and generic inbound credentials. |
+| `0` | Nothing found by the checks that are on: generic inbound credentials, and phrases when a wording rule is on. |
 | `2` | Invalid response - the input was not a parseable JSON-RPC line. |
 | `3` | Blocked - an injection finding includes a suppress remediation; an inbound DLP finding has none. |
 
@@ -223,10 +223,11 @@ will actually take effect.
 
 `--json` emits the same report as a structured object (`scanned`,
 `scanner`, `patterns`, and a `remediation.suppress_entries` array) for scripting.
-The `scanned` field is `["response_injection", "response_dlp"]`, including on
-clean reports. The DLP scope covers generic inbound credential patterns and
-intentionally skips agent-owned environment and file-secret matching; scripts
-must not treat `allowed: true` as a tool-policy verdict.
+The `scanned` field lists the scopes a completed generic scan checked:
+`response_dlp`, and `response_injection` when a wording rule is on. A scan that
+failed, or one that used the A2A policy, omits it. The DLP scope covers generic inbound credential patterns and
+intentionally skips agent-owned environment and file-secret matching. Scripts
+shouldn't treat the `allowed` field as a tool-policy verdict.
 
 ## Security model
 

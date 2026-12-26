@@ -556,7 +556,7 @@ func (p *receiptFragmentPlan) matchesNothing(view string, lazy *lazyDFAs) bool {
 	if p.screen != nil {
 		state := p.screen.start()
 		hits := p.screen.read(view, &state)
-		if p.screen.clean(view, hits, p.screen.accepted(&state), func(*compiledPattern, int, int) bool { return true }, func(*compiledPattern) bool { return false }) &&
+		if p.screen.clean(view, hits, p.screen.accepted(&state), false, func(*compiledPattern, int, int) bool { return true }, func(*compiledPattern) bool { return false }) &&
 			p.cleanWIF(view) && (!p.checkIBAN || cleanIBAN(view)) {
 			return true
 		}
@@ -658,8 +658,8 @@ func (p *receiptFragmentPlan) cleanWIF(view string) bool {
 	return true
 }
 
-// cleanIBAN reports that no word token has a country code and that country's
-// length.
+// cleanIBAN reports that no word token has a country code, that country's length and
+// the check digits of an account number.
 func cleanIBAN(view string) bool {
 	word := func(b byte) bool { return isASCIIAlphanumeric(b) || b == '_' }
 	start := 0
@@ -669,7 +669,7 @@ func cleanIBAN(view string) bool {
 		}
 		if token := view[start:i]; len(token) >= 15 && len(token) <= 34 && isASCIIAlphaByte(token[0]) && isASCIIAlphaByte(token[1]) {
 			country := [2]byte{asciiUpperByte(token[0]), asciiUpperByte(token[1])}
-			if length, known := ibanCountryLengths[string(country[:])]; known && length == len(token) {
+			if length, known := ibanCountryLengths[string(country[:])]; known && length == len(token) && validateMod97(token) {
 				return false
 			}
 		}

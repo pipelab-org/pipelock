@@ -17,6 +17,7 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -155,7 +156,7 @@ func TestA2AResponseContentTransportParity(t *testing.T) {
 
 func TestA2AContentInspectionState(t *testing.T) {
 	for _, responseLayer := range []bool{false, true} {
-		scannerCfg := config.Defaults()
+		scannerCfg := configtest.Defaults()
 		scannerCfg.Internal = nil
 		scannerCfg.ResponseScanning.Enabled = responseLayer
 		scannerCfg.ResponseScanning.Action = config.ActionBlock

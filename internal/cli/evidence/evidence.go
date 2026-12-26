@@ -39,6 +39,7 @@ func Cmd() *cobra.Command {
 	}
 	cmd.AddCommand(viewCmd())
 	cmd.AddCommand(serveCmd())
+	cmd.AddCommand(egressCmd())
 	cmd.AddCommand(expireCmd())
 	cmd.AddCommand(compactCmd())
 	cmd.AddCommand(inspectEpochsCmd())

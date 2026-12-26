@@ -37,9 +37,18 @@ func ClaimsDirectory(dir string, entries []os.DirEntry) (bool, error) {
 		return true, nil
 	}
 	var probeErr error
+	var directory *os.File
 	for _, entry := range entries {
 		if !entry.IsDir() && evidencename.IsLegacyReceiptCandidate(entry.Name()) && entry.Type().IsRegular() {
-			claimed, err := claimsFileContent(filepath.Join(dir, entry.Name()))
+			if directory == nil {
+				opened, err := openClaimDirectory(dir)
+				if err != nil {
+					return false, err
+				}
+				defer func() { _ = opened.Close() }()
+				directory = opened
+			}
+			claimed, err := claimsContentIn(directory, entry.Name())
 			if claimed {
 				return true, nil
 			}
@@ -49,6 +58,27 @@ func ClaimsDirectory(dir string, entries []os.DirEntry) (bool, error) {
 		}
 	}
 	return false, probeErr
+}
+
+func openClaimDirectory(dir string) (*os.File, error) {
+	realPath, err := filepath.EvalSymlinks(dir)
+	if err != nil {
+		return nil, fmt.Errorf("open evidence file: resolve evidence path: %w", err)
+	}
+	directory, err := recorder.OpenEvidenceDirectory(realPath)
+	if err != nil {
+		return nil, fmt.Errorf("open evidence file: open evidence: %w", err)
+	}
+	return directory, nil
+}
+
+func claimsContentIn(directory *os.File, name string) (bool, error) {
+	file, _, err := recorder.OpenEvidenceFileIn(directory, name)
+	if err != nil {
+		return false, fmt.Errorf("open evidence file: open evidence: %w", err)
+	}
+	defer func() { _ = file.Close() }()
+	return evidencename.ProbeReceiptContent(file)
 }
 
 func claimsFileContent(path string) (bool, error) {
