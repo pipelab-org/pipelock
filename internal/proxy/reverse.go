@@ -1353,11 +1353,9 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 		// Use the same complete upstream destination as body DLP, including
 		// configured and incoming query parameters.
 		var headerObservation httpEgressObservation
-		var droppedHeaders []droppedBodyDLPMatch
 		egressTracker.setActiveSite(SiteReverseHeader)
 		headerCheck := rp.metrics.BeginEgressCheck()
 		headerResult := scanRequestHeadersForTargetWithAudience(headerObservation.withContext(r.Context()), r.Header, cfg, sc, targetURL, func(match scanner.TextDLPMatch, reason string) {
-			droppedHeaders = append(droppedHeaders, droppedBodyDLPMatch{match: match, reason: reason})
 			if rp.logger != nil {
 				rp.logger.LogDLPDropped(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), match.PatternName, match.Severity, "header", reason)
 			}
@@ -1366,7 +1364,7 @@ func (rp *ReverseProxyHandler) ServeHTTP(w http.ResponseWriter, r *http.Request)
 			return rp.recordCredentialAudienceAllows(cfg, newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), allows, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(receiptShardFromContext(r.Context()), r.Context()))
 		})
 		headerCheck.Finish(headerObservation.header(headerResult))
-		if err := egressTracker.recordExemptions(SiteReverseHeader, headerObservation.headerExemptions(droppedHeaders)); err != nil {
+		if err := egressTracker.recordExemptions(SiteReverseHeader, headerObservation.headerExemptions()); err != nil {
 			blockedErr := newReceiptEmissionBlockedRequest(err)
 			rp.logger.LogBlocked(newHTTPAuditContext(r.Context(), rp.logger, httpAuditEvent{Method: r.Method, TargetURL: r.URL.String(), ClientIP: clientIP, RequestID: requestID, Agent: agent}), blockedErr.layer, blockedErr.detail)
 			rp.metrics.RecordReverseProxyRequest(r.Method, "403")

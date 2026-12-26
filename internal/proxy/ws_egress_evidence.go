@@ -191,7 +191,7 @@ type wsEgressTracker struct {
 	failed        bool
 	headerMatches []scanner.TextDLPMatch
 	textSite      egressevidence.SiteID
-	exempted      []egressExemption
+	exempted      []wsExemption
 }
 
 func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity, *envelope.Emitter, *contractruntime.Loader, *http.Request, context.CancelFunc, string) {
@@ -487,6 +487,13 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	}
 }
 
+// wsExemption is an exemption already recorded. site is set for the handshake
+// URL and headers, which carry separate values, and empty for a message.
+type wsExemption struct {
+	site egressevidence.SiteID
+	egressExemption
+}
+
 // exemptions records each exemption once per message: a frame is scanned as a
 // body and again as text, and both passes drop the same value.
 func (t *wsEgressTracker) exemptions(site egressevidence.SiteID, exemptions []egressExemption) {
@@ -494,10 +501,14 @@ func (t *wsEgressTracker) exemptions(site egressevidence.SiteID, exemptions []eg
 		return
 	}
 	for _, x := range exemptions {
-		if slices.Contains(t.exempted, x) {
+		seen := wsExemption{egressExemption: x}
+		if site == SiteWSURLTarget || site == SiteWSHeader {
+			seen.site = site
+		}
+		if slices.Contains(t.exempted, seen) {
 			continue
 		}
-		t.exempted = append(t.exempted, x)
+		t.exempted = append(t.exempted, seen)
 		t.record(site, x.class, x.rule, egressevidence.FindingExempt, x.form, x.auth)
 	}
 }

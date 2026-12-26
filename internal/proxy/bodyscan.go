@@ -2561,10 +2561,15 @@ func runBodyDLPViewScans(ordered, raw, sorted func()) {
 	}
 }
 
+// joinedHeaderSource names a match found by scanning all header values together.
+const joinedHeaderSource = "(joined)"
+
 type droppedBodyDLPMatch struct {
 	match       scanner.TextDLPMatch
 	reason      string
 	transformed bool
+	unsent      bool // in a header the proxy strips
+	joined      bool // in the joined view of every header
 }
 
 func bodyDLPDropKey(m scanner.TextDLPMatch) string {
@@ -2647,6 +2652,24 @@ func recordUniqueBodyDLPDrops(dropped []droppedBodyDLPMatch, onDropped func(scan
 
 // recordUniqueHeaderDLPDrops collapses representation variants produced when
 // the same header credential is scanned alone and again in joined header text.
+// sentHeaderDrops leaves out matches found only in headers that are stripped
+// before sending. The joined view repeats every value, so a joined match counts
+// unless a stripped header accounts for it.
+func sentHeaderDrops(dropped []droppedBodyDLPMatch) []droppedBodyDLPMatch {
+	stripped := make(map[string]struct{})
+	for _, drop := range dropped {
+		if drop.unsent {
+			stripped[bodyDLPDropIdentityKey(drop)] = struct{}{}
+		}
+	}
+	return slices.DeleteFunc(slices.Clone(dropped), func(drop droppedBodyDLPMatch) bool {
+		// Without a located value two different ones can share a key: keep both.
+		_, located := drop.match.ValueIdentity()
+		_, only := stripped[bodyDLPDropIdentityKey(drop)]
+		return drop.unsent || drop.joined && located && only
+	})
+}
+
 func recordUniqueHeaderDLPDrops(dropped []droppedBodyDLPMatch, onDropped func(scanner.TextDLPMatch, string)) {
 	if onDropped == nil {
 		return
@@ -3625,15 +3648,20 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 		}
 		result.CredentialAudienceReceiptErr = audienceErr
 	}()
-	collectDropped := func(match scanner.TextDLPMatch, reason string) {
-		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
+	// Sensitive mode also scans headers the proxy strips before sending.
+	rewritten := rewrittenRequestHeaders(headers)
+	unsent := func(name string) bool {
+		_, stripped := rewritten[http.CanonicalHeaderKey(name)]
+		return stripped
 	}
 	requestMethod, _ := ctx.Value(headerDLPMethodKey{}).(string)
 	matchedHeaders := map[string]struct{}{}
 	addMatches := func(headerName, value string, matches []scanner.TextDLPMatch) {
 		matches, allows := sc.FilterHTTPHeaderDLPMatches(matches, target, headerName, value, requestMethod)
 		audienceAllows = append(audienceAllows, allows...)
-		filtered := filterBodyDLPMatches(matches, target, suppress, disabled, collectDropped)
+		filtered := filterBodyDLPMatches(matches, target, suppress, disabled, func(match scanner.TextDLPMatch, reason string) {
+			dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason, unsent: unsent(headerName), joined: headerName == joinedHeaderSource})
+		})
 		if len(filtered) == 0 {
 			return
 		}
@@ -3642,7 +3670,6 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	}
 
 	// Select full scans by operator policy. Other forwarded values retain core DLP.
-	rewritten := rewrittenRequestHeaders(headers)
 	var headersToScan map[string][]string
 
 	switch bodyCfg.HeaderMode {
@@ -3746,7 +3773,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			scanVal := headerValueForDLP(name, v, target, len(values))
 			if observed != nil && scanVal != v {
 				observed.found = true
-				observed.sigV4 = true
+				observed.sigV4 = observed.sigV4 || !unsent(name)
 			}
 			joinedVal := scanVal
 			if scanner.CredentialAudienceHeaderSurface(name, scanVal) != "header" {
@@ -3787,7 +3814,7 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 			matches = scanner.MergeJoinedHeaderMatches(matches, scrubbedMatches)
 		}
 		if len(matches) > 0 {
-			addMatches("(joined)", joined, matches)
+			addMatches(joinedHeaderSource, joined, matches)
 		}
 	}
 	if len(joinedValues) > 1 {
@@ -3807,6 +3834,9 @@ func scanRequestHeadersWithAudience(ctx context.Context, headers http.Header, cf
 	}
 
 	recordUniqueHeaderDLPDrops(dropped, onDropped)
+	if observed != nil {
+		observed.drops = sentHeaderDrops(dropped)
+	}
 	allMatches = uniqueBodyDLPMatches(allMatches)
 	if len(allMatches) == 0 {
 		return nil
@@ -3869,10 +3899,8 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		metricAgent = e.actx.Agent()
 	}
 	var headerObservation httpEgressObservation
-	var dropped []droppedBodyDLPMatch
 	headerCheck := p.metrics.BeginEgressCheck()
 	headerResult := scanRequestHeadersWithAudience(headerObservation.withContext(ctx), e.headers, e.cfg, e.sc, e.target, e.cfg.Suppress, func(match scanner.TextDLPMatch, reason string) {
-		dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: reason})
 		if e.logger != nil {
 			e.logger.LogDLPDropped(e.actx, match.PatternName, match.Severity, "header", reason)
 		}
@@ -3885,7 +3913,7 @@ func (p *Proxy) evalHeaderDLP(ctx context.Context, e headerDLPParams) (blocked b
 		}
 		return p.recordCredentialAudienceAllows(e.cfg, e.actx, allows, TransportForward, e.actx.Method(), e.target, e.actx.RequestID(), e.actx.Agent(), selected)
 	})
-	e.egress.exemptions(httpHeaders, headerObservation.headerExemptions(dropped))
+	e.egress.exemptions(httpHeaders, headerObservation.headerExemptions())
 	status := headerObservation.header(headerResult)
 	headerCheck.Finish(status)
 	e.egress.check(status)

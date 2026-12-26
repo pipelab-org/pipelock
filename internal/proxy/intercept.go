@@ -1994,10 +1994,8 @@ func newInterceptHandler(
 				}
 			}
 			var headerObservation httpEgressObservation
-			var droppedHeaders []droppedBodyDLPMatch
 			headerCheck := ic.Metrics.BeginEgressCheck()
 			headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(r.Context()), headerDLPMethodKey{}, r.Method), scanHeaders, ic.Config, ic.Scanner, targetURL, func(match scanner.TextDLPMatch, reason string) {
-				droppedHeaders = append(droppedHeaders, droppedBodyDLPMatch{match: match, reason: reason})
 				if ic.Logger != nil {
 					ic.Logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", reason)
 				}
@@ -2015,7 +2013,7 @@ func newInterceptHandler(
 				}
 				return nil
 			})
-			evidence.exemptions(httpHeaders, headerObservation.headerExemptions(droppedHeaders))
+			evidence.exemptions(httpHeaders, headerObservation.headerExemptions())
 			headerCheckStatus := headerObservation.header(headerResult)
 			headerCheck.Finish(headerCheckStatus)
 			evidence.check(headerCheckStatus)

@@ -1595,7 +1595,6 @@ func (p *Proxy) dlpScanWSHeaders(ctx context.Context, headers http.Header, sc *s
 	matchedHeaders := make([]string, 0, 2)
 	var scanIncomplete bool
 	var headerObservation httpEgressObservation
-	var dropped []droppedBodyDLPMatch
 	defer func() {
 		// Record audience allows only when the whole header scan finished
 		// with nothing to block. An unfinished scan did not clear the rest.
@@ -1638,7 +1637,7 @@ scanHeaders:
 				matches, allows := sc.FilterHeaderDLPMatches(result.Matches, targetURL, key, scanVal)
 				audienceAllows = append(audienceAllows, allows...)
 				matches = filterBodyDLPMatches(matches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
-					dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: dropReason})
+					headerObservation.drops = append(headerObservation.drops, droppedBodyDLPMatch{match: match, reason: dropReason})
 					if p.logger != nil {
 						p.logger.LogDLPDropped(actx, match.PatternName, match.Severity, "header", dropReason)
 					}
@@ -1651,7 +1650,7 @@ scanHeaders:
 			}
 			if len(result.InformationalMatches) > 0 {
 				if infoMatches := filterBodyDLPMatches(result.InformationalMatches, targetURL, cfg.Suppress, disabled, func(match scanner.TextDLPMatch, dropReason string) {
-					dropped = append(dropped, droppedBodyDLPMatch{match: match, reason: dropReason})
+					headerObservation.drops = append(headerObservation.drops, droppedBodyDLPMatch{match: match, reason: dropReason})
 				}); len(infoMatches) > 0 {
 					wsEgressFromContext(ctx).matches(SiteWSHeader, infoMatches, false)
 				}
@@ -1666,7 +1665,7 @@ scanHeaders:
 		}
 	}
 	allMatches = uniqueBodyDLPMatches(allMatches)
-	wsEgressFromContext(ctx).exemptions(SiteWSHeader, headerObservation.headerExemptions(dropped))
+	wsEgressFromContext(ctx).exemptions(SiteWSHeader, headerObservation.headerExemptions())
 	if evidence := wsEgressFromContext(ctx); evidence != nil {
 		evidence.headerMatches = allMatches
 	}

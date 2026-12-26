@@ -5,6 +5,7 @@ package mcp
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"crypto/ed25519"
 	"crypto/rand"
@@ -108,9 +109,9 @@ func newGatedEvidenceFixture(t *testing.T, mode egressevidence.Transport, requir
 	if err != nil {
 		t.Fatal(err)
 	}
-	ref := target.Hostname()
+	ref, hidden := MCPEgressDestination(sc, target)
 	if mode == egressevidence.TransportMCPStdio {
-		target = nil
+		target, hidden = nil, nil
 		ref = "local_process"
 	}
 	reg, err := MCPEgressRegistry(mode)
@@ -127,7 +128,7 @@ func newGatedEvidenceFixture(t *testing.T, mode egressevidence.Transport, requir
 	}
 	t.Cleanup(func() { _ = rec.Close() })
 	hash := "sha256:" + strings.Repeat("a", 64)
-	authorize := AuthorizeMCPEgressDecision(reg, cfg, sc, mode, ref, nil, target)
+	authorize := AuthorizeMCPEgressDecision(reg, cfg, sc, mode, ref, hidden, target)
 	run, err := egresswriter.NewRun(egresswriter.WriterConfig{
 		Registry:     reg,
 		Recorder:     rec,
@@ -145,19 +146,20 @@ func newGatedEvidenceFixture(t *testing.T, mode egressevidence.Transport, requir
 			}
 			return authorize(d)
 		},
-	}, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: string(mode), DestinationID: ref}, required)
+	}, egressevidence.HealthScope{Generation: 1, AgentID: "local", SessionID: string(mode), DestinationID: cmp.Or(ref, "withheld")}, required)
 	if err != nil {
 		t.Fatal(err)
 	}
 	opts := MCPProxyOpts{
-		Scanner:                 sc,
-		Transport:               string(mode),
-		InputCfg:                &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
-		PolicyHash:              hash,
-		RequireReceipts:         required,
-		EgressEvidenceTransport: mode,
-		EgressEvidenceRun:       new(atomic.Pointer[egresswriter.Run]),
-		EgressEvidenceDestRef:   ref,
+		Scanner:                     sc,
+		Transport:                   string(mode),
+		InputCfg:                    &InputScanConfig{Enabled: true, Action: config.ActionWarn, OnParseError: config.ActionBlock},
+		PolicyHash:                  hash,
+		RequireReceipts:             required,
+		EgressEvidenceTransport:     mode,
+		EgressEvidenceRun:           new(atomic.Pointer[egresswriter.Run]),
+		EgressEvidenceDestRef:       ref,
+		EgressEvidenceDestRedaction: hidden,
 	}
 	opts.EgressEvidenceRun.Store(run)
 	return &evidenceFixture{opts, cfg, run, rec, target}
@@ -719,6 +721,48 @@ func TestMCPEgressEvidenceSigV4HeaderExemption(t *testing.T) {
 		d.Authorization.Origin != egressevidence.PolicyOriginBuiltin || d.Authorization.Ref != "exemption.sigv4" ||
 		d.PlannedByteForm != egressevidence.ByteFormOriginal || d.Outcome.Release != egressevidence.ReleaseComplete {
 		t.Fatalf("unexpected MCP SigV4 exemption decision: %+v", d)
+	}
+}
+
+// The listener scan and the outgoing scan both see a client's signed header. It
+// is one allowance, recorded once, whether or not the request goes on.
+func TestMCPEgressSigV4HeaderCountsOnce(t *testing.T) {
+	date := time.Now().UTC().Format("20060102")
+	credential := "AKIA" + "IOSFODNN7EXAMPLE/" + date + "/us-east-1/s3/aws4_request"
+	value := "AWS4-HMAC-SHA256 Credential=" + credential + ", SignedHeaders=host, Signature=" + strings.Repeat("a", 64)
+	for _, tc := range []struct {
+		name, host  string
+		forwarded   bool
+		disposition egressevidence.FindingDisposition
+	}{
+		{"forwarded", "bucket.s3.us-east-1.amazonaws.com", true, egressevidence.FindingExempt},
+		{"blocked", "bucket.s3.us-east-1.amazonaws.com", false, egressevidence.FindingBlock},
+		{"withheld_host", "sk-" + "ant-" + strings.Repeat("a", 40) + ".s3.us-east-1.amazonaws.com", true, egressevidence.FindingExempt},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newEvidenceFixture(t, egressevidence.TransportMCPHTTPListener, true, 4, "https://"+tc.host)
+			tr := f.opts.beginEgress()
+			defer tr.close()
+			headers := http.Header{listenerAuthorization: {value}}
+			ctx := context.WithValue(t.Context(), mcpEgressKey{}, tr)
+			if got := scanMCPListenerHeadersForTarget(ctx, headers, f.opts.Scanner, nil, f.target.String()); got != nil {
+				t.Fatalf("listener refused the signed header: %+v", got)
+			}
+			if tc.forwarded {
+				req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, f.target.String(), nil)
+				req.Header = headers
+				if !tr.outgoingHeaders(req, f.opts.Scanner) {
+					t.Fatal("signed header refused with receipts required")
+				}
+			} else if !tr.admit(t.Context(), false) {
+				t.Fatal("blocked request was not recorded")
+			}
+			tr.finish(tc.forwarded, tc.forwarded)
+			d := f.report(t, true, "findings", 1)[0]
+			if d.FindingDisposition != tc.disposition || d.RuleID != mcpRuleID("exemption.sigv4") || (d.DestinationRedaction != nil) != (tc.name == "withheld_host") {
+				t.Fatalf("decision = %+v", d)
+			}
+		})
 	}
 }
 

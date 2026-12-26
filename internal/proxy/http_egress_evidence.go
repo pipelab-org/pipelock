@@ -306,13 +306,16 @@ func egressExemptionSite(d ev.Decision) bool {
 	return false
 }
 
+// sigV4ExemptionConfigured can't check the host when the decision withholds it
+// as sensitive. The scan already matched the real host, and refusing here would
+// stop traffic the policy allows.
 func sigV4ExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
 	switch {
-	case d.PlannedByteForm != ev.ByteFormOriginal || d.DestinationRedaction != nil:
+	case d.PlannedByteForm == ev.ByteFormTransformed:
 		return false
 	case d.Authorization.Ref == sigV4ExemptionRef:
 		return d.Authorization.Origin == ev.PolicyOriginBuiltin && d.RuleID == egressRuleID(sigV4ExemptionRef) &&
-			(d.Location == ev.LocationURL || d.Location == ev.LocationHeader) && scanner.IsAWSEndpointHost(d.DestinationRef)
+			(d.Location == ev.LocationURL || d.Location == ev.LocationHeader) && (d.DestinationRedaction != nil || scanner.IsAWSEndpointHost(d.DestinationRef))
 	case d.Authorization.Ref != sigV4RouteRef || d.Authorization.Origin != ev.PolicyOriginOperator ||
 		d.RuleID != egressRuleID(awsAccessIDRule) || d.Location != ev.LocationBody || !cfg.RequestBodyScanning.Enabled:
 		return false
@@ -321,7 +324,7 @@ func sigV4ExemptionConfigured(cfg *config.Config, d ev.Decision) bool {
 		// The request scanner checks expiry when it matches the route. Checking
 		// again here can cross UTC midnight after a long scan and refuse a
 		// decision the scanner already accepted.
-		return r.Host == d.DestinationRef
+		return d.DestinationRedaction != nil || r.Host == d.DestinationRef
 	})
 }
 
@@ -588,7 +591,8 @@ func operatorExemption(kind, pattern string) egressExemption {
 }
 
 // droppedExemptions names the exemption behind each dropped match, once per
-// exemption: a request can carry any number of values under the same one.
+// exemption: a request can carry any number of values under the same one. If
+// redaction rewrote some and left others, the record says the original left.
 func droppedExemptions(dropped []droppedBodyDLPMatch) []egressExemption {
 	var out []egressExemption
 	for _, drop := range dropped {
@@ -604,15 +608,19 @@ func droppedExemptions(dropped []droppedBodyDLPMatch) []egressExemption {
 		if drop.transformed {
 			x.form = ev.ByteFormTransformed
 		}
-		if !slices.Contains(out, x) {
+		i := slices.IndexFunc(out, func(y egressExemption) bool { return y.auth == x.auth && y.rule == x.rule })
+		switch {
+		case i < 0:
 			out = append(out, x)
+		case x.form == ev.ByteFormOriginal:
+			out[i].form = x.form
 		}
 	}
 	return out
 }
 
-func (o httpEgressObservation) headerExemptions(dropped []droppedBodyDLPMatch) []egressExemption {
-	out := droppedExemptions(dropped)
+func (o httpEgressObservation) headerExemptions() []egressExemption {
+	out := droppedExemptions(o.drops)
 	if o.sigV4 {
 		out = append(out, sigV4Exemption())
 	}

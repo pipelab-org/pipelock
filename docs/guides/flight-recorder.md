@@ -678,7 +678,7 @@ Use your own recorder directory and public key if they are somewhere else. It wo
 
 Counts are findings, not secrets or requests. One request can be checked in several places, and one check can record more than one finding.
 
-A finding you exempted still counts, because the value still left. `--details` names the setting that let it through:
+A finding you exempted is counted too. Read the columns to see whether the value was sent, changed or stopped: redaction can still rewrite it, and another check can still refuse the request. `--details` names the setting that exempted it:
 
 | Name in the report | Setting |
 |---|---|
@@ -690,7 +690,7 @@ A finding you exempted still counts, because the value still left. `--details` n
 
 `<rule>` is the rule's name in lowercase, with spaces and most punctuation replaced by `_`, so `A/B` and `A B` both show as `a_b`. Long names are cut short.
 
-Several values under the same exemption in one request body or header set count once. A rule you delete from the config finds nothing, so it leaves no record.
+Several values under the same exemption in one request body or header set count once, as unchanged if any of them was sent as is. A value in a header Pipelock strips before sending isn't counted. A rule you delete from the config finds nothing, so it leaves no record.
 
 Read the status before the counts:
 

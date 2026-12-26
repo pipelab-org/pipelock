@@ -159,7 +159,8 @@ func AuthorizeMCPEgressDecision(
 				mode == ee.TransportMCPHTTPListener && d.SiteID == ee.SiteID(string(mode)+headersSite) && d.PlannedByteForm == ee.ByteFormOriginal &&
 				d.Authorization.Kind == ee.AuthorizationPermit && permits[d.Authorization.Ref] == d.Authorization.Origin
 		case ee.FindingExempt:
-			return !hidden && d.DestinationRedaction == nil && mode == ee.TransportMCPHTTPListener &&
+			// The real upstream is checked even when the record withholds its name.
+			return mode == ee.TransportMCPHTTPListener &&
 				d.SiteID == ee.SiteID(string(mode)+headersSite) && d.Location == ee.LocationHeader &&
 				d.PatternClass == ee.PatternCoreFloor && d.RuleID == mcpRuleID(mcpSigV4ExemptionRef) &&
 				d.Authorization.Kind == ee.AuthorizationExemption && d.Authorization.Origin == ee.PolicyOriginBuiltin &&
@@ -543,6 +544,14 @@ func (t *mcpEgressTracker) add(f mcpFinding) {
 		}
 	}
 	t.findings = append(t.findings, f)
+}
+
+// sigV4Header records the built-in allowance for an AWS signature sent to AWS.
+// The listener scan and the outgoing scan both see the header; it counts once.
+func (t *mcpEgressTracker) sigV4Header() {
+	if t != nil {
+		t.add(mcpFinding{suffix: headersSite, pattern: mcpSigV4ExemptionRef, auth: ee.Authorization{Kind: ee.AuthorizationExemption, Origin: ee.PolicyOriginBuiltin, Ref: mcpSigV4ExemptionRef}})
+	}
 }
 
 func (t *mcpEgressTracker) audience(allows []scanner.CredentialAudienceAllow) {
@@ -956,7 +965,7 @@ func (t *mcpEgressTracker) outgoingHeaders(r *http.Request, sc *scanner.Scanner)
 			if http.CanonicalHeaderKey(name) == listenerAuthorization && len(values) == 1 {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
 				if scanVal != value {
-					t.add(mcpFinding{suffix: headersSite, pattern: mcpSigV4ExemptionRef, auth: ee.Authorization{Kind: ee.AuthorizationExemption, Origin: ee.PolicyOriginBuiltin, Ref: mcpSigV4ExemptionRef}})
+					t.sigV4Header()
 				}
 			}
 			result := sc.ScanTextForDLPQuiet(r.Context(), scanVal)

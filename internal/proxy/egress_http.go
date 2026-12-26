@@ -28,6 +28,9 @@ type httpEgressObservation struct {
 	// sigV4 reports an AWS signature left out of the scan: in a header, by the
 	// built-in allowance; in a body, by an operator's credential route.
 	sigV4 bool
+	// drops are the header matches let through by an operator setting, without
+	// headers the proxy strips before sending.
+	drops []droppedBodyDLPMatch
 }
 
 type (

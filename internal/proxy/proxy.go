@@ -1265,11 +1265,8 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 						return nil
 					}
 				}
-				var droppedHeaders []droppedBodyDLPMatch
-				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, func(match scanner.TextDLPMatch, reason string) {
-					droppedHeaders = append(droppedHeaders, droppedBodyDLPMatch{match: match, reason: reason})
-				}, onAllow)
-				evidence.exemptions(httpRedirectHeaders, headerObservation.headerExemptions(droppedHeaders))
+				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, nil, onAllow)
+				evidence.exemptions(httpRedirectHeaders, headerObservation.headerExemptions())
 				headerCheckStatus := headerObservation.header(headerResult)
 				headerCheck.Finish(headerCheckStatus)
 				evidence.check(headerCheckStatus)
