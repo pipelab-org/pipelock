@@ -5205,6 +5205,32 @@ func (s *Scanner) URLDLPEvidence(ctx context.Context, rawURL string) (result Res
 	return result, true
 }
 
+// TextRuleMatchesPast reports whether a DLP rule matches seen+added at a span
+// that ends inside added. It reads the normalized text as one view, so it finds
+// a repeat that a scan naming one value per rule can't show. It doesn't look
+// inside encoded text, and it is for evidence only.
+func (s *Scanner) TextRuleMatchesPast(match TextDLPMatch, seen, added string) bool {
+	var decodes decodingMemo
+	before, view := decodes.normalize(seen), decodes.normalize(seen+added)
+	if !strings.HasPrefix(view, before) {
+		return false
+	}
+	if s.hasDLPKeywords() {
+		decodes.keywordMode = true
+		decodes.keywordUnit = config.DLPKeywordContext(seen + added)
+	}
+	earlier := func(_, end int) bool { return end <= len(before) }
+	for _, p := range s.dlpPatterns {
+		if p.name != match.PatternName || p.bundle != match.Bundle || p.bundleVersion != match.BundleVersion {
+			continue
+		}
+		if _, _, ok := p.matchSpanWithDecodesFiltered(view, view, &decodes, earlier); ok {
+			return true
+		}
+	}
+	return false
+}
+
 func deduplicateDLPExemptions(exemptions []DLPExemption) []DLPExemption {
 	if len(exemptions) <= 1 {
 		return exemptions

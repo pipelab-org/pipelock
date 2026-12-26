@@ -628,8 +628,126 @@ func TestFragmentExemptionIsNotRecordedAsSent(t *testing.T) {
 	}
 }
 
+// The handshake drops a fragment, so an authorized credential or an exempt value
+// found only there gets no record.
+func TestWebSocketURLFragmentIsNotRecordedAsSent(t *testing.T) {
+	key := "tstaud-" + strings.Repeat("a1", 12)
+	for _, tc := range []struct {
+		name, suffix string
+		want         int
+	}{
+		{"credential_in_fragment", "/?q=plain#" + key, 0},
+		{"credential_in_query", "/?q=" + key, 1},
+		{"exempt_in_fragment", "/?q=plain#" + wsMarker, 0},
+		{"exempt_in_query", "/?q=" + wsMarker, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+				cfg.DLP.Patterns[len(cfg.DLP.Patterns)-2].ExemptDomains = []string{httpTestHost}
+			})
+			run := f.start(t, tc.name)
+			cfg, sc := f.p.CurrentConfig(), f.p.ScannerPtr().Load()
+			raw := "wss://" + httpTestHost + tc.suffix
+			result := sc.Scan(t.Context(), strings.Replace(raw, "wss:", "https:", 1))
+			if !result.Allowed || len(result.CredentialAudienceAllows)+len(result.Exemptions) != 1 {
+				t.Fatalf("scan = %+v", result)
+			}
+			tracker := f.p.newWSEgressTrackerForPolicy(t.Context(), cfg, cfg.CanonicalPolicyHash(), sc, &url.URL{Scheme: "wss", Host: httpTestHost})
+			sent := tracker.sentURL(sc, raw, result, false)
+			tracker.allows(SiteWSURLTarget, sent.CredentialAudienceAllows)
+			tracker.urlResult(sent, false)
+			tracker.finish(true)
+			if ds := readSignedReverseDecisions(t, f.dir, run.Session()); len(ds) != 2*tc.want {
+				t.Fatalf("decisions = %+v, want %d pairs", ds, tc.want)
+			}
+		})
+	}
+}
+
+// A scan that didn't finish can't say what was sent, so nothing is recorded and
+// the run is marked incomplete.
+func TestUnfinishedSeamScanMarksTheRunIncomplete(t *testing.T) {
+	f := newWSEvidenceFixture(t, func(cfg *config.Config) { cfg.RequestBodyScanning.DisablePatterns = []string{"Marker"} })
+	run := f.start(t, "unfinished-seam")
+	p, cfg, sc := f.p, f.p.CurrentConfig(), f.p.ScannerPtr().Load()
+	u := &url.URL{Scheme: "wss", Host: httpTestHost, Path: "/"}
+	ctx, cancel := context.WithCancel(t.Context())
+	tracker := p.newWSEgressTrackerForPolicy(ctx, cfg, cfg.CanonicalPolicyHash(), sc, u)
+	defer tracker.close()
+	r := &wsRelay{cfg: cfg, scanner: sc, targetURL: u.String(), egress: tracker}
+	matches := sc.ScanTextForDLPQuiet(ctx, wsMarker+" clean").Findings()
+	if len(matches) == 0 {
+		t.Fatal("the marker did not match")
+	}
+	cancel()
+	r.recordExemptSends(ctx, SiteWSMessages, matches, wsLookback{tail: wsMarker + " ", tailCards: wsMarker + " ", message: "clean", messageCards: "clean"})
+	if !run.Interrupted() {
+		t.Fatal("the run was not marked incomplete")
+	}
+	if ds := readSignedReverseDecisions(t, f.dir, run.Session()); len(ds) != 0 {
+		t.Fatalf("decisions = %+v, want none", ds)
+	}
+}
+
+// An unfinished URL check only affects the run if the request is then sent.
+func TestUnfinishedURLCheckWaitsForTheSend(t *testing.T) {
+	result := scanner.Result{Allowed: true, Exemptions: []scanner.DLPExemption{{PatternName: exemptMarkerRule, Kind: "exempt_domains"}}}
+	for _, tc := range []struct {
+		name string
+		sent bool
+	}{{"refused", false}, {"sent", true}} {
+		t.Run("http/"+tc.name, func(t *testing.T) {
+			p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, exemptMarkerOnTestHost)
+			run, _ := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+			raw := "https://" + httpTestHost + "/%zz"
+			tracker := p.newHTTPEgress(t.Context(), cfg, sc, &url.URL{Scheme: schemeHTTPS, Host: httpTestHost}, ev.TransportForward)
+			defer tracker.close()
+			tracker.sentURLResult(httpTarget, sc, raw, "https://"+httpTestHost+"/", result, false)
+			if run.Interrupted() {
+				t.Fatal("marked incomplete before the request was sent")
+			}
+			if tc.sent {
+				tracker.finishForwarded(t.Context(), true)
+			}
+			if run.Interrupted() != tc.sent {
+				t.Fatalf("incomplete = %t, want %t", run.Interrupted(), tc.sent)
+			}
+		})
+		t.Run("websocket/"+tc.name, func(t *testing.T) {
+			f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+				cfg.DLP.Patterns[len(cfg.DLP.Patterns)-2].ExemptDomains = []string{httpTestHost}
+			})
+			run := f.start(t, "unfinished-url-"+tc.name)
+			p, cfg, sc := f.p, f.p.CurrentConfig(), f.p.ScannerPtr().Load()
+			result := sc.Scan(t.Context(), "https://"+httpTestHost+"/?q="+wsMarker)
+			if len(result.Exemptions) != 1 {
+				t.Fatalf("scan = %+v", result)
+			}
+			long := "wss://" + httpTestHost + "/?q=" + strings.Repeat("a", cfg.FetchProxy.Monitoring.MaxURLLength) + "#x"
+			tracker := p.newWSEgressTrackerForPolicy(t.Context(), cfg, cfg.CanonicalPolicyHash(), sc, &url.URL{Scheme: "wss", Host: httpTestHost})
+			tracker.urlResult(tracker.sentURL(sc, long, result, false), false)
+			if run.Interrupted() {
+				t.Fatal("marked incomplete before the handshake was sent")
+			}
+			if tc.sent {
+				tracker.finish(true)
+			} else {
+				tracker.close() // how a refused handshake settles
+			}
+			if run.Interrupted() != tc.sent {
+				t.Fatalf("incomplete = %t, want %t", run.Interrupted(), tc.sent)
+			}
+		})
+	}
+}
+
+func exemptMarkerOnTestHost(cfg *config.Config) {
+	cfg.DLP.Patterns[len(cfg.DLP.Patterns)-1].ExemptDomains = []string{httpTestHost}
+}
+
 // Other rules that match in the tail neither hide nor invent a record.
 func TestSeamRepeatIsFoundPerRule(t *testing.T) {
+	encoded := base64.StdEncoding.EncodeToString([]byte("BENIGN_EGRESS_MARKER"))
 	for _, tc := range []struct {
 		name          string
 		rules         map[string]string
@@ -640,6 +758,9 @@ func TestSeamRepeatIsFoundPerRule(t *testing.T) {
 		{"cut_does_not_invent_a_match", map[string]string{"P": "BENIGN_EGRESS_MARKER", "Q": "^ENIGN_EGRESS_MARKER_END"}, "BENIGN_EGRESS_MARKER", "_END", nil},
 		{"message_start_does_not_invent_a_match", map[string]string{"P": "KEY-[0-9]{4}", "Q": "^plain"}, "KEY-1111 ", "plain", nil},
 		{"second_value_of_one_rule", map[string]string{"P": "KEY-[0-9]{4}"}, "KEY-1111 ", "KEY-2222", []string{"P"}},
+		{"anchored_alternative", map[string]string{"P": "SECRET|^[SC]"}, "SECRETCCCCSEC", "RET", []string{"P"}},
+		{"anchored_alternative_without_a_repeat", map[string]string{"P": "SECRET|^[SC]"}, "SECRETCCCCSEC", "OND", nil},
+		{"encoded_repeat", map[string]string{"P": "BENIGN_EGRESS_MARKER"}, encoded + " " + encoded[:12], encoded[12:], []string{"P"}},
 		{"second_value_across_the_seam", map[string]string{"P": "KEY-[0-9]{4}"}, "KEY-1111 KEY-22", "22", []string{"P"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -652,12 +773,19 @@ func TestSeamRepeatIsFoundPerRule(t *testing.T) {
 			t.Cleanup(sc.Close)
 			r := &wsRelay{cfg: cfg, scanner: sc, targetURL: "wss://" + httpTestHost + "/"}
 			back := wsLookback{tail: tc.tail, tailCards: tc.tail, message: tc.message, messageCards: tc.message}
-			all := r.scanExempt(t.Context(), back.tail+back.message, back.tailCards+back.messageCards, false)
+			all, err := r.scanExempt(t.Context(), back.tail+back.message, back.tailCards+back.messageCards, false)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(all) == 0 {
 				t.Fatal("the joined text did not match")
 			}
 			var got []string
-			for _, drop := range r.sentNow(t.Context(), all, back) {
+			sent, err := r.sentNow(t.Context(), all, back)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, drop := range sent {
 				if !slices.Contains(got, drop.match.PatternName) {
 					got = append(got, drop.match.PatternName)
 				}
@@ -700,11 +828,14 @@ func TestTypedNumberSeamRepeatIsRecorded(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			back := wsLookback{tail: tc.tail, tailCards: "\x1f" + tc.tail, message: tc.message, messageCards: "\x1f" + tc.message, typedCards: true}
-			all := r.scanExempt(t.Context(), back.tail+back.message, back.tailCards+back.messageCards, true)
+			all, err := r.scanExempt(t.Context(), back.tail+back.message, back.tailCards+back.messageCards, true)
+			if err != nil {
+				t.Fatal(err)
+			}
 			if len(all) == 0 {
 				t.Fatal("the joined numbers did not match")
 			}
-			if got := r.sentNow(t.Context(), all, back); (len(got) > 0) != tc.want {
+			if got, err := r.sentNow(t.Context(), all, back); err != nil || (len(got) > 0) != tc.want {
 				t.Fatalf("sent now = %+v, want recorded=%t", got, tc.want)
 			}
 		})

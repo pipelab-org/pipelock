@@ -508,7 +508,9 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	result := sc.ScanWebSocket(wsScanCtx, targetURL)
 	resultCheck.Finish(egressobserve.URL(result))
 	p.metrics.RecordURLDecisions(TransportWS, result.Decisions)
-	evidence.allows(SiteWSURLTarget, result.CredentialAudienceAllows)
+	urlBlocked := urlResultBlocks(cfg, sc, scanURL, result)
+	sentResult := evidence.sentURL(sc, targetURL, result, urlBlocked)
+	evidence.allows(SiteWSURLTarget, sentResult.CredentialAudienceAllows)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportWS, "WS", targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
 		if refuseReceiptCapacity(w, err) {
 			return
@@ -552,7 +554,6 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 	// Session profiling: record BEFORE the enforce-mode early return so adaptive
 	// signals (SignalBlock) fire even for blocked requests. Pass deferClean=true
 	// so header DLP findings on the same handshake don't get offset by early decay.
-	urlBlocked := urlResultBlocks(cfg, sc, scanURL, result)
 	sr := p.recordSessionActivityWithUserAgent(sessionActivityOptions{
 		ClientIP:    clientIP,
 		Agent:       agent,
@@ -630,7 +631,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			result.Reason, result.Score)
 	}
 
-	evidence.sentURLResult(sc, targetURL, result)
+	evidence.urlResult(sentResult, false)
 	if sr.Blocked {
 		info, status := sr.blockResponse()
 		if sr.capacityDenied {
@@ -2407,24 +2408,33 @@ func (r *wsRelay) exemptMatches(matches []scanner.TextDLPMatch) []droppedBodyDLP
 	return dropped
 }
 
-func (r *wsRelay) scanExempt(ctx context.Context, text, cards string, typed bool) []droppedBodyDLPMatch {
+func (r *wsRelay) scanExempt(ctx context.Context, text, cards string, typed bool) ([]droppedBodyDLPMatch, error) {
 	scan := r.scanner.ScanTextForDLPQuietWithCardView
 	if typed {
 		scan = r.scanner.ScanTextForDLPQuietWithTypedCardView
 	}
-	matches, _ := r.scanner.FilterTextDLPMatchesForDestination(scan(ctx, text, cards).Findings(), r.targetURL, "websocket_frame")
-	return r.exemptMatches(matches)
+	result := scan(ctx, text, cards)
+	matches, _ := r.scanner.FilterTextDLPMatchesForDestination(result.Findings(), r.targetURL, "websocket_frame")
+	return r.exemptMatches(matches), result.Err()
 }
 
 // recordExemptSends records the exempt matches the current message sends. It
-// never affects what is blocked.
+// never affects what is blocked. A scan is cut short only when the context
+// ends, which also stops the frame, so the run is marked incomplete instead.
 func (r *wsRelay) recordExemptSends(ctx context.Context, site egressevidence.SiteID, matches []scanner.TextDLPMatch, back wsLookback) {
 	if r.egress == nil {
 		return
 	}
-	if dropped := r.exemptMatches(matches); len(dropped) > 0 {
-		r.egress.exemptions(site, droppedExemptions(r.sentNow(ctx, dropped, back)))
+	dropped := r.exemptMatches(matches)
+	if len(dropped) == 0 {
+		return
 	}
+	sent, err := r.sentNow(ctx, dropped, back)
+	if err != nil {
+		r.egress.recordIncompleteInspection()
+		return
+	}
+	r.egress.exemptions(site, droppedExemptions(sent))
 }
 
 // wsSeamWindow bounds how much retained text is searched for a repeated value.
@@ -2441,13 +2451,16 @@ func exemptRule(drop droppedBodyDLPMatch) wsExemptRule {
 // completes. A match wholly in the retained tail left with an earlier message
 // and was recorded then. A scan names one value per rule, so repeats are looked
 // for by rule, and only for rules the enforcing scan reported.
-func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, back wsLookback) []droppedBodyDLPMatch {
+func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, back wsLookback) ([]droppedBodyDLPMatch, error) {
 	if back.tail == "" {
-		return dropped
+		return dropped, nil
 	}
-	inTail := r.scanExempt(ctx, back.tail, back.tailCards, back.typedCards)
+	inTail, err := r.scanExempt(ctx, back.tail, back.tailCards, back.typedCards)
+	if err != nil {
+		return nil, err
+	}
 	if len(inTail) == 0 {
-		return dropped
+		return dropped, nil
 	}
 	earlier := make(map[string]struct{}, len(inTail))
 	for _, drop := range inTail {
@@ -2456,23 +2469,28 @@ func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, ba
 	matchOf := func(matches []droppedBodyDLPMatch, rule wsExemptRule) int {
 		return slices.IndexFunc(matches, func(m droppedBodyDLPMatch) bool { return exemptRule(m) == rule })
 	}
-	inMessage := r.scanExempt(ctx, back.message, back.messageCards, back.typedCards)
+	inMessage, err := r.scanExempt(ctx, back.message, back.messageCards, back.typedCards)
+	if err != nil {
+		return nil, err
+	}
 	var sent, repeats []droppedBodyDLPMatch
 	for _, drop := range dropped {
 		if _, ok := earlier[bodyDLPDropIdentityKey(drop)]; !ok {
 			sent = append(sent, drop)
 		} else if i := matchOf(inMessage, exemptRule(drop)); i >= 0 {
 			sent = append(sent, inMessage[i])
+		} else if r.scanner.TextRuleMatchesPast(drop.match, back.tail, back.message) {
+			sent = append(sent, drop)
 		} else if matchOf(repeats, exemptRule(drop)) < 0 {
 			repeats = append(repeats, drop)
 		}
 	}
 	if len(repeats) == 0 {
-		return sent
+		return sent, nil
 	}
-	// The message can also complete a second copy of a value already in the
-	// tail. Drop the start of the tail until the rule no longer matches there,
-	// then join.
+	// The message can also complete a second copy inside encoded text, which has
+	// no position to compare. Drop the start of the tail until the rule no longer
+	// matches there, then join.
 	from := max(0, len(back.tail)-wsSeamWindow)
 	tail, cards, messageCards := back.tail[from:], "", ""
 	if len(back.tailCards) == len(back.tail) {
@@ -2493,19 +2511,29 @@ func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, ba
 		rule := exemptRule(drop)
 		cut := sort.Search(len(tail), func(i int) bool {
 			if _, ok := tails[i]; !ok {
-				tails[i] = r.scanExempt(ctx, tail[i:], cardsFrom(i), back.typedCards)
+				found, scanErr := r.scanExempt(ctx, tail[i:], cardsFrom(i), back.typedCards)
+				if scanErr != nil {
+					err = scanErr
+				}
+				tails[i] = found
 			}
 			return matchOf(tails[i], rule) < 0
 		})
+		if err != nil {
+			return nil, err
+		}
 		if cut == len(tail) {
 			continue
 		}
-		joined := r.scanExempt(ctx, tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)
+		joined, err := r.scanExempt(ctx, tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)
+		if err != nil {
+			return nil, err
+		}
 		if i := matchOf(joined, rule); i >= 0 {
 			sent = append(sent, joined[i])
 		}
 	}
-	return sent
+	return sent, nil
 }
 
 // handleClientTextResult reports whether the frame must not be forwarded and

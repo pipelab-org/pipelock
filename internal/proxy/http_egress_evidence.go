@@ -693,14 +693,15 @@ func onlySent[T any](original, full, sent []T, same func(a, b T) bool) []T {
 }
 
 // sentURLResult records a URL scan for the URL that is sent. If that can't be
-// worked out, the matches are still recorded and the run is marked incomplete.
+// worked out, the matches are still recorded and the run is marked incomplete
+// once the request is forwarded.
 func (t *httpEgressTracker) sentURLResult(site httpEgressSite, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) {
 	if t == nil {
 		return
 	}
 	sent, complete := sentURLFindings(t.ctx, sc, rawURL, sentURL, result, blocked)
 	if !complete {
-		t.incomplete()
+		t.unverified = true
 	}
 	t.urlResult(site, sent, blocked)
 }

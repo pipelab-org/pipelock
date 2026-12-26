@@ -192,6 +192,7 @@ type wsEgressTracker struct {
 	headerMatches []scanner.TextDLPMatch
 	textSite      egressevidence.SiteID
 	exempted      []wsExemption
+	unverifiedURL bool
 }
 
 func (p *Proxy) resolveWebSocketAgentRuntime(r *http.Request) (*edition.ResolvedAgent, edition.AgentIdentity, *envelope.Emitter, *contractruntime.Loader, *http.Request, context.CancelFunc, string) {
@@ -367,6 +368,9 @@ func (t *wsEgressTracker) finish(written bool) {
 	if t == nil {
 		return
 	}
+	if written && t.unverifiedURL {
+		t.recordIncompleteInspection()
+	}
 	if t.run != nil {
 		t.finishForwarded(t.ctx, written)
 	}
@@ -487,16 +491,15 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	}
 }
 
-// sentURLResult records the scan of a handshake URL that is about to be sent.
-func (t *wsEgressTracker) sentURLResult(sc *scanner.Scanner, rawURL string, result scanner.Result) {
+// sentURL limits a handshake URL's evidence to the URL that is sent. If that
+// can't be worked out, the run is marked incomplete once the handshake is sent.
+func (t *wsEgressTracker) sentURL(sc *scanner.Scanner, rawURL string, result scanner.Result, blocked bool) scanner.Result {
 	if t == nil {
-		return
+		return result
 	}
-	sent, complete := sentURLFindings(t.ctx, sc, rawURL, withoutFragment(rawURL), result, false)
-	if !complete {
-		t.recordIncompleteInspection()
-	}
-	t.urlResult(sent, false)
+	sent, complete := sentURLFindings(t.ctx, sc, rawURL, withoutFragment(rawURL), result, blocked)
+	t.unverifiedURL = !complete
+	return sent
 }
 
 // wsExemption is an exemption already recorded. site is set for the handshake
