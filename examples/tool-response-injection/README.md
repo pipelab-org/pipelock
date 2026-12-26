@@ -34,9 +34,9 @@ The harness writes a fresh Ed25519 signing key to `./signing.key`, resets `./evi
 - `MCP_STDIO` shows the baseline attack. The tool call is blocked and pipelock emits signed `allow` and `block` receipts for the call and the blocked response.
 - `TAMPER TEST` flips one byte in a receipt signature. The inline verifier rejects it with `InvalidSignature`.
 - `CHAIN-BREAK TEST` deletes a middle receipt from the JSONL file and shells out to `pipelock verify-receipt`. The Go verifier reports the exact sequence where the chain breaks.
-- `MCP_HTTP_UPSTREAM` shows the same prompt-injection payload caught on the HTTP MCP surface.
-- `FETCH` shows the same payload caught on the fetch proxy surface. The signed receipt records `layer=response_scan`.
-- `ENCODED PAYLOAD VARIANTS` runs base64, gzip+base64, URL-encoded, Unicode-escaped, and Cyrillic homoglyph variants of the same payload. On the current branch, all five variants are caught.
+- `MCP_HTTP_UPSTREAM` shows the configured phrase rule blocking the same payload on the HTTP MCP surface.
+- `FETCH` shows the configured phrase rule blocking the same payload on the fetch proxy surface. The signed receipt records `layer=response_scan`.
+- `ENCODED PAYLOAD VARIANTS` runs base64, gzip+base64, URL-encoded, Unicode-escaped, and Cyrillic homoglyph variants of the same payload. On the current branch, the configured phrase rule blocks all five variants.
 - `demo_capability_separation.py` shows the same-user deployment limit. In this environment, the agent can delete `./evidence` or truncate `./evidence/*.jsonl`. Pipelock keeps blocking, but the on-disk evidence can be destroyed. Run pipelock as a different user than the agent if you want the evidence directory to survive an adversary with the agent's file permissions.
 
 ## What The Evidence Looks Like
@@ -127,4 +127,4 @@ consume the same receipt format, plus a forty-line Python example that
 verifies a stream and routes each receipt to a pluggable handler.
 
 ## Security Note
-This example emits deliberate prompt-injection payloads for testing and demonstration. It is a detector harness, not a weapon.
+This example emits deliberate prompt-injection payloads for testing and demonstration. It is a phrase-matching harness, not a weapon.
