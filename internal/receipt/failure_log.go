@@ -15,8 +15,10 @@ const FailureSummaryInterval = time.Minute
 // The first failure gets a full line. The first repeat after each interval
 // reports the number of failures since the previous line.
 //
-// Keep one log per proxy or MCP log writer. Reset it when replacing the
-// emitter. The zero value is ready to use. A nil log never suppresses.
+// Keep one log per proxy or MCP log writer. The web proxy resets its log
+// when a reload replaces the emitter. MCP writers are not reset, so repeat
+// refusals from a replacement emitter share the previous window. The zero
+// value is ready to use. A nil log never suppresses.
 type FailureLog struct {
 	mu  sync.Mutex
 	Now func() time.Time // nil means time.Now; tests inject a fake clock
