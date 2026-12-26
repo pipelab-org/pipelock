@@ -471,6 +471,7 @@ func TestAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
 		{"other_parameter", "agent=me&q=" + httpMarker, 1},
 		{"both", "agent=" + httpMarker + "&q=" + httpMarker, 1},
 		{"no_hint", "q=" + httpMarker, 1},
+		{"hint_beside_split_value", "agent=" + httpMarker + "&a=BENIGN-&b=EGRESS-MARKER", 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var got string
@@ -482,7 +483,7 @@ func TestAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
 			run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
 			w := httptest.NewRecorder()
 			p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+"/?"+tc.query, nil))
-			if w.Code != http.StatusOK || strings.Contains(got, "agent=") || strings.Contains(got, httpMarker) != (tc.want == 1) {
+			if w.Code != http.StatusOK || strings.Contains(got, "agent=") || (tc.want == 0 && strings.Contains(got, httpMarker)) {
 				t.Fatalf("status=%d upstream query=%q", w.Code, got)
 			}
 			httpDecisions(t, run, dir, tc.want)

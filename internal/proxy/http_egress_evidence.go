@@ -632,27 +632,30 @@ func (r BodyScanResult) exemptions(dropped []droppedBodyDLPMatch) []egressExempt
 	return out
 }
 
-// withoutAgentHintExemptions drops URL exemptions for values found only in the
-// ?agent= hint. The forward and intercepting proxies remove it before sending.
+// withoutAgentHintExemptions reports URL exemptions for the URL that is sent.
+// The forward and intercepting proxies remove the ?agent= hint after scanning.
+// An exemption is dropped only if the same scan finds it with the hint and not
+// without it. If either scan is incomplete, the original result stands.
 func withoutAgentHintExemptions(ctx context.Context, sc *scanner.Scanner, rawURL string, result scanner.Result) scanner.Result {
-	if len(result.Exemptions) == 0 {
-		return result
-	}
 	u, err := url.Parse(rawURL)
 	if err != nil || !u.Query().Has(agentQueryParam) {
 		return result
 	}
 	query := u.Query()
-	hint := strings.Join(query[agentQueryParam], "\n")
 	query.Del(agentQueryParam)
 	u.RawQuery = query.Encode()
-	found := func(text, rule string) bool {
-		return slices.ContainsFunc(sc.ScanTextForDLPQuiet(ctx, text).Findings(), func(m scanner.TextDLPMatch) bool { return m.PatternName == rule })
+	full, fullOK := sc.URLDLPExemptions(ctx, rawURL)
+	sent, sentOK := sc.URLDLPExemptions(ctx, u.String())
+	if !fullOK || !sentOK {
+		return result
 	}
-	sent := u.String()
-	result.Exemptions = slices.DeleteFunc(slices.Clone(result.Exemptions), func(x scanner.DLPExemption) bool {
-		return found(hint, x.PatternName) && !found(sent, x.PatternName)
-	})
+	kept := slices.DeleteFunc(slices.Clone(result.Exemptions), func(x scanner.DLPExemption) bool { return slices.Contains(full, x) })
+	for _, x := range sent {
+		if !slices.Contains(kept, x) {
+			kept = append(kept, x)
+		}
+	}
+	result.Exemptions = kept
 	return result
 }
 
