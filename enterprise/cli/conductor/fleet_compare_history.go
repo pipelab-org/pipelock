@@ -193,7 +193,7 @@ func comparisonHistory(ctx context.Context, location recorder.EvidenceLocation, 
 				line := scan.Bytes()
 				entry, err := recorder.ParseEntryLine(line)
 				if err != nil {
-					return err
+					return fmt.Errorf("%w: %w", recorder.ErrEvidenceRefused, err)
 				}
 				if entry.Version != 2 || entry.SessionID != session || entry.Sequence != seq {
 					return recorder.ErrEvidenceRefused

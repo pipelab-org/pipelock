@@ -281,9 +281,17 @@ func TestFleetCompareReadAndWriteFailures(t *testing.T) {
 	t.Run("malformed source", func(t *testing.T) {
 		broken := newComparisonFixture(t, 1)
 		broken.sign(t)
-		writeComparisonFile(t, broken.recorderFile, []byte("invalid line\n"))
-		if _, err := broken.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) || errors.Is(err, recorder.ErrTornTail) {
-			t.Fatalf("malformed source: %v", err)
+		// The second case ends a partial record with a newline. Neither a
+		// different session nor a different directory can fix the record.
+		for _, data := range [][]byte{
+			[]byte("invalid line\n"),
+			append(bytes.Clone(broken.data[:len(broken.data)-20]), '\n'),
+		} {
+			writeComparisonFile(t, broken.recorderFile, data)
+			if _, err := broken.run(t, t.Context()); !errors.Is(err, recorder.ErrEvidenceRefused) ||
+				errors.Is(err, recorder.ErrTornTail) || strings.Contains(err.Error(), "--session") {
+				t.Fatalf("malformed source: %v", err)
+			}
 		}
 	})
 	t.Run("cancel during read", func(t *testing.T) {
