@@ -690,9 +690,8 @@ func TestReceiptCoverage_VerifierRoundTrip_ConnectBlock(t *testing.T) {
 // against an O(n) receipt-growth DoS vector where every frame could otherwise
 // trigger an emission.
 func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
-	// This deliberately drives 100 synchronous frame round trips. Running it in
-	// the package's large parallel WebSocket pool turns scheduler contention into
-	// false per-frame deadline failures under the race detector.
+	// Run the 100 synchronous round trips outside the parallel WebSocket pool.
+	// A single frame can include one-time scanner setup under the race detector.
 
 	backendAddr, backendCleanup := wsEchoServer(t)
 	defer backendCleanup()
@@ -700,10 +699,9 @@ func TestReceiptCoverage_WSFrameBurst_NoReceiptsForAllowed(t *testing.T) {
 	rph := newReceiptProxyHelper(t)
 	proxyAddr, cleanup := setupWSProxyWithReceipts(t, rph, func(cfg *config.Config) {
 		cfg.Enforce = ptrBool(true)
-		// Keep the relay's idle timer longer than the client's scaled echo
-		// deadline. Otherwise the relay can close a slow but valid exchange.
-		idle := time.Duration(cfg.WebSocketProxy.IdleTimeoutSeconds) * time.Second
-		cfg.WebSocketProxy.IdleTimeoutSeconds = int(max(idle, testwait.Deadline(idle)) / time.Second)
+		// The helper's five-second idle timer can expire before the CI echo
+		// deadline. Use the normal relay timeout and bound each echo below.
+		cfg.WebSocketProxy.IdleTimeoutSeconds = config.Defaults().WebSocketProxy.IdleTimeoutSeconds
 	})
 	defer cleanup()
 
