@@ -108,8 +108,8 @@ var compiledStandardDLPNames = map[string]bool{
 	"Azure SAS Token":                    true,
 }
 
-// compiledStandardResponseNames is the set of response pattern names from
-// config.Defaults() that belong to the standard tier (non-core).
+// compiledStandardResponseNames is the set of built-in response pattern
+// names that belong to the standard tier (non-core).
 var compiledStandardResponseNames = map[string]bool{
 	"New Instructions":                             true,
 	"Jailbreak Attempt":                            true,
@@ -141,12 +141,14 @@ var compiledStandardResponseNames = map[string]bool{
 //
 // Standard tier source selection:
 //   - If a signed pipelock-standard bundle loads: its patterns replace the
-//     compiled standard-tier defaults (non-core patterns from Defaults()).
+//     compiled standard-tier patterns (the non-core ones).
 //   - If missing/invalid: compiled standard defaults remain as fallback.
 //   - include_defaults: false disables the entire standard tier regardless
 //     of source (only core scanner patterns remain active).
 //
-// Community and pro bundle patterns are always additive.
+// The standard response patterns and official bundles' wording rules are used
+// only when the config asks for the built-in wording rules. Bundles from other
+// publishers are always additive.
 func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 	rulesDir := ResolveRulesDir(cfg.Rules.RulesDir)
 	result := LoadBundles(rulesDir, LoadOptions{
@@ -160,6 +162,18 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 		AllowUnversionedLoad: cfg.Rules.AllowUnversionedBundleLoad,
 		TierKeyMapping:       buildTierKeyMapping(cfg.Rules.TrustedKeys),
 	})
+
+	builtInLanguage := cfg.BuiltInLanguageRulesRequested()
+	if !builtInLanguage {
+		result.dropOfficialLanguageRules()
+		// enabled: false already prints that wording detection is off.
+		if n := result.InactiveLanguageRules; n > 0 && cfg.OperatorLanguageMode() != config.ActionAllow {
+			result.Warnings = append(result.Warnings, fmt.Sprintf("%d prompt-injection wording rule(s) from installed pipelock-* bundles don't run, because the config doesn't ask for the built-in wording rules. Other rules in those bundles aren't affected. prompt_injection_detection.enabled: true turns on both.", n))
+		}
+		// A resolved config keeps its patterns when a bundle fails to load
+		// below. That must not keep official wording rules it no longer asks for.
+		cfg.ResponseScanning.Patterns = slices.DeleteFunc(slices.Clone(cfg.ResponseScanning.Patterns), func(p config.ResponseScanPattern) bool { return IsOfficialBundle(p.Bundle) })
+	}
 
 	// Fail closed on a bundle LOAD failure. A bundle that failed to load
 	// (signature, lockfile, min-version, or filesystem error) is NOT in the
@@ -238,7 +252,7 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 
 	// Response subsystem.
 	cfg.ResponseScanning.Patterns = removeBundleResponse(cfg.ResponseScanning.Patterns)
-	if responseDefaultsDisabled {
+	if responseDefaultsDisabled || !builtInLanguage {
 		result.StandardResponse = StandardSourceNone
 	} else if standardResponseLoaded {
 		cfg.ResponseScanning.Patterns = removeStandardTierResponse(cfg.ResponseScanning.Patterns)
@@ -256,18 +270,28 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 	return result
 }
 
+// IsOfficialBundle reports whether a loaded bundle is one of Pipelock's own.
+// The loader refuses the reserved prefix to any other signer.
+func IsOfficialBundle(name string) bool { return strings.HasPrefix(name, reservedBundlePrefix) }
+
+// dropOfficialLanguageRules leaves out the wording rules of official bundles.
+// They are the same kind of rule as the ones compiled in, so they follow the
+// same choice. A bundle from any other publisher is one the operator chose,
+// and its rules are the operator's. Official DLP rules always stay.
+func (r *LoadResult) dropOfficialLanguageRules() {
+	total := len(r.Injection) + len(r.ToolPoison)
+	r.Injection = slices.DeleteFunc(r.Injection, func(p config.ResponseScanPattern) bool { return IsOfficialBundle(p.Bundle) })
+	r.ToolPoison = slices.DeleteFunc(r.ToolPoison, func(p CompiledToolPoisonRule) bool { return IsOfficialBundle(p.Bundle) })
+	r.InactiveLanguageRules += total - len(r.Injection) - len(r.ToolPoison)
+}
+
 // removeBundlePatterns drops every bundle-sourced pattern (Bundle != "") so a
 // re-resolution can re-apply the current bundle load without doubling patterns.
 // One generic keeps the DLP and response idempotency semantics identical.
 func removeBundlePatterns[T any](patterns []T, bundleOf func(T) string) []T {
-	kept := make([]T, 0, len(patterns))
-	for _, p := range patterns {
-		if bundleOf(p) != "" {
-			continue
-		}
-		kept = append(kept, p)
-	}
-	return kept
+	// Clone keeps a nil list nil, so resolving a config with no patterns
+	// leaves it equal to a fresh load of the same file.
+	return slices.DeleteFunc(slices.Clone(patterns), func(p T) bool { return bundleOf(p) != "" })
 }
 
 // restoreCompiledStandardPatterns rebuilds the compiled standard-tier fallback
@@ -351,7 +375,7 @@ func restoreCompiledStandardDLP(patterns []config.DLPPattern) []config.DLPPatter
 }
 
 func restoreCompiledStandardResponse(patterns []config.ResponseScanPattern) []config.ResponseScanPattern {
-	return restoreCompiledStandardPatterns(patterns, config.Defaults().ResponseScanning.Patterns,
+	return restoreCompiledStandardPatterns(patterns, config.BuiltInLanguageRules(),
 		func(p config.ResponseScanPattern) string { return p.Name },
 		func(p config.ResponseScanPattern) bool { return p.Compiled },
 		compiledStandardResponseNames)

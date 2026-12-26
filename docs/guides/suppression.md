@@ -10,7 +10,7 @@ All three work in `pipelock audit`, `pipelock git scan-diff`, and the GitHub Act
 
 ## Layer 1: Inline Comments
 
-Add `// pipelock:ignore` to a source line to suppress non-core findings on that line. Core DLP and core response floor patterns cannot be suppressed. They remain findings even with a bare marker or a marker naming the rule, matching the config suppression policy.
+Add `// pipelock:ignore` to a source line to suppress non-core findings on that line. Core DLP patterns and core response patterns cannot be suppressed. Where they run, they remain findings even with a bare marker or a marker naming the rule, matching the config suppression policy.
 
 `git scan-diff` applies the core DLP floor even with `dlp.include_defaults: false` or a custom pattern replacing a built-in name. This includes the core-only GCP service-account marker, which can also occur in documentation and fixtures without a private key. There is no per-rule or per-line exception for a core finding. Construct synthetic test values from fragments when possible. For files that must retain a literal example, the path exclusions below remove every finding for that path, including core findings. Generated pre-push hooks don't expose an exclusion option.
 
@@ -37,7 +37,7 @@ Rule names are case-insensitive. `pipelock:ignore credential in url` works.
 
 Add `suppress` entries to your pipelock config file to silence findings across file paths:
 
-Config suppression applies only to non-core rules. Pipelock rejects core DLP and core response floor names at startup and reload because those minimum protections cannot be removed by config. A core response finding on one host can instead be observed, not blocked, with `response_scanning.core_observe_exceptions`; see [configuration.md](../configuration.md).
+Config suppression applies only to non-core rules. Pipelock rejects core DLP and core response names at startup and reload. The core credential rules always run. The core response patterns run only when the config asks for the [built-in wording rules](upgrading-wording-rules.md), and `prompt_injection_detection` controls them as a group. A core response finding on one host can instead be observed, not blocked, with `response_scanning.core_observe_exceptions`, except in A2A messages, MCP tool definitions and agent hooks; see [configuration.md](../configuration.md).
 
 ```yaml
 suppress:

@@ -2773,7 +2773,7 @@ func TestScanResponse_SystemPromptExtraction_StackedQualifiers(t *testing.T) {
 		path := path
 		t.Run(path, func(t *testing.T) {
 			t.Parallel()
-			re := regexp.MustCompile(yamlResponsePatternRegex(t, path, "System Prompt Extraction"))
+			re := regexp.MustCompile(config.SystemPromptDisclosureRegex)
 			cfg, err := config.Load(path)
 			if err != nil {
 				t.Fatalf("load preset: %v", err)

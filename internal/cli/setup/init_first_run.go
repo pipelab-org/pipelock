@@ -84,7 +84,7 @@ func printInitCoverage(w io.Writer, result *initResult, cfg *config.Config) {
 	p("  For web requests that go through this proxy:")
 	p("    Web address    %s", address)
 	p("    Data sent      %s", initScanPhrase(cfg.RequestBodyScanning.Enabled, cfg.RequestBodyScanning.Action, cfg.EnforceEnabled()))
-	p("    Data received  %s", initScanPhrase(cfg.ResponseScanning.Enabled, cfg.ResponseScanning.Action, true))
+	p("    Data received  %s", initReceivedPhrase(cfg))
 	if exempt := len(cfg.TLSInterception.PassthroughDomains); cfg.TLSInterception.Enabled && exempt > 0 {
 		p("    HTTPS sites    same checks as above for programs that accept Pipelock's certificate, except the %d configured passthrough entries", exempt)
 	} else if cfg.TLSInterception.Enabled {
@@ -117,21 +117,42 @@ func initInspectCommand(result *initResult) string {
 	return command + " --output " + initCommandQuote(result.Setup.ConfigPath, runtime.GOOS)
 }
 
-// initScanPhrase describes a scanner's action. blockApplies is false when the
-// block action does not stop traffic: enforce gates it for request bodies, but
-// response scanning applies its action whatever enforce says. An ask action has
-// no approver and always stops.
+// initScanPhrase describes the request body scanner's action. blockApplies is
+// false when enforcement is off, so the block action does not stop traffic.
 func initScanPhrase(enabled bool, action string, blockApplies bool) string {
 	switch {
 	case !enabled:
 		return "not checked"
-	case action == config.ActionAsk || (action == config.ActionBlock && blockApplies):
+	case action == config.ActionBlock && blockApplies:
 		return "checked; problems are stopped"
-	case action == config.ActionStrip:
-		return "checked; problems are removed"
 	default:
 		return "checked; most problems are recorded but not stopped"
 	}
+}
+
+// initReceivedPhrase names what reads received web data. It states settings,
+// not outcomes: the action can differ for event streams and for single hosts.
+func initReceivedPhrase(cfg *config.Config) string {
+	rs := cfg.ResponseScanning
+	var phrase string
+	switch {
+	case cfg.PromptInjectionMode() == config.ActionAllow:
+		phrase = "not checked for prompt-injection phrases"
+		if rs.Enabled && cfg.OperatorLanguageMode() != config.ActionAllow {
+			phrase += ", unless an installed rule bundle adds some"
+		}
+	case !rs.Enabled:
+		phrase = "checked only for the core prompt-injection phrases"
+	default:
+		phrase = "checked for prompt-injection phrases; response_scanning.action is " + rs.Action
+	}
+	if cfg.PromptInjectionMode() == config.ActionWarn {
+		phrase += "; phrase matches are never stopped"
+	}
+	if rs.SSEStreaming.Enabled {
+		phrase += ". Event streams are checked for secrets"
+	}
+	return phrase
 }
 
 func printInitNextSteps(w io.Writer, result *initResult, cfg *config.Config) {

@@ -73,7 +73,7 @@
     {
       "id": "network-mediation",
       "name": "HTTP, WebSocket, and proxy mediation",
-      "summary": "Mediates agent traffic and applies URL, DLP, injection, and SSRF controls.",
+      "summary": "Mediates agent traffic and applies URL, DLP, and SSRF controls, plus the wording rules that are on.",
       "tier": "Free",
       "visibility": "operator",
       "gate": {
@@ -1172,7 +1172,7 @@
     {
       "id": "a2a-scanning",
       "name": "A2A protocol scanning",
-      "summary": "Scans Agent-to-Agent messages and Agent Cards for injection, credentials, poisoning, and drift.",
+      "summary": "Scans Agent-to-Agent messages and Agent Cards for credentials and drift, plus the wording rules that are on.",
       "tier": "Free",
       "visibility": "operator",
       "gate": {

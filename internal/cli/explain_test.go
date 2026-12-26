@@ -504,7 +504,7 @@ func TestExplainCmd_SurfaceModes(t *testing.T) {
 		},
 		{
 			name:           "file injection block",
-			args:           []string{"--file", blockFile},
+			args:           []string{"--config", writeConfig(t, "prompt_injection_detection:\n  enabled: true\nresponse_scanning:\n  enabled: true\n  action: block\n"), "--file", blockFile},
 			wantSurface:    explainSurfaceFile,
 			wantScanner:    scanner.DecideInjectionLabel,
 			wantKnob:       "response_scanning",
@@ -981,6 +981,7 @@ func TestExplainSurface_EnvNoteAcrossModesAndVerdicts(t *testing.T) {
 		wantNote   bool
 	}{
 		{name: "defaults", wantNote: true},
+		{name: "opted in", yaml: "prompt_injection_detection:\n  enabled: true\n", wantNote: true},
 		{name: "omitted", yaml: "mode: balanced\n", wantNote: true},
 		{name: "null", yaml: "dlp:\n  scan_env: null\n", wantNote: true},
 		{name: "blank", yaml: "dlp:\n  scan_env:\n", wantNote: true},
@@ -1019,7 +1020,8 @@ response_scanning:
 				{name: "tool allow", args: []string{"--tool", "mcp__x__run", "--input", `{"cmd":"echo hello"}`}, allowed: true},
 				{name: "tool block", args: []string{"--tool", "bash", "--input", `{"cmd":"rm -rf /tmp/demo"}`}},
 				{name: "file allow", args: []string{"--file", fileAllowed}, allowed: true},
-				{name: "file block", args: []string{"--file", fileBlocked}},
+				// The built-in phrase blocks only when the config asks for it.
+				{name: "file block", args: []string{"--file", fileBlocked}, allowed: setting.name != "opted in"},
 			} {
 				t.Run(surface.name, func(t *testing.T) {
 					args := append(append([]string{}, prefix...), surface.args...)

@@ -268,6 +268,9 @@ func decisionInventoryPolicyHint(name string) string {
 		"  internal/config/dlp_keywords_test.go (TestDLPKeywordsLegacyPolicyHashGolden)"
 }
 
+// inventoryWordingOn is the defaults with the built-in wording rules asked for.
+const inventoryWordingOn = "defaults-wording-on"
+
 func TestDecisionInventory(t *testing.T) {
 	// Deliberately serial: golden generation and per-preset state are isolated.
 	t.Setenv(config.EnvKillSwitchAPIToken, "")
@@ -276,12 +279,16 @@ func TestDecisionInventory(t *testing.T) {
 	t.Cleanup(func() { responseScanNow = priorClock })
 	var rows []decisionInventoryRow
 	var policies []inventoryPolicyRow
-	names := append([]string{"defaults"}, presets.All...)
+	names := append([]string{"defaults", inventoryWordingOn}, presets.All...)
 	for _, name := range names {
 		t.Run(name, func(t *testing.T) {
 			h := &inventoryHarness{scanners: make(map[string]*scanner.Scanner)}
-			cfg := configtest.Defaults()
-			if name != "defaults" {
+			cfg := config.Defaults()
+			switch name {
+			case "defaults":
+			case inventoryWordingOn:
+				cfg = configtest.Defaults()
+			default:
 				data, ok := configs.Preset(name)
 				if !ok {
 					t.Fatalf("missing embedded preset %q", name)

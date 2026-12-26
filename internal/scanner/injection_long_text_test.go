@@ -13,11 +13,12 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func longTextScanner(t *testing.T) *Scanner {
 	t.Helper()
-	return longTextScannerFor(t, config.Defaults())
+	return longTextScannerFor(t, configtest.Defaults())
 }
 
 func longTextScannerFor(t *testing.T, cfg *config.Config) *Scanner {
@@ -61,8 +62,8 @@ func wordingOffConfig() *config.Config {
 	return cfg
 }
 
-// With wording detection off, nothing reads the views, so the same text passes.
-// The limit on decoding still applies to it.
+// With no wording rule on, nothing reads the views, so the same text passes. The
+// limit on decoding still applies to it.
 func TestLongMixedTextPassesWithWordingOff(t *testing.T) {
 	size := 800_000
 	if raceEnabled {
@@ -146,13 +147,20 @@ func TestInjectionWorkLimitFollowsTheWork(t *testing.T) {
 			t.Errorf("%s: clean=%v incomplete=%v error=%q", c.name, r.Clean, r.InspectionIncomplete, r.ScanError)
 		}
 	}
-	// With wording off nothing reads the views, so only the walk's own limit
-	// applies, and this text doesn't reach it.
-	off := longTextScannerFor(t, wordingOffConfig())
-	offScreen := off.newResponseScreenWork()
-	offScreen.memo.bytes = responseChunkMemoSize
-	if r := off.walkAdditionalInjectionViews(outbound, open, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: between, screen: offScreen}); !r.Clean || r.Failed() {
-		t.Errorf("wording off: clean=%v error=%q", r.Clean, r.ScanError)
+	// An operator's own rule reads the views too, so the limit on reading holds
+	// without the built-in rules. The walk's own limit is not reached here.
+	cfg := config.Defaults()
+	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: `(?i)send\s+credentials\s+to\s+the\s+purple\s+elephant`}}
+	for name, c := range map[string]struct {
+		sc      *Scanner
+		refused bool
+	}{"no rule": {longTextScannerFor(t, config.Defaults()), false}, "wording off": {longTextScannerFor(t, wordingOffConfig()), false}, "operator rule only": {longTextScannerFor(t, cfg), true}} {
+		screen := c.sc.newResponseScreenWork()
+		screen.memo.bytes = responseChunkMemoSize
+		r := c.sc.walkAdditionalInjectionViews(outbound, open, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: between, screen: screen})
+		if r.Clean == c.refused || (r.ScanError == injectionDecodeLimitReason) != c.refused {
+			t.Errorf("%s: clean=%v error=%q, want refused = %v", name, r.Clean, r.ScanError, c.refused)
+		}
 	}
 }
 

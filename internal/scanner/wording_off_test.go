@@ -12,13 +12,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
-// wordingOffScanner has wording detection turned off.
+// wordingOffScanner has no wording rule on, which is the default.
 func wordingOffScanner(t *testing.T) *Scanner {
 	t.Helper()
-	off := false
-	cfg := testConfig()
-	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
-	s := MustNew(cfg)
+	s := MustNew(testConfig())
 	t.Cleanup(s.Close)
 	return s
 }
@@ -86,12 +83,13 @@ func TestOutboundDecodeLimitDoesNotNeedWordingRules(t *testing.T) {
 		}
 		return text
 	}
-	off := false
+	on, off := true, false
 	for _, tt := range []struct {
 		name    string
 		wording *config.PromptInjectionDetection
 	}{
-		{"on", nil},
+		{"default", nil},
+		{"on", &config.PromptInjectionDetection{Enabled: &on}},
 		{"warn", &config.PromptInjectionDetection{Action: config.ActionWarn}},
 		{"off", &config.PromptInjectionDetection{Enabled: &off}},
 	} {
@@ -119,7 +117,7 @@ func TestOutboundDecodeLimitDoesNotNeedWordingRules(t *testing.T) {
 			// With no wording rule on, nothing reads received text for wording, so
 			// the result says off and no decode warning is logged.
 			wantStatus, wantWarning := AssessmentOff, false
-			if tt.name != "off" {
+			if tt.name == "on" || tt.name == "warn" {
 				wantStatus, wantWarning = AssessmentIncomplete, true
 			}
 			for label, scan := range map[string]func() ResponseScanResult{
