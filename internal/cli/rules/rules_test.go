@@ -3228,7 +3228,7 @@ func TestRulesStatus_DefaultConfig(t *testing.T) {
 // The core count is what the binary holds, so the output must say when the
 // response half doesn't run.
 func TestRulesStatus_SaysWhenBuiltInResponseRulesAreOff(t *testing.T) {
-	const off = "The built-in response rules are off."
+	const off = "The built-in response rules are off"
 	for section, want := range map[string]bool{
 		"": true,
 		"prompt_injection_detection:\n  enabled: false\n": true,
@@ -3237,6 +3237,10 @@ func TestRulesStatus_SaysWhenBuiltInResponseRulesAreOff(t *testing.T) {
 	} {
 		if out := runStatusCmd(t, section).stdout; strings.Contains(out, off) != want {
 			t.Errorf("%q: says off = %v, want %v\n%s", section, !want, want, out)
+		}
+		var status statusReport
+		if err := json.Unmarshal([]byte(runStatusCmd(t, section, "--json").stdout), &status); err != nil || status.BuiltInWordingActive == want {
+			t.Errorf("%q: JSON says active = %v, err %v", section, status.BuiltInWordingActive, err)
 		}
 	}
 }

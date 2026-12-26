@@ -230,6 +230,7 @@ Uses the same config resolution as runtime for accurate reporting.`,
 					DLP:      scanner.CoreDLPCount(),
 					Response: scanner.CoreResponseCount(),
 				},
+				BuiltInWordingActive:   cfg.BuiltInLanguageMode() != config.ActionAllow,
 				StandardDLPSource:      string(result.StandardDLP),
 				StandardResponseSource: string(result.StandardResponse),
 			}
@@ -308,8 +309,8 @@ Uses the same config resolution as runtime for accurate reporting.`,
 
 			_, _ = fmt.Fprintf(out, "Core:     %d DLP + %d response (compiled, immutable)\n",
 				status.Core.DLP, status.Core.Response)
-			if cfg.BuiltInLanguageMode() == config.ActionAllow {
-				_, _ = fmt.Fprintln(out, "          The built-in response rules are off. prompt_injection_detection.enabled: true turns them on.")
+			if !status.BuiltInWordingActive {
+				_, _ = fmt.Fprintln(out, "          The built-in response rules are off, including those in pipelock-* bundles. prompt_injection_detection.enabled: true turns them on.")
 			}
 			if d := status.StandardDLP; d != nil {
 				_, _ = fmt.Fprintf(out, "Std DLP:  %d patterns (%s", d.Count, d.Source)
@@ -359,9 +360,12 @@ Uses the same config resolution as runtime for accurate reporting.`,
 }
 
 type statusReport struct {
-	Healthy                bool           `json:"healthy"`
-	Degraded               bool           `json:"degraded"`
-	Core                   tierStatus     `json:"core"`
+	Healthy  bool       `json:"healthy"`
+	Degraded bool       `json:"degraded"`
+	Core     tierStatus `json:"core"`
+	// BuiltInWordingActive covers the core and standard response rules and
+	// the wording rules in official bundles. The counts are what is installed.
+	BuiltInWordingActive   bool           `json:"built_in_wording_active"`
 	StandardDLP            *tierDetail    `json:"standard_dlp"`
 	StandardResponse       *tierDetail    `json:"standard_response"`
 	StandardDLPSource      string         `json:"standard_dlp_source"`
