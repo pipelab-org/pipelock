@@ -117,12 +117,7 @@ func TestStreamWriterRefusesCutoverOnEpochAnomalies(t *testing.T) {
 
 		opts := writerTestOptions(root)
 		opts.SigningKey = priv
-		if _, err := OpenStreamWriter(context.Background(), opts); err == nil || !strings.Contains(err.Error(), "LEGACY_INVALID") {
-			t.Fatalf("OpenStreamWriter on tampered epoch = %v, want LEGACY_INVALID", err)
-		}
-		if _, err := os.Lstat(filepath.Join(root, recorder.EpochsDirName, ".v3-switched")); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("v3 marker must not exist after refused cutover: %v", err)
-		}
+		requireEpochCutoverRefusal(t, opts, "LEGACY_INVALID")
 	})
 
 	t.Run("duplicate session across root and epoch rejected during discovery", func(t *testing.T) {
@@ -145,9 +140,9 @@ func TestStreamWriterRefusesCutoverOnEpochAnomalies(t *testing.T) {
 			t.Fatal(err)
 		}
 
-		if _, _, _, _, err := discover([]string{root}, Options{Directory: true}, ""); err == nil || !strings.Contains(err.Error(), "duplicate session") {
-			t.Fatalf("discover duplicate session err = %v, want duplicate session error", err)
-		}
+		opts := writerTestOptions(root)
+		opts.SigningKey = priv
+		requireEpochCutoverRefusal(t, opts, "duplicate session")
 	})
 
 	t.Run("non-regular legacy candidate in epoch rejected during discovery", func(t *testing.T) {
@@ -156,8 +151,15 @@ func TestStreamWriterRefusesCutoverOnEpochAnomalies(t *testing.T) {
 		if err := os.MkdirAll(filepath.Join(ep1, "evidence-proxy-0.jsonl"), 0o750); err != nil {
 			t.Fatal(err)
 		}
-		if _, _, _, _, err := discover([]string{root}, Options{Directory: true}, ""); err == nil || !strings.Contains(err.Error(), "not a regular file") {
-			t.Fatalf("discover non-regular epoch entry err = %v, want not a regular file error", err)
-		}
+		opts := writerTestOptions(root)
+		requireEpochCutoverRefusal(t, opts, "not a regular file")
 	})
+}
+
+func requireEpochCutoverRefusal(t *testing.T, opts StreamWriterOptions, diagnostic string) {
+	t.Helper()
+	requireCutoverRefusal(t, opts, localWriterStorage(), nil, diagnostic)
+	if _, err := os.Lstat(filepath.Join(opts.Dir, recorder.EpochsDirName, ".v3-switched")); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("v3 marker must not exist after refused cutover: %v", err)
+	}
 }

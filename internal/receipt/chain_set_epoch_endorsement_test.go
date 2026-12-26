@@ -10,6 +10,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -188,6 +189,7 @@ func TestContinuityBasesDirsAndDuplicateEpochDetection(t *testing.T) {
 	}
 
 	sessRoot := emitRun(root, "proxy")
+	_ = emitRun(root, "audit")
 	_ = emitRun(ep1, "proxy")
 	_ = emitRun(ep1, "mcp")
 
@@ -196,8 +198,8 @@ func TestContinuityBasesDirsAndDuplicateEpochDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("ContinuityBasesDirs: %v", err)
 	}
-	if len(bases) != 2 || bases[0] != "mcp" || bases[1] != "proxy" {
-		t.Fatalf("ContinuityBasesDirs = %v, want [mcp proxy]", bases)
+	if !slices.Equal(bases, []string{"audit", "mcp", "proxy"}) {
+		t.Fatalf("ContinuityBasesDirs = %v, want [audit mcp proxy]", bases)
 	}
 
 	// Duplicate chain-link file across epochs produces a FindingInvalidLink finding.
@@ -216,9 +218,7 @@ func TestContinuityBasesDirsAndDuplicateEpochDetection(t *testing.T) {
 	if err != nil {
 		t.Fatalf("VerifyBaseDirs duplicate link: %v", err)
 	}
-	if dupLinkReport.Healthy() {
-		t.Fatalf("expected unhealthy report on duplicate link file across epochs, got %+v", dupLinkReport)
-	}
+	requireFinding(t, dupLinkReport, FindingInvalidLink, sessRoot, "duplicate link file "+linkName)
 	if err := os.Remove(dupLinkPath); err != nil {
 		t.Fatal(err)
 	}
