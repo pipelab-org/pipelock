@@ -390,6 +390,11 @@ batches. It cannot prove a complete group or account for earlier records.
 The `drop` outcome of `pipelock_conductor_audit_deliveries_total` counts
 failed exports, including those with no action receipts. The next queued
 batch carries a count of dropped action receipts across the follower.
+That count covers losses before a batch enters the queue. If a receiver
+refuses a queued batch or its retries run out, the metric records the drop
+and the batch moves to the dead-letter directory. Later batches don't
+include it in their count.
+
 When a storage sync fails or a reload retires a damaged run, the recorder
 tells the producer which session lost its open span. The next batch that
 follows that notice includes the buffered actions the producer saw in
