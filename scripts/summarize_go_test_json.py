@@ -52,7 +52,9 @@ class PackageResult(_ActionResult):
 
 @dataclass
 class TestResult(_ActionResult):
-    pass
+    max_elapsed: float = 0.0
+    has_completed: bool = False
+    paused: bool = False
 
 
 def parse_events(
@@ -95,6 +97,10 @@ def parse_events(
 
         if action == "run" and test_result is not None:
             test_result.action = action
+            test_result.paused = False
+            continue
+        if action in {"pause", "cont"} and test_result is not None:
+            test_result.paused = action == "pause"
             continue
 
         if action in {"pass", "fail", "skip"}:
@@ -102,6 +108,9 @@ def parse_events(
             if test_result is not None:
                 test_result.action = action
                 test_result.elapsed = elapsed
+                test_result.paused = False
+                test_result.has_completed = True
+                test_result.max_elapsed = max(test_result.max_elapsed, elapsed)
                 continue
 
             result.action = action
@@ -318,10 +327,11 @@ def tests_over_ceiling(
     over = []
     for package, result in results.items():
         for test, test_result in result.tests.items():
-            if "/" in test or test_result.action not in {"pass", "fail", "skip"}:
+            if "/" in test or not test_result.has_completed:
                 continue
-            if test_result.elapsed > limit:
-                over.append((package, test, test_result.elapsed))
+            worst = max(test_result.elapsed, test_result.max_elapsed)
+            if worst > limit:
+                over.append((package, test, worst))
     over.sort(key=lambda item: item[2], reverse=True)
     return over
 

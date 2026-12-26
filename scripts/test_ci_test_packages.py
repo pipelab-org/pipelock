@@ -8,10 +8,11 @@ from __future__ import annotations
 import ast
 import hashlib
 import io
+import json
 import re
 import tempfile
 import unittest
-from contextlib import redirect_stderr, redirect_stdout
+from contextlib import nullcontext, redirect_stderr, redirect_stdout
 from fnmatch import fnmatchcase
 from pathlib import Path
 from unittest.mock import patch
@@ -163,6 +164,95 @@ def _defines_unittest_testcase(path: Path) -> bool:
             if isinstance(base, ast.Name) and base.id in testcase_names:
                 return True
     return False
+
+
+class ChangedRaceDeadlineTests(unittest.TestCase):
+    def test_paused_tests_only_reported_when_all_paused(self):
+        for all_paused in (True, False):
+            with self.subTest(all_paused=all_paused), redirect_stdout(io.StringIO()) as out:
+                events = [("TestWaiting", "run"), ("TestWaiting", "pause"), ("TestOther", "run")]
+                if all_paused:
+                    events.append(("TestOther", "pause"))
+                status = ci_test_packages._check_race_test_ceilings(
+                    [json.dumps(dict(Package="p", Test=name, Action=action)) for name, action in events],
+                    max_test_seconds=300, warn_test_seconds=180, interrupted_elapsed=310,
+                )
+                self.assertEqual(status, 3)
+                self.assertIn("TestOther", out.getvalue())
+                self.assertEqual("TestWaiting" in out.getvalue(), all_paused)
+                self.assertIn("individual test duration was not recorded", out.getvalue())
+
+    def test_reserve_reclamation(self):
+        for case in ("retry", "exhausted", "paired", "killed", "over", "failure"):
+            with self.subTest(case=case), tempfile.TemporaryDirectory() as directory:
+                self._check_reserve(case, Path(directory))
+
+    def _check_reserve(self, case, root):
+        ci = ci_test_packages
+        pkg = "example.test/internal/proxy"
+        direct = [dict(package="./internal/proxy", file="a_test.go", name="TestEdited", new=False)]
+        impacted = [dict(package="./internal/proxy", file="b_test.go", name="TestImpact", reason="impl_impact")]
+        now = 0
+        calls = []
+        deadline = ci.IMPACTED_RESERVE_SECONDS + (350 if case in ("killed", "over", "failure") else 10)
+        summary = root / "summary.md"
+        output = root / "changed.json"
+
+        def run(command, stream, cwd, remaining):
+            nonlocal now
+            name = "TestImpact" if any("TestImpact" in arg for arg in command) else "TestEdited"
+            calls.append((name, cwd))
+            def emit(action, **extra):
+                stream.write(json.dumps(dict(Package=pkg, Action=action, **extra)) + "\n")
+            emit("run", Test=name)
+            if name == "TestEdited" and len(calls) == 1:
+                if case == "failure":
+                    emit("fail", Test=name)
+                now += remaining
+                raise ci.MeasurementDeadline("reserved", elapsed=310 if case == "over" else 100)
+            elapsed = 320 if case == "retry" and name == "TestEdited" else 5
+            now += remaining if case == "exhausted" else elapsed
+            emit("pass", Test=name, Elapsed=elapsed)
+            emit("pass", Elapsed=elapsed)
+            return 0
+
+        discovery = [ValueError("timeout: package discovery"), [pkg]] if case == "paired" else [[pkg]]
+        with (
+            patch.object(ci, "measurement_base", return_value=nullcontext(Path("base"))),
+            patch.object(ci, "runnable_changed_tests", side_effect=[{pkg: ["TestEdited"]}, {pkg: ["TestImpact"]}]),
+            patch.object(ci, "prediction_plan", return_value={"trees": {}, "packages": {}}),
+            patch.object(ci, "list_packages", side_effect=discovery) as listing,
+            patch.object(ci, "run_measurement", side_effect=run),
+            patch.object(ci, "base_pair_needed", return_value=case in ("paired", "killed")),
+            patch.object(ci, "check_budget", return_value=0) as budget,
+            redirect_stdout(io.StringIO()) as out,
+        ):
+            def measure():
+                return ci.measure_changed_tests(direct, "", output, "base", deadline_seconds=deadline,
+                                                clock=lambda: now, impacted=impacted, summary_path=summary,
+                                                max_test_seconds=300)
+            if case == "failure":
+                with self.assertRaisesRegex(ValueError, "changed-test race run failed"):
+                    measure()
+                self.assertEqual(len(calls), 1)
+                return
+            status = measure()
+        self.assertEqual(status, 3 if case in ("retry", "over") else 0)
+        self.assertEqual(summary.read_text().count("| Direct changed tests |"), 1)
+        if case in ("exhausted", "over"):
+            self.assertIn("Changed test not re-measured", out.getvalue())
+            self.assertEqual(calls[-1], ("TestImpact", ci.ROOT))
+            return
+        self.assertNotIn("not re-measured", out.getvalue())
+        self.assertIn("TestEdited", output.read_text())
+        self.assertEqual(budget.call_args.args[2]["trees"]["proxy"]["TestEdited"], 320 if case == "retry" else 5)
+        if case == "paired":
+            self.assertGreater(listing.call_args_list[1].kwargs["timeout"], 500)
+        if case in ("paired", "killed"):
+            self.assertEqual(calls[-1], ("TestEdited", Path("base")))
+            self.assertEqual(budget.call_args.args[3]["trees"]["proxy"]["TestEdited"], 5)
+            calls.pop()
+        self.assertEqual(calls[-2:], [("TestImpact", ci.ROOT), ("TestEdited", ci.ROOT)])
 
 
 class TestPackageSharding(unittest.TestCase):

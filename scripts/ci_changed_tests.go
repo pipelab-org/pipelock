@@ -103,10 +103,10 @@ type declRecord struct {
 type dirSnapshot struct {
 	tests        map[string]test       // key: file/pkg/name
 	decls        map[string]declRecord // key: isTest|pkg|kind|declKey
-	initSrcs     map[string][]string   // key: isTest|pkg -> formatted init bodies and blank imports
+	initSrcs     map[string][]string   // key: isTest|pkg -> file-tagged init bodies and blank imports
 	implImports  []string              // sorted file-scoped formatted import specs in built non-test .go files
 	implVarInits []string              // declaration-ordered file-scoped non-test var specs with initializers
-	testMain     map[string]string     // key: pkg -> formatted TestMain body
+	testMain     map[string]string     // key: pkg -> file-tagged TestMain body
 	implDecls    []declRecord          // all top-level decls in built non-test .go files
 	testDecls    []declRecord          // all non-Test* decls in built *_test.go files
 	allTests     []test                // all built Test* funcs in this dir
@@ -323,11 +323,11 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				}
 				if d.Recv == nil && d.Name.Name == "init" {
 					initKey := sideTag + "|" + pkgName
-					snap.initSrcs[initKey] = append(snap.initSrcs[initKey], formatted)
+					snap.initSrcs[initKey] = append(snap.initSrcs[initKey], file+"|"+formatted)
 					continue
 				}
 				if isTestFile && d.Recv == nil && d.Name.Name == "TestMain" {
-					snap.testMain[pkgName] = formatted
+					snap.testMain[pkgName] = file + "|" + formatted
 					continue
 				}
 				recv := recvTypeName(d)
@@ -372,7 +372,7 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 						// when no declaration in this package changes.
 						if imp.Name != nil && imp.Name.Name == "_" {
 							key := sideTag + "|" + pkgName
-							snap.initSrcs[key] = append(snap.initSrcs[key], formatted)
+							snap.initSrcs[key] = append(snap.initSrcs[key], file+"|"+formatted)
 						}
 					}
 					continue

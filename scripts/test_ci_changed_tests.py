@@ -1480,6 +1480,52 @@ class ImpactedTestsTest(unittest.TestCase):
                 [("TestUsesMid", "helper_impact")],
             )
 
+    def test_moving_initialization_between_file_local_aliases(self):
+        for suffix, body, reason in (
+            (".go", "func init() { local.Setup() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { local.Setup(); m.Run() }", "testmain_impact"),
+            (".go", 'import _ "example.test/fixture/internal/side"', "init_impact"),
+        ):
+            with self.subTest(body=body), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/lib/lib.go": "package lib\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    "internal/mcp/consumer_test.go": (
+                        'package mcp\nimport "testing"\nimport _ "example.test/fixture/internal/lib"\n'
+                        'func TestSlowConsumer(t *testing.T) {}\n'
+                    ),
+                    "internal/side/side.go": "package side\n",
+                }
+                paths = []
+                for name in ("a", "b"):
+                    files[f"internal/{name}/lib.go"] = f"package {name}\nfunc Setup() {{}}\n"
+                    path = f"internal/lib/{name}{suffix}"
+                    paths.append(path)
+                    files[path] = f'package lib\nimport local "example.test/fixture/internal/{name}"\n'
+                    if suffix == "_test.go":
+                        files[path] += 'import "testing"\nvar _ *testing.M\n'
+                    files[path] += "var _ = local.Setup\n"
+                a, b = paths
+                def with_body(source):
+                    if body.startswith("import"):
+                        return source.replace("package lib\n", f"package lib\n{body}\n")
+                    return source + body + "\n"
+
+                git = self._init_repo(root, {**files, a: with_body(files[a])})
+                (root / a).write_text(files[a])
+                (root / b).write_text(with_body(files[b]))
+                git("add", ".")
+                git("commit", "-m", "move initialization")
+                durations = root / "durations.json"
+                durations.write_text(json.dumps({"trees": {"mcp": {"TestSlowConsumer": 220}}}))
+                selected = json.loads(self._select(root, "--durations-file", str(durations)).stdout)
+                expected = [("TestLocal", reason)]
+                if suffix == ".go":
+                    expected.append(("TestSlowConsumer", "near_ceiling_consumer"))
+                self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
+
     def test_testmain_and_init_changes_select_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
@@ -1848,7 +1894,7 @@ class ImpactedTestsTest(unittest.TestCase):
             if any("TestNew" in arg for arg in command):
                 # Direct head run consumes 170s, leaving IMPACTED_RESERVE_SECONDS + 30s
                 # (< IMPACTED_RESERVE_SECONDS + MEASURE_MIN_START_SECONDS), so paired base
-                # must be skipped while impacted still gets the full reserve.
+                # must wait until after impacted gets the full reserve.
                 for event in (
                     {"Action": "run", "Test": "TestNew"},
                     {"Action": "pass", "Test": "TestNew", "Elapsed": 10.0},
@@ -1888,7 +1934,7 @@ class ImpactedTestsTest(unittest.TestCase):
                     impacted=impacted, truncated=[], summary_path=summary_file,
                 )
             self.assertEqual(status, 0)
-            # Only direct head and impacted ran; base checkout was skipped to keep the reserve.
+            # A new tree test has no existing base test to measure.
             self.assertEqual(len(commands), 2)
             self.assertEqual(commands[0][1], planner.ROOT)
             self.assertIn("-run=^(?:TestNew)$", commands[0][0])
@@ -1931,9 +1977,10 @@ class ImpactedTestsTest(unittest.TestCase):
 
         def fake_run(command, stream, root, remaining):
             commands.append(list(command))
+            name = "TestImpacted" if any("TestImpacted" in arg for arg in command) else "TestEdited"
             for event in (
-                {"Action": "run", "Test": "TestImpacted"},
-                {"Action": "pass", "Test": "TestImpacted", "Elapsed": 1.0},
+                {"Action": "run", "Test": name},
+                {"Action": "pass", "Test": name, "Elapsed": 1.0},
                 {"Action": "pass", "Elapsed": 1.0},
             ):
                 stream.write(json.dumps({"Package": package, **event}) + "\n")
@@ -1956,7 +2003,7 @@ class ImpactedTestsTest(unittest.TestCase):
                  patch.object(planner, "check_budget", return_value=0), \
                  redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
                 # Remaining time equals IMPACTED_RESERVE_SECONDS + 10s, so edited-only
-                # direct head skips cleanly while impacted still runs with full reserve.
+                # direct head waits until impacted has run with the full reserve.
                 status = planner.measure_changed_tests(
                     direct, "", Path(directory) / "changed.json", "base-sha",
                     deadline_seconds=planner.IMPACTED_RESERVE_SECONDS + 10.0,
@@ -1964,10 +2011,11 @@ class ImpactedTestsTest(unittest.TestCase):
                     impacted=impacted, truncated=[], summary_path=summary_file,
                 )
             self.assertEqual(status, 0)
-            self.assertEqual(len(commands), 1)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("-run=^(?:TestEdited)$", commands[1])
             self.assertIn("-run=^(?:TestImpacted)$", commands[0])
             self.assertLessEqual(list_pkgs.call_args.kwargs["timeout"], 10.0)
-            self.assertIn("| Direct changed tests | 1 | 1 | partial (deadline) |", summary_file.read_text(encoding="utf-8"))
+            self.assertIn("| Direct changed tests | 1 | 1 | passed |", summary_file.read_text(encoding="utf-8"))
 
         # Base discovery timeout with impacted tests falls back to recorded weights
         # and still runs impacted tests cleanly.
@@ -1989,10 +2037,11 @@ class ImpactedTestsTest(unittest.TestCase):
                     impacted=impacted, truncated=[], summary_path=summary_file,
                 )
             self.assertEqual(status, 0)
-            self.assertEqual(len(commands), 1)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("-run=^(?:TestEdited)$", commands[1])
             self.assertIn("-run=^(?:TestImpacted)$", commands[0])
 
-        # Crossing the start floor between the outer check and measured_selection skips
+        # Crossing the start floor between the outer check and measured_selection defers
         # optional edited-only measurements rather than failing the job.
         commands.clear()
         ticks = iter([0.0, 0.0, 0.0, 5.0, 15.0, 15.0, 15.0, 15.0, 15.0])
@@ -2013,7 +2062,8 @@ class ImpactedTestsTest(unittest.TestCase):
                     impacted=impacted, truncated=[], summary_path=summary_file,
                 )
             self.assertEqual(status, 0)
-            self.assertEqual(len(commands), 1)
+            self.assertEqual(len(commands), 2)
+            self.assertIn("-run=^(?:TestEdited)$", commands[1])
             self.assertIn("-run=^(?:TestImpacted)$", commands[0])
 
         with patch.object(planner.sys, "argv", ["ci_test_packages.py", "--include-impacted"]), \
@@ -2538,7 +2588,7 @@ class ImpactedTestsTest(unittest.TestCase):
                     warn_test_seconds=180.0,
                 )
             self.assertEqual(status, 3)
-            self.assertIn("::error title=Unfinished test killed past time ceiling::", out.getvalue())
+            self.assertIn("::error title=Unfinished test killed after package deadline::", out.getvalue())
             self.assertIn("TestHung", out.getvalue())
 
         # Case 2: compilation-only deadline (>300s, no test started) preserves recorded-weight fallback.
@@ -2564,7 +2614,7 @@ class ImpactedTestsTest(unittest.TestCase):
                     warn_test_seconds=180.0,
                 )
             self.assertEqual(status, 0)
-            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+            self.assertNotIn("Unfinished test killed after package deadline", out.getvalue())
 
         # Case 3 (R8 F4): pre-launch work + 298s subprocess lifetime + forward JSON Time jump
         # stays <= 300s and preserves recorded-weight fallback.
@@ -2600,7 +2650,7 @@ class ImpactedTestsTest(unittest.TestCase):
                     warn_test_seconds=180.0,
                 )
             self.assertEqual(status, 0)
-            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+            self.assertNotIn("Unfinished test killed after package deadline", out.getvalue())
 
         # Case 4 (R8 F3): an earlier direct head package completing over 300s emits its ceiling
         # error immediately even when a later direct head package fails.
@@ -2677,9 +2727,9 @@ class ImpactedTestsTest(unittest.TestCase):
                     warn_test_seconds=180.0,
                 )
             self.assertEqual(status, 0)
-            self.assertIn("::warning title=Unfinished test killed past early warning::", out.getvalue())
+            self.assertIn("::warning title=Unfinished test killed after package early warning::", out.getvalue())
             self.assertIn("TestHung", out.getvalue())
-            self.assertNotIn("Unfinished test killed past time ceiling", out.getvalue())
+            self.assertNotIn("Unfinished test killed after package deadline", out.getvalue())
 
         # Case 6 (R9 F2): run_measurement captures elapsed at SIGKILL before process.wait() reap latency.
         clock_ticks = iter([100.0, 398.0, 402.0])
@@ -2835,7 +2885,7 @@ class ImpactedTestsTest(unittest.TestCase):
                         max_test_seconds=300.0,
                         warn_test_seconds=180.0,
                     )
-            self.assertIn("::error title=Unfinished test killed past time ceiling::", out.getvalue())
+            self.assertIn("::error title=Unfinished test killed after package deadline::", out.getvalue())
             self.assertIn("TestNewSlow", out.getvalue())
 
     def test_impacted_failure_deadline_and_skip_paths_enforce_duration_checks(self):
