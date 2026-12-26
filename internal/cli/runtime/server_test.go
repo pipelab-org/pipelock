@@ -2327,6 +2327,38 @@ func TestServer_Reload_CleanBundleResolutionStillApplies(t *testing.T) {
 	requireBundlePatternSelected(t, live.DLP.Patterns, live.ResponseScanning.Patterns)
 }
 
+// Turning phrase rules off leaves the bundle installed, so the report must not
+// say it was removed.
+func TestServer_Reload_PhraseRulesOffIsNotReportedAsBundleRemoval(t *testing.T) {
+	xdgDataHome := t.TempDir()
+	t.Setenv("XDG_DATA_HOME", xdgDataHome)
+	installServerTestStandardBundle(t, xdgDataHome, true)
+
+	s, buf := newTestServer(t, func(o *ServerOpts) {
+		wordingServerOpts(t)(o)
+		o.Mode = config.ModeStrict
+		o.ModeChanged = true
+	})
+	buf.reset()
+	reloaded := config.Defaults()
+	reloaded.Mode = config.ModeStrict
+	if err := s.Reload(reloaded); err == nil {
+		t.Fatal("strict reload that turns phrase rules off should reject")
+	}
+	for _, want := range []string{
+		"rule bundle " + rules.StandardBundleName + " lost ",
+		"live patterns no longer active: response=",
+		"prompt_injection_detection changed in this reload",
+	} {
+		if !buf.contains(want) {
+			t.Errorf("stderr doesn't contain %q:\n%s", want, buf.String())
+		}
+	}
+	if buf.contains("removed") {
+		t.Errorf("stderr says something was removed:\n%s", buf.String())
+	}
+}
+
 func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *testing.T) {
 	xdgDataHome := t.TempDir()
 	t.Setenv("XDG_DATA_HOME", xdgDataHome)
@@ -2367,8 +2399,11 @@ func TestServer_Reload_StrictCleanBundleRemovalRejectsAndKeepsRunningConfig(t *t
 		t.Fatal("rejected clean bundle removal activated unrelated config edit")
 	}
 	requireBundlePatternSelected(t, s.proxy.CurrentConfig().DLP.Patterns, s.proxy.CurrentConfig().ResponseScanning.Patterns)
-	if !buf.contains("cleanly removed") || !buf.contains(rules.StandardBundleName) {
+	if !buf.contains("live patterns no longer active") || !buf.contains(rules.StandardBundleName) {
 		t.Fatalf("stderr missing clean removal warning:\n%s", buf.String())
+	}
+	if buf.contains("prompt_injection_detection changed") {
+		t.Fatalf("a removed bundle was blamed on the phrase setting:\n%s", buf.String())
 	}
 }
 
@@ -2451,7 +2486,7 @@ func TestServer_Reload_BalancedCleanBundleRemovalAllowsAndEmitsAudit(t *testing.
 	if got, ok := event.Fields["dropped_patterns"].(float64); !ok || got != 2 {
 		t.Fatalf("dropped_patterns = %v (%T), want 2", event.Fields["dropped_patterns"], event.Fields["dropped_patterns"])
 	}
-	if !buf.contains("cleanly removed 2 live pattern") {
+	if !buf.contains("lost 2 live pattern") {
 		t.Fatalf("stderr missing clean removal count:\n%s", buf.String())
 	}
 }
@@ -2677,7 +2712,7 @@ func TestServer_Reload_StrictRejectsCleanToolPoisonDropWithUnrelatedBundleError(
 	if got := s.currentMCPToolExtraPoison(); len(got) != 1 || got[0].Name != oldPoison[0].Name {
 		t.Fatalf("tool-poison patterns after rejection = %+v, want preserved bundle pattern", got)
 	}
-	if !buf.contains("needs-future-engine") || !buf.contains("cleanly removed") {
+	if !buf.contains("needs-future-engine") || !buf.contains("live patterns no longer active") {
 		t.Fatalf("stderr missing unrelated bundle error and clean removal warning:\n%s", buf.String())
 	}
 }

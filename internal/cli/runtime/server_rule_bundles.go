@@ -147,7 +147,17 @@ func (d bundleCoverageDrop) Reason() string {
 	if d.ToolPoison > 0 {
 		parts = append(parts, fmt.Sprintf("tool_poison=%d", d.ToolPoison))
 	}
-	return "clean bundle removal dropped live patterns: " + strings.Join(parts, ", ")
+	return "live patterns no longer active: " + strings.Join(parts, ", ")
+}
+
+// wordingDropNote names the phrase setting as a cause a reload can have besides
+// removing the bundle: the bundle can stay installed while its phrase rules stop.
+func wordingDropNote(oldCfg, newCfg *config.Config, d bundleCoverageDrop) string {
+	if d.Response+d.ToolPoison == 0 ||
+		(oldCfg.BuiltInLanguageMode() == newCfg.BuiltInLanguageMode() && oldCfg.OperatorLanguageMode() == newCfg.OperatorLanguageMode()) {
+		return ""
+	}
+	return "; prompt_injection_detection changed in this reload, which can turn a bundle's phrase rules off while it stays installed"
 }
 
 func cleanBundleCoverageDrops(oldCfg, newCfg *config.Config, oldToolPoison []*tools.ExtraPoisonPattern, newToolPoison []rules.CompiledToolPoisonRule) []bundleCoverageDrop {

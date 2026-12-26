@@ -666,12 +666,13 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 					outcome = ruleBundleOutcomeRejected
 					severity = config.SeverityCritical
 				}
-				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: rule bundle %s cleanly removed %d live pattern(s) (%s)\n",
-					drop.Name, drop.Total(), drop.Reason())
+				reason := drop.Reason() + wordingDropNote(oldCfg, newCfg, drop)
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: rule bundle %s lost %d live pattern(s) (%s)\n",
+					drop.Name, drop.Total(), reason)
 				s.logger.LogRuleBundleDegraded(audit.RuleBundleDegradedEvent{
 					Bundle:          drop.Name,
 					FailureClass:    "coverage_drop",
-					Reason:          drop.Reason(),
+					Reason:          reason,
 					Phase:           ruleBundlePhaseReload,
 					Outcome:         outcome,
 					Severity:        severity,
