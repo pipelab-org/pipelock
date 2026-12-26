@@ -134,8 +134,17 @@ func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
 					t.Errorf("%s within the limit: %+v", label, got)
 				}
 			}
-			if got := s.ScanResponseBodyWithSuppress(t.Context(), []byte(deep), "", nil); got.Failed() {
-				t.Errorf("received text was refused: %+v", got)
+			// With no wording rule on, nothing reads received text for wording, so
+			// the result says off and no decode warning is logged.
+			wantStatus, wantWarning := AssessmentOff, false
+			if tt.name == "built-in" {
+				wantStatus, wantWarning = AssessmentIncomplete, true
+			}
+			warned := false
+			s.SetDLPWarnHook(func(_ context.Context, name, _ string) { warned = warned || name == PartialEncodedContentPattern })
+			got := s.ScanResponseBodyWithSuppress(t.Context(), []byte(deep), "", nil)
+			if got.Failed() || !got.Clean || got.Assessment.Status != wantStatus || warned != wantWarning {
+				t.Errorf("received text: %+v warned=%v, want delivered, %s, warned=%v", got, warned, wantStatus, wantWarning)
 			}
 		})
 	}

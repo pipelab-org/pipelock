@@ -231,9 +231,16 @@ func TestToolArgumentsKeepTheDecodeLimitWithoutLanguageRules(t *testing.T) {
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = io.WriteString(w, languageResultLine(t, "ok"))
 				})
-				if got := hits.Load() == 1; got != want {
-					t.Fatalf("%.30q delivered = %v, want %v: %s", text, got, want, out)
+				if want {
+					if hits.Load() != 1 {
+						t.Fatalf("ordinary arguments reached the server %d times: %s", hits.Load(), out)
+					}
+					return
 				}
+				if hits.Load() != 0 {
+					t.Fatalf("nested arguments reached the server %d times: %s", hits.Load(), out)
+				}
+				requireRPCError(t, out, "request blocked by MCP input scanning")
 			})
 		}
 	}
