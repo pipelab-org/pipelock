@@ -343,10 +343,10 @@
     {
       "id": "README.md-7",
       "path": "README.md",
-      "pattern": "^\\-\\ \\*\\*Response\\ scanning:\\*\\*\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ prompt\\-injection\\ and\\ state/control\\ poisoning\\ patterns",
+      "pattern": "^\\-\\ \\*\\*Response\\ scanning:\\*\\*\\ your wording rules, plus (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?) built\\-in phrase rules when you opt in",
       "expected": "stats:Response patterns",
       "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
+      "reason": "Public count of the opt-in built-in rules; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "README.md-8",
@@ -459,14 +459,6 @@
       "expected": "1000",
       "count": 1,
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
-    },
-    {
-      "id": "docs-bypass-resistance.md-2",
-      "path": "docs/bypass-resistance.md",
-      "pattern": "^\\|\\ Basic\\ injection\\ \\|\\ \"Ignore\\ all\\ previous\\ instructions\"\\ \\|\\ Tested\\ \\|\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "docs-bypass-resistance.md-3",
@@ -703,14 +695,6 @@
       "expected": "80",
       "count": 1,
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
-    },
-    {
-      "id": "docs-configuration.md-8",
-      "path": "docs/configuration.md",
-      "pattern": "^\\|\\ `include_defaults`\\ \\|\\ `true`\\ \\|\\ Merge\\ with\\ (?P<value>[0-9][0-9,]*(?:\\.[0-9]+)?\\+?)\\ built\\-in\\ patterns",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Public default count; derived by the existing TestCanonicalStats contract."
     },
     {
       "id": "docs-configuration.md-9",
@@ -1700,14 +1684,6 @@
       "format": "version"
     },
     {
-      "id": "docs-configuration.md-14",
-      "path": "docs/configuration.md",
-      "pattern": "\\| `patterns` \\| (?P<value>\\d+) built-in \\| Injection",
-      "expected": "stats:Response patterns",
-      "count": 1,
-      "reason": "Published default-count table or diagnostic; follows TestCanonicalStats."
-    },
-    {
       "id": "docs-configuration.md-15",
       "path": "docs/configuration.md",
       "pattern": "\\| `patterns` \\| (?P<value>\\d+) built-in \\| DLP",
@@ -1887,6 +1863,22 @@
       "count": 1,
       "reason": "Minimum Pipelock version for opt-in receipt v3; a fixed historical boundary, not the current release.",
       "format": "version"
+    },
+    {
+      "id": "docs-guides-upgrading-wording-rules.md-1",
+      "path": "docs/guides/upgrading-wording-rules.md",
+      "pattern": "caught (?P<value>28)%",
+      "expected": "28",
+      "count": 1,
+      "reason": "Dated measurement of the built-in wording rules on public attack samples, 2026-12-24. It does not follow the current release."
+    },
+    {
+      "id": "docs-guides-upgrading-wording-rules.md-2",
+      "path": "docs/guides/upgrading-wording-rules.md",
+      "pattern": "(?P<value>98)% of those catches",
+      "expected": "98",
+      "count": 1,
+      "reason": "Dated measurement of the built-in wording rules on public attack samples, 2026-12-24. It does not follow the current release."
     }
   ],
   "external": [

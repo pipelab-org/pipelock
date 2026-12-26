@@ -5,12 +5,17 @@ package assess
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/diag"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 )
 
@@ -913,7 +918,8 @@ func TestAuditRemediation(t *testing.T) {
 		{"Sandbox", "sandbox"},
 		{"DLP", "dlp"},
 		{"Response Scanning", "response_scanning"},
-		{audit.CategoryPhraseCheck, "prompt_injection_detection: {enabled: true}"},
+		// The whole sentence: a match isn't always blocked outside warn mode.
+		{audit.CategoryPhraseCheck, "Optional. Under `prompt_injection_detection`, `enabled: true` runs the built-in phrase check. `action: warn` there only logs matches; otherwise each check follows its own action, such as `response_scanning.action`."},
 		{"MCP Tool Scanning", "mcp_tool_scanning"},
 		{"MCP Tool Policy", "tool policy"},
 		{"MCP Input Scanning", "mcp_input_scanning"},
@@ -961,6 +967,70 @@ func TestScoreMCPProtection_RedactedParseErrorsAreNotClean(t *testing.T) {
 	}
 }
 
+// The built-in wording rules are optional, so leaving them off is reported
+// without lowering the score. Turning a match into a warning is a choice about
+// a control that is on, and still counts.
+func TestVerifyInstallOptionalWordingCheckDoesNotLowerTheScore(t *testing.T) {
+	warn := configtest.Defaults()
+	warn.PromptInjectionDetection.Action = config.ActionWarn
+	for _, tc := range []struct {
+		name       string
+		cfg        *config.Config
+		applicable int
+		severity   string
+	}{
+		{"default", config.Defaults(), 1, assessSevInfo},
+		{"warn only", warn, 2, assessSevHigh},
+		{"opted in", configtest.Defaults(), 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			evidence := filepath.Join(runDir, "evidence")
+			if err := os.MkdirAll(evidence, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := runPrimitiveVerifyInstall(tc.cfg, evidence, configLabelDefaults); err != nil {
+				t.Fatal(err)
+			}
+			sources, err := readEvidenceSources(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := sources.VerifyInstall
+			// The other checks depend on the machine running the test.
+			report.Checks = slices.DeleteFunc(report.Checks, func(c diag.VerifyReportCheck) bool {
+				return c.Name != "config_valid" && c.Name != "scanning_injection"
+			})
+			if len(report.Checks) != 2 {
+				t.Fatalf("checks = %+v", report.Checks)
+			}
+			score := scoreDeploymentVerification(report)
+			if score.Applicable != tc.applicable || strings.Contains(score.Detail, "optional check off") != (tc.name == "default") {
+				t.Errorf("applicable = %d, detail %q", score.Applicable, score.Detail)
+			}
+			if passes := tc.severity != assessSevHigh; (score.Score == 100) != passes {
+				t.Errorf("score = %d", score.Score)
+			}
+			if tc.name == "default" {
+				only := &diag.VerifyReport{Checks: slices.DeleteFunc(slices.Clone(report.Checks), func(c diag.VerifyReportCheck) bool { return c.Name == "config_valid" })}
+				if s := scoreDeploymentVerification(only); s.Score != 0 {
+					t.Errorf("a report with only the skipped check scored %d: %q", s.Score, s.Detail)
+				}
+			}
+			var got string
+			for _, f := range generateFindings(AssessSources{VerifyInstall: report}) {
+				got += f.Severity
+				if f.Severity == assessSevInfo && !strings.HasPrefix(f.Remediation, "Optional.") {
+					t.Errorf("remediation = %q", f.Remediation)
+				}
+			}
+			if got != tc.severity {
+				t.Errorf("finding severity = %q, want %q", got, tc.severity)
+			}
+		})
+	}
+}
+
 // verify-install now labels a control the config leaves off as inactive instead
 // of failed. The assessment must not read better for that relabel: the control
 // still scores as unverified and still produces a finding.
@@ -968,7 +1038,8 @@ func TestVerifyInstallInactiveStillScoredAndReported(t *testing.T) {
 	report := &diag.VerifyReport{
 		Checks: []diag.VerifyReportCheck{
 			{Name: "config_valid", Category: verifyCatScanning, Status: verifyStatusPass},
-			{Name: "browser_shield", Category: verifyCatScanning, Status: verifyStatusInactive, Detail: "off by config: browser_shield is disabled"},
+			// Only the injection check can be optional, whatever a row claims.
+			{Name: "browser_shield", Category: verifyCatScanning, Status: verifyStatusInactive, Detail: "off by config: browser_shield is disabled", Evidence: map[string]string{diag.VerifyEvidenceOptional: "true"}},
 			{Name: "no_direct_http", Category: verifyCatContainment, Status: verifyStatusNA},
 		},
 	}

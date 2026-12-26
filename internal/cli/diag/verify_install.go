@@ -92,6 +92,10 @@ type VerifyReportCheck struct {
 	Evidence map[string]string `json:"evidence,omitempty"`
 }
 
+// VerifyEvidenceOptional marks an inactive check whose control is optional, so
+// leaving it off is not a gap in the deployment.
+const VerifyEvidenceOptional = "optional"
+
 // VerifyReportSummary aggregates pass/fail counts and status labels.
 type VerifyReportSummary struct {
 	Total         int `json:"total"`
@@ -169,13 +173,13 @@ The current container and pod probes cannot affirm containment. When all
 direct connections fail, they report unknown and exit 2, even if network
 policy is correctly enforcing containment.
 
-Without --config, uses built-in defaults with all protections enabled. With
---config, verifies the provided config as-is. A core control the config turns
+Without --config, uses built-in defaults and turns on the controls it checks,
+except the built-in wording rules. With --config, verifies the provided config as-is. A core control the config turns
 off (forward proxy, MCP input scanning, response scanning, tool policy) is
 reported as a failure. These are reported as inactive: an opt-in control the
 config leaves off (WebSocket proxy, Browser Shield, file_sentry, MCP binary
 integrity, MCP tool provenance), and injection detection while the built-in
-wording rules are off or set to warn only. An inactive control is
+wording rules are off (the default) or set to warn only. An inactive control is
 not a failure, it is not verified, and the summary says so.
 
 Exit codes:
@@ -584,9 +588,11 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 	}
 	// The probe is a phrase the built-in rules know. Without them there is
 	// nothing for it to verify, and an operator's own rules match other text.
-	if env.Cfg.PromptInjectionMode() == config.ActionAllow {
-		return inactiveControl("built-in prompt-injection wording rules", "prompt_injection_detection.enabled: true, "+
+	if env.Cfg.BuiltInLanguageMode() == config.ActionAllow {
+		r := inactiveControl("built-in prompt-injection wording rules are optional", "prompt_injection_detection.enabled: true, "+
 			"with enforce on and neither prompt_injection_detection.action nor response_scanning.action set to warn,")
+		r.Evidence = map[string]string{VerifyEvidenceOptional: "true"}
+		return r
 	}
 	action := decide.Action{
 		Source: "verify",
@@ -689,7 +695,7 @@ func checkBrowserShield(env *VerifyEnv) VerifyResult {
 		return inactiveControl("browser_shield is disabled", "browser_shield.enabled: true")
 	}
 
-	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains).WithTrapMode(shield.TrapModeForWording(env.Cfg.PromptInjectionMode()))
+	e := shield.NewEngine(env.Cfg.BrowserShield.TrackingDomains).WithTrapMode(shield.TrapModeForWording(env.Cfg.BuiltInLanguageMode()))
 	// The extension probe sits in markup rather than inside a <script>. The
 	// shield no longer edits JavaScript, so a probe written in inline script is
 	// deliberately left alone; checking for it here would assert a capability

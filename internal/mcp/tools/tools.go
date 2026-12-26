@@ -291,14 +291,17 @@ func (pre toolPrescan) credentialRequestAttribution() credentialRequestAttributi
 	return attributeWithNorm(pre.text, pre.norm, pre.spans)
 }
 
-func prescanTool(cfg *ToolScanConfig, tool ToolDef, wording bool) toolPrescan {
+// prescanTool looks for the built-in phrases this tool is checked for under
+// wordingMode.
+func prescanTool(cfg *ToolScanConfig, tool ToolDef, wordingMode string) toolPrescan {
+	patterns := prescanPatterns(cfg, tool.Name, wordingMode)
 	text, spans := toolScanTextOrdered(tool, cfg.textOrder())
 	pre := toolPrescan{text: text, spans: spans}
 	if text != "" {
 		pre.norm = normalize.ForToolText(text)
-		pre.poison = checkToolPoisonWithWording(pre.norm, wording)
+		pre.poison = checkToolPoisonPatterns(pre.norm, patterns)
 		pre.spacedNorm = normalize.ForToolTextSpaced(text)
-		pre.spacedPoison = spacedOnlyToolPoison(pre.spacedNorm, pre.norm, pre.poison, wording)
+		pre.spacedPoison = spacedOnlyToolPoison(pre.spacedNorm, pre.norm, pre.poison, patterns)
 	}
 	return pre
 }
@@ -306,17 +309,17 @@ func prescanTool(cfg *ToolScanConfig, tool ToolDef, wording bool) toolPrescan {
 // checkSpacedToolPoison returns the tool-poison findings of the spaced view
 // of text that are not already in found, the findings of its stripped view.
 func checkSpacedToolPoison(text, norm string, found []string) []string {
-	return spacedOnlyToolPoison(normalize.ForToolTextSpaced(text), norm, found, true)
+	return spacedOnlyToolPoison(normalize.ForToolTextSpaced(text), norm, found, toolPoisonPatterns)
 }
 
 // spacedOnlyToolPoison returns the tool-poison findings of spaced, the spaced
 // view, that are not already in found, the findings of norm.
-func spacedOnlyToolPoison(spaced, norm string, found []string, wording bool) []string {
+func spacedOnlyToolPoison(spaced, norm string, found []string, patterns []*compiledToolPattern) []string {
 	if spaced == norm {
 		return nil
 	}
 	var extra []string
-	for _, name := range checkToolPoisonWithWording(spaced, wording) {
+	for _, name := range checkToolPoisonPatterns(spaced, patterns) {
 		if !slices.Contains(found, name) {
 			extra = append(extra, name)
 		}
@@ -2427,17 +2430,17 @@ func parseToolsPage(result json.RawMessage) (toolsListResult, error) {
 	return tl, nil
 }
 
+// credentialRequestPatterns are the patterns an acknowledgment is about.
+var credentialRequestPatterns = slices.DeleteFunc(slices.Clone(toolPoisonPatterns), func(p *compiledToolPattern) bool { return p.name != handoverRequestFinding })
+
 // checkToolPoison runs tool-specific poisoning patterns against normalized text.
 func checkToolPoison(text string) []string {
-	return checkToolPoisonWithWording(text, true)
+	return checkToolPoisonPatterns(text, toolPoisonPatterns)
 }
 
-func checkToolPoisonWithWording(text string, wording bool) []string {
-	if !wording {
-		return nil
-	}
+func checkToolPoisonPatterns(text string, patterns []*compiledToolPattern) []string {
 	var findings []string
-	for _, p := range toolPoisonPatterns {
+	for _, p := range patterns {
 		// FindStringIndex on the remaining suffix has FindAll's non-overlap
 		// semantics without allocating an index slice for every match.
 		for offset := 0; offset < len(text); {
@@ -2976,6 +2979,19 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 	return matches, observations, capacityExceeded, epochChanged
 }
 
+// prescanPatterns returns the built-in tool phrases to look for in one tool.
+func prescanPatterns(cfg *ToolScanConfig, toolName, wordingMode string) []*compiledToolPattern {
+	if wordingMode != config.ActionAllow {
+		return toolPoisonPatterns
+	}
+	// An acknowledgment is checked against its own phrase family even with the
+	// phrase rules off, so a stale entry still refuses.
+	if _, hasAck := findCredentialAck(cfg, toolName); hasAck {
+		return credentialRequestPatterns
+	}
+	return nil
+}
+
 // scanToolDefsAssessed is scanToolDefsContext plus the aggregate wording
 // assessment of every tool's description text.
 func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig, more bool) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment) {
@@ -2983,8 +2999,11 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	if cfg.HeaderContractsOnly {
 		return nil, nil, false, false, assessment
 	}
-	wordingMode := sc.PromptInjectionMode()
-	if wordingMode == config.ActionAllow {
+	// wordingMode governs the phrase and parameter-name rules compiled into this
+	// package, textMode the response rules run over the same text, and
+	// extraMode the tool rules of bundles the operator installed.
+	wordingMode, textMode, extraMode := sc.BuiltInLanguageMode(), sc.PromptInjectionMode(), sc.OperatorLanguageMode()
+	if textMode == config.ActionAllow {
 		assessment.Status = scanner.AssessmentOff
 	}
 	// An absent assessment is missing evidence, not an identity element:
@@ -3044,8 +3063,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	prescans := make([]toolPrescan, len(tools))
 	responseAckRefused := false
 	for i, tool := range tools {
-		_, hasAck := findCredentialAck(cfg, tool.Name)
-		prescans[i] = prescanTool(cfg, tool, wordingMode != config.ActionAllow || hasAck)
+		prescans[i] = prescanTool(cfg, tool, wordingMode)
 		if outcome, ok := credentialAckOutcome(cfg, tool, prescans[i], ackNow); ok {
 			ackOutcomes[i] = outcome
 			responseAckRefused = responseAckRefused || outcome != CredentialAckAcknowledged
@@ -3079,7 +3097,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			hasFinding = true
 		}
 		var descriptionAssessment scanner.InjectionAssessment
-		if text != "" && wordingMode != config.ActionAllow {
+		if text != "" && textMode != config.ActionAllow {
 			// This is the dedicated tool scanner, whose action is independent of
 			// response scanning. The response path itself never scans tool
 			// descriptions, preserving the tools/list false-positive carve-out.
@@ -3089,7 +3107,8 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 				hasFinding = true
 			}
 			descriptionAssessment = result.Assessment
-
+		}
+		if text != "" && wordingMode != config.ActionAllow {
 			// Tool-specific poisoning patterns on normalized text.
 			// Normalization prevents zero-width char and confusable bypasses.
 			poison := slices.Clone(pre.poison)
@@ -3139,7 +3158,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 		// The operator cap applies only to wording findings, before drift
 		// admission. Structural collisions and acknowledgment refusals retain
 		// their existing behavior, as does drift below.
-		if text != "" && wordingMode != config.ActionAllow {
+		if text != "" && textMode != config.ActionAllow {
 			if len(match.ToolPoison) > structuralPoisonCount || len(match.Injection) > 0 {
 				descriptionAssessment = scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding}
 			}
@@ -3203,13 +3222,14 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 			desc := extractToolRuleDescriptionText(tool)
 			normName := [2]string{normalize.ForToolText(name), normalize.ForToolTextSpaced(name)}
 			normDesc := [2]string{normalize.ForToolText(desc), normalize.ForToolTextSpaced(desc)}
+			readDescription, foundInDescription := false, false
 			for _, ep := range cfg.ExtraPoison {
 				if ep == nil || ep.Re == nil || ep.Name == "" {
 					continue
 				}
 				// Every bundle tool-poison rule is a phrase rule, whichever
 				// field it reads, so the wording switch governs all of them.
-				if wordingMode == config.ActionAllow {
+				if extraMode == config.ActionAllow {
 					continue
 				}
 				var target [2]string
@@ -3218,14 +3238,16 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					target = normName
 				case "", "description":
 					target = normDesc
+					readDescription = readDescription || strings.Trim(normDesc[0], ". ") != "" // fields are joined with ". "
 				default:
 					continue
 				}
 				if ep.Re.MatchString(target[0]) || ep.Re.MatchString(target[1]) {
 					if ep.ScanField != "name" {
+						foundInDescription = true
 						addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentFinding})
 					}
-					if wordingMode == config.ActionWarn {
+					if extraMode == config.ActionWarn {
 						sc.ReportInjectionWarnings(ctx, []string{ep.Name})
 						observations = append(observations, ToolScanMatch{ToolName: tool.Name, ToolPoison: []string{ep.Name}})
 						continue
@@ -3233,6 +3255,11 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					match.ToolPoison = append(match.ToolPoison, ep.Name)
 					hasFinding = true
 				}
+			}
+			// With no response rule on, a bundle's rule can be the only one that
+			// read this description.
+			if textMode == config.ActionAllow && readDescription && !foundInDescription {
+				addAssessment(scanner.InjectionAssessment{Checker: scanner.InjectionCheckerBasic, Status: scanner.AssessmentBenign})
 			}
 		}
 

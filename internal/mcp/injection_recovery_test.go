@@ -31,7 +31,7 @@ func TestInjectionRecoveryMCPConsumers(t *testing.T) {
 				cfg.Internal = nil
 				switch mode {
 				case "omitted":
-					// Tests the shipped default (PromptInjectionDetection == nil), which blocks on main.
+					// The shipped default: no built-in rule is on, so the phrase is ordinary text.
 				case config.ActionAllow:
 					enabled := false
 					cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &enabled}
@@ -46,7 +46,7 @@ func TestInjectionRecoveryMCPConsumers(t *testing.T) {
 				defer sc.Close()
 				// Without wording rules, completed inspection still earns recovery.
 				// Blank traffic never does, and a core rule finding doesn't.
-				want := text == "ordinary response" || text != "" && mode == config.ActionAllow
+				want := text == "ordinary response" || text != "" && (mode == config.ActionAllow || mode == "omitted")
 				response, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": 1, "result": map[string]any{"content": []any{map[string]string{"type": "text", "text": text}}}})
 				if text == "" {
 					response = []byte(`[]`)

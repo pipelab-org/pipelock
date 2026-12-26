@@ -19,7 +19,6 @@ keywords:
   - agent-firewall
   - mcp
   - dlp
-  - prompt-injection
   - egress-control
 icon: https://raw.githubusercontent.com/pipelab-org/pipelock/main/assets/pipelock-logo.svg
 annotations:

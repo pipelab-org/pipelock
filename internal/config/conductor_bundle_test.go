@@ -342,7 +342,7 @@ func TestPreserveConductorBundleLocalRuntimeStateEmptyDLPSectionDoesNotImportLoa
 func TestPreserveConductorBundleLocalRuntimeStateEmptyResponseSectionDoesNotImportLoadedDefaults(t *testing.T) {
 	t.Parallel()
 
-	defaultPattern := Defaults().ResponseScanning.Patterns[0]
+	defaultPattern := BuiltInLanguageRules()[0]
 	oldCfg := &Config{ResponseScanning: ResponseScanning{
 		Enabled: true,
 		Action:  ActionBlock,

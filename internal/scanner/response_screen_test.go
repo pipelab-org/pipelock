@@ -92,16 +92,12 @@ func screenTestSets(expressions []string) (sets responseScreenSets, trees []*syn
 	return sets, trees
 }
 
-// screenPresetConfig is what a generated configuration loads: the preset's own
-// patterns beside the defaults, which are more and different from Defaults.
+// screenPresetConfig is a loaded preset that asks for the built-in rules.
 func screenPresetConfig(t *testing.T) *config.Config {
 	t.Helper()
 	cfg, err := config.Load(filepath.Join("..", "..", "configs", "balanced.yaml"))
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(cfg.ResponseScanning.Patterns) <= len(config.Defaults().ResponseScanning.Patterns) {
-		t.Fatal("the preset must add patterns to the defaults")
 	}
 	return configtest.EnableBuiltInLanguageRules(cfg)
 }

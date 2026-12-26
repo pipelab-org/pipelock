@@ -2110,15 +2110,11 @@ func (s *Scanner) matchDecodedResponseViews(decoded, decodedViewLabel string, su
 	return responseMatchSet{}
 }
 
-// ResponseScanningEnabled returns whether response scanning is active.
-// Core patterns keep the response pipeline available even when the optional
-// layer or global wording detection is disabled. Structural scan failures
-// still need the pipeline; the wording policy is applied inside the matcher.
+// ResponseScanningEnabled returns whether responses go through inspection.
+// It never depends on wording rules: size limits, encodings that can't be
+// decoded, event streams and inbound DLP need the pipeline when none run.
 func (s *Scanner) ResponseScanningEnabled() bool {
-	if s.core != nil && len(s.core.responsePatterns) > 0 {
-		return true
-	}
-	return s.responseEnabled
+	return s.core != nil || s.responseEnabled
 }
 
 // ResponseLayerEnabled reports whether the operator enabled the optional
@@ -2130,10 +2126,9 @@ func (s *Scanner) ResponseLayerEnabled() bool {
 }
 
 // ResponseAction returns the configured response scanning action (strip, warn, block).
-// When main response scanning is disabled but core patterns are active,
-// defaults to block. The global wording cap is applied inside the matcher.
+// When main response scanning is disabled, defaults to block. The global wording cap is applied inside the matcher.
 func (s *Scanner) ResponseAction() string {
-	if s.responseAction == "" && s.core != nil && len(s.core.responsePatterns) > 0 {
+	if s.responseAction == "" && s.core != nil {
 		return config.ActionBlock
 	}
 	return s.responseAction

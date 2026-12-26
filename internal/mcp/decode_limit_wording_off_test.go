@@ -25,8 +25,8 @@ import (
 )
 
 // postArgumentsThroughListener sends one tool call through the HTTP listener
-// proxy to an upstream that answers with reply. It returns the body.
-func postArgumentsThroughListener(t *testing.T, opts MCPProxyOpts, arguments map[string]string, reply http.HandlerFunc) string {
+// proxy to an upstream that answers with reply. It returns the body and the proxy's log.
+func postArgumentsThroughListener(t *testing.T, opts MCPProxyOpts, arguments map[string]string, reply http.HandlerFunc) (string, string) {
 	t.Helper()
 	var log syncBuffer
 	upstream := httptest.NewServer(reply)
@@ -58,7 +58,7 @@ func postArgumentsThroughListener(t *testing.T, opts MCPProxyOpts, arguments map
 	}
 	defer func() { _ = resp.Body.Close() }()
 	body, _ := io.ReadAll(resp.Body) // a refused stream may end early
-	return string(body)
+	return string(body), log.String()
 }
 
 // requireRPCError fails unless the last JSON-RPC message in out is an error, not
@@ -112,7 +112,7 @@ func TestToolArgumentsKeepTheDecodeLimitWithWordingOff(t *testing.T) {
 			})
 			t.Run("http/"+mode, func(t *testing.T) {
 				var hits atomic.Int32
-				out := postArgumentsThroughListener(t, opts, arguments, func(w http.ResponseWriter, _ *http.Request) {
+				out, _ := postArgumentsThroughListener(t, opts, arguments, func(w http.ResponseWriter, _ *http.Request) {
 					hits.Add(1)
 					w.Header().Set("Content-Type", "application/json")
 					_, _ = io.WriteString(w, textResultLine(t, "ok"))
@@ -148,7 +148,7 @@ func TestMCPWordingInOneFieldDoesNotBypassDecodeLimitInAnother(t *testing.T) {
 		name    string
 		wording *config.PromptInjectionDetection
 	}{
-		{name: "block"},
+		{name: "block", wording: &config.PromptInjectionDetection{Action: config.ActionBlock}},
 		{name: "warn", wording: &config.PromptInjectionDetection{Action: config.ActionWarn}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
