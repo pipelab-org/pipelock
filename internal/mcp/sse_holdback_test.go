@@ -122,12 +122,12 @@ func TestSSEHoldback_QuietStreamDeliversAfterWait(t *testing.T) {
 				go func() { done <- scan(t.Context(), pr, &out, GenericSSEScanOptions{}) }()
 				first := sseEvents(sseTextDelta("id " + key[:10]))
 				_, _ = io.WriteString(pw, first)
-				time.Sleep(sseHoldbackWait - time.Millisecond)
+				<-time.After(sseHoldbackWait - time.Millisecond)
 				synctest.Wait()
 				if out.String() != "" {
 					t.Fatalf("delivered %q before the wait ended", out.String())
 				}
-				time.Sleep(time.Millisecond)
+				<-time.After(time.Millisecond)
 				synctest.Wait()
 				if out.String() != first {
 					t.Fatalf("a quiet stream delivered %q, want its event", out.String())
@@ -159,7 +159,7 @@ func TestSSEHoldback_SteadySmallEventsAreDelayedAtMostTheWait(t *testing.T) {
 		}()
 		_, _ = io.WriteString(pw, sseEvents("tick 0"))
 		for i := 1; i <= 3; i++ {
-			time.Sleep(sseHoldbackWait / 2)
+			<-time.After(sseHoldbackWait / 2)
 			_, _ = io.WriteString(pw, sseEvents("tick"))
 		}
 		synctest.Wait()
@@ -181,7 +181,7 @@ func TestSSEHoldback_ScanTimeDoesNotReleaseEvents(t *testing.T) {
 			t.Fatal(err)
 		}
 		// The next event has already arrived, but the scan before it was slow.
-		time.Sleep(10 * sseHoldbackWait)
+		<-time.After(10 * sseHoldbackWait)
 		event, readErr, deliverErr := h.next()
 		if string(event) != "second" || readErr != nil || deliverErr != nil || delivered != 0 {
 			t.Fatalf("event=%q read=%v deliver=%v delivered=%d", event, readErr, deliverErr, delivered)
@@ -232,7 +232,7 @@ func TestSSEHoldback_DeliveryFailureEndsSilentStream(t *testing.T) {
 			})
 		}()
 		_, _ = io.WriteString(pw, sseEvents(a2aDepthInjection))
-		time.Sleep(sseHoldbackWait)
+		<-time.After(sseHoldbackWait)
 		synctest.Wait()
 		select {
 		case err := <-done:
