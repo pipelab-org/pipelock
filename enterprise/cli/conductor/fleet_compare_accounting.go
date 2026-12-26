@@ -174,7 +174,7 @@ func (result *comparisonResult) account(walk comparisonWalk, batches []fleetrece
 		}
 		var record comparisonCounts
 		if err := record.count(e); err != nil {
-			return err
+			return fmt.Errorf("%w: %w", errComparisonRecorder, err)
 		}
 		result.Recorded.add(record)
 		end := span.checkpoint.Sequence

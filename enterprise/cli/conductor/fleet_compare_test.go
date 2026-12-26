@@ -630,6 +630,30 @@ func TestFleetCompareFailureReasons(t *testing.T) {
 			}
 		}
 	})
+	// Counting parses a receipt before the shared verifier reports on the
+	// run. That order must not turn the refusal into a bad copy.
+	t.Run("unreadable receipt in an intact chain", func(t *testing.T) {
+		f := newComparisonFixture(t, 1)
+		f.sign(t)
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeComparisonFile(t, f.options.recorderKey, []byte(hex.EncodeToString(pub)))
+		f.options.recorderDir = t.TempDir()
+		rec, err := recorder.New(recorder.Config{Enabled: true, Dir: f.options.recorderDir, SignCheckpoints: true}, nil, priv)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = rec.Close() })
+		entry := recorder.Entry{SessionID: f.options.session, Type: "action_receipt", Transport: "fetch", Summary: "example", Detail: map[string]any{"unknown_field": "example"}}
+		if err := errors.Join(rec.Record(entry), rec.Close()); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := f.run(t, t.Context()); !errors.Is(err, errComparisonRecorder) {
+			t.Fatalf("got %v, want %v", err, errComparisonRecorder)
+		}
+	})
 }
 
 func comparisonLink(t *testing.T, target string) string {
