@@ -156,6 +156,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
     def test_verifier_pr_gating_keeps_go_jobs_ungated_and_main_full(self):
         for ungated in ("wasm-parity", "conformance", "receipt-v3", "aarp-conformance", "containment-conformance"):
             self.assertNotIn("if:", job_block(self.verifiers, ungated), ungated)
+            self.assertNotIn("needs:", job_block(self.verifiers, ungated), ungated)
         for job_name, output in (
             ("typescript", "typescript"),
             ("typescript-macos", "typescript"),
@@ -165,7 +166,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             job = job_block(self.verifiers, job_name)
             self.assertIn("needs: changes\n", job, job_name)
             self.assertIn(
-                f"if: github.event_name != 'pull_request' || needs.changes.outputs.{output} == 'true'\n",
+                f"if: github.event_name != 'pull_request' || needs.changes.outputs.{output} != 'false'\n",
                 job,
                 job_name,
             )
@@ -177,6 +178,7 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             out = repo / ".github-output"
             out.write_text("", encoding="utf-8")
             env = os.environ | {
+                "RUNNER_TEMP": str(repo),
                 "GITHUB_EVENT_NAME": event_name,
                 "GITHUB_OUTPUT": str(out),
             }
@@ -210,6 +212,12 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
             ("pull_request", ["internal/proxy/bodyscan.go"], {"typescript": "false", "rust": "false", "drift": "false"}),
             ("pull_request", ["sdk/verifiers/ts/src/cli.ts"], {"typescript": "true", "rust": "false", "drift": "true"}),
             ("pull_request", ["sdk/verifiers/rust/src/main.rs"], {"typescript": "false", "rust": "true", "drift": "true"}),
+            ("pull_request", ["sdk/verifiers/python/tests/fixtures/receipt-groups.zip"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", ["sdk/verifiers/ts/tests/fixtures/receipt-groups.zip"], {"typescript": "true", "rust": "true", "drift": "true"}),
+            ("pull_request", ["sdk/verifiers/rust/tests/fixtures/receipt-groups.zip"], {"typescript": "true", "rust": "true", "drift": "true"}),
+            ("pull_request", ["internal/egressevidence/testdata/decision-v1/blocked-fallback-intent.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
+            ("pull_request", [".cargo/config.toml", "go.mod"], {"typescript": "false", "rust": "true", "drift": "false"}),
+            ("pull_request", ["sdk/anchor-bundle/v1.json", "go.mod"], {"typescript": "true", "rust": "false", "drift": "false"}),
             ("pull_request", ["sdk/audit-packet/v0.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
             ("pull_request", ["sdk/conformance/testdata/v3/case.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
             ("pull_request", ["internal/contract/testdata/golden/sample.json"], {"typescript": "true", "rust": "true", "drift": "false"}),
@@ -234,6 +242,13 @@ class SpecialistWorkflowTriggerTest(unittest.TestCase):
                     git(repo, "checkout", "main")
                     git(repo, "merge", "--no-ff", "pr", "-m", "merge pr")
                     self.assertEqual(run_filter(repo, event_name), expected)
+                    if event_name == "pull_request" and changed_files == ["internal/proxy/bodyscan.go"]:
+                        # Keep both parents readable but make Git fail during diff.
+                        git(repo, "config", "diff.orderFile", str(repo / "missing-order"))
+                        self.assertEqual(
+                            run_filter(repo, event_name),
+                            {"typescript": "true", "rust": "true", "drift": "true"},
+                        )
 
         # Non-merge PR checkout must fail closed (run all gated jobs).
         with tempfile.TemporaryDirectory() as tmp:

@@ -84,49 +84,56 @@ jobs:
         id: filter
         run: |
           set -euo pipefail
-          typescript=false
-          rust=false
-          drift=false
-          if [ "${GITHUB_EVENT_NAME:-}" != "pull_request" ]; then
-            typescript=true
-            rust=true
-            drift=true
-          else
-            read -r -a parents <<< "$(git rev-list --parents -n 1 HEAD)"
-            if [ "${#parents[@]}" -lt 3 ] || ! git cat-file -e "${parents[1]}^{commit}" 2>/dev/null; then
-              # Fail closed on unexpected non-merge PR checkouts.
-              typescript=true
-              rust=true
-              drift=true
-            else
-              base="${parents[1]}"
-              while IFS= read -r -d '' path; do
-                case "$path" in
-                  .github/workflows/verifiers.yaml)
-                    typescript=true
-                    rust=true
-                    drift=true
-                    ;;
-                  sdk/verifiers/ts/*)
-                    typescript=true
-                    drift=true
-                    ;;
-                  sdk/verifiers/rust/*)
-                    rust=true
-                    drift=true
-                    ;;
-                  sdk/verifiers/python/*)
-                    ;;
-                  sdk/verifiers/*|sdk/audit-packet/*|sdk/receipt-v3/*|sdk/conformance/*|internal/contract/testdata/*)
-                    typescript=true
-                    rust=true
-                    ;;
-                  release/verifier-installers.json|scripts/release-verifier-install-gate.sh|scripts/release-verifier-install-gate-lib.sh)
-                    drift=true
-                    ;;
-                esac
-              done < <(git diff --name-only --no-renames -z "$base" HEAD)
-            fi
+          # Only a successful diff of a two-parent PR merge may skip jobs.
+          # Process substitution would hide git diff failures from pipefail.
+          typescript=true
+          rust=true
+          drift=true
+          if [ "${GITHUB_EVENT_NAME:-}" = "pull_request" ] &&
+             parents_line=$(git rev-list --parents -n 1 HEAD) &&
+             read -r -a parents <<< "$parents_line" &&
+             [ "${#parents[@]}" -eq 3 ] &&
+             git diff --name-only --no-renames -z "${parents[1]}" HEAD > "$RUNNER_TEMP/verifier-paths"; then
+            typescript=false
+            rust=false
+            drift=false
+            while IFS= read -r -d '' path; do
+              case "$path" in
+                # Both suites compare the three language copies byte for byte.
+                .github/workflows/verifiers.yaml|sdk/verifiers/ts/tests/fixtures/*|sdk/verifiers/rust/tests/fixtures/*|.gitattributes|*/.gitattributes)
+                  typescript=true
+                  rust=true
+                  drift=true
+                  ;;
+                sdk/verifiers/ts/*)
+                  typescript=true
+                  drift=true
+                  ;;
+                sdk/verifiers/rust/*)
+                  rust=true
+                  drift=true
+                  ;;
+                .cargo/*|sdk/.cargo/*|Cargo.toml|Cargo.lock|sdk/Cargo.toml|sdk/Cargo.lock|rust-toolchain*|sdk/rust-toolchain*|*rustfmt.toml|*clippy.toml)
+                  rust=true
+                  ;;
+                sdk/anchor-bundle/*|*prettier*|*.editorconfig|package.json|sdk/package.json|.npmrc|sdk/.npmrc)
+                  typescript=true
+                  ;;
+                sdk/verifiers/python/tests/fixtures/*)
+                  typescript=true
+                  rust=true
+                  ;;
+                sdk/verifiers/python/*)
+                  ;;
+                sdk/verifiers/*|sdk/audit-packet/*|sdk/receipt-v3/*|sdk/conformance/*|internal/contract/testdata/*|internal/egressevidence/testdata/*)
+                  typescript=true
+                  rust=true
+                  ;;
+                release/verifier-installers.json|scripts/release-verifier-install-gate.sh|scripts/release-verifier-install-gate-lib.sh)
+                  drift=true
+                  ;;
+              esac
+            done < "$RUNNER_TEMP/verifier-paths"
           fi
           {
             echo "typescript=$typescript"
@@ -160,7 +167,7 @@ jobs:
   typescript:
     name: ${{ matrix.name }}
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     strategy:
@@ -213,7 +220,7 @@ jobs:
   typescript-macos:
     name: TypeScript directory paths (macOS)
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.typescript != 'false'
     runs-on: macos-latest
     timeout-minutes: 10
     defaults:
@@ -244,7 +251,7 @@ jobs:
   rust:
     name: Rust verifier
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.rust == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.rust != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 15
     defaults:
@@ -668,7 +675,7 @@ jobs:
   verifier-source-drift:
     name: Verifier source drift
     needs: changes
-    if: github.event_name != 'pull_request' || needs.changes.outputs.drift == 'true'
+    if: github.event_name != 'pull_request' || needs.changes.outputs.drift != 'false'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
