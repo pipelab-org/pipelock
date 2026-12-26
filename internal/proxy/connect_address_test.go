@@ -43,6 +43,7 @@ func addressHosts(cfg *config.Config) {
 		addressHostB:        {"127.0.0.7", addressLoopback}, // several addresses
 		"elsewhere.example": {"127.0.0.9"},
 		addressHostBanned:   {addressLoopback},
+		"127.1":             {addressLoopback}, // some system resolvers read this as an address
 	}
 }
 
@@ -308,7 +309,7 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 	upstreamRoots := x509.NewCertPool()
 	upstreamRoots.AddCert(upstream.Certificate())
 
-	get := func(t *testing.T, client *http.Client, path, host string) (*http.Response, error) {
+	get := func(t *testing.T, client *http.Client, path, host string) (int, error) {
 		t.Helper()
 		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+net.JoinHostPort(addressLoopback, port)+path, nil)
 		if err != nil {
@@ -316,11 +317,12 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		}
 		req.Host = host
 		resp, err := client.Do(req)
-		if resp != nil {
-			_, _ = io.Copy(io.Discard, resp.Body)
-			_ = resp.Body.Close()
+		if err != nil {
+			return 0, err
 		}
-		return resp, err
+		defer func() { _ = resp.Body.Close() }()
+		_, _ = io.Copy(io.Discard, resp.Body)
+		return resp.StatusCode, nil
 	}
 	hosts := func(cfg *config.Config) { cfg.DNS.HostOverrides = map[string][]string{name: {addressLoopback}} }
 
@@ -328,23 +330,23 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		addr, ca, cleanup := setupForwardProxyWithTLS(t, hosts, upstreamRoots)
 		defer cleanup()
 		client := pinnedClient(addr, name, ca) // trusts only the interception CA
-		resp, err := get(t, client, "/by-name", name+":"+port)
+		status, err := get(t, client, "/by-name", name+":"+port)
 		if err != nil {
 			t.Fatalf("GET: %v", err)
 		}
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("status = %d, want 200", resp.StatusCode)
+		if status != http.StatusOK {
+			t.Fatalf("status = %d, want 200", status)
 		}
 		if _, ok := hits.Load("/by-name"); !ok {
 			t.Fatal("request did not reach the upstream")
 		}
 		// The inner request is held to the name, as in any intercepted tunnel.
-		resp, err = get(t, client, "/other-host", "other.example:"+port)
+		status, err = get(t, client, "/other-host", "other.example:"+port)
 		if err != nil {
 			t.Fatalf("GET: %v", err)
 		}
-		if resp.StatusCode != http.StatusForbidden {
-			t.Fatalf("inner Host mismatch status = %d, want 403", resp.StatusCode)
+		if status != http.StatusForbidden {
+			t.Fatalf("inner Host mismatch status = %d, want 403", status)
 		}
 		if _, ok := hits.Load("/other-host"); ok {
 			t.Fatal("mismatched inner request reached the upstream")
@@ -358,9 +360,9 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		}, upstreamRoots)
 		defer cleanup()
 		// Trusts only the upstream, so an intercepted tunnel would fail.
-		resp, err := get(t, pinnedClient(addr, name, upstreamRoots), "/passthrough", name+":"+port)
-		if err != nil || resp.StatusCode != http.StatusOK {
-			t.Fatalf("GET: status %v, err %v", resp, err)
+		status, err := get(t, pinnedClient(addr, name, upstreamRoots), "/passthrough", name+":"+port)
+		if err != nil || status != http.StatusOK {
+			t.Fatalf("GET: status %d, err %v", status, err)
 		}
 	})
 
