@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/blockreason"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -156,6 +158,13 @@ func TestIncompleteToolInputKeepsWordingFinding(t *testing.T) {
 			verdict := ScanRequest(t.Context(), []byte(line), sc, config.ActionBlock, config.ActionBlock)
 			if verdict.Error == "" || len(verdict.Inject) == 0 {
 				t.Fatalf("incomplete input lost its wording finding: error=%q inject=%+v", verdict.Error, verdict.Inject)
+			}
+			// The finding is evidence. The refusal is for the scan that didn't finish.
+			if reason := mcpScannerBlockReason(verdict, policy.Verdict{}, false); reason != blockreason.ParseError {
+				t.Errorf("block reason = %q, want %q", reason, blockreason.ParseError)
+			}
+			if _, pattern, _ := contentScanAttribution(verdict); pattern != verdict.Error {
+				t.Errorf("receipt pattern = %q, want %q", pattern, verdict.Error)
 			}
 		})
 	}

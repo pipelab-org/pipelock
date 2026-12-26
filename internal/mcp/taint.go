@@ -755,7 +755,9 @@ func contentScanAttribution(verdict InputVerdict) (layer, pattern, severity stri
 		m := verdict.Matches[0]
 		return mcpReceiptLayerInput, m.PatternName, firstNonEmpty(m.Severity, config.SeverityHigh)
 	}
-	if len(verdict.Inject) > 0 {
+	// Wording beside an incomplete scan may only warn. What refused the input is
+	// the scan that didn't finish.
+	if len(verdict.Inject) > 0 && verdict.Error == "" {
 		return mcpReceiptLayerInput, verdict.Inject[0].PatternName, config.SeverityHigh
 	}
 	if len(verdict.URLFindings) > 0 {
