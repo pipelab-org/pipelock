@@ -247,6 +247,30 @@ func TestServiceRefusesUnsupportedContexts(t *testing.T) {
 	}
 }
 
+func TestStaleUnitFilesMatterOnlyForAnExistingUnit(t *testing.T) {
+	for _, tc := range []struct {
+		state        string
+		allowMissing bool
+		wantStale    bool
+		wantRun      int
+	}{
+		{state: "loaded", wantStale: true},
+		{state: "loaded", allowMissing: true, wantStale: true},
+		// systemd reports a unit that doesn't exist as stale once any package
+		// has changed a unit directory. That refused a first install.
+		{state: "not-found", allowMissing: true, wantRun: 1},
+	} {
+		f := newFixture(t)
+		f.show = "Id=pipelock.service\nLoadState=" + tc.state + "\nNeedDaemonReload=yes\nTransient=no\n"
+		opts := fixtureOptions()
+		opts.AllowMissing, opts.PlannedUser = tc.allowMissing, "pipelock"
+		err := check(t.Context(), opts, f.b)
+		if errors.Is(err, ErrStaleDefinitions) != tc.wantStale || f.executions != tc.wantRun || (err != nil) != tc.wantStale {
+			t.Errorf("%s allowMissing=%v: err=%v executions=%d", tc.state, tc.allowMissing, err, f.executions)
+		}
+	}
+}
+
 func TestServiceIdentityAndObservationFailures(t *testing.T) {
 	for name, show := range map[string]string{
 		"wrong unit":     "Id=other.service\nLoadState=loaded\nNeedDaemonReload=no\nTransient=no\n",
@@ -290,6 +314,27 @@ func TestServiceIdentityAndObservationFailures(t *testing.T) {
 			err := check(t.Context(), fixtureOptions(), f.b)
 			if err == nil || f.executions != 0 || strings.Contains(err.Error(), "secret-sentinel") {
 				t.Fatal("observation failure did not fail safely")
+			}
+		})
+	}
+}
+
+func TestMissingUnitReloadObservation(t *testing.T) {
+	for _, result := range []string{"yes", "unknown"} {
+		t.Run(result, func(t *testing.T) {
+			f := newFixture(t)
+			const missing = "Id=pipelock.service\nLoadState=not-found\nTransient=no\nNeedDaemonReload="
+			f.show = missing + "no\n"
+			execute := f.b.execute
+			f.b.execute = func(ctx context.Context, opts CheckOptions, env []string, id identity, data []byte) error {
+				f.show = missing + result + "\n"
+				return execute(ctx, opts, env, id, data)
+			}
+			opts := fixtureOptions()
+			opts.AllowMissing, opts.PlannedUser = true, "pipelock-proxy"
+			err := check(t.Context(), opts, f.b)
+			if (err != nil) != (result == "unknown") || f.executions != 1 {
+				t.Fatalf("post-validation reload status %q: err=%v executions=%d", result, err, f.executions)
 			}
 		})
 	}

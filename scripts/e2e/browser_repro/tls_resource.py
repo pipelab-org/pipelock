@@ -28,9 +28,11 @@ import zlib
 
 from fixture import CANARY, MAX_HANDLERS, REQUEST_TIMEOUT_SECONDS, BoundedHTTPServer
 
-A_HOST = "page.fixture.example"
-B_HOST = "cdn.fixture.example"
-C_HOST = "third.fixture.example"
+# A separate parent domain from the HTTP fixture: Pipelock shares one request
+# budget across a parent domain, and one host can run both scenarios.
+A_HOST = "page.tls-fixture.example"
+B_HOST = "cdn.tls-fixture.example"
+C_HOST = "third.tls-fixture.example"
 HOSTS = (A_HOST, B_HOST, C_HOST)
 AGENT = "browser-repro-agent"
 FIXTURE_CA_NAME = "pipelock-browser-repro-fixture-ca"
@@ -142,7 +144,8 @@ def generate_upstream_pki(directory, hosts=HOSTS, openssl=None):
     directory.mkdir(mode=0o700, parents=True, exist_ok=False)
     san = ",".join(f"DNS:{host}" for host in hosts)
     (directory / "leaf.ext").write_text(f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
-                                        "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n")
+                                        "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
+                                        "authorityKeyIdentifier=keyid\n")
     run_openssl(openssl, ["ecparam", "-name", "prime256v1", "-genkey", "-noout", "-out", "ca.key"], directory)
     run_openssl(openssl, ["req", "-x509", "-new", "-key", "ca.key", "-days", "2", "-subj", f"/CN={FIXTURE_CA_NAME}",
                           "-addext", "basicConstraints=critical,CA:TRUE", "-addext", "keyUsage=critical,keyCertSign",

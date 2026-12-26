@@ -63,7 +63,7 @@ func (v *verification) verifyLegacy(paths []string, excluded map[string]bool) (m
 	sessionPaths := map[string][]string{}
 	groupDirs := map[string]bool{}
 	positions := map[legacyIdentity]map[int64]string{}
-	bases := map[string]string{}
+	bases := map[string][]string{}
 	verifyBatch := func(batch legacyBatch) {
 		v.legacyActions(batch, keys, presented, positions)
 		v.legacyEvidence(batch, keys, presented, positions)
@@ -98,7 +98,11 @@ func (v *verification) verifyLegacy(paths []string, excluded map[string]bool) (m
 			return legacy.VerifyLegacyReceiptGroups(dir, keys, excluded, visit)
 		})
 	}
-	ordinarySessions := map[string][]string{}
+	type dirBaseKey struct {
+		dir  string
+		base string
+	}
+	ordinarySessions := map[dirBaseKey][]string{}
 	bareStamps := map[string]map[string]string{}
 	for _, session := range sortedKeys(sessions) {
 		dir := sessions[session]
@@ -107,21 +111,24 @@ func (v *verification) verifyLegacy(paths []string, excluded map[string]bool) (m
 			if !run {
 				base = session
 			}
-			ordinary, cached := ordinarySessions[base]
+			key := dirBaseKey{dir: dir, base: base}
+			ordinary, cached := ordinarySessions[key]
 			if !cached {
 				var err error
 				ordinary, err = legacy.ResolveLegacyBaseSessions(dir, base, excluded)
 				if err != nil {
 					return nil, fmt.Errorf("list legacy receipt sessions: %w", err)
 				}
-				ordinarySessions[base] = ordinary
+				ordinarySessions[key] = ordinary
 			}
 			if !slices.Contains(ordinary, session) {
 				continue
 			}
 		}
 		if base, run := legacy.RunSessionBase(session); run {
-			bases[base] = dir
+			if !slices.Contains(bases[base], dir) {
+				bases[base] = append(bases[base], dir)
+			}
 		}
 		// The session came from top-level input discovery. Its recorder
 		// history lives there even if another recorder has a subdirectory.
@@ -157,7 +164,9 @@ func (v *verification) verifyLegacy(paths []string, excluded map[string]bool) (m
 				if bareStamps[base] == nil {
 					bareStamps[base] = make(map[string]string)
 				}
-				maps.Copy(bareStamps[base], stamps)
+				for name, stamp := range stamps {
+					bareStamps[base][filepath.Join(dir, name)] = stamp
+				}
 			}
 			verifyBatch(batch)
 		default:
@@ -170,23 +179,30 @@ func (v *verification) verifyLegacy(paths []string, excluded map[string]bool) (m
 			restartExcluded = make(map[string]bool)
 		}
 		for _, stamps := range bareStamps {
-			for name := range stamps {
-				restartExcluded[name] = true
+			for fullPath := range stamps {
+				restartExcluded[filepath.Base(fullPath)] = true
 			}
 		}
 	}
 	basesInOrder := sortedKeys(bases)
 	restarts := make(map[string]string, len(bases))
 	for _, base := range basesInOrder {
-		dir := bases[base]
-		restarts[base] = v.legacyContinuityLabel(dir, base, keys, groupDirs[dir], restartExcluded, func() bool {
-			return stampsUnchanged(dir, bareStamps[base])
+		dirs := bases[base]
+		slices.Sort(dirs)
+		grouped := false
+		for _, d := range dirs {
+			if groupDirs[d] {
+				grouped = true
+				break
+			}
+		}
+		restarts[base] = v.legacyContinuityLabelDirs(dirs, base, keys, grouped, restartExcluded, func() bool {
+			return stampsUnchangedPaths(bareStamps[base])
 		})
 	}
 	if len(basesInOrder) != 0 {
-		dir := bases[basesInOrder[0]]
 		for _, stamps := range bareStamps {
-			if !stampsUnchanged(dir, stamps) {
+			if !stampsUnchangedPaths(stamps) {
 				label := "RESTART CONTINUITY INCOMPLETE"
 				if v.opts.GenericLegacyLabels {
 					label = legacyInvalid
@@ -304,16 +320,36 @@ func stampsUnchanged(dir string, stamps map[string]string) bool {
 	return true
 }
 
+// stampsUnchangedPaths reports whether every excluded wrapper shard (keyed by
+// full path) is still the file that was read.
+func stampsUnchangedPaths(stamps map[string]string) bool {
+	for fullPath, stamp := range stamps {
+		if stamp == "" || fileStamp(fullPath) != stamp {
+			return false
+		}
+	}
+	return true
+}
+
 func (v *verification) legacyContinuityLabel(dir, base string, keys []string, grouped bool, excluded map[string]bool, settled func() bool) string {
+	return v.legacyContinuityLabelDirs([]string{dir}, base, keys, grouped, excluded, settled)
+}
+
+func (v *verification) legacyContinuityLabelDirs(dirs []string, base string, keys []string, grouped bool, excluded map[string]bool, settled func() bool) string {
 	// A wrapper shard stays excluded only while it is the file that was read;
 	// a replacement under the same name is a change, not a pass.
 	var report legacy.BaseReport
 	var err error
 	changed := !settled()
 	if !changed {
-		report, err = legacy.VerifyBase(dir, base, legacy.BaseVerifyOptions{
+		opts := legacy.BaseVerifyOptions{
 			TrustedKeys: keys, ExcludeReceiptGroupSessions: grouped, ExcludedNames: excluded,
-		}, recorder.MixedReceiptProfiles)
+		}
+		if len(dirs) == 1 {
+			report, err = legacy.VerifyBase(dirs[0], base, opts, recorder.MixedReceiptProfiles)
+		} else {
+			report, err = legacy.VerifyBaseDirs(dirs, base, opts, recorder.MixedReceiptProfiles)
+		}
 		changed = !settled()
 	}
 	if !changed && err == nil && report.Healthy() {

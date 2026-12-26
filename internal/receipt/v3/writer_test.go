@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
@@ -175,9 +176,40 @@ func TestStreamWriterNeverConfirmsFailedTail(t *testing.T) {
 	}
 }
 
+func TestStreamWriterEpochMarkerTracksPublishedStreams(t *testing.T) {
+	for _, restart := range []bool{false, true} {
+		dir := t.TempDir()
+		opts := writerTestOptions(dir)
+		if restart {
+			writer := requireWriter(t, opts, localWriterStorage())
+			if err := writer.Close(t.Context(), nil); err != nil {
+				t.Fatal(err)
+			}
+		}
+		// The first marker for this directory is created on the attempt
+		// below, even when an earlier stream already exists.
+		if err := os.MkdirAll(filepath.Join(dir, recorder.EpochsDirName, "000001"), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		fault := errors.New("opening link failed")
+		storage := localWriterStorage()
+		storage.link = func(string, string) error { return fault }
+		if _, err := openStreamWriter(t.Context(), opts, storage); !errors.Is(err, fault) {
+			t.Fatalf("restart=%t: want link failure, got %v", restart, err)
+		}
+		_, err := recorder.ResolveActiveEpochDir(dir, recorder.DefaultEpochMaxShards)
+		if (restart && !errors.Is(err, recorder.ErrLegacyEvidenceFormat)) || (!restart && err != nil) {
+			t.Fatalf("restart=%t: unexpected legacy selection after failed link: %v", restart, err)
+		}
+	}
+}
+
 func TestStreamWriterStartupRequiresNameFlushAndCompletedScan(t *testing.T) {
 	fault := errors.New("injected directory flush failure")
 	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, recorder.EpochsDirName, "000001"), 0o750); err != nil {
+		t.Fatal(err)
+	}
 	opts := writerTestOptions(dir)
 	storage := localWriterStorage()
 	syncDir := storage.syncDir
@@ -193,6 +225,9 @@ func TestStreamWriterStartupRequiresNameFlushAndCompletedScan(t *testing.T) {
 	found, err := DirectoryHasV3(dir)
 	if err != nil || !found {
 		t.Fatalf("linked name should remain visible, got %v, %v", found, err)
+	}
+	if _, err := recorder.ResolveActiveEpochDir(dir, recorder.DefaultEpochMaxShards); !errors.Is(err, recorder.ErrLegacyEvidenceFormat) {
+		t.Fatalf("visible opening record requires a v3 marker after a failed flush, got %v", err)
 	}
 	storage = localWriterStorage()
 	reflushed := false
