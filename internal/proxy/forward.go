@@ -1306,8 +1306,17 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	}
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
 		outcomeStatus = strconv.Itoa(http.StatusOK)
-		outcomeBytes = 0
+		outcomeBytes = int64(sentEarly)
 		outcomeReason = killSwitchActiveReason
+		evidence.close()
+		duration := time.Since(start)
+		p.metrics.RecordTunnel(duration, int64(sentEarly), agentLabel)
+		p.metrics.RecordAllowed(duration, agentLabel)
+		p.logger.LogTunnelClose(targetCtx, int64(sentEarly), duration)
+		sc.RecordRequest(strings.ToLower(host), sentEarly)
+		if address := named.requestedAddress(); address != "" {
+			sc.RecordRequest(address, sentEarly)
+		}
 		return
 	}
 	clientRelayConn := wrapBufferedReaders(clientConn, clientReader, sniBaseReader)

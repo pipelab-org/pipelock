@@ -391,6 +391,8 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		addr, ca, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
 			hosts(cfg)
 			cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1 << 20
+			enabled := true
+			cfg.ExplainBlocks = &enabled
 		}, upstreamRoots, nil, func(created *Proxy) { p = created })
 		defer cleanup()
 		client := pinnedClient(addr, ca)
@@ -399,8 +401,25 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 			t.Fatalf("first GET: status %d, err %v", status, err)
 		}
 		p.scannerPtr.Load().RecordRequest(addressLoopback, 1<<20) // another host at this address
-		if status, err := get(t, client, "/second", name+":"+port); err != nil || status == http.StatusOK {
-			t.Fatalf("second GET: status %d, err %v; want a refusal", status, err)
+		req, err := http.NewRequestWithContext(t.Context(), http.MethodGet, "https://"+net.JoinHostPort(addressLoopback, port)+"/second", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Host = name + ":" + port
+		resp, err := client.Do(req)
+		if err != nil {
+			t.Fatalf("second GET: %v", err)
+		}
+		defer func() { _ = resp.Body.Close() }()
+		body, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatalf("read second response: %v", err)
+		}
+		if resp.StatusCode != http.StatusForbidden || !strings.Contains(string(body), "data budget exceeded") {
+			t.Fatalf("second GET: status %d, body %q; want ordinary data-budget refusal", resp.StatusCode, body)
+		}
+		if resp.Header.Get("X-Pipelock-Hint") == "" {
+			t.Fatal("address data-budget refusal omitted the enabled X-Pipelock-Hint")
 		}
 		if _, ok := hits.Load("/second"); ok {
 			t.Fatal("request reached the upstream after the address budget was spent")
@@ -835,6 +854,98 @@ func TestConnectAddressChargesClientHello(t *testing.T) {
 	}
 	for _, host := range []string{addressHostA, addressLoopback} {
 		testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "the ClientHello was not charged to %s", host)
+	}
+}
+
+type activateKillSwitchOnWriteDialer struct {
+	base          contextDialer
+	ks            *killswitch.Controller
+	writeFinished chan error
+}
+
+func (d activateKillSwitchOnWriteDialer) DialContext(ctx context.Context, network, address string) (net.Conn, error) {
+	conn, err := d.base.DialContext(ctx, network, address)
+	if err != nil {
+		return nil, err
+	}
+	return activateKillSwitchOnWriteConn{Conn: conn, ks: d.ks, writeFinished: d.writeFinished}, nil
+}
+
+type activateKillSwitchOnWriteConn struct {
+	net.Conn
+	ks            *killswitch.Controller
+	writeFinished chan error
+}
+
+func (c activateKillSwitchOnWriteConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	if n > 0 && len(p) > 0 && p[0] == 0x16 {
+		c.ks.SetAPI(true)
+		_ = c.Conn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+		_, readErr := c.Conn.Read(make([]byte, 1))
+		c.writeFinished <- readErr
+	}
+	return n, err
+}
+
+func TestConnectAddressChargesEarlyBytesBeforeKillSwitch(t *testing.T) {
+	testConnectChargesEarlyBytesBeforeKillSwitch(t, true, []string{addressHostA, addressLoopback})
+}
+
+func TestConnectNameChargesEarlyBytesBeforeKillSwitch(t *testing.T) {
+	testConnectChargesEarlyBytesBeforeKillSwitch(t, false, []string{addressHostA})
+}
+
+func testConnectChargesEarlyBytesBeforeKillSwitch(t *testing.T, addressPinned bool, budgetHosts []string) {
+	t.Helper()
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", addressLoopback+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		defer func() { _ = conn.Close() }()
+		_, _ = io.Copy(io.Discard, conn)
+	}()
+
+	parent, closeParent := setupForwardProxy(t, addressHosts)
+	defer closeParent()
+	addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.EgressProxy.URL = "http://" + parent
+		cfg.FetchProxy.Monitoring.MaxDataPerMinute = 16
+	})
+	defer cleanup()
+	p.ks = killswitch.New(p.cfgPtr.Load())
+	writeFinished := make(chan error, 1)
+	p.dialer = activateKillSwitchOnWriteDialer{base: p.dialer, ks: p.ks, writeFinished: writeFinished}
+
+	target := ln.Addr().String()
+	if !addressPinned {
+		_, port, splitErr := net.SplitHostPort(target)
+		if splitErr != nil {
+			t.Fatal(splitErr)
+		}
+		target = net.JoinHostPort(addressHostA, port)
+	}
+	if got := connectHello(t, addr, target, addressHostA); got != tunnelClosed {
+		t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
+	}
+	select {
+	case readErr := <-writeFinished:
+		var timeout net.Error
+		if errors.As(readErr, &timeout) && timeout.Timeout() {
+			t.Fatal("kill-switch watcher did not close the upstream after activation")
+		}
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatal("upstream write did not carry buffered tunnel bytes")
+	}
+	for _, host := range budgetHosts {
+		testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "early bytes were not charged to %s after the kill switch", host)
 	}
 }
 
