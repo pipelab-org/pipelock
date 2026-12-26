@@ -125,6 +125,10 @@ func (m *mcpEgressEvidenceManager) Stats() (metrics.EgressEvidenceStats, bool) {
 }
 
 func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateKey, sc *scanner.Scanner, stats *metrics.Metrics, mode egressevidence.Transport, raw string, useV3 bool) (*mcpEgressEvidenceManager, error) {
+	return newMCPEgressEvidenceManagerWithRecDir(cfg, recPrivKey, sc, stats, mode, raw, useV3, "")
+}
+
+func newMCPEgressEvidenceManagerWithRecDir(cfg *config.Config, recPrivKey ed25519.PrivateKey, sc *scanner.Scanner, stats *metrics.Metrics, mode egressevidence.Transport, raw string, useV3 bool, activeRecDir string) (*mcpEgressEvidenceManager, error) {
 	if cfg == nil || !cfg.FlightRecorder.Enabled || len(recPrivKey) == 0 {
 		return nil, nil
 	}
@@ -157,6 +161,8 @@ func newMCPEgressEvidenceManager(cfg *config.Config, recPrivKey ed25519.PrivateK
 		if err := os.MkdirAll(recDir, 0o750); err != nil {
 			return nil, fmt.Errorf("egress evidence recorder directory: %w", err)
 		}
+	} else if strings.TrimSpace(activeRecDir) != "" {
+		recDir = filepath.Clean(activeRecDir)
 	}
 	interval := 30 * time.Second
 	if raw := strings.TrimSpace(cfg.FlightRecorder.EvidenceHealth.SelfAuditInterval); raw != "" {

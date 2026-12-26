@@ -66,6 +66,10 @@ type CheckOptions struct {
 // or unsupported service definitions. Dry-run callers may defer this check.
 var ErrUnavailable = errors.New("service environment validation unavailable")
 
+// ErrStaleDefinitions means pipelock.service changed on disk since systemd last
+// read it. It says nothing about the config.
+var ErrStaleDefinitions = errors.New("systemd has not loaded the current unit files; run `sudo systemctl daemon-reload` and retry")
+
 var (
 	errObservationOverflow = errors.New("service observation exceeded its output bound")
 	errObservationPolicy   = errors.New("service observation exceeded its resource policy")
@@ -184,8 +188,24 @@ func observe(ctx context.Context, opts CheckOptions, b backend) (snapshot, error
 	if (!missing && (code != 0 || s.Properties["LoadState"] != "loaded")) || missing && !opts.AllowMissing {
 		return s, errors.New("pipelock.service is not loaded")
 	}
-	if s.Properties["NeedDaemonReload"] != "no" || s.Properties["Transient"] != "no" {
-		return s, errors.New("pipelock.service is transient or has stale definitions; reload definitions and retry")
+	if s.Properties["Transient"] != "no" {
+		return s, errors.New("pipelock.service is transient; install it as a persistent unit and retry")
+	}
+	// A missing unit has no definition to be stale. systemd still says "yes" for
+	// one once anything touches a unit directory, and on Ubuntu a reload's own
+	// generators do that moments later, so no reload makes the answer stay "no".
+	// Install validates again after it writes and loads the real unit.
+	switch s.Properties["NeedDaemonReload"] {
+	case "yes":
+		if !missing {
+			return s, ErrStaleDefinitions
+		}
+	case "no":
+	default:
+		return s, errors.New("invalid systemd NeedDaemonReload property")
+	}
+	if missing {
+		delete(s.Properties, "NeedDaemonReload")
 	}
 	manager, err := readProperty(ctx, b, "/org/freedesktop/systemd1", managerInterface, "Environment")
 	if err != nil {
