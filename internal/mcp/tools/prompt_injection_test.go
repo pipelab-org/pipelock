@@ -79,7 +79,7 @@ func TestPromptInjectionDetectionKeepsToolStructureAndDrift(t *testing.T) {
 
 // With the built-in rules off, an acknowledged tool is checked for the one
 // phrase family its entry is about, and other tools for none.
-func TestPrescanPatternsAreLimitedToTheAcknowledgedFamily(t *testing.T) {
+func TestAcknowledgedToolIsCheckedForItsOwnFamily(t *testing.T) {
 	entry := ackForTool(t, ackTestTool(`{}`))
 	cfg := ackScanConfig(entry)
 	got := prescanPatterns(cfg, entry.Tool, config.ActionAllow)
