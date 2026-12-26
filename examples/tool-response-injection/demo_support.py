@@ -128,7 +128,7 @@ def receipt_identity(receipt: dict[str, Any]) -> tuple[str, str]:
 
 
 def snapshot_receipts(pub_hex: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]], set[Path]]:
-    receipts, verified = load_receipts_from_evidence(pub_hex)
+    receipts, verified = load_receipts_from_evidence(pub_hex, strict=True)
     return receipts, verified, set(EVIDENCE_DIR.glob("*.jsonl"))
 
 
@@ -384,13 +384,10 @@ def read_response(proc: subprocess.Popen[bytes], timeout_s: float = 8.0) -> dict
         if remaining <= 0:
             raise TimeoutError("no JSON-RPC response from pipelock within timeout")
         try:
-            line = q.get(timeout=min(remaining, 0.2))
-        except queue.Empty:
-            if proc.poll() is not None:
-                raise TimeoutError(
-                    f"pipelock process exited (code={proc.returncode}) before sending a JSON-RPC response"
-                )
-            continue
+            # The reader can still have buffered stdout to drain after exit.
+            line = q.get(timeout=remaining)
+        except queue.Empty as exc:
+            raise TimeoutError("no JSON-RPC response from pipelock within timeout") from exc
         if line is None:
             raise TimeoutError("pipelock closed stdout before sending a JSON-RPC response")
         text = line.decode("utf-8", errors="replace").strip()
@@ -462,56 +459,59 @@ def verify_receipt_inline(receipt: dict[str, Any], pub_hex: str) -> None:
     pub.verify(sig_bytes, digest)
 
 
-def load_receipts_from_evidence(pub_hex: str) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+def _unique_json_fields(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    fields: dict[str, Any] = {}
+    for name, value in pairs:
+        if name in fields:
+            raise ValueError(f"duplicate JSON field {name!r}")
+        fields[name] = value
+    return fields
+
+
+def load_receipts_from_evidence(
+    pub_hex: str, *, strict: bool = False
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """Load and verify receipts from the evidence directory.
 
-    Parse and verification failures are reported on stderr rather than
-    silently dropped. For a demo centered on signed evidence and tamper
-    detection, an audit gap is worse than noisy output — if corruption,
-    truncation, or unexpected format changes occur, the operator sees
-    exactly which file and line were affected instead of "why are my
-    receipt counts different."
+    The main demo requires all evidence to parse and every receipt to verify.
+    The capability-separation demo reports partial results while observing
+    live or deliberately damaged evidence.
     """
     receipts: list[dict[str, Any]] = []
     for jsonl in sorted(EVIDENCE_DIR.glob("*.jsonl")):
-        for lineno, raw in enumerate(jsonl.read_text(encoding="utf-8").splitlines(), start=1):
+        for lineno, raw in enumerate(jsonl.read_text(encoding="utf-8").split("\n"), start=1):
             stripped_line = raw.strip()
             if not stripped_line:
                 continue
             try:
-                entry = json.loads(stripped_line)
-            except json.JSONDecodeError as exc:
-                sys.stderr.write(
-                    f"[load_receipts] {jsonl.name}:{lineno}: skipped malformed JSON line ({exc})\n"
-                )
-                continue
-            if entry.get("type") != "action_receipt":
-                continue
-            detail = entry.get("detail")
-            if isinstance(detail, dict):
-                receipts.append(detail)
-            elif isinstance(detail, str):
-                try:
-                    receipts.append(json.loads(detail))
-                except json.JSONDecodeError as exc:
-                    sys.stderr.write(
-                        f"[load_receipts] {jsonl.name}:{lineno}: skipped malformed detail JSON ({exc})\n"
-                    )
+                entry = json.loads(stripped_line, object_pairs_hook=_unique_json_fields)
+                if not isinstance(entry, dict):
+                    raise ValueError("expected a JSON object for the recorder entry")
+                if entry.get("type") != "action_receipt":
                     continue
-            else:
-                sys.stderr.write(
-                    f"[load_receipts] {jsonl.name}:{lineno}: skipped entry with non-object detail\n"
-                )
+                detail = entry.get("detail")
+                if isinstance(detail, str):
+                    detail = json.loads(detail, object_pairs_hook=_unique_json_fields)
+                if not isinstance(detail, dict):
+                    raise ValueError("expected a JSON object for receipt detail")
+            except ValueError as exc:
+                message = f"[load_receipts] {jsonl.name}:{lineno}: {exc}"
+                if strict:
+                    raise ValueError(message) from exc
+                sys.stderr.write(f"{message}\n")
+                continue
+            receipts.append(detail)
 
     verified: list[dict[str, Any]] = []
     for index, receipt in enumerate(receipts):
         try:
             verify_receipt_inline(receipt, pub_hex)
         except (InvalidSignature, KeyError, TypeError, ValueError) as exc:
-            action_id = receipt.get("action_record", {}).get("action_id", "?")
-            sys.stderr.write(
-                f"[load_receipts] receipt #{index} (action_id={action_id}): verification failed ({exc})\n"
-            )
+            reason = str(exc) or type(exc).__name__
+            message = f"[load_receipts] receipt #{index}: verification failed ({reason})"
+            if strict:
+                raise ValueError(message) from exc
+            sys.stderr.write(f"{message}\n")
             continue
         verified.append(receipt)
     return receipts, verified
@@ -532,7 +532,7 @@ def tamper_signature(receipt: dict[str, Any]) -> dict[str, Any]:
 
 
 def write_chain_break_file(source: Path) -> tuple[Path, int]:
-    lines = source.read_text(encoding="utf-8").splitlines()
+    lines = source.read_text(encoding="utf-8").split("\n")
     receipt_indexes: list[int] = []
     for index, line in enumerate(lines):
         if not line.strip():
@@ -551,7 +551,7 @@ def write_chain_break_file(source: Path) -> tuple[Path, int]:
     kept = [line for idx, line in enumerate(lines) if idx != line_index]
 
     out_path = Path(tempfile.mkdtemp(prefix="pipelock-chain-break-")) / source.name
-    out_path.write_text("\n".join(kept) + "\n", encoding="utf-8")
+    out_path.write_text("\n".join(kept), encoding="utf-8")
     return out_path, int(next_entry["seq"])
 
 

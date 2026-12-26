@@ -178,9 +178,9 @@ def run_tamper_test(result: dict[str, Any], pub_hex: str) -> tuple[bool, str]:
     except InvalidSignature as exc:
         detail = str(exc) or exc.__class__.__name__
         return True, detail
-    except Exception as exc:  # pragma: no cover - unexpected failure still useful here
+    except Exception as exc:
         detail = str(exc) or exc.__class__.__name__
-        return True, detail
+        return False, f"unexpected verification error: {detail}"
     return False, "verification unexpectedly passed"
 
 
@@ -271,7 +271,9 @@ def main() -> int:
 
     transport_results = [stdio_result, http_result, fetch_result]
     core_ok = all(result["blocked"] and block_receipts(result["verified"]) for result in transport_results)
-    variants_ok = all(result["blocked"] and result["verified_blocks"] > 0 for result in variant_results)
+    variants_ok = bool(variant_results) and all(
+        result["blocked"] and result["verified_blocks"] > 0 for result in variant_results
+    )
 
     print()
     print("FINAL RESULT")
@@ -282,8 +284,7 @@ def main() -> int:
 
     if not variants_ok:
         print()
-        print("BLOCKER: at least one encoded payload variant slipped past the scanner.")
-        print("         Do not publish this harness until the gap is handled.")
+        print("BLOCKER: the variant sweep did not show a verified block for every variant.")
 
     return 0 if core_ok and tamper_ok and chain_ok and variants_ok else 1
 
