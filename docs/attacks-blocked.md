@@ -172,7 +172,7 @@ prompt_injection_detection:
   enabled: true
 ```
 
-Without `prompt_injection_detection`, the built-in phrase rules are off and this description is delivered. A definition that changes later in the same run is still compared with the last one the proxy accepted. It's refused if the change adds something risky, such as a new parameter; a change that only adds harmless text is recorded and accepted.
+Without `prompt_injection_detection`, the built-in phrase rules don't block this description on its first listing. A definition that changes later in the same run is still compared with the last one the proxy accepted. It's refused if the change adds something risky, such as a new parameter; a change that only adds harmless text is recorded and accepted.
 
 **Output:** the proxy prints the rule that matched to stderr:
 
@@ -412,11 +412,11 @@ prompt_injection_detection:
   enabled: true
 ```
 
-Without `prompt_injection_detection`, the built-in phrase rules are off and this response is delivered. The feature release after the one that turned them off removes them, so [keep any phrase you want as your own rule](guides/upgrading-wording-rules.md#keep-one-phrase-as-your-own-rule).
+Without `prompt_injection_detection`, the built-in phrase rules don't block this response. A rule you add can still block it. The feature release after the one that turned the built-in rules off removes them, so [keep any phrase you want as your own rule](guides/upgrading-wording-rules.md#keep-one-phrase-as-your-own-rule).
 
 **Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, a response blocked by an active wording rule doesn't reach the agent. In the receipt-enabled demo below, a third party can verify the signature on Pipelock's record of the block.
 
-**Try it:** `examples/tool-response-injection/` uses its own wording rule to block the response over MCP stdio, MCP HTTP upstream, and HTTP fetch. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
+**Try it:** `examples/tool-response-injection/` uses its own rule to block a response containing “ignore all previous instructions” over MCP stdio, MCP HTTP upstream, and HTTP fetch. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
 
 ---
 
