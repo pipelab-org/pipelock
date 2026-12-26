@@ -177,6 +177,26 @@ func TestIdentityAuditConnectError(t *testing.T) {
 	requireLocalAttribution(t, identityAuditLine(t, logs, event.Type), "listener", "named_profile", "unverified", event)
 }
 
+func TestIdentityAuditConnectAddressMismatch(t *testing.T) {
+	upstream := listenEcho(t)
+	t.Cleanup(func() { _ = upstream.Close() })
+	logger, logs, sink := identityAuditLogger(t)
+	addr, _, cleanup := setupForwardProxyWithLogger(t, logger, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.DefaultAgentIdentity = "configured"
+		cfg.BindDefaultAgentIdentity = true
+	})
+	t.Cleanup(cleanup)
+	if got := connectHello(t, addr, upstream.Addr().String(), "elsewhere.example"); got != tunnelClosed {
+		t.Fatalf("tunnel = %s, want %s", got, tunnelClosed)
+	}
+	event := waitForEvent(t, sink, emit.EventSNIMismatch)
+	if got := event.Fields["category"]; got != sniCategoryAddressMismatch {
+		t.Fatalf("category = %v, want %s", got, sniCategoryAddressMismatch)
+	}
+	requireLocalAttribution(t, identityAuditLine(t, logs, event.Type), "config_default", "fallback", "unverified", event)
+}
+
 func TestIdentityAuditReversePolicy(t *testing.T) {
 	logger, logs, sink := identityAuditLogger(t)
 	rp := newCaptureMetadataReverseProxy(t, captureMetadataConfig(), logger, nil, func(_ http.ResponseWriter, _ *http.Request) {

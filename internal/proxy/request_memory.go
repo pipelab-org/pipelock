@@ -202,10 +202,11 @@ func requestMemoryResult(partial BodyScanResult) BodyScanResult {
 		reason = appendUnreadUpload("address poisoning detected: "+partial.AddressFindings[0].Explanation, reason)
 	}
 	return BodyScanResult{
-		Action:           config.ActionBlock,
-		Reason:           reason,
-		DLPMatches:       partial.DLPMatches,
-		AddressFindings:  partial.AddressFindings,
-		InjectionMatches: partial.InjectionMatches,
+		memoryStopHadEntropy: partial.EntropyFinding != nil,
+		Action:               config.ActionBlock,
+		Reason:               reason,
+		DLPMatches:           partial.DLPMatches,
+		AddressFindings:      partial.AddressFindings,
+		InjectionMatches:     partial.InjectionMatches,
 	}
 }

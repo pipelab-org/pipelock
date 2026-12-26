@@ -60,14 +60,28 @@ func interceptAdaptiveScope(ic *InterceptContext) string {
 	return adaptiveScopeForHost(ic.TargetHost)
 }
 
-func interceptEscalationLevel(ic *InterceptContext) int {
+// interceptEnforcement returns the tunnel destination with the higher threat
+// level, and that level. Findings are still recorded under interceptAdaptiveScope.
+func interceptEnforcement(ic *InterceptContext) (string, int) {
+	scope := interceptAdaptiveScope(ic)
 	if ic == nil || ic.Recorder == nil {
-		return 0
+		return scope, 0
 	}
-	if sess, ok := ic.Recorder.(*SessionState); ok && sess != nil {
-		return sess.EffectiveEscalationLevel(interceptAdaptiveScope(ic))
+	sess, ok := ic.Recorder.(*SessionState)
+	if !ok || sess == nil {
+		return scope, ic.Recorder.EscalationLevel()
 	}
-	return ic.Recorder.EscalationLevel()
+	return strongerScope(sess, scope, sess.EffectiveEscalationLevel(scope), ic.RequestedAddress)
+}
+
+func interceptEnforcementScope(ic *InterceptContext) string {
+	scope, _ := interceptEnforcement(ic)
+	return scope
+}
+
+func interceptEscalationLevel(ic *InterceptContext) int {
+	_, level := interceptEnforcement(ic)
+	return level
 }
 
 func interceptContractLoader(ic *InterceptContext) *contractruntime.Loader {
@@ -95,6 +109,9 @@ func interceptSizeExemptScanBudget(ic *InterceptContext) *sizeExemptScanBudget {
 type InterceptContext struct {
 	TargetHost string
 	TargetPort string
+	// RequestedAddress is the address the client asked for when it named
+	// TargetHost only in its ClientHello. Response bytes count against both.
+	RequestedAddress string
 
 	Config          *config.Config
 	Scanner         *scanner.Scanner
@@ -144,6 +161,14 @@ type InterceptContext struct {
 	KillSwitch           *killswitch.Controller
 	strictKillSwitch     bool
 	sizeExemptScanBudget *sizeExemptScanBudget
+}
+
+// recordDomainBytes charges response bytes to the destination's data budget.
+func (ic *InterceptContext) recordDomainBytes(n int) {
+	ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), n)
+	if ic.RequestedAddress != "" {
+		ic.Scanner.RecordRequest(ic.RequestedAddress, n)
+	}
 }
 
 // Validate checks that required fields are set. Returns an error if any
@@ -973,17 +998,19 @@ func newInterceptHandler(
 		// as the outer CONNECT. A scoped quarantine can coexist with a
 		// normal session-wide tier.
 		if interceptSess, ok := ic.Recorder.(*SessionState); ok && interceptSess != nil {
-			tier := airlockTierForScope(interceptSess, adaptiveScopeForHost(ic.TargetHost))
-			if tier != config.AirlockTierNone {
-				allowed, reason := ClassifyRequestAction(tier, r, TransportConnect, true)
-				if !allowed {
-					ic.Logger.LogAirlockDeny(interceptSess.key, tier, TransportConnect, r.Method, ic.ClientIP, ic.RequestID)
-					ic.Metrics.RecordAirlockDenial(tier, TransportConnect, r.Method)
-					ic.Metrics.RecordTLSRequestBlocked("airlock")
-					writeBlockedError(w,
-						blockInfoFor(blockreason.AirlockActive, "").WithRequestID(ic.RequestID),
-						"airlock: "+reason+"; "+airlockBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, interceptSess, ic.Config, interceptAdaptiveScope(ic), tier), http.StatusForbidden)
-					return
+			for _, scope := range tunnelAdaptiveScopes(ic.TargetHost, ic.RequestedAddress) {
+				tier := airlockTierForScope(interceptSess, scope)
+				if tier != config.AirlockTierNone {
+					allowed, reason := ClassifyRequestAction(tier, r, TransportConnect, true)
+					if !allowed {
+						ic.Logger.LogAirlockDeny(interceptSess.key, tier, TransportConnect, r.Method, ic.ClientIP, ic.RequestID)
+						ic.Metrics.RecordAirlockDenial(tier, TransportConnect, r.Method)
+						ic.Metrics.RecordTLSRequestBlocked("airlock")
+						writeBlockedError(w,
+							blockInfoFor(blockreason.AirlockActive, "").WithRequestID(ic.RequestID),
+							"airlock: "+reason+"; "+airlockBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, interceptSess, ic.Config, scope, tier), http.StatusForbidden)
+						return
+					}
 				}
 			}
 		}
@@ -1222,6 +1249,15 @@ func newInterceptHandler(
 				}
 			}
 		}
+		// An open tunnel is held to the address's budget too, not only a new one.
+		if urlResult.Allowed && ic.RequestedAddress != "" {
+			if spent := ic.Scanner.CheckDataBudget(ic.RequestedAddress); !spent.Allowed {
+				// Only the verdict changes. What the scan recorded about the URL
+				// still has to reach evidence if audit mode lets it through.
+				urlResult.Allowed, urlResult.Reason, urlResult.Scanner = false, spent.Reason, spent.Scanner
+				urlResult.Hint, urlResult.Score, urlResult.Class = spent.Hint, spent.Score, spent.Class
+			}
+		}
 		if evidence != nil {
 			evidence.sentURLResult(httpTarget, ic.Scanner, targetURL, withoutAgentHint(r.URL), urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
 		}
@@ -1359,7 +1395,7 @@ func newInterceptHandler(
 				effectiveAction = decide.UpgradeAction(baseAction, level, &ic.Config.AdaptiveEnforcement)
 			}
 			if effectiveAction == config.ActionBlock {
-				setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), urlResult.Scanner)
+				setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), urlResult.Scanner)
 				sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 				var m *metrics.Metrics
 				if ic.Proxy != nil {
@@ -1790,7 +1826,7 @@ func newInterceptHandler(
 					action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				}
 				if action != originalBodyAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), scannerLabel)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), scannerLabel)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var m *metrics.Metrics
 					if ic.Proxy != nil {
@@ -1834,7 +1870,7 @@ func newInterceptHandler(
 						}
 						interceptRecordFinding(ic, sig, scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason, audit.BlockDetail{BodyBytes: result.BodyBytes})
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason, bodyBlockDetail(result))
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -1866,7 +1902,7 @@ func newInterceptHandler(
 							A2A: isA2A, Body: bodyBytes, Inspected: inspected,
 						}), scannerLabel, receiptPattern)
 					}
-					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason+" (escalated)", audit.BlockDetail{BodyBytes: result.BodyBytes})
+					ic.Logger.LogBlockedDetail(actx, scannerLabel, reason+" (escalated)", bodyBlockDetail(result))
 					ic.Metrics.RecordTLSRequestBlocked(scannerLabel)
 					_ = interceptEmitReceipt(ic, withInterceptRedaction(receipt.EmitOpts{
 						ActionID:  actionID,
@@ -2029,8 +2065,11 @@ func newInterceptHandler(
 			if len(headerObservation.informational) > 0 {
 				evidence.matches(httpHeaders, headerObservation.informational, false, egressevidence.ByteFormOriginal)
 			}
-			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) && refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanner.ErrTextDLPIncomplete) {
-				return
+			if headerResult != nil && headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+				scanErr := headerObservation.incompleteHeaderError(targetURL, ic.Config)
+				if refuseTextDLPScanErrorForContext(r.Context(), w, ic.Logger, actx, ic.RequestID, scanErr) {
+					return
+				}
 			}
 			if headerResult != nil && headerResult.CredentialAudienceReceiptErr != nil {
 				if refuseReceiptCapacity(w, headerResult.CredentialAudienceReceiptErr, ic.activity) {
@@ -2077,7 +2116,7 @@ func newInterceptHandler(
 				action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				escalatedBlock := action == config.ActionBlock && originalAction != config.ActionBlock
 				if action != originalAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), scanner.ScannerDLP)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), scanner.ScannerDLP)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var metricSet *metrics.Metrics
 					if ic.Proxy != nil {
@@ -2337,7 +2376,7 @@ func newInterceptHandler(
 			}))
 			writeBlockedError(w,
 				blockInfoFor(blockreason.EscalationLevel, adaptiveSessionDeny).WithRequestID(ic.RequestID),
-				adaptiveBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), adaptiveSessionDeny),
+				adaptiveBlockDetail(adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), adaptiveSessionDeny),
 				http.StatusForbidden)
 			return
 		}
@@ -3069,7 +3108,7 @@ func newInterceptHandler(
 			}
 			written, copyErr := httpstream.Copy(w, resp.Body)
 			// Account before outcome emission, which may abort on a failed flush.
-			ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
+			ic.recordDomainBytes(int(written))
 			recordResponseScanExemptOverCapUnscanned(ic.Metrics, ic.Logger, actx, r.URL.Hostname(), TransportConnect, written, maxResp)
 			if copyErr != nil {
 				finishDownloadError(allowReceipt, resp.StatusCode, written, copyErr)
@@ -3252,7 +3291,7 @@ func newInterceptHandler(
 					}
 					written, copyErr := httpstream.Copy(delivery, memory.passthrough(respBody, resp.Body))
 					// Account before outcome emission on both copy success and failure.
-					ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), int(written))
+					ic.recordDomainBytes(int(written))
 					if copyErr != nil {
 						finishDownloadError(passthroughOutcome, resp.StatusCode, written, copyErr)
 						_ = httpstream.Abort(r.Context(), copyErr)
@@ -3695,7 +3734,7 @@ func newInterceptHandler(
 					action = decide.UpgradeAction(action, level, &ic.Config.AdaptiveEnforcement)
 				}
 				if action != originalAction {
-					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptAdaptiveScope(ic), responseScanLayer)
+					setAdaptiveBlockDetail(w, adaptiveAudit{ic.Logger, ic.ClientIP, ic.RequestID}, ic.Recorder, ic.Config, interceptEnforcementScope(ic), responseScanLayer)
 					sessionKey := sessionKeyFor(ic.Config, ic.Agent, ic.ClientIP, ic.ActorAuth)
 					var m *metrics.Metrics
 					if ic.Proxy != nil {
@@ -3790,7 +3829,7 @@ func newInterceptHandler(
 		}
 
 		// Record response size for per-domain data budget tracking.
-		ic.Scanner.RecordRequest(strings.ToLower(ic.TargetHost), len(respBody))
+		ic.recordDomainBytes(len(respBody))
 
 		// Count intercepted request in stats so /stats reflects CONNECT traffic.
 		// Use agentAnonymous (bounded cardinality) since intercept handler

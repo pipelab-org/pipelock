@@ -32,14 +32,14 @@ Each control in each framework maps to one of three statuses:
 - **partial.** The Pipelock feature contributes to the requirement but does not satisfy it alone. Other controls (deployment, policy, third-party tooling) are required to complete the safeguard.
 - **not_covered.** The control is organizational, contractual, or outside the network/tool-execution boundary. The mapping documents the limitation rather than claim implicit coverage.
 
-Statuses are static per framework version, set in the source mapping files. Per-deployment runtime coverage (whether the feature is actually enabled) is computed at `assess` time and surfaces in the bundle's compliance annex.
+Statuses are static per mapping version and come from the source mapping files. Use the Config Posture section to review deployment settings.
 
 ## NIST AI RMF (added 2026-05)
 
 The mapping covers five core functions (Govern, Map, Measure, Manage) plus a Generative AI overlay derived from NIST AI 600-1 (Data Privacy, Information Integrity, Provenance, Harmful Bias).
 
-- **Covered:** Measure, Manage, GenAI Data Privacy, GenAI Information Integrity
-- **Partial:** Govern, Map, GenAI Provenance
+- **Covered:** Measure, Manage, GenAI Data Privacy
+- **Partial:** Govern, Map, GenAI Information Integrity, GenAI Provenance
 - **Not covered:** GenAI Harmful Bias (belongs upstream of network mediation)
 
 The Govern and Map functions are partial by design: Pipelock supplies the operational artifacts (audit emissions, signed attestations, discovery output) that a risk-management program records against AI RMF outcomes, but the governance roles, RACI, and policy-approval workflow live with the operator.
@@ -48,8 +48,8 @@ The Govern and Map functions are partial by design: Pipelock supplies the operat
 
 The mapping covers the Technical Safeguards (164.312) that Pipelock can mediate plus selected Administrative Safeguards (164.308) it touches through evidence emission.
 
-- **Covered:** Access Control (164.312(a)), Audit Controls (164.312(b)), Integrity (164.312(c)), Transmission Security (164.312(e)), ePHI Disclosure Prevention
-- **Partial:** Person or Entity Authentication (164.312(d)), Contingency Plan (164.308(a)(7))
+- **Covered:** Access Control (164.312(a)), Audit Controls (164.312(b)), Integrity (164.312(c))
+- **Partial:** Person or Entity Authentication (164.312(d)), Transmission Security (164.312(e)), ePHI Disclosure Prevention, Contingency Plan (164.308(a)(7))
 - **Not covered:** Business Associate Agreement, Workforce Security (164.308(a)(3))
 
 The not-covered entries are intentional: BAA execution and workforce procedures are organizational instruments, not network controls. A buyer should treat them as honest scope, not unfilled stubs.
@@ -60,7 +60,7 @@ For procurement and security questionnaires:
 
 1. Run `pipelock assess init --config pipelock.yaml`, then `assess run` and `assess finalize --attestation --badge` against the deployment under review.
 2. Share the produced `assessment.json` (paid tier) or `summary.json` (free tier) along with this document.
-3. The bundle's `compliance` array reports per-framework `covered / partial / not_covered` counts for the runtime, which can be pasted directly into the response.
+3. For per-framework `covered / partial / not_covered` counts, use the `compliance` array in `attestation.json` (paid tier) or `summary.json` (free tier). They come from the shipped mappings. The array in `assessment.json` lists each control instead.
 4. The detached attestation (`attestation.json` + `.sig`) supplies cryptographic provenance for the report, signed with the operator's Ed25519 key. Verify with `pipelock assess verify-attestation`.
 
 ## Discovery and assessment scoring

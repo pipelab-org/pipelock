@@ -223,9 +223,16 @@ func recentEventLabel(ev recentEvent) string {
 
 var explainEventDLPReasonRe = regexp.MustCompile(`(?i)DLP match: (.+?)(?: \((?:critical|high|medium|low)\))?$`)
 
+// explainEventUnfinishedSummary is the plain answer for a refusal that stopped
+// before inspection completed.
+const explainEventUnfinishedSummary = "the data being sent could not be fully inspected"
+
 // explainEventSecretName names the credential pattern behind a DLP refusal, or
 // returns "" when this event is not one.
 func explainEventSecretName(report explainEventReport) string {
+	if report.unfinished {
+		return ""
+	}
 	switch report.Scanner {
 	case scanner.ScannerCoreDLP, scanner.ScannerDLP, scanner.ScannerBodyDLP:
 	default:
@@ -318,6 +325,9 @@ func explainEventShortReason(report explainEventReport) string {
 	}
 	if name := explainEventSecretName(report); name != "" {
 		return "looks like it contains a secret: " + name
+	}
+	if report.unfinished {
+		return explainEventUnfinishedSummary
 	}
 	switch report.Scanner {
 	case scanner.ScannerSSRFMetadata:

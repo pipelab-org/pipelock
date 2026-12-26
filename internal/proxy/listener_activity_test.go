@@ -4,7 +4,6 @@
 package proxy
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -84,7 +83,10 @@ func TestListenerActivityFetch(t *testing.T) {
 }
 
 func TestListenerActivityConnectAndWebSocket(t *testing.T) {
-	_, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) { cfg.WebSocketProxy.Enabled = true })
+	_, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		cfg.WebSocketProxy.Enabled = true
+		addressHosts(cfg)
+	})
 	t.Cleanup(cleanup)
 	var a ListenerActivity
 	a.Start()
@@ -98,39 +100,40 @@ func TestListenerActivityConnectAndWebSocket(t *testing.T) {
 	up := listenEcho(t)
 	t.Cleanup(func() { _ = up.Close() })
 	target := up.Addr().String()
-	host, _, err := net.SplitHostPort(target)
+	_, port, err := net.SplitHostPort(target)
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, name := range []string{"other.vendor.example", host} {
-		conn := dialProxy(t, addr)
-		t.Cleanup(func() { _ = conn.Close() })
-		_ = conn.SetDeadline(time.Now().Add(testwait.Deadline(3 * time.Second)))
-		_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
-		resp, readErr := http.ReadResponse(bufio.NewReader(conn), nil)
-		if readErr != nil {
-			t.Fatal(readErr)
-		}
-		_ = resp.Body.Close()
-		if resp.StatusCode != http.StatusOK {
-			t.Fatalf("CONNECT status=%d", resp.StatusCode)
-		}
-		if got := a.Snapshot().Tunnels; got.Pending != 1 || got.Allowed != 0 {
-			t.Errorf("before server name check: %+v", got)
-		}
-		if _, err := conn.Write(buildClientHello(name)); err != nil {
-			t.Fatal(err)
+	byName := net.JoinHostPort(addressHostA, port)
+	var want DecisionCounts
+	for _, tc := range []struct{ target, name, result string }{
+		{byName, addressHostB, tunnelClosed},
+		{byName, addressHostA, tunnelRelayed},
+		{target, "elsewhere.example", tunnelClosed},
+		{target, addressHostA, tunnelRelayed},
+	} {
+		gotTunnel := connectHelloAfter(t, addr, tc.target, tc.name, func() {
+			pending := want
+			pending.Pending++
+			if got := a.Snapshot().Tunnels; got != pending {
+				t.Errorf("before server name check: %+v, want %+v", got, pending)
+			}
+		})
+		if gotTunnel != tc.result {
+			t.Fatalf("CONNECT %s naming %s: %s, want %s", tc.target, tc.name, gotTunnel, tc.result)
 		}
 		testwait.For(t, 3*time.Second, func() bool { return a.Snapshot().Tunnels.Pending == 0 }, "CONNECT decision")
 		got := a.Snapshot()
-		want, verdict := DecisionCounts{Blocked: 1}, config.ActionBlock
-		if name == host {
-			want.Allowed, verdict = 1, config.ActionAllow
+		verdict := config.ActionBlock
+		if tc.result == tunnelRelayed {
+			want.Allowed++
+			verdict = config.ActionAllow
+		} else {
+			want.Blocked++
 		}
 		if got.Tunnels != want || got.LastDecision == nil || got.LastDecision.Transport != TransportConnect || got.LastDecision.Verdict != verdict {
-			t.Fatalf("CONNECT for %s: %+v last=%+v", name, got.Tunnels, got.LastDecision)
+			t.Fatalf("CONNECT %s naming %s: %+v last=%+v, want %+v %s", tc.target, tc.name, got.Tunnels, got.LastDecision, want, verdict)
 		}
-		_ = conn.Close()
 	}
 	echo, closeEcho := wsEchoServer(t)
 	t.Cleanup(closeEcho)
@@ -138,7 +141,7 @@ func TestListenerActivityConnectAndWebSocket(t *testing.T) {
 	defer func() { _ = ws.Close() }()
 	testwait.For(t, 3*time.Second, func() bool {
 		got := a.Snapshot()
-		return got.WebSockets.Allowed == 1 && got.Tunnels.Allowed == 1
+		return got.WebSockets.Allowed == 1 && got.Tunnels == want
 	}, "connection admissions without waiting for close")
 	if got := a.Snapshot(); got.Requests != (DecisionCounts{}) || got.Tunnels.Pending != 0 || got.WebSockets.Pending != 0 {
 		t.Fatalf("handshakes counted as requests: %+v", got)

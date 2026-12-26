@@ -79,7 +79,19 @@ The convention's `action` enum is `allow | block | warn | ask`. Pipelock's inter
 
 Suppression here means the `agent.threat.detection.*` attribute set is not appended; the underlying Pipelock log record still emits with its native fields. When the convention grows the vocabulary, suppression cases will be promoted.
 
-MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes. HTTP and forward-proxy blocks retain their existing convention projection, including rate-limit, budget, DNS, and allowlist blocks classified as protective or operational. The native HTTP record includes `block_class` when the refusal carries a class.
+MCP `blocked` events with a non-threat `block_class` keep their native OTLP log record but omit the convention attributes.
+
+When an HTTP request body, header, reverse proxy path, or WebSocket message scan stops partway, check the native `blocked` or `ws_blocked` record. For `scanner=context`, a refusal with no finding in the result passed to audit carries `block_class=infrastructure_error` and omits threat detection attributes. If the result retains a finding, the record keeps those attributes. Neither case carries a MITRE technique.
+
+A followed redirect re-scans the request headers. If that scan stops without a finding and refuses the hop, the record keeps `scanner=header_dlp` and carries `block_class=infrastructure_error`, with no MITRE technique or threat detection attributes.
+
+Body inspection can also stop at an encoded content or JSON number limit. When the only evidence is the limit, the block carries `block_class=infrastructure_error` even if its scanner is `body_dlp` or `dlp`. It has no MITRE technique or threat detection attributes. A companion `body_dlp` event keeps the inspection details without assigning `T1048`. A DLP pattern match alongside the limit keeps its technique on the companion event.
+
+An HTTP URL scan refused as `scanner=context` carries no MITRE technique either. It has no `block_class`, so it keeps threat detection attributes.
+
+A filter for `scanner=context` alone misses some interrupted scans. If an intercepted request header scan finds a credential before it stops and blocks on that finding, the record carries `scanner=header_dlp` and MITRE technique `T1048`.
+
+A `scanner=parser` refusal without a finding carries `block_class=infrastructure_error`, with no MITRE technique or threat detection attributes, when the content coding is unsupported, the scan stops at the proxy's memory limit, the request ends before its turn to be scanned or a file inspection is incomplete. Other parser refusals, such as malformed or oversized bodies, keep their existing attributes. Rate-limit, budget, DNS, and allowlist blocks keep their existing attributes. The native HTTP record includes `block_class` when the refusal carries a class.
 
 `ask` is retained in the convention mapping for historical records and opt-in deferred approval channels (such as MCP `defer` with an external resolver) where a separate resolution event carries its own ActionID. Retired inline traffic `ask` settings terminate deterministically as `block`, so operators should not expect a subsequent human approval resolution event. The convention is intentionally silent on resolution chains.
 
@@ -90,7 +102,7 @@ The mapper runs in `OTLPSink.eventToLogRecord`. Every transport that produces a 
 | Transport | Event source | Covered |
 |---|---|---|
 | HTTP fetch (`/fetch?url=`) | `internal/proxy/proxy.go:handleFetch` | yes |
-| Forward CONNECT | `internal/proxy/forward.go:handleConnect` | yes |
+| Forward CONNECT | `internal/proxy/forward.go:serveConnect` | yes |
 | Forward absolute-URI | `internal/proxy/forward.go` | yes |
 | WebSocket (`/ws?url=`) | `internal/proxy/websocket.go` | yes |
 | MCP stdio | `internal/mcp/scan.go` → audit logger | yes |

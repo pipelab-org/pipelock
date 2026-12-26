@@ -90,9 +90,11 @@ Activity starts with the first accept attempt. Each listener counts HTTP
 requests, CONNECT admissions and WebSocket opens separately. An intercepted
 tunnel can carry several requests. Encrypted passthrough hides those requests.
 CONNECT stays pending while the proxy checks the TLS server name, even
-after it sends HTTP 200. A refusal at that check or at session admission
-counts as blocked. An allow means the proxy admitted the tunnel to
-interception or relay. It cannot confirm that the client completed TLS.
+after it sends HTTP 200. If the client requested an address and then named
+a host, the listener counts one tunnel across both checks. A refusal at
+either check or at session admission counts as blocked. An allow means the
+proxy admitted the tunnel to interception or relay. It cannot confirm
+that the client completed TLS.
 The counters exclude health checks, admin traffic and individual WebSocket
 frames. Other services such as MCP and reverse proxy have separate listeners.
 

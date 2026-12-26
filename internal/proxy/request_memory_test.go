@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/addressprotect"
+	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/redact"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
@@ -405,5 +406,74 @@ func TestSetMemoryLimitsCoversRequests(t *testing.T) {
 	q := processRequests.Load()
 	if q == nil || q.safe != 200<<20 || q.large.size+q.ordinary.size > (192<<20)-requestIdle {
 		t.Fatalf("request scans: %+v", q)
+	}
+}
+
+// manualDeadline is a context whose deadline passes when the test closes done,
+// so the request is certainly queued first.
+type manualDeadline struct {
+	context.Context
+	done chan struct{}
+}
+
+func (c *manualDeadline) Done() <-chan struct{} { return c.done }
+
+func (c *manualDeadline) Err() error {
+	select {
+	case <-c.done:
+		return context.DeadlineExceeded
+	default:
+		return nil
+	}
+}
+
+// A request whose deadline passes, or that the proxy itself cancels, while
+// waiting for its turn is refused without having been scanned.
+func TestScanRequestBodyNeverAdmittedIsNotAFinding(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	for name, end := range map[string]func(context.Context) (context.Context, func()){
+		"deadline": func(parent context.Context) (context.Context, func()) {
+			ctx := &manualDeadline{Context: parent, done: make(chan struct{})}
+			return ctx, func() { close(ctx.done) }
+		},
+		"proxy cancellation": func(parent context.Context) (context.Context, func()) {
+			ctx, cancel := context.WithCancelCause(parent)
+			t.Cleanup(func() { cancel(nil) })
+			return ctx, func() { cancel(errAirlockTerminated) }
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			q := testRequestScans(quietMemory)
+			useRequestScans(t, q)
+			_, done, err := q.admit(t.Context(), largeBody)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer done()
+			ctx, stop := end(t.Context())
+			results := make(chan BodyScanResult, 1)
+			go func() {
+				_, result := scanRequestBody(ctx, BodyScanRequest{
+					Body: strings.NewReader(strings.Repeat("words ", largeBody/6)), ContentType: "text/plain", MaxBytes: largeBody,
+					Scanner: sc, Action: config.ActionBlock,
+				})
+				results <- result
+			}()
+			waitQueued(t, q, &q.large, 1)
+			stop()
+			result := <-results
+			if result.Clean || result.Action != config.ActionBlock || result.ScanError != "" {
+				t.Fatalf("the refusal changed: clean=%v action=%q scan error %q", result.Clean, result.Action, result.ScanError)
+			}
+			if layer := bodyFailureLayer(result, nil); layer != scanner.ScannerParser {
+				t.Errorf("layer %q", layer)
+			}
+			if got := bodyBlockDetail(result).Class; got != audit.BlockClassInfrastructureError {
+				t.Errorf("never-scanned class = %q", got)
+			}
+		})
 	}
 }

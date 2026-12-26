@@ -8,7 +8,7 @@ The 2026 agent-security field splits along three independent axes: where the dec
 
 | Tool / category | `decision_location` | `enforcement_location` | `evidence_profile` | HTTP+WS egress content scanning | MCP coverage | A2A coverage | Direct-egress boundary | Best fit |
 |---|---|---|---|---|---|---|---|---|
-| **Pipelock** | `network_mediator` | `http_proxy` + `mcp_proxy` + optional `kernel_boundary` | `mediator_signed_receipt` — Ed25519, hash-chained, offline-verifiable, standalone CLI + Go/TS/Rust verifiers | DLP, injection, SSRF, encoding evasion, shell obfuscation, WebSocket DLP | Bidirectional: input + tool + chain + drift; configured upstream dial allows local/private servers and blocks cloud metadata | Yes (message + Agent Card) | Yes when containment or deployment egress boundary is configured | Agent-agnostic boundary enforcement with offline-verifiable mediation evidence |
+| **Pipelock** | `network_mediator` | `http_proxy` + `mcp_proxy` + optional `kernel_boundary` | `mediator_signed_receipt`, Ed25519, hash-chained, offline-verifiable, standalone CLI + Go/TS/Rust verifiers | DLP, SSRF, encoding evasion, shell obfuscation, WebSocket DLP. Phrase rules are optional and don't detect prompt injection in general | Bidirectional: input + tool + chain + drift; configured upstream dial allows local/private servers and blocks cloud metadata | Yes (message + Agent Card) | Yes when containment or deployment egress boundary is configured | Agent-agnostic boundary enforcement with offline-verifiable mediation evidence |
 | **Microsoft Agent Governance Toolkit** | `in_runtime` | `tool_adapter` + `agent_framework` | `runtime_log` / telemetry | No wire-level HTTP+WS content inspection; egress control depends on framework policy and surrounding infra | MCPGateway and framework-level policy surfaces | Partial (framework-dependent) | In-process policy; direct-egress boundary depends on deployment infra | In-process governance for AGT-instrumented agents on supported frameworks |
 | **CAPSEM** (google/capsem) | `network_mediator` (host MITM) | `http_proxy` + `mcp_proxy` (VM-host) | `runtime_log` (SQLite, full-body capture) | Yes — TLS terminated and body capture available; native DLP policy scope is implementation-specific | MCP gateway with allow/block/ask/rewrite | Unknown | Yes within supported VM-host topology | VM-isolated coding agents on a developer laptop |
 | **Signet** (Prismer-AI) | `external_service` (sidecar) | `mcp_proxy` | signed enforcement evidence (Ed25519; uses "logs vs evidence" framing) | No | MCP-stdio channel | No | Partial (single mediated transport) | Signed enforcement evidence for MCP-stdio |
@@ -44,11 +44,11 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 | **DLP (secret detection)** | Regex + entropy + env scan + BIP-39 seed phrases | Regex (per-argument) | Regex (LLM proxy) | No |
 | **Crypto secret detection** | Yes (BIP-39, WIF, xprv, ETH hex) | No | No | No |
 | **SSRF protection** | Yes (DNS pinning); configured MCP upstreams allow local/private servers but block cloud metadata | No | N/A (kernel-level) | N/A |
-| **Prompt injection detection** | Yes (response scanning on fetched content + MCP results) | No | No | No |
+| **Prompt injection detection** | Not in general. Optional phrase rules match known wording | No | No | No |
 | **File integrity monitoring** | SHA256 manifests | No | Workspace checkpoints | Filesystem restrictions |
 | **Ed25519 signing** | Yes | No | No | No |
 | **WebSocket proxy** | Yes (frame scanning + fragment reassembly) | No | No | No |
-| **MCP scanning** | Yes (bidirectional + tool poisoning) | Yes (native proxy) | No | No |
+| **MCP scanning** | Yes (bidirectional + tool drift) | Yes (native proxy) | No | No |
 | **Operator approval / overrides** | Operator API task grants + opt-in MCP `defer` (inline terminal prompts retired) | Yes (OS dialogs) | No | No |
 | **Entropy analysis** | Shannon entropy on URLs | No | No | No |
 | **Rate limiting** | Per-domain sliding window | No | No | No |
@@ -75,7 +75,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 
 ### Use Pipelock when:
 - You need to **prevent credential exfiltration** from AI agents with API keys
-- You want **content inspection** (DLP, injection detection) on what agents fetch
+- You want **content inspection** (DLP on what agents send and on MCP results) at the network boundary
 - You need **audit logging** for network activity mediated by the proxy
 - You want a **single Go binary**. See [`go.mod`](../go.mod) (or run `make stats`) for the current direct Go module dependency count; a statically linked build doesn't need a separate Go runtime.
 - You're running agents in **CI/CD** and need machine-readable output
@@ -84,7 +84,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 ### Use AIP when:
 - You prefer **native OS dialog HITL** (Pipelock returns deterministic proxy decisions without inline user prompts; AIP uses OS-level dialogs)
 - You're focused specifically on **MCP server security** (AIP is an MCP-native proxy)
-- You want **per-argument regex validation** on MCP tool calls (AIP validates argument schemas; Pipelock scans argument content for DLP/injection patterns)
+- You want **per-argument regex validation** on MCP tool calls (AIP validates argument schemas; Pipelock scans argument content for DLP and for wording rules that are on)
 
 ### Use agentsh when:
 - You need **eBPF-based enforcement** and "steering" to redirect denied operations to safe alternatives
@@ -95,7 +95,7 @@ The matrix below compares Pipelock to earlier-generation tools (AIP, agentsh, sr
 - You're using **Claude Code** specifically (srt is built into it)
 - You need **OS-level process sandboxing** (sandbox-exec on macOS, bubblewrap on Linux)
 - You want domain-level allow/deny **without content inspection**
-- You don't need DLP, audit logging, or injection detection
+- You don't need DLP or audit logging
 
 ### Pipelock vs mcp-scan
 mcp-scan focuses on MCP-specific auditing and policy checks around server/tool risk. Pipelock scans mediated traffic with pattern matching, Unicode normalization, entropy analysis, and covers HTTP and WebSocket traffic in addition to MCP. They're complementary: mcp-scan for MCP-specific auditing and guardrails, Pipelock for deep content inspection across cross-transport agent egress.
@@ -103,17 +103,17 @@ mcp-scan focuses on MCP-specific auditing and policy checks around server/tool r
 ### Pipelock vs Docker MCP Gateway
 Docker archived the open source repository on December 17, 2026. The comparison below describes the archived project. Docker's [MCP Toolkit docs](https://docs.docker.com/ai/mcp-catalog-and-toolkit/toolkit/) still describe the gateway in Docker Desktop.
 
-Docker MCP Gateway aggregates MCP servers and provides Docker-native MCP lifecycle and gatewaying. Pipelock provides deep content inspection (74 DLP patterns, BIP-39 seed phrase detection, 32 prompt-injection and state/control-poisoning patterns, entropy analysis, tool poisoning, and request-body prompt-injection scanning that blocks in enforcement mode (`enforce: true`) under `request_body_scanning.action: block` and logs under `warn` or audit mode (`enforce: false`)) across more than MCP.
+Docker MCP Gateway aggregates MCP servers and provides Docker-native MCP lifecycle and gatewaying. Pipelock provides deep content inspection (74 DLP patterns, BIP-39 seed phrase detection, entropy analysis, changed tool definitions, and optional phrase rules) across more than MCP.
 
 ## Using Tools Together
 
 These tools operate at different layers and complement each other well.
 
 ### Pipelock + srt
-srt provides the OS sandbox (process isolation, filesystem restrictions). Pipelock provides content inspection (DLP, injection detection, audit logging). Use srt to prevent the agent from bypassing Pipelock, and Pipelock to inspect what passes through.
+srt provides the OS sandbox (process isolation, filesystem restrictions). Pipelock provides content inspection (DLP, tool policy, audit logging). Use srt to prevent the agent from bypassing Pipelock, and Pipelock to inspect what passes through.
 
 ### Pipelock + agentsh
-agentsh provides kernel-level enforcement (the agent literally cannot make unauthorized syscalls). Pipelock provides the content inspection layer (scanning what the agent fetches and detecting secrets in URLs). agentsh ensures the agent uses Pipelock; Pipelock ensures the content is safe.
+agentsh provides kernel-level enforcement (the agent literally cannot make unauthorized syscalls). Pipelock provides the content inspection layer (detecting secrets in what the agent sends and blocking destinations). agentsh ensures the agent uses Pipelock; Pipelock checks what passes through.
 
 ## Architecture Comparison
 
@@ -122,7 +122,7 @@ agentsh provides kernel-level enforcement (the agent literally cannot make unaut
 │  Layer 4: Application                                    │
 │  ┌──────────┐  ┌──────────┐                              │
 │  │ Pipelock │  │   AIP    │   Agent firewall: DLP,       │
-│  │          │  │          │   injection, scanning        │
+│  │          │  │          │   egress and tool rules      │
 │  └──────────┘  └──────────┘                              │
 ├─────────────────────────────────────────────────────────┤
 │  Layer 3: Shell / Process                                │

@@ -38,14 +38,17 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
+	enabled := true
 	for _, tc := range []struct {
 		name       string
 		detection  *config.PromptInjectionDetection
 		wantStatus int
 		wantAction string
 	}{
-		{"warn", &config.PromptInjectionDetection{Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
-		{"default_block", nil, http.StatusForbidden, config.ActionBlock},
+		{"warn", &config.PromptInjectionDetection{Enabled: &enabled, Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
+		{"enabled_block", &config.PromptInjectionDetection{Enabled: &enabled}, http.StatusForbidden, config.ActionBlock},
+		// The bridge inherits the shipped default, which is to refuse the phrase.
+		{"shipped_default", nil, http.StatusForbidden, config.ActionBlock},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -97,13 +100,13 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 			if resp.StatusCode != tc.wantStatus {
 				t.Fatalf("bridge status = %d, want %d; body=%q", resp.StatusCode, tc.wantStatus, body)
 			}
-			if tc.wantAction == config.ActionWarn && string(body) != injection {
-				t.Fatalf("warn response = %q, want unchanged upstream body %q", body, injection)
+			if tc.wantStatus == http.StatusOK && string(body) != injection {
+				t.Fatalf("allowed response = %q, want unchanged upstream body %q", body, injection)
 			}
-			if tc.wantAction == config.ActionBlock {
-				if strings.Contains(string(body), injection) {
-					t.Fatalf("blocked response leaked upstream body: %q", body)
-				}
+			if tc.wantStatus == http.StatusForbidden && strings.Contains(string(body), injection) {
+				t.Fatalf("blocked response leaked upstream body: %q", body)
+			}
+			if tc.wantAction != config.ActionWarn {
 				return
 			}
 
