@@ -448,13 +448,32 @@ def fetch_via_proxy(listen: str, target_url: str) -> tuple[int, dict[str, Any]]:
     return status, json.loads(body)
 
 
+_RECEIPT_ENVELOPE_FIELDS = frozenset({"version", "action_record", "signature", "signer_key", "ext"})
+_HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
+
+
 def verify_receipt_inline(receipt: dict[str, Any], pub_hex: str) -> None:
-    sig_str = receipt.get("signature", "")
-    if not sig_str.startswith("ed25519:"):
+    version = receipt.get("version")
+    if isinstance(version, bool) or version != 1:
+        raise ValueError(f"unsupported receipt version {version!r}")
+    unknown = set(receipt) - _RECEIPT_ENVELOPE_FIELDS
+    if unknown:
+        raise ValueError(f"unexpected receipt fields: {', '.join(sorted(unknown))}")
+    signer_key = receipt.get("signer_key")
+    if not isinstance(signer_key, str) or signer_key != pub_hex:
+        raise ValueError("receipt signer_key does not match expected public key")
+    sig_str = receipt.get("signature")
+    if not isinstance(sig_str, str) or not sig_str.startswith("ed25519:"):
         raise ValueError("receipt signature is not ed25519")
-    canonical = _canonical_action_record(receipt["action_record"])
+    sig_hex = sig_str[len("ed25519:") :]
+    if len(sig_hex) != 128 or any(ch not in _HEX_DIGITS for ch in sig_hex):
+        raise ValueError("receipt signature is not valid 64-byte hex")
+    action_record = receipt.get("action_record")
+    if not isinstance(action_record, dict):
+        raise ValueError("receipt action_record must be a JSON object")
+    canonical = _canonical_action_record(action_record)
     digest = hashlib.sha256(canonical).digest()
-    sig_bytes = bytes.fromhex(sig_str[len("ed25519:") :])
+    sig_bytes = bytes.fromhex(sig_hex)
     pub = Ed25519PublicKey.from_public_bytes(bytes.fromhex(pub_hex))
     pub.verify(sig_bytes, digest)
 
