@@ -16,7 +16,6 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/egressobserve"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
-	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -92,7 +91,7 @@ func scanMCPListenerHeadersForTarget(
 				if canonical == listenerAuthorization && len(values) == 1 {
 					scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
 					if scanVal != value {
-						egressTracker(ctx).observe(headersSite, metrics.EgressFinding, nil)
+						egressTracker(ctx).sigV4Header()
 					}
 				}
 				result := sc.ScanTextForCoreDLP(ctx, scanVal)
@@ -133,7 +132,7 @@ func scanMCPListenerHeadersForTarget(
 			if http.CanonicalHeaderKey(name) == listenerAuthorization && len(values) == 1 {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
 				if scanVal != value {
-					egressTracker(ctx).observe(headersSite, metrics.EgressFinding, nil)
+					egressTracker(ctx).sigV4Header()
 				}
 			}
 			allValues = append(allValues, scanVal)

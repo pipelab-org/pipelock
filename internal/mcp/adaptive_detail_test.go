@@ -52,6 +52,11 @@ func TestAirlockDiagnosticReachesCallerAndLog(t *testing.T) {
 			t.Errorf("audit missing %s: %s", want, log.String())
 		}
 	}
+	for _, unavailable := range []string{"airlock release", "session reset"} {
+		if strings.Contains(log.String(), unavailable) {
+			t.Errorf("standalone MCP diagnostic recommends an unavailable admin action %q: %s", unavailable, log.String())
+		}
+	}
 	assertAdaptiveCallerPrivacy(t, message)
 	_ = mcpAirlockDiagnostic(MCPInputEvaluation{}, MCPProxyOpts{}, nil, nil)
 }

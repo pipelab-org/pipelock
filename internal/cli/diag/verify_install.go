@@ -659,6 +659,9 @@ func inactiveControl(what, enable string) VerifyResult {
 }
 
 func checkScanningPolicy(env *VerifyEnv) VerifyResult {
+	if env.Cfg.MCPToolPolicy.BuiltInRules {
+		return VerifyResult{Status: verifyStatusFail, Detail: "mcp_tool_policy sets an action but no rules; the MCP proxy and listener add the built-in rules, but this check covers agent hooks, which have none"}
+	}
 	if !env.Cfg.MCPToolPolicy.Enabled {
 		return VerifyResult{Status: verifyStatusFail, Detail: "mcp_tool_policy is disabled in config"}
 	}

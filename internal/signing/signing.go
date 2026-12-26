@@ -444,6 +444,16 @@ func readAndDecodePrivateKeyFile(
 	path string,
 	decode func(string) (ed25519.PrivateKey, error),
 ) (ed25519.PrivateKey, error) {
+	data, err := ReadPrivateKeyFile(path)
+	if err != nil {
+		return nil, err
+	}
+	return decode(string(data))
+}
+
+// ReadPrivateKeyFile applies the key loader's file checks without decoding the
+// contents. Provisioning uses it to distinguish unsafe files from corrupt keys.
+func ReadPrivateKeyFile(path string) ([]byte, error) {
 	data, err := securefile.Read(path, securefile.Options{
 		MaxBytes:        privateKeyFileMaxBytes,
 		DisallowedPerms: 0o037,
@@ -451,5 +461,5 @@ func readAndDecodePrivateKeyFile(
 	if err != nil {
 		return nil, fmt.Errorf("reading private key: %w", err)
 	}
-	return decode(string(data))
+	return data, nil
 }

@@ -843,6 +843,11 @@ type MCPToolPolicy struct {
 	// warn (default) or block. Either way the verdict names
 	// incomplete_pair_check.
 	OnIncompleteCheck string `yaml:"on_incomplete_check,omitempty" json:"on_incomplete_check,omitempty"`
+	// BuiltInRules is set at load when the section names an action but neither
+	// `enabled` nor rules. The MCP modes then supply the built-in rules under
+	// that action. It is JSON-visible so the policy hash tells this apart from
+	// an explicit `enabled: false` with the same action.
+	BuiltInRules bool `yaml:"-" json:"built_in_rules,omitempty"`
 }
 
 // DeferConfig configures per-action held authorization for supported MCP

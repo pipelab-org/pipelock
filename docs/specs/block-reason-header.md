@@ -183,7 +183,7 @@ When `block_all` applies, all refusals on the transport use one fixed adaptive r
 
 Scanners retain their existing execution order, audit events, metrics, receipts and adaptive signals. This contract covers the refusal's contents, not timing or access to operator evidence. Keep logs, receipts, metrics and stats outside an untrusted caller's reach.
 
-Outside `block_all`, an adaptive block gives the caller its enforcement category and guidance to ask the operator to inspect or reset the session. HTTP paths with a fixed block body carry that guidance in the optional `X-Pipelock-Adaptive-Detail` header. Caller-facing messages contain no adaptive score, threshold, level, or timer settings.
+Outside `block_all`, an adaptive block gives the caller its enforcement category and uniform guidance to wait for auto-recovery or ask the operator to inspect the session. HTTP paths with a fixed block body carry that guidance in the optional `X-Pipelock-Adaptive-Detail` header. Caller-facing messages contain no adaptive score, threshold, level, or timer settings.
 
 The full explanation stays in operator diagnostics: category, enforcement-scope score, configured initial `escalation_threshold`, level, and recovery settings. HTTP audit events retain the request ID for correlation. MCP proxies write diagnostic details to stderr so stdio stdout remains a JSON-RPC stream.
 

@@ -1015,6 +1015,7 @@ func (o MCPProxyOpts) emitAdmittedReceiptDecision(d MCPDecision) ([]byte, error)
 }
 
 func (o MCPProxyOpts) emitMCPReceiptDecision(d MCPDecision, admit bool) ([]byte, error) {
+	d.receiptMetrics = o.Metrics
 	d.Receipt = o.withReceiptPolicyHash(d.Receipt)
 	if o.ReceiptGroup != nil {
 		if admit && o.ReceiptGroup.Shards != nil && d.Receipt.ActionID != "" && !d.Receipt.ShardSelected {

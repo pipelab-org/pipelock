@@ -12,6 +12,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/contract/proxydecision"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
+	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 )
 
@@ -75,6 +76,7 @@ type MCPDecision struct {
 	// family must confirm this write before the caller can commit its state.
 	Durable bool
 
+	receiptMetrics     *metrics.Metrics
 	outcome            *TrackedRequestOutcome
 	retryV1NotAppended bool
 	denial             *mcpDenialAudit
@@ -254,7 +256,7 @@ func emitMCPDecision(
 		return outbound, fmt.Errorf("%w: %w", ErrReceiptRequired, err)
 	}
 	if d.Receipt.ActionID != "" && v2Emitter != nil {
-		if v2Err := emitMCPV2Decision(v2Emitter, d.Receipt, receiptRequired, syncReceipt); v2Err != nil {
+		if v2Err := emitMCPV2Decision(v2Emitter, d.Receipt, receiptRequired, syncReceipt, d.receiptMetrics); v2Err != nil {
 			if err == nil || syncReceipt {
 				err = v2Err
 			}
@@ -312,13 +314,14 @@ func emitMCPDecision(
 // emitMCPV2Decision writes the v2 proxy_decision receipt for opts. durable
 // selects the fsync-confirmed write; required turns an underivable v2 payload
 // into an error instead of a skip.
-func emitMCPV2Decision(v2Emitter *proxydecision.Emitter, opts receipt.EmitOpts, required, durable bool) error {
+func emitMCPV2Decision(v2Emitter *proxydecision.Emitter, opts receipt.EmitOpts, required, durable bool, m *metrics.Metrics) error {
 	if v2Emitter == nil {
 		return nil
 	}
 	v2Decision, ok := mcpV2DecisionFromReceipt(opts)
 	if !ok {
 		if required {
+			m.RecordEmitFailure(receipt.FailReasonRecord)
 			return fmt.Errorf("%w: could not derive v2 decision action_id=%s transport=%s target=%q",
 				errMCPV2ReceiptEmit, opts.ActionID, opts.Transport, opts.Target)
 		}
@@ -331,6 +334,9 @@ func emitMCPV2Decision(v2Emitter *proxydecision.Emitter, opts receipt.EmitOpts, 
 		emitErr = v2Emitter.Emit(v2Decision)
 	}
 	if err := emitErr; err != nil {
+		// Count the attempt before error selection. An optional decision
+		// can return a concurrent v1 error instead of this one.
+		m.RecordEmitFailure(receipt.FailReasonRecord)
 		return fmt.Errorf("%w: %w", errMCPV2ReceiptEmit, err)
 	}
 	return nil
@@ -404,7 +410,7 @@ func emitMCPOutcome(
 	// durably, so it is synced too: losing it would leave that allow intent
 	// unmatched for a call that was refused.
 	durable := requireReceipts && opts.Verdict == config.ActionBlock
-	d := MCPDecision{Receipt: opts, Durable: durable, RequireReceipt: requireReceipts && group != nil, RequiredMode: requireReceipts}
+	d := MCPDecision{Receipt: opts, receiptMetrics: receiptLogMetrics(logW), Durable: durable, RequireReceipt: requireReceipts && group != nil, RequiredMode: requireReceipts}
 	var err error
 	if group != nil {
 		_, err = EmitMCPGroupDecision(*group, nil, d)
@@ -412,7 +418,7 @@ func emitMCPOutcome(
 		_, err = EmitMCPDecision(receiptEmitter, v2Emitter, nil, d)
 	}
 	if err != nil {
-		logReceiptEmitFailure(logW, err, requireReceipts, opts.Verdict)
+		logOutcomeReceiptFailure(logW, err, requireReceipts, opts.Verdict)
 	}
 }
 

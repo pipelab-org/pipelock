@@ -42,6 +42,12 @@ import (
 func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool) (
 	*ReverseProxyHandler, *egresswriter.Run, string,
 ) {
+	return newTestReverseEgressSetupWith(t, action, requireReceipts, nil)
+}
+
+func newTestReverseEgressSetupWith(t *testing.T, action string, requireReceipts bool, configure func(*config.Config)) (
+	*ReverseProxyHandler, *egresswriter.Run, string,
+) {
 	t.Helper()
 	upstreamSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
@@ -68,6 +74,9 @@ func newTestReverseEgressSetup(t *testing.T, action string, requireReceipts bool
 	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
 	cfg.FlightRecorder.Enabled = true
 	cfg.FlightRecorder.RequireReceipts = requireReceipts
+	if configure != nil {
+		configure(cfg)
+	}
 	cfg.ApplyDefaults()
 	cfg.DLP.Patterns = append(cfg.DLP.Patterns, audienceReceiptTestPattern("api.vendor.example"))
 
@@ -286,6 +295,31 @@ func TestReverseProxyEgressEvidenceVerifiedAndMissing(t *testing.T) {
 	})
 }
 
+func TestReverseProxyEgressEvidenceConfiguredExemption(t *testing.T) {
+	rp, run, dir := newTestReverseEgressSetupWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+		cfg.Suppress = []config.SuppressEntry{{Rule: "BenignMarker", Path: "*"}}
+	})
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/benign", strings.NewReader(httpMarker))
+	req.Header.Set("Content-Type", "text/plain")
+	w := httptest.NewRecorder()
+	rp.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("exempt reverse request status=%d body=%s", w.Code, w.Body)
+	}
+	start, end := run.Seal()
+	observeAllReverseSites(t, run, start, end)
+	if report := run.Report(); report.Status != "findings" || report.Observed.Decisions != 1 || report.Observed.Paired != 1 || !report.Observed.PairedAll {
+		t.Fatalf("reverse exemption report = %+v", report)
+	}
+	ds := readSignedReverseDecisions(t, dir, run.Session())
+	if len(ds) != 2 || ds[0].SiteID != SiteReverseBodyOriginal || ds[0].RuleID != egressRuleID("BenignMarker") ||
+		ds[0].FindingDisposition != egressevidence.FindingExempt || ds[0].Authorization.Kind != egressevidence.AuthorizationExemption ||
+		ds[0].Authorization.Origin != egressevidence.PolicyOriginOperator || ds[0].Authorization.Ref != httpExemptionRef("suppress", "BenignMarker") ||
+		ds[0].PlannedByteForm != egressevidence.ByteFormOriginal || ds[1].Outcome.Release != egressevidence.ReleaseComplete {
+		t.Fatalf("unexpected reverse exemption decision pair: %+v", ds)
+	}
+}
+
 func TestReverseProxyEgressEvidenceMissingRequiredRun(t *testing.T) {
 	rp, _, _ := newTestReverseEgressSetup(t, config.ActionWarn, true)
 	rp.egressRunPtr.Store(nil)
@@ -462,12 +496,35 @@ func TestAuthorizeReverseEgressDecisionPolicyResolution(t *testing.T) {
 	if authorize(badDest) {
 		t.Fatal("expected mismatched destination ref to be rejected")
 	}
-	// FindingExempt is unsupported on reverse proxy and must be rejected.
+	// Configured body exemptions are admitted only when the exact pattern and
+	// exemption kind are present in the policy snapshot.
+	const exemptPattern = "BenignMarker"
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.DisablePatterns = []string{exemptPattern}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: exemptPattern, Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+	// The scanner snapshot is immutable; rebuild it with the policy additions.
+	sc.Close()
+	sc = scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	authorize = AuthorizeReverseEgressDecision(reg, cfg, sc, upstreamURL)
 	exempt := base(SiteReverseHeader)
+	exempt.RuleID = egressRuleID(exemptPattern)
 	exempt.FindingDisposition = egressevidence.FindingExempt
-	exempt.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Ref: "exempt.test", Origin: egressevidence.PolicyOriginOperator}
-	if authorize(exempt) {
-		t.Fatal("expected FindingExempt to be rejected")
+	exempt.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Ref: httpExemptionRef("disabled", exemptPattern), Origin: egressevidence.PolicyOriginOperator}
+	if !authorize(exempt) {
+		t.Fatal("configured header exemption rejected")
+	}
+	badExempt := exempt
+	badExempt.Authorization.Ref = httpExemptionRef("disabled", "OtherPattern")
+	if authorize(badExempt) {
+		t.Fatal("unconfigured exemption reference accepted")
+	}
+	coreExempt := exempt
+	coreExempt.PatternClass = egressevidence.PatternCoreFloor
+	coreExempt.RuleID = egressRuleID("AWS Access ID")
+	coreExempt.Authorization.Ref = httpExemptionRef("disabled", "AWS Access ID")
+	if authorize(coreExempt) {
+		t.Fatal("operator exemption for core pattern accepted")
 	}
 	// FindingRedact must be rejected when redaction is disabled in config.
 	redactDec := base(SiteReverseBodyPostTransform)

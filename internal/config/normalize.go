@@ -72,16 +72,23 @@ func normalizeConductor(c *Conductor) {
 // explicitly set to false" (user intent). We unmarshal into a raw map to detect
 // which fields are actually present with a non-nil value, then default the rest.
 // It also records ambiguous legacy MCP settings without changing their defaults.
-func applySecurityDefaults(rawYAML []byte, cfg *Config) {
-	var raw map[string]interface{}
-	if err := yaml.Unmarshal(rawYAML, &raw); err != nil {
+func applySecurityDefaults(rawYAML []byte, cfg *Config, policyBundle bool) {
+	var sections struct {
+		// Match Config.Agents' string keys even when YAML infers a scalar
+		// type for an unquoted profile name.
+		Agents map[string]map[string]interface{} `yaml:"agents"`
+		Other  map[string]interface{}            `yaml:",inline"`
+	}
+	if err := yaml.Unmarshal(rawYAML, &sections); err != nil {
 		// Primary unmarshal already succeeded; treat parse errors as "all
 		// omitted" so we fail closed with every security default enabled. A nil
 		// map makes every section lookup below nil, and setBoolDefault turns a
 		// nil section into true, so this path and the normal path share one list
 		// and cannot drift apart.
-		raw = nil
+		sections.Agents = nil
+		sections.Other = nil
 	}
+	raw := sections.Other
 
 	setBoolDefault := func(section map[string]interface{}, key string, target *bool) {
 		if section == nil {
@@ -109,6 +116,12 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 	warnAmbiguousMCPDisable("mcp_input_scanning", cfg.MCPInputScanning.Enabled, cfg.MCPInputScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_scanning", cfg.MCPToolScanning.Enabled, cfg.MCPToolScanning.Action, false)
 	warnAmbiguousMCPDisable("mcp_tool_policy", cfg.MCPToolPolicy.Enabled, cfg.MCPToolPolicy.Action, len(cfg.MCPToolPolicy.Rules) != 0)
+
+	// A Conductor bundle leaves these switches to the follower, and the merge
+	// checks its tool policy rules against the follower's own settings.
+	if !policyBundle {
+		applyMCPOmittedEnabled(raw, sections.Agents, cfg)
+	}
 
 	dlp, _ := raw["dlp"].(map[string]interface{})
 	setBoolDefault(dlp, "scan_env", &cfg.DLP.ScanEnv)
@@ -221,6 +234,52 @@ func applySecurityDefaults(rawYAML []byte, cfg *Config) {
 
 	conductor, _ := raw["conductor"].(map[string]interface{})
 	setBoolDefault(conductor, "honor_remote_kill_switch", &cfg.Conductor.HonorRemoteKillSwitch)
+}
+
+// applyMCPOmittedEnabled keeps an MCP section on when the file configures it
+// without saying `enabled`. A plain bool reads that as false, and false plus an
+// action is how an operator turns a section off, so writing only `action: warn`
+// used to disable the scanner it was meant to tune. Only an explicit
+// `enabled: false` turns a section off.
+func applyMCPOmittedEnabled(raw map[string]interface{}, agents map[string]map[string]interface{}, cfg *Config) {
+	omitted := func(section map[string]interface{}, key string) bool {
+		return section != nil && section[key] == nil
+	}
+
+	input, _ := raw["mcp_input_scanning"].(map[string]interface{})
+	if omitted(input, "enabled") && cfg.MCPInputScanning.Action != "" {
+		cfg.MCPInputScanning.Enabled = true
+	}
+
+	tools, _ := raw["mcp_tool_scanning"].(map[string]interface{})
+	if omitted(tools, "enabled") && cfg.MCPToolScanning.Action != "" {
+		cfg.MCPToolScanning.Enabled = true
+		// Leaving the section out also turns drift detection on, so naming an
+		// action must not lose it.
+		if omitted(tools, "detect_drift") {
+			cfg.MCPToolScanning.DetectDrift = true
+		}
+	}
+
+	applyPolicy := func(section map[string]interface{}, policy *MCPToolPolicy) {
+		if !omitted(section, "enabled") {
+			return
+		}
+		if len(policy.Rules) > 0 {
+			policy.Enabled = true
+		} else if policy.Action != "" {
+			policy.BuiltInRules = true
+		}
+	}
+	policy, _ := raw["mcp_tool_policy"].(map[string]interface{})
+	applyPolicy(policy, &cfg.MCPToolPolicy)
+
+	for name, profile := range cfg.Agents {
+		policy, _ := agents[name]["mcp_tool_policy"].(map[string]interface{})
+		if profile.MCPToolPolicy != nil {
+			applyPolicy(policy, profile.MCPToolPolicy)
+		}
+	}
 }
 
 // validateExplicitEntropyThreshold rejects a configured non-positive path
@@ -416,6 +475,11 @@ func (c *Config) ApplyDefaults() {
 	}
 	if c.MCPToolPolicy.Enabled && c.MCPToolPolicy.Action == "" {
 		c.MCPToolPolicy.Action = ActionWarn
+	}
+	for _, profile := range c.Agents {
+		if p := profile.MCPToolPolicy; p != nil && p.Enabled && p.Action == "" {
+			p.Action = ActionWarn
+		}
 	}
 	if c.Defer.TimeoutSeconds <= 0 {
 		c.Defer.TimeoutSeconds = 2

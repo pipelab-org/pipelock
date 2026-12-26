@@ -48,6 +48,7 @@ func TestValidateMergedAgent_SessionProfilingBlockAction(t *testing.T) {
 func TestValidateMergedAgent_MCPToolPolicyEnabledEmptyAction(t *testing.T) {
 	cfg := testConfig()
 	cfg.MCPToolPolicy.Enabled = true
+	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{{Name: "example", ToolPattern: "^example$", Action: config.ActionBlock}}
 	cfg.MCPToolPolicy.Action = "" // empty action is valid (uses default)
 	if err := ValidateMergedAgent("test-agent", cfg); err != nil {
 		t.Fatalf("empty mcp_tool_policy action should be valid: %v", err)
@@ -91,6 +92,7 @@ func TestValidateMergedAgent_RedirectProfileValidExec(t *testing.T) {
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
 		{
 			Name:            "redirect-rule",
+			ToolPattern:     "^example$",
 			Action:          config.ActionRedirect,
 			RedirectProfile: "handler",
 		},
@@ -106,7 +108,7 @@ func TestValidateMergedAgent_RuleNonRedirectAction(t *testing.T) {
 	cfg.MCPToolPolicy.Enabled = true
 	cfg.MCPToolPolicy.Action = config.ActionBlock
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "block-rule", Action: config.ActionBlock},
+		{Name: "block-rule", ToolPattern: "^example$", Action: config.ActionBlock},
 	}
 	if err := ValidateMergedAgent("test-agent", cfg); err != nil {
 		t.Fatalf("block rule without redirect_profile should be valid: %v", err)
@@ -119,7 +121,7 @@ func TestValidateMergedAgent_RuleWarnAction(t *testing.T) {
 	cfg.MCPToolPolicy.Enabled = true
 	cfg.MCPToolPolicy.Action = config.ActionWarn
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "warn-rule", Action: config.ActionWarn},
+		{Name: "warn-rule", ToolPattern: "^example$", Action: config.ActionWarn},
 	}
 	if err := ValidateMergedAgent("test-agent", cfg); err != nil {
 		t.Fatalf("warn rule without redirect_profile should be valid: %v", err)
@@ -135,8 +137,8 @@ func TestValidateMergedAgent_MultipleRedirectProfiles(t *testing.T) {
 		"handler-b": {Exec: []string{"/usr/bin/b", "--flag"}},
 	}
 	cfg.MCPToolPolicy.Rules = []config.ToolPolicyRule{
-		{Name: "rule-a", Action: config.ActionRedirect, RedirectProfile: "handler-a"},
-		{Name: "rule-b", Action: config.ActionRedirect, RedirectProfile: "handler-b"},
+		{Name: "rule-a", ToolPattern: "^example$", Action: config.ActionRedirect, RedirectProfile: "handler-a"},
+		{Name: "rule-b", ToolPattern: "^example$", Action: config.ActionRedirect, RedirectProfile: "handler-b"},
 	}
 	if err := ValidateMergedAgent("test-agent", cfg); err != nil {
 		t.Fatalf("multiple valid redirect profiles should pass: %v", err)

@@ -712,7 +712,7 @@ type Proxy struct {
 	reloadTailCheck      receipt.TailCheckCache                // evidence shards reload already validated; each reload re-checks only changed bytes
 	receiptEmitterPtr    atomic.Pointer[receipt.Emitter]       // v1 action receipt emitter (nil = disabled)
 	v2EmitterPtr         atomic.Pointer[proxydecision.Emitter] // v2 proxy_decision emitter, dual-emitted with v1 (nil = disabled)
-	v2EmitFailLog        v2EmitFailureLog                      // rate-limits the repeated error line from a latched v2 emitter; reset on reload
+	v2EmitFailLog        receipt.FailureLog                    // rate-limits the repeated error line from a latched v2 emitter; reset on reload
 	receiptGroupPtr      atomic.Pointer[receiptGroupRuntime]   // paired per-shard emitters; nil uses the legacy single chain
 	receiptKeyPath       string                                // active signing key path, for reload comparison
 	receiptKeysMu        sync.Mutex                            // guards receiptKeysHeld
@@ -913,6 +913,7 @@ const shieldRewriteHeader = "X-Pipelock-Shield-Rewrite"
 const (
 	adaptiveEnforcementLayer        = "adaptive_enforcement"
 	adaptiveRecoverHint             = "wait for auto-recovery or run pipelock session reset <key>"
+	invocationAdaptiveRecoverHint   = "wait for auto-recovery (invocation sessions cannot be reset via the admin API; signed --adaptive-reset-file applies only to local subprocess MCP servers)"
 	adaptiveBlockedReason           = "blocked by adaptive enforcement"
 	adaptiveRecoveryResidualExpired = "residual_score_expired"
 	adaptiveRecoveryTimer           = "time_based_recovery"
@@ -1208,7 +1209,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				}
 			}
 			if evidence != nil {
-				evidence.urlResult(httpRedirectURL, result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
+				evidence.sentURLResult(httpRedirectURL, currentScanner, redirectURL, withoutFragment(redirectURL), result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
 			}
 			p.metrics.RecordURLDecisions(redirectTransport, result.Decisions)
 			redirectAuditCtx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
@@ -1266,6 +1267,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 					}
 				}
 				headerResult := scanRequestHeadersForTargetWithAudience(context.WithValue(headerObservation.withContext(req.Context()), headerDLPMethodKey{}, req.Method), req.Header, currentCfg, currentScanner, redirectURL, nil, onAllow)
+				evidence.exemptions(httpRedirectHeaders, headerObservation.headerExemptions())
 				headerCheckStatus := headerObservation.header(headerResult)
 				headerCheck.Finish(headerCheckStatus)
 				evidence.check(headerCheckStatus)
@@ -2950,7 +2952,7 @@ func (p *Proxy) reload(cfg *config.Config, sc *scanner.Scanner, onPublish func()
 	}
 	// The emitter may be a different one now: its first failure must be logged
 	// with its cause, not counted against the previous emitter's latch.
-	p.v2EmitFailLog.reset()
+	p.v2EmitFailLog.Reset()
 
 	// Apply enabled CEE components before publishing their config. A stricter
 	// budget therefore cannot briefly run with the old, more permissive limit.
@@ -5995,7 +5997,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	urlCheck.Finish(urlCheckStatus)
 	evidence.checkURL(urlCheckStatus)
 	if evidence != nil {
-		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
+		evidence.sentURLResult(httpTarget, sc, targetURL, withoutFragment(targetURL), result, urlResultBlocks(cfg, sc, targetURL, result))
 	}
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {

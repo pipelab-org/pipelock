@@ -7,6 +7,7 @@ import "github.com/luckyPipewrench/pipelock/internal/identitykey"
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 )
@@ -47,6 +48,15 @@ var forwardedClientHeaders = []string{
 	"Via",
 }
 
+// stripClientIdentityHeaders removes the internal agent header and the headers a
+// client can use to assert its own address or route.
+func stripClientIdentityHeaders(h http.Header) {
+	h.Del(AgentHeader)
+	for _, name := range forwardedClientHeaders {
+		h.Del(name)
+	}
+}
+
 // stripInternalIdentity removes both the X-Pipelock-Agent header and
 // the ?agent= query parameter from an outbound request so
 // attacker-supplied identity hints cannot bleed through to downstream
@@ -64,17 +74,19 @@ func stripInternalIdentity(r *http.Request) {
 	if r == nil {
 		return
 	}
-	r.Header.Del(AgentHeader)
-	for _, h := range forwardedClientHeaders {
-		r.Header.Del(h)
-	}
+	stripClientIdentityHeaders(r.Header)
 	if r.URL == nil {
 		return
 	}
-	q := r.URL.Query()
+	stripAgentHint(r.URL)
+}
+
+// stripAgentHint removes the ?agent= query parameter.
+func stripAgentHint(u *url.URL) {
+	q := u.Query()
 	if !q.Has(agentQueryParam) {
 		return
 	}
 	q.Del(agentQueryParam)
-	r.URL.RawQuery = q.Encode()
+	u.RawQuery = q.Encode()
 }

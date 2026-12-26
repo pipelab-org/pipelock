@@ -6,9 +6,7 @@ package proxy
 import (
 	"errors"
 	"fmt"
-	"sync"
 	"sync/atomic"
-	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
@@ -198,94 +196,10 @@ func recordV2ReceiptEmitFailure(metrics receipt.MetricsSink) {
 	}
 }
 
-// v2EmitFailureSummaryInterval is how often a repeated latched-emitter
-// failure is summarized instead of logged one line per decision.
-const v2EmitFailureSummaryInterval = time.Minute
-
-// v2EmitFailureLog rate-limits the error line for a v2 emit failure that
-// repeats because the emitter is latched unhealthy. The emitter refuses every
-// decision after its first write failure, so each later decision would log the
-// same error: the first is logged with its cause, the rest are counted, and a
-// summary with the count is logged once per interval.
-//
-// It is state of one Proxy and is shared by every transport of that Proxy,
-// because the audit logger is copied per request and cannot hold it. Reload
-// keeps it, except that a reload resets it: a replacement emitter's first
-// failure must be logged with its cause, not counted against the old one.
-// The zero value is ready to use. A nil *v2EmitFailureLog never suppresses.
-type v2EmitFailureLog struct {
-	mu       sync.Mutex
-	now      func() time.Time // nil means time.Now; tests inject a fake clock
-	interval time.Duration    // zero means v2EmitFailureSummaryInterval
-	// states is keyed by the cause label, a small fixed set, so it stays
-	// bounded.
-	states map[string]*v2EmitFailureState
-}
-
-type v2EmitFailureState struct {
-	lastLogged time.Time
-	suppressed int
-}
-
-// v2EmitFailureVerdict is what the caller must log for one failure.
-type v2EmitFailureVerdict int
-
-const (
-	v2EmitFailureLogFull    v2EmitFailureVerdict = iota // log the full line
-	v2EmitFailureSuppress                               // log nothing; counted
-	v2EmitFailureLogSummary                             // log a summary with the count
-)
-
-// observe records one latched failure for cause and says what to log. For
-// v2EmitFailureLogSummary the returned count is the failures since the last
-// line, including this one.
-func (l *v2EmitFailureLog) observe(cause string) (v2EmitFailureVerdict, int) {
-	if l == nil {
-		return v2EmitFailureLogFull, 0
-	}
-	l.mu.Lock()
-	defer l.mu.Unlock()
-	now := time.Now
-	if l.now != nil {
-		now = l.now
-	}
-	interval := l.interval
-	if interval <= 0 {
-		interval = v2EmitFailureSummaryInterval
-	}
-	t := now()
-	st := l.states[cause]
-	if st == nil {
-		if l.states == nil {
-			l.states = make(map[string]*v2EmitFailureState)
-		}
-		l.states[cause] = &v2EmitFailureState{lastLogged: t}
-		return v2EmitFailureLogFull, 0
-	}
-	st.suppressed++
-	if t.Sub(st.lastLogged) < interval {
-		return v2EmitFailureSuppress, 0
-	}
-	count := st.suppressed
-	st.lastLogged = t
-	st.suppressed = 0
-	return v2EmitFailureLogSummary, count
-}
-
-// reset forgets what was logged, so the next failure logs in full.
-func (l *v2EmitFailureLog) reset() {
-	if l == nil {
-		return
-	}
-	l.mu.Lock()
-	l.states = nil
-	l.mu.Unlock()
-}
-
 // logV2EmitFailure logs a v2 emit failure at error level. A failure that only
 // repeats an already-latched emitter goes through limiter (nil logs every one).
 // Every other failure is a fresh event and is always logged.
-func logV2EmitFailure(logger *audit.Logger, limiter *v2EmitFailureLog, opts receipt.EmitOpts, err error) {
+func logV2EmitFailure(logger *audit.Logger, limiter *receipt.FailureLog, opts receipt.EmitOpts, err error) {
 	if logger == nil {
 		return
 	}
@@ -304,26 +218,18 @@ func logV2EmitFailure(logger *audit.Logger, limiter *v2EmitFailureLog, opts rece
 	if cause == receiptFailureEmitterUnhealthy {
 		cause = receiptLabelOther
 	}
-	switch verdict, count := limiter.observe(cause); verdict {
-	case v2EmitFailureSuppress:
-	case v2EmitFailureLogSummary:
+	switch verdict, count := limiter.Observe(cause); verdict {
+	case receipt.SuppressFailure:
+	case receipt.LogFailureSummary:
 		logger.LogError(ctx,
 			fmt.Errorf("emit v2 proxy_decision repeated failure=%s cause=%s suppressed=%d window=%s",
-				receiptFailureEmitterUnhealthy, cause, count, limiter.summaryInterval()))
+				receiptFailureEmitterUnhealthy, cause, count, receipt.FailureSummaryInterval))
 	default:
 		logger.LogError(ctx,
 			fmt.Errorf("emit v2 proxy_decision verdict=%s phase=%s layer=%s failure=%s cause=%s; repeats are summarized every %s",
 				receiptVerdictLabel(opts.Verdict), receiptPhaseLabel(opts.DecisionPhase), receiptLayerLabel(opts.Layer),
-				receiptFailureEmitterUnhealthy, cause, limiter.summaryInterval()))
+				receiptFailureEmitterUnhealthy, cause, receipt.FailureSummaryInterval))
 	}
-}
-
-// summaryInterval is the window the limiter summarizes over.
-func (l *v2EmitFailureLog) summaryInterval() time.Duration {
-	if l == nil || l.interval <= 0 {
-		return v2EmitFailureSummaryInterval
-	}
-	return l.interval
 }
 
 // emitV2Receipt dual-emits the v2 proxy_decision for opts on the main proxy.

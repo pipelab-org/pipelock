@@ -157,3 +157,38 @@ func TestScanRequestBody_DistinctSeedPhrasesRecordedSeparately(t *testing.T) {
 		}
 	}
 }
+
+func TestTransformedBodyDLPDropTracksTheSameValue(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.ScanEnv = false
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Marker", Regex: "MARKER-[A-Z]+", Severity: config.SeverityMedium})
+	sc, err := scanner.New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(sc.Close)
+	match := func(value string) scanner.TextDLPMatch {
+		t.Helper()
+		result := sc.ScanTextForDLPQuiet(t.Context(), value)
+		if len(result.Findings()) != 1 {
+			t.Fatalf("findings for %q = %+v", value, result.Findings())
+		}
+		return result.Findings()[0]
+	}
+	before := droppedBodyDLPMatch{match: match("MARKER-ALPHA"), reason: "suppressed"}
+	sameAfter := droppedBodyDLPMatch{match: match("MARKER-ALPHA"), reason: "suppressed"}
+	otherAfter := droppedBodyDLPMatch{match: match("MARKER-BETA"), reason: "suppressed"}
+
+	rewritten := transformedBodyDLPDropKeys([]droppedBodyDLPMatch{before}, nil)
+	if !(BodyScanResult{transformedDLPDrops: rewritten}).dlpDropWasTransformed(before) {
+		t.Fatal("pre-redaction-only drop was not marked transformed")
+	}
+	unchanged := transformedBodyDLPDropKeys([]droppedBodyDLPMatch{before}, []droppedBodyDLPMatch{sameAfter})
+	if (BodyScanResult{transformedDLPDrops: unchanged}).dlpDropWasTransformed(before) {
+		t.Fatal("a still-present value was marked transformed")
+	}
+	other := transformedBodyDLPDropKeys([]droppedBodyDLPMatch{before}, []droppedBodyDLPMatch{otherAfter})
+	if !(BodyScanResult{transformedDLPDrops: other}).dlpDropWasTransformed(before) {
+		t.Fatal("an unrelated post-redaction value hid a rewritten match")
+	}
+}

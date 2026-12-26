@@ -557,3 +557,14 @@ func TestScoreEnforcementObservationScope(t *testing.T) {
 		}
 	}
 }
+
+func TestScoreActionOnlyToolPolicyIsNotCalledDisabled(t *testing.T) {
+	for _, actionOnly := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.MCPToolPolicy = config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: actionOnly}
+		category, findings := scoreMCPToolPolicy(cfg)
+		if category.Score != 0 || len(findings) != 1 || strings.Contains(findings[0].Message, "is disabled") == actionOnly {
+			t.Fatalf("action only %v: %+v %+v", actionOnly, category, findings)
+		}
+	}
+}

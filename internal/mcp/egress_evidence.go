@@ -10,6 +10,7 @@ import (
 	"maps"
 	"net/http"
 	"net/url"
+	"slices"
 	"sort"
 	"strings"
 	"sync/atomic"
@@ -27,6 +28,8 @@ import (
 )
 
 const (
+	mcpSigV4ExemptionRef = "exemption.sigv4"
+
 	argumentsSite  = ".tool_dispatch.tool_arguments.normalized.arguments"
 	rawSite        = ".tool_dispatch.envelope.original.raw"
 	resourceSite   = ".tool_dispatch.url.original.resource"
@@ -156,6 +159,14 @@ func AuthorizeMCPEgressDecision(
 			return !hidden && d.DestinationRedaction == nil &&
 				mode == ee.TransportMCPHTTPListener && d.SiteID == ee.SiteID(string(mode)+headersSite) && d.PlannedByteForm == ee.ByteFormOriginal &&
 				d.Authorization.Kind == ee.AuthorizationPermit && permits[d.Authorization.Ref] == d.Authorization.Origin
+		case ee.FindingExempt:
+			// The real upstream is checked even when the record withholds its name.
+			return mode == ee.TransportMCPHTTPListener &&
+				d.SiteID == ee.SiteID(string(mode)+headersSite) && d.Location == ee.LocationHeader &&
+				d.PatternClass == ee.PatternCoreFloor && d.RuleID == mcpRuleID(mcpSigV4ExemptionRef) &&
+				d.Authorization.Kind == ee.AuthorizationExemption && d.Authorization.Origin == ee.PolicyOriginBuiltin &&
+				d.Authorization.Ref == mcpSigV4ExemptionRef && d.PlannedByteForm == ee.ByteFormOriginal &&
+				upstream != nil && strings.EqualFold(upstream.Scheme, "https") && scanner.IsAWSEndpointHost(upstream.Hostname())
 		}
 		return false
 	}
@@ -536,6 +547,14 @@ func (t *mcpEgressTracker) add(f mcpFinding) {
 	t.findings = append(t.findings, f)
 }
 
+// sigV4Header records the built-in allowance for an AWS signature sent to AWS.
+// The listener scan and the outgoing scan both see the header; it counts once.
+func (t *mcpEgressTracker) sigV4Header() {
+	if t != nil {
+		t.add(mcpFinding{suffix: headersSite, pattern: mcpSigV4ExemptionRef, auth: ee.Authorization{Kind: ee.AuthorizationExemption, Origin: ee.PolicyOriginBuiltin, Ref: mcpSigV4ExemptionRef}})
+	}
+}
+
 func (t *mcpEgressTracker) audience(allows []scanner.CredentialAudienceAllow) {
 	if t == nil {
 		return
@@ -577,7 +596,7 @@ func (t *mcpEgressTracker) decision(f mcpFinding, action string, forward bool) e
 		PatternClass:         ee.PatternConfigured,
 		Authorization:        f.auth,
 	}
-	if config.IsCoreDLPPatternName(f.pattern) {
+	if f.pattern == mcpSigV4ExemptionRef || config.IsCoreDLPPatternName(f.pattern) {
 		d.PatternClass = ee.PatternCoreFloor
 	}
 	switch {
@@ -587,6 +606,9 @@ func (t *mcpEgressTracker) decision(f mcpFinding, action string, forward bool) e
 		d.Authorization = ee.Authorization{Kind: ee.AuthorizationNone}
 	case f.auth.Kind == ee.AuthorizationPermit:
 		d.FindingDisposition = ee.FindingAuthorize
+		d.PlannedByteForm = ee.ByteFormOriginal
+	case f.auth.Kind == ee.AuthorizationExemption:
+		d.FindingDisposition = ee.FindingExempt
 		d.PlannedByteForm = ee.ByteFormOriginal
 	case t.redacted && (f.suffix == argumentsSite || f.suffix == splitSite || f.suffix == rawSite):
 		d.FindingDisposition = ee.FindingRedact
@@ -932,6 +954,9 @@ func (t *mcpEgressTracker) outgoingHeaders(r *http.Request, sc *scanner.Scanner)
 		t.incomplete = true
 		return t.admit(r.Context(), true)
 	}
+	// The listener recorded the client's header. An operator-pinned value can
+	// replace it, so only the outgoing one counts here.
+	t.findings = slices.DeleteFunc(t.findings, func(f mcpFinding) bool { return f.pattern == mcpSigV4ExemptionRef })
 	target := ""
 	httpsTarget := false
 	if r.URL != nil {
@@ -943,6 +968,9 @@ func (t *mcpEgressTracker) outgoingHeaders(r *http.Request, sc *scanner.Scanner)
 			scanVal := value
 			if http.CanonicalHeaderKey(name) == listenerAuthorization && len(values) == 1 {
 				scanVal = scanner.ScrubSigV4AuthorizationForTarget(value, target)
+				if scanVal != value {
+					t.sigV4Header()
+				}
 			}
 			result := sc.ScanTextForDLPQuiet(r.Context(), scanVal)
 			remaining, allows := sc.FilterHTTPHeaderDLPMatches(result.Matches, target, name, scanVal, r.Method)

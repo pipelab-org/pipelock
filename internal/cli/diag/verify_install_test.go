@@ -1333,3 +1333,14 @@ func TestCheckBrowserShield_TrapWordsFollowWordingSwitch(t *testing.T) {
 		})
 	}
 }
+
+func TestCheckScanningPolicyExplainsActionOnly(t *testing.T) {
+	for _, actionOnly := range []bool{true, false} {
+		cfg := config.Defaults()
+		cfg.MCPToolPolicy = config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: actionOnly}
+		got := checkScanningPolicy(&VerifyEnv{Cfg: cfg})
+		if got.Status != verifyStatusFail || strings.Contains(got.Detail, "disabled in config") == actionOnly {
+			t.Fatalf("action only %v: %+v", actionOnly, got)
+		}
+	}
+}

@@ -124,6 +124,9 @@ func TestInstallWritePathsInitMigration(t *testing.T) {
 			}
 			mustWriteFile(t, env.caExportPath, testPEMCA(t))
 			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("XDG_CONFIG_HOME", filepath.Join(home, ".config"))
+			t.Setenv("AppData", filepath.Join(home, "AppData"))
 			lookup := env.lookupUser
 			env.lookupUser = func(name string) (*user.User, error) {
 				if name == env.operatorUser {
