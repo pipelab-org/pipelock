@@ -42,6 +42,8 @@ The harness writes a fresh Ed25519 signing key to `./signing.key`, resets `./evi
 ## What The Evidence Looks Like
 This is an actual block receipt from one run of the harness. It came from the MCP stdio demo after `play_game` returned the injection payload:
 
+This historical receipt predates the current `Example Known Phrase` rule in `pipelock.yaml`; a current run records that configured rule name.
+
 ```json
 {
   "v": 1,
