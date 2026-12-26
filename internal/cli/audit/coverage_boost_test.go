@@ -762,6 +762,36 @@ func TestScoreResponseScanningDisclosesWarnOnlyPhrases(t *testing.T) {
 	}
 }
 
+// The reason to choose block differs: under strip, a secret in an MCP result
+// already refuses it.
+func TestScoreResponseScanningActionAdvice(t *testing.T) {
+	for action, want := range map[string]string{
+		config.ActionWarn:  "also stops secrets found in MCP results",
+		config.ActionStrip: "'block' always refuses it",
+		config.ActionBlock: "",
+	} {
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Action = action
+		var findings []ScoreFinding
+		scoreResponseScanning(cfg, &findings)
+		var got []string
+		for _, f := range findings {
+			if f.Category == "Response Scanning" {
+				got = append(got, f.Message)
+			}
+		}
+		if want == "" {
+			if len(got) != 0 {
+				t.Errorf("%s: unexpected advice %q", action, got)
+			}
+			continue
+		}
+		if len(got) != 1 || !strings.Contains(got[0], want) {
+			t.Errorf("%s: advice = %q, want %q", action, got, want)
+		}
+	}
+}
+
 func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 	const want = "ordinary web pages aren't checked for prompt-injection phrases"
 	off := false
