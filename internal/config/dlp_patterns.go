@@ -205,10 +205,12 @@ var defaultDLPPatternSet = []DLPPattern{
 	// the other short prefixes do not start matching dotted prose.
 	// Source: https://github.blog/changelog/2026-05-15-github-app-installation-tokens-per-request-override-header/
 	// GitHub REST authentication sends the token in Authorization as Bearer or
-	// token. Release-asset upload uses the same header on uploads.github.com.
+	// token. Release-asset and attachment uploads use the same header on
+	// uploads.github.com.
 	// github.com itself is git, not the API host, and is not an audience.
 	// Sources: https://docs.github.com/en/rest/authentication/authenticating-to-the-rest-api
 	// https://docs.github.com/en/rest/releases/assets
+	// https://github.com/cli/cli/blob/v2.106.0/internal/attachments/client.go
 	// RubyGems publishes Authorization Bearer (":github: Bearer TOKEN").
 	// The install form also puts the token in the URL userinfo; that stays
 	// blocked because a credential in the URL is a different carrier.
