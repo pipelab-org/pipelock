@@ -290,6 +290,14 @@ func blockedRequestErrorFrom(err error) (*blockedRequestError, bool) {
 	return blockedErr, true
 }
 
+// Header warnings are observed before destination policy is applied.
+// Filter a copy so the raw egress evidence stays intact.
+func redirectHasWarning(matches []scanner.TextDLPMatch, target string, cfg *config.Config) bool {
+	disabled := bodyDLPDisabledSet(cfg.RequestBodyScanning.DisablePatterns)
+	filtered := filterBodyDLPMatches(slices.Clone(matches), target, cfg.Suppress, disabled, nil)
+	return slices.ContainsFunc(filtered, scanner.TextDLPMatch.IsAuditFinding)
+}
+
 // newRedirectBlockedRequest builds a typed block error for a redirect
 // that was denied by a scanner pass. originLayer is the scanner label
 // from the block source (SSRF, DLP, blocklist, …) so downstream metrics
@@ -1305,7 +1313,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 						// but is not evidence of a credential in the headers.
 						// Configured warnings are retained separately from enforcing matches.
 						if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) &&
-							!slices.ContainsFunc(headerObservation.informational, scanner.TextDLPMatch.IsAuditFinding) {
+							!redirectHasWarning(headerObservation.informational, redirectURL, currentCfg) {
 							blockedErr.auditClass = audit.BlockClassInfrastructureError
 							redirectReason = "request header scan did not finish: " + headerResult.ScanError
 							blockedErr.detail = "redirect blocked: " + redirectReason

@@ -75,47 +75,76 @@ func TestRedirectHeaderScanErrorIsNotExfiltration(t *testing.T) {
 // A configured warning is still evidence when cancellation stops the hop.
 func TestRedirectHeaderScanErrorKeepsWarning(t *testing.T) {
 	for _, transport := range []string{TransportFetch, TransportForward} {
-		t.Run(transport, func(t *testing.T) {
-			cfg := refusalConfig()
-			cfg.Internal = nil
-			cfg.RequestBodyScanning.ScanHeaders = true
-			cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
-			sc := scanner.MustNew(cfg)
-			t.Cleanup(sc.Close)
-			logger, logs := newCancelAuditLogger(t)
-			p, err := New(cfg, logger, sc, metrics.New())
-			if err != nil {
-				t.Fatal(err)
-			}
-			t.Cleanup(p.Close)
-			redirect, original := redirectPolicyRequests(t, cfg, sc)
-			ctx, cancel := context.WithCancel(redirect.Context())
-			defer cancel()
-			sc.SetDLPWarnHook(func(context.Context, string, string) { cancel() })
-			redirect = redirect.WithContext(context.WithValue(ctx, ctxKeyRedirectTransport, transport))
-			redirect.Header.Set("X-Note", "team-note-4821")
-			blocked, ok := blockedRequestErrorFrom(p.client.CheckRedirect(redirect, []*http.Request{original}))
-			if ctx.Err() == nil || !ok || blocked.layer != "header_dlp" {
-				t.Fatal("expected the warning to interrupt the header scan and refuse the redirect")
-			}
-			if blocked.decisivePattern() != "redirect blocked: redirect headers are not allowed at destination" {
-				t.Errorf("receipt pattern changed: %q", blocked.decisivePattern())
-			}
-			blocked.logAudit(logger, audit.LogContext{})
-			records := 0
-			for line := range strings.SplitSeq(logs.String(), "\n") {
-				var entry map[string]any
-				if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != string(audit.EventBlocked) {
-					continue
+		for _, tc := range []struct {
+			name         string
+			suppressPath string
+			disabled     bool
+			wantFinding  bool
+		}{
+			{name: "enabled", wantFinding: true},
+			{name: "suppressed", suppressPath: "https://api.vendor.example/auth/update"},
+			{name: "other destination", suppressPath: "https://source.vendor.example/start", wantFinding: true},
+			{name: "disabled", disabled: true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				cfg := refusalConfig()
+				cfg.Internal = nil
+				if tc.suppressPath != "" {
+					cfg.Suppress = []config.SuppressEntry{{Rule: refusalNote, Path: tc.suppressPath}}
 				}
-				records++
-				if entry["scanner"] != "header_dlp" || entry["block_class"] == audit.BlockClassInfrastructureError || entry["mitre_technique"] != "T1048" {
-					t.Errorf("lost warning evidence: class=%v technique=%v", entry["block_class"], entry["mitre_technique"])
+				if tc.disabled {
+					cfg.RequestBodyScanning.DisablePatterns = []string{refusalNote}
 				}
+				checkRedirectWarning(t, transport, cfg, tc.wantFinding)
+			})
+		}
+	}
+}
+
+func checkRedirectWarning(t *testing.T, transport string, cfg *config.Config, wantFinding bool) {
+	t.Helper()
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.HeaderMode = config.HeaderModeAll
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	logger, logs := newCancelAuditLogger(t)
+	p, err := New(cfg, logger, sc, metrics.New())
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(p.Close)
+	redirect, original := redirectPolicyRequests(t, cfg, sc)
+	ctx, cancel := context.WithCancel(redirect.Context())
+	defer cancel()
+	sc.SetDLPWarnHook(func(context.Context, string, string) { cancel() })
+	redirect = redirect.WithContext(context.WithValue(ctx, ctxKeyRedirectTransport, transport))
+	redirect.Header.Set("X-Note", "team-note-4821")
+	blocked, ok := blockedRequestErrorFrom(p.client.CheckRedirect(redirect, []*http.Request{original}))
+	if ctx.Err() == nil || !ok || blocked.layer != "header_dlp" {
+		t.Fatal("expected the warning to interrupt the header scan and refuse the redirect")
+	}
+	if blocked.decisivePattern() != "redirect blocked: redirect headers are not allowed at destination" {
+		t.Errorf("receipt pattern changed: %q", blocked.decisivePattern())
+	}
+	blocked.logAudit(logger, audit.LogContext{})
+	records := 0
+	for line := range strings.SplitSeq(logs.String(), "\n") {
+		var entry map[string]any
+		if json.Unmarshal([]byte(line), &entry) != nil || entry["event"] != string(audit.EventBlocked) {
+			continue
+		}
+		records++
+		if !wantFinding {
+			if entry["block_class"] != audit.BlockClassInfrastructureError || entry["mitre_technique"] != nil {
+				t.Errorf("filtered warning attributed as a threat: class=%v technique=%v", entry["block_class"], entry["mitre_technique"])
 			}
-			if records != 2 {
-				t.Errorf("block records = %d, want 2", records)
-			}
-		})
+			continue
+		}
+		if entry["scanner"] != "header_dlp" || entry["block_class"] == audit.BlockClassInfrastructureError || entry["mitre_technique"] != "T1048" {
+			t.Errorf("lost warning evidence: class=%v technique=%v", entry["block_class"], entry["mitre_technique"])
+		}
+	}
+	if records != 2 {
+		t.Errorf("block records = %d, want 2", records)
 	}
 }
