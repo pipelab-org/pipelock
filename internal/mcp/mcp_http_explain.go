@@ -67,13 +67,19 @@ func (a mcpInputActions) reason(spec mcpDenialSpec) string {
 		// The audit label can name a content or tool rule that contributed
 		// only a warning in audit mode. Keep the label without crediting
 		// that rule with a block it didn't impose.
-		if a.upgraded() {
-			upgrade, _ := denialSpec("adaptive")
-			return upgrade.reason
-		}
 		action := a.content
 		if spec.kind == "policy" {
 			action = a.policy
+		}
+		// A baseline block or ask refuses at any session level.
+		if action == config.ActionWarn && (a.baseline == config.ActionBlock || a.baseline == config.ActionAsk) {
+			baseline, _ := denialSpec("baseline")
+			return baseline.reason
+		}
+		// An ask is already refused here, so upgrading it isn't the cause.
+		if a.upgraded() && a.original != config.ActionAsk {
+			upgrade, _ := denialSpec("adaptive")
+			return upgrade.reason
 		}
 		if action == config.ActionWarn {
 			return unknownInputAction

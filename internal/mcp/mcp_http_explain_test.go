@@ -354,3 +354,73 @@ func TestHTTPListenerInputExplanationReplacedAsk(t *testing.T) {
 		t.Errorf("an unrelated refusal inherited the earlier ask fallback: %s", log.String())
 	}
 }
+
+// An ask rule is refused here with or without an adaptive upgrade, so the
+// upgrade must not be reported as the reason.
+func TestHTTPListenerInputExplanationUpgradedAsk(t *testing.T) {
+	sc := testScannerForHTTP(t)
+	cfg := adaptiveCfgEnabled()
+	block := config.ActionBlock
+	cfg.Levels.High.UpgradeAsk = &block
+	for _, tt := range []struct {
+		name, adaptive string
+		level          int
+	}{
+		{"normal level", "unchanged", 0},
+		{"upgraded level", "ask->block", 2},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, _ := newListenerEventLogger(t)
+			opts := MCPProxyOpts{
+				Scanner: sc, AuditLogger: logger, Rec: &mockRecorder{level: tt.level}, AdaptiveCfg: cfg,
+				PolicyCfg: buildPolicyConfig(config.ActionAsk, []config.ToolPolicyRule{{
+					Name: "hours", ToolPattern: "^get_hours$", Action: config.ActionAsk,
+				}}),
+			}
+			_, finish := pendingInputExplanation(t, opts, "get_hours", "{}")
+			var log strings.Builder
+			finish(&log)
+			want := "original=ask adaptive=" + tt.adaptive + ` baseline=none terminal=mcp_tool_policy inputs=policy:ask reason="MCP tool policy blocked`
+			if !strings.Contains(log.String(), want) {
+				t.Errorf("want %s, got %s", want, log.String())
+			}
+		})
+	}
+}
+
+// In audit mode the event keeps the tool policy label while the baseline is
+// what refused the call, with or without an adaptive upgrade.
+func TestHTTPListenerInputExplanationObservedRuleBaseline(t *testing.T) {
+	sc := testScannerForHTTP(t)
+	cfg := adaptiveCfgEnabled()
+	block := config.ActionBlock
+	cfg.Levels.Elevated.UpgradeWarn = &block
+	for _, tt := range []struct {
+		name, adaptive, baseline string
+		level                    int
+	}{
+		{"block at normal level", "unchanged", config.ActionBlock, 0},
+		{"block after upgrade", "warn->block", config.ActionBlock, 1},
+		{"ask at normal level", "unchanged", config.ActionAsk, 0},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			logger, _ := newListenerEventLogger(t)
+			opts := MCPProxyOpts{
+				Scanner: sc, AuditLogger: logger, Rec: &mockRecorder{level: tt.level}, AdaptiveCfg: cfg, AuditMode: true,
+				PolicyCfg: buildPolicyConfig(config.ActionBlock, []config.ToolPolicyRule{{
+					Name: "hours", ToolPattern: "^get_hours$", Action: config.ActionBlock,
+				}}),
+				Baseline:               &identityBaselineChecker{t: t, wantAgentKey: "team", blockedAgentKey: "team", blockedAction: tt.baseline},
+				BaselineRec:            &baselineTestRecorder{},
+				AddressProtectionAgent: "team",
+			}
+			_, finish := pendingInputExplanation(t, opts, "get_hours", "{}")
+			var log strings.Builder
+			finish(&log)
+			want := "original=warn adaptive=" + tt.adaptive + " baseline=" + tt.baseline + ` terminal=mcp_tool_policy inputs=policy:warn reason="baseline_deviation`
+			if !strings.Contains(log.String(), want) {
+				t.Errorf("want %s, got %s", want, log.String())
+			}
+		})
+	}
+}
