@@ -1055,7 +1055,7 @@ func TestInstallCAForOS_AllPlatforms(t *testing.T) {
 	}{
 		{
 			goos:     "linux",
-			contains: []string{"Linux", "update-ca-certificates", "update-ca-trust", testCertPath},
+			contains: []string{"Linux", "update-ca-certificates", "update-ca-trust", ".pki/nssdb", testCertPath},
 		},
 		{
 			goos:     "darwin",

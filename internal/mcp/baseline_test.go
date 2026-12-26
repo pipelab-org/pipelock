@@ -358,6 +358,10 @@ func runDeferredBaselineScenario(t *testing.T, finalDecision string) (*baselineT
 	})
 
 	inputR, inputW := io.Pipe()
+	t.Cleanup(func() {
+		_ = inputW.Close()
+		_ = inputR.Close()
+	})
 	var serverIn syncBuffer
 	var logBuf syncBuffer
 	done := make(chan struct{})
@@ -385,7 +389,7 @@ func runDeferredBaselineScenario(t *testing.T, finalDecision string) (*baselineT
 	if _, err := inputW.Write([]byte(baselineDeferToolCall + "\n")); err != nil {
 		t.Fatalf("write input: %v", err)
 	}
-	testwait.For(t, time.Second, func() bool {
+	testwait.For(t, 5*time.Second, func() bool {
 		return len(manager.Snapshot()) == 1
 	}, "deferred hold to be created; log=%s", &logBuf)
 
@@ -396,15 +400,17 @@ func runDeferredBaselineScenario(t *testing.T, finalDecision string) (*baselineT
 	if err := manager.Resolve(held[0].DeferID, finalDecision, deferred.SourceApproval); err != nil {
 		t.Fatalf("Resolve %s: %v", finalDecision, err)
 	}
-	if finalDecision == config.ActionAllow {
-		testwait.For(t, time.Second, func() bool {
-			return strings.Contains(serverIn.String(), "send_tool")
-		}, "deferred-allowed request to be forwarded; log=%s", &logBuf)
+	if finalDecision == config.ActionAllow && !strings.Contains(serverIn.String(), "send_tool") {
+		t.Fatalf("allowed request not forwarded by Resolve; log=%s", logBuf.String())
 	}
 	if err := inputW.Close(); err != nil {
 		t.Fatalf("close input: %v", err)
 	}
-	<-done
+	select {
+	case <-done:
+	case <-time.After(testwait.Deadline(5 * time.Second)):
+		t.Fatalf("input forwarding did not stop; log=%s", logBuf.String())
+	}
 	return rec, &serverIn
 }
 
