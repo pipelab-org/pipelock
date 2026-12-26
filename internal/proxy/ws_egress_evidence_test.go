@@ -381,6 +381,64 @@ func TestAuthorizeWebSocketEgressDecision(t *testing.T) {
 	}
 }
 
+func TestAuthorizeWebSocketConfiguredExemption(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.ScanHeaders = true
+	cfg.RequestBodyScanning.DisablePatterns = []string{"BenignMarker"}
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "BenignMarker", Regex: "BENIGN[_-]EGRESS[_-]MARKER", Severity: config.SeverityMedium})
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	reg, err := WebSocketEgressRegistry()
+	if err != nil {
+		t.Fatal(err)
+	}
+	authorize := AuthorizeWebSocketEgressDecision(reg, cfg, sc)
+	site, ok := reg.Lookup(SiteWSHeader)
+	if !ok {
+		t.Fatal("WebSocket header site missing")
+	}
+	d := wsTestIntent(site)
+	d.RuleID = egressRuleID("BenignMarker")
+	d.FindingDisposition = egressevidence.FindingExempt
+	d.PlannedByteForm = egressevidence.ByteFormOriginal
+	d.Authorization = egressevidence.Authorization{Kind: egressevidence.AuthorizationExemption, Origin: egressevidence.PolicyOriginOperator, Ref: httpExemptionRef("disabled", "BenignMarker")}
+	if !authorize(d) {
+		t.Fatal("configured WebSocket header exemption rejected")
+	}
+	d.Authorization.Ref = httpExemptionRef("disabled", "OtherPattern")
+	if authorize(d) {
+		t.Fatal("unconfigured WebSocket exemption reference accepted")
+	}
+	d.Authorization.Ref = httpExemptionRef("disabled", "AWS Access ID")
+	d.PatternClass = egressevidence.PatternCoreFloor
+	d.RuleID = egressRuleID("AWS Access ID")
+	if authorize(d) {
+		t.Fatal("operator exemption for core pattern accepted")
+	}
+}
+
+func TestWebSocketEgressEvidenceConfiguredExemption(t *testing.T) {
+	f := newWSEvidenceFixture(t, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = true
+		cfg.Suppress = []config.SuppressEntry{{Rule: "Marker", Path: "*"}}
+	})
+	run := f.start(t, "exempt")
+	c := f.dial(t)
+	if got := wsEvidenceEcho(t, c, wsMarker); got != wsMarker {
+		t.Fatalf("exempt frame changed: %q", got)
+	}
+	_ = c.Close()
+	f.pair(t, run, SiteWSContentOriginal, egressevidence.FindingExempt, egressevidence.ByteFormOriginal)
+	ds := readSignedReverseDecisions(t, f.dir, run.Session())
+	if len(ds) != 2 || ds[0].RuleID != egressRuleID("Marker") ||
+		ds[0].Authorization.Kind != egressevidence.AuthorizationExemption ||
+		ds[0].Authorization.Origin != egressevidence.PolicyOriginOperator ||
+		ds[0].Authorization.Ref != httpExemptionRef("suppress", "Marker") {
+		t.Fatalf("unexpected WebSocket exemption decision: %+v", ds)
+	}
+}
+
 func TestWebSocketEgressEvidenceCleartext(t *testing.T) {
 	f := newWSEvidenceFixture(t, nil)
 	run := f.start(t, "cleartext")
@@ -1074,7 +1132,8 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 		tracker.finish(true)
 		f.pair(t, run, SiteWSHeader, egressevidence.FindingObserve, egressevidence.ByteFormOriginal)
 
-		// Disabled informational header patterns must not produce signed decisions,
+		// A disabled informational header pattern still sends its value, so it is
+		// signed as exempt rather than observed,
 		// and informational header matches must not feed credential-audience allow
 		// receipts when egress evidence is absent.
 		fDisabled := newWSEvidenceFixture(t, func(cfg *config.Config) {
@@ -1101,11 +1160,17 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if rep := runDisabled.Report(); rep.Observed.Decisions != 0 {
-			t.Fatalf("disabled informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
+		requireOneExempt := func(run *egresswriter.Run, site egressevidence.SiteID) {
+			t.Helper()
+			ds := readSignedReverseDecisions(t, fDisabled.dir, run.Session())
+			if len(ds) != 2 {
+				t.Fatalf("disabled informational pattern decisions = %+v, want one pair", ds)
+			}
+			requireExemptDecision(t, ds[0], site, "InfoMarker", httpExemptionRef("disabled", "InfoMarker"), egressevidence.ByteFormOriginal)
 		}
+		requireOneExempt(runDisabled, SiteWSHeader)
 
-		// Disabled informational cross-message pattern must also record 0 decisions.
+		// Disabled informational cross-message pattern is exempt too.
 		runDisabledCross := fDisabled.start(t, "info-cross-disabled")
 		relayDisabled := &wsRelay{
 			proxy:        fDisabled.p,
@@ -1126,9 +1191,7 @@ func TestWebSocketEgressEvidenceReviewRegressions(t *testing.T) {
 				t.Fatal(err)
 			}
 		}
-		if rep := runDisabledCross.Report(); rep.Observed.Decisions != 0 {
-			t.Fatalf("disabled cross-message informational pattern recorded %d decision(s), want 0", rep.Observed.Decisions)
-		}
+		requireOneExempt(runDisabledCross, SiteWSMessages)
 
 		// Cross-message informational warning must also produce a signed decision.
 		run2 := f.start(t, "info-cross")
