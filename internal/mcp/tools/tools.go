@@ -2976,6 +2976,19 @@ func scanToolDefsContext(ctx context.Context, tools []ToolDef, sc *scanner.Scann
 	return matches, observations, capacityExceeded, epochChanged
 }
 
+// prescanPatterns returns the built-in tool phrases to look for in one tool.
+func prescanPatterns(cfg *ToolScanConfig, toolName, wordingMode string) []*compiledToolPattern {
+	if wordingMode != config.ActionAllow {
+		return toolPoisonPatterns
+	}
+	// An acknowledgment is checked against its own phrase family even with the
+	// phrase rules off, so a stale entry still refuses.
+	if _, hasAck := findCredentialAck(cfg, toolName); hasAck {
+		return credentialRequestPatterns
+	}
+	return nil
+}
+
 // scanToolDefsAssessed is scanToolDefsContext plus the aggregate wording
 // assessment of every tool's description text.
 func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scanner, cfg *ToolScanConfig, more bool) (matches, observations []ToolScanMatch, capacityExceeded, epochChanged bool, assessment scanner.InjectionAssessment) {
@@ -3047,15 +3060,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 	prescans := make([]toolPrescan, len(tools))
 	responseAckRefused := false
 	for i, tool := range tools {
-		var patterns []*compiledToolPattern
-		if wordingMode != config.ActionAllow {
-			patterns = toolPoisonPatterns
-		} else if _, hasAck := findCredentialAck(cfg, tool.Name); hasAck {
-			// An acknowledgment is checked against its own phrase family even
-			// with the phrase rules off, so a stale entry still refuses.
-			patterns = credentialRequestPatterns
-		}
-		prescans[i] = prescanTool(cfg, tool, patterns)
+		prescans[i] = prescanTool(cfg, tool, prescanPatterns(cfg, tool.Name, wordingMode))
 		if outcome, ok := credentialAckOutcome(cfg, tool, prescans[i], ackNow); ok {
 			ackOutcomes[i] = outcome
 			responseAckRefused = responseAckRefused || outcome != CredentialAckAcknowledged

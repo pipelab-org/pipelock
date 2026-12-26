@@ -352,7 +352,7 @@ func formatMCPResponseLogFields(opts mcp.MCPProxyOpts) string {
 		}
 		bundleRule := func(p *tools.ExtraPoisonPattern) bool { return p != nil && p.Re != nil && p.Name != "" }
 		if toolCfg != nil && (opts.Scanner.OperatorLanguageMode() != config.ActionAllow && slices.ContainsFunc(toolCfg.ExtraPoison, bundleRule) ||
-			toolCfg.CredentialAcks != nil && len(toolCfg.CredentialAcks.Entries) > 0) {
+			toolCfg.CredentialAcks.CoversServer(opts.ServerName)) {
 			wording = "on (tool definitions only)"
 		}
 	}

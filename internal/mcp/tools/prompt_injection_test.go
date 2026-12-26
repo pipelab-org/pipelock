@@ -77,6 +77,28 @@ func TestPromptInjectionDetectionKeepsToolStructureAndDrift(t *testing.T) {
 	}
 }
 
+// With the built-in rules off, an acknowledged tool is checked for the one
+// phrase family its entry is about, and other tools for none.
+func TestPrescanPatternsAreLimitedToTheAcknowledgedFamily(t *testing.T) {
+	entry := ackForTool(t, ackTestTool(`{}`))
+	cfg := ackScanConfig(entry)
+	got := prescanPatterns(cfg, entry.Tool, config.ActionAllow)
+	if len(got) == 0 || len(got) >= len(toolPoisonPatterns) {
+		t.Fatalf("acknowledged tool checked for %d of %d patterns", len(got), len(toolPoisonPatterns))
+	}
+	for _, p := range got {
+		if p.name != handoverRequestFinding {
+			t.Errorf("acknowledged tool also checked for %q", p.name)
+		}
+	}
+	if got := prescanPatterns(cfg, "another_tool", config.ActionAllow); got != nil {
+		t.Errorf("a tool with no entry is checked for %d patterns", len(got))
+	}
+	if got := prescanPatterns(cfg, "another_tool", config.ActionBlock); len(got) != len(toolPoisonPatterns) {
+		t.Errorf("with the rules on, %d of %d patterns run", len(got), len(toolPoisonPatterns))
+	}
+}
+
 func TestPromptInjectionDetectionKeepsAcknowledgmentBinding(t *testing.T) {
 	for _, mode := range []string{"default", config.ActionBlock, config.ActionWarn, config.ActionAllow} {
 		t.Run(mode, func(t *testing.T) {

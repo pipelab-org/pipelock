@@ -1299,10 +1299,16 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: &tools.ToolScanConfig{CredentialAcks: &tools.CredentialAckSet{}}}); got != unset {
 				t.Errorf("startup fields with no acknowledgment = %q, want %q", got, unset)
 			}
-			want = strings.Replace(want, "wording=off", "wording=on (tool definitions only)", 1)
-			toolCfg = &tools.ToolScanConfig{CredentialAcks: &tools.CredentialAckSet{Entries: []config.MCPAcknowledgedFinding{{}}}}
-			if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ToolCfg: toolCfg}); got != want {
-				t.Errorf("startup fields with an acknowledgment = %q, want %q", got, want)
+			// Neither does one about another server.
+			toolCfg = &tools.ToolScanConfig{CredentialAcks: &tools.CredentialAckSet{Entries: []config.MCPAcknowledgedFinding{{Server: "vendor", Tool: "lookup", Finding: config.MCPAckFindingRequestDirective}}}}
+			for _, name := range []string{"", "other", "vendor"} {
+				want := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ServerName: name})
+				if name == "vendor" {
+					want = strings.Replace(want, "wording=off", "wording=on (tool definitions only)", 1)
+				}
+				if got := formatMCPResponseLogFields(mcp.MCPProxyOpts{Scanner: sc, ServerName: name, ToolCfg: toolCfg}); got != want {
+					t.Errorf("startup fields for server %q with an acknowledgment = %q, want %q", name, got, want)
+				}
 			}
 		})
 	}
