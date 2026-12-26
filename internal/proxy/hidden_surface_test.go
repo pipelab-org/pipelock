@@ -467,7 +467,7 @@ const HELP=%q;
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -904,7 +904,7 @@ func TestHiddenSurface_BareSelfClosingScript_DataScript_Allowed(t *testing.T) {
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1058,7 +1058,7 @@ const HELP = "<!-- %s -->";
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
@@ -1244,7 +1244,7 @@ const HIDE = '<div style="display:none">%s</div>';
 	}))
 	defer backend.Close()
 
-	cfg := config.Defaults()
+	cfg := configtest.Defaults()
 	cfg.FetchProxy.TimeoutSeconds = 5
 	cfg.Internal = nil
 	cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8", "::1/128"}
