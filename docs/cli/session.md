@@ -162,6 +162,8 @@ are elevated or quarantined. When `<key>` is omitted, the command calls the
 `adaptive whoami` endpoint and reports the risk state for the caller's
 own identity session.
 
+With a key, the text hint also reports any recorded cause of hostile task history, even when the adaptive level is `normal`. For example, an incomplete inspection can still matter after the score falls. Adaptive recovery leaves that history in place. Use `session inspect <key>` for details. The JSON view keeps `recover_hint`, `taint_level` and `finding_kinds` separate.
+
 The auto-recover ETA is the earliest time the session becomes eligible
 to drop one level. The background sweep applies it, so the actual
 de-escalation can lag by up to `deescalation_check_seconds`.
