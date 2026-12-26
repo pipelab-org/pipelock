@@ -584,7 +584,7 @@ func (l *Logger) LogResponseScanExempt(ctx LogContext, hostname string) {
 }
 
 // LogResponseScanExemptFullTrust logs when response_scanning.exempt_domains
-// causes a response body to stream without injection scanning.
+// causes a response body to stream without response-body scanning.
 func (l *Logger) LogResponseScanExemptFullTrust(ctx LogContext, hostname string) {
 	l.logResponseScanExempt(ctx, hostname, responseScanExemptFullTrustEffect)
 }
@@ -667,7 +667,7 @@ func (l *Logger) logResponseScanExempt(ctx LogContext, hostname, effect string) 
 }
 
 // LogResponseScanExemptOverCapUnscanned logs when a response_scanning.exempt_domains
-// host streams a body larger than the scan cap without injection scanning.
+// host streams a body larger than the scan cap without response-body scanning.
 // This is observability only; enforcement remains controlled by the existing
 // broad exemption behavior.
 func (l *Logger) LogResponseScanExemptOverCapUnscanned(ctx LogContext, hostname, transport string, bytesWritten, scanCapBytes int64) {
