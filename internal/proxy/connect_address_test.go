@@ -883,8 +883,8 @@ func (c activateKillSwitchOnWriteConn) Write(p []byte) (int, error) {
 	n, err := c.Conn.Write(p)
 	if n > 0 && len(p) > 0 && p[0] == 0x16 {
 		c.ks.SetAPI(true)
-		_ = c.Conn.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
-		_, readErr := c.Conn.Read(make([]byte, 1))
+		_ = c.SetReadDeadline(time.Now().Add(testwait.Deadline(5 * time.Second)))
+		_, readErr := c.Read(make([]byte, 1))
 		c.writeFinished <- readErr
 	}
 	return n, err
