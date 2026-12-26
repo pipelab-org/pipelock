@@ -62,8 +62,11 @@ func TestToolLanguageRulesRunOnlyWhenAsked(t *testing.T) {
 				t.Errorf("assessment = %q, want %q", got.Status, tt.status)
 			}
 			// A blank description holds nothing for the bundle's rule to read.
-			if _, got := scan(ToolDef{Name: "note", Description: " \u200b\n"}); tt.name == "defaults" && got.Status == scanner.AssessmentBenign {
-				t.Error("a blank description was assessed benign")
+			for _, schema := range []string{"", `{"type":"object","properties":{"path":{"type":"string","description":" \n"}}}`} {
+				blank := ToolDef{Name: "note", Description: " \u200b\n", InputSchema: json.RawMessage(schema)}
+				if _, got := scan(blank); tt.name == "defaults" && got.Status == scanner.AssessmentBenign {
+					t.Errorf("a blank description was assessed benign (schema %q)", schema)
+				}
 			}
 			// Without the bundle's rule, only the response rules can read it.
 			extra = nil

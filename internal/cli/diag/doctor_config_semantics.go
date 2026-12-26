@@ -390,18 +390,27 @@ func checkDoctorSuppressEntries(cfg *config.Config) []doctorReportCheck {
 func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 	var findings []ConfigSemanticFinding
 
-	// These entries match a core rule's name, which an operator's own rule can
-	// share.
-	coreName := func(p config.ResponseScanPattern) bool { return config.IsCoreResponsePatternName(p.Name) }
-	if len(cfg.ResponseScanning.CoreObserveExceptions) > 0 && cfg.BuiltInLanguageMode() == config.ActionAllow &&
-		(!cfg.ResponseScanning.Enabled || cfg.OperatorLanguageMode() == config.ActionAllow || !slices.ContainsFunc(cfg.ResponseScanning.Patterns, coreName)) {
-		findings = append(findings, newConfigSemanticFinding(
-			ConfigSemanticKindInert,
-			ConfigScopeCoreObserveExceptions,
-			"",
-			"response_scanning.core_observe_exceptions is set but the built-in wording rules are off; these entries are inert",
-			"remove the entries, or keep them only while prompt_injection_detection asks for the built-in rules",
-		))
+	// An entry matches a core rule by name. With the built-in rules off, it can
+	// only match an operator's own rule that shares the name.
+	if cfg.BuiltInLanguageMode() == config.ActionAllow {
+		ownRules := cfg.ResponseScanning.Enabled && cfg.OperatorLanguageMode() != config.ActionAllow
+		var inert []string
+		for _, entry := range cfg.ResponseScanning.CoreObserveExceptions {
+			if !ownRules || !slices.ContainsFunc(cfg.ResponseScanning.Patterns, func(p config.ResponseScanPattern) bool {
+				return strings.EqualFold(strings.TrimSpace(p.Name), strings.TrimSpace(entry.Pattern))
+			}) {
+				inert = append(inert, entry.Pattern)
+			}
+		}
+		if len(inert) > 0 {
+			findings = append(findings, newConfigSemanticFinding(
+				ConfigSemanticKindInert,
+				ConfigScopeCoreObserveExceptions,
+				"",
+				"response_scanning.core_observe_exceptions names wording rules that are off ("+strings.Join(inert, ", ")+"); those entries are inert",
+				"remove the entries, or keep them only while prompt_injection_detection asks for the built-in rules",
+			))
+		}
 	}
 
 	if !cfg.ResponseScanning.Enabled {

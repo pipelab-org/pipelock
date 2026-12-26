@@ -61,7 +61,7 @@ func TestDoctorCoreObserveExceptionInertWithoutBuiltInRules(t *testing.T) {
 
 // An observe entry matches by name, so a rule of the operator's own can use it.
 func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
-	core := config.CoreResponsePatternNames()[0]
+	core, other := config.CoreResponsePatternNames()[0], config.CoreResponsePatternNames()[1]
 	for name, tc := range map[string]struct {
 		rule  string
 		off   bool
@@ -70,6 +70,7 @@ func TestDoctorObserveExceptionsInertOnlyWithoutAMatchingRule(t *testing.T) {
 		"no rule":               {"", false, true},
 		"rule of another name":  {"Team Codename", false, true},
 		"rule sharing the name": {core, false, false},
+		"rule of another core":  {other, false, true},
 		"wording off":           {core, true, true},
 	} {
 		t.Run(name, func(t *testing.T) {

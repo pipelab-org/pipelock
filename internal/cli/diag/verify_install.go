@@ -169,8 +169,8 @@ The current container and pod probes cannot affirm containment. When all
 direct connections fail, they report unknown and exit 2, even if network
 policy is correctly enforcing containment.
 
-Without --config, uses built-in defaults with all protections enabled. With
---config, verifies the provided config as-is. A core control the config turns
+Without --config, uses built-in defaults and turns on the controls it checks,
+except the built-in wording rules. With --config, verifies the provided config as-is. A core control the config turns
 off (forward proxy, MCP input scanning, response scanning, tool policy) is
 reported as a failure. These are reported as inactive: an opt-in control the
 config leaves off (WebSocket proxy, Browser Shield, file_sentry, MCP binary

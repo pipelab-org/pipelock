@@ -3230,7 +3230,7 @@ func scanToolDefsAssessed(ctx context.Context, tools []ToolDef, sc *scanner.Scan
 					target = normName
 				case "", "description":
 					target = normDesc
-					readDescription = readDescription || !scanner.IsBlankInjectionView(desc)
+					readDescription = readDescription || strings.Trim(normDesc[0], ". ") != "" // fields are joined with ". "
 				default:
 					continue
 				}
