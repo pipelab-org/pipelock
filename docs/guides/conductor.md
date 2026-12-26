@@ -341,20 +341,22 @@ events. A full producer channel can drop a single entry. An oversized
 payload can prevent a whole span from entering the queue. Each counts
 as one event, even if the entry or span contains no action receipts.
 
-A queued batch carries a signed count of action receipts the producer
-recorded as lost before enqueue across all sessions on the follower.
-The count resets with each queued batch. It isn't a running total.
-When a terminal refusal or exhausted retries send a batch to the
-dead-letter directory, the follower records a `drop` event. That loss
-doesn't enter the signed count on later batches.
+The producer counts action receipts it drops before enqueue across all
+sessions on the follower. It signs the count with the next batch and
+subtracts that count once the batch enters the queue. If the receiver
+never gets that batch, it misses the count too.
 
-A queued record that fails its corruption check moves to the dead-letter
-directory without a `drop` event or a change to the signed count. Check
-`pipelock_conductor_audit_queue_dead` and the `dead/` directory.
+When a terminal refusal or exhausted retries send a batch to `dead/`, the
+follower records a `drop` event. Later batches don't count those actions
+as lost. Moving a truncated queue file to `dead/` changes neither the
+event count nor the signed count. Check the files and the last sample of
+`pipelock_conductor_audit_queue_dead`.
 
-An encrypted record that still parses but fails decryption stays in
-`pending/` or `inflight/`. It adds no `drop` event, and the follower
-refuses to start while the record is there.
+If an encrypted record fails authentication when the worker claims it,
+it stays in `inflight/` without a `drop` event. A missing decryption key
+or failed authentication blocks startup even for a record already
+in `dead/`. Preserve `pending/`, `inflight/` and `dead/`. Check the
+[queue keyring](conductor-production-runbook.md#5-enroll-followers).
 
 When a storage sync fails or a reload retires a damaged run, the recorder
 tells the producer which session lost its open span. The next batch that
