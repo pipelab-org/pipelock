@@ -195,8 +195,10 @@ func ScanGenericSSEStreamWithOptions(
 	onFinding := func(err error) {
 		err = tails.mark(err, ErrSSEStreamFinding)
 		// Independent retained views can report the same rule on one event. Keep
-		// scanning every view, but deliver that identical warning only once.
-		key := err.Error()
+		// scanning every view, but deliver that identical warning only once. The
+		// text doesn't say what kind of finding it is, and a match that is not a
+		// secret must not hide one that is.
+		key := fmt.Sprint(SSETaintFindingKinds(err), err)
 		if _, ok := reportedWarnings[key]; ok {
 			return
 		}

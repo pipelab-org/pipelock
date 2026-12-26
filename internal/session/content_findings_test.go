@@ -3,7 +3,10 @@
 
 package session
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 func TestOnlyContentFindings(t *testing.T) {
 	for _, tc := range []struct {
@@ -82,6 +85,9 @@ func TestContentFindingsAsWarningsKeepEvidenceWithoutHostile(t *testing.T) {
 	strictMixed.Observe(ClassifyMCPResponseFindings("mcp_response", true, []HostileFindingKind{FindingDLPInformational, FindingWording}))
 	if strictMixed.Level != TaintExternalHostile || !strictMixed.PromptHit {
 		t.Fatalf("strict informational evidence with wording level=%s prompt_hit=%t, want hostile", strictMixed.Level, strictMixed.PromptHit)
+	}
+	if got, want := strictMixed.HostileCause(), "informational DLP, prompt-injection wording"; !strings.Contains(got, want) {
+		t.Errorf("cause=%q, want it to name %q", got, want)
 	}
 	// A later content warning never clears an earlier hostile latch.
 	strict.Observe(ClassifyMCPResponseFindings("mcp_response", true, []HostileFindingKind{FindingDLP}).WithContentFindingsAsWarnings())

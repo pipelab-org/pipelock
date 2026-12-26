@@ -4,6 +4,7 @@
 package mcp
 
 import (
+	"fmt"
 	"io"
 	"slices"
 	"strings"
@@ -54,7 +55,7 @@ func TestInformationalDLPKeepsItsOwnFindingKind(t *testing.T) {
 				observe := func(err error) { got = session.MergeFindingKinds(got, SSETaintFindingKinds(err)) }
 				observe(scan(GenericSSEScanOptions{OnFinding: observe}))
 				// Every view of the event reports; the strongest kind decides.
-				if slices.Contains(got, session.FindingDLP) != slices.Contains(tc.want, session.FindingDLP) || len(got) == 0 {
+				if enforcing := slices.Contains(tc.want, session.FindingDLP); enforcing && !slices.Contains(got, session.FindingDLP) || !enforcing && !slices.Equal(got, tc.want) {
 					t.Errorf("%s stream kinds=%v, want %v", name, got, tc.want)
 				}
 			}
@@ -70,6 +71,46 @@ func TestInformationalDLPKeepsItsOwnFindingKind(t *testing.T) {
 	partial := []scanner.TextDLPMatch{{PatternName: scanner.PartialEncodedContentPattern, Warn: true}}
 	if got := dlpFindingKind(partial); got != session.FindingDLP {
 		t.Errorf("partial inspection kind=%s, want %s", got, session.FindingDLP)
+	}
+}
+
+// One event can hold a number run and complete a card that an earlier event
+// began. Both warnings have the same text, and the card must still be recorded.
+func TestSSEWarningKeepsCardBesideNumberRunOfTheSameText(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	card := cardtest.Issuer("4019", 16)
+	numbers := []string{`[4111,1111]`, `[1111,1111]`}
+	field := []string{card[:8], card[8:]}
+	for name, event := range map[string]func(i int) string{
+		"run and card":  func(i int) string { return `{"ids":` + numbers[i] + `,"text":"` + field[i] + `"}` },
+		"card alone":    func(i int) string { return `{"text":"` + field[i] + `"}` },
+		"repeated card": func(i int) string { return `{"text":"` + field[i] + `","copy":"` + field[i] + `"}` },
+	} {
+		t.Run(name, func(t *testing.T) {
+			var got []session.HostileFindingKind
+			seen := map[string]int{}
+			err := ScanGenericSSEStreamWithOptions(t.Context(), strings.NewReader("data: "+event(0)+"\n\ndata: "+event(1)+"\n\n"), io.Discard, nil, sc,
+				&config.GenericSSEScanning{Enabled: true, Action: config.ActionWarn}, GenericSSEScanOptions{OnFinding: func(err error) {
+					kinds := SSETaintFindingKinds(err)
+					got = session.MergeFindingKinds(got, kinds)
+					seen[fmt.Sprint(err, kinds)]++
+				}})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !slices.Contains(got, session.FindingDLP) {
+				t.Errorf("kinds=%v, want the card recorded as %s", got, session.FindingDLP)
+			}
+			for warning, n := range seen {
+				if n > 1 {
+					t.Errorf("%q reported %d times", warning, n)
+				}
+			}
+		})
 	}
 }
 
