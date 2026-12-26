@@ -33,6 +33,8 @@ const (
 	verifyStatusInactive = "inactive"
 	verifyStatusNA       = "not_applicable"
 
+	verifyCheckInjection = "scanning_injection"
+
 	verifyCatScanning    = "scanning"
 	verifyCatContainment = "containment"
 
@@ -276,15 +278,25 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		}
 	}
 
-	applicable, passed := 0, 0
+	applicable, passed, optionalOff := 0, 0, 0
 	for _, c := range verify.Checks {
 		if c.Status == verifyStatusNA {
+			continue
+		}
+		if optionalCheckOff(c) {
+			optionalOff++
 			continue
 		}
 		applicable++
 		if c.Status == verifyStatusPass {
 			passed++
 		}
+	}
+
+	// Nothing else was verified, so an optional check that is off can't earn
+	// full credit by itself.
+	if applicable == 0 {
+		applicable = optionalOff
 	}
 
 	// All recorded checks were N/A (e.g., host-mode run with no containment
@@ -306,6 +318,10 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 	}
 
 	pct := (passed * 100) / applicable
+	detail := fmt.Sprintf("%d/%d applicable checks passed", passed, applicable)
+	if optionalOff > 0 {
+		detail += fmt.Sprintf(", %d optional check off", optionalOff)
+	}
 	return AssessmentSection{
 		SchemaVersion: assessSchemaVersion,
 		ID:            sectionDeploymentVerification,
@@ -313,10 +329,17 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		Score:         pct,
 		MaxScore:      100,
 		Grade:         gradeFromPercentage(pct),
-		Detail:        fmt.Sprintf("%d/%d applicable checks passed", passed, applicable),
+		Detail:        detail,
 		Applicable:    applicable,
 		Total:         len(verify.Checks),
 	}
+}
+
+// optionalCheckOff reports whether the injection check didn't run because the
+// config leaves the optional built-in wording rules off. It is reported but
+// doesn't count against the score. No other check is optional.
+func optionalCheckOff(c diag.VerifyReportCheck) bool {
+	return c.Name == verifyCheckInjection && c.Status == verifyStatusInactive && c.Evidence[diag.VerifyEvidenceOptional] == "true"
 }
 
 // scoreMCPProtection produces the MCP protection section from discover output.
@@ -533,7 +556,7 @@ func auditRemediation(category string) string {
 	case "Response Scanning":
 		return "Enable response scanning with `response_scanning: {enabled: true, action: block}`."
 	case audit.CategoryPhraseCheck:
-		return "Optional. Set `prompt_injection_detection: {enabled: true}` to run the built-in phrase check, or leave it off."
+		return "Optional. Under `prompt_injection_detection`, `enabled: true` runs the built-in phrase check. `action: warn` there only logs matches; otherwise each check follows its own action, such as `response_scanning.action`."
 	case "MCP Tool Scanning":
 		return "Enable MCP tool scanning with `mcp_tool_scanning: {enabled: true, action: block}`."
 	case "MCP Tool Policy":
@@ -652,6 +675,10 @@ func generateFindings(sources AssessSources) []Finding {
 			if c.Status == verifyStatusInactive {
 				title = fmt.Sprintf("Verification check %q is inactive in this config: %s", c.Name, c.Detail)
 				remediation = fmt.Sprintf("Enable the control behind the %s check if the deployment needs it; otherwise record that it is intentionally off.", c.Name)
+			}
+			if optionalCheckOff(c) {
+				sev = assessSevInfo
+				remediation = auditRemediation(audit.CategoryPhraseCheck)
 			}
 			findings = append(findings, Finding{
 				SchemaVersion: assessSchemaVersion,

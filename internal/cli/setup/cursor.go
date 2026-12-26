@@ -345,7 +345,7 @@ func loadCursorConfig(configFile string) (*config.Config, error) {
 		cfg.MCPInputScanning.Enabled = true
 		cfg.MCPInputScanning.Action = config.ActionBlock
 
-		// Enable response scanning for injection detection.
+		// Enable response scanning so the operator's own wording rules apply.
 		cfg.ResponseScanning.Enabled = true
 		cfg.ResponseScanning.Action = config.ActionBlock
 	}

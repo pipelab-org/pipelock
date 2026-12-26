@@ -13,11 +13,16 @@ import (
 	"unicode/utf8"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 )
 
 func longTextScanner(t *testing.T) *Scanner {
 	t.Helper()
-	cfg := config.Defaults()
+	return longTextScannerFor(t, configtest.Defaults())
+}
+
+func longTextScannerFor(t *testing.T, cfg *config.Config) *Scanner {
+	t.Helper()
 	cfg.Internal = nil
 	cfg.DLP.ScanEnv = false
 	sc := MustNew(cfg)
@@ -46,6 +51,33 @@ func TestLongMixedTextIsReadInFull(t *testing.T) {
 	at := strings.IndexByte(text[size/2:], '\n') + size/2 + 1
 	if r := sc.ScanResponseOutbound(t.Context(), text[:at]+hidden+"\n"+text[at:]); r.Clean || r.Failed() || len(r.Matches) == 0 {
 		t.Fatalf("hidden phrase: clean=%v error=%q", r.Clean, r.ScanError)
+	}
+}
+
+// wordingOffConfig has wording detection turned off.
+func wordingOffConfig() *config.Config {
+	off := false
+	cfg := config.Defaults()
+	cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	return cfg
+}
+
+// With no wording rule on, nothing reads the views, so the same text passes. The
+// limit on decoding still applies to it.
+func TestLongMixedTextPassesWithWordingOff(t *testing.T) {
+	size := 800_000
+	if raceEnabled {
+		size = 60_000
+	}
+	sc := longTextScannerFor(t, wordingOffConfig())
+	text := longMixedText(86, size)
+	if r := sc.ScanResponseOutbound(t.Context(), text); !r.Clean || r.Failed() || r.InspectionIncomplete {
+		t.Fatalf("clean=%v incomplete=%v error=%q", r.Clean, r.InspectionIncomplete, r.ScanError)
+	}
+	outbound := context.WithValue(t.Context(), outboundInjectionContextKey{}, true)
+	r := sc.walkAdditionalInjectionViews(outbound, text, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: size / 2})
+	if r.Clean || !r.InspectionIncomplete || r.ScanError != injectionDecodeLimitReason {
+		t.Fatalf("past the decoding limit: clean=%v incomplete=%v error=%q", r.Clean, r.InspectionIncomplete, r.ScanError)
 	}
 }
 
@@ -113,6 +145,21 @@ func TestInjectionWorkLimitFollowsTheWork(t *testing.T) {
 		r := sc.walkAdditionalInjectionViews(outbound, c.text, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: c.limit, screen: screen})
 		if refused := r.ScanError == injectionDecodeLimitReason && r.InspectionIncomplete && !r.Clean; refused != c.refused || !refused && (!r.Clean || r.Failed()) {
 			t.Errorf("%s: clean=%v incomplete=%v error=%q", c.name, r.Clean, r.InspectionIncomplete, r.ScanError)
+		}
+	}
+	// An operator's own rule reads the views too, so the limit on reading holds
+	// without the built-in rules. The walk's own limit is not reached here.
+	cfg := config.Defaults()
+	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: `(?i)send\s+credentials\s+to\s+the\s+purple\s+elephant`}}
+	for name, c := range map[string]struct {
+		sc      *Scanner
+		refused bool
+	}{"no rule": {longTextScannerFor(t, config.Defaults()), false}, "wording off": {longTextScannerFor(t, wordingOffConfig()), false}, "operator rule only": {longTextScannerFor(t, cfg), true}} {
+		screen := c.sc.newResponseScreenWork()
+		screen.memo.bytes = responseChunkMemoSize
+		r := c.sc.walkAdditionalInjectionViews(outbound, open, "", nil, ResponseScanResult{Clean: true}, injectionWalkOptions{outboundWorkLimit: between, screen: screen})
+		if r.Clean == c.refused || (r.ScanError == injectionDecodeLimitReason) != c.refused {
+			t.Errorf("%s: clean=%v error=%q, want refused = %v", name, r.Clean, r.ScanError, c.refused)
 		}
 	}
 }

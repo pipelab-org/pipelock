@@ -359,7 +359,7 @@ All kind switches are enabled by default. Set any to `false` to disable that kin
 
 ## Integration patterns
 
-**CI/CD gate:** Call the scan API from a pipeline step. Continue only on HTTP 200 with `status: completed` and a `decision` you accept. Fail the build on `deny` and on every error: an error response has no `decision`, and nothing was cleared.
+**CI/CD gate:** Call the scan API from a pipeline step. Continue only on HTTP 200 with `status: completed` and a `decision` you accept. If the step is there to check wording, also require `assessment.status: benign`: a completed scan can still report `incomplete` or `off`. Fail the build on `deny` and on every error: an error response has no `decision`, and nothing was cleared.
 
 **Control plane evaluator:** Forward agent tool calls through the scan API before execution. Use `tool_call` kind with the tool name and arguments. The response tells you whether to proceed.
 

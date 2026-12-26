@@ -167,6 +167,16 @@ func coreResponsePatternDefs() []coreResponsePattern {
 	}
 }
 
+// activeCoreResponsePatternDefs returns the core wording rules this config asks
+// for. They match phrases, so unlike the core credential and address floors
+// they are optional.
+func activeCoreResponsePatternDefs(cfg *config.Config) []coreResponsePattern {
+	if cfg.BuiltInLanguageMode() == config.ActionAllow {
+		return nil
+	}
+	return coreResponsePatternDefs()
+}
+
 // coreInternalCIDRDefs returns the private/reserved ranges and metadata
 // endpoints that the core SSRF scanner always blocks. These ranges are checked
 // regardless of the user's config.Internal setting.
@@ -256,7 +266,7 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 	}
 
 	// Compile core response patterns with all variant passes.
-	for _, p := range coreResponsePatternDefs() {
+	for _, p := range activeCoreResponsePatternDefs(cfg) {
 		re, err := compileScannerRegexp(p.regex)
 		if err != nil {
 			panic(fmt.Sprintf("BUG: core response pattern %q failed to compile: %v", p.name, err))
@@ -333,8 +343,8 @@ func initCoreScanner(cfg *config.Config) *compiledCoreScanner {
 	return cs
 }
 
-// ScanCoreResponse runs core response patterns against content. This runs
-// regardless of ResponseScanning.Enabled - the safety floor is non-negotiable.
+// ScanCoreResponse runs core response patterns against content when the config
+// asks for the built-in wording rules, regardless of ResponseScanning.Enabled.
 // Returns filtered matches found by core patterns only; the caller should run
 // the main response scanner separately if enabled.
 func (s *Scanner) ScanCoreResponse(ctx context.Context, content string) []ResponseMatch {
