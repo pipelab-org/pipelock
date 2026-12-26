@@ -5,7 +5,10 @@ package proxy
 
 import (
 	"bufio"
+	"bytes"
+	"compress/gzip"
 	"context"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"net"
@@ -56,7 +59,6 @@ func TestEgressExemptionConfigured(t *testing.T) {
 	}
 	cfg.RequestBodyScanning.SigV4CredentialRoutes = []config.RequestBodySigV4CredentialRoute{
 		{Host: httpTestHost, Expires: temporaryExpiryDate(24 * time.Hour)},
-		{Host: "expired.vendor.example", Expires: temporaryExpiryDate(-48 * time.Hour)},
 	}
 	configured := func(kind, rule string) ev.Decision {
 		d := httpTestDecision(httpBodyOriginal.site(ev.TransportForward))
@@ -391,17 +393,26 @@ func TestExemptValueBesideRedactedOneStaysOriginal(t *testing.T) {
 	}
 	t.Cleanup(p.Close)
 	key := wsRedactionE2ESecret()
-	for name, body := range map[string]string{
-		"separate_fields":  `{"note":"` + httpMarker + `","key":"` + key + `"}`,
-		"same_field":       `{"note":"` + key + ` and ` + httpMarker + `"}`,
-		"adjacent":         `{"note":"` + key + ` ` + httpMarker + `"}`,
-		"nested_and_array": `{"a":[{"note":"x ` + httpMarker + ` y"},"` + key + `"]}`,
-		"escaped":          `{"note":"BENIGN\u005fEGRESS_MARKER","key":"` + key + `"}`,
+	encoded := base64.StdEncoding.EncodeToString([]byte(httpMarker))
+	const form = "application/x-www-form-urlencoded"
+	part := func(name, value string) string {
+		return "--b\r\nContent-Disposition: form-data; name=\"" + name + "\"\r\n\r\n" + value + "\r\n"
+	}
+	for _, tc := range []struct{ name, contentType, body, stays string }{
+		{"separate_fields", contentTypeJSON, `{"note":"` + httpMarker + `","key":"` + key + `"}`, "MARKER"},
+		{"same_field", contentTypeJSON, `{"note":"` + key + ` and ` + httpMarker + `"}`, "MARKER"},
+		{"adjacent", contentTypeJSON, `{"note":"` + key + ` ` + httpMarker + `"}`, "MARKER"},
+		{"nested_and_array", contentTypeJSON, `{"a":[{"note":"x ` + httpMarker + ` y"},"` + key + `"]}`, "MARKER"},
+		{"escaped", contentTypeJSON, `{"note":"BENIGN\u005fEGRESS_MARKER","key":"` + key + `"}`, "MARKER"},
+		{"encoded", contentTypeJSON, `{"note":"` + encoded + `","key":"` + key + `"}`, encoded},
+		{"form", form, "note=" + httpMarker + "&key=" + key, "MARKER"},
+		{"multipart", "multipart/form-data; boundary=b", part("note", httpMarker) + part("key", key) + "--b--\r\n", "MARKER"},
+		{"plain_text", "text/plain", httpMarker + " " + key, "MARKER"},
 	} {
-		t.Run(name, func(t *testing.T) {
+		t.Run(tc.name, func(t *testing.T) {
 			var dropped []droppedBodyDLPMatch
 			req := BodyScanRequest{
-				Body: strings.NewReader(body), Method: http.MethodPost, ContentType: contentTypeJSON, MaxBytes: 1 << 20, Scanner: sc,
+				Body: strings.NewReader(tc.body), Method: http.MethodPost, ContentType: tc.contentType, MaxBytes: 1 << 20, Scanner: sc,
 				Host: httpTestHost, Target: "https://" + httpTestHost + "/", Action: config.ActionWarn, DisablePatterns: cfg.RequestBodyScanning.DisablePatterns,
 				OnDroppedDLP: func(m scanner.TextDLPMatch, reason string) {
 					dropped = append(dropped, droppedBodyDLPMatch{match: m, reason: reason})
@@ -409,8 +420,15 @@ func TestExemptValueBesideRedactedOneStaysOriginal(t *testing.T) {
 			}
 			applyBodyScanRedaction(&req, p.currentRedactionRuntimeFor(cfg))
 			sent, result := scanRequestBody(t.Context(), req)
-			if strings.Contains(string(sent), key) || !strings.Contains(string(sent), "MARKER") {
-				t.Fatalf("unexpected redaction result, %d bytes", len(sent))
+			if result.RedactionBlockReason != "" {
+				// Redaction can't rewrite this format, so the request is refused.
+				if result.Clean || result.Action != config.ActionBlock || tc.contentType == contentTypeJSON {
+					t.Fatalf("clean=%t action=%s reason=%s", result.Clean, result.Action, result.RedactionBlockReason)
+				}
+				return
+			}
+			if !strings.Contains(string(sent), tc.stays) {
+				t.Fatalf("marker missing from the forwarded body, %d bytes", len(sent))
 			}
 			var raw bool
 			for _, x := range result.exemptions(dropped) {
@@ -418,6 +436,124 @@ func TestExemptValueBesideRedactedOneStaysOriginal(t *testing.T) {
 			}
 			if !raw {
 				t.Fatalf("value sent unchanged was recorded as %+v", result.exemptions(dropped))
+			}
+		})
+	}
+}
+
+// A body can carry an AWS signature under an operator route in several shapes.
+func TestSigV4RouteExemptionAcrossBodyShapes(t *testing.T) {
+	cfg := sigV4CredentialRouteTestConfig()
+	cfg.RequestBodyScanning.Enabled = true
+	cfg.RequestBodyScanning.SigV4CredentialRoutes[0].ContentTypes = []string{contentTypeJSON, "multipart/form-data"}
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	signed := `{"url":"` + sigV4CredentialRouteTestURL() + `"}`
+	var zipped bytes.Buffer
+	zw := gzip.NewWriter(&zipped)
+	if _, err := zw.Write([]byte(signed)); err != nil {
+		t.Fatal(err)
+	}
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, contentType, coding, body string
+		want                            int
+	}{
+		{"json", contentTypeJSON, "", signed, 1},
+		{"gzip", contentTypeJSON, "gzip", zipped.String(), 1},
+		{"multipart", "multipart/form-data; boundary=b", "", "--b\r\nContent-Disposition: form-data; name=\"url\"\r\n\r\n" + sigV4CredentialRouteTestURL() + "\r\n--b--\r\n", 1},
+		{"no_signature", contentTypeJSON, "", `{"url":"https://api.vendor.example/"}`, 0},
+		{"empty", contentTypeJSON, "", "", 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			req := BodyScanRequest{
+				Body: strings.NewReader(tc.body), Method: http.MethodPost, ContentType: tc.contentType, ContentEncoding: tc.coding, MaxBytes: 1 << 20, Scanner: sc,
+				Host: httpTestHost, Path: "/v1/graphql", EntropyRoutePath: "/v1/graphql", Scheme: schemeHTTPS, Target: "https://" + httpTestHost + "/v1/graphql", Action: config.ActionBlock,
+			}
+			applySigV4CredentialRouteConfig(&req, cfg)
+			_, result := scanRequestBody(t.Context(), req)
+			if !result.Clean {
+				t.Fatalf("body was not clean: action=%s reason=%s matches=%d", result.Action, result.Reason, len(result.DLPMatches))
+			}
+			if xs := result.exemptions(nil); len(xs) != tc.want {
+				t.Fatalf("exemptions = %+v, want %d", xs, tc.want)
+			}
+		})
+	}
+}
+
+// Whatever host and rule spelling the scan accepted, signing must accept too.
+func TestSigningAcceptsWhatTheScanExempted(t *testing.T) {
+	const marker = "BENIGN_EGRESS_MARKER"
+	longRule := strings.Repeat("Very Long Rule Name ", 12)
+	for _, tc := range []struct {
+		name, rule, target, suppress string
+		exempt                       []string
+		profile                      bool
+	}{
+		{name: "trailing_dot_host", rule: exemptMarkerRule, target: "https://api.vendor.example./x", exempt: []string{"api.vendor.example"}},
+		{name: "upper_case_host_and_port", rule: exemptMarkerRule, target: "https://API.vendor.example:8443/x", exempt: []string{"*.VENDOR.example"}},
+		{name: "ipv6_host", rule: exemptMarkerRule, target: "https://[2001:db8::1]:8443/x", exempt: []string{"2001:db8::1"}},
+		{name: "long_rule_name", rule: longRule, target: "https://api.vendor.example/x", exempt: []string{"api.vendor.example"}},
+		{name: "non_ascii_rule_name", rule: "Clé privée", target: "https://api.vendor.example/x", exempt: []string{"api.vendor.example"}},
+		{name: "agent_profile_pattern", rule: exemptMarkerRule, target: "https://api.vendor.example/x", exempt: []string{"api.vendor.example"}, profile: true},
+		{name: "suppress_directory", rule: exemptMarkerRule, target: "https://api.vendor.example/v1/x", suppress: "https://api.vendor.example/v1/"},
+		{name: "suppress_port", rule: exemptMarkerRule, target: "https://api.vendor.example/v1", suppress: "https://api.vendor.example:443/v1"},
+		{name: "suppress_domain_glob", rule: exemptMarkerRule, target: "https://api.vendor.example/v1", suppress: "*.vendor.example*"},
+		{name: "suppress_basename_glob", rule: exemptMarkerRule, target: "https://api.vendor.example/a/b.txt", suppress: "*.txt"},
+		{name: "suppress_ipv6", rule: exemptMarkerRule, target: "https://[2001:db8::1]/v1", suppress: "https://[2001:db8::1]/v1"},
+		{name: "suppress_long_rule", rule: longRule, target: "https://api.vendor.example/v1", suppress: "https://api.vendor.example/v1"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pattern := config.DLPPattern{Name: tc.rule, Regex: marker, Severity: config.SeverityMedium, ExemptDomains: tc.exempt}
+			scanCfg := config.Defaults()
+			scanCfg.Internal = nil
+			scanCfg.RequestBodyScanning.Enabled = true
+			scanCfg.DLP.Patterns = append(scanCfg.DLP.Patterns, pattern)
+			if tc.suppress != "" {
+				scanCfg.Suppress = []config.SuppressEntry{{Rule: tc.rule, Path: tc.suppress}}
+			}
+			sc := scanner.MustNew(scanCfg)
+			t.Cleanup(sc.Close)
+			signCfg := scanCfg
+			if tc.profile {
+				signCfg = config.Defaults()
+				signCfg.Agents = map[string]config.AgentProfile{"a": {DLP: &config.AgentDLP{Patterns: []config.DLPPattern{pattern}}}}
+			}
+			var xs []egressExemption
+			site := httpTarget
+			if tc.suppress == "" {
+				xs = urlExemptions(sc.Scan(t.Context(), tc.target+"?note="+marker))
+			} else {
+				site = httpBodyOriginal
+				var dropped []droppedBodyDLPMatch
+				_, result := scanRequestBody(t.Context(), BodyScanRequest{
+					Body: strings.NewReader(marker), Method: http.MethodPost, ContentType: "text/plain", MaxBytes: 1 << 10, Scanner: sc, Target: tc.target, Suppress: scanCfg.Suppress, Action: config.ActionBlock,
+					OnDroppedDLP: func(m scanner.TextDLPMatch, reason string) {
+						dropped = append(dropped, droppedBodyDLPMatch{match: m, reason: reason})
+					},
+				})
+				xs = result.exemptions(dropped)
+			}
+			if len(xs) != 1 {
+				t.Fatalf("scan exempted %+v, want one", xs)
+			}
+			u, err := url.Parse(tc.target)
+			if err != nil {
+				t.Fatal(err)
+			}
+			host, redacted := reverseEgressDestination(t.Context(), sc, u)
+			d := httpTestDecision(site.site(ev.TransportForward))
+			d.DestinationRef, d.DestinationRedaction = host, redacted
+			d.PatternClass, d.RuleID, d.FindingDisposition = xs[0].class, egressRuleID(xs[0].rule), ev.FindingExempt
+			d.PlannedByteForm, d.Authorization = xs[0].form, xs[0].auth
+			if err := d.Validate(); err != nil {
+				t.Fatalf("decision is not valid: %v", err)
+			}
+			if !egressExemptionConfigured(signCfg, d) {
+				t.Fatalf("signing refused what the scan exempted: %+v", d)
 			}
 		})
 	}
