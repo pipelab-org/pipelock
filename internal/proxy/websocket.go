@@ -2648,7 +2648,11 @@ func (r *wsRelay) handleClientTextFindings(log *audit.Logger, dlpMatches []scann
 			names[i] = m.PatternName
 		}
 		wsBundleRules := dlpBundleRules(dlpMatches)
-		diagnostic := BodyScanResult{DLPMatches: dlpMatches, CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame")}
+		diagnostic := BodyScanResult{
+			DLPMatches:                   dlpMatches,
+			AddressFindings:              addrFindings,
+			CredentialAudienceMismatches: scanner.TextDLPCredentialAudienceMismatches(dlpMatches, r.targetURL, "websocket_frame"),
+		}
 		hardBlock := shouldHardBlockCriticalDLP(dlpMatches, r.cfg.EnforceEnabled())
 		numberOnly := scanner.OnlyInformational(dlpMatches)
 		if hardBlock || (r.cfg.EnforceEnabled() && !numberOnly) {

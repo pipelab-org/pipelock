@@ -668,3 +668,20 @@ func TestWebSocketTextLimitKeepsFinding(t *testing.T) {
 		t.Errorf("expected the WebSocket finding alongside the limit, got %s", got)
 	}
 }
+
+func TestWebSocketTextLimitKeepsAddressFinding(t *testing.T) {
+	got := refuseTuned(t, "websocket", "["+testPoisonedETHAddr+",1e10001]", nil, func(cfg *config.Config) {
+		cfg.RequestBodyScanning.Enabled = false
+		cfg.AddressProtection.Enabled = true
+		cfg.AddressProtection.Action = config.ActionBlock
+		cfg.AddressProtection.UnknownAction = config.ActionAllow
+		cfg.AddressProtection.Similarity.PrefixLength = 4
+		cfg.AddressProtection.Similarity.SuffixLength = 4
+		cfg.AddressProtection.AllowedAddresses = []string{"0x742d35cc6634c0532925a3b844bc9e7595f2bd3e"}
+		eth := true
+		cfg.AddressProtection.Chains.ETH = &eth
+	})
+	if !strings.Contains(got, scanner.UninspectableJSONNumberPattern) || !strings.Contains(got, "T1048") || strings.Contains(got, audit.BlockClassInfrastructureError) {
+		t.Errorf("expected the address finding to retain threat attribution alongside the limit, got %s", got)
+	}
+}
