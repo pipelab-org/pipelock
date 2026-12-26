@@ -5,10 +5,13 @@ package receipt
 
 import "testing"
 
-func TestSecretEgressDecisionRemainsFixtureOnly(t *testing.T) {
+// The proxy and MCP egress-evidence writers sign this kind, so it must not be
+// declared fixture-only again. TestLivePayloadKindsHaveProductionProducers
+// checks that the named producer reaches it.
+func TestSecretEgressDecisionIsDeclaredLive(t *testing.T) {
 	t.Parallel()
 	entry, ok := payloadMaturity[PayloadSecretEgressDecisionV1]
-	if !ok || entry.maturity != PayloadMaturityFixtureOnly || entry.producer != nil {
-		t.Fatal("secret-egress contract must remain fixture-only without a producer declaration")
+	if !ok || entry.maturity != PayloadMaturityLive || entry.producer == nil {
+		t.Fatal("secret-egress decisions are signed in production and must be declared live with a producer")
 	}
 }
