@@ -926,7 +926,7 @@ type ResponseScanning struct {
 	Enabled                        bool                          `yaml:"enabled"`
 	Action                         string                        `yaml:"action"`              // strip, warn, block (legacy ask is deprecated and fails closed as block)
 	AskTimeoutSeconds              int                           `yaml:"ask_timeout_seconds"` // deprecated no-op retained for backward-compatible config loading
-	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // with the built-in wording rules on, nil/true adds them to these patterns and false adds none
+	IncludeDefaults                *bool                         `yaml:"include_defaults"`    // with the built-in wording rules on, nil/true adds the compiled or pipelock-standard ones to these patterns and false adds neither
 	Patterns                       []ResponseScanPattern         `yaml:"patterns"`
 	ExemptDomains                  []string                      `yaml:"exempt_domains"`                                      // responses from these hosts skip injection scanning (DLP still applies)
 	SizeExemptDomains              []string                      `yaml:"size_exempt_domains"`                                 // trusted hosts whose oversized responses get a larger bounded whole-buffer scan
