@@ -716,13 +716,11 @@ func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 // stored in the match list as a detected credential.
 func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
 	detail := audit.BlockDetail{BodyBytes: result.BodyBytes}
-	if result.ScanError == "" {
+	if result.ScanError == "" && !scanner.HasInspectionLimit(result.DLPMatches) {
 		return detail
 	}
-	for _, match := range result.DLPMatches {
-		if match.IsAuditFinding() {
-			return detail
-		}
+	if slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {
+		return detail
 	}
 	result.DLPMatches = nil
 	if !bodyResultHasFinding(result) {
@@ -741,6 +739,16 @@ func bodyFailureLayer(result BodyScanResult, bodyBytes []byte) string {
 		return scanner.ScannerParser
 	}
 	return ""
+}
+
+// Classify the DLP event independently of other findings in the same body.
+// A warning pattern is still evidence, even when a limit stops the scan.
+func (result BodyScanResult) logBodyDLPObservation(logger *audit.Logger, ctx audit.LogContext, action string, count int, names []string, rules []audit.BundleRuleHit) {
+	if scanner.HasInspectionLimit(result.DLPMatches) && !slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {
+		logger.LogIncompleteBodyInspection(ctx, action, count, names)
+		return
+	}
+	logger.LogBodyDLP(ctx, action, count, names, rules, result.CredentialAudienceMismatches...)
 }
 
 func recordBodyDLPObservation(m *metrics.Metrics, action, agent string, matches []scanner.TextDLPMatch) {
@@ -786,7 +794,7 @@ func recordIncompleteFileObservation(m *metrics.Metrics, logger *audit.Logger, c
 		m.RecordIncompleteBodyInspection(action, agent)
 	}
 	if logger != nil {
-		logger.LogBodyDLP(ctx, action, 1, []string{result.FileInspectionIncomplete}, nil)
+		logger.LogIncompleteBodyInspection(ctx, action, 1, []string{result.FileInspectionIncomplete})
 	}
 }
 

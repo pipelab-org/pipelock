@@ -1216,6 +1216,15 @@ func (l *Logger) LogBodyDLP(ctx LogContext, action string, matchCount int, patte
 	})
 }
 
+// LogIncompleteBodyInspection keeps the body_dlp observation without
+// attributing an exfiltration technique to an inspection limit.
+func (l *Logger) LogIncompleteBodyInspection(ctx LogContext, action string, count int, names []string) {
+	l.logRequestDLP(ctx, requestDLPLog{
+		action: action, matchCount: count, patternNames: names, incomplete: true,
+		guidanceLabel: scannerpkg.ScannerBodyDLP, message: "request body inspection incomplete",
+	})
+}
+
 // LogReverseURLDLP preserves the historical body_dlp event while selecting
 // guidance for the reverse proxy's URL text scan rather than its body scan.
 func (l *Logger) LogReverseURLDLP(ctx LogContext, action string, matchCount int, patternNames []string, bundleRules []BundleRuleHit, mismatches ...scannerpkg.CredentialAudienceMismatch) {
@@ -1227,6 +1236,7 @@ func (l *Logger) LogReverseURLDLP(ctx LogContext, action string, matchCount int,
 }
 
 type requestDLPLog struct {
+	incomplete    bool
 	action        string
 	matchCount    int
 	patternNames  []string
@@ -1238,6 +1248,9 @@ type requestDLPLog struct {
 
 func (l *Logger) logRequestDLP(ctx LogContext, info requestDLPLog) {
 	technique := TechniqueForScanner(ScannerDLP)
+	if info.incomplete {
+		technique = ""
+	}
 	loggedURL, loggedTarget, loggedResource := redactedContentFields(ctx, string(EventBodyDLP))
 
 	e := newLogEntry(l.zl.Warn(), EventBodyDLP).
@@ -1253,7 +1266,10 @@ func (l *Logger) logRequestDLP(ctx LogContext, info requestDLPLog) {
 		intField("match_count", info.matchCount).
 		strs("patterns", info.patternNames).
 		optStr("remediation_hint", scannerpkg.OperatorHintForPatterns(info.guidanceLabel, info.patternNames)).
-		str("mitre_technique", technique)
+		optStr("mitre_technique", technique)
+	if info.incomplete && info.action == actionBlock {
+		e.str("block_class", BlockClassInfrastructureError)
+	}
 	if len(info.bundleRules) > 0 {
 		e.bundleRulesField(info.bundleRules)
 	}

@@ -124,14 +124,16 @@ func TestAgentThreatDetectionAttrsOmitsOperationalBlocks(t *testing.T) {
 
 func TestAgentThreatDetectionAttrsIncompleteInspection(t *testing.T) {
 	for _, kind := range []string{eventTypeBlocked, eventTypeWSBlocked} {
-		fields := map[string]any{fieldScanner: "context", "block_class": "infrastructure_error"}
-		event := Event{Type: kind, Fields: fields}
-		if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) != 0 {
-			t.Errorf("%s: incomplete scan projected as a threat", kind)
-		}
-		fields["block_class"] = "threat"
-		if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) == 0 {
-			t.Errorf("%s: lost finding from partial scan", kind)
+		for _, label := range []string{"context", "body_dlp", "dlp"} {
+			fields := map[string]any{fieldScanner: label, "block_class": "infrastructure_error"}
+			event := Event{Type: kind, Fields: fields}
+			if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) != 0 {
+				t.Errorf("%s: incomplete scan projected as a threat", kind)
+			}
+			fields["block_class"] = "threat"
+			if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) == 0 {
+				t.Errorf("%s: lost finding from partial scan", kind)
+			}
 		}
 	}
 }

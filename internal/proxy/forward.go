@@ -2075,7 +2075,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// A request can trigger both DLP and address findings simultaneously.
 			if len(bodyResult.DLPMatches) > 0 {
 				recordBodyDLPObservation(p.metrics, action, agentLabel, bodyResult.DLPMatches)
-				p.logger.LogBodyDLP(actx, action, len(bodyResult.DLPMatches), patternNames, bundleRules, bodyResult.CredentialAudienceMismatches...)
+				bodyResult.logBodyDLPObservation(p.logger, actx, action, len(bodyResult.DLPMatches), patternNames, bundleRules)
 			}
 			if len(bodyResult.AddressFindings) > 0 {
 				for _, f := range bodyResult.AddressFindings {

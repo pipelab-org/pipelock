@@ -77,8 +77,11 @@ func agentThreatDetectionAttrs(event Event, binaryVersion string) []*commonpb.Ke
 	// An unfinished request scan without a finding still emits the native block.
 	// Other HTTP classes retain their existing convention projection.
 	if (event.Type == eventTypeBlocked || event.Type == eventTypeWSBlocked) &&
-		event.Fields[fieldScanner] == "context" && event.Fields["block_class"] == "infrastructure_error" {
-		return nil
+		event.Fields["block_class"] == "infrastructure_error" {
+		switch event.Fields[fieldScanner] {
+		case "context", "body_dlp", "dlp":
+			return nil
+		}
 	}
 	// MCP operational refusals are not observed agent threats either.
 	// The protocol field comes from the typed MCP audit context, including CEE.
