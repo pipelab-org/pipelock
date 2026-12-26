@@ -43,13 +43,20 @@ func checkDoctorRequestLimits(cfg *config.Config) doctorReportCheck {
 	if !doctorGlobalEnforce(cfg) {
 		unit += "; enforce=false, so a request over the limit is logged and let through"
 	}
+	next := "set fetch_proxy.monitoring.max_requests_per_minute to a positive integer"
+	if cfg.Mode != config.ModeStrict {
+		next += " or `unlimited`"
+	}
+	if config.MergeAgentProfileFunc != nil {
+		next += ", or set rate_limit on the agent's profile"
+	}
 	return doctorReportCheck{
 		Name:       doctorCheckRequestLimits,
 		Surface:    doctorSurfaceHTTP,
 		Status:     doctorStatusInfo,
 		Configured: true,
 		Detail:     strings.Join(parts, "; ") + ". All subdomains of a site share one limit. " + strings.ToUpper(unit[:1]) + unit[1:],
-		Next:       "to change it, set fetch_proxy.monitoring.max_requests_per_minute to a number or `unlimited`, or rate_limit on the agent's profile",
+		Next:       next,
 	}
 }
 

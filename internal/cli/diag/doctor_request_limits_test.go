@@ -73,3 +73,12 @@ func TestDoctorRequestLimits(t *testing.T) {
 		t.Errorf("a build without profiles must not report one: %q", got.Detail)
 	}
 }
+
+func TestDoctorRequestLimitsStrictHint(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Mode = config.ModeStrict
+	next := checkDoctorRequestLimits(cfg).Next
+	if strings.Contains(next, "unlimited") || !strings.Contains(next, "fetch_proxy.monitoring.max_requests_per_minute") {
+		t.Errorf("strict mode needs a numeric request limit, got advice %q", next)
+	}
+}
