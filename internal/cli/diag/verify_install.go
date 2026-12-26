@@ -92,6 +92,10 @@ type VerifyReportCheck struct {
 	Evidence map[string]string `json:"evidence,omitempty"`
 }
 
+// VerifyEvidenceOptional marks an inactive check whose control is optional, so
+// leaving it off is not a gap in the deployment.
+const VerifyEvidenceOptional = "optional"
+
 // VerifyReportSummary aggregates pass/fail counts and status labels.
 type VerifyReportSummary struct {
 	Total         int `json:"total"`
@@ -585,8 +589,10 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 	// The probe is a phrase the built-in rules know. Without them there is
 	// nothing for it to verify, and an operator's own rules match other text.
 	if env.Cfg.BuiltInLanguageMode() == config.ActionAllow {
-		return inactiveControl("built-in prompt-injection wording rules are optional", "prompt_injection_detection.enabled: true, "+
+		r := inactiveControl("built-in prompt-injection wording rules are optional", "prompt_injection_detection.enabled: true, "+
 			"with enforce on and neither prompt_injection_detection.action nor response_scanning.action set to warn,")
+		r.Evidence = map[string]string{VerifyEvidenceOptional: "true"}
+		return r
 	}
 	action := decide.Action{
 		Source: "verify",

@@ -106,6 +106,9 @@ func TestCheckScanningInjectionRequiresDetectorEvidence(t *testing.T) {
 	if r.Status != verifyStatusInactive {
 		t.Errorf("operator rule only: injection status %s: %s", r.Status, r.Detail)
 	}
+	if r.Evidence[VerifyEvidenceOptional] != "true" {
+		t.Errorf("leaving the built-in rules off isn't marked optional: %v", r.Evidence)
+	}
 }
 
 // A detector that never fired is a real failure whatever the action is: only

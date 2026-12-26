@@ -276,9 +276,13 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		}
 	}
 
-	applicable, passed := 0, 0
+	applicable, passed, optionalOff := 0, 0, 0
 	for _, c := range verify.Checks {
 		if c.Status == verifyStatusNA {
+			continue
+		}
+		if optionalCheckOff(c) {
+			optionalOff++
 			continue
 		}
 		applicable++
@@ -306,6 +310,10 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 	}
 
 	pct := (passed * 100) / applicable
+	detail := fmt.Sprintf("%d/%d applicable checks passed", passed, applicable)
+	if optionalOff > 0 {
+		detail += fmt.Sprintf(", %d optional check off", optionalOff)
+	}
 	return AssessmentSection{
 		SchemaVersion: assessSchemaVersion,
 		ID:            sectionDeploymentVerification,
@@ -313,10 +321,16 @@ func scoreDeploymentVerification(verify *diag.VerifyReport) AssessmentSection {
 		Score:         pct,
 		MaxScore:      100,
 		Grade:         gradeFromPercentage(pct),
-		Detail:        fmt.Sprintf("%d/%d applicable checks passed", passed, applicable),
+		Detail:        detail,
 		Applicable:    applicable,
 		Total:         len(verify.Checks),
 	}
+}
+
+// optionalCheckOff reports whether a check didn't run because the config leaves
+// an optional control off. It is reported but doesn't count against the score.
+func optionalCheckOff(c diag.VerifyReportCheck) bool {
+	return c.Status == verifyStatusInactive && c.Evidence[diag.VerifyEvidenceOptional] == "true"
 }
 
 // scoreMCPProtection produces the MCP protection section from discover output.
@@ -652,6 +666,10 @@ func generateFindings(sources AssessSources) []Finding {
 			if c.Status == verifyStatusInactive {
 				title = fmt.Sprintf("Verification check %q is inactive in this config: %s", c.Name, c.Detail)
 				remediation = fmt.Sprintf("Enable the control behind the %s check if the deployment needs it; otherwise record that it is intentionally off.", c.Name)
+			}
+			if optionalCheckOff(c) {
+				sev = assessSevInfo
+				remediation = auditRemediation(audit.CategoryPhraseCheck)
 			}
 			findings = append(findings, Finding{
 				SchemaVersion: assessSchemaVersion,

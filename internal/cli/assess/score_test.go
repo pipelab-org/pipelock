@@ -5,12 +5,17 @@ package assess
 
 import (
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/cli/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cli/diag"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/discover"
 )
 
@@ -959,6 +964,64 @@ func TestScoreMCPProtection_RedactedParseErrorsAreNotClean(t *testing.T) {
 	section := scoreMCPProtection(&wrapped)
 	if section.Score == 100 || section.Grade == assessGradeA {
 		t.Fatalf("unreadable config scored as clean: score=%d grade=%s detail=%q", section.Score, section.Grade, section.Detail)
+	}
+}
+
+// The built-in wording rules are optional, so leaving them off is reported
+// without lowering the score. Turning a match into a warning is a choice about
+// a control that is on, and still counts.
+func TestVerifyInstallOptionalWordingCheckDoesNotLowerTheScore(t *testing.T) {
+	warn := configtest.Defaults()
+	warn.PromptInjectionDetection.Action = config.ActionWarn
+	for _, tc := range []struct {
+		name       string
+		cfg        *config.Config
+		applicable int
+		severity   string
+	}{
+		{"default", config.Defaults(), 1, assessSevInfo},
+		{"warn only", warn, 2, assessSevHigh},
+		{"opted in", configtest.Defaults(), 2, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			runDir := t.TempDir()
+			evidence := filepath.Join(runDir, "evidence")
+			if err := os.MkdirAll(evidence, 0o750); err != nil {
+				t.Fatal(err)
+			}
+			if err := runPrimitiveVerifyInstall(tc.cfg, evidence, configLabelDefaults); err != nil {
+				t.Fatal(err)
+			}
+			sources, err := readEvidenceSources(runDir)
+			if err != nil {
+				t.Fatal(err)
+			}
+			report := sources.VerifyInstall
+			// The other checks depend on the machine running the test.
+			report.Checks = slices.DeleteFunc(report.Checks, func(c diag.VerifyReportCheck) bool {
+				return c.Name != "config_valid" && c.Name != "scanning_injection"
+			})
+			if len(report.Checks) != 2 {
+				t.Fatalf("checks = %+v", report.Checks)
+			}
+			score := scoreDeploymentVerification(report)
+			if score.Applicable != tc.applicable || strings.Contains(score.Detail, "optional check off") != (tc.name == "default") {
+				t.Errorf("applicable = %d, detail %q", score.Applicable, score.Detail)
+			}
+			if passes := tc.severity != assessSevHigh; (score.Score == 100) != passes {
+				t.Errorf("score = %d", score.Score)
+			}
+			var got string
+			for _, f := range generateFindings(AssessSources{VerifyInstall: report}) {
+				got += f.Severity
+				if f.Severity == assessSevInfo && !strings.HasPrefix(f.Remediation, "Optional.") {
+					t.Errorf("remediation = %q", f.Remediation)
+				}
+			}
+			if got != tc.severity {
+				t.Errorf("finding severity = %q, want %q", got, tc.severity)
+			}
+		})
 	}
 }
 

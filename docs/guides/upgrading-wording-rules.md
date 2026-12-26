@@ -45,7 +45,7 @@ If built-in copies in your file were left out, the warning counts them:
 
 If you ask for the built-in rules, startup and `pipelock check` say they are on because `prompt_injection_detection` asks for them, that they match known phrases and don't stop prompt injection in general, and that the next feature release removes them.
 
-`pipelock verify-install` reports the injection probe as inactive, not failed, when the built-in rules are off and `response_scanning` is on. The detail then names `prompt_injection_detection.enabled: true`. With `response_scanning` off, the probe fails, as before.
+`pipelock verify-install` reports the injection probe as inactive, not failed, when the built-in rules are off and `response_scanning` is on. The detail then names `prompt_injection_detection.enabled: true`. `pipelock assess` lists that check for information and leaves it out of the score. With `response_scanning` off, the probe fails, as before.
 
 ## Four cases
 
