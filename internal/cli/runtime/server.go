@@ -10,7 +10,6 @@ import (
 	"fmt"
 	"io"
 	"net/url"
-	"path/filepath"
 	"slices"
 	"strings"
 	"sync"
@@ -589,10 +588,14 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	// separate code path (capture.Writer above). This path wires the
 	// YAML-config-driven recorder into the proxy so enforcement decisions
 	// are hash-chained to disk.
-	useV3, err := receiptV3Selected(cfg)
-	if err != nil {
-		s.cleanup()
-		return nil, err
+	useV3 := false
+	if !cfg.FlightRecorder.Enabled || strings.TrimSpace(cfg.FlightRecorder.Dir) == "" {
+		var err error
+		useV3, err = receiptV3Selected(cfg)
+		if err != nil {
+			s.cleanup()
+			return nil, err
+		}
 	}
 	var recPrivKey ed25519.PrivateKey
 	if cfg.FlightRecorder.Enabled && cfg.FlightRecorder.Dir != "" {
@@ -619,15 +622,17 @@ func NewServer(opts ServerOpts) (*Server, error) {
 			recPrivKey = k
 		}
 
-		if useV3 {
-			recCfg.Dir = filepath.Join(recCfg.Dir, receiptOperationalDirectory)
-		}
-		rec, recErr := recorder.NewWithScanner(recCfg, sc, recPrivKey)
+		rec, recV3, recErr := openRuntimeRecorder(cfg, recCfg, sc, recPrivKey)
 		if recErr != nil {
 			s.cleanup()
-			return nil, fmt.Errorf("creating flight recorder: %w", recErr)
+			return nil, recErr
 		}
-		runFlightRecorderExpiryOnce(rec, opts.Stderr, opts.expiry())
+		useV3 = recV3
+		startupExpire := opts.expireForTesting
+		if startupExpire == nil {
+			startupExpire = defaultStartupExpire
+		}
+		runFlightRecorderExpiryOnce(rec, opts.Stderr, startupExpire)
 		s.recorder = rec
 		var runSession string
 		if !useV3 && cfg.FlightRecorder.ReceiptChainCount() == 1 {
@@ -777,7 +782,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 		}
 
 		_, _ = fmt.Fprintf(opts.Stderr, "  Recorder: %s (flight recorder enabled)\n", cfg.FlightRecorder.Dir)
-		printFlightRecorderEvidenceWarning(opts.Stderr, cfg.FlightRecorder.Dir, cfg.FlightRecorder.RetentionDays)
+		printFlightRecorderEvidenceWarning(opts.Stderr, rec.Dir(), cfg.FlightRecorder.RetentionDays)
 	} else if cfg.FlightRecorder.Enabled {
 		// Flight recorder is on by default, but no dir is configured, so no
 		// recorder is built and no receipts are written. Surface this once so an
@@ -806,10 +811,14 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	}
 	// V3 owns its directory exclusively. The reverse evidence adapter emits
 	// EvidenceReceipt v2 and cannot share or extend a v3 stream.
+	activeRecDir := ""
+	if s.recorder != nil {
+		activeRecDir = s.recorder.Dir()
+	}
 	var egressMgr *egressEvidenceManager
 	var egressErr error
 	if !useV3 {
-		egressMgr, egressErr = newEgressEvidenceManager(cfg, recPrivKey, sc, m)
+		egressMgr, egressErr = newEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
 	}
 	if egressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {
@@ -838,7 +847,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	var wsEgressMgr *egressEvidenceManager
 	var wsEgressErr error
 	if !useV3 {
-		wsEgressMgr, wsEgressErr = newWebSocketEgressEvidenceManager(cfg, recPrivKey, sc, m)
+		wsEgressMgr, wsEgressErr = newWebSocketEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
 	}
 	if wsEgressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {
@@ -864,7 +873,7 @@ func NewServer(opts ServerOpts) (*Server, error) {
 	var httpEgressMgr *egressEvidenceManager
 	var httpEgressErr error
 	if !useV3 {
-		httpEgressMgr, httpEgressErr = newHTTPProxyEgressEvidenceManager(cfg, recPrivKey, sc, m)
+		httpEgressMgr, httpEgressErr = newHTTPProxyEgressEvidenceManager(cfg, recPrivKey, sc, m, activeRecDir)
 	}
 	if httpEgressErr != nil {
 		if cfg.FlightRecorder.RequireReceipts {
@@ -1023,15 +1032,6 @@ func (s *Server) requiredReceiptGroupError() error {
 		return fmt.Errorf("flight_recorder.require_receipts is enabled but receipt group emission failed: %w", *failure)
 	}
 	return nil
-}
-
-// expiry returns the retention pass to run: the test override when set,
-// otherwise the real one.
-func (o ServerOpts) expiry() expireFunc {
-	if o.expireForTesting != nil {
-		return o.expireForTesting
-	}
-	return defaultExpire
 }
 
 // receiptResumeFailureNotice is the startup message for a receipt chain that
