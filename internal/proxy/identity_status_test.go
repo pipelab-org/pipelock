@@ -23,11 +23,12 @@ func TestIdentityHealthActualGrade(t *testing.T) {
 		name, header, override string
 		bind                   bool
 		want                   envelope.ActorAuth
+		method                 string
 	}{
-		{"configured default", "", "", false, envelope.ActorAuthConfigDefault},
-		{"header does not inherit state trust", "caller-label", "", false, envelope.ActorAuthSelfDeclared},
-		{"bound default", "caller-label", "", true, envelope.ActorAuthConfigDefault},
-		{"listener binding", "caller-label", edition.ProfileDefault, false, envelope.ActorAuthBound},
+		{"configured default", "", "", false, envelope.ActorAuthConfigDefault, "config_default"},
+		{"header does not inherit state trust", "caller-label", "", false, envelope.ActorAuthSelfDeclared, "header"},
+		{"bound default", "caller-label", "", true, envelope.ActorAuthConfigDefault, "config_default"},
+		{"listener binding", "caller-label", edition.ProfileDefault, false, envelope.ActorAuthBound, "listener"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg := config.Defaults()
@@ -35,7 +36,7 @@ func TestIdentityHealthActualGrade(t *testing.T) {
 			cfg.DefaultAgentIdentity = "operator-label"
 			cfg.BindDefaultAgentIdentity = tt.bind
 			p := newTestProxyWithConfig(t, cfg)
-			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health?identity=1", nil)
+			req := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health?identity=1&agent=query-label", nil)
 			if tt.header != "" {
 				req.Header.Set(edition.AgentHeader, tt.header)
 			}
@@ -57,13 +58,29 @@ func TestIdentityHealthActualGrade(t *testing.T) {
 			if got.ActorAuth != tt.want || got.TrustedForIdentity != tt.want.TrustedForIdentity() {
 				t.Fatalf("identity = %+v", got)
 			}
-			for _, private := range []string{"operator-label", "caller-label", "listener-profile", "192.0.2.1"} {
+			for _, private := range []string{"operator-label", "caller-label", "query-label", "listener-profile", "192.0.2.1"} {
 				if strings.Contains(rec.Body.String(), private) {
 					t.Fatal("private request identity exposed")
 				}
 			}
 			if rec.Header().Get("Cache-Control") != "no-store" {
 				t.Fatal("identity response must not be cached")
+			}
+			// A reader that knows only the previous grade and trust fields
+			// still sees the same answers in the extended response.
+			var legacy struct {
+				Identity struct {
+					Auth    envelope.ActorAuth `json:"actor_auth"`
+					Trusted bool               `json:"trusted_for_identity"`
+				} `json:"identity"`
+			}
+			if err := json.Unmarshal(rec.Body.Bytes(), &legacy); err != nil || legacy.Identity.Auth != tt.want || legacy.Identity.Trusted != tt.want.TrustedForIdentity() {
+				t.Fatalf("legacy diagnostic changed: %+v, %v", legacy, err)
+			}
+			for _, field := range []string{`"selection_method":"` + tt.method + `"`, `"policy_binding":"fallback"`, `"caller_authentication":"unverified"`} {
+				if strings.Count(rec.Body.String(), field) != 1 {
+					t.Errorf("expected one %s in diagnostic", field)
+				}
 			}
 		})
 	}
@@ -88,6 +105,29 @@ func TestIdentityHealthOptIn(t *testing.T) {
 			p.Handler().ServeHTTP(rec, httptest.NewRequestWithContext(t.Context(), tt.method, tt.path, nil))
 			if rec.Code != tt.status || strings.Contains(rec.Body.String(), `"identity":`) != tt.identity {
 				t.Fatalf("unexpected response: %d %s", rec.Code, rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestIdentityHealthClientServer(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	p := newTestProxyWithConfig(t, cfg)
+	srv := httptest.NewServer(p.Handler())
+	t.Cleanup(srv.Close)
+	for _, tt := range []struct{ label, method string }{
+		{"", "fallback"},
+		{"test-caller", "header"},
+	} {
+		t.Run(tt.method, func(t *testing.T) {
+			got, err := proxyhealth.GetIdentity(t.Context(), srv.Client(), srv.URL, tt.label)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got.SelectionMethod != tt.method || got.PolicyBinding != "fallback" || got.CallerAuthentication != "unverified" ||
+				got.ActorAuth != envelope.ActorAuthSelfDeclared || got.TrustedForIdentity {
+				t.Fatalf("unexpected runtime result: %+v", got)
 			}
 		})
 	}
@@ -126,6 +166,9 @@ func TestIdentityHealthReload(t *testing.T) {
 	got := p.requestIdentityStatus(req)
 	if !first.DefaultIdentityConfigured || got.DefaultIdentityConfigured || got.ActorAuth != envelope.ActorAuthSelfDeclared || got.ScanHeaders != next.RequestBodyScanning.ScanHeaders {
 		t.Fatalf("stale reload diagnostics: %+v", got)
+	}
+	if first.SelectionMethod != "config_default" || got.SelectionMethod != "fallback" || got.PolicyBinding != "fallback" || got.CallerAuthentication != "unverified" {
+		t.Fatalf("stale selection after reload: %+v", got)
 	}
 }
 
@@ -182,6 +225,9 @@ func TestIdentityHealthPrerequisites(t *testing.T) {
 			got := p.requestIdentityStatus(httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/health?identity=1", nil))
 			if got.IssuerIDEvidenceEligible != tt.eligible || got.ActorAuth != envelope.NormalizeActorAuth(string(tt.auth)) {
 				t.Fatalf("wrong diagnostics: %+v", got)
+			}
+			if got.SelectionMethod != "unreported" || got.PolicyBinding != "unreported" || got.CallerAuthentication != "unreported" {
+				t.Fatal("inferred an attribution from a legacy grade")
 			}
 		})
 	}

@@ -105,6 +105,31 @@ type v3WriteFailure struct{}
 
 func (v3WriteFailure) Write([]byte) (int, error) { return 0, errors.New("output unavailable") }
 
+func TestStandaloneV3CallerSummary(t *testing.T) {
+	dir := filepath.Join("..", "..", "sdk", "conformance", "testdata", "v3", "g05-completed")
+	raw, err := os.ReadFile(filepath.Clean(filepath.Join(dir, "request.json")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var req struct {
+		Keys []string `json:"keys"`
+	}
+	if err := json.Unmarshal(raw, &req); err != nil {
+		t.Fatal(err)
+	}
+	input := filepath.Join(dir, "11111111111111111111111111111111-0000000000000000.receipt-v3.jsonl")
+	for _, output := range []string{"projection", "result"} {
+		args := []string{"v3", "--key", req.Keys[0], "--output", output, input}
+		var control, out, stderr bytes.Buffer
+		if code := execute(args, &control, &stderr); code != 0 || stderr.Len() != 0 {
+			t.Fatalf("control %s: %d %s", output, code, stderr.String())
+		}
+		if code := execute(append(args, "--caller-summary"), &out, &stderr); code != 0 || control.String() != out.String() || !strings.Contains(stderr.String(), "none=4  mcp_door_verified=0") {
+			t.Fatalf("caller summary %s: %d %s", output, code, stderr.String())
+		}
+	}
+}
+
 func TestStandaloneV3OutputFailure(t *testing.T) {
 	for _, args := range [][]string{{"v3"}, {"v3", "--claims", "testdata"}} {
 		var stderr bytes.Buffer

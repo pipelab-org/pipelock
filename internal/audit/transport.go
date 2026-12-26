@@ -19,7 +19,7 @@ func (l *Logger) LogTunnelOpen(ctx LogContext) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth)
+		agentContext(l, ctx)
 	e.msg("tunnel opened")
 
 	if l.emitter != nil {
@@ -37,7 +37,7 @@ func (l *Logger) LogTunnelClose(ctx LogContext, totalBytes int64, duration time.
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		int64Field("total_bytes", totalBytes).
 		durMS(duration)
 	e.msg("tunnel closed")
@@ -80,7 +80,7 @@ func (l *Logger) LogInterceptHTTP(ctx LogContext, t InterceptTiming) {
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("status_code", t.StatusCode).
 		int64Field("size_bytes", t.SizeBytes).
 		durMS(t.Duration)
@@ -112,7 +112,7 @@ func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, durat
 		optStr("client_ip", ctx.clientIP).
 		optStr("request_id", ctx.requestID).
 		correlationField(ctx.correlation).
-		agentField(ctx.agent, ctx.agentAuth).
+		agentContext(l, ctx).
 		intField("status_code", statusCode).
 		intField("size_bytes", sizeBytes).
 		durMS(duration)
@@ -127,7 +127,7 @@ func (l *Logger) LogForwardHTTP(ctx LogContext, statusCode, sizeBytes int, durat
 // may be refused or returned to a forward client without being dispatched.
 // Both URLs retain only the destination because admission has not checked them.
 func (l *Logger) LogRedirect(originalURL, redirectURL, clientIP, requestID, agent string, hop int) {
-	e := newLogEntry(l.zl.Info(), EventRedirect).
+	e := newLogEntry(localAttribution(l.zl.Info(), l.attribution), EventRedirect).
 		str("original_url", dropURLContentSegments(originalURL, false)).
 		str("redirect_url", dropURLContentSegments(redirectURL, false)).
 		str("client_ip", clientIP).

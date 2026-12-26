@@ -288,6 +288,7 @@ func testMCPChildProxyTraffic(t *testing.T, cliEnv, childArgs []string) {
 	path := filepath.Join(t.TempDir(), "pipelock.yaml")
 	body := fmt.Sprintf(`
 mode: strict
+logging: {format: json, output: stdout, include_blocked: true}
 egress_proxy: {url: %q}
 dns:
   host_overrides:
@@ -325,6 +326,7 @@ api_allowlist: [%q]
 		!strings.Contains(stderr.String(), "domain not in allowlist: denied.vendor.example") {
 		t.Fatalf("context=%v, parent calls=%d, origin deliveries=%d\n%s", ctx.Err(), parentCalls.Load(), delivered.Load(), stderr.String())
 	}
+	requireMCPAuditAttribution(t, stderr.String(), "fallback", "fallback", "child_proxy_credential")
 }
 
 func TestMCPChildProxyAuthenticationAndKillSwitch(t *testing.T) {

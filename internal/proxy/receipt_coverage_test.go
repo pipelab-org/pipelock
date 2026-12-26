@@ -1204,6 +1204,13 @@ func newReceiptProxyHelperWithRedactor(t *testing.T, m *metrics.Metrics, redacto
 		Actor:      coverageTestActor,
 		Metrics:    m,
 	})
+	// The native stream owns a separate file even without a session open.
+	// Release it without appending a synthetic session close to the evidence.
+	t.Cleanup(func() {
+		if err := emitter.AbortNativeAEL(); err != nil && !errors.Is(err, os.ErrClosed) {
+			t.Errorf("release native evidence stream: %v", err)
+		}
+	})
 
 	return &receiptProxyHelper{
 		dir:     dir,

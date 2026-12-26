@@ -77,8 +77,8 @@ about the decision:
 | `layer` | Which scanner triggered (`mcp_response_scan`, `dlp_header`, `response_scan`, `airlock`, `dlp_credential_audience_allow`, etc.). |
 | `pattern` | Named rule inside the layer (e.g., `Prompt Injection`, `aws_access_key`). |
 | `transport` | `fetch`, `forward`, `reverse`, `websocket`, `mcp_stdio`, `mcp_http_upstream`, `mcp_http_listener`, `connect`, `intercept`. |
-| `session_id` | Groups receipts from the same agent session. |
-| `principal` / `actor` | Who initiated the action and who enforced it. |
+| `session_id` | Groups records in one session. A session can include several callers. |
+| `principal` / `actor` | Configured principal and recorded actor label. Neither field establishes caller authentication in v1. |
 | `policy_hash` | SHA-256 of the canonical policy config at decision time. Changes whenever the policy changes. |
 | `side_effect_class` / `reversibility` | Classification of the attempted action. |
 | `chain_prev_hash` / `chain_seq` | Hash-chain linkage to the prior receipt in the stream. |

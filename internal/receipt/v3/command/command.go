@@ -21,6 +21,7 @@ import (
 
 // Flags are the v3 options shared by the two executables.
 type Flags struct {
+	CallerSummary bool
 	Format        string
 	Lineage       string
 	Discontinuity []string
@@ -29,6 +30,7 @@ type Flags struct {
 }
 
 func (f *Flags) Bind(cmd *cobra.Command) {
+	BindCallerSummary(cmd, &f.CallerSummary)
 	cmd.Flags().StringVar(&f.Format, "format", "", "explicit receipt format for a file (v3)")
 	cmd.Flags().StringVar(&f.Lineage, "expect-lineage", "", "v3: require this history lineage")
 	cmd.Flags().StringArrayVar(&f.Discontinuity, "accept-discontinuity", nil, "v3: accept an unproven end by successor stream-open record ID")
@@ -43,7 +45,7 @@ func (f Flags) Detect(paths []string, dir string, seq SeqFlag) (bool, error) {
 		}
 		return true, nil
 	}
-	requiresV3 := f.Lineage != "" || len(f.Discontinuity) != 0 || len(f.Partial) != 0 || f.DiskIndex || seq.V3 != ""
+	requiresV3 := f.CallerSummary || f.Lineage != "" || len(f.Discontinuity) != 0 || len(f.Partial) != 0 || f.DiskIndex || seq.V3 != ""
 	if dir != "" {
 		claims, err := v3.ClaimsInput(dir, true)
 		if claims || requiresV3 && err != nil {
@@ -147,7 +149,7 @@ func (f Flags) Run(cmd *cobra.Command, in Input) error {
 	if in.Directory != "" {
 		paths = []string{in.Directory}
 	}
-	result, err := v3.VerifyPaths(cmd.Context(), paths, opts)
+	result, err := VerifyForDisplay(cmd, paths, opts, f.CallerSummary)
 	if err != nil {
 		return usage(err)
 	}

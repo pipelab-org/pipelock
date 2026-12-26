@@ -24,10 +24,8 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
-func TestRuntimeCRLRevokesProfileSelection(t *testing.T) {
-	oldFactory := edition.NewEditionFunc
-	edition.NewEditionFunc = enterprise.NewEdition
-	t.Cleanup(func() { edition.NewEditionFunc = oldFactory })
+func profileCRLFixture(t *testing.T) (string, string, func(bool)) {
+	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
@@ -59,7 +57,15 @@ func TestRuntimeCRLRevokesProfileSelection(t *testing.T) {
 		}
 	}
 	writeCRL(false)
-	cfgPath := writeServerTestConfig(t, "mode: balanced\ndefault_agent_identity: client\nbind_default_agent_identity: true\nlicense_require_intermediate: false\nlicense_key: "+token+"\nlicense_public_key: "+hex.EncodeToString(pub)+"\nlicense_crl_file: "+crlPath+"\nagents:\n  client:\n    source_cidrs: [192.0.2.0/24]\n")
+	return "license_require_intermediate: false\nlicense_key: " + token + "\nlicense_public_key: " + hex.EncodeToString(pub) + "\nlicense_crl_file: " + crlPath + "\n", crlPath, writeCRL
+}
+
+func TestRuntimeCRLRevokesProfileSelection(t *testing.T) {
+	oldFactory := edition.NewEditionFunc
+	edition.NewEditionFunc = enterprise.NewEdition
+	t.Cleanup(func() { edition.NewEditionFunc = oldFactory })
+	licenseConfig, crlPath, writeCRL := profileCRLFixture(t)
+	cfgPath := writeServerTestConfig(t, "mode: balanced\ndefault_agent_identity: client\nbind_default_agent_identity: true\n"+licenseConfig+"agents:\n  client:\n    source_cidrs: [192.0.2.0/24]\n")
 	s, _ := newTestServer(t, func(opts *ServerOpts) { opts.ConfigFile = cfgPath })
 	req := httptest.NewRequestWithContext(t.Context(), "GET", "http://api.vendor.example/", nil)
 	req.RemoteAddr = "192.0.2.8:1234"

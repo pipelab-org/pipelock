@@ -39,6 +39,7 @@ func TestVerifyReceiptCmd_ValidReceipt(t *testing.T) {
 	}
 
 	ar := receipt.ActionRecord{
+		Actor:           "reader",
 		Version:         receipt.ActionRecordVersion,
 		ActionID:        receipt.NewActionID(),
 		ActionType:      receipt.ActionRead,
@@ -73,6 +74,9 @@ func TestVerifyReceiptCmd_ValidReceipt(t *testing.T) {
 	}
 
 	output := buf.String()
+	if !strings.Contains(output, "recorded label") || !strings.Contains(output, "caller authentication") {
+		t.Errorf("missing actor caveat in %s", output)
+	}
 	if !strings.Contains(output, "UNPINNED:") {
 		t.Errorf("expected UNPINNED in output, got: %s", output)
 	}
