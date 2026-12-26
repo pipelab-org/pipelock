@@ -1566,11 +1566,18 @@ class ImpactedTestsTest(unittest.TestCase):
                 self.assertCountEqual([(x["name"], x["reason"]) for x in selected["impacted"]], expected)
 
     def test_unrelated_helper_alias_rename_does_not_flood_init_or_testmain(self):
-        for suffix, init_decl, expected_reason in (
-            (".go", "func init() { ready = true }", "impl_impact"),
-            ("_test.go", "func TestMain(m *testing.M) { ready = true; m.Run() }", "helper_impact"),
+        for name, suffix, init_decl, expected_reason in (
+            ("init_plain", ".go", "func init() { ready = true }", "impl_impact"),
+            ("testmain_plain", "_test.go", "func TestMain(m *testing.M) { ready = true; m.Run() }", "helper_impact"),
+            ("init_shadowed_local", ".go", "func init() { out := struct{ X bool }{X: true}; ready = out.X }", "impl_impact"),
+            (
+                "testmain_shadowed_local",
+                "_test.go",
+                "func TestMain(m *testing.M) { out := struct{ X bool }{X: true}; ready = out.X; m.Run() }",
+                "helper_impact",
+            ),
         ):
-            with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as directory:
+            with self.subTest(case=name), tempfile.TemporaryDirectory() as directory:
                 root = Path(directory)
                 target = f"internal/lib/init{suffix}"
                 base_src = 'package lib\nimport "fmt"\n'
@@ -1626,6 +1633,46 @@ class ImpactedTestsTest(unittest.TestCase):
             git("commit", "-m", "swap aliases")
             selected = json.loads(self._select(root).stdout)
             self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", "init_impact")])
+
+        # Swapping a default import whose declared package name differs from its
+        # path basename against an aliased import of the same package name must
+        # still trigger init_impact and testmain_impact.
+        for suffix, init_decl, expected_reason in (
+            (".go", "func init() { ready = dep.Value() }", "init_impact"),
+            ("_test.go", "func TestMain(m *testing.M) { ready = dep.Value(); m.Run() }", "testmain_impact"),
+        ):
+            with self.subTest(mismatched_default=suffix), tempfile.TemporaryDirectory() as directory:
+                root = Path(directory)
+                target = f"internal/lib/init{suffix}"
+                extra_import = '\t"testing"\n' if suffix == "_test.go" else ""
+                base_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\t"example.test/fixture/internal/a"\n'
+                    '\tother "example.test/fixture/internal/b"\n'
+                    f")\n{init_decl}\nfunc Other() bool {{ return other.Value() }}\n"
+                )
+                head_src = (
+                    "package lib\nimport (\n"
+                    f"{extra_import}"
+                    '\tother "example.test/fixture/internal/a"\n'
+                    '\t"example.test/fixture/internal/b"\n'
+                    f")\n{init_decl}\nfunc Other() bool {{ return other.Value() }}\n"
+                )
+                files = {
+                    "go.mod": "module example.test/fixture\n\ngo 1.26\n",
+                    "internal/a/dep.go": "package dep\nfunc Value() bool { return true }\n",
+                    "internal/b/dep.go": "package dep\nfunc Value() bool { return false }\n",
+                    "internal/lib/lib.go": "package lib\nvar ready bool\n",
+                    "internal/lib/lib_test.go": 'package lib\nimport "testing"\nfunc TestLocal(t *testing.T) {}\n',
+                    target: base_src,
+                }
+                git = self._init_repo(root, files)
+                (root / target).write_text(head_src)
+                git("add", ".")
+                git("commit", "-m", "swap mismatched-basename default import")
+                selected = json.loads(self._select(root).stdout)
+                self.assertEqual([(x["name"], x["reason"]) for x in selected["impacted"]], [("TestLocal", expected_reason)])
 
     def test_testmain_and_init_changes_select_package_tests(self):
         with tempfile.TemporaryDirectory() as directory:

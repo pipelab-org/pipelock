@@ -236,6 +236,255 @@ func collectRefs(node ast.Node) map[string]bool {
 	return refs
 }
 
+// collectImportPkgRefs returns identifier roots of SelectorExpr nodes inside fn
+// that are not shadowed by a same-file package-level declaration, function
+// parameter, result, or nested local declaration. In Go, non-dot imported
+// package names can only appear as an unshadowed SelectorExpr.X identifier.
+func collectImportPkgRefs(fn *ast.FuncDecl, fileDecls map[string]bool) map[string]bool {
+	refs := make(map[string]bool)
+	var scopes []map[string]bool
+	if len(fileDecls) > 0 {
+		scopes = append(scopes, fileDecls)
+	}
+	push := func() {
+		scopes = append(scopes, make(map[string]bool))
+	}
+	pop := func() {
+		scopes = scopes[:len(scopes)-1]
+	}
+	declare := func(id *ast.Ident) {
+		if id != nil && id.Name != "_" && len(scopes) > 0 {
+			scopes[len(scopes)-1][id.Name] = true
+		}
+	}
+	isShadowed := func(name string) bool {
+		for i := len(scopes) - 1; i >= 0; i-- {
+			if scopes[i][name] {
+				return true
+			}
+		}
+		return false
+	}
+
+	var walk func(ast.Node)
+	walkFieldTypes := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			if field.Type != nil {
+				walk(field.Type)
+			}
+		}
+	}
+	declareFields := func(fl *ast.FieldList) {
+		if fl == nil {
+			return
+		}
+		for _, field := range fl.List {
+			for _, name := range field.Names {
+				declare(name)
+			}
+		}
+	}
+
+	walk = func(root ast.Node) {
+		if root == nil {
+			return
+		}
+		ast.Inspect(root, func(n ast.Node) bool {
+			if n == nil {
+				return false
+			}
+			switch s := n.(type) {
+			case *ast.SelectorExpr:
+				if id, ok := s.X.(*ast.Ident); ok {
+					if id.Name != "_" && !isShadowed(id.Name) {
+						refs[id.Name] = true
+					}
+				} else if s.X != nil {
+					walk(s.X)
+				}
+				return false
+			case *ast.BlockStmt:
+				push()
+				for _, stmt := range s.List {
+					walk(stmt)
+				}
+				pop()
+				return false
+			case *ast.IfStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Cond != nil {
+					walk(s.Cond)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				if s.Else != nil {
+					walk(s.Else)
+				}
+				pop()
+				return false
+			case *ast.ForStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Cond != nil {
+					walk(s.Cond)
+				}
+				if s.Post != nil {
+					walk(s.Post)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.RangeStmt:
+				push()
+				if s.X != nil {
+					walk(s.X)
+				}
+				if s.Tok == token.DEFINE {
+					if id, ok := s.Key.(*ast.Ident); ok {
+						declare(id)
+					}
+					if id, ok := s.Value.(*ast.Ident); ok {
+						declare(id)
+					}
+				} else {
+					if s.Key != nil {
+						walk(s.Key)
+					}
+					if s.Value != nil {
+						walk(s.Value)
+					}
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.SwitchStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Tag != nil {
+					walk(s.Tag)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.TypeSwitchStmt:
+				push()
+				if s.Init != nil {
+					walk(s.Init)
+				}
+				if s.Assign != nil {
+					walk(s.Assign)
+				}
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.CaseClause:
+				push()
+				for _, expr := range s.List {
+					walk(expr)
+				}
+				for _, stmt := range s.Body {
+					walk(stmt)
+				}
+				pop()
+				return false
+			case *ast.CommClause:
+				push()
+				if s.Comm != nil {
+					walk(s.Comm)
+				}
+				for _, stmt := range s.Body {
+					walk(stmt)
+				}
+				pop()
+				return false
+			case *ast.FuncLit:
+				walkFieldTypes(s.Type.Params)
+				walkFieldTypes(s.Type.Results)
+				push()
+				declareFields(s.Type.Params)
+				declareFields(s.Type.Results)
+				if s.Body != nil {
+					walk(s.Body)
+				}
+				pop()
+				return false
+			case *ast.AssignStmt:
+				if s.Tok == token.DEFINE {
+					for _, expr := range s.Rhs {
+						walk(expr)
+					}
+					for _, lhs := range s.Lhs {
+						if id, ok := lhs.(*ast.Ident); ok {
+							declare(id)
+						}
+					}
+					return false
+				}
+			case *ast.GenDecl:
+				for _, spec := range s.Specs {
+					switch sp := spec.(type) {
+					case *ast.ValueSpec:
+						if sp.Type != nil {
+							walk(sp.Type)
+						}
+						for _, val := range sp.Values {
+							walk(val)
+						}
+						for _, name := range sp.Names {
+							declare(name)
+						}
+					case *ast.TypeSpec:
+						declare(sp.Name)
+						push()
+						walkFieldTypes(sp.TypeParams)
+						declareFields(sp.TypeParams)
+						if sp.Type != nil {
+							walk(sp.Type)
+						}
+						pop()
+					}
+				}
+				return false
+			}
+			return true
+		})
+	}
+
+	if fn.Type != nil {
+		walkFieldTypes(fn.Type.Params)
+		walkFieldTypes(fn.Type.Results)
+	}
+	push()
+	if fn.Type != nil {
+		declareFields(fn.Type.Params)
+		declareFields(fn.Type.Results)
+	}
+	if fn.Body != nil {
+		walk(fn.Body)
+	}
+	pop()
+	return refs
+}
+
 func recvTypeName(fn *ast.FuncDecl) string {
 	if fn.Recv == nil || len(fn.Recv.List) == 0 {
 		return ""
@@ -299,6 +548,30 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		if isTestFile {
 			sideTag = "test"
 		}
+		fileDecls := make(map[string]bool)
+		for _, decl := range parsed.Decls {
+			switch d := decl.(type) {
+			case *ast.FuncDecl:
+				if d.Recv == nil && d.Name.Name != "_" && d.Name.Name != "init" {
+					fileDecls[d.Name.Name] = true
+				}
+			case *ast.GenDecl:
+				for _, spec := range d.Specs {
+					switch sp := spec.(type) {
+					case *ast.ValueSpec:
+						for _, name := range sp.Names {
+							if name.Name != "_" {
+								fileDecls[name.Name] = true
+							}
+						}
+					case *ast.TypeSpec:
+						if sp.Name.Name != "_" {
+							fileDecls[sp.Name.Name] = true
+						}
+					}
+				}
+			}
+		}
 		seenImportPaths := make(map[string]bool, len(parsed.Imports))
 		var fileImportPaths []string
 		for _, imp := range parsed.Imports {
@@ -313,8 +586,10 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 		sort.Strings(fileImportPaths)
 		fileImportPathSig := strings.Join(fileImportPaths, ";")
 		funcImportSig := func(d *ast.FuncDecl) string {
-			refs := collectRefs(d)
+			refs := collectImportPkgRefs(d, fileDecls)
+			matchedRefs := make(map[string]bool)
 			var bindings []string
+			var defaultImports []string
 			for _, imp := range parsed.Imports {
 				if imp.Name != nil && imp.Name.Name == "_" {
 					continue
@@ -322,9 +597,11 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				if imp.Name != nil {
 					if imp.Name.Name == "." || refs[imp.Name.Name] {
 						bindings = append(bindings, imp.Name.Name+" "+imp.Path.Value)
+						matchedRefs[imp.Name.Name] = true
 					}
 					continue
 				}
+				defaultImports = append(defaultImports, "default "+imp.Path.Value)
 				unquoted, err := strconv.Unquote(imp.Path.Value)
 				if err != nil {
 					bindings = append(bindings, imp.Path.Value)
@@ -347,7 +624,23 @@ func snapshotDir(ref string, files []string) (*dirSnapshot, error) {
 				}
 				if refs[localName] {
 					bindings = append(bindings, localName+" "+imp.Path.Value)
+					matchedRefs[localName] = true
 				}
+			}
+			// If fn references a selector root that is not matched by an
+			// explicit alias or a default import's path basename, it may refer
+			// to a default import whose declared package name differs from its
+			// path basename. Conservatively retain all default imports in that
+			// case while still excluding unrelated explicit alias renames.
+			hasUnmatchedRef := false
+			for name := range refs {
+				if !matchedRefs[name] {
+					hasUnmatchedRef = true
+					break
+				}
+			}
+			if hasUnmatchedRef {
+				bindings = append(bindings, defaultImports...)
 			}
 			sort.Strings(bindings)
 			return fileImportPathSig + "|" + strings.Join(bindings, ";")
