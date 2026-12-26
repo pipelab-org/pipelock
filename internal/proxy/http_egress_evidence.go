@@ -632,35 +632,60 @@ func (r BodyScanResult) exemptions(dropped []droppedBodyDLPMatch) []egressExempt
 	return out
 }
 
-// withoutAgentHintExemptions reports URL exemptions for the URL that is sent.
-// The forward and intercepting proxies remove the ?agent= hint after scanning.
-// An exemption is dropped only if the same scan finds it with the hint and not
-// without it. If either scan is incomplete, the original result stands. A
-// blocked URL isn't sent, so it isn't scanned again.
-func withoutAgentHintExemptions(ctx context.Context, sc *scanner.Scanner, rawURL string, result scanner.Result, blocked bool) scanner.Result {
-	if blocked {
-		return result
-	}
+// withoutFragment returns rawURL as a client built from it sends it: a fragment
+// stays local. Don't use it for a URL taken from a request line, where "#" is
+// part of the path or query and is sent.
+func withoutFragment(rawURL string) string {
 	u, err := url.Parse(rawURL)
-	if err != nil || !u.Query().Has(agentQueryParam) {
-		return result
+	if err != nil || u.Fragment == "" {
+		return rawURL
 	}
-	query := u.Query()
-	query.Del(agentQueryParam)
-	u.RawQuery = query.Encode()
+	u.Fragment, u.RawFragment = "", ""
+	return u.String()
+}
+
+// withoutAgentHint returns u as the forward and intercepting proxies send it.
+func withoutAgentHint(u *url.URL) string {
+	sent := *u
+	stripAgentHint(&sent)
+	return sent.String()
+}
+
+// sentURLExemptions reports the exemptions of rawURL for sentURL, the form that
+// is sent. An exemption is dropped only if the same scan finds it in the full
+// URL and not in the sent one. If either scan is unfinished, the original result
+// stands and complete is false. A blocked URL isn't sent, so it isn't scanned
+// again.
+func sentURLExemptions(ctx context.Context, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) (sent scanner.Result, complete bool) {
+	if blocked || sentURL == rawURL {
+		return result, true
+	}
 	full, fullOK := sc.URLDLPExemptions(ctx, rawURL)
-	sent, sentOK := sc.URLDLPExemptions(ctx, u.String())
-	if !fullOK || !sentOK {
-		return result
+	found, foundOK := sc.URLDLPExemptions(ctx, sentURL)
+	if !fullOK || !foundOK {
+		return result, len(result.Exemptions) == 0
 	}
 	kept := slices.DeleteFunc(slices.Clone(result.Exemptions), func(x scanner.DLPExemption) bool { return slices.Contains(full, x) })
-	for _, x := range sent {
+	for _, x := range found {
 		if !slices.Contains(kept, x) {
 			kept = append(kept, x)
 		}
 	}
 	result.Exemptions = kept
-	return result
+	return result, true
+}
+
+// sentURLResult records a URL scan for the URL that is sent. If that can't be
+// worked out, the exemptions are still recorded and the run is marked incomplete.
+func (t *httpEgressTracker) sentURLResult(site httpEgressSite, sc *scanner.Scanner, rawURL, sentURL string, result scanner.Result, blocked bool) {
+	if t == nil {
+		return
+	}
+	sent, complete := sentURLExemptions(t.ctx, sc, rawURL, sentURL, result, blocked)
+	if !complete {
+		t.incomplete()
+	}
+	t.urlResult(site, sent, blocked)
 }
 
 func urlExemptions(result scanner.Result) []egressExemption {

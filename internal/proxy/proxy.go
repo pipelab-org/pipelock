@@ -1208,7 +1208,7 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 				}
 			}
 			if evidence != nil {
-				evidence.urlResult(httpRedirectURL, result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
+				evidence.sentURLResult(httpRedirectURL, currentScanner, redirectURL, withoutFragment(redirectURL), result, urlResultBlocks(currentCfg, currentScanner, redirectURL, result))
 			}
 			p.metrics.RecordURLDecisions(redirectTransport, result.Decisions)
 			redirectAuditCtx := newHTTPAuditContext(req.Context(), logger, httpAuditEvent{Method: req.Method, TargetURL: redirectURL, ClientIP: clientIP, RequestID: requestID, Agent: agentName})
@@ -5996,7 +5996,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 	urlCheck.Finish(urlCheckStatus)
 	evidence.checkURL(urlCheckStatus)
 	if evidence != nil {
-		evidence.urlResult(httpTarget, result, urlResultBlocks(cfg, sc, targetURL, result))
+		evidence.sentURLResult(httpTarget, sc, targetURL, withoutFragment(targetURL), result, urlResultBlocks(cfg, sc, targetURL, result))
 	}
 	p.metrics.RecordURLDecisions(TransportFetch, result.Decisions)
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportFetch, http.MethodGet, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {

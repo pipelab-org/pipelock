@@ -1217,8 +1217,7 @@ func newInterceptHandler(
 			}
 		}
 		if evidence != nil {
-			blocked := urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult)
-			evidence.urlResult(httpTarget, withoutAgentHintExemptions(r.Context(), ic.Scanner, targetURL, urlResult, blocked), blocked)
+			evidence.sentURLResult(httpTarget, ic.Scanner, targetURL, withoutAgentHint(r.URL), urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
 		}
 		recordURLDecisions()
 		// Provenance is judged now, before the response exists, so evidence that

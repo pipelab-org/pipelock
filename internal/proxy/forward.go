@@ -1427,8 +1427,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	urlCheck.Finish(urlCheckStatus)
 	evidence.checkURL(urlCheckStatus)
 	if evidence != nil {
-		blocked := urlResultBlocks(cfg, sc, targetURL, result)
-		evidence.urlResult(httpTarget, withoutAgentHintExemptions(r.Context(), sc, targetURL, result, blocked), blocked)
+		evidence.sentURLResult(httpTarget, sc, targetURL, withoutAgentHint(r.URL), result, urlResultBlocks(cfg, sc, targetURL, result))
 	}
 	p.metrics.RecordURLDecisions(TransportForward, result.Decisions)
 	if replayUsed && result.Allowed {

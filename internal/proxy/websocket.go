@@ -630,7 +630,7 @@ func (p *Proxy) handleWebSocket(w http.ResponseWriter, r *http.Request) {
 			result.Reason, result.Score)
 	}
 
-	evidence.urlResult(result, false)
+	evidence.sentURLResult(sc, targetURL, result)
 	if sr.Blocked {
 		info, status := sr.blockResponse()
 		if sr.capacityDenied {
@@ -2430,9 +2430,17 @@ func (r *wsRelay) recordExemptSends(ctx context.Context, site egressevidence.Sit
 // wsSeamWindow bounds how much retained text is searched for a repeated value.
 const wsSeamWindow = 16 * crossMsgOverlap
 
+// wsExemptRule is the rule and setting behind an exempt match.
+type wsExemptRule struct{ name, bundle, version, reason string }
+
+func exemptRule(drop droppedBodyDLPMatch) wsExemptRule {
+	return wsExemptRule{drop.match.PatternName, drop.match.Bundle, drop.match.BundleVersion, drop.reason}
+}
+
 // sentNow keeps the exempt matches in the current message and those it
 // completes. A match wholly in the retained tail left with an earlier message
-// and was recorded then.
+// and was recorded then. A scan names one value per rule, so repeats are looked
+// for by rule, and only for rules the enforcing scan reported.
 func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, back wsLookback) []droppedBodyDLPMatch {
 	if back.tail == "" {
 		return dropped
@@ -2445,14 +2453,26 @@ func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, ba
 	for _, drop := range inTail {
 		earlier[bodyDLPDropIdentityKey(drop)] = struct{}{}
 	}
-	sent := r.scanExempt(ctx, back.message, back.messageCards, back.typedCards)
+	matchOf := func(matches []droppedBodyDLPMatch, rule wsExemptRule) int {
+		return slices.IndexFunc(matches, func(m droppedBodyDLPMatch) bool { return exemptRule(m) == rule })
+	}
+	inMessage := r.scanExempt(ctx, back.message, back.messageCards, back.typedCards)
+	var sent, repeats []droppedBodyDLPMatch
 	for _, drop := range dropped {
 		if _, ok := earlier[bodyDLPDropIdentityKey(drop)]; !ok {
 			sent = append(sent, drop)
+		} else if i := matchOf(inMessage, exemptRule(drop)); i >= 0 {
+			sent = append(sent, inMessage[i])
+		} else if matchOf(repeats, exemptRule(drop)) < 0 {
+			repeats = append(repeats, drop)
 		}
 	}
+	if len(repeats) == 0 {
+		return sent
+	}
 	// The message can also complete a second copy of a value already in the
-	// tail. Drop the start of the tail until no whole copy is left, then join.
+	// tail. Drop the start of the tail until the rule no longer matches there,
+	// then join.
 	from := max(0, len(back.tail)-wsSeamWindow)
 	tail, cards, messageCards := back.tail[from:], "", ""
 	if len(back.tailCards) == len(back.tail) {
@@ -2468,13 +2488,24 @@ func (r *wsRelay) sentNow(ctx context.Context, dropped []droppedBodyDLPMatch, ba
 		}
 		return cards[i:]
 	}
-	cut := sort.Search(len(tail), func(i int) bool {
-		return len(r.scanExempt(ctx, tail[i:], cardsFrom(i), back.typedCards)) == 0
-	})
-	if cut == len(tail) {
-		return sent
+	tails := map[int][]droppedBodyDLPMatch{}
+	for _, drop := range repeats {
+		rule := exemptRule(drop)
+		cut := sort.Search(len(tail), func(i int) bool {
+			if _, ok := tails[i]; !ok {
+				tails[i] = r.scanExempt(ctx, tail[i:], cardsFrom(i), back.typedCards)
+			}
+			return matchOf(tails[i], rule) < 0
+		})
+		if cut == len(tail) {
+			continue
+		}
+		joined := r.scanExempt(ctx, tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)
+		if i := matchOf(joined, rule); i >= 0 {
+			sent = append(sent, joined[i])
+		}
 	}
-	return append(sent, r.scanExempt(ctx, tail[cut:]+back.message, cardsFrom(cut)+messageCards, back.typedCards)...)
+	return sent
 }
 
 // handleClientTextResult reports whether the frame must not be forwarded and

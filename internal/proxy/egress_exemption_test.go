@@ -517,12 +517,113 @@ func TestInterceptAgentHintExemptionIsNotRecordedAsSent(t *testing.T) {
 	}
 }
 
-// A blocked URL isn't sent, so its result is kept without another scan.
-func TestAgentHintCheckSkipsBlockedURL(t *testing.T) {
+func TestSentURLExemptionsWithoutARescan(t *testing.T) {
+	cfg := testScannerConfig()
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	cancelled, cancel := context.WithCancel(t.Context())
+	cancel()
 	want := scanner.Result{Exemptions: []scanner.DLPExemption{{PatternName: exemptMarkerRule}}}
-	got := withoutAgentHintExemptions(t.Context(), nil, "http://"+httpTestHost+"/?agent="+httpMarker, want, true)
-	if len(got.Exemptions) != 1 {
-		t.Fatalf("exemptions = %+v, want the original", got.Exemptions)
+	raw := "http://" + httpTestHost + "/?agent=" + httpMarker
+	for _, tc := range []struct {
+		name     string
+		ctx      context.Context
+		sc       *scanner.Scanner
+		result   scanner.Result
+		blocked  bool
+		complete bool
+	}{
+		{"blocked_url_is_not_scanned_again", t.Context(), nil, want, true, true},
+		{"unfinished_scan_keeps_the_record", cancelled, sc, want, false, false},
+		{"unfinished_scan_without_exemptions", cancelled, sc, scanner.Result{}, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, complete := sentURLExemptions(tc.ctx, tc.sc, raw, "http://"+httpTestHost+"/", tc.result, tc.blocked)
+			if len(got.Exemptions) != len(tc.result.Exemptions) || complete != tc.complete {
+				t.Fatalf("exemptions = %+v, complete = %t, want %t", got.Exemptions, complete, tc.complete)
+			}
+		})
+	}
+}
+
+// A fetch URL's fragment is never sent. In a proxy request line, "#" is part of
+// the query and is.
+func TestFragmentExemptionIsNotRecordedAsSent(t *testing.T) {
+	for _, tc := range []struct {
+		name, suffix string
+		sent         map[string]int
+	}{
+		{"fragment", "/?q=plain#" + httpMarker, map[string]int{"fetch": 0, "forward": 1}},
+		{"fragment_with_hint", "/?agent=me&q=plain#" + httpMarker, map[string]int{"fetch": 0, "forward": 1}},
+		{"query", "/?q=" + httpMarker + "#plain", map[string]int{"fetch": 1, "forward": 1}},
+		{"both", "/?q=" + httpMarker + "#" + httpMarker, map[string]int{"fetch": 1, "forward": 1}},
+	} {
+		for via, want := range tc.sent {
+			t.Run(tc.name+"/"+via, func(t *testing.T) {
+				var got string
+				srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+					got = r.RequestURI
+					w.Header().Set("Content-Type", "text/plain")
+					_, _ = w.Write([]byte("ok"))
+				}))
+				defer srv.Close()
+				p, cfg, sc := httpEvidenceProxyWith(t, config.ActionBlock, false, func(cfg *config.Config) {
+					cfg.DLP.Patterns[len(cfg.DLP.Patterns)-1].ExemptDomains = []string{"127.0.0.1"}
+				})
+				run, dir := attachHTTPTestRun(t, p, cfg, sc, 10, false)
+				w := httptest.NewRecorder()
+				if via == "fetch" {
+					p.handleFetch(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/fetch?url="+url.QueryEscape(srv.URL+tc.suffix), nil))
+				} else {
+					p.handleForwardHTTP(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, srv.URL+tc.suffix, nil))
+				}
+				if w.Code != http.StatusOK || strings.Contains(got, httpMarker) != (want == 1) {
+					t.Fatalf("status = %d, upstream saw %q", w.Code, got)
+				}
+				httpDecisions(t, run, dir, want)
+			})
+		}
+	}
+}
+
+// Other rules that match in the tail neither hide nor invent a record.
+func TestSeamRepeatIsFoundPerRule(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		rules         map[string]string
+		tail, message string
+		want          []string
+	}{
+		{"overlapping_rule_does_not_hide_it", map[string]string{"P1": "ABCDEF", "P2": "BC"}, "ABCDEFABC", "DEF", []string{"P1"}},
+		{"cut_does_not_invent_a_match", map[string]string{"P": "BENIGN_EGRESS_MARKER", "Q": "^ENIGN_EGRESS_MARKER_END"}, "BENIGN_EGRESS_MARKER", "_END", nil},
+		{"message_start_does_not_invent_a_match", map[string]string{"P": "KEY-[0-9]{4}", "Q": "^plain"}, "KEY-1111 ", "plain", nil},
+		{"second_value_of_one_rule", map[string]string{"P": "KEY-[0-9]{4}"}, "KEY-1111 ", "KEY-2222", []string{"P"}},
+		{"second_value_across_the_seam", map[string]string{"P": "KEY-[0-9]{4}"}, "KEY-1111 KEY-22", "22", []string{"P"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := testScannerConfig()
+			for name, regex := range tc.rules {
+				cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: name, Regex: regex, Severity: config.SeverityMedium})
+				cfg.RequestBodyScanning.DisablePatterns = append(cfg.RequestBodyScanning.DisablePatterns, name)
+			}
+			sc := scanner.MustNew(cfg)
+			t.Cleanup(sc.Close)
+			r := &wsRelay{cfg: cfg, scanner: sc, targetURL: "wss://" + httpTestHost + "/"}
+			back := wsLookback{tail: tc.tail, tailCards: tc.tail, message: tc.message, messageCards: tc.message}
+			all := r.scanExempt(t.Context(), back.tail+back.message, back.tailCards+back.messageCards, false)
+			if len(all) == 0 {
+				t.Fatal("the joined text did not match")
+			}
+			var got []string
+			for _, drop := range r.sentNow(t.Context(), all, back) {
+				if !slices.Contains(got, drop.match.PatternName) {
+					got = append(got, drop.match.PatternName)
+				}
+			}
+			if !slices.Equal(got, tc.want) {
+				t.Fatalf("sent now = %v, want %v", got, tc.want)
+			}
+		})
 	}
 }
 

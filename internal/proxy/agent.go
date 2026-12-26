@@ -7,6 +7,7 @@ import "github.com/luckyPipewrench/pipelock/internal/identitykey"
 
 import (
 	"net/http"
+	"net/url"
 
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 )
@@ -77,10 +78,15 @@ func stripInternalIdentity(r *http.Request) {
 	if r.URL == nil {
 		return
 	}
-	q := r.URL.Query()
+	stripAgentHint(r.URL)
+}
+
+// stripAgentHint removes the ?agent= query parameter.
+func stripAgentHint(u *url.URL) {
+	q := u.Query()
 	if !q.Has(agentQueryParam) {
 		return
 	}
 	q.Del(agentQueryParam)
-	r.URL.RawQuery = q.Encode()
+	u.RawQuery = q.Encode()
 }

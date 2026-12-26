@@ -487,6 +487,18 @@ func (t *wsEgressTracker) urlResult(result scanner.Result, blocked bool) {
 	}
 }
 
+// sentURLResult records the scan of a handshake URL that is about to be sent.
+func (t *wsEgressTracker) sentURLResult(sc *scanner.Scanner, rawURL string, result scanner.Result) {
+	if t == nil {
+		return
+	}
+	sent, complete := sentURLExemptions(t.ctx, sc, rawURL, withoutFragment(rawURL), result, false)
+	if !complete {
+		t.recordIncompleteInspection()
+	}
+	t.urlResult(sent, false)
+}
+
 // wsExemption is an exemption already recorded. site is set for the handshake
 // URL and headers, which carry separate values, and empty for a message.
 type wsExemption struct {
