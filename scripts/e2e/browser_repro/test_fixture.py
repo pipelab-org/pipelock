@@ -23,7 +23,7 @@ import math
 import shutil
 import ssl
 
-from fixture import CANARY, HOST, Fixture, generated_bundle, write_fixtures
+from fixture import CANARY, HOST, RESPONSE_MARKER, Fixture, generated_bundle, write_fixtures
 from run import Cancellation, Process, browser_flags, config_for, isolated_environment, write_json
 import tls_resource
 
@@ -294,8 +294,8 @@ class FixtureTests(unittest.TestCase):
         self.assertEqual(config["mode"], "strict")
         self.assertEqual(config["api_allowlist"], [HOST])
         self.assertEqual(config["trusted_domains"], [HOST])
-        self.assertEqual(config["response_scanning"], {"enabled": True, "action": "block"})
-        self.assertNotIn("patterns", config["response_scanning"])
+        self.assertEqual(config["response_scanning"], {"enabled": True, "action": "block", "patterns": [
+            {"name": "Browser Fixture Marker", "regex": RESPONSE_MARKER}]})
         self.assertNotIn("dlp", config)
         self.assertNotIn("ssrf", config)
         self.assertNotIn("sandbox", config)
@@ -480,7 +480,8 @@ class TLSConfigTests(unittest.TestCase):
         self.assertNotIn("bind_default_agent_identity", config)
         self.assertEqual(config["request_body_scanning"], {"enabled": True, "action": "block", "scan_headers": True,
                                                            "issuer_bound_session_cookies": True})
-        self.assertEqual(config["response_scanning"], {"enabled": True, "action": "block"})
+        self.assertEqual(config["response_scanning"], {"enabled": True, "action": "block", "patterns": [
+            {"name": "Browser Fixture Marker", "regex": RESPONSE_MARKER}]})
         self.assertTrue(config["tls_interception"]["enabled"])
         self.assertTrue(config["flight_recorder"]["enabled"])
 

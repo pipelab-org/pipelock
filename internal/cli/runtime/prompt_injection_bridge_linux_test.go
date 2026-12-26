@@ -38,6 +38,7 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 	}))
 	t.Cleanup(upstream.Close)
 
+	enabled := true
 	for _, tc := range []struct {
 		name       string
 		detection  *config.PromptInjectionDetection
@@ -45,7 +46,7 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 		wantAction string
 	}{
 		{"warn", &config.PromptInjectionDetection{Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
-		{"default_block", nil, http.StatusForbidden, config.ActionBlock},
+		{"enabled_block", &config.PromptInjectionDetection{Enabled: &enabled}, http.StatusForbidden, config.ActionBlock},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auditPath := filepath.Join(t.TempDir(), "audit.jsonl")

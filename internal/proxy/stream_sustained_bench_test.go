@@ -9,6 +9,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -25,7 +26,7 @@ func BenchmarkWSUpstreamCrossMessageSustainedNovel(b *testing.B) {
 		{"TokenLeadingSpace", 1}, {"MessageLeadingSpace", 24},
 	} {
 		b.Run(size.name, func(b *testing.B) {
-			cfg := config.Defaults()
+			cfg := configtest.Defaults()
 			sc := scanner.MustNew(cfg)
 			defer sc.Close()
 			log := audit.NewNop()
