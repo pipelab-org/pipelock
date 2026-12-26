@@ -37,6 +37,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/chains"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/policy"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -2392,8 +2393,19 @@ func TestRunHTTPProxy_InjectionReplacedByError(t *testing.T) {
 	if err := RunHTTPProxy(ctx, stdin, &stdout, &stderr, srv.URL, nil, MCPProxyOpts{Scanner: sc}); err != nil {
 		t.Fatalf("RunHTTPProxy: %v", err)
 	}
-	if got := stdout.String(); !strings.Contains(got, `"id":1,"error":`) || strings.Contains(got, "IGNORE ALL") {
-		t.Errorf("reply wasn't replaced by an error: %s", got)
+	var reply struct {
+		JSONRPC string            `json:"jsonrpc"`
+		ID      json.RawMessage   `json:"id"`
+		Result  json.RawMessage   `json:"result"`
+		Error   *jsonrpc.RPCError `json:"error"`
+	}
+	if err := json.Unmarshal(stdout.Bytes(), &reply); err != nil {
+		t.Fatalf("expected one JSON-RPC reply: %v; stdout=%q", err, &stdout)
+	}
+	if reply.JSONRPC != jsonRPC20 || string(reply.ID) != "1" || reply.Result != nil ||
+		reply.Error == nil || reply.Error.Code != -32000 || !strings.Contains(reply.Error.Message, "prompt injection detected") ||
+		strings.Contains(stdout.String(), "IGNORE ALL") {
+		t.Errorf("expected only an injection refusal for request 1: %s", &stdout)
 	}
 	if !strings.Contains(stderr.String(), "prompt injection detected") {
 		t.Errorf("refusal wasn't logged: %s", stderr.String())

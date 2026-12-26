@@ -25,6 +25,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/killswitch"
 	"github.com/luckyPipewrench/pipelock/internal/proxy"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
@@ -47,6 +48,7 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 	}{
 		{"warn", &config.PromptInjectionDetection{Action: config.ActionWarn}, http.StatusOK, config.ActionWarn},
 		{"enabled_block", &config.PromptInjectionDetection{Enabled: &enabled}, http.StatusForbidden, config.ActionBlock},
+		{"shipped_default", nil, 0, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			auditPath := filepath.Join(t.TempDir(), "audit.jsonl")
@@ -59,7 +61,19 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 			cfg.Internal = nil
 			cfg.SSRF.IPAllowlist = []string{"127.0.0.0/8"}
 			cfg.ResponseScanning.Action = config.ActionBlock
-			cfg.PromptInjectionDetection = tc.detection
+			wantStatus := tc.wantStatus
+			if tc.detection == nil {
+				// The bridge must inherit the shipped default. The config package
+				// separately pins what that default is for this release.
+				sc := scanner.MustNew(cfg)
+				t.Cleanup(sc.Close)
+				wantStatus = http.StatusOK
+				if !sc.ScanResponse(t.Context(), injection).Clean {
+					wantStatus = http.StatusForbidden
+				}
+			} else {
+				cfg.PromptInjectionDetection = tc.detection
+			}
 			ctx, cancel := context.WithCancel(t.Context())
 			t.Cleanup(cancel)
 			bridge, err := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
@@ -95,16 +109,16 @@ func TestPromptInjectionDetectionSandboxBridgeWarnAudit(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read bridge body: %v", err)
 			}
-			if resp.StatusCode != tc.wantStatus {
-				t.Fatalf("bridge status = %d, want %d; body=%q", resp.StatusCode, tc.wantStatus, body)
+			if resp.StatusCode != wantStatus {
+				t.Fatalf("bridge status = %d, want %d; body=%q", resp.StatusCode, wantStatus, body)
 			}
-			if tc.wantAction == config.ActionWarn && string(body) != injection {
-				t.Fatalf("warn response = %q, want unchanged upstream body %q", body, injection)
+			if wantStatus == http.StatusOK && string(body) != injection {
+				t.Fatalf("allowed response = %q, want unchanged upstream body %q", body, injection)
 			}
-			if tc.wantAction == config.ActionBlock {
-				if strings.Contains(string(body), injection) {
-					t.Fatalf("blocked response leaked upstream body: %q", body)
-				}
+			if wantStatus == http.StatusForbidden && strings.Contains(string(body), injection) {
+				t.Fatalf("blocked response leaked upstream body: %q", body)
+			}
+			if tc.wantAction != config.ActionWarn {
 				return
 			}
 
