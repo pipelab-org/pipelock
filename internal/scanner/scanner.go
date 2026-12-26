@@ -1466,6 +1466,13 @@ func (s *Scanner) RecordRequest(hostname string, dataBytes int) {
 	}
 }
 
+// CheckDataBudget reports whether hostname still has data budget left. Scan
+// already checks the URL's own host; this is for a tunnel that is charged to a
+// second destination as well. It spends nothing.
+func (s *Scanner) CheckDataBudget(hostname string) Result {
+	return s.checkDataBudget(hostname)
+}
+
 // HintForScanner returns the terse, agent-facing block reason for a scanner
 // label (the AgentReason from the central remediation table). It deliberately
 // carries NO config knob or containment-mechanism name: this value reaches the

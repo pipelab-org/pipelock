@@ -1227,6 +1227,13 @@ func newInterceptHandler(
 				}
 			}
 		}
+		// An open tunnel is held to the address's budget too, not only a new one.
+		if urlResult.Allowed && ic.RequestedAddress != "" {
+			if spent := ic.Scanner.CheckDataBudget(ic.RequestedAddress); !spent.Allowed {
+				spent.Decisions = urlResult.Decisions
+				urlResult = spent
+			}
+		}
 		if evidence != nil {
 			evidence.urlResult(httpTarget, urlResult, urlResultBlocks(ic.Config, ic.Scanner, targetURL, urlResult))
 		}

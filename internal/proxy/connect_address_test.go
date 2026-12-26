@@ -386,6 +386,27 @@ func TestConnectAddressTLSInterception(t *testing.T) {
 		}
 	})
 
+	t.Run("a spent address budget stops an open tunnel", func(t *testing.T) {
+		var p *Proxy
+		addr, ca, cleanup := setupForwardProxyWithTLSLoggerInstance(t, nil, func(cfg *config.Config) {
+			hosts(cfg)
+			cfg.FetchProxy.Monitoring.MaxDataPerMinute = 1 << 20
+		}, upstreamRoots, nil, func(created *Proxy) { p = created })
+		defer cleanup()
+		client := pinnedClient(addr, ca)
+		client.Transport.(*http.Transport).DisableKeepAlives = false // one tunnel for both requests
+		if status, err := get(t, client, "/first", name+":"+port); err != nil || status != http.StatusOK {
+			t.Fatalf("first GET: status %d, err %v", status, err)
+		}
+		p.scannerPtr.Load().RecordRequest(addressLoopback, 1<<20) // another host at this address
+		if status, err := get(t, client, "/second", name+":"+port); err != nil || status == http.StatusOK {
+			t.Fatalf("second GET: status %d, err %v; want a refusal", status, err)
+		}
+		if _, ok := hits.Load("/second"); ok {
+			t.Fatal("request reached the upstream after the address budget was spent")
+		}
+	})
+
 	t.Run("passthrough by name stays encrypted", func(t *testing.T) {
 		addr, _, cleanup := setupForwardProxyWithTLS(t, func(cfg *config.Config) {
 			hosts(cfg)
@@ -785,6 +806,35 @@ func TestConnectAddressChargesBothDataBudgets(t *testing.T) {
 	}
 	for _, host := range []string{addressHostA, addressLoopback} { // charged once the tunnel closes
 		testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "the data budget of %s was not charged", host)
+	}
+}
+
+// The ClientHello reaches the upstream before the relay starts. It counts too, even
+// when the upstream sends nothing back.
+func TestConnectAddressChargesClientHello(t *testing.T) {
+	ln, err := (&net.ListenConfig{}).Listen(t.Context(), "tcp4", addressLoopback+":0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = ln.Close() }()
+	go func() {
+		conn, acceptErr := ln.Accept()
+		if acceptErr != nil {
+			return
+		}
+		_, _ = io.ReadFull(conn, make([]byte, len(buildClientHello(addressHostA))))
+		_ = conn.Close()
+	}()
+	addr, p, cleanup := setupForwardProxyWithInstance(t, func(cfg *config.Config) {
+		addressHosts(cfg)
+		cfg.FetchProxy.Monitoring.MaxDataPerMinute = 16 // less than one ClientHello
+	})
+	defer cleanup()
+	if got := connectHello(t, addr, ln.Addr().String(), addressHostA); got != tunnelClosed {
+		t.Fatalf("tunnel = %q, want %q", got, tunnelClosed)
+	}
+	for _, host := range []string{addressHostA, addressLoopback} {
+		testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "the ClientHello was not charged to %s", host)
 	}
 }
 

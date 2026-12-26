@@ -1298,10 +1298,11 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	}
 	named.admit()
 	upstreamConn := evidence.observeTunnelRelease(r.Context(), targetConn)
+	var sentEarly int // released before the relay below starts counting
 	if clientReader.Buffered() > 0 {
 		buffered := make([]byte, clientReader.Buffered())
 		_, _ = clientReader.Read(buffered)
-		_, _ = upstreamConn.Write(buffered)
+		sentEarly, _ = upstreamConn.Write(buffered)
 	}
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
 		outcomeStatus = strconv.Itoa(http.StatusOK)
@@ -1318,6 +1319,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	idleTimeout := time.Duration(cfg.ForwardProxy.IdleTimeoutSeconds) * time.Second
 	stopKillWatch() // the relay below checks the same switch
 	totalBytes, relayErr := bidirectionalCopyWithError(clientRelayConn, upstreamConn, idleTimeout, time.Time{}, p.ks)
+	totalBytes += int64(sentEarly)
 	// Both copy directions have finished; nothing sent means nothing released.
 	evidence.close()
 	outcomeStatus = strconv.Itoa(http.StatusOK)
