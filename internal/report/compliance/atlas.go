@@ -32,7 +32,7 @@ func MITREATLAS() Framework {
 				Name:       "Special Character Sets",
 				Status:     StatusPartial,
 				Features:   []string{featureDLP, featureResponseScanning},
-				Evidence:   "Secret scanning and any wording rules that are on read text with special characters normalized.",
+				Evidence:   "Secret scanning and optional wording rules can match supported character variants after normalization.",
 				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
@@ -40,7 +40,7 @@ func MITREATLAS() Framework {
 				Name:       "System Instruction Keywords",
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureToolPolicy},
-				Evidence:   "Tool policy inspection and any wording rules that are on surface instruction-keyword discovery.",
+				Evidence:   "Tool policy can restrict calls. Optional wording rules can flag known instruction phrases in scanned content.",
 				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
@@ -72,7 +72,7 @@ func MITREATLAS() Framework {
 				Name:       "LLM Prompt Obfuscation",
 				Status:     StatusPartial,
 				Features:   []string{featureDLP, featureResponseScanning},
-				Evidence:   "Normalized scanning detects encoded secrets and runs any wording rules that are on over hidden or obfuscated text.",
+				Evidence:   "Normalization helps secret scanning and optional wording rules match supported encodings and text variants.",
 				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
@@ -111,7 +111,7 @@ func MITREATLAS() Framework {
 				Name:       "Structured Self-Modeling",
 				Status:     StatusPartial,
 				Features:   []string{featureSimulate},
-				Evidence:   "Simulation exercises structured prompt manipulation when the wording rules are on.",
+				Evidence:   "Simulation exercises known prompt-injection phrases when the wording rules are on.",
 				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{

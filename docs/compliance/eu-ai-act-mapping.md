@@ -276,7 +276,7 @@ Penalties: up to EUR 35M or 7% global turnover (prohibited practices), EUR 15M o
 
 This document complements Pipelock's existing security framework mappings:
 
-- **[OWASP Top 10 for Agentic Applications](../owasp-mapping.md)** - ASI01-ASI10 coverage (3 Strong, 3 Moderate, 4 Partial)
+- **[OWASP Top 10 for Agentic Applications](../owasp-mapping.md)** - ASI01-ASI10 coverage (2 Strong, 2 Moderate, 6 Partial)
 - **[OWASP Agentic AI Threats & Mitigations](../owasp-agentic-top15-mapping.md)** - T1-T15 coverage (7 Strong, 2 Moderate, 3 Partial)
 - **[Competitive Comparison](../comparison.md)** - Feature matrix vs AIP, agentsh, srt
 

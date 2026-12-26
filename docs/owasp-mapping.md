@@ -27,26 +27,25 @@ See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-c
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content is scanned for prompt injection patterns before reaching the agent. Actions: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
-- **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and scans JSON-RPC tool results through the same injection detector. Text is concatenated across content blocks, catching injection split across multiple blocks.
-- **MCP input scanning:** client requests are scanned for injection patterns in tool arguments before reaching the MCP server. Catches injection payloads being sent *to* tools, not just returned *from* them. Actions: `block` or `warn`.
+- **Response scanning:** when phrase rules are enabled, Pipelock checks fetched web content for known wording before delivery. Actions: `block` (reject entirely), `strip` (redact matched text), or `warn` (log and pass through); legacy `ask` is deprecated and fails closed as `block`.
+- **MCP response scanning:** `pipelock mcp proxy` can apply the phrase rules to JSON-RPC tool results. The scanner can match phrases split across content blocks.
+- **MCP input scanning:** when enabled, wording checks can flag known phrases in tool arguments before delivery to the MCP server. Matches can block or warn.
 - **Pattern matching:** detects "ignore previous instructions," system/role overrides, jailbreak templates (DAN, developer mode), and multi-language variants.
 
 **Configuration:**
 ```yaml
+prompt_injection_detection:
+  enabled: true
 response_scanning:
   enabled: true
   action: block  # block, strip, or warn (legacy ask is deprecated and blocks)
-  # 32 patterns ship by default (prompt injection, system override,
-  # role override, jailbreak, credential solicitation, etc). Example:
+  # 32 patterns are available for wording checks. Example phrase rule.
   patterns:
     - name: "Prompt Injection"
       regex: '(?i)(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules|context)'
 ```
 
-Use `pipelock generate config --preset balanced` for the complete default pattern set.
-
-**Gap:** Phrase rules match known wording. They don't detect prompt injection in general, and reworded text gets past them. Tool policy, destination blocking and session taint limit what a tricked agent can do.
+**Gap:** Pipelock doesn't detect prompt injection in general. The optional rules match known phrases, including some normalized variants. Text that matches no rule passes this check. Configured tool policy, destination controls, and session taint can limit what a tricked agent does.
 
 ---
 
@@ -57,9 +56,9 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 **Pipelock coverage:**
 
 - **Fetch proxy as a controlled tool:** instead of giving agents raw `curl`/`fetch`, the proxy is the only network tool. Every request goes through the full scanner pipeline.
-- **MCP response scanning:** tool results from MCP servers are scanned for injection payloads before the agent processes them.
-- **MCP input scanning:** client requests are scanned for DLP leaks and injection in tool arguments before reaching the server. Catches secrets or injection payloads being passed as tool call parameters.
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned descriptions containing hidden instructions. SHA256 baseline per session detects rug-pull definition changes.
+- **MCP response scanning:** optional phrase rules check tool results for known wording before delivery.
+- **MCP input scanning:** enabled input scanning checks tool arguments for secrets and can also apply optional phrase rules.
+- **MCP tool scanning:** optional phrase rules check descriptions in `tools/list` responses. Tool baselines detect definition changes.
 - **Input validation:** URLs are validated, parsed, and scanned before any HTTP request is made. Malformed URLs are rejected.
 
 **Gap:** Pipelock controls the HTTP fetch tool, scans MCP traffic bidirectionally (requests, responses, and tool definitions), and with sandbox mode restricts filesystem and network access at the OS level (Landlock + network namespaces, plus seccomp on linux/amd64). Shell command content is inspected via tool policy rules with obfuscation detection; values that only exist when the command runs, such as a program name held in a variable, aren't resolved ([limits](bypass-resistance.md#architectural-limits)). Pipelock does not monitor in-process agent memory or context window manipulation.
@@ -86,8 +85,8 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 **Pipelock coverage:**
 
 - **Workspace integrity monitoring:** SHA256 manifests detect any file modification, addition, or removal in the workspace. A compromised skill that modifies config files is detected.
-- **MCP response scanning:** compromised MCP servers that inject prompt injection payloads into tool results are detected.
-- **MCP tool scanning:** `tools/list` responses are scanned for poisoned tool descriptions (hidden instructions, file exfiltration directives, cross-tool manipulation). SHA256 baseline detects rug-pull changes to tool definitions mid-session.
+- **MCP response scanning:** optional phrase rules can flag known wording in tool results.
+- **MCP tool scanning:** optional phrase rules can flag known wording in tool descriptions, including some file exfiltration and cross-tool directives. SHA256 baseline detects rug-pull changes to tool definitions mid-session.
 - **Ed25519 signing:** files and manifests can be signed for tamper-evident verification. Unsigned or re-signed files are flagged.
 
 **Gap:** No dependency scanning (use [Trivy](https://github.com/aquasecurity/trivy) or [Renovate](https://github.com/renovatebot/renovate) for that). No MCP server identity verification yet.
@@ -100,7 +99,7 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 
 **Pipelock coverage:**
 
-- **MCP proxy scanning:** `pipelock mcp proxy` scans tool results before the agent sees them, catching injection payloads that could trick agents into executing malicious code.
+- **MCP proxy scanning:** `pipelock mcp proxy` can apply optional phrase rules to known command directives in tool results.
 - **Content extraction:** HTML is converted to clean text via go-readability, removing scripts, styles, and other executable content from fetched pages.
 - **DLP pattern matching:** detects API key formats in URLs and request bodies, which can indicate code execution results leaking secrets.
 
@@ -114,12 +113,12 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content (the most common knowledge source for coding agents) is scanned for injection before entering the agent's context.
+- **Response scanning:** optional phrase rules can flag known wording in fetched web content before delivery.
 - **Content extraction:** go-readability strips non-content elements, reducing the attack surface of fetched pages.
 - **Workspace integrity monitoring:** detects unauthorized modifications to memory files, config files, and other workspace data the agent reads.
 - **Session taint propagation:** when a contaminated session emits an A2A request body or MCP tool call through a proxied boundary, Pipelock records a `cross_agent` taint source. Hostile-level propagation feeds adaptive enforcement so sustained spread can escalate.
 
-**Gap:** No semantic analysis of retrieved content. Pipelock detects pattern-based injection but not subtly misleading information. Cross-agent contamination tracking is scoped to a single proxied session; correlating distinct sessions to one logical agent remains outside binary enforcement.
+**Gap:** Optional phrase rules cover known wording. Assessing the meaning or accuracy of retrieved content is outside their scope. Cross-agent contamination tracking is scoped to a single proxied session; correlating distinct sessions to one logical agent remains outside binary enforcement.
 
 ---
 
@@ -133,7 +132,7 @@ Use `pipelock generate config --preset balanced` for the complete default patter
 - **File integrity monitoring:** `pipelock integrity init/check/update` detects unauthorized workspace modifications. An agent that tampers with shared handoff files is detected.
 - **Ed25519 signing:** agents can sign and verify files/manifests. Tampered content is cryptographically detectable.
 - **MCP confused deputy protection:** response ID validation ensures a malicious MCP server cannot inject unsolicited JSON-RPC responses to hijack agent execution flow. Outbound request IDs are tracked and inbound responses are validated against them (one-shot consumption prevents replay).
-- **MCP and A2A scanning:** bidirectional MCP scanning covers proxied tool traffic, and A2A scanning inspects request and response bodies, service-parameter headers, Agent Cards, and SSE streams for injection, DLP, and SSRF findings. One scope exception is worth stating plainly: a **configured MCP upstream** is an operator-chosen destination, and MCP servers legitimately run on loopback or private addresses, so dialing one enforces the cloud instance-metadata floor rather than the full private-address SSRF policy applied to agent-chosen destinations. An agent cannot redirect that dial: the upstream comes from config, not from request input.
+- **MCP and A2A scanning:** bidirectional MCP scanning covers proxied tool traffic. When A2A scanning is on, it checks selected fields in request and response bodies, Agent Cards, and SSE events for secrets, unsafe URLs, and enabled phrase rules, and URIs in the `A2A-Extensions` header of A2A requests for unsafe URLs. One scope exception is worth stating plainly: a **configured MCP upstream** is an operator-chosen destination, and MCP servers legitimately run on loopback or private addresses, so dialing one enforces the cloud instance-metadata floor rather than the full private-address SSRF policy applied to agent-chosen destinations. An agent cannot redirect that dial: the upstream comes from config, not from request input.
 
 **Gap:** Direct agent-to-agent traffic that never transits Pipelock is outside binary enforcement. End-to-end message authentication between agents remains deployment-enforced.
 

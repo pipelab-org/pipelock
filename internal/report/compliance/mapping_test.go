@@ -65,8 +65,10 @@ func TestCatalog_ReturnsFrameworks(t *testing.T) {
 func TestCatalog_ExcludesRetiredInteractiveHITL(t *testing.T) {
 	wantVersions := map[string]int{
 		frameworkEUAIAct:           2,
+		frameworkOWASPMCPTop10:     2,
 		frameworkOWASPAgenticTop10: 3,
 		frameworkMITREATLAS:        3,
+		frameworkNISTAIRMF:         2,
 	}
 	seenVersions := make(map[string]int)
 	var sawA14, sawASI02, sawASI09, sawATLAS14 bool
@@ -127,6 +129,7 @@ func TestCatalog_PromptInjectionIsNotReportedCovered(t *testing.T) {
 		frameworkOWASPMCPTop10 + "/MCP06":       true,
 		frameworkOWASPMCPTop10 + "/MCP10":       true,
 		frameworkOWASPAgenticTop10 + "/ASI01":   true,
+		frameworkOWASPAgenticTop10 + "/ASI06":   true,
 		frameworkMITREATLAS + "/ATLAS03":        true,
 		frameworkMITREATLAS + "/ATLAS04":        true,
 		frameworkMITREATLAS + "/ATLAS05":        true,

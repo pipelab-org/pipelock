@@ -60,7 +60,7 @@ func NISTAIRMF() Framework {
 				Name:       "Generative AI: Information Integrity",
 				Status:     StatusPartial,
 				Features:   []string{featureResponseScanning, featureMCPToolScanning, featureBrowserShield, featureMCPSessionBinding, featureToolChainDetection},
-				Evidence:   "MCP tool scanning and session binding detect rug-pull drift; response scanning runs any wording rules that are on.",
+				Evidence:   "MCP tool scanning detects definition changes against a baseline. Session binding checks called tool names against the session's recorded inventory. Response scanning can apply optional wording rules.",
 				Limitation: "Prompt injection is not detected in general; wording rules match known phrases and are optional.",
 			},
 			{
