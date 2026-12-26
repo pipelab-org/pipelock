@@ -128,6 +128,31 @@ func TestOutboundWalkScansLongLogs(t *testing.T) {
 	}
 }
 
+// With wording detection off nothing matches the pieces either, so the same log
+// passes. Text in it that is encoded past the limit is still refused.
+func TestOutboundWalkScansLongLogsWithWordingOff(t *testing.T) {
+	size := 700 << 10
+	if raceEnabled {
+		size = 40 << 10
+	}
+	scanner := longTextScannerFor(t, wordingOffConfig())
+	log := settingsLog(rand.New(rand.NewSource(71)), size) // #nosec G404 -- deterministic property corpus.
+	if got := scanner.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), log); !got.Clean || got.Failed() || got.InspectionIncomplete {
+		t.Fatalf("an ordinary log was refused: %+v", got)
+	}
+	deep := "ordinary neutral text"
+	for range responseDecodeMaxDepth + 1 {
+		deep = base64.StdEncoding.EncodeToString([]byte(deep))
+	}
+	for _, at := range []int{0, len(log) / 2, len(log)} {
+		at = strings.LastIndexByte(log[:at], '\n') + 1
+		text := log[:at] + "note " + deep + "\n" + log[at:]
+		if got := scanner.ScanResponseOutbound(WithOutboundInjectionWork(t.Context()), text); got.Clean || got.ScanError != injectionDecodeLimitReason {
+			t.Errorf("deep text at %d of %d was not refused: %+v", at, len(text), got)
+		}
+	}
+}
+
 var emptyViewEncoders = map[string]func(string) string{
 	"plain":  func(s string) string { return s },
 	"base64": func(s string) string { return base64.StdEncoding.EncodeToString([]byte(s)) },
