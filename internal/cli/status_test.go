@@ -223,10 +223,12 @@ func TestStatusExplainsActionOnlyToolPolicy(t *testing.T) {
 	for _, actionOnly := range []bool{true, false} {
 		cfg := config.Defaults()
 		cfg.MCPToolPolicy = config.MCPToolPolicy{Action: config.ActionBlock, BuiltInRules: actionOnly}
-		for _, s := range statusScanners(cfg) {
-			if s.Name == "mcp_tool_policy" && (s.Detail != "") != actionOnly {
-				t.Fatalf("action only %v: %+v", actionOnly, s)
-			}
+		s := statusScannerByName(statusScanners(cfg), "mcp_tool_policy")
+		if s.Name == "" {
+			t.Fatalf("action only %v: missing mcp_tool_policy scanner", actionOnly)
+		}
+		if (s.Detail != "") != actionOnly {
+			t.Fatalf("action only %v: %+v", actionOnly, s)
 		}
 	}
 }
