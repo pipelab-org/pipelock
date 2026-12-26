@@ -1945,19 +1945,21 @@ func rulesRemoveCmd() *cobra.Command {
 }
 
 // builtInResponseRulesRemedy says what turns the built-in response rules on in
-// this config. The core rules need only the opt-in; the standard ones also
-// follow two response_scanning settings.
+// this config. The core rules need only the opt-in. The standard ones also need
+// response scanning, and with include_defaults: false only those the config
+// lists itself come on.
 func builtInResponseRulesRemedy(cfg *config.Config) string {
 	const optIn = "prompt_injection_detection.enabled: true turns "
-	var needs []string
-	if !cfg.ResponseScanning.Enabled {
-		needs = append(needs, "response_scanning.enabled: true")
-	}
-	if d := cfg.ResponseScanning.IncludeDefaults; d != nil && !*d {
-		needs = append(needs, "response_scanning.include_defaults: true")
-	}
-	if len(needs) == 0 {
+	d := cfg.ResponseScanning.IncludeDefaults
+	listedOnly := d != nil && !*d
+	switch {
+	case cfg.ResponseScanning.Enabled && !listedOnly:
 		return optIn + "them on."
+	case cfg.ResponseScanning.Enabled:
+		return optIn + "on the core ones and any standard ones listed under response_scanning.patterns. The other standard ones also need response_scanning.include_defaults: true."
+	case !listedOnly:
+		return optIn + "only the core ones on. The standard ones also need response_scanning.enabled: true."
+	default:
+		return optIn + "only the core ones on. Standard ones listed under response_scanning.patterns also need response_scanning.enabled: true, and the others need response_scanning.include_defaults: true as well."
 	}
-	return optIn + "only the core ones on. The standard ones also need " + strings.Join(needs, " and ") + "."
 }
