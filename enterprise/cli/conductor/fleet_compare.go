@@ -50,8 +50,9 @@ even if all fetch receipts match. The comparison reports that difference.
 Keep the entire stopped copy, including empty files left by rotation.
 The command reads the selected run across files, with up to %d MiB per
 record. The signed report can contain up to %d MiB and each public key file
-up to %d MiB. Supply all three as regular files without symlinks in their
-paths. If the comparison exceeds %s, it returns no verdict.
+up to %d MiB. Supply all three as regular files. No input path, including
+the recorder directory, may contain a symlink. If the comparison exceeds
+%s, it returns no verdict.
 
 The command reads local files. It never opens a queue or the Conductor database.
 It returns nonzero on differences, an unproven local end or invalid inputs.`,

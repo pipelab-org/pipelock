@@ -16,6 +16,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io/fs"
 	"iter"
 	"net/http"
 	"os"
@@ -580,6 +581,66 @@ func TestFleetCompareEmptyRotation(t *testing.T) {
 	}
 }
 
+// Name why there is no verdict. A wrong pin or path must not look like an
+// unstable copy, because recopying the evidence cannot fix either one.
+func TestFleetCompareFailureReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		change func(*testing.T, *fleetCompareOptions)
+		want   error
+	}{
+		{"wrong recorder pin", func(_ *testing.T, o *fleetCompareOptions) { o.recorderKey = o.reportKey }, errComparisonRecorder},
+		{"missing report", func(_ *testing.T, o *fleetCompareOptions) { o.report += "-missing" }, fs.ErrNotExist},
+		{"missing recorder", func(_ *testing.T, o *fleetCompareOptions) { o.recorderDir += "-missing" }, fs.ErrNotExist},
+		{"linked report", func(t *testing.T, o *fleetCompareOptions) { o.report = comparisonLink(t, o.report) }, recorder.ErrEvidenceRefused},
+		{"linked recorder", func(t *testing.T, o *fleetCompareOptions) { o.recorderDir = comparisonLink(t, o.recorderDir) }, recorder.ErrEvidenceRefused},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newComparisonFixture(t, 1)
+			f.sign(t)
+			tc.change(t, &f.options)
+			if _, err := f.run(t, t.Context()); !errors.Is(err, tc.want) {
+				t.Fatalf("got %v, want %v", err, tc.want)
+			}
+		})
+	}
+	// The shared verifier reports unsigned checkpoints as an unproven end.
+	// Counts here rely on signed ranges, so the comparison refuses them.
+	t.Run("unsigned checkpoint in an interrupted run", func(t *testing.T) {
+		f := newComparisonFixture(t, 1)
+		f.sign(t)
+		pub, priv, err := ed25519.GenerateKey(rand.Reader)
+		if err != nil {
+			t.Fatal(err)
+		}
+		writeComparisonFile(t, f.options.recorderKey, []byte(hex.EncodeToString(pub)))
+		for signed, want := range map[bool]error{true: errComparisonPartial, false: errComparisonRecorder} {
+			f.options.recorderDir = t.TempDir()
+			rec, err := recorder.New(recorder.Config{Enabled: true, Dir: f.options.recorderDir, SignCheckpoints: signed}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = rec.Close() })
+			e := receipt.NewEmitter(receipt.EmitterConfig{Recorder: rec, Session: f.options.session, PrivKey: priv, ConfigHash: "example", Principal: "example", Actor: "example"})
+			if err := errors.Join(e.EmitSessionOpen(), rec.Close()); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.run(t, t.Context()); !errors.Is(err, want) {
+				t.Fatalf("signed=%v: got %v, want %v", signed, err, want)
+			}
+		}
+	})
+}
+
+func comparisonLink(t *testing.T, target string) string {
+	t.Helper()
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(target, link); err != nil {
+		t.Skipf("symlinks unavailable: %v", err)
+	}
+	return link
+}
+
 func TestFleetCompareLicenseAndFlags(t *testing.T) {
 	installFleetLicense(t)
 	f := newComparisonFixture(t, 1)
@@ -856,8 +917,8 @@ func TestFleetCompareClosedGroupMember(t *testing.T) {
 					t.Error(err)
 				}
 			})
-			if _, err := f.run(t, t.Context()); err == nil || errors.Is(err, errComparisonPartial) {
-				t.Fatal("compared a shard without its complete signed group")
+			if _, err := f.run(t, t.Context()); !errors.Is(err, errComparisonGroup) {
+				t.Fatalf("compared a shard without its complete signed group: %v", err)
 			}
 		})
 	}

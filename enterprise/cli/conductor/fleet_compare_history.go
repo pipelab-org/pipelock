@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"hash"
 	"io"
+	"io/fs"
 	"iter"
 
 	clisigning "github.com/luckyPipewrench/pipelock/internal/cli/signing"
@@ -24,6 +25,13 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/fleetreceipt"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+)
+
+// Fixed reasons for a readable copy that failed verification. A wrong pin
+// must not look like an unstable or incomplete copy.
+var (
+	errComparisonRecorder = errors.New("signature, chain or receipt verification failed (check --recorder-key)")
+	errComparisonGroup    = errors.New("cannot verify the complete receipt group with the selected session (check --recorder-key and keep the entire group directory)")
 )
 
 // Do not echo names or errors from untrusted evidence into an operator log.
@@ -34,9 +42,14 @@ func comparisonReadError(source string, err error) error {
 	if errors.Is(err, recorder.ErrEvidenceReadLimitExceeded) {
 		return fmt.Errorf("%s: %w (keep the complete copy and see pipelock conductor fleet compare --help)", source, recorder.ErrEvidenceReadLimitExceeded)
 	}
-	for _, reason := range []error{context.Canceled, context.DeadlineExceeded, recorder.ErrEvidenceChanged} {
+	for _, reason := range []error{context.Canceled, context.DeadlineExceeded, recorder.ErrEvidenceChanged, errComparisonRecorder, errComparisonGroup} {
 		if errors.Is(err, reason) {
 			return fmt.Errorf("%s: %w", source, reason)
+		}
+	}
+	for _, reason := range []error{recorder.ErrEvidenceRefused, fs.ErrNotExist, fs.ErrPermission} {
+		if errors.Is(err, reason) {
+			return fmt.Errorf("cannot read a stable, complete %s copy: %w (see pipelock conductor fleet compare --help)", source, reason)
 		}
 	}
 	return fmt.Errorf("cannot read a stable, complete %s copy", source)
@@ -95,15 +108,24 @@ func (result *comparisonResult) verifyHistory(walk comparisonWalk, dir string, k
 		return recorder.ErrEvidenceRefused
 	}
 	trusted := []string{hex.EncodeToString(key)}
+	failed := errComparisonRecorder
+	if first.Type == recorder.GroupGateEntryType {
+		failed = errComparisonGroup
+	}
+	var walkErr error
 	verify := func(consume func(recorder.Entry) error) error {
-		return result.account(walk.hashing(actual), batches, next, func(entry recorder.Entry) error {
+		walkErr = result.account(walk.hashing(actual), batches, next, func(entry recorder.Entry) error {
 			if entry.Type == "checkpoint" {
 				if err := recorder.VerifyCheckpoints([]recorder.Entry{entry}, key); err != nil {
-					return err
+					return fmt.Errorf("%w: %w", failed, err)
 				}
 			}
-			return consume(entry)
+			if err := consume(entry); err != nil {
+				return fmt.Errorf("%w: %w", failed, err)
+			}
+			return nil
 		})
+		return walkErr
 	}
 	if first.Type == recorder.GroupGateEntryType {
 		err = receipt.VerifyClosedGroupMember(dir, first, trusted, verify)
@@ -112,6 +134,10 @@ func (result *comparisonResult) verifyHistory(walk comparisonWalk, dir string, k
 		result.LocalEndProven, err = clisigning.VerifyRecorderEndStream(trusted, verify)
 	}
 	if err != nil {
+		if walkErr == nil {
+			// The verifier refused evidence outside the entry walk.
+			return fmt.Errorf("%w: %w", failed, err)
+		}
 		return err
 	}
 	if result.Recorded.Entries == 0 || !bytes.Equal(lookahead.Sum(nil), actual.Sum(nil)) {

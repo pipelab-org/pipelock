@@ -246,8 +246,9 @@ Include the entire run from sequence zero, even an empty file left by
 rotation. That file contributes no records and cannot prove a clean stop.
 The command reads the selected run twice and checks that both reads saw
 the same bytes. It accepts up to 1 MiB per record and 8 MiB for the signed
-report. Supply the report and both public keys as regular files without
-symlinks in their paths. Each key file can contain up to 1 MiB.
+report. Supply the report and both public keys as regular files. No input
+path, including the recorder directory, may contain a symlink. Each key file
+can contain up to 1 MiB.
 
 When you create a report, `--limit` caps the number of batches. The signed
 history can include sessions outside the selected window, so even a
@@ -256,8 +257,9 @@ one-batch report can exceed 8 MiB. Keep the report intact. You can still
 That check cannot tell you which local records match.
 
 If the 30-second comparison deadline expires, the command gives no verdict.
-Keep the complete copy and try again on faster local storage. Removing
-files can hide gaps.
+Keep the complete copy and try again on a faster or less busy machine.
+Verification is mostly CPU work, so faster storage alone may not help.
+Removing files can hide gaps.
 
 The comparison supports recorder entry version 2 and a single trusted
 recorder key. Use the existing verifiers for archived v1 reports and

@@ -14,6 +14,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
 
 	contractreceipt "github.com/luckyPipewrench/pipelock/internal/contract/receipt"
@@ -151,7 +152,7 @@ func nextSpan(next func() (recorder.Entry, error, bool), from uint64) (compariso
 	if json.Unmarshal(e.RawDetail, &cp) != nil || e.Sequence <= from ||
 		cp.FirstSeq < from || cp.FirstSeq > cp.LastSeq ||
 		cp.LastSeq != e.Sequence-1 || cp.EntryCount != e.Sequence-cp.FirstSeq {
-		return comparisonSpan{}, errors.New("invalid recorder checkpoint span")
+		return comparisonSpan{}, fmt.Errorf("%w: invalid checkpoint span", errComparisonRecorder)
 	}
 	return comparisonSpan{checkpoint: e, first: cp.FirstSeq}, nil
 }
