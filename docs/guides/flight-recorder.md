@@ -89,7 +89,7 @@ Add a `flight_recorder` block to your `pipelock.yaml`:
 flight_recorder:
   enabled: true
   dir: /var/lib/pipelock/evidence
-  checkpoint_interval: 1000      # entries between signed checkpoints
+  checkpoint_interval: 1000      # entry count that triggers a checkpoint
   retention_days: 90             # auto-expire raw-escrow sidecars older than 90 days (0 = forever)
   redact: true                   # DLP redaction before commit (recommended)
   require_receipts: false        # fail closed before forwarding when allow receipts cannot be emitted
@@ -106,7 +106,7 @@ flight_recorder:
 |-------|---------|-------------|
 | `enabled` | true | Master switch. **On by default.** Recording requires `dir` and a signing key too — `enabled: true` with no `dir` is inert (nothing is written), not an error. Set `enabled: false` to opt out. |
 | `dir` | (empty) | Directory for evidence files. The recorder stays inert until this is set; created if absent. `pipelock init` generates one. |
-| `checkpoint_interval` | 1000 | How many entries between signed checkpoints. |
+| `checkpoint_interval` | 1000 | Entry count that triggers a checkpoint. [Conductor followers](conductor.md) can checkpoint earlier to fit the audit payload limit. |
 | `retention_days` | 0 | Auto-expire raw-escrow sidecars after N days. JSONL receipt-chain shards are preserved. 0 = never expire. |
 | `redact` | true | DLP scan each entry before writing. Replaces matched content with a redaction marker. |
 | `require_receipts` | false | Require receipt emission before allow-path traffic is forwarded. When true, missing or failed receipt emission blocks the action with `receipt_emission_failed`; block-path receipts remain best-effort because the action is already denied. |
@@ -583,7 +583,12 @@ err := recorder.VerifyChain(entries, pubKey)
 
 ## Checkpoints
 
-A checkpoint entry is written every `checkpoint_interval` entries and at `Close()`. The checkpoint detail contains:
+The recorder writes a checkpoint after `checkpoint_interval` entries and
+closes any remaining span at shutdown. With Conductor audit delivery enabled,
+it can close a span earlier to fit the [encoded upload](conductor.md#follower-configuration).
+Each span includes its signed checkpoint. An indivisible entry can exceed
+the 768 KiB target. The local recorder keeps it even if it cannot be exported.
+The checkpoint detail contains the actual span length.
 
 ```json
 {
@@ -594,7 +599,9 @@ A checkpoint entry is written every `checkpoint_interval` entries and at `Close(
 }
 ```
 
-The signature covers the `prev_hash` of the checkpoint entry, which represents the cumulative chain state up to that point. Verifying the checkpoint signature confirms the chain was intact at that exact point, without re-hashing every entry.
+The signature authenticates the checkpoint entry's `prev_hash`. To check
+the preceding entries against that signed value, verify the hash chain too.
+The checkpoint alone cannot tell you whether a receiver stored the batch.
 
 To verify checkpoints independently:
 

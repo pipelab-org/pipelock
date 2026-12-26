@@ -7,12 +7,14 @@
 package controlplane
 
 import (
+	"bytes"
 	"context"
 	"crypto/ed25519"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -58,6 +60,36 @@ func TestHandlerIngestsSignedAuditBatch(t *testing.T) {
 	}
 	if resp.Status != "accepted" {
 		t.Fatalf("response status = %q, want accepted", resp.Status)
+	}
+}
+
+// The recorder budget is for raw JSONL. Exercise the default HTTP limit
+// after base64 framing, escaped applied state and signed drop accounting.
+func TestHandlerIngestsFullAuditPayload(t *testing.T) {
+	payload := bytes.Repeat([]byte("x"), conductor.MaxAuditPayloadBytes)
+	pub, priv := testAuditSigner(t)
+	sink := &captureAuditSink{}
+	handler := newAuditIngestTestHandler(t, sink, auditKeyResolverFor(pub), 0)
+	req := signedAuditIngestRequest(t, defaultFollowerIdentity(), payload, priv, testNow)
+	req.Envelope.BatchID = strings.Repeat("b", conductor.MaxIDBytes)
+	req.Envelope.AppliedState = &conductor.FollowerAppliedState{
+		ActiveBundleID:        strings.Repeat("b", conductor.MaxRuntimeStringBytes),
+		LastApplyErrorMessage: strings.Repeat("<", conductor.MaxApplyErrorMessageRunes),
+		ObservedAt:            testNow,
+	}
+	for i := range conductor.MaxDropReasons {
+		reason := fmt.Sprintf("r%0*d", conductor.MaxDropReasonBytes-1, i)
+		req.Envelope.Dropped.Count++
+		req.Envelope.Dropped.Reasons = append(req.Envelope.Dropped.Reasons, conductor.DroppedReason{Reason: reason, Count: 1})
+	}
+	var err error
+	req.Envelope, err = auditbatcher.SignEnvelope(req.Envelope, "audit-key-1", priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := postAuditBatch(t, handler, req)
+	if w.Code != http.StatusAccepted || len(sink.batches) != 1 || !bytes.Equal(sink.batches[0].Payload, payload) {
+		t.Fatalf("full signed payload: status %d, stored %d batches", w.Code, len(sink.batches))
 	}
 }
 

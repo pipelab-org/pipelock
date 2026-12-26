@@ -9,6 +9,7 @@ package runtime
 import (
 	"context"
 	"crypto/ed25519"
+	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -18,12 +19,23 @@ import (
 	"testing"
 	"time"
 
+	"github.com/luckyPipewrench/pipelock/enterprise/conductor"
+	"github.com/luckyPipewrench/pipelock/enterprise/conductor/auditbatcher"
 	"github.com/luckyPipewrench/pipelock/enterprise/conductor/emergency"
+	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
+	"github.com/luckyPipewrench/pipelock/internal/recorder"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
 )
 
-func TestNewServer_ConductorAuditProducerFromConfig(t *testing.T) {
+func newServerWithAuditProducer(t *testing.T, interval int) (*Server, *syncBuffer, ed25519.PublicKey) {
+	t.Helper()
+	return newServerWithAuditChains(t, interval, 1)
+}
+
+func newServerWithAuditChains(t *testing.T, interval, chains int) (*Server, *syncBuffer, ed25519.PublicKey) {
+	t.Helper()
 	setTestFleetLicense(t)
 	tmp, err := os.MkdirTemp(".", ".runtime-conductor-*")
 	if err != nil {
@@ -34,7 +46,7 @@ func TestNewServer_ConductorAuditProducerFromConfig(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Abs: %v", err)
 	}
-	_, priv, err := signing.GenerateKeyPair()
+	pub, priv, err := signing.GenerateKeyPair()
 	if err != nil {
 		t.Fatalf("GenerateKeyPair: %v", err)
 	}
@@ -63,7 +75,8 @@ func TestNewServer_ConductorAuditProducerFromConfig(t *testing.T) {
 		"flight_recorder:",
 		"  enabled: true",
 		"  dir: " + strconv.Quote(filepath.Join(tmp, "recorder")),
-		"  checkpoint_interval: 1",
+		"  checkpoint_interval: " + strconv.Itoa(interval),
+		"  receipt_chains: " + strconv.Itoa(chains),
 		"  sign_checkpoints: true",
 		"  signing_key_path: " + strconv.Quote(keyPath),
 		"conductor:",
@@ -92,6 +105,11 @@ func TestNewServer_ConductorAuditProducerFromConfig(t *testing.T) {
 		t.Fatalf("NewServer: %v", err)
 	}
 	t.Cleanup(func() { s.cleanup() })
+	return s, buf, pub
+}
+
+func TestNewServer_ConductorAuditProducerFromConfig(t *testing.T) {
+	s, buf, _ := newServerWithAuditProducer(t, 1)
 
 	if s.conductorAudit == nil {
 		t.Fatal("conductor audit transport should be initialized")
@@ -103,6 +121,147 @@ func TestNewServer_ConductorAuditProducerFromConfig(t *testing.T) {
 		if !buf.contains(want) {
 			t.Fatalf("stderr missing %q:\n%s", want, buf.String())
 		}
+	}
+}
+
+// A follower can switch to a fresh run on reload after an unconfirmed
+// sync. The old receipts stay local. The new checkpoint must account for
+// the buffered receipts without exporting any of the abandoned run.
+func TestServerConductorCountsUnexportedReceiptsOnRecovery(t *testing.T) {
+	s, _, pub := newServerWithAuditProducer(t, 100)
+	old := s.proxy.ReceiptEmitterPtr().Load()
+	if old == nil {
+		t.Fatal("no initial emitter")
+	}
+	emit := func() receipt.EmitOpts {
+		return receipt.EmitOpts{
+			ActionID: receipt.NewActionID(), Verdict: config.ActionAllow, Transport: "fetch",
+			Method: http.MethodGet, Target: "https://api.vendor.example/",
+		}
+	}
+	for range 4 {
+		if err := old.Emit(emit()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s.recorder.SetSyncForTest(func(*os.File) error { return errors.New("fixture storage unavailable") })
+	err := old.EmitDurable(emit())
+	s.recorder.SetSyncForTest(nil)
+	if !errors.Is(err, recorder.ErrDurability) {
+		t.Fatalf("expected an unconfirmed append: %v", err)
+	}
+	next := s.liveConfig().Clone()
+	next.FetchProxy.TimeoutSeconds++
+	if err := s.Reload(next); err != nil {
+		t.Fatal(err)
+	}
+	fresh := s.proxy.ReceiptEmitterPtr().Load()
+	if fresh == nil || fresh.SessionID() == old.SessionID() || old.HealthError() == nil {
+		t.Fatal("reload failed to retire the damaged run")
+	}
+	if err := fresh.EmitDurable(emit()); err != nil {
+		t.Fatal(err)
+	}
+	if s.conductorProducer == nil {
+		t.Fatal("reload detached the audit producer")
+	}
+	if err := errors.Join(s.recorder.Close(), s.conductorProducer.Close()); err != nil {
+		t.Fatal(err)
+	}
+	q, ok := s.conductorAuditQueue.(*auditbatcher.Queue)
+	if !ok || q == nil {
+		t.Fatal("reload lost the audit queue")
+	}
+	stats, err := q.Stats()
+	if err != nil || stats != (auditbatcher.Stats{Pending: 1}) {
+		t.Fatalf("expected one signed batch, got %+v, %v", stats, err)
+	}
+	lease, err := q.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := lease.Batch.Envelope
+	if err := env.VerifySignatures(func(string) (conductor.SignatureKey, error) {
+		return conductor.SignatureKey{PublicKey: pub, KeyPurpose: signing.PurposeAuditBatchSigning}, nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	ns, err := env.PayloadNamespace(t.Context(), lease.Batch.Payload)
+	if err != nil || ns.SessionID != fresh.SessionID() || env.SeqStart != 0 || env.Chain.PreviousSegmentTail != "" {
+		t.Fatalf("checkpoint did not start an independent run: %v", err)
+	}
+	if env.Dropped.Count != 4 {
+		t.Fatalf("first recovered batch reports %d dropped actions, want 4", env.Dropped.Count)
+	}
+}
+
+// One failed shard cannot finish its open span. The next healthy shard
+// must report the observed actions once, without including the failed write.
+func TestServerConductorAccountsForFailedReceiptShard(t *testing.T) {
+	s, _, pub := newServerWithAuditChains(t, 10, 2)
+	set := s.receiptShardSet
+	if set == nil || s.conductorProducer == nil {
+		t.Fatal("missing receipt group or audit producer")
+	}
+	emit := func(shard int) receipt.EmitOpts {
+		return receipt.EmitOpts{
+			ShardSelected: true, ShardIndex: shard, ActionID: receipt.NewActionID(),
+			Verdict: config.ActionAllow, Transport: "fetch", Method: http.MethodGet,
+			Target: "https://api.vendor.example/",
+		}
+	}
+	for range 3 {
+		for shard := range 2 {
+			if err := set.Emit(emit(shard)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	s.recorder.SetSyncForTest(func(*os.File) error { return errors.New("fixture sync failure") })
+	err := set.EmitDurable(emit(0))
+	s.recorder.SetSyncForTest(nil)
+	if !errors.Is(err, recorder.ErrDurability) {
+		t.Fatalf("failed shard returned %v", err)
+	}
+	// Two checkpoints while the follower is still running. Closing the
+	// producer drains its observer channel without finalizing the recorder.
+	for range 20 {
+		if err := set.Emit(emit(1)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := s.conductorProducer.Close(); err != nil {
+		t.Fatal(err)
+	}
+	open, _ := set.Opening()
+	q, ok := s.conductorAuditQueue.(*auditbatcher.Queue)
+	if !ok || q == nil {
+		t.Fatal("missing audit queue")
+	}
+	for i, want := range []uint64{3, 0} {
+		lease, err := q.Claim()
+		if err != nil {
+			t.Fatal(err)
+		}
+		env := lease.Batch.Envelope
+		if err := env.VerifySignatures(func(string) (conductor.SignatureKey, error) {
+			return conductor.SignatureKey{PublicKey: pub, KeyPurpose: signing.PurposeAuditBatchSigning}, nil
+		}); err != nil {
+			t.Fatal(err)
+		}
+		ns, err := env.PayloadNamespace(t.Context(), lease.Batch.Payload)
+		if err != nil || ns.SessionID != open.Shards[1].SessionID {
+			t.Fatalf("expected only healthy shard records: %v", err)
+		}
+		if env.Dropped.Count != want {
+			t.Fatalf("healthy batch %d reports %d dropped actions, want %d", i, env.Dropped.Count, want)
+		}
+		if err := q.Ack(lease.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := q.Claim(); !errors.Is(err, auditbatcher.ErrQueueEmpty) {
+		t.Fatalf("unexpected extra batch: %v", err)
 	}
 }
 

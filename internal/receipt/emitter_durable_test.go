@@ -4,14 +4,85 @@
 package receipt
 
 import (
+	"encoding/hex"
 	"errors"
 	"net/http"
 	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
 )
+
+type earlyCheckpointObserver struct{}
+
+func (earlyCheckpointObserver) ObserveRecorderEntry(recorder.Entry) {}
+func (earlyCheckpointObserver) CheckpointByteLimit() int            { return 1024 }
+
+func TestEmitter_EarlyCheckpointFailureLeavesReceiptGap(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows cannot portably rename an active evidence directory")
+	}
+	root := t.TempDir()
+	parent := filepath.Join(root, "active")
+	dir := filepath.Join(parent, "evidence")
+	pub, priv := generateTestKey(t)
+	rec, err := recorder.New(recorder.Config{
+		Enabled: true, Dir: dir, CheckpointInterval: 1000, SignCheckpoints: true,
+	}, nil, priv)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = rec.Close() }()
+	rec.SetObserver(earlyCheckpointObserver{})
+	e := NewEmitter(EmitterConfig{
+		Recorder: rec, PrivKey: priv, ConfigHash: testConfigHash, Principal: testPrincipal, Actor: testActor,
+	})
+	emit := func() error {
+		return e.EmitDurable(EmitOpts{
+			ActionID: NewActionID(), Target: testTarget, Verdict: config.ActionAllow,
+			Transport: testTransport, Method: http.MethodGet,
+		})
+	}
+	if err := emit(); err != nil {
+		t.Fatal(err)
+	}
+	// Make the first span's closing checkpoint fail before the next
+	// receipt can be written. Restore the original directory for recovery.
+	saved := filepath.Join(root, "saved")
+	if err := os.Rename(parent, saved); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(parent, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	failed := emit()
+	if err := os.Rename(parent, filepath.Join(root, "blocker")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Rename(saved, parent); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(failed, ErrReceiptPostAdvance) || !strings.Contains(failed.Error(), "early checkpoint") {
+		t.Fatalf("want failed early checkpoint after chain advance, got %v", failed)
+	}
+	if err := emit(); err != nil {
+		t.Fatal(err)
+	}
+	if err := rec.Close(); err != nil {
+		t.Fatal(err)
+	}
+	receipts := readAllReceiptsFromDir(t, dir, pub)
+	if len(receipts) != 2 || receipts[0].ActionRecord.ChainSeq != 0 || receipts[1].ActionRecord.ChainSeq != 2 {
+		t.Fatal("want only signed positions 0 and 2")
+	}
+	if result := VerifyChain(receipts, hex.EncodeToString(pub)); result.Valid || !strings.Contains(result.Error, "seq gap") {
+		t.Fatalf("expected a detectable receipt gap, got %q", result.Error)
+	}
+}
 
 func TestEmitter_EmitDurable_HappyPath(t *testing.T) {
 	t.Parallel()

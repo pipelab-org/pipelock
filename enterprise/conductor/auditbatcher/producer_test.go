@@ -7,12 +7,15 @@
 package auditbatcher
 
 import (
+	"bytes"
 	"crypto/ed25519"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -106,6 +109,56 @@ func TestProducer_RecorderNamespaceCapacityHasDistinctDropReason(t *testing.T) {
 	t.Fatalf("namespace-capacity drop missing from accounting: %+v", accounting)
 }
 
+func TestProducerV2SessionCapacity(t *testing.T) {
+	_, priv, err := ed25519.GenerateKey(nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	q := openTestQueue(t, Config{})
+	metrics := &transportMetricsRecorder{}
+	p := newTestProducer(t, q, metrics, priv)
+	first := checkpointSegment(0)
+	p.ObserveRecorderEntry(first[0])
+	// Use the same sequence number on distinct v2 sessions. The final
+	// new session exceeds capacity. A known one must still be able to
+	// finish its span and report the dropped action exactly once.
+	for i := range maxActiveRecorderNamespaces {
+		entry := first[0]
+		entry.SessionID = fmt.Sprintf("session-%d", i)
+		p.ObserveRecorderEntry(entry)
+	}
+	p.ObserveRecorderEntry(first[1])
+	for _, entry := range checkpointSegment(2) {
+		p.ObserveRecorderEntry(entry)
+	}
+	if err := p.Close(); err != nil {
+		t.Fatal(err)
+	}
+	if metrics.delivery["drop:"+producerDropNamespaceCapacity] != 1 {
+		t.Fatalf("expected one capacity drop, got %v", metrics.delivery)
+	}
+	assertStats(t, q, Stats{Pending: 2})
+	expected := map[uint64]uint64{0: 1, 2: 0}
+	for range 2 {
+		lease, err := q.Claim()
+		if err != nil {
+			t.Fatal(err)
+		}
+		e := lease.Batch.Envelope
+		want, ok := expected[e.SeqStart]
+		if !ok || e.Dropped.Count != want {
+			t.Fatalf("unexpected batch: start=%d drops=%+v", e.SeqStart, e.Dropped)
+		}
+		delete(expected, e.SeqStart)
+		if want > 0 && (len(e.Dropped.Reasons) != 1 || e.Dropped.Reasons[0].Reason != producerDropNamespaceCapacity) {
+			t.Fatalf("expected one namespace capacity drop, got %+v", e.Dropped)
+		}
+		if err := q.Ack(lease.ID); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
 func TestProducerRejectsTransportUnsupportedV1Segment(t *testing.T) {
 	_, priv, err := ed25519.GenerateKey(nil)
 	if err != nil {
@@ -124,6 +177,10 @@ func TestProducerRejectsTransportUnsupportedV1Segment(t *testing.T) {
 	for _, entry := range checkpointSegment(2) {
 		p.ObserveRecorderEntry(entry)
 	}
+	for _, entry := range checkpointSegment(0) {
+		entry.SessionID = "other-session"
+		p.ObserveRecorderEntry(entry)
+	}
 	for _, entry := range namespacedCheckpointSegment(0, "writer-a") {
 		p.ObserveRecorderEntry(entry)
 	}
@@ -134,8 +191,15 @@ func TestProducerRejectsTransportUnsupportedV1Segment(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Pending != 1 || p.previousSegmentTail != "" {
-		t.Fatalf("v1 segment pending=%d tail=%q, want legacy quarantined and v3 pending", stats.Pending, p.previousSegmentTail)
+	if tail := p.previousSegmentTails[recorderNamespaceKey(segment[0])]; stats.Pending != 2 || tail != "" {
+		t.Fatalf("v1 segment pending=%d tail=%q, want only the independent v2 and v3 sessions pending", stats.Pending, tail)
+	}
+	lease, err := q.Claim()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if env := lease.Batch.Envelope; env.Chain.EntryVersion != 2 || env.Dropped.Count != 2 || env.Chain.PreviousSegmentTail != "" {
+		t.Fatal("independent v2 session must carry both dropped actions without linking their chain")
 	}
 }
 
@@ -168,8 +232,8 @@ func TestProducerRejectsLegacyNamespaceBeforeEnvelope(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if stats.Pending != 1 || p.previousSegmentTail != "" {
-		t.Fatalf("invalid namespace pending=%d tail=%q, want legacy quarantined and v3 pending", stats.Pending, p.previousSegmentTail)
+	if tail := p.previousSegmentTails[recorderNamespaceKey(segment[0])]; stats.Pending != 1 || tail != "" {
+		t.Fatalf("invalid namespace pending=%d tail=%q, want legacy session quarantined and v3 pending", stats.Pending, tail)
 	}
 	lease, err := q.Claim()
 	if err != nil {
@@ -303,6 +367,207 @@ func TestProducer_EnqueuesSignedCheckpointSegment(t *testing.T) {
 	if len(decoded) != 3 || decoded[2].Type != "checkpoint" {
 		t.Fatalf("decoded entries = %#v, want two records plus checkpoint", decoded)
 	}
+}
+
+// Compare what was actually persisted on both sides. A byte-limited span
+// must still end at a real recorder checkpoint, including on clean close.
+func TestProducerCheckpointBudget(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		middle   int
+		pending  int
+		dropped  bool
+		decision bool
+	}{
+		{name: "large entries", middle: conductor.MaxAuditPayloadBytes / 2, pending: 2},
+		{name: "fits raw but not encoded together", middle: 384 * 1024, pending: 2},
+		{name: "indivisible entry still fits Conductor", middle: 900 * 1024, pending: 3},
+		{name: "entry fits locally only", middle: recorder.MaxEntryLineBytes - 512, pending: 2, dropped: true},
+		{name: "signed decision exceeds smaller queue limit", middle: 8192, pending: 2, dropped: true, decision: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pub, priv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			cfg := Config{}
+			first := conductor.MaxAuditPayloadBytes / 2
+			wantTarget := 768 * 1024
+			if tc.decision {
+				cfg.MaxPayloadBytes = 4096
+				wantTarget = 4096
+				first = 1024
+			}
+			q := openTestQueue(t, cfg)
+			metrics := &transportMetricsRecorder{}
+			p := newTestProducer(t, q, metrics, priv)
+			defer func() { _ = p.Close() }()
+			if got := p.CheckpointByteLimit(); got != wantTarget {
+				t.Fatalf("checkpoint budget = %d, want %d", got, wantTarget)
+			}
+			dir := t.TempDir()
+			rec, err := recorder.New(recorder.Config{
+				Enabled: true, Dir: dir, SignCheckpoints: true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rec.Close() }()
+			rec.SetObserver(p)
+			for i, size := range []int{first, tc.middle, 64} {
+				e := testRecorderEntry(fmt.Sprintf("entry-%d", i))
+				if i == 1 && tc.decision {
+					if err := rec.RecordDecision(recorder.DecisionRecord{
+						SessionID: e.SessionID, Verdict: "allow",
+						RequestContext: recorder.RequestEvidence{Transport: "fetch"},
+						ScannerResult:  recorder.ScannerEvidence{Layer: "test", MatchText: strings.Repeat("x", size)},
+					}); err != nil {
+						t.Fatal(err)
+					}
+					continue
+				}
+				e.Detail = strings.Repeat("x", size)
+				if err := rec.RecordDurable(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			assertStats(t, q, Stats{Pending: tc.pending})
+			if got := metrics.delivery["drop:"+producerDropPayloadTooLarge]; (got == 1) != tc.dropped || got > 1 {
+				t.Fatalf("oversized span metric = %d, expected drop = %v", got, tc.dropped)
+			}
+			verifyQueuedSpans(t, q, dir, pub, tc.dropped)
+		})
+	}
+}
+
+// A decision isolated by an early checkpoint carries no action receipts. Its
+// failed export must still be counted without claiming a lost action.
+func TestProducerReportsFailedDecisionExport(t *testing.T) {
+	for _, tc := range []struct {
+		reason string
+		closed bool
+	}{
+		{reason: producerDropQueueFull},
+		{reason: producerDropEnqueueError, closed: true},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			_, priv, err := ed25519.GenerateKey(nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			q := openTestQueue(t, Config{MaxPending: 1})
+			metrics := &transportMetricsRecorder{}
+			p := newTestProducer(t, q, metrics, priv)
+			defer func() { _ = p.Close() }()
+			rec, err := recorder.New(recorder.Config{
+				Enabled: true, Dir: t.TempDir(), SignCheckpoints: true,
+			}, nil, priv)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = rec.Close() }()
+			rec.SetObserver(p)
+			size := conductor.MaxAuditPayloadBytes / 2
+			if tc.closed {
+				if err := q.Close(); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				e := testRecorderEntry("fills the queue")
+				e.Detail = strings.Repeat("x", size)
+				if err := rec.RecordDurable(e); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := rec.RecordDecision(recorder.DecisionRecord{
+				SessionID: "proxy", Verdict: "allow",
+				RequestContext: recorder.RequestEvidence{Transport: "fetch"},
+				ScannerResult:  recorder.ScannerEvidence{Layer: "test", MatchText: strings.Repeat("x", size)},
+			}); err != nil {
+				t.Fatal(err)
+			}
+			if err := rec.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.Close(); err != nil {
+				t.Fatal(err)
+			}
+			if got := metrics.delivery["drop:"+tc.reason]; got != 1 {
+				t.Fatalf("failed export metric = %d, want 1", got)
+			}
+			if got := p.droppedAccounting(); got.Count != 0 || len(got.Reasons) != 0 {
+				t.Fatalf("decision counted as a lost action: %+v", got)
+			}
+		})
+	}
+}
+
+func verifyQueuedSpans(t *testing.T, q *Queue, dir string, pub ed25519.PublicKey, dropped bool) {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(dir, "evidence-*.jsonl"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("recorder files = %d, err = %v", len(files), err)
+	}
+	entries, err := recorder.ReadEntries(files[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recorder.VerifyChain(entries, pub); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Clean(files[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	lines := bytes.SplitAfter(raw, []byte{'\n'})
+	start, drops := 0, uint64(0)
+	var oversized bool
+	var previous string
+	for i, e := range entries {
+		if e.Type != checkpointEntryType {
+			continue
+		}
+		payload := bytes.Join(lines[start:i+1], nil)
+		if uint64(len(payload)) > q.maxPayloadBytes {
+			if !dropped || start != 2 || i != start+1 {
+				t.Fatalf("oversized span %d-%d (%d bytes)", start, i, len(payload))
+			}
+			oversized = true
+			if entries[start].Type == actionReceiptEntryType {
+				drops++
+			}
+		} else {
+			lease, err := q.Claim()
+			if err != nil {
+				t.Fatal(err)
+			}
+			b := lease.Batch
+			if i > start+1 && base64.StdEncoding.EncodedLen(len(b.Payload)) > conductor.AuditEncodedPayloadBudget {
+				t.Fatalf("multi-entry span %d-%d exceeds the encoded payload budget", start, i)
+			}
+			if !bytes.Equal(payload, b.Payload) || b.Envelope.Chain.PreviousSegmentTail != previous ||
+				b.Envelope.Chain.SegmentTailHash != e.Hash || b.Envelope.Dropped.Count != drops {
+				t.Fatalf("batch disagrees with recorded span %d-%d or drop accounting", start, i)
+			}
+			if err := b.Envelope.ValidatePayload(b.Payload); err != nil {
+				t.Fatal(err)
+			}
+			if err := q.Ack(lease.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		start, previous = i+1, e.Hash
+	}
+	if start != len(entries) || oversized != dropped {
+		t.Fatalf("covered %d/%d entries, oversized span = %v", start, len(entries), oversized)
+	}
+	assertStats(t, q, Stats{})
 }
 
 func TestProducer_CloseRacesWithObserver(t *testing.T) {
@@ -463,8 +728,9 @@ func TestProducer_AdvancesChainTailOnDroppedSegment(t *testing.T) {
 	if err := p.enqueueSegment(segA); err != nil {
 		t.Fatalf("segA enqueue: %v", err)
 	}
-	if p.previousSegmentTail != segA[1].Hash {
-		t.Fatalf("tail after A = %q, want %q", p.previousSegmentTail, segA[1].Hash)
+	key := recorderNamespaceKey(segA[1])
+	if tail := p.previousSegmentTails[key]; tail != segA[1].Hash {
+		t.Fatalf("tail after A = %q, want %q", tail, segA[1].Hash)
 	}
 
 	// Segment B is dropped because the queue is full, but its checkpoint was
@@ -473,8 +739,8 @@ func TestProducer_AdvancesChainTailOnDroppedSegment(t *testing.T) {
 	if err := p.enqueueSegment(segB); err == nil {
 		t.Fatal("segB enqueue: expected failure on full queue")
 	}
-	if p.previousSegmentTail != segB[1].Hash {
-		t.Fatalf("tail after dropped B = %q, want advanced to %q", p.previousSegmentTail, segB[1].Hash)
+	if tail := p.previousSegmentTails[key]; tail != segB[1].Hash {
+		t.Fatalf("tail after dropped B = %q, want advanced to %q", tail, segB[1].Hash)
 	}
 	if got := metrics.delivery["drop:queue_full"]; got != 1 {
 		t.Fatalf("queue_full drop metric = %d, want 1", got)
@@ -525,11 +791,13 @@ func TestProducer_QuarantinesInvalidCheckpoint(t *testing.T) {
 	if err := p.Close(); err != nil {
 		t.Fatal(err)
 	}
-	if p.previousSegmentTail != "" {
-		t.Fatalf("tail advanced from invalid checkpoint: %q", p.previousSegmentTail)
+	if tail := p.previousSegmentTails[recorderNamespaceKey(seg[1])]; tail != "" {
+		t.Fatalf("tail advanced from invalid checkpoint: %q", tail)
 	}
-	if got := metrics.delivery["drop:invalid_checkpoint"]; got != 2 {
-		t.Fatalf("invalid_checkpoint drop metric = %d, want 2", got)
+	// One rejected segment, then the blocked session's next action and
+	// checkpoint. Only the two actions count toward signed drop totals.
+	if got := metrics.delivery["drop:invalid_checkpoint"]; got != 3 || p.droppedAccounting().Count != 2 {
+		t.Fatalf("invalid_checkpoint drops = %d events, %d actions, want 3 and 2", got, p.droppedAccounting().Count)
 	}
 	stats, err := q.Stats()
 	if err != nil {
@@ -559,7 +827,7 @@ func TestProducer_AdvancesTailOnMixedNamespaceRejection(t *testing.T) {
 		t.Fatal("mixed namespace segment accepted")
 	}
 	key := recorderNamespaceKey(seg[1])
-	if got := p.previousSegmentTailFor(key); got != "" {
+	if got := p.previousSegmentTails[key]; got != "" {
 		t.Fatalf("tail advanced after mixed namespace rejection: %q", got)
 	}
 }

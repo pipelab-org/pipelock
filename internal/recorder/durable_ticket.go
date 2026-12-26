@@ -31,6 +31,9 @@ type DurableTicket struct {
 	prev     *DurableTicket
 	next     *DurableTicket // guarded by r.mu; FIFO order of unnotified tickets
 	notified bool           // guarded by r.mu
+	// Buffered appends following this ticket must not overtake it at a
+	// byte-limited observer. The next checkpoint bounds the pending span.
+	following []Entry // guarded by r.mu
 
 	// maintenanceDue is fixed at append. Only the append that reached a
 	// checkpoint or rotation threshold runs that maintenance and reports its
@@ -177,14 +180,14 @@ func (t *DurableTicket) complete() {
 		<-t.prev.finished
 		t.prev = nil
 	}
-	if err == nil {
-		if t.state == nil {
-			err = r.finishDurableWrite(t)
-		} else {
-			r.groupMu.Lock()
-			err = r.withGroupSessionLocked(t.session, func() error { return r.finishDurableWrite(t) })
-			r.groupMu.Unlock()
-		}
+	// Retire every ticket in order, even on a failed sync. Buffered
+	// appends behind it can still need an observer notification.
+	if t.state == nil {
+		err = r.finishDurableWrite(t, err)
+	} else {
+		r.groupMu.Lock()
+		err = r.withGroupSessionLocked(t.session, func() error { return r.finishDurableWrite(t, err) })
+		r.groupMu.Unlock()
 	}
 	if t.state != nil {
 		r.groupWrites.Done()
