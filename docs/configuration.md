@@ -1638,7 +1638,7 @@ response_scanning:
 **Behavior:**
 - Each event's canonical SSE text (`data:` plus `event:`, `id:`, and `retry:` metadata) is fed through the same DLP + injection patterns used for buffered response scanning.
 - A bounded rolling tail catches DLP and prompt-injection payloads split across sequential events.
-- In block mode, a clean event is held until about 4 KiB of later event text has followed it, Pipelock has waited 2 seconds for more upstream data, or the stream ends. A detection terminates the stream; the detected event, held events and later events are not forwarded. In warn mode, clean events are forwarded at once, findings are logged and forwarding continues. See [Block-mode holdback](guides/sse-streaming.md#block-mode-holdback).
+- In block mode, a clean event is held until about 4 KiB of later event text has followed it, Pipelock has waited 2 seconds for more upstream data, or the stream ends cleanly. A detection terminates the stream; the detected event, held events and later events are not forwarded. Held events are also dropped when the upstream connection breaks. In warn mode, clean events are forwarded at once, findings are logged and forwarding continues. See [Block-mode holdback](guides/sse-streaming.md#block-mode-holdback).
 - `response_scanning.exempt_domains` still pins prompt-injection findings to visibility-only for trusted hosts. DLP findings are not exempted.
 - Global `suppress` rules apply before SSE action selection.
 - Compressed SSE (`gzip`, `br`, `zstd`) is fail-closed-blocked on every transport. The streaming scanner is never given compressed bytes.

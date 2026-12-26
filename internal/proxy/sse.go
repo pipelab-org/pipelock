@@ -61,6 +61,9 @@ type SSEDispatchOptions struct {
 	A2A             *config.A2AScanning
 	GenericSSE      *config.GenericSSEScanning
 	Generic         mcp.GenericSSEScanOptions
+	// A2AHoldback holds A2A events because the stream's effective action, the
+	// strictest of the A2A, response and event-stream actions, is not warn.
+	A2AHoldback bool
 	// OnDelivery, when set, runs before and after client writes and flushes
 	// on whichever scanner runs (A2A, generic, or pass-through). Transports
 	// use it to record exposure under the task current at each check. It runs
@@ -200,7 +203,7 @@ func DispatchSSEScan(
 	}
 	var err error
 	if opts.IsA2A {
-		err = mcp.ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, mcp.A2AStreamOptions{Config: opts.A2A, Warning: opts.Generic})
+		err = mcp.ScanA2AStreamWithOptions(ctx, body, w, flusher, sc, mcp.A2AStreamOptions{Config: opts.A2A, Warning: opts.Generic, Holdback: opts.A2AHoldback})
 	} else {
 		err = mcp.ScanGenericSSEStreamWithOptions(ctx, body, w, flusher, sc, opts.GenericSSE, opts.Generic)
 	}

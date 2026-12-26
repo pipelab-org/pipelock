@@ -6,7 +6,10 @@ package mcp
 import (
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -294,6 +297,18 @@ func TestSSEHoldback_StreamEnd(t *testing.T) {
 				t.Fatalf("err=%v, want the read error and no held delivery", err)
 			}
 		})
+		for cause, body := range map[string]io.Reader{
+			"read error wrapping EOF": &sseErrReader{payload: []byte(first), err: fmt.Errorf("upstream reset: %w", io.EOF)},
+			"unfinished last event":   strings.NewReader(first + "data: final\n"),
+		} {
+			t.Run(name+"/"+cause, func(t *testing.T) {
+				var out syncBuffer
+				err := scan(t.Context(), body, &out, GenericSSEScanOptions{})
+				if !errors.Is(err, transport.ErrIncompleteResponse) || out.String() != "" {
+					t.Fatalf("err=%v out=%q, want an incomplete response and no held output", err, out.String())
+				}
+			})
+		}
 		for limit, second := range map[string]string{
 			"line":  "data: " + strings.Repeat("x", transport.MaxLineSize+1),
 			"event": strings.Repeat("data: "+strings.Repeat("x", transport.MaxLineSize/2)+"\n", 3),
@@ -313,6 +328,13 @@ func TestSSEHoldback_StreamEnd(t *testing.T) {
 			err := scan(ctx, body, &out, GenericSSEScanOptions{})
 			if !errors.Is(err, boom) || out.String() != "" {
 				t.Fatalf("err=%v out=%q, want nothing delivered after cancellation", err, out.String())
+			}
+		})
+		t.Run(name+"/canceled end with nothing held", func(t *testing.T) {
+			ctx, cancel := context.WithCancel(t.Context())
+			body := sseReaderFunc(func([]byte) (int, error) { cancel(); return 0, io.EOF })
+			if err := scan(ctx, body, io.Discard, GenericSSEScanOptions{}); !errors.Is(err, context.Canceled) {
+				t.Fatalf("err=%v, want a canceled stream not reported as complete", err)
 			}
 		})
 		t.Run(name+"/reader panic", func(t *testing.T) {
@@ -365,6 +387,37 @@ func TestSSEHoldback_WarnModeDeliversAtOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 			})
+		})
+	}
+}
+
+type sseFlusherFunc func()
+
+func (f sseFlusherFunc) Flush() { f() }
+
+// Holding the first event must not hold the response status with it.
+func TestSSEHoldback_HeldEventFlushesHeadersOnce(t *testing.T) {
+	sc := testA2AScanner(t)
+	t.Cleanup(sc.Close)
+	body := sseEvents(sseTextDelta("first"), sseTextDelta("second"))
+	for name, scan := range map[string]func(io.Reader, io.Writer, http.Flusher) error{
+		"generic": func(r io.Reader, w io.Writer, f http.Flusher) error {
+			return ScanGenericSSEStream(t.Context(), r, w, f, sc, enabledSSECfg())
+		},
+		"a2a": func(r io.Reader, w io.Writer, f http.Flusher) error {
+			return ScanA2AStream(t.Context(), r, w, f, sc, blockingA2ACfg())
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			var out strings.Builder
+			var flushed []int // bytes written at each flush
+			err := scan(strings.NewReader(body), &out, sseFlusherFunc(func() { flushed = append(flushed, out.Len()) }))
+			if err != nil || out.String() != body {
+				t.Fatalf("err=%v out=%q", err, out.String())
+			}
+			if want := []int{0, len(body) - len(sseEvents(sseTextDelta("second"))), len(body)}; !slices.Equal(flushed, want) {
+				t.Fatalf("flushed at %v bytes, want %v", flushed, want)
+			}
 		})
 	}
 }

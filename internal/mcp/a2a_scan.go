@@ -1537,6 +1537,9 @@ func ScanA2AStream(ctx context.Context, body io.Reader, w io.Writer, flusher htt
 type A2AStreamOptions struct {
 	Config  *config.A2AScanning
 	Warning GenericSSEScanOptions
+	// Holdback holds events even when Config's own action is warn, for a caller
+	// whose response policy is stricter than a2a_scanning.action.
+	Holdback bool
 }
 
 // ScanA2AStreamWithOptions records number-only warnings before forwarding.
@@ -1575,7 +1578,8 @@ func ScanA2AStreamWithOptions(ctx context.Context, body io.Reader, w io.Writer, 
 	fieldInjRolling := scanner.NewRollingResponseMap(2*(extract.FieldTailMaxPaths+4), scanner.DefaultRollingResponseMapMaxBytes)
 	eventCtx, nextEventDecodes, releaseEventDecodes := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseEventDecodes()
-	holdback := newSSEHoldback(ctx, reader, a2aDefaultAction(cfg) != config.ActionWarn)
+	holdback := newSSEHoldback(ctx, reader, opts.Holdback || a2aDefaultAction(cfg) != config.ActionWarn)
+	holdback.headers = flusher
 
 	for {
 		nextEventDecodes()

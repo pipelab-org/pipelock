@@ -76,14 +76,16 @@ until one of these happens:
 - About 4 KiB of later event text has followed it.
 - Pipelock has spent 2 seconds waiting for more data from the upstream since
   the event was held. Time spent scanning does not count.
-- The stream ends, or the upstream connection breaks. Pipelock then delivers
-  everything it still holds.
+- The stream ends cleanly. Pipelock then delivers everything it still holds.
 - The held events add up to more than 10 MB. The oldest are then delivered
   early.
 
 If a later event completes a match first, Pipelock terminates the stream and
 the held events are never delivered. The same happens when an event exceeds a
-size limit, because Pipelock could not scan the text past it.
+size limit, the request is canceled, the upstream connection breaks, or the
+stream ends inside an event that has no closing blank line. An upstream that
+ends its streams that way loses the end of its reply in block mode, and a short
+reply can be lost entirely.
 
 Block mode delivers text behind the upstream. The delay depends on how fast
 the provider sends event text and how long scanning and delivery take. If the
@@ -93,9 +95,11 @@ wait at each such step.
 To deliver every event at once, set `action: warn`. Findings from the
 configured patterns are then logged instead of stopping the stream. The same
 holdback applies to A2A streams on the forward and TLS-intercepted HTTP proxy
-when the effective response action is block (`a2a_scanning.action`, or a
-stricter HTTP response policy). The reverse proxy uses the generic SSE scanner
-and `response_scanning.sse_streaming.action`.
+unless `a2a_scanning.action`, `response_scanning.action` and
+`response_scanning.sse_streaming.action` are all `warn`. A response section that
+is disabled does not count. With the default actions, A2A streams are held. The
+reverse proxy uses the generic SSE scanner and
+`response_scanning.sse_streaming.action`.
 
 ## Transport coverage
 

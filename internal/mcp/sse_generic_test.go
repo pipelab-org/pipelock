@@ -890,21 +890,23 @@ func TestScanGenericSSEStream_EmptyStream(t *testing.T) {
 
 func TestScanGenericSSEStream_FinalEventWithoutBlankLine(t *testing.T) {
 	// The event-stream format discards an event the stream ends inside, so it
-	// must not be forwarded with a terminator the origin never sent. A
-	// complete event before it is still delivered, and the truncation is
-	// reported rather than presented as a clean end.
-	body := "data: first\n\ndata: final\n"
-
-	var out bytes.Buffer
-	err := ScanGenericSSEStream(context.Background(), strings.NewReader(body), &out, nil, testA2AScanner(t), enabledSSECfg())
-	if !errors.Is(err, transport.ErrIncompleteResponse) {
-		t.Fatalf("expected incomplete stream, got %v", err)
-	}
-	if !strings.Contains(out.String(), "first") {
-		t.Errorf("complete event not forwarded: %q", out.String())
-	}
-	if strings.Contains(out.String(), "final") {
-		t.Errorf("unfinished trailing event forwarded: %q", out.String())
+	// must not be forwarded with a terminator the origin never sent. The
+	// truncation is reported rather than presented as a clean end. Warn mode
+	// has delivered the complete event before it; block mode was holding it.
+	const first = "data: first\n\n"
+	for action, want := range map[string]string{config.ActionWarn: first, config.ActionBlock: ""} {
+		t.Run(action, func(t *testing.T) {
+			cfg := enabledSSECfg()
+			cfg.Action = action
+			var out bytes.Buffer
+			err := ScanGenericSSEStream(t.Context(), strings.NewReader(first+"data: final\n"), &out, nil, testA2AScanner(t), cfg)
+			if !errors.Is(err, transport.ErrIncompleteResponse) {
+				t.Fatalf("expected incomplete stream, got %v", err)
+			}
+			if out.String() != want {
+				t.Errorf("delivered %q, want %q", out.String(), want)
+			}
+		})
 	}
 }
 

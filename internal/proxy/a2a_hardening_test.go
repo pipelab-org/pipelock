@@ -212,6 +212,48 @@ func TestProxyA2AStreamFollowsEventStreamAction(t *testing.T) {
 	}
 }
 
+// The holdback follows the same effective action as the block record, so a
+// stricter response action must also keep the first part of a split value back.
+func TestProxyA2AStreamHoldbackFollowsStricterAction(t *testing.T) {
+	const first = "first part "
+	key := "AKIA" + "IOSFODNN7EXAMPLE"
+	stream := "data: " + `{"text":"` + first + key[:10] + `"}` + "\n\n" + "data: " + `{"text":"` + key[10:] + `"}` + "\n\n"
+	for _, transport := range []string{"forward", "intercept"} {
+		for _, tc := range []struct {
+			name                string
+			a2a, response, sse  string
+			responseOff, sseOff bool
+			held                bool
+		}{
+			{name: "defaults", a2a: config.ActionWarn, response: config.ActionWarn, sse: config.ActionBlock, held: true},
+			{name: "response action", a2a: config.ActionWarn, response: config.ActionBlock, sse: config.ActionWarn, held: true},
+			{name: "a2a action", a2a: config.ActionBlock, response: config.ActionWarn, sse: config.ActionWarn, held: true},
+			{name: "all warn", a2a: config.ActionWarn, response: config.ActionWarn, sse: config.ActionWarn},
+			{name: "stricter sections disabled", a2a: config.ActionWarn, response: config.ActionBlock, sse: config.ActionBlock, responseOff: true, sseOff: true},
+		} {
+			t.Run(transport+"/"+tc.name, func(t *testing.T) {
+				cfg := config.Defaults()
+				cfg.Internal = nil
+				cfg.RequestBodyScanning.Enabled = false
+				cfg.A2AScanning.Enabled = true
+				cfg.A2AScanning.Action = tc.a2a
+				cfg.ResponseScanning.Enabled = !tc.responseOff
+				cfg.ResponseScanning.Action = tc.response
+				cfg.ResponseScanning.SSEStreaming.Enabled = !tc.sseOff
+				cfg.ResponseScanning.SSEStreaming.Action = tc.sse
+				w, hits, _ := driveProxyA2AHardening(t, transport, `{"text":"hello"}`, stream, "text/event-stream", cfg)
+				got := w.Body.String()
+				if hits != 1 || strings.Contains(got, key[10:]) {
+					t.Fatalf("hits=%d body=%q, want the completing event stopped", hits, got)
+				}
+				if strings.Contains(got, first) == tc.held {
+					t.Fatalf("held=%v but body=%q", tc.held, got)
+				}
+			})
+		}
+	}
+}
+
 func TestProxyA2ADepthIndependentOfNodeBudget(t *testing.T) {
 	for _, transport := range []string{"forward", "intercept"} {
 		for _, direction := range []string{"request", "response", "stream"} {

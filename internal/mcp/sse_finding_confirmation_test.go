@@ -160,15 +160,19 @@ func TestSSEStopsOnDownstreamWriteFailure(t *testing.T) {
 			writer := sseWriteFailure{err: writeErr}
 			probe := &sseFindingFlushProbe{}
 			var err error
+			headerFlushes := 0
 			if transport == "A2A" {
 				err = ScanA2AStream(t.Context(), body, writer, probe, sc, enabledA2ACfg())
 			} else {
+				// Block mode flushes the headers when it holds the event,
+				// before the write that fails.
+				headerFlushes = 1
 				err = ScanGenericSSEStreamWithOptions(t.Context(), body, writer, probe, sc, enabledSSECfg(), GenericSSEScanOptions{})
 			}
 			if !errors.Is(err, writeErr) {
 				t.Fatalf("stream error = %v, want %v", err, writeErr)
 			}
-			if probe.legacy != 0 || probe.observed != 0 {
+			if probe.legacy != headerFlushes || probe.observed != 0 {
 				t.Fatalf("flushed after a failed write: legacy=%d observed=%d", probe.legacy, probe.observed)
 			}
 		})

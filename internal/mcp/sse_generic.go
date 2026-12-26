@@ -216,6 +216,7 @@ func ScanGenericSSEStreamWithOptions(
 	eventCtx, nextEventShared, releaseStream := scanner.WithStreamSharedDecodes(ctx)
 	defer releaseStream()
 	holdback := newSSEHoldback(ctx, reader, cfg.Action != config.ActionWarn)
+	holdback.headers = flusher
 	for {
 		nextEventShared()
 		warnedFinding = nil
@@ -713,16 +714,17 @@ func ScanGenericSSEStreamWithOptions(
 // read error, reader limit, or canceled stream drops them because the stream
 // contents were not fully scanned.
 func endSSEStream(ctx context.Context, holdback *sseHoldback, readErr error, label string) error {
-	eof := errors.Is(readErr, io.EOF)
+	// The reader marks a broken stream, whose cause can itself wrap io.EOF. The
+	// read error is returned alone: a cancellation joined to it would make the
+	// caller record a failed scan as an ordinary stop.
+	if !errors.Is(readErr, io.EOF) || errors.Is(readErr, transport.ErrIncompleteResponse) {
+		return fmt.Errorf("%s: %w", label, readErr)
+	}
 	// EOF can race with cancellation while the read is in flight.
-	deliverErr := ctx.Err()
-	if deliverErr == nil && eof {
-		deliverErr = holdback.releaseAll()
+	if err := ctx.Err(); err != nil {
+		return err
 	}
-	if eof {
-		return deliverErr
-	}
-	return fmt.Errorf("%s: %w", label, errors.Join(readErr, deliverErr))
+	return holdback.releaseAll()
 }
 
 func (o GenericSSEScanOptions) deliverWarnedEvent(finding error, deliver func() (bool, error)) error {

@@ -2853,6 +2853,7 @@ func newInterceptHandler(
 				if ic.Config.ResponseScanning.SSEStreaming.Enabled {
 					sseAction = config.StricterAction(ic.Config.ResponseScanning.SSEStreaming.Action, sseAction)
 				}
+				sseOpts.A2AHoldback = sseAction != config.ActionWarn
 			}
 
 			if IsSSECompressed(resp.Header) {

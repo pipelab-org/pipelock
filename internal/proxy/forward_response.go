@@ -165,6 +165,7 @@ func (d *forwardResponseDelivery) deliverSSE() {
 		if cfg.ResponseScanning.SSEStreaming.Enabled {
 			sseAction = config.StricterAction(cfg.ResponseScanning.SSEStreaming.Action, sseAction)
 		}
+		sseOpts.A2AHoldback = sseAction != config.ActionWarn
 	}
 
 	// Fail-closed: compressed SSE streams cannot be scanned.

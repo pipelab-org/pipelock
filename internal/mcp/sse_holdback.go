@@ -6,6 +6,7 @@ package mcp
 import (
 	"context"
 	"fmt"
+	"net/http"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
@@ -39,7 +40,7 @@ type heldSSEEvent struct {
 // completes a match, the parts that came before it have not reached the client.
 // An event is delivered once rollingTailSize bytes of later text follow it,
 // once the stream has waited sseHoldbackWait for the upstream since the event
-// was held, or when the stream ends. Any other exit drops what is held.
+// was held, or when the stream ends cleanly. Any other exit drops what is held.
 //
 // Only time spent waiting for the upstream counts. A slow scan must not
 // release the first part of a value whose second part has already arrived.
@@ -51,10 +52,13 @@ type sseHoldback struct {
 	ctx    context.Context
 	reader *transport.SSEReader
 	block  bool
-	held   []heldSSEEvent
-	text   int
-	bytes  int
-	waited time.Duration
+	// headers, when set, is flushed once when the first event is held, so the
+	// client gets the response status without waiting for the event.
+	headers http.Flusher
+	held    []heldSSEEvent
+	text    int
+	bytes   int
+	waited  time.Duration
 }
 
 type sseRead struct {
@@ -124,6 +128,10 @@ func (h *sseHoldback) add(text, size int, id string, deliver func() error) error
 		h.bytes += len(id)
 	}
 	h.held = append(h.held, heldSSEEvent{deliver: deliver, end: h.text, size: size, id: id, queued: h.waited})
+	if h.headers != nil {
+		h.headers.Flush()
+		h.headers = nil
+	}
 	return h.release(func(ev heldSSEEvent) bool {
 		return h.text-ev.end >= rollingTailSize || h.bytes > maxHeldSSEBytes
 	})
