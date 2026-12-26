@@ -72,6 +72,13 @@ func TestInformationalDeduplicationDominance(t *testing.T) {
 	if !gate.done() {
 		t.Fatal("enforcing match did not close its gate")
 	}
+
+	nonSecret := TextDLPMatch{PatternName: "card fixture", informational: true, nonSecretEvidence: true}
+	warnMode := TextDLPMatch{PatternName: nonSecret.PatternName, Warn: true, informational: true}
+	merged := deduplicateMatches([]TextDLPMatch{nonSecret, warnMode})
+	if len(merged) != 2 || OnlyNonSecretEvidence(merged) {
+		t.Fatalf("warn-mode evidence merged into non-secret evidence: %+v", merged)
+	}
 }
 
 func TestCardFragmentTextBoundaries(t *testing.T) {

@@ -329,6 +329,7 @@ type TextDLPMatch struct {
 	genericCard           bool
 	cardPrefixRetry       bool
 	numberOnlyCardRun     bool
+	nonSecretEvidence     bool
 	inspectionCompression compressionIssue
 	informational         bool
 	CardConfidence        string `json:"card_confidence,omitempty"`
@@ -385,6 +386,10 @@ func (m TextDLPMatch) IsNumberOnlyCardRun() bool { return m.numberOnlyCardRun }
 // two or more JSON numbers belong to this class. Other detectors keep their policy.
 func (m TextDLPMatch) IsInformational() bool { return m.informational || m.Warn }
 
+// IsNonSecretEvidence reports whether the detector identified this match as a
+// published example or identifier, or as a reconstructed number-only card run.
+func (m TextDLPMatch) IsNonSecretEvidence() bool { return m.nonSecretEvidence }
+
 // OnlyNonSecretEvidence reports a nonempty set of matches that the detector
 // itself classed as not a secret: a card number put together from separate
 // numbers, or an identifier its issuer publishes. It is narrower than
@@ -392,7 +397,7 @@ func (m TextDLPMatch) IsInformational() bool { return m.informational || m.Warn 
 // for, and a partial inspection left content unread.
 func OnlyNonSecretEvidence(matches []TextDLPMatch) bool {
 	for _, m := range matches {
-		if !m.informational || m.PatternName == PartialEncodedContentPattern || m.IsInspectionLimit() {
+		if !m.nonSecretEvidence || !m.informational || m.PatternName == PartialEncodedContentPattern || m.IsInspectionLimit() {
 			return false
 		}
 	}
@@ -846,6 +851,7 @@ func (s *Scanner) classifyCardRun(match *TextDLPMatch, run jsonnumber.CardRun) {
 	informational := !run.EnforcesShippedRule()
 	match.informational = informational
 	match.Warn = match.Warn || informational
+	match.nonSecretEvidence = informational && run.NumberOnly
 }
 
 // UninspectableJSONNumberPattern identifies a valid JSON document that exceeds
@@ -1989,6 +1995,7 @@ func (s *Scanner) matchDLPPatternsLoweredWithDecodes(text, encoding, proseSource
 				BundleVersion:                       p.bundleVersion,
 				Warn:                                p.warn,
 				informational:                       p.publicIdentifier && decodes.receivedText(),
+				nonSecretEvidence:                   p.publicIdentifier && decodes.receivedText(),
 				credentialAudienceHosts:             p.credentialAudienceHosts,
 				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
@@ -2072,6 +2079,7 @@ func (s *Scanner) matchDLPPatternsInWhitespaceView(text, proseSource string, off
 				BundleVersion:                       p.bundleVersion,
 				Warn:                                p.warn,
 				informational:                       p.publicIdentifier && decodes.receivedText(),
+				nonSecretEvidence:                   p.publicIdentifier && decodes.receivedText(),
 				credentialAudienceHosts:             p.credentialAudienceHosts,
 				credentialAudienceAuthorizationOnly: p.credentialAudienceAuthorizationOnly,
 				credentialAudienceCarrierMask:       p.credentialAudienceCarrierMask,
@@ -2562,13 +2570,14 @@ func deduplicateMatches(matches []TextDLPMatch) []TextDLPMatch {
 		name          string
 		encoded       string
 		partialNotice bool
+		nonSecret     bool
 	}
 	index := make(map[key]int, len(matches))
 	result := make([]TextDLPMatch, 0, len(matches))
 	for _, m := range matches {
 		// Inspection notices carry independent evidence even when a configured
 		// enforcing pattern happens to use the reserved notice name.
-		k := key{name: m.PatternName, encoded: m.Encoded, partialNotice: m.informational && m.PatternName == PartialEncodedContentPattern}
+		k := key{name: m.PatternName, encoded: m.Encoded, partialNotice: m.informational && m.PatternName == PartialEncodedContentPattern, nonSecret: m.nonSecretEvidence}
 		if i, ok := index[k]; ok {
 			if result[i].IsInformational() && !m.IsInformational() {
 				result[i] = m

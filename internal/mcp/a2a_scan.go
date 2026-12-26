@@ -738,12 +738,13 @@ func appendUniqueA2ADLPFindings(existing, incoming []scanner.TextDLPMatch) []sca
 		name          string
 		encoded       string
 		informational bool
+		nonSecret     bool
 	}
 
 	seen := make(map[matchKey]struct{}, len(existing)+len(incoming))
 	result := make([]scanner.TextDLPMatch, 0, len(existing)+len(incoming))
 	for _, match := range append(existing, incoming...) {
-		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational()}
+		key := matchKey{name: match.PatternName, encoded: match.Encoded, informational: match.IsInformational(), nonSecret: match.IsNonSecretEvidence()}
 		if _, ok := seen[key]; ok {
 			continue
 		}

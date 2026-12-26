@@ -924,6 +924,7 @@ func keepNewSSEDLPFindings(result scanner.TextDLPResult, current, prior []scanne
 	type rule struct {
 		name, bundle, version string
 		informational         bool
+		nonSecret             bool
 	}
 	type key struct {
 		rule  rule
@@ -934,7 +935,7 @@ func keepNewSSEDLPFindings(result scanner.TextDLPResult, current, prior []scanne
 		start int
 	}
 	ruleOf := func(m scanner.TextDLPMatch) rule {
-		return rule{m.PatternName, m.Bundle, m.BundleVersion, m.IsInformational()}
+		return rule{m.PatternName, m.Bundle, m.BundleVersion, m.IsInformational(), m.IsNonSecretEvidence()}
 	}
 	identity := func(m scanner.TextDLPMatch) (key, bool) {
 		value, ok := m.ValueIdentity()
