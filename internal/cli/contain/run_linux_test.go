@@ -128,6 +128,7 @@ func TestLaunchContainedAgent_RejectsBadAgentUserRecord(t *testing.T) {
 }
 
 func TestLaunchContainedAgent_RunsVerifiedCommandAsAgent(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 
 	env := &probeEnv{
@@ -170,6 +171,7 @@ func TestLaunchContainedAgent_RunsVerifiedCommandAsAgent(t *testing.T) {
 }
 
 func TestLaunchContainedAgent_MapsContainedExitStatus(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 
 	exitErr := exec.CommandContext(context.Background(), "sh", "-c", "exit 7").Run()
@@ -207,6 +209,7 @@ func TestLaunchContainedAgent_MapsContainedExitStatus(t *testing.T) {
 }
 
 func TestLaunchContainedAgent_MapsSignaledContainedExit(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 
 	exitErr := exec.CommandContext(context.Background(), "sh", "-c", "kill -TERM $$").Run()
@@ -245,6 +248,7 @@ func TestLaunchContainedAgent_MapsSignaledContainedExit(t *testing.T) {
 }
 
 func TestLaunchContainedAgent_MapsSystemdMainSignal(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 	env := &probeEnv{
 		agentUserName: current.Username,
@@ -273,6 +277,7 @@ func TestLaunchContainedAgent_MapsSystemdMainSignal(t *testing.T) {
 }
 
 func TestLaunchContainedAgent_FailsWhenSystemdStatusCannotBeRead(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 	env := &probeEnv{
 		agentUserName: current.Username,
@@ -303,6 +308,7 @@ func TestLaunchContainedAgent_FailsWhenSystemdStatusCannotBeRead(t *testing.T) {
 }
 
 func TestLaunchContainedAgent_DoesNotTrustAgentStderrAsSystemdStatus(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 	env := &probeEnv{
 		agentUserName: current.Username,
@@ -326,6 +332,7 @@ func TestLaunchContainedAgent_DoesNotTrustAgentStderrAsSystemdStatus(t *testing.
 }
 
 func TestLaunchContainedAgent_WrapsStartupFailure(t *testing.T) {
+	stubStoppedContainedService(t)
 	current := testContainedAgentUser()
 
 	env := &probeEnv{
@@ -436,6 +443,23 @@ func testContainedAgentUser() *user.User {
 	}
 }
 
+func stubStoppedContainedService(t *testing.T) {
+	t.Helper()
+	old := containedAgentSystemctl
+	t.Cleanup(func() { containedAgentSystemctl = old })
+	containedAgentSystemctl = func(_ context.Context, args ...string) (string, error) {
+		switch args[0] {
+		case "show":
+			return "ActiveState=inactive\nJob=", nil
+		case "reset-failed":
+			return "", nil
+		default:
+			t.Fatalf("unexpected systemctl query: %v", args)
+			return "", nil
+		}
+	}
+}
+
 func TestLaunchContainedAgentLifecycleDoesNotUseLegacyExit255Probe(t *testing.T) {
 	env := containRunLinuxGuardEnv("966", "966", defaultLaunchScript)
 	lifecycle, _ := lifecycleFixture()
@@ -495,6 +519,7 @@ func TestLaunchContainedAgentPreservesLifecycleExitCauses(t *testing.T) {
 			runErr := errors.Join(causes...)
 			for _, mode := range []string{"lifecycle", "legacy"} {
 				t.Run(mode, func(t *testing.T) {
+					stubStoppedContainedService(t)
 					env := containRunLinuxGuardEnv("966", "966", defaultLaunchScript)
 					if mode == "lifecycle" {
 						env.lifecycle, _ = lifecycleFixture()

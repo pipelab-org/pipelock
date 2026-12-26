@@ -421,7 +421,7 @@ func dialWSConn(proxyAddr, backendAddr string) (net.Conn, error) {
 }
 
 func dialWSConnToTarget(proxyAddr, targetURL string) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
 	defer cancel()
 
 	wsURL := fmt.Sprintf("ws://%s/ws?url=%s", proxyAddr, url.QueryEscape(targetURL))
@@ -434,7 +434,7 @@ func dialWSConnToTarget(proxyAddr, targetURL string) (net.Conn, error) {
 }
 
 func dialWSConnWithHeader(proxyAddr, backendAddr string, header http.Header) (net.Conn, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), testwait.Deadline(5*time.Second))
 	defer cancel()
 
 	wsURL := fmt.Sprintf("ws://%s/ws?url=ws://%s", proxyAddr, backendAddr)
@@ -484,7 +484,7 @@ func requestWSHandshake(t *testing.T, proxyAddr, backendAddr string, headers htt
 		t.Fatalf("dial proxy: %v", err)
 	}
 	t.Cleanup(func() { _ = conn.Close() })
-	if err := conn.SetDeadline(time.Now().Add(5 * time.Second)); err != nil {
+	if err := conn.SetDeadline(time.Now().Add(testwait.Deadline(5 * time.Second))); err != nil {
 		t.Fatalf("set handshake deadline: %v", err)
 	}
 	_, _ = fmt.Fprintf(conn, "GET /ws?url=ws://%s HTTP/1.1\r\nHost: %s\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n", backendAddr, proxyAddr)
