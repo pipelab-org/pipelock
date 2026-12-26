@@ -63,6 +63,27 @@ func TestRequestLimitLoad(t *testing.T) {
 	}
 }
 
+// The shipped numbers are a product decision. Changing one here means changing
+// it for new installs, so this test must be edited on purpose.
+func TestShippedRequestLimits(t *testing.T) {
+	want := map[string]config.RequestLimit{
+		"audit": 60, "balanced": 60, "strict": 30, "hostile-model": 15,
+		"claude-code": 120, "cursor": 120, "generic-agent": 120,
+	}
+	if got := config.Defaults().FetchProxy.Monitoring.MaxReqPerMinute; got != 60 {
+		t.Errorf("default limit = %v, want 60", got)
+	}
+	for name, limit := range want {
+		cfg, err := config.Load(filepath.Join("..", "..", "configs", name+".yaml"))
+		if err != nil {
+			t.Fatalf("%s: %v", name, err)
+		}
+		if got := cfg.FetchProxy.Monitoring.MaxReqPerMinute; got != limit {
+			t.Errorf("%s limit = %v, want %v", name, got, limit)
+		}
+	}
+}
+
 func TestRequestLimitStrictNeedsANumber(t *testing.T) {
 	const strict = "mode: strict\napi_allowlist: [\"api.vendor.example\"]\n"
 	if _, err := loadRequestLimit(t, strict+requestLimitYAML("    max_requests_per_minute: unlimited\n")); err == nil || !strings.Contains(err.Error(), "strict mode needs a request limit") {
