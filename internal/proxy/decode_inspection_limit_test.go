@@ -5,6 +5,7 @@ package proxy
 
 import (
 	"bytes"
+	"encoding/base64"
 	"fmt"
 	"io"
 	"mime/multipart"
@@ -179,6 +180,18 @@ func TestDecodeInspectionLimitWebSocketDirection(t *testing.T) {
 			}
 			if r.scanClientText(t.Context(), audit.NewNop(), []byte("Tom &amp;amp; Jerry")) {
 				t.Fatal("outbound WebSocket control refused")
+			}
+			// A client message goes through the body scan, where only the outgoing
+			// decode limit refuses text that is encoded too deeply to read.
+			nested := "ordinary neutral text"
+			for range 6 {
+				nested = base64.StdEncoding.EncodeToString([]byte(nested))
+			}
+			for message, want := range map[string]bool{nested: true, "ordinary neutral text": false} {
+				buf, result := r.scanClientMessageBodyWithSurface(t.Context(), []byte(message), "websocket_frame")
+				if denied := r.handleClientMessageBodyResult(audit.NewNop(), buf, result); denied != want {
+					t.Fatalf("client message refused = %v, want %v: %+v", denied, want, result)
+				}
 			}
 			// Server-to-client text keeps its delivery contract.
 			received, blocked := r.enforceUpstreamTextPayload(t.Context(), audit.NewNop(), []byte(deepEntityChain()), false)
