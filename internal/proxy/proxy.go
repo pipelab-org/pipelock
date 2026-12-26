@@ -233,10 +233,28 @@ type blockedRequestError struct {
 	hint   string
 	// receiptPattern retains the decisive pattern when reason includes diagnostics.
 	receiptPattern string
+	// auditClass qualifies the audit record only; the layer, the response
+	// and the receipt do not change with it.
+	auditClass string
 	// code and receiptID are set when a reverse request is refused between its
 	// admitted receipt and the upstream send.
 	code      blockreason.Reason
 	receiptID string
+}
+
+// logAudit writes the block record with the class the refusal carries.
+func (e *blockedRequestError) logAudit(logger *audit.Logger, ctx audit.LogContext) {
+	logger.LogBlockedDetail(ctx, e.layer, e.detail, redirectBlockDetail(e.auditClass, e.detail))
+}
+
+// redirectBlockDetail replaces the layer's tuning hint when the check did not
+// finish: suppressing a pattern cannot complete a scan that stopped.
+func redirectBlockDetail(class, reason string) audit.BlockDetail {
+	detail := audit.BlockDetail{Class: class}
+	if class == audit.BlockClassInfrastructureError {
+		detail.RemediationHint = scanner.OperatorHintForResult(scanner.ScannerContext, reason)
+	}
+	return detail
 }
 
 func (e *blockedRequestError) decisivePattern() string {
@@ -1281,9 +1299,16 @@ func New(cfg *config.Config, logger *audit.Logger, sc *scanner.Scanner, m *metri
 					evidence.matches(httpRedirectHeaders, headerResult.DLPMatches, blocked, egressevidence.ByteFormOriginal)
 					if blocked {
 						redirectReason := headerResult.withAudienceExplanation("redirect headers are not allowed at destination")
-						logger.LogBlocked(redirectAuditCtx, "header_dlp", redirectReason)
 						blockedErr := newRedirectBlockedRequest("header_dlp", redirectReason)
 						blockedErr.receiptPattern = "redirect blocked: redirect headers are not allowed at destination"
+						// A scan that stopped with no finding refuses the hop
+						// but is not evidence of a credential in the headers.
+						if headerResult.ScanError != "" && !bodyResultHasFinding(*headerResult) {
+							blockedErr.auditClass = audit.BlockClassInfrastructureError
+							redirectReason = "request header scan did not finish: " + headerResult.ScanError
+							blockedErr.detail = "redirect blocked: " + redirectReason
+						}
+						logger.LogBlockedDetail(redirectAuditCtx, "header_dlp", redirectReason, redirectBlockDetail(blockedErr.auditClass, redirectReason))
 						return blockedErr
 					}
 				}
@@ -7040,7 +7065,7 @@ func (p *Proxy) handleFetch(w http.ResponseWriter, r *http.Request) {
 		}
 		// Detect fail-closed blocks from CheckRedirect and report them as blocked.
 		if blockedErr, ok := blockedRequestErrorFrom(err); ok {
-			log.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
+			blockedErr.logAudit(log, actx)
 			p.metrics.RecordBlocked(parsed.Hostname(), blockedErr.layer, time.Since(start), agentLabel)
 			redirectTaint := fetchTaint
 			if blockedErr.taint != nil {

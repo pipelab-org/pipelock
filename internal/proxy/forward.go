@@ -3065,7 +3065,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if blockedErr, ok := blockedRequestErrorFrom(err); ok {
-			p.logger.LogBlocked(actx, blockedErr.layer, blockedErr.detail)
+			blockedErr.logAudit(p.logger, actx)
 			// A redirect-time taint denial supersedes the admission decision.
 			// Preserve whether the matrix blocked outright or requested HITL;
 			// the receipt verdict already records the terminal block outcome.

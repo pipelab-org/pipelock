@@ -79,7 +79,7 @@ func agentThreatDetectionAttrs(event Event, binaryVersion string) []*commonpb.Ke
 	if (event.Type == eventTypeBlocked || event.Type == eventTypeWSBlocked) &&
 		event.Fields["block_class"] == "infrastructure_error" {
 		switch event.Fields[fieldScanner] {
-		case "context", "body_dlp", "dlp":
+		case "context", "body_dlp", "dlp", "header_dlp":
 			return nil
 		}
 	}

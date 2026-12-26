@@ -83,6 +83,8 @@ MCP `blocked` events with a non-threat `block_class` keep their native OTLP log 
 
 When an HTTP request body, header, reverse proxy path, or WebSocket message scan stops partway, check the native `blocked` or `ws_blocked` record. For `scanner=context`, a refusal with no finding in the result passed to audit carries `block_class=infrastructure_error` and omits threat detection attributes. If the result retains a finding, the record keeps those attributes. Neither case carries a MITRE technique.
 
+A followed redirect re-scans the request headers. If that scan stops without a finding and refuses the hop, the record keeps `scanner=header_dlp` and carries `block_class=infrastructure_error`, with no MITRE technique or threat detection attributes.
+
 Body inspection can also stop at an encoded content or JSON number limit. When the only evidence is the limit, the block carries `block_class=infrastructure_error` even if its scanner is `body_dlp` or `dlp`. It has no MITRE technique or threat detection attributes. A companion `body_dlp` event keeps the inspection details without assigning `T1048`. A DLP pattern match alongside the limit keeps its technique on the companion event.
 
 An HTTP URL scan refused as `scanner=context` carries no MITRE technique either. It has no `block_class`, so it keeps threat detection attributes.

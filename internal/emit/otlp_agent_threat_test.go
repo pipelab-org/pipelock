@@ -124,7 +124,7 @@ func TestAgentThreatDetectionAttrsOmitsOperationalBlocks(t *testing.T) {
 
 func TestAgentThreatDetectionAttrsIncompleteInspection(t *testing.T) {
 	for _, kind := range []string{eventTypeBlocked, eventTypeWSBlocked} {
-		for _, label := range []string{"context", "body_dlp", "dlp"} {
+		for _, label := range []string{"context", "body_dlp", "dlp", "header_dlp"} {
 			fields := map[string]any{fieldScanner: label, "block_class": "infrastructure_error"}
 			event := Event{Type: kind, Fields: fields}
 			if got := agentThreatDetectionAttrs(event, testBinaryVersion); len(got) != 0 {
