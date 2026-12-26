@@ -483,6 +483,7 @@ func buildVerifyLines(cert Certificate, result VerifyResult, mismatches []string
 	// Agent.
 	if b.Agent != "" {
 		lines = append(lines, fmt.Sprintf("Agent: %s", safeVerifyLineValue(b.Agent)))
+		lines = append(lines, "Coverage groups sessions by recorded label. The certificate does not establish caller authentication or how policy was selected.")
 	} else {
 		lines = append(lines, "Agent: not reported")
 	}

@@ -17,6 +17,28 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 )
 
+func TestMCPNamedLaunchAudit(t *testing.T) {
+	oldFactory := edition.NewEditionFunc
+	edition.NewEditionFunc = enterprise.NewEdition
+	t.Cleanup(func() { edition.NewEditionFunc = oldFactory })
+	token, pub := realValidAgentsLicense(t)
+	path := writeMCPEmitConfig(t, fmt.Sprintf(`license_require_intermediate: false
+license_key: %q
+license_public_key: %q
+agents:
+  fixture:
+    mode: balanced
+`, token, pub))
+	args := mcpEmitProxyArgs(path)
+	args = append([]string{"proxy", "--agent", "fixture"}, args[1:]...)
+	input := `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"get_status","arguments":{"key":"` + "AKIA" + `Z7VRSQ5TJN2XMPLQ"}}}` + "\n"
+	stdout, logs, err := runMCPProxyCommandWithInput(t, args, input)
+	if err != nil || !strings.Contains(stdout, `"error"`) {
+		t.Fatalf("expected a refused message under the named launch profile: %v", err)
+	}
+	requireMCPAuditAttribution(t, logs, "launch", "named_profile", "unreported")
+}
+
 func TestMCPChildProxyHonorsDisabledSandboxProfile(t *testing.T) {
 	oldFactory := edition.NewEditionFunc
 	edition.NewEditionFunc = enterprise.NewEdition

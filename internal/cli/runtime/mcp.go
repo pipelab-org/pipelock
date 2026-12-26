@@ -1107,6 +1107,12 @@ Key-free evidence capture:
 					_, _ = fmt.Fprintf(cmd.ErrOrStderr(), "WARNING: agent profile %q exists but license has expired; using default profile\n", agentName)
 				} else {
 					bootSC.Close()
+					switch disabledProfileReason(cfg, agentName, known) {
+					case profileLicenseUnavailable:
+						return fmt.Errorf("agent profile %q is configured but disabled by the license check: %s", agentName, config.LicenseDisabledProfileRefusal)
+					case profileBuildUnsupported:
+						return fmt.Errorf("agent profile %q is configured but this build does not support agent profiles", agentName)
+					}
 					return fmt.Errorf("unknown agent profile %q", agentName)
 				}
 			}
@@ -1219,7 +1225,6 @@ Key-free evidence capture:
 				return fmt.Errorf("create MCP audit logger: %w", err)
 			}
 			defer auditLogger.Close()
-			wirePromptInjectionAudit(sc, auditLogger)
 			announcePromptInjectionPolicy(cfg, auditLogger, cmd.ErrOrStderr())
 			upstreamDialContext := verifiedDialContext(
 				mcp.NewMetadataSafeDialContext(func() *scanner.Scanner { return sc }),
@@ -1319,6 +1324,12 @@ Key-free evidence capture:
 				return emitErr
 			}
 			defer func() { _ = mcpEmitter.Close() }()
+			// Derive the protocol logger after installing the audit sinks.
+			// The HTTP bridge uses the root logger and verifies its own
+			// credential independently of the MCP launch.
+			launch := edition.LaunchAttribution(agentName, resolved)
+			protocolLogger := auditLogger.WithAttribution(launch)
+			wirePromptInjectionAudit(sc, protocolLogger)
 
 			// Build CEE deps when cross-request detection is enabled.
 			var cee *mcp.CEEDeps
@@ -1710,7 +1721,7 @@ Key-free evidence capture:
 				}
 			}()
 			sc.SetDLPWarnHook(func(ctx context.Context, patternName, severity string) {
-				emitDLPWarn(auditLogger, nil, receiptEmitter, ctx, patternName, severity)
+				emitDLPWarn(protocolLogger, nil, receiptEmitter, ctx, patternName, severity)
 			})
 
 			// Envelope emitter: create when mediation_envelope.enabled=true.
@@ -1856,7 +1867,7 @@ Key-free evidence capture:
 						},
 						UpstreamHeaders: extraHeaders,
 						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-						AuditLogger: auditLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
+						AuditLogger: protocolLogger, CorrelationHeader: cfg.Emit.CorrelationHeader,
 						InputCfg: inputCfg, RequestBodyCfg: &cfg.RequestBodyScanning,
 						ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
@@ -1925,7 +1936,7 @@ Key-free evidence capture:
 					wsOpts := mcp.MCPProxyOpts{
 						TaskOperatorAPI: taskOperatorAPI,
 						Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-						AuditLogger: auditLogger,
+						AuditLogger: protocolLogger,
 						InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 						KillSwitch: ks, ChainMatcher: chainMatcher,
 						CEE: cee, Store: store, Baseline: baselineChecker,
@@ -1984,7 +1995,7 @@ Key-free evidence capture:
 				httpOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
 					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-					AuditLogger: auditLogger,
+					AuditLogger: protocolLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
 					CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2149,7 +2160,7 @@ Key-free evidence capture:
 				proxyOpts := mcp.MCPProxyOpts{
 					TaskOperatorAPI: taskOperatorAPI,
 					Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-					AuditLogger: auditLogger,
+					AuditLogger: protocolLogger,
 					InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 					KillSwitch: ks, ChainMatcher: chainMatcher,
 					CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2346,7 +2357,7 @@ Key-free evidence capture:
 			proxyOpts := mcp.MCPProxyOpts{
 				TaskOperatorAPI: taskOperatorAPI,
 				Scanner:         sc, AuditMode: !cfg.EnforceEnabled(),
-				AuditLogger: auditLogger,
+				AuditLogger: protocolLogger,
 				InputCfg:    inputCfg, ToolCfg: toolCfg, PolicyCfg: policyCfg,
 				KillSwitch: ks, ChainMatcher: chainMatcher,
 				CEE: cee, Store: store, Baseline: baselineChecker,
@@ -2392,6 +2403,7 @@ Key-free evidence capture:
 					return err
 				}
 				defer releaseRecorder()
+				method, _, _ := launch.Fields()
 				bridge, bridgeErr := startMCPSandboxBridge(mcpSandboxBridgeStartOptions{
 					Rec:              proxyOpts.Rec,
 					Context:          ctx,
@@ -2406,7 +2418,7 @@ Key-free evidence capture:
 					V2ReceiptEmitter: v2ReceiptEmitter,
 					ReceiptGroup:     receiptGroup,
 					EnvelopeEmitter:  envEmitter,
-					ChildIdentity:    &edition.AgentIdentity{Name: captureProfile, Profile: captureProfile, Auth: envelope.ActorAuthBound},
+					ChildIdentity:    &edition.AgentIdentity{Name: captureProfile, Profile: captureProfile, Auth: envelope.ActorAuthBound, SelectionMethod: method},
 					ChildAgent:       resolved,
 					OperatorListener: operatorLn,
 				})

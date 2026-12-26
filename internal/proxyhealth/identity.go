@@ -24,6 +24,9 @@ type Identity struct {
 	RuntimeSource             string             `json:"runtime_source"`
 	Available                 bool               `json:"available"`
 	ActorAuth                 envelope.ActorAuth `json:"actor_auth"`
+	SelectionMethod           string             `json:"selection_method,omitempty"`
+	PolicyBinding             string             `json:"policy_binding,omitempty"`
+	CallerAuthentication      string             `json:"caller_authentication,omitempty"`
 	TrustedForIdentity        bool               `json:"trusted_for_identity"`
 	DefaultIdentityConfigured bool               `json:"default_identity_configured"`
 	BindDefaultAgentIdentity  bool               `json:"bind_default_agent_identity"`
@@ -117,5 +120,44 @@ func GetIdentity(ctx context.Context, client *http.Client, listenerURL, agent st
 	if result.TrustedForIdentity != trusted || result.IssuerIDEvidenceEligible != eligible {
 		return nil, errors.New("identity diagnostic trust state inconsistent")
 	}
+	if !result.readAttribution(values) {
+		return nil, errors.New("identity diagnostic attribution incomplete or inconsistent")
+	}
 	return result, nil
+}
+
+// readAttribution accepts a legacy response without any of the three fields.
+// New responses must describe one possible resolution of this HTTP probe.
+// Launch and child-credential checks take place on separate transports.
+func (i *Identity) readAttribution(values map[string]json.RawMessage) bool {
+	method, policy, caller := values["selection_method"], values["policy_binding"], values["caller_authentication"]
+	if method == nil && policy == nil && caller == nil {
+		i.SelectionMethod, i.PolicyBinding, i.CallerAuthentication = edition.Unreported, edition.Unreported, edition.Unreported
+		return true
+	}
+	if json.Unmarshal(method, &i.SelectionMethod) != nil || json.Unmarshal(policy, &i.PolicyBinding) != nil || json.Unmarshal(caller, &i.CallerAuthentication) != nil {
+		return false
+	}
+	if i.SelectionMethod == edition.Unreported {
+		return i.PolicyBinding == edition.Unreported && i.CallerAuthentication == edition.Unreported
+	}
+	fallback := i.PolicyBinding == edition.PolicyFallback
+	if i.CallerAuthentication != edition.CallerUnverified || (!fallback && i.PolicyBinding != edition.PolicyNamedProfile) {
+		return false
+	}
+	// An expired or revoked operator binding keeps its method while losing
+	// its trusted grade and falling back to the default policy.
+	downgraded := fallback && i.ActorAuth == envelope.ActorAuthUnknown
+	switch i.SelectionMethod {
+	case edition.SelectionListener, edition.SelectionSourceIP:
+		return i.ActorAuth == envelope.ActorAuthBound || downgraded
+	case edition.SelectionConfigDefault:
+		return i.ActorAuth == envelope.ActorAuthConfigDefault || downgraded
+	case edition.SelectionHeader, edition.SelectionQuery:
+		return fallback && (i.ActorAuth == envelope.ActorAuthMatched || i.ActorAuth == envelope.ActorAuthSelfDeclared)
+	case edition.SelectionFallback:
+		return fallback && i.ActorAuth == envelope.ActorAuthSelfDeclared
+	default:
+		return false
+	}
 }

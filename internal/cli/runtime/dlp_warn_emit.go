@@ -10,9 +10,20 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
+	"github.com/luckyPipewrench/pipelock/internal/proxy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
+
+// scanWarningContext keeps the request's routing evidence even when the
+// scanner lacks the metadata to build a complete transport log entry.
+func scanWarningContext(ctx context.Context, wc scanner.DLPWarnContext) (audit.LogContext, error) {
+	lctx, err := dlpWarnLogContext(wc)
+	if err != nil {
+		lctx = dlpWarnFallbackLogContext(wc)
+	}
+	return lctx.WithAttribution(proxy.AttributionFromContext(ctx)), err
+}
 
 func emitDLPWarn(
 	logger *audit.Logger,
@@ -30,9 +41,8 @@ func emitDLPWarn(
 		m.RecordDLPWarnMatch(patternName, transport)
 	}
 
-	lctx, lctxErr := dlpWarnLogContext(wc)
+	lctx, lctxErr := scanWarningContext(ctx, wc)
 	if lctxErr != nil {
-		lctx = dlpWarnFallbackLogContext(wc)
 		logger.LogError(lctx, fmt.Errorf("build DLP warn audit context: %w", lctxErr))
 	}
 

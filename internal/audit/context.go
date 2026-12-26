@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/luckyPipewrench/pipelock/internal/edition"
 	"github.com/luckyPipewrench/pipelock/internal/envelope"
 )
 
@@ -38,6 +39,7 @@ type LogContext struct {
 	requestID       string
 	agent           string
 	agentAuth       string
+	attribution     edition.Attribution // local log only
 	dowSubjectKey   string
 	dowSubjectTrust string
 	correlation     CorrelationID // emitted events only; see correlation.go
@@ -72,6 +74,12 @@ func (c LogContext) agentAuthOrUnknown() string {
 // one. A caller that omits it gets the fail-closed unknown treatment.
 func (c LogContext) WithActorAuth(auth string) LogContext {
 	c.agentAuth = auth
+	return c
+}
+
+// WithAttribution attaches unsigned routing diagnostics to this event only.
+func (c LogContext) WithAttribution(a edition.Attribution) LogContext {
+	c.attribution = a
 	return c
 }
 

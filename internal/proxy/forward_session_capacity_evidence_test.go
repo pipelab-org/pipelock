@@ -470,6 +470,8 @@ func driveConnectInterceptCapacity(t *testing.T) capacityEvidence {
 	cache, _, _, _, _, _ := testInterceptSetup(t)
 	proxy.certCachePtr.Store(cache)
 	sink := attachCapacityEvidence(t, proxy)
+	var activity ListenerActivity
+	activity.Start()
 	done := make(chan struct{})
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		defer close(done)
@@ -478,7 +480,7 @@ func driveConnectInterceptCapacity(t *testing.T) capacityEvidence {
 			full := NewSessionManager(&cfg.SessionProfiling, &cfg.AdaptiveEnforcement, proxy.metrics)
 			pinCapacitySession(t, full)
 			proxy.sessionMgrPtr.Store(full)
-		}}, r)
+		}}, r.WithContext(activity.WithContext(r.Context())))
 	}))
 	t.Cleanup(server.Close)
 	conn, err := (&net.Dialer{}).DialContext(t.Context(), "tcp", strings.TrimPrefix(server.URL, "http://"))
@@ -507,6 +509,9 @@ func driveConnectInterceptCapacity(t *testing.T) capacityEvidence {
 	case <-done:
 	case <-time.After(testwait.Deadline(5 * time.Second)):
 		t.Fatal("CONNECT handler did not finish")
+	}
+	if got := activity.Snapshot(); got.Tunnels != (DecisionCounts{Blocked: 1}) || got.LastDecision == nil || got.LastDecision.Verdict != config.ActionBlock {
+		t.Fatalf("post-handshake refusal: %+v last=%+v", got.Tunnels, got.LastDecision)
 	}
 	return sink.evidence(t, proxy, resp.StatusCode, resp.Header, string(body), calls.Load())
 }

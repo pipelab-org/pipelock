@@ -29,6 +29,7 @@ type adaptiveRefusalWriter struct {
 	level       func() int
 	cfg         *config.AdaptiveEnforcement
 	transport   string
+	activity    *handlerDecision
 	wroteHeader bool
 	refused     bool
 }
@@ -39,6 +40,8 @@ type adaptiveRefusalOptions struct {
 	auth            envelope.ActorAuth
 	host            func() string
 	transport       string
+	// activity is the listener decision a refusal settles, where one exists.
+	activity *handlerDecision
 	// level overrides the session lookup when the handler decides from a
 	// recorder it already holds. An intercepted tunnel keeps its admission
 	// recorder after the manager evicts or replaces that session, so the
@@ -51,7 +54,7 @@ func (p *Proxy) withAdaptiveRefusal(w http.ResponseWriter, opts adaptiveRefusalO
 	if p == nil || cfg == nil || !cfg.AdaptiveEnforcement.Enabled {
 		return w
 	}
-	return &adaptiveRefusalWriter{ResponseWriter: w, cfg: &cfg.AdaptiveEnforcement, transport: opts.transport, level: func() int {
+	return &adaptiveRefusalWriter{ResponseWriter: w, cfg: &cfg.AdaptiveEnforcement, transport: opts.transport, activity: opts.activity, level: func() int {
 		return p.adaptiveRefusalLevel(opts)
 	}}
 }
@@ -149,6 +152,7 @@ func (w *adaptiveRefusalWriter) refuse() bool {
 	}
 	w.wroteHeader = true
 	w.refused = true
+	w.activity.finish(config.ActionBlock)
 	// Remove detector hints, correlation/receipt identifiers and any upstream
 	// metadata. Their presence must not reveal which refusal path was taken.
 	clear(w.Header())

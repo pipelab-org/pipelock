@@ -4,11 +4,14 @@
 package proxy
 
 import (
+	"context"
 	"crypto/subtle"
 	"net/http"
 
 	"github.com/luckyPipewrench/pipelock/internal/edition"
 )
+
+type verifiedChildCredentialKey struct{}
 
 // InterceptionCAPEM returns the public CA for an invocation-owned launcher.
 func (p *Proxy) InterceptionCAPEM() []byte {
@@ -37,6 +40,9 @@ func (p *Proxy) ChildForwardHandler(authorization string) http.Handler {
 		}
 		r.Header.Del("Proxy-Authorization")
 		r.Header.Del(edition.AgentHeader)
-		forward.ServeHTTP(w, r)
+		// Record only the check on this request. The configured child
+		// profile alone says nothing about possession of the credential.
+		ctx := context.WithValue(r.Context(), verifiedChildCredentialKey{}, true)
+		forward.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

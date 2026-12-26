@@ -197,8 +197,9 @@ func (r *AgentRegistry) LookupByName(name string) (*edition.ResolvedAgent, bool)
 	return r.fallback, false
 }
 
-// ResolveFromRequest implements the 4-step agent resolution for Edition.ResolveAgent.
-// Priority: context override > CIDR > header/query > fallback.
+// ResolveFromRequest checks the listener binding, then the source CIDR,
+// then the default and label precedence in edition.ResolveAgentIdentity.
+// Neither infrastructure binding authenticates a particular client process.
 func (r *AgentRegistry) ResolveFromRequest(ctx context.Context, req *http.Request, defaultCfg *config.Config, defaultSc *scanner.Scanner) (*edition.ResolvedAgent, edition.AgentIdentity) {
 	// Context override (set by per-agent listener binding). The identity was
 	// injected by the listener the connection arrived on, so nothing the
@@ -207,7 +208,7 @@ func (r *AgentRegistry) ResolveFromRequest(ctx context.Context, req *http.Reques
 	// strongest identity path from OCSF/CEF identity fields and collapses
 	// per-agent CEE/DoW state keys to the client IP.
 	if profile, ok := edition.AgentOverrideFromContext(ctx); ok {
-		return r.resolveInfrastructureIdentity(profile)
+		return r.resolveInfrastructureIdentity(profile, edition.SelectionListener)
 	}
 
 	// Source CIDR match: map client IP to profile. The mapping is operator
@@ -216,7 +217,7 @@ func (r *AgentRegistry) ResolveFromRequest(ctx context.Context, req *http.Reques
 	// agent per request: graded bound like the listener path.
 	if clientIP := extractIP(req); clientIP != nil {
 		if profile, ok := r.MatchCIDR(clientIP); ok {
-			return r.resolveInfrastructureIdentity(profile)
+			return r.resolveInfrastructureIdentity(profile, edition.SelectionSourceIP)
 		}
 	}
 
@@ -254,12 +255,12 @@ func (r *AgentRegistry) ResolveFromRequest(ctx context.Context, req *http.Reques
 // OCSF/CEF identity fields or per-agent CEE/DoW state as a trusted identity,
 // so the grade is unknown and the profile is the fallback's. The name is kept
 // so the audit log still shows which mapping the connection matched.
-func (r *AgentRegistry) resolveInfrastructureIdentity(profile string) (*edition.ResolvedAgent, edition.AgentIdentity) {
+func (r *AgentRegistry) resolveInfrastructureIdentity(profile, method string) (*edition.ResolvedAgent, edition.AgentIdentity) {
 	resolved := r.Lookup(profile)
 	if resolved.Name != profile {
-		return resolved, edition.AgentIdentity{Name: profile, Profile: resolved.Name, Auth: envelope.ActorAuthUnknown}
+		return resolved, edition.AgentIdentity{Name: profile, Profile: resolved.Name, Auth: envelope.ActorAuthUnknown, SelectionMethod: method}
 	}
-	return resolved, edition.AgentIdentity{Name: profile, Profile: profile, Auth: envelope.ActorAuthBound}
+	return resolved, edition.AgentIdentity{Name: profile, Profile: profile, Auth: envelope.ActorAuthBound, SelectionMethod: method}
 }
 
 // ProfileForPort returns the agent profile name bound to a listen address.

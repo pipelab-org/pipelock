@@ -24,8 +24,8 @@ import (
 // scanners, budgets, and config isolation.
 type Edition interface {
 	// ResolveAgent maps a request to an agent-specific scanner, config,
-	// and identity. Uses context override (spoof-proof listener binding),
-	// then CIDR, then header/query, then fallback.
+	// and identity. Listener and source CIDR assignments precede the
+	// default and request labels handled by ResolveAgentIdentity.
 	// Noop returns global defaults for all requests.
 	ResolveAgent(ctx context.Context, r *http.Request) (*ResolvedAgent, AgentIdentity)
 
@@ -144,11 +144,13 @@ type AgentBudgetSnapshotProvider interface {
 	AgentBudgetSnapshots(ctx context.Context, limit int) ([]AgentBudgetSnapshot, error)
 }
 
-// AgentIdentity carries the resolved agent name and profile key.
+// AgentIdentity carries the label, profile lookup key and provenance grade.
+// SelectionMethod describes the label's source independently of that grade.
 type AgentIdentity struct {
-	Name    string             // display name (sanitized header value or profile name)
-	Profile string             // config key used for registry lookup
-	Auth    envelope.ActorAuth // how the identity was determined (bound/matched/self-declared)
+	Name            string             // display name (sanitized header value or profile name)
+	Profile         string             // config key used for registry lookup
+	Auth            envelope.ActorAuth // how the identity was determined (bound/matched/self-declared)
+	SelectionMethod string             `json:"-"` // unsigned diagnostic only, independent of Auth
 }
 
 // ProfileDefault is the reserved name for the default agent profile.
@@ -169,18 +171,18 @@ var agentNameRe = regexp.MustCompile(`[^a-zA-Z0-9._-]`)
 
 type contextKey int
 
-// keyAgentOverride is the context key for spoof-proof listener binding.
+// keyAgentOverride is the context key for the listener's profile binding.
 // Value 10 leaves room for future context keys.
 const keyAgentOverride contextKey = 10
 
 // WithAgentOverride returns a context with the agent profile override set.
-// Used by per-agent listener binding to inject identity via context
-// instead of trusting the X-Pipelock-Agent header.
+// A request header cannot change the listener's assignment. Connecting to
+// that listener does not establish which process made the request.
 func WithAgentOverride(ctx context.Context, profile string) context.Context {
 	return context.WithValue(ctx, keyAgentOverride, profile)
 }
 
-// AgentOverrideFromContext reads the spoof-proof agent override.
+// AgentOverrideFromContext reads the listener's profile override.
 // Returns ("", false) when no override is set.
 func AgentOverrideFromContext(ctx context.Context) (string, bool) {
 	profile, ok := ctx.Value(keyAgentOverride).(string)
@@ -234,9 +236,9 @@ func ConfigDefaultName(defaultIdentity string) string {
 func configDefaultIdentity(knownProfiles map[string]bool, defaultIdentity string) AgentIdentity {
 	resolved := sanitizeAgentName(defaultIdentity)
 	if knownProfiles[resolved] {
-		return AgentIdentity{Name: resolved, Profile: resolved, Auth: envelope.ActorAuthConfigDefault}
+		return AgentIdentity{Name: resolved, Profile: resolved, Auth: envelope.ActorAuthConfigDefault, SelectionMethod: SelectionConfigDefault}
 	}
-	return AgentIdentity{Name: resolved, Profile: ProfileDefault, Auth: envelope.ActorAuthConfigDefault}
+	return AgentIdentity{Name: resolved, Profile: ProfileDefault, Auth: envelope.ActorAuthConfigDefault, SelectionMethod: SelectionConfigDefault}
 }
 
 // isReservedSelfDeclaredName reports whether a sanitized self-declared agent
@@ -256,8 +258,8 @@ func sanitizeSelfDeclaredAgentName(agent string) string {
 	return name
 }
 
-func anonymousSelfDeclaredIdentity() AgentIdentity {
-	return AgentIdentity{Name: "", Profile: ProfileDefault, Auth: envelope.ActorAuthSelfDeclared}
+func anonymousSelfDeclaredIdentity(method string) AgentIdentity {
+	return AgentIdentity{Name: "", Profile: ProfileDefault, Auth: envelope.ActorAuthSelfDeclared, SelectionMethod: method}
 }
 
 // resolveSelfDeclaredName maps a sanitized, self-declared (request-supplied)
@@ -266,14 +268,14 @@ func anonymousSelfDeclaredIdentity() AgentIdentity {
 // registered name resolves to its profile; anything else is an unregistered
 // self-declared identity. Header and query paths share this so they cannot
 // diverge.
-func resolveSelfDeclaredName(name string, knownProfiles map[string]bool) AgentIdentity {
+func resolveSelfDeclaredName(name string, knownProfiles map[string]bool, method string) AgentIdentity {
 	if isReservedSelfDeclaredName(name) {
-		return anonymousSelfDeclaredIdentity()
+		return anonymousSelfDeclaredIdentity(method)
 	}
 	if knownProfiles[name] {
-		return AgentIdentity{Name: name, Profile: name, Auth: envelope.ActorAuthMatched}
+		return AgentIdentity{Name: name, Profile: name, Auth: envelope.ActorAuthMatched, SelectionMethod: method}
 	}
-	return AgentIdentity{Name: name, Profile: ProfileDefault, Auth: envelope.ActorAuthSelfDeclared}
+	return AgentIdentity{Name: name, Profile: ProfileDefault, Auth: envelope.ActorAuthSelfDeclared, SelectionMethod: method}
 }
 
 // RejectedSelfDeclaredReservedControlActor reports the reserved control actor
@@ -359,7 +361,7 @@ func sanitizeAgentName(agent string) string {
 // Unrecognized names get Profile=ProfileDefault (bounded cardinality).
 func ResolveAgentIdentity(r *http.Request, knownProfiles map[string]bool, defaultIdentity string, bindDefaultIdentity bool) AgentIdentity {
 	if profile, ok := AgentOverrideFromContext(r.Context()); ok {
-		return AgentIdentity{Name: profile, Profile: profile, Auth: envelope.ActorAuthBound}
+		return AgentIdentity{Name: profile, Profile: profile, Auth: envelope.ActorAuthBound, SelectionMethod: SelectionListener}
 	}
 
 	if _, ok := boundDefaultIdentity(defaultIdentity, bindDefaultIdentity); ok {
@@ -367,7 +369,7 @@ func ResolveAgentIdentity(r *http.Request, knownProfiles map[string]bool, defaul
 	}
 
 	if header := r.Header.Get(AgentHeader); header != "" {
-		return resolveSelfDeclaredName(sanitizeAgentName(header), knownProfiles)
+		return resolveSelfDeclaredName(sanitizeAgentName(header), knownProfiles, SelectionHeader)
 	}
 
 	if defaultIdentity != "" {
@@ -376,7 +378,7 @@ func ResolveAgentIdentity(r *http.Request, knownProfiles map[string]bool, defaul
 
 	queryAgent := r.URL.Query().Get("agent")
 	if queryAgent == "" {
-		return anonymousSelfDeclaredIdentity()
+		return anonymousSelfDeclaredIdentity(SelectionFallback)
 	}
-	return resolveSelfDeclaredName(sanitizeAgentName(queryAgent), knownProfiles)
+	return resolveSelfDeclaredName(sanitizeAgentName(queryAgent), knownProfiles, SelectionQuery)
 }

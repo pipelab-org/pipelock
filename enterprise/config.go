@@ -261,10 +261,10 @@ func EnforceLicenseGate(c *config.Config) {
 	}
 
 	if c.LicenseKey == "" {
-		_, _ = fmt.Fprintf(os.Stderr, "WARNING: agents: section requires a license key. "+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n"+
-			"Get a license key at https://pipelab.org/pricing\n")
 		stripNamedAgents(c, "no license key is configured")
+		if notice := missingAgentsLicenseNotice(c); notice != "" {
+			_, _ = fmt.Fprint(os.Stderr, notice)
+		}
 		return
 	}
 
@@ -281,13 +281,13 @@ func EnforceLicenseGate(c *config.Config) {
 	crl, crlLoaded, err := loadLicenseCRL(c, pubKey)
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license CRL validation failed: %v\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", err)
+			"Multi-agent profiles disabled.\n", err)
 		stripNamedAgents(c, fmt.Sprintf("license CRL validation failed: %v", err))
 		return
 	}
 	if c.LicenseIntermediateLoadError != "" {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license intermediate validation failed: %s\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", c.LicenseIntermediateLoadError)
+			"Multi-agent profiles disabled.\n", c.LicenseIntermediateLoadError)
 		stripNamedAgents(c, "license intermediate validation failed: "+c.LicenseIntermediateLoadError)
 		return
 	}
@@ -306,7 +306,7 @@ func EnforceLicenseGate(c *config.Config) {
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(os.Stderr, "WARNING: license verification failed: %v\n"+
-			"Multi-agent profiles disabled. Single-agent protection is active.\n", err)
+			"Multi-agent profiles disabled.\n", err)
 		if crlLoaded && errors.Is(err, license.ErrLicenseRevoked) {
 			c.LicenseRevoked = true
 			if revoked, ok := crl.RevocationFor(lic.ID); ok {
@@ -364,6 +364,19 @@ func loadLicenseCRL(c *config.Config, pubKey ed25519.PublicKey) (*license.CRL, b
 		return nil, true, err
 	}
 	return &crl, true, nil
+}
+
+// The loader validates the config after the license gate. If a required
+// listener is missing, that refusal already names its route, owner and
+// license requirement. Never announce active protection before startup.
+func missingAgentsLicenseNotice(c *config.Config) string {
+	// Check only whether the remaining profiles declare the route. The
+	// actual shared port is checked by the loader during validation.
+	if config.ValidateContainmentAgentListener(c.Containment.AgentListener, c.Agents, 0) != nil {
+		return ""
+	}
+	return "WARNING: agents: section requires a license key. Multi-agent profiles disabled.\n" +
+		"Get a license key at https://pipelab.org/pricing\n"
 }
 
 // stripNamedAgents removes all agent profiles except _default.

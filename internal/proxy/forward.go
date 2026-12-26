@@ -116,7 +116,9 @@ func normalizeConnectTarget(target string) (normalized, host, port, scanURL stri
 // pass has fully returned by then, so its tunnel slot, receipt admission and
 // license lease are free and its records are closed.
 func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
-	next := p.serveConnect(w, r, nil)
+	// Both passes decide whether to admit the same client tunnel.
+	activity := beginDecision(r.Context(), TransportConnect)
+	next := p.serveConnect(w, r, nil, activity)
 	if next == nil {
 		return
 	}
@@ -130,7 +132,7 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 	named.Host = net.JoinHostPort(next.name, next.port)
 	named.URL = &url.URL{Host: named.Host}
 	named.RequestURI = named.Host
-	p.serveConnect(&namedConnectWriter{conn: next.client, header: http.Header{}}, named, next)
+	p.serveConnect(&namedConnectWriter{conn: next.client, header: http.Header{}}, named, next, activity)
 }
 
 // serveConnect handles HTTP CONNECT tunnel requests. It scans the target
@@ -140,7 +142,13 @@ func (p *Proxy) handleConnect(w http.ResponseWriter, r *http.Request) {
 // named is set only on the second pass of a tunnel that asked for an address and
 // then named a host; see connect_address.go. A non-nil result hands the client
 // connection to that second pass.
-func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *namedConnect) (next *namedConnect) {
+func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *namedConnect, activity *handlerDecision) (next *namedConnect) {
+	header := w.Header()
+	defer func() {
+		if next == nil {
+			activity.finishResponse(header)
+		}
+	}()
 	r = p.withReceiptEvidence(r)
 	start := time.Now()
 
@@ -165,12 +173,12 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	w = p.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return refusalConnectHost(r.Host) }, transport: TransportConnect})
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	// Pre-generate a single ActionID for correlation between envelope and receipt.
 	actionID := receipt.NewActionID()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -179,6 +187,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	r = r.WithContext(warnCtx)
 	r = r.WithContext(context.WithValue(r.Context(), ctxKeyReceiptShard, selectedReceiptShard))
 	emitConnectReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			id := p.refuseEffect(r.Context(), cfg, opts, boundaryTunnelOpen)
 			if id != "" {
@@ -201,6 +210,11 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 
 	defer func() {
 		if opts, owed := named.refusalReceipt(agent); owed {
+			// This receipt also covers an outage or a cancellation, where no
+			// check refused the name. Those stay unknown to the listener.
+			if named.refusalLayer == "" && header.Get(blockreason.HeaderReason) == "" {
+				activity.finish("")
+			}
 			emitConnectReceipt(opts)
 		}
 	}()
@@ -421,7 +435,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		}
 	}
 	if err := p.recordCredentialAudienceAllows(cfg, targetCtx, result.CredentialAudienceAllows, TransportConnect, http.MethodConnect, syntheticURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -487,7 +501,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		return
 	}
 	if connectHeaderReceiptErr != nil {
-		if refuseReceiptCapacity(w, connectHeaderReceiptErr) {
+		if refuseReceiptCapacity(w, connectHeaderReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(connectHeaderReceiptErr)
@@ -965,7 +979,8 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	if errors.Is(err, errConnectNameAddress) {
 		addressHost, _, _ := net.SplitHostPort(named.address)
 		p.metrics.RecordSNI(sniCategoryAddressMismatch, agentLabel)
-		p.logger.WithCorrelation(correlation).LogSNIMismatch(addressHost, host, clientIP, requestID, agent, sniCategoryAddressMismatch)
+		p.logger.WithCorrelation(correlation).WithAttribution(AttributionFromContext(r.Context())).
+			LogSNIMismatch(addressHost, host, clientIP, requestID, agent, sniCategoryAddressMismatch)
 		p.metrics.RecordTunnelBlocked(agentLabel)
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
@@ -1102,22 +1117,24 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	} else if !evidence.awaitsRelease() {
 		evidence.closeIdleTunnel()
 	}
-	if p.receiptEffects.enabled && handshakeErr != nil {
+	// A failed write cannot confirm delivery of the CONNECT response.
+	// A later read error would look like a server-name refusal.
+	if handshakeErr != nil {
+		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+			activity.finish(config.ActionBlock)
+			outcomeBytes = 0
+			outcomeReason = killSwitchActiveReason
+		}
 		p.logger.LogError(targetCtx, handshakeErr)
 		return
 	}
+	// A 200 only lets the client start the handshake. The tunnel can still
+	// be refused by the server name or session checks below.
 	if named == nil {
-		p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, handshakeErr == nil)
+		p.confirmObservedEffect(r.Context(), deliveryReceipt, deliveryEffect, true)
 	}
 	if shouldIntercept {
-		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, handshakeErr == nil)
-	}
-	if handshakeErr != nil && errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
-		// The watcher closed the client before the 200 reached it, so the
-		// status stays unknown; only the kill-switch reason is established.
-		outcomeBytes = 0
-		outcomeReason = killSwitchActiveReason
-		return
+		p.confirmObservedEffect(r.Context(), allowReceipt, tunnelEffect, true)
 	}
 
 	// SNI verification: read ClientHello via Peek, check SNI matches CONNECT
@@ -1130,6 +1147,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		resized, sniHost, category, sniErr := verifySNI(clientReader, clientConn, host, sniReadTimeoutDefault)
 		clientReader = resized
 		if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) {
+			activity.finish(config.ActionBlock)
 			outcomeStatus = strconv.Itoa(http.StatusOK)
 			outcomeBytes = 0
 			outcomeReason = killSwitchActiveReason
@@ -1165,7 +1183,9 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		}
 		p.metrics.RecordSNI(category, agentLabel)
 		if sniErr != nil {
-			p.logger.WithCorrelation(correlation).LogSNIMismatch(host, sniHost, clientIP, requestID, agent, category)
+			activity.finish(config.ActionBlock)
+			p.logger.WithCorrelation(correlation).WithAttribution(AttributionFromContext(r.Context())).
+				LogSNIMismatch(host, sniHost, clientIP, requestID, agent, category)
 			p.metrics.RecordTunnelBlocked(agentLabel)
 			outcomeStatus = strconv.Itoa(http.StatusOK)
 			outcomeBytes = 0
@@ -1228,7 +1248,23 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			interceptRec = sess
 		}
 		issuerRuntime, _ := r.Context().Value(ctxKeyIssuerRuntime).(*issuerCookieRuntime)
+		// Registration can synchronously cancel a quarantined tunnel.
+		// A later cancellation cannot undo an earlier admission.
+		if cause := context.Cause(interceptCtx); cause != nil {
+			outcomeStatus = strconv.Itoa(http.StatusOK)
+			outcomeBytes = 0
+			switch {
+			case errors.Is(cause, errAirlockTerminated):
+				activity.finish(config.ActionBlock)
+				outcomeReason = "airlock"
+			case errors.Is(cause, errConnectKillSwitch):
+				activity.finish(config.ActionBlock)
+				outcomeReason = killSwitchActiveReason
+			}
+			return
+		}
 		named.admit()
+		activity.finish(config.ActionAllow)
 		interceptErr := interceptTunnel(interceptCtx, interceptConn, &InterceptContext{
 			TargetHost:         host,
 			TargetPort:         port,
@@ -1244,6 +1280,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 			Agent:              agent,
 			Profile:            id.Profile,
 			ActorAuth:          id.Auth,
+			attribution:        AttributionFromContext(r.Context()),
 			Correlation:        correlation,
 			IssuerRuntime:      issuerRuntime,
 			UpstreamRT:         p.tlsTransport,
@@ -1295,6 +1332,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	// Attach cancellation before flushing pipelined bytes. Registration closes
 	// the connections immediately if quarantine began after the admission check.
 	if airlockCancelled.Load() {
+		activity.finish(config.ActionBlock)
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = "airlock"
@@ -1302,6 +1340,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 	}
 	if errors.Is(context.Cause(tunnelCtx), errConnectKillSwitch) ||
 		((named != nil || p.egressProxy.addr != "" || p.childForwardIdentity != nil) && p.ks != nil && p.ks.IsActive()) {
+		activity.finish(config.ActionBlock)
 		outcomeStatus = strconv.Itoa(http.StatusOK)
 		outcomeBytes = 0
 		outcomeReason = killSwitchActiveReason
@@ -1309,6 +1348,7 @@ func (p *Proxy) serveConnect(w http.ResponseWriter, r *http.Request, named *name
 		return
 	}
 	named.admit()
+	activity.finish(config.ActionAllow)
 	upstreamConn := evidence.observeTunnelRelease(r.Context(), targetConn)
 	var sentEarly int // released before the relay below starts counting
 	if clientReader.Buffered() > 0 {
@@ -1379,6 +1419,8 @@ func connectPostCEEAdaptiveState(snapshot ceeEntropySnapshot, fallback session.R
 // (e.g., GET http://example.com/path). Scans the URL, forwards the
 // request, and streams the raw response back to the client.
 func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
+	activity := beginDecision(r.Context(), TransportForward)
+	defer activity.finishResponse(w.Header())
 	taintIngress := captureHTTPTaintIngress(r)
 	r = p.withReceiptEvidence(r)
 	// Registered first so it runs last; see responseExposureHolds.
@@ -1392,7 +1434,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	actionID := receipt.NewActionID()
 	selectedReceiptShard, admissionErr := p.reserveReceiptAdmission()
 	if admissionErr != nil {
-		refuseReceiptAdmission(w, admissionErr)
+		refuseReceiptAdmission(w, admissionErr, activity)
 		return
 	}
 	defer selectedReceiptShard.ReleaseNativeAdmission()
@@ -1416,13 +1458,14 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	if agent == "" {
 		agent = agentAnonymous
 	}
-	w = p.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return r.URL.Hostname() }, transport: TransportForward})
+	w = p.withAdaptiveRefusal(w, adaptiveRefusalOptions{config: cfg, agent: agent, clientIP: clientIP, auth: id.Auth, host: func() string { return r.URL.Hostname() }, transport: TransportForward, activity: activity})
 	// Carry the provenance grade from the moment identity resolves, so every
 	// audit context built from r.Context() below reports the real grade.
-	r = r.WithContext(context.WithValue(r.Context(), ctxKeyAgentAuth, string(id.Auth)))
+	r = r.WithContext(withResolvedAgent(r.Context(), id, resolved))
 	refusalBoundary := boundaryUpstreamSend
 	var upstreamAdmitted bool
 	emitForwardReceipt := func(opts receipt.EmitOpts) string {
+		activity.observeRefusal(opts.Verdict)
 		if p.v3ReceiptsEnabled() && opts.Verdict == config.ActionBlock {
 			if upstreamAdmitted {
 				opts.ActionID = ""
@@ -1562,7 +1605,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		shard := selectedReceiptShard
 		shard.Transport = TransportForward
 		if err := p.recordIssuerQueryAllow(cfg, actx, targetURL, requestID, agent, r.Method, issuerQueryReplay, withReceiptCredentialContext(shard, r.Context())); err != nil {
-			if refuseReceiptCapacity(w, err) {
+			if refuseReceiptCapacity(w, err, activity) {
 				return
 			}
 			blockedErr := newIssuerAllowReceiptBlockedRequest(err)
@@ -1575,7 +1618,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	if err := p.recordCredentialAudienceAllows(cfg, actx, result.CredentialAudienceAllows, TransportForward, r.Method, targetURL, requestID, agent, withReceiptCredentialContext(selectedReceiptShard, r.Context())); err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(err)
@@ -2085,12 +2128,12 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		if clientCanceledIncompleteBody(r.Context(), bodyResult) {
 			evidence.body(bodyResult, true)
 			logRequestCanceled(p.logger, actx, bodyResult.Reason)
-			writeClientCanceled(w)
+			activity.cancelBeforeDecision(w)
 			return
 		}
 		inspected := inspectedBodyBytes(buf, bodyResult)
 		if bodyResult.CredentialAudienceReceiptErr != nil {
-			if refuseReceiptCapacity(w, bodyResult.CredentialAudienceReceiptErr) {
+			if refuseReceiptCapacity(w, bodyResult.CredentialAudienceReceiptErr, activity) {
 				return
 			}
 			blockedErr := newCredentialAudienceReceiptBlockedRequest(bodyResult.CredentialAudienceReceiptErr)
@@ -2379,7 +2422,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if forwardHeaderReceiptErr != nil {
-		if refuseReceiptCapacity(w, forwardHeaderReceiptErr) {
+		if refuseReceiptCapacity(w, forwardHeaderReceiptErr, activity) {
 			return
 		}
 		blockedErr := newCredentialAudienceReceiptBlockedRequest(forwardHeaderReceiptErr)
@@ -2989,7 +3032,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			// stays a block below so the caller never sees an empty success.
 			if receipt.IsContentScanCanceled(err) && requestClientCanceled(r.Context()) {
 				logRequestCanceled(p.logger, actx, "")
-				writeClientCanceled(w)
+				activity.cancelBeforeDecision(w)
 				return
 			}
 			blockedErr := newReceiptEmissionBlockedRequest(err)
@@ -3008,6 +3051,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	outcomeReceipt := forwardAllowReceipt
 	outcomeReceipt.Verdict = config.ActionAllow
 	finishDownloadError := func(err error) string {
+		// The response was allowed and released before its delivery failed.
+		activity.finish(config.ActionAllow)
 		if isNativeCapacityStop(context.Cause(r.Context())) {
 			if !p.legacyReceiptsRequired(cfg) {
 				emitForwardReceipt(nativeStreamCloseReceipt(forwardAllowReceipt))
@@ -3161,7 +3206,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		refusalBoundary = boundaryDownstreamDelivery
 	}
 	if err != nil {
-		if refuseReceiptCapacity(w, err) {
+		if refuseReceiptCapacity(w, err, activity) {
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = nativeCapacityStopReason
 			return
@@ -3247,7 +3292,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 			if !p.v3ReceiptsEnabled() {
 				emitForwardAllowReceipt()
 			}
-			writeClientCanceled(w)
+			activity.cancelBeforeDecision(w)
 			outcomeStatus = strconv.Itoa(http.StatusServiceUnavailable)
 			outcomeReason = httpstream.Cancelled
 			return
@@ -3260,6 +3305,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	w, finishReceiptDelivery := p.startReceiptDelivery(w, r, cfg, forwardAllowReceipt)
 	defer finishReceiptDelivery()
 	if delivery, ok := w.(*v3DeliveryWriter); ok {
+		delivery.activity = activity
 		delivery.admissionID = p.v3AdmissionReceiptID(upstreamEffect, forwardAllowReceipt.ActionID)
 	}
 	defer func() { safeClose(resp.Body, "resp.Body", p.logger) }()
@@ -3362,7 +3408,8 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 	fwdRespSizeExempt := isResponseSizeExempt(fwdRespHost, cfg.ResponseScanning.SizeExemptDomains)
 
 	delivery := &forwardResponseDelivery{
-		p: p, w: w, r: r, resp: resp, cfg: cfg, sc: sc, actx: actx, start: start,
+		activity: activity,
+		p:        p, w: w, r: r, resp: resp, cfg: cfg, sc: sc, actx: actx, start: start,
 		id: id, budget: resolved.Budget,
 		actionID: actionID, requestID: requestID, agent: agent, agentLabel: agentLabel,
 		clientIP: clientIP, targetURL: targetURL, receiptShard: selectedReceiptShard, isA2A: isA2A,
@@ -3483,7 +3530,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
-				writeClientCanceled(w)
+				activity.cancelBeforeDecision(w)
 				outcomeStatus = strconv.Itoa(resp.StatusCode)
 				outcomeReason = httpstream.Cancelled
 				return
@@ -3507,7 +3554,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				if !p.v3ReceiptsEnabled() {
 					emitForwardAllowReceipt()
 				}
-				writeClientCanceled(w)
+				activity.cancelBeforeDecision(w)
 				outcomeStatus = strconv.Itoa(resp.StatusCode)
 				outcomeBytes = -1
 				outcomeReason = httpstream.Cancelled
@@ -3546,7 +3593,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 						if !p.v3ReceiptsEnabled() {
 							emitForwardAllowReceipt()
 						}
-						writeClientCanceled(w)
+						activity.cancelBeforeDecision(w)
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
 						outcomeBytes = -1
 						outcomeReason = httpstream.Cancelled
@@ -3627,6 +3674,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							EffectiveAction:   config.ActionAllow,
 							Outcome:           captureOutcome(config.ActionAllow, true),
 						})
+						activity.finish(config.ActionAllow)
 						p.metrics.RecordAllowed(duration, agentLabel)
 						p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
 						outcomeStatus = strconv.Itoa(resp.StatusCode)
@@ -3650,7 +3698,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 							if !p.v3ReceiptsEnabled() {
 								emitForwardAllowReceipt()
 							}
-							writeClientCanceled(w)
+							activity.cancelBeforeDecision(w)
 							outcomeStatus = strconv.Itoa(resp.StatusCode)
 							outcomeBytes = -1
 							outcomeReason = httpstream.Cancelled
@@ -4152,6 +4200,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 				outcomeBytes = -1 // some of it may still sit in net/http's buffer
 				// The request was allowed and sent, whatever the client received.
 				duration := time.Since(start)
+				activity.finish(config.ActionAllow)
 				p.metrics.RecordAllowed(duration, agentLabel)
 				p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)
 				if !p.v3ReceiptsEnabled() {
@@ -4173,6 +4222,7 @@ func (p *Proxy) handleForwardHTTP(w http.ResponseWriter, r *http.Request) {
 		}
 
 		duration := time.Since(start)
+		activity.finish(config.ActionAllow)
 		p.metrics.RecordAllowed(duration, agentLabel)
 		emitForwardAllowReceipt()
 		p.logger.LogForwardHTTP(actx, resp.StatusCode, int(written), duration)

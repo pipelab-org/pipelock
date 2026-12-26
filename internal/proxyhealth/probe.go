@@ -34,49 +34,70 @@ func CheckLaunch(resp *http.Response, requireIntercept bool) error {
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Errorf("proxy unhealthy: status %d; start or repair the Pipelock service", resp.StatusCode)
 	}
+	state, err := ReadState(resp)
+	if err != nil {
+		return err
+	}
+	if !state.ForwardProxyEnabled {
+		return errors.New("forward proxy is disabled; enable forward_proxy.enabled in the running service config")
+	}
+	if requireIntercept && !state.TLSInterceptionEnabled {
+		return errors.New("TLS interception is required but disabled; enable tls_interception.enabled in the running service config")
+	}
+	if state.KillSwitchActive {
+		return errors.New("proxy kill switch is active; inspect and clear its activation sources before launching")
+	}
+	return nil
+}
+
+// State is the bounded, recognized part of a /health response. It describes
+// the respondent. It cannot identify the service or authenticate its caller.
+type State struct {
+	Status                 string `json:"status"`
+	ForwardProxyEnabled    bool   `json:"forward_proxy_enabled"`
+	TLSInterceptionEnabled bool   `json:"tls_interception_enabled"`
+	KillSwitchActive       bool   `json:"kill_switch_active"`
+}
+
+// ReadState recognizes both watchdog outcomes without imposing exec's
+// forwarding requirements on a fetch-only listener. The caller closes the body.
+func ReadState(resp *http.Response) (*State, error) {
 	const maxHealthBytes = 64 << 10
 	data, err := io.ReadAll(io.LimitReader(resp.Body, maxHealthBytes+1))
 	if err != nil {
-		return fmt.Errorf("read proxy health: %w", err)
+		return nil, fmt.Errorf("read proxy health: %w", err)
 	}
 	if len(data) > maxHealthBytes {
-		return errors.New("proxy health response is too large; verify --proxy-url points to Pipelock")
+		return nil, errors.New("proxy health response is too large; verify --proxy-url points to Pipelock")
 	}
 	fields, err := decodeObject(data)
 	if err != nil {
-		return fmt.Errorf("invalid proxy health response; verify --proxy-url points to Pipelock: %w", err)
+		return nil, fmt.Errorf("invalid proxy health response; verify --proxy-url points to Pipelock: %w", err)
 	}
-	var status string
-	var forward, intercept, killed bool
-	if err := json.Unmarshal(fields["status"], &status); err != nil || status != "healthy" {
-		return errors.New("proxy health state is unhealthy or incomplete; start a current Pipelock service and verify --proxy-url")
+	var state State
+	err = json.Unmarshal(fields["status"], &state.Status)
+	healthy := resp.StatusCode == http.StatusOK && state.Status == "healthy"
+	unhealthy := resp.StatusCode == http.StatusServiceUnavailable && state.Status == "unhealthy"
+	if err != nil || (!healthy && !unhealthy) {
+		return nil, errors.New("proxy health state is unhealthy or incomplete; start a current Pipelock service and verify --proxy-url")
 	}
 	for _, field := range []struct {
 		name  string
 		value *bool
 	}{
-		{"forward_proxy_enabled", &forward},
-		{"tls_interception_enabled", &intercept},
-		{"kill_switch_active", &killed},
+		{"forward_proxy_enabled", &state.ForwardProxyEnabled},
+		{"tls_interception_enabled", &state.TLSInterceptionEnabled},
+		{"kill_switch_active", &state.KillSwitchActive},
 	} {
 		raw := fields[field.name]
 		if len(raw) == 0 || bytes.Equal(bytes.TrimSpace(raw), []byte("null")) {
-			return errors.New("proxy health state is incomplete; start a current Pipelock service and verify --proxy-url")
+			return nil, errors.New("proxy health state is incomplete; start a current Pipelock service and verify --proxy-url")
 		}
 		if err := json.Unmarshal(raw, field.value); err != nil {
-			return fmt.Errorf("invalid proxy health field %s: %w", field.name, err)
+			return nil, fmt.Errorf("invalid proxy health field %s: %w", field.name, err)
 		}
 	}
-	if !forward {
-		return errors.New("forward proxy is disabled; enable forward_proxy.enabled in the running service config")
-	}
-	if requireIntercept && !intercept {
-		return errors.New("TLS interception is required but disabled; enable tls_interception.enabled in the running service config")
-	}
-	if killed {
-		return errors.New("proxy kill switch is active; inspect and clear its activation sources before launching")
-	}
-	return nil
+	return &state, nil
 }
 
 // Decode keys exactly as the producer emits them, rejecting duplicate keys
