@@ -65,6 +65,8 @@ pipelock pi remove --dry-run
 pipelock pi remove
 ```
 
-If installation stopped partway through, you can retry it with the same proxy and a valid configuration. To undo it instead, use the two removal commands above. Removal works even if the listener now conflicts with another declaration or the configuration file is gone.
+If installation stopped partway through, you can retry it with the same proxy and a valid configuration. To undo it instead, use the two removal commands above. Use the same commands to resume an interrupted removal. Removal works even if the listener now conflicts with another declaration or the configuration file is gone.
 
-If Pi still has the previous proxy setting, removal clears only the interrupted install record. If Pi has the new setting, removal restores the previous one. Install and remove both stop if the recovery record is incomplete, the proxy has a different value or a removal was interrupted.
+If Pi already has the previous proxy setting, removal clears only the interrupted operation's record. If Pi has the installed setting, removal restores the previous one. An incomplete record or a different proxy value stops recovery. Finish an interrupted removal before installing again.
+
+Run setup commands one at a time for each Pi settings directory. Install and remove lock the directory during an update. If a second update cannot get the lock, let the first finish and retry. Previews do not take the lock. Older versions and other programs that edit the settings can still write during an update.

@@ -107,6 +107,19 @@ func piSettingsPath() (string, error) {
 	return filepath.Join(home, piConfigDirname, piSettingsFilename), nil
 }
 
+// Serialize the two-file update before reading either file. Previews do
+// not change files and must work without creating the settings directory.
+func beginPiUpdate(settingsPath string, dryRun bool) (func(), error) {
+	if dryRun {
+		return func() {}, nil
+	}
+	unlock, err := lockPiDirectory(filepath.Dir(settingsPath))
+	if err != nil {
+		return nil, fmt.Errorf("cannot lock Pi settings at %s. Check directory permissions and wait for any other Pi setup command to finish: %w", settingsPath, err)
+	}
+	return unlock, nil
+}
+
 func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryRun bool) error {
 	if err := validatePiProfile(configPath, profile, proxyURL); err != nil {
 		return err
@@ -115,6 +128,16 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 	if err != nil {
 		return err
 	}
+	if !dryRun {
+		if err := os.MkdirAll(filepath.Dir(settingsPath), 0o750); err != nil {
+			return fmt.Errorf("creating Pi config directory: %w", err)
+		}
+	}
+	unlock, err := beginPiUpdate(settingsPath, dryRun)
+	if err != nil {
+		return err
+	}
+	defer unlock()
 	settings, existingData, err := readPiSettings(settingsPath)
 	if err != nil {
 		return err
@@ -125,6 +148,9 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 		return err
 	}
 	if found {
+		if state.Phase == piStatePhaseRemoving {
+			return errors.New("interrupted Pi removal. Run pipelock pi remove --dry-run to preview recovery before retrying removal")
+		}
 		if state.Phase == piStatePhasePrepared {
 			if state.Proxy != proxyURL {
 				return errors.New("interrupted Pi install targets a different proxy; rerun with the recorded proxy before changing it")
@@ -164,9 +190,6 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 	if dryRun {
 		return writePiReport(cmd, "Would set %s in %s to %q for Pipelock profile %q:\n%s", piHTTPProxyKey, settingsPath, proxyURL, profile, output)
 	}
-	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o750); err != nil {
-		return fmt.Errorf("creating Pi config directory: %w", err)
-	}
 	state = piState{Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: proxyURL, SettingsExisted: existingData != nil, HadHTTPProxy: hadPrior, PriorHTTPProxy: prior}
 	if err := writePiState(statePath, state); err != nil {
 		return err
@@ -197,12 +220,12 @@ func recoverPreparedPiInstall(statePath string, state piState, settings map[stri
 	if !piSettingsMatchPrior(settings, state) {
 		return false, errors.New("the Pi settings changed during an interrupted install; refusing to overwrite the current setting")
 	}
-	return false, clearPreparedPiState(statePath)
+	return false, clearInterruptedPiState(statePath)
 }
 
-func clearPreparedPiState(statePath string) error {
+func clearInterruptedPiState(statePath string) error {
 	if err := os.Remove(statePath); err != nil {
-		return fmt.Errorf("removing stale prepared Pi integration state: %w", err)
+		return fmt.Errorf("removing stale Pi integration state: %w", err)
 	}
 	return nil
 }
@@ -213,31 +236,39 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 		return err
 	}
 	statePath := piStatePath(settingsPath)
+	noState := func() error {
+		return fmt.Errorf("no Pi integration state found at %s; refusing to guess the previous proxy setting", statePath)
+	}
+	unlock, err := beginPiUpdate(settingsPath, dryRun)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return noState()
+		}
+		return err
+	}
+	defer unlock()
 	state, found, err := readPiState(statePath)
 	if err != nil {
 		return err
 	}
 	if !found {
-		return fmt.Errorf("no Pi integration state found at %s; refusing to guess the previous proxy setting", statePath)
-	}
-	if state.Phase != piStatePhaseActive && state.Phase != piStatePhasePrepared {
-		return fmt.Errorf("the Pi integration state at %s is %q; refusing an interrupted operation", statePath, state.Phase)
+		return noState()
 	}
 	settings, _, err := readPiSettings(settingsPath)
 	if err != nil {
 		return err
 	}
-	// A prepared install can stop on either side of the settings rename.
-	// If the prior value is still in place, leave the file untouched.
-	// A saved target takes the same restoration path as an active install.
-	if state.Phase == piStatePhasePrepared && piSettingsMatchPrior(settings, state) {
+	// Either operation can stop on either side of the settings write.
+	// If the previous value is in place, only the record needs cleanup.
+	// A saved target still takes the normal restoration path.
+	if (state.Phase == piStatePhasePrepared || state.Phase == piStatePhaseRemoving) && piSettingsMatchPrior(settings, state) {
 		if dryRun {
-			return writePiReport(cmd, "Would clear the interrupted Pi install record at %s without changing Pi settings.\n", statePath)
+			return writePiReport(cmd, "Would clear the interrupted Pi operation record at %s without changing Pi settings.\n", statePath)
 		}
-		if err := clearPreparedPiState(statePath); err != nil {
+		if err := clearInterruptedPiState(statePath); err != nil {
 			return err
 		}
-		return writePiReport(cmd, "Cleared the interrupted Pi install record at %s without changing Pi settings.\n", statePath)
+		return writePiReport(cmd, "Cleared the interrupted Pi operation record at %s without changing Pi settings.\n", statePath)
 	}
 	if !piHTTPProxyMatches(settings, state.Proxy) {
 		return errors.New("the Pi httpProxy changed after installation; refusing to overwrite the current setting")

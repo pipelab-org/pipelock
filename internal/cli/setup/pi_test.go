@@ -213,6 +213,18 @@ func TestPiRemoveDryRunAndMissingState(t *testing.T) {
 			t.Fatalf("remove error = %v, want missing-state refusal", err)
 		}
 	})
+	t.Run("missing directory", func(t *testing.T) {
+		dir := filepath.Join(t.TempDir(), "absent")
+		t.Setenv(piConfigDirEnv, dir)
+		for _, args := range [][]string{{"remove", "--dry-run"}, {"remove"}} {
+			if _, _, err := runPiCommand(t, args...); err == nil || !strings.Contains(err.Error(), "no Pi integration state") {
+				t.Fatalf("%v: expected missing state, got %v", args, err)
+			}
+			if _, err := os.Stat(dir); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("%v created a directory: %v", args, err)
+			}
+		}
+	})
 }
 
 func TestPiInstallIsIdempotentAndRefusesAmbiguousState(t *testing.T) {
@@ -233,7 +245,7 @@ func TestPiInstallIsIdempotentAndRefusesAmbiguousState(t *testing.T) {
 		t.Fatalf("write removing state: %v", err)
 	}
 	_, _, err = runPiCommand(t, "install", "--config", configPath, "--proxy", piTestProxyURL)
-	if err == nil || !strings.Contains(err.Error(), "refusing to overwrite") {
+	if err == nil || !strings.Contains(err.Error(), "pi remove --dry-run") {
 		t.Fatalf("install error = %v, want ambiguous-state refusal", err)
 	}
 }
@@ -403,62 +415,89 @@ func TestPiPreparedRecoveryReportsFilesystemFailures(t *testing.T) {
 	t.Run("stale state removal fails", func(t *testing.T) {
 		state := piState{Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: piTestProxyURL}
 		recovered, err := recoverPreparedPiInstall(filepath.Join(t.TempDir(), "missing.json"), state, map[string]json.RawMessage{})
-		if recovered || err == nil || !strings.Contains(err.Error(), "removing stale prepared") {
+		if recovered || err == nil || !strings.Contains(err.Error(), "removing stale Pi integration state") {
 			t.Fatalf("stale state result = %v, %v", recovered, err)
 		}
 	})
 }
 
-func TestPiRemoveRefusesDriftAndInterruptedState(t *testing.T) {
-	t.Run("drift", func(t *testing.T) {
-		t.Setenv(piConfigDirEnv, t.TempDir())
-		settingsPath, err := piSettingsPath()
-		if err != nil {
-			t.Fatalf("piSettingsPath: %v", err)
-		}
-		configPath := writePiPipelockConfig(t, piTestProxyURL)
-		if _, _, err := runPiCommand(t, "install", "--config", configPath, "--proxy", piTestProxyURL); err != nil {
-			t.Fatalf("install: %v", err)
-		}
-		if err := os.WriteFile(settingsPath, []byte(`{"httpProxy":"http://operator.example:8080"}`), 0o600); err != nil {
-			t.Fatalf("seed drift: %v", err)
-		}
-		_, _, err = runPiCommand(t, "remove")
-		if err == nil || !strings.Contains(err.Error(), "changed after installation") {
-			t.Fatalf("remove error = %v, want drift refusal", err)
-		}
-	})
-	t.Run("removing", func(t *testing.T) {
-		t.Setenv(piConfigDirEnv, t.TempDir())
-		settingsPath, err := piSettingsPath()
-		if err != nil {
-			t.Fatalf("piSettingsPath: %v", err)
-		}
-		if err := os.MkdirAll(filepath.Dir(settingsPath), 0o750); err != nil {
-			t.Fatalf("make config dir: %v", err)
-		}
-		if err := os.WriteFile(settingsPath, []byte(`{"httpProxy":"`+piTestProxyURL+`"}`), 0o600); err != nil {
-			t.Fatalf("seed settings: %v", err)
-		}
-		if err := writePiState(piStatePath(settingsPath), piState{Version: piStateVersion, Phase: piStatePhaseRemoving, Proxy: piTestProxyURL}); err != nil {
-			t.Fatalf("write removing state: %v", err)
-		}
-		_, _, err = runPiCommand(t, "remove")
-		if err == nil || !strings.Contains(err.Error(), "interrupted operation") {
-			t.Fatalf("remove error = %v, want interrupted-state refusal", err)
-		}
-	})
+func TestPiRemoveRefusesDrift(t *testing.T) {
+	t.Setenv(piConfigDirEnv, t.TempDir())
+	settingsPath, err := piSettingsPath()
+	if err != nil {
+		t.Fatalf("piSettingsPath: %v", err)
+	}
+	configPath := writePiPipelockConfig(t, piTestProxyURL)
+	if _, _, err := runPiCommand(t, "install", "--config", configPath, "--proxy", piTestProxyURL); err != nil {
+		t.Fatalf("install: %v", err)
+	}
+	if err := os.WriteFile(settingsPath, []byte(`{"httpProxy":"http://operator.example:8080"}`), 0o600); err != nil {
+		t.Fatalf("seed drift: %v", err)
+	}
+	_, _, err = runPiCommand(t, "remove")
+	if err == nil || !strings.Contains(err.Error(), "changed after installation") {
+		t.Fatalf("remove error = %v, want drift refusal", err)
+	}
 }
 
-func TestPiRemovePreparedInstall(t *testing.T) {
+// Reenter through the command while its final report is in progress.
+// An independent open must contend even when both calls share a process.
+type piOverlapWriter struct {
+	t      *testing.T
+	args   []string
+	called bool
+}
+
+func (w *piOverlapWriter) Write(p []byte) (int, error) {
+	w.called = true
+	if _, _, err := runPiCommand(w.t, w.args...); err == nil || !strings.Contains(err.Error(), "lock Pi settings") {
+		w.t.Errorf("overlapping %s: expected lock refusal, got %v", w.args[0], err)
+	}
+	return len(p), nil
+}
+
+func TestPiSerializesSettingsUpdates(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(piConfigDirEnv, dir)
+	settings := filepath.Join(dir, piSettingsFilename)
+	const prior = "http://prior.vendor.example:8080"
+	if err := os.WriteFile(settings, []byte(`{"httpProxy":"`+prior+`"}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	install := []string{"install", "--config", writePiPipelockConfig(t, piTestProxyURL), "--proxy", piTestProxyURL}
+	remove := []string{"remove"}
+	for _, step := range []struct {
+		first, second []string
+		want          string
+	}{
+		{install, remove, piTestProxyURL},
+		{remove, install, prior},
+	} {
+		writer := &piOverlapWriter{t: t, args: step.second}
+		cmd := PiCmd()
+		cmd.SetArgs(step.first)
+		cmd.SetOut(writer)
+		if err := cmd.Execute(); err != nil || !writer.called {
+			t.Fatalf("%s: no report or failed: %v", step.first[0], err)
+		}
+		if got := stringValue(t, readPiSettingsForTest(t, settings)[piHTTPProxyKey]); got != step.want {
+			t.Fatalf("overlap changed proxy: %q, want %q", got, step.want)
+		}
+	}
+}
+
+func TestPiRemoveInterruptedChange(t *testing.T) {
 	// The state writer escapes '&' in JSON. The old settings need not.
 	const prior = "http://prior.vendor.example:8080/?a=1&b=2"
 	for _, tc := range []struct {
-		name, proxy, report string
+		name, phase, proxy, report string
 	}{
-		{"target saved", piTestProxyURL, "Restored"},
-		{"prior still present", prior, "Cleared"},
-		{"operator change", "http://edited.vendor.example:8080", ""},
+		{"target saved", piStatePhasePrepared, piTestProxyURL, "Restored"},
+		{"prior still present", piStatePhasePrepared, prior, "Cleared"},
+		{"operator change", piStatePhasePrepared, "http://edited.vendor.example:8080", ""},
+		{"removal started", piStatePhaseRemoving, piTestProxyURL, "Restored"},
+		{"already restored", piStatePhaseRemoving, prior, "Cleared"},
+		{"operator change during removal", piStatePhaseRemoving, "http://edited.vendor.example:8080", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -470,7 +509,7 @@ func TestPiRemovePreparedInstall(t *testing.T) {
 				t.Fatal(err)
 			}
 			if err := writePiState(state, piState{
-				Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: piTestProxyURL,
+				Version: piStateVersion, Phase: tc.phase, Proxy: piTestProxyURL,
 				SettingsExisted: true, HadHTTPProxy: true, PriorHTTPProxy: json.RawMessage(`"` + prior + `"`),
 			}); err != nil {
 				t.Fatal(err)
@@ -592,6 +631,7 @@ func TestPiListenerDeclarations(t *testing.T) {
 		{"selected wildcard", "0.0.0.0:18889", "metrics_listen: '127.0.0.1:18889'", "metrics_listen"},
 		{"IPv6", "[::1]:18889", "metrics_listen: '[0:0:0:0:0:0:0:1]:18889'", "metrics_listen"},
 		{"IPv6 loopback zone", "[::1]:18889", "metrics_listen: '[::1%lo]:18889'", "metrics_listen"},
+		{"IPv6 wildcard zone", target, "metrics_listen: '[::%lo]:18889'", "metrics_listen"},
 		{"control", target, "kill_switch: {api_listen: '127.0.0.1:18889'}", "kill_switch.api_listen"},
 		{"scan", target, "scan_api: {listen: '[::ffff:127.0.0.1]:18889'}", "scan_api.listen"},
 		{"reverse", target, "reverse_proxy: {enabled: true, listen: ':18889'}", "reverse_proxy.listen"},
