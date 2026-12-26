@@ -56,7 +56,7 @@ Pipelock's block reasons are grouped by layer. The values are stable strings; ag
 | `tool_policy_deny` | A `mcp_tool_policy` rule blocked the call. |
 | `tool_chain_blocked` | A configured chain pattern matched the recent tool sequence. |
 | `tool_poisoning` | A tool description matched a poisoning pattern (rug-pull, suffix injection, etc.). |
-| `session_binding` | The tool inventory drifted from the session-pinned baseline. |
+| `session_binding` | Session binding refused a tool call with an unlisted name, a missing name, or no recorded tool list. This reason also covers A2A binding refusals and [HTTP listener state refusals](../specs/block-reason-header.md#mcp--tool-layer). |
 
 ### Posture / runtime
 
