@@ -53,14 +53,15 @@ python -m pipelock_aarp_verify receipt PATH --key PUBLIC_KEY_HEX [--json] [--cha
 
 The `receipt` subcommand verifies an EvidenceReceipt v2 file against a pinned
 Ed25519 public key. Its conformance coverage includes `proxy_decision_with_spans`
-and the fixture-only `secret_egress_decision_v1` kind. The latter validates typed
+and the `secret_egress_decision_v1` kind. The latter validates typed
 finding, byte-release, fallback and registry-commitment facts; a valid signature
 does not prove registry membership, policy compliance, producer coverage or
 durable append. Existing JCS formatting semantics remain unchanged.
 
 The secret-egress CLI corpus gate uses this in-repo reference explicitly. It does
 not replace the separately pinned published Python verifier in the ordinary
-legacy corpus gate or claim that the published package supports this new kind.
+legacy corpus gate. The current published `pipelock-verify` package also reads
+this kind.
 
 Exit codes: `0` appraised / linked, `1` fatal / not linked, `2` I/O or
 trust-file error, `3` valid receipt-chain prefix with an unproven end,

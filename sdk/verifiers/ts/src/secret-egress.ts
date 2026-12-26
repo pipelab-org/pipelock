@@ -1,7 +1,7 @@
 // Copyright 2026 Pipelock contributors
 // SPDX-License-Identifier: Apache-2.0
 
-// Fixture-only port of internal/egressevidence. Validation authenticates no
+// Port of internal/egressevidence. Validation authenticates no
 // registry membership, policy authority, producer coverage, or durability.
 import { isIP } from "node:net";
 import { objectMemberSpan } from "./rawjson.js";
@@ -90,7 +90,7 @@ function integer(value: unknown, minimum: number, label: string): void {
   }
 }
 
-// This stricter wire profile belongs only to the fixture-only new kind. It
+// This stricter wire profile belongs only to this kind. It
 // does not alter required/default/omitempty behavior for existing receipt kinds.
 export function validateSecretEgressEnvelope(value: unknown): void {
   const envelope = object(value, envelopeRequired, [
