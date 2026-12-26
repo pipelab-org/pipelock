@@ -544,6 +544,7 @@ You don't need a setting or a list of hosts for this. A few details to know:
 - Request limits, budgets and receipts count both the address and the host.
 - If a host's DNS answers change often, the client and Pipelock can see different addresses, and Pipelock closes the tunnel with the `address_mismatch` category. Point both at the same resolver.
 - A tunnel to an address with no SNI name works as it did before. `sni_require_tls` refuses it.
+- If you chain two Pipelocks with `egress_proxy`, upgrade the parent first. A parent on 3.9.0 or earlier refuses the child's HTTPS tunnels, because the child asks for an address and the client names a host.
 
 ## Egress Proxy
 

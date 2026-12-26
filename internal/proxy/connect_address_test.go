@@ -53,6 +53,12 @@ func addressHosts(cfg *config.Config) {
 // reports whether the bytes came back from the echo upstream.
 func connectHello(t *testing.T, proxyAddr, target, sni string) string {
 	t.Helper()
+	return connectHelloAfter(t, proxyAddr, target, sni, nil)
+}
+
+// connectHelloAfter runs between after the CONNECT reply, before the ClientHello.
+func connectHelloAfter(t *testing.T, proxyAddr, target, sni string, between func()) string {
+	t.Helper()
 	conn := dialProxy(t, proxyAddr)
 	defer func() { _ = conn.Close() }()
 	_, _ = fmt.Fprintf(conn, "CONNECT %s HTTP/1.1\r\nHost: %s\r\n\r\n", target, target)
@@ -64,6 +70,9 @@ func connectHello(t *testing.T, proxyAddr, target, sni string) string {
 	_ = resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		return fmt.Sprintf("HTTP %d", resp.StatusCode)
+	}
+	if between != nil {
+		between()
 	}
 	hello := buildClientHello(sni)
 	if _, err := conn.Write(hello); err != nil {
@@ -631,6 +640,46 @@ func TestConnectAddressKillSwitchBeforeName(t *testing.T) {
 	}
 	if blocks != 1 {
 		t.Fatalf("kill switch block receipts = %d, want 1", blocks)
+	}
+}
+
+// A reload can land while Pipelock waits for the ClientHello. The name is judged
+// by the policy in force when it arrives, and an unrelated reload changes nothing.
+func TestConnectAddressReloadBeforeName(t *testing.T) {
+	tests := []struct {
+		name string
+		mod  func(*config.Config)
+		want string
+	}{
+		{name: "unrelated change", mod: func(c *config.Config) { c.FetchProxy.Monitoring.Blocklist = []string{"other.example"} }, want: tunnelRelayed},
+		{name: "host is now blocklisted", mod: func(c *config.Config) { c.FetchProxy.Monitoring.Blocklist = []string{addressHostA} }, want: tunnelClosed},
+		{name: "host now has another address", mod: func(c *config.Config) { c.DNS.HostOverrides[addressHostA] = []string{"127.0.0.9"} }, want: tunnelClosed},
+		{name: "address is now internal", mod: func(c *config.Config) {
+			c.Internal = []string{"127.0.0.0/8"}
+			c.SSRF.IPAllowlist = nil
+		}, want: tunnelClosed},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			echo := listenEcho(t)
+			defer func() { _ = echo.Close() }()
+			addr, p, cleanup := setupForwardProxyWithInstance(t, addressHosts)
+			defer cleanup()
+			reload := func() {
+				next := p.cfgPtr.Load().Clone()
+				tt.mod(next)
+				sc, err := scanner.New(next)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !p.Reload(next, sc) {
+					t.Fatal("reload was refused")
+				}
+			}
+			if got := connectHelloAfter(t, addr, echo.Addr().String(), addressHostA, reload); got != tt.want {
+				t.Fatalf("tunnel = %q, want %q", got, tt.want)
+			}
+		})
 	}
 }
 
