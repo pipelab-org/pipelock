@@ -17,9 +17,11 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/luckyPipewrench/pipelock/internal/testwait"
@@ -317,6 +319,97 @@ func TestTransportWireFormat_StableContract(t *testing.T) {
 	}
 	if envCheck.BatchID != "batch-wire-format" {
 		t.Fatalf("envelope.batch_id = %q, want batch-wire-format", envCheck.BatchID)
+	}
+}
+
+type auditRoundTrip func(*http.Request) (*http.Response, error)
+
+func (f auditRoundTrip) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+// A request can expire while the worker still has time to deliver both the
+// retry and later batches. Exercise http.Client's actual timeout and wrapping
+// with a virtual clock, including the last attempt at the head of the queue.
+func TestTransportRun_RequestFailure(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		cancel  bool
+		exhaust bool
+	}{
+		{name: "client timeout"},
+		{name: "request canceled", cancel: true},
+		{name: "repeated timeouts", exhaust: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				_, priv, err := ed25519.GenerateKey(nil)
+				if err != nil {
+					t.Fatal(err)
+				}
+				q := openTestQueue(t, Config{})
+				for _, id := range []string{"first", "second"} {
+					if _, err := q.Enqueue(signedTestBatch(t, id, priv)); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var ids []string
+				var retryAfter time.Time
+				client := &http.Client{
+					Timeout: time.Second,
+					Transport: auditRoundTrip(func(r *http.Request) (*http.Response, error) {
+						defer func() { _ = r.Body.Close() }()
+						var upload batchUpload
+						if err := json.NewDecoder(r.Body).Decode(&upload); err != nil {
+							t.Fatal(err)
+						}
+						if time.Now().Before(retryAfter) {
+							t.Fatal("delivery retried before the retry delay elapsed")
+						}
+						ids = append(ids, upload.Envelope.BatchID)
+						if len(ids) == 1 || (tc.exhaust && len(ids) == 2) {
+							if tc.cancel {
+								retryAfter = time.Now().Add(time.Second)
+								return nil, context.Canceled
+							}
+							<-r.Context().Done()
+							retryAfter = time.Now().Add(time.Second)
+							return nil, r.Context().Err()
+						}
+						return &http.Response{StatusCode: http.StatusAccepted, Body: http.NoBody}, nil
+					}),
+				}
+				tr, err := NewTransport(TransportConfig{
+					BaseURL: "https://conductor.example", Queue: q, Client: client,
+					RetryDelay: time.Second, MaxDeliveryAttempts: 2,
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				ctx, cancel := context.WithTimeout(t.Context(), 10*time.Second)
+				defer cancel()
+				if err := tr.Run(ctx); ctx.Err() == nil || !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("Run returned %v with worker context %v", err, ctx.Err())
+				}
+				if !slices.Equal(ids, []string{"first", "first", "second"}) {
+					t.Fatalf("delivery order = %v, want first, first, second", ids)
+				}
+				var want Stats
+				if tc.exhaust {
+					want.Dead = 1
+				}
+				assertStats(t, q, want)
+
+				// A stopped worker must not claim a new record, even if a
+				// client would otherwise accept an already canceled request.
+				if _, err := q.Enqueue(signedTestBatch(t, "after-stop", priv)); err != nil {
+					t.Fatal(err)
+				}
+				if err := tr.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
+					t.Fatalf("restarting with expired context: %v", err)
+				}
+				want.Pending = 1
+				assertStats(t, q, want)
+			})
+		})
 	}
 }
 

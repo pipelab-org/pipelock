@@ -145,12 +145,15 @@ func (t *Transport) Run(ctx context.Context) error {
 		return errors.New("auditbatcher: nil context")
 	}
 	for {
+		// An HTTP attempt can time out or be canceled independently of the
+		// worker. Only the worker context ends the loop.
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		err := t.DeliverOnce(ctx)
 		switch {
 		case err == nil:
 			continue
-		case errors.Is(err, context.Canceled), errors.Is(err, context.DeadlineExceeded):
-			return err
 		case errors.Is(err, ErrQueueEmpty):
 			if !t.sleep(ctx, t.emptyDelay) {
 				return ctx.Err()
