@@ -56,7 +56,7 @@ func RunWSProxy(
 	// rather than observe PID 1 and become inert.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	safeClientOut := newMCPClientWriter(clientOut, opts)
-	safeLogW := &syncWriter{w: logW}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
 	ctx, stopSession, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer stopSession()
 

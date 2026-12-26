@@ -174,7 +174,7 @@ func RunHTTPProxy(
 	// syscall race; that needs a harness-owned lifetime primitive.
 	startupParentWatch := parentWatchOpts{startPPID: os.Getppid()}
 	wireClientOut := newMCPClientWriter(clientOut, opts)
-	safeLogW := &syncWriter{w: logW}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
 	ctx, cancel, sessionExit := newSessionBoundContext(ctx, startupParentWatch, clientIn, safeLogW, opts.sessionExitForTest)
 	defer cancel()
 	defer opts.closeNativeInputOnStop(clientIn)()

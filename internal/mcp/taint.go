@@ -642,17 +642,25 @@ func logReceiptEmitFailure(logW io.Writer, err error, requireReceipts bool, verd
 	}
 	// Only repeated writer outages share a log window. Never coalesce an
 	// individual audit gap or use the error text as a map key.
+	writer, _ := logW.(*syncWriter)
 	var cause string
 	switch {
-	case errors.Is(err, proxydecision.ErrEmitterUnhealthy):
-		cause = "v2_emitter_unhealthy"
+	case errors.Is(err, errMCPV2ReceiptEmit):
+		// Unlike v1, the v2 emitter has no failure counter. Count before
+		// throttling since the next summary may never be triggered.
+		if writer != nil && writer.receiptMetrics != nil {
+			writer.receiptMetrics.RecordEmitFailure(receipt.FailReasonRecord)
+			if errors.Is(err, proxydecision.ErrEmitterUnhealthy) {
+				cause = "v2_emitter_unhealthy"
+			}
+		}
 	case errors.Is(err, receipt.ErrEmitterUnhealthy):
 		cause = "emitter_unhealthy"
 	case errors.Is(err, ael.ErrUnavailable):
 		cause = "native_ael_admission"
 	}
 	var limiter *receipt.FailureLog
-	if writer, ok := logW.(*syncWriter); ok && cause != "" {
+	if writer != nil && cause != "" {
 		limiter = &writer.receiptFailures
 	}
 	switch action, count := limiter.Observe(cause); action {

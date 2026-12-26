@@ -133,7 +133,7 @@ func runProxyWithSandbox(ctx context.Context, sandboxCmd *exec.Cmd, start func()
 	defer recordMCPBaselineSample(opts, rec)
 
 	safeClientOut := newMCPClientWriter(clientOut, opts)
-	safeLogW := &syncWriter{w: logW}
+	safeLogW := &syncWriter{w: logW, receiptMetrics: opts.Metrics}
 	// Same arming order as RunProxy: settlement and the other shutdown defers
 	// still see live intake, then the gate closes, then the writers retire.
 	inputGate := &retirableReader{r: clientIn}
