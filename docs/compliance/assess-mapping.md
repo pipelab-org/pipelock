@@ -60,7 +60,7 @@ For procurement and security questionnaires:
 
 1. Run `pipelock assess init --config pipelock.yaml`, then `assess run` and `assess finalize --attestation --badge` against the deployment under review.
 2. Share the produced `assessment.json` (paid tier) or `summary.json` (free tier) along with this document.
-3. The bundle's `compliance` array reports per-framework `covered / partial / not_covered` counts from the shipped mappings.
+3. For per-framework `covered / partial / not_covered` counts, use the `compliance` array in `attestation.json` (paid tier) or `summary.json` (free tier). They come from the shipped mappings. The array in `assessment.json` lists each control instead.
 4. The detached attestation (`attestation.json` + `.sig`) supplies cryptographic provenance for the report, signed with the operator's Ed25519 key. Verify with `pipelock assess verify-attestation`.
 
 ## Discovery and assessment scoring
