@@ -85,9 +85,21 @@ func (httpDispatcher) Release(ctx context.Context, client *Client, key, tier str
 	}
 	_, _ = fmt.Fprintf(out, "released %s: %s -> %s (changed=%t)\n", resp.Key, resp.PreviousTier, resp.NewTier, resp.Changed)
 	if !resp.Changed {
-		_, _ = fmt.Fprintln(out, "airlock did not change; this does not clear destination adaptive scores. use reset.")
+		if isInvocationSessionKey(key) {
+			_, _ = fmt.Fprintln(out, "airlock did not change; release changes airlock tiers only and does not clear adaptive scores or exposure. invocation sessions cannot be reset via the admin API; wait for auto-recovery.")
+		} else {
+			_, _ = fmt.Fprintln(out, "airlock did not change; release changes airlock tiers only and does not clear adaptive scores or exposure. use reset for adaptive state.")
+		}
 	}
 	return nil
+}
+
+// isInvocationSessionKey matches the MCP invocation key prefixes rejected by
+// the session admin reset and terminate endpoints.
+func isInvocationSessionKey(key string) bool {
+	return strings.HasPrefix(key, "mcp-stdio-") ||
+		strings.HasPrefix(key, "mcp-http-") ||
+		strings.HasPrefix(key, "mcp-ws-")
 }
 
 func (httpDispatcher) Terminate(ctx context.Context, client *Client, key string, out io.Writer) error {
@@ -111,10 +123,12 @@ func recoverCmd(flags *rootFlags) *cobra.Command {
 		Long: `Interactive recovery helper. Walks the operator through inspect and
 explain for the given session, then prompts for an action.
 
-Reset clears adaptive score and destination-scoped airlock. Release
-only moves session-wide airlock. If inspect shows airlock none and a
-destination at hard, reset is the matching action; release to none
-is a no-op on that session.
+Reset clears adaptive score and airlock tiers on identity sessions while
+keeping task and exposure state. Terminate also requests cancellation of
+registered streams while keeping task and exposure state. Release
+changes airlock tiers only and does not clear adaptive scores or
+exposure. Invocation sessions (mcp-stdio-/mcp-http-/mcp-ws-) reject
+reset and terminate with 400.
 
 Use --choice to script the workflow non-interactively. Accepted
 values: reset, release-none, release-soft, terminate, leave. Use
@@ -191,10 +205,10 @@ func validateRecoverChoice(raw string) error {
 func promptRecoveryChoice(in io.Reader, out io.Writer) (recoveryChoice, error) {
 	_, _ = fmt.Fprintln(out, "")
 	_, _ = fmt.Fprintln(out, "Choose recovery action:")
-	_, _ = fmt.Fprintln(out, "  1) reset adaptive state (clears score and destination airlock)")
-	_, _ = fmt.Fprintln(out, "  2) release airlock to none (session-wide airlock only)")
-	_, _ = fmt.Fprintln(out, "  3) release airlock to soft")
-	_, _ = fmt.Fprintln(out, "  4) terminate (destructive)")
+	_, _ = fmt.Fprintln(out, "  1) reset adaptive state (identity only; clears score and airlock, keeps task/exposure)")
+	_, _ = fmt.Fprintln(out, "  2) release airlock to none (airlock tiers only)")
+	_, _ = fmt.Fprintln(out, "  3) release airlock to soft (airlock tiers only)")
+	_, _ = fmt.Fprintln(out, "  4) terminate (identity only; requests stream cancellation and resets adaptive state, keeps task/exposure)")
 	_, _ = fmt.Fprintln(out, "  5) leave as-is")
 	_, _ = fmt.Fprint(out, "> ")
 

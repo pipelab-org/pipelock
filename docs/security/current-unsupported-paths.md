@@ -78,7 +78,7 @@ No built-in tool-policy rule matches `ssh`, `scp`, `sftp`, or SSH Git remotes. I
 
 ```yaml
 mcp_tool_policy:
-  enabled: true   # required for any rule here to be checked
+  enabled: true   # rules are not checked when this is false
   # Keep action and every other existing setting and rule as they are.
   rules:
     # ...existing rules...
