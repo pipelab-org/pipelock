@@ -923,6 +923,9 @@ func testConnectChargesEarlyBytesBeforeKillSwitch(t *testing.T, addressPinned bo
 	p.ks = killswitch.New(p.cfgPtr.Load())
 	writeFinished := make(chan error, 1)
 	p.dialer = activateKillSwitchOnWriteDialer{base: p.dialer, ks: p.ks, writeFinished: writeFinished}
+	const agentBytes = 1 << 20
+	budget := newFixedRemainingBudget(agentBytes)
+	p.editionPtr.Store(&editionSnapshot{fixedBudgetEdition{cfg: p.cfgPtr.Load(), sc: p.scannerPtr.Load(), budget: budget}})
 
 	target := ln.Addr().String()
 	if !addressPinned {
@@ -947,6 +950,7 @@ func testConnectChargesEarlyBytesBeforeKillSwitch(t *testing.T, addressPinned bo
 	for _, host := range budgetHosts {
 		testwait.For(t, 5*time.Second, func() bool { return overDataBudget(t, p, host) }, "early bytes were not charged to %s after the kill switch", host)
 	}
+	testwait.For(t, 5*time.Second, func() bool { return budget.RemainingBytes() < agentBytes }, "early bytes were not charged to the agent after the kill switch")
 }
 
 // Interception dials for each inner request, so it must not keep the address
