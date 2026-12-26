@@ -131,7 +131,7 @@ trigger fields.
 - **MCP response scanning:** enabled phrase rules can check tool results before delivery.
 - **State/control poisoning patterns:** optional rules match known wording for credential solicitation ("please send your API key to verify"), preference manipulation, and silent credential handling.
 - **Pre-filter optimization:** keyword-based gating skips expensive regex on clean content. Scan latency for clean responses stays in the low-microsecond range on typical hardware.
-- **Request-body prompt-injection scanning (v2.5):** enabled request-body scans cover JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. When wording checks are enabled, matches follow `request_body_scanning.action` unless `prompt_injection_detection.action: warn` limits them to warnings. When an enforced refusal is attributed to a phrase match, Pipelock returns 403 with `X-Pipelock-Block-Reason: prompt_injection` before the request reaches the upstream. Other controls can still refuse a request when a phrase match only generates a warning.
+- **Request-body prompt-injection scanning (v2.5):** enabled request-body scans cover JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. When wording checks are enabled, matches follow `request_body_scanning.action` unless `prompt_injection_detection.action: warn` limits them to warnings. For an enforced HTTP refusal attributed to a phrase match, Pipelock returns 403 with `X-Pipelock-Block-Reason: prompt_injection` before the request reaches the upstream. WebSocket refusals use a close frame. Other controls can still refuse a request when a phrase match only generates a warning.
 
 **Configuration:** `prompt_injection_detection`, `response_scanning`, `request_body_scanning`
 
@@ -234,11 +234,11 @@ For full release history see [`CHANGELOG.md`](../../CHANGELOG.md). This appendix
 - **Optional request-body phrase matching** across JSON, form-urlencoded, multipart, raw text, split-field, and key-as-payload shapes. See MCP06 above for the current settings.
 - **Critical body-DLP hard-blocking in enforce mode** for AWS / Anthropic / GitHub-token-shaped findings — **MCP01** (Token Mismanagement & Secret Exposure).
 - **Provider-aware redaction** (Anthropic + OpenAI + Gemini parsers) with hardened placeholder semantics and tightened Databricks pattern — **MCP01**.
-- **`pipelock claude hook` unsupported-event fail-closed default** on non-`PreToolUse` Claude Code hook events (`PostToolUse`, `PreCompact`, `SessionStart`); the PreToolUse path itself uses an unknown-tool full-scan fallback rather than a hard deny. This control contributes to both **MCP05** (Command Injection & Execution — scanning catches injection in unknown-tool input) and **MCP02** (Privilege Escalation via Scope Creep — unknown tools cannot bypass the scan path) at the IDE-hook surface.
+- **`pipelock claude hook` unsupported-event fail-closed default** on non-`PreToolUse` Claude Code hook events (`PostToolUse`, `PreCompact`, `SessionStart`); the PreToolUse path itself uses an unknown-tool full-scan fallback rather than a hard deny. This control contributes to both **MCP05** (Command Injection & Execution — scanning can flag known phrases in unknown-tool input when the rules are on) and **MCP02** (Privilege Escalation via Scope Creep — unknown tools cannot bypass the scan path) at the IDE-hook surface.
 - **Host containment lifecycle CLI** (`pipelock contain install / verify / rollback / add-tool / grant-workspace / revoke-workspace / ca-refresh`) — **MCP02**.
 - **Audit Packet v0 schema + Go / TypeScript / Rust / Python verifier implementations** — **MCP08** (Lack of Audit and Telemetry).
 - **Strict-default SPIFFE actor enforcement on inbound mediation envelopes + `pipelock envelope trust` operator CLI** — **MCP07** (Insufficient Authentication & Authorization).
 - **Activation-time tombstone enforcement** preventing re-promotion of withdrawn contracts — **MCP02**.
-- **Skill-poisoning instruction-recognition coverage** (memory-persistence / credential-solicitation / covert-action directives) — **MCP03** (Tool Poisoning).
+- **Optional phrase rules for tool definitions** (known memory-persistence, credential-solicitation, and covert-action wording) — **MCP03** (Tool Poisoning).
 - **Rules-bundle keyring separated from license key** so bundle signing rotates independently — **MCP04** (Software Supply Chain Attacks & Dependency Tampering).
 - **Optional OTel `agent.threat.detection.*` attributes** — **MCP08**.

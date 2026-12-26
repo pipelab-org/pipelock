@@ -23,7 +23,7 @@ How Pipelock addresses the [OWASP Top 10 for Large Language Model Applications (
 
 **Pipelock coverage:**
 
-- **Response scanning:** fetched web content is checked against any phrase rules that are on. It isn't checked for secrets. The phrase rules are optional. Actions for a rule that is on: `block`, `strip`, or `warn` (legacy `ask` is deprecated and fails closed as `block`).
+- **Response scanning:** fetched web content is checked against any phrase rules that are on. It isn't checked for secrets. The phrase rules are optional. Actions for a rule that is on are `block`, `strip`, or `warn`. The deprecated `ask` action maps to `block`. Setting `prompt_injection_detection.action: warn` caps wording matches at warnings.
 - **MCP response scanning:** `pipelock mcp proxy` wraps MCP servers and checks JSON-RPC tool results for secrets and for wording rules that are on. Text is concatenated across content blocks.
 - **MCP input scanning:** client requests are scanned for secrets in tool arguments, and for wording rules that are on, before they reach the MCP server.
 - **Content extraction:** HTML is converted to clean text via go-readability, removing scripts and styles before the text is checked. That doesn't detect an instruction written in the visible text.
