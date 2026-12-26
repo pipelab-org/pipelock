@@ -229,16 +229,12 @@ func scoreResponseScanning(cfg *config.Config, findings *[]ScoreFinding) ScoreCa
 		if cfg.ResponseScanning.Action == config.ActionBlock || cfg.ResponseScanning.Action == config.ActionAsk {
 			score += 3 // findings are enforced (legacy ask fails closed as block)
 		} else {
-			// Strip already refuses a result with a secret it can't remove, so
-			// blocking adds nothing for secrets there.
-			message := fmt.Sprintf("Response scanning action is %q — consider 'block', which also stops secrets found in MCP results", cfg.ResponseScanning.Action)
-			if cfg.ResponseScanning.Action == config.ActionStrip {
-				message = "Response scanning action is \"strip\" — matched phrases are removed when they can be, and the response is refused when they can't. 'block' always refuses it"
-			}
+			// States the score only. What block would change depends on the wording
+			// policy and each MCP server's trust, which this line can't sum up.
 			*findings = append(*findings, ScoreFinding{
 				Severity: scoreSevWarning,
 				Category: "Response Scanning",
-				Message:  message,
+				Message:  fmt.Sprintf("Response scanning action is %q, not \"block\", so this category doesn't get its last 3 points", cfg.ResponseScanning.Action),
 			})
 		}
 		switch cfg.PromptInjectionMode() {

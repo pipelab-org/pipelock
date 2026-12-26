@@ -4,6 +4,7 @@
 package audit
 
 import (
+	"fmt"
 	"slices"
 	"strings"
 	"testing"
@@ -762,32 +763,28 @@ func TestScoreResponseScanningDisclosesWarnOnlyPhrases(t *testing.T) {
 	}
 }
 
-// The reason to choose block differs: under strip, a secret in an MCP result
-// already refuses it.
-func TestScoreResponseScanningActionAdvice(t *testing.T) {
-	for action, want := range map[string]string{
-		config.ActionWarn:  "also stops secrets found in MCP results",
-		config.ActionStrip: "'block' always refuses it",
-		config.ActionBlock: "",
-	} {
+// The line reports the score and promises nothing about what block would stop:
+// that depends on the wording policy and on each MCP server's trust.
+func TestScoreResponseScanningActionLine(t *testing.T) {
+	for action, points := range map[string]int{config.ActionWarn: 7, config.ActionStrip: 7, config.ActionBlock: 10} {
 		cfg := config.Defaults()
 		cfg.ResponseScanning.Action = action
 		var findings []ScoreFinding
-		scoreResponseScanning(cfg, &findings)
+		if got := scoreResponseScanning(cfg, &findings).Score; got != points {
+			t.Errorf("%s: score = %d, want %d", action, got, points)
+		}
 		var got []string
 		for _, f := range findings {
 			if f.Category == "Response Scanning" {
 				got = append(got, f.Message)
 			}
 		}
-		if want == "" {
-			if len(got) != 0 {
-				t.Errorf("%s: unexpected advice %q", action, got)
-			}
-			continue
+		var want []string
+		if points < maxResponseScanningScore {
+			want = []string{fmt.Sprintf("Response scanning action is %q, not \"block\", so this category doesn't get its last 3 points", action)}
 		}
-		if len(got) != 1 || !strings.Contains(got[0], want) {
-			t.Errorf("%s: advice = %q, want %q", action, got, want)
+		if !slices.Equal(got, want) {
+			t.Errorf("%s: findings = %q, want %q", action, got, want)
 		}
 	}
 }
