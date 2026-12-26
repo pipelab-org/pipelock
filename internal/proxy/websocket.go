@@ -3066,7 +3066,9 @@ func (r *wsRelay) handleClientMessageBodyResult(log *audit.Logger, bodyBytes []b
 	}
 
 	receiptPattern := reason
-	reason = result.withAudienceExplanation(reason)
+	// DLP always follows the connection's opening config; promptInjectionHardBlock
+	// records when a live reload turned on prompt-injection blocking.
+	reason = result.refusalTextWithPromptBlock(reason, r.hostname, r.cfg, promptInjectionHardBlock)
 	defer func() { r.clientReceiptCfg = nil }()
 	if promptInjectionHardBlock || isFailClosedBodyResult(result, bodyBytes) {
 		if promptInjectionHardBlock {

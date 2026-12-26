@@ -111,6 +111,10 @@ type explainEventReport struct {
 	actionID  string
 	requestID string
 
+	// secretNames are the pattern names a body refusal's reason starts with,
+	// set only when this config knows every one of them.
+	secretNames string
+
 	// inspectedInside is set when requests inside an encrypted connection were
 	// inspected. mayHaveSent is set when another event under the same id shows
 	// traffic reached a destination or a redirect was followed.
@@ -693,6 +697,9 @@ func buildExplainEventReport(raw map[string]any, id, matchedField string, saniti
 		actionID:        eventFieldString(raw, "action_id"),
 		requestID:       eventFieldString(raw, explainEventIDRequest),
 	}
+	if head, names, _, ok := sanitizer.bodySecret(reason); ok && head == "" {
+		report.secretNames = names
+	}
 	if report.RemediationHint == "" && scannerName != "" {
 		guidance, _ := scanner.GuidanceForResultWithPatterns(scannerName, reason, patterns)
 		report.RemediationHint = sanitizer.field(guidance.OperatorKnob)
@@ -980,21 +987,81 @@ type explainEventSanitizer struct {
 
 const explainEventBodySecretPrefix = "request body contains secret: "
 
-// reason renders a logged reason. Pipelock's own body refusal reads "contains
-// secret: NAME", which the redactor would otherwise take for a credential
-// assignment and hide. Log text is untrusted, so the phrase is shown only when
-// every name in it is a pattern this config knows.
-func (s explainEventSanitizer) reason(value string) string {
-	names, ok := strings.CutPrefix(value, explainEventBodySecretPrefix)
-	if !ok {
-		return s.field(value)
+func (s explainEventSanitizer) knownPatternList(names string) bool {
+	if names == "" {
+		return false
 	}
 	for name := range strings.SplitSeq(names, ", ") {
 		if !s.patternNames[name] {
-			return s.field(value)
+			return false
 		}
 	}
-	return value
+	return true
+}
+
+func (s explainEventSanitizer) splitKnownNamesAndUnread(names string) (known, unread string, ok bool) {
+	if s.knownPatternList(names) {
+		return names, "", true
+	}
+	for offset := 0; offset < len(names); {
+		idx := strings.Index(names[offset:], "; ")
+		if idx < 0 {
+			break
+		}
+		cut := offset + idx
+		candidate := names[:cut]
+		tail := names[cut+2:]
+		if s.knownPatternList(candidate) && explainEventUnreadClause(tail) {
+			return candidate, tail, true
+		}
+		offset = cut + 2
+	}
+	return "", "", false
+}
+
+// explainEventUnreadClause reports whether clause, the text after the names in
+// a refusal, says the body was not fully read. A blocking phrase can follow a
+// memory stop.
+func explainEventUnreadClause(clause string) bool {
+	return scanner.IsUnreadBodyReason(clause) || strings.HasPrefix(clause, scanner.RequestMemoryReason+"; ")
+}
+
+// bodySecret splits a body refusal into the text before its secret clause, the
+// pattern names, and the text after them. It fails unless this config knows
+// every name. The text around the names is still untrusted.
+func (s explainEventSanitizer) bodySecret(value string) (head, names, notes string, ok bool) {
+	head, rest, ok := strings.Cut(value, explainEventBodySecretPrefix)
+	if !ok || (head != "" && !strings.HasSuffix(head, "; ")) {
+		return "", "", "", false
+	}
+	names, notes = scanner.CutRefusalNotes(rest)
+	names, unread, ok := s.splitKnownNamesAndUnread(names)
+	if !ok {
+		return "", "", "", false
+	}
+	if unread != "" && notes != "" {
+		unread += "; "
+	}
+	return head, names, unread + notes, true
+}
+
+// reason renders a logged reason. Pipelock's own body refusal reads "contains
+// secret: NAME", which the redactor would otherwise take for a credential
+// assignment and hide. Log text is untrusted, so the phrase is shown only when
+// every name in it is a pattern this config knows. Notes after the names are
+// redacted like any other text.
+func (s explainEventSanitizer) reason(value string) string {
+	head, names, notes, ok := s.bodySecret(value)
+	if !ok {
+		return s.field(value)
+	}
+	if head != "" {
+		head = s.field(strings.TrimSuffix(head, "; ")) + "; "
+	}
+	if notes != "" {
+		notes = "; " + s.field(notes)
+	}
+	return head + explainEventBodySecretPrefix + names + notes
 }
 
 func newExplainEventSanitizer(cfg *config.Config) (explainEventSanitizer, error) {

@@ -19,8 +19,10 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/audit"
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
+	"github.com/luckyPipewrench/pipelock/internal/contententropy"
 	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/recorder"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/signing"
 )
 
@@ -149,6 +151,113 @@ func TestExplainEvent_BodySecretReasonShownOnlyForKnownPatterns(t *testing.T) {
 		if !strings.Contains(out, want) || strings.Contains(out, "hunter2") {
 			t.Errorf("reason %q: want %q in\n%s", reason, want, out)
 		}
+	}
+}
+
+// A body refusal can name a warning-only match or a failed scan after the
+// secret. The summary names only the secret, and the rest stays untrusted text.
+func TestExplainEvent_BodySecretReasonWithNotes(t *testing.T) {
+	const secret = "request body contains secret: AWS Access ID"
+	const failed = "; request body scan failed: compressed content exceeds the inspection limit"
+	for _, tt := range []struct{ logged, want string }{
+		{secret + "; warning only: Stripe Key", secret + "; warning only: Stripe Key"},
+		{secret + failed, secret + failed},
+		{secret + "; warning only: Stripe Key" + failed, secret + "; warning only: Stripe Key" + failed},
+		{secret + "; warning only: secret: hunter2", secret + "; [redacted]"},
+		{secret + "; warning only: Stripe Key; secret: hunter2", secret + "; [redacted]"},
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, tt.logged)
+		log := writeAuditLines(t, line)
+		out, err := runExplainCmd(t, "event", "r", "--log", log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "Why:     "+tt.want+"\n") || strings.Contains(out, "hunter2") {
+			t.Errorf("reason %q: want %q in\n%s", tt.logged, tt.want, out)
+		}
+		got := recentJSON(t, "--log", log).Events
+		if len(got) != 1 || !strings.HasSuffix(got[0].Summary, "looks like it contains a secret: AWS Access ID") {
+			t.Errorf("reason %q: summary = %+v", tt.logged, got)
+		}
+	}
+}
+
+// An unread body refusal with a warning-only note must not be summarized as an
+// enforcing secret just because the audit record retains the body_dlp scanner.
+func TestExplainEvent_UnreadWarningSummary(t *testing.T) {
+	for _, reason := range []string{
+		"RAR upload not fully read: no reader; warning only: Example Note; " + scanner.IncompleteFileGovernedSuffix,
+		"compressed content (zstd) cannot be inspected; warning only: Inventory DLP match: Format Marker; " + scanner.IncompleteFileGovernedSuffix,
+		scanner.RequestMemoryReason + "; warning only: Example Note",
+		contententropy.Reason(&contententropy.Finding{Entropy: 5, Threshold: 4.5, Length: 100}) + "; warning only: Example Note",
+		contententropy.Reason(&contententropy.Finding{Encoding: "hex", Entropy: 4, Threshold: 3.5, Length: 100}) + "; warning only: Example Note",
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"wss://a.vendor.example/notes","request_id":"r","reason":%q}`, reason)
+		log := writeAuditLines(t, line)
+		got := recentJSON(t, "--log", log).Events
+		if len(got) != 1 {
+			t.Fatalf("reason %q: events = %+v, want 1", reason, got)
+		}
+		if strings.Contains(got[0].Summary, "contains a secret") {
+			t.Errorf("reason %q: unread warning summarized as secret: %q", reason, got[0].Summary)
+		}
+		if !strings.Contains(got[0].Summary, reason) {
+			t.Errorf("reason %q: summary dropped the cause: %q", reason, got[0].Summary)
+		}
+	}
+}
+
+// A secret found before the body could not be fully read keeps both facts in
+// the reason, and the summary names only the secret.
+func TestExplainEvent_SecretThenUnreadNamesOnlySecret(t *testing.T) {
+	const secret = "request body contains secret: AWS Access ID; "
+	const phrase = "request body contains prompt injection: Example Phrase"
+	for _, reason := range []string{
+		secret + "RAR upload not fully read: no reader; " + scanner.IncompleteFileGovernedSuffix,
+		secret + "RAR upload not fully read: no reader; " + phrase + "; " + scanner.IncompleteFileGovernedSuffix,
+		secret + scanner.RequestMemoryReason,
+		secret + scanner.RequestMemoryReason + "; " + phrase,
+	} {
+		line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, reason)
+		log := writeAuditLines(t, line)
+		out, err := runExplainCmd(t, "event", "r", "--log", log)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out, "Why:     "+reason+"\n") {
+			t.Errorf("reason %q not shown in full:\n%s", reason, out)
+		}
+		got := recentJSON(t, "--log", log).Events
+		if len(got) != 1 || !strings.HasSuffix(got[0].Summary, "looks like it contains a secret: AWS Access ID") {
+			t.Errorf("reason %q: summary = %+v", reason, got)
+		}
+	}
+	// Text after a memory stop is still untrusted.
+	sanitizer, err := newExplainEventSanitizer(config.Defaults())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, want := sanitizer.reason(secret+scanner.RequestMemoryReason+"; secret: hunter2"), secret+explainEventRedacted; got != want {
+		t.Errorf("untrusted tail = %q, want %q", got, want)
+	}
+}
+
+// When a non-DLP cause leads and a known secret clause follows after "; ",
+// explain event must preserve both instead of redacting the entire reason.
+func TestExplainEvent_AppendedBodySecretReason(t *testing.T) {
+	reason := "request body contains prompt injection: Example Phrase; request body contains secret: AWS Access ID; warning only: Example Note"
+	line := fmt.Sprintf(`{"event":"blocked","scanner":"body_dlp","url":"https://a.vendor.example","request_id":"r","reason":%q}`, reason)
+	log := writeAuditLines(t, line)
+	out, err := runExplainCmd(t, "event", "r", "--log", log)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out, "Why:     "+reason+"\n") {
+		t.Errorf("want full reason in explain event output:\n%s", out)
+	}
+	got := recentJSON(t, "--log", log).Events
+	if len(got) != 1 || strings.Contains(got[0].Summary, "[redacted]") || !strings.Contains(got[0].Summary, "AWS Access ID") {
+		t.Errorf("summary redacted appended secret clause: %+v", got)
 	}
 }
 
@@ -968,5 +1077,40 @@ func TestExplainEvent_PlainReasons(t *testing.T) {
 	out, err := runExplainCmd(t, "event", "r", "--log", writeAuditLines(t, line))
 	if err != nil || !strings.Contains(out, "Pipelock stopped a request to an unrecorded destination: no reason recorded.") {
 		t.Errorf("sparse record: %v\n%s", err, out)
+	}
+}
+
+// A configured pattern name can hold the separator the refusal notes use.
+func TestExplainEvent_BodySecretNameWithSemicolon(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.DLP.Patterns = append(cfg.DLP.Patterns, config.DLPPattern{Name: "Acme; Production", Regex: `acme-\d{9}`, Severity: "high"})
+	sanitizer, err := newExplainEventSanitizer(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, reason := range []string{
+		"request body contains secret: Acme; Production",
+		"request body contains secret: Acme; Production, AWS Access ID; request body scan failed: context canceled",
+	} {
+		if got := sanitizer.reason(reason); got != reason {
+			t.Errorf("reason(%q) = %q", reason, got)
+		}
+	}
+	report := buildExplainEventReport(map[string]any{"scanner": scanner.ScannerBodyDLP, "reason": "request body contains secret: Acme; Production; warning only: Stripe Key"}, "r", explainEventIDRequest, sanitizer)
+	if got := explainEventSecretName(report); got != "Acme; Production" {
+		t.Errorf("secret name = %q", got)
+	}
+	unreadClause := "RAR upload not fully read" + scanner.IncompleteFileGovernedSuffix
+	for _, reason := range []string{
+		"request body contains secret: Acme; Production; " + unreadClause,
+		"request body contains secret: Acme; Production; " + unreadClause + "; warning only: Stripe Key",
+	} {
+		if got := sanitizer.reason(reason); got != reason {
+			t.Errorf("reason with unread clause(%q) = %q", reason, got)
+		}
+	}
+	unknown := "request body contains secret: Unknown Pattern; " + unreadClause
+	if got := sanitizer.reason(unknown); got != explainEventRedacted {
+		t.Errorf("unknown pattern with unread clause = %q, want %q", got, explainEventRedacted)
 	}
 }
