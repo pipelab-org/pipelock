@@ -455,7 +455,7 @@ func shouldHardBlockBodyPromptInjection(result BodyScanResult, _ string, cfg *co
 	if cfg == nil {
 		return true
 	}
-	if !cfg.EnforceEnabled() {
+	if !cfg.EnforceEnabled() || cfg.PromptInjectionMode() != config.ActionBlock {
 		return false
 	}
 	// result.Action carries only DLP, entropy, address and unread-file
@@ -570,6 +570,21 @@ func blockingBodyFinding(result BodyScanResult, hostname string, cfg *config.Con
 		return bodyBlockCauseEntropy
 	}
 	return bodyBlockCauseUnknown
+}
+
+// bodyReceiptPattern names the unfinished scan on the receipt when a scan
+// failure stopped a body that only also carried prompt-injection wording (which
+// may be warn-only). Secret, address, redaction and blocking entropy findings
+// keep their existing receipt pattern.
+func bodyReceiptPattern(result BodyScanResult, reason string) string {
+	if result.ScanError != "" &&
+		result.RedactionBlockReason == "" &&
+		len(result.DLPMatches) == 0 &&
+		len(result.AddressFindings) == 0 &&
+		(result.EntropyFinding == nil || result.EntropyAction != config.ActionBlock) {
+		return "request body scan failed: " + result.ScanError
+	}
+	return reason
 }
 
 // bodyInspectionLimitDetail reports the DLP limit and whether it was the sole scan failure.

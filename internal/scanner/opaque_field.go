@@ -201,6 +201,7 @@ func opaqueFieldResult(whole ResponseScanResult, sections func() ResponseScanRes
 	if !result.Failed() && (!result.Clean || len(result.WarnedMatches) > 0) {
 		result.Clean, result.InspectionIncomplete = false, true
 		result.ScanError = injectionDecodeLimitReason
+		result.Assessment = whole.Assessment
 	}
 	return result
 }
