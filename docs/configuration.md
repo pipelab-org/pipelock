@@ -540,7 +540,8 @@ With `sni_verification` on, Pipelock checks such a tunnel twice. The address goe
 
 You don't need a setting or a list of hosts for this. A few details to know:
 
-- The address has to pass on its own. An internal address stays blocked even when the name is in `trusted_domains`, and in `strict` mode the address itself has to be in `api_allowlist` or have an exact entry in `destination_grants`.
+- The address has to pass on its own. Listing the name in `trusted_domains` doesn't unblock an internal address. Only `ssrf.ip_allowlist` or an exact `destination_grants` entry for that address does. In `strict` mode the address itself has to be in `api_allowlist` or have an exact entry in `destination_grants`.
+- If a config reload lands while Pipelock waits for the ClientHello, the name is judged by the new config, and an internal address that is no longer allowed is refused. Other rules for the address were applied when the client asked for the tunnel, as with any CONNECT, so they take effect on the next one.
 - Request limits, budgets and receipts count both the address and the host. Hosts that share an address, such as a CDN's, share that address's limits.
 - With TLS interception, Pipelock opens its own connections to the named host, as in any intercepted tunnel. A request can reach another of that host's addresses. Without interception, the tunnel uses the address the client asked for.
 - If a host's DNS answers change often, the client and Pipelock can see different addresses, and Pipelock closes the tunnel with the `address_mismatch` category. Point both at the same resolver.
