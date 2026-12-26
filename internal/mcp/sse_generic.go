@@ -4,7 +4,6 @@
 package mcp
 
 import (
-	"bufio"
 	"context"
 	"errors"
 	"fmt"
@@ -710,17 +709,14 @@ func ScanGenericSSEStreamWithOptions(
 	}
 }
 
-// endSSEStream delivers what is held when the upstream ends or its connection
-// breaks: no later event can complete a match with it, and some servers drop the
-// connection right after their last event. A canceled stream delivers nothing.
-// Neither does one that ends at a reader limit, because the text past the limit
-// arrived and was not scanned.
+// endSSEStream delivers held events only when the upstream ends cleanly. A
+// read error, reader limit, or canceled stream drops them because the stream
+// contents were not fully scanned.
 func endSSEStream(ctx context.Context, holdback *sseHoldback, readErr error, label string) error {
 	eof := errors.Is(readErr, io.EOF)
-	broken := errors.Is(readErr, transport.ErrIncompleteResponse) && !errors.Is(readErr, bufio.ErrTooLong)
 	// EOF can race with cancellation while the read is in flight.
 	deliverErr := ctx.Err()
-	if deliverErr == nil && (eof || broken) {
+	if deliverErr == nil && eof {
 		deliverErr = holdback.releaseAll()
 	}
 	if eof {

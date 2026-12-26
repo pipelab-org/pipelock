@@ -284,14 +284,14 @@ func TestSSEHoldback_StreamEnd(t *testing.T) {
 		t.Run(name+"/read error", func(t *testing.T) {
 			var out syncBuffer
 			err := scan(t.Context(), &sseErrReader{payload: []byte(first), err: boom}, &out, GenericSSEScanOptions{})
-			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream read") || out.String() != first {
-				t.Fatalf("err=%v out=%q, want the read error after the clean event", err, out.String())
+			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream read") || out.String() != "" {
+				t.Fatalf("err=%v out=%q, want the read error and no held output", err, out.String())
 			}
 		})
-		t.Run(name+"/read error and failed write", func(t *testing.T) {
+		t.Run(name+"/read error drops held event", func(t *testing.T) {
 			err := scan(t.Context(), &sseErrReader{payload: []byte(first), err: boom}, sseErrWriter{}, GenericSSEScanOptions{})
-			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream write") {
-				t.Fatalf("err=%v, want both failures", err)
+			if !errors.Is(err, boom) || !strings.Contains(err.Error(), "stream read") {
+				t.Fatalf("err=%v, want the read error and no held delivery", err)
 			}
 		})
 		for limit, second := range map[string]string{
