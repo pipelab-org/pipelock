@@ -22,6 +22,11 @@ func TestDoctorPromptInjectionDetection(t *testing.T) {
 	if check := checkDoctorPromptInjectionDetection(noResponses); !strings.Contains(check.Detail, "Response scanning is off too") {
 		t.Fatalf("check with response scanning off: %+v", check)
 	}
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+	if check := checkDoctorPromptInjectionDetection(ownRule); check.Status != doctorStatusOK || !strings.Contains(check.Detail, "Your 1 own rule(s)") {
+		t.Fatalf("check with an operator rule only: %+v", check)
+	}
 	for _, mode := range []string{config.ActionBlock, config.ActionWarn, config.ActionAllow} {
 		t.Run(mode, func(t *testing.T) {
 			cfg := configtest.Defaults()
@@ -33,6 +38,9 @@ func TestDoctorPromptInjectionDetection(t *testing.T) {
 			check := checkDoctorPromptInjectionDetection(cfg)
 			if check.Status != doctorStatusWarn || check.Detail != cfg.PromptInjectionNotice() {
 				t.Fatalf("check: %+v", check)
+			}
+			if strings.Contains(check.Next, "can block or strip again") != (mode == config.ActionWarn) {
+				t.Fatalf("next step: %s", check.Next)
 			}
 			if mode != config.ActionBlock && !strings.Contains(check.Detail, "DLP and destination controls") {
 				t.Fatal(check.Detail)

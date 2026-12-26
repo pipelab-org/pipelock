@@ -794,11 +794,13 @@ func TestScoreResponseScanningDisclosesUncheckedPages(t *testing.T) {
 	off := false
 	disabled := config.Defaults()
 	disabled.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &off}
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
 	for name, tt := range map[string]struct {
 		cfg     *config.Config
 		says    bool
 		bundles bool // an installed bundle could still add a rule
-	}{"default": {config.Defaults(), true, true}, "off": {disabled, true, false}, "opted in": {configtest.Defaults(), false, false}} {
+	}{"default": {config.Defaults(), true, true}, "off": {disabled, true, false}, "opted in": {configtest.Defaults(), false, false}, "operator rule only": {ownRule, false, false}} {
 		var findings []ScoreFinding
 		scoreResponseScanning(tt.cfg, &findings)
 		said, bundles := false, false

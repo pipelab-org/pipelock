@@ -103,6 +103,13 @@ func TestBuildScenarios_OptionalWordingOff(t *testing.T) {
 			checkWordingScenariosLeftOut(t, cfg)
 		})
 	}
+	// The scenarios are built-in phrases, so a rule of the operator's own
+	// doesn't bring them back.
+	t.Run("operator rule only", func(t *testing.T) {
+		cfg := config.Defaults()
+		cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+		checkWordingScenariosLeftOut(t, cfg)
+	})
 }
 
 func checkWordingScenariosLeftOut(t *testing.T, cfg *config.Config) {

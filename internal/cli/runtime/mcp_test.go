@@ -1264,6 +1264,7 @@ func TestFormatMCPResponseLogFields_ReportsBuiltInWordingMode(t *testing.T) {
 		{"default", "", "off"},
 		{"built-in rules on", "prompt_injection_detection:\n  enabled: true\n", "block"},
 		{"global off", "prompt_injection_detection:\n  enabled: false\n", "off"},
+		{"operator rule only", "response_scanning:\n  enabled: true\n  patterns:\n    - {name: Own Rule, regex: purple elephant}\n", "block"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg, err := config.LoadBytes([]byte(tc.yaml))

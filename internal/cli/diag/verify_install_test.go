@@ -1318,14 +1318,21 @@ func TestCheckScanningPolicy_VerifiedCallerScope(t *testing.T) {
 // hidden-trap word pass follows the wording switch while the structural passes
 // keep working.
 func TestCheckBrowserShield_TrapWordsFollowWordingSwitch(t *testing.T) {
-	for _, mode := range []string{config.ActionAllow, config.ActionWarn} {
+	const ownRule = "operator rule only"
+	for _, mode := range []string{config.ActionAllow, config.ActionWarn, ownRule} {
 		t.Run(mode, func(t *testing.T) {
 			env := testScanEnv(t)
-			if mode == config.ActionAllow {
+			switch mode {
+			case config.ActionAllow:
 				disabled := false
 				env.Cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Enabled: &disabled}
-			} else {
+			case config.ActionWarn:
 				env.Cfg.PromptInjectionDetection = &config.PromptInjectionDetection{Action: config.ActionWarn}
+			default:
+				// The wording layer runs, but not the built-in words the trap pass uses.
+				env.Cfg.PromptInjectionDetection = nil
+				env.Cfg.ResponseScanning.Enabled = true
+				env.Cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
 			}
 			r := checkBrowserShield(env)
 			if r.Status != verifyStatusPass {

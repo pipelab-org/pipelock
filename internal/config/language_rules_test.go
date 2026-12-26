@@ -194,6 +194,11 @@ func TestPolicyHashSeparatesLanguagePolicies(t *testing.T) {
 		}
 		seen[hash] = name
 	}
+	// The core rules run on opt-in even when the listed rules stay the same.
+	const own = "response_scanning:\n  enabled: true\n  include_defaults: false\n  patterns:\n    - {name: Own Rule, regex: purple elephant}\n"
+	if loadLanguageConfig(t, own).CanonicalPolicyHash() == loadLanguageConfig(t, own+"prompt_injection_detection: {enabled: true}\n").CanonicalPolicyHash() {
+		t.Error("asking for the built-in rules doesn't change the policy hash when include_defaults is false")
+	}
 	explicit := loadLanguageConfig(t, ownLanguageYAML+"prompt_injection_detection: {}\n").CanonicalPolicyHash()
 	if seen[explicit] != "default" {
 		t.Error("an empty section must hash like a missing one")
@@ -224,6 +229,15 @@ func TestReloadReportsLanguageRulesTurnedOff(t *testing.T) {
 				t.Errorf("reload warning = %v, want %v", got, tt.warns)
 			}
 		})
+	}
+	// A bundle's tool rules aren't in the config, so turning phrase rules off is
+	// reported even when it lists none. The server drops the report when no
+	// bundle rule was running either.
+	for _, to := range []string{off, warn} {
+		warnings := ValidateReload(loadLanguageConfig(t, ""), loadLanguageConfig(t, to))
+		if !slices.ContainsFunc(warnings, func(w ReloadWarning) bool { return w.Field == "prompt_injection_detection" }) {
+			t.Errorf("no rule listed, to %q: not reported", to)
+		}
 	}
 }
 

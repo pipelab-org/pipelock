@@ -97,6 +97,15 @@ func TestCheckScanningInjectionRequiresDetectorEvidence(t *testing.T) {
 		"with enforce on and neither prompt_injection_detection.action nor response_scanning.action set to warn") {
 		t.Errorf("policy-only denial reported injection status %s: %s", r.Status, r.Detail)
 	}
+	// The probe is a built-in phrase, so an operator's own rule can't catch it
+	// and that must not read as a broken detector.
+	r = checkScanningInjection(testScanEnvWith(t, func(c *config.Config) {
+		c.PromptInjectionDetection = nil
+		c.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+	}))
+	if r.Status != verifyStatusInactive {
+		t.Errorf("operator rule only: injection status %s: %s", r.Status, r.Detail)
+	}
 }
 
 // A detector that never fired is a real failure whatever the action is: only

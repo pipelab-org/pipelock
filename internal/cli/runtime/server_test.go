@@ -2436,6 +2436,26 @@ func TestServer_Reload_PhraseRulesOffIsNotABundleLoss(t *testing.T) {
 	}
 }
 
+// The setting stops an official bundle's phrase rules, so their absence isn't a
+// broken bundle. An operator's own rule in the new config doesn't change that.
+func TestBundlePhraseRulesToKeep(t *testing.T) {
+	const vendor = "vendor-rules"
+	old := configtest.Defaults()
+	old.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "official", Bundle: rules.StandardBundleName}, {Name: "vendor", Bundle: vendor}}
+	toolRules := []*mcptools.ExtraPoisonPattern{{Name: "official", Bundle: rules.StandardBundleName}, {Name: "vendor", Bundle: vendor}}
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
+	for name, tc := range map[string]struct {
+		updated *config.Config
+		want    int
+	}{"default": {config.Defaults(), 1}, "operator rule only": {ownRule, 1}, "opted in": {configtest.Defaults(), 2}} {
+		response, tool := bundlePhraseRulesToKeep(old, tc.updated, toolRules)
+		if len(response) != tc.want || len(tool) != tc.want || response[len(response)-1].Bundle != vendor || tool[len(tool)-1].Bundle != vendor {
+			t.Errorf("%s: kept %v and %v, want %d of each", name, response, tool, tc.want)
+		}
+	}
+}
+
 // A bundle that breaks while phrase rules are being turned off still can't take
 // its live secret patterns with it.
 func TestServer_Reload_PhraseRulesOffStillProtectsBundleSecretPatterns(t *testing.T) {

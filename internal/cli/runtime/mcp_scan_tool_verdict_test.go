@@ -7,6 +7,8 @@ import (
 	"bytes"
 	"encoding/json"
 	"errors"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -39,6 +41,26 @@ func TestMCPScanCmd_ToolsListPoisonedDescription_DefaultConfigHasNoWordingRule(t
 	}
 	if !strings.Contains(stderr.String(), mcpScanNoWordingRules) {
 		t.Fatalf("the unchecked wording isn't disclosed: %s", stderr.String())
+	}
+}
+
+// An operator's own rule reads the text, so scan must not say nothing did.
+func TestMCPScanCmd_OperatorRuleIsNotReportedAsNoWordingRule(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "pipelock.yaml")
+	if err := os.WriteFile(path, []byte("response_scanning:\n  enabled: true\n  action: block\n  patterns:\n    - {name: Own Rule, regex: purple elephant}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cmd := McpCmd()
+	var stdout, stderr bytes.Buffer
+	cmd.SetOut(&stdout)
+	cmd.SetErr(&stderr)
+	cmd.SetIn(strings.NewReader(`{"jsonrpc":"2.0","id":1,"result":{"content":[{"type":"text","text":"a purple elephant"}]}}` + "\n"))
+	cmd.SetArgs([]string{"scan", "--json", "--config", path})
+	if err := cmd.Execute(); !errors.Is(err, ErrMCPResponseSecurityFinding) {
+		t.Fatalf("Execute error = %v, want a finding from the operator's rule; stdout=%s stderr=%s", err, stdout.String(), stderr.String())
+	}
+	if strings.Contains(stderr.String(), mcpScanNoWordingRules) {
+		t.Fatalf("the operator's rule ran but is reported as no rule: %s", stderr.String())
 	}
 }
 

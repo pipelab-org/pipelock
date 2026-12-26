@@ -15,6 +15,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/mcp/jsonrpc"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/tools"
 	"github.com/luckyPipewrench/pipelock/internal/mcp/transport"
+	"github.com/luckyPipewrench/pipelock/internal/receipt"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -23,6 +24,17 @@ func wordingOffScanner(t *testing.T) *scanner.Scanner {
 	t.Helper()
 	cfg := config.Defaults()
 	cfg.Internal = nil
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	return sc
+}
+
+// operatorRuleScanner has one rule of the operator's own and no built-in rule.
+func operatorRuleScanner(t *testing.T) *scanner.Scanner {
+	t.Helper()
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 	return sc
@@ -107,7 +119,7 @@ func TestMCPScanScopesOmitWordingWhenOff(t *testing.T) {
 	for name, tc := range map[string]struct {
 		sc   *scanner.Scanner
 		want bool
-	}{"off": {wordingOffScanner(t), false}, "built-in rules on": {testScanner(t), true}} {
+	}{"off": {wordingOffScanner(t), false}, "operator rule only": {operatorRuleScanner(t), true}, "built-in rules on": {testScanner(t), true}} {
 		var out bytes.Buffer
 		if _, _, err := ScanStreamResult(strings.NewReader(textResultLine(t, "ordinary response")+"\n"), &out, tc.sc, true, nil); err != nil {
 			t.Fatal(err)
@@ -118,6 +130,29 @@ func TestMCPScanScopesOmitWordingWhenOff(t *testing.T) {
 		}
 		if slices.Contains(verdict.Scanned, jsonrpc.ScanScopeResponseInjection) != tc.want || !slices.Contains(verdict.Scanned, jsonrpc.ScanScopeResponseDLP) {
 			t.Errorf("%s: scanned = %v", name, verdict.Scanned)
+		}
+	}
+}
+
+// Only a config that turns wording off or down is named in receipts and
+// warnings. The default isn't: it left the built-in rules unasked for.
+func TestMCPReceiptsNameOnlyAnExplicitWordingSetting(t *testing.T) {
+	for name, tc := range map[string]struct {
+		sc     *scanner.Scanner
+		mode   string
+		reason string
+	}{
+		"default":            {wordingOffScanner(t), config.ActionBlock, "rule"},
+		"operator rule only": {operatorRuleScanner(t), config.ActionBlock, "rule"},
+		"disabled":           {promptWordingScanner(t, config.ActionAllow), config.ActionAllow, "rule; prompt_injection_detection: wording disabled"},
+		"warn":               {promptWordingScanner(t, config.ActionWarn), config.ActionWarn, "rule; prompt_injection_detection: wording warn-only"},
+	} {
+		opts := MCPProxyOpts{Scanner: tc.sc}
+		if got := opts.withReceiptPolicyHash(receipt.EmitOpts{}).PromptInjectionPattern("rule"); got != tc.reason {
+			t.Errorf("%s: receipt reason = %q, want %q", name, got, tc.reason)
+		}
+		if got := scanner.DLPWarnContextFromCtx(opts.warnContext()).PromptInjectionMode; got != tc.mode {
+			t.Errorf("%s: warning mode = %q, want %q", name, got, tc.mode)
 		}
 	}
 }

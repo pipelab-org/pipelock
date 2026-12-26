@@ -140,3 +140,29 @@ func TestOutboundDecodeLimitDoesNotNeedLanguageRules(t *testing.T) {
 		})
 	}
 }
+
+// A DLP warning carries the wording setting into its receipt. The default isn't
+// a setting that turned wording off, so it must not read as one.
+func TestDLPWarningNamesOnlyAnExplicitWordingSetting(t *testing.T) {
+	off := false
+	for name, tc := range map[string]struct {
+		section *config.PromptInjectionDetection
+		own     bool
+		want    string
+	}{
+		"default":            {nil, false, config.ActionBlock},
+		"operator rule only": {nil, true, config.ActionBlock},
+		"disabled":           {&config.PromptInjectionDetection{Enabled: &off}, false, config.ActionAllow},
+		"warn":               {&config.PromptInjectionDetection{Action: config.ActionWarn}, false, config.ActionWarn},
+	} {
+		cfg := config.Defaults()
+		cfg.PromptInjectionDetection = tc.section
+		s := languageTestScanner(t, cfg, tc.own)
+		var got string
+		s.SetDLPWarnHook(func(ctx context.Context, _, _ string) { got = DLPWarnContextFromCtx(ctx).PromptInjectionMode })
+		s.emitDLPWarns(context.Background(), []WarnMatch{{PatternName: "Vendor Key"}})
+		if got != tc.want {
+			t.Errorf("%s: warning mode = %q, want %q", name, got, tc.want)
+		}
+	}
+}

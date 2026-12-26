@@ -9,6 +9,7 @@ import (
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/configtest"
+	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
 // A wording-only request is refused when nothing would read the text.
@@ -48,6 +49,15 @@ func TestPromptInjectionKindNeedsAWordingRule(t *testing.T) {
 			resp, status = postScanAPI(t, h, `{"kind":"tool_call","input":{"tool_name":"notes","arguments":{"text":"`+secret+`"}}}`)
 			if status != http.StatusOK || resp.Decision != DecisionDeny || len(resp.Findings) == 0 {
 				t.Fatalf("tool_call secret: status=%d response=%+v", status, resp)
+			}
+			// A call with no text says whether a rule could have read one.
+			want := scanner.AssessmentNotAssessed
+			if tc.refused {
+				want = scanner.AssessmentOff
+			}
+			resp, status = postScanAPI(t, h, `{"kind":"tool_call","input":{"tool_name":"notes"}}`)
+			if status != http.StatusOK || resp.Assessment == nil || resp.Assessment.Status != want {
+				t.Fatalf("tool_call without arguments: status=%d assessment=%+v, want %s", status, resp.Assessment, want)
 			}
 		})
 	}

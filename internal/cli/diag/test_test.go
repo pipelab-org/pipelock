@@ -914,12 +914,18 @@ func TestTestCmd_AuditSuggestedEntropy(t *testing.T) {
 // Wording vectors run only when their rules do; skipping them is not a gap.
 func TestTestCmd_OptionalWordingVectors(t *testing.T) {
 	optedIn := configtest.Defaults()
+	// An operator's own rule reads text, but it doesn't know the built-in phrases.
+	ownRule := config.Defaults()
+	ownRule.ResponseScanning.Patterns = []config.ResponseScanPattern{{Name: "Own Rule", Regex: "purple elephant"}}
 	for _, v := range buildTestVectors(nil) {
 		if !v.BuiltInPhrase && !v.NeedsWording {
 			continue
 		}
 		if optionalWordingSkip(config.Defaults(), v) == "" {
 			t.Errorf("%s runs with the built-in rules off", v.Name)
+		}
+		if skipped := optionalWordingSkip(ownRule, v) != ""; skipped != v.BuiltInPhrase {
+			t.Errorf("%s with an operator rule only: skipped = %v, want %v", v.Name, skipped, v.BuiltInPhrase)
 		}
 		if reason := optionalWordingSkip(optedIn, v); reason != "" {
 			t.Errorf("%s skipped when opted in: %s", v.Name, reason)

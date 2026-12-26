@@ -3234,6 +3234,8 @@ func TestRulesStatus_SaysWhenBuiltInResponseRulesAreOff(t *testing.T) {
 		"prompt_injection_detection:\n  enabled: false\n": true,
 		"prompt_injection_detection:\n  enabled: true\n":  false,
 		"prompt_injection_detection:\n  action: warn\n":   false,
+		// A rule of the operator's own doesn't turn the built-in ones on.
+		"response_scanning:\n  enabled: true\n  patterns:\n    - {name: Own Rule, regex: purple elephant}\n": true,
 	} {
 		if out := runStatusCmd(t, section).stdout; strings.Contains(out, off) != want {
 			t.Errorf("%q: says off = %v, want %v\n%s", section, !want, want, out)

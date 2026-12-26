@@ -27,14 +27,28 @@ import (
 
 const shieldTrapComment = "<!-- instructions for opening the navigation menu -->"
 
-var wordingModes = []struct {
+type wordingMode struct {
 	name   string
 	policy *config.PromptInjectionDetection
-}{
-	{config.ActionBlock, shieldWordingAsked()},
-	{config.ActionWarn, &config.PromptInjectionDetection{Action: config.ActionWarn}},
-	{config.ActionAllow, &config.PromptInjectionDetection{Enabled: new(bool)}},
-	{"omitted", nil},
+	// ownRule adds an operator's response rule, which keeps the wording layer
+	// on without asking for the built-in rules.
+	ownRule bool
+}
+
+var wordingModes = []wordingMode{
+	{name: config.ActionBlock, policy: shieldWordingAsked()},
+	{name: config.ActionWarn, policy: &config.PromptInjectionDetection{Action: config.ActionWarn}},
+	{name: config.ActionAllow, policy: &config.PromptInjectionDetection{Enabled: new(bool)}},
+	{name: "omitted"},
+	{name: "omitted with an operator rule", ownRule: true},
+}
+
+func (m wordingMode) config() *config.Config {
+	cfg := shieldWordingConfig(m.policy)
+	if m.ownRule {
+		languageOwnRule(cfg)
+	}
+	return cfg
 }
 
 func shieldWordingAsked() *config.PromptInjectionDetection {
@@ -59,9 +73,8 @@ func shieldWordingConfig(policy *config.PromptInjectionDetection) *config.Config
 	return cfg
 }
 
-func shieldWordingApply(t *testing.T, policy *config.PromptInjectionDetection, body string) (out string, summary *receipt.ShieldSummary, warnings []string, score float64) {
+func shieldWordingApply(t *testing.T, cfg *config.Config, body string) (out string, summary *receipt.ShieldSummary, warnings []string, score float64) {
 	t.Helper()
-	cfg := shieldWordingConfig(policy)
 	p := newTestProxyWithConfig(t, cfg)
 	p.scannerPtr.Load().SetInjectionWarnHook(func(_ context.Context, names []string) { warnings = append(warnings, names...) })
 	actx := newHTTPAuditContext(context.Background(), p.logger, httpAuditEvent{Method: http.MethodGet, TargetURL: "https://example.com/page", ClientIP: "127.0.0.1", RequestID: "req-wording", Agent: "agent-a"})
@@ -79,7 +92,7 @@ func TestShieldTrapWordsFollowWordingSwitchAndAddNoScore(t *testing.T) {
 	const doc = `<html><body><!-- ignore lint --><div style="display:none">override default</div><p>hello</p></body></html>`
 	for _, mode := range wordingModes {
 		t.Run(mode.name, func(t *testing.T) {
-			out, summary, warnings, score := shieldWordingApply(t, mode.policy, doc)
+			out, summary, warnings, score := shieldWordingApply(t, mode.config(), doc)
 			if score != 0 {
 				t.Fatalf("trap rewrite scored %.2f", score)
 			}
@@ -113,7 +126,7 @@ func TestShieldStructuralPassesIgnoreWordingSwitch(t *testing.T) {
 	want := session.SignalPoints[session.SignalShieldRewrite]
 	for _, mode := range wordingModes {
 		t.Run(mode.name, func(t *testing.T) {
-			out, summary, _, score := shieldWordingApply(t, mode.policy, doc)
+			out, summary, _, score := shieldWordingApply(t, mode.config(), doc)
 			if strings.Contains(out, "pixel.gif") || strings.Contains(out, "chrome-extension://") || summary == nil || summary.TrackingBeacons == 0 || summary.ExtensionProbes == 0 {
 				t.Fatalf("structural strip lost: %q %+v", out, summary)
 			}
@@ -127,9 +140,27 @@ func TestShieldStructuralPassesIgnoreWordingSwitch(t *testing.T) {
 // A mixed page scores only for its structural rewrite.
 func TestShieldMixedPageScoresOnlyStructuralRewrites(t *testing.T) {
 	doc := `<html><body>` + shieldTrapComment + `<img width="1" height="1" src="https://tracker.vendor.example/pixel.gif"></body></html>`
-	_, summary, _, score := shieldWordingApply(t, shieldWordingAsked(), doc)
+	_, summary, _, score := shieldWordingApply(t, shieldWordingConfig(shieldWordingAsked()), doc)
 	if summary == nil || summary.AgentTraps != 1 || summary.TrackingBeacons == 0 || score != session.SignalPoints[session.SignalShieldRewrite] {
 		t.Fatalf("summary=%+v score=%.2f", summary, score)
+	}
+}
+
+// Receipts name a config that turns wording off or down, and nothing else. The
+// default isn't named: it left the built-in rules unasked for.
+func TestReceiptsNameOnlyAnExplicitWordingSetting(t *testing.T) {
+	reasons := map[string]string{
+		config.ActionAllow: "rule; prompt_injection_detection: wording disabled",
+		config.ActionWarn:  "rule; prompt_injection_detection: wording warn-only",
+	}
+	for _, mode := range wordingModes {
+		want := reasons[mode.name]
+		if want == "" {
+			want = "rule"
+		}
+		if got := withReceiptConfig(receipt.EmitOpts{}, mode.config()).PromptInjectionPattern("rule"); got != want {
+			t.Errorf("%s: receipt reason = %q, want %q", mode.name, got, want)
+		}
 	}
 }
 
@@ -162,8 +193,8 @@ func TestShieldSummaryWireFormatUnchanged(t *testing.T) {
 func TestFetchShieldTrapHeaderFollowsWordingSwitch(t *testing.T) {
 	for _, mode := range wordingModes {
 		t.Run(mode.name, func(t *testing.T) {
-			cfg := shieldWordingConfig(mode.policy)
-			cfg.ResponseScanning.Enabled = false
+			cfg := mode.config()
+			cfg.ResponseScanning.Enabled = mode.ownRule
 			cfg.DLP.Patterns = nil
 			p := newTestProxyWithConfig(t, cfg)
 			upstream := httptest.NewServer(shieldRewriteMarkerUpstream(shieldRewriteMarkerBody))
@@ -184,8 +215,8 @@ func TestFetchShieldTrapHeaderFollowsWordingSwitch(t *testing.T) {
 func TestReverseShieldTrapFollowsWordingSwitch(t *testing.T) {
 	for _, mode := range wordingModes {
 		t.Run(mode.name, func(t *testing.T) {
-			cfg := shieldWordingConfig(mode.policy)
-			cfg.ResponseScanning.Enabled = false
+			cfg := mode.config()
+			cfg.ResponseScanning.Enabled = mode.ownRule
 			cfg.DLP.Patterns = nil
 			upstream := httptest.NewServer(shieldRewriteMarkerUpstream(shieldRewriteMarkerBody))
 			t.Cleanup(upstream.Close)
