@@ -717,7 +717,7 @@ func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
 	detail := audit.BlockDetail{BodyBytes: result.BodyBytes}
 	if result.ScanError == "" && !result.UnscannedEncoding && result.FileInspectionIncomplete == "" &&
-		!result.isRequestMemoryStop() && !scanner.HasInspectionLimit(result.DLPMatches) {
+		!result.isRequestMemoryStop() && !result.neverScanned && !scanner.HasInspectionLimit(result.DLPMatches) {
 		return detail
 	}
 	if slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {
@@ -879,6 +879,8 @@ type BodyScanResult struct {
 	observed httpEgressObservation
 	// Preserve audit attribution without changing the memory refusal or its signed pattern.
 	memoryStopHadEntropy bool
+	// neverScanned marks, for audit only, a request that ended before its turn to be scanned.
+	neverScanned bool
 	// ScanError preserves ResponseScanResult.ScanError for incomplete scans.
 	ScanError string
 	// FileInspectionIncomplete names a recognized upload that was not fully read.
@@ -1241,7 +1243,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 
 	admitted, done, err := processRequests.Load().admit(ctx, int64(len(buf)))
 	if err != nil {
-		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error()}
+		result := BodyScanResult{Action: config.ActionBlock, Reason: "request body was not scanned: " + err.Error(), neverScanned: true}
 		if requestClientCanceled(ctx) {
 			result.ScanError = context.Canceled.Error()
 		}
