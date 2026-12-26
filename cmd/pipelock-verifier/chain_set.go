@@ -5,6 +5,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -133,13 +134,19 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 		}
 		return false, nil
 	}
-	baseReport, err := actionreceipt.VerifyBase(location.Dir, base, actionreceipt.BaseVerifyOptions{
-		TrustedKeys:                 trust.keys,
-		Endorsements:                trust.endorsements,
-		ExcludeReceiptGroupSessions: opts.excludeGroups,
-	})
-	if err != nil {
-		return true, evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", err))
+	var baseReport actionreceipt.BaseReport
+	if opts.sharedBaseReport != nil {
+		baseReport = *opts.sharedBaseReport
+	} else {
+		var err error
+		baseReport, err = actionreceipt.VerifyBase(location.Dir, base, actionreceipt.BaseVerifyOptions{
+			TrustedKeys:                 trust.keys,
+			Endorsements:                trust.endorsements,
+			ExcludeReceiptGroupSessions: opts.excludeGroups,
+		})
+		if err != nil {
+			return true, evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", err))
+		}
 	}
 	report := chainSetReport{
 		Path:   location.Dir,
@@ -202,6 +209,15 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 		report.Chains = append(report.Chains, chainSetEntry{Session: s, chainReport: chain})
 	}
 	report.Valid = valid
+	report.finish()
+	emitChainSetReport(stdout, stderr, report, opts.jsonOutput)
+	if !report.Valid {
+		return true, cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New(chainSetFailureReason(report)))
+	}
+	return true, report.Require(opts.allowPrefix)
+}
+
+func (report *chainSetReport) finish() {
 	allClosed := len(report.Chains) > 0
 	for _, c := range report.Chains {
 		allClosed = allClosed && c.EndProof.Proven
@@ -210,8 +226,8 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 	if allClosed {
 		proof = []string{"selected_chain_ends"}
 	}
-	report.Report = endproof.New(valid, "chain_set", proof...)
-	if valid && allClosed {
+	report.Report = endproof.New(report.Valid, "chain_set", proof...)
+	if report.Valid && allClosed {
 		for _, c := range report.Chains {
 			if c.Unpinned {
 				report.Status = "CHAIN UNPINNED"
@@ -219,11 +235,116 @@ func runChainSetIfRunsInner(stdout, stderr io.Writer, location recorder.Evidence
 			}
 		}
 	}
-	emitChainSetReport(stdout, stderr, report, opts.jsonOutput)
-	if !report.Valid {
-		return true, cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New(chainSetFailureReason(report)))
+}
+
+// Each directory has independent run links. Preserve each chain's path
+// and combine the reports only after its directory snapshot has settled.
+func runEpochChains(stdout, stderr io.Writer, locations []recorder.EvidenceLocation, trust chainTrust, opts chainOptions) error {
+	base := opts.sessionID
+	if b, ok := actionreceipt.RunSessionBase(base); ok {
+		base = b
 	}
-	return true, report.Require(opts.allowPrefix)
+	dirs := make([]string, len(locations))
+	for i, loc := range locations {
+		dirs[i] = loc.Dir
+	}
+	sharedReport, sharedErr := actionreceipt.VerifyBaseDirs(dirs, base, actionreceipt.BaseVerifyOptions{
+		TrustedKeys:                 trust.keys,
+		Endorsements:                trust.endorsements,
+		ExcludeReceiptGroupSessions: true,
+	})
+	if sharedErr != nil {
+		return evidenceContentError(fmt.Errorf("restart continuity check incomplete: %w", sharedErr))
+	}
+	report := chainSetReport{
+		Path: locations[0].Root, Base: opts.sessionID, Valid: sharedReport.Healthy(),
+		Continuity: chainSetContinuity{
+			Healthy:  sharedReport.Healthy(),
+			Linked:   []chainSetLink{},
+			Unlinked: sharedReport.Unlinked(),
+			Findings: []chainSetFinding{},
+		},
+	}
+	if report.Continuity.Unlinked == nil {
+		report.Continuity.Unlinked = []string{}
+	}
+	for _, c := range sharedReport.Chains {
+		if c.Link == nil {
+			continue
+		}
+		linkTrust := c.LinkTrust
+		if linkTrust == "" {
+			linkTrust = "untrusted"
+		}
+		report.Continuity.Linked = append(report.Continuity.Linked, chainSetLink{
+			Session:            c.Session,
+			PredecessorSession: c.Link.PredecessorSession,
+			PredecessorTailSeq: c.Link.PredecessorTailSeq,
+			Trust:              linkTrust,
+		})
+	}
+	for _, f := range sharedReport.Findings {
+		report.Continuity.Findings = append(report.Continuity.Findings, chainSetFinding{Kind: f.Kind, Session: f.Session, Detail: f.Detail, EvidenceChanged: f.EvidenceChanged})
+	}
+	var result error
+	for _, loc := range locations {
+		local := opts
+		local.sharedBaseReport = &sharedReport
+		var buf bytes.Buffer
+		if opts.jsonOutput {
+			local.legacyJSONSpool = &buf
+		}
+		err := runChainLocation(stdout, stderr, "", loc, trust, local)
+		if err != nil && (result == nil || cliutil.ExitCodeOf(result) == endproof.ExitPrefix) {
+			result = fmt.Errorf("epoch location %s: %w", loc.Dir, err)
+		}
+		if err != nil && cliutil.ExitCodeOf(err) != endproof.ExitPrefix {
+			report.Valid = false
+		}
+		if buf.Len() != 0 {
+			if err := report.addLocation(buf.Bytes(), true); err != nil {
+				return fmt.Errorf("decode epoch report: %w", err)
+			}
+		}
+	}
+	if !sharedReport.Healthy() {
+		report.Valid = false
+		if result == nil || cliutil.ExitCodeOf(result) == endproof.ExitPrefix {
+			result = cliutil.ExitCodeError(cliutil.ExitGeneral, errors.New("restart continuity findings present"))
+		}
+	}
+	if opts.jsonOutput && (len(report.Chains) != 0 || !report.Valid) {
+		report.finish()
+		if err := json.NewEncoder(opts.legacyJSONSpool).Encode(report); err != nil {
+			return err
+		}
+	}
+	return result
+}
+
+func (report *chainSetReport) addLocation(data []byte, sharedContinuity bool) error {
+	var part chainSetReport
+	if err := json.Unmarshal(data, &part); err != nil {
+		return err
+	}
+	report.Valid = report.Valid && part.Valid
+	if part.Chains == nil {
+		var single chainReport
+		if err := json.Unmarshal(data, &single); err != nil {
+			return err
+		}
+		report.Chains = append(report.Chains, chainSetEntry{Session: report.Base, chainReport: single})
+		return nil
+	}
+	report.Chains = append(report.Chains, part.Chains...)
+	if !sharedContinuity {
+		c := &report.Continuity
+		c.Healthy = c.Healthy && part.Continuity.Healthy
+		c.Linked = append(c.Linked, part.Continuity.Linked...)
+		c.Unlinked = append(c.Unlinked, part.Continuity.Unlinked...)
+		c.Findings = append(c.Findings, part.Continuity.Findings...)
+	}
+	return nil
 }
 
 // runNamedChainInBase reports the one run --session names, in the

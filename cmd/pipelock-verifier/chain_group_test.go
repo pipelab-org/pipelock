@@ -57,12 +57,46 @@ func closeStandaloneTestGroup(t *testing.T, set *receipt.ReceiptShardSet) {
 	}
 }
 
-func TestStandaloneChainDefaultGroupDirectoryAndMixedLegacy(t *testing.T) {
+func TestSelectedEpochChecksSharedContinuity(t *testing.T) {
 	pub, key, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
-	dir := t.TempDir()
+	otherPub, otherKey, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"group", "legacy"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			emitSignedTestRun(t, dir, otherKey)
+			epoch := filepath.Join(dir, recorder.EpochsDirName, "000001")
+			if kind == "group" {
+				writeStandaloneGroup(t, epoch, key)
+			} else {
+				addLegacyChainRun(t, epoch, key)
+			}
+			args := []string{"chain", "--dir", dir, "--location", "epochs/000001", "--json", "--allow-prefix", "--key", hex.EncodeToString(pub)}
+			check := func(args []string, want int) {
+				t.Helper()
+				out, diag, code := runRoot(t, args...)
+				var result struct {
+					Valid bool   `json:"valid"`
+					Error string `json:"error"`
+				}
+				if err := json.Unmarshal([]byte(out), &result); err != nil || code != want || result.Valid != (want == 0) ||
+					(want != 0 && !strings.Contains(result.Error, "restart continuity")) {
+					t.Fatalf("exit %d, want %d, JSON error %v: %s %s", code, want, err, out, diag)
+				}
+			}
+			check(append(args, "--key", hex.EncodeToString(otherPub)), 0)
+			check(args, 1)
+		})
+	}
+}
+
+func writeStandaloneGroup(t *testing.T, dir string, key ed25519.PrivateKey) {
+	t.Helper()
 	rec, err := recorder.New(recorder.Config{Enabled: true, Dir: dir, SignCheckpoints: true}, nil, key)
 	if err != nil {
 		t.Fatal(err)
@@ -77,6 +111,15 @@ func TestStandaloneChainDefaultGroupDirectoryAndMixedLegacy(t *testing.T) {
 	if err := rec.Close(); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func TestStandaloneChainDefaultGroupDirectoryAndMixedLegacy(t *testing.T) {
+	pub, key, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	writeStandaloneGroup(t, dir, key)
 	var groupOnlyOut, groupOnlyErr bytes.Buffer
 	err = runChain(&groupOnlyOut, &groupOnlyErr, dir, chainOptions{asDir: true, sessionID: "proxy", jsonOutput: true, signerKeys: []string{hex.EncodeToString(pub)}})
 	if err != nil {
@@ -151,6 +194,24 @@ func TestStandaloneChainDefaultGroupDirectoryJSON(t *testing.T) {
 	var legacy chainReport
 	if err := json.Unmarshal(report.Legacy, &legacy); err != nil || !legacy.Valid {
 		t.Fatalf("legacy JSON report=%+v err=%v", legacy, err)
+	}
+
+	// Only the pre-upgrade root uses the shared legacy session.
+	epoch := filepath.Join(dir, recorder.EpochsDirName, "000001")
+	emitSignedTestRun(t, epoch, key)
+	output, diagnostics, code := runRoot(t, "chain", dir, "--dir", "--json", "--allow-prefix", "--key", hex.EncodeToString(pub))
+	var combined struct {
+		Valid  bool                         `json:"valid"`
+		Groups []receipt.ReceiptGroupResult `json:"groups"`
+		Legacy chainSetReport               `json:"legacy"`
+	}
+	if err := json.Unmarshal([]byte(output), &combined); err != nil || code != 0 || !combined.Valid ||
+		len(combined.Groups) != 1 || combined.Groups[0].Verdict != receipt.GroupValid ||
+		!combined.Legacy.Valid || len(combined.Legacy.Chains) != 2 ||
+		combined.Legacy.Chains[0].Session != recorder.DefaultSessionBase ||
+		!strings.HasPrefix(combined.Legacy.Chains[1].Session, recorder.DefaultSessionBase+".run.") ||
+		!strings.Contains(combined.Legacy.Chains[1].Path, epoch) {
+		t.Fatalf("expected a group and two legacy chains, exit %d, error %v: %s %s", code, err, output, diagnostics)
 	}
 }
 
