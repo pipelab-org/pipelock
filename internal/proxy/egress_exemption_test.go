@@ -430,6 +430,9 @@ func TestExemptValueBesideRedactedOneStaysOriginal(t *testing.T) {
 			if !strings.Contains(string(sent), tc.stays) {
 				t.Fatalf("marker missing from the forwarded body, %d bytes", len(sent))
 			}
+			if strings.Contains(string(sent), key) {
+				t.Fatal("redacted value was forwarded unchanged")
+			}
 			var raw bool
 			for _, x := range result.exemptions(dropped) {
 				raw = raw || x.form == ev.ByteFormOriginal
