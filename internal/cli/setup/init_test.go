@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"crypto/ed25519"
 	"encoding/json"
+	"io"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -84,14 +85,14 @@ func TestEnsureFlightRecorderSigningKey_ReusesExisting(t *testing.T) {
 	keyPath := filepath.Join(base, "keys", "flight-recorder-signing.key")
 	recorderDir := filepath.Join(base, "recorder")
 
-	if err := ensureFlightRecorderSigningKey(keyPath, recorderDir); err != nil {
+	if _, err := ensureFlightRecorderSigningKey(keyPath, recorderDir, true, io.Discard); err != nil {
 		t.Fatalf("first provision: %v", err)
 	}
 	first, err := os.ReadFile(filepath.Clean(keyPath))
 	if err != nil {
 		t.Fatalf("reading first key: %v", err)
 	}
-	if err := ensureFlightRecorderSigningKey(keyPath, recorderDir); err != nil {
+	if _, err := ensureFlightRecorderSigningKey(keyPath, recorderDir, true, io.Discard); err != nil {
 		t.Fatalf("second provision: %v", err)
 	}
 	second, err := os.ReadFile(filepath.Clean(keyPath))
@@ -111,7 +112,7 @@ func TestEnsureFlightRecorderSigningKey_ReusesExisting(t *testing.T) {
 	if err := os.WriteFile(keyPath+".pub", []byte(stale), 0o600); err != nil {
 		t.Fatalf("write stale pubkey: %v", err)
 	}
-	if err := ensureFlightRecorderSigningKey(keyPath, recorderDir); err != nil {
+	if _, err := ensureFlightRecorderSigningKey(keyPath, recorderDir, true, io.Discard); err != nil {
 		t.Fatalf("third provision refreshes stale pubkey: %v", err)
 	}
 	refreshed, err := os.ReadFile(filepath.Clean(keyPath + ".pub"))
@@ -143,7 +144,7 @@ func TestEnsureFlightRecorderSigningKey_RegeneratesUnloadable(t *testing.T) {
 		t.Fatalf("seed junk key: %v", err)
 	}
 
-	if err := ensureFlightRecorderSigningKey(keyPath, recorderDir); err != nil {
+	if _, err := ensureFlightRecorderSigningKey(keyPath, recorderDir, true, io.Discard); err != nil {
 		t.Fatalf("provision over junk key: %v", err)
 	}
 	if _, err := signing.LoadPrivateKeyFile(keyPath); err != nil {
@@ -165,7 +166,7 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 			t.Fatal(err)
 		}
 		// recorderDir nested under a regular file -> first MkdirAll fails.
-		err := ensureFlightRecorderSigningKey(filepath.Join(base, "k", "key"), filepath.Join(blocker, "recorder"))
+		_, err := ensureFlightRecorderSigningKey(filepath.Join(base, "k", "key"), filepath.Join(blocker, "recorder"), true, io.Discard)
 		if err == nil {
 			t.Fatal("expected error when the recorder dir is nested under a regular file")
 		}
@@ -176,11 +177,38 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// recorderDir is fine, but the key dir is nested under a regular file ->
-		// the second MkdirAll fails.
-		err := ensureFlightRecorderSigningKey(filepath.Join(blocker, "keys", "key"), filepath.Join(base, "recorder"))
+		// On Linux, the initial key read fails with ENOTDIR ("reading existing signing key")
+		// before MkdirAll is reached; on Windows, ReadFile reports path-not-found and
+		// MkdirAll fails.
+		_, err := ensureFlightRecorderSigningKey(filepath.Join(blocker, "keys", "key"), filepath.Join(base, "recorder"), true, io.Discard)
 		if err == nil {
 			t.Fatal("expected error when the key dir is nested under a regular file")
+		}
+		if runtime.GOOS == "linux" && !strings.Contains(err.Error(), "reading existing signing key") {
+			t.Fatalf("error = %v, want 'reading existing signing key' on Linux", err)
+		}
+	})
+	t.Run("key_dir_mkdir_fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root POSIX permissions")
+		}
+		base := t.TempDir()
+		roParent := filepath.Join(base, "readonly")
+		if err := os.MkdirAll(roParent, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		readOnlyDir := os.FileMode(0o500) // non-writable parent so MkdirAll fails after ErrNotExist read
+		restoreDir := os.FileMode(0o750)
+		if err := os.Chmod(roParent, readOnlyDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roParent, restoreDir) })
+
+		// Reading returns ErrNotExist inside the readable-but-non-writable parent,
+		// so provisioning reaches the key-directory MkdirAll branch.
+		_, err := ensureFlightRecorderSigningKey(filepath.Join(roParent, "keys", "key"), filepath.Join(base, "recorder"), true, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "creating signing key directory") {
+			t.Fatalf("error = %v, want 'creating signing key directory'", err)
 		}
 	})
 	t.Run("existing_unreadable_key_aborts_without_clobber", func(t *testing.T) {
@@ -192,9 +220,31 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 		if err := os.MkdirAll(keyPath, 0o750); err != nil {
 			t.Fatal(err)
 		}
-		err := ensureFlightRecorderSigningKey(keyPath, filepath.Join(base, "recorder"))
+		_, err := ensureFlightRecorderSigningKey(keyPath, filepath.Join(base, "recorder"), true, io.Discard)
 		if err == nil {
 			t.Fatal("expected abort when the existing key path is unreadable (a directory)")
+		}
+	})
+	t.Run("existing_key_with_unsafe_permissions_aborts", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("POSIX file permissions")
+		}
+		useInitUserConfig(t)
+		configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+		keyPath, first := plantSigningKey(t, configPath)
+		worldReadable := os.FileMode(0o644) // init must refuse a private key others can read
+		if err := os.Chmod(keyPath, worldReadable); err != nil {
+			t.Fatal(err)
+		}
+		_, err := runInitAt(t, configPath, "--reuse-signing-key")
+		if err == nil || !strings.Contains(err.Error(), "reading existing signing key") {
+			t.Fatalf("init error = %v, want an unsafe key file error", err)
+		}
+		if !bytes.Equal(readFileT(t, keyPath), first) {
+			t.Fatal("init replaced the existing key")
+		}
+		if _, err := os.Stat(configPath); !os.IsNotExist(err) {
+			t.Fatalf("init should not have written the config: %v", err)
 		}
 	})
 	t.Run("public_sidecar_write_failure_aborts", func(t *testing.T) {
@@ -215,7 +265,7 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 			t.Fatalf("mkdir pubkey blocker: %v", err)
 		}
 
-		err = ensureFlightRecorderSigningKey(keyPath, recorderDir)
+		_, err = ensureFlightRecorderSigningKey(keyPath, recorderDir, true, io.Discard)
 		if err == nil {
 			t.Fatal("expected public sidecar write failure")
 		}
