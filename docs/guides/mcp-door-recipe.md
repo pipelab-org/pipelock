@@ -74,11 +74,11 @@ mcp_tool_policy:
 
 ## Check the setup
 
-Run `pipelock check --config door.yaml` as the account that will start the listener. Read the warnings even when the command succeeds. Check these steps separately.
+Run `pipelock check --config door.yaml` as the account that will start the listener. It exits successfully even when it prints an advisory, so read the output. It covers only the first step below. Do the other two after the listener is running.
 
-1. **Verifier material.** In JWT mode, the operator pins the issuer's public signing keys in a local file. The listener verifies tokens locally. In introspection mode, the listener needs its own client secret and access to the issuer's introspection endpoint. `pipelock check` checks file readability. The listener validates the contents at startup.
+1. **Verifier material.** In JWT mode, the operator pins the issuer's public signing keys in a local file. The listener verifies tokens locally. In introspection mode, the listener needs its own client secret and access to the issuer's introspection endpoint. `pipelock check` runs the listener's own startup check on the file, including its permissions and contents, and prints an advisory if the listener would refuse it. It doesn't contact the issuer, so it can't tell you whether the pinned keys are current or the issuer accepts the secret.
 2. **OAuth discovery and sign-in.** Confirm the app can discover the resource and issuer, the browser can reach sign-in, and the OAuth client can exchange the code at the token endpoint. Match the registered redirect URI exactly. A tunnel to the MCP listener alone doesn't establish issuer access.
-3. **End-to-end evidence.** Use a harmless tool call with a known reply. Compare the actual result with the verified caller and reply decision in the signed receipts. A successful config check proves none of these network or delivery steps.
+3. **End-to-end evidence.** Use a harmless tool call with a known reply. To record the verified caller and reply decision in signed receipts, first add [v3 receipts](receipt-verification.md#enable-v3-receipts) to `door.yaml`; the examples above don't write any. Compare the actual result with those receipts. A successful config check proves none of these network or delivery steps.
 
 ## Start the listener
 

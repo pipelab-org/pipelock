@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -17,6 +18,7 @@ import (
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/luckyPipewrench/pipelock/internal/license"
+	"github.com/luckyPipewrench/pipelock/internal/mcp/door"
 	"github.com/luckyPipewrench/pipelock/internal/rules"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 	"github.com/luckyPipewrench/pipelock/internal/serviceenv"
@@ -104,8 +106,8 @@ Examples:
 					case config.MCPDoorIntrospection:
 						cmd.Println("  MCP door: online introspection with a client secret")
 					}
-					cmd.Println("  Verifier material: file readability only. The listener validates contents at startup.")
-					cmd.Println("  OAuth discovery, issuer reachability and end-to-end calls: not tested")
+					cmd.Println("  Verifier material: checked locally with the listener's own startup check")
+					cmd.Println("  Issuer acceptance of that material, OAuth discovery, issuer reachability and end-to-end calls: not tested")
 				}
 			} else {
 				cfg = config.Defaults()
@@ -333,22 +335,36 @@ func conductorSigningKeyAdvisories(cfg *config.Config) []string {
 	return out
 }
 
-func mcpDoorFileAdvisories(door config.MCPDoor) []string {
-	switch door.Mode {
-	case config.MCPDoorJWT:
-		if door.JWKSFile != "" && !pathReadableFile(door.JWKSFile) {
-			return []string{fmt.Sprintf(
-				"mcp_door.jwks_file %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
-				door.JWKSFile,
-			)}
-		}
-	case config.MCPDoorIntrospection:
-		if door.ClientSecretFile != "" && !pathReadableFile(door.ClientSecretFile) {
-			return []string{fmt.Sprintf(
-				"mcp_door.client_secret_file %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
-				door.ClientSecretFile,
-			)}
-		}
+// mcpDoorFileAdvisories reports verifier material that would stop the MCP
+// listener from starting. It never contacts the issuer.
+func mcpDoorFileAdvisories(cfg config.MCPDoor) []string {
+	field, path := "jwks_file", cfg.JWKSFile
+	needs := "a pinned set of public RSA signing keys that group and other users can't write"
+	if cfg.Mode == config.MCPDoorIntrospection {
+		field, path = "client_secret_file", cfg.ClientSecretFile
+		needs = "a one-line secret of at most 8192 bytes with owner-only permissions"
 	}
+	if !pathReadableFile(path) {
+		return []string{fmt.Sprintf(
+			"mcp_door.%s %q is not a readable regular file; pipelock mcp proxy --listen will fail to start",
+			field, path,
+		)}
+	}
+	// Use the listener's constructor so check and startup can't disagree about
+	// permissions or contents. It reads the file and makes no connection; the
+	// dialer refuses in case that ever changes.
+	verifier, err := door.New(door.Options{
+		Config: cfg,
+		DialContext: func(context.Context, string, string) (net.Conn, error) {
+			return nil, errors.New("pipelock check does not contact the issuer")
+		},
+	})
+	if err != nil {
+		return []string{fmt.Sprintf(
+			"mcp_door.%s %q is readable but unusable; pipelock mcp proxy --listen will fail to start (it needs %s)",
+			field, path, needs,
+		)}
+	}
+	verifier.Close()
 	return nil
 }

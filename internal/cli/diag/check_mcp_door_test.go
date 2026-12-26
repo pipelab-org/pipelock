@@ -5,33 +5,92 @@ package diag
 
 import (
 	"bytes"
+	"crypto/rand"
+	"crypto/rsa"
+	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"sync/atomic"
 	"testing"
+
+	jose "github.com/go-jose/go-jose/v4"
+
+	"github.com/luckyPipewrench/pipelock/internal/config"
 )
 
 func TestCheckMCPDoorSetupScope(t *testing.T) {
-	dir := t.TempDir()
-	file := filepath.Join(dir, "material")
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	jwks, err := json.Marshal(jose.JSONWebKeySet{Keys: []jose.JSONWebKey{{Key: &key.PublicKey, KeyID: "pinned"}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var issuerRequests atomic.Int64
+	issuer := httptest.NewTLSServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		issuerRequests.Add(1)
+	}))
+	defer issuer.Close()
+
+	const (
+		jwtLabel           = "operator-pinned public JWKS"
+		introspectionLabel = "online introspection"
+		unreadable         = "is not a readable regular file"
+		unusable           = "is readable but unusable"
+		missing            = os.FileMode(0)
+	)
+	marker := "synthetic-material"
 
 	for _, tc := range []struct {
-		name, settings, want, absent string
+		name, mode, content string
+		perm                os.FileMode
+		advisory            string
+		posixOnly           bool
 	}{
-		{"disabled", "enabled: false", "", "MCP door"},
-		{"jwt", fmt.Sprintf("enabled: true\n  mode: jwt\n  jwks_file: %q", file), "operator-pinned public JWKS", "online introspection"},
-		{"introspection", fmt.Sprintf("enabled: true\n  mode: introspection\n  introspection_url: https://idp.vendor.example/introspect\n  client_id: verifier\n  client_secret_file: %q", file), "online introspection", "operator-pinned public JWKS"},
+		{name: "disabled", content: marker, perm: 0o600},
+		{name: "jwt usable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o600},
+		{name: "jwt usable world-readable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o644},
+		{name: "jwt missing", mode: config.MCPDoorJWT, perm: missing, advisory: unreadable},
+		{name: "jwt not a key set", mode: config.MCPDoorJWT, content: marker, perm: 0o600, advisory: unusable},
+		{name: "jwt group-writable", mode: config.MCPDoorJWT, content: string(jwks), perm: 0o660, advisory: unusable, posixOnly: true},
+		{name: "introspection usable", mode: config.MCPDoorIntrospection, content: marker, perm: 0o600},
+		{name: "introspection missing", mode: config.MCPDoorIntrospection, perm: missing, advisory: unreadable},
+		{name: "introspection empty", mode: config.MCPDoorIntrospection, perm: 0o600, advisory: unusable},
+		{name: "introspection world-readable", mode: config.MCPDoorIntrospection, content: marker, perm: 0o644, advisory: unusable, posixOnly: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			if err := os.WriteFile(file, []byte("synthetic-unusable-material"), 0o600); err != nil {
-				t.Fatal(err)
+			if tc.posixOnly && runtime.GOOS == "windows" {
+				t.Skip("depends on POSIX mode bits")
 			}
-			path := filepath.Join(dir, tc.name+".yaml")
-			raw := "mcp_door:\n  " + tc.settings + "\n"
-			if tc.name != "disabled" {
-				raw += "  issuer: https://idp.vendor.example\n  audience: https://mcp.vendor.example/mcp\n  enrollments:\n    - subject: caller\n      client_id: client\n"
+			dir := t.TempDir()
+			file := filepath.Join(dir, "material")
+			if tc.perm != missing {
+				if err := os.WriteFile(file, []byte(tc.content), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Chmod(file, tc.perm); err != nil {
+					t.Fatal(err)
+				}
 			}
+			raw := "mcp_door:\n  enabled: false\n"
+			if tc.mode != "" {
+				raw = fmt.Sprintf("mcp_door:\n  enabled: true\n  mode: %s\n  issuer: %s\n  audience: https://mcp.vendor.example/mcp\n  enrollments:\n    - subject: caller\n      client_id: client\n", tc.mode, issuer.URL)
+			}
+			label, otherLabel := jwtLabel, introspectionLabel
+			switch tc.mode {
+			case config.MCPDoorJWT:
+				raw += fmt.Sprintf("  jwks_file: %q\n", file)
+			case config.MCPDoorIntrospection:
+				label, otherLabel = introspectionLabel, jwtLabel
+				raw += fmt.Sprintf("  introspection_url: %s/introspect\n  client_id: verifier\n  client_secret_file: %q\n", issuer.URL, file)
+			}
+			path := filepath.Join(dir, "door.yaml")
 			if err := os.WriteFile(path, []byte(raw), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -41,28 +100,37 @@ func TestCheckMCPDoorSetupScope(t *testing.T) {
 			cmd.SetErr(&out)
 			cmd.SetArgs([]string{"--config", path})
 			if err := cmd.Execute(); err != nil {
-				t.Fatalf("%v: %s", err, out.String())
+				t.Fatalf("advisories must not change the exit status: %v: %s", err, out.String())
 			}
 			got := out.String()
-			if strings.Contains(got, tc.absent) || strings.Contains(got, "synthetic-unusable-material") {
-				t.Fatalf("unexpected output: %s", got)
+
+			if strings.Contains(got, marker) {
+				t.Fatalf("output exposes file contents: %s", got)
 			}
-			if tc.want != "" {
-				if err := os.Remove(file); err != nil {
-					t.Fatal(err)
+			if n := issuerRequests.Load(); n != 0 {
+				t.Fatalf("check sent %d requests to the issuer", n)
+			}
+			if tc.mode == "" {
+				if strings.Contains(got, "MCP door") || strings.Contains(got, "mcp_door.") {
+					t.Fatalf("disabled door changed the output: %s", got)
 				}
-				out.Reset()
-				if err := cmd.Execute(); err != nil {
-					t.Fatal(err)
+				return
+			}
+			for _, want := range []string{label, "Verifier material", "Issuer acceptance", "OAuth discovery", "issuer reachability", "end-to-end calls: not tested"} {
+				if !strings.Contains(got, want) {
+					t.Errorf("missing %q: %s", want, got)
 				}
-				if !strings.Contains(out.String(), "not a readable regular file") || !strings.Contains(out.String(), file) {
-					t.Fatalf("missing file advisory: %s", out.String())
+			}
+			if strings.Contains(got, otherLabel) {
+				t.Errorf("names the other mode: %s", got)
+			}
+			for _, advisory := range []string{unreadable, unusable} {
+				if strings.Contains(got, advisory) != (advisory == tc.advisory) {
+					t.Errorf("advisory %q present = %t, want %t: %s", advisory, advisory != tc.advisory, advisory == tc.advisory, got)
 				}
-				for _, want := range []string{tc.want, "file readability only", "OAuth discovery", "issuer reachability", "end-to-end", "not tested"} {
-					if !strings.Contains(got, want) {
-						t.Fatalf("missing %q: %s", want, got)
-					}
-				}
+			}
+			if tc.advisory != "" && !strings.Contains(got, file) {
+				t.Errorf("advisory does not name the file: %s", got)
 			}
 		})
 	}
