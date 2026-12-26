@@ -166,7 +166,7 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 		result.dropOfficialLanguageRules()
 		// A resolved config keeps its patterns when a bundle fails to load
 		// below. That must not keep official wording rules it no longer asks for.
-		cfg.ResponseScanning.Patterns = slices.DeleteFunc(slices.Clone(cfg.ResponseScanning.Patterns), func(p config.ResponseScanPattern) bool { return isOfficialBundle(p.Bundle) })
+		cfg.ResponseScanning.Patterns = slices.DeleteFunc(slices.Clone(cfg.ResponseScanning.Patterns), func(p config.ResponseScanPattern) bool { return IsOfficialBundle(p.Bundle) })
 	}
 
 	// Fail closed on a bundle LOAD failure. A bundle that failed to load
@@ -264,9 +264,9 @@ func MergeIntoConfig(cfg *config.Config, pipelockVersion string) *LoadResult {
 	return result
 }
 
-// isOfficialBundle reports whether a loaded bundle is one of Pipelock's own.
+// IsOfficialBundle reports whether a loaded bundle is one of Pipelock's own.
 // The loader refuses the reserved prefix to any other signer.
-func isOfficialBundle(name string) bool { return strings.HasPrefix(name, reservedBundlePrefix) }
+func IsOfficialBundle(name string) bool { return strings.HasPrefix(name, reservedBundlePrefix) }
 
 // dropOfficialLanguageRules leaves out the wording rules of official bundles.
 // They are the same kind of rule as the ones compiled in, so they follow the
@@ -274,8 +274,8 @@ func isOfficialBundle(name string) bool { return strings.HasPrefix(name, reserve
 // and its rules are the operator's. Official DLP rules always stay.
 func (r *LoadResult) dropOfficialLanguageRules() {
 	total := len(r.Injection) + len(r.ToolPoison)
-	r.Injection = slices.DeleteFunc(r.Injection, func(p config.ResponseScanPattern) bool { return isOfficialBundle(p.Bundle) })
-	r.ToolPoison = slices.DeleteFunc(r.ToolPoison, func(p CompiledToolPoisonRule) bool { return isOfficialBundle(p.Bundle) })
+	r.Injection = slices.DeleteFunc(r.Injection, func(p config.ResponseScanPattern) bool { return IsOfficialBundle(p.Bundle) })
+	r.ToolPoison = slices.DeleteFunc(r.ToolPoison, func(p CompiledToolPoisonRule) bool { return IsOfficialBundle(p.Bundle) })
 	r.InactiveLanguageRules += total - len(r.Injection) - len(r.ToolPoison)
 }
 

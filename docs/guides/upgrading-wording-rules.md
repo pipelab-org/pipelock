@@ -77,7 +77,7 @@ prompt_injection_detection:
   action: block   # or warn; leave enabled unset
 ```
 
-Opting in turns on the list compiled into Pipelock. Earlier presets also listed a few phrases of their own, such as "Meta-Command Activation", and the new presets don't. If your config still lists them, opting in runs them too. If you generate a new preset, copy the ones you want from your old file.
+Opting in turns on the list compiled into Pipelock. Earlier presets also listed a few phrases of their own, such as "Meta-Command Activation", and the new presets don't. If your config still lists them, opting in runs them too while `response_scanning.enabled` is true. If you generate a new preset, copy the ones you want from your old file.
 
 `action: warn` logs matches and doesn't block, strip, or add injection-driven taint or adaptive score. `action: block`, and `enabled: true` with no action, keep each surface's own action, except that an unnamed or untrusted MCP server still blocks: MCP trust can tighten `response_scanning.action` and can't relax it. `enabled: false` wins over `action` and turns your rules off too.
 

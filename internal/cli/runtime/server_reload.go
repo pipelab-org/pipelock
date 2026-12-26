@@ -658,31 +658,15 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 			cleanBundleCoverageDrops(oldCfg, newCfg, s.currentMCPToolExtraPoison(), reloadBundleResult.ToolPoison),
 			reloadBundleResult,
 		)
-		warnings := config.ValidateReload(oldCfg, newCfg)
-		if newCfg.Rules.AllowDegraded && len(cleanDrops) > 0 {
-			warnings = filterAllowedRuleBundleCoverageWarnings(oldCfg, newCfg, warnings)
-		}
-		warnings = filterInertWordingWarning(oldCfg, newCfg, s.currentMCPToolExtraPoison(), warnings)
-		downgradeReason := reloadDowngradeRejectReason(oldCfg, newCfg, warnings)
-		bundleErrorReason := bundleResolutionRejectReason(oldCfg, newCfg, reloadBundleResult, s.currentMCPToolExtraPoison())
-		// Before the bundle report, so a phrase setting that stops a bundle's
-		// rules is named even when the report ends in a refusal.
-		for _, w := range warnings {
-			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: %s - %s\n", w.Field, w.Message)
-		}
 		if len(cleanDrops) > 0 {
-			// Policy refusals are decided before the report, so the event doesn't
-			// call a refused reload degraded.
-			dropRejected := bundleErrorReason != "" ||
-				(strictRuleBundleDegradationDisallowed(oldCfg, newCfg) || downgradeReason != "") && !restoringPriorPolicy
 			for _, drop := range cleanDrops {
 				outcome := ruleBundleOutcomeDegraded
 				severity := config.SeverityWarn
-				if dropRejected {
+				if strictRuleBundleDegradationDisallowed(oldCfg, newCfg) && !restoringPriorPolicy {
 					outcome = ruleBundleOutcomeRejected
 					severity = config.SeverityCritical
 				}
-				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: rule bundle %s runs %d fewer live pattern(s) with this config (%s)\n",
+				_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: rule bundle %s cleanly removed %d live pattern(s) (%s)\n",
 					drop.Name, drop.Total(), drop.Reason())
 				s.logger.LogRuleBundleDegraded(audit.RuleBundleDegradedEvent{
 					Bundle:          drop.Name,
@@ -702,13 +686,21 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 				return rejectErr
 			}
 			if newCfg.Rules.AllowDegraded {
-				_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: rules.allow_degraded=true allows degraded rule-bundle coverage; other checks still apply")
+				_, _ = fmt.Fprintln(s.opts.Stderr, "WARNING: config reload: rules.allow_degraded=true; accepting degraded rule-bundle coverage after explicit operator opt-in")
 			}
+		}
+		warnings := config.ValidateReload(oldCfg, newCfg)
+		if newCfg.Rules.AllowDegraded && len(cleanDrops) > 0 {
+			warnings = filterAllowedRuleBundleCoverageWarnings(oldCfg, newCfg, warnings)
+		}
+		warnings = filterInertWordingWarning(oldCfg, newCfg, s.runningBundleToolRules(oldCfg), warnings)
+		for _, w := range warnings {
+			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload: %s - %s\n", w.Field, w.Message)
 		}
 		// Block downgrades from strict mode and from explicit "required"
 		// security contracts. A required evidence/signature mode should not
 		// keep forwarding under a warning-only weakening reload.
-		if reason := downgradeReason; reason != "" && !restoringPriorPolicy {
+		if reason := reloadDowngradeRejectReason(oldCfg, newCfg, warnings); reason != "" && !restoringPriorPolicy {
 			// The returned error keeps this exact prefix: other code, tests, and
 			// docs match on "rejected: security downgrade from".
 			rejectErr := fmt.Errorf("rejected: security downgrade from %s", reason)
@@ -749,7 +741,7 @@ func (s *Server) executeReloadLocked(newCfg *config.Config, restoringPriorPolicy
 		// currently-live bundle rules. This gate is mode-independent so balanced
 		// and audit deployments fail closed for the real weakening without
 		// rejecting unrelated bundle errors that do not remove live coverage.
-		if reason := bundleErrorReason; reason != "" {
+		if reason := bundleResolutionRejectReason(oldCfg, newCfg, reloadBundleResult, s.currentMCPToolExtraPoison()); reason != "" {
 			rejectErr := fmt.Errorf("rejected: bundle resolution error would drop live detection rules: %s", reason)
 			_, _ = fmt.Fprintf(s.opts.Stderr, "WARNING: config reload rejected: %v\n", rejectErr)
 			s.logger.LogError(audit.NewResourceLogContext(configReloadAuditMethod, s.opts.ConfigFile), rejectErr)
@@ -1269,11 +1261,12 @@ func bundleResolutionRejectReason(
 	// warning for the same drop. Coupling enforcement to warning generation
 	// would be brittle: a suppressed, renamed, or missed warning must not be
 	// able to bypass this coverage-drop check.
+	oldResponse, oldToolPoison := bundlePhraseRulesToKeep(oldCfg, newCfg, oldToolPoison)
 	var reasons []string
 	if dropped := removedBundleDLPPatterns(oldCfg.DLP.Patterns, newCfg.DLP.Patterns); len(dropped) > 0 {
 		reasons = append(reasons, "dlp.patterns: "+strings.Join(dropped, ", "))
 	}
-	if dropped := removedBundleResponsePatterns(oldCfg.ResponseScanning.Patterns, newCfg.ResponseScanning.Patterns); len(dropped) > 0 {
+	if dropped := removedBundleResponsePatterns(oldResponse, newCfg.ResponseScanning.Patterns); len(dropped) > 0 {
 		reasons = append(reasons, "response_scanning.patterns: "+strings.Join(dropped, ", "))
 	}
 	if dropped := removedBundleToolPoisonPatterns(oldToolPoison, rules.ConvertToolPoison(result.ToolPoison)); len(dropped) > 0 {
