@@ -767,7 +767,7 @@ Controls:
 - Request body caps.
 - Batch entry count caps.
 - Per-follower namespace isolation.
-- DLP and prompt-injection scanning before storage.
+- DLP scanning before storage. Phrases aren't checked.
 - Future indexes must escape and query-sanitize all strings.
 - No cross-fleet query expansion from untrusted event fields.
 - Reputation scoring for malformed, oversized, forked, or DLP-positive batches.

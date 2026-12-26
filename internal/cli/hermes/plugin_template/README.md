@@ -4,11 +4,17 @@ Installed by `pipelock hermes install`. Registers five hooks:
 
 | Hook | Purpose |
 |------|---------|
-| `pre_tool_call` | DLP + prompt-injection scan on tool arguments; can block |
-| `transform_tool_result` | DLP + response-injection scan on tool output; masks eligible AWS spans or blocks |
-| `pre_gateway_dispatch` | DLP + injection scan on inbound messaging-gateway text |
+| `pre_tool_call` | DLP + wording rules on tool arguments; can block |
+| `transform_tool_result` | DLP + wording rules on tool output; masks eligible AWS spans or blocks |
+| `pre_gateway_dispatch` | DLP + wording rules on inbound messaging-gateway text |
 | `on_session_start` | Observer — surfaces session start to the pipelock audit channel |
 | `on_session_end` | Observer — surfaces session end + completion flags |
+
+Pipelock's built-in wording rules are off by default. To turn them on, set
+`prompt_injection_detection.enabled: true` in the config the hook loads. Rules
+you write under `response_scanning.patterns` run while
+`response_scanning.enabled` is `true` unless you set
+`prompt_injection_detection.enabled: false`.
 
 ## Wire protocol
 

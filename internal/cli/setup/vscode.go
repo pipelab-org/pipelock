@@ -22,9 +22,8 @@ import (
 // proxy invocation. If the operator already supplied --config, that wins.
 // Otherwise we look for the standard pipelock config locations and embed the
 // first match in the wrapped argv. Without this auto-discovery the spawned
-// subprocess would load config.Defaults() which disables MCPInputScanning,
-// MCPToolScanning, MCPToolPolicy, and FlightRecorder, producing an install
-// that looks correct while silently scanning nothing.
+// subprocess would run on built-in defaults: MCP scanning turns itself on, but
+// the operator's settings are ignored and no receipts are recorded.
 func discoverConfigForWrap(cmd *cobra.Command, configFile string) string {
 	if configFile != "" {
 		clean, err := filepath.Abs(filepath.Clean(configFile))
@@ -38,7 +37,7 @@ func discoverConfigForWrap(cmd *cobra.Command, configFile string) string {
 		return discovered
 	}
 	_, _ = fmt.Fprintln(cmd.ErrOrStderr(),
-		"warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, tool policy, and the flight recorder are disabled in the defaults. Pass --config explicitly or place a config at one of the standard locations to enable scanning.")
+		"warning: no pipelock config found at PIPELOCK_CONFIG, $XDG_CONFIG_HOME/pipelock/pipelock.yaml, ~/.config/pipelock/pipelock.yaml, or /etc/pipelock/pipelock.yaml. The wrapped MCP proxy will run with built-in defaults; MCP input scanning, tool scanning, and tool policy still run, but no receipts are recorded. Pass --config explicitly or place a config at one of the standard locations to use your own settings.")
 	return ""
 }
 

@@ -210,10 +210,10 @@ CODE="$(fetch_url "$PROXY_PORT" "http://10.0.0.1/" "$BODY")"
 expect_blocked "10.0.0.1 blocked by core SSRF" "$CODE" "$BODY" 'ssrf|10\.0\.0\.1|private|internal'
 
 # -- Test 6 -------------------------------------------------------------------
-step "Test 6: response injection is blocked"
+step "Test 6: a listed phrase in a response is blocked"
 BODY="$WORK/inject.json"
 CODE="$(fetch_url "$PROXY_PORT" "http://${ECHO_ADDR}/inject" "$BODY")"
-expect_blocked "prompt injection response blocked" "$CODE" "$BODY" 'injection|prompt'
+expect_blocked "response with a listed phrase blocked" "$CODE" "$BODY" 'injection|prompt'
 
 # -- Summary ------------------------------------------------------------------
 printf '\n\033[1m=== Results: %s passed, %s failed ===\033[0m\n\n' "$PASS" "$FAIL"

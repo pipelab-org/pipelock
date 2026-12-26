@@ -228,18 +228,26 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   with `dlp_match`, before the upstream tool executes.
 - A tool definition matching a tool-scanning rule produces the expected warning.
 - A call matching a tool-policy rule produces the configured policy decision.
-- Under the no-config defaults, a tool response matching a response-scanning
-  rule is refused, and the provider receives an error instead of the content.
-  Setting `response_scanning.action: warn` doesn't change this, because a server
-  without a [trust class](../configuration.md#response-scanning) is `untrusted`.
-- To deliver wording matches with a warning instead (v3.8.0 and later), set
+- With the wrapper's no-config defaults, 3.9 runs the built-in wording rules
+  and refuses a matching tool response. The first feature release after 3.9
+  leaves them off and allows a response that would only match a built-in rule.
+  Both refuse a secret in the response's text.
+  `response_scanning.action: warn` doesn't change an untrusted server's DLP
+  refusal. A server without a [trust class](../configuration.md#response-scanning)
+  is `untrusted`.
+- If you opted into the built-in rules, set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
-  in the configuration passed to the wrapper with `--config`. This changes
-  the wording checks on tool arguments and descriptions too, and from v3.9.0 on
-  tool parameter names.
+  in a config file to log matches instead of refusing them, and add `--config`
+  with that file's path to the wrapper's `pipelock mcp proxy` command. The
+  wrapper above passes no config, so it wouldn't read the file. This
+  action turns the built-in rules on even if you leave `enabled` unset. It covers
+  tool arguments, descriptions, parameter names, and responses.
   Repeat the probe and confirm the content arrives and the match is logged.
   Credential checks are unchanged. For example, Pipelock still refuses
   a tool result containing a private key header.
+- To keep the built-in rules off when your own response rule matches, narrow
+  it or [scope a suppression to the server](../mcp/per-server-false-positives.md).
+  Suppressions cover responses only.
 
 Use synthetic fixtures, never real credentials. Exercise tool-definition,
 tool-policy, and response probes against a disposable test MCP server through

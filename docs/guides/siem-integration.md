@@ -104,8 +104,8 @@ on a sink to receive the info events as well.
 | `session_anomaly` | Session-level anomaly | `session`, `anomaly_type`, `detail`, `client_ip`, `request_id`, `score` |
 | `mcp_unknown_tool` | Unregistered MCP tool call attempted | `tool`, `action` |
 | `ws_blocked` | WebSocket frame blocked | `target`, `direction`, `scanner`, `reason`, `client_ip`, `request_id`, and `body_bytes` when the request body scanner refuses a nonempty client message that it read in full. A message over its size limit has no `body_bytes` |
-| `response_scan` | Prompt injection detected in response | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
-| `ws_scan` | Prompt injection in WebSocket frame | `target`, `direction`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
+| `response_scan` | A wording finding (including warn-only matches in MCP tool definitions), a warning about a secret in an MCP result, an event-stream secret finding, or an uninspectable response. MCP response refusals are logged as `blocked` | `url`, `client_ip`, `request_id`, `action`, `match_count`, `patterns` |
+| `ws_scan` | WebSocket scan event, such as a wording match, a secret, a suspicious crypto address, high entropy, or an inspection warning with the pattern `cross_message_inspection_incomplete` | `target`, `direction`, `client_ip`, `request_id`, `action`, `scanner`, `match_count`, `patterns` |
 | `adaptive_escalation`* | Session threat score escalated (not to block level) | `session`, `from`, `to`, `client_ip`, `request_id`, `score` |
 | `dlp_warn` | Warn-mode DLP match, or a finding deliberately not enforced | `mode` (`warn` or `informational`), `pattern`, `severity`, `transport`, `reason` (informational only: `suppressed`, `disabled`, or `low_confidence`), `client_ip`, `request_id` |
 | `response_scan_suppressed` | Response-scan finding withheld from enforcement | `mode`, `pattern`, `surface`, `reason` (`suppressed` or `core_observed`), `observe_host`, `observe_owner`, `observe_expires`, `observe_reason` (`core_observed` only), `client_ip`, `request_id` |
@@ -177,7 +177,7 @@ protective, configuration, and inspection refusals. HTTP `blocked` events carry 
 <!-- END MCP blocked scanner labels -->
 
 Listener header DLP scans selected request header names and values as text.
-Decoded `Mcp-Param-*` values receive response injection scanning too.
+Decoded `Mcp-Param-*` values are also checked against wording rules that are on.
 `Last-Event-ID`, `Mcp-Param-*`, and `Mcp-Session-Id` are always selected;
 `Authorization` is selected by default. Full DLP on other headers follows
 `request_body_scanning.scan_headers`, `header_mode`, `sensitive_headers`, and

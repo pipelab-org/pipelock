@@ -36,7 +36,7 @@ Benchmarks measure the scanner pipeline only, not network I/O. This isolates pip
 Configuration (balanced defaults):
 - SSRF protection disabled (no DNS lookups in benchmarks)
 - Rate limiting disabled (no time-dependent state)
-- Response scanning: 34 prompt-injection and state/control-poisoning patterns
+- Response scanning: the 34 built-in phrase rules, which were on by default in the measured release and are now [opt-in](guides/upgrading-wording-rules.md)
 - DLP: 65 patterns + BIP-39 seed phrase detection
 
 The scanner and MCP figures below are medians of three runs against the released v3.6.0 tag at commit `3e868ac5d`, using Go 1.26.8 on the hardware listed at the bottom with `GOMAXPROCS=4`. The standard `make bench` run used Go's default one-second benchmark target and `-count=3`. Large-body cases still have high variance: the 256KiB uniform-filler clean case completed only three iterations per sample, and the 20-query URL case completed five or six. These are local CPU costs, not network latency or production request-rate guarantees. Response scanning evaluates its patterns in parallel, so results depend on the CPUs available. Fixture-backed browser and saved JavaScript bundle benchmarks were skipped; they need generated input directories. The BIP-39 and historical parallel-scaling tables below weren't part of this scanner/MCP run.
@@ -134,7 +134,7 @@ Entropy budget tracking and fragment buffer for detecting secrets split across m
 
 ## MCP Response Scanning (`mcp.ScanResponse()`)
 
-JSON-RPC 2.0 response parsing + text extraction + prompt injection scanning.
+JSON-RPC 2.0 response parsing + text extraction + phrase matching with the built-in rules on.
 
 | Benchmark | ns/op | B/op | allocs/op |
 |-----------|------:|-----:|----------:|

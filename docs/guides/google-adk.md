@@ -1,8 +1,9 @@
 # Using Pipelock with Google ADK
 
 Pipelock wraps MCP servers used by Google ADK agents as a stdio proxy, scanning
-every request and response for credential leaks, prompt injection, and tool
-description poisoning. This guide covers `McpToolset` with `StdioConnectionParams`
+every request and response for credential leaks and for wording rules that are on.
+It checks tool definitions for changes. Built-in phrase rules are off unless you opt in.
+This guide covers `McpToolset` with `StdioConnectionParams`
 and Docker Compose deployment.
 
 ## Quick Start
@@ -61,9 +62,9 @@ Pipelock scans three things:
 
 1. **Outbound requests.** Catches credentials leaking through tool arguments
    (API keys, tokens, private key material).
-2. **Inbound responses.** Catches prompt injection in tool results.
-3. **Tool descriptions.** Catches poisoned tool definitions and mid-session
-   rug-pull changes.
+2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
+3. **Tool descriptions.** Catches mid-session rug-pull changes and lookalike
+   tool names. Wording rules that are on read descriptions too.
 
 ## Integration Patterns
 
@@ -361,8 +362,8 @@ def fetch_through_pipelock(url: str) -> str:
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 
@@ -418,19 +419,20 @@ echo '{"jsonrpc":"2.0","id":1,"method":"tools/list"}' | \
 
 ### False positives
 
-Switch to `warn` mode to see what's being flagged without blocking:
+If you enabled the built-in wording rules, you can log their matches while
+you investigate a refusal:
 
 ```yaml
 prompt_injection_detection:
   action: warn
 ```
 
-This one setting is enough. `response_scanning.action: warn` alone doesn't
-deliver a refused MCP result, because a server without a
-[trust class](../configuration.md#response-scanning) is `untrusted`. The setting
-applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
-including those on outgoing tool arguments and tool descriptions. Credential checks
-are unchanged: an untrusted server's tool results that contain one are still refused.
+This setting opts into the built-in rules even if you leave `enabled` unset.
+It logs matches across wording checks, including tool arguments and descriptions.
+A secret in an untrusted server's result still blocks. If only a rule you wrote
+is matching, narrow that rule to keep the built-in list off. For a match in a
+server's response, you can also [scope a suppression to the server](../mcp/per-server-false-positives.md).
+Suppressions don't change checks on tool arguments or descriptions.
 
 Review stderr output, then tighten thresholds.
 

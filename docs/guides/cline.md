@@ -13,7 +13,7 @@ Cline tasks frequently involve:
 | MCP tool execution | Filesystem, databases, network APIs | Tool poisoning, rug-pull updates, chain attacks |
 | Cline's checkpoint state | Conversation history, intermediate plans | An injected instruction surviving across resume |
 
-Pipelock sits inline. It scans MCP `tools/call` arguments outbound for DLP, scans tool responses inbound for prompt injection, scans tool definitions for poisoned descriptions, and emits signed action receipts so an operator can prove what happened.
+Pipelock sits inline. It scans MCP `tools/call` arguments outbound for DLP, scans tool responses for secrets and for wording rules that are on, checks tool definitions for changes, and emits signed action receipts so an operator can prove what happened. Built-in phrase rules are off unless you opt in.
 
 ## Quick Start
 
@@ -35,9 +35,9 @@ pipelock cline install
 
 | Direction | What | Scanning |
 |---|---|---|
-| Cline → MCP server | Tool call arguments (`tools/call` `params.arguments`) | DLP (secrets, credentials, env-leak), input injection patterns, tool-policy allow/deny/redirect rules |
-| MCP server → Cline | Tool results, error messages | Response injection patterns with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped) |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift across sessions |
+| Cline → MCP server | Tool call arguments (`tools/call` `params.arguments`) | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy allow/deny/redirect rules |
+| MCP server → Cline | Tool results, error messages | Secrets, and wording rules that are on, with 6-pass normalisation (zero-width, homoglyphs, leetspeak, base64-wrapped). Built-in phrase rules are off unless you opt in |
+| Tool definitions | `tools/list` responses | Definitions that change while the wrapper runs, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, persist-then-callback, etc.) |
 | Session binding | Tool names in `tools/call` requests | When enabled, checks calls against the session's [recorded tool names](../configuration.md#mcp-session-binding). The default action is `warn`. |
 

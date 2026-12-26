@@ -1123,7 +1123,7 @@ func TestDoctorConfigSemanticsAnalyzerRefactorGolden(t *testing.T) {
     "configured": true,
     "reachable": false,
     "enforcing": false,
-    "detail": "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but immutable core response findings may still be treated as trusted/warn-only for matching hosts",
+    "detail": "response_scanning.exempt_domains is set while response_scanning.enabled=false; the full-trust streaming bypass is inactive, but if the config asks for the built-in wording rules, core findings may still be treated as trusted/warn-only for matching hosts",
     "next": "prefer narrower knobs first: use response_scanning.size_exempt_domains for large-response false positives, or dlp.patterns[].exempt_domains for one noisy DLP pattern; enable response_scanning only when the whole host should get the broad full-trust streaming bypass, or remove the broad list"
   }
 ]`), "PIPELOCK_DOCTOR", "`pipelock doctor`")

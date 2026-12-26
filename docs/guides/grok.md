@@ -22,7 +22,7 @@ Coverage depends on which surface you wire and whether TLS interception is enabl
 | Surface | Covered? | How / condition |
 |---|---|---|
 | Hostname / destination policy, SSRF-class host checks on CONNECT | Yes (without interception) | Forward proxy (`pipelock run`); proxy sees CONNECT target host, not tunnel plaintext |
-| Full outbound DLP + response injection on model HTTPS | Yes **only with** TLS interception + trusted OS CA | Same listener; see [TLS interception](tls-interception.md) |
+| Full outbound DLP, and wording rules that are on, for model HTTPS | Yes **only with** TLS interception + trusted OS CA | Same listener; see [TLS interception](tls-interception.md) |
 | Streaming inference responses (bodies) | Yes **only when** TLS interception makes HTTPS bodies visible | Same as above |
 | MCP stdio servers wrapped with `pipelock mcp proxy` | Yes (manual wrap) | `grok mcp add … -- pipelock mcp proxy --config … -- <upstream>` |
 | Remote HTTP MCP with static auth headers | Manual only | Prefer `--header-file` + `--upstream` (Continue/Hermes honesty); do not put secrets on argv |
@@ -179,9 +179,9 @@ args = [
 
 | Direction | What | Scanning |
 |---|---|---|
-| Grok → MCP server | Tool call arguments | DLP, injection patterns, tool-policy rules |
-| MCP server → Grok | Tool results, descriptions | Prompt injection (response pipeline) |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull detection |
+| Grok → MCP server | Tool call arguments | DLP, wording rules that are on, tool-policy rules |
+| MCP server → Grok | Tool results, error messages | DLP (secrets), wording rules that are on |
+| Tool definitions | `tools/list` responses | Rug-pull detection, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection |
 
 MCP stdio wrapping scans JSON-RPC directly and does **not** require TLS interception. Forward-proxy model HTTPS still needs interception for body DLP (next section).
@@ -242,7 +242,7 @@ Join [bypass-resistance](../bypass-resistance.md): unintercepted CONNECT carries
 |---|---|---|
 | CONNECT target hostname / destination policy / SSRF-class host checks | Visible and enforceable | Same, plus decrypted path |
 | Grok → model API request bodies, headers, prompts (DLP) | **Not visible** (opaque tunnel) | Scanned (DLP, URL/policy on decrypted traffic) |
-| Model API → Grok response bodies (injection checks) | **Not visible** | Scanned when bodies are visible |
+| Model API → Grok response bodies (wording rules that are on) | **Not visible** | Scanned when bodies are visible |
 | MCP JSON-RPC via `pipelock mcp proxy` | N/A on this table — scanned on the wrap path (no CONNECT MITM required) | Same |
 
 Tools and subprocesses that ignore proxy environment variables need `pipelock contain`, a sandbox, or another network boundary — cooperative proxying is not binary-enforced isolation.

@@ -1,6 +1,6 @@
 # AGENTS.md - Pipelock Contributor Guide
 
-Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent HTTP, WebSocket, and MCP traffic and scans it for secret exfiltration, prompt injection, SSRF, and tool poisoning. Proxy scanning covers traffic routed through Pipelock. On supported Linux setups, `pipelock contain` can also block direct egress using a private network namespace, nftables, and managed identities when configured and its live restrictions are verified. This does not provide automatic whole-host coverage; filesystem confinement is a separate setting. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
+Pipelock is an agent firewall: a network and tool proxy that mediates AI-agent HTTP, WebSocket, and MCP traffic and checks it for secret exfiltration, SSRF, operator tool rules, and changed tool definitions. Built-in prompt-injection wording rules are opt-in. Proxy scanning covers traffic routed through Pipelock. On supported Linux setups, `pipelock contain` can also block direct egress using a private network namespace, nftables, and managed identities when configured and its live restrictions are verified. This does not provide automatic whole-host coverage; filesystem confinement is a separate setting. Configured MCP upstreams are an exception to private-address SSRF blocking: local/private servers are allowed, but cloud metadata endpoints remain blocked.
 
 ## Quick Reference
 
@@ -74,7 +74,7 @@ Capability separation limits the proxy's access to the agent's environment and f
 
 Three proxy modes share the main listener:
 
-- **Fetch** (`/fetch?url=...`): fetches a URL, extracts text, and scans responses for injection.
+- **Fetch** (`/fetch?url=...`): fetches a URL, extracts text, and applies the wording rules that are on.
 - **Forward proxy** (`CONNECT` and absolute-URI): standard HTTP proxy mode; hostnames enter the scanner pipeline.
 - **WebSocket** (`/ws?url=...`): bidirectional frame scanning, header DLP, and fragment reassembly.
 

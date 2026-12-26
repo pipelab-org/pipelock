@@ -20,7 +20,7 @@ Processes that open a TCP or UDP socket directly without going through the confi
 
 ## SSH and other non-HTTP egress
 
-Pipelock does not speak SSH. It does not parse, terminate, or scan SSH sessions, and it has no allow or deny rules for SSH connections. SSH, SFTP, `scp`, and Git over SSH run as encrypted raw TCP sessions, so Pipelock's content scanning (DLP, injection detection, request and response scanning) never sees what they carry. What Pipelock can do is decline to carry them. Whether it does depends on how it is deployed and configured.
+Pipelock does not speak SSH. It does not parse, terminate, or scan SSH sessions, and it has no allow or deny rules for SSH connections. SSH, SFTP, `scp`, and Git over SSH run as encrypted raw TCP sessions, so Pipelock's content scanning (DLP, request and response scanning) never sees what they carry. What Pipelock can do is decline to carry them. Whether it does depends on how it is deployed and configured.
 
 ### Through the forward proxy: `forward_proxy.sni_require_tls`
 

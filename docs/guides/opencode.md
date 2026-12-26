@@ -4,7 +4,7 @@ OpenCode is sst's coding agent — a terminal-first agent with native MCP server
 
 ## Why OpenCode Needs an Agent Firewall
 
-OpenCode runs long sessions across multiple repos, calls many MCP tools, and frequently fetches remote context (docs, READMEs, issues). That makes it a high-value injection target and a high-value secret-exfil target. Pipelock closes both:
+OpenCode runs long sessions across multiple repos, calls many MCP tools, and frequently fetches remote context (docs, READMEs, issues). That makes it a high-value injection target and a high-value secret-exfil target. Pipelock doesn't detect prompt injection in general; it focuses on limiting what a tricked agent can leak or reach:
 
 | Workflow | What OpenCode accesses | What could go wrong |
 |---|---|---|
@@ -51,9 +51,9 @@ MCP connection.
 
 | Direction | What | Scanning |
 |---|---|---|
-| OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), input injection patterns, tool-policy rules |
-| MCP server → OpenCode | Tool results, error responses | Response injection patterns with 6-pass normalisation |
-| Tool definitions | `tools/list` responses | Poisoned descriptions, schema injection, rug-pull drift |
+| OpenCode → MCP server | Tool call arguments | DLP (secrets, credentials, env-leak), wording rules that are on, tool-policy rules |
+| MCP server → OpenCode | Tool results, error responses | Secrets, and wording rules that are on, with 6-pass normalisation. Built-in phrase rules are off unless you opt in |
+| Tool definitions | `tools/list` responses | Rug-pull drift, lookalike names, wording rules that are on |
 | Tool sequences | Multi-call patterns | Chain detection (recon-then-exfil, etc.) |
 | Session binding | Tool names in `tools/call` requests | When enabled, checks calls against the session's [recorded tool names](../configuration.md#mcp-session-binding). The default action is `warn`. |
 
@@ -69,7 +69,7 @@ export HTTP_PROXY=http://127.0.0.1:8888
 export NO_PROXY=127.0.0.1,localhost
 ```
 
-This adds DLP / SSRF / response-injection scanning to outbound HTTP requests from OpenCode tool calls that honor the proxy settings. Use containment or another network boundary for tools that ignore proxy environment variables or open raw sockets directly.
+This adds DLP, SSRF, and response checks to outbound HTTP requests from OpenCode tool calls that honor the proxy settings. Use containment or another network boundary for tools that ignore proxy environment variables or open raw sockets directly.
 
 ## Choosing a Config
 

@@ -41,7 +41,7 @@ An attack in which untrusted content attempts to redirect an agent's instruction
 _Avoid_: prompt-injection wording check, wording match, authorized user instruction, proof of agent compliance
 
 **Prompt-Injection Wording Check**:
-A heuristic text check that looks for phrasing associated with **Prompt Injection** in inspected content. A match proves only that the configured wording appeared in the text, not that the content is an attack or that the agent will obey it.
+A heuristic text check that looks for phrasing associated with **Prompt Injection** in inspected content. A match proves only that the configured wording appeared in the text, not that the content is an attack or that the agent will obey it. Pipelock's built-in ones run only when the config asks for them; an operator's own patterns run while response scanning is on, unless `prompt_injection_detection.enabled: false` turns all of them off.
 _Avoid_: prompt injection (when referring to the check or its alert), guaranteed injection detection, proven attack
 
 **Phrase-Only Signal**:

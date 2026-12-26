@@ -122,27 +122,29 @@ These counts cover the URL pipeline only. They don't count body, header, respons
 
 ## Request Scanning Metrics
 
-Request body and header scanning detects secrets and prompt injection in POST/PUT/PATCH bodies,
-form data, multipart uploads, and HTTP headers on forward-proxy traffic.
+Request body and header scanning detects secrets in POST/PUT/PATCH bodies,
+form data, multipart uploads, and HTTP headers on forward-proxy traffic. Request bodies are also
+checked by any wording rules that are on.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|
 | `pipelock_body_dlp_hits_total` | counter | `action`, `agent` | Request body DLP observations, including incomplete inspections. `action` is `warn` or `block`. |
-| `pipelock_body_prompt_injection_hits_total` | counter | `action`, `agent` | Request body prompt-injection detections. `action` is `warn` or `block`. |
+| `pipelock_body_prompt_injection_hits_total` | counter | `action`, `agent` | Request body matches from wording rules that are on. `action` is `warn` or `block`. |
 | `pipelock_body_redactions_total` | counter | `transport`, `agent`, `provider`, `parser`, `class` | Request body redactions by transport surface, agent profile, provider format, parser, and redaction class. Counts each distinct redacted value once per class within a request body. |
 | `pipelock_dlp_warn_matches_total` | counter | `pattern`, `transport` | Warn-mode DLP matches by pattern name and transport. Only incremented when the configured DLP action is `warn`; blocked matches are reflected in `pipelock_body_dlp_hits_total` instead. |
 | `pipelock_dlp_dropped_matches_total` | counter | `pattern`, `surface`, `reason` | DLP matches deliberately not enforced. `surface` is `body`, `header`, `mcp_sse`, or `mcp_stdio`; `reason` is `suppressed`, `disabled`, or `low_confidence`. WebSocket upgrade headers count as `header` and WebSocket frames as `body`. |
 | `pipelock_dlp_credential_audience_allows_total` | counter | `pattern`, `surface` | Compiled credential DLP matches allowed at their declared audience (see [Provider-Key DLP Coverage](security/provider-key-dlp-coverage.md)). |
 | `pipelock_issuer_id_blocks_total` | counter | `scope` | New destination learning freezes (`destination`), caller-wide unknown-destination freezes (`session`), and permanent closure of new-bucket admission (`capacity`). Known exact IDs remain usable after history freezes. No identity, address, host or ID labels. Only a restart discards history, and it also discards known IDs. Disabling evidence discards known IDs but keeps history; enabled reloads preserve both. |
 | `pipelock_header_dlp_hits_total` | counter | `action`, `agent` | Request header DLP observations, including incomplete inspections. `action` is `warn` or `block`. |
-| `pipelock_response_scan_exempt_total` | counter | `reason`, `transport` | Response scanning exemptions. `reason` is `exempt_domain` (a skipped scan, counted once per response), `suppress` (a suppressed finding, counted once per finding), or `core_observed` (a core finding withheld from blocking by a declared observe exception, counted once per finding; the scan still ran); current emitters use transports such as `fetch`, `forward`, `connect`, `reverse`, and `websocket`. Together they show how much traffic skipped injection scanning and how many findings were not enforced. |
+| `pipelock_response_scan_exempt_total` | counter | `reason`, `transport` | Response scanning exemptions. `reason` is `exempt_domain` (a skipped scan, counted once per response), `suppress` (a suppressed finding, counted once per finding), or `core_observed` (a core finding withheld from blocking by a declared observe exception, counted once per finding; the scan still ran); current emitters use transports such as `fetch`, `forward`, `connect`, `reverse`, and `websocket`. Together they show how many responses used a scan exemption and how many findings were not enforced. |
 | `pipelock_response_suppressed_matches_total` | counter | `pattern`, `surface`, `reason` | Individual response-scan findings withheld from enforcement. `reason` is `suppressed` (dropped by a non-core `suppress` entry) or `core_observed` (immutable-floor finding withheld by a declared `core_observe_exceptions` entry). |
 
 ## WebSocket Proxy Metrics
 
 WebSocket connections are upgraded from CONNECT tunnels when the target
-matches a known WebSocket API host. Unlike opaque tunnels, pipelock can
-inspect WebSocket frames for DLP and prompt injection.
+matches a known WebSocket API host. The WebSocket proxy checks outgoing
+text frames for secrets and checks text frames in either direction against
+wording rules that are on.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|

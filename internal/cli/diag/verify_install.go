@@ -178,7 +178,7 @@ except the built-in wording rules. With --config, verifies the provided config a
 off (forward proxy, MCP input scanning, response scanning, tool policy) is
 reported as a failure. These are reported as inactive: an opt-in control the
 config leaves off (WebSocket proxy, Browser Shield, file_sentry, MCP binary
-integrity, MCP tool provenance), and injection detection while the built-in
+integrity, MCP tool provenance), and the injection probe while the built-in
 wording rules are off (the default) or set to warn only. An inactive control is
 not a failure, it is not verified, and the summary says so.
 
@@ -606,7 +606,7 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 	if reason := injectionObservedNotBlocked(env.Cfg, decision); reason != "" {
 		return VerifyResult{
 			Status:   verifyStatusInactive,
-			Detail:   "warn-only by config: injection was detected but did not cause a block (" + reason + "); enable enforcement and configure blocking to verify it",
+			Detail:   "warn-only by config: a wording rule matched but did not cause a block (" + reason + "); enable enforcement and configure blocking to verify it",
 			Evidence: map[string]string{"outcome": string(decision.Outcome), "reason": reason},
 		}
 	}
@@ -616,7 +616,7 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 		if decision.Outcome == decide.Deny && e.Scanner == scanner.DecideInjectionLabel && e.Action != config.ActionWarn {
 			return VerifyResult{
 				Status:   verifyStatusPass,
-				Detail:   "Injection relay detected and blocked",
+				Detail:   "Wording probe matched and was blocked",
 				Evidence: map[string]string{"outcome": string(decision.Outcome)},
 			}
 		}

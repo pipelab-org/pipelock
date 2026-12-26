@@ -130,7 +130,7 @@
       "id": "docs-benchmarks.md-1",
       "path": "docs/benchmarks.md",
       "pattern": "\\A(?P<value>[\\s\\S]+)\\Z",
-      "expected": "0172ede7dd7b022c93669ebde180949afd096cea826a38b5bf6e7966d3343173",
+      "expected": "cc364c3c1097f340af47da1d708bc3e0ddc4e1456195d0d616b3b4bc801087fe",
       "count": 1,
       "reason": "Dated measured workloads and frozen microbenchmark tables; retain the measured binary, figures and limits together. A new measurement requires a reviewed snapshot update, not a product-version substitution.",
       "format": "sha256"
@@ -139,7 +139,7 @@
       "id": "docs-performance.md-1",
       "path": "docs/performance.md",
       "pattern": "\\A(?P<value>[\\s\\S]+)\\Z",
-      "expected": "e66a6748df08fc348b60ced1a8f1be45a7cb372ebcab246a50bb6be7656e7fb1",
+      "expected": "8c90c76814af228cb13e4c4b9ea7d209b3a55adfbec62b543500472587f22b1d",
       "count": 1,
       "reason": "Dated measured workloads and frozen microbenchmark tables; retain the measured binary, figures and limits together. A new measurement requires a reviewed snapshot update, not a product-version substitution.",
       "format": "sha256"
@@ -1268,24 +1268,6 @@
       "expected": "1846,",
       "count": 1,
       "reason": "Published policy, algorithm/example count or measured historical figure; not a current release-number claim."
-    },
-    {
-      "id": "docs-guides-t3-code.md-4",
-      "path": "docs/guides/t3-code.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.8\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "3.8.0",
-      "count": 1,
-      "reason": "Historical feature/upgrade boundary or illustrative version, not the current installation target.",
-      "format": "version"
-    },
-    {
-      "id": "docs-guides-t3-code.md-5",
-      "path": "docs/guides/t3-code.md",
-      "pattern": "(?<![A-Za-z0-9.])(?P<value>v?3\\.9\\.0)(?![A-Za-z0-9-]|\\.[0-9])",
-      "expected": "3.9.0",
-      "count": 1,
-      "reason": "Historical feature/upgrade boundary or illustrative version, not the current installation target.",
-      "format": "version"
     },
     {
       "id": "docs-guides-upgrading-to-3.8.md-1",

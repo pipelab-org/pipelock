@@ -5,6 +5,8 @@ How Pipelock addresses the [OWASP Top 10 for Agentic Applications (2026)](https:
 See also: [OWASP AIVSS coverage mapping](https://pipelab.org/learn/owasp-aivss-coverage/) for Pipelock's coverage against the AIVSS v0.8 scoring framework (all 10 Agentic AI Core Security Risks).
 
 > **Note:** Coverage levels reflect architectural capabilities against known attack patterns, not guarantees of threat prevention. "Strong" means the feature addresses the threat effectively for known techniques. "Partial" means it contributes but is not sufficient alone. No security tool prevents all instances of any threat class. This mapping is for informational purposes and does not constitute compliance certification.
+>
+> Pipelock doesn't detect prompt injection in general. Built-in phrase rules are opt-in and match known words. What still applies below is secret detection, destination blocking, tool policy, changed-tool detection, and session taint. See [upgrading wording rules](guides/upgrading-wording-rules.md).
 
 | Threat | Coverage | Status |
 |--------|----------|--------|
@@ -39,9 +41,9 @@ prompt_injection_detection:
 response_scanning:
   enabled: true
   action: block  # block, strip, or warn (legacy ask is deprecated and blocks)
-  # 32 patterns are available for wording checks. Example phrase rule.
+  # 32 patterns ship for opt-in wording checks, plus any rules you add.
   patterns:
-    - name: "Prompt Injection"
+    - name: "Quoted Ignore Phrase"
       regex: '(?i)(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules|context)'
 ```
 
