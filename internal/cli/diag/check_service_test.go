@@ -7,6 +7,7 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -34,6 +35,37 @@ func TestCheckServiceUsesIsolatedValidator(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "pipelock.service configuration environment") {
 		t.Fatal("missing qualified success")
+	}
+}
+
+func TestCheckReportWriteFailure(t *testing.T) {
+	path := filepath.Join(t.TempDir(), "candidate.yaml")
+	if err := os.WriteFile(path, []byte("flight_recorder: {enabled: true}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+	}{
+		{"default", []string{}},
+		{"advisory", []string{"--config", path}},
+		{"service", []string{"--config", path, "--service", "pipelock"}},
+		{"blocked", []string{"--url", "http://127.0.0.1/"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cmd := checkCmdWithServiceValidator(func(context.Context, serviceenv.CheckOptions) error { return nil }, func() (string, error) { return "/opt/pipelock", nil })
+			cmd.SetOut(rejectingWriter{})
+			cmd.SetErr(io.Discard)
+			cmd.SetArgs(tc.args)
+			err := cmd.Execute()
+			if tc.name == "blocked" {
+				if !errors.Is(err, ErrURLBlocked) {
+					t.Fatalf("lost block result: %v", err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), "output unavailable") {
+				t.Fatalf("lost output error: %v", err)
+			}
+		})
 	}
 }
 

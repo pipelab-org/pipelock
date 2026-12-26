@@ -8,11 +8,15 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
+	"slices"
 	"strconv"
+	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
 	"github.com/spf13/cobra"
@@ -47,9 +51,9 @@ func PiCmd() *cobra.Command {
 		Short: "Pi coding-agent integration",
 		Long: `Configure Pi's supported global HTTP proxy setting for a named Pipelock agent listener.
 
-Pi sends HTTP_PROXY and HTTPS_PROXY from its global httpProxy setting. Install
-requires a Pipelock config whose named agent listener matches the supplied
-proxy URL, so Pi is never attributed through a shared default identity.`,
+Pi sets HTTP_PROXY and HTTPS_PROXY from its global httpProxy setting. Install
+checks the named listener in the configuration file. It cannot verify that the
+service opened the listener or that a request came from Pi.`,
 	}
 	cmd.AddCommand(piInstallCmd(), piRemoveCmd())
 	return cmd
@@ -60,7 +64,7 @@ func piInstallCmd() *cobra.Command {
 	var dryRun bool
 	cmd := &cobra.Command{
 		Use:           "install",
-		Short:         "Route Pi through a named Pipelock listener",
+		Short:         "Configure Pi to use a named Pipelock listener",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		Args:          cobra.NoArgs,
@@ -130,24 +134,21 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 				if !piHTTPProxyMatches(settings, state.Proxy) && !piSettingsMatchPrior(settings, state) {
 					return errors.New("the Pi settings changed during an interrupted install; refusing to overwrite the current setting")
 				}
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would recover interrupted Pi installation at %s through %s\n", settingsPath, proxyURL)
-				return nil
+				return writePiReport(cmd, "Would recover interrupted Pi installation at %s through %s\n", settingsPath, proxyURL)
 			}
 			recovered, err := recoverPreparedPiInstall(statePath, state, settings)
 			if err != nil {
 				return err
 			}
 			if recovered {
-				_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Recovered Pi integration at %s through %s using profile %q\n", settingsPath, proxyURL, profile)
-				return nil
+				return writePiReport(cmd, "Recovered Pi integration at %s through %s using profile %q\n", settingsPath, proxyURL, profile)
 			}
 			found = false
 		}
 	}
 	if found {
 		if state.Phase == piStatePhaseActive && state.Proxy == proxyURL && piHTTPProxyMatches(settings, proxyURL) {
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Pi already routes through %s using profile %q\n", proxyURL, profile)
-			return nil
+			return writePiReport(cmd, "Pi is already configured to use %s for profile %q\n", proxyURL, profile)
 		}
 		return fmt.Errorf("the Pi integration state at %s is %q or does not match settings; refusing to overwrite it", statePath, state.Phase)
 	}
@@ -162,8 +163,7 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 		return err
 	}
 	if dryRun {
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would set %s in %s to %q for Pipelock profile %q:\n%s", piHTTPProxyKey, settingsPath, proxyURL, profile, output)
-		return nil
+		return writePiReport(cmd, "Would set %s in %s to %q for Pipelock profile %q:\n%s", piHTTPProxyKey, settingsPath, proxyURL, profile, output)
 	}
 	if err := os.MkdirAll(filepath.Dir(settingsPath), 0o750); err != nil {
 		return fmt.Errorf("creating Pi config directory: %w", err)
@@ -179,8 +179,7 @@ func runPiInstall(cmd *cobra.Command, configPath, profile, proxyURL string, dryR
 	if err := writePiState(statePath, state); err != nil {
 		return fmt.Errorf("recording active Pi integration state: %w", err)
 	}
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Configured Pi in %s to use Pipelock profile %q at %s. Restart Pi after restarting Pipelock so the named listener is active.\n", settingsPath, profile, proxyURL)
-	return nil
+	return writePiReport(cmd, "Configured Pi in %s to use Pipelock profile %q at %s. Confirm Pipelock opened the listener before restarting Pi.\n", settingsPath, profile, proxyURL)
 }
 
 // recoverPreparedPiInstall handles the two unambiguous outcomes of an
@@ -241,13 +240,12 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	if dryRun {
 		switch {
 		case removeFile:
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would remove %s, which pipelock pi install created.\n", settingsPath)
+			return writePiReport(cmd, "Would remove %s, which pipelock pi install created.\n", settingsPath)
 		case state.HadHTTPProxy:
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would restore Pi's previous %s in %s:\n%s", piHTTPProxyKey, settingsPath, output)
+			return writePiReport(cmd, "Would restore Pi's previous %s in %s:\n%s", piHTTPProxyKey, settingsPath, output)
 		default:
-			_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Would remove %s from %s (Pi had no proxy setting before install):\n%s", piHTTPProxyKey, settingsPath, output)
+			return writePiReport(cmd, "Would remove %s from %s (Pi had no proxy setting before install):\n%s", piHTTPProxyKey, settingsPath, output)
 		}
-		return nil
 	}
 	state.Phase = piStatePhaseRemoving
 	if err := writePiState(statePath, state); err != nil {
@@ -265,11 +263,18 @@ func runPiRemove(cmd *cobra.Command, dryRun bool) error {
 	}
 	switch {
 	case removeFile:
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed %s, which pipelock pi install created. Restart Pi to apply it.\n", settingsPath)
+		return writePiReport(cmd, "Removed %s, which pipelock pi install created. Restart Pi to apply it.\n", settingsPath)
 	case state.HadHTTPProxy:
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Restored Pi's previous HTTP proxy setting in %s. Restart Pi to apply it.\n", settingsPath)
+		return writePiReport(cmd, "Restored Pi's previous HTTP proxy setting in %s. Restart Pi to apply it.\n", settingsPath)
 	default:
-		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Removed the Pipelock HTTP proxy setting from %s; Pi had none before install. Restart Pi to apply it.\n", settingsPath)
+		return writePiReport(cmd, "Removed the Pipelock HTTP proxy setting from %s; Pi had none before install. Restart Pi to apply it.\n", settingsPath)
+	}
+}
+
+// Reporting is the last step. A failed write cannot undo an install or removal.
+func writePiReport(cmd *cobra.Command, format string, args ...any) error {
+	if _, err := fmt.Fprintf(cmd.OutOrStdout(), format, args...); err != nil {
+		return fmt.Errorf("the Pi command completed but could not write its report: %w", err)
 	}
 	return nil
 }
@@ -293,12 +298,66 @@ func validatePiProfile(configPath, profile, proxyURL string) error {
 	if !found {
 		return fmt.Errorf("the Pipelock config does not define named profile %q", profile)
 	}
-	for _, candidate := range agent.Listeners {
-		if candidate == listener {
-			return nil
+	if !slices.Contains(agent.Listeners, listener) {
+		return fmt.Errorf("the Pipelock profile %q has no listener matching %q", profile, listener)
+	}
+	if conflict := listenerConflict(cfg, profile, listener); conflict != "" {
+		return fmt.Errorf("listener %q for profile %q conflicts with %s. Choose a different address for one of them", listener, profile, conflict)
+	}
+	return nil
+}
+
+// listenerConflict checks an exact declaration against the rest of the file.
+// It does not resolve hostnames, check entitlement or contact the service.
+func listenerConflict(cfg *config.Config, profile, listener string) string {
+	host, port := listenerEndpoint(listener)
+	overlaps := func(candidate string) bool {
+		h, p := listenerEndpoint(candidate)
+		return p != 0 && p == port && (host == "" || h == "" || host == h)
+	}
+	if overlaps(cfg.FetchProxy.Listen) {
+		return "fetch_proxy.listen"
+	}
+	if overlaps(cfg.MetricsListen) {
+		return "metrics_listen"
+	}
+	if overlaps(cfg.KillSwitch.APIListen) {
+		return "kill_switch.api_listen"
+	}
+	skipped := false
+	for _, name := range slices.Sorted(maps.Keys(cfg.Agents)) {
+		for _, addr := range cfg.Agents[name].Listeners {
+			if !skipped && name == profile && addr == listener {
+				skipped = true
+				continue
+			}
+			if overlaps(addr) {
+				return fmt.Sprintf("another listener in profile %q", name)
+			}
 		}
 	}
-	return fmt.Errorf("the Pipelock profile %q has no listener matching %q", profile, listener)
+	return ""
+}
+
+// Wildcard addresses share the empty host. Port zero never matches the
+// explicit, nonzero port required by the installer.
+func listenerEndpoint(addr string) (string, uint16) {
+	host, rawPort, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", 0
+	}
+	port, err := strconv.ParseUint(rawPort, 10, 16)
+	if err != nil {
+		return "", 0
+	}
+	if ip, err := netip.ParseAddr(host); err == nil {
+		ip = ip.Unmap()
+		if ip.IsUnspecified() {
+			return "", uint16(port)
+		}
+		return ip.String(), uint16(port)
+	}
+	return strings.ToLower(host), uint16(port)
 }
 
 func piListenerAddress(proxyURL string) (string, error) {

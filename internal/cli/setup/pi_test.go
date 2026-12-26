@@ -15,6 +15,39 @@ import (
 
 const piTestProxyURL = "http://127.0.0.1:18889"
 
+func TestPiReportFailurePreservesOperationResult(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv(piConfigDirEnv, dir)
+	settings := filepath.Join(dir, piSettingsFilename)
+	install := []string{"install", "--config", writePiPipelockConfig(t, piTestProxyURL), "--proxy", piTestProxyURL}
+	for _, step := range []struct {
+		args      []string
+		installed bool
+	}{
+		{append(install, "--dry-run"), false},
+		{install, true},
+		{install, true},
+		{[]string{"remove", "--dry-run"}, true},
+		{[]string{"remove"}, false},
+	} {
+		cmd := PiCmd()
+		cmd.SetArgs(step.args)
+		cmd.SetOut(failingWriter{})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "command completed") || !strings.Contains(err.Error(), "writer rejected") {
+			t.Fatalf("%v: lost report failure: %v", step.args, err)
+		}
+		for _, path := range []string{settings, piStatePath(settings)} {
+			_, err := os.Stat(path)
+			if (step.installed && err != nil) || (!step.installed && !errors.Is(err, os.ErrNotExist)) {
+				t.Fatalf("%v: %s after report failure: %v", step.args, path, err)
+			}
+		}
+		if step.installed && stringValue(t, readPiSettingsForTest(t, settings)[piHTTPProxyKey]) != piTestProxyURL {
+			t.Fatalf("%v: lost the installed proxy", step.args)
+		}
+	}
+}
+
 func TestPiInstallAndRemovePreserveSettings(t *testing.T) {
 	t.Setenv(piConfigDirEnv, t.TempDir())
 	settingsPath, err := piSettingsPath()
@@ -193,7 +226,7 @@ func TestPiInstallIsIdempotentAndRefusesAmbiguousState(t *testing.T) {
 		t.Fatalf("install: %v", err)
 	}
 	stdout, _, err := runPiCommand(t, "install", "--config", configPath, "--proxy", piTestProxyURL)
-	if err != nil || !strings.Contains(stdout, "already routes") {
+	if err != nil || !strings.Contains(stdout, "already configured") {
 		t.Fatalf("idempotent install = %q, %v", stdout, err)
 	}
 	if err := writePiState(piStatePath(settingsPath), piState{Version: piStateVersion, Phase: piStatePhaseRemoving, Proxy: piTestProxyURL}); err != nil {
@@ -428,6 +461,7 @@ func TestPiProfileValidation(t *testing.T) {
 		{name: "matching named listener", profile: piDefaultProfile, proxy: piTestProxyURL},
 		{name: "default profile rejected", profile: "_default", proxy: piTestProxyURL, wantErr: "named Pipelock profile"},
 		{name: "listener mismatch", profile: piDefaultProfile, proxy: "http://127.0.0.1:18890", wantErr: "no listener matching"},
+		{name: "alias is not a declaration", profile: piDefaultProfile, proxy: "http://[::ffff:127.0.0.1]:18889", wantErr: "no listener matching"},
 		{name: "proxy requires port", profile: piDefaultProfile, proxy: "http://127.0.0.1", wantErr: "host and port"},
 		{name: "https rejected", profile: piDefaultProfile, proxy: "https://127.0.0.1:18889", wantErr: "http URL"},
 		{name: "path rejected", profile: piDefaultProfile, proxy: piTestProxyURL + "/path", wantErr: "http URL"},
@@ -443,6 +477,94 @@ func TestPiProfileValidation(t *testing.T) {
 			}
 			if err == nil || !strings.Contains(err.Error(), test.wantErr) {
 				t.Fatalf("validatePiProfile error = %v, want %q", err, test.wantErr)
+			}
+		})
+	}
+}
+
+func TestPiListenerDeclarations(t *testing.T) {
+	const target = "127.0.0.1:18889"
+	for _, tc := range []struct {
+		name, listener, extra, conflict string
+	}{
+		{"shared", target, "fetch_proxy: {listen: '127.0.0.1:18889'}", "fetch_proxy.listen"},
+		{"mapped", target, "fetch_proxy: {listen: '[::ffff:127.0.0.1]:18889'}", "fetch_proxy.listen"},
+		{"equivalent decimal port", target, "fetch_proxy: {listen: '127.0.0.1:018889'}", "fetch_proxy.listen"},
+		{"wildcard", target, "fetch_proxy: {listen: ':18889'}", "fetch_proxy.listen"},
+		{"IPv6 wildcard", target, "fetch_proxy: {listen: '[::]:18889'}", "fetch_proxy.listen"},
+		{"selected wildcard", "0.0.0.0:18889", "metrics_listen: '127.0.0.1:18889'", "metrics_listen"},
+		{"IPv6", "[::1]:18889", "metrics_listen: '[0:0:0:0:0:0:0:1]:18889'", "metrics_listen"},
+		{"control", target, "kill_switch: {api_listen: '127.0.0.1:18889'}", "kill_switch.api_listen"},
+		{"same host spelling", "proxy.vendor.example:18889", "metrics_listen: 'PROXY.vendor.example:18889'", "metrics_listen"},
+		{"other IP", target, "metrics_listen: '127.0.0.2:18889'", ""},
+		{"other family", target, "metrics_listen: '[::1]:18889'", ""},
+		{"other port", target, "fetch_proxy: {listen: '127.0.0.1:18888'}", ""},
+		{"different host", "proxy.vendor.example:18889", "metrics_listen: 'other.vendor.example:18889'", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			path := filepath.Join(t.TempDir(), "pipelock.yaml")
+			body := "forward_proxy: {enabled: true}\nagents:\n  pi: {listeners: ['" + tc.listener + "']}\n" + tc.extra + "\n"
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			err := validatePiProfile(path, piDefaultProfile, "http://"+tc.listener)
+			if tc.conflict == "" {
+				if err != nil {
+					t.Fatal(err)
+				}
+			} else if err == nil || !strings.Contains(err.Error(), tc.conflict) {
+				t.Fatalf("expected conflict with %q, got %v", tc.conflict, err)
+			}
+		})
+	}
+}
+
+func TestPiConflictingProfileLeavesSettingsAndRecoveryAlone(t *testing.T) {
+	for _, tc := range []struct{ name, extra string }{
+		{"same", "      - 127.0.0.1:18889"},
+		{"mapped", "      - '[::ffff:127.0.0.1]:18889'"},
+		{"other", "  editor: {listeners: ['127.0.0.1:18889']}"},
+		{"default", "  _default: {listeners: ['0.0.0.0:18889']}"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			t.Setenv(piConfigDirEnv, dir)
+			path := filepath.Join(dir, "pipelock.yaml")
+			body := "forward_proxy: {enabled: true}\nagents:\n  pi:\n    listeners:\n      - 127.0.0.1:18889\n" + tc.extra + "\n"
+			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			settings := filepath.Join(dir, piSettingsFilename)
+			state := piStatePath(settings)
+			args := []string{"install", "--config", path, "--proxy", piTestProxyURL}
+			for _, a := range [][]string{append(args, "--dry-run"), args} {
+				if out, _, err := runPiCommand(t, a...); err == nil || !strings.Contains(err.Error(), "conflicts") || out != "" {
+					t.Fatalf("install: %q, %v", out, err)
+				}
+				for _, f := range []string{settings, state} {
+					if _, err := os.Stat(f); !errors.Is(err, os.ErrNotExist) {
+						t.Fatalf("unexpected file %s: %v", f, err)
+					}
+				}
+			}
+			prev := []byte(`{"theme":"dark","httpProxy":"` + piTestProxyURL + `"}`)
+			if err := os.WriteFile(settings, prev, 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := writePiState(state, piState{Version: piStateVersion, Phase: piStatePhasePrepared, Proxy: piTestProxyURL, SettingsExisted: true}); err != nil {
+				t.Fatal(err)
+			}
+			before, err := os.ReadFile(filepath.Clean(state))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := runPiCommand(t, args...); err == nil || !strings.Contains(err.Error(), "conflicts") {
+				t.Fatalf("recovery: %v", err)
+			}
+			for file, want := range map[string][]byte{settings: prev, state: before} {
+				if got, err := os.ReadFile(filepath.Clean(file)); err != nil || !bytes.Equal(got, want) {
+					t.Fatalf("%s changed during refused recovery: %v", file, err)
+				}
 			}
 		})
 	}
