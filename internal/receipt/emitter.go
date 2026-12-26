@@ -107,6 +107,10 @@ const (
 // receipt altogether.
 var ErrExtensionMerge = errors.New("receipt extension merge failed")
 
+// ErrEmitterUnhealthy identifies a repeat refusal after a writer failure.
+// The original error remains available through errors.Is.
+var ErrEmitterUnhealthy = errors.New("receipt emitter unhealthy")
+
 // ErrReceiptPostAdvance means the v1 chain position was consumed before its
 // recorder write finished. A required group must stop admissions because the
 // missing position cannot be safely retried on another shard.
@@ -922,7 +926,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	}
 	if healthErr := e.HealthError(); healthErr != nil {
 		e.recordFailure(FailReasonUnavailable)
-		return fmt.Errorf("receipt emitter unhealthy: %w", healthErr)
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, healthErr)
 	}
 
 	actionType := e.classifyAction(opts)
@@ -1023,7 +1027,7 @@ func (e *Emitter) emitWithControl(opts EmitOpts, durable bool, buildControl lock
 	// signer rotation cannot append after the old native AEL run is closed.
 	if healthErr := e.HealthError(); healthErr != nil {
 		e.recordFailure(FailReasonUnavailable)
-		return fmt.Errorf("receipt emitter unhealthy: %w", healthErr)
+		return fmt.Errorf("%w: %w", ErrEmitterUnhealthy, healthErr)
 	}
 	if !lifecycle && opts.ContentScanContext != nil {
 		if err := opts.ContentScanContext.Err(); err != nil {

@@ -46,7 +46,7 @@ func TestEmitterRuntimeHealthFailureIsStickyAndFailsClosed(t *testing.T) {
 		Transport: testTransport,
 		Method:    http.MethodGet,
 	})
-	if !errors.Is(err, first) {
+	if !errors.Is(err, first) || !errors.Is(err, ErrEmitterUnhealthy) {
 		t.Fatalf("Emit error = %v, want sticky health failure", err)
 	}
 	if got := metrics.snapshot(); len(got) != 1 || got[0] != FailReasonUnavailable {

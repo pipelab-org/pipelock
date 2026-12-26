@@ -151,6 +151,35 @@ func TestHTTPDispatcher_Release_WarnsWhenAirlockDidNotChange(t *testing.T) {
 	}
 }
 
+func TestHTTPDispatcher_Release_InvocationUnchangedDoesNotRecommendReset(t *testing.T) {
+	for _, key := range []string{"mcp-stdio-42", "mcp-http-99", "mcp-ws-7"} {
+		t.Run(key, func(t *testing.T) {
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				writeJSONResponse(w, http.StatusOK, airlockResponse{
+					Key:          key,
+					PreviousTier: "none",
+					NewTier:      "none",
+					Changed:      false,
+				})
+			}))
+			defer srv.Close()
+
+			var out bytes.Buffer
+			client := newClient(endpoint{URL: srv.URL, Token: testToken})
+			if err := (httpDispatcher{}).Release(context.Background(), client, key, "none", &out); err != nil {
+				t.Fatalf("Release: %v", err)
+			}
+			got := out.String()
+			if strings.Contains(got, "use reset") {
+				t.Errorf("invocation release recommended unavailable reset: %q", got)
+			}
+			if !strings.Contains(got, "cannot be reset via the admin API") {
+				t.Errorf("invocation release missing truthful invocation note: %q", got)
+			}
+		})
+	}
+}
+
 func TestHTTPDispatcher_PropagatesTransportErrors(t *testing.T) {
 	// A failing admin API must surface as an error rather than printing a
 	// success line an operator would believe.
