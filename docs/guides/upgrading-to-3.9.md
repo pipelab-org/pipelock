@@ -13,7 +13,7 @@ This guide covers operator actions when moving from the 3.8 release line. Instal
 
 Existing YAML files that list these patterns by name keep them until you edit the file. The canonical policy hash changes for any policy whose effective patterns change. Removing the patterns during a live reload logs a warning and is accepted on `balanced` configs. Under `strict` or configurations that require receipts, the reload is rejected and the previous policy stays in effect until you restart with the reviewed configuration.
 
-To keep a removed check, copy its complete `name` and `regex` entry from the [3.8 balanced preset](https://github.com/pipelab-org/pipelock/blob/v3.8.0/configs/balanced.yaml) into `response_scanning.patterns`. Run `pipelock check --config path/to/config.yaml` before restarting.
+To keep a removed check, copy its `regex` from the [3.8 balanced preset](https://github.com/pipelab-org/pipelock/blob/v3.8.0/configs/balanced.yaml) into `response_scanning.patterns` and give it a name of your own. Releases after 3.9 [leave out an exact copy](upgrading-wording-rules.md#keep-one-phrase-as-your-own-rule) of a shipped name and regex unless the config asks for the built-in rules. `pipelock check` validates the file but doesn't show that the rule matches, so pipe text it should catch through `pipelock explain response --config path/to/config.yaml` before restarting.
 
 ## Review outbound wording and taint behavior
 

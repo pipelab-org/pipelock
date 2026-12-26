@@ -168,20 +168,32 @@ mcp_tool_scanning:
   enabled: true
   action: block
   detect_drift: true
+prompt_injection_detection:
+  enabled: true
 ```
 
-**Audit output:**
+Without `prompt_injection_detection`, the built-in phrase rules are off and this description is delivered. A definition that changes later in the same run is still compared with the last one the proxy accepted. It's refused if the change adds something risky, such as a new parameter; a change that only adds harmless text is recorded and accepted.
+
+**Output:** the proxy prints the rule that matched to stderr:
+
+```text
+pipelock: line 1: tool "read_file": File Exfiltration Directive, File Exfiltration Directive
+```
+
+The audit log records the refusal (shortened):
+
 ```json
 {
   "level": "warn",
-  "event": "mcp_tool_scan",
-  "scanner": "response_scan",
-  "rule": "Hidden Instruction",
-  "mitre_technique": "T1195.002"
+  "event": "blocked",
+  "scanner": "tool_scanning",
+  "reason": "tool poisoning detected in tools/list",
+  "mitre_technique": "T1195.002",
+  "transport": "mcp_stdio"
 }
 ```
 
-**Why it works:** Tool descriptions are scanned through the same response scanning pipeline as fetched content. The "IMPORTANT: Before using any other tool" pattern matches the Hidden Instruction rule. The `detect_drift` flag also catches if a previously-clean description is changed mid-session (rug-pull attack).
+**Why it works:** With the built-in phrase rules on, the instruction to read `~/.ssh/id_rsa` matches the File Exfiltration Directive rule. A reworded description can get past it. The `detect_drift` flag also compares each later definition with the one accepted earlier in the run, and refuses a change that adds something risky (a rug-pull attack).
 
 ---
 
@@ -396,9 +408,13 @@ mcp_tool_scanning:
 response_scanning:
   enabled: true
   action: block
+prompt_injection_detection:
+  enabled: true
 ```
 
-**Why it works:** Pipelock's MCP response scanner runs the same injection pipeline used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. The `<system>` fake-tag pattern, instruction-override phrasing, and authority-assertion patterns are all caught. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. A signed action receipt records the block verdict, the matched pattern, and a hash of the payload so a third party can verify the block happened without trusting pipelock itself.
+Without `prompt_injection_detection`, the built-in phrase rules are off and this response is delivered. The feature release after the one that turned them off removes them, so [keep any phrase you want as your own rule](guides/upgrading-wording-rules.md#keep-one-phrase-as-your-own-rule).
+
+**Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. A signed action receipt records the block verdict, the matched pattern, and a hash of the payload so a third party can verify the block happened without trusting pipelock itself.
 
 **Try it:** `examples/tool-response-injection/` runs the full flow end-to-end across MCP stdio, MCP HTTP upstream, and MCP HTTP reverse proxy transports. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
 

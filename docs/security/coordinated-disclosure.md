@@ -51,7 +51,8 @@ Reports for the following are accepted under this policy:
 
 - Bypass of URL scanning, including blocklist, DLP, and entropy layers
 - SSRF in the fetch proxy or any of the wrapped transports
-- Bypass of MCP response scanning and prompt injection evasion
+- Bypass of MCP response secret scanning, tool drift or lookalike-name checks, or tool policy
+- An encoding, normalization or transport gap that keeps a configured wording rule from reading text it covers. Rewording past a rule isn't a vulnerability: the rules don't detect prompt injection
 - Ed25519 signature forgery or verification bypass
 - Integrity monitoring bypass, including undetected modification of monitored files
 - Audit log injection or tampering

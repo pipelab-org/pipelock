@@ -228,15 +228,16 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   with `dlp_match`, before the upstream tool executes.
 - A tool definition matching a tool-scanning rule produces the expected warning.
 - A call matching a tool-policy rule produces the configured policy decision.
-- Under the no-config defaults, a tool response matching a response-scanning
-  rule is refused, and the provider receives an error instead of the content.
-  Setting `response_scanning.action: warn` doesn't change this, because a server
-  without a [trust class](../configuration.md#response-scanning) is `untrusted`.
-- To deliver wording matches with a warning instead (v3.8.0 and later), set
+- Under the no-config defaults, built-in wording rules are off, so a phrase in
+  a tool response is not refused. A secret in the response's text still is.
+  `response_scanning.action: warn` doesn't change an untrusted server's DLP
+  refusal. A server without a [trust class](../configuration.md#response-scanning)
+  is `untrusted`.
+- If you opted in, or a rule you wrote is matching, set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
-  in the configuration passed to the wrapper with `--config`. This changes
-  the wording checks on tool arguments and descriptions too, and from v3.9.0 on
-  tool parameter names.
+  to log wording matches instead of refusing them. With `enabled` unset, that
+  also turns the built-in rules on. It covers tool arguments, descriptions, and
+  parameter names.
   Repeat the probe and confirm the content arrives and the match is logged.
   Credential checks are unchanged. For example, Pipelock still refuses
   a tool result containing a private key header.

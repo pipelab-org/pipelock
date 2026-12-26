@@ -122,8 +122,9 @@ These counts cover the URL pipeline only. They don't count body, header, respons
 
 ## Request Scanning Metrics
 
-Request body and header scanning detects secrets and prompt injection in POST/PUT/PATCH bodies,
-form data, multipart uploads, and HTTP headers on forward-proxy traffic.
+Request body and header scanning detects secrets in POST/PUT/PATCH bodies,
+form data, multipart uploads, and HTTP headers on forward-proxy traffic. Request bodies are also
+checked by any wording rules that are on.
 
 | Metric | Type | Labels | Description |
 |--------|------|--------|-------------|

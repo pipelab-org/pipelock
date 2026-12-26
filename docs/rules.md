@@ -1,6 +1,6 @@
 # Community Rules
 
-Pipelock ships with built-in DLP patterns, injection detection, and tool-poison scanners. Community rule bundles extend these defaults with additional detections that ship on a faster cadence than the core binary.
+Pipelock ships with built-in DLP patterns and tool scanning. Community rule bundles add detections that ship on a faster cadence than the core binary. Wording rules built into Pipelock or in official `pipelock-*` bundles are [opt-in](guides/upgrading-wording-rules.md); wording rules from other publishers' bundles don't need that opt-in. They run once the bundle is installed and passes its signature, trust and version checks, while the scanner they belong to is on: `response_scanning` for injection rules and `mcp_tool_scanning` for tool-poison rules. `prompt_injection_detection.enabled: false` turns them off.
 
 ## Installing a Bundle
 
@@ -21,13 +21,13 @@ Bundles are stored in `$XDG_DATA_HOME/pipelock/rules/` by default (typically `~/
 
 ## Installing a bundle through a Pipelock proxy
 
-A rules bundle is a list of detection patterns, so the bundle's own contents read as injection text to a response scanner. If `pipelock rules install` runs behind a Pipelock proxy whose `response_scanning.action` is `block` or `ask` — the `strict`, `hostile-model`, `claude-code`, and `cursor` presets — that proxy scans the bundle it is fetching and refuses to release it. A proxy left on the default `warn` logs the finding and passes the bundle through, but adaptive enforcement can upgrade a warn to a block, so the same install can start failing on a session that has escalated. When it is refused, the install fails with a 403 and the command names the block-reason headers it saw without claiming to know who sent them:
+You can skip this section unless a wording rule is on: the built-in ones, which are off by default, or one of your own. With none on, response scanning doesn't refuse a bundle for its wording. The `strict` and `hostile-model` presets still refuse the download until the registry host is in `api_allowlist`, whatever this section says. A rules bundle is a list of detection patterns, so its contents can match a wording rule that is on. If `pipelock rules install` runs behind a Pipelock proxy where one matches, that proxy can refuse to release the bundle. When it is refused, the install fails with a 403 and the command names the block-reason headers it saw without claiming to know who sent them:
 
 ```
 HTTP GET https://pipelab.org/rules/pipelock-community/bundle.yaml: status 403: the response carries Pipelock block-reason headers (reason=prompt_injection, layer=response_scan), which points to a Pipelock proxy in front of this fetch refusing to release the bundle rather than the registry being down; any server can send these headers, so confirm the refusal in that proxy's log
 ```
 
-The fix belongs in the **proxy's** config, not in the rules directory on the machine running the install. Name the exact artifact under `response_scanning.authenticated_artifacts`:
+If you see that refusal, the fix belongs in the **proxy's** config, not in the rules directory on the machine running the install. Name the exact artifact under `response_scanning.authenticated_artifacts`:
 
 ```yaml
 response_scanning:
@@ -39,9 +39,9 @@ response_scanning:
 
 `bundle_name` must equal the `name` field inside that bundle; the proxy refuses the artifact if they disagree, so the entry cannot be pointed at a different bundle later served from the same path.
 
-This is not a destination exemption and it does not turn scanning off for the host. The proxy buffers that one response, fetches the `.sig` sidecar itself with a fresh request, verifies the signature against its embedded official keyring, and releases the body only if the signer is in the official tier and the bundle's name matches. Everything else still applies: request-side DLP, an unsigned bundle, a third-party signer, a redirect, a non-443 port, a URL carrying a query string or userinfo, any method other than GET, and any other host or path are all still refused. Only injection matching on that verified artifact is skipped.
+This is not a destination exemption and it does not turn scanning off for the host. The proxy buffers that one response, fetches the `.sig` sidecar itself with a fresh request, verifies the signature against its embedded official keyring, and releases the body only if the signer is in the official tier and the bundle's name matches. Request-side DLP still applies. An artifact that is unsigned, signed by a third party or answered with a redirect is refused. The entry doesn't cover any other host, path, method or port, or a URL with a query string or userinfo. Those requests aren't refused by this check; they get the usual response scanning. Only wording matching on the verified artifact is skipped.
 
-No entry ships enabled in any preset. A standing exception to injection scanning is the operator's decision to make, and an operator who never installs a rules bundle should not be carrying one.
+No entry ships enabled in any preset. A standing exception to wording checks is the operator's decision to make, and an operator who never installs a rules bundle should not be carrying one.
 
 ## Updating and Removing
 
@@ -65,9 +65,9 @@ pipelock rules remove pipelock-community
 pipelock rules status
 ```
 
-Reports the overall health of the rules stack: the immutable core tier, the standard-tier source and pattern counts, every installed bundle's tier/version/rule counts/signed status, and any errors or warnings from the last load. Returns non-zero when any bundle has an error (e.g., unknown `required_features`, signature failure) even if some bundles loaded successfully — in that case the proxy still starts, but the status command surfaces what's degraded.
+Reports the overall health of the rules stack: the core tier built into the binary (and whether its response rules are off), the standard-tier source and pattern counts, every installed bundle's tier/version/rule counts/signed status, and any errors or warnings from the last load. Returns non-zero when any bundle has an error (e.g., unknown `required_features`, signature failure) even if some bundles loaded successfully — in that case the proxy still starts, but the status command surfaces what's degraded.
 
-Add `--json` for machine-readable output suitable for piping into dashboards or CI checks:
+Add `--json` for machine-readable output suitable for piping into dashboards or CI checks. `built_in_wording_active` says whether the config asks for the built-in wording rules. `core.response` counts the core response rules in the binary either way:
 
 ```bash
 pipelock rules status --json | jq '.healthy'
@@ -83,7 +83,7 @@ Version 2 bundles declare a `tier`: `standard`, `community`, or `pro`. Version 1
 | `community` | Accepted as a v2 tier declaration. The official `pipelock-community` bundle uses the official signing key, but other bundles can use this declaration with an operator-trusted signer. |
 | `pro` | Accepted as a v2 tier declaration. Current install and load paths don't require a paid license or a dedicated pro signing key. Signature, compatibility, and freshness checks still apply. Runtime loading also applies configured tier-to-key bindings. |
 
-The immutable core scanner runs before any bundle and can't be replaced or disabled. Standard DLP and response patterns normally come from the binary's compiled defaults. A successfully loaded, officially signed `pipelock-standard` bundle replaces compiled standard patterns for each surface where it supplies active rules. A surface with no active rules from that bundle keeps its compiled fallback. Setting `dlp.include_defaults: false` or `response_scanning.include_defaults: false` disables that surface's standard defaults and standard-bundle patterns. `pipelock rules status` reports the selected sources in `standard_dlp_source` and `standard_response_source`.
+A bundle can't replace or disable the core rules. Core DLP always runs. Core response rules are wording rules, and like the standard ones they're off unless the config [asks for them](guides/upgrading-wording-rules.md). Standard DLP patterns, and standard response patterns when those rules are on, normally come from the binary's compiled defaults. A successfully loaded, officially signed `pipelock-standard` bundle replaces compiled standard patterns for each surface where it supplies active rules. A surface with no active rules from that bundle keeps its compiled fallback. Setting `dlp.include_defaults: false` or `response_scanning.include_defaults: false` disables that surface's standard defaults and standard-bundle patterns. `pipelock rules status` reports the selected sources in `standard_dlp_source` and `standard_response_source`.
 
 Other bundle names add patterns without replacing the core or the selected standard source. Declaring `tier: standard` under another name doesn't grant replacement behavior.
 
@@ -279,7 +279,7 @@ Every bundle rule matches regardless of case. Pipelock adds `(?i)` to a rule reg
 
 Tool-poison rules with `scan_field: description` scan the tool's `description` and `description` fields nested in its input schema. Built-in scanning still covers every other agent-visible tool field, but those fields do not trigger description-scoped bundle rules.
 
-Every tool-poison rule is a phrase rule, whichever field it reads (`description` or the tool `name`), so `prompt_injection_detection` governs all of them: `enabled: false` skips them, `action: warn` logs a warning and delivers the listing, and a match never latches hostile session taint.
+Every tool-poison rule is a phrase rule, whichever field it reads (`description` or the tool `name`). Official `pipelock-*` bundle wording rules, including these, run only when [`prompt_injection_detection`](configuration.md#prompt-injection-wording-detection) asks for the built-in rules. A bundle from any other publisher is one you chose, and its rules run with your policy. `enabled: false` skips every wording rule, including yours and those from any bundle. `action: warn` logs a warning and delivers the listing. A match never latches hostile session taint.
 
 Bundle rules are deny-only. A `pattern.exempt_domains` field is accepted for compatibility but ignored, and the loader reports a warning naming the rule when it sees one. Configure exemptions in the local Pipelock config instead.
 

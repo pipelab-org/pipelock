@@ -50,7 +50,7 @@ Returns `401` if missing or invalid. A client address that presents 10 wrong bea
 |------|--------------|---------------------|
 | `url` | Full ordered URL scanner pipeline | `input.url` (valid http/https URL) |
 | `dlp` | DLP pattern matching on arbitrary text | `input.text` |
-| `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on, unless the split-secret check denies it (see below). This doesn't detect prompt injection in general | `input.content` |
+| `prompt_injection` | Phrase check on content. Returns `kind_disabled` when no wording rule is on, unless a cross-request check denies it first (see below). This doesn't detect prompt injection in general | `input.content` |
 | `tool_call` | Tool policy + DLP and any wording rules on a tool invocation | `input.tool_name` (required), `input.arguments` (optional raw JSON) |
 
 `tool_call` runs up to three independent sub-scans:
@@ -228,7 +228,7 @@ Partial canary, environment-secret and file-secret disclosures can produce DLP f
 | `invalid_json` | 400 | no | Malformed JSON, unknown fields, or trailing data. |
 | `invalid_session_id` | 400 | no | `context.session_id` is over 128 bytes or contains a byte outside visible non-whitespace ASCII. |
 | `invalid_kind` | 400 | no | Unknown scan kind. |
-| `kind_disabled` | 400 | no | Requested kind is disabled on this server, or `prompt_injection` was requested while no wording rule is on and the split-secret check didn't deny it. The wording message starts with "No prompt-injection wording rules are on". That refusal can carry `findings` when the text completes a split secret that only warns. `tool_call` is not refused for that reason. |
+| `kind_disabled` | 400 | no | Requested kind is disabled on this server, or `prompt_injection` was requested while no wording rule is on and no cross-request check denied it first. The wording message starts with "No prompt-injection wording rules are on". That refusal can carry `findings` when the text completes a split secret that only warns. `tool_call` is not refused for that reason. |
 | `invalid_input` | 400 | no | Missing required field, field too large, or invalid URL. |
 | `scan_deadline_exceeded` | 503 | yes | Scan timed out (default 5s). |
 | `request_canceled` | 500 | no | Client disconnected mid-scan. |
@@ -292,7 +292,7 @@ curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
 
 ### Match content against wording rules
 
-This needs at least one wording rule on. Without one it returns `kind_disabled`, unless the split-secret check denies it.
+This needs at least one wording rule on. Without one it returns `kind_disabled`, unless a cross-request check denies it first.
 
 ```bash
 curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
@@ -345,7 +345,7 @@ scan_api:
     tool_call: true
 ```
 
-All kind switches are enabled by default. Set any to `false` to disable that kind. With the switch left on, `prompt_injection` still returns `kind_disabled` when no wording rule is on, unless the split-secret check denies it. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
+All kind switches are enabled by default. Set any to `false` to disable that kind. With the switch left on, `prompt_injection` still returns `kind_disabled` when no wording rule is on, unless a cross-request check denies it first. The listener only starts when `scan_api.listen` is set and at least one bearer token is configured.
 
 ## Prometheus metrics
 

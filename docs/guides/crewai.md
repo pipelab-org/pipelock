@@ -1,7 +1,7 @@
 # Using Pipelock with CrewAI
 
 Pipelock wraps CrewAI's MCP servers as a stdio proxy, scanning every request and
-response for credential leaks, prompt injection, and tool description poisoning.
+response for credential leaks and for wording rules that are on. It checks tool definitions for changes. Built-in phrase rules are off unless you opt in.
 This guide covers both the `mcps=` DSL and the `MCPServerAdapter` approach.
 
 ## Quick Start
@@ -54,9 +54,9 @@ Pipelock scans three things:
 
 1. **Outbound requests.** Catches credentials leaking through tool arguments
    (API keys, tokens, private key material).
-2. **Inbound responses.** Catches prompt injection in tool results.
-3. **Tool descriptions.** Catches poisoned tool definitions and mid-session
-   rug-pull changes.
+2. **Inbound responses.** Checks tool results for secrets and for wording rules that are on. Built-in phrase rules are off unless you opt in.
+3. **Tool descriptions.** Catches mid-session rug-pull changes and lookalike
+   tool names. Wording rules that are on read descriptions too.
 
 ## Integration Patterns
 
@@ -195,10 +195,10 @@ identifies several threats. Here's what Pipelock detects at runtime:
 | Threat | CrewAI's Guidance | Pipelock's Detection |
 |--------|-------------------|---------------------|
 | Credential exposure | "Use trusted servers" | DLP scanner catches 74 built-in credential patterns in tool arguments (API keys, tokens, private keys) |
-| Prompt injection via tool metadata | "Only connect to trusted servers" | Tool description scanning detects hidden instructions, exfiltration directives, cross-tool manipulation |
+| Prompt injection via tool metadata | "Only connect to trusted servers" | Changed-tool and lookalike-name checks. Built-in phrase matching on descriptions is opt-in and doesn't detect prompt injection |
 | Tool behavior changes mid-session | Not addressed | Rug-pull detection tracks tool definition hashes per session, alerts on changes |
 | DNS exfiltration via subdomains | Not addressed | Dot-collapse scanning and subdomain entropy analysis |
-| Data exfiltration through responses | Not addressed | Response scanning with injection pattern matching |
+| Data exfiltration through responses | Not addressed | Secret checks on MCP tool results |
 
 CrewAI's `tool_filter` (allowlist/blocklist by name) controls which tools the
 agent sees. Pipelock scans what those tools actually say and do.
@@ -293,8 +293,8 @@ def fetch_through_pipelock(url: str) -> str:
 When using pipelock as an HTTP forward proxy (`HTTPS_PROXY`), CONNECT tunnels
 are opaque by default: pipelock only sees the hostname, not the request body or
 response content. Enabling TLS interception closes this gap by performing a MITM
-on HTTPS connections, giving you full DLP on request bodies and response
-injection detection through CONNECT tunnels.
+on HTTPS connections, giving you DLP on request bodies and wording rules that
+are on through CONNECT tunnels.
 
 To enable it:
 
@@ -358,7 +358,7 @@ prompt_injection_detection:
   action: warn
 ```
 
-This one setting is enough. `response_scanning.action: warn` alone doesn't
+By default the built-in wording rules are off, so they refuse nothing. Use this only if you opted in, or if a rule you wrote is matching. `action: warn` with `enabled` unset also turns the built-in rules on and logs matches instead of refusing them. `response_scanning.action: warn` alone doesn't
 deliver a refused MCP result, because a server without a
 [trust class](../configuration.md#response-scanning) is `untrusted`. The setting
 applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
