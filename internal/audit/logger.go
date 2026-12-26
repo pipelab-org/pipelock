@@ -22,7 +22,7 @@ import (
 	"github.com/rs/zerolog"
 )
 
-const responseScanExemptFullTrustEffect = "response_scanning.exempt_domains is a full-trust valve: injection scanning is disabled for ALL responses from this host, including oversized over-cap responses that stream unscanned"
+const responseScanExemptFullTrustEffect = "response_scanning.exempt_domains is a full-trust valve: eligible complete forward and TLS-intercepted responses from this host, including oversized downloads, stream unscanned. Event streams and declared SVG stay on separate paths"
 
 // WebSocket frame direction constants used in audit log entries.
 const (

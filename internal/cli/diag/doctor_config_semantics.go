@@ -440,7 +440,7 @@ func analyzeDoctorInertExemptions(cfg *config.Config) []ConfigSemanticFinding {
 				ConfigScopeResponseExemptDomains,
 				domain,
 				responseScanExemptBlastRadiusDoctor,
-				nextResponseScanExemptNarrowFirst+"; keep response_scanning.exempt_domains only when the whole host is trusted because it disables injection scanning for ALL responses from the host, including oversized ones",
+				nextResponseScanExemptNarrowFirst+"; keep response_scanning.exempt_domains only when the whole host is trusted",
 			))
 		}
 	}
