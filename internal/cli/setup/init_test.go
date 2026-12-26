@@ -177,11 +177,36 @@ func TestEnsureFlightRecorderSigningKey_ErrorPaths(t *testing.T) {
 		if err := os.WriteFile(blocker, []byte("x"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		// recorderDir is fine, but the key dir is nested under a regular file ->
-		// the second MkdirAll fails.
+		// On Linux, the initial key read fails with ENOTDIR ("reading existing signing key")
+		// before MkdirAll is reached; on Windows, ReadFile reports path-not-found and
+		// MkdirAll fails.
 		_, err := ensureFlightRecorderSigningKey(filepath.Join(blocker, "keys", "key"), filepath.Join(base, "recorder"), true, io.Discard)
 		if err == nil {
 			t.Fatal("expected error when the key dir is nested under a regular file")
+		}
+		if runtime.GOOS == "linux" && !strings.Contains(err.Error(), "reading existing signing key") {
+			t.Fatalf("error = %v, want 'reading existing signing key' on Linux", err)
+		}
+	})
+	t.Run("key_dir_mkdir_fails", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("requires non-root POSIX permissions")
+		}
+		base := t.TempDir()
+		roParent := filepath.Join(base, "readonly")
+		if err := os.MkdirAll(roParent, 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(roParent, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(roParent, 0o750) })
+
+		// Reading returns ErrNotExist inside the readable-but-non-writable parent,
+		// so provisioning reaches the key-directory MkdirAll branch.
+		_, err := ensureFlightRecorderSigningKey(filepath.Join(roParent, "keys", "key"), filepath.Join(base, "recorder"), true, io.Discard)
+		if err == nil || !strings.Contains(err.Error(), "creating signing key directory") {
+			t.Fatalf("error = %v, want 'creating signing key directory'", err)
 		}
 	})
 	t.Run("existing_unreadable_key_aborts_without_clobber", func(t *testing.T) {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -237,6 +238,103 @@ func TestInitWithoutUserConfigDir(t *testing.T) {
 	}
 	if _, err := runInitAt(t, configPath, "--inspect-https", "--force", "--"+reuseSigningKeyFlag); err != nil {
 		t.Fatalf("suggested inspect rerun with the named flag: %v", err)
+	}
+}
+
+func TestInitSigningKeyRecordStatError(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows reports ERROR_PATH_NOT_FOUND (ErrNotExist) when traversing a regular file")
+	}
+	userConfig := useInitUserConfig(t)
+	cfgDir := filepath.Join(userConfig, defaultConfigSubdir)
+	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	// Make init-signing-keys a regular file so os.Stat(record) returns ENOTDIR.
+	if err := os.WriteFile(filepath.Join(cfgDir, initSigningKeysDir), []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	project := t.TempDir()
+	configPath := filepath.Join(project, "pipelock.yaml")
+	keyPath, planted := plantSigningKey(t, configPath)
+
+	_, err := runInitAt(t, configPath)
+	if err == nil || !strings.Contains(err.Error(), "reading the record") {
+		t.Fatalf("error = %v, want a refusal containing 'reading the record'", err)
+	}
+	entries, readErr := os.ReadDir(project)
+	if readErr != nil {
+		t.Fatal(readErr)
+	}
+	if len(entries) != 1 || entries[0].Name() != "keys" {
+		t.Fatalf("failed init left %v in the project", entries)
+	}
+	if !bytes.Equal(readFileT(t, keyPath), planted) {
+		t.Fatal("failed init changed the signing key")
+	}
+}
+
+func TestInitSigningKeyRecordWriteFailure(t *testing.T) {
+	userConfig := useInitUserConfig(t)
+	cfgDir := filepath.Join(userConfig, defaultConfigSubdir)
+	if err := os.MkdirAll(cfgDir, 0o750); err != nil {
+		t.Fatal(err)
+	}
+	blocker := filepath.Join(cfgDir, initSigningKeysDir)
+	if err := os.WriteFile(blocker, []byte("blocker"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	configPath := filepath.Join(t.TempDir(), "pipelock.yaml")
+	stderr, err := runInitAt(t, configPath)
+	if err != nil {
+		t.Fatalf("init with blocked record dir: %v", err)
+	}
+	if !strings.Contains(stderr, "--"+reuseSigningKeyFlag) {
+		t.Fatalf("stderr = %q, want warning naming --%s", stderr, reuseSigningKeyFlag)
+	}
+
+	// Remove the blocker, explicitly reuse once, and verify a subsequent --force needs no flag.
+	if err := os.Remove(blocker); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := runInitAt(t, configPath, "--force", "--"+reuseSigningKeyFlag); err != nil {
+		t.Fatalf("explicit reuse after clearing blocker: %v", err)
+	}
+	if _, err := runInitAt(t, configPath, "--force"); err != nil {
+		t.Fatalf("later --force without reuse flag: %v", err)
+	}
+}
+
+func TestInitSigningKeyDanglingSymlink(t *testing.T) {
+	useInitUserConfig(t)
+	project := t.TempDir()
+	configPath := filepath.Join(project, "pipelock.yaml")
+	_, keyPath := flightRecorderInitPaths(configPath)
+	if err := os.MkdirAll(filepath.Dir(keyPath), 0o750); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(project, "missing.key"), keyPath); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+
+	_, err := runInitAt(t, configPath)
+	if err == nil || !strings.Contains(err.Error(), "reading existing signing key") {
+		t.Fatalf("error = %v, want 'reading existing signing key'", err)
+	}
+	if strings.Contains(err.Error(), "--"+reuseSigningKeyFlag) {
+		t.Fatalf("error = %v, should not report origin refusal for dangling symlink", err)
+	}
+	info, lstatErr := os.Lstat(keyPath)
+	if lstatErr != nil {
+		t.Fatalf("dangling symlink missing after refusal: %v", lstatErr)
+	}
+	if info.Mode()&os.ModeSymlink == 0 {
+		t.Fatalf("expected symlink at %s to be preserved, mode = %v", keyPath, info.Mode())
+	}
+	if _, statErr := os.Stat(configPath); !errors.Is(statErr, os.ErrNotExist) {
+		t.Fatalf("refused init should not have written config: %v", statErr)
 	}
 }
 
