@@ -1529,3 +1529,20 @@ func TestMCPReceiptOutcomeGap(t *testing.T) {
 		t.Errorf("unexpected audit gaps: %s", log.String())
 	}
 }
+
+func TestJoinedAdmissionFailureCountsCurrentV2(t *testing.T) {
+	m := metrics.New()
+	var log bytes.Buffer
+	writer := &syncWriter{w: &log, receiptMetrics: m}
+	current := fmt.Errorf("%w: write failed", errMCPV2ReceiptEmit)
+	refusal := fmt.Errorf("%w: %w", receipt.ErrEmitterUnhealthy, current)
+	// A failed v2 admission also tried to record the refusal on v1.
+	joined := fmt.Errorf("%w: %w", ErrReceiptRequired, errors.Join(current, refusal))
+	logReceiptEmitFailure(writer, joined, true, config.ActionForward)
+	logReceiptEmitFailure(writer, refusal, true, config.ActionBlock)
+	stats := httptest.NewRecorder()
+	m.PrometheusHandler().ServeHTTP(stats, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/metrics", nil))
+	if !strings.Contains(stats.Body.String(), `pipelock_receipt_emit_failures_total{reason="record"} 1`+"\n") {
+		t.Fatal("want exactly one current v2 failure, excluding the quarantined cause")
+	}
+}
