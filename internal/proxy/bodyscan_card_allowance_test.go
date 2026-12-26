@@ -19,19 +19,23 @@ func TestScanRequestBodySortedAndCardViewsDoNotDoubleChargeAllowance(t *testing.
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
 
-	// Each field is ~2.88 MB, so the combined sorted text and source-ordered
-	// card view are ~5.76 MB each: under the 8 MiB decode allowance alone, but
+	// Each field is ~2.2 MB, so the combined sorted text and source-ordered
+	// card view are ~4.4 MB each: under the 8 MiB decode allowance alone, but
 	// over 8 MiB if both distinct reordered views share one scan allowance.
-	half := strings.Repeat("12345678 ", 320_000)
+	half := strings.Repeat("12345678 ", 245_000)
 	first := "b " + half
 	second := "a " + half
 	sortedText := second + bodyDLPJoinSeparator + first
-	cardView := first + bodyDLPJoinSeparator + second
+	atoms := []extract.DLPAtom{{Text: first, Card: first}, {Text: second, Card: second}}
+	cardView := extract.JoinCardAtoms(atoms, bodyDLPJoinSeparator)
 
 	// Prove the fixture actually crosses the single-call 8 MiB boundary when
 	// both distinct views share one ScanTextForDLPWithTypedCardView call.
-	if combined := sc.ScanTextForDLPWithTypedCardView(t.Context(), sortedText, cardView); !scanner.HasInspectionLimit(combined.Matches) {
-		t.Fatalf("fixture must cross single-call allowance when combined, got %+v", combined)
+	// Race builds keep one large case per verdict; normal builds run them all.
+	if !raceEnabled {
+		if combined := sc.ScanTextForDLPWithTypedCardView(t.Context(), sortedText, cardView); !scanner.HasInspectionLimit(combined.Matches) {
+			t.Fatalf("fixture must cross single-call allowance when combined, got %+v", combined)
+		}
 	}
 
 	t.Run("end_to_end_json_body_scans_clean", func(t *testing.T) {
@@ -55,13 +59,13 @@ func TestScanRequestBodySortedAndCardViewsDoNotDoubleChargeAllowance(t *testing.
 	})
 
 	t.Run("embedded_sigv4_mode_scans_clean", func(t *testing.T) {
+		if raceEnabled {
+			t.Skip("large SigV4 variant runs in normal builds")
+		}
 		matches := scanBodyTextViewsForDLPWithAudience(t.Context(), sc, bodyDLPViews{
 			texts: []string{first, second},
 			cards: []string{first, second},
-			atoms: []extract.DLPAtom{
-				{Text: first, Card: first},
-				{Text: second, Card: second},
-			},
+			atoms: atoms,
 		}, "", nil, nil, true, nil, "body", nil)
 		if len(matches) != 0 {
 			t.Fatalf("expected clean embedded-SigV4 scan for distinct under-budget views, got %+v", matches)
@@ -87,33 +91,40 @@ func TestScanRequestBodySortedAndCardViewsDoNotDoubleChargeAllowance(t *testing.
 			t.Fatal("expected split-view scan to block credential in out-of-order JSON fields")
 		}
 
-		// Credit card split in source order across out-of-order fields must still
-		// be caught by the separated source-ordered card view.
-		cardRaw := `{"z":"card 4532-0151","a":"1283-0366"}`
-		_, cardRes := scanRequestBody(t.Context(), BodyScanRequest{
-			Body:        strings.NewReader(cardRaw),
-			ContentType: contentTypeJSON,
-			MaxBytes:    1024 * 1024,
-			Scanner:     sc,
-			Action:      config.ActionBlock,
-		})
-		if cardRes.Clean {
-			t.Fatal("expected separated source-ordered card view to catch split credit card")
+		// Omit rawJSON: its own card-run scan also finds this card. Sorting
+		// reverses the halves, so only the source-ordered card view can.
+		for _, sigV4 := range []bool{false, true} {
+			cardMatches := scanBodyTextViewsForDLPWithAudience(t.Context(), sc, bodyDLPViews{
+				texts: []string{"4532-0151", "1283-0366"},
+				cards: []string{"4532-0151", "1283-0366"},
+				atoms: []extract.DLPAtom{
+					{Text: "4532-0151", Card: "4532-0151"},
+					{Text: "1283-0366", Card: "1283-0366"},
+				},
+			}, "", nil, nil, sigV4, nil, "body", nil)
+			if !scanner.HasEnforcingMatch(cardMatches) {
+				t.Errorf("SigV4=%v: source-ordered card view lost the split credit card, got %+v", sigV4, cardMatches)
+			}
 		}
 	})
 
 	t.Run("over_budget_card_view_still_refuses", func(t *testing.T) {
 		over := strings.Repeat("12345678 ", 1_000_000)
-		matches := scanBodyTextViewsForDLPWithAudience(t.Context(), sc, bodyDLPViews{
-			texts: []string{"z short", "a short"},
-			cards: []string{"z short", "a short"},
-			atoms: []extract.DLPAtom{
-				{Text: "z short", Card: over},
-				{Text: "a short", Card: "a short"},
-			},
-		}, "", nil, nil, false, nil, "body", nil)
-		if !scanner.HasInspectionLimit(matches) {
-			t.Fatalf("expected over-budget card view to refuse with Uninspectable encoded content, got %+v", matches)
+		for _, sigV4 := range []bool{false, true} {
+			if raceEnabled && sigV4 {
+				continue
+			}
+			matches := scanBodyTextViewsForDLPWithAudience(t.Context(), sc, bodyDLPViews{
+				texts: []string{"z short", "a short"},
+				cards: []string{"z short", "a short"},
+				atoms: []extract.DLPAtom{
+					{Text: "z short", Card: over},
+					{Text: "a short", Card: "a short"},
+				},
+			}, "", nil, nil, sigV4, nil, "body", nil)
+			if !scanner.HasInspectionLimit(matches) {
+				t.Errorf("SigV4=%v: over-budget card view must refuse, got %+v", sigV4, matches)
+			}
 		}
 	})
 }
