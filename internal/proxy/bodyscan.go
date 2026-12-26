@@ -717,7 +717,7 @@ func bodyParserFailureOnly(result BodyScanResult, bodyBytes []byte) bool {
 func bodyBlockDetail(result BodyScanResult) audit.BlockDetail {
 	detail := audit.BlockDetail{BodyBytes: result.BodyBytes}
 	if result.ScanError == "" && !result.UnscannedEncoding && result.FileInspectionIncomplete == "" &&
-		!scanner.HasInspectionLimit(result.DLPMatches) {
+		!result.isRequestMemoryStop() && !scanner.HasInspectionLimit(result.DLPMatches) {
 		return detail
 	}
 	if slices.ContainsFunc(result.DLPMatches, scanner.TextDLPMatch.IsAuditFinding) {

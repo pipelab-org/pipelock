@@ -736,3 +736,24 @@ func TestWebSocketCrossMessageLimitWarning(t *testing.T) {
 		})
 	}
 }
+
+// A scan the proxy stopped for its own memory limit read nothing to report.
+func TestBodyBlockDetailMemoryStop(t *testing.T) {
+	stopped := requestMemoryResult(BodyScanResult{})
+	if got := bodyFailureLayer(stopped, nil); got != scanner.ScannerParser {
+		t.Errorf("memory stop layer = %q", got)
+	}
+	if got := bodyBlockDetail(stopped).Class; got != audit.BlockClassInfrastructureError {
+		t.Errorf("memory stop class = %q", got)
+	}
+	for name, partial := range map[string]BodyScanResult{
+		"warning": {DLPMatches: []scanner.TextDLPMatch{{PatternName: refusalNote, Warn: true}}},
+		"secret":  {DLPMatches: []scanner.TextDLPMatch{{PatternName: refusalNote}}},
+		"address": {AddressFindings: []addressprotect.Finding{{Explanation: "lookalike"}}},
+		"phrase":  {InjectionMatches: []scanner.ResponseMatch{{PatternName: refusalNote}}},
+	} {
+		if got := bodyBlockDetail(requestMemoryResult(partial)).Class; got != "" {
+			t.Errorf("%s: lost finding alongside memory stop, class = %q", name, got)
+		}
+	}
+}
