@@ -292,7 +292,16 @@ curl -s -X POST http://127.0.0.1:9090/api/v1/scan \
 
 ### Match content against wording rules
 
-This needs at least one wording rule on. Without one it returns `kind_disabled`, unless a cross-request check denies it first.
+To match the wording in this request, add this to the Scan API server's config
+and make sure `response_scanning.enabled` is on:
+
+```yaml
+prompt_injection_detection:
+  enabled: true
+```
+
+With no wording rule on, the server returns `kind_disabled`, unless a
+cross-request check denies the text first.
 
 ```bash
 curl -s -X POST http://127.0.0.1:9090/api/v1/scan \

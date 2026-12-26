@@ -233,11 +233,13 @@ Send scanner-specific MCP probes through the wrapper and check the results:
   `response_scanning.action: warn` doesn't change an untrusted server's DLP
   refusal. A server without a [trust class](../configuration.md#response-scanning)
   is `untrusted`.
-- If you opted in, or a rule you wrote is matching, set
+- If you opted into the built-in rules, set
   [`prompt_injection_detection.action: warn`](../configuration.md#prompt-injection-wording-detection)
-  to log wording matches instead of refusing them. With `enabled` unset, that
-  also turns the built-in rules on. It covers tool arguments, descriptions, and
-  parameter names.
+  to log matches instead of refusing them. The setting also enables the built-in
+  rules if you leave `enabled` unset. It covers tool arguments, descriptions, and
+  parameter names. If only your own response rule is matching, narrow that rule
+  or [scope a suppression to the server](../mcp/per-server-false-positives.md)
+  to keep the built-in list off.
   Repeat the probe and confirm the content arrives and the match is logged.
   Credential checks are unchanged. For example, Pipelock still refuses
   a tool result containing a private key header.

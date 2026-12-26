@@ -177,7 +177,7 @@ The detector ships `warn` in the general presets, so out of the box a false
 positive is an audit line, not a block. Entropy-only findings remain visible but
 do not raise the adaptive score or get upgraded in an elevated session. This
 also means a warning does not stop opaque exfiltration; set the entropy action
-to `block` where that traffic must be denied. Concrete DLP, injection, SSRF,
+to `block` where that traffic must be denied. Concrete DLP, SSRF,
 policy, and structural hostname findings still score and upgrade. A session
 already at `block_all` because of concrete evidence denies all traffic.
 Tune before setting
@@ -195,8 +195,8 @@ selecting a blocking preset (strict/hostile presets already block):
   instead, for example `path_prefix: /cdn-cgi/challenge/` with
   `content_types: [application/x-www-form-urlencoded, application/json]`. It
   matches on a path-segment boundary and still requires a reason, owner, and an
-  `expires` date within 90 days. A credential or injection phrase inside that
-  textual body is still caught; only the entropy finding is downgraded.
+  `expires` date within 90 days. Credential checks and any enabled wording rules still read that
+  textual body. The route only downgrades the entropy finding.
 - **WebSocket:** use `websocket_proxy.content_entropy_exclusions` for a
   WebSocket-only endpoint. Route warning entries do not affect WebSocket or
   A2A entropy scanning.

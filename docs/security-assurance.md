@@ -24,8 +24,8 @@ Pipelock is designed to reduce these risks at agent communication boundaries:
    networks, blocked destinations, or rebinding targets through a mediated
    transport.
 3. **A tricked agent:** Pipelock doesn't detect prompt injection. It limits
-   what mediated traffic can leak or reach. Built-in phrase rules are opt-in. Changed-tool
-   detection stays on.
+   what mediated traffic can leak or reach. Built-in phrase rules are opt-in. The MCP proxy and listener
+   still check for changed tools by default.
 4. **Tool misuse:** dangerous MCP calls reaching a server despite configured
    tool, argument, chain, integrity, provenance, or session policy.
 5. **Unverifiable enforcement:** operators being unable to show which mediated

@@ -616,7 +616,7 @@ func checkScanningInjection(env *VerifyEnv) VerifyResult {
 		if decision.Outcome == decide.Deny && e.Scanner == scanner.DecideInjectionLabel && e.Action != config.ActionWarn {
 			return VerifyResult{
 				Status:   verifyStatusPass,
-				Detail:   "Injection relay detected and blocked",
+				Detail:   "Wording probe matched and was blocked",
 				Evidence: map[string]string{"outcome": string(decision.Outcome)},
 			}
 		}

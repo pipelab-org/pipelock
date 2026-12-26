@@ -21,7 +21,7 @@ Bundles are stored in `$XDG_DATA_HOME/pipelock/rules/` by default (typically `~/
 
 ## Installing a bundle through a Pipelock proxy
 
-You can skip this section unless a wording rule is on: the built-in ones, which are off by default, or one of your own. With none on, response scanning doesn't refuse a bundle for its wording. The `strict` and `hostile-model` presets still refuse the download until the registry host is in `api_allowlist`, whatever this section says. A rules bundle is a list of detection patterns, so its contents can match a wording rule that is on. If `pipelock rules install` runs behind a Pipelock proxy where one matches, that proxy can refuse to release the bundle. When it is refused, the install fails with a 403 and the command names the block-reason headers it saw without claiming to know who sent them:
+You can skip this section unless a wording rule is on: the built-in ones, which are off by default, or a rule from your config or an installed bundle. With none on, response scanning doesn't refuse a bundle for its wording. The `strict` and `hostile-model` presets still refuse the download until the registry host is in `api_allowlist`, whatever this section says. A rules bundle is a list of detection patterns, so its contents can match a wording rule that is on. If `pipelock rules install` runs behind a Pipelock proxy where one matches, that proxy can refuse to release the bundle. When it is refused, the install fails with a 403 and the command names the block-reason headers it saw without claiming to know who sent them:
 
 ```
 HTTP GET https://pipelab.org/rules/pipelock-community/bundle.yaml: status 403: the response carries Pipelock block-reason headers (reason=prompt_injection, layer=response_scan), which points to a Pipelock proxy in front of this fetch refusing to release the bundle rather than the registry being down; any server can send these headers, so confirm the refusal in that proxy's log
@@ -116,7 +116,7 @@ If you need to reach a private IP for legitimate internal use, do not disable pi
 
 ## How Rules Are Loaded
 
-At startup, pipelock scans the rules directory for installed bundles. Each bundle's rules are merged with the built-in patterns:
+At startup, pipelock scans the rules directory for installed bundles. Eligible rules from each bundle are added to these scanners:
 
 - **DLP rules** are added to the DLP pattern list alongside built-in patterns
 - **Injection rules** are added to the response scanning pattern list

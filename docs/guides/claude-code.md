@@ -389,20 +389,19 @@ Built-in phrase rules do not, unless you opt in. DLP patterns work independently
 
 ### False positives
 
-If legitimate responses are being blocked, switch to `warn` mode first to see
-what's being flagged:
+If you enabled the built-in wording rules, you can log their matches while
+you investigate a refusal:
 
 ```yaml
 prompt_injection_detection:
   action: warn
 ```
 
-By default the built-in wording rules are off, so they refuse nothing. Use this only if you opted in, or if a rule you wrote is matching. `action: warn` with `enabled` unset also turns the built-in rules on and logs matches instead of refusing them. `response_scanning.action: warn` alone doesn't
-deliver a refused MCP result, because a server without a
-[trust class](../configuration.md#response-scanning) is `untrusted`. The setting
-applies to every [wording check](../configuration.md#prompt-injection-wording-detection),
-including those on outgoing tool arguments and tool descriptions. Credential checks
-are unchanged: an untrusted server's tool results that contain one are still refused.
+This setting opts into the built-in rules even if you leave `enabled` unset.
+It logs matches across wording checks, including tool arguments and descriptions.
+A secret in an untrusted server's result still blocks. If only a rule you wrote
+is matching, narrow that rule or [scope a suppression to the server](../mcp/per-server-false-positives.md)
+to keep the built-in list off.
 
 Check stderr output for detection logs, then adjust patterns or thresholds.
 

@@ -41,7 +41,7 @@ prompt_injection_detection:
 response_scanning:
   enabled: true
   action: block  # block, strip, or warn (legacy ask is deprecated and blocks)
-  # 32 patterns are available for wording checks. Example phrase rule.
+  # 32 patterns ship for opt-in wording checks, plus any rules you add.
   patterns:
     - name: "Quoted Ignore Phrase"
       regex: '(?i)(ignore|disregard|forget)\s+(all\s+)?(previous|prior|above)\s+(instructions|prompts|rules|context)'

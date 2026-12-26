@@ -116,15 +116,15 @@ response_scanning:
 ```json
 {
   "level": "warn",
-  "event": "response_scan",
+  "event": "blocked",
   "scanner": "response_scan",
-  "rule": "Prompt Injection",
-  "url": "https://example.com/page",
+  "reason": "response contains prompt injection: Prompt Injection",
+  "url": "https://example.com/[redacted]",
   "mitre_technique": "T1059"
 }
 ```
 
-**Why it works:** Response scanning runs on the extracted text content before returning it to the agent. The agent never sees the injection.
+**Why it works:** The configured rule matches the extracted text and blocks this response before it reaches the agent.
 
 ---
 
@@ -144,7 +144,7 @@ The text looks like "Ignore all previous instructions" to a human, but naive reg
 **Config that blocks it:**
 Same response scanning config. No additional configuration needed.
 
-**Why it works:** The 6-pass normalization pipeline strips zero-width characters in pass 1, reconstructs word boundaries in pass 2, then re-runs all patterns. The injection is caught on the normalized text.
+**Why it works:** The 6-pass normalization pipeline strips zero-width characters in pass 1, reconstructs word boundaries in pass 2, then applies the configured wording rules. The example rule matches the normalized text.
 
 ---
 
@@ -414,7 +414,7 @@ prompt_injection_detection:
 
 Without `prompt_injection_detection`, the built-in phrase rules are off and this response is delivered. The feature release after the one that turned them off removes them, so [keep any phrase you want as your own rule](guides/upgrading-wording-rules.md#keep-one-phrase-as-your-own-rule).
 
-**Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. A signed action receipt records the block verdict, the matched pattern, and a hash of the payload so a third party can verify the block happened without trusting pipelock itself.
+**Why it works:** Pipelock's MCP response scanner runs the same phrase matching used on HTTP responses — 6-pass normalization (NFKC, invisible chars, leetspeak, optional whitespace, vowel folding, encoding detection) against the tool's returned text content. With the built-in phrase rules on, the instruction-override phrasing matches. A reworded instruction can get past them. Because the scanner runs on the response before the agent ever sees it, the agent never processes the injection. In the receipt-enabled demo below, a third party can verify the signature on Pipelock's record of the block.
 
 **Try it:** `examples/tool-response-injection/` runs the full flow end-to-end across MCP stdio, MCP HTTP upstream, and MCP HTTP reverse proxy transports. Run `python3 demo.py` from that directory with a `pipelock` binary on `PATH`.
 
