@@ -139,3 +139,40 @@ func TestCardBareWarnDoesNotBecomeNonSecretEvidence(t *testing.T) {
 		t.Fatalf("A2A merge lost warning distinction: split=%+v whole=%+v merged=%+v", split, wholeWarn.Findings(), merged)
 	}
 }
+
+// The A2A scanner joins fields across events on its own. A number run in the
+// same event must not stand in for a card or key that those fields complete.
+func TestA2AStreamKeepsSecretBesideNumberRun(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Internal = nil
+	cfg.DLP.ScanEnv = false
+	sc := scanner.MustNew(cfg)
+	t.Cleanup(sc.Close)
+	a2a := config.Defaults().A2AScanning
+	a2a.Enabled, a2a.Action = true, config.ActionWarn
+	card, key := cardtest.Issuer("4019", 16), "AKIA"+"Z7P6R5T4V3X2Y1W0"
+	numbers := []string{`[4111,1111]`, `[1111,1111]`}
+	part := func(ids, text string) string {
+		return `{"result":{"ids":` + ids + `,"artifact":{"parts":[{"kind":"text","text":"` + text + `"}]}}}`
+	}
+	for _, tc := range []struct {
+		name   string
+		events []string
+		want   session.HostileFindingKind
+	}{
+		{"run alone", []string{part(numbers[0], "a"), part(numbers[1], "b")}, session.FindingDLPInformational},
+		{"run and card across events", []string{part(numbers[0], card[:8]), part(numbers[1], card[8:])}, session.FindingDLP},
+		{"run and key across events", []string{part(numbers[0], key[:10]), part(numbers[1], key[10:])}, session.FindingDLP},
+		{"run and card in one event", []string{part(`[4111,1111,1111`+`,1111]`, card)}, session.FindingDLP},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var got []session.HostileFindingKind
+			observe := func(err error) { got = session.MergeFindingKinds(got, SSETaintFindingKinds(err)) }
+			observe(ScanA2AStreamWithOptions(t.Context(), strings.NewReader("data: "+strings.Join(tc.events, "\n\ndata: ")+"\n\n"), io.Discard, nil, sc,
+				A2AStreamOptions{Config: &a2a, Warning: GenericSSEScanOptions{OnFinding: observe}}))
+			if !slices.Contains(got, tc.want) || tc.want == session.FindingDLPInformational && slices.Contains(got, session.FindingDLP) {
+				t.Errorf("kinds=%v, want %s", got, tc.want)
+			}
+		})
+	}
+}
