@@ -550,41 +550,8 @@ func ValidateMergedAgent(name string, cfg *config.Config) error {
 			return fmt.Errorf("agent %q: session_profiling.anomaly_action must be %q or %q, got %q", name, config.ActionBlock, config.ActionWarn, cfg.SessionProfiling.AnomalyAction)
 		}
 	}
-	if cfg.MCPToolPolicy.Enabled && cfg.MCPToolPolicy.Action != "" {
-		validActions := map[string]bool{
-			config.ActionBlock:    true,
-			config.ActionWarn:     true,
-			config.ActionRedirect: true,
-			config.ActionDefer:    cfg.Defer.Enabled,
-		}
-		if !validActions[cfg.MCPToolPolicy.Action] {
-			if cfg.MCPToolPolicy.Action == config.ActionDefer {
-				return fmt.Errorf("agent %q: mcp_tool_policy.action %q requires defer.enabled: true", name, config.ActionDefer)
-			}
-			return fmt.Errorf("agent %q: mcp_tool_policy.action must be %q, %q, %q, or %q, got %q", name, config.ActionBlock, config.ActionWarn, config.ActionRedirect, config.ActionDefer, cfg.MCPToolPolicy.Action)
-		}
-	}
-	// Validate redirect profiles and rule references in agent policy.
-	if cfg.MCPToolPolicy.Enabled {
-		for pname, profile := range cfg.MCPToolPolicy.RedirectProfiles {
-			if len(profile.Exec) == 0 || profile.Exec[0] == "" {
-				return fmt.Errorf("agent %q: redirect_profile %q has empty exec", name, pname)
-			}
-		}
-		for _, r := range cfg.MCPToolPolicy.Rules {
-			effectiveAction := r.Action
-			if effectiveAction == "" {
-				effectiveAction = cfg.MCPToolPolicy.Action
-			}
-			if effectiveAction == config.ActionRedirect {
-				if r.RedirectProfile == "" {
-					return fmt.Errorf("agent %q: mcp_tool_policy rule %q has action=redirect but no redirect_profile", name, r.Name)
-				}
-				if _, ok := cfg.MCPToolPolicy.RedirectProfiles[r.RedirectProfile]; !ok {
-					return fmt.Errorf("agent %q: mcp_tool_policy rule %q references unknown redirect_profile %q", name, r.Name, r.RedirectProfile)
-				}
-			}
-		}
+	if err := cfg.MCPToolPolicy.Validate(cfg.Defer.Enabled); err != nil {
+		return fmt.Errorf("agent %q: %w", name, err)
 	}
 	return nil
 }
@@ -608,6 +575,11 @@ func deepCopyConfig(cfg *config.Config) (*config.Config, error) {
 	// The internal YAML copy does not run the config loader to recover
 	// action-only built-in policy intent from the omitted enabled field.
 	out.MCPToolPolicy.BuiltInRules = cfg.MCPToolPolicy.BuiltInRules
+	for name, profile := range cfg.Agents {
+		if profile.MCPToolPolicy != nil {
+			out.Agents[name].MCPToolPolicy.BuiltInRules = profile.MCPToolPolicy.BuiltInRules
+		}
+	}
 	out.CopyMCPCompatibilityWarningsFrom(cfg)
 	out.CopyScannerExceptionDiagnosticsFrom(cfg)
 	// LicenseAgentsFeature is a runtime-derived bit (yaml:"-"), so the

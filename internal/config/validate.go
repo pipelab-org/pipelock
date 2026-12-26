@@ -2795,7 +2795,7 @@ func (c *Config) validateAgentMCPToolPolicies() error {
 		if profile.MCPToolPolicy == nil {
 			continue
 		}
-		if err := profile.MCPToolPolicy.validate(c.Defer.Enabled); err != nil {
+		if err := profile.MCPToolPolicy.Validate(c.Defer.Enabled); err != nil {
 			return fmt.Errorf("agents.%s: %w", name, err)
 		}
 	}
@@ -2803,10 +2803,11 @@ func (c *Config) validateAgentMCPToolPolicies() error {
 }
 
 func (c *Config) validateMCPToolPolicy() error {
-	return c.MCPToolPolicy.validate(c.Defer.Enabled)
+	return c.MCPToolPolicy.Validate(c.Defer.Enabled)
 }
 
-func (p MCPToolPolicy) validate(deferEnabled bool) error {
+// Validate checks the tool policy against the active defer setting.
+func (p MCPToolPolicy) Validate(deferEnabled bool) error {
 	if p.BuiltInRules {
 		return p.validateBuiltInRules()
 	}
