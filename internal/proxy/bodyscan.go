@@ -458,6 +458,11 @@ func shouldHardBlockBodyPromptInjection(result BodyScanResult, _ string, cfg *co
 	if !cfg.EnforceEnabled() {
 		return false
 	}
+	// An unfinished scan keeps warn-only wording as evidence. The scan failure
+	// refuses the body, so that wording must not be named as the cause.
+	if result.ScanError != "" && cfg.PromptInjectionMode() != config.ActionBlock {
+		return false
+	}
 	// result.Action carries only DLP, entropy, address and unread-file
 	// findings; wording never feeds it, so read the configured action here.
 	return cfg.RequestBodyScanning.Action == config.ActionBlock
@@ -570,6 +575,21 @@ func blockingBodyFinding(result BodyScanResult, hostname string, cfg *config.Con
 		return bodyBlockCauseEntropy
 	}
 	return bodyBlockCauseUnknown
+}
+
+// bodyReceiptPattern names the unfinished scan on the receipt when a scan
+// failure stopped a body that only also carried prompt-injection wording (which
+// may be warn-only). Secret, address, redaction and blocking entropy findings
+// keep their existing receipt pattern.
+func bodyReceiptPattern(result BodyScanResult, reason string) string {
+	if result.ScanError != "" && len(result.InjectionMatches) > 0 &&
+		result.RedactionBlockReason == "" &&
+		len(result.DLPMatches) == 0 &&
+		len(result.AddressFindings) == 0 &&
+		(result.EntropyFinding == nil || result.EntropyAction != config.ActionBlock) {
+		return "request body scan failed: " + result.ScanError
+	}
+	return reason
 }
 
 // bodyInspectionLimitDetail reports the DLP limit and whether it was the sole scan failure.
@@ -1523,8 +1543,8 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			for _, text := range texts {
 				injectionResult := req.Scanner.ScanRequestFieldForInjection(perFieldCtx, text)
 				// A failed scan can hold findings too; they name the refusal.
-				if !injectionResult.Clean {
-					injOutcome.perFieldMatches = append(injOutcome.perFieldMatches, injectionResult.Matches...)
+				if !injectionResult.Clean || injectionResult.Failed() {
+					injOutcome.perFieldMatches = mergeJoinedInjectionMatches(injOutcome.perFieldMatches, injectionResult.Matches, injectionResult.WarnedMatches)
 				}
 				if injectionResult.Failed() {
 					injOutcome.perFieldErr = injectionResult.ScanError
@@ -1551,6 +1571,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 				}
 				res := req.Scanner.ScanResponseOutbound(sortedCtx, joinEdges(sortedTexts))
 				if res.Failed() {
+					injOutcome.sortedMatches = mergeJoinedInjectionMatches(injOutcome.sortedMatches, res.Matches, res.WarnedMatches)
 					injOutcome.sortedErr = res.ScanError
 					return
 				}
@@ -1569,6 +1590,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 					for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
 						fieldResult := req.Scanner.ScanResponseOutbound(fieldCtx, jf)
 						if fieldResult.Failed() {
+							injOutcome.fieldMatches = mergeJoinedInjectionMatches(injOutcome.fieldMatches, fieldResult.Matches, fieldResult.WarnedMatches)
 							injOutcome.fieldErr = fieldResult.ScanError
 							return
 						}
@@ -1579,6 +1601,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			if ctx.Err() == nil {
 				res := req.Scanner.ScanResponseOutbound(inOrderCtx, joinedInOrder)
 				if res.Failed() {
+					injOutcome.inOrderMatches = mergeJoinedInjectionMatches(injOutcome.inOrderMatches, res.Matches, res.WarnedMatches)
 					injOutcome.inOrderErr = res.ScanError
 				} else if !res.Clean {
 					injOutcome.inOrderMatches = res.Matches
@@ -1701,8 +1724,8 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		injectionCtx := scanner.WithOutboundInjectionWork(ctx)
 		for _, text := range texts {
 			injectionResult := req.Scanner.ScanRequestFieldForInjection(injectionCtx, text)
-			if !injectionResult.Clean {
-				result.InjectionMatches = append(result.InjectionMatches, injectionResult.Matches...)
+			if !injectionResult.Clean || injectionResult.Failed() {
+				result.InjectionMatches = mergeJoinedInjectionMatches(result.InjectionMatches, injectionResult.Matches, injectionResult.WarnedMatches)
 			}
 			if injectionResult.Failed() {
 				return stopIncompleteBodyScan(result, injectionResult.ScanError)
@@ -1716,13 +1739,15 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 		joinedInOrder := joinEdges(texts)
 		joinedInOrderResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinedInOrder)
 		if joinedInOrderResult.Failed() {
-			return stopIncompleteBodyScan(result, joinedInOrderResult.ScanError)
+			inOrderInjection = mergeJoinedInjectionMatches(inOrderInjection, joinedInOrderResult.Matches, joinedInOrderResult.WarnedMatches)
+			return stopJoinedScan(joinedInOrderResult.ScanError)
 		}
 		if !joinedInOrderResult.Clean {
 			inOrderInjection = joinedInOrderResult.Matches
 		}
 		joinedResult := req.Scanner.ScanResponseOutbound(injectionCtx, joinEdges(sortedTexts))
 		if joinedResult.Failed() {
+			sortedInjection = mergeJoinedInjectionMatches(sortedInjection, joinedResult.Matches, joinedResult.WarnedMatches)
 			return stopJoinedScan(joinedResult.ScanError)
 		}
 		if !joinedResult.Clean {
@@ -1732,6 +1757,7 @@ func scanRequestBody(ctx context.Context, req BodyScanRequest) (replay []byte, f
 			for _, jf := range bodyMultipartInjectionJoinedFields(dlpExtracted, joinEdges) {
 				fieldResult := req.Scanner.ScanResponseOutbound(injectionCtx, jf)
 				if fieldResult.Failed() {
+					fieldInjection = mergeJoinedInjectionMatches(fieldInjection, fieldResult.Matches, fieldResult.WarnedMatches)
 					return stopJoinedScan(fieldResult.ScanError)
 				}
 				fieldInjection = mergeJoinedInjectionMatches(fieldInjection, fieldResult.Matches)

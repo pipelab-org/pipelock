@@ -174,13 +174,11 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		if !walk.incomplete && !unread {
 			return
 		}
-		// A content finding already decides the verdict. The limit is partial
-		// evidence beside it, matching text DLP and reassembly: inbound warns,
-		// and outbound keeps the block instead of replacing it with a scan error.
-		if len(out.Matches)+len(out.WarnedMatches) > 0 {
-			if !outbound {
-				s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch()})
-			}
+		// On received text a content finding already decides the verdict, and the
+		// limit is partial evidence beside it. Text being sent is refused anyway:
+		// the finding may only warn, and it says nothing about what was not read.
+		if !outbound && len(out.Matches)+len(out.WarnedMatches) > 0 {
+			s.EmitTextDLPWarnMatches(ctx, []TextDLPMatch{partialEncodedContentMatch()})
 			return
 		}
 		out.InspectionIncomplete = true
@@ -207,6 +205,9 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 			verdict := screen.verdict(wording, false)
 			return verdict.clean()
 		}
+	} else if outbound && !readsWording {
+		// No pattern can match, so only the walk's limits decide what is left out.
+		options.unmatched = func(string) bool { return true }
 	}
 	visit := func(head int, parent, view injectionDecodeView, alignment injectionDecodeAlignment, aligned bool, proof *responseDeltaProof) bool {
 		if again {
@@ -284,7 +285,7 @@ func (s *Scanner) walkAdditionalInjectionViews(ctx context.Context, content, tar
 		if BlankViewAddsNoCoverage(view.text, checked) {
 			return true
 		}
-		if again = options.unmatched != nil && checked.Assessment.Status == AssessmentNotAssessed; again {
+		if again = readsWording && options.unmatched != nil && checked.Assessment.Status == AssessmentNotAssessed; again {
 			return false
 		}
 		// Coordinates belong to a decoded view, never to the original body. A

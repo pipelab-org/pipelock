@@ -432,6 +432,8 @@ func mcpScannerBlockReason(verdict InputVerdict, policyVerdict policy.Verdict, c
 	switch {
 	case len(verdict.Matches) > 0:
 		return blockreason.DLPMatch
+	case verdict.Error != "":
+		return blockreason.ParseError
 	case len(verdict.Inject) > 0:
 		return blockreason.PromptInjection
 	case len(verdict.URLFindings) > 0:

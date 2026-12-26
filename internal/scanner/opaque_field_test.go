@@ -181,6 +181,8 @@ func TestOpaqueFieldResult(t *testing.T) {
 		{"limit, sections warn", limited, warned, refusedWarned},
 		{"limit, sections canceled", limited, canceled, canceled},
 		{"both limited", limited, limited, limited},
+		{"limit with finding, sections clean", refused, clean, refused},
+		{"limit with warning, sections clean", refusedWarned, clean, refusedWarned},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ran := false
@@ -191,8 +193,40 @@ func TestOpaqueFieldResult(t *testing.T) {
 			if !reflect.DeepEqual(got, tt.want) {
 				t.Fatalf("got %+v, want %+v", got, tt.want)
 			}
-			if want := tt.whole.ScanError == injectionDecodeLimitReason; ran != want {
+			if want := reflect.DeepEqual(tt.whole, limited); ran != want {
 				t.Fatalf("sections ran = %v, want %v", ran, want)
+			}
+		})
+	}
+}
+
+// When sections find a blocking or warn-only phrase after the whole field hit
+// the decode limit, the resulting refusal keeps an incomplete assessment rather
+// than a stale benign or finding assessment from a section.
+func TestOpaqueFieldResultKeepsIncompleteAssessment(t *testing.T) {
+	limited := ResponseScanResult{
+		ScanError:            injectionDecodeLimitReason,
+		InspectionIncomplete: true,
+		Assessment:           InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentIncomplete},
+	}
+	finding := ResponseScanResult{
+		Matches:    []ResponseMatch{{PatternName: "Finding"}},
+		Assessment: InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentFinding},
+	}
+	warnedTrailingClean := ResponseScanResult{
+		Clean:         true,
+		WarnedMatches: []ResponseMatch{{PatternName: "Finding"}},
+		Assessment:    InjectionAssessment{Checker: InjectionCheckerBasic, Status: AssessmentBenign},
+	}
+	for name, sec := range map[string]ResponseScanResult{
+		"blocking section":           finding,
+		"warned then clean sections": warnedTrailingClean,
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := opaqueFieldResult(limited, func() ResponseScanResult { return sec })
+			if got.Clean || !got.Failed() || !got.InspectionIncomplete || got.Assessment.Status != AssessmentIncomplete {
+				t.Fatalf("got clean=%v err=%q incomplete=%v assessment=%+v, want incomplete",
+					got.Clean, got.ScanError, got.InspectionIncomplete, got.Assessment)
 			}
 		})
 	}
