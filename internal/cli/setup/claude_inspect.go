@@ -26,6 +26,22 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 	if err != nil {
 		return "", "", false, err
 	}
+	path, repair, installed, err = inspectClaudeHooks(dir, project)
+	if err != nil || installed {
+		return path, repair, installed, err
+	}
+	legacy, err := legacyClaudeDir(project, dir)
+	if err != nil || legacy == "" {
+		return path, "", false, err
+	}
+	oldPath, _, found, err := inspectClaudeHooks(legacy, false)
+	if found {
+		return oldPath, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code does not read the hook in %s; run pipelock claude setup --global", dir, oldPath)
+	}
+	return path, "", false, err
+}
+
+func inspectClaudeHooks(dir string, project bool) (path, repair string, installed bool, err error) {
 	path = filepath.Join(dir, "settings.json")
 	settings, _, err := readClaudeSettings(path)
 	if settings == nil || err != nil {
@@ -50,9 +66,6 @@ func ClaudeHookFailurePolicy(project bool) (path, repair string, installed bool,
 		}
 	}
 	if installed {
-		if moved := os.Getenv("CLAUDE_CONFIG_DIR"); !project && moved != "" && !sameDir(moved, dir) {
-			return path, "", true, fmt.Errorf("CLAUDE_CONFIG_DIR is %s, so Claude Code started from this environment doesn't read the Pipelock hook here; run \"pipelock claude setup --project\" in each project instead", moved)
-		}
 		source, unread := claudeHooksDisabledBy()
 		if source == "" && unread != "" {
 			return path, "", true, fmt.Errorf("could not read %s, which may set disableAllHooks; run /hooks in Claude Code to see whether the Pipelock hook is active", unread)

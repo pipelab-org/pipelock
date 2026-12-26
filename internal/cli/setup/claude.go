@@ -11,6 +11,7 @@ import (
 	"maps"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/luckyPipewrench/pipelock/internal/cliutil"
@@ -720,7 +721,8 @@ func claudeSetupCmd() *cobra.Command {
 PreToolUse hook for security-relevant tools (Bash, WebFetch, Write, Edit,
 and all MCP tools).
 
-By default writes to ~/.claude/settings.json (user-level). Use --project
+User settings are in ~/.claude/settings.json unless CLAUDE_CONFIG_DIR
+sets an absolute directory for settings.json. Use --project
 to write to .claude/settings.json in the current directory.
 
 If settings.json already exists, pipelock entries are merged without
@@ -734,7 +736,7 @@ modification. Runs are idempotent: running twice produces the same result.`,
 		},
 	}
 
-	cmd.Flags().BoolVar(&global, "global", false, "install to ~/.claude/settings.json (default)")
+	cmd.Flags().BoolVar(&global, "global", false, "install to user settings (default)")
 	cmd.Flags().BoolVar(&project, "project", false, "install to .claude/settings.json in current directory")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 	cmd.Flags().StringVarP(&configFile, "config", "c", "", "path to pipelock config file for installed hooks")
@@ -823,6 +825,8 @@ func claudeRemoveCmd() *cobra.Command {
 		Use:   "remove",
 		Short: "Remove pipelock hooks from Claude Code",
 		Long: `Removes all pipelock-managed hooks from Claude Code's settings.json.
+Global removal checks both the absolute CLAUDE_CONFIG_DIR, when set,
+and ~/.claude for hooks installed before the directory changed.
 Non-pipelock hooks and all other settings are preserved.
 
 A .bak backup is created before modification.`,
@@ -834,7 +838,7 @@ A .bak backup is created before modification.`,
 		},
 	}
 
-	cmd.Flags().BoolVar(&global, "global", false, "remove from ~/.claude/settings.json (default)")
+	cmd.Flags().BoolVar(&global, "global", false, "remove from user settings and ~/.claude/settings.json (default)")
 	cmd.Flags().BoolVar(&project, "project", false, "remove from .claude/settings.json in current directory")
 	cmd.Flags().BoolVar(&dryRun, "dry-run", false, "show what would be written without modifying files")
 
@@ -850,6 +854,18 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 	if err != nil {
 		return err
 	}
+	legacy, err := legacyClaudeDir(project, targetDir)
+	if err != nil {
+		return err
+	}
+	err = removeClaudeHooksAt(cmd, targetDir, dryRun)
+	if legacy != "" {
+		err = errors.Join(err, removeClaudeHooksAt(cmd, legacy, dryRun))
+	}
+	return err
+}
+
+func removeClaudeHooksAt(cmd *cobra.Command, targetDir string, dryRun bool) error {
 	targetPath := filepath.Join(targetDir, "settings.json")
 
 	// Read existing settings.json.
@@ -867,6 +883,10 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 		return fmt.Errorf("parsing %s: %w", targetPath, err)
 	}
 
+	if !hasClaudeHooks(settings) {
+		_, _ = fmt.Fprintf(cmd.OutOrStdout(), "No Pipelock hooks in %s, nothing to remove\n", targetPath)
+		return nil
+	}
 	removed := removeClaudeHooks(settings)
 
 	output, err := marshalClaudeSettings(removed, rawMap)
@@ -886,11 +906,44 @@ func runClaudeRemove(cmd *cobra.Command, global, project, dryRun bool) error {
 // Shared helpers for setup/remove
 // ---------------------------------------------------------------------------
 
+func hasClaudeHooks(settings *claudeSettings) bool {
+	for _, groups := range settings.Hooks {
+		for _, group := range groups {
+			if slices.ContainsFunc(group.Hooks, isClaudePipelockHook) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // claudeSettingsDir returns the directory for settings.json.
 func claudeSettingsDir(project bool) (string, error) {
 	if project {
 		return filepath.Join(".", ".claude"), nil
 	}
+	if dir := os.Getenv("CLAUDE_CONFIG_DIR"); dir != "" {
+		if !filepath.IsAbs(dir) {
+			return "", errors.New("CLAUDE_CONFIG_DIR must be an absolute path")
+		}
+		return filepath.Clean(dir), nil
+	}
+	return defaultClaudeDir()
+}
+
+// Older versions always installed global hooks under the home directory.
+func legacyClaudeDir(project bool, active string) (string, error) {
+	if project || os.Getenv("CLAUDE_CONFIG_DIR") == "" {
+		return "", nil
+	}
+	dir, err := defaultClaudeDir()
+	if err != nil || dir == active || sameDir(dir, active) {
+		return "", err
+	}
+	return dir, nil
+}
+
+func defaultClaudeDir() (string, error) {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return "", fmt.Errorf("finding home directory: %w", err)
@@ -987,7 +1040,7 @@ func writeClaudeSettingsFile(cmd *cobra.Command, targetPath, targetDir string, e
 		return fmt.Errorf("renaming temp file to %s: %w", targetPath, err)
 	}
 
-	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Wrote pipelock hooks to %s\n", targetPath)
+	_, _ = fmt.Fprintf(cmd.OutOrStdout(), "Updated hook settings in %s\n", targetPath)
 	return nil
 }
 

@@ -205,7 +205,7 @@ Pipelock integrates with Claude Code's hook system to scan tool calls before
 execution. The `pipelock claude setup` command installs hooks automatically:
 
 ```bash
-# Install hooks (writes to ~/.claude/settings.json)
+# Install hooks in the current user's settings
 pipelock claude setup
 
 # Install hooks with an explicit policy file
@@ -226,9 +226,13 @@ absolute path into the generated hook command, and prints the config source. If
 no standard config is available, the hook is installed with built-in defaults
 and the setup output says so.
 
-`pipelock claude setup` and `pipelock claude remove` modify
-`~/.claude/settings.json` by default; add `--project` for
-`.claude/settings.json` in the current project. Preview the same scope before
+`pipelock claude setup` writes to `~/.claude/settings.json` by default.
+If you set `CLAUDE_CONFIG_DIR`, use an absolute path. Setup writes to
+`settings.json` in that directory, and `pipelock claude remove` checks both
+that directory and `~/.claude` for Pipelock hooks from earlier installs.
+
+Add `--project` to either command to use only `.claude/settings.json` in
+the current project. Preview the same scope before
 writing it. Both operations preserve unrelated settings and hooks, and a real
 change saves the previous file as a one-version `.bak` backup.
 

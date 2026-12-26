@@ -407,3 +407,65 @@ func TestClaudeHookFailurePolicyMovedConfig(t *testing.T) {
 		}
 	}
 }
+
+func TestClaudeCustomSettingsDir(t *testing.T) {
+	home := isolateHome(t)
+	t.Setenv("USERPROFILE", home)
+	t.Chdir(t.TempDir())
+	setClaudeManagedSettings(t)
+	run := func(args ...string) string {
+		t.Helper()
+		cmd := ClaudeCmd()
+		var buf bytes.Buffer
+		cmd.SetOut(&buf)
+		cmd.SetArgs(args)
+		if err := cmd.Execute(); err != nil {
+			t.Fatal(err)
+		}
+		return buf.String()
+	}
+	custom := filepath.Join(home, "other profile")
+	active := filepath.Join(custom, "settings.json")
+	legacy := filepath.Join(home, ".claude", "settings.json")
+	t.Setenv("CLAUDE_CONFIG_DIR", custom)
+	run("setup", "--global")
+	if _, err := os.Stat(legacy); !os.IsNotExist(err) {
+		t.Fatalf("unexpected default settings: %v", err)
+	}
+	data, err := os.ReadFile(filepath.Clean(active))
+	if err != nil || !bytes.Contains(data, []byte("claude hook")) {
+		t.Fatalf("custom settings: %s, %v", data, err)
+	}
+	const hook = `{"theme":"dark","hooks":{"PreToolUse":[{"matcher":".*","hooks":[{"type":"command","command":"/usr/bin/pipelock claude hook","onFailure":"block"}]}]}}`
+	for _, path := range []string{active, legacy} {
+		if err := os.MkdirAll(filepath.Dir(path), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(hook), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if path, repair, installed, err := ClaudeHookFailurePolicy(false); path != active || repair != "" || !installed || err != nil {
+		t.Fatalf("doctor: %s %s %t %v", path, repair, installed, err)
+	}
+	out := run("remove", "--dry-run")
+	if !strings.Contains(out, active) || !strings.Contains(out, legacy) {
+		t.Fatal(out)
+	}
+	run("remove", "--global")
+	for _, path := range []string{active, legacy} {
+		data, err := os.ReadFile(filepath.Clean(path))
+		if err != nil || bytes.Contains(data, []byte("claude hook")) || !bytes.Contains(data, []byte("dark")) {
+			t.Fatalf("%s: %s, %v", path, data, err)
+		}
+	}
+	t.Setenv("CLAUDE_CONFIG_DIR", "relative")
+	for _, action := range []string{"setup", "remove"} {
+		cmd := ClaudeCmd()
+		cmd.SetArgs([]string{action})
+		if err := cmd.Execute(); err == nil || !strings.Contains(err.Error(), "CLAUDE_CONFIG_DIR") {
+			t.Fatalf("%s: %v", action, err)
+		}
+		run(action, "--project")
+	}
+}
