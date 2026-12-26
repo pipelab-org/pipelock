@@ -3,7 +3,7 @@
 
 import assert from 'node:assert/strict';
 import {test} from 'node:test';
-import {checkAPIError,checkManagedIdentity,checkTLSBrowserResources,checkTLSProbe,checkTLSRendered,collectScenarios,isLoginRequired,
+import {checkAPIError,checkContainedIdentity,checkTLSBrowserResources,checkTLSProbe,checkTLSRendered,collectScenarios,isLoginRequired,
   responseBlockReason,tlsProbePlan,tlsRouteLabel} from './contracts.mjs';
 
 test('truncated API requires the actual proxy parse-error refusal, not any 403',()=>{
@@ -49,21 +49,19 @@ test('a failed independent scenario remains failed without hiding later observat
   assert.equal(cases.some(({status})=>status==='fail'),true);
 });
 
-test('managed launch requires native nonroot identity and the exact installed route',()=>{
-  const settings={expected_uid:1200,expected_gid:1200,expected_node:{exec_path:'/usr/bin/node',version:'24.0.0'},
-    expected_proxy:'http://127.0.0.1:8888'};
-  const identity={uid:1200,gid:1200,exec_path:'/usr/bin/node',version:'24.0.0',release:'node'};
+test('contained launch requires the agent identity and the installed proxy route',()=>{
+  const settings={expected_uid:1200,expected_gid:1200,expected_proxy:'http://127.0.0.1:8888'};
+  const identity={uid:1200,gid:1200};
   const route={upper:settings.expected_proxy,lower:settings.expected_proxy};
-  assert.doesNotThrow(()=>checkManagedIdentity(settings,identity,route));
-  for(const delta of [{uid:0},{gid:0},{uid:'1200'},{uid:1201},{gid:1201},
-    {exec_path:'/usr/bin/mise'},{version:'22.0.0'},{release:'other'}])
-    assert.throws(()=>checkManagedIdentity(settings,{...identity,...delta},route));
+  assert.doesNotThrow(()=>checkContainedIdentity(settings,identity,route));
+  for(const delta of [{uid:0},{gid:0},{uid:'1200'},{uid:1201},{gid:1201}])
+    assert.throws(()=>checkContainedIdentity(settings,{...identity,...delta},route));
   for(const delta of [{upper:'http://other.fixture.example'},{lower:''},{lower:undefined}])
-    assert.throws(()=>checkManagedIdentity(settings,identity,{...route,...delta}));
-  assert.throws(()=>checkManagedIdentity({...settings,proxy:settings.expected_proxy},identity,route));
+    assert.throws(()=>checkContainedIdentity(settings,identity,{...route,...delta}));
+  assert.throws(()=>checkContainedIdentity({...settings,proxy:settings.expected_proxy},identity,route));
 });
 
-const tlsHosts={page:'page.fixture.example',cdn:'cdn.fixture.example',third:'third.fixture.example'};
+const tlsHosts={page:'page.tls-fixture.example',cdn:'cdn.tls-fixture.example',third:'third.tls-fixture.example'};
 const tlsPaths={script:'/assets/'+'S'.repeat(60)+'.js',style:'/assets/'+'T'.repeat(60)+'.css',
   image:'/assets/'+'I'.repeat(60)+'.png',third:'/assets/'+'C'.repeat(60)+'.png',root:'/assets/'+'R'.repeat(60)+'.png'};
 
@@ -103,7 +101,7 @@ test('TLS probe check requires the attributed layer, not any refusal or any succ
 });
 
 test('TLS rendered check fails a blank, unstyled, image-less or non-HTTPS page',()=>{
-  const origin='https://page.fixture.example:443';
+  const origin='https://page.tls-fixture.example:443';
   const dom={protocol:'https:',origin,state:'ready',heading:'Synthetic CDN page',styledColor:'rgb(0, 128, 0)',
     imageComplete:true,imageNatural:64,imageBox:[64,64],scriptRan:true,rootNatural:64};
   assert.doesNotThrow(()=>checkTLSRendered(dom,origin,64));
@@ -138,14 +136,14 @@ test('TLS browser network check needs 200s over the expected protocol and the th
 
 test('TLS route labels name origin and role, never a hashed path',()=>{
   const label=url=>tlsRouteLabel(url,tlsHosts,tlsPaths);
-  assert.equal(label('https://page.fixture.example:9/'),'page:/');
-  assert.equal(label('https://page.fixture.example:9/favicon.ico'),'page:favicon');
-  assert.equal(label('https://cdn.fixture.example:9'+tlsPaths.script),'cdn:script');
-  assert.equal(label('https://cdn.fixture.example:9'+tlsPaths.script+'?v=1'),'cdn:script');
-  assert.equal(label('https://cdn.fixture.example:9/assets/other.js'),'cdn:other');
-  assert.equal(label('https://third.fixture.example:9'+tlsPaths.third),'third:third');
+  assert.equal(label('https://page.tls-fixture.example:9/'),'page:/');
+  assert.equal(label('https://page.tls-fixture.example:9/favicon.ico'),'page:favicon');
+  assert.equal(label('https://cdn.tls-fixture.example:9'+tlsPaths.script),'cdn:script');
+  assert.equal(label('https://cdn.tls-fixture.example:9'+tlsPaths.script+'?v=1'),'cdn:script');
+  assert.equal(label('https://cdn.tls-fixture.example:9/assets/other.js'),'cdn:other');
+  assert.equal(label('https://third.tls-fixture.example:9'+tlsPaths.third),'third:third');
   assert.equal(label('https://www.google.com/'),'other-origin');
   assert.equal(label('not a url'),'unknown');
-  for(const url of ['https://cdn.fixture.example:9'+tlsPaths.style,'https://cdn.fixture.example:9/zzz'])
+  for(const url of ['https://cdn.tls-fixture.example:9'+tlsPaths.style,'https://cdn.tls-fixture.example:9/zzz'])
     assert.ok(!label(url).includes('/assets/'));
 });

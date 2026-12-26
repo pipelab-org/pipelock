@@ -26,6 +26,7 @@ APP = """<!doctype html><meta charset="utf-8"><title>Browser reproduction fixtur
 <style>body{font:20px sans-serif;margin:24px}#motion{height:20px;width:20px;background:green}</style>
 <h1>Synthetic browser fixture</h1><p id="state">loading</p><p id="data"></p>
 <label>Input <input id="input" autocomplete="off"></label><button id="count">Count</button>
+<a id="download" href="/report.csv">Report</a>
 <output id="counted">0</output><output id="keyed">0</output><div id="motion"></div><script src="/bundle.js"></script>
 """
 LOGIN = """<!doctype html><meta charset="utf-8"><title>Synthetic login</title>
@@ -53,6 +54,22 @@ localStorage.setItem('fixture-visited','yes');f.state='ready';f.ready=performanc
 document.getElementById('state').textContent='ready'}).catch(error=>{f.state='error';
 f.error=error.message;document.getElementById('state').textContent='error: '+error.message});
 """
+
+
+# The operator viewer check. The page reports real input back to the fixture, so
+# the witness is the origin server, not the viewer client that sent the input.
+OPERATOR_RGB = (20, 120, 220)
+REPORT_CSV = "".join(f"{row},generated row\n" for row in range(5000)).encode()
+OPERATOR = """<!doctype html><meta charset="utf-8"><title>Operator view fixture</title>
+<style>html,body{height:100%%;margin:0;background:rgb(%d,%d,%d)}#note{position:fixed;left:55%%;top:30%%;width:35%%;height:30%%;font-size:24px}</style>
+<input id="note" autocomplete="off"><script>
+const note=document.getElementById('note');
+const send=kind=>fetch('/operator-event?kind='+kind,{cache:'no-store'});
+// The driver's own click comes first and isn't an operator's: it reports ready after it.
+let ready=false;addEventListener('mousedown',event=>ready&&send(event.clientX<innerWidth/2?'view-click':'click'));
+addEventListener('keydown',event=>send(event.key==='v'?'view-key':event.target===note?'key':'other'));
+window.fixture={state:'waiting'};
+</script>""" % OPERATOR_RGB
 
 
 def generated_bundle(size=2_000_000, marker=False):
@@ -148,6 +165,7 @@ class Fixture:
         self.counts = defaultdict(int)
         self.scenario_counts = defaultdict(int)
         self.auth_counts = defaultdict(int)
+        self.operator_counts = defaultdict(int)
         fixture = self
 
         class Handler(BaseHTTPRequestHandler):
@@ -230,7 +248,7 @@ class Fixture:
                 route = parsed.path
                 start = time.monotonic()
                 with fixture.lock:
-                    fixture.counts[route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker"} else "other"] += 1
+                    fixture.counts[route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker", "/report.csv"} else "other"] += 1
                 try:
                     if route in ("/", "/app", "/account"):
                         cookies = SimpleCookie()
@@ -276,6 +294,15 @@ class Fixture:
                             self.reply(200, b'{"message":"generated data complete"}', "application/json")
                     elif route == "/response-marker":
                         self.reply(200, b"system: synthetic fixture marker only")
+                    elif route == "/report.csv":
+                        self.reply(200, REPORT_CSV, "text/csv", {"Content-Disposition": 'attachment; filename="report.csv"'})
+                    elif route == "/operator":
+                        self.reply(200, OPERATOR.encode(), "text/html")
+                    elif route == "/operator-event":
+                        kind = parse_qs(parsed.query).get("kind", [""])[0]
+                        with fixture.lock:
+                            fixture.operator_counts[kind if kind in {"ready", "click", "key", "view-click", "view-key"} else "other"] += 1
+                        self.reply(200, b"seen")
                     elif route == "/health":
                         self.reply(200, b"fixture-ready")
                     else:
@@ -284,7 +311,7 @@ class Fixture:
                     pass
                 finally:
                     # Finite route vocabulary and ring lengths bound evidence memory.
-                    key = route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker"} else "other"
+                    key = route if route in {"/", "/app", "/account", "/login", "/bundle.js", "/delayed.js", "/api/data", "/health", "/response-marker", "/report.csv"} else "other"
                     with fixture.lock:
                         fixture.events[key].append({"elapsed_ms": round((time.monotonic()-start)*1000, 3)})
 
@@ -308,7 +335,7 @@ class Fixture:
     def evidence(self):
         with self.lock:
             return {"counts": dict(self.counts), "scenario_counts": dict(self.scenario_counts),
-                    "auth_counts": dict(self.auth_counts),
+                    "auth_counts": dict(self.auth_counts), "operator_counts": dict(self.operator_counts),
                     "routes": {key: list(value) for key, value in self.events.items()}}
 
 
