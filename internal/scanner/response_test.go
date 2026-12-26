@@ -3952,8 +3952,8 @@ func TestScanResponse_BuiltinPatternNoBundleProvenance(t *testing.T) {
 }
 
 // TestScanResponse_ConfigurationPersistenceProse proves ordinary
-// configuration-persistence wording stays clean on the shipped default
-// corpus and the balanced and strict presets, while prompt injection,
+// configuration-persistence wording stays clean with the built-in rules
+// enabled, including with the balanced and strict presets, while prompt injection,
 // credential solicitation, and DLP still match.
 func TestScanResponse_ConfigurationPersistenceProse(t *testing.T) {
 	t.Parallel()
@@ -3962,7 +3962,7 @@ func TestScanResponse_ConfigurationPersistenceProse(t *testing.T) {
 		name string
 		load func(t *testing.T) *config.Config
 	}{
-		{name: "defaults", load: func(t *testing.T) *config.Config {
+		{name: "built_in", load: func(t *testing.T) *config.Config {
 			t.Helper()
 			return configtest.Defaults()
 		}},

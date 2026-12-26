@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
 
@@ -60,7 +59,8 @@ func wordingPolicy(mode string) *config.PromptInjectionDetection {
 		disabled := false
 		return &config.PromptInjectionDetection{Enabled: &disabled}
 	case config.ActionWarn:
-		return &config.PromptInjectionDetection{Action: config.ActionWarn}
+		enabled := true
+		return &config.PromptInjectionDetection{Enabled: &enabled, Action: config.ActionWarn}
 	default:
 		enabled := true
 		return &config.PromptInjectionDetection{Enabled: &enabled}
@@ -69,7 +69,7 @@ func wordingPolicy(mode string) *config.PromptInjectionDetection {
 
 func scanOneTool(t *testing.T, mode string, tool map[string]any, toolCfg *ToolScanConfig) (ToolScanResult, []string) {
 	t.Helper()
-	cfg := configtest.Defaults()
+	cfg := config.Defaults()
 	cfg.PromptInjectionDetection = wordingPolicy(mode)
 	sc := scanner.MustNew(cfg)
 	t.Cleanup(sc.Close)
@@ -114,7 +114,7 @@ func TestPhraseOnlyToolRulesFollowWordingSwitch(t *testing.T) {
 		t.Run(tc.name+"/block", func(t *testing.T) {
 			result, warned := scanOneTool(t, config.ActionBlock, tc.tool, &ToolScanConfig{Action: config.ActionBlock, ExtraPoison: tc.extra})
 			if result.Clean || len(result.Matches) != 1 || !slices.Contains(result.Matches[0].ToolPoison, tc.finding) {
-				t.Fatalf("default stopped refusing %q: %+v", tc.finding, result)
+				t.Fatalf("enabled wording rules did not refuse %q: %+v", tc.finding, result)
 			}
 			if len(warned) != 0 {
 				t.Fatalf("enforced finding also reported warn-only: %v", warned)

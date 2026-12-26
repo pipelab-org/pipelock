@@ -12,7 +12,6 @@ import (
 	"testing"
 
 	"github.com/luckyPipewrench/pipelock/internal/config"
-	"github.com/luckyPipewrench/pipelock/internal/configtest"
 	"github.com/luckyPipewrench/pipelock/internal/metrics"
 	"github.com/luckyPipewrench/pipelock/internal/scanner"
 )
@@ -30,7 +29,7 @@ func TestInjectionAssessmentAPI(t *testing.T) {
 	} {
 		for _, kind := range []string{KindPromptInjection, KindToolCall} {
 			t.Run(tt.name+"/"+kind, func(t *testing.T) {
-				cfg := configtest.Defaults()
+				cfg := config.Defaults()
 				cfg.Internal = nil
 				cfg.ScanAPI.Auth.BearerTokens = []string{testToken}
 				enabled := tt.mode != config.ActionAllow

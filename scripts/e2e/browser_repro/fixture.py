@@ -18,8 +18,8 @@ from urllib.parse import parse_qs, urlsplit
 HOST = "browser.fixture.example"
 FORBIDDEN_HOST = "forbidden.fixture.example"
 CANARY = "PIPELOCK_BROWSER_REPRO_SYNTHETIC_CANARY"
-RESPONSE_MARKER = "system: synthetic fixture marker only"
-# The marker has its own rule, so this check does not depend on the built-in ones.
+# Keep the marker neutral so only the fixture rule can cause the refusal.
+RESPONSE_MARKER = "Synthetic browser fixture response marker"
 RESPONSE_SCANNING = {"enabled": True, "action": "block",
                      "patterns": [{"name": "Browser Fixture Marker", "regex": RESPONSE_MARKER}]}
 REQUEST_TIMEOUT_SECONDS = 2
