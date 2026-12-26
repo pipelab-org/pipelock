@@ -35,6 +35,7 @@ type httpInputDecision struct {
 	v3Evidence     receipt.EmitOpts
 	taskFrame      MCPFrame
 	taskTaint      taintDecision
+	actions        mcpInputActions
 }
 
 const redirectResultRedirected = "redirected"
@@ -743,8 +744,10 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 
 	// All clean - proceed (with block_all and CEE checks).
 	if verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" {
+		result.actions.original = cleanInputAction
 		if baselineIdentity != "" {
 			baselineDecision := checkMCPToolCallBaselineAttempt(opts, baselineMetricsRecorder(opts, rec), baselineIdentity)
+			result.actions.baseline = baselineDecision.Action
 			switch baselineDecision.Action {
 			case config.ActionBlock, config.ActionAsk:
 				_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s)\n", baselineDecision.Detail)
@@ -753,6 +756,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 				receiptVerdict = config.ActionBlock
 				errMsg := ""
 				if baselineDecision.Action == config.ActionAsk {
+					result.actions.askFallback = true
 					errMsg = "pipelock: MCP request blocked by behavioral baseline"
 				}
 				result.Blocked = &BlockedRequest{
@@ -770,7 +774,13 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		}
 		// block_all enforcement: deny ALL traffic (including clean) when the
 		// session is at an escalation level with block_all=true.
-		if rec != nil && decide.UpgradeAction("", rec.EscalationLevel(), adaptiveCfg) == config.ActionBlock {
+		var cleanAction string
+		if rec != nil {
+			cleanAction = decide.UpgradeAction("", rec.EscalationLevel(), adaptiveCfg)
+			result.actions.adaptiveChecked = true
+			result.actions.afterAdaptive = cleanAction
+		}
+		if cleanAction == config.ActionBlock {
 			_, _ = fmt.Fprintf(logW, "pipelock: adaptive upgrade (clean) -> block (level %s)\n", session.EscalationLabel(rec.EscalationLevel()))
 			denialAudit = mcpCleanAdaptiveBlockAudit()
 			if m != nil {
@@ -936,10 +946,15 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	}
 	if !verdict.Clean {
 		effectiveAction = auditContentAction(opts.auditMode(), verdict, action)
+		result.actions.content = effectiveAction
 	}
 	if policyVerdict.Matched {
-		effectiveAction = mergeAction(effectiveAction, policyAuditAction(opts.auditMode(), policyVerdict))
+		policyAction := policyAuditAction(opts.auditMode(), policyVerdict)
+		result.actions.policy = policyAction
+		effectiveAction = mergeAction(effectiveAction, policyAction)
 	}
+	result.actions.binding = bindingAction
+	result.actions.chain = chainAction
 	if bindingAction != "" {
 		effectiveAction = mergeAction(effectiveAction, bindingAction)
 	}
@@ -966,8 +981,11 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 	numberOnlyDecision := verdict.IsInformationalCardRuns() && !policyVerdict.Matched && bindingAction == "" && chainAction == ""
 	originalAction := effectiveAction
 	scoringAction := originalAction
+	result.actions.original = originalAction
 	if rec != nil && !entropyOnlyDecision && !numberOnlyDecision {
 		effectiveAction = decide.UpgradeAction(effectiveAction, rec.EscalationLevel(), adaptiveCfg)
+		result.actions.adaptiveChecked = true
+		result.actions.afterAdaptive = effectiveAction
 	}
 	if effectiveAction != originalAction {
 		errMsg = mcpAdaptiveBlockMessage(rec, adaptiveCfg, "mcp_input", logW)
@@ -986,6 +1004,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		baselineDecision := checkMCPToolCallBaselineAttempt(opts, baselineMetricsRecorder(opts, rec), baselineIdentity)
 		if baselineDecision.Action != "" {
 			baselineAction = baselineDecision.Action
+			result.actions.baseline = baselineAction
 			reasons = append(reasons, baselineDecision.Detail)
 			effectiveAction = mergeAction(effectiveAction, baselineDecision.Action)
 			scoringAction = mergeAction(scoringAction, baselineDecision.Action)
@@ -1371,6 +1390,7 @@ func scanHTTPInputDecision(msg []byte, logW io.Writer, sessionKey, auditSessionK
 		return result
 	case config.ActionAsk:
 		// HITL for input scanning is impractical - fall back to block (same as stdio proxy).
+		result.actions.askFallback = true
 		_, _ = fmt.Fprintf(logW, "pipelock: input: blocked (%s) [ask not supported for input scanning]\n", joinStrings(reasons))
 		denialAudit = mcpInputDecisionBlockAudit(verdict, contentBlock || (!verdict.Clean && !policyVerdict.Matched && bindingAction == "" && chainAction == "" && baselineAction == ""), policyVerdict, bindingAction, chainAction, eval.ChainPatternName, baselineAction)
 		if eval.neutralInputRefusal(verdict, scoringAction, baselineAction) {

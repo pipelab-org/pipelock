@@ -26,6 +26,7 @@ type mcpListenerDenialWriter struct {
 	opts           MCPProxyOpts
 	descriptor     *mcpDenialAudit
 	terminal       *mcpTerminalDecision
+	inputActions   mcpInputActions
 	direction      string
 	wroteHeader    bool
 	localReply     *mcpListenerLocalReply

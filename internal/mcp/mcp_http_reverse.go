@@ -399,6 +399,9 @@ func RunHTTPListenerProxy(
 	mux.HandleFunc("/", func(rawWriter http.ResponseWriter, r *http.Request) {
 		var denialAudit mcpDenialAudit
 		w := newListenerDenialWriter(rawWriter, opts, &denialAudit)
+		if r.Method == http.MethodPost {
+			defer w.explainInputRefusal(safeLogW)
+		}
 		// MCP responses are never storable by an intermediary. Protocol revision
 		// 2026-07-28 lets a server mark list and read results cacheScope "public",
 		// and a retained tools/list is the tool-poisoning surface: a poisoned or
@@ -2153,6 +2156,7 @@ func RunHTTPListenerProxy(
 			scanOpts.AuthorityActor = listenerPrincipal.actor
 		}
 		decision := scanHTTPInputDecision(body, safeLogW, chainSessionKey, auditSessionKey, scanOpts)
+		w.inputActions = decision.actions
 		refusalIntent := func() TrackedRequestOutcome { return decision.Outcome }
 		terminalStatus, terminalReason := "incomplete", "listener_request_ended"
 		terminalSize := int64(-1)

@@ -108,6 +108,16 @@ When `--log` is omitted, the command uses `logging.file` from the config when
 that config writes JSONL audit events to a file. The command is read-only: it
 does not contact the proxy and does not mutate the log. The text and JSON reports count all malformed lines skipped throughout the log. An unreadable line could belong to the requested event.
 
+### Why the MCP HTTP listener refused a request
+
+With blocked audit logging enabled, look for `MCP input refused` on the listener's standard error. Match its `request_id` to the blocked audit event. A client can reuse a JSON-RPC ID, so that ID can't identify the request.
+
+For example, `original=warn adaptive=warn->block baseline=none terminal=adaptive_enforcement inputs=policy:warn` means tool policy supplied a warning and adaptive enforcement raised it to a block. An existing block can show `original=block adaptive=unchanged` at the same session level.
+
+`inputs` lists the actions from content checks, tool policy, session binding and tool sequences that went into `original`. A `clean` original means none contributed an action. `not_checked` means the adaptive comparison didn't run. `baseline` shows any separate behavioral baseline action. Read `terminal` and `reason` for the actual refusal, since another check can still stop the request.
+
+An early refusal can leave the original action `unknown`. If the ID is `unknown`, don't associate the line with another event. The listener doesn't save this comparison in the audit event or signed receipt. `explain event` can't reconstruct it from a later session score.
+
 ### Requests with several events
 
 One request often writes several audit events under the same `request_id`, such as an anomaly, a block, and a transport record. The command reads every line with that id and does not stop at the first.
