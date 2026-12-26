@@ -77,7 +77,8 @@ func validateRuntimeStatus(r *proxy.RuntimeStatus) error {
 		return invalid
 	}
 	for _, p := range r.UnavailableProfiles {
-		if p.Profile == "" || p.Reason == "" || (p.Profile == edition.ProfileDefault && r.DefaultProfile != nil) {
+		_, hasPolicy := policies[p.Profile]
+		if p.Profile == "" || p.Reason == "" || hasPolicy {
 			return invalid
 		}
 	}

@@ -27,6 +27,9 @@ func TestReloadStatusListenerReport(t *testing.T) {
 	// Both ports of one profile and the fallback come from the same loaded policy.
 	const dedicated = `{"profile":"_default","listen":"127.0.0.1:8002","bound_address":"127.0.0.1:8002","state":"accepting","mode":"audit","enforce":false},{"profile":"reader",`
 	fallbackPort := strings.Replace(fallback, `{"profile":"reader",`, dedicated, 1)
+	older := strings.Replace(current, `{"profile":"reader",`, dedicated, 1)
+	unavailable := strings.NewReplacer(`"source"`, `"reader"`, `"build_unsupported"`, `"license_unavailable"`).Replace(current)
+	closed := strings.Replace(unavailable, `"state":"omitted"`, `"state":"closed","bound_address":"127.0.0.1:8001"`, 1)
 	twoPorts := strings.Replace(named, `{"profile":"reader",`, `{"profile":"reader","listen":"127.0.0.1:8003","bound_address":"127.0.0.1:8003","state":"accepting","mode":"strict","enforce":false},{"profile":"reader",`, 1)
 	noDecision := strings.Replace(active, `,"last_decision":{"at":"2026-11-30T23:59:00Z","transport":"fetch","verdict":"block"}`, "", 1)
 	idle := strings.Replace(noDecision, `"blocked":1,"unknown":0,"pending":0`, `"blocked":0,"unknown":1,"pending":2`, 1)
@@ -45,7 +48,11 @@ func TestReloadStatusListenerReport(t *testing.T) {
 		{"unknown fallback mode", strings.Replace(fallback, `"audit"`, `"unknown"`, 1), nil, true},
 		{"unavailable fallback", strings.Replace(fallback, `"source"`, `"_default"`, 1), nil, true},
 		{"fallback with its own port", fallbackPort, []string{"fallback _default  mode=audit  enforce=false", "profile _default  127.0.0.1:8002  accepting  mode=audit  enforce=false"}, false},
-		{"older daemon with a fallback port", strings.Replace(current, `{"profile":"reader",`, dedicated, 1), []string{"profile _default  127.0.0.1:8002  accepting  mode=audit  enforce=false"}, false},
+		{"older daemon with a fallback port", older, []string{"profile _default  127.0.0.1:8002  accepting  mode=audit  enforce=false"}, false},
+		{"unavailable fallback with effective port policy", strings.Replace(older, `"source"`, `"_default"`, 1), nil, true},
+		{"unavailable named profile with effective port policy", strings.Replace(named, `"source"`, `"reader"`, 1), nil, true},
+		{"unavailable profile with closed port", closed, []string{"127.0.0.1:8001  closed", "profile reader unavailable"}, false},
+		{"unavailable profile with omitted port", unavailable, []string{"127.0.0.1:8001  omitted", "profile reader unavailable"}, false},
 		{"fallback mode conflicts with its port", strings.Replace(fallbackPort, `"mode":"audit"`, `"mode":"strict"`, 1), nil, true},
 		{"fallback enforce conflicts with its port", strings.Replace(fallbackPort, `"enforce":false`, `"enforce":true`, 1), nil, true},
 		{"one profile on two ports", twoPorts, []string{"127.0.0.1:8003  accepting  mode=strict  enforce=false"}, false},
